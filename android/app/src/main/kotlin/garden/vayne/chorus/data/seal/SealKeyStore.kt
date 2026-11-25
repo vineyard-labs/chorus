@@ -30,13 +30,20 @@ internal object SealKeyStore {
      * Prepare the SPKI during new-device enrollment. For an existing device, use [spki] and
      * handle key loss through explicit re-approval.
      */
-    fun createForEnrollment(context: Context): ByteArray = provider(context).createForEnrollment().second
+    fun createForEnrollment(context: Context): ByteArray = publicSpki(provider(context).createForEnrollment())
 
     /** The seal key's private half, PKCS#8, for core's ECIES unwrap (`seal_ecies_unwrap`). */
     fun pkcs8(context: Context): ByteArray = provider(context).material().first
 
     /** The seal key's public half: the 91-byte SPKI the server is told (§4.1). */
-    fun spki(context: Context): ByteArray = provider(context).material().second
+    fun spki(context: Context): ByteArray = publicSpki(provider(context).material())
+
+    private fun publicSpki(pair: Pair<ByteArray, ByteArray>): ByteArray =
+        try {
+            pair.second
+        } finally {
+            pair.first.fill(0)
+        }
 
     /** [pkcs8] as base64url without padding, the form core's `seal_ecies_unwrap` takes. */
     fun pkcs8Base64(context: Context): String {

@@ -852,8 +852,10 @@ impl Classified {
     }
 
     /// A classification built by hand, for the tests that must show what a consumer does with a
-    /// path its payload cannot resolve. Only [`classify`] does this in production.
-    #[cfg(test)]
+    /// path its payload cannot resolve. Only [`classify`] does this in production. Gated on the
+    /// `seal` feature too: its one caller is the sealed-op test (`op.rs`), so a `cfg(test)` build
+    /// without it would warn the item dead (laneB F9, Neon 7).
+    #[cfg(all(test, feature = "seal"))]
     pub(crate) fn for_test(
         sealed: Vec<(String, Vec<Segment>, KeyRule)>,
         plain: Vec<(String, Vec<Segment>)>,
