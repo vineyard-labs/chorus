@@ -13,6 +13,7 @@
 // - a handle of another purpose — and any object this module did not make, including a re-tagged
 //   copy of a real handle's key and a structured clone of a handle — is `bad_key`.
 
+import { runInNewContext } from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
 import {
   aesOpen,
@@ -21,7 +22,9 @@ import {
   hkdf,
   hmacSha256,
   importHmacKey,
+  key32,
   macMatches,
+  nonce12,
   unwrapWith,
   wrapWith,
 } from './crypto';
@@ -461,5 +464,54 @@ describe('fixed-size inputs are measured before they are copied (F3-A7)', () => 
       expect(await refusalOf(() => macMatches(verifyOnly, ad, bad))).toBe('bad_key');
     }
     expect(await refusalOf(() => macMatches(key, ad, undefined as unknown as Uint8Array<ArrayBuffer>))).toBe('bad_input');
+  });
+});
+
+describe('key32 and nonce12 boundaries (laneB F9, Neon 5)', () => {
+  it('key32 and nonce12 accept cross-realm Uint8Arrays and refuse detached or Proxy inputs without running traps', () => {
+    const syncCode = (fn: () => unknown): string => {
+      try {
+        fn();
+        return 'ok';
+      } catch (e) {
+        return e instanceof Error ? `${e.name}:${(e as { code?: string }).code ?? ''}` : String(e);
+      }
+    };
+
+    const crossKey = runInNewContext('new Uint8Array(32).fill(7)') as Uint8Array<ArrayBuffer>;
+    const crossNonce = runInNewContext('new Uint8Array(12).fill(9)') as Uint8Array<ArrayBuffer>;
+    expect(key32(crossKey)).toBe(crossKey);
+    expect(nonce12(crossNonce)).toBe(crossNonce);
+
+    const detachedKey = new Uint8Array(32);
+    structuredClone(detachedKey, { transfer: [detachedKey.buffer] });
+    const detachedNonce = new Uint8Array(12);
+    structuredClone(detachedNonce, { transfer: [detachedNonce.buffer] });
+    expect(syncCode(() => key32(detachedKey))).toBe('SealError:bad_length');
+    expect(syncCode(() => nonce12(detachedNonce))).toBe('SealError:bad_length');
+
+    let traps = 0;
+    const trapHandler: ProxyHandler<Uint8Array<ArrayBuffer>> = {
+      getPrototypeOf() {
+        traps++;
+        throw new Error('getPrototypeOf trap ran');
+      },
+      get() {
+        traps++;
+        throw new Error('get trap ran');
+      },
+      getOwnPropertyDescriptor() {
+        traps++;
+        throw new Error('descriptor trap ran');
+      },
+    };
+    const keyProxy = new Proxy(new Uint8Array(32), trapHandler);
+    const nonceProxy = new Proxy(new Uint8Array(12), trapHandler);
+    expect(syncCode(() => key32(keyProxy))).toBe('SealError:bad_length');
+    expect(syncCode(() => nonce12(nonceProxy))).toBe('SealError:bad_length');
+    expect(traps).toBe(0);
+
+    expect(syncCode(() => key32(new Uint16Array(32) as unknown as Uint8Array<ArrayBuffer>))).toBe('SealError:bad_length');
+    expect(syncCode(() => nonce12(new Uint16Array(12) as unknown as Uint8Array<ArrayBuffer>))).toBe('SealError:bad_length');
   });
 });

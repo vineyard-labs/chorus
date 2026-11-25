@@ -14,7 +14,7 @@
 import { b64, bytesEqual, checkedLength, clearBytes, concat, copy, lp, lpText, sha256, u32be, utf8 } from './bytes';
 import type { Bytes } from './bytes';
 import { SealError } from './errors';
-import { checkKeyShape } from './boundary';
+import { attachedLength, checkKeyShape } from './boundary';
 import type { KeyShape } from './boundary';
 import { aesHandle, isHandleOf, keyOf } from './handles';
 import type { ContentHandle, KeyPurpose, PurposeHandle, SealHandle, WrapHandle } from './handles';
@@ -99,15 +99,19 @@ export async function kidSecret(secret: Bytes): Promise<string> {
   }
 }
 
-/** A key argument: exactly 32 bytes, `bad_length` otherwise (core's `crypto::key32`). */
+/**
+ * A key argument: exactly 32 bytes, `bad_length` otherwise (core's `crypto::key32`). The length is
+ * the intrinsic one (`attachedLength`), so a `Uint8Array` from another realm is a key, and a Proxy
+ * or a detached view is refused without running a trap (laneB F9, Neon 5).
+ */
 export function key32(raw: Bytes): Bytes {
-  if (!(raw instanceof Uint8Array) || raw.length !== 32) throw new SealError('bad_length');
+  if (attachedLength(raw) !== 32) throw new SealError('bad_length');
   return raw;
 }
 
-/** A nonce argument: exactly 12 bytes, `bad_length` otherwise. */
+/** A nonce argument: exactly 12 bytes, `bad_length` otherwise, measured as {@link key32}. */
 export function nonce12(raw: Bytes): Bytes {
-  if (!(raw instanceof Uint8Array) || raw.length !== 12) throw new SealError('bad_length');
+  if (attachedLength(raw) !== 12) throw new SealError('bad_length');
   return raw;
 }
 
