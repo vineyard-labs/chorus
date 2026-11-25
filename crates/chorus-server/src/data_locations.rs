@@ -96,6 +96,71 @@ pub fn is_purged_sql(alias: &str) -> String {
 /// (D-443).
 pub use chorus_core::op::TOMBSTONE_KEYS;
 
+/// Whole-word match of `n.name` at SQLite's first `instr(hay, n.name)` position.
+macro_rules! word_match {
+    ($hay:expr) => {
+        concat!(
+            "(instr(",
+            $hay,
+            ", n.name) > 0",
+            " AND (instr(",
+            $hay,
+            ", n.name) = 1 OR substr(",
+            $hay,
+            ", instr(",
+            $hay,
+            ", n.name) - 1, 1) NOT GLOB '[A-Za-z0-9_]')",
+            " AND (instr(",
+            $hay,
+            ", n.name) + length(n.name) > length(",
+            $hay,
+            ") OR substr(",
+            $hay,
+            ", instr(",
+            $hay,
+            ", n.name) + length(n.name), 1) NOT GLOB '[A-Za-z0-9_]'))"
+        )
+    };
+}
+
+/// Whole-word match of `n.name` in the tail after the first occurrence of `delim` in `title`.
+macro_rules! after_delim {
+    ($t:expr, $delim:expr) => {
+        concat!(
+            "(instr(",
+            $t,
+            ", ",
+            $delim,
+            ") > 0 AND ",
+            word_match!(concat!("substr(", $t, ", instr(", $t, ", ", $delim, ") + length(", $delim, "))")),
+            ")"
+        )
+    };
+}
+
+/// Exact suffix match of `n.name` at the end of `title` with a non-word left boundary.
+macro_rules! suffix_match {
+    ($t:expr) => {
+        concat!(
+            "(length(",
+            $t,
+            ") >= length(n.name)",
+            " AND substr(",
+            $t,
+            ", length(",
+            $t,
+            ") - length(n.name) + 1) = n.name",
+            " AND (length(",
+            $t,
+            ") = length(n.name) OR substr(",
+            $t,
+            ", length(",
+            $t,
+            ") - length(n.name), 1) NOT GLOB '[A-Za-z0-9_]'))"
+        )
+    };
+}
+
 /// The non-derived tables, in the order a purge erases them (sessions before their devices,
 /// devices before their account). Plus `post_revision`, a projection the rebuild keeps (D-107).
 pub const TABLES: &[Table] = &[
@@ -164,42 +229,47 @@ pub const TABLES: &[Table] = &[
         // spaces and notifications, so an unrelated account's member with the same name survives.
         erase: Erase::Rules(&[Rule {
             targets: EVERY,
-            sql: "DELETE FROM notification WHERE recipient_account_id = ?1
-                    OR source_op_id IN (SELECT id FROM temp.purge_op UNION ALL SELECT id FROM temp.purge_entity)
-                    OR (kind IN ('switch', 'own_switch') AND (
-                         recipient_account_id IN (SELECT id FROM temp.purge_front_author)
-                      OR json_extract(payload, '$.target_account_id') IN (SELECT id FROM temp.purge_front_author)))
-                    OR (json_valid(payload) AND (
-                         json_extract(payload, '$.message_id') IN (SELECT id FROM temp.purge_entity)
-                      OR json_extract(payload, '$.message_id') IN (SELECT id FROM temp.purge_member_message)
-                      OR json_extract(payload, '$.post_id') IN (SELECT id FROM temp.purge_entity)
-                      OR json_extract(payload, '$.post_id') IN (SELECT id FROM temp.purge_member_post)
-                      OR json_extract(payload, '$.switch_id') IN (SELECT id FROM temp.purge_op)
-                      OR json_extract(payload, '$.member_id') IN (SELECT id FROM temp.purge_member)
-                      OR json_extract(payload, '$.reply_as') IN (SELECT id FROM temp.purge_member)
-                      OR json_extract(payload, '$.sender.id') IN (SELECT id FROM temp.purge_member)
-                      OR json_extract(payload, '$.account_id') = ?1
-                      OR json_extract(payload, '$.target_account_id') = ?1
-                      OR ((
-                           recipient_account_id IN (SELECT id FROM temp.purge_author)
-                        OR json_extract(payload, '$.account_id') IN (SELECT id FROM temp.purge_author)
-                        OR json_extract(payload, '$.target_account_id') IN (SELECT id FROM temp.purge_author)
-                        OR json_extract(payload, '$.scope') IN (SELECT 'space:' || id FROM temp.purge_author_space))
-                       AND (
-                           json_extract(payload, '$.sender.name') IN (SELECT name FROM temp.purge_member_name)
-                        OR EXISTS (
-                             SELECT 1 FROM temp.purge_member_name n
-                              WHERE json_type(payload, '$.title') = 'text'
-                                AND instr(json_extract(payload, '$.title'), n.name) > 0
-                                AND (instr(json_extract(payload, '$.title'), n.name) = 1
-                                     OR substr(json_extract(payload, '$.title'),
-                                               instr(json_extract(payload, '$.title'), n.name) - 1, 1)
-                                        NOT GLOB '[A-Za-z0-9_]')
-                                AND (instr(json_extract(payload, '$.title'), n.name) + length(n.name)
-                                       > length(json_extract(payload, '$.title'))
-                                     OR substr(json_extract(payload, '$.title'),
-                                               instr(json_extract(payload, '$.title'), n.name) + length(n.name), 1)
-                                        NOT GLOB '[A-Za-z0-9_]'))))))",
+            sql: concat!(
+                "DELETE FROM notification WHERE recipient_account_id = ?1",
+                " OR source_op_id IN (SELECT id FROM temp.purge_op UNION ALL SELECT id FROM temp.purge_entity UNION ALL SELECT id FROM temp.purge_member_nudge)",
+                " OR (kind IN ('switch', 'own_switch') AND (",
+                "      recipient_account_id IN (SELECT id FROM temp.purge_front_author)",
+                "   OR json_extract(payload, '$.target_account_id') IN (SELECT id FROM temp.purge_front_author)))",
+                " OR (json_valid(payload) AND (",
+                "      json_extract(payload, '$.message_id') IN (SELECT id FROM temp.purge_entity)",
+                "   OR json_extract(payload, '$.message_id') IN (SELECT id FROM temp.purge_member_message)",
+                "   OR json_extract(payload, '$.post_id') IN (SELECT id FROM temp.purge_entity)",
+                "   OR json_extract(payload, '$.post_id') IN (SELECT id FROM temp.purge_member_post)",
+                "   OR json_extract(payload, '$.switch_id') IN (SELECT id FROM temp.purge_op)",
+                "   OR json_extract(payload, '$.member_id') IN (SELECT id FROM temp.purge_member)",
+                "   OR json_extract(payload, '$.reply_as') IN (SELECT id FROM temp.purge_member)",
+                "   OR json_extract(payload, '$.sender.id') IN (SELECT id FROM temp.purge_member)",
+                "   OR json_extract(payload, '$.account_id') = ?1",
+                "   OR json_extract(payload, '$.target_account_id') = ?1",
+                "   OR ((",
+                "        recipient_account_id IN (SELECT id FROM temp.purge_author)",
+                "     OR json_extract(payload, '$.account_id') IN (SELECT id FROM temp.purge_author)",
+                "     OR json_extract(payload, '$.target_account_id') IN (SELECT id FROM temp.purge_author)",
+                "     OR json_extract(payload, '$.scope') IN (SELECT 'space:' || id FROM temp.purge_author_space))",
+                "    AND (",
+                "        json_extract(payload, '$.sender.name') IN (SELECT name FROM temp.purge_member_name)",
+                "     OR EXISTS (",
+                "          SELECT 1 FROM temp.purge_member_name n",
+                "           WHERE json_type(payload, '$.title') = 'text'",
+                "             AND (",
+                word_match!("json_extract(payload, '$.title')"),
+                "               OR ",
+                suffix_match!("json_extract(payload, '$.title')"),
+                "               OR ",
+                after_delim!("json_extract(payload, '$.title')", "' · for '"),
+                "               OR ",
+                after_delim!("json_extract(payload, '$.title')", "' nudged '"),
+                "               OR ",
+                after_delim!("json_extract(payload, '$.title')", "' and '"),
+                "               OR ",
+                after_delim!("json_extract(payload, '$.title')", "' & '"),
+                "))))))"
+            ),
         }]),
         unreached: &[],
         export: None,
@@ -890,11 +960,12 @@ pub fn select(conn: &Connection, ids: &[String], account: Option<&str>) -> anyho
          CREATE TEMP TABLE IF NOT EXISTS purge_member_name(name TEXT PRIMARY KEY);
          CREATE TEMP TABLE IF NOT EXISTS purge_member_message(id TEXT PRIMARY KEY);
          CREATE TEMP TABLE IF NOT EXISTS purge_member_post(id TEXT PRIMARY KEY);
+         CREATE TEMP TABLE IF NOT EXISTS purge_member_nudge(id TEXT PRIMARY KEY);
          CREATE TEMP TABLE IF NOT EXISTS purge_author_space(id TEXT PRIMARY KEY);
          DELETE FROM temp.purge_op; DELETE FROM temp.purge_entity; DELETE FROM temp.purge_author;
          DELETE FROM temp.purge_front_author; DELETE FROM temp.purge_member; DELETE FROM temp.purge_member_name;
          DELETE FROM temp.purge_member_message; DELETE FROM temp.purge_member_post;
-         DELETE FROM temp.purge_author_space;",
+         DELETE FROM temp.purge_member_nudge; DELETE FROM temp.purge_author_space;",
     )?;
     {
         let mut st = conn.prepare("INSERT OR IGNORE INTO temp.purge_op(id) VALUES (?1)")?;
@@ -985,6 +1056,18 @@ pub fn select(conn: &Connection, ids: &[String], account: Option<&str>) -> anyho
     conn.execute(
         "INSERT OR IGNORE INTO temp.purge_member_post(id)
          SELECT post_id FROM post_author WHERE member_id IN (SELECT id FROM temp.purge_member)",
+        [],
+    )?;
+    // Purge r5 finding 3: match `poll.nudge` notifications by exact member id on the source op so
+    // prefix-shadowed titles (e.g. `"Kaitlyn nudged Kai"`) are cleared unambiguously.
+    conn.execute(
+        "INSERT OR IGNORE INTO temp.purge_member_nudge(id)
+         SELECT id FROM op
+         WHERE kind = 'poll.nudge' AND json_valid(payload)
+           AND (json_extract(payload, '$.by_member_id') IN (SELECT id FROM temp.purge_member)
+                OR (json_type(payload, '$.member_ids') = 'array'
+                    AND EXISTS (SELECT 1 FROM json_each(payload, '$.member_ids')
+                                WHERE value IN (SELECT id FROM temp.purge_member))))",
         [],
     )?;
     // The spaces whose name-only snapshots belong to the author (D-443, round 4 finding 5): an

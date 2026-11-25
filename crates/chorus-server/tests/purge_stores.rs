@@ -1305,6 +1305,85 @@ fn an_op_purge_of_a_member_clears_kept_titles_and_poll_nudges_in_the_authors_sco
     }
 }
 
+/// Purge r5 Finding #3: `instr(title, name)` stopped at the first match inside a prefix-sharing
+/// name like `"Kaitlyn"`, leaving `"Kaitlyn nudged Kai"` and `"Kaitlyn · for Kai"` behind.
+#[test]
+fn an_op_purge_of_a_member_clears_poll_nudges_and_kept_titles_when_another_name_shares_its_prefix() {
+    let mut w = world();
+    let sa = format!("account:{A}");
+    let shared = format!("space:{SHARED}");
+    let kaitlyn = "0192f8c2-0000-7000-8000-000000000a11";
+    let kai_short = "0192f8c2-0000-7000-8000-000000000a12";
+    let poll_msg = "0192f8c2-0000-7000-8000-000000000881";
+
+    w.push(A, "member.create", &sa, kaitlyn, json!({"name": "Kaitlyn"}));
+    let kai_op = w.push(A, "member.create", &sa, kai_short, json!({"name": "Kai"}));
+    w.push(
+        A,
+        "message.send",
+        &shared,
+        poll_msg,
+        json!({
+            "channel_id": GENERAL,
+            "authors": [kaitlyn],
+            "text": "zqxprefixquestion",
+            "entities": [],
+            "poll": {"question": "zqxprefixpollq", "multiple": false,
+                     "options": [{"id": "a", "text": "A"}, {"id": "b", "text": "B"}]}
+        }),
+    );
+    w.push(A, "poll.nudge", &sa, poll_msg, json!({"by_member_id": kaitlyn, "member_ids": [kai_short]}));
+
+    let note = |c: &Connection, n: u8, kind: &str, recipient: &str, payload: Value| {
+        exec(
+            c,
+            "INSERT INTO notification(id,recipient_account_id,kind,source_op_id,payload,created_at,due_at,delivered_at)
+             VALUES (?1,?2,?3,NULL,?4,0,0,0)",
+            params![new_id(NOW as u64, [n; 10]), recipient, kind, payload.to_string()],
+        );
+    };
+    // Orphaned poll nudge (NULL source_op_id) + kept chat without `reply_as`
+    note(
+        &w.c,
+        11,
+        "poll_nudge",
+        A,
+        json!({"t": "poll", "kind": "poll_nudge", "title": "Kaitlyn nudged Kai", "text": "zqxprefixorphan",
+               "message_id": M, "scope": shared, "sender": {"name": "Kaitlyn"}}),
+    );
+    note(
+        &w.c,
+        12,
+        "message",
+        B,
+        json!({"t": "message", "kind": "mention", "title": "Kaitlyn · for Kai", "text": "zqxprefixkept",
+               "message_id": M, "scope": shared, "sender": {"name": "Kaitlyn"}}),
+    );
+    // Control: another member whose name only starts with "Kai" must NOT be false-matched
+    note(
+        &w.c,
+        13,
+        "message",
+        B,
+        json!({"t": "message", "kind": "mention", "title": "Kaitlyn · for Kaitlyn", "text": "zqxprefixcontrol",
+               "message_id": M, "scope": shared, "sender": {"name": "Kaitlyn"}}),
+    );
+
+    purge::run(&w.cfg, &mut w.c, &purge::Target::Op(kai_op.id), "test").unwrap();
+
+    let poll_notes: i64 =
+        w.c.query_row("SELECT count(*) FROM notification WHERE instr(payload, 'zqxprefixpollq') > 0", [], |r| r.get(0))
+            .unwrap();
+    assert_eq!(poll_notes, 0, "poll_nudge notification for Kai survived");
+    for marker in ["zqxprefixorphan", "zqxprefixkept"] {
+        assert!(rows_with(&w.c, marker).is_empty(), "{marker} survived purging Kai: {:?}", rows_with(&w.c, marker));
+    }
+    assert!(
+        !rows_with(&w.c, "zqxprefixcontrol").is_empty(),
+        "a prefix-sharing name without whole-word Kai was falsely deleted"
+    );
+}
+
 /// Round 4 finding 5: a name-only snapshot is scoped to the purge author. Another account's
 /// notification from its own member with the same name must survive.
 #[test]
