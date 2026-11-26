@@ -11,7 +11,7 @@ import { loadCore } from '../core';
 import { b64, unb64, utf8 } from './bytes';
 import type { Bytes } from './bytes';
 import { aesSeal } from './crypto';
-import { importSecret, kidOf, openOp, seal, sealOpPlan } from './index';
+import { importSecret, kidOf, openOp, seal, sealOpOpenPlan, sealOpPlan } from './index';
 import type { SealCreatedOp, SealKey } from './index';
 import { pad } from './pad';
 
@@ -124,20 +124,105 @@ describe('openOp: the page opens a whole op (§8.3)', () => {
     }
   });
 
-  it('reports a resolver answer that is no key list per slot, with core’s codes', async () => {
+  it('rejects a resolver answer that is no key list, as a record map is refused', async () => {
     const key = await spaceKey();
-    const fixture = fx('ops_open_message');
-    const op = JSON.parse(String(fixture.args[0])) as unknown;
-    const paths = [['entities', 'bad_input'], ['quote.entities', 'bad_input'], ['quote.text', 'bad_input'], ['text', 'bad_input']];
-    await expect(openOp({ op, keys: () => 'nope' as unknown as SealKey[] })).resolves.toEqual({
-      ok: false,
-      failures: paths,
+    const op = JSON.parse(String(fx('ops_open_message').args[0])) as unknown;
+    const holey: SealKey[] = [];
+    holey[1] = key;
+    const accessor = [key];
+    Object.defineProperty(accessor, 0, { get: () => key, enumerable: true, configurable: true });
+    const hostile = new Proxy([key], {
+      get: () => {
+        throw new Error('a Proxy trap');
+      },
     });
-    await expect(openOp({ op, keys: () => [{} as SealKey] })).resolves.toEqual({
-      ok: false,
-      failures: paths.map(([path]) => [path, 'bad_key']),
-    });
+    const cases: [string, () => SealKey[], string][] = [
+      ['a non-list', () => 'nope' as unknown as SealKey[], 'bad_input'],
+      ['a hole', () => holey, 'bad_input'],
+      ['an accessor element', () => accessor, 'bad_input'],
+      ['a hostile Proxy', () => hostile, 'bad_input'],
+      ['a forged handle', () => [{ ...key } as SealKey], 'bad_key'],
+    ];
+    for (const [what, answer, code] of cases) {
+      await expect(openOp({ op, keys: answer }), what).rejects.toMatchObject({ name: 'SealError', code });
+    }
     await expect(openOp({ op, keys: () => [key] })).resolves.toMatchObject({ ok: true });
+  });
+
+  it('sorts failures in UTF-8 / code-point order when astral and U+E000..U+FFFF ids meet, matching core', async () => {
+    const key = await spaceKey();
+    const other = await importSecret(new Uint8Array(32).fill(0x99));
+    const plain = {
+      channel_id: 'ch1',
+      authors: ['m1'],
+      text: 'hi',
+      entities: [],
+      poll: {
+        question: 'q',
+        multiple: false,
+        options: [
+          { id: '！', text: 'plain' },
+          { id: '😀', text: 'sealed' },
+        ],
+      },
+    };
+    const op = { kind: 'message.send', scope: 'space:s1', entity_id: 'm1', account_id: 'acc', payload: plain };
+    const plan = await sealOpPlan(op, null);
+    const adOf = (path: string): Bytes => unb64(plan.find((s) => s.path === path)!.ad);
+    const nonce = new Uint8Array(12).fill(0x6b);
+    const payload = {
+      ...plain,
+      entities: await seal({ key, nonce, ad: adOf('entities'), value: [] }),
+      text: await seal({ key, nonce, ad: adOf('text'), value: 'hi' }),
+      poll: {
+        ...plain.poll,
+        question: await seal({ key, nonce, ad: adOf('poll.question'), value: 'q' }),
+        options: [
+          // left plain at a sealed path, and sealed under a key the caller does not hold
+          { id: '！', text: 'plain' },
+          { id: '😀', text: await seal({ key: other, nonce, ad: adOf('poll.options.😀.text'), value: 'sealed' }) },
+        ],
+      },
+    };
+    const result = await openOp({ op: { ...op, payload }, keys: { space: [key] } });
+    // '😀' is 0xd83d 0xde00 in UTF-16 and 0xf0 0x9f 0x98 0x80 in UTF-8: JS's `<` reverses these
+    expect(result).toEqual({
+      ok: false,
+      failures: [
+        ['poll.options.！.text', 'must_seal'],
+        ['poll.options.😀.text', 'no_key'],
+      ],
+    });
+    // core's own order for two structural failures, which the opener must not reverse either
+    const bothPlain = { ...plain, poll: { ...plain.poll, options: [{ id: '！', text: 'a' }, { id: '😀', text: 'b' }] } };
+    const corePlan = await sealOpOpenPlan({ ...op, payload: bothPlain });
+    const paths = corePlan.failures.map(([path]) => path);
+    expect(paths.indexOf('poll.options.！.text')).toBeLessThan(paths.indexOf('poll.options.😀.text'));
+  });
+
+  it('keeps a -0 a legacy ciphertext holds, as core’s finish does', async () => {
+    const key = await spaceKey();
+    const op = {
+      kind: 'message.send',
+      scope: 'space:s1',
+      entity_id: 'm1',
+      account_id: 'acc',
+      payload: { channel_id: 'ch1', authors: ['m1'], text: 'hi', entities: [] },
+    };
+    const plan = await sealOpPlan(op, null);
+    const adOf = (path: string): Bytes => unb64(plan.find((s) => s.path === path)!.ad);
+    const nonce = new Uint8Array(12).fill(0x7c);
+    const payload = {
+      ...op.payload,
+      entities: await seal({ key, nonce, ad: adOf('entities'), value: [] }),
+      // a plaintext that is exactly `-0`: no honest writer seals one (`seal` refuses it), and it is
+      // the one value `JSON.stringify` cannot carry unchanged
+      text: { $s: 1, c: b64(await aesSeal(key.seal, nonce, pad(utf8('-0')), adOf('text'))), k: key.kid, n: b64(nonce) },
+    };
+    const result = await openOp({ op: { ...op, payload }, keys: { space: [key] } });
+    expect(result.ok, result.ok ? '' : JSON.stringify(result.failures)).toBe(true);
+    const opened = (result as { op: { payload: { text: unknown } } }).op.payload.text;
+    expect(Object.is(opened, -0)).toBe(true);
   });
 
   it('reads the op once: a change after the call does not change the answer', async () => {

@@ -9,15 +9,18 @@
 //
 // Every argument is read through `boundary.ts` before the first `await`: the op's and the creating
 // op's JSON text, and the key map's entries and handles. A `KeyResolver` is called per slot, after
-// the plan is read; its answer is checked the same way as a record's list. So nothing the caller can
-// change while a slot is opening is ever read twice.
+// the plan is read; its answer is checked the same way as a record's list — and a bad answer
+// (no list, a hole, a forged handle) rejects the call, as a bad record map does, rather than
+// becoming a per-slot wire failure (laneB E1d, Neon 1). So nothing the caller can change while a
+// slot is opening is ever read twice.
 
-import { inputs } from './boundary';
+import { inputs, jsonWithNegativeZero } from './boundary';
 import type { Inputs } from './boundary';
 import { unb64 } from './bytes';
 import { open } from './envelope';
 import { SealError } from './errors';
 import { heldKey } from './handles';
+import { compareText } from './json';
 import type { SealKey } from './keys';
 import { sealOpOpenFinishJson, sealOpOpenPlanJson } from './layout';
 import type { SealCreatedOp, SealOpOpenPlan, SealOpOpenSlot } from './layout';
@@ -88,18 +91,34 @@ function mapKeys(map: Map<string, readonly SealKey[]>, slot: SealOpOpenSlot): re
   return (named === null ? undefined : map.get(named)) ?? map.get(slot.rule) ?? [];
 }
 
-/** A resolver's answer for one slot: a list of issued keys, or `bad_input` / `bad_key`. */
+/**
+ * A resolver's answer for one slot: a list of issued keys, or `bad_input` / `bad_key`. It is read
+ * outside the per-slot cipher `try`: an answer that is no key list is the caller's bug, not a wire
+ * failure of this op, and `api::seal_op_open` refuses it before opening any slot (laneB E1d, Neon 1).
+ *
+ * The call is made apart from the await of its answer, because `await` reads `then`: a hostile Proxy
+ * in that position raises its trap's error there, which is the boundary's refusal (`bad_input`),
+ * while an error the resolver itself throws — synchronously, or as a rejected promise of its own —
+ * is the caller's and propagates untouched.
+ */
 async function resolverKeys(i: Inputs, resolver: KeyResolver, slot: SealOpOpenSlot): Promise<readonly SealKey[]> {
-  const returned = await resolver(slot.rule, slot.field, slot.kids);
+  const answer = resolver(slot.rule, slot.field, slot.kids);
+  let returned: unknown;
+  try {
+    returned = await answer;
+  } catch (e) {
+    if (answer instanceof Promise || e instanceof SealError) throw e;
+    throw i.fail();
+  }
   const list = i.list(returned);
   const keys: SealKey[] = [];
   for (const key of list) keys.push(heldKey(key));
   return keys;
 }
 
-/** Failures by path in code-point order, as core sorts them. */
+/** Failures by path in UTF-8 / code-point order, as core sorts them (`sort::by`, D-443). */
 function ordered(failures: [string, string][]): [string, string][] {
-  return failures.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  return failures.sort((a, b) => compareText(a[0], b[0]));
 }
 
 /**
@@ -107,7 +126,9 @@ function ordered(failures: [string, string][]): [string, string][] {
  * associated data and its envelope; each envelope is opened with the keys its rule resolves to, and
  * the opened values are put back through `open_finish`. Every failure is reported as `[path, code]`
  * and sorted, so a structural refusal (`must_seal`), a missing key (`no_key`) and a corrupt
- * plaintext (`bad_input`) arrive together. Nothing is returned unless every value opens.
+ * plaintext (`bad_input`) arrive together. Nothing is returned unless every value opens. A key map
+ * or resolver answer that is not a list of issued keys rejects the call instead (`bad_input` /
+ * `bad_key`), as the record map is checked up front.
  */
 export async function openOp(input: OpenOpInput): Promise<OpenOpResult> {
   const i = inputs();
@@ -120,10 +141,11 @@ export async function openOp(input: OpenOpInput): Promise<OpenOpResult> {
     const failures: [string, string][] = plan.failures.map(([path, code]) => [path, code]);
     const opened: { path: string; value: unknown }[] = [];
     for (const slot of plan.slots) {
+      // the keys first, outside the cipher's try: only `open` failures are the op's
+      const held = 'map' in keys ? mapKeys(keys.map, slot) : await resolverKeys(i, keys.resolve, slot);
       try {
-        const held = 'map' in keys ? mapKeys(keys.map, slot) : await resolverKeys(i, keys.resolve, slot);
-        // decoded into the call's scope, so the buffer is zeroed when it ends; an honest writer
-        // never seals `-0`, which is the one value `JSON.stringify` below cannot carry unchanged
+        // decoded into the call's scope, so the buffer is zeroed when it ends; a -0 a legacy
+        // ciphertext holds is kept as `-0` by `jsonWithNegativeZero` below
         const ad = i.own(unb64(slot.ad));
         const value = await open({ envelope: slot.envelope, keys: held as SealKey[], ad });
         opened.push({ path: slot.path, value });
@@ -134,7 +156,7 @@ export async function openOp(input: OpenOpInput): Promise<OpenOpResult> {
       }
     }
     if (failures.length > 0) return { ok: false, failures: ordered(failures) };
-    return { ok: true, op: await sealOpOpenFinishJson(opJson, JSON.stringify(opened)) };
+    return { ok: true, op: await sealOpOpenFinishJson(opJson, jsonWithNegativeZero(opened)) };
   } finally {
     i.clear();
   }

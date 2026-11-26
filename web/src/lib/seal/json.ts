@@ -35,8 +35,12 @@ function numberText(n: number): string {
  * text UTF-8 order is code point order, and UTF-16 order differs from it only where a surrogate
  * (an astral character) meets U+E000–U+FFFF: lifting the surrogates above that range restores it.
  * A name with a lone surrogate is refused after the sort, so its place in the order never matters.
+ *
+ * The one UTF-8 / code-point comparator of the page (D-443): the whole-op opener sorts its failure
+ * paths with it too, since `open_plan` and `open` sort by `a.0.cmp(&b.0)` in core (laneB E1d,
+ * Neon 2). Internal: `./index` does not export it.
  */
-function compareText(a: string, b: string): number {
+export function compareText(a: string, b: string): number {
   const n = Math.min(a.length, b.length);
   for (let i = 0; i < n; i++) {
     const x = a.charCodeAt(i);

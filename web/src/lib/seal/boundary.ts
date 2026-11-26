@@ -477,8 +477,12 @@ type NegativeZero = 'refuse' | 'keep';
  * `JSON.stringify` of a snapshot (null-prototype objects, arrays, primitives), except that -0 is the
  * text `-0`. Members come in the same order `JSON.stringify` writes them (`Object.keys`), so every
  * other text is exactly the one it would give.
+ *
+ * Internal: `opText` uses it so core judges a -0 at a sealed or bound path, and the whole-op opener
+ * uses it so a -0 that a legacy ciphertext holds reaches `seal_op_open_finish` unchanged (laneB E1d,
+ * Neon 6). `./index` does not export it.
  */
-function jsonWithNegativeZero(value: unknown): string {
+export function jsonWithNegativeZero(value: unknown): string {
   if (typeof value === 'number') return Object.is(value, -0) ? '-0' : JSON.stringify(value);
   if (value === null || typeof value !== 'object') return JSON.stringify(value);
   if (Array.isArray(value)) return `[${value.map(jsonWithNegativeZero).join(',')}]`;
