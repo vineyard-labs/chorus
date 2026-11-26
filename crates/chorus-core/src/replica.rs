@@ -190,6 +190,7 @@ impl Replica {
             self.store.local_order = m.local_order;
             self.store.rejected = m.rejected;
             self.store.restoring = m.restoring;
+            self.store.dismissed_parents = m.dismissed_parents;
             for id in mine {
                 if !self.store.local_order.contains(&id) {
                     self.store.local_order.push(id);
@@ -363,18 +364,28 @@ impl Replica {
         v
     }
 
+    fn drop_local_op(&mut self, id: &str) {
+        if let Some(op) = self.store.ops.remove(id)
+            && crate::op::creates(&op)
+            && let Some(entity) = op.entity().filter(|e| !e.is_empty())
+            && let Some(spec) = crate::op::spec(&op.kind)
+        {
+            self.store.dismissed_parents.insert((spec.table.to_string(), entity.to_string()));
+        }
+        self.store.local_order.retain(|x| x != id);
+        self.store.dirty.remove(id);
+        self.store.touched.insert(id.into());
+        self.store.removed.insert(id.into());
+        self.store.meta_dirty = true;
+    }
+
     /// Cancel a held op before it goes out (D-076): it's dropped here and never sent. Only held
     /// ops can be cancelled; one already sent may be on the server.
     pub fn cancel_held(&mut self, id: &str) -> bool {
         if self.engine.held.remove(id).is_none() || self.store.ops.get(id).is_none_or(|o| o.seq.is_some()) {
             return false;
         }
-        self.store.ops.remove(id);
-        self.store.local_order.retain(|x| x != id);
-        self.store.dirty.remove(id);
-        self.store.touched.insert(id.into());
-        self.store.removed.insert(id.into());
-        self.store.meta_dirty = true;
+        self.drop_local_op(id);
         true
     }
 
@@ -428,18 +439,7 @@ impl Replica {
         if self.store.rejected.remove(id).is_none() {
             return false;
         }
-        if let Some(op) = self.store.ops.remove(id)
-            && crate::op::creates(&op)
-            && let Some(entity) = op.entity().filter(|e| !e.is_empty())
-            && let Some(spec) = crate::op::spec(&op.kind)
-        {
-            self.store.dismissed_parents.insert((spec.table.to_string(), entity.to_string()));
-        }
-        self.store.local_order.retain(|x| x != id);
-        self.store.dirty.remove(id);
-        self.store.touched.insert(id.into());
-        self.store.removed.insert(id.into());
-        self.store.meta_dirty = true;
+        self.drop_local_op(id);
         true
     }
 
@@ -896,5 +896,240 @@ mod tests {
         let on_server: Vec<&String> = server.log.iter().map(|o| &o.id).collect();
         assert_eq!(on_server.iter().filter(|id| **id == &o.id).count(), 1, "once");
         assert_eq!(on_server.iter().filter(|id| **id == &p.id).count(), 1, "the closed tab's op too");
+    }
+
+    #[test]
+    fn reload_meta_preserves_dismissed_parents() {
+        let acct = crate::id::new_id(1, [70; 10]);
+        let acct_scope = format!("account:{acct}");
+        let space = crate::id::new_id(2, [71; 10]);
+        let space_scope = format!("space:{space}");
+        let msg_id = crate::id::new_id(3, [72; 10]);
+        let now_in = |t| DeviceNow { now: t, tz_offset_min: 0, mono: None, boot_id: None };
+
+        let mut leader = Replica::new("dev", 1);
+        leader.on_frame(
+            Frame::Welcome {
+                server_time: 1000,
+                epoch: "1".into(),
+                account_id: acct.clone(),
+                offset_ms: 0,
+                scopes: vec![acct_scope, space_scope.clone()],
+                max_seq: Default::default(),
+                reconcile: false,
+                core_min: String::new(),
+            },
+            1000,
+        );
+        let (send, batch_frames) = leader
+            .create(
+                NewOp {
+                    kind: "message.send".into(),
+                    scope: space_scope.clone(),
+                    entity_id: Some(msg_id.clone()),
+                    payload: serde_json::json!({"channel_id": crate::id::new_id(4, [73; 10]), "text": "denied"}),
+                    member_id: None,
+                    user_time: None,
+                },
+                &now_in(1001),
+                [1; 10],
+            )
+            .unwrap();
+        let batch = match &batch_frames[0] {
+            Frame::Push { batch, .. } => batch.clone(),
+            other => panic!("expected Push, got {other:?}"),
+        };
+        leader.on_frame(
+            Frame::Ack {
+                batch,
+                results: vec![crate::sync::AckResult::err(send.id.clone(), "forbidden", "denied".into(), false)],
+            },
+            1002,
+        );
+        assert!(leader.dismiss_issue(&send.id));
+        let changes = leader.take_changes();
+
+        let mut follower = Replica::new("dev", 1);
+        follower.reload_meta(changes.meta, Some(changes.hlc_last), 1003);
+        let (edit, _) = follower
+            .create(
+                NewOp {
+                    kind: "message.edit".into(),
+                    scope: space_scope,
+                    entity_id: Some(msg_id.clone()),
+                    payload: serde_json::json!({"text": "orphan"}),
+                    member_id: None,
+                    user_time: None,
+                },
+                &now_in(1004),
+                [2; 10],
+            )
+            .unwrap();
+        assert_eq!(
+            follower.store.parent_state(&edit.id),
+            crate::sync::ParentState::Rejected,
+            "reload_meta must copy dismissed_parents so sibling edit sees Rejected"
+        );
+    }
+
+    #[test]
+    fn cancel_held_records_dismissed_parent_with_table_namespace() {
+        let acct = crate::id::new_id(1, [80; 10]);
+        let acct_scope = format!("account:{acct}");
+        let space = crate::id::new_id(2, [81; 10]);
+        let space_scope = format!("space:{space}");
+        let general = crate::id::new_id(3, [82; 10]);
+        let shared_id = crate::id::new_id(4, [83; 10]);
+        let doomed_msg = crate::id::new_id(5, [84; 10]);
+        let now_in = |t| DeviceNow { now: t, tz_offset_min: 0, mono: None, boot_id: None };
+
+        let mut replica = Replica::new("dev", 1);
+        replica.on_frame(
+            Frame::Welcome {
+                server_time: 1000,
+                epoch: "1".into(),
+                account_id: acct,
+                offset_ms: 0,
+                scopes: vec![acct_scope, space_scope.clone()],
+                max_seq: Default::default(),
+                reconcile: false,
+                core_min: String::new(),
+            },
+            1000,
+        );
+        // Existing confirmed M1 sharing UUID `shared_id`, and pending/held creating T1 sharing `shared_id` + M2.
+        let m1 = Op {
+            id: crate::id::new_id(10, [85; 10]),
+            kind: "message.send".into(),
+            v: 1,
+            scope: space_scope.clone(),
+            entity_id: Some(shared_id.clone()),
+            hlc: Hlc::new(900, 0, 1),
+            device_at: 900,
+            tz_offset_min: 0,
+            mono: None,
+            boot_id: None,
+            time_source: TimeSource::Auto,
+            seen_seq: 0,
+            member_id: None,
+            payload: serde_json::json!({"channel_id": general, "text": "confirmed"}),
+            seq: Some(1),
+            account_id: None,
+            device_id: None,
+            occurred_at: Some(900),
+            received_at: Some(900),
+        };
+        replica.store.put_remote(m1);
+
+        let (t1, frames1) = replica
+            .create(
+                NewOp {
+                    kind: "channel.create".into(),
+                    scope: space_scope.clone(),
+                    entity_id: Some(shared_id.clone()),
+                    payload: serde_json::json!({"space_id": space, "kind": "thread", "parent_message_id": shared_id}),
+                    member_id: None,
+                    user_time: None,
+                },
+                &now_in(1001),
+                [3; 10],
+            )
+            .unwrap();
+        let (m2, frames2) = replica
+            .create(
+                NewOp {
+                    kind: "message.send".into(),
+                    scope: space_scope.clone(),
+                    entity_id: Some(doomed_msg.clone()),
+                    payload: serde_json::json!({"channel_id": general, "text": "doomed"}),
+                    member_id: None,
+                    user_time: None,
+                },
+                &now_in(1002),
+                [4; 10],
+            )
+            .unwrap();
+        let hold = |replica: &mut Replica, id: &str, frames: Vec<Frame>| {
+            let batch = match &frames[0] {
+                Frame::Push { batch, .. } => batch.clone(),
+                other => panic!("expected Push, got {other:?}"),
+            };
+            replica.on_frame(
+                Frame::Ack {
+                    batch,
+                    results: vec![crate::sync::AckResult::later(
+                        id.to_string(),
+                        "slow_mode",
+                        "Slow mode".into(),
+                        30_000,
+                    )],
+                },
+                1003,
+            );
+        };
+        hold(&mut replica, &t1.id, frames1);
+        hold(&mut replica, &m2.id, frames2);
+
+        // Dependent ops added while parents are held.
+        let (ch_set, _) = replica
+            .create(
+                NewOp {
+                    kind: "channel.set".into(),
+                    scope: space_scope.clone(),
+                    entity_id: Some(shared_id.clone()),
+                    payload: serde_json::json!({"name": "never sent"}),
+                    member_id: None,
+                    user_time: None,
+                },
+                &now_in(1004),
+                [5; 10],
+            )
+            .unwrap();
+        let (edit_doomed, _) = replica
+            .create(
+                NewOp {
+                    kind: "message.edit".into(),
+                    scope: space_scope.clone(),
+                    entity_id: Some(doomed_msg),
+                    payload: serde_json::json!({"text": "never sent"}),
+                    member_id: None,
+                    user_time: None,
+                },
+                &now_in(1005),
+                [6; 10],
+            )
+            .unwrap();
+        let (edit_m1, _) = replica
+            .create(
+                NewOp {
+                    kind: "message.edit".into(),
+                    scope: space_scope,
+                    entity_id: Some(shared_id.clone()),
+                    payload: serde_json::json!({"text": "valid"}),
+                    member_id: None,
+                    user_time: None,
+                },
+                &now_in(1006),
+                [7; 10],
+            )
+            .unwrap();
+
+        assert!(replica.cancel_held(&t1.id));
+        assert!(replica.cancel_held(&m2.id));
+        assert_eq!(
+            replica.store.parent_state(&ch_set.id),
+            crate::sync::ParentState::Rejected,
+            "cancelling held T1 records (\"channel\", shared_id) so channel.set sees Rejected"
+        );
+        assert_eq!(
+            replica.store.parent_state(&edit_doomed.id),
+            crate::sync::ParentState::Rejected,
+            "cancelling held M2 records (\"message\", doomed_msg) so edit sees Rejected"
+        );
+        assert_eq!(
+            replica.store.parent_state(&edit_m1.id),
+            crate::sync::ParentState::Confirmed,
+            "cancelling held T1 on shared_id must NOT poison confirmed M1 sharing the same UUID"
+        );
     }
 }

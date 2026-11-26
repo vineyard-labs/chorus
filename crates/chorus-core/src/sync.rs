@@ -8,7 +8,7 @@
 //!   have. The convergence simulator runs clients against it; the real server is tested against
 //!   the same scenarios end to end.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -323,6 +323,33 @@ pub trait ClientStore {
     /// What this device knows about the creating op of `id`'s entity, for an `unknown_parent`
     /// ack on `id` (no default: every store must answer).
     fn parent_state(&self, id: &str) -> ParentState;
+    /// Lightweight dependency metadata for pending (`restore == false`) or restoring
+    /// (`restore == true`) ops, used by [`ClientEngine::pump`] without cloning payloads.
+    fn pending_meta(&self, restore: bool) -> Vec<PendingMeta> {
+        self.pending(&BTreeSet::new(), usize::MAX, restore).iter().map(PendingMeta::from_op).collect()
+    }
+}
+
+/// Minimal per-op dependency metadata used by [`ClientEngine::pump`] without cloning payloads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingMeta {
+    pub id: String,
+    pub creates: bool,
+    pub table: Option<&'static str>,
+    pub entity: Option<String>,
+    pub deps: BTreeSet<Dep>,
+}
+
+impl PendingMeta {
+    fn from_op(op: &Op) -> Self {
+        let creates = op::creates(op);
+        let (table, entity) = if creates {
+            (op::spec(&op.kind).map(|s| s.table), op.entity().filter(|e| !e.is_empty()).map(str::to_string))
+        } else {
+            (None, None)
+        };
+        Self { id: op.id.clone(), creates, table, entity, deps: deps(op) }
+    }
 }
 
 /// What a device knows about the op that creates an entity another op of its own depends on,
@@ -452,53 +479,49 @@ pub fn deps(op: &Op) -> BTreeSet<Dep> {
     out
 }
 
-type CreatingOp = (String, Option<(&'static str, String)>, BTreeSet<Dep>);
-
-/// Every creating op still in this device's outbox, as `(op id, (table, entity), what it needs)`.
-/// Read through [`ClientStore::pending`], so Android and web answer it as memory does.
-fn unconfirmed_creating(store: &dyn ClientStore) -> Vec<CreatingOp> {
-    let mut out = Vec::new();
-    for restore in [true, false] {
-        for op in store.pending(&BTreeSet::new(), usize::MAX, restore) {
-            if op::creates(&op) {
-                let target =
-                    op::spec(&op.kind).map(|s| s.table).zip(op.entity().filter(|e| !e.is_empty()).map(str::to_string));
-                out.push((op.id.clone(), target, deps(&op)));
-            }
-        }
-    }
-    out
-}
-
 /// Close `skip` transitively (ACCESS §3.1, D-443): while a creating op waits for the server
-/// (`skip` holds its id), every local creating op that needs the `(table, entity)` it makes waits
-/// too — and, in turn, everything that needs theirs. `skip` only grows, so a synthetic cycle of
-/// local ops ends instead of hanging the pump.
-fn close_skip(skip: &mut BTreeSet<String>, creating: &[CreatingOp]) {
+/// (`skip` holds its id), every pending op — creating or non-creating — that needs the
+/// `(table, entity)` it makes waits too; newly skipped creating ops continue propagating the hold
+/// transitively, whereas held non-creating ops never block other ops on existing entities.
+/// `skip` and `blocked` only grow, so any synthetic cycle ends instead of hanging the pump, in
+/// `O(N + E)` time over `pending`.
+fn close_skip(skip: &mut BTreeSet<String>, pending: &[PendingMeta]) {
+    if skip.is_empty() {
+        return;
+    }
+    let mut by_dep: HashMap<(&'static str, &str), Vec<usize>> = HashMap::new();
     let mut blocked: BTreeSet<(&'static str, &str)> = BTreeSet::new();
-    for (id, target, _) in creating {
-        if skip.contains(id)
-            && let Some((table, entity)) = target.as_ref()
-        {
-            blocked.insert((*table, entity.as_str()));
+    let mut queue: VecDeque<(&'static str, &str)> = VecDeque::new();
+    for (idx, meta) in pending.iter().enumerate() {
+        if skip.contains(&meta.id) {
+            if meta.creates
+                && let (Some(table), Some(entity)) = (meta.table, meta.entity.as_deref())
+                && blocked.insert((table, entity))
+            {
+                queue.push_back((table, entity));
+            }
+            continue;
+        }
+        for dep in &meta.deps {
+            if dep.table == "poll" {
+                by_dep.entry(("message", dep.id.as_str())).or_default().push(idx);
+                by_dep.entry(("post", dep.id.as_str())).or_default().push(idx);
+            } else {
+                by_dep.entry((dep.table, dep.id.as_str())).or_default().push(idx);
+            }
         }
     }
-    loop {
-        let mut grew = false;
-        for (id, target, needs) in creating {
-            if skip.contains(id)
-                || !needs.iter().any(|dep| blocked.iter().any(|(t, e)| *e == dep.id && dep.matches_table(t)))
+    while let Some((table, entity)) = queue.pop_front() {
+        let Some(dependents) = by_dep.get(&(table, entity)) else { continue };
+        for &idx in dependents {
+            let meta = &pending[idx];
+            skip.insert(meta.id.clone());
+            if meta.creates
+                && let (Some(dep_table), Some(dep_entity)) = (meta.table, meta.entity.as_deref())
+                && blocked.insert((dep_table, dep_entity))
             {
-                continue;
+                queue.push_back((dep_table, dep_entity));
             }
-            skip.insert(id.clone());
-            if let Some((table, entity)) = target.as_ref() {
-                blocked.insert((*table, entity.as_str()));
-            }
-            grew = true;
-        }
-        if !grew {
-            break;
         }
     }
 }
@@ -597,21 +620,28 @@ impl ClientEngine {
     /// Push pending ops if there's room in the pipeline.
     pub fn pump(&mut self, store: &dyn ClientStore) -> Vec<Frame> {
         let mut out = Vec::new();
-        if self.state != ClientState::Live {
+        if self.state != ClientState::Live || self.in_flight.len() >= MAX_IN_FLIGHT {
             return out;
         }
         // held ops whose time has come go out again with the rest
         let now = self.now;
         self.held.retain(|_, until| *until > now);
-        // The creating ops still in this device's outbox: what a dependent op may have to wait for.
-        let creating = unconfirmed_creating(store);
+        // Lazy per-op metadata for held/in-flight transitive skips: only scanned if something waits.
+        let mut pending_all: Option<Vec<PendingMeta>> = None;
         // Ops being restored after a server restore go first, in their own batches.
         for restore in [true, false] {
             while self.in_flight.len() < MAX_IN_FLIGHT {
                 let mut skip: BTreeSet<String> = crate::sort::set(
                     self.in_flight.values().flatten().map(|(id, _)| id.clone()).chain(self.held.keys().cloned()),
                 );
-                close_skip(&mut skip, &creating);
+                if !skip.is_empty() {
+                    let meta = pending_all.get_or_insert_with(|| {
+                        let mut all = store.pending_meta(true);
+                        all.extend(store.pending_meta(false));
+                        all
+                    });
+                    close_skip(&mut skip, meta);
+                }
                 let ops = store.pending(&skip, BATCH_OPS, restore);
                 if ops.is_empty() {
                     break;
@@ -893,6 +923,16 @@ impl MemStore {
     pub fn visible(&self) -> impl Iterator<Item = &Op> {
         self.ops.values().filter(|o| !self.rejected.contains_key(&o.id))
     }
+
+    fn pending_ops(&self, restore: bool) -> impl Iterator<Item = &Op> {
+        let order = if restore { &self.restoring } else { &self.local_order };
+        order
+            .iter()
+            .filter(|id| !self.rejected.contains_key(*id))
+            .filter(move |id| restore || !self.restoring.contains(id))
+            .filter_map(|id| self.ops.get(id))
+            .filter(|o| o.seq.is_none())
+    }
 }
 
 impl ClientStore for MemStore {
@@ -945,16 +985,10 @@ impl ClientStore for MemStore {
         }
     }
     fn pending(&self, skip: &BTreeSet<String>, limit: usize, restore: bool) -> Vec<Op> {
-        let order = if restore { &self.restoring } else { &self.local_order };
-        order
-            .iter()
-            .filter(|id| !skip.contains(*id) && !self.rejected.contains_key(*id))
-            .filter(|id| restore || !self.restoring.contains(id))
-            .filter_map(|id| self.ops.get(id))
-            .filter(|o| o.seq.is_none())
-            .take(limit)
-            .cloned()
-            .collect()
+        self.pending_ops(restore).filter(|o| !skip.contains(&o.id)).take(limit).cloned().collect()
+    }
+    fn pending_meta(&self, restore: bool) -> Vec<PendingMeta> {
+        self.pending_ops(restore).map(PendingMeta::from_op).collect()
     }
     fn demote_for_restore(&mut self, scope: &str) {
         let mut ids: Vec<(i64, String)> = self
@@ -1886,6 +1920,42 @@ mod tests {
         );
     }
 
+    #[test]
+    fn unknown_parent_waits_uncapped_while_creating_parent_is_pending() {
+        let mut store = MemStore::default();
+        let mut engine = live_engine(&mut store);
+        let msg_entity = crate::id::new_id(580, [45; 10]);
+        let mut m1 = confirmed(91, "space:s");
+        m1.seq = None;
+        m1.kind = "message.send".into();
+        m1.entity_id = Some(msg_entity.clone());
+        let mut edit = confirmed(92, "space:s");
+        edit.seq = None;
+        edit.kind = "message.edit".into();
+        edit.entity_id = Some(msg_entity);
+        store.add_local(m1.clone());
+        store.add_local(edit.clone());
+        // Keep `m1` held beyond UNKNOWN_PARENT_MAX_RETRIES and UNKNOWN_PARENT_MAX_HOLD_MS.
+        engine.held.insert(m1.id.clone(), i64::MAX);
+        assert_eq!(store.parent_state(&edit.id), ParentState::Pending);
+
+        for step in 0..=(UNKNOWN_PARENT_MAX_RETRIES as i64 + 2) {
+            engine.now = step * UNKNOWN_PARENT_MAX_HOLD_MS;
+            engine.on_frame(
+                &mut store,
+                Frame::Ack {
+                    batch: format!("b{step}"),
+                    results: vec![AckResult::later(edit.id.clone(), "unknown_parent", "waiting".into(), 30_000)],
+                },
+            );
+            assert!(
+                !store.rejected.contains_key(&edit.id),
+                "edit must NOT expire to rejected while parent is still Pending (step {step})"
+            );
+            assert!(engine.held.contains_key(&edit.id));
+        }
+    }
+
     /// ACCESS §3.1 `reg_id3c_transitive_hold_3op` (core half): the server holds `M1` (slow mode),
     /// so the thread `T1` on it and the send `M3` into that thread stay home. Once the hold ends
     /// the whole chain goes out, and nothing was pushed ahead of its parent.
@@ -1936,8 +2006,203 @@ mod tests {
         engine.now = 30_001;
         let (batch, ids) = batch_of(&engine.pump(&store)).expect("the chain goes out once the hold ends");
         assert_eq!(ids, vec![m1.id.clone(), t1.id.clone(), m3.id.clone()]);
-        engine.on_frame(&mut store, Frame::Ack { batch, results: vec![accepted(&t1, 2), accepted(&m3, 3)] });
+        engine.on_frame(
+            &mut store,
+            Frame::Ack { batch, results: vec![accepted(&m1, 1), accepted(&t1, 2), accepted(&m3, 3)] },
+        );
         assert!(store.rejected.is_empty(), "{:?}", store.rejected);
+        for o in [&m1, &t1, &m3] {
+            assert!(store.ops[&o.id].seq.is_some(), "{} should be confirmed", o.kind);
+        }
+    }
+
+    /// Group 2: ALL non-creating ops targeting a held or in-flight creating parent stay home, while
+    /// a held non-creating op NEVER blocks other ops on the same existing entity.
+    #[test]
+    fn non_creating_dependents_wait_for_held_or_in_flight_creating_parents() {
+        let mut store = MemStore::default();
+        let mut engine = live_engine(&mut store);
+        let acct = "account:0192f8c2-0000-7000-8000-000000000002";
+        let space_id = crate::id::new_id(600, [50; 10]);
+        let space = format!("space:{space_id}");
+        let mut op_space =
+            local_op(100, "space.create", &space, Some(&space_id), serde_json::json!({"kind": "shared"}));
+        op_space.seq = Some(1);
+        store.put_remote(op_space);
+        let general = crate::id::new_id(601, [51; 10]);
+        let mut op_gen = local_op(
+            101,
+            "channel.create",
+            &space,
+            Some(&general),
+            serde_json::json!({"space_id": space_id, "kind": "text"}),
+        );
+        op_gen.seq = Some(2);
+        store.put_remote(op_gen);
+        let kai = crate::id::new_id(602, [52; 10]);
+        let mut op_kai = local_op(102, "member.create", acct, Some(&kai), serde_json::json!({"name": "Kai"}));
+        op_kai.seq = Some(3);
+        store.put_remote(op_kai);
+
+        // 1. M1 (a poll message) is pushed and held with slow_mode; T1 (thread on M1) and att1 (uploading)
+        //    create pending parents too; poll_existing is already confirmed.
+        let m1_id = crate::id::new_id(603, [53; 10]);
+        let att_id = crate::id::new_id(604, [54; 10]);
+        let poll_existing_id = crate::id::new_id(605, [55; 10]);
+        let mut poll_existing = local_op(
+            103,
+            "message.send",
+            &space,
+            Some(&poll_existing_id),
+            serde_json::json!({"channel_id": general, "text": "existing poll"}),
+        );
+        poll_existing.seq = Some(4);
+        store.put_remote(poll_existing);
+
+        let m1 = local_op(
+            104,
+            "message.send",
+            &space,
+            Some(&m1_id),
+            serde_json::json!({"channel_id": general, "text": "slow poll"}),
+        );
+        let att =
+            local_op(105, "attachment.create", &space, Some(&att_id), serde_json::json!({"blob_hash": "b".repeat(64)}));
+        store.add_local(m1.clone());
+        store.add_local(att.clone());
+        engine.now = 0;
+        let (batch_held, ids_held) = batch_of(&engine.pump(&store)).expect("m1 and att go out");
+        assert_eq!(ids_held, vec![m1.id.clone(), att.id.clone()]);
+        engine.on_frame(
+            &mut store,
+            Frame::Ack {
+                batch: batch_held,
+                results: vec![
+                    AckResult::later(m1.id.clone(), "slow_mode", "Slow mode".into(), 30_000),
+                    AckResult::later(att.id.clone(), "missing_blob", "Upload first".into(), 30_000),
+                ],
+            },
+        );
+        assert!(engine.held.contains_key(&m1.id));
+        assert!(engine.held.contains_key(&att.id));
+
+        // Enqueue T1 (creating thread on M1) + every non-creating dependent targeting M1, T1, or att.
+        let t1_id = crate::id::new_id(606, [56; 10]);
+        let t1 = local_op(
+            106,
+            "channel.create",
+            &space,
+            Some(&t1_id),
+            serde_json::json!({"space_id": space_id, "kind": "thread", "parent_message_id": m1_id}),
+        );
+        let ch_set = local_op(107, "channel.set", &space, Some(&t1_id), serde_json::json!({"name": "topic"}));
+        let ch_perm = local_op(
+            108,
+            "channel.set_permission",
+            &space,
+            Some(&t1_id),
+            serde_json::json!({"target_type": "role", "target_id": "everyone", "allow": ["view"], "deny": []}),
+        );
+        let ch_arch = local_op(109, "channel.archive", &space, Some(&t1_id), serde_json::json!({}));
+        let read_m1 = local_op(
+            110,
+            "read.mark",
+            &space,
+            Some(&t1_id),
+            serde_json::json!({"channel_id": general, "message_id": m1_id, "reader_member_id": kai}),
+        );
+        let react_m1 = local_op(
+            111,
+            "reaction.add",
+            &space,
+            Some(&m1_id),
+            serde_json::json!({"target_type": "message", "target_id": m1_id, "member_id": kai, "emoji": "+1"}),
+        );
+        let pin_m1 = local_op(112, "message.pin", &space, Some(&m1_id), serde_json::json!({"pinned": true}));
+        let ack_m1 =
+            local_op(113, "handover.ack", &space, Some(&m1_id), serde_json::json!({"member_id": kai, "acked_at": 100}));
+        let chk_m1 = local_op(
+            114,
+            "checklist.set",
+            &space,
+            Some(&m1_id),
+            serde_json::json!({"item_id": "i1", "done": true, "member_id": kai}),
+        );
+        let edit_m1 = local_op(115, "message.edit", &space, Some(&m1_id), serde_json::json!({"text": "edited"}));
+        let vote_m1 =
+            local_op(116, "poll.vote", acct, Some(&m1_id), serde_json::json!({"member_id": kai, "choices": ["a"]}));
+        let att_set = local_op(117, "attachment.set", &space, Some(&att_id), serde_json::json!({"alt_text": "alt"}));
+
+        for o in [
+            &t1, &ch_set, &ch_perm, &ch_arch, &read_m1, &react_m1, &pin_m1, &ack_m1, &chk_m1, &edit_m1, &vote_m1,
+            &att_set,
+        ] {
+            store.add_local(o.clone());
+        }
+        assert!(
+            engine.pump(&store).is_empty(),
+            "all non-creating dependents (and transitive T1 dependents) must wait while M1/att are held"
+        );
+
+        // 2. Also test an IN-FLIGHT creating parent M2 (not held): its non-creating dependents must wait in batch 2!
+        let m2_id = crate::id::new_id(607, [57; 10]);
+        let m2 = local_op(
+            118,
+            "message.send",
+            &space,
+            Some(&m2_id),
+            serde_json::json!({"channel_id": general, "text": "in-flight parent"}),
+        );
+        let pin_m2 = local_op(119, "message.pin", &space, Some(&m2_id), serde_json::json!({"pinned": true}));
+        store.add_local(m2.clone());
+        let (batch_m2, ids_m2) = batch_of(&engine.pump(&store)).expect("m2 goes out");
+        assert_eq!(ids_m2, vec![m2.id.clone()]);
+        store.add_local(pin_m2.clone());
+        assert!(engine.pump(&store).is_empty(), "pin_m2 must wait while m2 is in flight");
+        let pushed_after_m2 =
+            engine.on_frame(&mut store, Frame::Ack { batch: batch_m2, results: vec![accepted(&m2, 5)] });
+        let (batch_pin, ids_pin) = batch_of(&pushed_after_m2).expect("pin_m2 releases after m2 acks");
+        assert_eq!(ids_pin, vec![pin_m2.id.clone()]);
+        engine.on_frame(&mut store, Frame::Ack { batch: batch_pin, results: vec![accepted(&pin_m2, 6)] });
+
+        // 3. A HELD NON-CREATING op (e.g. poll.nudge on cooldown) on an existing poll MUST NOT block
+        //    other ops (creating OR non-creating) targeting that same existing poll!
+        let nudge =
+            local_op(120, "poll.nudge", acct, Some(&poll_existing_id), serde_json::json!({"member_ids": [kai]}));
+        store.add_local(nudge.clone());
+        let (batch_nudge, ids_nudge) = batch_of(&engine.pump(&store)).expect("nudge goes out");
+        assert_eq!(ids_nudge, vec![nudge.id.clone()]);
+        engine.on_frame(
+            &mut store,
+            Frame::Ack {
+                batch: batch_nudge,
+                results: vec![AckResult::later(nudge.id.clone(), "nudge_cooldown", "cooldown".into(), 60_000)],
+            },
+        );
+        assert!(engine.held.contains_key(&nudge.id));
+
+        let vote_existing = local_op(
+            121,
+            "poll.vote",
+            acct,
+            Some(&poll_existing_id),
+            serde_json::json!({"member_id": kai, "choices": ["a"]}),
+        );
+        let edit_existing =
+            local_op(122, "message.edit", &space, Some(&poll_existing_id), serde_json::json!({"text": "clarified"}));
+        let thread_existing = local_op(
+            123,
+            "channel.create",
+            &space,
+            Some(&crate::id::new_id(608, [58; 10])),
+            serde_json::json!({"space_id": space_id, "kind": "thread", "parent_message_id": poll_existing_id}),
+        );
+        store.add_local(vote_existing.clone());
+        store.add_local(edit_existing.clone());
+        store.add_local(thread_existing.clone());
+        let (_, unblocked_ids) =
+            batch_of(&engine.pump(&store)).expect("held non-creating op must NOT hold ops on existing poll");
+        assert_eq!(unblocked_ids, vec![vote_existing.id, edit_existing.id, thread_existing.id]);
     }
 
     /// A parent still in flight in another pipelined batch (up to `MAX_IN_FLIGHT`) holds its
@@ -2050,10 +2315,7 @@ mod tests {
             serde_json::json!({"channel_id": a_entity, "text": "cycle"}),
         );
         // No seed: neither is blocked, so neither is skipped and the loop still ends.
-        let creating = vec![
-            (a.id.clone(), Some(("channel", a_entity.clone())), deps(&a)),
-            (b.id.clone(), Some(("message", b_entity.clone())), deps(&b)),
-        ];
+        let creating = vec![PendingMeta::from_op(&a), PendingMeta::from_op(&b)];
         let mut skip = BTreeSet::new();
         close_skip(&mut skip, &creating);
         assert!(skip.is_empty(), "{skip:?}");
@@ -2245,7 +2507,7 @@ mod tests {
 
         let op_ch = local_op(20, "channel.create", space, Some(&ch), serde_json::json!({"kind": "text"}));
         let op_post = local_op(21, "post.create", acct, Some(&post), serde_json::json!({"text": "hi"}));
-        let op_member = local_op(22, "member.create", acct, Some(&member), serde_json::json!({"name": "Kai"}));
+        let mut op_member = local_op(22, "member.create", acct, Some(&member), serde_json::json!({"name": "Kai"}));
         let op_group = local_op(23, "group.create", acct, Some(&group), serde_json::json!({"name": "Sys"}));
         let op_att =
             local_op(24, "attachment.create", space, Some(&att), serde_json::json!({"blob_hash": "a".repeat(64)}));
@@ -2312,11 +2574,20 @@ mod tests {
             assert_eq!(store.parent_state(&o.id), ParentState::Pending, "while creating op pending: {}", o.kind);
         }
 
-        // Confirm all creating ops -> non-creating ops and creating ops with confirmed channel/parent read Confirmed.
-        for (idx, mut o) in [op_ch, op_post, op_member, op_group, op_att, op_msg].into_iter().enumerate() {
+        // Confirm op_group BEFORE op_member: group_add depends on BOTH group AND member_id,
+        // so it must remain Pending until op_member is also confirmed.
+        for (idx, mut o) in [op_ch, op_post, op_group, op_att, op_msg].into_iter().enumerate() {
             o.seq = Some(idx as i64 + 1);
             store.put_remote(o);
         }
+        assert_eq!(
+            store.parent_state(&group_add.id),
+            ParentState::Pending,
+            "group.add_member must stay Pending after group confirms until member confirms"
+        );
+        op_member.seq = Some(10);
+        store.put_remote(op_member);
+
         for o in [
             &ch_set,
             &ch_arch,
