@@ -236,6 +236,11 @@ fn verify_rebuild(database: &Path) -> anyhow::Result<()> {
                 // A lazy cache may be empty after rebuild; restore clears it after validating
                 // the authoritative projections rather than requiring identical cache warmth.
                 "scope_digest" => continue,
+                // ACCESS-0: invalidation counters, not an answer: a rebuild starts them at their
+                // defaults (0/''), so only the authoritative columns are compared.
+                "identity_cache" => continue,
+                "space" => "id, kind, owner_account_id, name, icon, color, description, settings, roles,
+                            created_at, deleted_at, clocks, roles_hlc, roles_op",
                 "front_review" => "id, account_id, switch_a, switch_b, resolution, resolved_at",
                 "read_state" => "channel_id, account_id, reader_member_id, last_read_message_id, last_read_message_at",
                 _ => "*",
@@ -301,6 +306,9 @@ pub fn restore(from: &Path, into: &Path) -> anyhow::Result<()> {
         verify_rebuild(&database)?;
         let epoch = db::meta(&conn, "epoch")?.and_then(|s| s.parse::<u64>().ok()).unwrap_or(1) + 1;
         db::set_meta(&conn, "epoch", &epoch.to_string())?;
+        // ACCESS-0 (D-448): a restored copy starts a fresh identity cache generation, so no
+        // in-process entry warmed against the source database can answer for it.
+        db::rotate_generation(&conn)?;
         crate::reconcile::start(&conn, crate::now_ms())?;
         drop(conn);
         ensure!(!into.exists(), "restore destination appeared during verification");

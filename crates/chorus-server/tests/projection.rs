@@ -511,6 +511,9 @@ fn a_swapped_rebuild_equals_an_in_place_one() {
         let cols = match table.as_str() {
             "front_daily" => continue,
             "front_review" => "id, account_id, switch_a, switch_b, resolution, resolved_at",
+            // ACCESS-0 (D-448): a rebuild rotates the identity-cache generation token, so the two
+            // copies legitimately hold different random tokens; every other meta row is a counter.
+            "server_meta" => "key, CASE WHEN key = 'generation' THEN '' ELSE value END",
             _ => "*",
         };
         let q = format!("SELECT {cols} FROM \"{table}\"");

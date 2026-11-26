@@ -1719,6 +1719,8 @@ pub(crate) const RETAINED: &[&str] = &["post_revision"];
 
 pub(crate) const DERIVED: &[&str] = &[
     "scope_digest",
+    // ACCESS-0 (D-448): the projector's invalidation counters, rebuilt empty (a cache may be cold).
+    "identity_cache",
     "system",
     "member",
     "member_group",
@@ -2321,6 +2323,14 @@ fn rebuild_on(
     )?;
     tx.execute(POST_FTS_FILL, [])?;
     time("(search index)", t.elapsed());
+    let t = std::time::Instant::now();
+    // ACCESS-0 (D-448): a rebuild starts every identity cache over. The generation token makes every
+    // in-process entry from before the rebuild unreachable (a random token, never a counter, so two
+    // databases cannot share one); the chats revision resets with the spaces it belongs to, even if a
+    // fast path repopulated `space` without `after_insert` (the replay skips the projector's bumps).
+    crate::db::rotate_generation(tx)?;
+    tx.execute("UPDATE space SET chats_seq = 0, chats_op_id = ''", [])?;
+    time("(identity cache)", t.elapsed());
     let _ = columns; // kept for diagnostics
     Ok(n)
 }

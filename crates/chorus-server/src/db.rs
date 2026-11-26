@@ -50,6 +50,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0036_blob_upload_sweep_index", include_str!("../migrations/0036_blob_upload_sweep_index.sql")),
     ("0037_blob_promotion", include_str!("../migrations/0037_blob_promotion.sql")),
     ("0038_blob_cleanup", include_str!("../migrations/0038_blob_cleanup.sql")),
+    ("0039_identity_cache", include_str!("../migrations/0039_identity_cache.sql")),
 ];
 
 pub fn open(path: &Path) -> anyhow::Result<Connection> {
@@ -148,6 +149,9 @@ pub fn migrate(conn: &mut Connection) -> anyhow::Result<usize> {
         tx.commit()?;
         tracing::info!(migration = name, "applied");
     }
+    // D-448 (ACCESS-0): a database this build has just prepared starts an identity cache generation
+    // no other database's in-memory entries can match (parallel in-memory test DBs included).
+    rotate_generation(conn)?;
     Ok(MIGRATIONS.len() - from)
 }
 
@@ -180,6 +184,27 @@ pub fn set_meta(conn: &Connection, key: &str, value: &str) -> anyhow::Result<()>
         params![key, value],
     )?;
     Ok(())
+}
+
+/// The DB-wide identity-cache generation (`docs/ACCESS.md` §4.3, D-448).
+pub const GENERATION_KEY: &str = "generation";
+
+/// A fresh random 128-bit token, written to `server_meta.generation`.
+///
+/// The in-process `identity_cache` LRU keys on `(generation, account_id, config_seq, config_op_id,
+/// presence_seq, presence_op_id)` (ACCESS.md §4.3). A random token, never a counter: two in-memory
+/// test databases migrated in one process must not share cache entries, and a rebuild, a purge or a
+/// restore starts from a token no earlier entry carries. Rotated on [`migrate`], `project::rebuild`,
+/// `purge::run` and `backup::restore`.
+pub fn rotate_generation(conn: &Connection) -> anyhow::Result<String> {
+    let token = format!("{:016x}{:016x}", rand::random::<u64>(), rand::random::<u64>());
+    set_meta(conn, GENERATION_KEY, &token)?;
+    Ok(token)
+}
+
+/// The current generation token (`""` before any migration).
+pub fn generation(conn: &Connection) -> anyhow::Result<String> {
+    Ok(meta(conn, GENERATION_KEY)?.unwrap_or_default())
 }
 
 /// Consistent online copy (backups, pre-migration safety, the restore verifier): the one way a
@@ -312,6 +337,24 @@ mod tests {
         let error = migrate(&mut c).unwrap_err().to_string();
         assert!(error.contains("different build"), "{error}");
         assert_eq!(schema_version(&c).unwrap(), len - 2, "nothing was run against it");
+    }
+
+    /// D-448 (ACCESS-0): the generation token is a fresh random 128-bit value per database and
+    /// rotates on every migration run. That is what keeps two in-memory worlds' identity caches
+    /// apart, and what makes a rebuild, a purge or a restore start from nothing.
+    #[test]
+    fn the_generation_token_is_random_and_rotates() {
+        let mut a = open_memory().unwrap();
+        let mut b = open_memory().unwrap();
+        migrate(&mut a).unwrap();
+        migrate(&mut b).unwrap();
+        let first = generation(&a).unwrap();
+        assert_eq!(first.len(), 32, "a 128-bit token as hex: {first:?}");
+        assert!(first.chars().all(|c| c.is_ascii_hexdigit()), "{first:?}");
+        assert_ne!(first, generation(&b).unwrap(), "two databases share a generation token");
+        assert_eq!(generation(&a).unwrap(), first, "reading it changes nothing");
+        assert_eq!(migrate(&mut a).unwrap(), 0, "an up-to-date database runs nothing");
+        assert_ne!(first, generation(&a).unwrap(), "a migration run rotates the token");
     }
 
     #[test]
