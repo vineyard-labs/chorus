@@ -345,42 +345,125 @@ pub enum ParentState {
     Unknown,
 }
 
-/// Every entity `op` depends on: what must already exist in the log for the server to judge it.
+/// A typed entity dependency of an [`Op`]: the projection table and row id that must exist in
+/// the log for the server to judge the op (ACCESS §3.1, D-443).
 ///
-/// The one answer to "what does this op name" (ACCESS §3.1, D-443): the union of `op.entity()` and
-/// [`op::message_subject`] — except that a creating op ([`op::creates`]) omits the entity it makes,
-/// so a creating op's own new id never reads [`ParentState::Unknown`] — plus the payload ids it
-/// refers to (`parent_message_id`, `reply_to`, `forward_of_id`, `channel_id`). Never names `op`
-/// itself.
-pub fn deps(op: &Op) -> BTreeSet<String> {
+/// For `poll.vote` and `poll.nudge` (whose parent may be either a message or a post), `table` is
+/// `"poll"` and [`Dep::matches_table`] matches `"message" | "post"`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Dep {
+    pub table: &'static str,
+    pub id: String,
+}
+
+impl Dep {
+    /// Whether this dependency can be satisfied by a creating op targeting `table`.
+    pub fn matches_table(&self, table: &str) -> bool {
+        self.table == table || (self.table == "poll" && matches!(table, "message" | "post"))
+    }
+}
+
+/// Projection table of `op.entity()` when that entity id names a row in a table (including
+/// element-set / special kinds whose `op.entity()` identifies their parent row rather than
+/// `spec.table`).
+fn entity_table(op: &Op) -> Option<&'static str> {
+    let spec = op::spec(&op.kind)?;
+    Some(match op.kind.as_str() {
+        "group.add_member" | "group.remove_member" => "member_group",
+        "space.join"
+        | "space.leave"
+        | "space.set_role"
+        | "space.set_roles"
+        | "space.set_permission"
+        | "space.set_sharing" => "space",
+        "channel.set_permission" => "channel",
+        "handover.ack" | "checklist.set" | "message.poll_close" | "message.poll_tally" => "message",
+        "post.poll_close" | "post.poll_tally" | "post.react" | "post.unreact" => "post",
+        "poll.vote" | "poll.nudge" => "poll",
+        "reaction.add" | "reaction.remove" => {
+            if op.payload.get("target_type").and_then(|v| v.as_str()) == Some("post") { "post" } else { "message" }
+        }
+        "list.add" | "list.remove" => "member_list",
+        "bucket.assign" | "bucket.unassign" => "bucket",
+        _ => spec.table,
+    })
+}
+
+/// Every typed entity `op` depends on: what must already exist in the log for the server to judge it.
+///
+/// The one answer to "what does this op name" (ACCESS §3.1, D-443): the union of non-creating
+/// `op.entity()`, [`op::message_subject`], payload references (`parent_message_id`, `reply_to`,
+/// `forward_of_id`, `channel_id`, `attachments`), `channel.create.space_id`, own-account member
+/// targets on `poll.vote`/`handover.ack`/`checklist.set`/`poll.nudge`/`group.add_member`, and
+/// post-reaction targets (`reaction.add`/`reaction.remove` with `target_type == "post"`,
+/// `post.react`/`post.unreact`). Creating ops ([`op::creates`]) omit the `(table, entity)` they
+/// make so a creating op's own new id never reads [`ParentState::Unknown`]. Never names `op` itself.
+pub fn deps(op: &Op) -> BTreeSet<Dep> {
     let creating = op::creates(op);
     let own = op.entity().filter(|id| !id.is_empty());
+    let own_table = entity_table(op);
     // A dependent of a creating op names the *entity*, never the op: skip our own id.
-    let names_self = |id: &str| id == op.id;
     let mut out = BTreeSet::new();
-    let mut add = |id: Option<&str>| {
-        if let Some(id) = id.filter(|id| !id.is_empty() && !names_self(id)) {
-            out.insert(id.to_string());
+    let add = |out: &mut BTreeSet<Dep>, table: &'static str, id: Option<&str>| {
+        if let Some(id) = id.filter(|id| !id.is_empty() && *id != op.id) {
+            out.insert(Dep { table, id: id.to_string() });
         }
     };
-    if !creating {
-        add(own);
+    let add_array = |out: &mut BTreeSet<Dep>, table: &'static str, key: &str| {
+        for item in op.payload.get(key).and_then(serde_json::Value::as_array).into_iter().flatten() {
+            add(out, table, item.as_str());
+        }
+    };
+    if !creating && let Some(table) = own_table {
+        add(&mut out, table, own);
     }
-    add(op::message_subject(op).filter(|id| !creating || Some(*id) != own));
-    for key in ["parent_message_id", "reply_to", "forward_of_id", "channel_id"] {
-        add(op.payload.get(key).and_then(|v| v.as_str()));
+    if let Some(subj) = op::message_subject(op) {
+        let subj_table = if matches!(op.kind.as_str(), "poll.vote" | "poll.nudge") { "poll" } else { "message" };
+        if !creating || Some(subj) != own || own_table != Some(subj_table) {
+            add(&mut out, subj_table, Some(subj));
+        }
+    }
+    let p_str = |key: &str| op.payload.get(key).and_then(serde_json::Value::as_str);
+    add(&mut out, "message", p_str("parent_message_id"));
+    let reply_table = if op.kind.starts_with("post.") { "post" } else { "message" };
+    add(&mut out, reply_table, p_str("reply_to"));
+    add(&mut out, "message", p_str("forward_of_id"));
+    add(&mut out, "channel", p_str("channel_id"));
+    add_array(&mut out, "attachment", "attachments");
+    match op.kind.as_str() {
+        "channel.create" => add(&mut out, "space", p_str("space_id")),
+        "poll.vote" | "handover.ack" | "checklist.set" | "group.add_member" => {
+            add(&mut out, "member", p_str("member_id"));
+        }
+        "poll.nudge" => {
+            add_array(&mut out, "member", "member_ids");
+            add(&mut out, "member", p_str("by_member_id"));
+        }
+        "reaction.add" | "reaction.remove" if p_str("target_type") == Some("post") => {
+            add(&mut out, "post", p_str("target_id"));
+            add(&mut out, "post", p_str("post_id"));
+        }
+        "post.react" | "post.unreact" => {
+            add(&mut out, "post", p_str("target_id"));
+            add(&mut out, "post", p_str("post_id"));
+        }
+        _ => {}
     }
     out
 }
 
-/// Every creating op still in this device's outbox, as `(op id, the entity it makes, what it
-/// needs)`. Read through [`ClientStore::pending`], so Android and web answer it as memory does.
-fn unconfirmed_creating(store: &dyn ClientStore) -> Vec<(String, Option<String>, BTreeSet<String>)> {
+type CreatingOp = (String, Option<(&'static str, String)>, BTreeSet<Dep>);
+
+/// Every creating op still in this device's outbox, as `(op id, (table, entity), what it needs)`.
+/// Read through [`ClientStore::pending`], so Android and web answer it as memory does.
+fn unconfirmed_creating(store: &dyn ClientStore) -> Vec<CreatingOp> {
     let mut out = Vec::new();
     for restore in [true, false] {
         for op in store.pending(&BTreeSet::new(), usize::MAX, restore) {
             if op::creates(&op) {
-                out.push((op.id.clone(), op.entity().map(str::to_string), deps(&op)));
+                let target =
+                    op::spec(&op.kind).map(|s| s.table).zip(op.entity().filter(|e| !e.is_empty()).map(str::to_string));
+                out.push((op.id.clone(), target, deps(&op)));
             }
         }
     }
@@ -388,24 +471,30 @@ fn unconfirmed_creating(store: &dyn ClientStore) -> Vec<(String, Option<String>,
 }
 
 /// Close `skip` transitively (ACCESS §3.1, D-443): while a creating op waits for the server
-/// (`skip` holds its id), every local creating op that needs the entity it makes waits too — and,
-/// in turn, everything that needs theirs. `skip` only grows, so a synthetic cycle of local ops
-/// ends instead of hanging the pump.
-fn close_skip(skip: &mut BTreeSet<String>, creating: &[(String, Option<String>, BTreeSet<String>)]) {
-    let mut blocked: BTreeSet<&str> = BTreeSet::new();
-    for (id, entity, _) in creating {
-        if skip.contains(id) {
-            blocked.extend(entity.as_deref());
+/// (`skip` holds its id), every local creating op that needs the `(table, entity)` it makes waits
+/// too — and, in turn, everything that needs theirs. `skip` only grows, so a synthetic cycle of
+/// local ops ends instead of hanging the pump.
+fn close_skip(skip: &mut BTreeSet<String>, creating: &[CreatingOp]) {
+    let mut blocked: BTreeSet<(&'static str, &str)> = BTreeSet::new();
+    for (id, target, _) in creating {
+        if skip.contains(id)
+            && let Some((table, entity)) = target.as_ref()
+        {
+            blocked.insert((*table, entity.as_str()));
         }
     }
     loop {
         let mut grew = false;
-        for (id, entity, needs) in creating {
-            if skip.contains(id) || !needs.iter().any(|dep| blocked.contains(dep.as_str())) {
+        for (id, target, needs) in creating {
+            if skip.contains(id)
+                || !needs.iter().any(|dep| blocked.iter().any(|(t, e)| *e == dep.id && dep.matches_table(t)))
+            {
                 continue;
             }
             skip.insert(id.clone());
-            blocked.extend(entity.as_deref());
+            if let Some((table, entity)) = target.as_ref() {
+                blocked.insert((*table, entity.as_str()));
+            }
             grew = true;
         }
         if !grew {
@@ -710,6 +799,7 @@ impl ClientEngine {
 /// In-memory client store: the simulator's store, and the replica the apps keep in memory while
 /// persisting changes write-behind (see [`crate::replica`]).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MemStore {
     pub epoch: Option<String>,
     pub cursors: BTreeMap<String, i64>,
@@ -735,10 +825,32 @@ pub struct MemStore {
     /// Op ids evicted since the last [`MemStore::take_dirty`] (to delete from storage).
     #[serde(skip)]
     pub removed: BTreeSet<String>,
-    /// Entities whose rejected creating op was dismissed from *Sync issues*, so sibling ops
-    /// (`message.edit`, `poll.vote`, …) still know their parent was rejected even after dismissal.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub(crate) dismissed_parents: BTreeSet<String>,
+    /// Entities whose rejected creating op was dismissed from *Sync issues*, keyed by
+    /// `(table, entity_id)`, so sibling ops (`message.edit`, `poll.vote`, …) still know their
+    /// parent was rejected even after dismissal without colliding across tables.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty", deserialize_with = "de_dismissed_parents")]
+    pub(crate) dismissed_parents: BTreeSet<(String, String)>,
+}
+
+fn de_dismissed_parents<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeSet<(String, String)>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Entry {
+        Pair(String, String),
+        Legacy(String),
+    }
+    let entries = Vec::<Entry>::deserialize(deserializer)?;
+    Ok(entries
+        .into_iter()
+        .filter_map(|e| match e {
+            Entry::Pair(table, id) if !table.is_empty() && !id.is_empty() => Some((table, id)),
+            Entry::Pair(..) => None,
+            Entry::Legacy(id) if !id.is_empty() => Some(("*".to_string(), id)),
+            Entry::Legacy(_) => None,
+        })
+        .collect())
 }
 
 impl MemStore {
@@ -956,25 +1068,58 @@ fn strictest(a: ParentState, b: ParentState) -> ParentState {
 }
 
 impl MemStore {
-    /// What this device knows about one dependency `dep` of op `id`: the strictest state among the
-    /// creating ops it holds for that entity, and [`ParentState::Unknown`] when it holds none.
-    fn dep_state(&self, dep: &str, id: &str) -> ParentState {
-        if self.dismissed_parents.contains(dep) {
-            return ParentState::Rejected;
-        }
-        let mut state = ParentState::Unknown;
-        for o in self.ops.values().filter(|o| o.id != id && o.entity() == Some(dep) && op::creates(o)) {
+    /// What this device knows about `dep_id` within one projection `table`, ignoring `skip_op_id`.
+    /// Within one `(table, id)`, an already-confirmed non-restoring creating op wins over a
+    /// rejected duplicate create (e.g., two-device `channel.create` race).
+    fn table_dep_state(&self, table: &str, dep_id: &str, skip_op_id: &str) -> ParentState {
+        let mut confirmed = false;
+        let mut rejected = self.dismissed_parents.contains(&(table.to_string(), dep_id.to_string()))
+            || self.dismissed_parents.contains(&("*".to_string(), dep_id.to_string()));
+        let mut pending = false;
+        for o in self.ops.values().filter(|o| {
+            o.id != skip_op_id
+                && o.entity() == Some(dep_id)
+                && op::creates(o)
+                && op::spec(&o.kind).is_some_and(|s| s.table == table)
+        }) {
+            if o.seq.is_some() && !self.restoring.contains(&o.id) {
+                confirmed = true;
+                break;
+            }
             if self.rejected.contains_key(&o.id) {
-                return ParentState::Rejected;
-            }
-            // a copy being restored to a restored server is on its way again, like a new one
-            if o.seq.is_none() || self.restoring.contains(&o.id) {
-                state = ParentState::Pending;
-            } else if state == ParentState::Unknown {
-                state = ParentState::Confirmed;
+                rejected = true;
+            } else {
+                // a copy being restored to a restored server is on its way again, like a new one
+                pending = true;
             }
         }
-        state
+        if confirmed {
+            ParentState::Confirmed
+        } else if rejected {
+            ParentState::Rejected
+        } else if pending {
+            ParentState::Pending
+        } else {
+            ParentState::Unknown
+        }
+    }
+
+    /// What this device knows about one dependency `dep` of op `id`: the strictest known state
+    /// among matching `(table, id)` creating ops, and [`ParentState::Unknown`] when it holds none.
+    fn dep_state(&self, dep: &Dep, id: &str) -> ParentState {
+        let tables: &[&str] = if dep.table == "poll" { &["message", "post"] } else { &[dep.table] };
+        let mut best: Option<ParentState> = None;
+        for table in tables {
+            let s = self.table_dep_state(table, &dep.id, id);
+            if s == ParentState::Unknown {
+                continue;
+            }
+            best = Some(match best {
+                None => s,
+                Some(prev) => strictest(prev, s),
+            });
+        }
+        best.unwrap_or(ParentState::Unknown)
     }
 }
 
@@ -1884,8 +2029,8 @@ mod tests {
         assert!(!engine.held.contains_key(&t1.id));
     }
 
-    /// A synthetic cycle in the outbox (two threads each naming the other as parent) must end:
-    /// `skip` only grows, so the closure cannot loop.
+    /// A synthetic cycle in the outbox (a message inside a thread whose parent is that message)
+    /// must end: `skip` only grows, so the closure cannot loop.
     #[test]
     fn a_cycle_of_local_creating_ops_does_not_hang_the_pump() {
         let a_entity = crate::id::new_id(540, [60; 10]);
@@ -1899,14 +2044,16 @@ mod tests {
         );
         let b = local_op(
             60,
-            "channel.create",
+            "message.send",
             "space:s",
             Some(&b_entity),
-            serde_json::json!({"kind": "thread", "parent_message_id": a_entity}),
+            serde_json::json!({"channel_id": a_entity, "text": "cycle"}),
         );
         // No seed: neither is blocked, so neither is skipped and the loop still ends.
-        let creating =
-            vec![(a.id.clone(), Some(a_entity.clone()), deps(&a)), (b.id.clone(), Some(b_entity.clone()), deps(&b))];
+        let creating = vec![
+            (a.id.clone(), Some(("channel", a_entity.clone())), deps(&a)),
+            (b.id.clone(), Some(("message", b_entity.clone())), deps(&b)),
+        ];
         let mut skip = BTreeSet::new();
         close_skip(&mut skip, &creating);
         assert!(skip.is_empty(), "{skip:?}");
@@ -1997,7 +2144,7 @@ mod tests {
             AckError { code: "forbidden".into(), message: "denied".into(), retry: false, retry_after_ms: None },
         );
 
-        store.dismissed_parents.insert(m_dis.clone());
+        store.dismissed_parents.insert(("message".into(), m_dis.clone()));
 
         let send_pending = local_op(
             10,
@@ -2094,6 +2241,7 @@ mod tests {
         let member = crate::id::new_id(302, [22; 10]);
         let group = crate::id::new_id(303, [23; 10]);
         let att = crate::id::new_id(304, [24; 10]);
+        let msg = crate::id::new_id(307, [27; 10]);
 
         let op_ch = local_op(20, "channel.create", space, Some(&ch), serde_json::json!({"kind": "text"}));
         let op_post = local_op(21, "post.create", acct, Some(&post), serde_json::json!({"text": "hi"}));
@@ -2101,7 +2249,8 @@ mod tests {
         let op_group = local_op(23, "group.create", acct, Some(&group), serde_json::json!({"name": "Sys"}));
         let op_att =
             local_op(24, "attachment.create", space, Some(&att), serde_json::json!({"blob_hash": "a".repeat(64)}));
-        for o in [&op_ch, &op_post, &op_member, &op_group, &op_att] {
+        let op_msg = local_op(25, "message.send", space, Some(&msg), serde_json::json!({"text": "parent"}));
+        for o in [&op_ch, &op_post, &op_member, &op_group, &op_att, &op_msg] {
             store.add_local(o.clone());
         }
 
@@ -2111,6 +2260,7 @@ mod tests {
         assert_eq!(store.parent_state(&op_member.id), ParentState::Unknown);
         assert_eq!(store.parent_state(&op_group.id), ParentState::Unknown);
         assert_eq!(store.parent_state(&op_att.id), ParentState::Unknown);
+        assert_eq!(store.parent_state(&op_msg.id), ParentState::Unknown);
 
         // Non-creating ops track op.entity().
         let ch_set = local_op(30, "channel.set", space, Some(&ch), serde_json::json!({"name": "renamed"}));
@@ -2134,7 +2284,7 @@ mod tests {
             "channel.create",
             space,
             Some(&crate::id::new_id(305, [25; 10])),
-            serde_json::json!({"kind": "thread", "parent_message_id": post}),
+            serde_json::json!({"kind": "thread", "parent_message_id": msg}),
         );
         // Creating message in channel `ch` omits its own entity and tracks `ch`.
         let msg_in_ch = local_op(
@@ -2163,7 +2313,7 @@ mod tests {
         }
 
         // Confirm all creating ops -> non-creating ops and creating ops with confirmed channel/parent read Confirmed.
-        for (idx, mut o) in [op_ch, op_post, op_member, op_group, op_att].into_iter().enumerate() {
+        for (idx, mut o) in [op_ch, op_post, op_member, op_group, op_att, op_msg].into_iter().enumerate() {
             o.seq = Some(idx as i64 + 1);
             store.put_remote(o);
         }
@@ -2182,5 +2332,399 @@ mod tests {
         ] {
             assert_eq!(store.parent_state(&o.id), ParentState::Confirmed, "once creating op confirmed: {}", o.kind);
         }
+    }
+
+    #[test]
+    fn thread_sharing_parent_message_id_does_not_collide_in_parent_state() {
+        let mut store = MemStore::default();
+        let space_id = crate::id::new_id(400, [1; 10]);
+        let space_scope = format!("space:{space_id}");
+        let mut op_space =
+            local_op(1, "space.create", &space_scope, Some(&space_id), serde_json::json!({"kind": "shared"}));
+        op_space.seq = Some(1);
+        store.put_remote(op_space);
+
+        let general = crate::id::new_id(401, [2; 10]);
+        let mut op_general = local_op(
+            2,
+            "channel.create",
+            &space_scope,
+            Some(&general),
+            serde_json::json!({"space_id": space_id, "kind": "text"}),
+        );
+        op_general.seq = Some(2);
+        store.put_remote(op_general);
+
+        // Parent message M1 has entity_id = shared_id and is confirmed.
+        let shared_id = crate::id::new_id(402, [3; 10]);
+        let mut m1 = local_op(
+            3,
+            "message.send",
+            &space_scope,
+            Some(&shared_id),
+            serde_json::json!({"channel_id": general, "text": "parent"}),
+        );
+        m1.seq = Some(3);
+        store.put_remote(m1);
+
+        // 1. Thread T1 (`channel.create`, entity_id = shared_id) has NOT arrived on this device yet.
+        //    A message naming `channel_id = shared_id` must read Unknown (not Confirmed from M1).
+        let m_in_thread = local_op(
+            4,
+            "message.send",
+            &space_scope,
+            Some(&crate::id::new_id(403, [4; 10])),
+            serde_json::json!({"channel_id": shared_id, "text": "inside unarrived thread"}),
+        );
+        store.add_local(m_in_thread.clone());
+        assert_eq!(
+            store.parent_state(&m_in_thread.id),
+            ParentState::Unknown,
+            "confirmed message M1 must not mask unarrived thread T1 sharing the same UUID"
+        );
+
+        // 2. Rejected thread T1 (`entity_id = shared_id`) must NOT poison confirmed message M1 (`entity_id = shared_id`).
+        let t1_rej = local_op(
+            5,
+            "channel.create",
+            &space_scope,
+            Some(&shared_id),
+            serde_json::json!({"space_id": space_id, "kind": "thread", "parent_message_id": shared_id}),
+        );
+        store.add_local(t1_rej.clone());
+        store.reject(
+            &t1_rej.id,
+            AckError { code: "forbidden".into(), message: "no thread perm".into(), retry: false, retry_after_ms: None },
+        );
+        let y_pending = crate::id::new_id(404, [5; 10]);
+        let m_pending = local_op(
+            6,
+            "message.send",
+            &space_scope,
+            Some(&y_pending),
+            serde_json::json!({"channel_id": general, "text": "uploading"}),
+        );
+        store.add_local(m_pending);
+        let m_fwd = local_op(
+            7,
+            "message.forward",
+            &space_scope,
+            Some(&crate::id::new_id(405, [6; 10])),
+            serde_json::json!({"channel_id": general, "reply_to": shared_id, "forward_of_id": y_pending}),
+        );
+        store.add_local(m_fwd.clone());
+        assert_eq!(
+            store.parent_state(&m_fwd.id),
+            ParentState::Pending,
+            "rejected thread T1 must not poison reply_to=M1 sharing the same UUID"
+        );
+
+        // 3. Two-device duplicate `channel.create` race on another shared thread ID `race_id`:
+        //    Device A's T_A is confirmed (seq=10), Device B's duplicate T_B is rejected (create-only).
+        let race_id = crate::id::new_id(406, [7; 10]);
+        let mut t_a = local_op(
+            8,
+            "channel.create",
+            &space_scope,
+            Some(&race_id),
+            serde_json::json!({"space_id": space_id, "kind": "thread", "parent_message_id": shared_id}),
+        );
+        t_a.seq = Some(10);
+        store.put_remote(t_a);
+        let t_b = local_op(
+            9,
+            "channel.create",
+            &space_scope,
+            Some(&race_id),
+            serde_json::json!({"space_id": space_id, "kind": "thread", "parent_message_id": shared_id}),
+        );
+        store.add_local(t_b.clone());
+        store.reject(
+            &t_b.id,
+            AckError { code: "forbidden".into(), message: "already exists".into(), retry: false, retry_after_ms: None },
+        );
+        let in_race = local_op(
+            10,
+            "message.send",
+            &space_scope,
+            Some(&crate::id::new_id(407, [8; 10])),
+            serde_json::json!({"channel_id": race_id, "text": "in raced thread"}),
+        );
+        store.add_local(in_race.clone());
+        assert_eq!(
+            store.parent_state(&in_race.id),
+            ParentState::Confirmed,
+            "confirmed T_A must win over rejected duplicate T_B for the same (channel, id)"
+        );
+    }
+
+    #[test]
+    fn deps_cover_attachments_own_members_channel_space_and_post_reactions() {
+        let mut store = MemStore::default();
+        let acct = crate::id::new_id(420, [1; 10]);
+        let acct_scope = format!("account:{acct}");
+        let space_id = crate::id::new_id(421, [2; 10]);
+        let space_scope = format!("space:{space_id}");
+        let ch_id = crate::id::new_id(422, [3; 10]);
+        let msg_id = crate::id::new_id(423, [4; 10]);
+        let post_id = crate::id::new_id(424, [5; 10]);
+        let att_id = crate::id::new_id(425, [6; 10]);
+        let mem1 = crate::id::new_id(426, [7; 10]);
+        let mem2 = crate::id::new_id(427, [8; 10]);
+
+        let op_space =
+            local_op(1, "space.create", &space_scope, Some(&space_id), serde_json::json!({"kind": "shared"}));
+        let mut op_ch = local_op(
+            2,
+            "channel.create",
+            &space_scope,
+            Some(&ch_id),
+            serde_json::json!({"space_id": space_id, "kind": "text"}),
+        );
+        let mut op_msg = local_op(
+            3,
+            "message.send",
+            &space_scope,
+            Some(&msg_id),
+            serde_json::json!({"channel_id": ch_id, "text": "poll"}),
+        );
+        let op_post = local_op(4, "post.create", &acct_scope, Some(&post_id), serde_json::json!({"text": "journal"}));
+        let op_att = local_op(
+            5,
+            "attachment.create",
+            &space_scope,
+            Some(&att_id),
+            serde_json::json!({"blob_hash": "a".repeat(64)}),
+        );
+        let op_mem1 = local_op(6, "member.create", &acct_scope, Some(&mem1), serde_json::json!({"name": "One"}));
+        let op_mem2 = local_op(7, "member.create", &acct_scope, Some(&mem2), serde_json::json!({"name": "Two"}));
+
+        // Confirmed channel, message; pending space, attachment, post, members.
+        op_ch.seq = Some(2);
+        op_msg.seq = Some(3);
+        store.put_remote(op_ch);
+        store.put_remote(op_msg);
+        for o in [&op_space, &op_post, &op_att, &op_mem1, &op_mem2] {
+            store.add_local(o.clone());
+        }
+
+        // 1. channel.create tracks space_id.
+        let ch_in_pending_space = local_op(
+            8,
+            "channel.create",
+            &space_scope,
+            Some(&crate::id::new_id(428, [9; 10])),
+            serde_json::json!({"space_id": space_id, "kind": "text"}),
+        );
+        store.add_local(ch_in_pending_space.clone());
+        assert_eq!(store.parent_state(&ch_in_pending_space.id), ParentState::Pending);
+
+        // 2. Attachments on message.send, message.forward, message.edit, post.create, post.edit.
+        let send_att = local_op(
+            9,
+            "message.send",
+            &space_scope,
+            Some(&crate::id::new_id(429, [10; 10])),
+            serde_json::json!({"channel_id": ch_id, "attachments": [att_id], "text": "pic"}),
+        );
+        let fwd_att = local_op(
+            10,
+            "message.forward",
+            &space_scope,
+            Some(&crate::id::new_id(430, [11; 10])),
+            serde_json::json!({"channel_id": ch_id, "forward_of_id": msg_id, "attachments": [att_id]}),
+        );
+        let edit_att = local_op(
+            11,
+            "message.edit",
+            &space_scope,
+            Some(&msg_id),
+            serde_json::json!({"attachments": [att_id], "text": "edited"}),
+        );
+        let post_att = local_op(
+            23,
+            "post.create",
+            &acct_scope,
+            Some(&crate::id::new_id(442, [23; 10])),
+            serde_json::json!({"attachments": [att_id], "text": "post pic"}),
+        );
+        let post_edit_att = local_op(
+            24,
+            "post.edit",
+            &acct_scope,
+            Some(&post_id),
+            serde_json::json!({"attachments": [att_id], "text": "post edit"}),
+        );
+        for o in [&send_att, &fwd_att, &edit_att, &post_att, &post_edit_att] {
+            store.add_local(o.clone());
+            assert_eq!(store.parent_state(&o.id), ParentState::Pending, "attachment dep: {}", o.kind);
+        }
+
+        // 3. Own-account member deps on poll.vote, handover.ack, checklist.set, poll.nudge.
+        let vote = local_op(
+            12,
+            "poll.vote",
+            &acct_scope,
+            Some(&msg_id),
+            serde_json::json!({"member_id": mem1, "choices": ["a"]}),
+        );
+        let ack = local_op(
+            13,
+            "handover.ack",
+            &space_scope,
+            Some(&msg_id),
+            serde_json::json!({"message_id": msg_id, "member_id": mem1}),
+        );
+        let check = local_op(
+            14,
+            "checklist.set",
+            &space_scope,
+            Some(&msg_id),
+            serde_json::json!({"message_id": msg_id, "member_id": mem1, "item_id": "k", "done": true}),
+        );
+        let nudge_mem =
+            local_op(15, "poll.nudge", &acct_scope, Some(&msg_id), serde_json::json!({"member_ids": [mem1]}));
+        let nudge_by = local_op(
+            16,
+            "poll.nudge",
+            &acct_scope,
+            Some(&msg_id),
+            serde_json::json!({"member_ids": [mem1], "by_member_id": mem2}),
+        );
+        for o in [&vote, &ack, &check, &nudge_mem, &nudge_by] {
+            store.add_local(o.clone());
+            assert_eq!(store.parent_state(&o.id), ParentState::Pending, "own member dep: {}", o.kind);
+        }
+
+        // 4. Post reactions track target_id / post_id in table "post".
+        let mut react_post_add = local_op(
+            17,
+            "reaction.add",
+            &space_scope,
+            None,
+            serde_json::json!({"target_type": "post", "target_id": post_id, "emoji": "💜", "member_id": mem1}),
+        );
+        react_post_add.entity_id = None;
+        let post_react = local_op(
+            18,
+            "post.react",
+            &acct_scope,
+            Some(&post_id),
+            serde_json::json!({"target_type": "post", "target_id": post_id, "emoji": "💜", "member_id": mem1}),
+        );
+        let mut post_unreact_post_id = local_op(
+            19,
+            "post.unreact",
+            &acct_scope,
+            None,
+            serde_json::json!({"post_id": post_id, "emoji": "💜", "member_id": mem1}),
+        );
+        post_unreact_post_id.entity_id = None;
+        for o in [&react_post_add, &post_react, &post_unreact_post_id] {
+            store.add_local(o.clone());
+            assert_eq!(store.parent_state(&o.id), ParentState::Pending, "post reaction dep: {}", o.kind);
+        }
+
+        // Confirm space, attachment, post, mem1, leaving mem2 pending -> nudge_by stays Pending, others become Confirmed.
+        for (seq, mut o) in [op_space, op_post, op_att, op_mem1].into_iter().enumerate() {
+            o.seq = Some(seq as i64 + 10);
+            store.put_remote(o);
+        }
+        assert_eq!(store.parent_state(&ch_in_pending_space.id), ParentState::Confirmed);
+        for o in [
+            &send_att,
+            &fwd_att,
+            &edit_att,
+            &post_att,
+            &post_edit_att,
+            &vote,
+            &ack,
+            &check,
+            &nudge_mem,
+            &react_post_add,
+            &post_react,
+            &post_unreact_post_id,
+        ] {
+            assert_eq!(store.parent_state(&o.id), ParentState::Confirmed, "confirmed deps: {}", o.kind);
+        }
+        assert_eq!(store.parent_state(&nudge_by.id), ParentState::Pending, "by_member_id still pending");
+
+        // DM channel.create / channel.set member_ids can name another account's members and must NOT be tracked.
+        let other_member = crate::id::new_id(440, [99; 10]);
+        let dm_create = local_op(
+            20,
+            "channel.create",
+            &space_scope,
+            Some(&crate::id::new_id(441, [20; 10])),
+            serde_json::json!({"space_id": space_id, "kind": "member_dm", "member_ids": [other_member]}),
+        );
+        let dm_set =
+            local_op(21, "channel.set", &space_scope, Some(&ch_id), serde_json::json!({"member_ids": [other_member]}));
+        store.add_local(dm_create.clone());
+        store.add_local(dm_set.clone());
+        assert_eq!(store.parent_state(&dm_create.id), ParentState::Confirmed);
+        assert_eq!(store.parent_state(&dm_set.id), ParentState::Confirmed);
+
+        // Poll vote / nudge on a confirmed post poll resolves Confirmed (poll matches "message" | "post").
+        let vote_post = local_op(
+            22,
+            "poll.vote",
+            &acct_scope,
+            Some(&post_id),
+            serde_json::json!({"member_id": mem1, "choices": ["a"]}),
+        );
+        store.add_local(vote_post.clone());
+        assert_eq!(store.parent_state(&vote_post.id), ParentState::Confirmed);
+    }
+
+    #[test]
+    fn dismissed_parents_serde_compat_and_table_namespacing() {
+        let legacy: MemStore = serde_json::from_value(serde_json::json!({"dismissed_parents": ["legacy-id"]})).unwrap();
+        assert_eq!(legacy.dismissed_parents, BTreeSet::from([("*".into(), "legacy-id".into())]));
+
+        let mut store = MemStore::default();
+        store.dismissed_parents.insert(("channel".into(), "shared-id".into()));
+        let json = serde_json::to_value(&store).unwrap();
+        let round: MemStore = serde_json::from_value(json).unwrap();
+        assert_eq!(round.dismissed_parents, store.dismissed_parents);
+
+        // Dismissing a thread ("channel", shared_id) in Replica::dismiss_issue must NOT poison
+        // confirmed parent message ("message", shared_id) on the same UUID.
+        let mut replica = crate::replica::Replica::new("d", 1);
+        let space_id = crate::id::new_id(450, [1; 10]);
+        let space_scope = format!("space:{space_id}");
+        let general = crate::id::new_id(451, [2; 10]);
+        let shared_id = crate::id::new_id(452, [3; 10]);
+        let mut op_ch =
+            local_op(1, "channel.create", &space_scope, Some(&general), serde_json::json!({"kind": "text"}));
+        op_ch.seq = Some(1);
+        replica.store.put_remote(op_ch);
+        let mut op_msg = local_op(
+            2,
+            "message.send",
+            &space_scope,
+            Some(&shared_id),
+            serde_json::json!({"channel_id": general, "text": "parent"}),
+        );
+        op_msg.seq = Some(2);
+        replica.store.put_remote(op_msg);
+        let t_rej = local_op(
+            3,
+            "channel.create",
+            &space_scope,
+            Some(&shared_id),
+            serde_json::json!({"space_id": space_id, "kind": "thread", "parent_message_id": shared_id}),
+        );
+        replica.store.add_local(t_rej.clone());
+        replica.store.reject(
+            &t_rej.id,
+            AckError { code: "forbidden".into(), message: "denied".into(), retry: false, retry_after_ms: None },
+        );
+        assert!(replica.dismiss_issue(&t_rej.id));
+        assert!(replica.store.dismissed_parents.contains(&("channel".into(), shared_id.clone())));
+
+        let edit_msg = local_op(4, "message.edit", &space_scope, Some(&shared_id), serde_json::json!({"text": "ok"}));
+        replica.store.add_local(edit_msg.clone());
+        assert_eq!(replica.store.parent_state(&edit_msg.id), ParentState::Confirmed);
     }
 }

@@ -429,11 +429,11 @@ impl Replica {
             return false;
         }
         if let Some(op) = self.store.ops.remove(id)
-            && let Some(entity) = op.entity()
-            && crate::op::spec(&op.kind)
-                .is_some_and(|s| matches!(s.action, crate::op::Action::Create | crate::op::Action::Append))
+            && crate::op::creates(&op)
+            && let Some(entity) = op.entity().filter(|e| !e.is_empty())
+            && let Some(spec) = crate::op::spec(&op.kind)
         {
-            self.store.dismissed_parents.insert(entity.to_string());
+            self.store.dismissed_parents.insert((spec.table.to_string(), entity.to_string()));
         }
         self.store.local_order.retain(|x| x != id);
         self.store.dirty.remove(id);
