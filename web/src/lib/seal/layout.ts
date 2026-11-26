@@ -420,8 +420,11 @@ export async function sealOpOpenPlan(op: unknown, created?: SealCreatedOp | null
 }
 
 /**
- * `seal_op_open_finish` on JSON text: `[{"path","value"}, …]`, exactly the plan's paths. The value
- * must be one a sealed value may hold (§3.4): no `-0`, which an honest writer never seals.
+ * `seal_op_open_finish` on JSON text: `[{"path","value"}, …]`, exactly the plan's paths. The text
+ * goes straight to core, which keeps every number as written — including a `-0` a legacy ciphertext
+ * holds, which the caller writes out with `jsonWithNegativeZero` (§3.4). `sealOpOpenFinish` below
+ * refuses `-0` instead: it takes values through `jsonText`, which only carries what a sealed
+ * plaintext may hold.
  */
 export async function sealOpOpenFinishJson(opJson: string, slotsJson: string): Promise<unknown> {
   const i = inputs();

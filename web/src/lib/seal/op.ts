@@ -50,8 +50,12 @@ export interface OpenOpInput {
 
 export type OpenOpResult = { ok: true; op: unknown } | { ok: false; failures: [string, string][] };
 
-/** The keys as the call keeps them: a snapshot of a record map, or the caller's resolver. */
-type Keys = { map: Map<string, readonly SealKey[]> } | { resolve: KeyResolver };
+/**
+ * The keys as the call keeps them: a snapshot of a record map, or the caller's resolver. Exported
+ * for `./raw`'s vector adapter, which builds the map from JSON text and hands it to `openOpPlanned`
+ * (laneB E1d, Neon 2); `./index` does not export it.
+ */
+export type Keys = { map: Map<string, readonly SealKey[]> } | { resolve: KeyResolver };
 
 /**
  * The keys read now: a record map is a plain object whose members are lists of the caller's
@@ -92,14 +96,38 @@ function mapKeys(map: Map<string, readonly SealKey[]>, slot: SealOpOpenSlot): re
 }
 
 /**
+ * Whether `value` is a genuine `Promise`, from any realm, judged by its `[[PromiseState]]` internal
+ * slot: `Promise.prototype.then` fails on anything without the slot before any trap could run, so a
+ * Proxy — even one wrapping a `Promise` — is answered `false` without a single trap firing, and no
+ * rejection is left unhandled because two handlers are attached (laneB E1d, Neon 1).
+ */
+const promiseThen = Promise.prototype.then;
+
+function isNativePromise(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null) return false;
+  try {
+    // `then` is taken from the prototype once, so no value's `get` trap can answer for it, and its
+    // internal-slot check runs before any trap on the value itself could
+    promiseThen.call(value as Promise<unknown>, () => {}, () => {});
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * A resolver's answer for one slot: a list of issued keys, or `bad_input` / `bad_key`. It is read
  * outside the per-slot cipher `try`: an answer that is no key list is the caller's bug, not a wire
  * failure of this op, and `api::seal_op_open` refuses it before opening any slot (laneB E1d, Neon 1).
  *
  * The call is made apart from the await of its answer, because `await` reads `then`: a hostile Proxy
  * in that position raises its trap's error there, which is the boundary's refusal (`bad_input`),
- * while an error the resolver itself throws — synchronously, or as a rejected promise of its own —
- * is the caller's and propagates untouched.
+ * while an error the resolver itself throws — synchronously, or as a rejection of a genuine promise
+ * of its own, from this realm or another — is the caller's and propagates untouched. Whether the
+ * answer is a promise at all is judged by `isNativePromise`, not `instanceof`: that check would fire
+ * a Proxy's `getPrototypeOf` trap in the handler and would answer `false` for another realm's
+ * `Promise`. The answer's list and handles are read under the same guard, so a trap that fires while
+ * they are checked is `bad_input` too.
  */
 async function resolverKeys(i: Inputs, resolver: KeyResolver, slot: SealOpOpenSlot): Promise<readonly SealKey[]> {
   const answer = resolver(slot.rule, slot.field, slot.kids);
@@ -107,18 +135,58 @@ async function resolverKeys(i: Inputs, resolver: KeyResolver, slot: SealOpOpenSl
   try {
     returned = await answer;
   } catch (e) {
-    if (answer instanceof Promise || e instanceof SealError) throw e;
+    if (isNativePromise(answer)) throw e;
     throw i.fail();
   }
-  const list = i.list(returned);
-  const keys: SealKey[] = [];
-  for (const key of list) keys.push(heldKey(key));
-  return keys;
+  try {
+    const list = i.list(returned);
+    const keys: SealKey[] = [];
+    for (const key of list) keys.push(heldKey(key));
+    return keys;
+  } catch (e) {
+    // this module's own refusal (bad_input, bad_key), or a Proxy trap: one answer either way
+    if (e instanceof SealError) throw e;
+    throw i.fail();
+  }
 }
 
 /** Failures by path in UTF-8 / code-point order, as core sorts them (`sort::by`, D-443). */
 function ordered(failures: [string, string][]): [string, string][] {
   return failures.sort((a, b) => compareText(a[0], b[0]));
+}
+
+/**
+ * The cipher loop and refill of one op whose plan is already read: every slot against the keys its
+ * rule resolves to, then `open_finish` with the opened values. Exported for `./raw`'s vector
+ * adapter, which plans once from the caller's JSON text and must not round-trip it through
+ * `JSON.parse` (a bound number core refuses as non-canonical would come back canonical; laneB E1d,
+ * Neon 2); `./index` does not export it. The caller owns `i` and clears it.
+ */
+export async function openOpPlanned(
+  i: Inputs,
+  opJson: string,
+  plan: SealOpOpenPlan,
+  keys: Keys,
+): Promise<OpenOpResult> {
+  const failures: [string, string][] = plan.failures.map(([path, code]) => [path, code]);
+  const opened: { path: string; value: unknown }[] = [];
+  for (const slot of plan.slots) {
+    // the keys first, outside the cipher's try: only `open` failures are the op's
+    const held = 'map' in keys ? mapKeys(keys.map, slot) : await resolverKeys(i, keys.resolve, slot);
+    try {
+      // decoded into the call's scope, so the buffer is zeroed when it ends; a -0 a legacy
+      // ciphertext holds is kept as `-0` by `jsonWithNegativeZero` below
+      const ad = i.own(unb64(slot.ad));
+      const value = await open({ envelope: slot.envelope, keys: held as SealKey[], ad });
+      opened.push({ path: slot.path, value });
+    } catch (e) {
+      // every slot is attempted: one bad path must not hide another
+      if (e instanceof SealError) failures.push([slot.path, e.code]);
+      else throw e;
+    }
+  }
+  if (failures.length > 0) return { ok: false, failures: ordered(failures) };
+  return { ok: true, op: await sealOpOpenFinishJson(opJson, jsonWithNegativeZero(opened)) };
 }
 
 /**
@@ -138,25 +206,7 @@ export async function openOp(input: OpenOpInput): Promise<OpenOpResult> {
     const createdJson = o.created === undefined || o.created === null ? '' : i.opText(o.created);
     const keys = snapshotKeys(i, o.keys);
     const plan: SealOpOpenPlan = await sealOpOpenPlanJson(opJson, createdJson);
-    const failures: [string, string][] = plan.failures.map(([path, code]) => [path, code]);
-    const opened: { path: string; value: unknown }[] = [];
-    for (const slot of plan.slots) {
-      // the keys first, outside the cipher's try: only `open` failures are the op's
-      const held = 'map' in keys ? mapKeys(keys.map, slot) : await resolverKeys(i, keys.resolve, slot);
-      try {
-        // decoded into the call's scope, so the buffer is zeroed when it ends; a -0 a legacy
-        // ciphertext holds is kept as `-0` by `jsonWithNegativeZero` below
-        const ad = i.own(unb64(slot.ad));
-        const value = await open({ envelope: slot.envelope, keys: held as SealKey[], ad });
-        opened.push({ path: slot.path, value });
-      } catch (e) {
-        // every slot is attempted: one bad path must not hide another
-        if (e instanceof SealError) failures.push([slot.path, e.code]);
-        else throw e;
-      }
-    }
-    if (failures.length > 0) return { ok: false, failures: ordered(failures) };
-    return { ok: true, op: await sealOpOpenFinishJson(opJson, jsonWithNegativeZero(opened)) };
+    return await openOpPlanned(i, opJson, plan, keys);
   } finally {
     i.clear();
   }

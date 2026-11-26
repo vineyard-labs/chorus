@@ -140,6 +140,42 @@ describe('raw.openOp reads its three JSON texts in core’s order (laneB E1d, Ne
       code: 'bad_input',
     });
   });
+
+  it('refuses a bound number written non-canonically, as core’s seal_op_open does', async () => {
+    // the plan is read once from the caller's text and handed to the opener: a `JSON.parse` round
+    // trip would turn `12.0` back into `12`, compute valid ADs and open what core refuses
+    // (laneB E1d, Neon 2)
+    const attachment = JSON.parse(readFileSync(`${dir}ops_open_attachment.json`, 'utf8')) as { args: string[] };
+    const [opText, createdText, keysText] = attachment.args;
+    await expect(raw.openOp(opText, createdText, keysText)).resolves.toMatchObject({ ok: true });
+    for (const written of ['12.0', '1.2e1']) {
+      const text = opText.replace('"size":12', `"size":${written}`);
+      expect(text, written).not.toBe(opText);
+      await expect(raw.openOp(text, createdText, keysText), written).resolves.toEqual({
+        ok: false,
+        failures: [
+          ['alt_text', 'bad_input'],
+          ['file_key', 'bad_input'],
+          ['filename', 'bad_input'],
+          ['mime', 'bad_input'],
+        ],
+      });
+    }
+  });
+
+  it('reads the key map as serde does, so an overwritten lone surrogate or an out-of-range number is bad_input', async () => {
+    // `serde_json::from_str` refuses the text itself, where `JSON.parse` keeps the last member and
+    // drops the overwritten one; opening with an alias is no longer reachable (laneB E1d, Neon 4)
+    for (const keys of [
+      `{"a":["\\uD800"],"a":[],"space":["${validKey}"]}`,
+      `{"a":1e309,"a":[],"space":["${validKey}"]}`,
+    ]) {
+      await expect(raw.openOp(opJson, '', keys), keys).rejects.toMatchObject({
+        name: 'SealError',
+        code: 'bad_input',
+      });
+    }
+  });
 });
 
 describe("the vector adapter's ephemeral point (laneB F6, Opus nit 6)", () => {

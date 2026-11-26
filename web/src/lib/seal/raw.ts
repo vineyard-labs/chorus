@@ -35,9 +35,9 @@ import { importSecret } from './keys';
 import type { SealKey } from './keys';
 import { fileOpen as fileOpenBytes, fileSeal as fileSealBytes } from './file';
 import type { FileSealed, FileSealInput, FileOpenInput } from './file';
-import { openOp as openOpPage } from './op';
+import { openOpPlanned } from './op';
 import { sealOpOpenPlanJson } from './layout';
-import type { SealCreatedOp } from './layout';
+import { SERDE_DEPTH, serdeJson } from './opened-json';
 import { SealError } from './errors';
 
 export { SealError, isSealCode, SEAL_CODES } from './errors';
@@ -187,9 +187,15 @@ export async function open(input: OpenInput): Promise<unknown> {
 
 /**
  * `seal_op_open` for a vector: the op, the creating op and the key map as the vector carries them
- * (JSON text). The page's `openOp` does the work; this adapter only turns each 32-byte secret into a
+ * (JSON text). The page's opener does the work; this adapter only turns each 32-byte secret into a
  * handle, zeroing the decoded bytes in `finally`, and answers `bad_base64` / `bad_input` for a key
  * the way `api::seal_op_open` does (a wrong length is `bad_input` there, not `bad_length`).
+ *
+ * Every text is planned and read once, as the caller wrote it: the plan comes from the op's and the
+ * creating op's own text and is handed to `openOpPlanned`, never re-derived from a `JSON.parse` round
+ * trip, so a bound number core refuses as non-canonical (`12.0` for `12`) is still refused here
+ * (laneB E1d, Neon 2). The key map is read as serde reads it, not as `JSON.parse` does, so an
+ * overwritten lone surrogate or a number out of range is `bad_input` (Neon 4).
  */
 export async function openOp(opJson: string, createdJson: string, keysJson: string): Promise<unknown> {
   const i = inputs();
@@ -200,17 +206,15 @@ export async function openOp(opJson: string, createdJson: string, keysJson: stri
     // a key is decoded, so an op it refuses is `bad_input` even when the key text is no base64url.
     // `created_op` trims, so '' and ' ' are both an op that binds its own values.
     const createdTrimmed = createdText.trim();
-    await sealOpOpenPlanJson(opText, createdTrimmed);
-    const parsed = (text: string): unknown => {
-      try {
-        return JSON.parse(text) as unknown;
-      } catch {
-        throw new SealError('bad_input');
-      }
-    };
-    const op = parsed(opText);
-    const created = (createdTrimmed === '' ? null : parsed(createdTrimmed)) as SealCreatedOp | null;
-    const entries = parsed(keysText);
+    const plan = await sealOpOpenPlanJson(opText, createdTrimmed);
+    let entries: unknown;
+    try {
+      entries = serdeJson(keysText, SERDE_DEPTH);
+    } catch {
+      // serde's own refusals: a syntax error, a lone surrogate in any string, a number out of
+      // range, a text nested past its recursion budget
+      throw new SealError('bad_input');
+    }
     if (entries === null || typeof entries !== 'object' || Array.isArray(entries)) throw new SealError('bad_input');
     // every rule and every secret is checked and decoded here, synchronously, before one is
     // imported: a bad entry a later one carries cannot leave an earlier decode alive past
@@ -229,16 +233,15 @@ export async function openOp(opJson: string, createdJson: string, keysJson: stri
       }
       lists.push({ rule: name, secrets });
     }
-    // a null prototype, so a "__proto__" rule is an ordinary entry and cannot reparent the map:
-    // core's `BTreeMap` ignores an unused entry, while the opener's `snapshotKeys` refuses a map
-    // whose prototype is not `Object.prototype` or `null`
-    const map = Object.create(null) as Record<string, SealKey[]>;
+    // a `Map` keyed by rule, so a "__proto__" rule is an ordinary entry and Object.prototype's
+    // setter cannot reparent it: core's `BTreeMap` ignores an unused entry
+    const map = new Map<string, readonly SealKey[]>();
     await Promise.all(
       lists.map(async ({ rule, secrets }) => {
-        map[rule] = await Promise.all(secrets.map((secret) => importSecret(secret)));
+        map.set(rule, await Promise.all(secrets.map((secret) => importSecret(secret))));
       }),
     );
-    return await openOpPage({ op, created, keys: map });
+    return await openOpPlanned(i, opText, plan, { map });
   } finally {
     i.clear();
   }

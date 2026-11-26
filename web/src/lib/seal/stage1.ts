@@ -29,6 +29,7 @@ import {
 } from './crypto';
 import { inputs } from './boundary';
 import { SealError } from './errors';
+import { compareText } from './json';
 
 /** The root fields of a statement (§4.9): what `self`, `chain` and the MAC all cover first. */
 export interface RootInput {
@@ -113,19 +114,16 @@ export function rootMacStatement(o: RootInput, roster: Roster, revoked: string[]
 }
 
 /**
- * Bytewise ascending, as §4.9's `ls(…, sorted)` means. Not JS's `<`, which compares UTF-16 code
- * units and so puts an astral character (a `0xd800..` surrogate pair) before `U+E000..U+FFFF`;
- * UTF-8's bytes put it after every code point below `U+10000`, which is what Rust's `str` order
- * does — and a `revoked` or `holders` list sorted the other way is another MAC.
+ * Bytewise ascending, as §4.9's `ls(…, sorted)` means, through `./json`'s `compareText` — the one
+ * UTF-8 / code-point comparator of the page (D-443), the same one the whole-op opener sorts its
+ * failure paths with. Not JS's `<`, which compares UTF-16 code units and so puts an astral character
+ * (a `0xd800..` surrogate pair) before `U+E000..U+FFFF`; UTF-8's bytes put it after every code point
+ * below `U+10000`, which is what Rust's `str` order does — and a `revoked` or `holders` list sorted
+ * the other way is another MAC. `checkText` refuses a lone surrogate, which has no bytes at all.
  */
 function sortedTexts(xs: string[]): string[] {
-  const encoded = xs.map((s) => [s, utf8(s)] as const);
-  encoded.sort((a, b) => {
-    const n = Math.min(a[1].length, b[1].length);
-    for (let i = 0; i < n; i++) if (a[1][i] !== b[1][i]) return a[1][i] - b[1][i];
-    return a[1].length - b[1].length;
-  });
-  return encoded.map(([s]) => s);
+  for (const s of xs) checkText(s);
+  return [...xs].sort(compareText);
 }
 
 /** The comparison code's 16 Crockford characters, grouped `XXXX-XXXX-XXXX-XXXX` (§4.9). */

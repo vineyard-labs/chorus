@@ -6,11 +6,13 @@
 
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { loadCore } from '../core';
 import { b64, unb64, utf8 } from './bytes';
 import type { Bytes } from './bytes';
 import { aesSeal } from './crypto';
+import { SealError } from './errors';
 import { importSecret, kidOf, openOp, seal, sealOpOpenPlan, sealOpPlan } from './index';
 import type { SealCreatedOp, SealKey } from './index';
 import { pad } from './pad';
@@ -147,6 +149,69 @@ describe('openOp: the page opens a whole op (§8.3)', () => {
       await expect(openOp({ op, keys: answer }), what).rejects.toMatchObject({ name: 'SealError', code });
     }
     await expect(openOp({ op, keys: () => [key] })).resolves.toMatchObject({ ok: true });
+  });
+
+  it('refuses a hostile Proxy answer without running a trap, and cannot have a code spoofed through one', async () => {
+    // `instanceof Promise` reads `[[GetPrototypeOf]]`, so it fires the second trap below outside any
+    // `try`, and answers `true` for a Proxy wrapping a Promise; `e instanceof SealError` would then
+    // let a trap pick the code. The answer must be this boundary's `bad_input` in all three cases
+    // (laneB E1d, Neon 1).
+    const key = await spaceKey();
+    const op = JSON.parse(String(fx('ops_open_message').args[0])) as unknown;
+    const allTraps = new Proxy([key], {
+      get: () => {
+        throw new Error('get trap');
+      },
+      getPrototypeOf: () => {
+        throw new Error('prototype trap');
+      },
+    });
+    const wrappedPromise = new Proxy(Promise.resolve([key]), {
+      get: () => {
+        throw new Error('promise proxy trap');
+      },
+    });
+    const spoofedCode = new Proxy([key], {
+      get: () => {
+        throw new SealError('open_failed');
+      },
+    });
+    const cases: [string, () => SealKey[]][] = [
+      ['every trap', () => allTraps as unknown as SealKey[]],
+      ['a Proxy wrapping a Promise', () => wrappedPromise as unknown as SealKey[]],
+      ['a Proxy raising a SealError', () => spoofedCode as unknown as SealKey[]],
+    ];
+    for (const [what, answer] of cases) {
+      await expect(openOp({ op, keys: answer }), what).rejects.toMatchObject({
+        name: 'SealError',
+        code: 'bad_input',
+      });
+    }
+  });
+
+  it('lets a resolver’s own failure through untouched, from this realm or another', async () => {
+    // the answer's promise-ness is judged by its internal slot, so a genuine rejected Promise is the
+    // caller's error and not the boundary's `bad_input` — including one from another realm, where
+    // `instanceof Promise` is false (laneB E1d, Neon 1)
+    const op = JSON.parse(String(fx('ops_open_message').args[0])) as unknown;
+    await expect(
+      openOp({
+        op,
+        keys: () => {
+          throw new Error('sync boom');
+        },
+      }),
+    ).rejects.toThrow('sync boom');
+    await expect(
+      openOp({
+        op,
+        keys: async () => {
+          throw new Error('async boom');
+        },
+      }),
+    ).rejects.toThrow('async boom');
+    const otherRealm = runInNewContext('Promise.reject(new Error("realm boom"))') as Promise<SealKey[]>;
+    await expect(openOp({ op, keys: () => otherRealm })).rejects.toThrow('realm boom');
   });
 
   it('sorts failures in UTF-8 / code-point order when astral and U+E000..U+FFFF ids meet, matching core', async () => {
