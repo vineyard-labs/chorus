@@ -191,6 +191,25 @@ fn message_accessible(conn: &Connection, author: &str, id: &str) -> rusqlite::Re
     }
 }
 
+/// A cross-message reference (`reply_to_id` / `reply_to` / `forward_of_id`) requires a readable
+/// destination channel (`channel_visible`), live message (`deleted_at IS NULL`), and ancestry.
+/// Unknown ids still pass pre-1b for offline-first ordering.
+fn referenced_message_accessible(conn: &Connection, author: &str, id: &str) -> rusqlite::Result<bool> {
+    let row: Option<(Option<String>, Option<i64>)> = conn
+        .prepare_cached("SELECT channel_id, deleted_at FROM message WHERE id = ?1")?
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((channel_id, deleted_at)) = row else { return Ok(true) };
+    if deleted_at.is_some() {
+        return Ok(false);
+    }
+    let Some(ch) = channel_id else { return Ok(false) };
+    if !channel_visible(conn, author, &ch)? {
+        return Ok(false);
+    }
+    message_accessible(conn, author, id)
+}
+
 /// A participant cannot mutate a private aside or private post owned by another account, even with
 /// a guessed id. Normal public-message authorization remains in the existing scope rules.
 pub fn related_write_allowed(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<bool> {
@@ -249,9 +268,9 @@ pub fn related_write_allowed(conn: &Connection, author: &str, o: &Op) -> anyhow:
         {
             return Ok(false);
         }
-        for key in ["reply_to", "forward_of_id"] {
+        for key in ["reply_to_id", "reply_to", "forward_of_id"] {
             if let Some(mid) = o.payload.get(key).and_then(Value::as_str)
-                && !message_accessible(conn, author, mid)?
+                && !referenced_message_accessible(conn, author, mid)?
             {
                 return Ok(false);
             }

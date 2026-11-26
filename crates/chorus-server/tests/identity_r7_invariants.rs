@@ -1973,3 +1973,90 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
         assert_eq!(digests::cached(&w.c, &bob, &scope).unwrap(), Some(fresh));
     }
 }
+
+#[test]
+fn reply_to_id_and_forward_of_id_require_channel_view() {
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let bob = w.account("person", "bob");
+    let kai = w.member(&alice, "Kai");
+    let pat = w.member(&bob, "Pat");
+
+    let shared = w.space(&alice, "shared", "Shared");
+    let scope = format!("space:{shared}");
+    w.join(&alice, &shared, &bob);
+    let open = w.channel(&alice, &shared, "text", "open", json!({}));
+    let secret = w.channel(&alice, &shared, "text", "secret", json!({}));
+    w.op(
+        &alice,
+        "channel.set_permission",
+        &scope,
+        &secret,
+        json!({"target_type": "account", "target_id": bob, "allow": [], "deny": ["view"]}),
+    );
+
+    let internal = w.space(&alice, "internal", "Internal");
+    let notes = w.channel(&alice, &internal, "text", "notes", json!({}));
+
+    let pub_msg = w.say(&alice, &shared, &open, &[&kai], "public");
+    let secret_msg = w.say(&alice, &shared, &secret, &[&kai], "secret");
+    let internal_msg = w.say(&alice, &internal, &notes, &[&kai], "internal private");
+    let at = w.at();
+    let aside_msg =
+        w.say_at(&alice, &shared, &open, &[&kai], "system aside", at, json!({"visibility": {"mode": "system_only"}}));
+    let deleted_msg = w.say(&alice, &shared, &open, &[&kai], "deleted later");
+    w.op(&alice, "message.delete", &scope, &deleted_msg, json!({"message_id": deleted_msg}));
+
+    for (label, target) in [
+        ("secret_channel", &secret_msg),
+        ("internal_space", &internal_msg),
+        ("system_aside", &aside_msg),
+        ("soft_deleted", &deleted_msg),
+    ] {
+        for field in ["reply_to_id", "forward_of_id"] {
+            let t = w.at();
+            let op = make_op(
+                w.id(),
+                "message.send",
+                &scope,
+                Some(&w.id()),
+                t,
+                40,
+                json!({
+                    "channel_id": open,
+                    "authors": [pat],
+                    "text": format!("probe {field}"),
+                    "entities": [],
+                    field: target
+                }),
+            );
+            assert!(
+                !visibility::related_write_allowed(&w.c, &bob, &op).unwrap(),
+                "{label} {field}: related_write_allowed must refuse hidden/cross-space/deleted target"
+            );
+            let (ack, accepted) = ingest::accept(&w.c, &session(&bob, t), op, t, false).unwrap();
+            assert!(accepted.is_none(), "{label} {field}: ingest must reject: {ack:?}");
+        }
+    }
+
+    // Control: referencing a readable public message in #open stays allowed.
+    for field in ["reply_to_id", "forward_of_id"] {
+        let t = w.at();
+        let op = make_op(
+            w.id(),
+            "message.send",
+            &scope,
+            Some(&w.id()),
+            t,
+            41,
+            json!({
+                "channel_id": open,
+                "authors": [pat],
+                "text": format!("ok {field}"),
+                "entities": [],
+                field: pub_msg
+            }),
+        );
+        assert!(visibility::related_write_allowed(&w.c, &bob, &op).unwrap(), "control {field} allowed");
+    }
+}
