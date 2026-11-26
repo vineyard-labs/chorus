@@ -99,6 +99,18 @@ fn items_after(code: &[char], at: usize) -> Vec<String> {
     out
 }
 
+/// Is `at` inside a `use` declaration? A module rename only matters there: `identity as &dyn
+/// age::Identity` is a cast of a value, and the scan must not read it as an import alias.
+fn in_use_statement(code: &[char], at: usize) -> bool {
+    let mut i = at;
+    while i > 0 && !matches!(code[i - 1], ';' | '{' | '}') {
+        i -= 1;
+    }
+    let statement: String = code[i..at].iter().collect();
+    let statement = statement.trim_start();
+    statement.starts_with("use ") || statement.starts_with("pub use ")
+}
+
 /// Every place `rel` (a path under `src/`) answers the chat-policy question outside the choke point.
 fn scan_source(rel: &str, full: &str) -> Vec<String> {
     if rel == ALLOWED {
@@ -127,6 +139,7 @@ fn scan_source(rel: &str, full: &str) -> Vec<String> {
             // `use …::access as acc;` / `use …::identity_load as il;`: an alias renames the choke
             // point into a token the scan cannot follow, so the alias alone is the violation
             if UNRENAMEABLE.contains(module)
+                && in_use_statement(code, at)
                 && starts_with_at(code, sep, "as")
                 && code.get(sep + 2).is_none_or(|c| !is_ident(*c))
             {
