@@ -2282,6 +2282,77 @@ fn purged_message_and_aside_refuse_pin_and_do_not_leak_erasure() {
     );
 }
 
+/// Purge r5 Finding #4: `ancestry::thread_parent_meta` must route through `message_channel_sql`
+/// so an internal-space thread keeps its parent channel's name/icon/color fallback after its
+/// parent message is purged.
+#[test]
+fn an_internal_thread_keeps_parent_channel_meta_after_parent_purge() {
+    let mut w = world();
+    let home = format!("space:{HOME_A}");
+    let journal = "0192f8c2-0000-7000-8000-000000000891";
+    let parent = "0192f8c2-0000-7000-8000-000000000892";
+    let thread = "0192f8c2-0000-7000-8000-000000000893";
+    let reply = "0192f8c2-0000-7000-8000-000000000894";
+
+    w.push(
+        A,
+        "channel.create",
+        &home,
+        journal,
+        json!({"space_id": HOME_A, "kind": "text", "name": "Journal", "icon": "book", "color": "#abcdef"}),
+    );
+    w.push(
+        A,
+        "message.send",
+        &home,
+        parent,
+        json!({"channel_id": journal, "authors": [KAI], "text": "zqxcintparent", "entities": []}),
+    );
+    w.push(
+        A,
+        "channel.create",
+        &home,
+        thread,
+        json!({"space_id": HOME_A, "kind": "thread", "name": "Thread", "parent_message_id": parent}),
+    );
+
+    purge::run(&w.cfg, &mut w.c, &purge::Target::Message(parent.into()), "test").unwrap();
+
+    let meta = chorus_server::ancestry::thread_parent_meta(&w.c, thread).unwrap();
+    assert_eq!(
+        meta,
+        Some((Some("Journal".into()), Some("book".into()), Some("#abcdef".into()), None)),
+        "thread_parent_meta lost parent channel metadata after parent purge"
+    );
+
+    // Internal-space threads stay open; a notification there still inherits the parent channel's metadata
+    w.push(
+        A,
+        "message.send",
+        &home,
+        reply,
+        json!({
+            "channel_id": thread,
+            "authors": [KAI],
+            "text": "@zqxomember zqxcintreply",
+            "entities": [{"type": "mention", "offset": 0, "length": 11, "target_type": "member", "target_id": KAI2}]
+        }),
+    );
+    let payload: String = w
+        .c
+        .query_row(
+            "SELECT payload FROM notification WHERE recipient_account_id = ?1 AND json_extract(payload, '$.message_id') = ?2",
+            params![A, reply],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let v: Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(v["chat"]["title"], json!("#Journal"), "{v}");
+    assert_eq!(v["chat"]["glyph"], json!("book"), "{v}");
+    assert_eq!(v["chat"]["color"], json!("#abcdef"), "{v}");
+    assert!(v["title"].as_str().is_some_and(|t| t.contains("#Journal")), "{v}");
+}
+
 /// Finding 2: the tombstone keeps a visibility's mode, never the member/bucket ids (or any other
 /// key) the client sent: those name people who were allowed to see the content.
 #[test]

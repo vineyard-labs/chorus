@@ -1528,21 +1528,211 @@ mod tests {
             .collect()
     }
 
+    /// The one module that answers "which channel is this message in" (D-443): `visibility.rs`'s
+    /// SQL generators, over both the live row and the purge tombstone, and `ancestry.rs`'s walk.
+    /// `data_locations.rs` is here because this guard holds the fixtures.
+    const PARENT_CHANNEL_MODULES: [&str; 3] = ["ancestry.rs", "visibility.rs", "data_locations.rs"];
+
+    /// Live-message readers that may read one message's channel by id. Each proves the row readable
+    /// in the same statement (`readable()`, a `poll`/`poll_nudge` still live, `deleted_at IS NULL`)
+    /// and none of them answers the ancestry question. `perms.rs` and `identity_load.rs` are
+    /// deliberately absent: a raw `message` channel lookup there is always a violation (D-443).
+    const LIVE_MESSAGE_READERS: [(&str, &str); 4] = [
+        ("activity.rs", "poll_nudge"),
+        ("messages.rs", "link_replies"),
+        ("polls.rs", "parent"),
+        ("search_view.rs", "message"),
+    ];
+
+    /// The parent-channel rule's source scan, over `(file name, whole text)` pairs (round 4
+    /// finding 4): the "which channel is this message in" lookup lives in
+    /// [`PARENT_CHANNEL_MODULES`] alone. The scan reads SQL out of string literals (140-char-wide
+    /// Rust strings included) with `//` and `/* */` comments and strings blanked, normalizes
+    /// whitespace and ASCII case exactly as `tests/common/source_scan.rs` does, and flags a
+    /// statement that selects `channel_id` (before `FROM message`) or joins `message`, keyed by one
+    /// message's `id` - a bulk read of a channel's own `channel_id` column is not a lookup. Only
+    /// the [`LIVE_MESSAGE_READERS`] functions are exempt.
     fn parent_channel_rule_violations(sources: &[(String, String)]) -> Vec<String> {
-        // the guard's own file holds the needle strings as fixtures
-        let allowed = ["ancestry.rs", "visibility.rs", "data_locations.rs"];
         let mut problems = Vec::new();
         for (name, text) in sources {
-            if allowed.contains(&name.as_str()) {
+            if PARENT_CHANNEL_MODULES.contains(&name.as_str()) {
                 continue;
             }
-            for needle in ["SELECT channel_id FROM message", "pm.channel_id FROM message", "message pm JOIN channel"] {
-                if text.contains(needle) {
-                    problems.push(format!("{name}: parent-channel lookup ({needle}) outside {allowed:?}"));
+            let (code, literals) = blanked_source(text);
+            for (at, literal) in literals {
+                let sql = normalize_sql(&literal);
+                if !looks_up_a_message_channel(&sql) {
+                    continue;
                 }
+                let reader = enclosing_fn(&code, at);
+                if LIVE_MESSAGE_READERS.contains(&(name.as_str(), reader.as_str())) {
+                    continue;
+                }
+                problems.push(format!(
+                    "{name}: {reader} looks up a message's channel outside {PARENT_CHANNEL_MODULES:?} ({sql})"
+                ));
             }
         }
         problems
+    }
+
+    /// `s` lowercased with every whitespace run collapsed to one space (the scan normalization of
+    /// `tests/common/source_scan.rs`).
+    fn normalize_sql(s: &str) -> String {
+        s.to_ascii_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// Whether the normalized SQL `sql` resolves a channel from ONE message by its id: a
+    /// `SELECT ... channel_id ... FROM message` or a `JOIN message ... channel_id`, filtered by
+    /// `id = ?`. A statement that reads a channel's own `channel_id` column in bulk is not the
+    /// parent-channel lookup.
+    fn looks_up_a_message_channel(sql: &str) -> bool {
+        let padded = format!("{sql} ");
+        let selects = sql.find("select").is_some_and(|sel| {
+            let rest = &sql[sel..];
+            rest.find("channel_id").is_some_and(|ch| rest[ch..].contains(" from message "))
+        });
+        let joins = padded.contains(" join message ") && sql.contains("channel_id");
+        (selects || joins) && filters_one_message_id(&padded)
+    }
+
+    /// Whether `sql` names one row by its `id` (`id = ?1`, `m.id=?`): a token `id`, then `=`, then
+    /// a parameter.
+    fn filters_one_message_id(sql: &str) -> bool {
+        let chars: Vec<char> = sql.chars().collect();
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        (0..chars.len()).any(|i| {
+            chars[i..].starts_with(&['i', 'd'])
+                && chars.get(i.wrapping_sub(1)).is_none_or(|c| !word(*c))
+                && chars.get(i + 2).is_none_or(|c| !word(*c))
+                && {
+                    let after: String = chars[(i + 2).min(chars.len())..].iter().collect();
+                    let after = after.trim_start();
+                    after.strip_prefix('=').is_some_and(|r| r.trim_start().starts_with('?'))
+                }
+        })
+    }
+
+    /// `text` split into (a) `code`, with every comment and the contents of every string literal
+    /// blanked at the same positions (newlines kept) and (b) each string literal's
+    /// `(content start, contents)`. Raw strings (`r"…"`, `r#"…"#`) are literals too, so a `"` in
+    /// one is not read as code.
+    fn blanked_source(text: &str) -> (Vec<char>, Vec<(usize, String)>) {
+        let chars: Vec<char> = text.chars().collect();
+        let mut code = chars.clone();
+        let mut literals = Vec::new();
+        let blank = |code: &mut [char], from: usize, to: usize| {
+            let to = to.min(code.len());
+            for c in code.iter_mut().take(to).skip(from) {
+                if *c != '\n' {
+                    *c = ' ';
+                }
+            }
+        };
+        let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            if c == '/' && chars.get(i + 1) == Some(&'/') {
+                let start = i;
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+                blank(&mut code, start, i);
+                continue;
+            }
+            if c == '/' && chars.get(i + 1) == Some(&'*') {
+                let start = i;
+                let mut depth = 0usize;
+                while i < chars.len() {
+                    if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                        depth += 1;
+                        i += 2;
+                    } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                        depth -= 1;
+                        i += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                blank(&mut code, start, i);
+                continue;
+            }
+            // a raw string: `r"…"`, `r#"…"#`, `br"…"` (the `r` must start a token)
+            let starts_token =
+                i == 0 || !is_ident(chars[i - 1]) || (chars[i - 1] == 'b' && (i < 2 || !is_ident(chars[i - 2])));
+            if c == 'r' && starts_token {
+                let mut j = i + 1;
+                let mut hashes = 0;
+                while j < chars.len() && chars[j] == '#' {
+                    hashes += 1;
+                    j += 1;
+                }
+                if j < chars.len() && chars[j] == '"' {
+                    let start = j + 1;
+                    let mut k = start;
+                    while k < chars.len()
+                        && !(chars[k] == '"' && (0..hashes).all(|h| chars.get(k + 1 + h) == Some(&'#')))
+                    {
+                        k += 1;
+                    }
+                    let end = k.min(chars.len());
+                    literals.push((start, chars[start..end].iter().collect()));
+                    blank(&mut code, start, end);
+                    i = (end + 1 + hashes).min(chars.len());
+                    continue;
+                }
+            }
+            if c == '"' {
+                let start = i + 1;
+                let mut k = start;
+                while k < chars.len() && chars[k] != '"' {
+                    if chars[k] == '\\' {
+                        k += 1;
+                    }
+                    k += 1;
+                }
+                let end = k.min(chars.len());
+                literals.push((start, chars[start..end].iter().collect()));
+                blank(&mut code, start, end);
+                i = end + 1;
+                continue;
+            }
+            i += 1;
+        }
+        (code, literals)
+    }
+
+    /// The name of the function whose body contains the char `at` in `code`, or `""` for a
+    /// top-level item (a `const`/`static`). `code` has comments and string contents blanked, so a
+    /// `fn` named in prose is never mistaken for a definition.
+    fn enclosing_fn(code: &[char], at: usize) -> String {
+        let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+        let mut best = None;
+        let mut i = 0;
+        while i + 2 < at.min(code.len()) {
+            if code[i] == 'f'
+                && code[i + 1] == 'n'
+                && code.get(i + 2).is_some_and(|c| c.is_whitespace())
+                && (i == 0 || !is_ident(code[i - 1]))
+            {
+                best = Some(i);
+            }
+            i += 1;
+        }
+        let Some(at) = best else { return String::new() };
+        let mut k = at + 2;
+        while code.get(k).is_some_and(|c| c.is_whitespace()) {
+            k += 1;
+        }
+        let start = k;
+        while code.get(k).is_some_and(|c| is_ident(*c)) {
+            k += 1;
+        }
+        code[start..k].iter().collect()
     }
 
     fn named_sources() -> Vec<(String, String)> {
@@ -1578,12 +1768,43 @@ mod tests {
     #[test]
     fn the_parent_channel_lookup_scan_catches_a_planted_violation() {
         let planted = vec![
-            ("perms.rs".to_string(), "SELECT channel_id FROM message WHERE id = ?1".to_string()),
-            ("visibility.rs".to_string(), "SELECT channel_id FROM message WHERE id = ?1".to_string()),
-            ("ancestry.rs".to_string(), "SELECT channel_id FROM message WHERE id = ?1".to_string()),
+            // the exact pre-fix `perms::message_channel` query (round 4 finding 4)
+            (
+                "perms.rs".to_string(),
+                "fn message_channel() {\n    let sql = \"SELECT channel_id, account_id FROM message WHERE id = ?1\";\n}"
+                    .to_string(),
+            ),
+            // the same query, rustfmt-wrapped across lines
+            (
+                "perms.rs".to_string(),
+                "fn f() {\n    let _ = \"SELECT\n        m.channel_id\n      FROM message m WHERE m.id = ?1\";\n}"
+                    .to_string(),
+            ),
+            (
+                "identity_load.rs".to_string(),
+                "fn channels() {\n    let sql = \"SELECT account_id, visibility, channel_id FROM message WHERE id = ?1\";\n}"
+                    .to_string(),
+            ),
+            // a join of `message` that resolves its channel
+            (
+                "elsewhere.rs".to_string(),
+                "fn g() {\n    let sql = \"SELECT c.id FROM channel c JOIN message m ON m.channel_id = c.id WHERE m.id = ?1\";\n}"
+                    .to_string(),
+            ),
+            // the two modules the rule lives in are allowed
+            (
+                "visibility.rs".to_string(),
+                "fn f() {\n    let sql = \"SELECT channel_id FROM message WHERE id = ?1\";\n}".to_string(),
+            ),
+            (
+                "ancestry.rs".to_string(),
+                "fn f() {\n    let sql = \"SELECT channel_id FROM message WHERE id = ?1\";\n}".to_string(),
+            ),
         ];
         let problems = parent_channel_rule_violations(&planted);
-        assert_eq!(problems.len(), 1, "{problems:?}");
-        assert!(problems[0].contains("perms.rs"), "{problems:?}");
+        assert_eq!(problems.len(), 4, "{problems:?}");
+        assert_eq!(problems.iter().filter(|p| p.contains("perms.rs")).count(), 2, "{problems:?}");
+        assert!(problems.iter().any(|p| p.contains("identity_load.rs")), "{problems:?}");
+        assert!(problems.iter().any(|p| p.contains("elsewhere.rs")), "{problems:?}");
     }
 }

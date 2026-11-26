@@ -506,13 +506,16 @@ pub type ParentMeta = (Option<String>, Option<String>, Option<String>, Option<St
 
 /// Display metadata fallback (name, icon, color, avatar_blob) from the immediate parent channel of
 /// the thread `thread_id`, for notification titles (`activity::load_channel_meta`). `None` for a
-/// channel that is not a thread or whose parent message is gone.
+/// channel that is not a thread or whose parent message is gone. The parent's channel comes from
+/// [`crate::visibility::message_channel_sql`], so a thread under a purged public parent keeps the
+/// fallback (D-463): the tombstone keeps the channel id.
 pub fn thread_parent_meta(conn: &Connection, thread_id: &str) -> rusqlite::Result<Option<ParentMeta>> {
-    conn.prepare_cached(
+    conn.prepare_cached(&format!(
         "SELECT ch.name, ch.icon, ch.color, ch.avatar_blob
-         FROM channel t JOIN message msg ON msg.id = t.parent_message_id JOIN channel ch ON ch.id = msg.channel_id
+         FROM channel t JOIN channel ch ON ch.id = {}
          WHERE t.id = ?1 AND t.kind = 'thread'",
-    )?
+        crate::visibility::message_channel_sql("t.parent_message_id")
+    ))?
     .query_row([thread_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
     .optional()
 }
