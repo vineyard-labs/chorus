@@ -414,9 +414,10 @@ fn g1_write_standing(
     preserved: bool,
     trace: &mut Vec<TraceStep>,
 ) -> Result<(), (&'static str, String)> {
+    let is_space_create = op.kind == "space.create";
     let scope_ok = Scope::parse(&op.scope).is_some()
-        && can_write_scope(w, author, &op.scope)
-        && can_access_scope(w, &s.account, &op.scope);
+        && can_write_scope(w, author, &op.scope, is_space_create)
+        && can_access_scope(w, &s.account, &op.scope, is_space_create);
     if !scope_ok {
         return record_write_fail(
             trace,
@@ -1912,14 +1913,14 @@ fn record_write_fail(
     Err((code, text))
 }
 
-fn can_write_scope(w: &World, account: &str, scope: &str) -> bool {
+fn can_write_scope(w: &World, account: &str, scope: &str, is_space_create: bool) -> bool {
     if scope == "server" {
         return w.accounts.get(account).is_some_and(|a| a.exists && a.is_admin);
     }
-    can_access_scope(w, account, scope)
+    can_access_scope(w, account, scope, is_space_create)
 }
 
-fn can_access_scope(w: &World, account: &str, scope: &str) -> bool {
+fn can_access_scope(w: &World, account: &str, scope: &str, is_space_create: bool) -> bool {
     if !w.accounts.get(account).is_some_and(|a| a.exists) {
         return false;
     }
@@ -1932,7 +1933,7 @@ fn can_access_scope(w: &World, account: &str, scope: &str) -> bool {
     if let Some(sid) = scope.strip_prefix("space:") {
         return match w.spaces.get(sid) {
             Some(sp) => account_reaches_space(w, account, sp),
-            None => true, // Unprojected space creation (`space.create`) passes scope check
+            None => is_space_create,
         };
     }
     false
@@ -2007,8 +2008,15 @@ fn check_foreign_space(w: &World, op: &Op, space: &str) -> Option<&'static str> 
             .flatten()
             .is_some_and(|s| s != space)
     };
-    if matches!(k, "channel.create") && check_msg(p.get("parent_message_id").and_then(Value::as_str)) {
-        return Some("message");
+    if k == "channel.create"
+        && (p.get("space_id").and_then(Value::as_str).is_some_and(|s| !s.is_empty() && s != space)
+            || check_msg(p.get("parent_message_id").and_then(Value::as_str)))
+    {
+        return Some(if p.get("space_id").and_then(Value::as_str).is_some_and(|s| s != space) {
+            "channel"
+        } else {
+            "message"
+        });
     }
     if k.starts_with("channel.") && check_ch(op.entity()) {
         return Some("channel");
