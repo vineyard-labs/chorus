@@ -4366,3 +4366,424 @@ async fn a_get_whose_session_is_due_for_its_refresh_still_answers_and_moves_the_
     };
     assert!(after > before, "the refresh moved the session's expiry forward ({before} -> {after})");
 }
+
+/// Group 3: while online (no `disconnect()`), an `attachment.create` held on `blob_pending` keeps
+/// a queued `message.send` home locally with `ParentState::Pending` until the blob uploads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reg_id3c_online_attachment_send_waits_for_attachment_create() {
+    let s = start().await;
+    let a = enrol(&s, auth::InviteKind::System, None, 101, "online_att").await;
+    let acct = a["account_id"].as_str().unwrap().to_string();
+    let acct_scope = format!("account:{acct}");
+    let mut phone = Device::new(&a, 101);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+
+    let (space, chan) = internal_space(&phone);
+    let kai = new_id(10, [101; 10]);
+    phone.create("member.create", &acct_scope, &kai, json!({"name": "Kai"})).await;
+    phone.drain(Q).await;
+
+    let blob = b"online-pending-attachment-bytes";
+    let hash = stranger_blob(&s, 102, "stranger_att", blob).await;
+    let att_id = new_id(10, [103; 10]);
+    let att_op = phone.queue(
+        "attachment.create",
+        &space,
+        &att_id,
+        json!({"blob_hash": hash, "filename": "pending.png", "mime": "image/png", "size": blob.len()}),
+    );
+    phone.flush().await;
+    let ack = acks(next_ack(&mut phone).await);
+    assert_eq!(ack.len(), 1);
+    assert_eq!(ack[0].id, att_op);
+    assert_eq!(ack[0].error.as_ref().map(|e| (e.code.as_str(), e.retry)), Some(("blob_pending", true)));
+
+    // Still online (no disconnect): queueing message.send must wait locally and never touch the server.
+    let send_id = new_id(10, [104; 10]);
+    let send_op = phone.queue(
+        "message.send",
+        &space,
+        &send_id,
+        json!({"channel_id": chan, "authors": [kai], "text": "waits for online upload", "entities": [], "attachments": [att_id]}),
+    );
+    assert!(phone.engine.pump(&phone.store).is_empty(), "online send must wait while attachment is held");
+    assert_eq!(phone.store.parent_state(&send_op), ParentState::Pending);
+    let early_server_count: i64 = s
+        .state
+        .db
+        .lock()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM op WHERE id = ?1", [&send_op], |r| r.get(0))
+        .unwrap();
+    assert_eq!(early_server_count, 0, "server must not see send before attachment unblocks");
+
+    assert!(upload(&s, &phone.token, &hash, blob).await);
+    phone.engine.now += 60_000;
+    phone.flush().await;
+    phone.drain(Q).await;
+    assert!(phone.store.rejected.is_empty(), "{:?}", phone.store.rejected);
+    assert!(phone.store.confirmed().any(|o| o.id == att_op));
+    assert!(phone.store.confirmed().any(|o| o.id == send_op));
+}
+
+/// Group 3: non-creating ops targeting held (`blob_pending` and `slow_mode`) or in-flight
+/// creating parents wait cleanly over the real WebSocket server without hitting `unknown_parent`,
+/// and release once their parents land.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_creating_dependents_wait_for_held_or_in_flight_creating_parents() {
+    let s = start().await;
+    let a = enrol(&s, auth::InviteKind::System, None, 105, "non_create_deps").await;
+    let f = enrol(&s, auth::InviteKind::Person, None, 106, "non_create_friend").await;
+    let acct = a["account_id"].as_str().unwrap().to_string();
+    let acct_scope = format!("account:{acct}");
+    let friend_acct = f["account_id"].as_str().unwrap().to_string();
+    let mut phone = Device::new(&a, 105);
+    let mut friend = Device::new(&f, 106);
+    phone.connect(&s).await;
+    friend.connect(&s).await;
+    phone.drain(Q).await;
+    friend.drain(Q).await;
+
+    let (space, _general) = internal_space(&phone);
+    let space_id = space.strip_prefix("space:").unwrap().to_string();
+    let kai = new_id(11, [105; 10]);
+    phone.create("member.create", &acct_scope, &kai, json!({"name": "Kai"})).await;
+    let ch_fast = new_id(11, [106; 10]);
+    phone
+        .create("channel.create", &space, &ch_fast, json!({"space_id": space_id, "kind": "text", "name": "fast"}))
+        .await;
+    phone.drain(Q).await;
+
+    // 1. Hold att1 on blob_pending; queue creating poll message m1 (citing att1), transitive thread t1,
+    //    and non-creating dependents targeting att1, m1, and t1. All stay home until blob uploads.
+    let blob = b"att-dep-bytes";
+    let hash = stranger_blob(&s, 109, "stranger_att2", blob).await;
+    let att_id = new_id(11, [109; 10]);
+    let att_op = phone.queue(
+        "attachment.create",
+        &space,
+        &att_id,
+        json!({"blob_hash": hash, "filename": "img.png", "mime": "image/png", "size": blob.len()}),
+    );
+    phone.flush().await;
+    let ack_att = acks(next_ack(&mut phone).await);
+    assert_eq!(ack_att[0].error.as_ref().map(|e| e.code.as_str()), Some("blob_pending"));
+
+    let m1_id = new_id(11, [108; 10]);
+    let m1_op = phone.queue(
+        "message.send",
+        &space,
+        &m1_id,
+        json!({
+            "channel_id": ch_fast,
+            "authors": [kai],
+            "text": "held poll",
+            "entities": [],
+            "attachments": [att_id],
+            "poll": {"question": "Tea?", "options": [{"id": "a", "text": "Green"}, {"id": "b", "text": "Mint"}]}
+        }),
+    );
+    let t1_id = new_id(11, [110; 10]);
+    let t1_op = phone.queue(
+        "channel.create",
+        &space,
+        &t1_id,
+        json!({"space_id": space_id, "kind": "thread", "name": "thread", "parent_message_id": m1_id}),
+    );
+    let ch_set = phone.queue("channel.set", &space, &t1_id, json!({"name": "renamed"}));
+    let ch_perm = phone.queue(
+        "channel.set_permission",
+        &space,
+        &t1_id,
+        json!({"target_type": "role", "target_id": "everyone", "allow": ["attach"]}),
+    );
+    let react = phone.queue(
+        "reaction.add",
+        &space,
+        &new_id(11, [111; 10]),
+        json!({"target_type": "message", "target_id": m1_id, "emoji": "👍"}),
+    );
+    let pin = phone.queue("message.pin", &space, &m1_id, json!({"message_id": m1_id}));
+    let edit = phone.queue("message.edit", &space, &m1_id, json!({"text": "held poll edited", "entities": []}));
+    let vote = phone.queue("poll.vote", &acct_scope, &m1_id, json!({"member_id": kai, "choices": ["a"]}));
+    let att_set = phone.queue("attachment.set", &space, &att_id, json!({"alt_text": "Tea mug"}));
+
+    assert!(
+        phone.engine.pump(&phone.store).is_empty(),
+        "every non-creating dependent must wait while att1/m1/t1 are held"
+    );
+    for op_id in [&m1_op, &t1_op, &ch_set, &ch_perm, &react, &pin, &edit, &vote, &att_set] {
+        let count: i64 = s
+            .state
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM op WHERE id = ?1", [op_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0, "dependent {op_id} must not be pushed early");
+    }
+
+    // 2. Also verify a server slow_mode hold on a non-owner member holds dependents cleanly too.
+    let http = reqwest::Client::new();
+    let follow_resp = http
+        .post(format!("http://{}/api/v1/follows", s.base))
+        .bearer_auth(&friend.token)
+        .json(&json!({"target": "non_create_deps"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(follow_resp.status(), 201);
+    let follow_id = follow_resp.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_string();
+    phone.drain(Q).await;
+    phone.create("follow.accept", &acct_scope, &follow_id, json!({})).await;
+    phone.drain(Q).await;
+    let resp = http
+        .post(format!("http://{}/api/v1/spaces", s.base))
+        .bearer_auth(&phone.token)
+        .json(&json!({"kind": "shared", "name": "Club", "accounts": [friend_acct]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+    let club = resp.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_string();
+    let club_scope = format!("space:{club}");
+    let club_ch = new_id(11, [113; 10]);
+    phone
+        .create(
+            "channel.create",
+            &club_scope,
+            &club_ch,
+            json!({"space_id": club, "kind": "text", "name": "slow", "settings": {"slow_mode_s": 2}}),
+        )
+        .await;
+    phone.drain(Q).await;
+    friend.drain(Q).await;
+
+    let fm0 = new_id(11, [114; 10]);
+    friend
+        .create("message.send", &club_scope, &fm0, json!({"channel_id": club_ch, "text": "prime", "entities": []}))
+        .await;
+    friend.drain(Q).await;
+    let fm1_id = new_id(11, [115; 10]);
+    let fm1_op = friend.queue(
+        "message.send",
+        &club_scope,
+        &fm1_id,
+        json!({"channel_id": club_ch, "text": "slow", "entities": []}),
+    );
+    friend.flush().await;
+    let ack_fm1 = acks(next_ack(&mut friend).await);
+    assert_eq!(ack_fm1[0].error.as_ref().map(|e| e.code.as_str()), Some("slow_mode"));
+    let pin_fm1 = friend.queue("message.pin", &club_scope, &fm1_id, json!({"message_id": fm1_id}));
+    assert!(friend.engine.pump(&friend.store).is_empty(), "pin_fm1 must wait while fm1 is slow_mode held");
+
+    // 3. Also verify an in-flight parent in ch_fast holds pin_m2 until next_ack completes m2.
+    let m2_id = new_id(11, [112; 10]);
+    let m2_op = phone.queue(
+        "message.send",
+        &space,
+        &m2_id,
+        json!({"channel_id": ch_fast, "authors": [kai], "text": "in flight", "entities": []}),
+    );
+    phone.flush().await; // m2_op is now in engine.in_flight
+    let pin_m2 = phone.queue("message.pin", &space, &m2_id, json!({"message_id": m2_id}));
+    assert!(phone.engine.pump(&phone.store).is_empty(), "pin_m2 must wait while m2 is in flight");
+    let ack_m2 = acks(next_ack(&mut phone).await);
+    assert_eq!(ack_m2[0].id, m2_op);
+    assert!(ack_m2[0].seq.is_some());
+    phone.drain(Q).await;
+
+    // 4. Unblock att1 and let slow_mode_s=2 expire; flush & confirm everything.
+    assert!(upload(&s, &phone.token, &hash, blob).await);
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    phone.engine.now += 60_000;
+    friend.engine.now += 60_000;
+    phone.flush().await;
+    friend.flush().await;
+    phone.drain(Q).await;
+    friend.drain(Q).await;
+    assert!(phone.store.rejected.is_empty(), "{:?}", phone.store.rejected);
+    assert!(friend.store.rejected.is_empty(), "{:?}", friend.store.rejected);
+    for op_id in [&att_op, &m1_op, &t1_op, &ch_set, &ch_perm, &react, &pin, &edit, &vote, &att_set, &m2_op, &pin_m2] {
+        assert!(phone.store.confirmed().any(|o| o.id == *op_id), "op {op_id} should confirm");
+    }
+    for op_id in [&fm1_op, &pin_fm1] {
+        assert!(friend.store.confirmed().any(|o| o.id == *op_id), "friend op {op_id} should confirm");
+    }
+}
+
+/// Group 3: a non-creating op failing with a retryable hold (2nd `poll.nudge` hitting
+/// `nudge_cooldown`) must NEVER cause other ops on that same existing poll in the same batch
+/// (such as `poll.vote`, a reply `message.send`, or a thread `channel.create`) to be held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_creating_hold_does_not_hold_other_ops_on_existing_entity() {
+    let s = start().await;
+    let a = enrol(&s, auth::InviteKind::System, None, 115, "nudge_batch").await;
+    let acct = a["account_id"].as_str().unwrap().to_string();
+    let acct_scope = format!("account:{acct}");
+    let mut phone = Device::new(&a, 115);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+
+    let (space, general) = internal_space(&phone);
+    let space_id = space.strip_prefix("space:").unwrap().to_string();
+    let kai = new_id(12, [115; 10]);
+    let lee = new_id(12, [116; 10]);
+    phone.create("member.create", &acct_scope, &kai, json!({"name": "Kai"})).await;
+    phone.create("member.create", &acct_scope, &lee, json!({"name": "Lee"})).await;
+
+    let poll_id = new_id(12, [117; 10]);
+    phone
+        .create(
+            "message.send",
+            &space,
+            &poll_id,
+            json!({
+                "channel_id": general,
+                "authors": [kai],
+                "text": "Dinner?",
+                "entities": [],
+                "poll": {"question": "Dinner?", "options": [{"id": "a", "text": "Soup"}, {"id": "b", "text": "Rice"}]}
+            }),
+        )
+        .await;
+    phone.create("poll.nudge", &acct_scope, &poll_id, json!({"member_ids": [kai], "by_member_id": lee})).await;
+    phone.drain(Q).await;
+
+    // Offline single batch: [2nd poll.nudge (hits cooldown), poll.vote, reply message.send, thread channel.create].
+    phone.disconnect();
+    let nudge2 = phone.queue("poll.nudge", &acct_scope, &poll_id, json!({"member_ids": [kai], "by_member_id": lee}));
+    let vote = phone.queue("poll.vote", &acct_scope, &poll_id, json!({"member_id": kai, "choices": ["a"]}));
+    let reply_id = new_id(12, [118; 10]);
+    let reply = phone.queue(
+        "message.send",
+        &space,
+        &reply_id,
+        json!({"channel_id": general, "authors": [kai], "text": "Soup please", "entities": [], "reply_to": poll_id}),
+    );
+    let thread_id = new_id(12, [119; 10]);
+    let thread = phone.queue(
+        "channel.create",
+        &space,
+        &thread_id,
+        json!({"space_id": space_id, "kind": "thread", "name": "menu", "parent_message_id": poll_id}),
+    );
+
+    phone.connect(&s).await;
+    let results = acks(next_ack(&mut phone).await);
+    let by_id: std::collections::HashMap<&str, &chorus_core::sync::AckResult> =
+        results.iter().map(|r| (r.id.as_str(), r)).collect();
+
+    assert_eq!(
+        by_id[nudge2.as_str()].error.as_ref().map(|e| (e.code.as_str(), e.retry)),
+        Some(("nudge_cooldown", true))
+    );
+    for ok_id in [&vote, &reply, &thread] {
+        let res = by_id[ok_id.as_str()];
+        assert!(res.seq.is_some() && res.error.is_none(), "{ok_id} must accept in the same batch: {res:?}");
+    }
+}
+
+/// Group 3: a thread `channel.create` whose `entity_id` matches a confirmed message `M1`
+/// (same-UUID thread, e.g. thread sharing `parent_message_id`) never falsely holds or poisons edits
+/// or pins on `M1` when the thread is either batch-held or permanently rejected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn thread_sharing_parent_message_id_ws_held_and_rejected_cases() {
+    let s = start().await;
+    let a = enrol(&s, auth::InviteKind::System, None, 120, "same_uuid_ws").await;
+    let acct = a["account_id"].as_str().unwrap().to_string();
+    let acct_scope = format!("account:{acct}");
+    let mut phone = Device::new(&a, 120);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+
+    let (space, general) = internal_space(&phone);
+    let space_id = space.strip_prefix("space:").unwrap().to_string();
+    let kai = new_id(13, [120; 10]);
+    phone.create("member.create", &acct_scope, &kai, json!({"name": "Kai"})).await;
+
+    let shared_id = new_id(13, [121; 10]);
+    phone
+        .create(
+            "message.send",
+            &space,
+            &shared_id,
+            json!({"channel_id": general, "authors": [kai], "text": "root msg", "entities": []}),
+        )
+        .await;
+    // 1. Offline batch: att_held (blob_pending) -> m_held (held) -> thread t1 with entity_id=shared_id
+    //    (batch-held on channel) -> ch_set on shared_id (held) -> message.edit on confirmed M1 with
+    //    entity_id=shared_id (ACCEPTED!).
+    let blob = b"same-uuid-held-blob";
+    let hash = stranger_blob(&s, 122, "stranger_same_uuid", blob).await;
+    phone.disconnect();
+    let att_held_id = new_id(13, [122; 10]);
+    let att_held_op = phone.queue(
+        "attachment.create",
+        &space,
+        &att_held_id,
+        json!({"blob_hash": hash, "filename": "hold.png", "mime": "image/png", "size": blob.len()}),
+    );
+    let m_held_id = new_id(13, [124; 10]);
+    let m_held_op = phone.queue(
+        "message.send",
+        &space,
+        &m_held_id,
+        json!({"channel_id": general, "authors": [kai], "text": "att held msg", "entities": [], "attachments": [att_held_id]}),
+    );
+    let t1_op = phone.queue(
+        "channel.create",
+        &space,
+        &shared_id,
+        json!({"space_id": space_id, "kind": "thread", "name": "same-uuid", "parent_message_id": m_held_id}),
+    );
+    let ch_set = phone.queue("channel.set", &space, &shared_id, json!({"name": "renamed-thread"}));
+    let m1_edit =
+        phone.queue("message.edit", &space, &shared_id, json!({"text": "root msg edited cleanly", "entities": []}));
+
+    phone.connect(&s).await;
+    let results = acks(next_ack(&mut phone).await);
+    let by_id: std::collections::HashMap<&str, &chorus_core::sync::AckResult> =
+        results.iter().map(|r| (r.id.as_str(), r)).collect();
+
+    assert_eq!(by_id[att_held_op.as_str()].error.as_ref().map(|e| e.code.as_str()), Some("blob_pending"));
+    assert_eq!(by_id[m_held_op.as_str()].error.as_ref().map(|e| e.code.as_str()), Some("blob_pending"));
+    assert_eq!(by_id[t1_op.as_str()].error.as_ref().map(|e| e.code.as_str()), Some("blob_pending"));
+    assert_eq!(by_id[ch_set.as_str()].error.as_ref().map(|e| e.code.as_str()), Some("blob_pending"));
+    let edit_res = by_id[m1_edit.as_str()];
+    assert!(edit_res.seq.is_some() && edit_res.error.is_none(), "M1 edit must not be held by T1: {edit_res:?}");
+    assert_eq!(phone.store.parent_state(&ch_set), ParentState::Pending);
+
+    // 2. Rejected thread t2 sharing shared_id_2 with confirmed M2 does not poison M2 or pin on M2.
+    let shared_id_2 = new_id(13, [125; 10]);
+    phone
+        .create(
+            "message.send",
+            &space,
+            &shared_id_2,
+            json!({"channel_id": general, "authors": [kai], "text": "m2", "entities": []}),
+        )
+        .await;
+    phone.drain(Q).await;
+
+    let bogus_space = new_id(13, [126; 10]);
+    let t2_op = phone.queue(
+        "channel.create",
+        &space,
+        &shared_id_2,
+        json!({"space_id": bogus_space, "kind": "thread", "name": "bad", "parent_message_id": shared_id_2}),
+    );
+    phone.flush().await;
+    let t2_ack = acks(next_ack(&mut phone).await);
+    assert!(t2_ack[0].error.as_ref().is_some_and(|e| !e.retry), "t2 must fail permanently: {:?}", t2_ack[0]);
+    assert!(phone.store.rejected.contains_key(&t2_op));
+
+    let ch_after_reject = phone.queue("channel.set", &space, &shared_id_2, json!({"name": "never"}));
+    assert_eq!(phone.store.parent_state(&ch_after_reject), ParentState::Rejected);
+
+    let pin_m2 = phone.create("message.pin", &space, &shared_id_2, json!({"message_id": shared_id_2})).await;
+    phone.drain(Q).await;
+    assert_eq!(phone.store.parent_state(&pin_m2), ParentState::Confirmed);
+    assert!(phone.store.confirmed().any(|o| o.id == pin_m2), "M2 pin must confirm after T2 rejection");
+}

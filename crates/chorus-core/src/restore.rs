@@ -29,11 +29,7 @@ pub fn allowed<'a>(
             o.scope == scope && o.entity() == Some(entity_id) && op::spec(&o.kind).is_some_and(|s| s.table == table)
         })
         .collect();
-    let creator = relevant
-        .iter()
-        .copied()
-        .filter(|o| op::spec(&o.kind).is_some_and(|s| matches!(s.action, Action::Create | Action::Append)))
-        .min_by_key(|o| (o.hlc, &o.id));
+    let creator = relevant.iter().copied().filter(|o| op::creates(o)).min_by_key(|o| (o.hlc, &o.id));
     let deleter = relevant
         .iter()
         .copied()

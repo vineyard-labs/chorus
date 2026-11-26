@@ -281,7 +281,7 @@ fn prepare(cols: &[String], table: &str, id: &str, ops: Vec<Op>) -> anyhow::Resu
     let fresh = ops.len() == 1;
     // the op that made the row: its create (a set written with an earlier clock must not move
     // `created_at` or the owner), or the earliest op for tables that have no create
-    let creates = |o: &&Op| op::spec(&o.kind).is_some_and(|s| matches!(s.action, Action::Create | Action::Append));
+    let creates = |o: &&Op| op::creates(o);
     let first = ops
         .iter()
         .filter(creates)
@@ -1809,7 +1809,7 @@ fn prepare_single(
     o: &Op,
 ) -> anyhow::Result<Option<Option<Prepared>>> {
     let Ok(Known::Yes(spec)) = op::validate(o) else { return Ok(None) };
-    if !matches!(spec.action, Action::Create | Action::Append) {
+    if !op::creates(o) {
         return Ok(None);
     }
     let Some(cols) = columns.get(spec.table) else { return Ok(None) };
