@@ -2308,3 +2308,51 @@ fn deleted_chat_refuses_moderation_restore_pin_poll_close_and_keeps_archived_ope
     let (ack_bs, _) = ingest::accept(&w.c, &session(&bob, t), bob_sec, t, false).unwrap();
     assert_eq!(ack_bs.error.as_ref().map(|e| e.code.as_str()), Some("forbidden"));
 }
+
+/// ACCESS.md §2.3 / §6.3: non-space-members (channel guests) cannot refer to an unknown/missing
+/// `reply_to` or `forward_of_id` target (matches hidden targets: `forbidden`, `"no such message"`).
+#[test]
+fn guest_reply_or_forward_missing_message_refused() {
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let charlie = w.account("person", "charlie");
+    let kai = w.member(&alice, "Kai");
+    let cam = w.member(&charlie, "Cam");
+    let space = w.space(&alice, "shared", "Space");
+    let scope = format!("space:{space}");
+    let open_ch = w.channel(&alice, &space, "text", "open", json!({}));
+    let secret_ch = w.channel(&alice, &space, "text", "secret", json!({}));
+    let secret_msg = w.say(&alice, &space, &secret_ch, &[&kai], "secret");
+    let missing_msg = w.id();
+
+    // Charlie is a channel guest on `open_ch` only (NOT a space_member of `space`)
+    w.op(
+        &alice,
+        "channel.set_permission",
+        &scope,
+        &open_ch,
+        json!({"target_type": "account", "target_id": charlie, "allow": ["view", "send"], "deny": []}),
+    );
+
+    for (label, key, target) in [
+        ("guest reply_to hidden", "reply_to", secret_msg.as_str()),
+        ("guest reply_to missing", "reply_to", missing_msg.as_str()),
+        ("guest forward_of_id missing", "forward_of_id", missing_msg.as_str()),
+    ] {
+        let t = w.at();
+        let mid = w.id();
+        let op = make_op(
+            w.id(),
+            "message.send",
+            &scope,
+            Some(&mid),
+            t,
+            10,
+            json!({"channel_id": open_ch, "authors": [cam], "text": "hi", "entities": [], key: target}),
+        );
+        let (ack, accepted) = ingest::accept(&w.c, &session(&charlie, t), op, t, false).unwrap();
+        assert!(accepted.is_none(), "{label} must be denied: {ack:?}");
+        assert_eq!(ack.error.as_ref().map(|e| e.code.as_str()), Some("forbidden"), "{label}");
+        assert_eq!(ack.error.as_ref().map(|e| e.message.as_str()), Some("no such message"), "{label}");
+    }
+}

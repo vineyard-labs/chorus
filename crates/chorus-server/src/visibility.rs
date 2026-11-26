@@ -192,15 +192,32 @@ fn message_accessible(conn: &Connection, author: &str, id: &str) -> rusqlite::Re
     }
 }
 
+fn in_op_space(conn: &Connection, author: &str, scope: &str) -> rusqlite::Result<bool> {
+    let Some(space) = scope.strip_prefix("space:") else { return Ok(false) };
+    let owner: Option<String> = conn
+        .prepare_cached("SELECT owner_account_id FROM space WHERE id = ?1")?
+        .query_row([space], |r| r.get(0))
+        .optional()?;
+    let Some(owner) = owner else { return Ok(false) };
+    if owner == author {
+        return Ok(true);
+    }
+    conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM space_member WHERE space_id = ?1 AND account_id = ?2 AND is_present = 1)",
+    )?
+    .query_row(params![space, author], |r| r.get(0))
+}
+
 /// A cross-message reference (`reply_to_id` / `reply_to` / `forward_of_id`) requires a readable
 /// destination channel (`channel_visible`), live message (`deleted_at IS NULL`), and ancestry.
-/// Unknown ids still pass pre-1b for offline-first ordering.
-fn referenced_message_accessible(conn: &Connection, author: &str, id: &str) -> rusqlite::Result<bool> {
+/// Unknown ids pass pre-1b only for owners/present space members (ACCESS.md §2.3, §6.3);
+/// non-members (guests) are denied immediately just like hidden references.
+fn referenced_message_accessible(conn: &Connection, author: &str, scope: &str, id: &str) -> rusqlite::Result<bool> {
     let row: Option<(Option<String>, Option<i64>)> = conn
         .prepare_cached("SELECT channel_id, deleted_at FROM message WHERE id = ?1")?
         .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
-    let Some((channel_id, deleted_at)) = row else { return Ok(true) };
+    let Some((channel_id, deleted_at)) = row else { return in_op_space(conn, author, scope) };
     if deleted_at.is_some() {
         return Ok(false);
     }
@@ -271,7 +288,7 @@ pub fn related_write_allowed(conn: &Connection, author: &str, o: &Op) -> anyhow:
         }
         for key in ["reply_to_id", "reply_to", "forward_of_id"] {
             if let Some(mid) = o.payload.get(key).and_then(Value::as_str)
-                && !referenced_message_accessible(conn, author, mid)?
+                && !referenced_message_accessible(conn, author, &o.scope, mid)?
             {
                 return Ok(false);
             }
