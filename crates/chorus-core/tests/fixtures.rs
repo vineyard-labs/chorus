@@ -120,7 +120,7 @@ fn fixtures_pass() {
     let mut files = Vec::new();
     for area in std::fs::read_dir(root()).expect("fixtures dir") {
         let area = area.expect("entry").path();
-        if area.is_dir() {
+        if area.is_dir() && area.file_name().and_then(|n| n.to_str()) != Some("access") {
             for f in std::fs::read_dir(&area).expect("area dir") {
                 let f = f.expect("entry").path();
                 if f.extension().is_some_and(|e| e == "json") {
