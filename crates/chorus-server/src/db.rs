@@ -199,8 +199,7 @@ pub fn backup_to(conn: &Connection, dest: &Path) -> anyhow::Result<()> {
     // Named for SQLite by a URI built from the native path, never a lossy string: under a non-UTF-8
     // parent `to_string_lossy` names a different file, and the copy would then fail its digest
     // (R8-10). The destination exists and is empty, so `mode=rw` (not `rwc`) is right.
-    let target = crate::backup::sqlite_uri(dest, "mode=rw")
-        .context("the backup destination has no SQLite name")?;
+    let target = crate::backup::sqlite_uri(dest, "mode=rw").context("the backup destination has no SQLite name")?;
     let result = conn.execute("VACUUM main INTO ?1", [target.as_str()]);
     if let Err(error) = result {
         // The file is this call's own (created exclusively above), so it may remove it.

@@ -174,9 +174,8 @@ impl Snapshot {
 /// a restore and everything that describes a snapshot ask here instead of assuming a database or a
 /// file pool exists.
 fn takes(kind: InBackup) -> bool {
-    data_locations::FILES.iter().any(|loc| match (&loc.backup, &kind) {
-        (InBackup::Database, InBackup::Database) | (InBackup::Blobs, InBackup::Blobs) => true,
-        _ => false,
+    data_locations::FILES.iter().any(|loc| {
+        matches!((&loc.backup, &kind), (InBackup::Database, InBackup::Database) | (InBackup::Blobs, InBackup::Blobs))
     })
 }
 
@@ -828,10 +827,10 @@ fn verify_rebuild(database: &Path) -> anyhow::Result<()> {
     // there means the verification file is somebody else's and stays.
     let verify_id = copied.as_ref().ok().and_then(|()| crate::private_fs::EntryId::at(&verify));
     let result = copied.and_then(|()| compare_rebuild(&verify, database));
-    if let Some(verify_id) = verify_id {
-        if crate::private_fs::EntryId::at(&verify) == Some(verify_id) {
-            let _ = fs::remove_file(&verify);
-        }
+    if let Some(verify_id) = verify_id
+        && crate::private_fs::EntryId::at(&verify) == Some(verify_id)
+    {
+        let _ = fs::remove_file(&verify);
     }
     result
 }
