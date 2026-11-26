@@ -234,9 +234,22 @@ pub fn list(conn: &Connection, me: &str) -> Result<Value, SpaceError> {
     for (id, kind, name, owner, not_member) in rows {
         let guest = not_member && owner != me;
         items.push(json!({"id": id, "kind": kind, "name": name, "owner_account_id": owner, "guest": guest,
-            "accounts": accounts_in(conn, &id)?}));
+            "accounts": if guest { Vec::new() } else { accounts_in(conn, &id)? }}));
     }
     Ok(json!({"items": items}))
+}
+
+fn accounts_in_for(conn: &Connection, me: &str, space: &str) -> rusqlite::Result<Vec<Value>> {
+    let is_member: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM space WHERE id = ?1 AND owner_account_id = ?2)
+             OR EXISTS(SELECT 1 FROM space_member WHERE space_id = ?1 AND account_id = ?2 AND is_present)",
+        )?
+        .query_row(params![space, me], |r| r.get(0))?;
+    if !is_member {
+        return Ok(Vec::new());
+    }
+    accounts_in(conn, space)
 }
 
 fn accounts_in(conn: &Connection, space: &str) -> rusqlite::Result<Vec<Value>> {
@@ -407,7 +420,7 @@ pub fn authors_reference(conn: &Connection, me: &str, space: &str) -> Result<Val
     ))?;
     let mut members: Vec<Value> = st.query_map([space, me], card_of)?.collect::<Result<_, _>>()?;
     finish_cards(conn, me, &mut members)?;
-    Ok(json!({"accounts": accounts_in(conn, space)?, "members": members}))
+    Ok(json!({"accounts": accounts_in_for(conn, me, space)?, "members": members}))
 }
 
 /// Match the author-card rule when deciding whether a reader may fetch another account's avatar.
@@ -484,5 +497,5 @@ pub fn authors(conn: &Connection, me: &str, space: &str) -> Result<Value, SpaceE
     ))?;
     let mut members: Vec<Value> = st.query_map([space, me], card_of)?.collect::<Result<_, _>>()?;
     finish_cards(conn, me, &mut members)?;
-    Ok(json!({"accounts": accounts_in(conn, space)?, "members": members}))
+    Ok(json!({"accounts": accounts_in_for(conn, me, space)?, "members": members}))
 }

@@ -656,3 +656,43 @@ fn the_avatar_gate_costs_the_member_not_the_history() {
     let big = run(&s, 7);
     assert!(big <= small * 8.0 + 2.0, "the gate grew with history: {small:.3} -> {big:.3} ms");
 }
+
+#[test]
+fn guest_cannot_see_space_member_list_via_accounts_in() {
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let bob = w.account("person", "bob");
+    let guest = w.account("person", "guest");
+    let kai = w.member(&alice, "Kai");
+    let rob = w.member(&bob, "Rob");
+
+    let space = w.space(&alice, "shared", "Garden");
+    let scope = format!("space:{space}");
+    w.join(&alice, &space, &bob);
+    let open = w.channel(&alice, &space, "text", "open", json!({}));
+    let secret = w.channel(&alice, &space, "text", "secret", json!({}));
+    w.op(
+        &alice,
+        "channel.set_permission",
+        &scope,
+        &open,
+        json!({"target_type": "account", "target_id": guest, "allow": ["view"], "deny": []}),
+    );
+    w.say(&bob, &space, &secret, &[&rob], "bob only in secret");
+    let _ = kai;
+
+    let listed = spaces::list(&w.c, &guest).unwrap();
+    let guest_space =
+        listed["items"].as_array().unwrap().iter().find(|s| s["id"] == space).expect("guest sees space entry");
+    assert_eq!(guest_space["guest"], true);
+    assert_eq!(guest_space["accounts"], json!([]), "guest must not learn full space member roster via spaces::list");
+    let auth_prod = spaces::authors(&w.c, &guest, &space).unwrap();
+    assert_eq!(auth_prod["accounts"], json!([]), "guest must not learn space member roster via spaces::authors");
+    let auth_ref = spaces::authors_reference(&w.c, &guest, &space).unwrap();
+    assert_eq!(auth_ref["accounts"], json!([]), "authors_reference must match authors");
+
+    // Control: full space member `bob` still sees present member accounts in the space.
+    let bob_listed = spaces::list(&w.c, &bob).unwrap();
+    let bob_space = bob_listed["items"].as_array().unwrap().iter().find(|s| s["id"] == space).unwrap();
+    assert_eq!(bob_space["accounts"].as_array().unwrap().len(), 2);
+}
