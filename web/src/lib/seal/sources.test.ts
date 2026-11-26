@@ -18,8 +18,20 @@ const PRODUCTION = readdirSync(dir)
   .filter((f) => f.endsWith('.ts') && !f.endsWith('.test.ts') && f !== 'raw.ts')
   .sort();
 
-/** A private key being exported: its JWK (where `x`, `y` and `d` all sit) or its PKCS#8. */
-const EXPORTS_PRIVATE = /exportKey\(\s*['"`](?:jwk|pkcs8)['"`]/;
+/**
+ * The calls that export a private key: any `exportKey` whose format is not the public `spki` or
+ * `raw`. Parsed with `callArguments` like the import checks, so a comment or a space before `(` and
+ * a format behind a variable are caught (Neon F9 nit 1).
+ */
+function exportKeyCalls(source: string): string[] {
+  const offenders: string[] = [];
+  for (const args of callArguments(stripCodeComments(source), 'exportKey')) {
+    const format = literalString(args[0]);
+    if (format === 'spki' || format === 'raw') continue;
+    offenders.push(`exportKey(${args.join(', ')})`);
+  }
+  return offenders;
+}
 
 /**
  * The end of a string literal starting at `start`, or -1 when it never closes. A backslash escapes
@@ -232,7 +244,7 @@ function productionSources(): { path: string; source: string }[] {
 describe('no production file exports a private key (§4.10)', () => {
   it('names exactly one exception, the vector adapter', () => {
     const offenders = productionSources()
-      .filter((f) => EXPORTS_PRIVATE.test(stripCodeComments(f.source)))
+      .filter((f) => exportKeyCalls(f.source).length > 0)
       .map((f) => resolve(f.path));
     expect(offenders).toEqual([resolve(dir, 'raw.ts')]);
   });
@@ -255,14 +267,26 @@ describe('no production file exports a private key (§4.10)', () => {
     ]) {
       expect(extractablePrivateCalls(source).length, source).toBeGreaterThan(0);
     }
-    // the same quote styles for a private export, which the old single-quote pattern missed
+    // the same quote styles for a private export, and the two the old regex missed: a comment
+    // between the name and `(`, and a format the call reads from a variable
     for (const source of [
       'exportKey("jwk", key)',
       "exportKey('pkcs8', key)",
       'exportKey(`jwk`, key)',
       "exportKey(/* §4.10 */ 'pkcs8', key)",
+      "crypto.subtle.exportKey /* comment */ ('pkcs8', key)",
+      'crypto.subtle.exportKey(fmt, key)',
+      'crypto.subtle.exportKey(\n  // §4.10\n  fmt,\n  key\n)',
     ]) {
-      expect(EXPORTS_PRIVATE.test(stripCodeComments(source)), source).toBe(true);
+      expect(exportKeyCalls(source).length, source).toBeGreaterThan(0);
+    }
+    // and neither guard flags a public export or a non-extractable private import
+    for (const source of [
+      "crypto.subtle.exportKey('spki', key)",
+      "crypto.subtle.exportKey(`raw`, point)",
+      "crypto.subtle.exportKey /* comment */ ('spki', key)",
+    ]) {
+      expect(exportKeyCalls(source), source).toEqual([]);
     }
     // and neither guard flags a public import or a non-extractable private one
     expect(extractablePrivateCalls(`crypto.subtle.importKey('pkcs8', k, alg, false, ['sign'])`)).toEqual([]);
