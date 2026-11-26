@@ -299,7 +299,7 @@ pub fn load(conn: &Connection, account: &str, at: i64) -> anyhow::Result<Loaded>
     // ── chats ────────────────────────────────────────────────────────────────
     let mut chats = BTreeMap::new();
     {
-        let mut st = conn.prepare_cached(CHANNELS)?;
+        let mut st = conn.prepare_cached(CHANNELS.as_str())?;
         let mut rows = st.query(params![account])?;
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;
@@ -445,8 +445,9 @@ const SPACE_FOR_POLICY: &str = "SELECT s.kind, s.deleted_at IS NULL
         FROM space s WHERE s.id = ?2";
 
 /// The account's own spaces come from `scope_access` (primary key `(account_id, scope)`); each
-/// thread's parent channel is one primary-key hop, resolved in the ancestry module (D-443).
-const CHANNELS: &str = crate::ancestry::ACCOUNT_CHATS;
+/// thread's parent channel is one primary-key hop, resolved in the ancestry module (D-443). The
+/// statement is built once (it names the message-channel choke point) and cached.
+static CHANNELS: std::sync::LazyLock<String> = std::sync::LazyLock::new(crate::ancestry::account_chats);
 
 /// `fi_account_end` / `fi_account_time` cover these rows.
 const LEGACY_FRONT: &str = "SELECT subject_type, subject_id, level, is_primary FROM front_interval
@@ -460,15 +461,17 @@ const FRONT_LATER: &str = "SELECT max(coalesce(occurred_at, device_at)) FROM op
           AND coalesce(occurred_at, device_at) > ?2";
 
 /// Every statement the loader runs, for the plan test.
-pub const STATEMENTS: &[(&str, &str)] = &[
-    ("members", MEMBERS),
-    ("groups", GROUPS),
-    ("group members", GROUP_MEMBERS),
-    ("states", STATES),
-    ("prefs", PREFS),
-    ("excluded channels", EXCLUDED_CHANNELS),
-    ("space for policy", SPACE_FOR_POLICY),
-    ("channels", CHANNELS),
-    ("legacy front", LEGACY_FRONT),
-    ("front later", FRONT_LATER),
-];
+pub fn statements() -> Vec<(&'static str, String)> {
+    vec![
+        ("members", MEMBERS.to_string()),
+        ("groups", GROUPS.to_string()),
+        ("group members", GROUP_MEMBERS.to_string()),
+        ("states", STATES.to_string()),
+        ("prefs", PREFS.to_string()),
+        ("excluded channels", EXCLUDED_CHANNELS.to_string()),
+        ("space for policy", SPACE_FOR_POLICY.to_string()),
+        ("channels", CHANNELS.clone()),
+        ("legacy front", LEGACY_FRONT.to_string()),
+        ("front later", FRONT_LATER.to_string()),
+    ]
+}

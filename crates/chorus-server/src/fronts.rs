@@ -191,6 +191,20 @@ pub fn current(conn: &Connection, account: &str) -> anyhow::Result<Option<Curren
     rebuild_account(conn, account)
 }
 
+/// Whether this account configured named fronts at all — the question [`current`] answers with
+/// `None`, without its repair. Rebuilding a stale cache writes, which an export's read-only
+/// snapshot can't do and must not try, so exports ask this instead (G3b).
+pub fn configured(conn: &Connection, account: &str) -> anyhow::Result<bool> {
+    Ok(any_named(account, &account_ops(conn, account)?))
+}
+
+/// A configured account has at least one named-front event its own log parses.
+pub(crate) fn any_named(account: &str, ops: &[Op]) -> bool {
+    ops.iter().any(|o| {
+        chorus_core::front_history::is_named_kind(&o.kind) && Event::from_op(account, o).ok().flatten().is_some()
+    })
+}
+
 /// The channel's selected front for an account (`authorship_front:<channel>`), Body when unset.
 pub fn channel_front(conn: &Connection, account: &str, channel: &str) -> anyhow::Result<String> {
     let v: Option<String> = conn
@@ -253,10 +267,7 @@ pub fn rebuild_account(conn: &Connection, account: &str) -> anyhow::Result<Optio
 
 fn rebuild_account_in(conn: &Connection, account: &str) -> anyhow::Result<Option<Current>> {
     let ops = account_ops(conn, account)?;
-    let configured = ops.iter().any(|o| {
-        chorus_core::front_history::is_named_kind(&o.kind) && Event::from_op(account, o).ok().flatten().is_some()
-    });
-    if !configured {
+    if !any_named(account, &ops) {
         clear_account(conn, account)?;
         return Ok(None);
     }

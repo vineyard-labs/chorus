@@ -35,6 +35,9 @@ export interface BlobUpload {
   blob: Blob;
   mime: string;
   account_id: string;
+  /** The server refused it for good (`retry: false`): the bytes stay on this device and Sync issues
+   * offers Retry, instead of the uploader retrying it every ten seconds. */
+  blocked?: { code: string; message: string; at: number };
 }
 
 const DB = 'chorus';
@@ -145,6 +148,33 @@ export async function pendingBlob(hash: string): Promise<Blob | undefined> {
 
 export async function uploadedBlob(hash: string): Promise<void> {
   await (await db()).delete('blob_uploads', hash);
+}
+
+/** The server refused this upload for good (a quota, a suspension, a bad hash): keep the bytes and
+ * the reason, so Sync issues can show it and the uploader stops retrying it every ten seconds. */
+export async function blockBlob(hash: string, code: string, message: string, at: number): Promise<void> {
+  const d = await db();
+  const upload = (await d.get('blob_uploads', hash)) as BlobUpload | undefined;
+  if (!upload) return;
+  await d.put('blob_uploads', { ...upload, blocked: { code, message, at } });
+}
+
+/** Clear that refusal: the next flush tries this upload again (the person's Retry). */
+export async function retryBlob(hash: string): Promise<void> {
+  const d = await db();
+  const upload = (await d.get('blob_uploads', hash)) as BlobUpload | undefined;
+  if (!upload) return;
+  await d.put('blob_uploads', {
+    hash: upload.hash,
+    blob: upload.blob,
+    mime: upload.mime,
+    account_id: upload.account_id,
+  });
+}
+
+/** The uploads the server refused for good, which the person can retry. */
+export async function blockedBlobs(): Promise<BlobUpload[]> {
+  return ((await pendingBlobs()) as BlobUpload[]).filter((u) => u.blocked);
 }
 
 /** Every store of this browser's copy. Only `erase.ts` calls it (D-152). */

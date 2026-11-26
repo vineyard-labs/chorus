@@ -1161,6 +1161,12 @@ fn hello_start(
         drop(conn);
         return Ok(HelloStart::Refused { code: "slow_consumer", message: cooldown_message(left) });
     }
+    // D-167: the account may not write while suspended, and the socket says so once - the device
+    // has authenticated, so this tells only the account itself. `upgrade_required` (a device below
+    // what the account needs, D-178/D-185) has no source on the server yet; when the version gate
+    // lands it passes the flag here and wins over a suspension.
+    let suspended = crate::accounts::suspended(&conn, &who.account_id)?;
+    let read_only = chorus_core::sync::read_only_value(false, suspended).map(str::to_string);
     conn.execute("UPDATE device SET clock_offset_ms = ?2 WHERE id = ?1", rusqlite::params![who.device_id, offset])?;
     let scopes = ingest::scopes_of(&conn, &who.account_id)?;
     let max_seq: BTreeMap<String, i64> =
@@ -1204,6 +1210,7 @@ fn hello_start(
                 max_seq,
                 reconcile: true,
                 core_min: "0.1.0".into(),
+                read_only: read_only.clone(),
             },
         );
         register(s, &conn, queue, &who.account_id, &who.device_id, scopes, h.window, gone);
@@ -1226,6 +1233,7 @@ fn hello_start(
             max_seq,
             reconcile: false,
             core_min: "0.1.0".into(),
+            read_only: read_only.clone(),
         },
     );
     if let Err(e) = crate::reconcile::hello(&conn, &who.device_id, h.outbox, now) {

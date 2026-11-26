@@ -74,10 +74,26 @@ fn run_notifier(state: AppState) {
             let pushes = match state
                 .db_task(Class::Notifier, WorkLane::Write, move |state| {
                     let conn = state.db.write(Class::Notifier);
-                    if let Err(e) = crate::export_job::expire(&conn, &state.cfg, now_ms()) {
+                    let now = now_ms();
+                    if let Err(e) = crate::export_job::expire(&conn, &state.cfg, now) {
                         tracing::error!(error = %e, "export expiry failed");
                     }
-                    crate::notifier::process_due(&conn, now_ms()).map(|p| p.pushes)
+                    // abandoned uploads stop holding quota; once a minute is enough
+                    static LAST_SWEEP: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+                    use std::sync::atomic::Ordering;
+                    if now / 60_000 != LAST_SWEEP.load(Ordering::Relaxed) / 60_000 {
+                        LAST_SWEEP.store(now, Ordering::Relaxed);
+                        if let Err(e) = crate::blobs::expire_uploads(
+                            &conn,
+                            &state.cfg,
+                            now,
+                            crate::blobs::UPLOAD_TTL_MS,
+                            &state.open_uploads,
+                        ) {
+                            tracing::error!(error = %e, "upload expiry failed");
+                        }
+                    }
+                    crate::notifier::process_due(&conn, now).map(|p| p.pushes)
                 })
                 .await
                 .and_then(|r| r)
@@ -88,16 +104,16 @@ fn run_notifier(state: AppState) {
                     continue;
                 }
             };
-            // send without holding the database lock
-            let (targets, ntfy) = (state.cfg.security.webhook_targets(), state.cfg.push.ntfy_url.clone());
-            for o in pushes {
-                let started = std::time::Instant::now();
-                let sent = crate::push::send(&o, targets, ntfy.as_deref()).await;
-                crate::push::note_metrics(&o, &sent, started.elapsed());
-                if let Err(e) = crate::push::record(&state.db.write(Class::Notifier), &o.device_id, &sent) {
-                    tracing::error!(error = %e, "push: can't record outcome");
-                }
-            }
+            // send without holding the database lock, at most `push.concurrency` devices at a time,
+            // each with `push.timeout_seconds` (push::deliver)
+            crate::push::deliver(
+                &state,
+                pushes,
+                state.cfg.security.webhook_targets(),
+                state.cfg.push.ntfy_url.as_deref(),
+                state.cfg.push.limits(),
+            )
+            .await;
         }
     });
 }

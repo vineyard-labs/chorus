@@ -41,6 +41,9 @@ pub struct Server {
     pub db_readers: usize,
     /// Async worker count; omitted uses Tokio's one worker per available CPU default.
     pub worker_threads: Option<usize>,
+    /// Free space (gibibytes, 1024^3) below which `/metrics` and the health check raise the disk
+    /// alarm for the data and backups volumes (D-167). Default 5. 0 turns the alarm off.
+    pub disk_alarm_gb: u64,
     /// Bound on one device's queued outgoing data, in accounted bytes (default 131 072 = 128 KiB;
     /// OPS.md §9, SYNC.md §6.6). 0 turns the byte bound off.
     pub sync_queue_bytes: usize,
@@ -70,6 +73,17 @@ pub struct Push {
     /// A Firebase service-account JSON: phones without a push app get instant push through FCM
     /// (fcm.rs, D-096). Readable by the service only.
     pub fcm_service_account: Option<PathBuf>,
+    /// Pushes sent at once, one per device (SCALING §2), 1..=64. Default 4.
+    pub concurrency: Option<usize>,
+    /// Seconds one push may take before it counts as a failed push, 1..=300. Default 10.
+    pub timeout_seconds: Option<u64>,
+}
+
+/// How the notifier sends a batch (SCALING §2), with their defaults applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PushLimits {
+    pub concurrency: usize,
+    pub timeout: std::time::Duration,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -88,6 +102,9 @@ pub struct Limits {
     pub max_blob_mb: u64,
     pub snapshot_threshold: u64,
     pub session_days: u64,
+    /// Per-account stored-file quota in MiB (D-167): what one account may upload or hold. 0 means
+    /// no limit. A per-account override is set from the admin CLI (`account quota`).
+    pub blob_quota_mb: u64,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -172,11 +189,21 @@ impl Default for Server {
             metrics: false,
             db_readers: 2,
             worker_threads: None,
+            disk_alarm_gb: 5,
             sync_queue_bytes: 128 * 1024,
             sync_queue_ops: 512,
             sync_catchup_pages: 64,
             sync_catchup_spools: 16,
             sync_cooldown_ms: 5_000,
+        }
+    }
+}
+
+impl Push {
+    pub fn limits(&self) -> PushLimits {
+        PushLimits {
+            concurrency: self.concurrency.unwrap_or(4).clamp(1, 64),
+            timeout: std::time::Duration::from_secs(self.timeout_seconds.unwrap_or(10).clamp(1, 300)),
         }
     }
 }
@@ -189,7 +216,7 @@ impl Default for Backup {
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { max_blob_mb: 100, snapshot_threshold: 20_000, session_days: 30 }
+        Limits { max_blob_mb: 100, snapshot_threshold: 20_000, session_days: 30, blob_quota_mb: 1024 }
     }
 }
 
@@ -261,6 +288,28 @@ mod tests {
         let limits = c.security.sync_limits();
         assert_eq!((limits.per_account, limits.per_address), (20, 30));
         assert_eq!((limits.frame_burst, limits.frames_per_second), (200.0, 50.0));
+    }
+
+    /// SCALING §2: the notifier's push batch has bounds that suit one core, and values outside the
+    /// documented ranges are clamped rather than refused (a config typo must not stop the server).
+    #[test]
+    fn push_limits_default_for_one_core_and_clamp() {
+        let limits = Push::default().limits();
+        assert_eq!(limits.concurrency, 4);
+        assert_eq!(limits.timeout, std::time::Duration::from_secs(10));
+        let c: Config = toml::from_str(
+            r#"
+            [push]
+            concurrency = 9
+            timeout_seconds = 2
+            "#,
+        )
+        .unwrap();
+        assert_eq!(c.push.limits(), PushLimits { concurrency: 9, timeout: std::time::Duration::from_secs(2) });
+        let c: Config = toml::from_str("[push]\nconcurrency = 0\ntimeout_seconds = 0").unwrap();
+        assert_eq!(c.push.limits(), PushLimits { concurrency: 1, timeout: std::time::Duration::from_secs(1) });
+        let c: Config = toml::from_str("[push]\nconcurrency = 400\ntimeout_seconds = 9000").unwrap();
+        assert_eq!(c.push.limits(), PushLimits { concurrency: 64, timeout: std::time::Duration::from_secs(300) });
     }
 }
 

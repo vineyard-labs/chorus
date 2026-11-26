@@ -1632,6 +1632,8 @@ fn the_migration_backfill_restores_the_fold_winner_from_the_log() {
     )
     .unwrap();
     db::set_meta(&c, "schema_version", "27").unwrap();
+    // its record must be the entry at 27 (round 3 finding 8 refuses a version with a later name)
+    db::set_meta(&c, "last_migration", db::MIGRATIONS[26].0).unwrap();
     db::migrate(&mut c).unwrap();
 
     let (roles, stored_hlc, stored_op) = live_winner(&c, "space.set_roles", &space, "", "", "");

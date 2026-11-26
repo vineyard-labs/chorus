@@ -1,5 +1,6 @@
 //! Chorus server: op log, projections, sync, API (docs/SYNC.md, docs/API.md).
 
+pub mod accounts;
 pub mod activity;
 pub mod ancestry;
 pub mod api_data;
@@ -12,8 +13,10 @@ pub mod auth;
 pub mod backup;
 pub mod blobs;
 pub mod config;
+pub mod data_locations;
 pub mod db;
 pub mod digests;
+pub mod disk;
 pub mod drain;
 pub mod export_job;
 pub mod exports;
@@ -62,6 +65,10 @@ use rusqlite::Connection;
 pub fn serve_until_stopped(config: &std::path::Path) -> anyhow::Result<()> {
     loop {
         let cfg = config::Config::load(Some(config))?;
+        // Chorus Home runs this as a Windows service (round 4 finding 7): the idle service must
+        // hold `.server.lock` too, or an online purge cannot see it. Dropped at the end of each
+        // run, before a Home-triggered restart takes it again.
+        let _server_lock = server_lock::ServerLock::hold(&cfg)?;
         let conn = open_and_migrate(&cfg)?;
         auth::backfill_self_members(&conn, now_ms())?;
         handover::backfill(&conn, now_ms())?;
@@ -92,6 +99,10 @@ pub fn open_and_migrate(cfg: &config::Config) -> anyhow::Result<Connection> {
         tracing::info!(backup = %dest.display(), "backed up before migrating");
     }
     db::migrate(&mut conn)?;
+    // a purge a stop cut short, or whose scrub didn't finish: before anything reads or copies the
+    // file (D-457, D-462). A failure is logged and left for the next attempt: it never stops the
+    // server from starting.
+    purge::finish_if_pending(cfg, &conn);
     fronts::backfill(&conn)?;
     digests::ensure_rule_version(&conn)?;
     if db::meta(&conn, "instance_id")?.is_none() {
@@ -112,4 +123,5 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 }
 
 pub mod search_view;
+pub mod server_lock;
 pub mod space_fronts;
