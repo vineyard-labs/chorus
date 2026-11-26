@@ -9,6 +9,8 @@
 //! `CHORUS_PERF_DB=<file>`: the first run keeps a copy of the ingested database there, later runs
 //! start from that copy and only rebuild.
 
+mod common;
+
 use std::time::Instant;
 
 // the server binary's allocator (main.rs), so the budgets measure what runs
@@ -364,8 +366,12 @@ enum Shape {
     /// mention): until the D3 merge each recipient still paid a cold resolve; now none is worked
     /// out (review finding 4a).
     SharedExcludingHereQuiet,
-    /// A DM space between two accounts: its one recipient pays one cold resolve.
+    /// A DM space between two accounts: its one recipient pays one cold resolve; since ACCESS-0
+    /// (4c) an unlisted DM takes no resolve at all.
     Dm,
+    /// A DM whose chat lists the recipient's own member (D-098): 4c cannot answer it, so the
+    /// identity cache does (ACCESS-0).
+    DmKept,
 }
 
 /// A space with 10 member accounts (2 for [`Shape::Dm`]) and a thread chain `depth` levels deep
@@ -380,7 +386,7 @@ fn chain_world_shaped(depth: usize, msgs: i64, shape: Shape) -> (rusqlite::Conne
     let mut c = db::open_memory().unwrap();
     db::migrate(&mut c).unwrap();
     let tx = c.transaction().unwrap();
-    let (kind, accounts) = if shape == Shape::Dm { ("dm", 2) } else { ("shared", 10) };
+    let (kind, accounts) = if matches!(shape, Shape::Dm | Shape::DmKept) { ("dm", 2) } else { ("shared", 10) };
     tx.execute("INSERT INTO space(id,kind,owner_account_id,created_at) VALUES ('s',?1,'a0',0)", [kind]).unwrap();
     tx.execute("INSERT INTO channel(id,space_id,kind,name,created_at) VALUES ('root','s','text','root',0)", [])
         .unwrap();
@@ -426,13 +432,33 @@ fn chain_world_shaped(depth: usize, msgs: i64, shape: Shape) -> (rusqlite::Conne
         }
         let excluded = match shape {
             Shape::SharedExcluding => Some("elsewhere"),
-            Shape::SharedExcludingHere | Shape::SharedExcludingHereQuiet => Some("root"),
+            Shape::SharedExcludingHere | Shape::SharedExcludingHereQuiet | Shape::DmKept => Some("root"),
             Shape::Shared | Shape::Dm => None,
         };
-        if let Some(on) = excluded {
+        // `DmKept`'s own D-098 list is what keeps 4c away; no exclusion is needed there
+        if let Some(on) = excluded.filter(|_| shape != Shape::DmKept) {
             tx.execute(
                 "INSERT INTO pref(account_id,device_id,key,value,hlc) VALUES (?1,'',?2,?3,'1')",
                 [&acct, &format!("chat_exclude:{on}"), &json!([format!("mem{i}")]).to_string()],
+            )
+            .unwrap();
+        }
+    }
+    // `DmKept`: the leaf lists every account's own member, so no 4c shortcut can answer it
+    if shape == Shape::DmKept {
+        let listed: Vec<String> = (0..accounts).map(|i| format!("mem{i}")).collect();
+        tx.execute(
+            "UPDATE channel SET kind = 'member_dm', member_ids = ?2 WHERE id = ?1",
+            rusqlite::params![leaf, json!(listed).to_string()],
+        )
+        .unwrap();
+        // a D-098 kept chat is hidden unless the kept member is here: each account fronts its own
+        for i in 0..accounts {
+            tx.execute(
+                "INSERT INTO front_interval(id, account_id, subject_type, subject_id, level, is_primary,
+                    position, start_at, end_at, start_switch_id, end_switch_id, start_tz_offset_min)
+                 VALUES (?1, ?2, 'member', ?3, 'front', 1, 0, 0, NULL, ?1, NULL, 0)",
+                rusqlite::params![format!("fi{i}"), format!("a{i}"), format!("mem{i}")],
             )
             .unwrap();
         }
@@ -584,26 +610,17 @@ fn deep_thread_chain_32_budgets() {
 /// The fan-out cases that pay, or paid, a cold identity resolve per recipient (SPEC §9 ingest
 /// budget, D3 r10, D3 merge), at depth 32 and flat: a DM (its one recipient); a shared space whose
 /// 9 recipients each exclude one of their members on the chain's root, all notified
-/// (`SharedExcludingHere`) and none notified (`SharedExcludingHereQuiet`); and the same space with
-/// the exclusions on another channel (`SharedExcluding`). Since the D3 merge the last two take no
-/// resolve (review finding 4: a quiet recipient outside a DM needs no policy, and only exclusions
-/// on the chain count), so they are the before/after witnesses; the first two are the gap.
+/// (`SharedExcludingHere`) and none notified (`SharedExcludingHereQuiet`); the same space with the
+/// exclusions on another channel (`SharedExcluding`); and a DM whose chat lists the recipient's own
+/// member (`DmKept`, D-098), which 4c cannot answer.
 ///
-/// **Known gap (D3 r10, docs/NOTES.md "Notification fan-out: the identity_cache gap"):** kept
-/// strict on purpose; do not loosen it. The cost is per recipient × that account's identity data
-/// (`identity_load::load` reads all its prefs, members, groups, states and every chat of every
-/// space it is in), so a realistic account (§13's world: 3.7–3.8 ms per cold load and resolve,
-/// `tests/identity_cost.rs`) costs far more than this bench's small one; the worst case is that
-/// cost × the recipients that pay it. It closes with `identity_cache` (IDENTITY.md §3.3) or the
-/// ACCESS.md tables. A deploy containing D3 waits on it until it passes or the owner accepts it.
-///
-/// Measured at D3 r10 (release, 3 runs): exclusions 1.41–1.74 ms/op at depth 32, 0.38–0.43 flat;
-/// the DM passes here (0.15–0.17 / 0.05–0.07) only because this account is tiny. At the D3 merge
-/// (release, 3 runs, ms/op at depth 32 / flat), before → after finding 4:
-/// `SharedExcludingHere` 1.46–1.90 / 0.40–0.61 → 1.62–1.67 / 0.41–0.44 (unchanged: the gap);
-/// `SharedExcludingHereQuiet` 1.30–1.85 / 0.28–0.36 → 0.26–0.32 / 0.14–0.17;
-/// `SharedExcluding` 1.54–1.77 / 0.39–0.43 → 0.39–0.42 / 0.26–0.26; DM 0.17–0.22 / 0.05–0.06 →
-/// 0.17–0.21 / 0.05–0.05.
+/// **ACCESS-0 (ACCESS.md §4.7, §6.6 R3-3/F2).** Every shape again with the recipient shaped like
+/// `tests/identity_cost.rs`'s world (500 members, 60 containment links six deep, three named
+/// fronts with eight layers, 400 chats: 3.7-3.8 ms per cold load and resolve) flowing through the
+/// real `ingest::accept`, so the numbers are what an op costs the server. The identity cache makes
+/// the steady state a hit for every restricted recipient: no cold load repeats, and the budget
+/// stays strict. An unlisted DM takes 4c and a quiet shared fan-out takes none (review finding 4a),
+/// so those two shapes must touch neither a load nor the cache.
 ///
 /// `cargo test --release -p chorus-server --test perf fanout_identity_cache_gap -- --ignored --nocapture`
 #[test]
@@ -611,12 +628,14 @@ fn deep_thread_chain_32_budgets() {
 fn fanout_identity_cache_gap() {
     let mut lines = Vec::new();
     let mut over = Vec::new();
-    for shape in [Shape::Dm, Shape::SharedExcludingHere, Shape::SharedExcludingHereQuiet, Shape::SharedExcluding] {
+    for shape in
+        [Shape::Dm, Shape::DmKept, Shape::SharedExcludingHere, Shape::SharedExcludingHereQuiet, Shape::SharedExcluding]
+    {
         for depth in [32usize, 0] {
             let (c, _, ops) = chain_world_shaped(depth, 300, shape);
             let (ms, rings) = fanout_ms_per_op(&c, &ops);
             let recipients = match shape {
-                Shape::Dm => 1.0,
+                Shape::Dm | Shape::DmKept => 1.0,
                 Shape::SharedExcludingHereQuiet => 0.0,
                 _ => 9.0,
             };
@@ -627,13 +646,223 @@ fn fanout_identity_cache_gap() {
             }
         }
     }
-    println!(
-        "fan-out with a cold resolve per recipient (budget <= {INGEST_MS_PER_OP} ms/op):\n  {}",
-        lines.join("\n  ")
-    );
+    // the §13-sized recipient, through the real ingest path
+    let mut sized = Vec::new();
+    let mut cache_shapes = 0usize;
+    for shape in
+        [Shape::Dm, Shape::DmKept, Shape::SharedExcludingHere, Shape::SharedExcludingHereQuiet, Shape::SharedExcluding]
+    {
+        let mut w = identity_world(shape);
+        let (ingest, fanout, rings, hits, loads) = ingest_ms_per_op(&mut w);
+        let expects_cache = matches!(shape, Shape::DmKept | Shape::SharedExcludingHere);
+        if expects_cache {
+            cache_shapes += 1;
+            assert!(hits > 0.0, "{shape:?}: no cache hit inside ingest::accept ({loads} cold loads)");
+            assert_eq!(loads, 0, "{shape:?}: a steady-state op paid {loads} cold loads again");
+        } else {
+            assert_eq!((hits, loads), (0.0, 0), "{shape:?}: neither the shortcut nor 4a may resolve");
+        }
+        sized.push(format!(
+            "{shape:?} (32 deep, section-13 recipient): fan-out {fanout:.3} ms/op \
+             ({:.0} ops/s), ingest {ingest:.3} ms/op, {rings} rings, {hits} cache hits/op",
+            1000.0 / fanout
+        ));
+        if fanout > INGEST_MS_PER_OP {
+            over.push(format!("{shape:?} section-13 fan-out {fanout:.3} ms/op"));
+        }
+    }
+    assert_eq!(cache_shapes, 2, "the two cache-path shapes were measured");
+    println!("fan-out, budget <= {INGEST_MS_PER_OP} ms/op:\n  {}\n  {}", lines.join("\n  "), sized.join("\n  "));
     assert!(
         over.is_empty(),
         "SPEC §9 ingest (2 000 ops/s): {}; the identity_cache gap, see docs/NOTES.md",
         over.join(", ")
     );
+}
+
+/// The ACCESS-0 fan-out world with the `tests/identity_cost.rs` recipient: `big` owns the
+/// section-13 identity (500 members, 60 containment links six deep, three named fronts with eight
+/// layers, 400 chats in its own space) and the shadowed space has a thread chain 32 levels deep,
+/// every recipient ringing. `Shape` decides the space kind, the chat's D-098 list and the
+/// exclusions.
+fn identity_world(shape: Shape) -> common::identity::World {
+    use common::identity::World;
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let big = w.account("system", "bob");
+    let others: Vec<String> =
+        ["carol", "dave", "erin", "frank", "grace", "heidi", "ivan"].iter().map(|h| w.account("person", h)).collect();
+    let mut accounts = vec![alice.clone(), big.clone()];
+    accounts.extend(others);
+    let members: Vec<String> = accounts.iter().map(|a| w.member(a, "M")).collect();
+
+    // the section-13 identity for `big`
+    let big_members: Vec<String> = (0..500).map(|i| w.member(&big, &format!("B{i:03}"))).collect();
+    for chain in 0..10 {
+        for depth in 0..6 {
+            let n = chain * 6 + depth;
+            let group = w.group(&big, &format!("S{n:02}"), "subsystem");
+            if depth + 1 < 6 {
+                w.group_member(&big, &group, &big_members[n + 1]);
+            }
+            w.group_member(&big, &group, &big_members[100 + n]);
+            w.group_member(&big, &group, &big_members[200 + n]);
+            w.subsystem(&big, &big_members[n], &group);
+        }
+    }
+    let layers = ["front", "cocon", "present", "quiet", "loud", "sleep", "work", "rest"];
+    for (i, layer) in layers.iter().enumerate().skip(3) {
+        w.layer(&big, layer, &layer.to_uppercase(), 10 + i as i32);
+    }
+    let mut fronts = vec![big.clone()];
+    for name in ["chorus", "muse"] {
+        let front = w.id();
+        w.define(&big, &front, json!({"name": name}));
+        fronts.push(front);
+    }
+    for (i, front) in fronts.iter().enumerate() {
+        w.define(
+            &big,
+            front,
+            json!({
+                "name": format!("Front {i}"),
+                "authorship_layers": ["front", "quiet"],
+                "purpose_layers": {
+                    "access": ["front", "cocon"],
+                    "mentions": ["front", "cocon"],
+                    "reading": ["front", "quiet"],
+                    "chat_alerts": ["front", "loud"]
+                }
+            }),
+        );
+        let entries: Vec<_> = big_members
+            .iter()
+            .skip(i * 20)
+            .take(8)
+            .enumerate()
+            .map(|(n, m)| {
+                json!({
+                    "subject_type": "member",
+                    "subject_id": m,
+                    "layer_id": layers[(i + n) % layers.len()],
+                    "is_primary": n == 0,
+                })
+            })
+            .collect();
+        w.named_switch(&big, front, json!(entries));
+    }
+    let home = common::identity::internal(&mut w, &big);
+    for i in 0..400 {
+        let listed: Vec<String> = big_members.iter().skip(i % 400).take(3 + i % 5).cloned().collect();
+        w.channel(&big, &home, "text", &format!("room{i:03}"), json!({"member_ids": listed}));
+    }
+
+    // the fan-out space: a DM with `big`, or a shared space with the other eight accounts
+    let (space, root) = match shape {
+        Shape::Dm | Shape::DmKept => common::identity::dm(&mut w, &alice, &big),
+        _ => {
+            let space = w.space(&alice, "shared", "Shared");
+            for a in accounts.iter().skip(1) {
+                w.join(&alice, &space, a);
+            }
+            let root = w.channel(&alice, &space, "text", "root", json!({}));
+            (space, root)
+        }
+    };
+    let mut channel = match shape {
+        // the D-098 chat 4c cannot answer: it lists the recipient's own (fronting) member
+        Shape::DmKept => w.private_channel(&alice, &space, "kept", &[big_members[0].as_str()]),
+        _ => root,
+    };
+    for hop in 0..32usize {
+        let parent = w.say(&alice, &space, &channel, &[members[0].as_str()], "hop");
+        channel = w.channel(&alice, &space, "thread", &format!("t{hop:02}"), json!({"parent_message_id": parent}));
+    }
+    for (i, a) in accounts.iter().enumerate() {
+        if shape != Shape::SharedExcludingHereQuiet {
+            w.pref(a, &format!("notify_channel:{channel}"), json!("all"));
+        }
+        let excluded = match shape {
+            Shape::SharedExcluding => Some(w.id()),
+            Shape::SharedExcludingHere | Shape::SharedExcludingHereQuiet => Some(channel.clone()),
+            Shape::Shared | Shape::Dm | Shape::DmKept => None,
+        };
+        // the recipient's own member, so an on-chain exclusion is its own hard one. The author is
+        // not one: excluding its own member would refuse its own writes (the tiny worlds inject
+        // their message rows instead, so they can exclude everyone).
+        if let Some(on) = excluded.filter(|_| i > 0) {
+            w.pref(a, &format!("chat_exclude:{on}"), json!([members[i]]));
+        }
+    }
+    w.memo.insert("space".into(), space);
+    w.memo.insert("channel".into(), channel);
+    w.memo.insert("author".into(), alice);
+    w
+}
+
+/// Milliseconds per accepted op through `ingest::accept` (the real budget path) over 200 messages
+/// at the leaf, then the fan-out alone (`activity::on_op`) over the same ops, plus what the
+/// fan-out's identity work cost per op: rings, cache hits, cold loads. The first 20 ops warm the
+/// cache and the statement cache, as a running server has them.
+///
+/// Two numbers because they answer two questions: the fan-out is the SPEC §9 budget path this bench
+/// has always gated (the same `activity::on_op` the tiny worlds measure), while the ingest figure
+/// also contains the op's own work — in this 32-level chain that is 0.6-0.7 ms/op with no identity
+/// data at all (`tests/identity_cache.rs`'s measurement), so it is reported, not gated.
+fn ingest_ms_per_op(w: &mut common::identity::World) -> (f64, f64, f64, f64, u64) {
+    use chorus_server::identity_load;
+    let space = w.memo["space"].clone();
+    let channel = w.memo["channel"].clone();
+    let author = w.memo["author"].clone();
+    let member: String =
+        w.c.query_row("SELECT id FROM member WHERE account_id = ?1 ORDER BY id LIMIT 1", [&author], |r| r.get(0))
+            .unwrap();
+    let queued = |w: &common::identity::World| -> i64 {
+        w.c.query_row("SELECT count(*) FROM notification", [], |r| r.get(0)).unwrap()
+    };
+    let accept = |w: &mut common::identity::World, n: u64| -> Op {
+        let at = T0 + n as i64 * STEP;
+        let mut o = op(
+            n,
+            "message.send",
+            &format!("space:{space}"),
+            None,
+            json!({"channel_id": channel, "authors": [member], "text": "deep msg", "entities": []}),
+        );
+        o.entity_id = Some(new_id(at as u64, [n as u8; 10]));
+        let s = ingest::Session {
+            account_id: author.clone(),
+            device_id: "phone".into(),
+            sample: ClockSample { server_time: at, mono: None, boot_id: None, offset_ms: 0 },
+        };
+        let (r, new) = ingest::accept(&w.c, &s, o, at, false).unwrap();
+        assert!(r.error.is_none(), "message.send: {:?}", r.error);
+        new.expect("accepted").op
+    };
+    for n in 0..20 {
+        accept(w, 10_000 + n);
+    }
+    let before = queued(w);
+    let loads = identity_load::loads_on_this_thread();
+    identity_load::reset_cache_stats();
+    let t = Instant::now();
+    let mut ops = Vec::with_capacity(200);
+    for n in 0..200 {
+        ops.push(accept(w, 100_000 + n));
+    }
+    let ingest = t.elapsed().as_secs_f64() * 1000.0 / 200.0;
+    let stats = identity_load::cache_stats();
+    let cold = identity_load::loads_on_this_thread() - loads;
+    let rings = (queued(w) - before) as f64 / 200.0;
+    // the fan-out alone; the accepted ops queued their notifications already, so clear those
+    for o in &ops {
+        w.c.execute("DELETE FROM notification WHERE source_op_id = ?1", [&o.id]).unwrap();
+    }
+    identity_load::reset_cache_stats();
+    let t = Instant::now();
+    for o in &ops {
+        chorus_server::activity::on_op(&w.c, o, o.time()).unwrap();
+    }
+    let fanout = t.elapsed().as_secs_f64() * 1000.0 / 200.0;
+    (ingest, fanout, rings, stats.hits as f64 / 200.0, cold)
 }

@@ -225,6 +225,10 @@ const OPEN: access::ChatPolicy = access::ChatPolicy { kept: access::Kept::Open, 
 const IDENTITY_LRU: usize = 32;
 /// How many spaces' `Chats` one thread keeps: a space's chats are its channels, never its history.
 const CHATS_LRU: usize = 32;
+/// How many accounts' front boundaries one thread keeps (one per presence revision seen).
+const FRONTS_LRU: usize = 32;
+/// How many stage-4 answers one thread keeps: `(identity entry, chats revision, channel)`.
+const ANSWERS_LRU: usize = 64;
 
 /// One account's resolved stages 1–3 at one counter state, good for `[valid_from, valid_until)`.
 ///
@@ -272,11 +276,40 @@ struct ChatsEntry {
     chats: Rc<access::Chats>,
 }
 
+/// An account's front boundaries (every applied front op's time and every `front_interval` edge) at
+/// one presence revision, ascending. Read once per revision: a fan-out asks "is a front op after
+/// `at`" per recipient per op, and either way that answer is a binary search in this list.
+struct FrontEntry {
+    generation: String,
+    account: String,
+    presence_seq: i64,
+    presence_op_id: String,
+    boundaries: Rc<Vec<i64>>,
+}
+
+/// Stage 4's answer for one channel, keyed on everything it reads: the identity entry's counters,
+/// the space's chats revision and the channel itself.
+struct AnswerEntry {
+    generation: String,
+    account: String,
+    config_seq: i64,
+    config_op_id: String,
+    presence_seq: i64,
+    presence_op_id: String,
+    space_id: String,
+    chats_seq: i64,
+    chats_op_id: String,
+    channel: String,
+    policy: access::ChatPolicy,
+}
+
 #[derive(Default)]
 struct Caches {
     /// Most recently used first.
     identity: Vec<IdentityEntry>,
     chats: Vec<ChatsEntry>,
+    fronts: Vec<FrontEntry>,
+    answers: Vec<AnswerEntry>,
 }
 
 thread_local! {
@@ -352,9 +385,13 @@ fn filling() -> bool {
     !NO_FILL.with(std::cell::Cell::get)
 }
 
-/// The cache path of [`policy`]: an exact hit, a warm presence-only re-resolve, or a cold load. A
-/// historical query (a configured account with a front op after `at`) bypasses the LRU entirely:
-/// stages 2–3 are folded per query there (IDENTITY §1.7).
+/// The cache path of [`policy`]: an exact hit, a warm presence-only re-resolve, or a cold load.
+///
+/// A historical question (a front boundary after `at`) bypasses the LRU entirely: stages 2–3 are
+/// folded per query there (IDENTITY §1.7). The front boundaries and stage 4's answer are memoized on
+/// the same invalidation keys, so a fan-out's per-recipient cost is a few key reads: a 32-deep
+/// restricted chat on §13's world cost ~0.37 ms per answer before (two scans and a 32-level walk
+/// each), a few microseconds after.
 #[allow(clippy::too_many_arguments)]
 fn answer(
     conn: &Connection,
@@ -365,15 +402,7 @@ fn answer(
     chats_seq: i64,
     chats_op_id: &str,
 ) -> anyhow::Result<access::ChatPolicy> {
-    let generation = crate::db::generation(conn)?;
-    let current = crate::fronts::current(conn, account)?;
-    let (front_le, front_gt) =
-        if current.is_some() { op_front_bounds(conn, account, at)? } else { legacy_front_bounds(conn, account, at)? };
-    if front_gt != i64::MAX {
-        BYPASSES.with(|c| c.set(c.get() + 1));
-        return resolve_policy(conn, account, at, channel);
-    }
-    let (config_seq, config_op_id, presence_seq, presence_op_id) = identity_row(conn, account)?;
+    let (generation, config_seq, config_op_id, presence_seq, presence_op_id) = identity_row(conn, account)?;
     let key = (config_seq, config_op_id.as_str(), presence_seq, presence_op_id.as_str());
     let hit = CACHES.with(|c| {
         c.borrow()
@@ -387,9 +416,26 @@ fn answer(
         && at < valid_until
     {
         HITS.with(|c| c.set(c.get() + 1));
-        let chats = chats_for(conn, &generation, account, space_id, chats_seq, chats_op_id)?;
-        return Ok(access::server_chat_policy(&config, resolution.counted.value(), &chats, channel));
+        return answer_stage4(
+            conn,
+            &generation,
+            account,
+            key,
+            space_id,
+            chats_seq,
+            chats_op_id,
+            channel,
+            &config,
+            &resolution,
+        );
     }
+    let boundaries = front_boundaries(conn, &generation, account, presence_seq, &presence_op_id)?;
+    let (front_le, front_gt) = bounds_in(&boundaries, at);
+    if front_gt != i64::MAX {
+        BYPASSES.with(|c| c.set(c.get() + 1));
+        return resolve_policy(conn, account, at, channel);
+    }
+    let current = crate::fronts::current(conn, account)?;
     // a front change keeps `Config` and the edges: reuse a cached config of this exact revision
     let warm = CACHES.with(|c| {
         c.borrow()
@@ -420,9 +466,9 @@ fn answer(
         generation: generation.clone(),
         account: account.to_string(),
         config_seq,
-        config_op_id,
+        config_op_id: config_op_id.clone(),
         presence_seq,
-        presence_op_id,
+        presence_op_id: presence_op_id.clone(),
         valid_from: front_le.max(timed_le),
         valid_until: front_gt.min(timed_gt),
         config: config.clone(),
@@ -442,8 +488,157 @@ fn answer(
             c.identity.truncate(IDENTITY_LRU);
         });
     }
-    let chats = chats_for(conn, &generation, account, space_id, chats_seq, chats_op_id)?;
-    Ok(access::server_chat_policy(&config, resolution.counted.value(), &chats, channel))
+    answer_stage4(conn, &generation, account, key, space_id, chats_seq, chats_op_id, channel, &config, &resolution)
+}
+
+/// Stage 4 for one channel, from the answer memo when this exact `(identity entry, chats revision,
+/// channel)` was answered before, else by the one choke point and into the memo.
+#[allow(clippy::too_many_arguments)]
+fn answer_stage4(
+    conn: &Connection,
+    generation: &str,
+    account: &str,
+    key: (i64, &str, i64, &str),
+    space_id: &str,
+    chats_seq: i64,
+    chats_op_id: &str,
+    channel: &str,
+    config: &Rc<Config>,
+    resolution: &Rc<chorus_core::identity::Resolution>,
+) -> anyhow::Result<access::ChatPolicy> {
+    let cached = CACHES.with(|c| {
+        c.borrow()
+            .answers
+            .iter()
+            .find(|e| e.matches(generation, account, key, space_id, chats_seq, chats_op_id, channel))
+            .map(|e| e.policy.clone())
+    });
+    if let Some(policy) = cached {
+        return Ok(policy);
+    }
+    let chats = chats_for(conn, generation, account, space_id, chats_seq, chats_op_id)?;
+    let policy = access::server_chat_policy(config, resolution.counted.value(), &chats, channel);
+    if filling() {
+        CACHES.with(|c| {
+            let mut c = c.borrow_mut();
+            c.answers.retain(|e| !e.matches(generation, account, key, space_id, chats_seq, chats_op_id, channel));
+            c.answers.insert(
+                0,
+                AnswerEntry {
+                    generation: generation.to_string(),
+                    account: account.to_string(),
+                    config_seq: key.0,
+                    config_op_id: key.1.to_string(),
+                    presence_seq: key.2,
+                    presence_op_id: key.3.to_string(),
+                    space_id: space_id.to_string(),
+                    chats_seq,
+                    chats_op_id: chats_op_id.to_string(),
+                    channel: channel.to_string(),
+                    policy: policy.clone(),
+                },
+            );
+            c.answers.truncate(ANSWERS_LRU);
+        });
+    }
+    Ok(policy)
+}
+
+impl AnswerEntry {
+    #[allow(clippy::too_many_arguments)]
+    fn matches(
+        &self,
+        generation: &str,
+        account: &str,
+        key: (i64, &str, i64, &str),
+        space_id: &str,
+        chats_seq: i64,
+        chats_op_id: &str,
+        channel: &str,
+    ) -> bool {
+        self.generation == generation
+            && self.account == account
+            && self.config_seq == key.0
+            && self.config_op_id == key.1
+            && self.presence_seq == key.2
+            && self.presence_op_id == key.3
+            && self.space_id == space_id
+            && self.chats_seq == chats_seq
+            && self.chats_op_id == chats_op_id
+            && self.channel == channel
+    }
+}
+
+/// The account's front boundaries at one presence revision: every applied front op's time and every
+/// `front_interval` edge. Ascending and deduplicated; a binary search then answers both "latest
+/// boundary at or before `at`" and "earliest boundary after it" without touching the database.
+fn front_boundaries(
+    conn: &Connection,
+    generation: &str,
+    account: &str,
+    presence_seq: i64,
+    presence_op_id: &str,
+) -> anyhow::Result<Rc<Vec<i64>>> {
+    let cached = CACHES.with(|c| {
+        c.borrow()
+            .fronts
+            .iter()
+            .find(|e| {
+                e.generation == generation
+                    && e.account == account
+                    && e.presence_seq == presence_seq
+                    && e.presence_op_id == presence_op_id
+            })
+            .map(|e| e.boundaries.clone())
+    });
+    if let Some(boundaries) = cached {
+        return Ok(boundaries);
+    }
+    let mut times: Vec<i64> = {
+        let mut st = conn.prepare_cached(FRONT_TIMES)?;
+        let rows = st.query_map(params![format!("account:{account}")], |r| r.get::<_, i64>(0))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    {
+        let mut st = conn.prepare_cached(LEGACY_EDGES)?;
+        let rows = st.query_map(params![account], |r| r.get::<_, i64>(0))?;
+        times.extend(rows.collect::<Result<Vec<i64>, _>>()?);
+    }
+    times.sort_unstable();
+    times.dedup();
+    let boundaries = Rc::new(times);
+    if filling() {
+        CACHES.with(|c| {
+            let mut c = c.borrow_mut();
+            c.fronts.retain(|e| {
+                !(e.generation == generation
+                    && e.account == account
+                    && e.presence_seq == presence_seq
+                    && e.presence_op_id == presence_op_id)
+            });
+            c.fronts.insert(
+                0,
+                FrontEntry {
+                    generation: generation.to_string(),
+                    account: account.to_string(),
+                    presence_seq,
+                    presence_op_id: presence_op_id.to_string(),
+                    boundaries: boundaries.clone(),
+                },
+            );
+            c.fronts.truncate(FRONTS_LRU);
+        });
+    }
+    Ok(boundaries)
+}
+
+/// `(latest boundary at or before `at`, earliest boundary after it)` in an ascending list;
+/// `[i64::MIN, i64::MAX)` when it has none.
+fn bounds_in(boundaries: &[i64], at: i64) -> (i64, i64) {
+    let above = boundaries.partition_point(|&t| t <= at);
+    let le = if above == 0 { i64::MIN } else { boundaries[above - 1] };
+    let gt = boundaries.get(above).copied().unwrap_or(i64::MAX);
+    (le, gt)
 }
 
 /// One space's chats, from the LRU when its revision matches, else from the database.
@@ -488,14 +683,14 @@ fn chats_for(
     Ok(chats)
 }
 
-/// The account's cache row: `(config_seq, config_op_id, presence_seq, presence_op_id)`, `(0, "",
-/// 0, "")` when it has none yet (ACCESS.md §4.3).
-fn identity_row(conn: &Connection, account: &str) -> anyhow::Result<(i64, String, i64, String)> {
+/// The account's cache row and the database's generation token, in one statement: together they are
+/// the key every read below matches. A missing row is `(0, "", 0, "")` (ACCESS.md §4.3).
+fn identity_row(conn: &Connection, account: &str) -> anyhow::Result<(String, i64, String, i64, String)> {
     Ok(conn
         .prepare_cached(IDENTITY_ROW)?
-        .query_row(params![account], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .query_row(params![account], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
         .optional()?
-        .unwrap_or_else(|| (0, String::new(), 0, String::new())))
+        .unwrap_or_else(|| (String::new(), 0, String::new(), 0, String::new())))
 }
 
 /// `(latest front boundary <= at, earliest front boundary > at)` for a configured account, in ONE
@@ -1091,10 +1286,12 @@ static CHANNELS: std::sync::LazyLock<String> = std::sync::LazyLock::new(crate::a
 /// [`CHANNELS`] for one space (`?2`): stage 4's `Chats` for the space the answered chain is in.
 static CHATS_IN_SPACE: std::sync::LazyLock<String> = std::sync::LazyLock::new(crate::ancestry::account_chats_in_space);
 
-/// The account's invalidation counters (`identity_cache`'s primary key); a missing row is
-/// `(0, '', 0, '')` (ACCESS.md §4.3).
-const IDENTITY_ROW: &str = "SELECT config_seq, config_op_id, presence_seq, presence_op_id
-        FROM identity_cache WHERE account_id = ?1";
+/// The account's invalidation counters and the database's generation token, one statement (the
+/// generation is a single `server_meta` row; the counters a primary-key lookup).
+const IDENTITY_ROW: &str = "SELECT m.value, coalesce(c.config_seq, 0), coalesce(c.config_op_id, ''),
+        coalesce(c.presence_seq, 0), coalesce(c.presence_op_id, '')
+        FROM server_meta m LEFT JOIN identity_cache c ON c.account_id = ?1
+        WHERE m.key = 'generation'";
 
 /// Whether a DM hop's stored list (`?2`, the JSON text when it is an array of strings) names any of
 /// `?1`'s members. Every `member` row counts, archived and deleted included, exactly as
@@ -1125,6 +1322,17 @@ const FRONT_BOUNDS: &str = "SELECT max(CASE WHEN coalesce(occurred_at, device_at
         FROM op WHERE scope = ?1 AND status = 'applied'
           AND kind IN ('front.define','front.layer','front.change','front.switch','front.add',
                        'front.remove','front.update','front.retract','front.unretract','front.amend')";
+
+/// Every applied front op's time for one account (`?1` is its scope): the boundaries
+/// [`front_boundaries`] memoizes, one list per presence revision.
+const FRONT_TIMES: &str = "SELECT coalesce(occurred_at, device_at) FROM op
+        WHERE scope = ?1 AND status = 'applied'
+          AND kind IN ('front.define','front.layer','front.change','front.switch','front.add',
+                       'front.remove','front.update','front.retract','front.unretract','front.amend')";
+
+/// A legacy account's `front_interval` edges: the other half of [`front_boundaries`]'s list (§1.7).
+const LEGACY_EDGES: &str = "SELECT start_at FROM front_interval WHERE account_id = ?1
+        UNION ALL SELECT end_at FROM front_interval WHERE account_id = ?1 AND end_at IS NOT NULL";
 
 /// The accounts in the identity cache's own rows are bumped by their own ops only, in the op's
 /// transaction (`after_project`): `config_seq` is the last op that changed a `Config` input, and
@@ -1164,6 +1372,8 @@ pub fn statements() -> Vec<(&'static str, String)> {
         ("legacy front", LEGACY_FRONT.to_string()),
         ("legacy front bounds", LEGACY_FRONT_BOUNDS.to_string()),
         ("front bounds", FRONT_BOUNDS.to_string()),
+        ("front times", FRONT_TIMES.to_string()),
+        ("legacy edges", LEGACY_EDGES.to_string()),
         ("bump config", BUMP_CONFIG.to_string()),
         ("bump presence", BUMP_PRESENCE.to_string()),
         ("bump chats by channel", BUMP_CHATS_BY_CHANNEL.to_string()),

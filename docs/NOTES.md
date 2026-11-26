@@ -3383,6 +3383,9 @@ Numbers (release, owner's PC under normal desktop load, ms per op, 3 runs each):
 shared case's margin is thin (0.48 in one run): anything added per recipient on that path needs a
 bench run.
 
+**CLOSED by ACCESS-0 (2026-11-27)** — see "ACCESS-0: the identity cache against the fan-out budget"
+below. The numbers in this section are kept as the before-picture.
+
 **The gap:** about 3.7–3.8 ms per recipient that pays a cold resolve on §13's world, times the
 number of such recipients of one message (the bench's 1.4–1.7 ms/op with exclusions at depth 32 is
 its tiny accounts). Who pays: DM recipients, and notified recipients with an exclusion on the
@@ -3392,6 +3395,56 @@ notified 1.30–1.85 → 0.26–0.32; exclusions on the chain, everyone notified
 (unchanged, the gap); DM 0.17–0.22 → 0.17–0.21 (tiny account). It closes with `identity_cache` (IDENTITY.md §3.3) or the
 ACCESS.md tables. Any deploy containing D3 waits on it until the measured worst case meets SPEC §9
 or the owner accepts the numbers (PROGRESS.md board).
+
+## ACCESS-0: the identity cache against the fan-out budget (2026-11-27)
+
+`identity_cache` (migration 0039) plus 4c closed I-D3d. `identity_load` keeps four bounded
+process LRUs, all keyed on the database's random `server_meta.generation` and the op-driven
+revisions, and all filled on the same transaction-safe key (`*_seq`, `*_op_id`; a rolled-back op can
+never answer the next one):
+
+- the resolved account at one `(config, presence)` revision with `[valid_from, valid_until)` bounds
+  (front boundaries against the timed rows), plus a warm path that re-resolves a front change from
+  the cached `Config` alone (1.4–1.5 ms in `identity_cost`);
+- one space's `Chats` at its `(chats_seq, chats_op_id)`;
+- an account's front boundaries at one presence revision (a binary search, not two `op` scans);
+- stage 4's answer per `(identity entry, chats revision, channel)`.
+
+Measured on §13's world (500 members, 400 chats, 32-deep chain) a warmed answer costs a few
+microseconds; the same answer before was 0.37 ms (0.37 → 0.10 with the walk, which a fan-out does
+once per op anyway).
+
+Release, this machine, 3 runs (ms/op, budget 0.5; `cargo test --release -p chorus-server --test perf
+fanout_identity_cache_gap -- --ignored --nocapture`):
+
+| Shape | tiny, d32 | tiny, flat | §13 recipient, d32 fan-out | §13 d32 ingest | cache hits/op |
+| --- | --- | --- | --- | --- | --- |
+| `Dm` (open, 4c) | 0.098–0.102 | 0.034–0.038 | 0.121–0.124 | 0.52–0.54 | 0 (4c answers it) |
+| `DmKept` (list = our member) | 0.045–0.057 | 0.045–0.060 | 0.335–0.348 | 0.77–0.83 | 1 |
+| `SharedExcludingHere` (8–9 ring) | 0.441–0.476 | 0.296–0.326 | 0.428–0.439 | 0.86–0.87 | 8 |
+| `SharedExcludingHereQuiet` (0 ring) | 0.274–0.283 | 0.176–0.283 | 0.275–0.284 | 0.72 | 0 (4a) |
+| `SharedExcluding` (off chain) | 0.423–0.471 | 0.283–0.315 | 0.410–0.417 | 0.83–0.85 | 0 (4b) |
+
+Before ACCESS-0 the tiny `SharedExcludingHere` was 1.62–1.67 / 0.41–0.44; it is now 0.44–0.48 /
+0.30–0.33, and 8–9 restricted recipients each answer from the cache with no cold load (asserted:
+`hits > 0` and `loads == 0` inside `ingest::accept`, 200 accepted ops per shape).
+
+Two things this bench is **not** measuring, so the next reader does not misread the table:
+
+- The §13 column titled "ingest" is the whole `ingest::accept` call (op rows, digests, projections,
+  the fan-out). In this 32-level chain it is 0.52–0.87 ms/op **with the caches warm and with no
+  identity data at all** (`identity_cache.rs`'s measurement: 0.60–0.72 ms/op for a world with a
+  1-member recipient), so it is reported, not gated. The gate is the fan-out, which is the number
+  every earlier table in this section measured.
+- SPEC §9's 0.5 ms/op is an amortised ingestion budget; the deepest-thread fan-out alone sits at
+  0.27 ms (no rings) and 0.44 ms (9 rings) at depth 32, which is most of the budget before any
+  identity work. `deep_thread_chain_32_budgets` measured 0.415–0.455 / 0.269–0.328 ms/op in the same
+  three runs.
+
+`identity_cost` (release, same runs): load 1.93 ms (56% of cold), cold resolve 3.44 ms, warm
+presence-only resolve 1.42 ms, 400 channel answers 7.37 ms (18 µs each), `may_speak` 18.8 µs.
+
+
 
 ## What D3 leaves for ACCESS.md (2026-11-23, D3 r10)
 
