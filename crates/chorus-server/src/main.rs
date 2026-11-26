@@ -411,7 +411,7 @@ fn main() -> anyhow::Result<()> {
                 for line in &verdict.lines {
                     println!("  {line}");
                 }
-                anyhow::ensure!(verdict.ok, "the restore did not verify; nothing was left behind");
+                anyhow::ensure!(verdict.ok, "the restore did not verify");
                 println!("restored to {}", into.display());
             }
         },
