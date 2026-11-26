@@ -32,8 +32,11 @@ import { inputs } from './boundary';
 import type { EnvelopeK, EnvelopeW } from './envelope';
 import { canonicalBytes } from './json';
 import { importSecret } from './keys';
+import type { SealKey } from './keys';
 import { fileOpen as fileOpenBytes, fileSeal as fileSealBytes } from './file';
 import type { FileSealed, FileSealInput, FileOpenInput } from './file';
+import { openOp as openOpPage } from './op';
+import type { SealCreatedOp } from './layout';
 import { SealError } from './errors';
 
 export { SealError, isSealCode, SEAL_CODES } from './errors';
@@ -176,6 +179,45 @@ export async function open(input: OpenInput): Promise<unknown> {
     const ad = i.own(unb64(i.text(o.ad)));
     const keys = await Promise.all(secrets.map(importSecret));
     return await openHandle({ envelope, keys, ad });
+  } finally {
+    i.clear();
+  }
+}
+
+/**
+ * `seal_op_open` for a vector: the op, the creating op and the key map as the vector carries them
+ * (JSON text). The page's `openOp` does the work; this adapter only turns each 32-byte secret into a
+ * handle, zeroing the decoded bytes in `finally`, and answers `bad_base64` / `bad_input` for a key
+ * the way `api::seal_op_open` does (a wrong length is `bad_input` there, not `bad_length`).
+ */
+export async function openOp(opJson: string, createdJson: string, keysJson: string): Promise<unknown> {
+  const i = inputs();
+  try {
+    const [opText, createdText, keysText] = [i.text(opJson), i.text(createdJson), i.text(keysJson)];
+    const parsed = (text: string): unknown => {
+      try {
+        return JSON.parse(text) as unknown;
+      } catch {
+        throw new SealError('bad_input');
+      }
+    };
+    const op = parsed(opText);
+    const created = (createdText === '' ? null : parsed(createdText)) as SealCreatedOp | null;
+    const entries = parsed(keysText);
+    if (entries === null || typeof entries !== 'object' || Array.isArray(entries)) throw new SealError('bad_input');
+    const map: Record<string, SealKey[]> = {};
+    for (const [rule, list] of Object.entries(entries as Record<string, unknown>)) {
+      if (!Array.isArray(list)) throw new SealError('bad_input');
+      const keys = list.map((item) => {
+        if (typeof item !== 'string') throw new SealError('bad_input');
+        return useDecoded(item, async (bytes) => {
+          if (bytes.length !== 32) throw new SealError('bad_input');
+          return await importSecret(bytes);
+        });
+      });
+      map[i.text(rule)] = await Promise.all(keys);
+    }
+    return await openOpPage({ op, created, keys: map });
   } finally {
     i.clear();
   }

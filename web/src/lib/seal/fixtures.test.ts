@@ -178,32 +178,19 @@ const table: Record<string, Entry> = {
       seal.sealOpFinish(JSON.parse(String(f.args[0])), JSON.parse(String(f.args[1])) as { path: string; envelope: unknown }[]),
   },
   seal_op_check: { impl: 'wasm', run: (f) => seal.sealOpCheck(JSON.parse(String(f.args[0]))) },
+  // §8.3's whole-op opener: core's keyless plan and finish, WebCrypto's cipher for each slot
+  seal_op_open: {
+    impl: 'webcrypto',
+    run: (f) => raw.openOp(f.args[0] as string, f.args[1] as string, f.args[2] as string),
+  },
 };
 
 /**
- * The vectors the web cannot run yet, by name (laneB F5, Astra 7), each counted as pending rather
- * than passed. `seal_op_open` (ENCRYPTION.md §8.3) opens every sealed value of a whole op: it must
- * resolve each sealed path to its value in the payload (an object key, an array element by its id,
- * or by its index: `classes::Segment`), build that value's associated data, open the envelope with
- * the cipher, and put the opened value back at the same path. wasm cannot run it: the build has no
- * cipher (D-173: `chorus-core`'s ciphers sit behind the `seal` feature, which `chorus-wasm` does
- * not enable, and the web's cipher is WebCrypto), and none of its keyless exports resolves or
- * refills a sealed path for a payload (`sealClassify` names the paths, `sealOpFinish` puts back only
- * envelopes). The page's own op opener is E1d: it needs a keyless core pair that hands WebCrypto
- * each path's envelope, rule and AD and puts the opened values back. Until then the Rust run and
- * Android (`SealConformanceTest`, through UniFFI) execute these eight; the gate below fails if a
- * ninth vector, or any other `fn`, has no web entry point, or if one of these gains one.
+ * Nothing is pending on the web: `seal_op_open` (ENCRYPTION.md §8.3) runs through the page's own
+ * opener (`./op`), which core's keyless `seal_op_open_plan`/`seal_op_open_finish` feed and WebCrypto
+ * opens. Every vector in `fixtures/crypto/` therefore executes here; the count below fails if one
+ * ever gains no implementation, so a silently skipped file is a failure too (laneB E1d).
  */
-const PENDING_ON_THE_WEB = new Set([
-  'ops_aliased_open.json',
-  'ops_open_attachment.json',
-  'ops_open_member.json',
-  'ops_open_member_state.json',
-  'ops_open_message.json',
-  'ops_open_message_edit.json',
-  'ops_open_post.json',
-  'ops_open_wrong_key.json',
-]);
 
 const swTable: Record<string, (fixture: Fixture) => Promise<unknown> | unknown> = {
   seal_ad: (f) => swFixtureApi.ad(obj(f) as unknown as Parameters<typeof swFixtureApi.ad>[0]),
@@ -396,11 +383,6 @@ const fnOf = new Map<string, string>(
 describe('fixtures/crypto through the web module', () => {
   for (const file of files) {
     const fixture = JSON.parse(readFileSync(dir + file, 'utf8')) as Fixture;
-    // pending is visible as pending, never counted as a pass (Astra 7)
-    if (PENDING_ON_THE_WEB.has(file)) {
-      it.skip(`${file}: pending on the web (no op opener until E1d): ${fixture.description}`, () => {});
-      continue;
-    }
     it(`${file}: ${fixture.description}`, async () => {
       const entry = table[fixture.fn];
       if (!entry) throw new Error(`no implementation for fn ${fixture.fn}`);
@@ -415,12 +397,10 @@ describe('fixtures/crypto through the web module', () => {
     });
   }
 
-  it('ran every vector the web supports, and pends exactly the named ones', () => {
-    // the files with no web entry point are exactly the pending list, and none of those has one
-    expect(files.filter((f) => !table[fnOf.get(f)!])).toEqual([...PENDING_ON_THE_WEB].sort());
-    expect([...PENDING_ON_THE_WEB].every((f) => fnOf.get(f) === 'seal_op_open')).toBe(true);
-    // and every other file ran through its implementation: run = supported
-    expect(counts.wasm + counts.webcrypto).toBe(files.length - PENDING_ON_THE_WEB.size);
+  it('ran every vector the web supports, and leaves none pending', () => {
+    // every file has an implementation, and every one ran: run = supported = all of them
+    expect(files.filter((f) => !table[fnOf.get(f)!])).toEqual([]);
+    expect(counts.wasm + counts.webcrypto).toBe(files.length);
   });
 });
 

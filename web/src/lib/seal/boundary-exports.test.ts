@@ -55,6 +55,7 @@ type Kind =
   | 'optJson'
   | 'record' // an options object
   | 'list'
+  | 'keyMap' // a rule → keys record for the op opener: bad_input for its shape, bad_key for a handle
   | 'held' // a SealKey: refused with bad_key
   | 'heldList'
   | 'swHeld' // a worker key tuple: bad_key
@@ -164,6 +165,15 @@ function table(kind: Kind): [string, (valid: unknown) => unknown, string?][] {
       return [undef, ['null', () => null], ['a getter-backed object', (v) => getterBacked(v)], ['an array', () => []]];
     case 'list':
       return [undef, ['an accessor element', () => getterElement()], ['a hole', () => holey()], ['an object', () => ({ 0: 'A', length: 1 })]];
+    case 'keyMap':
+      return [
+        undef,
+        ['null', () => null],
+        ['a getter-backed object', (v) => getterBacked(v)],
+        ['an array', () => []],
+        ['a plain entry', () => ({ space: 'a key' })],
+        ['a forged handle', () => ({ space: [{ kid: 'A'.repeat(22) }] }), 'bad_key'],
+      ];
     case 'held':
     case 'swHeld':
       return [undef, ['a copy of the tuple', (v) => ({ ...(v as object) })], ['a plain object', () => ({ kid: 'A'.repeat(22) })]];
@@ -276,6 +286,8 @@ const ad = (): Bytes => utf8('chorus-seal/1 boundary');
 
 let keyA: page.SealKey;
 let keyB: page.SealKey;
+/** The space key the `ops_open_*` vectors name (32 × 0x22). */
+let vectorKey: page.SealKey;
 let exchange: page.ExchangeKey;
 let signing: page.SigningKey;
 let ephemeral: page.ExchangeKey;
@@ -294,6 +306,7 @@ beforeAll(async () => {
   await loadCore(readFileSync(fileURLToPath(new URL('../core/pkg/chorus_wasm_bg.wasm', import.meta.url))));
   keyA = await page.importSecret(A.slice());
   keyB = await page.importSecret(B.slice());
+  vectorKey = await page.importSecret(new Uint8Array(32).fill(0x22));
   exchange = await page.generateExchangeKey();
   ephemeral = await page.generateExchangeKey();
   signing = await page.generateSigningKey();
@@ -399,6 +412,50 @@ spec(layout.sealBound, jsonArgs('classes_bound_attachment', ['json', 'text', 'op
 spec(layout.sealOpPlan, jsonArgs('ops_plan_member', ['json', 'optJson']));
 spec(layout.sealOpFinish, jsonArgs('ops_finish_member', ['json', 'json']));
 spec(layout.sealOpCheck, jsonArgs('ops_check_attachment', ['json']));
+
+// the whole-op opener (§8.3, laneB E1d): core's keyless plan and finish, and the page's cipher loop
+/** One message with a single sealed path (`text`), so a finish call has one slot. */
+const openOneOp = (): Record<string, unknown> => ({
+  account_id: 'acc',
+  entity_id: 'm1',
+  kind: 'message.send',
+  scope: 'space:s1',
+  payload: { channel_id: 'ch1', authors: ['m1'], text: structuredClone(kEnvelope), entities: null },
+});
+/** The `ops_open_message` op, which the vector's space key opens fully. */
+const openVector = (): unknown => JSON.parse(String(fx('ops_open_message')[0]));
+const openKeyMap = (): Record<string, page.SealKey[]> => ({ space: [vectorKey] });
+spec(layout.sealOpOpenPlan, jsonArgs('ops_plan_member', ['json', 'optJson']));
+spec(layout.sealOpOpenPlanJson, {
+  args: () => [String(fx('ops_open_message')[0]), ''],
+  slots: [
+    { path: [0], kind: 'text' },
+    { path: [1], kind: 'text' },
+  ],
+});
+spec(layout.sealOpOpenFinish, {
+  args: () => [openOneOp(), [{ path: 'text', value: 'hi' }]],
+  slots: [
+    { path: [0], kind: 'json' },
+    { path: [1], kind: 'json' },
+  ],
+});
+spec(layout.sealOpOpenFinishJson, {
+  args: () => [JSON.stringify(openOneOp()), JSON.stringify([{ path: 'text', value: 'hi' }])],
+  slots: [
+    { path: [0], kind: 'text' },
+    { path: [1], kind: 'text' },
+  ],
+});
+spec(page.openOp, {
+  args: () => [{ op: openVector(), keys: openKeyMap() }],
+  slots: [
+    { path: [0], kind: 'record' },
+    { path: [0, 'op'], kind: 'json' },
+    { path: [0, 'created'], kind: 'optJson' },
+    { path: [0, 'keys'], kind: 'keyMap' },
+  ],
+});
 spec(layout.sealRootFields, objSpec('root_fields'));
 spec(layout.sealLinkedStatement, objSpec('linked_statement'));
 spec(layout.sealSealSigInput, objSpec('seal_sig_input'));
@@ -623,6 +680,10 @@ spec(raw.open, {
     { path: [0, 'ad'], kind: 'text' },
   ],
 });
+spec(raw.openOp, {
+  args: () => fx('ops_open_message'),
+  slots: [0, 1, 2].map((i) => ({ path: [i], kind: 'text' as const })),
+});
 spec(raw.wrap, objSpec('wrap_card_to_family', ['context']));
 spec(raw.unwrap, objSpec('wrap_unwrap_ok', ['context']));
 // `ephemeral` is the vector's scalar form, carried so a vector object passes as is and never read
@@ -791,7 +852,7 @@ describe('every export of the seal modules reads its input through the boundary 
           .filter((v): v is Uint8Array => v instanceof Uint8Array);
         // object arguments behind recording proxies, the deepest first so a parent wraps its proxied child
         const objectSlots = entry.slots
-          .filter((s) => ['record', 'json', 'optJson', 'list', 'envelope', 'heldList', 'swHeldList'].includes(s.kind))
+          .filter((s) => ['record', 'json', 'optJson', 'list', 'envelope', 'keyMap', 'heldList', 'swHeldList'].includes(s.kind))
           .sort((a, b) => b.path.length - a.path.length);
         for (const slot of objectSlots) {
           const value = at(args, slot.path);

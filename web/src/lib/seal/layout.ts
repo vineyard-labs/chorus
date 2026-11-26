@@ -376,6 +376,69 @@ export async function sealOpCheck(op: unknown): Promise<{ ok: boolean; failures:
   return call(() => wasm.sealOpCheck(opJson), json<{ ok: boolean; failures: [string, string][] }>);
 }
 
+/** One sealed value to open (§8.3): where it lives, the key its rule names, and its envelope. */
+export interface SealOpOpenSlot {
+  path: string;
+  rule: string;
+  /** The audience field whose key opens it; `null` for every other rule. */
+  field: string | null;
+  coordinates: SealCoordinates;
+  bound: [string, BoundValue][];
+  /** The associated data to open the envelope with, base64url. */
+  ad: string;
+  /** The key ids the envelope names, base64url, in its own order: what the caller resolves. */
+  kids: string[];
+  /** The envelope as the payload carries it. */
+  envelope: unknown;
+}
+
+/** What to open in one op: the slots to open with WebCrypto, and the paths already refused. */
+export interface SealOpOpenPlan {
+  slots: SealOpOpenSlot[];
+  /** `[path, code]`; an empty path means the op itself could not be classified. */
+  failures: [string, string][];
+}
+
+/**
+ * `seal_op_open_plan` on JSON text: the half [`openOp`](./op) calls after it has read its caller's
+ * objects once. Not exported from `./index`: app code uses `openOp`.
+ */
+export async function sealOpOpenPlanJson(opJson: string, createdJson: string): Promise<SealOpOpenPlan> {
+  const i = inputs();
+  const [op, created] = [i.text(opJson), i.text(createdJson)];
+  return call(() => wasm.sealOpOpenPlan(op, created), json<SealOpOpenPlan>);
+}
+
+/**
+ * What to open in one op (§8.3), without a cipher. `created` is the creating op `{account_id,
+ * payload}` an edit requires; absent or `null` when the op binds its own values.
+ */
+export async function sealOpOpenPlan(op: unknown, created?: SealCreatedOp | null): Promise<SealOpOpenPlan> {
+  const opJson = opText(op);
+  const createdJson = createdText(created);
+  return sealOpOpenPlanJson(opJson, createdJson);
+}
+
+/**
+ * `seal_op_open_finish` on JSON text: `[{"path","value"}, …]`, exactly the plan's paths. The value
+ * must be one a sealed value may hold (§3.4): no `-0`, which an honest writer never seals.
+ */
+export async function sealOpOpenFinishJson(opJson: string, slotsJson: string): Promise<unknown> {
+  const i = inputs();
+  const [op, slots] = [i.text(opJson), i.text(slotsJson)];
+  return call(() => wasm.sealOpOpenFinish(op, slots), json<unknown>);
+}
+
+/** The op with each opened value put back at its path; the slots must be exactly the plan's. */
+export async function sealOpOpenFinish(
+  op: unknown,
+  slots: { path: string; value: unknown }[],
+): Promise<unknown> {
+  const opJson = opText(op);
+  const slotsJson = jsonText(slots);
+  return sealOpOpenFinishJson(opJson, slotsJson);
+}
+
 // ---- stage 1's statements (ENCRYPTION.md §4.1, §4.2, §4.8, §4.9) ----
 //
 // The ones that need no cipher, from the wasm export of `chorus_core::api`: the statements, the

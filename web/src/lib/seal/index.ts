@@ -48,6 +48,9 @@ export type { HkdfLabel } from './crypto';
 
 // The handle operations: seal, open, wrap, unwrap, ECIES and signatures.
 export { open, seal, sealMulti } from './envelope';
+// A whole op: one keyless plan, WebCrypto for each slot, one refill (§8.3, laneB E1d).
+export { openOp } from './op';
+export type { KeyResolver, OpenOpInput, OpenOpResult } from './op';
 // An envelope's JSON text, checked as core's own reader checks it (`seal_envelope_check`); the
 // parsed-value forms (`sealEnvelopeCheck`, `open`) cannot see a duplicate member, a number past a
 // double or nesting past serde's limit (laneB F7, Opus 1; docs/NOTES.md).
@@ -74,6 +77,8 @@ export {
   sealMacStatement,
   sealOpCheck,
   sealOpFinish,
+  sealOpOpenFinish,
+  sealOpOpenPlan,
   sealOpPlan,
   sealPad,
   sealPaddedLen,
@@ -98,6 +103,8 @@ export type {
   SealFilePlanChunk,
   SealCreatedOp,
   SealOpInput,
+  SealOpOpenPlan,
+  SealOpOpenSlot,
   SealOpSlot,
 } from './layout';
 
