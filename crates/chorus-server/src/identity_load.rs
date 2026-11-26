@@ -71,10 +71,11 @@ pub struct Loaded {
 /// empty member lists.
 ///
 /// Most chats are answered without a resolve ([`chat_policy_after`]): a shared space for an
-/// account without a `chat_exclude:` row on this chain. The rest (a DM, or an account with an
-/// exclusion row on the chain, even a cleared one) pay a cold load and resolve until
-/// `identity_cache` (§3.3) exists: 3.7–3.8 ms on §13's world (`tests/identity_cost.rs`, release),
-/// against SPEC §9's 0.5 ms for a whole ingested op. A fan-out pays it once per such recipient of a
+/// account without a `chat_exclude:` row on this chain, or a DM that lists none of its members.
+/// The rest (a DM with a D-098 list naming one of ours, or an account with an exclusion row on the
+/// chain, even a cleared one) pay a cold load and resolve until `identity_cache` (§3.3) exists:
+/// 3.7–3.8 ms on §13's world (`tests/identity_cost.rs`, release), against SPEC §9's 0.5 ms for a
+/// whole ingested op. A fan-out pays it once per such recipient of a
 /// message (outside a DM only for recipients it notifies; the worst case is that cost × those
 /// recipients); the delivery worker once per chat notification it delivers; a write once when it
 /// needs the speaker rule.
@@ -104,6 +105,13 @@ pub fn chat_policy(conn: &Connection, account: &str, at: i64, channel: &str) -> 
 /// - What is left is whether the chat could be read at all: a hop archived or deleted, the space
 ///   deleted or missing, or not in the account's `scope_access` (the loader would not load the
 ///   chat): closed. Anything else: open.
+///
+/// **4c (slice 0, ACCESS.md §4.3).** A DM (`space.kind = 'dm'` strictly; `NULL` is
+/// `SpaceKind::Internal`, never a DM) whose every hop is well formed and lists none of the account's
+/// members has no D-098 speaker limit to apply — the same line answers it exactly. A list naming any
+/// `member` row, archived or deleted included, keeps the limit (`Kept::Members`/`Speakers::Members`),
+/// a malformed one is indeterminate (closed), and an exclusion on the chain narrows the speakers
+/// (`Speakers::Except`), so none of them shortcuts.
 pub fn chat_policy_after(
     conn: &Connection,
     account: &str,
@@ -143,14 +151,52 @@ fn policy(
     let Some((kind, readable)) = space else { return Ok(CLOSED) };
     let shared = !matches!(kind.as_deref(), None | Some("internal" | "dm"));
     if shared && !excluded_on_chain(conn, account, hops)? {
-        let open = readable && !hops.iter().any(|h| h.channel.archived || h.channel.deleted);
-        return Ok(if open {
-            access::ChatPolicy { kept: access::Kept::Open, speakers: access::Speakers::Open }
-        } else {
-            CLOSED
-        });
+        return Ok(shortcut_answer(readable, hops));
+    }
+    // 4c (ACCESS.md §4.3, slice 0): a DM whose every hop lists none of our members has no D-098
+    // speaker limit to apply, and no exclusion on this chain, so the shared line above answers it
+    // exactly. `kind` must be `"dm"` strictly: NULL is `SpaceKind::Internal`, never a DM.
+    if kind.as_deref() == Some("dm")
+        && !excluded_on_chain(conn, account, hops)?
+        && dm_lists_none_of_ours(conn, account, hops)?
+    {
+        return Ok(shortcut_answer(readable, hops));
     }
     resolve_policy(conn, account, at, channel)
+}
+
+/// The answer 4b and 4c agree on: open when the space is readable and no hop is archived or
+/// deleted, closed otherwise.
+fn shortcut_answer(readable: bool, hops: &[crate::ancestry::ChainStep]) -> access::ChatPolicy {
+    let open = readable && !hops.iter().any(|h| h.channel.archived || h.channel.deleted);
+    if open { OPEN } else { CLOSED }
+}
+
+/// Whether every hop of a `Root` walk's `member_ids` is well formed and names none of `account`'s
+/// members. SQL `NULL` is the empty list (unlisted); JSON `"null"`, a non-array, or an array with a
+/// non-string in it is malformed and never shortcuts (UI11b: malformed membership is never an
+/// unrestricted list); a list naming any `member` row — archived or deleted included, matching
+/// `Config.members.contains_key` — keeps the D-098 speaker limit, so it never shortcuts.
+fn dm_lists_none_of_ours(
+    conn: &Connection,
+    account: &str,
+    hops: &[crate::ancestry::ChainStep],
+) -> anyhow::Result<bool> {
+    for hop in hops {
+        let Some(raw) = hop.channel.member_ids.as_deref() else { continue };
+        let Ok(Value::Array(items)) = serde_json::from_str::<Value>(raw) else { return Ok(false) };
+        if items.iter().any(|item| item.as_str().is_none()) {
+            return Ok(false);
+        }
+        if items.is_empty() {
+            continue;
+        }
+        let named: bool = conn.prepare_cached(MEMBER_NAMED)?.query_row(params![account, raw], |r| r.get(0))?;
+        if named {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Stage 4 through a cold load and resolve.
@@ -163,6 +209,10 @@ fn resolve_policy(conn: &Connection, account: &str, at: i64, channel: &str) -> a
 
 const CLOSED: access::ChatPolicy =
     access::ChatPolicy { kept: access::Kept::Closed, speakers: access::Speakers::Closed };
+
+/// The shortcut's open answer: nothing limits this chat's kept set or speakers.
+const OPEN: access::ChatPolicy =
+    access::ChatPolicy { kept: access::Kept::Open, speakers: access::Speakers::Open };
 
 // ─── invalidation: what an accepted op changes (ACCESS-0, D-448) ─────────────────────────────
 
@@ -585,6 +635,13 @@ const SPACE_FOR_POLICY: &str = "SELECT s.kind, s.deleted_at IS NULL
 /// statement is built once (it names the message-channel choke point) and cached.
 static CHANNELS: std::sync::LazyLock<String> = std::sync::LazyLock::new(crate::ancestry::account_chats);
 
+/// Whether a DM hop's stored list (`?2`, the JSON text when it is an array of strings) names any of
+/// `?1`'s members. Every `member` row counts, archived and deleted included, exactly as
+/// `Config.members` holds them (ACCESS.md §4.3 4c). `member_account` covers `account_id`; the list
+/// is a handful of ids.
+const MEMBER_NAMED: &str = "SELECT EXISTS(SELECT 1 FROM member m JOIN json_each(?2) j ON m.id = j.value
+        WHERE m.account_id = ?1)";
+
 /// `fi_account_end` / `fi_account_time` cover these rows.
 const LEGACY_FRONT: &str = "SELECT subject_type, subject_id, level, is_primary FROM front_interval
         WHERE account_id = ?1 AND start_at <= ?2 AND (end_at IS NULL OR end_at > ?2) ORDER BY position";
@@ -627,6 +684,7 @@ pub fn statements() -> Vec<(&'static str, String)> {
         ("prefs", PREFS.to_string()),
         ("excluded channels", EXCLUDED_CHANNELS.to_string()),
         ("space for policy", SPACE_FOR_POLICY.to_string()),
+        ("named members", MEMBER_NAMED.to_string()),
         ("channels", CHANNELS.clone()),
         ("legacy front", LEGACY_FRONT.to_string()),
         ("front later", FRONT_LATER.to_string()),
