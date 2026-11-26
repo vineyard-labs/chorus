@@ -23,8 +23,17 @@ const SERVER_SYNC: &str = "crates/chorus-server/src/app/sync.rs";
 const LOAD_TEST: &str = "crates/chorus-server/tests/load.rs";
 
 const FORBIDDEN_SYNC_IDENTS: &[&str] = &["names_entity", "payload_names"];
-const FORBIDDEN_SYNC_STRINGS: &[&str] =
-    &["parent_message_id", "reply_to", "forward_of_id", "attachments", "by_member_id"];
+const FORBIDDEN_SYNC_STRINGS: &[&str] = &[
+    "parent_message_id",
+    "reply_to",
+    "forward_of_id",
+    "attachments",
+    "by_member_id",
+    "space_id",
+    "member_ids",
+    "target_id",
+    "post_id",
+];
 
 fn line_of(chars: &[char], pos: usize) -> usize {
     chars[..pos.min(chars.len())].iter().filter(|c| **c == '\n').count() + 1
@@ -71,13 +80,33 @@ fn read_path_action_variant(code: &[char], mut i: usize) -> Option<(String, usiz
     }
 }
 
-fn has_call(code: &[char], excluded: &[(usize, usize)], fn_name: &str) -> bool {
+/// Whether the non-test code calls `module::fn_name(` — `sync::deps(` / `op::creates(` — rather
+/// than any same-named helper (D-443: one choke point, module-qualified).
+fn has_call(code: &[char], excluded: &[(usize, usize)], module: &str, fn_name: &str) -> bool {
     keyword_at(code, fn_name).into_iter().any(|pos| {
         if in_ranges(excluded, pos) {
             return false;
         }
         let after = skip_ws(code, pos + fn_name.len());
-        code.get(after) == Some(&'(')
+        if code.get(after) != Some(&'(') {
+            return false;
+        }
+        let mut i = pos;
+        while i > 0 && code[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        if i < 2 || !starts_with_at(code, i - 2, "::") {
+            return false;
+        }
+        let mut j = i - 2;
+        while j > 0 && code[j - 1].is_whitespace() {
+            j -= 1;
+        }
+        let end = j;
+        while j > 0 && is_ident(code[j - 1]) {
+            j -= 1;
+        }
+        code[j..end].iter().collect::<String>() == module
     })
 }
 
@@ -189,19 +218,19 @@ fn scan_source(rel: &str, full: &str) -> Vec<String> {
                 ));
             }
         }
-        if !has_call(&lexed.code, &excluded, "deps") {
+        if !has_call(&lexed.code, &excluded, "sync", "deps") {
             violations.push(format!("{rel_norm}: non-test code must call `chorus_core::sync::deps`"));
         }
-        if !has_call(&lexed.code, &excluded, "creates") {
+        if !has_call(&lexed.code, &excluded, "op", "creates") {
             violations.push(format!("{rel_norm}: non-test code must call `chorus_core::op::creates`"));
         }
     }
 
     if rel_norm == LOAD_TEST {
-        if !has_call(&lexed.code, &excluded, "deps") {
+        if !has_call(&lexed.code, &excluded, "sync", "deps") {
             violations.push(format!("{rel_norm}: `Lite::parent_state` must call `chorus_core::sync::deps`"));
         }
-        if !has_call(&lexed.code, &excluded, "creates") {
+        if !has_call(&lexed.code, &excluded, "op", "creates") {
             violations.push(format!("{rel_norm}: `Lite::parent_state` must call `chorus_core::op::creates`"));
         }
     }
@@ -268,42 +297,58 @@ fn guard_catches_planted_violations_and_ignores_tests_and_comments() {
         ),
         (
             SERVER_SYNC,
-            "fn f(o: &Op) -> bool { creates(o) && !deps(o).is_empty() && names_entity(o, \"x\") }\nfn names_entity(_o: &Op, _id: &str) -> bool { false }",
+            "fn f(o: &Op) -> bool { chorus_core::op::creates(o) && !chorus_core::sync::deps(o).is_empty() && names_entity(o, \"x\") }\nfn names_entity(_o: &Op, _id: &str) -> bool { false }",
             "names_entity",
         ),
         (
             SERVER_SYNC,
-            "fn f(o: &Op) -> bool { creates(o) && !deps(o).is_empty() && payload_names(&o.payload, \"x\") }",
+            "fn f(o: &Op) -> bool { chorus_core::op::creates(o) && !chorus_core::sync::deps(o).is_empty() && payload_names(&o.payload, \"x\") }",
             "payload_names",
         ),
         (
             SERVER_SYNC,
-            "fn f(o: &Op) -> bool { creates(o) && !deps(o).is_empty() && o.payload.get(\"parent_message_id\").is_some() }",
+            "fn f(o: &Op) -> bool { chorus_core::op::creates(o) && !chorus_core::sync::deps(o).is_empty() && o.payload.get(\"parent_message_id\").is_some() }",
             "parent_message_id",
         ),
         (
             SERVER_SYNC,
-            "fn f(o: &Op) -> bool { creates(o) && !deps(o).is_empty() && o.payload.get(\"reply_to\").is_some() }",
+            "fn f(o: &Op) -> bool { chorus_core::op::creates(o) && !chorus_core::sync::deps(o).is_empty() && o.payload.get(\"reply_to\").is_some() }",
             "reply_to",
         ),
         (
             SERVER_SYNC,
-            "fn f(o: &Op) -> bool { creates(o) && !deps(o).is_empty() && o.payload.get(\"forward_of_id\").is_some() }",
+            "fn f(o: &Op) -> bool { chorus_core::op::creates(o) && !chorus_core::sync::deps(o).is_empty() && o.payload.get(\"forward_of_id\").is_some() }",
             "forward_of_id",
         ),
         (
             SERVER_SYNC,
-            "fn f(o: &Op) -> bool { creates(o) && !deps(o).is_empty() && o.payload.get(\"attachments\").is_some() }",
+            "fn f(o: &Op) -> bool { chorus_core::op::creates(o) && !chorus_core::sync::deps(o).is_empty() && o.payload.get(\"attachments\").is_some() }",
             "attachments",
         ),
         (
             SERVER_SYNC,
-            "fn f(o: &Op) -> bool { creates(o) && !deps(o).is_empty() && o.payload.get(\"by_member_id\").is_some() }",
+            "fn f(o: &Op) -> bool { chorus_core::op::creates(o) && !chorus_core::sync::deps(o).is_empty() && o.payload.get(\"by_member_id\").is_some() }",
             "by_member_id",
         ),
         (SERVER_SYNC, "fn f(o: &Op) -> bool { creates(o) }", "chorus_core::sync::deps"),
         (SERVER_SYNC, "fn f(o: &Op) -> bool { !deps(o).is_empty() }", "chorus_core::op::creates"),
         (LOAD_TEST, "fn f(o: &Op) -> bool { !deps(o).is_empty() }", "chorus_core::op::creates"),
+        // A same-named helper in another module is not the choke point: the check is qualified.
+        (
+            SERVER_SYNC,
+            "fn f(o: &Op) -> bool { other::deps(o).is_empty() && chorus_core::op::creates(o) }",
+            "chorus_core::sync::deps",
+        ),
+        (
+            SERVER_SYNC,
+            "fn f(o: &Op) -> bool { chorus_core::sync::deps(o).is_empty() && other::creates(o) }",
+            "chorus_core::op::creates",
+        ),
+        (
+            SERVER_SYNC,
+            "fn f(o: &Op) -> bool { chorus_core::op::creates(o) && !chorus_core::sync::deps(o).is_empty() && o.payload.get(\"post_id\").is_some() }",
+            "post_id",
+        ),
     ] {
         let found = scan_source(rel, snippet);
         assert!(
@@ -332,7 +377,7 @@ fn guard_catches_planted_violations_and_ignores_tests_and_comments() {
         scan_source(
             SERVER_SYNC,
             "// names_entity payload_names \"parent_message_id\" Action::Create | Action::Append\n\
-             fn real(o: &Op) -> bool { creates(o) && !deps(o).is_empty() }\n\
+             fn real(o: &Op) -> bool { chorus_core::op::creates(o) && !chorus_core::sync::deps(o).is_empty() }\n\
              #[cfg(test)]\nmod tests {\n\
                  fn t() { let _ = (\"reply_to\", \"attachments\", \"by_member_id\", \"forward_of_id\", names_entity); }\n\
              }\n",

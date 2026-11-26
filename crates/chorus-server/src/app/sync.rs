@@ -1418,8 +1418,9 @@ fn push(
     fan_out(s, &conn, &fresh, Some(&sess.device_id))
 }
 
-/// Whether `o` names the entity `id`: its own entity id, the member it speaks as, or any string in
-/// its payload (the client's own rule for a dependent op, SYNC §6.5).
+/// The `(table, entity)` a creating op would make, for holding later dependents in the same batch
+/// (ACCESS §3.1, SYNC §6.5): `op::creates` plus a non-empty `op.entity()`. `None` for non-creating
+/// ops (a hold on an existing entity never blocks other ops) and for creating ops without an id.
 fn held_entity(o: &Op) -> Option<(&'static str, String)> {
     if !chorus_core::op::creates(o) {
         return None;

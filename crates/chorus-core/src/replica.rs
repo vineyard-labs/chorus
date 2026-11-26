@@ -190,7 +190,7 @@ impl Replica {
             self.store.local_order = m.local_order;
             self.store.rejected = m.rejected;
             self.store.restoring = m.restoring;
-            self.store.dismissed_parents = m.dismissed_parents;
+            self.store.dismissed_parents.extend(m.dismissed_parents);
             for id in mine {
                 if !self.store.local_order.contains(&id) {
                     self.store.local_order.push(id);
@@ -896,6 +896,23 @@ mod tests {
         let on_server: Vec<&String> = server.log.iter().map(|o| &o.id).collect();
         assert_eq!(on_server.iter().filter(|id| **id == &o.id).count(), 1, "once");
         assert_eq!(on_server.iter().filter(|id| **id == &p.id).count(), 1, "the closed tab's op too");
+    }
+
+    #[test]
+    fn reload_meta_unions_dismissed_parents_with_the_tabs_own() {
+        let mut tab = Replica::new("dev", 1);
+        tab.store.dismissed_parents.insert(("channel".into(), "dismissed-locally".into()));
+        let mut persisted = crate::sync::MemStore::default();
+        persisted.dismissed_parents.insert(("message".into(), "dismissed-elsewhere".into()));
+        tab.reload_meta(Some(persisted), None, 1000);
+        assert_eq!(
+            tab.store.dismissed_parents,
+            std::collections::BTreeSet::from([
+                ("channel".to_string(), "dismissed-locally".to_string()),
+                ("message".to_string(), "dismissed-elsewhere".to_string()),
+            ]),
+            "a local dismissal must survive reloading the last syncing tab's metadata"
+        );
     }
 
     #[test]

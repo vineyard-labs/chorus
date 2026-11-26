@@ -393,9 +393,15 @@ impl Dep {
 /// Projection table of `op.entity()` when that entity id names a row in a table (including
 /// element-set / special kinds whose `op.entity()` identifies their parent row rather than
 /// `spec.table`).
+///
+/// Payload-keyed kinds return `None`: their `entity_id` is not the row they act on
+/// (`op::message_subject` / their payload keys are), so a phantom `(table, entity_id)` dependency
+/// would poison `parent_state` and `pump` (Neon r2 #2).
 fn entity_table(op: &Op) -> Option<&'static str> {
     let spec = op::spec(&op.kind)?;
     Some(match op.kind.as_str() {
+        "reaction.add" | "reaction.remove" | "post.react" | "post.unreact" | "read.mark" | "read.set"
+        | "field.set_value" | "highlight.add" | "highlight.remove" | "highlight.reorder" | "pref.set" => return None,
         "group.add_member" | "group.remove_member" => "member_group",
         "space.join"
         | "space.leave"
@@ -405,11 +411,8 @@ fn entity_table(op: &Op) -> Option<&'static str> {
         | "space.set_sharing" => "space",
         "channel.set_permission" => "channel",
         "handover.ack" | "checklist.set" | "message.poll_close" | "message.poll_tally" => "message",
-        "post.poll_close" | "post.poll_tally" | "post.react" | "post.unreact" => "post",
+        "post.poll_close" | "post.poll_tally" => "post",
         "poll.vote" | "poll.nudge" => "poll",
-        "reaction.add" | "reaction.remove" => {
-            if op.payload.get("target_type").and_then(|v| v.as_str()) == Some("post") { "post" } else { "message" }
-        }
         "list.add" | "list.remove" => "member_list",
         "bucket.assign" | "bucket.unassign" => "bucket",
         _ => spec.table,
@@ -420,11 +423,13 @@ fn entity_table(op: &Op) -> Option<&'static str> {
 ///
 /// The one answer to "what does this op name" (ACCESS §3.1, D-443): the union of non-creating
 /// `op.entity()`, [`op::message_subject`], payload references (`parent_message_id`, `reply_to`,
-/// `forward_of_id`, `channel_id`, `attachments`), `channel.create.space_id`, own-account member
-/// targets on `poll.vote`/`handover.ack`/`checklist.set`/`poll.nudge`/`group.add_member`, and
-/// post-reaction targets (`reaction.add`/`reaction.remove` with `target_type == "post"`,
-/// `post.react`/`post.unreact`). Creating ops ([`op::creates`]) omit the `(table, entity)` they
-/// make so a creating op's own new id never reads [`ParentState::Unknown`]. Never names `op` itself.
+/// `forward_of_id`, `channel_id`, `attachments`, `post.create`'s `repost_of`/`quote.post_id`),
+/// own-account member targets on `poll.vote`/`handover.ack`/`checklist.set`/`poll.nudge`/
+/// `group.add_member` and the reacting `member_id` on post reactions (`reaction.add`/
+/// `reaction.remove` with `target_type == "post"`, `post.react`/`post.unreact`), and a
+/// `relationship.set`'s member target. Creating ops ([`op::creates`]) omit the `(table, entity)`
+/// they make so a creating op's own new id never reads [`ParentState::Unknown`]. Never names `op`
+/// itself.
 pub fn deps(op: &Op) -> BTreeSet<Dep> {
     let creating = op::creates(op);
     let own = op.entity().filter(|id| !id.is_empty());
@@ -467,12 +472,23 @@ pub fn deps(op: &Op) -> BTreeSet<Dep> {
             add(&mut out, "member", p_str("by_member_id"));
         }
         "reaction.add" | "reaction.remove" if p_str("target_type") == Some("post") => {
-            add(&mut out, "post", p_str("target_id"));
-            add(&mut out, "post", p_str("post_id"));
+            add(&mut out, "post", p_str("target_id").or_else(|| p_str("post_id")).or(own));
+            add(&mut out, "member", p_str("member_id"));
         }
         "post.react" | "post.unreact" => {
-            add(&mut out, "post", p_str("target_id"));
-            add(&mut out, "post", p_str("post_id"));
+            add(&mut out, "post", p_str("target_id").or_else(|| p_str("post_id")).or(own));
+            add(&mut out, "member", p_str("member_id"));
+        }
+        "relationship.set" if p_str("to_kind") == Some("member") => {
+            add(&mut out, "member", p_str("to_id"));
+        }
+        "post.create" => {
+            add(&mut out, "post", p_str("repost_of"));
+            add(
+                &mut out,
+                "post",
+                op.payload.get("quote").and_then(|q| q.get("post_id")).and_then(serde_json::Value::as_str),
+            );
         }
         _ => {}
     }
@@ -2895,13 +2911,45 @@ mod tests {
             store.add_local(o.clone());
             assert_eq!(store.parent_state(&o.id), ParentState::Pending, "post reaction dep: {}", o.kind);
         }
+        // 5. `relationship.set(to_kind: "member")` tracks the member it names (Neon r2 #1).
+        let rel_member = local_op(
+            25,
+            "relationship.set",
+            &acct_scope,
+            Some(&crate::id::new_id(443, [25; 10])),
+            serde_json::json!({
+                "from_member_id": mem2,
+                "to_kind": "member",
+                "to_id": mem1,
+                "type_id": crate::id::new_id(444, [26; 10]),
+            }),
+        );
+        store.add_local(rel_member.clone());
+        assert_eq!(store.parent_state(&rel_member.id), ParentState::Pending, "relationship target member dep");
 
-        // Confirm space, attachment, post, mem1, leaving mem2 pending -> nudge_by stays Pending, others become Confirmed.
-        for (seq, mut o) in [op_space, op_post, op_att, op_mem1].into_iter().enumerate() {
+        // Confirm space, attachment and post but leave mem1 pending: post reactions name mem1 on the
+        // server (`visibility::related_write_allowed`), so they are still Pending, not Confirmed.
+        for (seq, mut o) in [op_space, op_post, op_att].into_iter().enumerate() {
             o.seq = Some(seq as i64 + 10);
             store.put_remote(o);
         }
         assert_eq!(store.parent_state(&ch_in_pending_space.id), ParentState::Confirmed);
+        assert_eq!(
+            store.parent_state(&react_post_add.id),
+            ParentState::Pending,
+            "post reaction must wait for its held member, not only its post"
+        );
+        assert_eq!(store.parent_state(&post_react.id), ParentState::Pending, "post.react must wait for its member");
+        assert_eq!(
+            store.parent_state(&post_unreact_post_id.id),
+            ParentState::Pending,
+            "post.unreact must wait for its member"
+        );
+        assert_eq!(store.parent_state(&rel_member.id), ParentState::Pending, "relationship still waits for mem1");
+
+        let mut op_mem1 = op_mem1;
+        op_mem1.seq = Some(13);
+        store.put_remote(op_mem1);
         for o in [
             &send_att,
             &fwd_att,
@@ -2946,6 +2994,141 @@ mod tests {
         );
         store.add_local(vote_post.clone());
         assert_eq!(store.parent_state(&vote_post.id), ParentState::Confirmed);
+
+        // 6. `pump` keeps a post reaction and a member relationship home while `member.create(mem1)`
+        //    is held by the server, and sends both once it is confirmed (Neon r2 #1).
+        {
+            let mut pump_store = MemStore::default();
+            let mut engine = live_engine(&mut pump_store);
+            let held_member =
+                local_op(26, "member.create", &acct_scope, Some(&mem1), serde_json::json!({"name": "One"}));
+            pump_store.add_local(held_member.clone());
+            let home_react = local_op(
+                27,
+                "post.react",
+                &acct_scope,
+                Some(&post_id),
+                serde_json::json!({"target_type": "post", "target_id": post_id, "emoji": "💜", "member_id": mem1}),
+            );
+            let home_rel = local_op(
+                28,
+                "relationship.set",
+                &acct_scope,
+                Some(&crate::id::new_id(445, [27; 10])),
+                serde_json::json!({
+                    "from_member_id": mem2,
+                    "to_kind": "member",
+                    "to_id": mem1,
+                    "type_id": crate::id::new_id(446, [28; 10]),
+                }),
+            );
+            pump_store.add_local(home_react.clone());
+            pump_store.add_local(home_rel.clone());
+            engine.held.insert(held_member.id.clone(), i64::MAX);
+            assert!(
+                engine.pump(&pump_store).is_empty(),
+                "post.react and relationship.set must stay home while member.create(mem1) is held"
+            );
+
+            let mut landed = held_member.clone();
+            landed.seq = Some(100);
+            pump_store.put_remote(landed);
+            let (_, ids) = batch_of(&engine.pump(&pump_store)).expect("both go out once mem1 confirms");
+            assert_eq!(ids, vec![home_react.id.clone(), home_rel.id.clone()]);
+            assert!(pump_store.rejected.is_empty());
+        }
+    }
+
+    /// Neon r2 #2: a `reaction.add` / `read.mark` whose `entity_id` is an unrelated fresh id follows
+    /// its payload subject (`op::message_subject`), never that entity id, so `parent_state` agrees
+    /// with the server about which message it touches.
+    #[test]
+    fn reaction_and_read_deps_follow_payload_subject_not_unrelated_entity_id() {
+        let mut store = MemStore::default();
+        let space_scope = "space:0192f8c2-0000-7000-8000-000000000001";
+        let ch = crate::id::new_id(700, [1; 10]);
+        let m1 = crate::id::new_id(701, [2; 10]);
+        let mut op_ch = local_op(700, "channel.create", space_scope, Some(&ch), serde_json::json!({"kind": "text"}));
+        op_ch.seq = Some(1);
+        store.put_remote(op_ch);
+        let mut op_m1 =
+            local_op(701, "message.send", space_scope, Some(&m1), serde_json::json!({"channel_id": ch, "text": "hi"}));
+        op_m1.seq = Some(2);
+        store.put_remote(op_m1);
+
+        let unrelated = crate::id::new_id(702, [3; 10]);
+        let r1 = local_op(
+            702,
+            "reaction.add",
+            space_scope,
+            Some(&unrelated),
+            serde_json::json!({"target_type": "message", "target_id": m1, "emoji": "👍"}),
+        );
+        store.add_local(r1.clone());
+        let rm1 = local_op(
+            703,
+            "read.mark",
+            space_scope,
+            Some(&unrelated),
+            serde_json::json!({"channel_id": ch, "message_id": m1}),
+        );
+        store.add_local(rm1.clone());
+
+        assert_eq!(
+            store.parent_state(&r1.id),
+            ParentState::Confirmed,
+            "reaction.add follows payload.target_id, not an unrelated entity_id"
+        );
+        assert_eq!(
+            store.parent_state(&rm1.id),
+            ParentState::Confirmed,
+            "read.mark follows payload.message_id, not an unrelated entity_id"
+        );
+    }
+
+    /// Neon r2 #3: a repost or quote `post.create` names the post it references, so it stays home
+    /// while that `post.create` is held and only goes out once it confirms.
+    #[test]
+    fn post_create_repost_and_quote_wait_for_their_referenced_post() {
+        let mut store = MemStore::default();
+        let mut engine = live_engine(&mut store);
+        let acct_scope = "account:0192f8c2-0000-7000-8000-000000000002";
+        let p1 = local_op(
+            710,
+            "post.create",
+            acct_scope,
+            Some(&crate::id::new_id(710, [4; 10])),
+            serde_json::json!({"text": "original"}),
+        );
+        store.add_local(p1.clone());
+        let repost = local_op(
+            711,
+            "post.create",
+            acct_scope,
+            Some(&crate::id::new_id(711, [5; 10])),
+            serde_json::json!({"text": "", "repost_of": p1.entity().unwrap()}),
+        );
+        store.add_local(repost.clone());
+        let quote = local_op(
+            712,
+            "post.create",
+            acct_scope,
+            Some(&crate::id::new_id(712, [6; 10])),
+            serde_json::json!({"text": "look", "quote": {"post_id": p1.entity().unwrap()}}),
+        );
+        store.add_local(quote.clone());
+
+        assert_eq!(store.parent_state(&repost.id), ParentState::Pending, "repost waits for the post it reposts");
+        assert_eq!(store.parent_state(&quote.id), ParentState::Pending, "quote waits for the post it quotes");
+
+        engine.held.insert(p1.id.clone(), i64::MAX);
+        assert!(engine.pump(&store).is_empty(), "repost and quote stay home while their post.create is held");
+
+        let mut landed = p1.clone();
+        landed.seq = Some(100);
+        store.put_remote(landed);
+        let (_, ids) = batch_of(&engine.pump(&store)).expect("repost and quote go out once p1 confirms");
+        assert_eq!(ids, vec![repost.id.clone(), quote.id.clone()]);
     }
 
     #[test]
