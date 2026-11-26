@@ -164,6 +164,16 @@ fn accept_op(
     if let Some(why) = crate::fronts::write_denied(conn, &author, &o)? {
         return Ok((AckResult::err(o.id, "forbidden", why, false), None));
     }
+    // Poll totals are derived by the server from account-private votes (D-086); a device that
+    // pushed one could publish made-up totals. Refused before any target check so a tally can
+    // never probe a message's existence, visibility or erasure (round 6 finding 2). A restore may
+    // carry the server's own original tally op back with it.
+    if matches!(o.kind.as_str(), "message.poll_tally" | "post.poll_tally")
+        && s.device_id != SERVER_DEVICE
+        && !(preserved && o.device_id.as_deref() == Some(SERVER_DEVICE))
+    {
+        return Ok((AckResult::err(o.id, "forbidden", "poll totals are computed by the server".into(), false), None));
+    }
     if !crate::visibility::related_write_allowed(conn, &author, &o)? {
         return Ok((AckResult::err(o.id, "forbidden", "message is private to another account".into(), false), None));
     }
@@ -246,9 +256,6 @@ fn accept_op(
     }
     // Poll totals are derived by the server from account-private votes (D-086); a device that
     // pushed one could publish made-up totals.
-    if matches!(o.kind.as_str(), "message.poll_tally" | "post.poll_tally") && s.device_id != SERVER_DEVICE {
-        return Ok((AckResult::err(o.id, "forbidden", "poll totals are computed by the server".into(), false), None));
-    }
     if !preserved && o.kind.ends_with(".restore") {
         let related = oplog::for_entity(conn, o.entity().unwrap_or_default())?;
         if !restore::allowed(&o.kind, &o.scope, o.entity().unwrap_or_default(), &author, related.iter()) {

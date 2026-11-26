@@ -374,6 +374,14 @@ pub fn related_write_allowed(conn: &Connection, author: &str, o: &Op) -> anyhow:
         {
             return Ok(false);
         }
+        // the message this op (re)sends: an unknown id is a fresh send (left to the channel and
+        // message rules), while another account's live or erased message fails here the same way
+        // (round 6 finding 2) so a repeat send never learns that a private aside was purged.
+        if let Some(mid) = o.entity()
+            && !message_accessible(conn, author, mid)?
+        {
+            return Ok(false);
+        }
         for key in ["reply_to", "forward_of_id"] {
             if let Some(mid) = o.payload.get(key).and_then(Value::as_str)
                 && !message_accessible(conn, author, mid)?
@@ -399,6 +407,61 @@ pub fn related_write_allowed(conn: &Connection, author: &str, o: &Op) -> anyhow:
         }
     }
     Ok(true)
+}
+
+/// May a `poll.*` op on `id` be told its target was erased (D-443, round 6 finding 3)? Only for an
+/// erased message the author could read (its tombstone's space is one the author has access to,
+/// and for another account's message the author can still read it and view its channel or owns the
+/// space) or the author's own erased `post.create`. Everything else - a live non-poll message or
+/// post, a foreign space, a hidden channel, a private aside, a legacy bare tombstone, another
+/// account's post - fails closed, so `poll.*` can never probe an id's existence or erasure.
+pub fn poll_target_erased_for(conn: &Connection, author: &str, id: &str) -> anyhow::Result<bool> {
+    if message_erased(conn, id)? {
+        let Some((scope, sender)) = conn
+            .prepare_cached(&format!(
+                "SELECT t.scope, t.account_id FROM op t
+                  WHERE t.entity_id = ?1 AND t.kind IN ('message.send', 'message.forward')
+                    AND NOT EXISTS (SELECT 1 FROM message m WHERE m.id = ?1)
+                    AND {}
+                  ORDER BY t.hlc LIMIT 1",
+                crate::data_locations::is_purged_sql("t")
+            ))?
+            .query_row([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))
+            .optional()?
+        else {
+            return Ok(false);
+        };
+        let member: bool = conn
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM scope_access WHERE account_id = ?1 AND scope = ?2)")?
+            .query_row(params![author, scope], |r| r.get(0))?;
+        if !member {
+            return Ok(false);
+        }
+        if sender.as_deref() == Some(author) {
+            return Ok(true);
+        }
+        if !message_accessible(conn, author, id)? {
+            return Ok(false);
+        }
+        let channel: Option<String> =
+            conn.prepare_cached(&format!("SELECT {}", message_channel_sql("?1")))?.query_row([id], |r| r.get(0))?;
+        let Some(channel) = channel.filter(|c| !c.is_empty()) else { return Ok(false) };
+        let owned: bool = conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM channel c JOIN space s ON s.id = c.space_id
+                  WHERE c.id = ?1 AND s.owner_account_id = ?2)",
+            )?
+            .query_row(params![channel, author], |r| r.get(0))?;
+        return Ok(owned || crate::perms::can(conn, author, &channel, "view")?);
+    }
+    Ok(conn
+        .prepare_cached(&format!(
+            "SELECT NOT EXISTS (SELECT 1 FROM post WHERE id = ?1)
+               AND EXISTS (SELECT 1 FROM op WHERE entity_id = ?1 AND kind = 'post.create'
+                             AND account_id = ?2 AND {})",
+            crate::data_locations::is_purged_sql("op")
+        ))?
+        .query_row(params![id, author], |r| r.get(0))?)
 }
 
 /// What the sync rule needs to know about the things an op points at, for one account.

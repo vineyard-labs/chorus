@@ -243,22 +243,6 @@ fn message_channel(conn: &Connection, message: &str) -> rusqlite::Result<Option<
     conn.prepare_cached(&sql)?.query_row([message], |r| Ok((r.get::<_, String>(0)?, r.get(1)?))).optional()
 }
 
-/// Whether the op log has ever recorded an op for `entity_id` (including purged tombstones
-/// rewritten to `{"purged":true}` by `purge::run`), so a missing projection row is known erased
-/// rather than late-arriving (Opus 3 / Hydrogen 4).
-/// THE "was this target erased?" answer for a dependent op whose target is not projected (D-443,
-/// D3 r9): the log holds the op that CREATED it (`message.send` / `message.forward` / `post.create`;
-/// purge rewrites a payload but keeps the kind), so it existed and is gone, and waiting cannot
-/// help. Any other op on the id (an early `message.pin` or `message.delete` that reached the server
-/// before a held send) does not count: the target may still arrive. `polls` asks it too.
-pub(crate) fn target_erased(conn: &Connection, entity_id: &str) -> rusqlite::Result<bool> {
-    conn.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM op WHERE entity_id = ?1
-           AND kind IN ('message.send', 'message.forward', 'post.create'))",
-    )?
-    .query_row([entity_id], |r| r.get(0))
-}
-
 fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
@@ -321,18 +305,15 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     // whether a message exists, was purged, or whether the channel is closed.
     let view_channel = match chat_target(conn, o)? {
         Some(ch) => Some(ch),
-        None if matches!(
-            o.kind.as_str(),
-            "message.pin" | "message.unpin" | "message.delete" | "message.restore" | "message.poll_close"
-        ) =>
-        {
-            message_target(o)
-                .map(|m| message_channel(conn, m))
-                .transpose()?
-                .flatten()
-                .map(|(c, _)| c)
-                .filter(|c| !c.is_empty())
-        }
+        // every `message.*` op is judged against its message's channel before anything about the
+        // message itself (D3 r7 Group E; round 6 finding 2): a hidden channel never reveals whether
+        // the message exists, was purged, or is another account's private aside.
+        None if o.kind.starts_with("message.") => message_target(o)
+            .map(|m| message_channel(conn, m))
+            .transpose()?
+            .flatten()
+            .map(|(c, _)| c)
+            .filter(|c| !c.is_empty()),
         None => None,
     };
     if owner != author
@@ -400,7 +381,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
             }
             Some(_) => {}
             None => {
-                if target_erased(conn, id)? {
+                if crate::visibility::message_erased(conn, id)? {
                     return Ok(Some(WriteDenial::forbidden("that message was erased")));
                 }
                 let is_space_member = owner == author || role(conn, author, space)?.is_some();

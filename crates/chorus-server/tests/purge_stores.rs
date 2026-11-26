@@ -1566,22 +1566,16 @@ fn an_op_purge_of_a_member_clears_kept_dm_titles_and_poll_nudges_on_another_acco
     purge::run(&w.cfg, &mut w.c, &purge::Target::Op(kai.id), "test").unwrap();
 
     for marker in ["zqxr6keptdm", "zqxr6nudge"] {
-        assert!(
-            rows_with(&w.c, marker).is_empty(),
-            "{marker} survived purging A's Kai: {:?}",
-            rows_with(&w.c, marker)
-        );
+        assert!(rows_with(&w.c, marker).is_empty(), "{marker} survived purging A's Kai: {:?}", rows_with(&w.c, marker));
     }
-    assert!(
-        !rows_with(&w.c, "zqxr6control").is_empty(),
-        "a kept title naming A's unpurged Bob was falsely deleted"
-    );
+    assert!(!rows_with(&w.c, "zqxr6control").is_empty(), "a kept title naming A's unpurged Bob was falsely deleted");
 }
 
 /// Round 4 finding 5: a name-only snapshot is scoped to the purge author. Another account's
 /// notification from its own member with the same name must survive.
 #[test]
-fn an_op_purge_of_a_member_leaves_another_accounts_same_named_member_alone() {    let mut w = world();
+fn an_op_purge_of_a_member_leaves_another_accounts_same_named_member_alone() {
+    let mut w = world();
     const C: &str = "0192f8c2-0000-7000-8000-0000000000c4";
     const OTHER: &str = "0192f8c2-0000-7000-8000-0000000000d4";
     exec(
@@ -2472,6 +2466,198 @@ fn purged_message_and_aside_refuse_pin_and_do_not_leak_erasure() {
     assert_eq!(
         reject(C, "message.pin", m_sec, json!({"pinned": true})),
         ("forbidden".into(), "you don't have the pin permission in this channel".into()),
+    );
+}
+
+/// Purge r6 Finding #2: a device's `message.poll_tally` and a repeat `message.send` must not
+/// answer "that message was erased" for a hidden-channel or private-aside message: the tally is
+/// refused as server-derived before anything about the target is judged, and a repeat send gets
+/// the same private-aside refusal a live aside gets.
+#[test]
+fn poll_tally_and_repeat_send_do_not_leak_erasure_of_hidden_or_aside_messages() {
+    let mut w = world();
+    account_row(&w, C, "zqxchandlef3");
+    let shared = format!("space:{SHARED}");
+    let mem_c = "0192f8c2-0000-7000-8000-000000000c31";
+    let secret = "0192f8c2-0000-7000-8000-0000000008a1";
+    let m_aside = "0192f8c2-0000-7000-8000-0000000008a2";
+    let m_sec = "0192f8c2-0000-7000-8000-0000000008a3";
+
+    w.push(C, "member.create", &format!("account:{C}"), mem_c, json!({"name": "zqxcmemcf3"}));
+    w.push(B, "space.join", &shared, SHARED, json!({"account_id": C}));
+    w.push(B, "channel.create", &shared, secret, json!({"space_id": SHARED, "kind": "text", "name": "zqxcsecretf3"}));
+    w.push(
+        B,
+        "channel.set_permission",
+        &shared,
+        secret,
+        json!({"target_type": "account", "target_id": C, "deny": ["view"]}),
+    );
+    w.push(
+        A,
+        "message.send",
+        &shared,
+        m_aside,
+        json!({"channel_id": GENERAL, "authors": [KAI], "text": "zqxcf3aside", "entities": [],
+               "visibility": {"mode": "aside"}}),
+    );
+    w.push(
+        A,
+        "message.send",
+        &shared,
+        m_sec,
+        json!({"channel_id": secret, "authors": [KAI], "text": "zqxcf3sec", "entities": [],
+               "visibility": {"mode": "all"}}),
+    );
+    for id in [m_aside, m_sec] {
+        purge::run(&w.cfg, &mut w.c, &purge::Target::Message(id.into()), "test").unwrap();
+    }
+
+    let mut reject = |who: &str, kind: &str, entity: &str, payload: Value| -> (String, String) {
+        w.n += 1;
+        let at = NOW + 9_000_000 + i64::from(w.n) * 1000;
+        let o = op(w.n, kind, &shared, entity, payload);
+        let (ack, _) = ingest::accept(&w.c, &session(who, at), o, at, false).unwrap();
+        let err = ack.error.unwrap_or_else(|| panic!("{who} {kind} on {entity} was unexpectedly accepted"));
+        (err.code, err.message)
+    };
+
+    // (a) a device's tally is refused as server-derived, before any target check
+    assert_eq!(
+        reject(C, "message.poll_tally", m_sec, json!({"channel_id": GENERAL, "counts": {"a": 1}, "voters": 1})),
+        ("forbidden".into(), "poll totals are computed by the server".into()),
+    );
+    // (b) a repeat send of a purged aside is the same refusal as for a live aside
+    assert_eq!(
+        reject(
+            B,
+            "message.send",
+            m_aside,
+            json!({"channel_id": GENERAL, "authors": [JUNE], "text": "probe", "entities": []}),
+        ),
+        ("forbidden".into(), "message is private to another account".into()),
+    );
+}
+
+/// Purge r6 Finding #3: `poll.vote`, `poll.nudge` and `message.poll_close` must not report an
+/// erased target the caller could not read anyway; only an erased, accessible poll (or the
+/// author's own erased post) answers "that poll was erased", and every other id answers exactly
+/// as a nonexistent one does.
+#[test]
+fn poll_vote_cannot_probe_purged_aside_or_foreign_space_message() {
+    let mut w = world();
+    account_row(&w, C, "zqxchandlef4");
+    let shared = format!("space:{SHARED}");
+    let sa = format!("account:{A}");
+    let sc = format!("account:{C}");
+    let mem_c = "0192f8c2-0000-7000-8000-000000000c41";
+    let secret = "0192f8c2-0000-7000-8000-0000000008b1";
+    let m_sec = "0192f8c2-0000-7000-8000-0000000008b2";
+    let m_aside = "0192f8c2-0000-7000-8000-0000000008b3";
+    let m_live = "0192f8c2-0000-7000-8000-0000000008b4";
+    let m_poll = "0192f8c2-0000-7000-8000-0000000008b5";
+    let post = "0192f8c2-0000-7000-8000-0000000008b6";
+    let nonexistent = "0192f8c2-0000-7000-8000-0000000008ff";
+
+    w.push(C, "member.create", &sc, mem_c, json!({"name": "zqxcmemcf4"}));
+    w.push(B, "space.join", &shared, SHARED, json!({"account_id": C}));
+    w.push(B, "channel.create", &shared, secret, json!({"space_id": SHARED, "kind": "text", "name": "zqxcsecretf4"}));
+    w.push(
+        B,
+        "channel.set_permission",
+        &shared,
+        secret,
+        json!({"target_type": "account", "target_id": C, "deny": ["view"]}),
+    );
+    w.push(
+        A,
+        "message.send",
+        &shared,
+        m_sec,
+        json!({"channel_id": secret, "authors": [KAI], "text": "zqxcf4sec", "entities": [],
+               "visibility": {"mode": "all"}}),
+    );
+    w.push(
+        A,
+        "message.send",
+        &shared,
+        m_aside,
+        json!({"channel_id": GENERAL, "authors": [KAI], "text": "zqxcf4aside", "entities": [],
+               "visibility": {"mode": "aside"}}),
+    );
+    w.push(
+        A,
+        "message.send",
+        &shared,
+        m_live,
+        json!({"channel_id": GENERAL, "authors": [KAI], "text": "zqxcf4live", "entities": []}),
+    );
+    w.push(
+        A,
+        "message.send",
+        &shared,
+        m_poll,
+        json!({"channel_id": GENERAL, "authors": [KAI], "text": "zqxcf4poll", "entities": [],
+               "poll": {"options": [{"id": "a", "text": "Soup"}, {"id": "b", "text": "Rice"}]}}),
+    );
+    // A's own message in A's other space, which C is not a member of (PRIVATE lives in HOME_A)
+    let post_op = w.push(
+        A,
+        "post.create",
+        &sa,
+        post,
+        json!({"kind": "note", "authors": [KAI], "text": "zqxcf4post", "entities": [],
+               "visibility": {"mode": "followers"},
+               "poll": {"options": [{"id": "a", "text": "Soup"}, {"id": "b", "text": "Rice"}]}}),
+    );
+
+    for id in [m_sec, m_aside, PRIVATE, m_poll] {
+        purge::run(&w.cfg, &mut w.c, &purge::Target::Message(id.into()), "test").unwrap();
+    }
+    purge::run(&w.cfg, &mut w.c, &purge::Target::Op(post_op.id), "test").unwrap();
+
+    let mut reject = |who: &str, kind: &str, scope: &str, entity: &str, payload: Value| -> (String, String) {
+        w.n += 1;
+        let at = NOW + 9_000_000 + i64::from(w.n) * 1000;
+        let o = op(w.n, kind, scope, entity, payload);
+        let (ack, _) = ingest::accept(&w.c, &session(who, at), o, at, false).unwrap();
+        let err = ack.error.unwrap_or_else(|| panic!("{who} {kind} on {entity} was unexpectedly accepted"));
+        (err.code, err.message)
+    };
+    const NOT_HERE: (&str, &str) = ("unknown_parent", "that poll isn't here yet");
+
+    // An erased target the caller cannot read (or never could) is indistinguishable from an
+    // unknown id: same code, same message, never "that poll was erased".
+    for (id, why) in [
+        (m_sec, "a message in a hidden channel"),
+        (m_aside, "a purged private aside"),
+        (PRIVATE, "a message in a foreign space"),
+        (m_live, "a live non-poll message"),
+        (nonexistent, "a nonexistent id"),
+    ] {
+        let vote = reject(C, "poll.vote", &sc, id, json!({"member_id": mem_c, "choices": ["a"]}));
+        assert_eq!((vote.0.as_str(), vote.1.as_str()), NOT_HERE, "poll.vote on {why}: {vote:?}");
+        let nudge = reject(C, "poll.nudge", &sc, id, json!({"member_ids": [mem_c], "by_member_id": mem_c}));
+        assert_eq!((nudge.0.as_str(), nudge.1.as_str()), NOT_HERE, "poll.nudge on {why}: {nudge:?}");
+        // a space-scoped close may be refused earlier for its own (non-erasure) reason, but it
+        // must never be told the target was erased
+        let close = reject(C, "message.poll_close", &shared, id, json!({"channel_id": GENERAL}));
+        assert_ne!(
+            (close.0.as_str(), close.1.as_str()),
+            ("forbidden", "that poll was erased"),
+            "message.poll_close on {why}: {close:?}"
+        );
+    }
+
+    // An authorized reader of an erased, accessible poll is still told it was erased...
+    assert_eq!(
+        reject(C, "poll.vote", &sc, m_poll, json!({"member_id": mem_c, "choices": ["a"]})),
+        ("forbidden".into(), "that poll was erased".into()),
+    );
+    // ...and so is the author of an erased post.
+    assert_eq!(
+        reject(A, "poll.vote", &sa, post, json!({"member_id": KAI, "choices": ["a"]})),
+        ("forbidden".into(), "that poll was erased".into()),
     );
 }
 
