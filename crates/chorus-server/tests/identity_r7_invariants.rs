@@ -2356,3 +2356,35 @@ fn guest_reply_or_forward_missing_message_refused() {
         assert_eq!(ack.error.as_ref().map(|e| e.message.as_str()), Some("no such message"), "{label}");
     }
 }
+
+/// Creating a new thread whose `parent_message_id` is soft-deleted must be refused (only existing
+/// threads keep open under D-273 when their parent is soft-deleted).
+#[test]
+fn cannot_create_thread_on_soft_deleted_message() {
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let bob = w.account("person", "bob");
+    let kai = w.member(&alice, "Kai");
+    let space = w.space(&alice, "shared", "Space");
+    let scope = format!("space:{space}");
+    w.join(&alice, &space, &bob);
+    let ch = w.channel(&alice, &space, "text", "open", json!({}));
+    let msg = w.say(&alice, &space, &ch, &[&kai], "will delete");
+    w.op(&alice, "message.delete", &scope, &msg, json!({}));
+
+    for who in [&alice, &bob] {
+        let t = w.at();
+        let th_id = w.id();
+        let op = make_op(
+            w.id(),
+            "channel.create",
+            &scope,
+            Some(&th_id),
+            t,
+            15,
+            json!({"space_id": space, "kind": "thread", "name": "t", "parent_message_id": msg}),
+        );
+        let (ack, accepted) = ingest::accept(&w.c, &session(who, t), op, t, false).unwrap();
+        assert!(accepted.is_none(), "thread create on soft-deleted parent must fail: {ack:?}");
+    }
+}

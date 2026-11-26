@@ -421,6 +421,38 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
             return Ok(Some(WriteDenial::forbidden("a poll closes where it was posted")));
         }
     }
+    // G4/target liveness before G6: creating a thread requires a non-deleted, non-erased parent
+    // message (`Fetch` target), even for the space owner (`ACCESS.md` §2.3, §2.7). Truly unarrived
+    // parents stay allowed pre-1b for space owners (`thread_reverse_link_survives_arrival_order_and_rebuild`).
+    if o.kind == "channel.create"
+        && let Some(parent) = str_of(&o.payload, "parent_message_id")
+    {
+        let deleted: Option<bool> = conn
+            .prepare_cached("SELECT deleted_at IS NOT NULL FROM message WHERE id = ?1")?
+            .query_row([parent], |r| r.get(0))
+            .optional()?;
+        let missing_text =
+            |member: bool| if member { "the thread's message isn't here yet" } else { "no such message" };
+        let is_space_member =
+            || -> anyhow::Result<bool> { Ok(owner == author || role(conn, author, space)?.is_some()) };
+        match deleted {
+            Some(false) => {}
+            Some(true) => return Ok(Some(WriteDenial::forbidden(missing_text(is_space_member()?)))),
+            None => {
+                if let Some(orig) = erased_message_creator(conn, parent)? {
+                    let text = if orig.as_deref() == Some(author) {
+                        "that message was erased"
+                    } else {
+                        missing_text(is_space_member()?)
+                    };
+                    return Ok(Some(WriteDenial::forbidden(text)));
+                }
+                if !is_space_member()? {
+                    return Ok(Some(WriteDenial::forbidden("no such message")));
+                }
+            }
+        }
+    }
     // D-271 / D-273: an archived or deleted chat, a deleted space or an erased (purged) thread
     // parent is read-only for everyone who can see the chat, with its own code (`chat_read_only`)
     // and reason. A soft-deleted (restorable) parent leaves the thread open.
