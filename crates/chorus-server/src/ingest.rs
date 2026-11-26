@@ -130,8 +130,16 @@ fn accept_op(
     if let Some(why) = crate::fronts::write_denied(conn, &author, &o)? {
         return Ok((AckResult::err(o.id, "forbidden", why, false), None));
     }
+    if !preserved && let Some(why) = crate::perms::pre_related_channel_denial(conn, &author, &o)? {
+        return Ok((AckResult::err(o.id, "forbidden", why, false), None));
+    }
     if !crate::visibility::related_write_allowed(conn, &author, &o)? {
-        return Ok((AckResult::err(o.id, "forbidden", "message is private to another account".into(), false), None));
+        let has_msg_ref = matches!(o.kind.as_str(), "message.send" | "message.forward")
+            && ["reply_to_id", "reply_to", "forward_of_id"]
+                .iter()
+                .any(|k| o.payload.get(*k).and_then(serde_json::Value::as_str).is_some());
+        let msg = if has_msg_ref { "no such message" } else { "that item is private" };
+        return Ok((AckResult::err(o.id, "forbidden", msg.into(), false), None));
     }
     // another scope's entity, or a payload naming another account's member, field or file
     if let Some(why) = foreign_scope(conn, &o)? {

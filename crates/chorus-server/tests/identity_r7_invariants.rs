@@ -2059,4 +2059,40 @@ fn reply_to_id_and_forward_of_id_require_channel_view() {
         );
         assert!(visibility::related_write_allowed(&w.c, &bob, &op).unwrap(), "control {field} allowed");
     }
+
+    // Channel send/view denial must precede reply_to/forward_of_id checks and never emit an
+    // "another account" ownership oracle when destination permission is absent.
+    w.op(
+        &alice,
+        "channel.set_permission",
+        &scope,
+        &open,
+        json!({"target_type": "account", "target_id": bob, "allow": [], "deny": ["send"]}),
+    );
+    let unknown_id = w.id();
+    for target in [&secret_msg, &aside_msg, &unknown_id] {
+        let t = w.at();
+        let probe = make_op(
+            w.id(),
+            "message.send",
+            &scope,
+            Some(&w.id()),
+            t,
+            42,
+            json!({
+                "channel_id": open,
+                "authors": [pat],
+                "text": "probe",
+                "entities": [],
+                "reply_to": target
+            }),
+        );
+        let (ack, accepted) = ingest::accept(&w.c, &session(&bob, t), probe, t, false).unwrap();
+        assert!(accepted.is_none());
+        assert_eq!(
+            ack.error.as_ref().map(|e| e.message.as_str()),
+            Some("you don't have the send permission in this channel"),
+            "hidden/aside/unknown reply_to in send-denied channel must return identical channel refusal: {ack:?}"
+        );
+    }
 }

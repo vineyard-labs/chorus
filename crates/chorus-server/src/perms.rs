@@ -777,6 +777,71 @@ fn attribution(conn: &Connection, o: &Op) -> anyhow::Result<Vec<Vec<String>>> {
     })
 }
 
+/// Early channel-reach denial (`view`, plus `send` on `message.send`/`forward`) checked BEFORE
+/// `visibility::related_write_allowed` so callers lacking permission in the target chat cannot
+/// probe `reply_to`/`forward_of_id` or aside existence/ownership inside hidden channels.
+pub(crate) fn pre_related_channel_denial(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<Option<String>> {
+    let Some(space) = o.scope.strip_prefix("space:") else { return Ok(None) };
+    let Some(owner): Option<String> = conn
+        .prepare_cached("SELECT owner_account_id FROM space WHERE id = ?1")?
+        .query_row([space], |r| r.get(0))
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    if owner == author {
+        return Ok(None);
+    }
+    if o.kind == "channel.create" {
+        if let Some(parent) = str_of(&o.payload, "parent_message_id")
+            && let Some((parent_ch, _)) = message_channel(conn, parent)?
+            && !parent_ch.is_empty()
+            && crate::ancestry::channel_space(conn, &parent_ch)?.as_deref() == Some(space)
+            && !can(conn, author, &parent_ch, "view")?
+        {
+            return Ok(Some("you don't have the thread permission in this channel".into()));
+        }
+        return Ok(None);
+    }
+    let ch = if o.kind.starts_with("channel.") {
+        o.entity().map(str::to_string)
+    } else if matches!(o.kind.as_str(), "message.send" | "message.forward") {
+        chat_target(conn, o)?
+    } else if o.kind.starts_with("message.")
+        || (o.kind.starts_with("reaction.") && str_of(&o.payload, "target_type") != Some("post"))
+        || o.kind.starts_with("handover.")
+        || o.kind.starts_with("checklist.")
+    {
+        message_target(o).map(|m| message_channel(conn, m)).transpose()?.flatten().map(|(c, _)| c)
+    } else {
+        None
+    };
+    let Some(channel) = ch else { return Ok(None) };
+    if crate::ancestry::channel_space(conn, &channel)?.as_deref() != Some(space) {
+        return Ok(None);
+    }
+    let has_root: bool =
+        conn.prepare_cached(&format!("SELECT {} IS NOT NULL", root_sql("?1")))?.query_row([&channel], |r| r.get(0))?;
+    let perm_label = match o.kind.as_str() {
+        "message.send" | "message.forward" => "send",
+        "reaction.add" | "reaction.remove" => "react",
+        _ => "view",
+    };
+    let has_ref = matches!(o.kind.as_str(), "message.send" | "message.forward")
+        && ["reply_to_id", "reply_to", "forward_of_id"].iter().any(|k| str_of(&o.payload, k).is_some());
+    if has_root {
+        if !can(conn, author, &channel, "view")? {
+            return Ok(Some(format!("you don't have the {perm_label} permission in this channel")));
+        }
+        if has_ref && !can(conn, author, &channel, "send")? {
+            return Ok(Some("you don't have the send permission in this channel".into()));
+        }
+    } else if role(conn, author, space)?.is_none() {
+        return Ok(Some(format!("you don't have the {perm_label} permission in this channel")));
+    }
+    Ok(None)
+}
+
 /// The chat a speaking write (`message.send`/`forward`/`edit`, `reaction.*`) goes into: for a
 /// send/forward targeting an already-projected message, the stored message's channel (D3 r7 Group
 /// C / Astra 6: omitting `channel_id` on a repeat send cannot detach it from its chat); otherwise
