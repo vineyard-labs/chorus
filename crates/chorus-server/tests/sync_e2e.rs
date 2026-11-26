@@ -12,7 +12,7 @@ use chorus_core::model;
 use chorus_core::op::Op;
 use chorus_core::sync::{ClientEngine, ClientStore, ClockReading, Frame, MemStore};
 use chorus_core::time::TimeSource;
-use chorus_server::{app, auth, config::Config, db};
+use chorus_server::{accounts, app, auth, config::Config, db};
 use futures_util::{SinkExt, StreamExt};
 use p256::pkcs8::EncodePublicKey;
 use serde_json::{Value, json};
@@ -1703,6 +1703,49 @@ async fn next_frame(ws: &mut Ws) -> Option<Frame> {
     }
 }
 
+/// A raw sync socket signed in with `token`, and the Welcome it answered.
+async fn signed_socket_welcome(s: &Server, token: &str, device: &str) -> (Ws, Frame) {
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/api/v1/sync", s.base)).await.unwrap();
+    let clock = ClockReading { wall: chorus_server::now_ms(), mono: None, boot_id: None };
+    let hello = ClientEngine::new(device).on_connect(&mut MemStore::default(), clock, token);
+    ws.send(Message::Text(serde_json::to_string(&hello).unwrap().into())).await.unwrap();
+    loop {
+        match next_frame(&mut ws).await {
+            Some(frame @ Frame::Welcome { .. }) => return (ws, frame),
+            Some(Frame::Error { message, .. }) => panic!("hello refused: {message}"),
+            Some(_) => {}
+            None => panic!("closed before welcome"),
+        }
+    }
+}
+
+/// D-167: a suspended account's socket is told it may not write (`welcome.read_only`), after it has
+/// authenticated; a normal account's welcome carries nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_welcome_says_when_the_account_may_not_write() {
+    let s = start_with(Config::default()).await;
+    let a = enrol(&s, auth::InviteKind::System, None, 1, "stars").await;
+    let token = a["session"].as_str().unwrap().to_string();
+    let device = a["device_id"].as_str().unwrap().to_string();
+    let account = a["account_id"].as_str().unwrap().to_string();
+    let (first, welcome) = signed_socket_welcome(&s, &token, &device).await;
+    match welcome {
+        Frame::Welcome { read_only, .. } => assert!(read_only.is_none(), "a normal account writes: {read_only:?}"),
+        other => panic!("not a welcome: {other:?}"),
+    }
+    drop(first);
+    {
+        let conn = s.state.db.write(chorus_server::metrics::Class::Notifier);
+        accounts::suspend(&conn, &account, "test", chorus_server::now_ms()).unwrap();
+    }
+    let (_second, welcome) = signed_socket_welcome(&s, &token, &device).await;
+    match welcome {
+        Frame::Welcome { read_only, .. } => assert_eq!(read_only.as_deref(), Some("suspended")),
+        other => panic!("not a welcome: {other:?}"),
+    }
+    s.state.shutdown();
+}
+
 /// Is the socket still served? (A ping gets its pong.)
 async fn answers(ws: &mut Ws) -> bool {
     let ping =
@@ -1721,6 +1764,118 @@ async fn answers(ws: &mut Ws) -> bool {
 
 /// OPS.md §9: an account keeps at most `sync_sockets_per_account` sockets; a new one closes the
 /// oldest with `too_many_connections`.
+/// Hb1 (HIGH): one Pull whose cursor is far past the log must not hold the only catch-up lane (a
+/// `Pull`'s `after` was never checked, and the handoff then asked for a digest for ever). The
+/// device is told to reconnect - its next Hello sees the cursor past the log and reconciles - and
+/// another device's hello catch-up, which takes the same lane, still finishes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pull_past_the_log_gives_up_and_leaves_the_catch_up_lane_free() {
+    let s = start().await;
+    let a = enrol(&s, auth::InviteKind::System, None, 31, "stars").await;
+    let account = a["account_id"].as_str().unwrap().to_string();
+    let mut phone = Device::new(&a, 31);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    let acct = phone.scope("account:");
+    phone.create("member.create", &acct, &new_id(1, [77; 10]), json!({"name": "Kai"})).await;
+    // A second device of the same account asks for a scope from far past its log.
+    let second = enrol(&s, auth::InviteKind::Device, Some(&account), 32, "").await;
+    let mut raw = signed_socket(&s, second["session"].as_str().unwrap(), second["device_id"].as_str().unwrap()).await;
+    let pull = Frame::Pull { scope: acct.clone(), after: 10_000_000 };
+    raw.send(Message::Text(serde_json::to_string(&pull).unwrap().into())).await.unwrap();
+    let answer = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match next_frame(&mut raw).await {
+                Some(Frame::Error { code, .. }) => break code,
+                Some(_) => continue,
+                None => break "closed without an answer".to_string(),
+            }
+        }
+    })
+    .await
+    .expect("a cursor past the log must give up, not hold the catch-up lane asking for a digest");
+    assert_eq!(answer, "catchup_restarting");
+    // The lane is free: another device's hello (the same lane) completes.
+    let friend = enrol(&s, auth::InviteKind::Person, None, 33, "alex").await;
+    let mut laptop = Device::new(&friend, 33);
+    laptop.connect(&s).await;
+    laptop.drain(Q).await;
+    assert!(
+        laptop.store.scopes.iter().any(|sc| sc.starts_with("account:")),
+        "a second device's hello completed: the catch-up lane was released"
+    );
+}
+
+/// Hydrogen's third finding in the 76f5518a review, the streaming half: a guest's override that
+/// named a channel which did not exist yet must reach the guest's live socket once the channel is
+/// created - a `Scope` frame, the channel op, then the channel's messages - not only after a
+/// reconnect.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guest_override_before_its_channel_streams_once_the_channel_arrives() {
+    let s = start().await;
+    let owner = enrol(&s, auth::InviteKind::System, None, 51, "owner").await;
+    let mut me = Device::new(&owner, 51);
+    me.connect(&s).await;
+    me.drain(Q).await;
+    // A system account gets its internal "Home" space from the invite; sharing one channel of it
+    // with an outside account is what a guest is (perms.rs).
+    let space = me.scope("space:");
+    let space_id = space.strip_prefix("space:").unwrap().to_string();
+    let chat = new_id(1, [94; 10]);
+    let guest = enrol(&s, auth::InviteKind::Person, None, 52, "guest").await;
+    let guest_account = guest["account_id"].as_str().unwrap().to_string();
+    let mut g = Device::new(&guest, 52);
+    g.connect(&s).await;
+    g.drain(Q).await;
+    assert!(!g.store.scopes.contains(&space), "the guest is not in the space yet");
+    // The override names a channel that does not exist yet: it can grant nothing.
+    me.create(
+        "channel.set_permission",
+        &space,
+        &chat,
+        json!({"target_type": "account", "target_id": guest_account, "allow": ["view"], "deny": []}),
+    )
+    .await;
+    me.drain(Q).await;
+    g.drain(Q).await;
+    assert!(!g.store.scopes.contains(&space), "nothing is granted while the channel is unknown");
+    // The channel arrives: the guest must be told, and its ops must stream from then on.
+    me.create("channel.create", &space, &chat, json!({"space_id": space_id, "kind": "text", "name": "shared"})).await;
+    me.drain(Q).await;
+    g.drain(Q).await;
+    assert!(g.store.scopes.contains(&space), "the created channel grants the early override");
+    assert!(
+        g.store.ops.values().any(|o| o.kind == "channel.create" && o.entity_id.as_deref() == Some(chat.as_str())),
+        "the guest received the channel itself"
+    );
+    let msg = new_id(1, [95; 10]);
+    me.create("message.send", &space, &msg, json!({"channel_id": chat, "text": "hello guest", "entities": []})).await;
+    me.drain(Q).await;
+    g.drain(Q).await;
+    // The reference decides who may see it; if it says no, the stream is right and the setup wrong.
+    // (`Device::create` names the entity; the op id is the device's own.)
+    let (status, visible) = {
+        let conn = s.state.db.lock().unwrap();
+        let status: Option<String> = conn
+            .query_row("SELECT status FROM op WHERE kind = 'message.send' AND entity_id = ?1", [&msg], |r| r.get(0))
+            .ok();
+        let op = me
+            .store
+            .ops
+            .values()
+            .find(|o| o.kind == "message.send" && o.entity_id.as_deref() == Some(msg.as_str()))
+            .cloned();
+        let visible = op.map(|o| chorus_server::visibility::op_visible_to(&conn, &guest_account, &o).unwrap());
+        (status, visible)
+    };
+    assert_eq!(status.as_deref(), Some("applied"), "the server applied the message");
+    assert_eq!(visible, Some(true), "the reference lets the guest see it");
+    assert!(
+        g.store.ops.values().any(|o| o.kind == "message.send" && o.entity_id.as_deref() == Some(msg.as_str())),
+        "and a message in the shared channel keeps streaming"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_account_has_a_limited_number_of_sync_sockets() {
     let mut cfg = Config::default();
@@ -1798,7 +1953,9 @@ async fn unsigned_sync_sockets_are_limited_per_address() {
     assert!(let_in, "a closed socket's slot comes back");
 }
 
-/// OPS.md §9: a socket sending frames faster than its budget is closed with `rate_limited`.
+/// OPS.md §9: a socket sending frames faster than its budget is closed with `rate_limited`. Each
+/// frame is charged when it is *received*, so the test paces itself one ping at a time: hello plus
+/// four pings fit a burst of five, the fifth ping is refused.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_socket_over_its_frame_budget_is_closed() {
     let mut cfg = Config::default();
@@ -1809,18 +1966,25 @@ async fn a_socket_over_its_frame_budget_is_closed() {
     let mut ws = signed_socket(&s, a["session"].as_str().unwrap(), a["device_id"].as_str().unwrap()).await;
     let ping =
         serde_json::to_string(&Frame::Ping { clock: ClockReading { wall: 0, mono: None, boot_id: None } }).unwrap();
-    for _ in 0..10 {
-        if ws.send(Message::Text(ping.clone().into())).await.is_err() {
-            break;
-        }
-    }
     let mut pongs = 0;
     let code = loop {
-        match next_frame(&mut ws).await {
-            Some(Frame::Pong { .. }) => pongs += 1,
-            Some(Frame::Error { code, .. }) => break code,
-            Some(_) => {}
-            None => panic!("closed without saying why"),
+        if ws.send(Message::Text(ping.clone().into())).await.is_err() {
+            panic!("closed without saying why");
+        }
+        let refused = loop {
+            match next_frame(&mut ws).await {
+                Some(Frame::Pong { .. }) => {
+                    pongs += 1;
+                    break None;
+                }
+                Some(Frame::Error { code, .. }) => break Some(code),
+                // welcome and caught frames arrive while the catch-up finishes
+                Some(_) => {}
+                None => panic!("closed without saying why"),
+            }
+        };
+        if let Some(code) = refused {
+            break code;
         }
     };
     assert_eq!(code, "rate_limited");
@@ -2650,6 +2814,148 @@ async fn poll_tallies_reach_live_devices_including_the_voter() {
     }
 }
 
+/// The next `ack` frame, feeding everything before it to the engine (which is what records a
+/// held op, so a second pump can send it again once its time has come).
+async fn next_ack(device: &mut Device) -> Frame {
+    loop {
+        let next = {
+            let ws = device.ws.as_mut().unwrap();
+            tokio::time::timeout(Duration::from_secs(10), ws.next()).await
+        };
+        let Ok(Some(Ok(Message::Text(text)))) = next else { panic!("no ack arrived") };
+        let frame: Frame = serde_json::from_str(&text).unwrap();
+        let ack = matches!(frame, Frame::Ack { .. }).then(|| frame.clone());
+        let out = device.engine.on_frame(&mut device.store, frame);
+        device.send(out).await;
+        if let Some(ack) = ack {
+            return ack;
+        }
+    }
+}
+
+/// A dependent of an op the same batch answers `later` is answered `later` too: the parent is not
+/// stored yet, so judging the child now would refuse it for good and the client would drop it
+/// while the parent is accepted after the hold (installed clients still batch them this way).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dependent_of_a_held_op_is_held_in_the_same_batch() {
+    let s = start().await;
+    let owner = enrol(&s, auth::InviteKind::System, None, 211, "blobby").await;
+    let account = owner["account_id"].as_str().unwrap().to_string();
+    let device_e = enrol(&s, auth::InviteKind::Device, Some(&account), 212, "").await;
+    let mut phone = Device::new(&owner, 211);
+    let mut device = Device::new(&device_e, 212);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    device.connect(&s).await;
+    device.drain(Q).await;
+    let space = phone.scope("space:");
+    let channel = phone.store.confirmed().find(|o| o.kind == "channel.create").unwrap().entity_id.clone().unwrap();
+
+    // A file another account stored: naming it is held (`blob_pending`) until this account has
+    // uploaded the same bytes itself. Deterministic, needs no permission, and no real wait.
+    let stranger = enrol(&s, auth::InviteKind::Person, None, 214, "stranger").await;
+    let blob = b"a file another account uploaded";
+    let hash = format!("{:x}", Sha256::digest(blob));
+    let upload = |token: String, hash: String| {
+        let url = format!("http://{}/api/v1/blobs/{hash}", s.base);
+        let bytes = blob.to_vec();
+        async move {
+            reqwest::Client::new()
+                .put(url)
+                .bearer_auth(token)
+                .header("content-range", format!("bytes 0-{}/{}", bytes.len() - 1, bytes.len()))
+                .body(bytes)
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    assert!(
+        upload(stranger["session"].as_str().unwrap().to_string(), hash.clone()).await.is_success(),
+        "the stranger uploads it"
+    );
+    let held_attachment = new_id(3, [213; 10]);
+    let held_file = device.queue(
+        "attachment.create",
+        &space,
+        &held_attachment,
+        json!({"blob_hash": hash, "name": "from the stranger"}),
+    );
+    let held_message = device.queue(
+        "message.send",
+        &space,
+        &new_id(4, [213; 10]),
+        json!({"channel_id":channel,"text":"with a file","attachments":[held_attachment]}),
+    );
+    let unrelated = device.queue(
+        "member.create",
+        &format!("account:{account}"),
+        &new_id(5, [213; 10]),
+        json!({"name": "Unrelated"}),
+    );
+    // An installed client sends a dependent in the same batch as the op that creates what it names;
+    // this build's engine deliberately never does (6b4e1be3, P-3), so the batch is built by hand.
+    // The server's in-batch hold is what is under test here, not the client's ordering.
+    let ops: Vec<Op> = [&held_file, &held_message, &unrelated].iter().map(|id| device.store.ops[*id].clone()).collect();
+    device.send(vec![Frame::Push { batch: "installed-client".into(), ops, restore: false }]).await;
+    let ack = next_ack(&mut device).await;
+    let results = match &ack {
+        Frame::Ack { results, .. } => results.clone(),
+        _ => unreachable!(),
+    };
+    let result = |id: &str| results.iter().find(|r| r.id == id).expect("one result per op").clone();
+    for id in [&held_file, &held_message] {
+        let error = result(id).error.expect("a dependent of a held op is held, not refused");
+        assert!(error.retry, "it is retryable: {error:?}");
+        assert_eq!(error.code, "blob_pending", "the same code as the op it depends on: {error:?}");
+        assert!(error.retry_after_ms.is_some_and(|ms| ms > 0), "with the same wait: {error:?}");
+    }
+    assert!(result(&unrelated).seq.is_some(), "an unrelated op in the batch is accepted at once");
+    assert!(result(&unrelated).error.is_none());
+    // Nothing was stored for the held pair.
+    {
+        let conn = s.state.db.read(chorus_server::metrics::Class::Other);
+        for id in [&held_file, &held_message] {
+            let stored: bool =
+                conn.query_row("SELECT EXISTS(SELECT 1 FROM op WHERE id=?1)", [id], |r| r.get(0)).unwrap();
+            assert!(!stored, "a held op is not stored");
+        }
+        let stored: bool =
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM op WHERE id=?1)", [&unrelated], |r| r.get(0)).unwrap();
+        assert!(stored, "the unrelated op was accepted");
+    }
+    // Upload the same bytes as this device, let the hold pass, send the two ops again: accepted.
+    assert!(upload(device.token.clone(), hash.clone()).await.is_success(), "the device proves it holds the file");
+    device.engine.now = chorus_server::now_ms() + 31_000;
+    let again = device.engine.pump(&device.store);
+    device.send(again).await;
+    // This build's engine sends the attachment first and the message after its ack (it never batches
+    // a dependent with its creator), so wait for a result for each rather than for one batch.
+    let mut answered: Vec<(String, Option<i64>)> = Vec::new();
+    while answered.len() < 2 {
+        if let Frame::Ack { results, .. } = next_ack(&mut device).await {
+            for r in results {
+                if r.id == held_file || r.id == held_message {
+                    answered.push((r.id, r.seq));
+                }
+            }
+        }
+    }
+    for id in [&held_file, &held_message] {
+        let seq = answered.iter().find(|(i, _)| i == id).map(|(_, s)| *s).expect("sent again");
+        assert!(seq.is_some(), "{id} is stored after the hold");
+    }
+    {
+        let conn = s.state.db.read(chorus_server::metrics::Class::Other);
+        for id in [&held_file, &held_message] {
+            let stored: bool =
+                conn.query_row("SELECT EXISTS(SELECT 1 FROM op WHERE id=?1)", [id], |r| r.get(0)).unwrap();
+            assert!(stored, "the op is stored after the hold");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn typing_uses_only_the_socket_and_disconnect_cleans_it_up() {
     let s = start().await;
@@ -2695,6 +3001,369 @@ async fn typing_uses_only_the_socket_and_disconnect_cleans_it_up() {
         before
     );
     desk.disconnect();
+    s.state.shutdown();
+}
+
+// ─── D-167: a suspended account keeps every offline write ──────────────────────────────────────
+
+fn suspend(s: &Server, account: &str) {
+    let conn = s.state.db.write(chorus_server::metrics::Class::Notifier);
+    chorus_server::accounts::suspend(&conn, account, "test", chorus_server::now_ms()).unwrap();
+}
+
+fn resume(s: &Server, account: &str) {
+    let conn = s.state.db.write(chorus_server::metrics::Class::Notifier);
+    chorus_server::accounts::resume(&conn, account, chorus_server::now_ms()).unwrap();
+}
+
+/// The refusal a client sees is the D-076 "held" ack: the op is not rejected, so an unmodified
+/// client keeps it and sends it again later. A pull still works: the device reads as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_suspended_device_is_told_its_push_is_held_but_can_still_pull() {
+    let s = start().await;
+    let a = enrol(&s, auth::InviteKind::System, None, 1, "stars").await;
+    let account = a["account_id"].as_str().unwrap().to_string();
+    let account_scope = format!("account:{account}");
+    let token = a["session"].as_str().unwrap().to_string();
+    let device = a["device_id"].as_str().unwrap().to_string();
+    suspend(&s, &account);
+
+    let mut ws = signed_socket(&s, &token, &device).await;
+    let now = chorus_server::now_ms();
+    let op = Op {
+        id: new_id(now as u64, rand::random()),
+        kind: "pref.set".into(),
+        v: 1,
+        scope: account_scope.clone(),
+        entity_id: Some(account.clone()),
+        hlc: HlcClock::new(9).tick(now as u64),
+        device_at: now,
+        tz_offset_min: 0,
+        mono: None,
+        boot_id: None,
+        time_source: TimeSource::Auto,
+        seen_seq: 0,
+        member_id: None,
+        payload: json!({"device": "", "key": "suspended.test", "value": true}),
+        seq: None,
+        account_id: None,
+        device_id: None,
+        occurred_at: None,
+        received_at: None,
+    };
+    let id = op.id.clone();
+    let push = Frame::Push { batch: "b1".into(), ops: vec![op], restore: false };
+    ws.send(Message::Text(serde_json::to_string(&push).unwrap().into())).await.unwrap();
+    let ack = loop {
+        match next_frame(&mut ws).await {
+            Some(Frame::Ack { results, .. }) => break results,
+            Some(Frame::Error { message, .. }) => panic!("socket error: {message}"),
+            Some(_) => {}
+            None => panic!("closed before the ack"),
+        }
+    };
+    assert_eq!(ack.len(), 1);
+    assert_eq!(ack[0].id, id);
+    assert!(ack[0].seq.is_none(), "a held op is not stored");
+    let error = ack[0].error.as_ref().expect("the push is refused");
+    assert_eq!(error.code, "suspended");
+    assert!(error.retry, "the client keeps the op");
+    assert_eq!(error.retry_after_ms, Some(chorus_server::accounts::SUSPENDED_RETRY_MS), "held, not a spin");
+
+    // reading is untouched: a pull answers for the account's own scope
+    ws.send(Message::Text(serde_json::to_string(&Frame::Pull { scope: account_scope, after: 0 }).unwrap().into()))
+        .await
+        .unwrap();
+    loop {
+        match next_frame(&mut ws).await {
+            Some(Frame::Caught { .. }) => break,
+            Some(Frame::Error { message, .. }) => panic!("pull refused: {message}"),
+            Some(_) => {}
+            None => panic!("closed during the pull"),
+        }
+    }
+    let stored: i64 = s
+        .state
+        .db
+        .read(chorus_server::metrics::Class::Other)
+        .query_row("SELECT count(*) FROM op WHERE id = ?1", [&id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(stored, 0, "nothing was written for a suspended account");
+}
+
+/// The whole point of D-167: a device that wrote while offline keeps those ops across a
+/// suspension, does not lose them to a `retry: false` rejection, and syncs them after a resume.
+#[tokio::test(flavor = "multi_thread")]
+async fn offline_writes_survive_a_suspension_and_sync_after_resume() {
+    let s = start().await;
+    let a = enrol(&s, auth::InviteKind::System, None, 1, "stars").await;
+    let account = a["account_id"].as_str().unwrap().to_string();
+    let device_id = a["device_id"].as_str().unwrap().to_string();
+    let mut phone = Device::new(&a, 1);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    let scope = phone.scope("account:");
+    phone.disconnect();
+
+    // offline, the device writes
+    let member = new_id(chorus_server::now_ms() as u64, [77; 10]);
+    let written = phone.create("member.create", &scope, &member, json!({"name": "Kai"})).await;
+
+    // the account is suspended while the device is away, then the device comes back
+    suspend(&s, &account);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    assert!(phone.store.rejected.is_empty(), "a refused write must not be rejected: {:?}", phone.store.rejected);
+    assert!(
+        phone.store.ops.contains_key(&written) && phone.store.ops[&written].seq.is_none(),
+        "the op is still pending on the device"
+    );
+    phone.disconnect();
+
+    // resumed, and the app restarted (a new engine over the same store: the hold is in memory)
+    resume(&s, &account);
+    phone.engine = ClientEngine::new(&device_id);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    assert!(phone.store.rejected.is_empty());
+    assert!(phone.store.ops[&written].seq.is_some(), "the offline write synced after the resume");
+    let stored: i64 = s
+        .state
+        .db
+        .read(chorus_server::metrics::Class::Other)
+        .query_row("SELECT count(*) FROM op WHERE id = ?1", [&written], |r| r.get(0))
+        .unwrap();
+    assert_eq!(stored, 1, "the op is in the server's log");
+}
+
+/// D-167 finding 6, with the real client engine and no restart: the order in which a held op and a
+/// dependent one are answered around a resume must not lose either. A non-owner member writes a
+/// message offline; the account is suspended, the device comes back and the send is held; the
+/// operator resumes; the person reacts to that message, which is still held on the device. The
+/// reaction reaches the server before its parent and is held there too (`unknown_parent`) instead
+/// of being rejected for good — the old answer made the client drop it from its outbox, and the
+/// change was gone even though the message arrived thirty seconds later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resume_between_a_held_op_and_a_new_one_loses_neither() {
+    let s = start().await;
+    let sys = enrol(&s, auth::InviteKind::System, None, 161, "stars").await;
+    let friend = enrol(&s, auth::InviteKind::Person, None, 162, "alex").await;
+    let friend_id = friend["account_id"].as_str().unwrap().to_string();
+    let mut phone = Device::new(&friend, 162);
+    let mut owner = Device::new(&sys, 161);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    owner.connect(&s).await;
+    owner.drain(Q).await;
+    let http = reqwest::Client::new();
+    let url = |p: &str| format!("http://{}/api/v1{p}", s.base);
+    let tok = |e: &Value| e["session"].as_str().unwrap().to_string();
+    let acct = phone.scope("account:");
+    let owner_acct = owner.scope("account:");
+    // a shared space needs the two accounts connected first (spaces.rs check_invitees)
+    let f: Value = http
+        .post(url("/follows"))
+        .bearer_auth(tok(&friend))
+        .json(&json!({"target": "stars"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    owner.drain(Q).await;
+    owner.create("follow.accept", &owner_acct, f["id"].as_str().unwrap(), json!({})).await;
+    owner.drain(Q).await;
+    phone.drain(Q).await;
+    let club_res = http
+        .post(url("/spaces"))
+        .bearer_auth(tok(&sys))
+        .json(&json!({"kind": "shared", "name": "Club", "accounts": [friend_id]}))
+        .send()
+        .await
+        .unwrap();
+    let status = club_res.status();
+    let club: Value = club_res.json().await.unwrap();
+    assert!(club["id"].is_string(), "space creation: {status} {club}");
+    let scope = format!("space:{}", club["id"].as_str().unwrap());
+    let channel: String = {
+        let c = s.state.db.lock().unwrap();
+        c.query_row(
+            "SELECT id FROM channel WHERE space_id = ?1 AND kind = 'text'",
+            [&club["id"].as_str().unwrap()],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    phone.drain(Q).await;
+    owner.drain(Q).await;
+    let kai = new_id(5, [161; 10]);
+    phone.create("member.create", &acct, &kai, json!({"name": "Kai"})).await;
+    phone.drain(Q).await;
+    owner.drain(Q).await;
+
+    // a day offline: the message is written, and the account is suspended meanwhile
+    phone.disconnect();
+    let msg = new_id(6, [162; 10]);
+    let written = phone.queue(
+        "message.send",
+        &scope,
+        &msg,
+        json!({"channel_id": channel, "authors": [kai], "text": "hello", "entities": []}),
+    );
+    suspend(&s, &friend_id);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    assert!(phone.store.rejected.is_empty(), "a held write is not rejected: {:?}", phone.store.rejected);
+    assert!(phone.store.ops[&written].seq.is_none(), "the send is held, not stored");
+
+    // resumed: the user reacts to the message that is still held on the device
+    resume(&s, &friend_id);
+    let reaction = phone.queue(
+        "reaction.add",
+        &scope,
+        &msg,
+        json!({"target_type": "message", "target_id": msg, "emoji": "💜", "member_id": kai}),
+    );
+    phone.flush().await;
+    phone.drain(Q).await;
+    assert!(
+        phone.store.rejected.is_empty(),
+        "the reaction waits for its message instead of being rejected: {:?}",
+        phone.store.rejected
+    );
+    assert!(phone.store.ops[&reaction].seq.is_none(), "held by the server, still pending");
+
+    // the hold is thirty seconds; when it is over both go out again, the message first
+    phone.engine.now += 31_000;
+    phone.flush().await;
+    phone.drain(Q).await;
+    assert!(phone.store.rejected.is_empty(), "nothing was lost: {:?}", phone.store.rejected);
+    assert!(phone.store.ops[&written].seq.is_some(), "the offline send synced");
+    assert!(phone.store.ops[&reaction].seq.is_some(), "the reaction synced after its message");
+    let stored: i64 = s
+        .state
+        .db
+        .read(chorus_server::metrics::Class::Other)
+        .query_row("SELECT count(*) FROM op WHERE id IN (?1, ?2)", [&written, &reaction], |r| r.get(0))
+        .unwrap();
+    assert_eq!(stored, 2, "both are in the server's log");
+    owner.disconnect();
+    phone.disconnect();
+    s.state.shutdown();
+}
+
+/// P-3 of the review of `c02ea715` (D-167 finding 6), against the real server: a message and a
+/// reaction to it, written together offline, sent into a slow-mode channel by someone who is not
+/// the channel's manager. The server answers the send `slow_mode` (`later`) without storing it; if
+/// the reaction rode in the same batch it would be judged against a log without its message and
+/// refused for good, which is what happened on `c02ea715`. The client sends the send alone, holds
+/// the reaction, and both land once the wait is over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_and_its_reaction_do_not_ride_in_one_batch() {
+    let s = start().await;
+    let sys = enrol(&s, auth::InviteKind::System, None, 171, "batches").await;
+    let friend = enrol(&s, auth::InviteKind::Person, None, 172, "robin").await;
+    let friend_id = friend["account_id"].as_str().unwrap().to_string();
+    let mut phone = Device::new(&friend, 172);
+    let mut owner = Device::new(&sys, 171);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    owner.connect(&s).await;
+    owner.drain(Q).await;
+    let http = reqwest::Client::new();
+    let url = |p: &str| format!("http://{}/api/v1{p}", s.base);
+    let tok = |e: &Value| e["session"].as_str().unwrap().to_string();
+    let acct = phone.scope("account:");
+    let owner_acct = owner.scope("account:");
+    // a shared space: the two accounts must be connected first (spaces.rs check_invitees)
+    let f: Value = http
+        .post(url("/follows"))
+        .bearer_auth(tok(&friend))
+        .json(&json!({"target": "batches"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    owner.drain(Q).await;
+    owner.create("follow.accept", &owner_acct, f["id"].as_str().unwrap(), json!({})).await;
+    owner.drain(Q).await;
+    phone.drain(Q).await;
+    let club: Value = http
+        .post(url("/spaces"))
+        .bearer_auth(tok(&sys))
+        .json(&json!({"kind": "shared", "name": "Club", "accounts": [friend_id]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let scope = format!("space:{}", club["id"].as_str().unwrap());
+    let channel: String = {
+        let c = s.state.db.lock().unwrap();
+        c.query_row(
+            "SELECT id FROM channel WHERE space_id = ?1 AND kind = 'text'",
+            [&club["id"].as_str().unwrap()],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    phone.drain(Q).await;
+    owner.drain(Q).await;
+    let kai = new_id(5, [172; 10]);
+    phone.create("member.create", &acct, &kai, json!({"name": "Robin"})).await;
+    phone.drain(Q).await;
+    owner.drain(Q).await;
+    // one message a minute here (the owner may manage it, so only the friend waits)
+    owner.create("channel.set", &scope, &channel, json!({"settings": {"slow_mode_s": 1}})).await;
+    owner.drain(Q).await;
+    phone.drain(Q).await;
+    let first = new_id(6, [175; 10]);
+    phone
+        .create(
+            "message.send",
+            &scope,
+            &first,
+            json!({"channel_id": channel, "authors": [kai], "text": "one", "entities": []}),
+        )
+        .await;
+    phone.drain(Q).await;
+    assert!(phone.store.rejected.is_empty(), "{:?}", phone.store.rejected);
+
+    // offline, the second message and a reaction to it
+    phone.disconnect();
+    let msg = new_id(7, [176; 10]);
+    let sent = phone.queue(
+        "message.send",
+        &scope,
+        &msg,
+        json!({"channel_id": channel, "authors": [kai], "text": "two", "entities": []}),
+    );
+    let react = phone.queue(
+        "reaction.add",
+        &scope,
+        &msg,
+        json!({"target_type": "message", "target_id": msg, "emoji": "💜", "member_id": kai}),
+    );
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    assert!(phone.store.rejected.is_empty(), "the reaction waits for its message: {:?}", phone.store.rejected);
+    assert!(phone.store.ops[&sent].seq.is_none(), "the send is held by slow mode, not stored");
+
+    // the wait is a second here: past it (on the server's clock and the device's), the send
+    // goes, then the reaction
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    phone.engine.now += 2_000;
+    phone.flush().await;
+    phone.drain(Q).await;
+    assert!(phone.store.rejected.is_empty(), "nothing was lost: {:?}", phone.store.rejected);
+    assert!(phone.store.ops[&sent].seq.is_some(), "the send synced");
+    assert!(phone.store.ops[&react].seq.is_some(), "the reaction synced after its message");
+    phone.disconnect();
+    owner.disconnect();
     s.state.shutdown();
 }
 
@@ -2923,6 +3592,9 @@ async fn a_stalled_device_is_closed_at_its_queue_bound_and_catches_up_in_order()
     cfg.server.metrics = true;
     cfg.server.sync_queue_bytes = 96 * 1024;
     cfg.server.sync_queue_ops = 128;
+    // This test is about the queue bound and the catch-up order, not the A5 cooldown: it reconnects
+    // the stalled device immediately, which the cooldown would refuse.
+    cfg.server.sync_cooldown_ms = 0;
     let s = start_with(cfg).await;
     let sys = enrol(&s, auth::InviteKind::System, None, 161, "stars").await;
     let acct = sys["account_id"].as_str().unwrap().to_string();
@@ -2963,17 +3635,13 @@ async fn a_stalled_device_is_closed_at_its_queue_bound_and_catches_up_in_order()
     sender.drain(Q).await;
     healthy.drain(Q).await;
 
-    // The stalled device: a real hello on a raw socket, then nothing is ever read from it again.
-    let mut stalled_store = MemStore::default();
-    let mut stalled_engine = ClientEngine::new(stalled_e["device_id"].as_str().unwrap());
-    let (mut stalled_ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/api/v1/sync", s.base)).await.unwrap();
-    let hello = stalled_engine.on_connect(
-        &mut stalled_store,
-        ClockReading { wall: chorus_server::now_ms(), mono: None, boot_id: None },
-        stalled_e["session"].as_str().unwrap(),
-    );
-    stalled_ws.send(Message::Text(serde_json::to_string(&hello).unwrap().into())).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The stalled device: it signs in and reads an initial batch (so its cursors have advanced),
+    // then nothing is read from it again while the others keep sending.
+    let mut stalled = Device::new(&stalled_e, 163);
+    stalled.connect(&s).await;
+    stalled.drain(Q).await;
+    let stalled_cursor = stalled.store.cursor(&space);
+    assert!(stalled_cursor > 0, "the stalled device read a first batch before it stalled");
 
     let total = 120usize;
     let text = "x".repeat(8 * 1024);
@@ -3060,11 +3728,12 @@ async fn a_stalled_device_is_closed_at_its_queue_bound_and_catches_up_in_order()
         high <= (96 * 1024 + 16 * 1024) as f64,
         "a socket's queue stayed within its bound (plus the one frame admitted into an empty queue): {high}"
     );
-    drop(stalled_ws);
-
-    // Reconnecting settles it: the real client engine catches up through the paged path and ends
-    // with exactly the ops the server says it may see, in seq order.
-    let mut back = Device::new(&stalled_e, 163);
+    // The device's socket stalls here (it is simply never read again); the server closes it for
+    // its queue bound. Reconnecting *the same replica* settles it: the real client engine catches
+    // up through the paged path from the cursor it had, in seq order, and ends with exactly the
+    // ops the server says it may see.
+    stalled.disconnect();
+    let mut back = stalled;
     back.connect(&s).await;
     let mut last: std::collections::HashMap<String, i64> = Default::default();
     loop {
@@ -3083,6 +3752,8 @@ async fn a_stalled_device_is_closed_at_its_queue_bound_and_catches_up_in_order()
         back.send(out).await;
     }
     assert!(back.engine.repairing().is_empty(), "the device is done repairing");
+    let first_to = last.get(&space).copied().unwrap_or(0);
+    assert!(first_to > stalled_cursor, "the catch-up continued past the cursor it had ({stalled_cursor})");
     let visible = visible_ops(&s.state, &acct, &space);
     assert_eq!(held_in(&back, &space), visible, "complete: exactly the ops the server offers");
     for id in got.lock().unwrap().iter() {
@@ -3101,10 +3772,18 @@ async fn a_stalled_device_is_closed_at_its_queue_bound_and_catches_up_in_order()
 /// writer stays available for steady writes. Its directory is deleted when the server is dropped
 /// (pass or fail), which is why the tests drop their devices before the server.
 async fn start_file(prefix: &str) -> Server {
+    start_file_with(prefix, 64).await
+}
+
+/// [`start_file`] with a segment size in pages: one page per segment makes a short history many
+/// segments, which is what the segment-level tests need.
+async fn start_file_with(prefix: &str, pages: usize) -> Server {
     let dir = common::TestDir::new(prefix);
     let mut cfg = Config::default();
     cfg.server.data_dir = dir.path().to_path_buf();
     cfg.server.db_readers = 2;
+    cfg.server.metrics = true;
+    cfg.server.sync_catchup_pages = pages;
     // Steady writes at 100/s: the server's REST rate limit is for clients, not for a test that
     // measures the catch-up behind them.
     cfg.security.rate_per_second = Some(0.0);
@@ -3209,7 +3888,9 @@ async fn history_fixture(
 }
 
 /// Read the newcomer's frames until every scope it was told about has had its `Caught` and it is
-/// not repairing, or the stated bound passes.
+/// not repairing, or the stated bound passes. The engine must never ask for a repair (a stale
+/// digest would make it re-pull silently, which is what this used to miss: it only checked frames
+/// the *server* sent, and the server never sends a `Pull`).
 async fn catch_up_within(device: &mut Device, bound: Duration) -> std::collections::BTreeSet<String> {
     let mut caught = std::collections::BTreeSet::new();
     let deadline = tokio::time::Instant::now() + bound;
@@ -3229,17 +3910,20 @@ async fn catch_up_within(device: &mut Device, bound: Duration) -> std::collectio
         if let Frame::Caught { scope, .. } = &frame {
             caught.insert(scope.clone());
         }
-        match &frame {
-            Frame::Error { message, .. } => panic!("server error: {message}"),
-            Frame::Pull { scope, after } => panic!("the server asked for a repair of {scope} from {after}"),
-            _ => {}
+        if let Frame::Error { message, .. } = &frame {
+            panic!("server error: {message}");
         }
         let out = device.engine.on_frame(&mut device.store, frame);
+        assert!(
+            out.iter().all(|f| !matches!(f, Frame::Pull { .. })),
+            "the engine asked for a repair: the handoff digest did not match {out:?}"
+        );
         device.send(out).await;
         if !device.store.scopes.is_empty()
             && device.store.scopes.iter().all(|sc| caught.contains(sc))
             && device.engine.repairing().is_empty()
         {
+            assert_eq!(device.engine.repairs, 0, "the catch-up needed no repair");
             return caught;
         }
     }
@@ -3389,4 +4073,328 @@ async fn many_catch_ups_do_not_grow_the_wal() {
     println!("WAL after six catch-ups: {} bytes (first: {first})", wal_len());
     drop(phone);
     drop(s);
+}
+
+/// The server's `/metrics`, parsed (needs an admin session; `start_file_with` turns metrics on).
+async fn gauges(s: &Server, token: &str) -> std::collections::BTreeMap<String, f64> {
+    let text = reqwest::Client::new()
+        .get(format!("http://{}/api/v1/metrics", s.base))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    chorus_server::metrics::parse(&text)
+}
+
+/// Read until every scope has its `Caught` and the engine is not repairing. A repair is allowed —
+/// this is the path after a change or a dropped socket — so, unlike [`catch_up_within`], it keeps
+/// answering the engine's pulls.
+async fn read_until_settled(device: &mut Device, bound: Duration) -> std::collections::BTreeSet<String> {
+    let mut caught = std::collections::BTreeSet::new();
+    let deadline = tokio::time::Instant::now() + bound;
+    loop {
+        let next = {
+            let ws = device.ws.as_mut().unwrap();
+            tokio::time::timeout_at(deadline, ws.next()).await
+        };
+        let Ok(Some(Ok(Message::Text(text)))) = next else {
+            panic!(
+                "the catch-up did not settle in {} s: caught {caught:?}, repairing {:?}",
+                bound.as_secs(),
+                device.engine.repairing()
+            );
+        };
+        let frame: Frame = serde_json::from_str(&text).unwrap();
+        if let Frame::Caught { scope, .. } = &frame {
+            caught.insert(scope.clone());
+        }
+        if let Frame::Error { message, .. } = &frame {
+            panic!("server error: {message}");
+        }
+        let out = device.engine.on_frame(&mut device.store, frame);
+        device.send(out).await;
+        if !device.store.scopes.is_empty()
+            && device.store.scopes.iter().all(|sc| caught.contains(sc))
+            && device.engine.repairing().is_empty()
+        {
+            return caught;
+        }
+    }
+}
+
+/// N1-1, over a real socket: a permission change accepted while a catch-up runs is never followed
+/// by an op it hides. A segment published after the change (its `to` is past the change's sequence)
+/// was staged after it, so it cannot carry the channel's messages; and the device still ends with
+/// exactly the visible set and the server's digest. On `e5a59794` the draft was published at the
+/// handoff whatever had moved, so the hidden messages arrived after the change.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_permission_change_between_segments_never_sends_what_it_hides() {
+    let s = start_file_with("catchup-hide", 2).await;
+    let sys = enrol(&s, auth::InviteKind::System, None, 181, "stars").await;
+    let account = sys["account_id"].as_str().unwrap().to_string();
+    let mut phone = Device::new(&sys, 181);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    let (scope, channel, kai) = history_fixture(&s, &mut phone, &account, 183, 30_000).await;
+    // A second channel with its own history: after channel A is denied, the rest of the space is
+    // still visible, so the catch-up keeps publishing segments the assertion can look at.
+    let other = new_id(43, [183; 10]);
+    let space_id = scope.strip_prefix("space:").unwrap().to_string();
+    phone
+        .create("channel.create", &scope, &other, json!({"space_id": space_id, "kind": "text", "name": "elsewhere"}))
+        .await;
+    phone.drain(Q).await;
+    seed_history(&s, &scope, &other, &kai, &account, 30_000);
+    let hidden: std::collections::BTreeSet<String> = {
+        let conn = s.state.db.read(chorus_server::metrics::Class::Other);
+        conn.prepare("SELECT id FROM op WHERE scope=?1 AND json_extract(payload,'$.channel_id')=?2")
+            .unwrap()
+            .query_map(rusqlite::params![scope, channel], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    // A guest member: the owner can never lose `view` (the rule grants it everything), so the
+    // revocation has to hit someone for whom the override decides.
+    let guest = enrol(&s, auth::InviteKind::Person, None, 185, "noor").await;
+    let guest_account = guest["account_id"].as_str().unwrap().to_string();
+    phone.create("space.join", &scope, &space_id, json!({"account_id": guest_account})).await;
+    phone.drain(Q).await;
+    let newcomer_e = enrol(&s, auth::InviteKind::Device, Some(&guest_account), 184, "").await;
+    let mut newcomer = Device::new(&newcomer_e, 184);
+    newcomer.connect(&s).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+    let mut changed = false;
+    let mut repaired = false;
+    let mut ops_frames = 0usize;
+    let mut caught = std::collections::BTreeSet::new();
+    loop {
+        let next = {
+            let ws = newcomer.ws.as_mut().unwrap();
+            tokio::time::timeout_at(deadline, ws.next()).await
+        };
+        let Ok(Some(Ok(Message::Text(text)))) = next else { panic!("the catch-up did not finish: caught {caught:?}") };
+        let frame: Frame = serde_json::from_str(&text).unwrap();
+        if let Frame::Ops { ops, .. } = &frame {
+            ops_frames += 1;
+            if ops_frames == 2 {
+                // The catch-up is running and has published pages: deny this account `view` on
+                // channel A, mid-catch-up.
+                phone
+                    .create(
+                        "channel.set_permission",
+                        &scope,
+                        &channel,
+                        json!({"target_type":"account","target_id":guest_account,"allow":[],"deny":["view"]}),
+                    )
+                    .await;
+                phone.drain(Q).await;
+                changed = true;
+            } else if changed && newcomer.engine.repairing().iter().any(|sc| sc == &scope) {
+                // The digest mismatch has started a repair that re-pulls the scope from zero. Those
+                // pages were staged after the change, so they must not carry one of its hidden ops.
+                repaired = true;
+                let leaked: Vec<&str> = ops.iter().filter(|o| hidden.contains(&o.id)).map(|o| o.id.as_str()).collect();
+                assert!(leaked.is_empty(), "the repair re-delivered revoked ops: {leaked:?}");
+            }
+        }
+        if let Frame::Caught { scope, .. } = &frame {
+            caught.insert(scope.clone());
+        }
+        if let Frame::Error { message, .. } = &frame {
+            panic!("server error: {message}");
+        }
+        let out = newcomer.engine.on_frame(&mut newcomer.store, frame);
+        newcomer.send(out).await;
+        if !newcomer.store.scopes.is_empty()
+            && newcomer.store.scopes.iter().all(|sc| caught.contains(sc))
+            && newcomer.engine.repairing().is_empty()
+        {
+            break;
+        }
+    }
+    assert!(changed, "the change landed during the catch-up");
+    assert!(repaired, "the change hid ops the device already had, so the digest started a repair");
+    assert!(newcomer.engine.repairs > 0, "the repair was the one the change forced");
+    let visible = visible_ops(&s.state, &guest_account, &scope);
+    assert_eq!(held_in(&newcomer, &scope), visible, "the device ends with exactly the visible set");
+    let conn = s.state.db.lock().unwrap();
+    let expected = chorus_server::visibility::visible_digest_in(&conn, &guest_account, &scope, None).unwrap();
+    assert_eq!(newcomer.store.digest(&scope), expected, "its digest matches the server's");
+    drop(conn);
+    drop(newcomer);
+    drop(phone);
+    drop(s);
+}
+
+/// N1-2 over a real socket: one segment per page, writes continuing, then the socket dies mid-way.
+/// The device's cursor advances while writes continue; the spool holds one segment, not a history;
+/// and the reconnect resumes from the cursor the device has — not from zero.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_catch_up_holds_one_segment_and_resumes_from_its_published_cursor() {
+    let s = start_file_with("catchup-segments", 1).await;
+    let sys = enrol(&s, auth::InviteKind::System, None, 191, "stars").await;
+    let account = sys["account_id"].as_str().unwrap().to_string();
+    let admin = sys["session"].as_str().unwrap().to_string();
+    let mut phone = Device::new(&sys, 191);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    let (scope, channel, _) = history_fixture(&s, &mut phone, &account, 193, 20_000).await;
+    // Writes continue at their own rate while the device catches up.
+    let writer = enrol(&s, auth::InviteKind::Device, Some(&account), 192, "").await;
+    let url = format!("http://{}/api/v1/channels/{channel}/messages", s.base);
+    let token = writer["session"].as_str().unwrap().to_string();
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let writing = tokio::spawn(async move {
+        let http = reqwest::Client::new();
+        let mut sent = 0usize;
+        loop {
+            if *stop_rx.borrow() {
+                break;
+            }
+            assert_eq!(
+                http.post(&url)
+                    .bearer_auth(&token)
+                    .json(&json!({"text": format!("steady {sent}")}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                201
+            );
+            sent += 1;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        sent
+    });
+    let mut newcomer = Device::new(&enrol(&s, auth::InviteKind::Device, Some(&account), 194, "").await, 194);
+    newcomer.connect(&s).await;
+    // Read a few pages, then drop the socket mid-catch-up.
+    let mut applied = 0i64;
+    let mut pages = 0;
+    while pages < 3 {
+        let next = {
+            let ws = newcomer.ws.as_mut().unwrap();
+            tokio::time::timeout(Duration::from_secs(120), ws.next()).await
+        };
+        let Ok(Some(Ok(Message::Text(text)))) = next else { panic!("the catch-up stopped early") };
+        let frame: Frame = serde_json::from_str(&text).unwrap();
+        if let Frame::Ops { to, .. } = &frame {
+            applied = applied.max(*to);
+            pages += 1;
+        }
+        assert!(!matches!(frame, Frame::Caught { .. }), "the catch-up finished before the socket was dropped");
+        let out = newcomer.engine.on_frame(&mut newcomer.store, frame);
+        newcomer.send(out).await;
+    }
+    assert!(applied > 0);
+    newcomer.disconnect();
+    newcomer.connect(&s).await;
+    // The next page starts after the cursor the device has, not at zero.
+    let mut first = None;
+    let mut pages = 0;
+    while pages < 3 {
+        let next = {
+            let ws = newcomer.ws.as_mut().unwrap();
+            tokio::time::timeout(Duration::from_secs(120), ws.next()).await
+        };
+        let Ok(Some(Ok(Message::Text(text)))) = next else { panic!("the catch-up did not resume") };
+        let frame: Frame = serde_json::from_str(&text).unwrap();
+        if let Frame::Ops { ops, to, .. } = &frame {
+            first.get_or_insert(ops.first().and_then(|o| o.seq));
+            applied = applied.max(*to);
+            pages += 1;
+        }
+        let out = newcomer.engine.on_frame(&mut newcomer.store, frame);
+        newcomer.send(out).await;
+    }
+    assert!(first.flatten().unwrap_or(0) > applied - 4000, "the reconnect resumed near the cursor it had: {first:?}");
+    // One segment (plus the one being delivered) is spooled per catch-up. The gauges are process
+    // wide and this test binary runs other tests' catch-ups at the same time, so the assertion is
+    // on what one prefix can be: nothing above one segment, whatever the number of prefixes.
+    let m = gauges(&s, &admin).await;
+    let files = m.get("chorus_catchup_spooled_files").copied().unwrap_or(0.0);
+    let bytes = m.get("chorus_catchup_spooled_bytes").copied().unwrap_or(0.0);
+    assert!(files <= 64.0, "spool files are one per catch-up, not one per segment: {files}");
+    assert!(
+        bytes <= files.max(1.0) * 2.5 * 1024.0 * 1024.0,
+        "no prefix is bigger than one segment: {bytes} bytes over {files} files"
+    );
+    read_until_settled(&mut newcomer, Duration::from_secs(180)).await;
+    let _ = stop_tx.send(true);
+    let sent = writing.await.unwrap();
+    newcomer.drain(Q).await;
+    assert_eq!(held_in(&newcomer, &scope), visible_ops(&s.state, &account, &scope), "complete after the reconnect");
+    let conn = s.state.db.lock().unwrap();
+    let expected = chorus_server::visibility::visible_digest_in(&conn, &account, &scope, None).unwrap();
+    assert_eq!(newcomer.store.digest(&scope), expected);
+    drop(conn);
+    println!("{sent} writes during a one-page-per-segment catch-up that lost its socket");
+    drop(newcomer);
+    drop(phone);
+    drop(s);
+}
+
+/// N1-3: the work under the writer at a handoff does not grow with the history. A cold digest (a
+/// new device, nothing cached) is refolded outside the writer, so every catch-up writer hold is
+/// short at 10 000 ops and at 40 000: the histogram's 250 ms bucket holds every one of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cold_digest_handoff_holds_the_writer_within_a_bound_at_two_sizes() {
+    for (seed, ops) in [(201u8, 10_000usize), (203, 40_000)] {
+        let s = start_file_with(&format!("catchup-hold-{ops}"), 64).await;
+        let sys = enrol(&s, auth::InviteKind::System, None, seed, "stars").await;
+        let account = sys["account_id"].as_str().unwrap().to_string();
+        let admin = sys["session"].as_str().unwrap().to_string();
+        let mut phone = Device::new(&sys, seed as u32);
+        phone.connect(&s).await;
+        phone.drain(Q).await;
+        let (scope, ..) = history_fixture(&s, &mut phone, &account, seed + 1, ops).await;
+        let before = gauges(&s, &admin).await;
+        let mut newcomer =
+            Device::new(&enrol(&s, auth::InviteKind::Device, Some(&account), seed + 2, "").await, seed as u32 + 2);
+        newcomer.connect(&s).await;
+        catch_up_within(&mut newcomer, Duration::from_secs(120)).await;
+        let after = gauges(&s, &admin).await;
+        let key = |m: &std::collections::BTreeMap<String, f64>, k: &str| m.get(k).copied().unwrap_or(0.0);
+        let held = key(&after, "chorus_db_lock_hold_seconds_count{class=\"catchup\"}")
+            - key(&before, "chorus_db_lock_hold_seconds_count{class=\"catchup\"}");
+        let under = key(&after, "chorus_db_lock_hold_seconds_bucket{class=\"catchup\",le=\"0.25\"}")
+            - key(&before, "chorus_db_lock_hold_seconds_bucket{class=\"catchup\",le=\"0.25\"}");
+        assert!(held > 2.0, "{ops} ops: the catch-up took the writer {held} times");
+        assert_eq!(under, held, "{ops} ops: every catch-up writer hold must stay within 250 ms");
+        assert_eq!(held_in(&newcomer, &scope), visible_ops(&s.state, &account, &scope));
+        drop(newcomer);
+        drop(phone);
+        drop(s);
+    }
+}
+
+/// D2: a GET whose session is due for its once-a-minute refresh still answers, and it gets there by
+/// taking the Write lane for the refresh rather than promoting its read snapshot in place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_get_whose_session_is_due_for_its_refresh_still_answers_and_moves_the_expiry() {
+    let s = start_with(Config::default()).await;
+    let sys = enrol(&s, auth::InviteKind::System, None, 171, "stars").await;
+    let token = sys["session"].as_str().unwrap().to_string();
+    // `check_session` asks for the refresh once the session was last moved over a minute ago.
+    let before: i64 = {
+        let c = s.state.db.lock().unwrap();
+        c.execute("UPDATE session SET expires_at = expires_at - 120000", []).unwrap();
+        c.query_row("SELECT max(expires_at) FROM session", [], |r| r.get(0)).unwrap()
+    };
+    let r = reqwest::Client::new()
+        .get(format!("http://{}/api/v1/follows", s.base))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "a GET whose session is due for its refresh still answers");
+    let after: i64 = {
+        let c = s.state.db.lock().unwrap();
+        c.query_row("SELECT max(expires_at) FROM session", [], |r| r.get(0)).unwrap()
+    };
+    assert!(after > before, "the refresh moved the session's expiry forward ({before} -> {after})");
 }

@@ -12,9 +12,9 @@ pub(crate) enum WorkLane {
 
 thread_local! {
     /// The Read-lane permit of the blocking task on this thread, while it may be given back: a
-    /// read that turns out to need the writer must not keep other reads waiting for its permit
-    /// (`Guard::promote`). A write or catch-up lane is never released this way — a write waiting
-    /// for the writer is exactly what its lane is for.
+    /// read that turns out to need the writer must not keep other reads waiting for its permit.
+    /// A write or catch-up lane is never released this way - a write waiting for the writer is
+    /// exactly what its lane is for.
     static READ_LANE: std::cell::RefCell<Option<tokio::sync::OwnedSemaphorePermit>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -101,7 +101,7 @@ impl Shared {
 }
 
 /// The body every lane task runs on its blocking thread: the class and the permit are installed
-/// where the closure can reach them (a promoted read gives its permit back, `pool::promote`).
+/// where the closure can reach them.
 fn run_in_lane<T>(
     class: Class,
     lane: WorkLane,

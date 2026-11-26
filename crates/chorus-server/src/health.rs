@@ -51,7 +51,7 @@ pub fn snapshot_db(
     connected_devices: usize,
     offsite: &crate::config::Offsite,
 ) -> anyhow::Result<Value> {
-    let op_count: i64 = conn.query_row("SELECT count(*) FROM op WHERE status='applied'", [], |r| r.get(0))?;
+    let op_count: i64 = crate::oplog::applied_count(conn)?;
     let pending_notifications: i64 = conn.query_row(
         // handovers waiting for the next switch (D-132) aren't a backlog
         "SELECT count(*) FROM notification WHERE delivered_at IS NULL AND cancelled_at IS NULL AND due_at < 9223372036854775807",
@@ -71,6 +71,8 @@ pub fn snapshot_db(
         "op_count": op_count,
         "connected_devices": connected_devices,
         "pending_notifications": pending_notifications,
+        "suspended_accounts": crate::accounts::suspended_count(conn)?,
+        "purge": crate::purge::state(conn)?,
         "last_error": last_error,
         "restore_window": restore_window(conn, crate::now_ms())?,
         "offsite": crate::offsite::health(offsite, conn),
@@ -92,8 +94,21 @@ pub async fn snapshot_disk(cfg: &Config) -> anyhow::Result<Value> {
         "last_backup": last_backup,
         "ntfy_configured": cfg.push.ntfy_url.is_some(),
         "process_rss_bytes": crate::metrics::resident_bytes(),
-        "disk_free_bytes": crate::export_job::free_space(&cfg.server.data_dir),
+        "disk_free_bytes": crate::disk::free_space(&cfg.server.data_dir),
+        "disk": disk_json(cfg),
     }))
+}
+
+/// Free space and the alarm for the data and backups volumes (D-167). `free_bytes` is null where
+/// the platform can't say (Windows: see `crate::disk`); `alarm` is null there too, never a false
+/// alarm.
+fn disk_json(cfg: &Config) -> Value {
+    let report = crate::disk::report(cfg);
+    let volume = |v: crate::disk::Volume| json!({"free_bytes": v.free_bytes, "alarm": v.alarm});
+    json!({
+        "threshold_bytes": report.threshold_bytes,
+        "volumes": {"data": volume(report.data), "backups": volume(report.backups)},
+    })
 }
 
 /// Both parts, for a caller that does not care which is which.

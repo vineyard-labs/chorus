@@ -112,6 +112,7 @@ impl Dev {
     }
 
     async fn flush(&mut self) {
+        self.engine.now = chorus_server::now_ms();
         let out = self.engine.pump(&self.store);
         self.send(out).await;
     }
@@ -279,6 +280,7 @@ impl World {
             let welcome = matches!(f, Frame::Welcome { .. });
             let reconcile = matches!(f, Frame::Welcome { reconcile: true, .. });
             let dev = &mut self.devs[d];
+            dev.engine.now = chorus_server::now_ms();
             let out = dev.engine.on_frame(&mut dev.store, f);
             dev.send(out).await;
             if reconcile {
@@ -1026,6 +1028,9 @@ impl World {
                 if !self.devs[d].uploads_due.is_empty() && self.devs[d].conn.is_some() {
                     self.flush_uploads(d).await;
                 }
+                if !self.devs[d].engine.held.is_empty() && self.devs[d].conn.is_some() {
+                    self.devs[d].flush().await;
+                }
             }
             self.settle(50).await;
             let idle = self.last_frame.elapsed() > Duration::from_millis(600);
@@ -1103,7 +1108,19 @@ impl World {
                             })
                         })
                         .collect();
-                    if !foreign.is_empty() {
+                    // A kept chat (D-098) is 404 to a reader whose current front is not one of its
+                    // members, while sync still delivers its messages (visible_message_sql does not
+                    // carry that rule): holding others' messages there is expected, not a leak.
+                    let kept_hidden = {
+                        let conn = open_ro(&self.server.db(self.server.generation()));
+                        let p = chorus_server::api_data::Principal::owner(account);
+                        chorus_server::search_view::CurrentView::new(&conn, &p)
+                            .ok()
+                            .and_then(|mut v| v.kept_chat_visible(&channel).ok())
+                            .map(|visible| !visible)
+                            .unwrap_or(false)
+                    };
+                    if !foreign.is_empty() && !kept_hidden {
                         problems.push(format!("{name}: channel {channel} is 404 but it holds others' {foreign:?}"));
                     }
                     continue;

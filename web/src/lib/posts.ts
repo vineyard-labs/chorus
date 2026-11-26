@@ -72,9 +72,10 @@ export function highlightedPostIds(p: Projection, profileId: string): Set<string
   return ids;
 }
 
-/** Only posts written by this member; replies have their own profile tab. */
-export function memberPosts(rows: PostRow[], memberId: string, replies: boolean): PostRow[] {
-  return rows.filter((post) => !post.deleted && post.authors.includes(memberId) && Boolean(post.reply_to) === replies);
+/** Only posts written by this member (or any listed author id, e.g. a subsystem and its direct
+ * members, D-441); replies have their own profile tab. */
+export function memberPosts(rows: PostRow[], memberId: string | ReadonlySet<string>, replies: boolean): PostRow[] {
+  return rows.filter((post) => !post.deleted && (typeof memberId === 'string' ? post.authors.includes(memberId) : post.authors.some((a) => memberId.has(a))) && Boolean(post.reply_to) === replies);
 }
 
 /** A locally pending member has no server stamp yet; a stamped foreign author is read-only. */

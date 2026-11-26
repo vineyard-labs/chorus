@@ -12,6 +12,15 @@ use serde_json::Value;
 use serde_json::json;
 mod common;
 
+/// The tests here build a pre-0018 database by dropping the later schema from a fresh one. Its
+/// recorded migration must be the entry at the version it reports (round 3 finding 8: a version
+/// with a later name is another build's database, and migrate refuses it).
+fn rewind_to_17(conn: &Connection) {
+    let (name, _) = db::MIGRATIONS[16];
+    assert!(name.starts_with("0017"), "the 17th migration is {name}");
+    db::set_meta(conn, "last_migration", name).unwrap();
+}
+
 #[test]
 fn compact_post_history_migrates_and_rebuilds_without_rewriting_ops() {
     let mut conn = db::open_memory().unwrap();
@@ -50,8 +59,9 @@ fn compact_post_history_migrates_and_rebuilds_without_rewriting_ops() {
     let original_ops = chorus_server::exports::ops_jsonl(&conn, ALICE).unwrap();
     // Exercise migration of an actual pre-0018 derived history, with the same permanent log.
     legacy_history(&conn, &id);
-    conn.execute_batch("DROP TABLE post_revision_diff; ALTER TABLE bucket DROP COLUMN icon; DROP TABLE blob_holder; ALTER TABLE member DROP COLUMN handles; ALTER TABLE device DROP COLUMN wipe_on_signout; ALTER TABLE space_member DROP COLUMN joined_at; DROP INDEX channel_special; ALTER TABLE channel DROP COLUMN special; ALTER TABLE message DROP COLUMN handover; UPDATE server_meta SET value='17' WHERE key='schema_version'")
+    conn.execute_batch("DROP TABLE post_revision_diff; ALTER TABLE bucket DROP COLUMN icon; DROP TABLE blob_holder; ALTER TABLE member DROP COLUMN handles; ALTER TABLE device DROP COLUMN wipe_on_signout; ALTER TABLE space_member DROP COLUMN joined_at; ALTER TABLE space DROP COLUMN roles_hlc; ALTER TABLE space DROP COLUMN roles_op; ALTER TABLE space_member DROP COLUMN role_hlc; ALTER TABLE space_member DROP COLUMN role_op; ALTER TABLE highlight DROP COLUMN sort_hlc; ALTER TABLE highlight DROP COLUMN sort_op; DROP INDEX channel_special; ALTER TABLE channel DROP COLUMN special; ALTER TABLE message DROP COLUMN handover; UPDATE server_meta SET value='17' WHERE key='schema_version'")
         .unwrap();
+    rewind_to_17(&conn);
     db::migrate(&mut conn).unwrap();
     assert_eq!(chorus_server::messages::post_revisions(&conn, &current).unwrap(), history);
     assert_eq!(chorus_server::exports::ops_jsonl(&conn, ALICE).unwrap(), original_ops);
@@ -141,9 +151,10 @@ fn incomplete_legacy_history_survives_migration_reads_edits_and_rebuild() {
             _ => unreachable!(),
         }
         conn.execute_batch(
-            "DROP TABLE post_revision_diff; ALTER TABLE bucket DROP COLUMN icon; DROP TABLE blob_holder; ALTER TABLE member DROP COLUMN handles; ALTER TABLE device DROP COLUMN wipe_on_signout; ALTER TABLE space_member DROP COLUMN joined_at; DROP INDEX channel_special; ALTER TABLE channel DROP COLUMN special; ALTER TABLE message DROP COLUMN handover; UPDATE server_meta SET value='17' WHERE key='schema_version'",
+            "DROP TABLE post_revision_diff; ALTER TABLE bucket DROP COLUMN icon; DROP TABLE blob_holder; ALTER TABLE member DROP COLUMN handles; ALTER TABLE device DROP COLUMN wipe_on_signout; ALTER TABLE space_member DROP COLUMN joined_at; ALTER TABLE space DROP COLUMN roles_hlc; ALTER TABLE space DROP COLUMN roles_op; ALTER TABLE space_member DROP COLUMN role_hlc; ALTER TABLE space_member DROP COLUMN role_op; ALTER TABLE highlight DROP COLUMN sort_hlc; ALTER TABLE highlight DROP COLUMN sort_op; DROP INDEX channel_special; ALTER TABLE channel DROP COLUMN special; ALTER TABLE message DROP COLUMN handover; UPDATE server_meta SET value='17' WHERE key='schema_version'",
         )
         .unwrap();
+        rewind_to_17(&conn);
         db::migrate(&mut conn).unwrap();
         assert_eq!(
             conn.query_row("SELECT count(*) FROM post_revision WHERE post_id=?1", [&id], |r| r.get::<_, i64>(0))
@@ -936,8 +947,9 @@ fn legacy_post(conn: &mut Connection, corruption: &str) -> (String, Value) {
         "no_ops" => conn.execute("DELETE FROM op WHERE entity_id=?1", [&id]).unwrap(),
         _ => unreachable!(),
     };
-    conn.execute_batch("DROP TABLE post_revision_diff; ALTER TABLE bucket DROP COLUMN icon; DROP TABLE blob_holder; ALTER TABLE member DROP COLUMN handles; ALTER TABLE device DROP COLUMN wipe_on_signout; ALTER TABLE space_member DROP COLUMN joined_at; DROP INDEX channel_special; ALTER TABLE channel DROP COLUMN special; ALTER TABLE message DROP COLUMN handover; UPDATE server_meta SET value='17' WHERE key='schema_version'")
+    conn.execute_batch("DROP TABLE post_revision_diff; ALTER TABLE bucket DROP COLUMN icon; DROP TABLE blob_holder; ALTER TABLE member DROP COLUMN handles; ALTER TABLE device DROP COLUMN wipe_on_signout; ALTER TABLE space_member DROP COLUMN joined_at; ALTER TABLE space DROP COLUMN roles_hlc; ALTER TABLE space DROP COLUMN roles_op; ALTER TABLE space_member DROP COLUMN role_hlc; ALTER TABLE space_member DROP COLUMN role_op; ALTER TABLE highlight DROP COLUMN sort_hlc; ALTER TABLE highlight DROP COLUMN sort_op; DROP INDEX channel_special; ALTER TABLE channel DROP COLUMN special; ALTER TABLE message DROP COLUMN handover; UPDATE server_meta SET value='17' WHERE key='schema_version'")
         .unwrap();
+    rewind_to_17(conn);
     db::migrate(conn).unwrap();
     (id, current)
 }

@@ -14,7 +14,9 @@ const COPY_HASHED_ALLOWED: &[&str] = &["backup.rs"];
 const INVENTORY_ALLOWED: &[&str] = &["backup.rs", "offsite/set.rs"];
 const RESTORE_CALLERS: &[&str] = &["backup.rs", "main.rs", "offsite/fetch.rs"];
 
-const BLOBS_EXACT_ALLOWED: &[&str] = &["backup.rs", "config.rs", "export_job.rs", "import.rs"];
+// `data_locations.rs` is the D-443 registry itself: it names the backup pool directory as the
+// location it declares, which is where the one snapshot layout is read from, not a second copy of it.
+const BLOBS_EXACT_ALLOWED: &[&str] = &["backup.rs", "config.rs", "data_locations.rs", "export_job.rs", "import.rs"];
 const BLOBS_PREFIX_ALLOWED: &[&str] = &["backup.rs", "export_job.rs", "import.rs"];
 const MANIFEST_ALLOWED: &[&str] = &["backup.rs", "export_job.rs", "import.rs"];
 const DATABASE_ALLOWED: &[&str] = &["backup.rs", "config.rs"];

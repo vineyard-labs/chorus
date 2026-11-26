@@ -56,6 +56,12 @@ fn project_insert(conn: &Connection, o: &Op) -> anyhow::Result<()> {
     if o.kind.starts_with("front.") && !REBUILDING.with(|r| r.get()) {
         crate::fronts::after_op(conn, o)?;
     }
+    // A channel can arrive after an account override named it (an offline device's order): the
+    // override granted nothing while the channel was unknown (`refresh_guest` needs the row), so
+    // ask each account it names again now.
+    if o.kind == "channel.create" {
+        refresh_channel_guests(conn, o.entity().unwrap_or(""))?;
+    }
     Ok(())
 }
 
@@ -294,6 +300,13 @@ fn prepare(cols: &[String], table: &str, id: &str, ops: Vec<Op>) -> anyhow::Resu
         }
         if table == "space" {
             vals.insert("owner_account_id".into(), Value::from(f.account_id.clone()));
+            // `space.roles` can only be written by `space.set_roles`; carry its winner's clock and
+            // op id beside the value the fold chose, so the live projector can compare without
+            // reading the log (see `special`, and migration 0028 for the columns).
+            if let Some(w) = winner_of(&ops, "space.set_roles") {
+                vals.insert("roles_hlc".into(), Value::String(w.hlc.to_string()));
+                vals.insert("roles_op".into(), Value::String(w.id.clone()));
+            }
         }
         if matches!(table, "message" | "post") {
             vals.insert("device_id".into(), Value::from(f.device_id.clone()));
@@ -442,15 +455,9 @@ fn write_revisions(
     Ok(())
 }
 
+/// One hop through the single ancestry module (D-443): the parent message id of a thread channel.
 fn thread_parent(conn: &Connection, channel_id: &str) -> anyhow::Result<Option<String>> {
-    Ok(query_cached(
-        conn,
-        "SELECT parent_message_id FROM channel WHERE id = ?1 AND kind = 'thread'",
-        [channel_id],
-        |r| r.get(0),
-    )
-    .optional()?
-    .flatten())
+    Ok(crate::ancestry::thread_parent_id(conn, channel_id)?)
 }
 
 /// A thread is a channel, and its parent message keeps a reverse pointer for read APIs. Refresh
@@ -858,6 +865,24 @@ fn element_set(conn: &Connection, table: &str, o: &Op) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// After a channel is created, every account-target override on it is asked whether it now makes
+/// that account a guest: `perms::refresh_guest` joins `channel_permission` to `channel`, so an
+/// override that arrived while the channel was unknown could grant nothing, and nothing else asked
+/// again.
+fn refresh_channel_guests(conn: &Connection, channel: &str) -> anyhow::Result<()> {
+    let space: Option<Option<String>> =
+        query_cached(conn, "SELECT space_id FROM channel WHERE id = ?1", [channel], |r| r.get(0)).optional()?;
+    let Some(Some(space)) = space else { return Ok(()) };
+    let accounts: Vec<String> = conn
+        .prepare_cached("SELECT target_id FROM channel_permission WHERE channel_id = ?1 AND target_type = 'account'")?
+        .query_map([channel], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for account in accounts {
+        crate::perms::refresh_guest(conn, &account, &space)?;
+    }
+    Ok(())
+}
+
 /// Space membership grants scope access — but only when the op's author may manage the space
 /// (its owner, or the account joining a DM/space it created itself). Access ends when the owner
 /// removes someone, or when someone leaves a shared space or DM themselves (M6.2); nobody loses
@@ -1239,6 +1264,34 @@ pub(crate) fn repair_review_resolutions(conn: &Connection) -> anyhow::Result<()>
 
 // ─── special kinds ───────────────────────────────────────────────────────────
 
+/// Whether `o` is the write a fold keeps for one special field, judged against the winner already
+/// stored on the projected row (`sql` selects that row's `(<field>_hlc, <field>_op)`). The core's
+/// rule: `model::dedupe` applies the ops ascending by (hlc, id) and `lww::Clocks::wins` is a strict
+/// `>`, so the greatest HLC wins and an equal HLC goes to the smallest op id. The stored clock is
+/// parsed and compared as a clock, not as text, so the decision is in the core's terms; a row with
+/// no recorded winner (a default value, or one written before 0028's backfill) loses to any write.
+fn lww_beats(conn: &Connection, sql: &str, key: impl rusqlite::Params, o: &Op) -> anyhow::Result<bool> {
+    let stored: Option<(Option<String>, Option<String>)> =
+        conn.prepare_cached(sql)?.query_row(key, |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    let Some((Some(hlc), Some(id))) = stored else { return Ok(true) };
+    let cur: chorus_core::hlc::Hlc =
+        hlc.parse().map_err(|e| anyhow::anyhow!("stored winner clock {hlc:?} is not an HLC: {e}"))?;
+    Ok(o.hlc > cur || (o.hlc == cur && o.id.as_str() < id.as_str()))
+}
+
+/// The op a fold keeps for one kind's field: the greatest HLC, and the smallest id on an equal
+/// HLC. Used where a row is re-projected from the log ([`prepare`]) so the pair it stores is the
+/// one the live projector would have reached.
+fn winner_of<'a>(ops: &'a [Op], kind: &str) -> Option<&'a Op> {
+    let mut best: Option<&Op> = None;
+    for o in ops.iter().filter(|o| o.kind == kind) {
+        if best.is_none_or(|b| o.hlc > b.hlc || (o.hlc == b.hlc && o.id < b.id)) {
+            best = Some(o);
+        }
+    }
+    best
+}
+
 fn special(conn: &Connection, o: &Op) -> anyhow::Result<()> {
     let p = |k: &str| o.payload.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     match o.kind.as_str() {
@@ -1442,43 +1495,52 @@ fn special(conn: &Connection, o: &Op) -> anyhow::Result<()> {
             )?;
             Ok(())
         }
-        // A role assignment and a role definition are per-field LWW in the core model (HLC, then
-        // the first applied on a tie), not "last arrival wins". Overwriting alone made these
-        // depend on arrival order, so an old definition arriving after a newer one (an offline
-        // device syncing out of order) hid what the newer one had revealed until a later refold
-        // put it back - the divergence Astra found, which a cached digest could no longer see.
-        // Ask the log, which is what a rebuild folds, whether an earlier op of the same kind for
-        // the same key already wins.
+        // A role assignment, a role definition and a highlight's sort key are per-field LWW in the
+        // core model, decided by (HLC, op id) and not by arrival: `model::dedupe` applies the ops
+        // ascending by (hlc, id) and `lww::Clocks::wins` is a strict `>`, so the greatest HLC wins
+        // and an equal HLC goes to the SMALLEST op id (Astra's finding: an equal-clock role denial
+        // with the smaller id lost to a grant that happened to arrive first, so a rename's refold
+        // widened access). The winner's clock and id are on the projected row (migration 0028),
+        // so this reads one row and never scans the log.
         "space.set_role" => {
-            let earlier: i64 = query_cached(
+            if lww_beats(
                 conn,
-                "SELECT EXISTS(SELECT 1 FROM op WHERE kind='space.set_role' AND entity_id=?1
-                   AND json_extract(payload,'$.account_id')=?2 AND seq<?3 AND hlc>=?4)",
-                params![o.entity().unwrap_or(""), p("account_id"), o.seq, o.hlc.to_string()],
-                |r| r.get(0),
-            )?;
-            if earlier == 0 {
+                "SELECT role_hlc, role_op FROM space_member WHERE space_id = ?1 AND account_id = ?2",
+                params![o.entity().unwrap_or(""), p("account_id")],
+                o,
+            )? {
+                // `INSERT .. ON CONFLICT`, not an UPDATE: the assignment can arrive before the
+                // `space.join` it belongs to (an offline device), and an UPDATE with no row lost it
+                // until a later op rewrote the role. The placeholder is not a member (`joined_hlc`
+                // stays NULL, so `is_present` is 0) and grants no `scope_access`; the join fills the
+                // same row in, and `element_set` only writes the clock columns, so the role stays.
                 exec(
                     conn,
-                    "UPDATE space_member SET role = ?3 WHERE space_id = ?1 AND account_id = ?2",
-                    params![o.entity(), p("account_id"), p("role")],
+                    "INSERT INTO space_member (space_id, account_id, role, role_hlc, role_op)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(space_id, account_id) DO UPDATE SET
+                       role = excluded.role, role_hlc = excluded.role_hlc, role_op = excluded.role_op",
+                    params![o.entity().unwrap_or(""), p("account_id"), p("role"), o.hlc.to_string(), o.id],
                 )?;
             }
             Ok(())
         }
         "space.set_roles" => {
-            let earlier: i64 = query_cached(
+            if lww_beats(
                 conn,
-                "SELECT EXISTS(SELECT 1 FROM op WHERE kind='space.set_roles' AND entity_id=?1
-                   AND seq<?2 AND hlc>=?3)",
-                params![o.entity().unwrap_or(""), o.seq, o.hlc.to_string()],
-                |r| r.get(0),
-            )?;
-            if earlier == 0 {
+                "SELECT roles_hlc, roles_op FROM space WHERE id = ?1",
+                params![o.entity().unwrap_or("")],
+                o,
+            )? {
                 exec(
                     conn,
-                    "UPDATE space SET roles = ?2 WHERE id = ?1",
-                    params![o.entity(), o.payload.get("roles").cloned().unwrap_or_default().to_string()],
+                    "UPDATE space SET roles = ?2, roles_hlc = ?3, roles_op = ?4 WHERE id = ?1",
+                    params![
+                        o.entity(),
+                        o.payload.get("roles").cloned().unwrap_or_default().to_string(),
+                        o.hlc.to_string(),
+                        o.id
+                    ],
                 )?;
             }
             Ok(())
@@ -1490,22 +1552,24 @@ fn special(conn: &Connection, o: &Op) -> anyhow::Result<()> {
             Ok(())
         }
         "read.mark" | "read.set" => read_state(conn, o),
-        // LWW per (profile, post) in the core model; keep the last arrival from winning over a
-        // newer clock (only a reorder, never a visibility input, but the same rule everywhere).
+        // LWW per (profile, post) in the core model; only a reorder, never a visibility input, but
+        // the same rule and the same stored winner as the two above.
         "highlight.reorder" => {
-            let earlier: i64 = query_cached(
+            if lww_beats(
                 conn,
-                "SELECT EXISTS(SELECT 1 FROM op WHERE kind='highlight.reorder'
-                   AND json_extract(payload,'$.profile_member_id')=?1
-                   AND json_extract(payload,'$.post_id')=?2 AND seq<?3 AND hlc>=?4)",
-                params![p("profile_member_id"), p("post_id"), o.seq, o.hlc.to_string()],
-                |r| r.get(0),
-            )?;
-            if earlier == 0 {
+                "SELECT sort_hlc, sort_op FROM highlight WHERE profile_member_id = ?1 AND post_id = ?2",
+                params![p("profile_member_id"), p("post_id")],
+                o,
+            )? {
+                // Same placeholder rule as a role: a reorder can arrive before its
+                // `highlight.add`, and an UPDATE with no row lost the sort key.
                 exec(
                     conn,
-                    "UPDATE highlight SET sort_key = ?3 WHERE profile_member_id = ?1 AND post_id = ?2",
-                    params![p("profile_member_id"), p("post_id"), p("sort_key")],
+                    "INSERT INTO highlight (profile_member_id, post_id, sort_key, sort_hlc, sort_op)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(profile_member_id, post_id) DO UPDATE SET
+                       sort_key = excluded.sort_key, sort_hlc = excluded.sort_hlc, sort_op = excluded.sort_op",
+                    params![p("profile_member_id"), p("post_id"), p("sort_key"), o.hlc.to_string(), o.id],
                 )?;
             }
             Ok(())
@@ -1651,7 +1715,7 @@ fn read_state_scan(
 /// Derived tables that may also hold rows no op can rebuild (legacy post history whose source
 /// ops are gone, D-107): a rebuild keeps them, and `post_history::write` drops them only once a
 /// complete reconstruction from the log replaces them.
-const RETAINED: &[&str] = &["post_revision"];
+pub(crate) const RETAINED: &[&str] = &["post_revision"];
 
 pub(crate) const DERIVED: &[&str] = &[
     "scope_digest",
@@ -1995,9 +2059,42 @@ pub fn rebuild_timed(conn: &mut Connection, time: &mut dyn FnMut(&str, std::time
 
 fn rebuild_in(conn: &mut Connection, time: &mut dyn FnMut(&str, std::time::Duration)) -> anyhow::Result<u64> {
     let tx = conn.transaction()?;
+    let n = rebuild_on(&tx, time, None)?;
+    let t = std::time::Instant::now();
+    tx.commit()?;
+    time("(commit)", t.elapsed());
+    Ok(n)
+}
+
+/// [`rebuild`] inside the caller's transaction, for a purge (D-457): its rewrite of `purged`
+/// and every projection rebuilt from it commit together, so no reader ever sees the log purged
+/// and the projections not (or the other way round), and a failure changes nothing. The log is
+/// still decoded on a second connection, which sees only committed rows: it reads the ops in
+/// `purged` as `purged_payload`, which is what the transaction wrote.
+pub fn rebuild_within(
+    tx: &rusqlite::Transaction<'_>,
+    purged: &std::collections::HashSet<String>,
+    purged_payload: &str,
+) -> anyhow::Result<u64> {
+    let cache: i64 = tx.query_row("PRAGMA cache_size", [], |r| r.get(0))?;
+    tx.execute_batch("PRAGMA cache_size = -262144")?;
+    let overrides = Some((std::sync::Arc::new(purged.clone()), purged_payload.to_string()));
+    let result = rebuild_on(tx, &mut |_, _| {}, overrides);
+    tx.execute_batch(&format!("PRAGMA cache_size = {cache}"))?;
+    result
+}
+
+/// The ops a rebuild's log reader must read as rewritten, and what to read them as.
+type Overrides = Option<(std::sync::Arc<std::collections::HashSet<String>>, String)>;
+
+fn rebuild_on(
+    tx: &rusqlite::Transaction<'_>,
+    time: &mut dyn FnMut(&str, std::time::Duration),
+    overrides: Overrides,
+) -> anyhow::Result<u64> {
     // before anything is cleared: a post whose ops are all gone would vanish, stranding the
     // legacy history only this database still holds; refuse and change nothing
-    let stranded = crate::post_history::stranded(&tx)?;
+    let stranded = crate::post_history::stranded(tx)?;
     anyhow::ensure!(
         stranded.is_empty(),
         "{} post(s) keep edit history but have no post.create left in the op log ({}); a rebuild would drop them.          Nothing was changed: restore their ops from a backup first",
@@ -2074,7 +2171,7 @@ fn rebuild_in(conn: &mut Connection, time: &mut dyn FnMut(&str, std::time::Durat
                     return Ok(());
                 }
                 let t = std::time::Instant::now();
-                write_new_messages(&tx, run)?;
+                write_new_messages(tx, run)?;
                 time("(new messages, together)", t.elapsed());
                 run.clear();
                 anyhow::Ok(())
@@ -2092,9 +2189,9 @@ fn rebuild_in(conn: &mut Connection, time: &mut dyn FnMut(&str, std::time::Durat
                 let t = std::time::Instant::now();
                 REPLAYED_UPTO.with(|u| u.set(o.seq.unwrap_or(i64::MAX)));
                 match ready {
-                    Some(Some(p)) => write(&tx, p)?,
+                    Some(Some(p)) => write(tx, p)?,
                     Some(None) => {}
-                    None => after_insert(&tx, o)?,
+                    None => after_insert(tx, o)?,
                 }
                 time(&o.kind, t.elapsed());
             }
@@ -2135,7 +2232,14 @@ fn rebuild_in(conn: &mut Connection, time: &mut dyn FnMut(&str, std::time::Durat
                             let mut preparing: Option<std::thread::ScopedJoinHandle<anyhow::Result<Batch>>> = None;
                             loop {
                                 spent_back.try_iter().for_each(drop);
-                                let batch = oplog::applied_after_raw(&conn, seq, 1000)?;
+                                let mut batch = oplog::applied_after_raw(&conn, seq, 1000)?;
+                                if let Some((ids, payload)) = &overrides {
+                                    for (o, raw) in batch.iter_mut() {
+                                        if ids.contains(&o.id) {
+                                            raw.clone_from(payload);
+                                        }
+                                    }
+                                }
                                 if let Some(last) = batch.last() {
                                     seq = last.0.seq.unwrap_or(seq);
                                 }
@@ -2179,7 +2283,7 @@ fn rebuild_in(conn: &mut Connection, time: &mut dyn FnMut(&str, std::time::Durat
                 applied
             }),
             None => loop {
-                let batch = oplog::applied_after(&tx, seq, 1000)?;
+                let batch = oplog::applied_after(tx, seq, 1000)?;
                 let Some(last) = batch.last() else { return Ok(()) };
                 seq = last.seq.unwrap_or(seq);
                 apply(&batch.into_iter().map(|o| (o, None)).collect())?;
@@ -2205,10 +2309,10 @@ fn rebuild_in(conn: &mut Connection, time: &mut dyn FnMut(&str, std::time::Durat
     )?;
     time("(thread links)", t.elapsed());
     let t = std::time::Instant::now();
-    rebuild_daily(&tx)?;
+    rebuild_daily(tx)?;
     time("(daily totals)", t.elapsed());
     let t = std::time::Instant::now();
-    crate::fronts::backfill(&tx)?;
+    crate::fronts::backfill(tx)?;
     time("(named front current state)", t.elapsed());
     let t = std::time::Instant::now();
     tx.execute(
@@ -2217,9 +2321,6 @@ fn rebuild_in(conn: &mut Connection, time: &mut dyn FnMut(&str, std::time::Durat
     )?;
     tx.execute(POST_FTS_FILL, [])?;
     time("(search index)", t.elapsed());
-    let t = std::time::Instant::now();
-    tx.commit()?;
-    time("(commit)", t.elapsed());
     let _ = columns; // kept for diagnostics
     Ok(n)
 }

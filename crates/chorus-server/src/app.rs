@@ -27,19 +27,26 @@ use crate::{blobs, db, ingest, now_ms, oplog};
 
 mod http;
 mod jobs;
-mod paged;
+pub(crate) mod paged;
 mod queue;
 mod reads;
 mod sync;
 mod typing;
 mod work;
-pub(crate) use work::{WorkLane, release_read_lane};
+pub(crate) use work::WorkLane;
 
 pub use http::{ApiError, router};
 use jobs::run_webhooks;
 pub use jobs::serve;
 pub(crate) use sync::fan_out;
 use sync::sync_ws;
+
+/// Whether `account` may send or receive live typing indicators in `channel` (exposed for the
+/// per-site ancestry matrix test).
+#[doc(hidden)]
+pub fn typing_channel_eligible(conn: &Connection, account: &str, channel: &str) -> bool {
+    typing::channel(conn, account, channel).is_some()
+}
 
 /// Keep durable frames typed until the socket writer serializes them. Typing never enters core.
 #[derive(serde::Serialize)]
@@ -168,6 +175,14 @@ pub struct Shared {
     stop: tokio::sync::watch::Sender<bool>,
     /// Export bundles building at once, server-wide (export_job.rs).
     export_slots: Arc<tokio::sync::Semaphore>,
+    /// Catch-up spool accounting and its server-wide permit bound (paged.rs, N3 S2/H-2).
+    pub(crate) spools: Arc<paged::SpoolStats>,
+    /// Per-device wait after a slow-consumer close (A5, sync.rs).
+    pub(crate) cooldowns: sync::Cooldowns,
+    /// Blob uploads in progress, by `(hash, account)` (blobs.rs): one request per account's upload of
+    /// a hash between its first writer phase and its last, so two requests cannot write the same part
+    /// file (D-167 finding 3; per account since D1's second review, finding 3).
+    pub(crate) open_uploads: Mutex<std::collections::HashSet<(String, String)>>,
 }
 
 pub type AppState = Arc<Shared>;
@@ -182,8 +197,19 @@ impl Shared {
         let (events, _) = tokio::sync::broadcast::channel(256);
         let (hooks, hook_rx) = mpsc::unbounded_channel();
         let (burst, per_second) = cfg.security.rate();
+        let spools = Arc::new(paged::SpoolStats::new(cfg.server.sync_catchup_spools));
+        let cooldowns = sync::Cooldowns::new(cfg.server.sync_cooldown_ms);
         // export jobs that were running when the server stopped won't finish now
         crate::export_job::fail_interrupted(&conn, &cfg, now_ms())?;
+        // and what they, or a purge cut short, left on disk (data_locations: bundles, scratch)
+        crate::export_job::sweep(&conn, &cfg)?;
+        crate::data_locations::clear_scratch(&cfg)?;
+        // repair any orphaned blob promotion locks (and unattributed destinations) left by a crash,
+        // and finish the durable uploads it left (blobs.rs, round 6)
+        crate::blobs::recover_on_startup(&conn, &cfg)?;
+        // the applied-op count `/metrics` and `/admin/health` report is maintained, not counted;
+        // fill it once here for a database written before it existed
+        crate::oplog::init_applied_count(&conn)?;
         Ok(Arc::new(Shared {
             limiter: crate::ratelimit::Limiter::new(burst, per_second),
             db: db::Db::new(conn, cfg.server.db_readers)?,
@@ -204,27 +230,23 @@ impl Shared {
             queues: Mutex::new(HashMap::new()),
             stop: tokio::sync::watch::channel(false).0,
             export_slots: Arc::new(tokio::sync::Semaphore::new(crate::export_job::SLOTS)),
+            spools,
+            cooldowns,
+            open_uploads: Mutex::new(std::collections::HashSet::new()),
         }))
     }
 
-    /// Read-only session checks stay on their snapshot. A due expiry refresh takes the writer
-    /// for the rest of the handler and revalidates after releasing that snapshot.
+    /// Authenticate a session on a connection that may write. A GET must not use this on a read-only
+    /// snapshot: a due refresh writes the session's expiry and the device's touch, and promoting the
+    /// snapshot in place gives back the Read lane only to wait for the writer on the blocking thread
+    /// (D2). GETs use [`Shared::authenticate_on_read`] and re-run on the writer instead.
     pub(crate) fn authenticate(
         &self,
         conn: &mut db::Guard<'_>,
         token: &str,
         now: i64,
     ) -> Result<auth::Authed, AuthError> {
-        if conn.is_reader() {
-            let (who, touch) = auth::check_session(conn, token, now, self.session_ttl())?;
-            if !touch {
-                return Ok(who);
-            }
-            conn.promote();
-            // The writer may have been busy with catch-up: expiry is checked at acquisition,
-            // just as it was when every request took the writer before authenticating.
-            return auth::authenticate(conn, token, now_ms(), self.session_ttl());
-        }
+        debug_assert!(!conn.is_reader(), "a read-only snapshot must authenticate through authenticate_on_read (D2)");
         auth::authenticate(conn, token, now, self.session_ttl())
     }
 
@@ -236,12 +258,10 @@ impl Shared {
         now: i64,
     ) -> Result<crate::api_data::Principal, crate::api_data::DataError> {
         if token.starts_with("chorus_") {
-            let promoted = conn.is_reader();
-            if promoted {
-                crate::api_data::check_token(conn, token)?;
-            }
-            conn.promote();
-            crate::api_data::principal(conn, token, if promoted { now_ms() } else { now }, self.session_ttl())
+            // An API token records `last_used_at` on every use, so this is a write path (D2: a GET
+            // reaches it only on the writer, through [`Shared::principal_on_read`]).
+            debug_assert!(!conn.is_reader(), "a read-only snapshot must authenticate through principal_on_read (D2)");
+            crate::api_data::principal(conn, token, now, self.session_ttl())
         } else {
             let who = self.authenticate(conn, token, now).map_err(|_| crate::api_data::DataError::Unauthenticated)?;
             Ok(crate::api_data::Principal::owner(&who.account_id))

@@ -1,0 +1,311 @@
+//! Resolver tests that need no fixture: the short forms of §1.4, the contract of `Settle`, and the
+//! bench the slice's budget names (§13).
+
+use super::*;
+use crate::front::SubjectType;
+use crate::front_system::{Front, Presence, System};
+
+fn entry(id: &str, layer: &str) -> Presence {
+    Presence { subject_type: SubjectType::Member, subject_id: id.into(), layer_id: layer.into(), is_primary: false }
+}
+
+fn quiet_body(entries: Vec<Presence>) -> crate::front_projection::Current {
+    let mut body = Front::new("acct".into(), "Body".into());
+    body.authorship_layers = None;
+    body.notification_layers = None;
+    body.set_presence(entries);
+    let system = System { layers: BTreeMap::new(), fronts: crate::sort::map([("acct".to_string(), body)]) };
+    let resolved = system.resolve();
+    crate::front_projection::Current { system, resolved }
+}
+
+#[test]
+fn directed_effects_accept_the_short_forms_and_round_trip() {
+    let parse = |s: &str| serde_json::from_str::<Directed>(s).unwrap();
+    assert_eq!(parse("\"forward\""), Directed::FORWARD);
+    assert_eq!(parse("\"back\""), Directed::BACK);
+    assert_eq!(parse("\"both\""), Directed::BOTH);
+    assert_eq!(parse("\"off\""), Directed::OFF);
+    assert_eq!(parse("null"), Directed::default());
+    assert_eq!(parse("{\"forward\":true}"), Directed::FORWARD);
+    assert_eq!(parse("{\"back\":false}"), Directed { forward: None, back: Some(false) });
+    for value in [Directed::FORWARD, Directed::BACK, Directed::BOTH, Directed::OFF, Directed::default()] {
+        let json = serde_json::to_string(&value).unwrap();
+        assert_eq!(serde_json::from_str::<Directed>(&json).unwrap(), value, "{json}");
+    }
+    assert_eq!(Directed::BACK.reversed(), Directed::FORWARD);
+    assert_eq!(Directed::BOTH.in_direction(false), Some(true));
+    assert_eq!(Directed::FORWARD.in_direction(false), None, "null defers to the next relation");
+}
+
+#[test]
+fn a_fronting_member_seeds_here_and_the_purpose_pools() {
+    let cfg = Config { account_id: "acct".into(), ..Default::default() };
+    let presence = quiet_body(vec![entry("moss", "front"), entry("wren", "present")]);
+    let moment = Moment { at: 10, presence: &presence, reader: None };
+    let resolved = resolve(&cfg, &moment);
+    let counted = resolved.counted.value();
+    let ids = |pool: &expand::Pool| pool.iter().map(|e| e.member.clone()).collect::<Vec<String>>();
+    let body = &counted.present["acct"];
+    assert_eq!(ids(&counted.here), ["moss"], "present is not in the access pool");
+    assert_eq!(ids(&body["access"]), ["moss"]);
+    assert_eq!(ids(&body["authorship"]), ["moss", "wren"], "Body's legacy authorship");
+    assert_eq!(ids(&body["reading"]), ["moss"], "legacy channel purposes are front/cocon");
+    assert_eq!(ids(&counted.shown), ["moss"]);
+    // §1.4: a recorded entry carries its layer and primary flag, an inferred one never does.
+    assert_eq!(body["authorship"][0].layers, ["front"]);
+    assert!(!body["authorship"][0].primary);
+}
+
+#[test]
+fn stable_ids_are_uuid_v8_from_the_name() {
+    let id = stable_id("acct", "contains:garden");
+    assert_eq!(id, "26f0f512-9280-8ecd-9524-2b91f64204d0", "the fixture's legacy link id");
+    assert_eq!(stable_id("acct", "reltype:contains"), "de2d26b3-17fe-88f8-9cd9-026ed22f8fb8");
+    assert_eq!(contains_type_id("acct"), stable_id("acct", "reltype:contains"));
+    assert_eq!(legacy_contains_id("acct", "garden"), id);
+    // Version 8 and the RFC 4122 variant; same inputs, same id on every device.
+    assert!(id.starts_with("26f0f512-9280-8"), "version 8");
+    assert!(matches!(id.as_bytes()[19], b'8' | b'9' | b'a' | b'b'), "variant");
+    assert_eq!(stable_id("acct", "contains:garden"), id);
+    assert_ne!(stable_id("acct", "contains:wren"), id);
+    assert_ne!(stable_id("other", "contains:garden"), id);
+}
+
+#[test]
+fn an_empty_account_resolves_to_empty_pools() {
+    let cfg = Config { account_id: "acct".into(), ..Default::default() };
+    let presence = quiet_body(vec![]);
+    let moment = Moment { at: 10, presence: &presence, reader: None };
+    let resolved = resolve(&cfg, &moment);
+    assert!(resolved.presence.is_settled());
+    assert!(resolved.counted.is_settled());
+    let counted = resolved.counted.value();
+    assert!(counted.here.is_empty());
+    assert!(counted.edges.is_empty());
+    assert!(counted.shown.is_empty());
+    assert_eq!(counted.present.len(), 1, "the pool map is per resolved front");
+    assert_eq!(counted.present["acct"].len(), expand::PURPOSES.len());
+    assert!(counted.present.values().all(|purposes| purposes.values().all(Vec::is_empty)));
+    assert!(counted.hidden_fronts.is_empty());
+    assert!(counted.hidden_lists.is_empty());
+    assert!(counted.exclusive_set_aside.is_empty());
+}
+
+// ─── the I1 release bench (§13) ──────────────────────────────────────────────
+
+/// §13: 500 members, 60 Contains rows nested six deep, three named fronts with eight configured
+/// layers, 400 chats. Measure 400 channel queries after a switch, not 400 account resolves.
+///
+/// Run it alone, in release, like the front benches:
+/// `cargo test --release -p chorus-core identity::tests::resolve_500_members -- --ignored --nocapture`
+#[test]
+#[ignore = "release performance check"]
+fn resolve_500_members() {
+    use std::time::{Duration, Instant};
+
+    let cfg = bench_config();
+    let moments = bench_presence();
+    let moment = Moment { at: 1_000, presence: &moments, reader: None };
+
+    let started = Instant::now();
+    let resolved = resolve(&cfg, &moment);
+    let cold = started.elapsed();
+    assert!(resolved.counted.is_settled());
+    let counted = resolved.counted.value();
+
+    // A presence change: the same account, one switch later.
+    let switched = bench_presence_after_switch();
+    let moment = Moment { at: 1_001, presence: &switched, reader: None };
+    let started = Instant::now();
+    let warm = resolve(&cfg, &moment);
+    let presence_only = started.elapsed();
+    assert!(warm.counted.is_settled());
+
+    let chats = bench_chats(&cfg);
+    let started = Instant::now();
+    let mut visible = 0;
+    for channel in chats.keys() {
+        visible += usize::from(access::chat(&cfg, counted, &chats, channel, None).visible);
+    }
+    let queries = started.elapsed();
+
+    let started = Instant::now();
+    for channel in chats.keys() {
+        for member in ["m000", "m003", "m061"] {
+            std::hint::black_box(access::may_speak(&cfg, counted, &chats, channel, member));
+        }
+    }
+    let may_speak_total = started.elapsed();
+    let may_speak = may_speak_total / (chats.len() as u32 * 3);
+
+    // §1.6's closed-cycle check on the shape that starved the first search: 15 members joined both
+    // ways by one relation (210 edges, not a cycle itself) plus a three-relation cycle hanging off
+    // them in the same component.
+    let mut dense: Vec<expand::Edge> = Vec::new();
+    let mut add = |from: &str, to: &str, relation: &str| {
+        dense.push(expand::Edge {
+            from: from.into(),
+            to: to.into(),
+            relation: relation.into(),
+            reltype: "contains".into(),
+            kind: expand::EdgeKind::Direct,
+            transitive: true,
+        });
+    };
+    for i in 0..15 {
+        for j in 0..15 {
+            if i != j {
+                add(&format!("g{i:02}"), &format!("g{j:02}"), "dense");
+            }
+        }
+    }
+    add("g00", "x", "dense");
+    add("x", "g00", "dense");
+    add("x", "y", "r1");
+    add("y", "z", "r2");
+    add("z", "x", "r3");
+    let graphs = std::collections::BTreeMap::from([(Effect::See, dense)]);
+    let started = Instant::now();
+    let closed = expand::closed_cycles(&graphs, &std::collections::BTreeMap::new());
+    let cycle_check = started.elapsed();
+    assert_eq!(closed.len(), 1, "the dense group plus the triangle is one closed cycle");
+
+    eprintln!(
+        "identity resolve_500_members: cold {cold:?}; warm presence-only {presence_only:?}; \
+         400 channel queries {queries:?} ({visible} visible); may_speak {may_speak:?} each; \
+         closed-cycle check {cycle_check:?}"
+    );
+    assert_eq!(chats.len(), 400);
+    assert!(cold <= Duration::from_millis(10), "full cold resolve {cold:?} over 10 ms");
+    assert!(presence_only <= Duration::from_millis(2), "warm presence-only resolve {presence_only:?} over 2 ms");
+    assert!(queries <= Duration::from_millis(400 * 2 / 10), "400 channel queries {queries:?} over 80 ms");
+    assert!(may_speak <= Duration::from_micros(200), "warm may_speak {may_speak:?} over 0.2 ms");
+    assert!(cycle_check <= Duration::from_millis(5), "closed-cycle check {cycle_check:?} over 5 ms");
+}
+
+fn bench_members() -> BTreeMap<String, Member> {
+    (0..500).map(|i| (format!("m{i:03}"), Member { id: format!("m{i:03}"), ..Default::default() })).collect()
+}
+
+/// 60 Contains rows: ten chains of six levels, each subsystem holding the next part.
+fn bench_config() -> Config {
+    let mut cfg = Config { account_id: "acct".into(), members: bench_members(), ..Default::default() };
+    cfg.types.insert("contains".into(), RelType::contains());
+    let mut seq = 0;
+    for chain in 0..10 {
+        for level in 0..6 {
+            seq += 1;
+            let from = format!("m{:03}", chain * 50 + level);
+            let group = format!("g{chain}-{level}");
+            let parts = vec![format!("m{:03}", chain * 50 + level + 1), format!("m{:03}", chain * 50 + level + 7)];
+            cfg.groups.insert(
+                group.clone(),
+                Group { id: group.clone(), kind: GroupKind::Subsystem, members: parts, ..Default::default() },
+            );
+            cfg.relations.push(super::Relation {
+                id: format!("r{chain}-{level}"),
+                type_id: "contains".into(),
+                ends: vec![
+                    super::End { role: super::EndRole::From, kind: super::EndKind::Member, id: from },
+                    super::End { role: super::EndRole::To, kind: super::EndKind::Group, id: group.clone() },
+                ],
+                created_seq: Some(seq),
+                link_clock: Some(crate::hlc::Hlc::new(seq, 0, 1)),
+                ..Default::default()
+            });
+        }
+    }
+    cfg
+}
+
+/// Eight configured layers and three named fronts, plus Body.
+fn bench_system() -> System {
+    let layers: BTreeMap<String, crate::front_system::Layer> = (0..8)
+        .map(|i| {
+            let id = format!("l{i}");
+            (id.clone(), crate::front_system::Layer { id: id.clone(), name: id, level: i, deleted: false })
+        })
+        .collect();
+    let mut fronts = BTreeMap::new();
+    let mut body = Front::new("acct".into(), "Body".into());
+    body.authorship_layers = None;
+    body.notification_layers = None;
+    body.set_presence(vec![entry("m000", "front"), entry("m050", "cocon"), entry("m100", "present")]);
+    fronts.insert("acct".into(), body);
+    for (n, id) in ["front-a", "front-b", "front-c"].into_iter().enumerate() {
+        let mut front = Front::new(id.into(), id.into());
+        front.authorship_layers = cset(&["l0", "l1"]);
+        front.notification_layers = cset(&["l0"]);
+        for (i, purpose) in expand::PURPOSES.iter().cycle().take(8).enumerate() {
+            let layer = format!("l{}", (i + n) % 8);
+            front.purpose_layers.insert((*purpose).to_string(), cset(&[layer.as_str()]));
+        }
+        front.set_presence(vec![entry(&format!("m{:03}", n * 3), "l0"), entry(&format!("m{:03}", n * 3 + 1), "l3")]);
+        fronts.insert(id.into(), front);
+    }
+    System { layers, fronts }
+}
+
+fn cset(layers: &[&str]) -> Option<std::collections::BTreeSet<String>> {
+    Some(layers.iter().map(|l| (*l).to_string()).collect())
+}
+
+fn bench_presence() -> crate::front_projection::Current {
+    let system = bench_system();
+    let resolved = system.resolve();
+    crate::front_projection::Current { system, resolved }
+}
+
+fn bench_presence_after_switch() -> crate::front_projection::Current {
+    let mut system = bench_system();
+    system.fronts.get_mut("acct").unwrap().set_presence(vec![entry("m060", "front"), entry("m000", "cocon")]);
+    let resolved = system.resolve();
+    crate::front_projection::Current { system, resolved }
+}
+
+/// 400 chats: half a DM kept to a subsystem, half an internal channel kept to one member.
+fn bench_chats(cfg: &Config) -> access::Chats {
+    let mut chats = BTreeMap::new();
+    for i in 0..400 {
+        let id = format!("c{i:03}");
+        let (space, listed) = if i % 2 == 0 {
+            (access::SpaceKind::Dm, vec![format!("m{:03}", (i / 2) % 10 * 50)])
+        } else {
+            (access::SpaceKind::Internal, vec![format!("m{:03}", (i / 2) % 500)])
+        };
+        let listed = listed.into_iter().filter(|m| cfg.members.contains_key(m)).collect();
+        chats.insert(
+            id.clone(),
+            access::Chat { id, kind: access::ChannelKind::MemberDm, space, listed: Ok(listed), ..Default::default() },
+        );
+    }
+    chats
+}
+
+#[test]
+fn a_composition_missing_its_policy_reads_widen_and_loosen() {
+    // D-269: a composition missing `audience`/`alerts` widens and loosens, the owner's union rule.
+    let bare: Dated = serde_json::from_str("{\"since_at\":10}").unwrap();
+    assert_eq!(bare.audience, CompositionAudience::Widen);
+    assert_eq!(bare.alerts, CompositionAlerts::Loosen);
+    let explicit: Dated = serde_json::from_str("{\"audience\":\"narrow\",\"alerts\":\"tighten\"}").unwrap();
+    assert_eq!(explicit.audience, CompositionAudience::Narrow);
+    assert_eq!(explicit.alerts, CompositionAlerts::Tighten);
+    assert_eq!(Dated::default().audience, CompositionAudience::Widen);
+    assert_eq!(Dated::default().alerts, CompositionAlerts::Loosen);
+}
+
+#[test]
+fn a_null_fronting_layers_pref_reads_as_the_default() {
+    // D-260/§1.2: the pref is absent or null for an account that never set it; `[]` is refused
+    // when written, so null must not be a deserialization error.
+    let bare: Prefs = serde_json::from_str("{}").unwrap();
+    assert!(bare.fronting_layers.is_empty());
+    assert_eq!(bare.fronting_layers(), ["front", "cocon"]);
+    let null: Prefs = serde_json::from_str("{\"fronting_layers\":null}").unwrap();
+    assert!(null.fronting_layers.is_empty());
+    assert_eq!(null.fronting_layers(), ["front", "cocon"]);
+    let set: Prefs = serde_json::from_str("{\"fronting_layers\":[\"front\",\"quiet\"]}").unwrap();
+    assert_eq!(set.fronting_layers(), ["front", "quiet"]);
+}

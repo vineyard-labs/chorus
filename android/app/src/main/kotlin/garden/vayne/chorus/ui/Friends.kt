@@ -156,7 +156,7 @@ internal fun SharedMember.subject() = Subject("member", name, name, color ?: "#A
  * Everything about other accounts is the server's filtered view, read when the screen opens.
  */
 @Composable
-internal fun FriendsScreen(chorus: Chorus, model: Model, onOpenChat: (String) -> Unit, onReplyPost: (String) -> Unit,
+internal fun FriendsScreen(chorus: Chorus, model: Model, onOpenChat: (String) -> Unit, onReplyPost: (garden.vayne.chorus.data.ReplyLaunch) -> Unit,
     onFocusedRoute: (Boolean) -> Unit = {},
     /** Open at these pages (from a notification), then [onRouteConsumed]. */
     openRoute: List<String>? = null, onRouteConsumed: () -> Unit = {}) {
@@ -228,7 +228,7 @@ internal fun FriendsScreen(chorus: Chorus, model: Model, onOpenChat: (String) ->
                 onClose = ::pop, initialMember = rest.substringAfter(':'), backEnabled = false)
             "thread" -> JournalThread(chorus, model, rest, onClose = ::pop,
                 onProfile = { account, member -> push("member:$account:$member") },
-                onReply = { pop(); onReplyPost(rest) })
+                onReply = { req -> pop(); onReplyPost(req) })
             else -> LaunchedEffect(route) { pop() }
         }
         return

@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 
+use chorus_core::identity::access::{ChatPolicy, Kept};
 use chorus_core::op::Op;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -22,26 +23,24 @@ use crate::push;
 
 fn name_of(conn: &Connection, member: &str) -> anyhow::Result<Option<String>> {
     Ok(conn
-        .query_row(
-            concat!("SELECT ", crate::profiles::shown_name_sql!(""), " FROM member WHERE id = ?1"),
-            [member],
-            |r| r.get(0),
-        )
+        .prepare_cached(concat!("SELECT ", crate::profiles::shown_name_sql!(""), " FROM member WHERE id = ?1"))?
+        .query_row([member], |r| r.get(0))
         .optional()?
         .flatten())
 }
 
 fn account_of_member(conn: &Connection, member: &str) -> anyhow::Result<Option<String>> {
-    Ok(conn.query_row("SELECT account_id FROM member WHERE id = ?1", [member], |r| r.get(0)).optional()?)
+    Ok(conn
+        .prepare_cached("SELECT account_id FROM member WHERE id = ?1")?
+        .query_row([member], |r| r.get(0))
+        .optional()?)
 }
 
 fn pref(conn: &Connection, account: &str, key: &str) -> anyhow::Result<Option<Value>> {
+    // asked several times per recipient of every message (D3 r10): a cached statement
     let v: Option<String> = conn
-        .query_row(
-            "SELECT value FROM pref WHERE account_id = ?1 AND device_id = '' AND key = ?2",
-            params![account, key],
-            |r| r.get(0),
-        )
+        .prepare_cached("SELECT value FROM pref WHERE account_id = ?1 AND device_id = '' AND key = ?2")?
+        .query_row(params![account, key], |r| r.get(0))
         .optional()?;
     Ok(v.and_then(|s| serde_json::from_str(&s).ok()))
 }
@@ -311,6 +310,21 @@ fn own_kind(
     })
 }
 
+/// The accounts other than its author that a message's fan-out may notify: exactly the accounts
+/// sync would send the op to (D-147, D-443, NOTIFICATIONS §5). Each one's own settings and the
+/// chat policy then narrow who is actually notified.
+pub fn recipients(conn: &Connection, o: &Op) -> anyhow::Result<Vec<String>> {
+    recipients_with(conn, o, &mut crate::visibility::Chains::default())
+}
+
+/// [`recipients`], walking each channel once into `chains` for the rest of the fan-out to reuse.
+fn recipients_with(conn: &Connection, o: &Op, chains: &mut crate::visibility::Chains) -> anyhow::Result<Vec<String>> {
+    let Some(author) = o.account_id.as_deref() else { return Ok(Vec::new()) };
+    let mut st = conn.prepare_cached("SELECT account_id FROM scope_access WHERE scope = ?1 AND account_id <> ?2")?;
+    let others: Vec<String> = st.query_map(params![o.scope, author], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    crate::visibility::op_recipients(conn, o, others, chains)
+}
+
 /// Queue notifications for a freshly accepted op (inside the ingest transaction).
 pub fn on_op(conn: &Connection, o: &Op, now: i64) -> anyhow::Result<()> {
     let Some(author) = o.account_id.as_deref() else { return Ok(()) };
@@ -361,20 +375,13 @@ pub fn on_op(conn: &Connection, o: &Op, now: i64) -> anyhow::Result<()> {
         }
         // and below, the guests of a channel shared out of it (perms.rs): other accounts only
     }
-    let mut st = conn.prepare_cached("SELECT account_id FROM scope_access WHERE scope = ?1 AND account_id <> ?2")?;
-    let mut others: Vec<String> = st.query_map(params![o.scope, author], |r| r.get(0))?.collect::<Result<_, _>>()?;
-    // only accounts sync would send the message to hear about it (`visibility::op_visible_to`):
-    // public, in a channel they may view (perms.rs), and not in a thread under a message they
-    // can't see (a thread is as private as its parent, D-147)
-    let mut viewers = Vec::with_capacity(others.len());
-    for a in others.drain(..) {
-        if crate::visibility::op_visible_to(conn, &a, o)? {
-            viewers.push(a);
-        }
-    }
-    let others = viewers;
+    // one walk of the chain for the whole fan-out: the sync rule, every chat policy and the
+    // queue reuse it, and each recipient's policy is worked out once (D3 r9, r10)
+    let mut chains = crate::visibility::Chains::default();
+    let others = recipients_with(conn, o, &mut chains)?;
+    let mut policies = Policies::default();
     if others.is_empty() {
-        return queue(conn, o, why, &meta, now);
+        return queue(conn, o, why, &meta, &mut chains, policies, now);
     }
     if let Some(reply_to) = p.get("reply_to").and_then(Value::as_str) {
         let owner: Option<String> = conn
@@ -412,26 +419,74 @@ pub fn on_op(conn: &Connection, o: &Op, now: i64) -> anyhow::Result<()> {
         if level == "all" && !why.contains_key(a) && !is_dm && kind_wanted(conn, a, "message")? {
             why.insert(a.clone(), "message");
         }
+        // Outside a DM the policy can only take an account out of `why` (`Kept::Members` needs a DM
+        // space, D-098), so one that will not be notified needs none worked out (D3 merge, review
+        // finding 4a; `fanout_agreement::judging_only_notified_recipients_queues_the_same`).
+        if !is_dm && !why.contains_key(a) && !JUDGE_EVERY_RECIPIENT.with(std::cell::Cell::get) {
+            continue;
+        }
         // a private chat kept to some of their members (D-098) pings under those members' DM
-        // rule (default: only while one of them fronts), whatever else it would have been
-        let kept = crate::perms::kept_to(conn, a, channel_id)?;
-        if !kept.is_empty() {
-            why.remove(a);
-            let front = fronting(conn, a, channel_id, o.time())?;
-            let mut wanted = false;
-            for m in &kept {
-                wanted |= match member_rule(conn, a, m, "dms")?.as_str() {
-                    "always" => true,
-                    "fronting" => front.iter().any(|f| f == m),
-                    _ => false,
-                };
+        // rule (default: only while one of them fronts), whatever else it would have been. A closed
+        // or indeterminate chat, or one an exclusion hides while the excluded member is here (§5.7,
+        // D-264), has no notification at all: not even the ordinary DM reason may survive, because
+        // the queue copies the message text into it (Astra 2).
+        match &policies.of(conn, &mut chains, a, channel_id)?.kept {
+            Kept::Closed => {
+                why.remove(a);
             }
-            if wanted && kind_wanted(conn, a, "member_dm")? {
-                why.insert(a.clone(), "member_dm");
+            Kept::Open => {}
+            Kept::Members(kept) => {
+                why.remove(a);
+                let front = fronting(conn, a, channel_id, o.time())?;
+                let mut wanted = false;
+                for m in kept.as_slice() {
+                    wanted |= match member_rule(conn, a, m, "dms")?.as_str() {
+                        "always" => true,
+                        "fronting" => front.iter().any(|f| f == m),
+                        _ => false,
+                    };
+                }
+                if wanted && kind_wanted(conn, a, "member_dm")? {
+                    why.insert(a.clone(), "member_dm");
+                }
             }
         }
     }
-    queue(conn, o, why, &meta, now)
+    queue(conn, o, why, &meta, &mut chains, policies, now)
+}
+
+thread_local! {
+    static JUDGE_EVERY_RECIPIENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tests only: make `on_op` on this thread work out every recipient's chat policy, notified or not,
+/// as it did before the D3 merge, so a test can show that skipping the quiet ones outside a DM
+/// changes no notification. Nothing else calls it.
+#[doc(hidden)]
+pub fn judge_every_recipient_on_this_thread(on: bool) {
+    JUDGE_EVERY_RECIPIENT.with(|c| c.set(on));
+}
+
+/// The chat policy of each account one fan-out judges, worked out once
+/// (`identity_load::chat_policy_after` over the op's one walk) and reused by [`queue`] (D3 r10).
+#[derive(Default)]
+struct Policies(BTreeMap<String, ChatPolicy>);
+
+impl Policies {
+    fn of(
+        &mut self,
+        conn: &Connection,
+        chains: &mut crate::visibility::Chains,
+        account: &str,
+        channel: &str,
+    ) -> anyhow::Result<&ChatPolicy> {
+        if !self.0.contains_key(account) {
+            let walk = chains.walk(conn, channel)?;
+            let policy = crate::identity_load::chat_policy_after(conn, account, crate::now_ms(), channel, &walk)?;
+            self.0.insert(account.to_string(), policy);
+        }
+        Ok(&self.0[account])
+    }
 }
 
 /// Our own members nudged to vote (D-136): one notification for the account's other devices, naming
@@ -460,6 +515,18 @@ fn poll_nudge(conn: &Connection, o: &Op, author: &str, now: i64) -> anyhow::Resu
         }
     };
     let channel = message.as_ref().map_or("", |m| m.2.as_str());
+    // A message-backed nudge copies the poll's question into a notification, so it follows the
+    // chat's notification policy like any message there (D3 r5 Astra 4): nothing for a closed chat
+    // or one an exclusion hides while the excluded member is here, and in a private chat only the
+    // members it is kept to are named.
+    let kept = match &message {
+        Some(_) => match crate::perms::kept_answer(conn, author, channel)? {
+            Kept::Closed => return Ok(()),
+            Kept::Open => None,
+            Kept::Members(members) => Some(members),
+        },
+        None => None,
+    };
     let front = fronting(conn, author, channel, now)?;
     let mut voted = conn.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM poll_vote WHERE poll_id = ?1 AND account_id = ?2 AND member_id = ?3
@@ -468,6 +535,9 @@ fn poll_nudge(conn: &Connection, o: &Op, author: &str, now: i64) -> anyhow::Resu
     let mut names = Vec::new();
     for member in o.payload.get("member_ids").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
     {
+        if kept.as_ref().is_some_and(|kept| !kept.as_slice().iter().any(|m| m == member)) {
+            continue;
+        }
         let rings = match member_rule(conn, author, member, "mentions")?.as_str() {
             "always" => true,
             "fronting" => front.iter().any(|f| f == member),
@@ -477,12 +547,7 @@ fn poll_nudge(conn: &Connection, o: &Op, author: &str, now: i64) -> anyhow::Resu
             names.push(name_of(conn, member)?.unwrap_or_else(|| "Someone".into()));
         }
     }
-    let whom = match names.as_slice() {
-        [] => return Ok(()),
-        [one] => one.clone(),
-        [a, b] => format!("{a} and {b}"),
-        [a, rest @ ..] => format!("{a} and {} others", rest.len()),
-    };
+    let Some(whom) = format_whom(&names) else { return Ok(()) };
     let by = o.payload.get("by_member_id").and_then(Value::as_str);
     let who = by.map(|m| name_of(conn, m)).transpose()?.flatten().unwrap_or_else(|| "Someone".into());
     let card = by.map(|m| author_card(conn, m)).transpose()?.unwrap_or_default();
@@ -547,47 +612,36 @@ struct ChannelMeta {
     icon: Option<String>,
     color: Option<String>,
     avatar_blob: Option<String>,
-    parent_message_id: Option<String>,
     member_ids: Option<String>,
 }
 
 fn load_channel_meta(conn: &Connection, channel_id: &str) -> anyhow::Result<ChannelMeta> {
     let mut m = conn
-        .query_row(
+        .prepare_cached(
             "SELECT c.space_id, s.kind, s.owner_account_id, s.name, s.icon, s.color,
-                    c.kind, c.name, c.icon, c.color, c.avatar_blob, c.parent_message_id, c.member_ids
+                    c.kind, c.name, c.icon, c.color, c.avatar_blob, c.member_ids
              FROM channel c LEFT JOIN space s ON s.id = c.space_id WHERE c.id = ?1",
-            [channel_id],
-            |r| {
-                Ok(ChannelMeta {
-                    space_id: r.get(0)?,
-                    space_kind: r.get(1)?,
-                    space_owner: r.get(2)?,
-                    space_name: r.get(3)?,
-                    space_icon: r.get(4)?,
-                    space_color: r.get(5)?,
-                    kind: r.get(6)?,
-                    name: r.get(7)?,
-                    icon: r.get(8)?,
-                    color: r.get(9)?,
-                    avatar_blob: r.get(10)?,
-                    parent_message_id: r.get(11)?,
-                    member_ids: r.get(12)?,
-                })
-            },
-        )
+        )?
+        .query_row([channel_id], |r| {
+            Ok(ChannelMeta {
+                space_id: r.get(0)?,
+                space_kind: r.get(1)?,
+                space_owner: r.get(2)?,
+                space_name: r.get(3)?,
+                space_icon: r.get(4)?,
+                space_color: r.get(5)?,
+                kind: r.get(6)?,
+                name: r.get(7)?,
+                icon: r.get(8)?,
+                color: r.get(9)?,
+                avatar_blob: r.get(10)?,
+                member_ids: r.get(11)?,
+            })
+        })
         .optional()?
         .unwrap_or_default();
     if m.kind.as_deref() == Some("thread")
-        && let Some(parent_msg) = m.parent_message_id.as_deref()
-        && let Some((pname, picon, pcolor, pavatar)) = conn
-            .query_row(
-                "SELECT ch.name, ch.icon, ch.color, ch.avatar_blob
-                 FROM message msg JOIN channel ch ON ch.id = msg.channel_id WHERE msg.id = ?1",
-                [parent_msg],
-                |r| Ok((r.get::<_, Option<String>>(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()?
+        && let Some((pname, picon, pcolor, pavatar)) = crate::ancestry::thread_parent_meta(conn, channel_id)?
     {
         if m.name.as_deref().is_none_or(|n| n.eq_ignore_ascii_case("thread") || n.trim().is_empty()) {
             m.name = pname;
@@ -615,12 +669,11 @@ struct AuthorCard {
 fn author_card(conn: &Connection, member_id: &str) -> anyhow::Result<AuthorCard> {
     type Row = (Option<String>, Option<String>, Option<String>, Option<String>, Option<String>);
     let row: Option<Row> = conn
-        .query_row(
+        .prepare_cached(
             "SELECT name, display_name, color, json_extract(sigils, '$[0]'), avatar_blob
              FROM member WHERE id = ?1 AND deleted_at IS NULL",
-            [member_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )
+        )?
+        .query_row([member_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
         .optional()?;
     let Some((name, display, color, sigil, avatar_blob)) = row else {
         return Ok(AuthorCard::default());
@@ -655,13 +708,12 @@ fn chat_visual(
         Some("dm") => {
             type PeerRow = (Option<String>, Option<String>, Option<String>, String);
             let peer: Option<PeerRow> = if let Some(sid) = meta.space_id.as_deref() {
-                conn.query_row(
+                conn.prepare_cached(
                     "SELECT a.handle, a.display_name, a.avatar_blob, a.kind
                      FROM space_member sm JOIN account a ON a.id = sm.account_id
                      WHERE sm.space_id = ?1 AND sm.is_present AND a.id <> ?2 LIMIT 1",
-                    params![sid, recipient],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
+                )?
+                .query_row(params![sid, recipient], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
                 .optional()?
             } else {
                 None
@@ -707,11 +759,10 @@ fn chat_visual(
         }
         Some("shared") => {
             let chan_count: i64 = if let Some(sid) = meta.space_id.as_deref() {
-                conn.query_row(
+                conn.prepare_cached(
                     "SELECT COUNT(*) FROM channel WHERE space_id = ?1 AND kind <> 'thread' AND deleted_at IS NULL",
-                    [sid],
-                    |r| r.get(0),
                 )
+                .and_then(|mut st| st.query_row([sid], |r| r.get(0)))
                 .unwrap_or(1)
             } else {
                 1
@@ -922,6 +973,8 @@ fn queue(
     o: &Op,
     why: BTreeMap<String, &'static str>,
     meta: &ChannelMeta,
+    chains: &mut crate::visibility::Chains,
+    mut policies: Policies,
     now: i64,
 ) -> anyhow::Result<()> {
     if why.is_empty() {
@@ -966,6 +1019,12 @@ fn queue(
     let own_text = if o.kind == "message.forward" && own_text.trim().is_empty() { FORWARDED } else { own_text };
     let text: String = own_text.chars().take(280).collect();
     for (recipient, kind) in why {
+        let policy = policies.of(conn, chains, &recipient, channel_id)?;
+        let kept = match &policy.kept {
+            Kept::Closed => continue,
+            Kept::Open => None,
+            Kept::Members(members) => Some(members),
+        };
         let (sender, who, first_author) = match &hidden {
             Some((s, w, c)) if o.account_id.as_deref() != Some(recipient.as_str()) => (s, w, c),
             _ => (&sender, &who, &first_author),
@@ -990,18 +1049,23 @@ fn queue(
                     && let Some(m) = e.get("target_id").and_then(Value::as_str)
                     && !written_by(m)
                     && account_of_member(conn, m)?.as_deref() == Some(recipient.as_str())
+                    && policy.speakers.allows(Some(m))
                 {
                     payload["reply_as"] = json!(m);
                     break;
                 }
             }
         }
-        // a private chat (D-098): say whose it is, and an inline reply speaks as them (anyone
-        // else would be refused there)
-        if let Some(m) = crate::perms::kept_to(conn, &recipient, channel_id)?.first() {
-            let name = name_of(conn, m)?.unwrap_or_else(|| "Someone".into());
+        // D-098: title the chat for its first kept member. Pick an eligible member for an
+        // inline reply, since the kept set and speaker list can differ. Keep the base title so
+        // `process_due` can refresh the title if kept membership changes before delivery.
+        if let Some(kept) = kept {
+            payload["_base_title"] = json!(title);
+            let name = name_of(conn, kept.first())?.unwrap_or_else(|| "Someone".into());
             payload["title"] = json!(format!("{title} · for {name}"));
-            payload["reply_as"] = json!(m);
+            if let Some(member) = kept.as_slice().iter().find(|id| policy.speakers.allows(Some(id))) {
+                payload["reply_as"] = json!(member);
+            }
         }
         // your own message: the device it was written on doesn't need the ping
         if o.account_id.as_deref() == Some(recipient.as_str())
@@ -1010,28 +1074,135 @@ fn queue(
             payload["from_device"] = json!(d);
         }
         let id = chorus_core::id::new_id(now as u64, rand::random());
-        conn.execute(
+        conn.prepare_cached(
             "INSERT INTO notification (id, recipient_account_id, kind, source_op_id, payload, created_at, due_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
-            params![id, recipient, kind, o.id, serde_json::to_string(&payload)?, now],
-        )?;
+        )?
+        .execute(params![id, recipient, kind, o.id, serde_json::to_string(&payload)?, now])?;
     }
     Ok(())
+}
+
+fn format_whom(names: &[String]) -> Option<String> {
+    match names {
+        [] => None,
+        [one] => Some(one.clone()),
+        [a, b] => Some(format!("{a} and {b}")),
+        [a, rest @ ..] => Some(format!("{a} and {} others", rest.len())),
+    }
+}
+
+/// Delivery-time access check for any notification whose payload names a source message, channel,
+/// or post (D3 r7 Group D / Astra 2): verifies the source still exists undeleted in an undeleted
+/// channel and space, the recipient still holds `scope_access`, and the full Group B recursive
+/// ancestor walk (`view` on root + audience + join history at every ancestor) still admits it.
+fn source_accessible_for_delivery(conn: &Connection, recipient: &str, p: &Value) -> anyhow::Result<bool> {
+    if let Some(message) = p.get("message_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        let sql = format!(
+            "SELECT EXISTS (
+                SELECT 1 FROM message m
+                JOIN channel c ON c.id = m.channel_id
+                JOIN space s ON s.id = c.space_id
+                WHERE m.id = ?1
+                  AND m.deleted_at IS NULL
+                  AND c.deleted_at IS NULL
+                  AND s.deleted_at IS NULL
+                  AND EXISTS (SELECT 1 FROM scope_access sa WHERE sa.account_id = ?2 AND sa.scope = 'space:' || s.id)
+                  AND ((m.account_id = ?2 AND {chan_vis}) OR {msg_vis})
+             )",
+            chan_vis = crate::visibility::visible_channel_expr_sql("?2", "m.channel_id", None),
+            msg_vis = crate::visibility::visible_message_sql("?2"),
+        );
+        return Ok(conn.prepare_cached(&sql)?.query_row(params![message, recipient], |r| r.get::<_, bool>(0))?);
+    }
+    if let Some(channel) = p.get("channel_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        let sql = format!(
+            "SELECT EXISTS (
+                SELECT 1 FROM channel c
+                JOIN space s ON s.id = c.space_id
+                WHERE c.id = ?1
+                  AND c.deleted_at IS NULL
+                  AND s.deleted_at IS NULL
+                  AND EXISTS (SELECT 1 FROM scope_access sa WHERE sa.account_id = ?2 AND sa.scope = 'space:' || s.id)
+                  AND {chan_vis}
+             )",
+            chan_vis = crate::visibility::visible_channel_sql("?2"),
+        );
+        return Ok(conn.prepare_cached(&sql)?.query_row(params![channel, recipient], |r| r.get::<_, bool>(0))?);
+    }
+    if let Some(post) = p.get("post_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        return crate::post_alerts::post_readable(conn, recipient, post);
+    }
+    Ok(true)
+}
+
+/// Re-evaluate a queued `poll_nudge` at delivery time (D3 r7 Group D / Astra 7; Hydrogen 7.3):
+/// filters the original nudge op's `member_ids` against the chat's current `Kept` membership
+/// (`Some(kept)` when kept, `None` when open) and current mention rules/votes. Returns `Ok(false)`
+/// when nobody remains eligible (caller cancels); otherwise refreshes `p["title"]` and returns
+/// `Ok(true)`.
+fn refresh_poll_nudge(
+    conn: &Connection,
+    recipient: &str,
+    channel: &str,
+    source_op_id: Option<&str>,
+    kept: Option<&[String]>,
+    now: i64,
+    p: &mut Value,
+) -> anyhow::Result<bool> {
+    let Some(op_id) = source_op_id.filter(|s| !s.is_empty()) else {
+        return Ok(false);
+    };
+    let Some(op) = crate::oplog::by_id(conn, op_id)? else {
+        return Ok(false);
+    };
+    let poll = p.get("message_id").and_then(Value::as_str).or_else(|| op.entity()).unwrap_or_default();
+    let front = fronting(conn, recipient, channel, now)?;
+    let mut voted = conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM poll_vote WHERE poll_id = ?1 AND account_id = ?2 AND member_id = ?3
+           AND json_array_length(choices) > 0)",
+    )?;
+    let mut names = Vec::new();
+    for member in op.payload.get("member_ids").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
+    {
+        if let Some(kept) = kept
+            && !kept.iter().any(|m| m == member)
+        {
+            continue;
+        }
+        let rings = match member_rule(conn, recipient, member, "mentions")?.as_str() {
+            "always" => true,
+            "fronting" => front.iter().any(|f| f == member),
+            _ => false,
+        };
+        if rings && !voted.query_row(params![poll, recipient, member], |r| r.get::<_, bool>(0))? {
+            names.push(name_of(conn, member)?.unwrap_or_else(|| "Someone".into()));
+        }
+    }
+    let Some(whom) = format_whom(&names) else {
+        return Ok(false);
+    };
+    let by = op.payload.get("by_member_id").and_then(Value::as_str);
+    let who = by.map(|m| name_of(conn, m)).transpose()?.flatten().unwrap_or_else(|| "Someone".into());
+    p["title"] = json!(format!("{who} nudged {whom}"));
+    Ok(true)
 }
 
 /// Deliver due activity notifications; returns the pushes to send after the lock is released.
 pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Vec<push::Outbound>> {
     let mut st = conn.prepare_cached(
-        "SELECT id, recipient_account_id, payload, kind FROM notification
+        "SELECT id, recipient_account_id, payload, kind, source_op_id FROM notification
          WHERE kind IN ('mention', 'dm', 'reply', 'message', 'member_dm', 'own_switch', 'post', 'post_reply', 'poll_nudge', 'alert_request', 'alert_accepted', 'handover')
            AND delivered_at IS NULL AND cancelled_at IS NULL AND due_at <= ?1
          ORDER BY due_at, id LIMIT 500",
     )?;
-    let rows: Vec<(String, String, String, String)> =
-        st.query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?;
+    let rows: Vec<(String, String, String, String, Option<String>)> = st
+        .query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+        .collect::<Result<_, _>>()?;
     let mut pushes = Vec::new();
-    for (id, recipient, payload, kind) in rows {
+    for (id, recipient, payload, kind, source_op_id) in rows {
         let mut p: Value = serde_json::from_str(&payload).unwrap_or(json!({}));
+        let mut payload_changed = false;
         // a post alert or reply ping waits up to an hour (D-127): only if the post can still be
         // read by its recipient then (D-106, D-147)
         if matches!(kind.as_str(), "post" | "post_reply")
@@ -1040,6 +1211,94 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Vec<push::Outb
             conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
             continue;
         }
+        // Recheck full current access to the source message/channel/post at delivery (D3 r7 Group
+        // D / Astra 2): covers revoked root-channel `view`, hidden/pre-join ancestors, deleted
+        // source messages/channels/spaces, and lost scope access.
+        if matches!(kind.as_str(), "mention" | "dm" | "reply" | "message" | "member_dm" | "poll_nudge" | "handover")
+            && !source_accessible_for_delivery(conn, &recipient, &p)?
+        {
+            conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
+            continue;
+        }
+        // Recheck the chat's current `ChatPolicy` at delivery (D3 r5 Astra 5, D3 r7 Group D /
+        // Astra 7): cancel closed/excluded chats, re-filter `poll_nudge` targets against current
+        // `Kept::Members`, and refresh/cancel kept-chat `title` and `reply_as`.
+        if let Some(channel) = p.get("channel_id").and_then(Value::as_str).filter(|c| !c.is_empty()).map(str::to_string)
+        {
+            let policy = crate::identity_load::chat_policy(conn, &recipient, now, &channel)?;
+            match policy.kept {
+                Kept::Closed => {
+                    conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
+                    continue;
+                }
+                Kept::Members(kept) => {
+                    if kind == "poll_nudge" {
+                        if !refresh_poll_nudge(
+                            conn,
+                            &recipient,
+                            &channel,
+                            source_op_id.as_deref(),
+                            Some(kept.as_slice()),
+                            now,
+                            &mut p,
+                        )? {
+                            conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
+                            continue;
+                        }
+                        payload_changed = true;
+                    } else if matches!(kind.as_str(), "mention" | "dm" | "reply" | "message" | "member_dm") {
+                        let front = fronting(conn, &recipient, &channel, now)?;
+                        let mut wanted = false;
+                        for m in kept.as_slice() {
+                            wanted |= match member_rule(conn, &recipient, m, "dms")?.as_str() {
+                                "always" => true,
+                                "fronting" => front.iter().any(|f| f == m),
+                                _ => false,
+                            };
+                        }
+                        if !wanted || !kind_wanted(conn, &recipient, "member_dm")? {
+                            conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
+                            continue;
+                        }
+                        let base_title =
+                            p.get("_base_title").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| {
+                                let cur = p.get("title").and_then(Value::as_str).unwrap_or("");
+                                cur.rsplit_once(" · for ").map_or(cur, |(base, _)| base).to_string()
+                            });
+                        let name = name_of(conn, kept.first())?.unwrap_or_else(|| "Someone".into());
+                        p["title"] = json!(format!("{base_title} · for {name}"));
+                        if let Some(member) = kept.as_slice().iter().find(|m| policy.speakers.allows(Some(m))) {
+                            p["reply_as"] = json!(member);
+                        } else if let Some(obj) = p.as_object_mut() {
+                            obj.remove("reply_as");
+                        }
+                        payload_changed = true;
+                    }
+                }
+                Kept::Open => {
+                    if kind == "poll_nudge" {
+                        if !refresh_poll_nudge(conn, &recipient, &channel, source_op_id.as_deref(), None, now, &mut p)?
+                        {
+                            conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
+                            continue;
+                        }
+                        payload_changed = true;
+                    }
+                    if let Some(base) = p.get("_base_title").and_then(Value::as_str).map(str::to_string) {
+                        p["title"] = json!(base);
+                        payload_changed = true;
+                    }
+                    if let Some(reply_as) = p.get("reply_as").and_then(Value::as_str)
+                        && !policy.speakers.allows(Some(reply_as))
+                    {
+                        if let Some(obj) = p.as_object_mut() {
+                            obj.remove("reply_as");
+                        }
+                        payload_changed = true;
+                    }
+                }
+            }
+        }
         if p.get("t").and_then(Value::as_str) == Some("own_switch") {
             let Some((title, text)) = own_switch_text(conn, &recipient, &p)? else {
                 conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
@@ -1047,6 +1306,14 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Vec<push::Outb
             };
             p["title"] = json!(title);
             p["text"] = json!(text);
+            payload_changed = true;
+        }
+        if let Some(obj) = p.as_object_mut()
+            && obj.remove("_base_title").is_some()
+        {
+            payload_changed = true;
+        }
+        if payload_changed {
             conn.execute(
                 "UPDATE notification SET payload = ?2 WHERE id = ?1",
                 params![id, serde_json::to_string(&p)?],

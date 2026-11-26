@@ -274,6 +274,10 @@ pub fn names_hidden(conn: &Connection, account: &str, space: &str) -> rusqlite::
 /// An account that withholds its member names there (D-133, [`names_hidden`]) gives no cards from
 /// its messages: no name, avatar or profile link reaches the others, only its opaque member ids.
 /// `space` (an SQL expression) keeps both halves to one space, so neither scans every channel.
+///
+/// The shape kept from before D9: the author side is one `UNION` subquery, which SQLite cannot drive
+/// from the space's channels, so it reads every author row and every message. It stays as the
+/// reference the equivalence test compares the rewritten queries against ([`authors_reference`]).
 fn public_author_source(space: Option<&str>) -> String {
     let only = space.map(|s| format!(" AND c.space_id = {s}")).unwrap_or_default();
     format!(
@@ -291,12 +295,169 @@ fn public_author_source(space: Option<&str>) -> String {
  JOIN space_member sm ON sm.space_id = c.space_id AND sm.account_id = lm.account_id AND sm.is_present
  WHERE c.deleted_at IS NULL{only} AND {}",
         crate::visibility::visible_message_sql("?2"),
-        crate::perms::can_sql("?2", "c.id", "view")
+        crate::visibility::visible_channel_sql("?2")
     )
 }
 
+/// The same rows as [`public_author_source`], but each author branch drives from `channel`, so the
+/// two message branches visit only this space's channels and messages (migration 0033's
+/// `channel_space`; the plan is `SEARCH c USING INDEX channel_space` then `message_channel_time`).
+/// The DM branch is unchanged: it reads `channel.member_ids`, not messages, and admits a kept chat
+/// only when its whole thread ancestry is visible ([`crate::visibility::visible_channel_sql`]) — a
+/// chat hanging under a private aside names no one to the other side (D-443).
+fn space_author_source() -> String {
+    let branch = |authors: &str| {
+        format!(
+            "SELECT au.member_id AS member_id, c.space_id AS space_id FROM channel c
+ JOIN message m ON m.channel_id = c.id AND m.deleted_at IS NULL AND {}
+ JOIN {authors} au ON au.message_id = m.id
+ WHERE c.deleted_at IS NULL AND c.space_id = ?1
+   AND NOT EXISTS (SELECT 1 FROM space_sharing ss
+                   WHERE ss.space_id = c.space_id AND ss.account_id = m.account_id AND ss.member_names = 0)",
+            crate::visibility::visible_message_sql("?2")
+        )
+    };
+    format!(
+        "{} UNION {} UNION
+ SELECT x.value, c.space_id FROM channel c JOIN space s ON s.id = c.space_id AND s.kind = 'dm'
+ CROSS JOIN json_each(CASE WHEN json_valid(c.member_ids) THEN c.member_ids ELSE '[]' END) x
+ JOIN member lm ON lm.id = x.value
+ JOIN space_member sm ON sm.space_id = c.space_id AND sm.account_id = lm.account_id AND sm.is_present
+ WHERE c.deleted_at IS NULL AND c.space_id = ?1 AND {}",
+        branch("message_author"),
+        branch("message_segment_author"),
+        crate::visibility::visible_channel_sql("?2")
+    )
+}
+
+/// The cards of one message's authors, and only those: the message is addressed by id, so the cost
+/// is that message's author rows (`message_author`/`message_segment_author` by primary key), its
+/// channel and the reader's own rows. Every clause of [`public_author_source`] that decides whether
+/// a card may be shown is kept, evaluated on this one message: the message and its channel are not
+/// deleted, `visible_message_sql` (`?2` = the reader), the account withholding its member names
+/// (D-133), `member.deleted_at`, and the reader's own account. `ORDER BY mb.id` is the order
+/// [`authors_reference`] returns (its `DISTINCT` sorts by the first column, the member id).
+pub fn message_author_cards(conn: &Connection, me: &str, message: &str) -> anyhow::Result<Vec<Value>> {
+    let sql = format!(
+        "SELECT DISTINCT mb.id, mb.account_id, mb.name, mb.display_name, mb.color, mb.sigils, mb.avatar_blob
+         FROM message m JOIN channel c ON c.id = m.channel_id
+         JOIN member mb ON mb.id IN (
+             SELECT member_id FROM message_author WHERE message_id = m.id
+             UNION SELECT member_id FROM message_segment_author WHERE message_id = m.id)
+         WHERE m.id = ?3 AND m.deleted_at IS NULL AND c.deleted_at IS NULL AND {}
+           AND NOT EXISTS (SELECT 1 FROM space_sharing ss
+                           WHERE ss.space_id = c.space_id AND ss.account_id = m.account_id AND ss.member_names = 0)
+           AND mb.deleted_at IS NULL AND mb.account_id != ?2
+         ORDER BY mb.id",
+        crate::visibility::visible_message_sql("?2")
+    );
+    let mut st = conn.prepare_cached(&sql)?;
+    let mut members: Vec<Value> = st.query_map(params![message, me, message], card_of)?.collect::<Result<_, _>>()?;
+    finish_cards(conn, me, &mut members)?;
+    Ok(members)
+}
+
+/// One author card row: the columns every author query selects, in order.
+fn card_of(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "id": r.get::<_, String>(0)?,
+        "account_id": r.get::<_, String>(1)?,
+        "name": r.get::<_, Option<String>>(2)?,
+        "display_name": r.get::<_, Option<String>>(3)?,
+        // filled in below, only where the profile rule allows
+        "pronouns": Value::Null,
+        "color": r.get::<_, Option<String>>(4)?,
+        "sigils": serde_json::from_str::<Value>(&r.get::<_, String>(5)?).unwrap_or(json!([])),
+        "avatar_blob": r.get::<_, Option<String>>(6)?,
+    }))
+}
+
+/// The complete name where its own audience allows, pronouns under their audience (D-101, D-147),
+/// and the handle a card carries (D-126).
+fn finish_cards(conn: &Connection, me: &str, members: &mut [Value]) -> anyhow::Result<()> {
+    let mut book = crate::handles::Book::default();
+    for card in members.iter_mut() {
+        let (Some(id), Some(owner)) =
+            (card["id"].as_str().map(str::to_string), card["account_id"].as_str().map(str::to_string))
+        else {
+            continue;
+        };
+        if let Some((name, _)) = crate::profiles::names_for(conn, me, &id)? {
+            card["name"] = json!(name);
+        }
+        // pronouns are a profile part with their own audience (D-101, D-147)
+        card["pronouns"] = json!(crate::profiles::pronouns_for(conn, me, &id)?);
+        crate::handles::stamp(conn, &mut book, me, &owner, card)?;
+    }
+    Ok(())
+}
+
+/// The old author query, exactly as it was before D9, kept as the reference for
+/// `tests/authors_scale.rs` (which asserts the rewritten queries return its rows, in its order, for
+/// every viewer). Not used by any route.
+pub fn authors_reference(conn: &Connection, me: &str, space: &str) -> Result<Value, SpaceError> {
+    if !ingest::can_access(conn, me, &format!("space:{space}"))? {
+        return Err(SpaceError::NotFound);
+    }
+    let mut st = conn.prepare_cached(&format!(
+        "SELECT DISTINCT mb.id, mb.account_id, mb.name, mb.display_name, mb.color, mb.sigils, mb.avatar_blob
+         FROM ({}) src JOIN member mb ON mb.id = src.member_id AND mb.deleted_at IS NULL
+         WHERE src.space_id = ?1 AND mb.account_id != ?2",
+        public_author_source(Some("?1"))
+    ))?;
+    let mut members: Vec<Value> = st.query_map([space, me], card_of)?.collect::<Result<_, _>>()?;
+    finish_cards(conn, me, &mut members)?;
+    Ok(json!({"accounts": accounts_in(conn, space)?, "members": members}))
+}
+
 /// Match the author-card rule when deciding whether a reader may fetch another account's avatar.
+///
+/// The old shape ran [`public_author_source`] over every space and filtered by the avatar (D9's
+/// audit). This one starts from the members whose avatar is that blob (`member_avatar_blob`) and
+/// asks whether the reader could see one of their cards anywhere: a message of theirs the reader
+/// can see in a space the reader is in, or a kept DM chat naming them while their account is
+/// present. The clauses are the same fragments the cards use (`visible_message_sql`,
+/// `visible_channel_sql`, the D-133 member-names rule, the D-098 DM participant set).
 pub fn author_avatar_visible(conn: &Connection, viewer: &str, hash: &str) -> rusqlite::Result<bool> {
+    let message_branch = |authors: &str| {
+        format!(
+            "EXISTS (SELECT 1 FROM {authors} au JOIN message m ON m.id = au.message_id
+                      JOIN channel c ON c.id = m.channel_id
+                      WHERE au.member_id = mb.id AND m.deleted_at IS NULL AND c.deleted_at IS NULL
+                        AND ({visible})
+                        AND NOT EXISTS (SELECT 1 FROM space_sharing ss
+                                        WHERE ss.space_id = c.space_id AND ss.account_id = m.account_id
+                                          AND ss.member_names = 0)
+                        AND EXISTS (SELECT 1 FROM scope_access sa
+                                    WHERE sa.account_id = ?2 AND sa.scope = 'space:' || c.space_id))",
+            visible = crate::visibility::visible_message_sql("?2")
+        )
+    };
+    let sql = format!(
+        "SELECT EXISTS(
+           SELECT 1 FROM member mb
+           WHERE mb.avatar_blob = ?1 AND mb.deleted_at IS NULL AND mb.account_id <> ?2
+             AND (
+               {own}
+               OR {segment}
+               OR EXISTS (SELECT 1 FROM channel c JOIN space s ON s.id = c.space_id AND s.kind = 'dm'
+                          CROSS JOIN json_each(CASE WHEN json_valid(c.member_ids) THEN c.member_ids ELSE '[]' END) x
+                          JOIN space_member sm ON sm.space_id = c.space_id AND sm.account_id = mb.account_id
+                            AND sm.is_present
+                          WHERE x.value = mb.id AND c.deleted_at IS NULL AND {can_view}
+                            AND EXISTS (SELECT 1 FROM scope_access sa
+                                        WHERE sa.account_id = ?2 AND sa.scope = 'space:' || c.space_id))
+             ))",
+        own = message_branch("message_author"),
+        segment = message_branch("message_segment_author"),
+        can_view = crate::visibility::visible_channel_sql("?2"),
+    );
+    conn.prepare_cached(&sql)?.query_row(params![hash, viewer], |r| r.get(0))
+}
+
+/// [`author_avatar_visible`] in the shape it had before D9, kept for `tests/authors_scale.rs`. No
+/// route calls it.
+pub fn author_avatar_visible_reference(conn: &Connection, viewer: &str, hash: &str) -> rusqlite::Result<bool> {
     conn.query_row(
         &format!(
             "SELECT EXISTS(SELECT 1 FROM ({}) src JOIN member mb ON mb.id = src.member_id AND mb.deleted_at IS NULL
@@ -317,38 +478,11 @@ pub fn authors(conn: &Connection, me: &str, space: &str) -> Result<Value, SpaceE
     let mut st = conn.prepare_cached(&format!(
         "SELECT DISTINCT mb.id, mb.account_id, mb.name, mb.display_name, mb.color, mb.sigils, mb.avatar_blob
          FROM ({}) src JOIN member mb ON mb.id = src.member_id AND mb.deleted_at IS NULL
-         WHERE src.space_id = ?1 AND mb.account_id != ?2",
-        public_author_source(Some("?1"))
+         WHERE src.space_id = ?1 AND mb.account_id != ?2
+         ORDER BY mb.id",
+        space_author_source()
     ))?;
-    let mut members: Vec<Value> = st
-        .query_map([space, me], |r| {
-            Ok(json!({
-                "id": r.get::<_, String>(0)?,
-                "account_id": r.get::<_, String>(1)?,
-                "name": r.get::<_, Option<String>>(2)?,
-                "display_name": r.get::<_, Option<String>>(3)?,
-                // filled in below, only where the profile rule allows
-                "pronouns": Value::Null,
-                "color": r.get::<_, Option<String>>(4)?,
-                "sigils": serde_json::from_str::<Value>(&r.get::<_, String>(5)?).unwrap_or(json!([])),
-                "avatar_blob": r.get::<_, Option<String>>(6)?,
-            }))
-        })?
-        .collect::<Result<_, _>>()?;
-    // the complete name only where its own audience allows; handles as cards carry them (D-126)
-    let mut book = crate::handles::Book::default();
-    for card in &mut members {
-        let (Some(id), Some(owner)) =
-            (card["id"].as_str().map(str::to_string), card["account_id"].as_str().map(str::to_string))
-        else {
-            continue;
-        };
-        if let Some((name, _)) = crate::profiles::names_for(conn, me, &id)? {
-            card["name"] = json!(name);
-        }
-        // pronouns are a profile part with their own audience (D-101, D-147)
-        card["pronouns"] = json!(crate::profiles::pronouns_for(conn, me, &id)?);
-        crate::handles::stamp(conn, &mut book, me, &owner, card)?;
-    }
+    let mut members: Vec<Value> = st.query_map([space, me], card_of)?.collect::<Result<_, _>>()?;
+    finish_cards(conn, me, &mut members)?;
     Ok(json!({"accounts": accounts_in(conn, space)?, "members": members}))
 }

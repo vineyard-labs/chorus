@@ -22,6 +22,10 @@ is for reads, auth, blobs, exports and third-party scripts.
   `rate_limited`, `too_many_connections`, `unsupported_version`, `internal`; per op in a sync
   `ack`, also `unprocessable` (valid-looking, but the server couldn't store it; never retried,
   and a gap in `op::validate` to fix: DATA_MODEL §2.2).
+  Operator powers (D-167) add two: `suspended` (`403` for every REST write and for enrolling a new
+  device; in a sync `ack` it is `retry: true` with `retry_after_ms`, so the device keeps the op and sends
+  it again - SYNC §6.5) and `quota` (`507 Insufficient Storage` with `retry: false` when an upload
+  would take the account over its stored-file quota; nothing already stored is touched).
 - Pagination: cursor-based, `?limit=100&before=<id>` / `after=<id>`; responses carry
   `{"items":[…],"next":"<cursor>|null"}`.
 - Versioning: `/api/v1` is stable. Additive changes only; breaking ones get `/api/v2`. The sync
@@ -47,6 +51,12 @@ POST /auth/redeem
 `account.kind` is the joiner's own answer (D-093): `system` or `person` on either kind of account
 invite; omitted, the invite's kind stands. Anything else is `400 bad_request` and leaves the invite
 unused. A person account gets one self member and no internal space (D-003).
+
+A **suspended** account enrolls no new device (D-167, G5): redeeming its device invite answers
+exactly what an unknown, used-up or expired code answers (`400 bad_request`), so a caller who has
+authenticated nothing cannot tell that the account exists or is suspended. The code is not used up
+by that refusal — it works again after a resume. Its existing devices are not affected: they sign
+in and read as usual (§2.2 Sessions).
 
 Look at an invite without using it, so onboarding can ask the right question (a device invite
 needs only the link):
@@ -118,7 +128,11 @@ resolves to. A device can't make the server POST to the host's own services.
   `POST /auth/challenge {device_id}` → `{nonce, instance_id}` (also for a signed-out device; an
   unknown device is `403 forbidden`);
   `POST /auth/session {device_id, nonce, signature}` (ECDSA P-256 over
-  `"chorus-auth\n" + nonce + "\n" + device_id + "\n" + instance_id`) → `{session, expires_at}`.
+  `"chorus-auth\n" + nonce + "\n" + device_id + "\n" + instance_id`) →
+  `{session, expires_at, is_admin, suspended}`.
+  `suspended` (D-167, G5) is `true` while the account is read-and-export only: the device signs in
+  as usual — a long suspension outlives its 30-day session — and learns of the suspension here,
+  after proving it holds the device's key; every write is then refused `suspended` until a resume.
   Its refusals (D-152, D-153):
   - `401 unauthenticated`: the nonce is unknown, used, expired or another device's, or the
     signature can't be decoded. Ask for a new challenge.
@@ -403,8 +417,19 @@ since schema-15 servers reject the unknown field even if its value is null.
   the original; anyone else gets `reply_to: null` (SPEC §5.3). A send into a channel in slow
   mode (`settings.slow_mode_s`) too soon after the account's last one there, counted on arrival,
   is acked `slow_mode` with the wait (OPEN_QUESTIONS Q17; those who may `manage` it are exempt).
+  An op in the same pushed batch that names an entity a previous op of that batch was acked
+  `slow_mode` (or another retryable "later") for — its entity id or member id, or any string in its
+  payload equal to that entity id — is acked the same way, with the same code and wait, and nothing
+  is stored for either; the device sends both again with their own ids (SYNC §6.5).
+  A speaking write (`message.send`/`forward`/`edit`, `reaction.*`) into an archived or deleted
+  chat, a thread under one, a deleted space or a thread whose parent message was erased (DM and
+  shared spaces) is acked `chat_read_only` with what happened, e.g. "This channel was archived"
+  (D-271); it is not retried and shows in Sync issues.
   A pushed op the permissions refuse is acked `forbidden` with the reason
-  (e.g. "you don't have the send permission in this channel"). API tokens with `read:messages`
+  (e.g. "you don't have the send permission in this channel"). An op naming a channel, message or
+  member the server has not seen is refused the same way — the client keeps such an op behind the
+  op that creates what it names (SYNC §6.5), so a well-behaved device never sends one early; one
+  sent early is accepted by the same id once the parent is there. API tokens with `read:messages`
   get only their own account's messages (§2.3).
 - **Handles** (`handles.rs`, D-126): a `member.create`/`member.set` whose `handles` holds a handle
   another member claims or an account has, or an `account.set` taking a handle a member claims or
@@ -497,18 +522,28 @@ the apps' parser, mentioning your own members and the server's emoji), `plain` o
 ## 5. Blobs
 
 ```
-HEAD /blobs/{sha256}                  200 complete | 206 + Upload-Offset partial | 404 missing or unreadable
+HEAD /blobs/{sha256}                  200 complete | 206 + Upload-Offset partial | 404 missing or
+                                      unreadable | 507 quota when finishing a complete part would take
+                                      the account over it (D-167)
 PUT  /blobs/{sha256}                  Content-Range chunks (≤ 4 MB each); verifies hash on completion;
                                       200 if already complete and the caller uploaded or holds it;
                                       another account's finished blob answers like a new upload (202
                                       per chunk, 201, or 400 hash_mismatch at the end), comparing the
-                                      bytes, and the caller then holds it (D-119); 403 into another
-                                      account's unfinished upload
+                                      bytes, and the caller then holds it (D-119); 409
+                                      upload_offset_conflict for a chunk whose offset is not this
+                                      account's (another account's unfinished upload is its own and
+                                      never visible, D1 review finding 3); 507 quota when the file
+                                      would take the account over its stored-file quota (D-167,
+                                      §1); 403 suspended for a suspended account
 GET  /blobs/{sha256}                  supports Range; Cache-Control immutable
 GET  /blobs/{sha256}?thumb=480        server-side fallback thumbnail if client didn't upload one
 ```
 
-Max blob size: 100 MB default (Advanced). Access check: the caller must be able to read at least
+Max blob size: 100 MB default (Advanced). An upload in progress holds the bytes it declared from its
+first chunk, so an account cannot start any number of uploads, never finish them and fill the volume
+(D-167 finding 4); an upload abandoned for a week is dropped (its row and part file) and its bytes
+stop counting, and `GET /account`/`chorus-server account show` still report **stored** files only —
+a partial is not a stored file. Access check: the caller must be able to read at least
 one attachment/avatar referencing the blob. Post attachments (including thumbnail blobs) follow
 the post's current private, follower, bucket, or server audience; deleting the post or ending a
 follow revokes that access.
@@ -546,7 +581,17 @@ The upgrade request counts against the rate limit (§1) like any other request. 
 its own limits (OPS.md §9): per client address, sockets that haven't signed in yet (default 30;
 more are refused with `429 too_many_connections`); per account, open sockets (default 20; the
 oldest is closed with an error frame `too_many_connections`); per socket, frames (200 burst,
-50/s; over it an error frame `rate_limited`, then the socket closes).
+50/s; over it an error frame `rate_limited`, then the socket closes); per socket, kept frames while
+its work waits for a lane (8 frames, 4 MiB, then `rate_limited` and a close); per push batch,
+4 × `BATCH_OPS` = 2 000 ops (every op answered `rate_limited` with a retry beyond it, nothing
+stored); per device, the outgoing queue (`sync_queue_bytes` / `sync_queue_ops`, a closed
+`slow_consumer` socket).
+
+The `Welcome` frame carries `read_only` when the account may not write over this connection:
+`"suspended"` (D-167: a suspended account's devices read and export, and write nothing) or
+`"upgrade_required"` (a device below what the account needs; not sent yet). The field is absent
+when writes are allowed, `"upgrade_required"` wins when both apply, and a client that does not know
+a value treats the connection as read-only (SYNC.md 6.2).
 
 ## 7. Webhooks
 
@@ -595,8 +640,9 @@ Implemented (M10.2, `webhooks.rs`):
 ```
 GET  /admin/accounts   /admin/devices   /admin/jobs
 POST /admin/backup                      run a backup now
-GET  /admin/health                      admin device session only; DB/WAL bytes, applied op count,
-                                        connected devices, pending notifications, latest backup
+GET  /admin/health                      admin device session only; DB/WAL bytes, applied op count
+                                        (maintained, not scanned per request), connected devices,
+                                        pending notifications, latest backup
                                         {at,size_bytes}, last recorded error, ntfy reachability,
                                         restore_window (below), process memory and free disk where
                                         the platform says (null otherwise)
@@ -611,10 +657,13 @@ time (`chorus_db_lock_wait_seconds`, `chorus_db_lock_hold_seconds`) and the read
 snapshot hold time (`chorus_db_reader_wait_seconds`, `chorus_db_reader_hold_seconds`), each by
 class (`catchup`, `ingest`, `rest_read`, `rest_write`, `notifier`, `blob`, `other`),
 connected peers and open sockets (signed in or not), hello and catch-up duration and size, socket
-queue depth, digest time, fan-out time and peers visited, notification lag and push delivery time by
-transport (`fcm`, `webpush`, `ntfy`), ops accepted, duplicate and rejected, ingest batch time, blob
-bytes served, and the process's resident memory (Linux), database and WAL size, op count and free
-disk. Nothing in it names an account, device, handle or scope. Scrape it with an admin device's
+queue depth, digest time, fan-out time and peers visited, notification lag and push delivery time,
+outcome and timeouts by transport (`fcm`, `webpush`, `ntfy`), ops accepted, duplicate and rejected,
+ingest batch time, blob bytes served, and the process's resident memory (Linux), database and WAL
+size, op count, free space and the disk alarm for the data and backups volumes
+(`chorus_disk_free_bytes{volume="data"|"backups"}`, `chorus_disk_alarm{volume=…}`,
+`chorus_disk_alarm_configured_bytes`, D-167). Nothing in it names an account, device, handle or
+scope. Scrape it with an admin device's
 session token as the bearer (Prometheus `authorization.credentials`); a session slides on use, so
 a scrape every minute keeps it alive. It is the same token check as `/admin/health`, so a public
 server never serves it to an ordinary account or an anonymous caller.

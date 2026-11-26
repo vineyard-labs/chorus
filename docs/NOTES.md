@@ -17,6 +17,12 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   folder, `cargo clean --profile dev`. Not Chorus's, leave alone: `F:\DunBuild\target`.
   Keep usage down with `CARGO_INCREMENTAL=0` and `CARGO_PROFILE_DEV_DEBUG=line-tables-only`,
   `CARGO_PROFILE_TEST_DEBUG=line-tables-only` (full debug info hit LNK1318 PDB errors).
+- **Check F: before trusting a failed build** (2026-11-18: 20 MB free). A full F: does not fail like
+  a full disk: `rustc` died with `0xc0000409` (`STATUS_STACK_BUFFER_OVERRUN`) compiling an unrelated
+  test, the next run read the truncated rlib back as `invalid metadata`/E0786 plus hundreds of
+  nonsense type errors, and the run after that failed to link (`LNK1180 insufficient disk space`,
+  `LNK1318 PDB`). Deleting `chorus-target-handles` artifacts older than a day freed 5.7 GB and the
+  same tree then passed untouched. `(Get-PSDrive F).Free` first, then read the error.
 - The ignored 1M-op perf tests need ~5 GB: set `CHORUS_PERF_DIR` to a roomy drive (a failed run
   leaves its copy in the temp folder otherwise).
 
@@ -111,6 +117,13 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   leave the tests `UP-TO-DATE`. App-module tests calling the real core need the plain JNA jar and
   `jna.library.path`.
 - A web message-search timing test (16 ms) can fail under Gradle load; rerun before chasing it.
+- `F:\DunBuild\chorus-gate.ps1` takes the machine-wide lock (`F:\DunBuild\revisit-scratch\gate.lock`)
+  **itself** (create-new, 5 s retries, then a 25-minute stale timeout). Do not pre-create that file to
+  "reserve" a slot: the script treats an existing lock as another lane's and waits out the whole
+  timeout before deleting it, which looks exactly like a stuck gate (2026-11-20). Run the script and
+  let it queue; for any other one-off heavy `cargo`, take the same lock the same way and remove it in
+  `finally`. A `cargo fmt`/`cargo test` started outside the lock can hang on another gate's package
+  cache lock - format with the toolchain's `rustfmt.exe` directly when that happens.
 
 ## Fixtures and the shared core
 
@@ -138,6 +151,15 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   bindgen must use the same profile as its DLL.
 - Android, JBR and Node ship different Unicode case tables: fallback name ordering uses
   ASCII-only folding (D-091). Android's tables can also lag Rust's for new characters.
+- **Open: `to_markup` cannot round-trip close-crossing entities** (found 2026-11-18 by
+  `chorus-core --test text_props`, `serialize_then_parse_is_stable`, seed `cc 6c942cb9…`). Input
+  `_~~_[_@kai_🌌](https://a.b)` parses to `text "~~@kai🌌"` with `Italic 0..6`, `TextLink(url) 2..8`
+  and `Mention(kai) 2..6` — a link that *crosses* the italic's end. `to_markup` pops through the
+  crossing link, closes and reopens it (`*\\~\\~[@kai](https://a.b)*[🌌](https://a.b)`), and the
+  reparse cannot rejoin the two links: `TextLink 2..6` + `TextLink 6..8` instead of one `2..8`. The
+  fix is a semantic choice (clip or extend one entity when the parser builds the set), not a
+  serializer patch; the failing case is not pinned in `text_props.proptest-regressions` so it does
+  not keep every lane's gate red. Whoever owns text markup: decide which entity wins, then pin it.
 
 ## Server and SQLite
 
@@ -237,10 +259,6 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   consequences for G3: database work has to run on blocking threads, so the one core is
   time-sliced between a catch-up and a read; and the load harness needs a VPS-shaped mode (the
   server under test limited to one worker and one core) whose numbers are the ones that count.
-- Out of G2's scope: `exports::named_rows` calls `fronts::current` on exports' own read-only
-  snapshot. If its named-front cache is invalid, that existing lazy repair can attempt a write
-  and fail. Normal startup backfills caches, but the invalid-cache export case was not repaired
-  here; `exports.rs` and its connection opening were explicitly left alone.
 - Migrations must be idempotent (`IF NOT EXISTS`, delete-then-fill): restore tests rerun them by
   lowering `schema_version`. SQLite has no `ADD COLUMN IF NOT EXISTS`, so three `tests/posts.rs`
   cases that lower it to 17 also drop `bucket.icon` (0019); undo any new `ADD COLUMN` there too.
@@ -296,6 +314,432 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   `android_latest` read `chorus.json` there; it now does that in `spawn_blocking` and caches the
   answer for a minute, so a burst of update checks costs one read.
 - HTTP push/pull sync fallback is specified in SYNC.md but not implemented.
+- G3b side work (blobs, pushes, export repair; 2026-11-16, DeepSeek V4.1 Flash): three of the
+  hot paths in SCALING §2 were closed together because each is small and independent.
+  **Blobs.** `get_blob` streams: the file is read in 256 KiB pieces on the blocking pool
+  (`tokio::fs`, as `export_download` already did) into `Body::from_stream`, so a download holds
+  one piece plus a buffer instead of up to `max_blob_mb`, and the async worker never touches the
+  disk. `Content-Length` is written by the handler rather than left to the body's size hint:
+  hyper frames a response by an explicit `Content-Length` even when the body is a stream
+  (`proto/h1/role.rs`, `Encoder::length(existing_con_len)`), so the response stays one
+  non-chunked message and a client sees the same status, headers, range handling and bytes as
+  before. `blob_bytes` counts each piece as the client takes it and `blob_download_seconds` is
+  observed when the body ends **or is dropped**, so a client that leaves stops both; there is no
+  `Drop`-vs-`Content-Length` mismatch because a short file read is an error frame (the connection
+  ends) rather than a silently truncated body. `recover_complete` still repairs under the writer.
+  A `Drop` guard in an `async fn` is a rustc trap worth remembering: `drop(guard)` before an
+  `await` does **not** make the future `Send` — the error is a `Handler` bound failure, and the
+  `conn ... maybe used later` note only appears when the future is checked for `Send` directly.
+  Ending the guard's scope in a block (`let x = { let conn = …; x };`) does work. **Pushes.**
+  `push::deliver` replaces the notifier's one-at-a-time loop: one *group* per device (a device's
+  pushes keep the order they were decided in — a later notification must never overtake an
+  earlier one to the same phone), groups at `push.concurrency` at once (default 4, 1..=64), and
+  `tokio::time::timeout(push.timeout_seconds)` per push (default 10, 1..=300). A timeout becomes
+  `Sent::Failed` — the failure an unreachable endpoint already gets, so `push_failures` grows and
+  the next notification retries; it is also counted separately as
+  `chorus_push_timeouts_total{transport}` while `chorus_push_total{transport,outcome="failed"}`
+  keeps its meaning. Outcomes are still recorded per push on the writer after its send, so no
+  database guard crosses an await. **Export repair.** `exports::named_rows` asked
+  `fronts::current` whether the account has named fronts; `current` repairs a stale cache by
+  writing, which fails on an export's `read_snapshot` (the export answered 500). It now asks the
+  new `fronts::configured`, which folds the same question from the account's ops without
+  touching the cache, so the export is one consistent snapshot, identical rows either way, and
+  nothing is written through it. `fronts::current` is unchanged, so the HTTP routes that
+  deliberately take the writer keep repairing. The old "Out of G2's scope" bullet is gone.
+  **G4 operator powers** (D-167; same lane, same day).
+  - `LimitNOFILE=8192` in `deploy/linux/files/chorus.service`, derived at the load target: 1 500
+    sync sockets doubled for reconnect churn (3 000), the writer plus the reader pool at 16 with
+    database/`-wal`/`-shm` each (51), ~512 open blob files for downloads and uploads in flight, and
+    ~100 for exports, backups, temp files, listeners and the journal — about 3 700, so 2x
+    headroom while a leak still reaches the limit. `deploy/linux/test/check.sh` asserts it after an
+    install. Caddy has its own limit for the same sockets; OPS §9 says to check it.
+  - Disk alarm: `[server] disk_alarm_gb` (5 GiB default) over two volumes, the data directory and
+    the backups directory. `/metrics` carries `chorus_disk_free_bytes{volume=…}` (absent where the
+    platform can't say), `chorus_disk_alarm{volume=…}` and `chorus_disk_alarm_configured_bytes`;
+    `/admin/health` carries `disk.{threshold_bytes, volumes.{data,backups}.{free_bytes,alarm}}`;
+    `chorus-server check` prints it and exits non-zero while an alarm is on. The syscall runs on
+    the blocking pool the two handlers already use (a network share can block for seconds), and an
+    unknown answer is a missing series, never a false alarm. Unix asks `statvfs` through `rustix`
+    (already a dependency, as the export jobs did); **Windows has no safe call** among the pinned
+    crates — `GetDiskFreeSpaceExW` is in `windows-sys`, which is `unsafe`, and the workspace
+    forbids `unsafe_code` — so it reports `null` and the PC install shows "unknown". The safe crate
+    to add is `sysinfo` (`default-features = false, features = ["disk"]`), pinned; it would also
+    give the Windows resident-memory gauge.
+  - Quota (`accounts.rs`, migration 0029): charge = `blob.size` for completed blobs the account
+    uploaded **plus** completed `blob_holder` rows it did not upload, so a file it can merely read
+    is free and re-sending another account's bytes is not a way around the limit. Refused with
+    `507 quota` and `retry:false` at the first chunk (size known from `Content-Range`) and again at
+    the completing chunk; a refused completion removes only that upload's own `.part`. A lowered
+    quota never deletes or hides anything. The override is a row in `account_operator`, not an op,
+    and `chorus-server account show` prints use, files and the operator log.
+  - Suspension: `account_operator.suspended_at` + `operator_log`. Enforced where ops are accepted
+    (`ingest::accept_op`, after the idempotency check so a re-sent op the server already has is
+    still acknowledged) with the D-076 held ack — `suspended`, `retry: true`,
+    `retry_after_ms: 30000` — so an **unmodified** client keeps the op and retries later instead of
+    rejecting it, without a push/ack spin; and at every REST write (`writing`/`writing_principal`
+    helpers in `app/http.rs`) and uploads. Reads, catch-up, digests, exports and
+    blob reads are untouched, so a suspended account is indistinguishable from a quiet one to
+    everyone else; its pending reveals still fire on time. A session renewal is not a write and is
+    not refused (review finding 1 / G3 below).
+  - Review finding 1 (**G3**): **a sign-in that cannot prove it holds the device's key learns
+    nothing about the account.** The first version of D-167 refused a suspended account's device
+    *before* checking its signature, so a request with a wrong signature answered `403 suspended`
+    while a quiet account's answered a plain auth error: device ids are not secrets (they travel in
+    synced ops), so anyone could probe the suspension bit. The second merge took the session
+    handler back to checking the challenge and nothing else — a wrong signature, an empty one and a
+    nonce that is not this device's all answer `401 unauthenticated` with the identical body for a
+    suspended and a quiet account, a device that does not exist answers `403 forbidden`, and no
+    session row is written in either case (`tests/operator.rs`
+    `a_failed_sign_in_learns_nothing_about_a_suspended_account`). See G5 for what an existing
+    device learns after authenticating.
+  - Review finding 7 (**G5**, and the owner's decision): **an enrolled device of a suspended
+    account signs in and reads; only a new device is refused.** A 30-day session can lapse during a
+    long suspension, and the first version refused every suspension victim's sign-in, which left
+    the account unable to read or export until the operator resumed it — the one thing D-167 keeps
+    open. `POST /auth/session` now signs in as usual and answers `suspended: true` (with the
+    session, `expires_at` and `is_admin`), so the device learns of the suspension only after
+    proving it holds its key; its writes are the usual `suspended` refusals. Enrolling a *new*
+    device is refused at redemption, and the API's answer is exactly an invalid code's (`400`, the
+    code not used up): the caller has authenticated nothing, so it must not learn that the account
+    exists or is suspended. `chorus-server invite --kind device` refuses for a suspended account
+    with a plain reason (the operator is not an unauthenticated stranger). `accounts::resolve` is
+    the one id-or-handle lookup the CLI commands share now. Tests: `tests/operator.rs`
+    `an_enrolled_device_signs_in_while_suspended_and_learns_of_it` (a real P-256 signature, the
+    notice, reads and export work, a write is refused, a resume clears the notice),
+    `a_new_device_cannot_enrol_on_a_suspended_account` (the refusal equals an invalid code's, the
+    code still enrols after a resume, then it is used up) and
+    `the_cli_refuses_a_device_invite_for_a_suspended_account` (the binary: refusal with a reason,
+    a quiet account's link prints, an unknown account is its own error).
+  - Review of `c02ea715` by the second reviewer **and** the orchestrator, five defects, all fixed
+    together (the rule above):
+    (P-1) a head of blocked ops starved everything behind them — `pending` was asked for 500
+    candidates and filtered afterwards, so 500 reactions on one held message made every later call
+    select the same 500 and break. `fill_batch` now walks past them (blocked ids join the skip set,
+    the next page is asked for) until the batch is full or the outbox ends, with `PUMP_SCAN`
+    (2 000) candidate ops per batch as the stated bound: one `pump` sends at most four batches, so
+    it makes at most four passes over the outbox — linear in its size, never quadratic. Test:
+    600 blocked sends at the head of a 10 000-op outbox, the first four batches still go out and
+    the scan count stays under `MAX_IN_FLIGHT * PUMP_SCAN`.
+    (P-2) the rule was not transitive: a blocked op was neither in flight nor held, so an op naming
+    only *it* went out early. A blocked op's entity now joins the blocked set for the rest of the
+    walk, across the batch boundary too. Test: A held, B naming A, 600 independents, C naming only
+    B — neither B nor C goes until A, then B, then C are accepted.
+    (P-3) a parent and its dependent could ride in the same batch; the server can hold the parent
+    (`slow_mode`, `blob_pending`) and then judge the dependent against a log without it — a
+    permanent refusal. An op chosen for the batch now blocks later candidates like an in-flight one,
+    at the cost of one round trip per level of dependency (SYNC §6.5). Tests: core (the send alone,
+    then the reaction after its ack) and `tests/sync_e2e.rs`
+    `a_send_and_its_reaction_do_not_ride_in_one_batch` (a non-manager's send into a one-second
+    slow-mode channel and a reaction to it, written together; it fails on `c02ea715` with the
+    reaction in the sync issues). The *server's* half of this — within a batch, an op naming the
+    entity of one just answered `later` gets the same `later` — would live in `push()` in
+    `app/sync.rs`, which this branch must not touch: **follow-up for the integration lane**, for the
+    clients already installed.
+    (P-4) every in-flight op's entity blocked later ops, so a `channel.set` held for 30 s retries
+    delayed every message into that channel and an in-flight `reaction.add` stopped later ops on the
+    same message. Only ops that *create* their entity block now (`creates_entity`: catalogue
+    `Create`/`Append`, or a `Set` on a table that only upserts, `op::set_upserts`). Tests: a held
+    `channel.set` does not delay a send into the channel, a held `channel.create` does.
+    (P-5) `Replica::relist_unsent` appended unlisted ops behind whatever the metadata listed, so a
+    restart could put a parent after its dependent. The whole order is merged by clock now; test:
+    metadata listing only the newer op, restored order is parent first.
+
+- Catch-up review (same night, `ClientEngine` repair): **a repair pull can deliver less than the set
+  its sweep is judged against**, and the old code ended the repair without comparing digests. The
+  server stops live fan-out for a scope only once it has processed the pull, so an op fanned out in
+  between is recorded in the repair's set as if the pull had delivered it; a permission change that
+  hides it from the pull's snapshot then leaves the device holding an op it may not see. `caught`
+  now always compares the digest after the sweep: one that still differs starts another repair
+  (`start_repair`), bounded per connection (`REPAIR_ATTEMPTS = 3`, first plus two more) and left to
+  the next connect past that — never a pull loop. Telling the repair's own ops from live ones is not
+  possible without a wire change (both are `ops` frames, and the pull's snapshot boundary is not on
+  the wire), so the digest is the authority. A non-repair `caught` that arrives while a pull is
+  queued sweeps with an empty/partial set — a momentary whole-scope eviction that the pull's pages
+  re-deliver, nothing lost — and is no longer trusted to end the repair. Tests: the incident frame
+  by frame (`a_repair_leaves_no_op_its_pull_did_not_deliver`, which fails without the digest check),
+  the bound (`a_mismatch_that_never_settles_stops_repairing_on_this_connection`), and the existing
+  repair test whose third differing digest now repairs once more before stopping. No fixture pins
+  the repair.
+
+- `put_blob` (`blobs.rs`, review follow-up): **the database writer is no longer held while an  upload's bytes are written, synced or hashed.** The writer is taken twice — to authenticate, check
+  the chunk and *claim* it (`received = end+1`, so a second request for the same range answers 409
+  instead of writing over it), and to settle the completed file (hash verdict, final quota check,
+  rename, `is_complete`) — and the file work runs between, on the same blocking lane as before. The
+  bytes on disk are the truth on entry: a crash between claiming and writing leaves the row ahead of
+  the file, so `received` is clamped to the part's length (or 0 if the part is gone) and the upload
+  resumes from what is there. The remaining trade-off, stated on purpose: two chunks of one upload
+  written *concurrently* from different devices are no longer serialized by the writer; the final
+  hash catches any interleaving and the upload restarts — no silent corruption. Test:
+  `tests/blob_streaming.rs` `a_read_answers_while_a_large_upload_is_being_hashed` (one async worker,
+  in-memory database so a read takes the writer: a `GET /members` answers while an 80 MB upload is
+  being hashed; it fails when a writer-sized sleep is put back under the guard).
+
+- G4 (review finding 4, abandoned partial uploads): **an upload in progress holds the bytes it
+  declared.** `accounts::reserved` sums the declared sizes of an account's incomplete files and
+  `fits_uploading` adds them to the completed usage, so a client that sends first chunks under many
+  hashes (each declaring a total within the quota) stops at the quota — before, `usage` counted only
+  completed files, so each first chunk saw zero used and the volume could be filled while `account
+  show` reported nothing. The first chunk is checked against the quota plus every reservation; a
+  completion checks `usage + the *other* reservations` (its own reservation becomes the stored file,
+  so it is never charged twice); the "another account's completed file" prove path keeps the old
+  `fits` (there is no reservation of its own). `blobs::expire_uploads` drops uploads untouched for a
+  week (`UPLOAD_TTL_MS`, the restore window) — row and `.part` — and finishes one whose complete file
+  is already in place (a crash after the verified rename) instead of dropping it; it is bounded to
+  200 rows per call and runs from the notifier tick at most once a minute, so the writer is taken
+  for a moment. `chorus-server account show` still reports stored files only (a reservation is not a
+  file).
+  Tests: `tests/operator.rs` `abandoned_first_chunks_stop_at_the_quota` (eight 128 KiB reservations
+  fill a 1 MiB quota, the ninth is 507 `quota`, nothing is stored) and
+  `a_completed_upload_frees_its_reservation_and_counts_once` (two files at the limit, a third 507,
+  the stored ones still read); `blobs::tests::abandoned_uploads_are_dropped_and_a_renamed_file_is_completed`
+  (stale: row and part gone; fresh: untouched; renamed: finished, bytes kept).
+
+- G6 (review finding 5, operator state and its audit log): **each operator change and its log line are
+  one write.** `accounts::suspend`, `resume` and `set_quota` run the row change and the `operator_log`
+  insert in one transaction (`unchecked_transaction` on the connection the CLI or a test already
+  holds), so a crash or a full disk between the two can no longer leave an account suspended with no
+  record, or a quota changed with no line. Idempotence stays inside it: the `INSERT .. WHERE` /
+  `UPDATE .. WHERE` reports no change and nothing is logged. Test:
+  `accounts::tests::a_failed_log_leaves_the_account_unchanged` (a trigger that aborts `operator_log`
+  inserts makes suspend and set_quota fail with the account untouched; a resume of a suspended
+  account fails and leaves it suspended; with the trigger gone the same call goes through and is
+  logged once).
+
+- G7 (review finding 8, the web uploader): **a refused upload no longer starves the queue.** A file
+  over the quota answers `507 quota` with `retry: false`, and the uploader threw on the status inside
+  the loop that `flushUploads` wrapped as a whole: that file was retried every ten seconds for ever
+  and every file behind it never reached the server. `uploads.ts` now reads the server's answer: a
+  refusal with `error.retry === false` (quota, suspension, too large, a bad hash) is an
+  `UploadRefused`, so `flushUploads` stores the reason on that upload (`persist.ts`: an optional
+  `blocked {code, message, at}` on `BlobUpload`, `blockBlob`/`retryBlob`/`blockedBlobs`; the bytes
+  stay in the browser), keeps going with the files behind it, and schedules no retry for it. 409
+  (another tab advanced that upload), 408 and 429 stay retryable. Sync issues lists a blocked upload
+  with the server's message and a Retry button (`retryUpload`: clear the mark, flush again), so the
+  retry is the person's rather than every ten seconds. Tests: `web/src/lib/sync/uploads.test.ts`
+  (507 marks the first file blocked with its code and message while the next uploads; a blocked one
+  is sent again only after `retryBlob`; a 409 is a race, not a refusal). The web suite, `npm run
+  check` and the bundle build pass with it.
+
+- Held outcome metric: **a hold is not a refusal.** `ingest::accept` now counts a `later` ack
+  (`retry` with `retry_after_ms`: suspended, slow mode, a blob that has not arrived, an unseen poll,
+  a rate limit) as `chorus_ops_total{result="held"}` and, by its code, as
+  `chorus_ops_held_total{reason=...}` (`HELD_REASONS` in `metrics.rs`, with `other` for a new
+  reason). Before, they were lumped into `result="rejected"`, so a suspended or slow-mode device
+  looked like it was being refused; a genuine refusal is still `rejected`. OPS §7 says what to look
+  for (a held count high on one reason = a device retrying). Test: `tests/metrics.rs`
+  `a_held_op_is_counted_by_reason` (a suspended account pushes one op over the socket: held by
+  `suspended`, `result="held"` grew, `rejected` did not).
+
+- Order-independent dependent ops (second review of the ordering rule, A and B): the outbox order
+  can be wrong without a restart — `reload_meta` appends this tab's ops after another tab's list,
+  `adopt_local` appends another tab's op, and `relist_unsent` returns before its sort when nothing
+  is unlisted — and its HLC sort was not creation order across tabs anyway (`absorb` did not
+  observe what it stored; a restore with no `hlc_last` could mint at or below a pending op).
+  Safety no longer depends on it: `fill_batch` holds an op whose named entity is created by **any**
+  unaccepted op of this device (in flight, held, chosen earlier in the batch, blocked earlier in
+  the walk, or pending anywhere in the outbox, before or after it), excluding the entity the op
+  itself creates. `ClientStore::pending_creates` (MemStore override: no op copies) is recomputed
+  once per `pump`; `pending` walks past the remembered blocked ids, so a pump is a small number of
+  linear passes. A true two-op cycle sends the earliest. `absorb` observes the HLCs it stores and
+  `restore` takes the newest restored op as a clock floor even without `hlc_last`; the HLC sort in
+  `relist_unsent` stays as display order only. `waiting()` is the UI's "N waiting to sync".
+  Tests: `sync::tests::a_head_of_more_blocked_ops_than_the_scan_bound_still_lets_the_outbox_through`
+  (3 000 blocked at the head, the independent op behind them goes on the second pump, then every
+  dependent in order), `a_cycle_of_two_pending_ops_does_not_deadlock` (and
+  `a_cycle_remembered_from_an_earlier_pump_still_lets_one_go`: the escape reads the outbox rather
+  than only what the call examined, because the walk skips what it remembered and the convergence
+  simulator caught the outbox stalling that way), and in `replica.rs`
+  `a_dependent_before_its_parent_in_the_outbox_still_goes_second` (both `reload_meta` and
+  `adopt_local`), `a_tab_that_absorbed_an_op_mints_its_next_one_above_it`,
+  `a_restore_without_a_saved_clock_still_mints_above_its_pending_ops`. Each fails with its fix
+  reverted (the dependent shares the first batch with its parent and goes first; the clocks come
+  out equal-or-older).
+
+- One quota sum (Hydrogen's finding 1 on the operator commits): every point that adds bytes to an
+  account asks `accounts::fits_uploading`, which is `usage + the declared bytes of the account's
+  *other* uploads in progress + the bytes being added <= limit`. The first chunk passes the upload's
+  own total with `except = None` (nothing is reserved yet); completion passes the total with
+  `Some(&hash)` so its own reservation is not counted twice; `prove` passes the stored size with all
+  reservations counted. The completion call used `add = 0` and excluded the completing upload, so a
+  quota lowered mid-upload passed and a proof followed by finishing an upload stored twice the
+  limit. Tests: `tests/operator.rs` `a_quota_lowered_during_an_upload_refuses_its_completion` and
+  `proving_a_file_cannot_spend_the_bytes_an_upload_reserves`, both failing on the previous commit.
+
+- The invite peek reveals no suspension (Hydrogen's finding 4): `POST /auth/invite` answered a
+  suspended account's device invite with `200 {kind: "device", account_id}` while redeeming the same
+  link said it was invalid, so a stranger holding it learned both the account and its state.
+  `peek_invite` now asks `accounts::suspended` for a device invite and answers `BadInvite`, exactly
+  as an unknown code; system/person invites are unaffected. Test: the G5 redeem test peeks the
+  suspended link (same status and body as `not-a-code`) and again after the resume (200, the account
+  id back, before it is redeemed).
+
+- The CLI stores the account id (Hydrogen's finding 6): `invite --kind device --account <handle>`
+  resolved the account for the suspension check, then passed the operator's raw text to
+  `auth::create_invite`, so a handle that was not the id made the invite name a non-account and
+  redemption failed with an internal error. The resolved id is passed now. Test:
+  `the_cli_stores_the_id_a_device_invite_names` (an account whose id is a UUID and whose handle is
+  `alice`: the stored `account_id` is the id, and the code redeems in-process onto that account).
+
+- Uploads in progress are bounded and their clock is the last chunk (Hydrogen's finding 5 and Sol's
+  finding 7). (a) A continuation updates `stored_at` with `received`: expiry counts from the last
+  chunk, so a slow but live upload is not swept between two of its parts. (b) One account may have
+  at most `MAX_OPEN_UPLOADS` (16) incomplete uploads; each is a row, a shard directory and a `.part`
+  and holds its declared bytes, so a 17th answers `429 too_many_uploads` - and `BlobError` now marks
+  a 429 retryable in the body, which it did not before (the web uploader already retries 429 by
+  status). (c) `expire_uploads` keeps the row (and its reservation) when the `.part` unlink fails
+  with anything but `NotFound`, because expiry only walks rows and dropping it would forget the
+  bytes for ever; the warning is logged once per file per process (`UNREMOVED`) and the next sweep
+  retries. Both quota/expiry queries are indexed by the two `CREATE INDEX IF NOT EXISTS` lines added
+  to `0029_operator_powers.sql` (blob is otherwise a full scan per query). Tests:
+  `a_continuation_renews_an_uploads_expiry`, `incomplete_uploads_per_account_are_capped`,
+  `an_abandoned_upload_whose_part_cannot_be_removed_is_retried` (a non-empty directory stands in
+  for a held file, then is released). OPS 7 states the cap and the sweep rule.
+
+- The upload's file work holds no lane, and one request per hash (Hydrogen's findings 2 and 3):
+  `put_blob` is three steps now - `claim_chunk` on the writer (auth, suspension, the row, the range
+  claim, the quota and the cap), `write_chunk` on a blocking thread with *no* lane permit and no
+  database guard (create/truncate, write, `fsync`, and the hash when the chunk completes), and
+  `settle_chunk` on the writer (verdict, final quota, rename, mark complete). `db_task` holds its
+  lane permit for the whole closure, and the Write lane has one permit, so the old single closure
+  made every push, send, switch and sign-in wait for a 100 MB write and hash; the same is true of
+  the new upload of a second tab. A per-hash `UploadClaim` on `Shared::open_uploads` is held from
+  phase 1 to the rename and travels into the write and settle closures, so a cancelled request does
+  not release it while its blocking write is still running; a second request gets
+  `409 upload_offset_conflict` (retryable) instead of writing the same part file, and the hash that
+  is checked is the bytes that are renamed. A chunk that starts at zero is always accepted now (the
+  row's offset is reset by its update, and the write truncates), so an upload whose `.part` already
+  holds all its bytes after a crash can be restarted instead of answering 409 until expiry.
+  Tests: `blob_streaming.rs` `a_write_answers_while_a_large_upload_is_being_hashed` (a
+  `POST /tokens` during the hash of an 80 MiB file must take a fraction of the upload's remaining
+  time; on the old code it waits for the whole closure), `two_requests_for_one_upload_do_not_interleave`
+  (same range and from zero both 409 while the first is hashing; the stored bytes still match) and
+  `an_upload_whose_part_is_already_full_can_start_again` (a simulated crash: full part, incomplete
+  row, restart from 0 finishes it). Each fails with its fix reverted. The exact pre-fix interleaving
+  (a second request slipping between the first's hash and its rename) cannot be replayed without
+  hooks inside the old single closure; the second test asserts the invariant that makes it
+  impossible - and it fails if the claim is removed, because a start-from-zero chunk would then be
+  accepted instead of refused.
+- The cycle escape only fires after the whole outbox was read (D1's second review, finding 2): with
+  3 000 dependents ahead of the pending creator they name, the walk stopped at `PUMP_SCAN` and the
+  escape treated the truncated view as a cycle, sending a dependent before its parent (refused for
+  good). It now requires the walk to have exhausted the outbox, and its own re-check against the
+  current in-flight set must reach the end too (a truncated re-check proves nothing and leaves the
+  outbox as it is). Test: `sync::tests::a_scan_cut_short_by_the_bound_is_not_a_cycle` (nothing on
+  the first pump, the creator on the second).
+
+- A refusal is counted as a rejection (D1's second review, finding 1): `ingest::accept` counted any
+  op it did not store and did not hold as a duplicate, so `ops_rejected` never moved for a real
+  refusal (`bad_request`, `forbidden`) while `duplicate` did - it read as if the server had simply
+  seen the op before. The order is now accepted / held (`later`) / rejected (an error without a
+  hold) / duplicate (no error: the id was already in the log). Test:
+  `tests/metrics.rs::a_refused_op_is_counted_as_rejected_not_as_a_duplicate` (a `member.set`
+  carrying `account_id` is refused `bad_request` with `retry: false` over the socket; rejected +1,
+  duplicate unchanged; it fails on the previous code). The counter-delta tests in that file now take
+  turns under one lock - the counters are process-wide and the tests run in parallel, so one
+  test's traffic cannot land in another's window.
+
+- In-progress uploads are per account (D1's second review, finding 3): `blob` is shared by hash once
+  a file is complete (D-119), but two accounts may be sending the same bytes at once and each needs
+  its own row, part file, offset and reservation. A new `blob_upload(hash, account_id)` table holds
+  the unfinished ones (migration 0030 - a provisional number for the orchestrator), the part is
+  `<hash>.<account>.part`, the claim is per (hash, account), `reserved` and the 16-upload cap count
+  that table, and `head_blob` shows only the caller's own upload. Promotion writes the `blob` row
+  for the first account to finish; a later account sending the same verified bytes becomes a
+  `blob_holder` of that file instead of a second copy, so it may name the hash and is charged its
+  size (D-167 finding 1). `may_name` reads `blob`, so another account's unfinished upload is "not
+  there yet" and its ops are not held `blob_pending` on account of it. Test:
+  `tests/operator.rs::an_unfinished_upload_is_per_account` (Alice one chunk, Bob the whole file,
+  Alice finishing into a holder of it; it fails on the old shared-row code with 403 for Bob). Rows
+  left incomplete in `blob` by an upgrade are deleted by the migration: an unfinished upload is not
+  stored data, and the client re-sends it.
+
+- Expiry moves past rows it cannot remove (D1's second review, finding 4): `expire_uploads` took the
+  oldest 200 rows on every call, so a row whose part cannot be unlinked sat at the head of every
+  sweep and rows 201+ were never reached - their reservations, and the bytes behind them, stayed
+  for ever. The sweep now continues after a process-wide keyset cursor `(stored_at, hash, account)`,
+  ordered the same way, and starts over after a short page: a stuck row is retried when the scan
+  wraps, not at the head of every page. A restart begins at the start, which costs one extra pass
+  over the oldest rows. Test: `blobs::tests::a_stuck_head_does_not_starve_the_sweep` (200 stuck
+  rows, then one abandoned upload behind them: the next sweep removes it; it fails with the cursor
+  removed).
+
+- A proof's file read is off the writer (D1's second review, finding 5): `prove` ran inside the
+  writer phase, reading up to a 4 MiB chunk from the stored file while holding the database writer
+  and the Write lane. It is now a `Chunk::Prove` step like an upload: phase 1 reads only the
+  `blob_holder` row (the offset and how much has matched) and checks the quota, the bytes are
+  compared with the stored file on a blocking thread with no writer and no lane permit
+  (`compare_range`), and a second writer phase records the holder (`settle_prove`). No test fails on
+  the previous code: the window is one bounded read (about a millisecond from the page cache), too
+  small to time without a hook inside the old phase, so this one is verified by the code path; the
+  proof's semantics stay covered by `tests/blobs.rs::resume_range_and_stranger_denied` and the
+  hash-mismatch cases, which pass unchanged.
+
+- The disk metrics' HELP/TYPE lines are written once (D1's second review, finding 6): they sat inside
+  the per-volume loop, so a scrape saw `# HELP chorus_disk_free_bytes` and its `# TYPE` (and the
+  alarm pair) twice - duplicate metadata for one metric, which Prometheus treats as an error and
+  drops the family. The metadata is emitted once, before the loop, and only when at least one
+  volume has a value (an unknown answer stays a missing series with no metadata). Test:
+  `metrics::disk_tests::the_disk_help_lines_are_written_once`, with a synthetic two-volume report.
+
+- A timed-out token fetch is a timed-out push (D1's second review, finding 7): `Fcm::send` builds its
+  HTTP client with the push timeout, and the OAuth token request runs under it; when that request
+  timed out the error was mapped to `Outcome::Failed`, so the push was recorded as a failure of the
+  endpoint and never counted in `chorus_push_timeouts_total` (F2's promise). The error chain is
+  checked for a `reqwest::Error` whose `is_timeout` is set, and answered `Outcome::Timeout`. Test:
+  `fcm::tests::a_token_request_that_times_out_is_a_timeout` - a listener that never answers the
+  token endpoint, with the module's own generated service account; it fails on the previous code.
+
+- A HEAD that finds every byte of an upload on disk finishes it (interrupted-upload lead, 2026-11-18):
+  the final chunk updates `blob_upload.received` in phase 1, before the bytes are written, hashed
+  and promoted. A crash or a failed write between those moments leaves the row at the size with no
+  stored file, and `head_blob` answered `206` with `upload-offset` = size - so the web uploader's
+  `send()` (which stops when the offset reaches the file size) recorded the file as uploaded and
+  dropped it from the queue with nothing stored; expiry then deleted the part. HEAD now reads what
+  is actually on disk, heals `received` down to it, answers `206` with that offset when it is short
+  (so the client resumes the part that really exists), and - when the part is complete - hashes it
+  off the writer (`file_matches`, the same check as the final PUT) and promotes it under a claim,
+  answering `200`. A part that does not hash to its name is dropped with its row and answered `404`,
+  so the next attempt starts clean. The uploader also no longer treats a `206` whose offset is the
+  file size as done: it begins again from zero (always allowed; the server truncates and verifies).
+  Tests: `tests/blob_streaming.rs::a_full_part_left_by_a_crash_is_finished_by_a_head` and
+  `::a_head_after_a_lost_write_answers_what_is_on_disk` (both fail on the previous HEAD with the
+  `206`/size answer), and `web/src/lib/sync/uploads.test.ts` (the queue-progress test now asserts
+  the second file is actually uploaded and every answer used; a new case asserts a `206` at the end
+  offset still sends the whole file and only then finalizes).
+
+- A stale upload cannot finish a file someone else stored (review of the D1 range, 2026-11-19,
+  finding 1). Moving unfinished uploads to `blob_upload` kept the stored file shared by hash, and
+  two recovery paths still treated "the bytes are on disk at the declared size" as "this upload's
+  last write landed": expiry promoted any stale row whose `dest` matched the size, and `claim_chunk`
+  promoted a row with `received == size` and no part. Either way an account that had claimed the
+  final chunk (which sets `received` before the bytes are written) of a hash another account later
+  stored got a `blob_holder` and could read a private file it never sent: expiry checked only the
+  length, and the claim path never hashed. Both now require that no `blob` row exists - an account's
+  own rename that crashed before the SQLite update leaves none, while a file another account
+  promoted does - expiry also requires every byte claimed and the part gone, and the claim path
+  drops the stale row and answers the retryable `409 upload_offset_conflict` (or `200` when the
+  caller can already read that file). Tests:
+  `blobs::tests::expiry_does_not_promote_a_strangers_file` (one byte claimed, Bob's file complete:
+  no holder, row swept) and
+  `tests/operator.rs::a_stale_upload_row_cannot_finish_a_strangers_file` (full-length garbage after
+  a claimed final chunk: 409, no holder, 404 on the read, Bob's file intact); both fail on the
+  previous code.
+ `tests/blobs.rs`'s partition proptest expects a duplicate of the
+  every other duplicate is still `409`.
+- `welcome.read_only` (the queue's item 4; ENCRYPTION 9.1). One optional string on the welcome,
+  absent when the account may write: `"suspended"` today (D-167: a suspended account reads and
+  exports, and writes nothing) and `"upgrade_required"` for a device below what the account needs
+  (track E supplies that flag through `read_only_value(upgrade_required, suspended)`, which gives the
+  upgrade the priority when both apply). The engine keeps the last value verbatim
+  (`ClientEngine::read_only`), so a client that does not know a value still treats the connection as
+  read-only. The server computes it after authentication (never before: G3's rule) from
+  `accounts::suspended`, and both welcome builders - the reconcile one and the paged catch-up -
+  send it. Tests: `sync::tests::a_welcome_says_when_the_account_may_not_write` (no key when writable,
+  `"suspended"` when not, an unknown value kept, and the priority) and `sync_e2e`'s
+  `a_welcome_says_when_the_account_may_not_write` (a normal socket has no field; a suspended
+  account's says `"suspended"`; it fails when the server stops sending it). API 6a and SYNC 6.2
+  document the field; a client ignores it if it does not know it.
+
 - G3b 5b.4 (review of `f15d9fda`): **the lane bounds and the off-worker property are tested.**
   `app::work::tests::the_three_lanes_are_bounded_as_designed` asserts all three (Read two, Write one,
   Catch-up one) rather than only the catch-up lane, so deleting a bound fails a test.
@@ -306,6 +750,191 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   additive; they shared one gate run).
 
 
+- G3b 5c.9 (Hydrogen A5): **a device closed for not keeping up waits before its next catch-up.**
+  The queue bound closes a slow socket (`slow_consumer`), and nothing stopped that device from
+  reconnecting at once: a persistently slow one looped close -> reconnect -> catch-up -> overflow,
+  taking the one Catch-up lane and the writer twice per round. `Shared.cooldowns` now keeps a
+  per-device wait: every `slow_consumer` close records a strike and the next hello, pull or push is
+  refused for `[server] sync_cooldown_ms << (strikes - 1)`, capped at 60 s (`sync_cooldown_ms`
+  default 5 000, 0 turns it off). A hello or pull is refused with `Frame::Error { code:
+  "slow_consumer", message: "… retry after N ms" }` **before** any scope, digest or page work (the
+  frame's work still takes its lane, as every frame's does, and returns at once), through a new
+  `HelloStart::Refused`, so no session exists and nothing registers; a push
+  is answered with the existing retryable `rate_limited` + `retry_after_ms` per op (`AckResult::later`),
+  so the device's own outbox waits instead of paying the writer. Entries are pruned after
+  `COOLDOWN_HOLD_MS` (5 min) so a device that stops being slow starts over, and the map keeps at most
+  1 024 devices, dropping the soonest to expire. Healthy devices never enter it. Tests:
+  `app::sync::tests::a_slow_device_waits_longer_each_time_and_the_map_is_bounded` (growth, cap, off,
+  expiry, bound) and `a_slow_device_waits_before_its_next_catch_up` (an overflow while a pull waits;
+  the reconnect is refused with `slow_consumer` naming the wait, no `Welcome` is sent, and the
+  refusal left the Catch-up lane and the spool permits free).
+- G3b 5c.10 (D2, first half): **a session-authenticated GET no longer promotes its snapshot in
+  place.** `Shared::authenticate` refreshes a due session (once a minute) through `conn.promote()`,
+  which gives back the Read lane and then waits for the writer on the blocking thread while holding
+  both, and stalls outright with `worker_threads = 1`. The pair `who_lazy` + `session_repair`
+  (`app/http.rs`) now lets such a GET answer on the Read lane and, when the session is due, run the
+  same body again on the Write lane through `db_task_lazy_write` (the permit is given back *before*
+  the writer is asked for). Twelve session GETs moved onto it (follows list, follower view, spaces
+  list, space authors, space fronts, notifications, an account's view/members/targets, one member
+  profile, a person's alert status, incoming alerts) plus `emoji_list`, which promoted by hand. The
+  body is a pure read, so an error is not retried (unlike `lazy_repair`). The API-token half
+  (`principal`, 27 Read-lane sites) and deleting the promote branches in `Shared::authenticate`/
+  `Shared::principal` are the rest; the exact list and the `worker_threads = 1` test recipe are in
+  `F:\DunBuild\revisit-scratch\d2-handoff-D2-analysis.txt`. Test:
+  `sync_e2e::a_get_whose_session_is_due_for_its_refresh_still_answers_and_moves_the_expiry` (expiry
+  pushed two minutes back, GET answers 200, expiry moved forward - only the writer pass does that).- G3b 5c.13 (D2, final step): **a read-only snapshot can no longer authenticate in place.** With
+  every GET on the lazy path (`5c.10`-`5c.12`), `Shared::authenticate` and `Shared::principal` are
+  writer-only: the `conn.promote()` branch is gone, each starts with
+  `debug_assert!(!conn.is_reader())`, and `Guard::promote` is deleted (nothing else used it). `D2` is
+  done. A new Read-lane handler that authenticates with `authenticate` instead of
+  `authenticate_on_read` now fails loudly in tests (`db_task_lazy_write` + `*_on_read` is the pattern,
+  `lazy_repair` for a `Principal`). The pool's unit test that exercised `promote` became
+  `a_read_snapshot_is_read_only_and_a_writer_is_its_own_lease`. Verified by gate `d2j` on `ba658975`,
+  including `metrics::wal_rest_reads_bypass_the_writer_and_bookkeeping_still_writes` (a due session
+  refresh still writes the device touch; an API-token read still records `last_used_at`; both with
+  `worker_threads = 1`).
+- G3b 5c.12 (D2, fourth slice): **the last promote-on-read sites are gone.** The three streaming
+  export GETs (`export_ops`, `export_csv`, `export_sqlite`) took the Read lane only to get a
+  `Principal` and then streamed outside it; they now run `db_task_lazy_write` + `lazy_repair` and
+  take the account id, so the `export` scope is checked on whichever pass answered. `/metrics` got a
+  `require_admin_lazy` twin (`who_lazy` + the `is_admin` lookup) and runs its body through
+  `db_task_lazy_write`; the push-registration pre-check no longer authenticates with `who` on a
+  temporary reader. **D2 is now one step from done: delete the `conn.promote()` branches in
+  `Shared::authenticate` (`app.rs:234`) and `Shared::principal` (`app.rs:254`) and put a
+  `debug_assert!(!conn.is_reader())` in both** — every remaining caller passes a writer. That last
+  step is deliberately left for the next session because it changes behaviour for any site missed,
+  and the list of what to re-grep is in
+  `F:\DunBuild\revisit-scratch\d2-handoff-D2-analysis.txt`.
+- G3b 5c.11 (D2, second half): **the API-token GETs use the lazy path too.** Twenty Read-lane
+  `principal(&s, …)` sites moved onto `lazy_repair`: `export_latest`, `job_get`, `tokens_list`,
+  `members_list`, `search_posts`, `feeds_list`, `space_channels`, `channel_messages`,
+  `channel_reads`, `message_thread`, `message_revisions`, `profile_one`, `lists_list`,
+  `list_timeline`, `me`, `member_one`, `groups_list`, `fields_list`, `states_list`, `webhooks_list`.
+  `lazy_repair` already did the right thing for a token: `principal_on_read` answers `None` for one
+  (a token records `last_used_at` on every use), so the body runs once, on the writer, and a session
+  principal that is not due answers on the Read lane without ever asking for the writer. The four
+  `posts_principal` GETs (`posts_list`, `posts_activity`, `post_one`, `post_revisions`) went with
+  them, through a `posts_principal_lazy`/`posts_repair` pair that adds the `read:posts` scope check
+  to the same two steps; `posts_list` used to rewrite its query in place, which a closure that runs
+  twice cannot do, so it builds the effective `PostQuery` instead. The last promote-on-read sites
+  went the same way in `G3b 5c.12` (the three streaming export GETs, `/metrics`' admin check and the
+  push-registration pre-check). What is left of D2 is **only** deleting the `conn.promote()` branches
+  in `Shared::authenticate`/`Shared::principal` (with a `debug_assert!(!conn.is_reader())`), which is
+  now safe to do - see `F:\DunBuild\revisit-scratch\d2-handoff-D2-analysis.txt`. Existing coverage
+  that exercises this path: `metrics::wal_rest_reads_bypass_the_writer_and_bookkeeping_still_writes`
+  (a due session refresh still writes the device touch, an API-token read still records
+  `last_used_at`, both with `worker_threads = 1`) and
+  `metrics::refresh_due_reads_release_the_read_lane_while_they_wait`.
+- G3b 5c.8 (N3 reviews, Ha6/Hb5): **the tests that were meant to prove the publish check now do,
+  and the pending loop's three other exits have tests.** 
+  `a_change_between_a_snapshot_and_its_publish_is_not_published_and_the_next_segment_sees_it`
+  ignored `check`'s repairs and never looked at what was published, so it passed with the witness
+  check removed. It now requires no **digest** repair (`check` counts a repair only for a `Caught`
+  the client cannot match; a `Scope` frame's pull of the scope it grants is normal) and that no op
+  the account may no longer see appears in any `Frame::Ops`; with the witness check disabled it
+  fails on the `deny` case. New: `a_close_before_the_registration_leaves_no_peer` (a test-only gate
+  just before `register` in `advance`'s handoff: the client closes while it is held, the gate opens,
+  and the real registration path runs — not `register` with the flag preset; the teardown removes a
+  peer inserted at that point, so this test alone cannot distinguish the check),
+  `a_close_frame_while_the_work_waits_stops_the_socket` (the Close arm: the socket tears down and
+  the held hello never runs), `a_queue_overflow_while_the_work_waits_closes_the_socket`
+  (`slow_consumer` from the overflow arm) and `a_newer_socket_evicts_one_whose_work_waits`
+  (`too_many_connections` from the close-notify arm). The test hooks are `Gate`s that are cloned out
+  of their mutex before waiting: a receiver awaited under the hook's lock blocked every other
+  test's hello.
+- G3b 5c.7 (N3 reviews, Hb2/Hb3): **typing work is cancelled with its socket, and a closing hello
+  takes no `Signed` slot.** A typing frame awaited `db_task_while` in the socket loop, so a close,
+  a disconnect, an overflow or an eviction was not seen while it waited for a Read permit — and the
+  frame was then applied for a socket that had gone. It now runs as a dispatched task under the
+  same `select!` watchers as a frame's work (stream, overflow, close notify), aborting on the
+  client's end. Separately, `hello_start` runs on the blocking thread: a socket that closed while
+  it ran still reached `Signed::add`, taking a slot past the account's limit and evicting a healthy
+  socket. The gone flag is checked in `hello_start` before `Welcome` and again in `dispatch` before
+  `Signed::add`; such a socket sends no Welcome, registers nothing and takes no slot. Tests:
+  `app::sync::tests::typing_work_stops_when_the_client_closes_while_it_waits` (every Read permit
+  held, the frame arrives, the client goes, the permits are returned: a test-only counter proves
+  the work never ran) and `a_socket_that_closes_during_its_hello_cannot_evict_a_healthy_one` (a
+  test-only hold inside `hello_start`, a one-slot account: with the checks disabled the healthy
+  socket is evicted and the test fails on the slot count; with them it stays and answers a ping).
+- G3b 5c.6 (N3 reviews, Ha5): **restarts are consecutive, not lifetime.** The witness is
+  server-wide, so a large catch-up on a busy server met more unrelated bumps than `MAX_DISCARDS` in
+  total, was closed with `catchup_restarting`, and the reconnect met the same fate. Publishing a
+  segment is progress and now resets `Catchup.discards` (the handoff's final enqueue too), so the
+  bound counts a run of restarts with no progress between them. The cold digest base is still
+  refolded whenever the witness moved: the server **cannot soundly** decide whether a bump touched
+  *this* account's inputs — permissions are read when a digest is refolded, not recorded per account
+  or per scope, so there is nothing to compare against the base; a per-scope witness would be a new
+  table and invalidation path. Kept, therefore: the refold, with the reset bounding the loop. Test:
+  `app::paged::tests::a_catch_up_survives_more_witness_bumps_than_the_discard_bound` — ~20 segments,
+  a channel created in a space the account is not in before every other segment: 10 bumps past the
+  bound, the catch-up still reaches its `Caught` with every visible op and exact digests; with the
+  reset removed it gives up instead.
+- G3b 5c.5 (N3 reviews, Ha2/Hb4): **the Drain wait sees the socket die, and the writer releases
+  what it leaves behind.** `SocketStep::Drain` awaited `progress.changed()` alone, so a client that
+  went away, a close notify, an eviction or an overflow were not seen; and a writer that exited
+  with items still queued (a failed send) simply dropped their counts, so the wait could never end
+  while `run_socket` held the `Signed` slot and the queue. The wait is now a `select!` over
+  progress, the stream (pipelined text frames are kept, bounded, exactly as the dispatch loop
+  does), overflow and the close notify, and it re-checks `gone`/`queue.closed()` at the top; the
+  writer releases every item left in its channel when it exits (`Queued::discard`), so the counts a
+  waiter watches do reach zero. Test:
+  `app::sync::tests::a_client_that_disappears_during_drain_is_torn_down` — a pull's paged segment
+  blocked in the writer, one item queued behind it, the client dropped: on the parent (`55f6fc34`,
+  with the old wait and no release) the `Signed` slot is still held after 10 s; now the socket is
+  gone in well under a second.
+- G3b 5c.4 (N3 reviews, S3/Ha3): **the spool gauges are charged and released exactly once.** The
+  bytes migrated out of memory when a prefix spilled were never added to the byte gauge, and
+  `Prefix::deliver`/`frames` take the file, so `Drop` (which checked `file.is_some()`) skipped both
+  decrements on every *delivered* prefix; an undelivered drop then subtracted the uncharged
+  migrated bytes (underflow). The gauges now live in `SpoolStats` (per state, beside the permit
+  semaphore), `push` charges every record written to the file (migrated ones included), and a
+  `spool_stats` field set at spill — not the file handle — drives the single decrement in `Drop`,
+  so delivery, a witness discard, a closed slow socket and a socket that goes away all return to
+  `(0, 0)`. `/metrics` reads the file/byte gauges from `Live` like the permit count. Test:
+  `app::paged::tests::spool_gauges_return_to_zero_on_delivery_and_on_drop` (with the old
+  `file.is_some()` rule it fails at `(1, 122994)` against `(0, 0)`).
+- G3b 5c.3 (N3 reviews, S2/H-2): **spooled segments hold a server-wide permit.** Each socket's
+  spool outlives the catch-up lane, so many slow devices could hold one file each with nothing
+  bounding the total. `Shared.spools` is a `paged::SpoolStats` (per state, not a process global):
+  a semaphore of `[server] sync_catchup_spools` (default 16; 0 = off) and the in-use count. A
+  catch-up takes a permit with `try_acquire` before staging; with none free it returns the new
+  `SocketStep::WaitSpool` and `run_socket` waits for one **outside** the lane and the workers,
+  watching the stream, the close notify, overflow and the gone flag, then hands it to the next
+  `advance`. A permit that a segment does not spend stays with the catch-up; when the segment
+  spills the permit moves into the `Prefix` and is released by its RAII guard on delivery or drop.
+  Waiting before staging (rather than inside `advance`) is what keeps an idle waiter from holding
+  the permit the running catch-up needs for its next segment. `/metrics` reports
+  `chorus_catchup_spool_permits_in_use`. Test:
+  `app::sync::tests::spooled_segments_share_a_server_wide_permit` — one permit: A's spilled prefix
+  holds it, B gets `WaitSpool`, delivering A's prefix returns it and B stages (with the acquire
+  disabled the test fails on B staging).
+- G3b 5c.2 (N3 reviews, S1/Ha1): **one paged catch-up segment per socket at a time.** A catch-up
+  prefix past `MEMORY_PREFIX` is spooled to an unlinked file and its *resident* bytes are 0, so the
+  queue charged it 64 bytes, `advance`'s `queued_bytes > room` never held, and a socket that read
+  nothing staged segment after segment — ~1 000 × 2 MiB spools and descriptors. `queue::Counters`
+  now counts outstanding `Paged` items separately (`paged_outstanding`, charged in
+  `admit_outside`, released with the item, visible to `progress`); `advance` returns `Drain` while
+  one is outstanding, and `run_socket`'s drain wait uses the same condition. Test:
+  `app::sync::tests::a_socket_that_reads_nothing_holds_one_spooled_segment` — 300 KiB of messages,
+  one page per segment, the queue never drained; the parent leaves 4 paged items queued, now one,
+  with one spool file.
+- G3b 5c.1 (N3 reviews of `acfcdf6a`, Hb1): **a cursor past the log gives up instead of holding
+  the one catch-up lane, and the handoff's delta bound is the scope's own ops.** `handoff` checked
+  `origin_gt(scope, last)`, but `last` starts at the cursor, so a `Pull { after }` with
+  `after > max_seq` never tripped it: the delta (global seq arithmetic, `last - base_at`) was then
+  far past `HANDOFF_OPS`, `publish` answered `NeedDigest` for ever, and `advance` called `prepare`
+  and looped **inside the one Catchup-lane permit** — every other device's catch-up waited. The
+  origin is now compared with the scope's `max_seq` before the digest step, so that Pull is
+  `GiveUp` (the socket gets `catchup_restarting`; the reconnect's Hello sees the cursor past the
+  log and reconciles). The delta bound is `scope_after(base_at, HANDOFF_OPS + 1).len() >
+  HANDOFF_OPS` — the same indexed query the delta reads — so 10 000 ops in *other* scopes no
+  longer turn a one-op delta in a quiet scope into a cold refold. Each `NeedDigest` round counts
+  like a discard (`Catchup::note_discard`) and gives up past `MAX_DISCARDS`. Tests:
+  `app::paged::tests::a_pull_past_the_log_gives_up_before_the_digest_step` and
+  `a_big_global_seq_gap_does_not_refold_a_quiet_scope` (both fail on `fc9b2837`), and
+  `sync_e2e::a_pull_past_the_log_gives_up_and_leaves_the_catch_up_lane_free` (the error arrives
+  within 3 s and another device's hello completes; on the parent the pull spun and that hello
+  never ran).
 - G3b 5b.1 (review of `f15d9fda`): **a read that needs the writer no longer holds its Read permit.**
   `Guard::promote` gives the lane back (`app::work::release_read_lane`; the permit lives in a
   thread-local for the duration of a Read-lane blocking task and is cleared when it ends) before it
@@ -328,6 +957,49 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   for the writer, and a third fresh-session read still completes — it times out if the lane is not
   released) and `a_front_get_reads_without_the_writer_and_repairs_with_it` (a valid front cache is
   served while the writer is held; a stale one is still repaired on the writer).
+
+- Notifier cost and history size (2026-11-16, DeepSeek V4.1 Flash): **one notification statement
+  was the whole reason seeding 2 M ops took 6.2 h.** Seeding spent 18 585 s of 22 228 s (83.6 %) in
+  the harness's virtual-time drain, and the drain per 20 000-op window rose 6 s → 304 s while every
+  ingest cost stayed flat (front.switch 4.99–8.47 ms, message.send 1.21–1.77 ms). The cause was
+  `notifier::sent_today`: it counts a follower's switch notifications delivered in the last day,
+  runs once for **every** switch reveal/delivery in a tick, and filtered on columns no index covers
+  (`recipient_account_id`, `kind`, `delivered_at >`); `EXPLAIN QUERY PLAN` said `SCAN notification`.
+  The 2 M seed had 323 195 notification rows (102 590 delivered switches, 209 299 DMs, 11 306
+  cancelled) and one call on the finished seed cost **245–330 ms**; the 102 590 reveals of the whole
+  seed account for 18 466 s of the 18 585 s measured (the table was smaller early on, so the average
+  call was ~180 ms), leaving ~0.6 % for everything else the drain did.
+  **What the live tick paid was the same, per delivery, not per tick:** on a copy of the 2 M seed
+  (never opened for writing), `notifier::process_due` took **0.04–0.06 ms with nothing due,
+  245.6 ms with one switch due, 26 374 ms with a hundred due** — the idle tick was already fine
+  (`notification_due` handles it), and the cost of work grew with the history instead of the work.
+  **Fix:** migration `0031_notifier_scale` adds `notification_recipient_kind_delivered
+  (recipient_account_id, kind, delivered_at)`; `sent_today` and the two inbox reads
+  (`list_for`, `switch_items`, which full-scanned the same way) become index seeks. Same three
+  numbers afterwards: **0.05 ms / 1.4–2.0 ms / 0.39–1.6 s** (the cold first access after opening the
+  file was 29 ms for one). One count query fell to **0.021 ms**, 14 000×. The index build took
+  **29 s and 18.3 MB** on the 2 M copy (911 180 → 915 643 pages) as a bare statement, 39 s with the
+  server's own pragmas; it is additive, replayable and needs no backfill. Through
+  `open_and_migrate` the same upgrade took **325 s**, because any pending migration first writes a
+  pre-migration backup of the whole database and `db::backup_to` pauses 25 ms every 100 pages (about
+  four minutes for 3.73 GB on its own) — that part is not this migration's cost, but it is what a
+  live upgrade of a 2 M-op server actually pays.
+  Nothing about what is delivered, to whom, or when changed: only the lookup path did, the reveal
+  order (`ORDER BY due_at, id`), the delays, fuzz, digest and ceiling logic are untouched, and
+  `tests/notifier.rs`, `tests/post_alerts.rs` and `tests/privacy_audit.rs` pass unchanged.
+  `tests/notifier_scale.rs` builds a queued reveal plus **300 000 delivered notifications** and
+  times one tick at both sizes: fixed, one reveal costs 0.130 ms with no history and 0.132 ms with
+  300 000 (one full scan of the same table is 45.8 ms); with the index dropped the same test fails
+  at 72.99 ms against a 4.11 ms bound.
+  **What this does not fix:** `notification` keeps every delivered row forever — 209 299 of the
+  2 M seed's rows are delivered DMs and 102 590 delivered switches. With the index the tick no
+  longer scans them, but the table and its inbox reads still grow without bound. Pruning or
+  archiving delivered notifications needs a decision (never lose user data: the inbox is user data),
+  so none is taken here.
+  **The harness, not the server:** `drain_notifier` loops `while process_due(..).handled > 0`, and
+  `handled` counts only the switch rows of one 500-row batch, while each call also drains activity
+  with its own 500-row batch; a virtual-time drain therefore depends on how many batches the
+  *switches* need. That is seeding-only and left alone (`tests/load.rs` is another agent's file).
 
 ## Load baseline
 
@@ -1035,18 +1707,58 @@ Every special projector was checked against the core fold and the class fixed:
 
 | Projector | Order-independent because |
 | --- | --- |
-| `space.set_roles`, `space.set_role` | the log is asked whether an *earlier* op of the same kind for the same key already has a clock at or after this one's (`seq < this` and `hlc >= this`); if so this op loses, which is the core's per-field LWW (an exact tie keeps the first applied, i.e. the earlier seq). Nothing extra is stored, and a rebuild folds the same log. |
+| `space.set_roles`, `space.set_role` | the winner's clock and op id are kept on the projected row (`roles_hlc`/`roles_op`, `role_hlc`/`role_op`; migration 0028, provisional) and an op writes only when its `(hlc, id)` beats the stored pair: the greatest HLC wins and an equal HLC goes to the **smallest op id**, which is exactly what the fold keeps (`model::dedupe` applies ascending `(hlc, id)`; `lww::Clocks::wins` is a strict `>`). One primary-key read, no scan of the log. |
 | `channel.set_permission`, `space.set_permission`, `handover.ack`, `checklist.set`, `message.poll_tally`, `post.poll_tally`, `field.set_value`, `poll.vote`, `pref.set` | `newer_than_stored` compares the stored HLC (fixed-width, so text order is HLC order) and only the winner writes; on an exact tie the first applied keeps it, as the core does. |
 | `space.set_sharing`, `front.review_resolve` | per-field clocks from `lww::apply_fields`, or a refold from the log. |
 | `message.poll_close`, `post.poll_close` | the earliest close wins in any order (D-136), as the core model does. |
 | `poll.nudge` | the SQL guard compares HLCs per (poll, account, member). |
 | `follow.request` | fills `target_account_id` only when it is null (idempotent). |
 | `read.mark` / `read.set` | refolded from the log (`read_state_scan`). |
-| `highlight.reorder` | same HLC-order check as the roles (it is a display key, never a predicate). |
+| `highlight.reorder` | the same stored-winner rule as the roles (`sort_hlc`/`sort_op`); it is a display key, never a predicate. |
 | `message.pin`/`unpin`, `follow.*` (rest) | the generic entity fold. |
 
-Proof: `incremental_digests::an_older_role_definition_arriving_last_cannot_undo_a_newer_one` is
-Astra's exact sequence (role definition at HLC 200 granting `view`, an offline HLC-100 one arriving
+Astra's follow-up review of `76f5518a` found that first fix still decided an exact tie by arrival
+(`seq`): of two ops with the SAME HLC, the first to arrive won, while the core fold and a rename's
+refold keep the smaller op id — so a role denial could lose to a grant, and reversing arrival
+changed who could see the space. The winner queries also grew with the log (a reorder's `EXISTS`
+scanned every earlier reorder of every account: 195 ms at 200 000, under the single writer). Both
+are now the same mechanism: the winning op's clock and id live on the projected row (`space`:
+`roles_hlc`/`roles_op`; `space_member`: `role_hlc`/`role_op`; `highlight`: `sort_hlc`/`sort_op`;
+migration **0028, provisional** — the seed branch adds 0031, so the number is renumbered at merge).
+`project::special` reads that pair, parses the clock and compares as a clock (`lww_beats`), and
+writes value + pair only when it wins; a rebuild replays the log through the same rule, and
+`prepare` (the fold a `space.set` rename runs) carries the pair it just chose, because it rewrites
+`roles` too. The migration backfills all three pairs from the log — greatest HLC, smallest id at an
+equal HLC — and rewrites the value the old arrival-order projector may have picked. Its own
+`ORDER BY hlc DESC, id ASC` uses text, which is clock order: the HLC string is fixed-width
+(`{:012x}-{:04x}-{:08x}`) and `chorus_core`'s `string_order_equals_clock_order` proptest pins that;
+the projector itself parses the stored clock and compares `Hlc`s.
+
+**A missing row is the same rule's other half** (Hydrogen, `76f5518a`): `space.set_role` and
+`highlight.reorder` wrote with an `UPDATE`, so a write that arrived **before** the `space.join` /
+`highlight.add` it applies to updated nothing, and the later add then wrote the default (role
+`member`, a null sort key) — while the core fold keeps the field whichever order it sees. Both now
+write through `INSERT .. ON CONFLICT` as an invisible placeholder: `space_member` gets its `role`
+and role pair with `joined_hlc` NULL, so `is_present` is 0, it grants no `scope_access`, and every
+read that must not see a non-member filters `is_present` (`spaces::list`'s guest check is reached
+only through `scope_access`); the later join's `element_set` writes only the clock columns
+(`joined_hlc`/`left_hlc`, `joined_at`), so the role survives. `highlight` works the same way with
+`added_hlc` NULL until its add. Test:
+`projection::a_role_and_a_reorder_before_their_add_give_the_same_row_in_both_orders` — one
+database per arrival order, the two rows identical in everything the fold owns (`joined_at` is a
+receipt time by D-133, so it is asserted only to be present), equal to `model::project` and to a
+rebuild; on the parent the write-first order ends with role `member` and a null sort key.
+
+Proof: `projection::an_equal_clock_write_keeps_the_smallest_op_id_whatever_the_arrival_order` runs
+all three kinds × both arrival orders × both id orders (12 cases) and requires live ==
+`chorus_core::model`'s fold == `project::rebuild`, with the winning clock and id stored; it fails if
+the projector keeps the first arrival. `projector_scale::a_reorder_costs_its_own_work_not_the_reorder_history`
+builds 200 000 reorders of one highlight, replays them, and times one more: **0.028 ms with no
+history, 0.027 ms with 200 000**, against **195 ms** for the old `EXISTS` on the same history.
+
+The first finding's other proofs still stand:
+`incremental_digests::an_older_role_definition_arriving_last_cannot_undo_a_newer_one` is Astra's
+exact sequence (role definition at HLC 200 granting `view`, an offline HLC-100 one arriving
 after it, warm digest, rename, refold); it fails on `49ebfc64` and passes now, and it also asserts
 the incremental role projection equals `project::rebuild`'s. `an_older_role_assignment_arriving_last…`
 does the same for `space.set_role`. `tests/ingest_fuzz.rs::malformed_ops_never_fail_a_batch` now
@@ -1068,13 +1780,37 @@ change which earlier ops someone can see": the eleven kinds proved not to move a
 (`space.set_sharing`, `channel.set`/`archive`/`unarchive`/`delete`/`restore`, a plain
 `message.edit`, `message.delete`/`restore`, `message.poll_close`, pins, tallies) no longer bump the
 witness or force a scope recompute; anything unrecognised in a space stays risky. `scope_changing`
-is the separate, narrower question the fan-out index asks (space-level ops and a guest's
-`channel.set_permission`), so an ordinary edit or permission change no longer costs a `scopes_of`
-query per connected account. `digests::invalidate` lists every no-drop kind explicitly and every
-unknown `channel.*`/`message.*` default is now "drop everywhere", so a kind added later is safe
-until someone proves it. The property test's generator chooses the space and the account
-independently of its flag (opposing role definitions in one space) and scrambles HLCs against
-arrival order with occasional ties.
+is the separate, narrower question the fan-out index asks (space-level ops, a guest's
+`channel.set_permission`, and now `channel.create`), so an ordinary edit or permission change no
+longer costs a `scopes_of` query per connected account. `digests::invalidate` lists every no-drop
+kind explicitly and every unknown `channel.*`/`message.*` default is now "drop everywhere", so a
+kind added later is safe until someone proves it. The property test's generator chooses the space
+and the account independently of its flag (opposing role definitions in one space) and scrambles
+HLCs against arrival order with occasional ties.
+
+**A guest's early override (Hydrogen, `76f5518a`).** An account override on a channel that does not
+exist yet granted nothing: `perms::refresh_guest` finds it only by joining `channel_permission` to
+`channel`, and the `channel.set_permission` projector calls it only when that join yields a space.
+Nothing asked again when the channel arrived, so the guest never got the space — and a connected
+guest's socket never received a `Scope` frame for it, before or after. Two changes make the late
+create complete the early override: `project_insert` refreshes the channel's account-target
+overrides after a `channel.create` projection (`refresh_channel_guests`), and `scope_changing`
+includes `channel.create`, so connected accounts' scope lists are recomputed and the fan-out index
+rebuilt. Tests: `projection::a_guest_override_before_its_channel_grants_the_scope_when_the_channel_arrives`
+(the grant appears only with the create) and
+`sync_e2e::a_guest_override_before_its_channel_streams_once_the_channel_arrives` (a live guest gets
+the `Scope` frame, the channel op and then a message; with only one of the two changes it fails at
+"the created channel grants the early override").
+
+**A special channel is the one thing the early override must not reach** (Hydrogen's follow-up):
+`special_denied` refuses an override on a special channel, but an override that named the channel
+*before it existed* cannot see what it will become. `refresh_guest`'s EXISTS now counts only normal,
+live text channels (`special IS NULL`, not a thread, not deleted), mirroring `special_denied`, so a
+`channel.set_permission` that is later answered by a Notes (or Handover) channel create, or by a
+thread, grants nothing — no `scope_access`, no `Frame::Scope`, no `space.create`/`space.set` ops, no
+row in `GET /spaces`. Test:
+`projection::an_early_override_does_not_share_a_special_or_thread_channel` (the Notes channel and a
+thread grant nothing; a normal channel in the same space still grants).
 #### Rule-deletion check (G3b)
 
 Two reviews found that the first version of `tests/incremental_digests.rs` proved less than it
@@ -1085,7 +1821,7 @@ invalidating op, and several invalidation rules had no test that could fail.
 **G3b narrowed which rows each rule drops.** Until now any "risky" op deleted every `space:*` row
 for every account, so everyday acts (an edit, a delete, an archive) threw away every device's
 digest and the next reconnect refolded the whole log — the cost incremental digests exist to
-remove. `before_project` now keeps its witness and its set of risky kinds exactly as they were
+remove. `before_project` then kept its witness and its set of risky kinds exactly as they were
 (see "no behaviour a client can see changes": the paged catch-up restarts on any of them) and only
 the deletion is narrowed, in `digests::invalidate`. Two facts decide every rule:
 
@@ -1114,7 +1850,9 @@ the deletion is narrowed, in `digests::invalidate`. Two facts decide every rule:
 | `space.set_permission`, role or everyone target | every `space:*` row of present members and owner | `can_space_sql`'s role levels; a guest has no role, so `role IS NULL` returns before any role rule and a guest cannot be affected | only the op author's row: `a_space_history_denial_hides_messages_from_before_a_rejoin` |
 | `space.set` | every space row of the space's **present members and owner** | the op runs the generic fold of the whole space row, which recomputes `roles` (read by `perms.rs`) as well as names/settings; the projectors are order-independent now, but a refold is where a future visibility column would appear | only the op's own space's rows, or nothing: the proptest and `settings_sharing_archive_and_edits_keep_every_warm_row_and_a_rename_drops_them` |
 | `space.set_sharing` | **nothing** | its fields are a view/notification policy, never a predicate, and its own projector keeps per-field clocks | — (the proptest compares every pair after it) |
-| `space.create` (and any kind added later) | every `space:*` row | the space row decides whether this space's items are visible at all — to members, the owner **and** guests (`can_sql`'s join on `space`), and to other scopes' ops that name them | drop nothing or only members: proptest |
+| `reaction.add`, `reaction.remove`, `read.mark`, `read.set`, `attachment.create`, `attachment.set`, `handover.ack`, `checklist.set` | **nothing**, and the witness does not move either | the rows they write are read by no predicate: a reaction, an ack and a checklist tick travel with their message (`visibility.rs` asks about the message; `visible_attachment_sql` joins `item_attachment` to `message`, so an attachment's own columns decide nothing), and a read mark is the account's own state and reaches nobody. They used to take the unknown-kind default (`Ok(true)`): the witness moved for every one of them and every catch-up segment staged at that moment was discarded for nothing — a read mark is one op in ten at 2 M ops (D8) | — (the proptest compares every pair after each; the witness side is `ordinary_space_kinds_leave_the_witness_alone_and_an_unknown_one_drops_every_row`) |
+| `space.create` | every `space:*` row | the space row decides whether this space's items are visible at all — to members, the owner **and** guests (`can_sql`'s join on `space`), and to other scopes' ops that name them | drop nothing or only members: proptest |
+| any **other** space-scoped kind (including one added later) | every `space:*` row | a kind nobody proved is exactly where a new visibility input would appear, so it is risky in `visibility_changing` and must drop every row: the witness has already moved, and a surviving row would be a stale answer behind it. `invalidate`'s final branch used to return 0 here — "not space-, channel- or message-scoped" — which no kind reaching it is, since `visibility_changing` only says yes for `space:*` | drop nothing: `ordinary_space_kinds_leave_the_witness_alone_and_an_unknown_one_drops_every_row` (an unproven `poll.cast`) |
 | `channel.create` | every `space:*` row | a channel that did not exist becomes visible to members and owner, and a repeat create can move an id an old or forged log already had elsewhere (`foreign_space` refuses it now, a pre-check log can still be replayed) | drop nothing: `a_late_channel_create_reveals_messages_that_named_it` and the proptest |
 | `channel.set_permission`, account target | every `space:*` row of that account | `can_sql`'s account override decides `view`/`history` for it, for this space's channels, threads and messages | drop nothing: `a_guest_override_reveals_earlier_channel_messages` and the proptest |
 | `channel.set_permission`, role or everyone target | every `space:*` row of present members and owner | `can_sql`'s role levels; guests are answered before any role rule | only the op author's row: `renames_settings_sharing_archive_and_edits_keep_every_warm_row` |
@@ -1122,6 +1860,16 @@ the deletion is narrowed, in `digests::invalidate`. Two facts decide every rule:
 | `message.send`, `message.forward` that are risky (a file, or an earlier reference to the id) | every `space:*` row | the message becomes visible, its `attachment.create` op can live in another space, and an op elsewhere that named it becomes visible with it | any narrowing: the five `late ...`/`attach` regressions and the proptest |
 | `message.edit` whose payload carries `attachments` | every `space:*` row | the link set changes; the `attachment.create` op it reaches can be in another space | any narrowing: `a_message_edit_that_links_a_file_reveals_the_earlier_attach_op` |
 | other `message.*` (edit without `attachments`, delete, restore, `poll_close`; `pin`/`unpin`/`poll_tally` were never risky) | **nothing** | `visibility`, `channel_id`, `received_at`, `account_id` and a thread's parent are create-only, the text is not read, and no predicate reads `deleted_at` or a poll's state | — (the narrowing; the proptest compares every pair after these ops) |
+
+**The witness was narrowed later (the 76f5518a review).** `visibility_changing` returned `Ok(true)` for
+everything it did not recognise in a space, and an unrecognised kind reached `invalidate`'s last
+branch, which returned 0 rows. So the eight everyday kinds above both moved the witness (every
+in-flight catch-up segment staged at that moment was thrown away) and dropped nothing. They are now
+listed as proven no-effect, so they move no witness; and the last branch of `invalidate` is
+`everywhere()`, because every kind that reaches it is space-scoped and unproven — the one place a
+new visibility input would appear, where a surviving row would answer from before the witness moved.
+The table's witness assertions are
+`ordinary_space_kinds_leave_the_witness_alone_and_an_unknown_one_drops_every_row`.
 
 The property test now keeps **five spaces warm for four accounts**: three shared spaces with all
 three accounts present in each, a DM with account 2 in it, and the owner's internal space with a
@@ -1143,6 +1891,24 @@ drops on a revise, and the empty file list); `space.delete`/`restore`; pins; `po
 `poll_tally`; `reaction.remove`; read marks; `attachment.set`; and, as whole steps, a **leave
 followed by a join of the same account** (a rejoin a history rule can hide messages behind), an op
 in an `account:` scope, and one in the `server` scope.
+
+The generator's ids and arms after the `76f5518a` review. `apply_step` derives an op id from what
+the op is **and its position in the generated sequence** (`author|scope|kind|entity|clock|step|
+payload`, 80 hash bits into `new_id`), never from the arrival `seq`: at an equal clock the core keeps
+the smallest id, so an id that grew with arrival could make the same ops answer differently in two
+arrival orders, while the step keeps two otherwise identical steps in one run from colliding on one
+id (an id that repeated would hit the `op.id` primary key). The whole steps (a rejoin, an unproven
+kind, an `account:` op, a `server` op) live on one modulus, `% 44`, disjoint from the 40 tuple arms
+on `% 40`, so no step steals a kind from them. New arms: `read.set`; a `space.set_role` for the
+guest (who is never joined in this fixture), with roles other than `custom`; a guest's
+`channel.set_permission` allow and revoke on the channel ids a late `channel.create` may make (so
+"the override before its channel" happens whenever the create lands later — the step order is
+random, not forced); and an unproven `poll.cast` in a space, inserted and projected without
+`op::validate` (what an older server sees when a newer client pushes one). Still not expressible,
+and worth adding when a rule starts to depend on it: a `space.set_role` that arrives before a
+**join in the same run** (only the leave-then-join pair exists; the guest has no join at all), a
+`highlight.reorder` before its `highlight.add` (the fixture has no highlights), a `front.*` kind,
+and a message whose `attachment.create` sits in a **different** space.
 
 Each rule above was then narrowed one step further (dropped entirely, or reduced to the op
 author's own row) and `cargo test --profile gate -p chorus-server --test incremental_digests` run;
@@ -1411,6 +2177,181 @@ harness, the queue's peaks, `chorus_fanout_scope_index`, and the narrowed invali
 scenario c now shows. What is missing is a run that reaches b, d and e. Next time: check whether
 the WAL's growth (1 GB) is being checkpointed under the catch-up load before blaming the harness,
 and consider seeding a smaller fleet so the full sequence can run to the end.
+
+## G3b: measurements (2026-11-21)
+
+2026-11-21, DeepSeek V4.1 Flash (lane D2), source `90324d05` — the integration branch after the D9
+scale fixes were merged. Shape: the real `chorus-server` binary with `worker_threads = 1` and
+Windows affinity mask **1** (harness on 4094), the kept 500k-op seed at
+`F:\DunBuild\revisit-scratch\seed-500k` (500 accounts / 1,500 devices, 509,826 ops; SHA-256 still
+`131072401d411267eb9bd008c48fae3ab4e2285faa324b0ee0b3910fa37fd8d3` after every run), eight
+concurrent REST samplers, 30 s at 100 msg/s, cold waves of 100, eight empty-replica catch-ups, and
+the everyday-act rates as OPS.md "Load mode" now states them (5% of sends edited, 1% deleted, a role
+definition and a space permission every two minutes, the spare channel archived and unarchived every
+three). Each run copied the seed to D: and migrated the copy to schema 30 (the kept seed is still
+schema 25), deleting the copy after saving its numbers; F: stayed at 9.21 GB (8.6 GiB) free
+throughout both full runs. Each run held the machine-wide gate lock
+(`F:\DunBuild\revisit-scratch\gate.lock`) for its whole length — create-new
+with 5 s retries and the 25-minute stale rule, timestamp refreshed every 20 s, removed in `finally`
+— and nothing else was run beside it.
+
+**Acceptance on this shape: channel page p95 during a catch-up PASS (44.3 ms ≤ 150 ms); peak server
+memory PASS (610.2 MB < 955 MB); reconnect p95 FAIL (55.2 s, budget 10 s).** The run converged: every
+device matched the server's 3,330 (account, scope) digests twice at a stable seq, the 3,330 stored
+digests equalled full refolds at seq 515,087, and there were **no repairs, no rejected ops and no
+unexpected closes**. G3 is not done and the board is not ticked here; the reconnect budget is missed
+by a wide margin and has to be attacked before it can be.
+
+### The three attempts
+
+1. **Run 1** (`vps-500k`, 472 s total): cold 167.15 s, connect storm 4.98 s, steady state 49.75 s at
+   delivery p95 21,675.6 ms, b 21.58 s, channel page p95 43.6 ms, reconnect 50.21 s (per device p95
+   48.9 s), peak 607.5 MB. Converged. One other lane's `rustc` was visible in the machine samples
+   for the whole run.
+2. **Run 2** (442 s total): recorded in full below. Same numbers within noise (cold 167.98 s, steady
+   46.41 s at p95 18,611.3 ms, reconnect 56.27 s, peak 610.2 MB). One other `rustc` process was
+   visible for the whole run as well.
+3. **Attempt 3** was made to rule the shadow compiler out, and started only after 30 s with no
+   `rustc` on the machine; every 20 s sample during it showed `rustc=0` (the only other CPU user was
+   OBS at about 4 s of CPU per 20 s). It reproduced the steady state (**46.99 s, delivery p95
+   19,476.6 ms**) and then failed the harness's own delivery guard during the b phase:
+   `steady state during the catch-up: 51273 of 55487 deliveries arrived` — 4,214 expected live
+   deliveries had not arrived when the guard's 60 s ran out. The slow steady state and the missing
+   deliveries are therefore properties of this tip on one core, not of the other lane's compile.
+
+### Against the earlier shapes
+
+| Measure | run11-vps (2026-11-15, incremental digests) | 2026-11-16 run 2 (aborted at b) | run 1 (2026-11-21) | run 2 (2026-11-21) |
+| --- | ---: | ---: | ---: | ---: |
+| Cold sync s | 186.75 | 182.53 | 167.15 | 167.98 |
+| Connect storm s | 2.23 | 3.13 | 4.98 | 6.07 |
+| Steady delivery p95 ms | 103.50 | 54.9 | 21,675.6 | 18,611.3 |
+| Channel page p95 during catch-up ms | 248.00 | not reached | 43.6 | 44.3 |
+| Reconnect storm wall s | 4.19 | not reached | 50.21 | 56.27 |
+| Reconnect per-device p95 s | 3.86 | not reached | 48.9 | 55.2 |
+| Peak server MB | 1,377.4 | not reached | 607.5 | 610.2 |
+
+Memory is now **well inside** the 955 MB VPS and the channel page is **five times better** than the
+incremental-digest baseline; the reconnect storm is **fourteen times worse**. That trade is the
+headline of this measurement.
+
+#### VPS-shaped, 500k seed, run 2
+
+Peak server memory **610.2 MB / 955 MB (63.9%)**; after cold sync 607.3 MB. Final DB 981,299,200
+bytes. Copied-DB migration including the throttled pre-migration backup: 74.145 s (schema 25 → 30);
+server startup including it 74.668 s. Total 442 s; the copy was deleted afterwards.
+
+| Scenario | Wall s | p50 ms | p95 ms | p99 ms | Max ms | Writer busy % | Writer wait p95 ms | Hold p95 ms | Filtered count × mean ms | Plain count × mean ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| cold | 167.98 | 6183.1 | 11022.6 | 11964.1 | 12645.8 | 6.0 | 0.05 | 5.00 | 1830 × 12.422 | 1500 × 0.814 |
+| a | 6.07 | 3075.0 | 5876.9 | 5990.9 | 6011.5 | 77.4 | 0.05 | 1.00 | 0 × 0.000 | 0 × 0.000 |
+| c | 46.41 | 7327.1 | 18611.3 | 23861.7 | 31602.3 | 96.2 | 0.05 | 50.00 | 0 × 0.000 | 0 × 0.000 |
+| b | 16.61 | 1958.9 | 2631.9 | 2631.9 | 2631.9 | 219.7 | 0.05 | 100.00 | 5 × 74.676 | 1 × 39.608 |
+| d:channel_page | 16.61 | 11.5 | 44.3 | 91.8 | 152.3 | 0.0 | 0.00 | 0.00 | 0 × 0.000 | 0 × 0.000 |
+| d:follower_view | 16.61 | 1.9 | 16.9 | 32.7 | 121.3 | 0.0 | 0.00 | 0.00 | 0 × 0.000 | 0 × 0.000 |
+| d:profile | 16.61 | 6.1 | 27.4 | 64.2 | 131.6 | 0.0 | 0.00 | 0.00 | 0 × 0.000 | 0 × 0.000 |
+| e | 56.27 | 34818.7 | 55215.2 | 56038.1 | 56133.3 | 51.3 | 0.05 | 2.50 | 1825 × 12.374 | 499 × 2.150 |
+
+REST samplers (8 concurrent; eight fresh-replica catch-ups of the newly enrolled heavy device):
+
+| Route | Idle p50 / p95 ms | During p50 / p95 ms | Idle / during samples |
+| --- | ---: | ---: | ---: |
+| channel_page | 10.4 / 34.8 | 11.5 / 44.3 | 240 / 2718 |
+| follower_view | 1.6 / 13.7 | 1.9 / 16.9 | 240 / 2688 |
+| profile | 5.4 / 20.6 | 6.1 / 27.4 | 240 / 2701 |
+
+Writer and reader leases (wall windows are the main table above; d is included in b; b's `busy %`
+is hold time over the summed windows, so the settle time between them makes it exceed 100%):
+
+| Scenario | Connection / class | Hold s | Wait p95 ms | Hold p95 ms | Leases |
+| --- | --- | ---: | ---: | ---: | ---: |
+| cold | writer / catchup | 10.112 | 0.05 | 5.00 | 4740 |
+| cold | writer / notifier | 0.004 | 0.05 | 0.50 | 33 |
+| cold | writer / other | 0.000 | 0.05 | 0.50 | 1 |
+| cold | reader / catchup | 156.116 | 0.05 | 250.00 | 3240 |
+| cold | reader / other | 0.000 | 0.05 | 0.25 | 1 |
+| a | writer / catchup | 4.699 | 0.05 | 1.00 | 4500 |
+| a | writer / notifier | 0.000 | 0.05 | 0.10 | 1 |
+| a | reader / catchup | 0.669 | 0.05 | 0.50 | 3000 |
+| a | reader / other | 0.000 | 0.05 | 0.50 | 1 |
+| c | writer / ingest | 41.724 | 0.05 | 50.00 | 3179 |
+| c | writer / notifier | 2.921 | 0.05 | 1000.00 | 9 |
+| c | reader / ingest | 0.195 | 0.05 | 0.10 | 3179 |
+| c | reader / other | 0.000 | 0.05 | 0.50 | 1 |
+| b | writer / catchup | 0.071 | 1000.00 | 2.50 | 40 |
+| b | writer / ingest | 35.096 | 0.05 | 50.00 | 1780 |
+| b | writer / rest_read | 0.004 | 0.05 | 5.00 | 1 |
+| b | writer / notifier | 1.335 | 0.05 | 1000.00 | 8 |
+| b | writer / other | 0.000 | 0.05 | 0.50 | 1 |
+| b | reader / catchup | 6.071 | 0.05 | 500.00 | 32 |
+| b | reader / ingest | 0.116 | 0.05 | 0.10 | 1780 |
+| b | reader / rest_read | 17.890 | 0.05 | 5.00 | 8107 |
+| b | reader / other | 0.004 | 0.05 | 1.00 | 9 |
+| e | writer / catchup | 22.839 | 0.05 | 1.00 | 4500 |
+| e | writer / ingest | 6.042 | 0.05 | 5.00 | 301 |
+| e | writer / notifier | 0.010 | 5000.00 | 10.00 | 12 |
+| e | reader / catchup | 27.516 | 0.05 | 100.00 | 3000 |
+| e | reader / ingest | 0.020 | 0.05 | 0.25 | 301 |
+| e | reader / other | 0.000 | 0.05 | 0.50 | 1 |
+
+| Scenario | Hello mean ms | Catch-up ops queued | Accepted ops | Fan-outs | Fan-out mean ms | Mean peers visited | Queue high-water frames |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| cold | 826.43 | 3639924 | 0 | 0 | 0.000 | 0.0 | 1 |
+| a | 1.61 | 0 | 0 | 0 | 0.000 | 0.0 | 1 |
+| c | 0.00 | 0 | 3179 | 3179 | 0.496 | 15.4 | 1 |
+| b | 1468.27 | 75946 | 1780 | 1780 | 0.892 | 15.5 | 1 |
+| e | 33.61 | 5836 | 300 | 300 | 0.490 | 19.1 | 3 |
+
+Queue high-water is the bounded queue's own peak (frames): one frame at most in every scenario but
+the reconnect storm's three, so the A5/bounded-queue path is not what is costing the run.
+
+### Where the time goes
+
+- **Steady state (c): the writer cannot take 100 msg/s on one core.** 3,179 of the offered messages
+  were accepted in a 46.41 s window (about 68/s), `writer / ingest` held the writer for 41.72 s —
+  96% of the window — at **13.1 ms per accepted op** (p95 50 ms). The offered rate outruns it, so a
+  backlog builds and delivery latency is a queue, not a request: 43,254 deliveries with p50
+  7,327 ms and p95 18,611 ms. Baseline run11 ingested the same traffic at 6.3 ms an op and kept up.
+  Attempt 3 shows some deliveries were still missing 60 s after the traffic stopped.
+- **Reconnect storm (e): catch-up lease work, not digests.** 1,500 devices returned at once; each
+  took five catch-up leases (4,500 writer catch-up holds for 22.84 s at 5.1 ms each, 3,000 reader
+  catch-up holds for 27.52 s at 9.2 ms each) — 50 s of single-core lease work, which is the 56.27 s
+  wall and the 34.8 s median device. `hello_ms_mean` 33.6 ms is consistent with the 1,825 filtered digests at
+  12.4 ms each (about 15 ms per device). run11's reconnect storm took **1,500** writer catch-up
+  holds totalling 1.32 s (0.9 ms each) and no reader catch-up leases at all, and its digest count at
+  the same 12.8 ms mean was identical — so the extra time is the number and cost of the leases the
+  reconnect path now takes, not the digest work.
+- **Cold sync and b are fine.** Cold is 167.98 s, better than run11's 186.75 s, with 3,639,924
+  catch-up ops queued and page reads from the reader pool (156.12 s of reader holds over 3,240
+  leases). The eight fresh catch-ups (b) took 2.08 s each at p50 1.96 s, with the REST samplers at
+  44.3 ms p95 — ten times more REST samples during the window than run11 took (2,718 against 270)
+  because the windows are longer, and still inside the channel-page budget.
+- **Memory is the good news:** 610 MB peak, down from 1,377 MB, with a 21 MB WAL in the failed
+  attempt's left-behind copy (the 2026-11-16 attempt had reached a 1,007 MB WAL). The bounded queue
+  and the narrowed invalidations are doing what they were built for.
+
+### What this leaves
+
+The reconnect budget is the one criterion that is far from met and it degrades in the direction of
+"more devices, more leases each". The next step is to count and remove the per-device lease round
+trips in hello/reconnect (5 per device now, 0.9 ms each in run11 versus 5 ms and 9 ms now) before
+re-running; the steady-state ingest cost (13.1 ms an op, and its 60 s delivery tail in attempt 3)
+is the second. Nothing here was tuned to pass: no budget, rate, seed or shape was changed, and no
+server code was touched for these numbers. **The 2 M-op seed (D-164) was not run** — the 500k shape
+does not currently complete reliably, so a 2 M run would not have been interpretable.
+
+Recorded evidence, both raw and derived, is under `F:\DunBuild\revisit-scratch\d2-step6\`:
+`vps-500k.log` + `vps-500k.jsonl` (run 2, the recorded measurement), `vps-500k-run1.jsonl` (run 1's
+`LOAD_JSON` line; its log was overwritten by the next attempt's), `vps-500k-attempt3.log` (attempt
+3, which failed at b), `smoke-vps.*` (the small VPS-shaped smoke run that preceded them), `cpu-*.txt`
+(the 20 s machine samples for each) and `locked-run.ps1`/`run-load.ps1`/`tables.py` (the lock-held
+runner and the table generator).
+
+Two traps worth keeping: `load_full` calls `params(true)`, so the harness's small defaults never
+apply and a "smoke" run must state `CHORUS_LOAD_ACCOUNTS`/`_DEVICES`/`_OPS`/`_SECONDS`/`_RATE`
+explicitly (an unset one starts seeding 2 M ops); and a lane's `cargo` that is merely waiting is not
+compiling, so the load runner drains on `rustc` (as `chorus-gate.ps1` does) rather than on `cargo`,
+which otherwise waits out a hung test from another lane.
 
 ## Security
 
@@ -1688,8 +2629,191 @@ the history rule. After the acks, a restore copy of an op the account may no lon
 like any confirmed op (8 of 9 stayed in this run because those channels were still visible); it is
 never dropped before the server has acknowledged it.
 
-## G3b step 1b: the catch-up finishes under load (2026-11-16)
+## G3b: the catch-up redesigned in segments (2026-11-17)
 
+Two independent reviews of `e5a59794` found the same three high defects (Astra's text:
+`reviews/g3b-1b-astra.md`; the addendum: `d2d-catchup-astra.txt`): a hello's staged pages were
+published at the handoff even if a permission change in between had removed `view` or `history`
+(N1-1); the spool grew with the whole history and a device that quit at 95 % had received nothing
+(N1-2); and the handoff refolded digests and could drain an unbounded suffix while holding the only
+writer (N1-3). All three hold on that commit. This is the design the reviews asked for, and it
+replaces the old draft/handoff (`paged::finish`) and item 2 of the earlier catch-up brief.
+
+**Welcome first, and the device is not a peer yet.** `hello_start` still authenticates, reads the
+scopes and decides `reconcile` under the writer, and now sends `welcome` there. Nothing is
+registered until the final handoff, so no live frame can interleave with a device's pages, and the
+tail at the handoff covers everything accepted meanwhile (including the device's own ops, if it
+pushed while catching up).
+
+**A segment is validated, not predicted.** `paged::stage` opens its own read snapshot, reads the
+account's scope list, records the **visibility witness** from that same snapshot, and pages at most
+`[server] sync_catchup_pages` pages (default 64) and 2 MiB into a prefix. `paged::publish`, under a
+short writer hold, re-reads the scope list and the witness: unchanged → the segment is queued and
+the device's published cursors advance; changed → the segment is thrown away and staged again from
+the published cursors. That is N1-1: nothing is queued unless the account may see it under the
+state the writer holds at that moment, and it is why an op "staged before, published after" a
+change cannot happen. The cost of a change is one segment, not the catch-up: the client's cursor
+is what the restart resumes from. Nothing is ever reset to zero.
+
+**The spool is one segment.** `SEGMENT_BYTES` (2 MiB) plus one page that crossed it is the cap; the
+resident part is `MEMORY_PREFIX` (64 KiB) before it spills to an unlinked file. After publishing,
+`advance` returns `SocketStep::Drain` and `run_socket` waits on the queue's own progress watch
+until the next segment fits within `sync_queue_bytes`, so a slow device costs its own time and one
+segment; a reconnect resumes from the cursor it really has (a dropped socket loses at most the pages
+in flight). Metrics: `chorus_catchup_spooled_files` and `chorus_catchup_spooled_bytes` are the live
+spool (H-2). The bound on *staged* segments is structural: they exist only inside the single
+catch-up lane.
+
+**The handoff is bounded (N1-3).** Under the writer: a tail of at most `HANDOFF_OPS` (2 048 ops,
+one 256 KiB page per scope); a `caught` digest per scope built from a **base computed outside the
+writer** (`paged::prepare` → `digests::digest_at`, a cached row or a refold in 1 000-op pages) plus
+a delta of at most `HANDOFF_OPS` (`visibility::digest_between`); a `scope` frame for a scope gained
+or lost since `welcome`; then the enqueue and `register`/unpause in the same hold. A tail that does
+not fit is **another segment** — the writer-held drain is gone (H-1). `digests::remember` stores the
+computed digest at the current end when the row is cold (and touches the window LRU, as the old
+`digest_in` did), so one device's refold warms the row for the next. A pull from zero is no longer
+special-cased: every segment is validated, so its pages are exact without an `exact` flag.
+
+**Bounds and what happens at them.** 8 discarded segments (a witness that keeps moving, or a scope
+list that keeps changing) → `catchup_restarting` and a close; the device reconnects with its
+cursors. A restore mid-catch-up (epoch change) closes the same way and the reconnect reconciles.
+Fairness is unchanged: the lane is one fair semaphore released between segments, and a discard
+releases it too (`Again`).
+
+**H-3.** A pull's scope is removed from `peer.paused` on every exit — including `Gone` (the account
+lost the scope mid-pull), not just after a handoff. **B2** is met by construction: `register` now
+takes the scope list the final handoff validated under its writer, so a scope gained while the
+pages were built is indexed before any live op (a `scope` frame tells the client to pull it).
+
+**Client engine, checked as the design requires.** (1) `Frame::Ops` is stored and the cursor
+advanced in any state (`chorus-core/src/sync.rs:515`), so pages arriving after `welcome` and before
+a scope's `caught` are handled exactly as the old single-prefix pages were. (2) A client pushing
+its outbox right after `welcome` is accepted while its catch-up runs (the socket buffers incoming
+frames while a segment works, and `resume` runs the next segment before them); ops accepted in that
+window are either in the pages or in the handoff's tail, and the device is registered in the same
+hold as the tail, so nothing is lost or sent twice in a way the engine mishandles (ops are
+idempotent by id). (3) A socket that closes between segments: the client reconnects with the
+cursors its pages advanced and the digests check at the next end. No wire change; `chorus-core` was
+not touched.
+
+**Tests.** `app::paged` now drives segments the way the socket does and covers: a change between a
+segment's snapshot and its publish, for the same eight cases as before and at two window cutoffs,
+ending exact with the server's digest (the N1-1 property at unit level); a repair pull that keeps
+its segments exact; a push accepted during the handoff arriving before the digest; the window LRU
+touched only at the handoff; rollbacks and ordinary appends moving no witness. `tests/sync_e2e.rs`:
+`a_permission_change_between_segments_never_sends_what_it_hides` (a guest member loses `view` on a
+channel mid-catch-up: the repair that follows re-delivers no op of it, and the device ends with
+exactly the visible set and the server's digest);
+`a_catch_up_holds_one_segment_and_resumes_from_its_published_cursor` (one page per segment, writes
+continuing, the socket dropped after three pages: the spool stays one prefix, the reconnect resumes
+after the cursor it had, and it ends complete); `a_cold_digest_handoff_holds_the_writer_within_a_bound_at_two_sizes`
+(every catch-up writer hold is in the 250 ms histogram bucket at 10 000 and at 40 000 ops, and the
+handoff count grows). `catch_up_within` now proves what it says (H-4): it fails on a repair from the
+engine and on `engine.repairs != 0`, instead of matching a `Pull` frame the server never sends. The
+existing paging, repair and restart tests pass unchanged.
+
+**Weaker than asked, and why.** (a) The e2e N1-1 test cannot assert "no frame *received* after the
+change carries a hidden op" exactly: frames queued before the change can arrive after it. It asserts
+the property where it is observable — the digest repair that the change forces re-delivers nothing
+of the channel — and the unit test covers the publish-time rule for every op kind. (b) The
+`history` variant of N1-1 is at unit level only: an account whose messages the history rule hides
+needs a leave/rejoin before the history exists, which the HTTP fixture does not build. (c) H-2's
+"a stated bound on catch-ups holding a staged segment" is met by the single catch-up lane rather
+than a second semaphore, and the metric is the spool, not a count of staged segments. (d) H-4's
+"the restart bound reached and `catchup_restarting` sent" and "two slow catch-ups interleaving
+fairly" are not new tests; the restart bound is unchanged in shape and the fairness is the same
+fair semaphore as before.
+
+## G3b: where the review lists stand (2026-11-17)
+
+Done and committed on this branch tonight, each with the gate green before its commit:
+
+- **C2** (the digest property test's generator): the guest account in the warm and check sets and as
+  a permission target, a rejoin of one account, role/account permission targets and permissions
+  other than view/history, the settable view fields of `channel.set`/`space.set`, edits naming
+  structural fields, a DM, an internal space and a special channel, `space.delete`/`restore`, pins,
+  `poll_close`/`poll_tally`, `reaction.remove`, read marks, `attachment.set`, and `account:` and
+  `server` scope ops. Five spaces × four accounts are warmed and compared after every op.
+- **Temp files**: a drop guard for every file-backed test (`tests/common::TestDir`,
+  `app::TestDir`); the `paged-*` and `signed-out-pages-*` folders inside the target dir cannot come
+  back, and `tests/sync_e2e.rs`'s file-backed servers own their directory and delete it on drop.
+- **The catch-up redesign** (N1-1, N1-2, N1-3, H-1, H-2, H-3, B2): see the section above.
+- **A1 with 4d and B2**: registration checks the socket's liveness under the peers lock; B2 by the
+  handoff's validated scope list.
+- **A2**: the pending loop notices a clean Close, an overflow and a closed account; typing work
+  stops with the socket.
+- **A6 with 4b**: frames kept while work waits are bounded (8 frames, 4 MiB) and charged on arrival.
+- **A4**: what is charged is what is held (2× JSON + 256), one fan-out frame is split at the byte
+  bound and 512 ops, and a push batch over 2 000 ops is refused retryably. NOTES' arithmetic redone.
+- **B1**: `/metrics` takes the peers lock on the blocking lane, not the async worker.
+- **D1**: `/admin/health`'s disk scan runs on the Read lane.
+- **A7**: the high-water gauges count only queued frames; the stalled-device test stalls a replica
+  whose cursor had advanced and reconnects that same store.
+- **The parent/dependent batch rule** (step 5 above): a dependent of an op the same batch held is
+  held with it, not refused.
+- **d2b item 3**: reconcile is decided from the epoch and the scopes the account still holds.
+- **d2b item 4**: the remaining witness kinds are pinned by a unit test (`message.delete`/`restore`,
+  narrowed out by C1, are pinned the other way: they must *not* discard).
+
+Not done, with the reason:
+
+- **A5** (a device closed for its bound is held off before its next catch-up). Not started.
+- **D2** (`Guard::promote` parks an OS thread on the writer; the read should re-enter through the
+  Write lane as a queued future). Not started: it is a redesign of the read/write boundary that the
+  lazy routes already use, and it needs its own tests with `worker_threads = 1`.
+- **B3** (the fan-out reference test's coverage: a windowed device, a paused scope, a revoked guest
+  override, `account:`/`server` ops, a two-space batch). Not started.
+- **Step 6** (the measurements): not run. `t3/seed-large-load-db` is not merged, no migrated seed
+  copy was made, and neither shape ran tonight. The step-3 tests establish the bounds; the numbers
+  are still owed.
+
+## G3b: the applied-op count is maintained (D8 audit, 2026-11-17)
+
+`/metrics` and `/admin/health` each ran `SELECT count(*) FROM op WHERE status='applied'` on every
+request: **14.7 s cold and 1.07 s warm at 2 009 826 ops** on the one core (D8's audit, its #3 and
+#4). The count is now kept in `server_meta.op_applied_count`:
+
+- `oplog::insert` bumps it **in the caller's transaction**, so a rolled-back batch rolls the count
+  back with it. It is the only production writer of `op`: `ingest::accept` and the importer write
+  through it. Nothing else changes `status` (the column allows `rejected`/`superseded`, but no code
+  writes them) and nothing deletes an op row: a purge rewrites the target's payloads and keeps the
+  rows, an in-place rebuild swaps projection tables, and `rebuild_swap` copies `server_meta` with
+  the log, so the counter travels with it.
+- `Shared::new` fills it once from the real count when the key is absent — a database written before
+  this change — so the first scrape after the upgrade does not pay the scan. `oplog::applied_count`
+  also counts once (and stores it when the connection may write) for a fixture that never booted the
+  server, so no test has to know about the key.
+- Both routes read the counter; `/admin/health` still reports the same `op_count` field.
+
+Test: `tests/op_count.rs` — filled once, after ingest, after a rolled-back batch, after a purge,
+after an in-place rebuild and after a swap rebuild, and through `health::snapshot_db`.
+
+## G3b: every caller of the full-scope digest (D8 audit, 2026-11-17)
+
+`oplog::digest` (every op id of a scope) and `visibility::filtered_digest` (the reference refold in
+1 000-op pages) are both O(scope): **3.1 s per 19 301-op scope**, 0.16 ms/op (D8's audit, #5). The
+callers that can run on a request or connect path, and what each does now:
+
+| caller | path | now |
+| --- | --- | --- |
+| `paged::prepare` → `digests::digest_at` | a hello or pull catch-up (connect) | **outside the writer**, on the one catch-up lane; a current `scope_digest` row is one query, a cold one refolds once and the handoff stores it (`digests::remember`). This is step 3's redesign, and it is the only connect-path refold left |
+| `fan_out` → `digests::digest_in` | a push whose batch re-checks a scope | one query when the row is warm; a cold row refolds **under the ingest writer**. `digests::rechecking` now excludes overrides that name no `view`/`history`, so the load traffic's "deny `pin` to everyone" (which used to drop every member's row and refold every digest every 5 s) costs nothing; a `view`/`history` change or a membership/role change still re-checks, and that is exactly the set of accounts whose visible set may have changed |
+| `digests::verify` (→ `visible_digest_in`) | the invariant check | tests (`incremental_digests`) and the chaos harness only; the load harness compares the clients' digests with what they were sent, not with a refold |
+| `visibility::visible_digest` / `visible_digest_in` | the reference | the independent reference (`visibility_digest.rs`, `permissions`, `privacy_audit`, `perf`), and `digests.rs` itself |
+| `project::rebuild` / `rebuild_swap` | the CLI | replays the whole log; allowed to be proportional to history |
+
+The `rechecking` narrowing is also in `visibility_changing` and `invalidate`: a permission override
+that names only `send`, `react`, `thread`, `pin`, `manage`, `attach`, `poll`, `aside` or `invite`
+moves no predicate input, so it neither bumps the witness nor drops a row. The property test covers
+both halves (`a_permission_change_that_names_no_view_or_history_keeps_every_warm_row`, and the
+paged test that a segment staged before such an op is still published).
+
+Not done: the fan-out's cold refold is still under the writer for a role-wide `view`/`history`
+change (worst case one refold per connected account whose row was dropped). Making that cheaper
+needs either a wire change or a forced per-client repair; both are worse than a rare exact refold,
+and the everyday churn no longer reaches it.
+
+## G3b step 1b: the catch-up finishes under load (2026-11-16)
 Two independent reviews of `08a1ef3a` found, from the code, why scenario b never finished: `hello`
 and `pull` ran `build` + `finish` in an unbounded loop while holding the **single** catch-up lane,
 and every `None` reset every cursor to zero. A `None` came from a changed scope list *and* from a
@@ -1772,18 +2896,28 @@ frame, and cannot slow another device, the writer or fan-out.
 
 **Bounds and arithmetic.** `[server] sync_queue_bytes` defaults to 131 072 (128 KiB) and
 `sync_queue_ops` to 512; 0 turns either off. 1 500 devices × 128 KiB = **196.6 MB, 20.6% of the
-955 MB budget**, and 1 500 × 512 = **768 000 queued ops** (at the 250–400 B an op serializes to,
-the byte bound is reached first for real messages; the op bound catches many tiny frames). One
-frame is always admitted into an empty queue, so a single op larger than the bound still makes
-progress — the same rule as `oplog::scope_page` — and the peak can exceed a bound by that one frame.
+955 MB budget**, and 1 500 × 512 = **768 000 queued ops**. What is charged is what is held: an op
+costs `2 × its JSON length + 256` (a parsed `Op` — its Strings and its `serde_json::Value` payload
+tree — is two to three times its text; the earlier text-only count understated a stalled queue by
+that factor), a fan-out frame is **split** so it never exceeds the socket's byte bound and never
+carries more than 512 ops, and a frame with no ops costs its own serialization plus 64 bytes. A
+paged catch-up prefix is charged at its *resident* size only (at most 64 KiB; the rest is already
+spilled to an unlinked file). One frame is always admitted into an empty queue, so a single op
+larger than the bound still makes progress — the same rule as `oplog::scope_page` — and the peak
+can exceed a bound by that one frame. A push batch is capped at 4 × `BATCH_OPS` (2 000 ops, four
+times what an honest client sends): beyond it every op is answered the retryable `rate_limited` and
+nothing is stored, so one 8 MiB frame of tiny ops cannot become unbounded work under the writer.
 
-**What is counted** is what the queue keeps in memory: an op frame's ops' serialized sizes (each
-computed once per fan-out, not once per device), a 64-byte allowance per frame, and a paged
-catch-up prefix at its *resident* size only (at most 64 KiB; the rest is already spilled to an
-unlinked file). That is why a cold replica of 3.6 M ops does not trip the bound: it is one spooled
-item, not queued payload. A prefix and the closing `slow_consumer` frame are admitted past the
-bound — the first because it is the catch-up the device needs and its memory is capped elsewhere,
-the second so the device learns why it is being closed.
+**What is counted** is what the queue keeps in memory: an op at `2 × its JSON length + 256` (a
+parsed `Op` is two to three times its text; the text-only count was A4's undercount), computed once
+per fan-out, not once per device; a 64-byte allowance per frame; and a paged catch-up prefix at its
+*resident* size only (at most 64 KiB; the rest is already spilled to an unlinked file). One fan-out
+frame is **split** at the socket's byte bound and at 512 ops, so one 8 MiB push cannot land whole in
+every empty device queue. That is why a cold replica of 3.6 M ops does not trip the bound: it is one
+spooled item, not queued payload. A prefix and the closing `slow_consumer` frame are admitted past
+the bound - the first because it is the catch-up the device needs and its memory is capped elsewhere,
+the second so the device learns why it is being closed. The high-water gauges are raised only for a
+frame that was really queued, so a refused one no longer overstates the peak (A7).
 
 **Closing, not pausing.** Pausing a device's live stream and resuming from its cursor was rejected:
 resuming needs either the queued ops kept (exactly the memory the bound exists to cap) or a
@@ -1872,6 +3006,433 @@ the reference (the differential test compares its frames too).
 Next numbered step: narrowing the digest invalidation, then the reviews left over from step 2 and
 the measurements of both kept-seed shapes under the machine-wide lock.
 
+- HEAD reads this account's own upload first, and owes the same checks as the last PUT (review of the
+  D1 range, finding 2). `head_lookup` looked at the stored `blob` before the caller's `blob_upload`,
+  unlike `claim_chunk`: when another account promoted the same hash while this upload ran, a readable
+  file made HEAD answer 200 and the client dropped the upload, leaving her row and part holding
+  quota and one of the 16 open-upload slots until expiry; an unreadable one answered 404 and hid the
+  bytes she still had on disk. HEAD now resumes her own part first (206 with the on-disk offset),
+  and when nothing is on disk it drops the dead row and answers 200 if she may read the stored file,
+  else 404. Promoting a complete part also owes `fits_uploading` (`Some(hash)`, as `settle_chunk`
+  does) and refuses a suspended account's resume (404, so the PUT that follows gives the reason and
+  the client sets the file aside). A rename whose part vanished meanwhile answers 404, not 500. The
+  expiry sweep now takes the open-upload set and skips any row a request is writing, so a HEAD or a
+  final PUT cannot have its part removed mid-hash. Tests:
+  `tests/operator.rs::head_resumes_the_callers_own_upload_over_another_accounts_file` (206 at her two
+  bytes, not 404), `::a_stale_upload_row_with_no_part_is_cleared_on_head` (row gone),
+  `::head_does_not_promote_a_full_part_over_quota` (507, nothing stored, part and row dropped) and
+  `blobs::tests::expiry_leaves_an_upload_a_request_is_writing`; the first three fail on the previous
+  HEAD (404, row kept, 200).
+
+- A proof takes the upload claim and owes the quota at the end (review of the D1 range, finding 3).
+  Phase 1 checked `fits_uploading` and released the writer; `settle_prove` then inserted the holder
+  with no second check and no claim, so two proofs of different hashes that both started under one
+  limit could both land (1.2 MiB stored on a 1 MiB quota), and two requests for one hash could
+  overwrite each other's holder row - a late, mismatching chunk could turn a finished proof back
+  into an unfinished one. A prove step now carries an `UploadClaim` like an upload, `settle_prove`
+  re-checks `fits_uploading` for the final chunk (and drops the holder on refusal), and its upsert
+  is guarded with `WHERE NOT blob_holder.is_complete` so a finished proof is never reopened. Tests:
+  `blobs::tests::a_proof_cannot_settle_over_the_quota` (two 600 KiB proofs on a 1 MiB quota: the
+  second is 507 and no holder is left) and `::a_finished_proof_is_not_reopened` (a late chunk keeps
+  `is_complete` and `matches`); they are white-box and cannot compile against the previous
+  signature, and the quota test fails against the previous settle logic (both proofs settle).
+- The upload table has the index its sweep walks, and a purge takes unfinished uploads with it
+  (review of the D1 range, finding 4). `expire_uploads` runs every minute with a keyset range and an
+  order on `(stored_at, hash, account_id)`, which without an index was a full scan plus a temporary
+  sort; `0031_blob_upload_sweep_index.sql` adds it, and OPS names it. `purge::drop_account_rows`
+  deleted `blob_holder` but not `blob_upload`, so a purged account's unfinished rows and part files
+  survived until expiry; the purge now deletes the rows in its transaction and removes the
+  `<hash>.<account>.part` files after it. Tests:
+  `blobs::tests::the_sweep_has_an_index_for_its_range` (the query plan names `blob_upload_sweep`)
+  and `::purging_an_account_takes_its_unfinished_upload`; both fail on the previous schema/code.
+- Docs and client match the per-account uploads (review of the D1 range, findings 5 and 6):
+  API §5 no longer promises `403 into another account's unfinished upload` (it is a `409
+  upload_offset_conflict`, and the other account's upload is never visible), DATA_MODEL shows
+  `blob_upload`, and the uploader stops treating a `HEAD 403` as "already stored" (it is set aside
+  with its reason now, and a test asserts that) and rejects a `206` without an `upload-offset`
+  instead of reading it as zero. `tests/blobs.rs`'s mismatch test now checks the real part name
+  (`.alice.part`); it was asserting on a path that never existed.
+
+- The second review of the D1 range found the upload paths still racy in five ways; all are closed.
+  (1) A HEAD arriving while a PUT was writing a first chunk deleted or rewound the caller's
+  `blob_upload` row (the part is not on disk yet at that moment), dropping the quota and the slot and
+  leaving a part file nothing walks. `head_lookup` now takes the upload claim before touching the
+  row: if a request owns it, HEAD answers the row's offset and changes nothing. (2) `expire_uploads`
+  filtered the open uploads out of the fetched page and then reset the cursor when the filtered page
+  was short, so a page of uploads in flight restarted the sweep every minute and starved the rows
+  behind it; the cursor is now taken from the fetched page (200 rows or the end of the pass) before
+  filtering. (3) A part file that would not unlink aborted `purge::run` after its transaction had
+  committed, leaving later parts, unreferenced blobs and the purge log undone; the part loop now
+  logs a warning and continues. (4) The stale-row branch of `claim_chunk` answered 200 to anyone who
+  could read the stored file, not only its uploader or a holder, so a 200 could be followed by a
+  refused `attachment.create`; the predicate is now uploader-or-holder, like the first branch.
+  (5) A HEAD whose part vanished between the lookup and the read answered 500 (the io kind was
+  flattened into a string) and a suspended account could still resume a proof; the read keeps its
+  kind and a missing part answers 404, and the holder branch refuses a suspended account too.
+  Tests: `blobs::tests::head_leaves_an_upload_a_request_is_writing`,
+  `::a_page_of_uploads_in_flight_does_not_reset_the_sweep`,
+  `::purging_an_account_tolerates_a_part_it_cannot_remove` and
+  `::a_suspended_account_does_not_resume_a_proof` - all four fail on the previous code (the row
+  deleted, the cursor reset, `run` returning an error, 206 instead of 404). The 500 path and the
+  uploader-or-holder predicate have no dedicated test: the first needs a part to vanish between two
+  statements in one writer phase, and the second needs a readable-but-not-held blob (a post's
+  visibility) for one request; both are one-line predicates covered by reading.
+
+- Revoking a device is idempotent (D-352, API 2.1). The handler looked the device up with
+  `revoked_at IS NULL`, so a caller that lost the 204 and retried got 404 for its own device, and
+  `auth::revoke_device` overwrote `revoked_at` and `wipe_on_signout` unconditionally. Ownership is
+  now checked without the filter (an unknown id and another account's device - active or revoked -
+  still get one identical `404 not_found`), and the first revocation is decided and committed under
+  the writer in one transaction: `revoke_device` updates only `WHERE revoked_at IS NULL` and returns
+  whether it applied, so a repeat preserves the original `at`, `wipe_at` and wipe choice and still
+  deletes any session (a no-op). Self-revoke and a malformed body stay `400`. Tests in
+  `tests/operator.rs`: `a_lost_revoke_reply_is_retried_without_moving_the_first_choice` (both wipe
+  choices, retried with the opposite, with the renewal's `signed_out.at`/`wipe_at` checked),
+  `a_stranger_gets_the_same_404_whether_or_not_the_device_is_signed_out` (unknown, other account's
+  active and revoked: identical body; a refused probe revokes nothing; self and bad JSON 400) and
+  `concurrent_revokes_settle_on_one_revocation` (eight first requests at once, one verdict, a later
+  repeat cannot move it). The first and third fail on the previous lookup (404 instead of 204); with
+  the lookup fixed but the update left blind, the first fails again (`revoked_at` moved by a
+  millisecond and the wipe choice flipped), so both halves of the contract have a failing parent.
+
+- The spooled catch-up gauges follow the spool's real life (review of the D1 range, round 3,
+  finding 1; the code came in with the merge at `71b201a0`). `Prefix::push` counted a file when it
+  spilled and the frames written afterwards, but not the records it drained from memory; `deliver`
+  took the file out of the prefix, so `Drop` saw none and never gave the file or its bytes back, and
+  a spooled prefix dropped before delivery subtracted the drained bytes it had never added - a `u64`
+  underflow that turned `chorus_catchup_spooled_bytes` into ~u64::MAX. The drained records are
+  counted now, and one `release_spool` (called before the file is taken in `deliver` and the test
+  reader, and from `Drop`) gives back exactly what was added, so a delivered prefix returns the
+  gauges to baseline and a discarded one can never wrap. Test:
+  `app::paged::tests::the_spooled_gauges_are_released` (spill, deliver, then spill and drop; it
+  fails on the previous accounting with the gauges left at `(1, 40036)` after delivery).
+- A quota refusal on HEAD is read from its status, not its body (review of the D1 range, round 3,
+  finding 2). `head_settle` answers `507` after dropping the refused upload, but a HEAD carries no
+  body, so the uploader's `refused()` found nothing, threw a plain error and stalled the queue for
+  ten seconds before sending a chunk that could only be refused again. A `507` from HEAD is now
+  `UploadRefused('quota')`, so the file is set aside with its reason and the files behind it go in
+  the same pass. Test: `uploads.test.ts`'s `a quota HEAD without a body is set aside and the queue
+  moves on` (it fails on the previous code: the file is retried, not blocked).
+
+- A verified upload's rename is attributed before it happens (review round 2, Sol-1 / GLM-1). The
+  rename to the shared path runs before `promote`'s INSERT, and a crash between the two leaves the
+  file in place with no `blob` row - exactly the state the stale-row recovery paths treated as "this
+  account's own rename crashed". An account that had claimed the final chunk (which sets
+  `received == size` before writing) and sent nothing could then adopt a file another account had
+  verified, on its next PUT or in the expiry sweep, and with it read and naming rights over bytes it
+  never sent. The absence of a blob row is not evidence of whose rename landed. A
+  `blob_promotion(hash, account_id, size, mime, at)` record (migration 0032) is now written in the
+  same writer phase before the rename, by the final PUT and by a HEAD that finishes a complete part.
+  Only the record's account may finish the promotion; another account's attempt answers the
+  retryable `409 upload_offset_conflict` and keeps its part, which becomes a holder once the owner's
+  blob row exists. The expiry sweep finishes a rename only for the account in the record; a stale
+  row with no record is dropped and its file left for an operator, never attributed by absence. A
+  record whose blob row exists is stale and is cleared by the next promotion; a purge deletes the
+  account's records. Tests:
+  `tests/operator.rs::a_crashed_promotion_can_only_grant_the_verifying_account` (Alice's stale row
+  over Bob's verified-but-unrecorded destination answers 409, takes no blob or holder, and Bob's
+  recorded retry becomes the uploader; it fails on the previous code with 200 and a stolen file) and
+  the updated `blobs::tests::abandoned_uploads_are_dropped_and_a_renamed_file_is_completed` (a
+  rename with a record is promoted; the same file without one is not, and stays on disk unowned).
+
+- The upgrade keeps every legacy upload (review round 2, Sol-2). Migration 0030 deleted every
+  incomplete `blob` row. Before this table an unfinished upload was one of those rows (per hash, part
+  at `<hash>.part`), and the old code finished a verified file whose rename had outrun the DB update
+  by marking its row complete - so deleting the row made that verified file unreadable and orphaned
+  on disk, and an ordinary partial lost its reservation and the row that would clean its bytes up.
+  0030 now copies every incomplete row into `blob_upload` with `legacy = 1` instead of deleting it,
+  and 0032 records a promotion for a legacy row that had claimed every byte (the old store was per
+  hash, so its uploader is the only account that could have renamed the file). `blob_upload.legacy`
+  makes `part_for_upload` adopt `<hash>.part` into `<hash>.<account>.part` on first touch (a failed
+  rename leaves the old name usable, so no bytes are lost); the expiry sweep and a purge remove both
+  names. Test: `blobs::tests::upgrade_preserves_legacy_blob_recovery_and_resume` - a pre-0030 DB
+  with one partial and one verified rename is migrated: both rows are kept and marked, the declared
+  sizes still hold their quota, the offset is 1024 with the bytes present under the adopted name, and
+  the rename is finished from its record into a complete, readable blob. It cannot run against the
+  old schema because the column is part of the fix; the deleted rows are the `DELETE FROM blob WHERE
+  is_complete = 0` that the old 0030 ran.
+
+- A remembered blocked op survives the next pump even when it is not a creator (review round 2,
+  Sol-3). `blocked_pending` keeps ops the walk found waiting on an unreached creator, so a head of
+  them does not spend the scan budget. Its prune kept an entry only when the blocked op's *own* id
+  was in `pending_creates` - true for `message.send` dependents (they create their message), false
+  for a reaction or a read mark. Three thousand reactions ahead of their pending message were
+  therefore re-examined every pump: the scan hit `PUMP_SCAN`, nothing was chosen, the walk had not
+  exhausted the outbox (so no cycle escape) and the outbox stalled for ever. An entry now stays
+  while the entity it waits on is still an unreached creator (`hard` or `soft`); the op it belongs
+  to need not create anything, and an entry whose op is no longer pending is harmless (one skipped
+  id until its blocker resolves). Test:
+  `sync::tests::noncreating_dependents_cannot_hide_their_pending_creator` - 3 000 `reaction.add`
+  ahead of their `message.send`: the first pump sends nothing and remembers 2 000, the second sends
+  only the message. It fails on the previous prune (the second pump sends nothing).
+
+- An unreadable stored blob answers like an absent one (review round 2, Sol-4). A proof's phase 1
+  checked `fits_uploading` against the stored file's true size, so a large private blob answered 507
+  where an absent hash answered 202: the endpoint told a caller that a private file existed and how
+  big it was before any bytes were proved. Until a proof completes, the caller's declared `total` is
+  what is charged (a proof only finishes when `total` equals the stored size, `matches`, so a small
+  lie stores nothing), and the settle re-checks the quota against the real size. The same branch now
+  also applies the open-item cap to unfinished holder rows (`MAX_OPEN_UPLOADS`, 429
+  `too_many_uploads`), as the upload path does to its rows, so proofs cannot open unbounded rows.
+  Test: `tests/operator.rs::unreadable_and_absent_blobs_have_identical_upload_responses` - the same
+  under-quota first chunk against an absent hash and Bob's private blob larger than Alice's quota:
+  identical status and offset, no complete holder, and the blob stays 404 for her; on the previous
+  code the private one answered 507 against the absent one's 202/400.
+- Recovering an interrupted rename owes the quota (review round 2, Sol-5). The two paths that finish
+  a verified rename whose `blob` row a crash prevented - the account's retried PUT and the expiry
+  sweep - promoted with no final quota check, so a quota the operator lowered meanwhile was ignored.
+  Both now go through `recover_promotion`: the same `fits_uploading(.., Some(hash))` as the last PUT
+  and HEAD, and the check and the promotion in one IMMEDIATE transaction, so the operator CLI's own
+  SQLite connection lands its quota change wholly before or after the decision. Refused, nothing is
+  changed: the PUT answers 507 and the row, its `blob_promotion` record and the file stay for a retry
+  once space is freed; the sweep leaves them for a later pass. Tests:
+  `tests/operator.rs::recovering_a_renamed_upload_honours_a_lowered_quota` (507 and no stored use,
+  then 200 once raised; on the previous code the first retry answered 200) and
+  `blobs::tests::expiry_recovery_honours_a_lowered_quota` (not promoted over the limit, promoted
+  under it; on the previous code it promoted at once).
+- An upload's settle re-checks the suspension (review round 2, Sol-6). The claim checked it before
+  the bytes were written, hashed or compared, which takes seconds for a large file; a suspension
+  that landed meanwhile still stored the file or granted the holder. `settle_chunk` and
+  `settle_prove` now answer `403 suspended` and `head_settle` answers `404` (as HEAD's phase 1 does
+  for a suspended account), all under the writer, and none of them drops anything: the part and its
+  row stay, so after a resume a HEAD finishes the upload. Test:
+  `blobs::tests::suspending_between_upload_claim_and_settle_blocks_promotion` (all three settles
+  store and grant nothing while suspended; after the resume the kept upload finishes; on the
+  previous code the last PUT stored the file). The review's second half - a suspended device may
+  not revoke another device - does not hold: DATA_MODEL.md §4.1a says signing a device out stays
+  possible while suspended, because it only removes access (a suspended owner can still secure the
+  account after losing a phone; 7c6e74c1), and `a_suspended_account_reads_and_exports_but_writes_nothing`
+  pins it. Changing that is a user-visible rule for the owner.
+- A part that will not unlink is never forgotten (review round 2, Sol-7 and GLM-4). The expiry sweep
+  only walks `blob_upload` rows, so a cleanup that deleted the row after a failed unlink orphaned the
+  file for good, and released its quota while it still used the disk. Now: a refused last chunk or
+  HEAD (mismatch, quota) uses `drop_upload`, which keeps the row while the part is still there, so
+  the reservation and the sweep's next try stay; HEAD's failed rename keeps the row of the verified
+  part it could not move. Where the row must go anyway - a part made redundant by another account's
+  stored file, a purged account's parts, expiry's legacy `<hash>.part` - the file goes into
+  `blob_cleanup(hash, account_id, name, at)` (migration 0034, number provisional): purge writes a
+  record for every part in the commit that deletes the rows and forgets the ones it then unlinks;
+  the others write one when the unlink fails. Each expiry sweep retries up to 200 records first. A
+  record names only a file beside a valid hash (`<hash>.<account>.part` or `<hash>.part`), and one
+  whose file a live upload of the same account tracks again is that upload's: the record is dropped
+  (or, for a legacy row, left for the row's own expiry). Test:
+  `blobs::tests::failed_part_cleanup_is_retried_after_reopen` (a purge, a proof and a refused last
+  chunk over held parts; the records survive a reopen and the sweep removes the files once they can
+  go, leaving the part its row still tracks; on the previous code the refused chunk's row was
+  dropped).
+- A device revocation decides inside one transaction (review round 2, Sol-8). D-352 asks for the
+  authentication, the ownership lookup and the revoke in one SQLite transaction; the handler ran the
+  first two before it, so the operator CLI's own connection could delete the target (or revoke the
+  caller's session) in between, and the handler answered 204 for a guarded update that matched
+  nothing. `device_revoke` now opens `BEGIN IMMEDIATE` on the writer before `who` and runs the
+  lookup and `revoke_device` inside it (`revoke_owned_device`), rolling back on any refusal or a
+  failed commit. No test can place the CLI's write between two statements deterministically; the
+  new `tests/operator.rs::revoke_receipt_survives_a_database_reopen` covers the restart half the
+  review asked for (first replies discarded, a real restart on the same database with a new
+  connection and listener, retries with the opposite choice answer 204 with the original time and
+  choice, and each device's renewal learns exactly those) - it passes on the previous code too, as
+  D-352's storage was already durable.
+- A spool is counted until its delivery ends (review round 2, Sol-9). The round-3 gauge fix released
+  `chorus_catchup_spooled_files`/`_bytes` as delivery began, but a slow socket keeps the spool's
+  handle - and its unlinked file's disk bytes - open for as long as the delivery waits, so both
+  gauges read zero while the disk was still in use. `Prefix::deliver` now reads through a second
+  handle (`try_clone`) and keeps the prefix alive until the future ends; its `Drop` releases the
+  gauges once, whether the delivery finished, failed or was cancelled. Test:
+  `app::paged::tests::a_spool_is_counted_while_the_sink_is_blocked` (a sink that never takes a
+  frame parks the delivery; the gauges still show the spool; cancelling gives both back; on the
+  previous code they read `(0, 0)` while it waited). The two gauge tests take turns on a lock, as
+  the gauges are process-wide.
+
+## Purge scrub and database copies (D-457, 2026-11-23)
+
+SQLite leaves deleted rows' bytes in free pages and freed cells, and the online backup API copies
+pages verbatim, so before D-457 the first backup after a purge carried the purged text again (D10
+r6 finding 4). It is not only the purge's own deletes: a message edited before it was purged left
+its first text in a freed cell long before. So `secure_delete` during the purge would not be
+enough; the purge rewrites the whole file (`VACUUM`) and truncates the WAL, and every copy of the
+database (`db::backup_to`: backups, pre-migration snapshots, the restore verifier) is `VACUUM
+INTO`, which writes rows, not pages.
+
+Measured on a copy of the 500k-op seed (510k ops, 899 MB, SQLite 3.53, this PC). With other lanes'
+tests running: backup API copy 10.3 s, `VACUUM INTO` 10.9 s (and 5% smaller), in-place `VACUUM`
+32.6 s, `wal_checkpoint(TRUNCATE)` 0.1 s. Quiet machine, gate-profile binary: `chorus-server purge
+--message` 44.5 s end to end (one transaction for the rewrite and the rebuild, then the scrub), of
+which `VACUUM` alone is 18.8 s, so the scrub is about 40% of a purge at this size (~20 s per GB).
+The purge already held the write lock for its rebuild; writes from a running server wait (or hit
+`busy_timeout`) during the scrub as they did during the rebuild. A reader holding old pages for longer
+than 30 s leaves `purge_scrub` set in `server_meta`; the next start scrubs before serving.
+
+### Round 2 and D1 round 7 (2026-11-23/24)
+
+- **The scrub built the database in RAM.** `db.rs`'s `pragmas` set `temp_store = MEMORY` on every
+  connection, so the `VACUUM`'s new-database copy lived in memory: at the seed that was a ~900 MB
+  temp database on top of the rebuild's 256 MB cache, and on the 955 MB VPS it is an OOM kill that
+  leaves `purge_scrub` set - which then stopped the server from starting, every restart (systemd
+  `Restart=always`). Measured on a copy of the 500k seed (943 MB, gate-profile binary, this PC):
+  a one-message purge end to end **82.7 s, peak RSS 688 MB**; the same database's scrub alone
+  (`purge_scrub` set, then `chorus-server migrate`) **15.4 s, peak RSS 275 MB**, with
+  `temp_store = FILE` and the temp directory in the data directory. The scrub restores the
+  connection's pragmas after itself; the temp directory is one process-global (SQLite), so scrubs
+  in one process take a mutex (tests run in parallel).
+- **`PRAGMA temp_store_directory` is still supported** by the bundled SQLite 3.53.2 (it is
+  deprecated, and the pragma fails with "not a writable directory" if the path it is *restored* to
+  no longer exists - restore it best-effort only).
+- **Do not trust `state = 'verified'` instead of hashing.** It looked like a cheap way to stop
+  re-hashing parked uploads, but the drop-order crash state (row kept, attribution gone, stale
+  destination, part present) is exactly a `verified` row whose part no longer matches; trusting it
+  promotes garbage as verified bytes (`a_drop_removes_the_attribution_before_it_unlinks` catches
+  it). The quota check before the hash is the safe saving.
+- **The purge's file phase needs the upload lock for every target kind**, not only account purges:
+  a Message or Op purge unlinks a shared destination too, and a rename landing between the check
+  and the unlink loses the file the uploader just promoted. The guard is taken after the commit
+  (the rebuild is inside the transaction) and released before the scrub.
+- **`still_needed` is `blobs::destination_may_go` now** (one answer for the purge, a dropped
+  upload, the orphan repair and the cleanup sweep), and `forget_promotion` is the one step that
+  deletes a rename record while keeping its destination tracked. Two source-scan tests fail if a
+  module outside `blobs.rs` re-derives either question.
+- **A D1-built database must be discarded at this merge.** Its 33 entries and this line's 35 have
+  the same prefix by number only; `migrate` now records `last_migration` and refuses a name this
+  binary does not know (a D1 name is one of those). Nothing else detects it.
+- **`PRAGMA temp_store` is per connection, `temp_store_directory` is not**: a second connection
+  that scrubs while the first is still in its VACUUM sees the other's directory.
+- **The tombstone keeps structure, not content.** `TOMBSTONE_KEYS` is the one list; the aside
+  check reads a purged parent's visibility from the tombstone when its row is gone, or erasing an
+  aside would make its whole thread public.
+- **`PRAGMA optimize`/`ANALYZE` fill `sqlite_stat4`** with sampled index keys (a handle, an emoji
+  name) that `VACUUM INTO` copies: the purge clears the statistics tables in its transaction.
+
+## Identity lane D3: benches, a primary below `front`, and the pref's op id (2026-11-17)
+
+**Benches must run in `--release`, not in the `gate` profile.** IDENTITY §13's numbers (cold ≤ 10 ms,
+warm ≤ 2 ms, `may_speak` ≤ 0.2 ms) were taken in release. The `gate` profile is LTO-off with 16
+codegen units and is about twice as slow on the same shapes — the core bench
+(`identity::tests::resolve_500_members`) fails its own 2 ms warm line under `--profile gate` on this
+machine. `tests/identity_cost.rs` says so in its header; run it with
+`cargo test --release -p chorus-server --test identity_cost -- --ignored --nocapture`.
+
+**A primary cannot sit below the `front` layer.** `front::normalize` keeps at most one primary and
+only on the `front` level; a `co-conscious` primary is cleared. So "today's legacy `default_author`
+reads only `front`, the resolver's pool also holds a `co-conscious` primary" is not a difference
+today's data can produce. The real fourth difference between `default_author` and the resolver is a
+person account with something fronting: the resolver speaks as the person's own member (D-003
+"always the speaker"), `default_author` asks what is fronting first.
+
+**`pref` keeps no op id.** The projection's `lww_keyed` writes the winning value and its `hlc`, not
+the op id, so §3.6's equal-clock tie-break has nothing to compare on a `member_subsystem:` pref; the
+loader supplies the empty id (which loses to any id). Nothing competes with a pref today because
+there are no relation rows; when a link row and its pref are written in one batch, the row's op id
+is what the tie-break compares.
+
+**The gate's 150 ms search budget test fails while another checkout's workspace test runs.** It
+passes alone at 117–132 ms; four gate attempts tonight failed only on it (154–171 ms) with every
+other stage green. The common brief's rule applies: run it alone twice, gate once more, then report
+without looping.
+
+## Notification fan-out: the identity_cache gap against the ingest budget (2026-11-23, D3 r9, r10)
+
+SPEC §9 asks for 2 000 ops/s of ingestion, 0.5 ms per op, and `activity::on_op` runs inside the
+ingest call. Two release benches in `tests/perf.rs` (`--ignored`) measure it with every recipient
+notified (`notify_channel: all`), so the queue runs and inserts for each:
+
+- `deep_thread_chain_32_budgets`: a shared space, 9 recipients, none with a `chat_exclude:` pref, a
+  message in a 32-deep thread and a flat control. **Meets the budget** since D3 r10.
+- `fanout_identity_cache_gap`: a DM (1 recipient) and a shared space whose 9 recipients each have a
+  `chat_exclude:` pref, at depth 32 and flat. **Fails today and is kept strict on purpose**; do not
+  loosen it.
+
+What the cost is made of:
+
+- The sync rule (`visibility::op_recipients`) walks the chain once per op (`visibility::Chains`).
+- Each recipient's chat policy is worked out once per op (`identity_load::chat_policy_after`, D3
+  r10; before, `queue` resolved every notified recipient a second time and walked the chain again).
+  In a shared space, an account without a `chat_exclude:` row on this chain is answered from the
+  walk, one space read and one `pref` range read, with no load and no resolve. That answer is exactly the full resolve's
+  (`fanout_agreement::the_chat_policy_shortcut_equals_the_full_resolve`).
+- A DM recipient, or one with a `chat_exclude:` row on the message's chain, still pays one cold
+  load and resolve. Until the D3 merge's review finding 4 the trigger was account-wide and
+  sticky (one row on any channel of any space, even a cleared one, put the account on the slow
+  path in every shared space it is in) and paid whether or not the recipient was notified (`on_op`
+  worked out the policy for every account whose level is not `none`, before knowing whether it
+  rang). Now: (a) outside a DM, `on_op` works out a policy only for an account it would notify
+  (there the policy can only take an account out; `Kept::Members` needs a DM space), and (b)
+  only a row on one of the walk's hops counts (stage 4 reads no other key there). Both are exact:
+  `fanout_agreement::judging_only_notified_recipients_queues_the_same` and
+  `the_chat_policy_shortcut_equals_the_full_resolve` (with exclusions on and off a chain). What
+  is left: DMs, and notified recipients who excluded someone on this very chain. A larger DM
+  shortcut (review finding 4c: well-formed lists, no own members on the root's list, no exclusion
+  on the chain → open) was not done.
+- Its cost is **per recipient × that account's identity data**: `identity_load::load` reads all
+  of its prefs, members, groups and states and every chat of every space it is in. On the
+  benches' tiny accounts that is about 0.05–0.15 ms. On §13's world (500 members, 400 chats) the
+  repo's own measurement (`tests/identity_cost.rs`, release, this machine) is load 2.1–2.2 ms and
+  **cold load + resolve 3.7–3.8 ms**: a DM message costs about 3.8 ms/op (≈7.5× the 0.5 ms
+  budget), and 9 such recipients about 34 ms/op (≈70×). So the bench's DM case passing says
+  nothing about a real DM.
+- The fan-out's per-recipient statements (`pref`, names, the notification insert) are cached
+  (D3 r10); uncached, they cost more than the policies.
+
+Numbers (release, owner's PC under normal desktop load, ms per op, 3 runs each):
+
+| Code | shared d32 | shared flat | DM d32 | DM flat | exclusions d32 | exclusions flat |
+| --- | --- | --- | --- | --- | --- | --- |
+| r9 (`4f8e2b95`), realistic bench | 3.446 / 3.099 / 3.240 | 1.001 / 1.125 / 1.014 | 0.537 / 0.602 / 0.498 | 0.206 / 0.183 / 0.166 | 4.596 / 4.686 / 4.481 | 1.240 / 1.155 / 1.301 |
+| policy once, shortcut (`584094b1`) | 0.542 / 0.534 / 0.513 | 0.403 / 0.460 / 0.406 | 0.207 / 0.219 / 0.223 | 0.116 / 0.113 / 0.106 | 1.572 / 1.670 / 1.544 | 0.604 / 0.578 / 0.610 |
+| + cached statements (D3 r10 final) | 0.398 / 0.382 / 0.480 | 0.253 / 0.250 / 0.266 | 0.153 / 0.166 / 0.171 | 0.060 / 0.066 / 0.050 | 1.409 / 1.736 / 1.423 | 0.425 / 0.421 / 0.380 |
+
+(Round 9's own bench notified nobody, so its 1.43–1.77 ms/op skipped the queue entirely.) The
+shared case's margin is thin (0.48 in one run): anything added per recipient on that path needs a
+bench run.
+
+**The gap:** about 3.7–3.8 ms per recipient that pays a cold resolve on §13's world, times the
+number of such recipients of one message (the bench's 1.4–1.7 ms/op with exclusions at depth 32 is
+its tiny accounts). Who pays: DM recipients, and notified recipients with an exclusion on the
+message's own chain. Bench at the D3 merge (release, 3 runs, ms/op at depth 32), before → after
+finding 4: exclusions off the chain 1.54–1.77 → 0.39–0.42; exclusions on the chain with nobody
+notified 1.30–1.85 → 0.26–0.32; exclusions on the chain, everyone notified, 1.46–1.90 → 1.62–1.67
+(unchanged, the gap); DM 0.17–0.22 → 0.17–0.21 (tiny account). It closes with `identity_cache` (IDENTITY.md §3.3) or the
+ACCESS.md tables. Any deploy containing D3 waits on it until the measured worst case meets SPEC §9
+or the owner accepts the numbers (PROGRESS.md board).
+
+## What D3 leaves for ACCESS.md (2026-11-23, D3 r10)
+
+`docs/ACCESS.md` does not exist yet. The identity resolver branch (D3, `t3/identity-core-resolver`)
+deliberately left these for it; each has a PROGRESS.md row under track I (I-D3a to I-D3e).
+
+- **Refusal parity (I-D3a).** A write naming a message hidden from its author and one naming an
+  unknown id are refused differently: `forbidden` "you don't have the view permission in this
+  channel" against an `unknown_parent` hold, and a repeat `message.send` on a hidden id against a
+  fresh id. The prober must already hold the id (80 random bits; its sources are quotes and
+  forwards, which already showed the content) and learns one bit: the message exists and is hidden
+  from it. Equal answers need ACCESS.md's one "may see" function on the stored channel.
+- **The "erased" existence hint (I-D3b).** `perms::target_erased` (the creating op is in the log:
+  `message.send`, `message.forward`, `post.create`; purge keeps the kind) has no scope filter, so a
+  guest of any space naming a purged id from another space learns "erased" rather than "no such
+  message". Before the purge, `foreign_space` already answered "that message is in another space"
+  for the same id, so the purge leaks nothing new. A scope filter is not a one-liner: a vote's
+  scope is `account:` while the poll's send is in `space:`.
+- **Held dependents (I-D3c, not ACCESS.md's but before it).** Only ops the server answers with
+  `unknown_parent` wait for a parent across batches (SYNC.md "A dependent across batches"). A
+  reaction (`perms.rs`, "no such message"), a new thread ("the thread's message isn't here yet",
+  but a permanent `forbidden`) or a pin (`need(None, "pin")`, "no such channel") on the device's
+  own slow-mode-held message is refused for good. The owner skips the presence check, so a thread
+  on its own held parent is accepted, and a reply in it is then told "The message this thread
+  belongs to was deleted" (`read_only` on `MissingParentMessage`) although the parent arrives
+  later — a second answer to "was this erased" next to `target_erased` (D-443). Smallest fix: one
+  `perms::missing_target`, and `read_only` answering `unknown_parent` for a missing parent that is
+  not `target_erased`; the device side already handles it through `ParentState`.
+- **The fan-out cost (I-D3d).** See "Notification fan-out: the identity_cache gap" above. The
+  ACCESS.md tables are one of the two ways to close it (the other is `identity_cache`).
+- **Copies of chain visibility (I-D3e).** (a) SQL `ancestry::visible_channel_sql` — batched digest
+  pages, REST reads and the notification delivery recheck; (b) Rust `ancestry::chain_admits` — sync
+  per op and fan-out, which share `visibility::op_recipients`; (c) `visibility::channel_accessible`
+  / `message_accessible` — related-write checks; (d) `search_view::CurrentView::channel_visible`;
+  (e) since the D3 merge, `search_view::CurrentView::kept_chat_visible` — integration's D-098
+  kept-chat check for REST reads (`messages`, `receipts`). Integration wrote (e) as a loop of its
+  own capped at 8 levels, which hid threads 8 to 32 deep from REST reads; the merge rewrote it over
+  one `ancestry::walk` (root's list only, malformed list on any hop closed, a missing parent
+  closed), sharing `kept_chat_rule` with (d).
+  `tests/fanout_agreement.rs` pins (a) against (b), whole and windowed. ACCESS.md slice 1 merges
+  them into one.
 
 ## D7: offsite backups and the S3 stand-in (2026-11-17)
 

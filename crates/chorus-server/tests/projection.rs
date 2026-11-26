@@ -1025,6 +1025,630 @@ fn a_role_change_survives_a_rebuild() {
     assert_eq!(state(&c), (true, "read_only".into(), true), "the rebuild kept the member, the role and the access");
 }
 
+/// The live projector's write path for one op with a clock of our choosing (an offline device's
+/// old write arriving late is the shape that used to depend on arrival order).
+#[allow(clippy::too_many_arguments)]
+fn accept_at(
+    c: &Connection,
+    account: &str,
+    id: &str,
+    kind: &str,
+    scope: &str,
+    entity: Option<&str>,
+    payload: Value,
+    hlc: Hlc,
+    at: i64,
+) -> Op {
+    let o = Op {
+        id: id.into(),
+        kind: kind.into(),
+        v: 1,
+        scope: scope.into(),
+        entity_id: entity.map(str::to_string),
+        hlc,
+        device_at: at,
+        tz_offset_min: 0,
+        mono: None,
+        boot_id: None,
+        time_source: TimeSource::Auto,
+        seen_seq: 0,
+        member_id: None,
+        payload,
+        seq: None,
+        account_id: None,
+        device_id: None,
+        occurred_at: None,
+        received_at: None,
+    };
+    let s = ingest::Session {
+        account_id: account.into(),
+        device_id: "phone".into(),
+        sample: ClockSample { server_time: at, mono: None, boot_id: None, offset_ms: 0 },
+    };
+    let (ack, new) = ingest::accept(c, &s, o, at, false).unwrap();
+    assert!(ack.error.is_none(), "{kind}: {:?}", ack.error);
+    new.expect("accepted").op
+}
+
+/// The live row and the winner pair it keeps for the three special fields.
+fn live_winner(
+    c: &Connection,
+    kind: &str,
+    space: &str,
+    friend: &str,
+    pm: &str,
+    post: &str,
+) -> (Value, Option<String>, Option<String>) {
+    let read = |r: &rusqlite::Row| -> rusqlite::Result<(String, Option<String>, Option<String>)> {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+    };
+    let (value, hlc, id) = match kind {
+        "space.set_roles" => {
+            c.query_row("SELECT roles, roles_hlc, roles_op FROM space WHERE id = ?1", [space], read).unwrap()
+        }
+        "space.set_role" => c
+            .query_row(
+                "SELECT role, role_hlc, role_op FROM space_member WHERE space_id = ?1 AND account_id = ?2",
+                [space, friend],
+                read,
+            )
+            .unwrap(),
+        _ => c
+            .query_row(
+                "SELECT sort_key, sort_hlc, sort_op FROM highlight WHERE profile_member_id = ?1 AND post_id = ?2",
+                [pm, post],
+                read,
+            )
+            .unwrap(),
+    };
+    (
+        match kind {
+            // `roles` is stored as JSON; the other two are plain strings.
+            "space.set_roles" => serde_json::from_str::<Value>(&value).unwrap(),
+            _ => Value::String(value),
+        },
+        hlc,
+        id,
+    )
+}
+
+/// The same field as the core fold (`chorus_core::model`) writes it; this is what a rebuild and
+/// every client's refold compute.
+fn folded(p: &model::Projection, kind: &str, space: &str, friend: &str, pm: &str, post: &str) -> Value {
+    match kind {
+        "space.set_roles" => p.row("space", space).unwrap().fields["roles"].clone(),
+        "space.set_role" => p.row("space_member", &format!("{space}|{friend}")).unwrap().fields["role"].clone(),
+        _ => p.row("highlight_order", &format!("{pm}|{post}")).unwrap().fields["sort_key"].clone(),
+    }
+}
+
+fn equal_clock_case(kind: &str, flip: bool, low_first: bool) {
+    let (mut c, account, acct_scope, space_scope) = setup();
+    let space = space_scope.strip_prefix("space:").unwrap().to_string();
+    let friend = new_id(1, [210; 10]);
+    let pm = new_id(1, [211; 10]);
+    let post = new_id(1, [212; 10]);
+    c.execute("INSERT INTO account(id, kind, created_at) VALUES (?1, 'person', 0)", [&friend]).unwrap();
+    let hlc = Hlc::new((T + 9_000) as u64, 3, 2);
+    let ids = [new_id(T as u64 + 1, [1; 10]), new_id(T as u64 + 2, [2; 10])];
+    let (low, high) = if ids[0] < ids[1] { (ids[0].clone(), ids[1].clone()) } else { (ids[1].clone(), ids[0].clone()) };
+    // The two competing writes, with payloads "a" and "b"; `flip` decides which id carries which,
+    // so both id orders are covered, and `low_first` covers both arrival orders.
+    let (a, b) = match kind {
+        "space.set_roles" => (
+            json!({"roles": [{"id": "alpha", "name": "Alpha", "perms": ["view"]}]}),
+            json!({"roles": [{"id": "beta", "name": "Beta", "perms": ["view", "manage"]}]}),
+        ),
+        "space.set_role" => {
+            (json!({"account_id": friend, "role": "read_only"}), json!({"account_id": friend, "role": "admin"}))
+        }
+        _ => (
+            json!({"profile_member_id": pm, "post_id": post, "sort_key": "b"}),
+            json!({"profile_member_id": pm, "post_id": post, "sort_key": "a"}),
+        ),
+    };
+    let (low_payload, high_payload) = if flip { (b, a) } else { (a, b) };
+    let (scope, entity) = if kind == "highlight.reorder" {
+        (acct_scope.as_str(), Some(post.as_str()))
+    } else {
+        (space_scope.as_str(), Some(space.as_str()))
+    };
+    // What a rebuild folds: the key's whole history, prerequisite ops included.
+    let mut seen: Vec<Op> = Vec::new();
+    match kind {
+        "space.set_roles" => {
+            seen.push(
+                ingest::server_op(
+                    &c,
+                    &account,
+                    "space.create",
+                    &space_scope,
+                    Some(&space),
+                    json!({"kind": "shared", "name": "Book club"}),
+                    T,
+                )
+                .unwrap()
+                .op,
+            );
+        }
+        "space.set_role" => {
+            seen.push(
+                ingest::server_op(
+                    &c,
+                    &account,
+                    "space.create",
+                    &space_scope,
+                    Some(&space),
+                    json!({"kind": "shared", "name": "Book club"}),
+                    T,
+                )
+                .unwrap()
+                .op,
+            );
+            for (i, member) in [&account, &friend].into_iter().enumerate() {
+                seen.push(
+                    ingest::server_op(
+                        &c,
+                        &account,
+                        "space.join",
+                        &space_scope,
+                        Some(&space),
+                        json!({"account_id": member}),
+                        T + 1 + i as i64,
+                    )
+                    .unwrap()
+                    .op,
+                );
+            }
+        }
+        _ => {
+            seen.push(
+                ingest::server_op(
+                    &c,
+                    &account,
+                    "highlight.add",
+                    &acct_scope,
+                    Some(&post),
+                    json!({"profile_member_id": pm, "post_id": post}),
+                    T,
+                )
+                .unwrap()
+                .op,
+            );
+        }
+    }
+    let mut writes = vec![(low.clone(), low_payload), (high.clone(), high_payload)];
+    if !low_first {
+        writes.reverse();
+    }
+    for (id, payload) in writes {
+        seen.push(accept_at(&c, &account, &id, kind, scope, entity, payload, hlc, T + 2_000));
+    }
+
+    // The fold keeps the greatest clock and, on a tie, the smallest op id (whatever arrived first).
+    let fold = model::project(seen.iter());
+    let want = folded(&fold, kind, &space, &friend, &pm, &post);
+    let (live, stored_hlc, stored_op) = live_winner(&c, kind, &space, &friend, &pm, &post);
+    let case = format!("{kind}: flip={flip}, low_first={low_first}");
+    assert_eq!(live, want, "{case}: the live write must be the one the fold keeps");
+    assert_eq!(stored_hlc.as_deref(), Some(hlc.to_string().as_str()), "{case}: the winner's clock is stored");
+    assert_eq!(stored_op.as_deref(), Some(low.as_str()), "{case}: the smallest op id won the equal clock");
+
+    project::rebuild(&mut c).unwrap();
+    let (rebuilt, rebuilt_hlc, rebuilt_op) = live_winner(&c, kind, &space, &friend, &pm, &post);
+    assert_eq!(rebuilt, want, "{case}: a rebuild agrees with the fold");
+    assert_eq!(
+        (rebuilt_hlc.as_deref(), rebuilt_op.as_deref()),
+        (Some(hlc.to_string().as_str()), Some(low.as_str())),
+        "{case}: a rebuild keeps the winner's pair"
+    );
+}
+
+/// Hydrogen's second finding in the 76f5518a review: a `space.set_role` that arrives BEFORE the
+/// `space.join` it applies to updated no row (the member row did not exist yet), so the role was
+/// lost until some later op rewrote it; a `highlight.reorder` before its `highlight.add` had the
+/// same hole. The core fold keeps both fields whichever arrives first. The projector writes either
+/// through `INSERT .. ON CONFLICT` as an invisible placeholder (`is_present` 0, no
+/// `scope_access`), which the later add fills in, so both orders give one row, the same in each,
+/// and a rebuild agrees.
+#[test]
+fn a_role_and_a_reorder_before_their_add_give_the_same_row_in_both_orders() {
+    for kind in ["space.set_role", "highlight.reorder"] {
+        let write_first = out_of_order_add(kind, true);
+        let add_first = out_of_order_add(kind, false);
+        assert_eq!(write_first, add_first, "{kind}: the arrival order changed the row");
+    }
+}
+
+/// One database holding the add and the write in the given order; returns the row (with its clocks
+/// and presence) after checking it against the core fold and a rebuild.
+fn out_of_order_add(kind: &str, write_first: bool) -> String {
+    let (mut c, account, acct_scope, space_scope) = setup();
+    let space = space_scope.strip_prefix("space:").unwrap().to_string();
+    let friend = new_id(1, [220; 10]);
+    let pm = new_id(1, [221; 10]);
+    let post = new_id(1, [222; 10]);
+    c.execute("INSERT INTO account(id, kind, created_at) VALUES (?1, 'person', 0)", [&friend]).unwrap();
+    let mut ops = vec![
+        ingest::server_op(
+            &c,
+            &account,
+            "space.create",
+            &space_scope,
+            Some(&space),
+            json!({"kind": "shared", "name": "Book club"}),
+            T,
+        )
+        .unwrap()
+        .op,
+    ];
+    // One id and one clock for the add, one for the write: the same in both orders and both runs.
+    let (add_id, write_id) = (new_id(T as u64 + 91, [3; 10]), new_id(T as u64 + 92, [4; 10]));
+    let (add_hlc, write_hlc) = (Hlc::new((T + 100) as u64, 0, 1), Hlc::new((T + 200) as u64, 0, 1));
+    let (add_kind, add_entity, add_payload) = if kind == "space.set_role" {
+        ("space.join", space.clone(), json!({"account_id": friend}))
+    } else {
+        ("highlight.add", post.clone(), json!({"profile_member_id": pm, "post_id": post}))
+    };
+    let (write_kind, write_entity, write_payload) = if kind == "space.set_role" {
+        ("space.set_role", space.clone(), json!({"account_id": friend, "role": "read_only"}))
+    } else {
+        ("highlight.reorder", post.clone(), json!({"profile_member_id": pm, "post_id": post, "sort_key": "a"}))
+    };
+    let scope = if kind == "highlight.reorder" { acct_scope.as_str() } else { space_scope.as_str() };
+    let order: [(&str, &str, &str, &serde_json::Value, Hlc, i64); 2] = if write_first {
+        [
+            (&write_id, write_kind, &write_entity, &write_payload, write_hlc, T + 1),
+            (&add_id, add_kind, &add_entity, &add_payload, add_hlc, T + 2),
+        ]
+    } else {
+        [
+            (&add_id, add_kind, &add_entity, &add_payload, add_hlc, T + 1),
+            (&write_id, write_kind, &write_entity, &write_payload, write_hlc, T + 2),
+        ]
+    };
+    for (id, k, entity, payload, hlc, at) in order {
+        ops.push(accept_at(&c, &account, id, k, scope, Some(entity), payload.clone(), hlc, at));
+    }
+    let row = |c: &Connection| -> String {
+        if kind == "space.set_role" {
+            // Everything the core fold owns. `joined_at` is deliberately not in it: D-133 makes it
+            // the server clock at which the current stretch began, so it is a receipt time and
+            // moves with arrival order by definition.
+            c.query_row(
+                "SELECT role || '|' || coalesce(role_hlc,'') || '|' || coalesce(role_op,'') || '|' ||
+                        coalesce(joined_hlc,'') || '|' || coalesce(left_hlc,'') || '|' || is_present
+                   FROM space_member WHERE space_id = ?1 AND account_id = ?2",
+                [&space, &friend],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap()
+        } else {
+            c.query_row(
+                "SELECT coalesce(sort_key,'') || '|' || coalesce(sort_hlc,'') || '|' || coalesce(sort_op,'') || '|' ||
+                        coalesce(added_hlc,'') || '|' || coalesce(removed_hlc,'') || '|' || is_present || '|' ||
+                        coalesce(added_by_member,'')
+                   FROM highlight WHERE profile_member_id = ?1 AND post_id = ?2",
+                [&pm, &post],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap()
+        }
+    };
+    let live = row(&c);
+    // The fold keeps the field whichever arrived first, and the row must carry what it keeps.
+    let fold = model::project(ops.iter());
+    let want = if kind == "space.set_role" {
+        fold.row("space_member", &format!("{space}|{friend}")).unwrap().fields["role"].clone()
+    } else {
+        fold.row("highlight_order", &format!("{pm}|{post}")).unwrap().fields["sort_key"].clone()
+    };
+    let kept = if kind == "space.set_role" { "read_only" } else { "a" };
+    assert_eq!(want, Value::String(kept.into()), "{kind}: the fold keeps the field");
+    let case = format!("{kind}: write_first={write_first}");
+    assert!(live.starts_with(&format!("{kept}|")), "{case}: the field is on the row ({live})");
+    if kind == "space.set_role" {
+        let present: bool = c
+            .query_row(
+                "SELECT is_present FROM space_member WHERE space_id = ?1 AND account_id = ?2",
+                [&space, &friend],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(present, "{case}: the join is present");
+        let joined_at: Option<i64> = c
+            .query_row(
+                "SELECT joined_at FROM space_member WHERE space_id = ?1 AND account_id = ?2",
+                [&space, &friend],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(joined_at.is_some(), "{case}: the join records when this stretch began");
+        assert!(ingest::can_access(&c, &friend, &space_scope).unwrap(), "{case}: the join granted access");
+    }
+    project::rebuild(&mut c).unwrap();
+    assert_eq!(row(&c), live, "{case}: a rebuild gives the same row");
+    live
+}
+
+/// Hydrogen's third finding in the 76f5518a review: an account override that arrives BEFORE its
+/// channel granted nothing (`refresh_guest` joins `channel_permission` to `channel`), and nothing
+/// asked again when the channel was created - so a guest never got the space, and never a stream
+/// of it. The create now refreshes the channel's account targets.
+#[test]
+fn a_guest_override_before_its_channel_grants_the_scope_when_the_channel_arrives() {
+    let (c, owner, _, space_scope) = setup();
+    let space = space_scope.strip_prefix("space:").unwrap().to_string();
+    let guest = new_id(1, [230; 10]);
+    let chat = new_id(1, [231; 10]);
+    c.execute("INSERT INTO account(id, kind, created_at) VALUES (?1, 'person', 0)", [&guest]).unwrap();
+    ingest::server_op(
+        &c,
+        &owner,
+        "space.create",
+        &space_scope,
+        Some(&space),
+        json!({"kind": "shared", "name": "Club"}),
+        T,
+    )
+    .unwrap();
+    accept_at(
+        &c,
+        &owner,
+        &new_id(T as u64 + 1, [5; 10]),
+        "channel.set_permission",
+        &space_scope,
+        Some(&chat),
+        json!({"target_type": "account", "target_id": guest, "allow": ["view"], "deny": []}),
+        Hlc::new((T + 1) as u64, 0, 1),
+        T + 1,
+    );
+    let granted = |c: &Connection| -> bool {
+        c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM scope_access WHERE account_id = ?1 AND scope = ?2)",
+            [&guest, &space_scope],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert!(!granted(&c), "nothing is granted while the channel is unknown");
+    accept_at(
+        &c,
+        &owner,
+        &chat,
+        "channel.create",
+        &space_scope,
+        Some(&chat),
+        json!({"space_id": space, "kind": "text", "name": "shared"}),
+        Hlc::new((T + 2) as u64, 0, 1),
+        T + 2,
+    );
+    assert!(granted(&c), "the created channel grants the override that named it");
+    assert!(ingest::can_access(&c, &guest, &space_scope).unwrap(), "and the guest can reach the space");
+}
+
+/// Hydrogen's follow-up on the early override: `special_denied` refuses an override on a special
+/// channel, but a `channel.set_permission` that arrives before the channel exists cannot see what
+/// it will be. The create now asks `refresh_guest` again, and that check counts only normal, live
+/// text channels — so an override that named a future Notes (or thread) channel grants nothing.
+#[test]
+fn an_early_override_does_not_share_a_special_or_thread_channel() {
+    let (c, owner, _, _) = setup();
+    // A special channel only exists in a system's own internal space, and only its owner may make
+    // one (`perms::special_denied`).
+    let mine = new_id(1, [15; 10]);
+    let mine_scope = format!("space:{mine}");
+    // Space access before the create, as the API and enrolment do theirs.
+    ingest::grant(&c, &owner, &mine_scope).unwrap();
+    ingest::server_op(
+        &c,
+        &owner,
+        "space.create",
+        &mine_scope,
+        Some(&mine),
+        json!({"kind": "internal", "name": "Mine"}),
+        T,
+    )
+    .unwrap();
+    let guest = new_id(1, [234; 10]);
+    c.execute("INSERT INTO account(id, kind, created_at) VALUES (?1, 'person', 0)", [&guest]).unwrap();
+    let granted = |c: &Connection, at: &str| -> bool {
+        c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM scope_access WHERE account_id = ?1 AND scope = ?2)",
+            [&guest, at],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    // The Notes channel: the override arrives first, on an id nobody has seen yet.
+    let notes = new_id(1, [235; 10]);
+    accept_at(
+        &c,
+        &owner,
+        &new_id(T as u64 + 20, [7; 10]),
+        "channel.set_permission",
+        &mine_scope,
+        Some(&notes),
+        json!({"target_type": "account", "target_id": guest, "allow": ["view"], "deny": []}),
+        Hlc::new((T + 20) as u64, 0, 1),
+        T + 20,
+    );
+    accept_at(
+        &c,
+        &owner,
+        &notes,
+        "channel.create",
+        &mine_scope,
+        Some(&notes),
+        json!({"space_id": mine, "kind": "text", "name": "notes", "special": "notes"}),
+        Hlc::new((T + 21) as u64, 0, 1),
+        T + 21,
+    );
+    assert!(!granted(&c, &mine_scope), "an early override must not share a special channel");
+    // A thread channel: the same shape, the same answer (a thread's visibility is its parent's).
+    // Its parent message must exist (`write_denied` refuses a thread whose message is not here yet),
+    // so this case gets its own internal space with a normal channel and one message, and no
+    // override on that channel.
+    let room = new_id(1, [16; 10]);
+    let room_scope = format!("space:{room}");
+    ingest::grant(&c, &owner, &room_scope).unwrap();
+    let base = new_id(1, [238; 10]);
+    ingest::server_op(
+        &c,
+        &owner,
+        "space.create",
+        &room_scope,
+        Some(&room),
+        json!({"kind": "internal", "name": "Room"}),
+        T,
+    )
+    .unwrap();
+    accept_at(
+        &c,
+        &owner,
+        &base,
+        "channel.create",
+        &room_scope,
+        Some(&base),
+        json!({"space_id": room, "kind": "text", "name": "base"}),
+        Hlc::new((T + 30) as u64, 0, 1),
+        T + 30,
+    );
+    let parent = new_id(1, [239; 10]);
+    accept_at(
+        &c,
+        &owner,
+        &parent,
+        "message.send",
+        &room_scope,
+        Some(&parent),
+        json!({"channel_id": base, "text": "parent", "entities": []}),
+        Hlc::new((T + 31) as u64, 0, 1),
+        T + 31,
+    );
+    let thread = new_id(1, [240; 10]);
+    accept_at(
+        &c,
+        &owner,
+        &new_id(T as u64 + 32, [10; 10]),
+        "channel.set_permission",
+        &room_scope,
+        Some(&thread),
+        json!({"target_type": "account", "target_id": guest, "allow": ["view"], "deny": []}),
+        Hlc::new((T + 32) as u64, 0, 1),
+        T + 32,
+    );
+    accept_at(
+        &c,
+        &owner,
+        &thread,
+        "channel.create",
+        &room_scope,
+        Some(&thread),
+        json!({"space_id": room, "kind": "thread", "parent_message_id": parent, "name": "thread"}),
+        Hlc::new((T + 33) as u64, 0, 1),
+        T + 33,
+    );
+    assert!(!granted(&c, &room_scope), "nor a thread channel");
+    // And a normal one still does, in the same space and for the same account.
+    let chat = new_id(1, [237; 10]);
+    accept_at(
+        &c,
+        &owner,
+        &new_id(T as u64 + 24, [9; 10]),
+        "channel.set_permission",
+        &mine_scope,
+        Some(&chat),
+        json!({"target_type": "account", "target_id": guest, "allow": ["view"], "deny": []}),
+        Hlc::new((T + 24) as u64, 0, 1),
+        T + 24,
+    );
+    accept_at(
+        &c,
+        &owner,
+        &chat,
+        "channel.create",
+        &mine_scope,
+        Some(&chat),
+        json!({"space_id": mine, "kind": "text", "name": "shared"}),
+        Hlc::new((T + 25) as u64, 0, 1),
+        T + 25,
+    );
+    assert!(granted(&c, &mine_scope), "a normal channel still grants the guest the space");
+}
+
+/// Astra's finding (HIGH): two writes with the SAME clock were decided by arrival order while the
+/// core fold - and so a rename's refold or a rebuild - keeps the smaller op id. A role change is a
+/// visibility input, so the wrong winner can widen access; the highlight one is the same rule.
+#[test]
+fn an_equal_clock_write_keeps_the_smallest_op_id_whatever_the_arrival_order() {
+    for kind in ["space.set_roles", "space.set_role", "highlight.reorder"] {
+        for flip in [false, true] {
+            for low_first in [false, true] {
+                equal_clock_case(kind, flip, low_first);
+            }
+        }
+    }
+}
+
+/// Migration 0028's backfill (provisional number): a database projected by the arrival-order rule
+/// keeps the first arrival's `roles` with no winner recorded. Applying the migration again after
+/// an upgrade takes the winner from the log - the fold's (greatest HLC, smallest id) - and stores
+/// the pair beside it, so the first write after the upgrade is judged against the right winner.
+#[test]
+fn the_migration_backfill_restores_the_fold_winner_from_the_log() {
+    let (mut c, account, _, space_scope) = setup();
+    let space = space_scope.strip_prefix("space:").unwrap().to_string();
+    let hlc = Hlc::new((T + 12_000) as u64, 5, 1);
+    let ids = [new_id(T as u64 + 3, [5; 10]), new_id(T as u64 + 4, [6; 10])];
+    let (low, high) = if ids[0] < ids[1] { (ids[0].clone(), ids[1].clone()) } else { (ids[1].clone(), ids[0].clone()) };
+    let grant = json!({"roles": [{"id": "alpha", "name": "Alpha", "perms": ["view"]}]});
+    let deny = json!({"roles": [{"id": "beta", "name": "Beta", "perms": ["view", "manage"]}]});
+    ingest::server_op(
+        &c,
+        &account,
+        "space.create",
+        &space_scope,
+        Some(&space),
+        json!({"kind": "shared", "name": "Book club"}),
+        T,
+    )
+    .unwrap();
+    // The larger id arrives first. The old projector kept it (the smaller id's write was rejected
+    // as "an earlier op already has this clock"), while the fold keeps the smaller id.
+    accept_at(&c, &account, &high, "space.set_roles", &space_scope, Some(&space), deny.clone(), hlc, T + 1_000);
+    accept_at(&c, &account, &low, "space.set_roles", &space_scope, Some(&space), grant.clone(), hlc, T + 1_001);
+    // What that projector left behind: the first arrival's value and no winner pair.
+    c.execute(
+        "UPDATE space SET roles = ?2, roles_hlc = NULL, roles_op = NULL WHERE id = ?1",
+        rusqlite::params![space, deny.to_string()],
+    )
+    .unwrap();
+    // A database at schema 27 has none of these columns; re-running 0028 is the upgrade path.
+    c.execute_batch(
+        "ALTER TABLE space DROP COLUMN roles_hlc; ALTER TABLE space DROP COLUMN roles_op;
+         ALTER TABLE space_member DROP COLUMN role_hlc; ALTER TABLE space_member DROP COLUMN role_op;
+         ALTER TABLE highlight DROP COLUMN sort_hlc; ALTER TABLE highlight DROP COLUMN sort_op;",
+    )
+    .unwrap();
+    db::set_meta(&c, "schema_version", "27").unwrap();
+    // its record must be the entry at 27 (round 3 finding 8 refuses a version with a later name)
+    db::set_meta(&c, "last_migration", db::MIGRATIONS[26].0).unwrap();
+    db::migrate(&mut c).unwrap();
+
+    let (roles, stored_hlc, stored_op) = live_winner(&c, "space.set_roles", &space, "", "", "");
+    assert_eq!(roles, grant["roles"], "the backfill wrote the fold's winner");
+    assert_eq!((stored_hlc.as_deref(), stored_op.as_deref()), (Some(hlc.to_string().as_str()), Some(low.as_str())));
+    // And the live projector now compares against that pair: at the same clock, a larger id
+    // (arriving later, as the old rule would have let it) cannot take the roles back.
+    let late = new_id(T as u64 + 9, [9; 10]);
+    assert!(late > high, "the newest id is the largest");
+    accept_at(&c, &account, &late, "space.set_roles", &space_scope, Some(&space), deny.clone(), hlc, T + 1_002);
+    let (roles, stored_hlc, stored_op) = live_winner(&c, "space.set_roles", &space, "", "", "");
+    assert_eq!(roles, grant["roles"], "the larger id still loses after the backfill");
+    assert_eq!((stored_hlc.as_deref(), stored_op.as_deref()), (Some(hlc.to_string().as_str()), Some(low.as_str())));
+}
+
 #[test]
 fn channel_images_are_independent_lww_fields_and_survive_rebuild() {
     let (mut c, account, _, scope) = setup();

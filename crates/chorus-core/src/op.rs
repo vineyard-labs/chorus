@@ -74,6 +74,79 @@ impl Op {
     }
 }
 
+fn nonempty_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+/// Which message an op acts on, matching its projector (D3 r7 Group A, D3 r8 Opus 7 / Hydrogen 7.1).
+///
+/// Validation, permission checks, foreign-space checks, related-write aside checks, and sync
+/// visibility all call this so they can never disagree about which message an op touches:
+/// - Entity-keyed message ops (`message.*`, `handover.ack`, `checklist.set`): `op.entity()`
+///   unconditionally, matching the projector (`model.rs`) without falling back to `payload.message_id`.
+/// - Reactions (`reaction.add`, `reaction.remove`): `payload.target_id` (the reaction set's key),
+///   unless `target_type == "post"`, falling back to `payload.message_id` then non-empty `entity`.
+/// - Read marks (`read.mark`, `read.set`): `payload.message_id` only, matching `model::read_mark_of`.
+/// - Polls (`poll.vote`, `poll.nudge`): non-empty `entity` (may name a message or a post).
+pub fn message_subject(op: &Op) -> Option<&str> {
+    let k = op.kind.as_str();
+    if k.starts_with("message.") || k.starts_with("handover.") || k.starts_with("checklist.") {
+        op.entity()
+    } else if k.starts_with("reaction.") {
+        if nonempty_str(&op.payload, "target_type") == Some("post") {
+            None
+        } else {
+            nonempty_str(&op.payload, "target_id")
+                .or_else(|| nonempty_str(&op.payload, "message_id"))
+                .or_else(|| op.entity().filter(|s| !s.is_empty()))
+        }
+    } else if k.starts_with("read.") {
+        nonempty_str(&op.payload, "message_id")
+    } else if matches!(k, "poll.vote" | "poll.nudge") {
+        op.entity().filter(|s| !s.is_empty())
+    } else {
+        None
+    }
+}
+
+/// Reason a non-preserved write's payload subject conflicts with its projected entity, if any
+/// (D3 r7 Group A). Refused by `validate_new` and for non-preserved restore-window writes so no
+/// new op can name one message in `entity_id` and another in `payload.message_id` / `target_id`
+/// / `post_id`.
+pub fn subject_mismatch(op: &Op) -> Option<&'static str> {
+    let differs = |key: &str| op.payload.get(key).is_some_and(|v| !v.is_null() && v.as_str() != op.entity());
+    match op.kind.as_str() {
+        "message.send" | "message.forward" | "message.edit" | "message.delete" | "message.restore" | "message.pin"
+        | "message.unpin" | "message.poll_close" | "message.poll_tally" | "handover.ack" | "checklist.set" => {
+            if differs("message_id") {
+                Some("message_id must be the op's entity, the message it changes")
+            } else if differs("target_id") {
+                Some("target_id must be the op's entity, the message it changes")
+            } else {
+                None
+            }
+        }
+        "post.create"
+        | "post.edit"
+        | "post.delete"
+        | "post.restore"
+        | "post.set_visibility"
+        | "post.poll_close"
+        | "post.poll_tally" => {
+            if differs("post_id") {
+                Some("post_id must be the op's entity, the post it changes")
+            } else if differs("message_id") {
+                Some("message_id must be the op's entity, the post it changes")
+            } else if differs("target_id") {
+                Some("target_id must be the op's entity, the post it changes")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Scope {
     Server,
@@ -436,9 +509,20 @@ pub enum Known {
     Opaque,
 }
 
-/// A payload the server admin erased (`{"purged": true}` and nothing else; DATA_MODEL.md §2).
+/// The structural payload fields a purged op's tombstone KEEPS (D-457, D-463): where the content
+/// was and who could see it, never what it said. A projection rebuild keeps the channel and thread
+/// structure that depends on them, and the aside check can still evaluate an erased ancestor. One
+/// list, shared with the server's data registry (`data_locations::TOMBSTONE_KEYS`), so core and
+/// server agree on what a tombstone is (D-443).
+pub const TOMBSTONE_KEYS: &[&str] =
+    &["channel_id", "reply_to", "visibility", "thread_id", "parent_message_id", "space_id"];
+
+/// A payload the server admin erased (DATA_MODEL.md §2): any JSON object carrying the marker is a
+/// tombstone, whatever structural fields [`TOMBSTONE_KEYS`] it also keeps. This is the one core-side
+/// answer, and the server's `data_locations::is_purged_sql` asks the same question in SQL (D-443);
+/// an exact payload comparison would stop recognising a tombstone once the structure came back.
 pub fn is_purged(payload: &serde_json::Value) -> bool {
-    payload.as_object().is_some_and(|m| m.len() == 1 && m.get("purged") == Some(&serde_json::Value::Bool(true)))
+    payload.as_object().is_some_and(|m| m.get("purged") == Some(&serde_json::Value::Bool(true)))
 }
 
 /// Structural validation every op passes before permission checks.
@@ -513,6 +597,13 @@ pub fn validate(op: &Op) -> Result<Known, OpError> {
 /// received now: clients run it when creating an op, the server at ingest. Projection runs only
 /// [`validate`], so an op stored before a rule existed keeps projecting as it always did.
 pub fn validate_new(op: &Op) -> Result<Known, OpError> {
+    // Only the server admin's purge writes a tombstone (D-053, [`TOMBSTONE_KEYS`]). A device that could
+    // push one would keep any structural fields it liked (a channel, a thread parent) while dropping
+    // the content and the value rules - a forged "erased" op nobody may ever read. Replay, restore
+    // and import never come through here: they run [`validate`], which still accepts one.
+    if is_purged(&op.payload) {
+        return Err(OpError::BadPayload("a purge tombstone is written by the server, not sent by a device".into()));
+    }
     let known = validate(op)?;
     if matches!(known, Known::Yes(_)) {
         payload_shape(op)?;
@@ -564,6 +655,9 @@ fn payload_shape(op: &Op) -> Result<(), OpError> {
             }
         }
     }
+    if let Some(why) = subject_mismatch(op) {
+        return bad(why);
+    }
     match op.kind.as_str() {
         "front.review_resolve" => {
             nonempty("review_id")?;
@@ -577,6 +671,12 @@ fn payload_shape(op: &Op) -> Result<(), OpError> {
             typed("text", Value::is_string, "text")?;
             typed("entities", Value::is_array, "a list")?;
             typed("tags", strings, "a list of tags")?;
+            if let Some(a) = p.get("authors")
+                && !a.is_null()
+                && !a.as_array().is_some_and(|xs| xs.iter().all(|x| x.as_str().is_some_and(|s| !s.is_empty())))
+            {
+                return bad("authors must be a list of non-empty member ids");
+            }
             ranges(p)?;
             // headings: posts and journal entries only, one whole line, level 1 or 2 (D-134)
             let text = p.get("text").and_then(Value::as_str);
@@ -744,14 +844,39 @@ fn payload_shape(op: &Op) -> Result<(), OpError> {
         }
         // a member's state (D-138): its shape, so a malformed audience never reaches a friend
         "pref.set" => {
-            if let Some(key) = p.get("key").and_then(Value::as_str)
-                && key.starts_with(crate::member_state::KEY_PREFIX)
-            {
-                if crate::member_state::member_of(key).is_none() {
-                    return bad("member_status needs a member id");
-                }
-                if let Some(why) = crate::member_state::shape_problem(p.get("value").unwrap_or(&Value::Null)) {
-                    return bad(why);
+            if let Some(key) = p.get("key").and_then(Value::as_str) {
+                if key == "identity.fronting_layers" {
+                    // D-260/§3.2: null or absent is the default; otherwise a list of 1–16 unique
+                    // layer ids. An empty list is refused: a setting naming no layer would
+                    // silently empty the fronting count, the chat-alert pool and `access`.
+                    let value = p.get("value").unwrap_or(&Value::Null);
+                    if !value.is_null() {
+                        let Some(items) = value.as_array() else {
+                            return bad("identity.fronting_layers must be a list of layer ids or null");
+                        };
+                        if items.is_empty() {
+                            return bad("identity.fronting_layers cannot be empty");
+                        }
+                        if items.len() > 16 {
+                            return bad("identity.fronting_layers takes at most 16 layer ids");
+                        }
+                        let mut seen = std::collections::BTreeSet::new();
+                        for item in items {
+                            let Some(id) = item.as_str().filter(|id| !id.is_empty()) else {
+                                return bad("every identity.fronting_layers entry must be a layer id");
+                            };
+                            if !seen.insert(id) {
+                                return bad("identity.fronting_layers names a layer twice");
+                            }
+                        }
+                    }
+                } else if key.starts_with(crate::member_state::KEY_PREFIX) {
+                    if crate::member_state::member_of(key).is_none() {
+                        return bad("member_status needs a member id");
+                    }
+                    if let Some(why) = crate::member_state::shape_problem(p.get("value").unwrap_or(&Value::Null)) {
+                        return bad(why);
+                    }
                 }
             }
         }
@@ -887,8 +1012,12 @@ fn ranges(p: &Value) -> Result<(), OpError> {
         None | Some(Value::Null) => {}
         Some(Value::Array(segs)) => {
             for g in segs {
-                if !g.get("authors").and_then(Value::as_array).is_some_and(|a| a.iter().all(Value::is_string)) {
-                    return Err(OpError::BadPayload("each segment needs a list of authors".into()));
+                if !g
+                    .get("authors")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| a.iter().all(|x| x.as_str().is_some_and(|s| !s.is_empty())))
+                {
+                    return Err(OpError::BadPayload("each segment needs a list of non-empty authors".into()));
                 }
                 range(g, "segment")?;
             }
@@ -939,6 +1068,33 @@ mod tests {
 
     fn acct() -> String {
         format!("account:{}", new_id(1, [3; 10]))
+    }
+
+    /// Finding 1 (D-443): a tombstone that keeps the structural fields is still a tombstone in core,
+    /// so replay, restore, rebuild, `front_history` and client sync all drop it. A device may not
+    /// forge one, while replay ([`validate`]) still accepts one.
+    #[test]
+    fn a_structured_tombstone_is_purged_but_never_ingested() {
+        let structured = json!({"purged": true, "channel_id": "c", "reply_to": "r",
+                                "visibility": {"mode": "all"}, "thread_id": "t",
+                                "parent_message_id": "p", "space_id": "s"});
+        assert!(is_purged(&structured), "a tombstone with structural fields is still purged");
+        let mut o = op("message.send", &format!("space:{}", new_id(1, [6; 10])), structured.clone());
+        assert!(matches!(validate(&o), Ok(Known::Opaque)), "replay and restore accept the tombstone");
+        assert!(validate_new(&o).is_err(), "a device cannot push a tombstone with structural fields");
+        // a bare tombstone, and the marker alone, are the same answer
+        assert!(is_purged(&json!({"purged": true})));
+        assert!(matches!(validate(&op("post.create", &acct(), json!({"purged": true}))), Ok(Known::Opaque)));
+        // and nothing else is
+        assert!(!is_purged(&json!({"purged": false})));
+        assert!(!is_purged(&json!({"text": "hi"})));
+        assert!(!is_purged(&serde_json::Value::Null));
+        // every structural field a tombstone may keep is listed once
+        for key in ["channel_id", "reply_to", "visibility", "thread_id", "parent_message_id", "space_id"] {
+            assert!(TOMBSTONE_KEYS.contains(&key), "{key} is not a structural tombstone field");
+        }
+        o.payload = json!({"text": "hello"});
+        assert!(validate_new(&o).is_ok());
     }
 
     #[test]
@@ -1133,6 +1289,14 @@ mod tests {
         assert!(send("message.send", json!({"deliver": "soon"})).is_err());
         assert!(send("message.edit", json!({"deliver": "now"})).is_err(), "fixed when sent");
         assert!(send("message.forward", json!({"deliver": "now"})).is_err());
+        for kind in ["message.edit", "message.delete", "message.restore", "message.pin", "message.unpin"] {
+            let mut o = op(kind, &space, json!({"message_id": new_id(3, [9; 10])}));
+            assert!(validate_new(&o).is_err(), "{kind}: message_id must be the entity");
+            o.payload["message_id"] = json!(o.entity_id.clone());
+            assert!(validate_new(&o).is_ok(), "{kind}");
+            o.payload = json!({});
+            assert!(validate_new(&o).is_ok(), "{kind}: the entity alone is enough");
+        }
         let mut ack = op("handover.ack", &space, json!({"member_id": "fox"}));
         assert!(validate_new(&ack).is_err(), "message_id repeats the entity");
         ack.payload["message_id"] = json!(ack.entity_id.clone());
@@ -1229,5 +1393,70 @@ mod tests {
         let j = serde_json::to_value(&o).unwrap();
         assert!(j.get("seq").is_none());
         assert_eq!(serde_json::from_value::<Op>(j).unwrap(), o);
+    }
+
+    #[test]
+    fn the_fronting_layers_pref_is_validated() {
+        // D-260/§3.2, Astra 9: null or absent is the default; a list is 1–16 unique, non-empty
+        // layer ids. An empty selection is refused because it would silently empty the count, the
+        // chat-alert pool and `access`.
+        let pref = |value: Value| {
+            validate_new(&op(
+                "pref.set",
+                "account:0192f8c2-0000-7000-8000-0000000000a1",
+                json!({"device": "", "key": "identity.fronting_layers", "value": value}),
+            ))
+        };
+        assert!(pref(Value::Null).is_ok(), "null reads as the default");
+        assert!(pref(json!(["front", "cocon"])).is_ok());
+        assert!(pref(json!([])).is_err(), "an empty list is refused");
+        assert!(pref(json!(["front", "front"])).is_err(), "a repeat is refused");
+        assert!(pref(json!(["front", 3])).is_err(), "a non-string entry is refused");
+        assert!(pref(json!(["front", ""])).is_err(), "an empty id is refused");
+        let many: Vec<String> = (0..17).map(|n| format!("l{n}")).collect();
+        assert!(pref(json!(many)).is_err(), "more than 16 ids is refused");
+        let ok: Vec<String> = (0..16).map(|n| format!("l{n}")).collect();
+        assert!(pref(json!(ok)).is_ok());
+    }
+
+    #[test]
+    fn message_subject_and_mismatch_follow_projector_rules() {
+        let space = format!("space:{}", new_id(1, [9; 10]));
+        let other = new_id(1, [8; 10]);
+        for kind in [
+            "message.edit",
+            "message.delete",
+            "message.restore",
+            "message.pin",
+            "message.unpin",
+            "message.poll_close",
+            "handover.ack",
+            "checklist.set",
+        ] {
+            let o = op(kind, &space, json!({"message_id": other, "target_id": other}));
+            assert_eq!(message_subject(&o), o.entity(), "{kind} must resolve to entity");
+            assert!(subject_mismatch(&o).is_some(), "{kind} must flag mismatch");
+            // Opus 7: entity-keyed kinds return entity unconditionally (never fall back to payload.message_id)
+            let mut empty_entity = o.clone();
+            empty_entity.entity_id = Some(String::new());
+            assert_eq!(message_subject(&empty_entity), Some(""), "{kind} empty entity must not fall back");
+            let mut no_entity = o.clone();
+            no_entity.entity_id = None;
+            assert_eq!(message_subject(&no_entity), None, "{kind} absent entity must not fall back");
+        }
+        // Hydrogen 7.1: read.* keys strictly on payload.message_id (matching model::read_mark_of)
+        let read_no_msg = op("read.mark", &space, json!({}));
+        assert_eq!(message_subject(&read_no_msg), None, "read.mark without payload.message_id has no message subject");
+        let read_with_msg = op("read.mark", &space, json!({"message_id": other}));
+        assert_eq!(message_subject(&read_with_msg), Some(other.as_str()));
+        // Reactions key on payload.target_id (unless target_type == "post")
+        let react = op("reaction.add", &space, json!({"target_type": "message", "target_id": other}));
+        assert_eq!(message_subject(&react), Some(other.as_str()));
+        assert!(subject_mismatch(&react).is_none());
+        let post_react = op("reaction.add", &space, json!({"target_type": "post", "target_id": other}));
+        assert_eq!(message_subject(&post_react), None);
+        // Post poll close flags mismatched message_id or post_id
+        let pc = op("post.poll_close", &acct(), json!({"message_id": other}));
+        assert!(subject_mismatch(&pc).is_some());
     }
 }

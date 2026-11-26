@@ -11,7 +11,8 @@ use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{config::Config, db, now_ms, project};
+use crate::data_locations::{self, InBackup};
+use crate::{config::Config, db, now_ms};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct BlobEntry {
@@ -304,7 +305,7 @@ pub(crate) fn prepare_private_root(root: &Path) -> anyhow::Result<()> {
     }
     crate::private_fs::ensure_private_dir(root)
         .map_err(|_| anyhow::anyhow!("the backup directory could not be made owner-only"))?;
-    let pool = root.join("blobs");
+    let pool = root.join(BLOB_POOL);
     if pool.symlink_metadata().is_err() {
         create(&pool, "backup blob pool")?;
     }
@@ -312,8 +313,111 @@ pub(crate) fn prepare_private_root(root: &Path) -> anyhow::Result<()> {
         .map_err(|_| anyhow::anyhow!("the backup blob pool could not be made owner-only"))
 }
 
+/// The complete files the copied database names, into the shared pool under `root`. A pool entry
+/// that is already there with the right bytes is reused; one with the right name and the wrong bytes
+/// is set aside for inspection and copied again, so a power loss cannot wedge every later backup
+/// (M1). A new copy is written, hashed and synced in one pass, and only then given its name.
+fn copy_blobs(
+    cfg: &Config,
+    root: &Path,
+    database: &Path,
+    new_dirs: &mut HashSet<PathBuf>,
+    sync_file: &impl Fn(&File) -> std::io::Result<()>,
+) -> anyhow::Result<Vec<BlobEntry>> {
+    let copied = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut stmt = copied.prepare("SELECT hash, size FROM blob WHERE is_complete = 1 ORDER BY hash")?;
+    let rows = stmt.query_map([], |r| Ok(BlobEntry { hash: r.get(0)?, size: r.get::<_, i64>(1)? as u64 }))?;
+    let mut blobs = Vec::new();
+    for row in rows {
+        let entry = row?;
+        let source = blob_path(&cfg.blob_dir(), &entry.hash)?;
+        let target = blob_path(&root.join(BLOB_POOL), &entry.hash)?;
+        let (actual_hash, actual_size) = digest(&source)?;
+        ensure!(actual_hash == entry.hash && actual_size == entry.size, "source blob mismatch");
+        // A pool entry with the right name and the wrong bytes is what a power loss (or an older
+        // build) leaves. Keep it aside for inspection and write the good copy: one bad entry must
+        // not fail every later backup, local and offsite (M1).
+        // Only a regular file with the right digest is reused. `exists()` follows symlinks, so a
+        // link to a matching file would be copied by reference (and a dangling link skipped the
+        // quarantine); `symlink_metadata` refuses both (M1).
+        let reusable = target.symlink_metadata().is_ok_and(|meta| {
+            meta.file_type().is_file()
+                && matches!(digest(&target), Ok((hash, size)) if hash == entry.hash && size == entry.size)
+        });
+        if !reusable && target.symlink_metadata().is_ok() {
+            let aside = target.with_extension(format!("bad-{:08x}", rand::random::<u32>()));
+            fs::rename(&target, &aside)?;
+        }
+        if target.symlink_metadata().is_err() {
+            let shard = target.parent().unwrap();
+            fs::create_dir_all(shard)?;
+            new_dirs.insert(shard.to_path_buf());
+            new_dirs.extend(shard.parent().map(Path::to_path_buf));
+            let part = target.with_extension(format!("part-{:08x}", rand::random::<u32>()));
+            // One pass writes, hashes and syncs, and the name exists only after the data is on
+            // disk (M1): a crash can leave a `part-` file, never a short blob under its hash that
+            // every later backup then reads and refuses.
+            let mut file = crate::private_fs::create_private_file(&part)?;
+            let copied = copy_hashed_with(&source, &mut file, sync_file);
+            drop(file);
+            let (copied_hash, copied_size) = match copied {
+                Ok(copied) => copied,
+                Err(error) => {
+                    let _ = fs::remove_file(&part);
+                    return Err(error);
+                }
+            };
+            if copied_hash != entry.hash || copied_size != entry.size {
+                let _ = fs::remove_file(&part);
+                anyhow::bail!("blob changed during backup");
+            }
+            // A failed move must not leave the part file behind (M1).
+            publish_pool_blob(&part, &target)?;
+        }
+        blobs.push(entry);
+    }
+    Ok(blobs)
+}
+
+/// The purge counter (`server_meta.purge_generation`): a purge increments it inside its transaction,
+/// so a copy holding a lower value was taken before that purge committed (D-461's sibling rule for
+/// backups: M1, round 2). A database error propagates rather than reading as `0`, which would make a
+/// stale copy look current (round 3 finding 11).
+fn generation(conn: &Connection) -> anyhow::Result<i64> {
+    Ok(db::meta(conn, "purge_generation")?.and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+/// Is `copy` (a database copy) as new as `live`? False when a purge committed while the copy was
+/// being made, so the copy may hold rows the purge erased: it must not be published (M1).
+pub fn copy_is_current(copy: &Path, live: &Connection) -> anyhow::Result<bool> {
+    let copied = Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    Ok(generation(&copied)? == generation(live)?)
+}
+
+/// What [`take`] runs after the database copy and before any blob (tests only): a stand-in for a
+/// purge committing exactly there.
+type AfterDbCopy = Box<dyn Fn(&Path)>;
+
+thread_local! {
+    /// Tests only (`tests/purge_stores.rs` is an integration test, so this is in every build): what
+    /// to do after `VACUUM INTO` and before any blob is copied, to stand in for a purge committing
+    /// exactly there. Unarmed it does nothing.
+    static AFTER_DB_COPY: std::cell::RefCell<Option<AfterDbCopy>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Arm (or disarm with `None`) what [`take`] runs after the database copy and before it copies any
+/// blob (round 3 finding 11's test).
+#[doc(hidden)]
+pub fn after_db_copy(f: Option<AfterDbCopy>) {
+    AFTER_DB_COPY.with(|c| *c.borrow_mut() = f);
+}
+
 /// Create one self-describing snapshot directory inside `to` (or configured `backup.dir`).
-/// The DB copy is made through SQLite's online backup API; blobs are copied by content hash.
+/// The DB copy is a `VACUUM INTO`; blobs are copied by content hash. A snapshot a purge overlapped
+/// is discarded and taken once more (M1). The overlap is checked right after the database copy -
+/// before a single blob is copied into the shared pool - and again after the blobs (round 3
+/// finding 11).
 pub fn create(cfg: &Config, to: Option<&Path>) -> anyhow::Result<PathBuf> {
     create_with(cfg, to, |file| file.sync_all())
 }
@@ -328,88 +432,93 @@ fn create_with(
     ensure!(cfg.db_path().is_file(), "the server database does not exist");
     let root = to.map(Path::to_path_buf).unwrap_or_else(|| cfg.backup_dir());
     prepare_private_root(&root)?;
+    for attempt in 0..2 {
+        let Some(snapshot) = take(cfg, &root, &sync_file)? else {
+            // a purge committed while the copy was made: nothing of it was copied to the pool and
+            // nothing was published; take it again once.
+            if attempt == 0 {
+                tracing::warn!("a purge committed while the backup was taken; taking the snapshot again");
+            }
+            continue;
+        };
+        let live = db::open(&cfg.db_path())?;
+        if copy_is_current(&snapshot.join(DATABASE_NAME), &live)? {
+            return Ok(snapshot);
+        }
+        // a purge committed while the blobs were copied: the snapshot predates it and kept what it
+        // erased. Nothing of it is published; take it again once.
+        safe_remove_snapshot(&root, &snapshot)?;
+        if attempt == 0 {
+            tracing::warn!("a purge committed while the backup was taken; taking the snapshot again");
+        }
+    }
+    anyhow::bail!("a purge kept committing while the backup was taken; no snapshot was kept")
+}
+
+fn take(
+    cfg: &Config,
+    root: &Path,
+    sync_file: &impl Fn(&File) -> std::io::Result<()>,
+) -> anyhow::Result<Option<PathBuf>> {
     let (stamp, _) = local_stamp()?;
     let snapshot = root.join(format!("chorus-{stamp}-{:08x}", rand::random::<u32>()));
     crate::private_fs::create_private_dir(&snapshot).context("creating the snapshot directory")?;
-    let result = (|| -> anyhow::Result<()> {
-        let source = db::open(&cfg.db_path())?;
-        let database = snapshot.join("chorus.db");
-        db::backup_to(&source, &database)?;
-        let (database_sha256, _) = digest(&database)?;
-        let copied = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let mut stmt = copied.prepare("SELECT hash, size FROM blob WHERE is_complete = 1 ORDER BY hash")?;
-        let rows = stmt.query_map([], |r| Ok(BlobEntry { hash: r.get(0)?, size: r.get::<_, i64>(1)? as u64 }))?;
+    let result = (|| -> anyhow::Result<bool> {
+        // what a backup takes is what data_locations says it takes, in its order (the database
+        // first: the files to copy are the ones its copy names)
+        let database = snapshot.join(DATABASE_NAME);
+        let mut database_sha256 = String::new();
         let mut blobs = Vec::new();
         let mut new_dirs = HashSet::new();
-        for row in rows {
-            let entry = row?;
-            let source = blob_path(&cfg.blob_dir(), &entry.hash)?;
-            let target = blob_path(&root.join("blobs"), &entry.hash)?;
-            let (actual_hash, actual_size) = digest(&source)?;
-            ensure!(actual_hash == entry.hash && actual_size == entry.size, "source blob mismatch");
-            // A pool entry with the right name and the wrong bytes is what a power loss (or an older
-            // build) leaves. Keep it aside for inspection and write the good copy: one bad entry must
-            // not fail every later backup, local and offsite (M1).
-            // Only a regular file with the right digest is reused. `exists()` follows symlinks, so a
-            // link to a matching file would be copied by reference (and a dangling link skipped the
-            // quarantine); `symlink_metadata` refuses both (M1).
-            let reusable = target.symlink_metadata().is_ok_and(|meta| {
-                meta.file_type().is_file()
-                    && matches!(digest(&target), Ok((hash, size)) if hash == entry.hash && size == entry.size)
-            });
-            if !reusable && target.symlink_metadata().is_ok() {
-                let aside = target.with_extension(format!("bad-{:08x}", rand::random::<u32>()));
-                fs::rename(&target, &aside)?;
-            }
-            if target.symlink_metadata().is_err() {
-                let shard = target.parent().unwrap();
-                fs::create_dir_all(shard)?;
-                new_dirs.insert(shard.to_path_buf());
-                new_dirs.extend(shard.parent().map(Path::to_path_buf));
-                let part = target.with_extension(format!("part-{:08x}", rand::random::<u32>()));
-                // One pass writes, hashes and syncs, and the name exists only after the data is on
-                // disk (M1): a crash can leave a `part-` file, never a short blob under its hash that
-                // every later backup then reads and refuses.
-                let mut file = crate::private_fs::create_private_file(&part)?;
-                let copied = copy_hashed_with(&source, &mut file, &sync_file);
-                drop(file);
-                let (copied_hash, copied_size) = match copied {
-                    Ok(copied) => copied,
-                    Err(error) => {
-                        let _ = fs::remove_file(&part);
-                        return Err(error);
+        for loc in data_locations::FILES {
+            match loc.backup {
+                InBackup::Database => {
+                    let source = db::open(&cfg.db_path())?;
+                    db::backup_to(&source, &database)?;
+                    AFTER_DB_COPY.with(|c| {
+                        if let Some(f) = c.borrow().as_ref() {
+                            f(&cfg.db_path());
+                        }
+                    });
+                    // A purge that committed while VACUUM INTO took its snapshot makes this copy
+                    // stale: discard it before copying a single blob into the shared pool, which
+                    // nothing would ever clean up (round 3 finding 11).
+                    if !copy_is_current(&database, &source)? {
+                        return Ok(false);
                     }
-                };
-                if copied_hash != entry.hash || copied_size != entry.size {
-                    let _ = fs::remove_file(&part);
-                    anyhow::bail!("blob changed during backup");
+                    database_sha256 = digest(&database)?.0;
                 }
-                // A failed move must not leave the part file behind (M1).
-                publish_pool_blob(&part, &target)?;
+                InBackup::Blobs => blobs = copy_blobs(cfg, root, &database, &mut new_dirs, sync_file)?,
+                InBackup::No(_) => {}
             }
-            blobs.push(entry);
         }
         let manifest = Manifest { format: 1, created_at_ms: now_ms(), database_sha256, blobs };
         // Owner-only, like the database: a copy of every hash and size is a plaintext record of what
         // the system holds (D-424).
-        let mut file = crate::private_fs::create_private_file(&snapshot.join("manifest.json"))?;
+        let mut file = crate::private_fs::create_private_file(&snapshot.join(MANIFEST_NAME))?;
         file.write_all(&serde_json::to_vec_pretty(&manifest)?)?;
         file.sync_all()?;
         // The new blobs' entries, the snapshot's own and its entry in the backup directory are on
         // disk before the snapshot is reported (and handed to offsite).
-        let pool = root.join("blobs");
+        let pool = root.join(BLOB_POOL);
         let mut dirs: Vec<PathBuf> = new_dirs.into_iter().collect();
         dirs.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
-        for dir in dirs.iter().map(PathBuf::as_path).chain([pool.as_path(), snapshot.as_path(), root.as_path()]) {
+        for dir in dirs.iter().map(PathBuf::as_path).chain([pool.as_path(), snapshot.as_path(), root]) {
             crate::private_fs::sync_dir(dir).map_err(|_| anyhow::anyhow!("the snapshot could not be made durable"))?;
         }
-        Ok(())
+        Ok(true)
     })();
-    if let Err(error) = result {
-        safe_remove_snapshot(&root, &snapshot)?;
-        return Err(error);
+    match result {
+        Ok(true) => Ok(Some(snapshot)),
+        Ok(false) => {
+            safe_remove_snapshot(root, &snapshot)?;
+            Ok(None)
+        }
+        Err(error) => {
+            safe_remove_snapshot(root, &snapshot)?;
+            Err(error)
+        }
     }
-    Ok(snapshot)
 }
 
 /// Move a finished `part-` file to its pool name. A failed move removes the part: neither a stale
@@ -592,7 +701,7 @@ fn windows_sqlite_uri(raw: &str, query: &str) -> Option<String> {
 
 /// A SQLite `file:` URI for `path` with `query`, built from the native path without loss (raw
 /// bytes on Unix; on Windows a path that is not valid Unicode is refused, never altered).
-fn sqlite_uri(path: &Path, query: &str) -> Option<String> {
+pub(crate) fn sqlite_uri(path: &Path, query: &str) -> Option<String> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -668,30 +777,36 @@ fn copy_hashed_with(
 
 fn verify_rebuild(database: &Path) -> anyhow::Result<()> {
     let verify = database.with_extension("verify.db");
-    // Create the verification file exclusively first so a preexisting file is never overwritten or
-    // deleted on failure.
-    let verify_file = crate::private_fs::create_private_file(&verify)
-        .context("the rebuild verification file already exists or could not be created")?;
-    let verify_id = crate::private_fs::EntryId::of_handle(&verify_file)
-        .context("could not identify the rebuild verification file")?;
-    drop(verify_file);
-    // `Some(table)` is a projection the rebuild did not reproduce; any other failure is reported as
-    // one fixed category, since SQLite's own text can quote what the snapshot's schema supplies.
+    // The copy is `db::backup_to`, the one way a copy of the database is made (D-457), and it
+    // creates the destination exclusively and owner-only: a preexisting `chorus.verify.db` is never
+    // overwritten, and nothing here deletes a file this run did not make.
+    let source = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let copied = db::backup_to(&source, &verify).context("the rebuild verification copy failed");
+    drop(source);
+    // Only a file this run made is ever removed: `backup_to` creates it exclusively, so an error
+    // there means the verification file is somebody else's and stays.
+    let verify_id = copied.as_ref().ok().and_then(|()| crate::private_fs::EntryId::at(&verify));
+    let result = copied.and_then(|()| compare_rebuild(&verify, database));
+    if let Some(verify_id) = verify_id {
+        if crate::private_fs::EntryId::at(&verify) == Some(verify_id) {
+            let _ = fs::remove_file(&verify);
+        }
+    }
+    result
+}
+
+/// Rebuild the copy and require every authoritative projection to equal the staged database's.
+/// `Some(table)` is a projection the rebuild did not reproduce; any other failure is reported as one
+/// fixed category, since SQLite's own text can quote what the snapshot's schema supplies.
+fn compare_rebuild(verify: &Path, database: &Path) -> anyhow::Result<()> {
     let result = (|| -> anyhow::Result<Option<&'static str>> {
-        let source = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let mut target = Connection::open(&verify)?;
-        let backup = rusqlite::backup::Backup::new(&source, &mut target)?;
-        backup.run_to_completion(100, std::time::Duration::from_millis(25), None)?;
-        drop(backup);
-        drop(target);
-        drop(source);
-        let mut rebuilt = db::open(&verify)?;
-        project::rebuild(&mut rebuilt)?;
+        let mut rebuilt = db::open(verify)?;
+        crate::project::rebuild(&mut rebuilt)?;
         // A URI from the native path, never a lossy string (which would name another file under a
         // non-UTF-8 parent); read-only but not immutable, so the staged copy's WAL stays visible.
         let source_uri = sqlite_uri(database, "mode=ro").context("the staged database has no SQLite name")?;
         rebuilt.execute("ATTACH DATABASE ?1 AS source", [source_uri])?;
-        for table in project::DERIVED {
+        for table in data_locations::projections() {
             // What a rebuild must reproduce exactly. Daily totals cut open intervals at "now" and
             // review cards stamp when they were made, so those depend on when they ran; the read
             // state's running parts are bookkeeping (migration 0004), not the position itself.
@@ -719,9 +834,6 @@ fn verify_rebuild(database: &Path) -> anyhow::Result<()> {
         drop(rebuilt);
         Ok(None)
     })();
-    if crate::private_fs::EntryId::at(&verify) == Some(verify_id) {
-        let _ = fs::remove_file(&verify);
-    }
     match result {
         Ok(None) => Ok(()),
         Ok(Some(table)) => anyhow::bail!("projection mismatch after rebuild: {table}"),
@@ -791,34 +903,46 @@ fn stage(
     let staging = scratch.create_tree()?;
     let result = (|| -> anyhow::Result<()> {
         let manifest = read_bounded_manifest(from)?.manifest;
-        let database = staging.join("chorus.db");
-        {
-            let mut dst = crate::private_fs::create_private_file(&database)?;
-            scratch.record_entry(&database, Some(&dst))?;
-            let (hash, _) = copy_hashed(&from.join("chorus.db"), &mut dst)?;
-            ensure!(hash == manifest.database_sha256, "database checksum mismatch");
-        }
-        // The copy being applied must list exactly the blobs its database marks complete: a manifest
-        // that lost an entry would otherwise publish a database pointing at an absent attachment.
+        let database = staging.join(DATABASE_NAME);
+        // back what the backup took (data_locations), each to its place in the new data
+        // directory: the database first (the blobs to copy are the ones its copy names)
         let mut blobs = manifest.blobs;
-        check_inventory(&database, &mut blobs)?;
         let mut created_dirs = HashSet::new();
-        for entry in &blobs {
-            let source = blob_path(&from.parent().unwrap_or(from).join("blobs"), &entry.hash)?;
-            let target_blob = blob_path(&staging.join("blobs"), &entry.hash)?;
-            let relative = target_blob.strip_prefix(&staging)?;
-            let mut dir = staging.clone();
-            for part in relative.parent().into_iter().flat_map(Path::components) {
-                dir.push(part);
-                if created_dirs.insert(dir.clone()) {
-                    crate::private_fs::create_private_dir(&dir)?;
-                    scratch.record_entry(&dir, None)?;
+        for loc in data_locations::FILES {
+            match loc.backup {
+                InBackup::Database => {
+                    {
+                        let mut dst = crate::private_fs::create_private_file(&database)?;
+                        scratch.record_entry(&database, Some(&dst))?;
+                        let (hash, _) = copy_hashed(&from.join(DATABASE_NAME), &mut dst)?;
+                        ensure!(hash == manifest.database_sha256, "database checksum mismatch");
+                    }
+                    // The copy being applied must list exactly the blobs its database marks
+                    // complete: a manifest that lost an entry would otherwise publish a database
+                    // pointing at an absent attachment.
+                    check_inventory(&database, &mut blobs)?;
                 }
+                InBackup::Blobs => {
+                    for entry in &blobs {
+                        let source = blob_path(&from.parent().unwrap_or(from).join(BLOB_POOL), &entry.hash)?;
+                        let target_blob = blob_path(&staging.join(BLOB_POOL), &entry.hash)?;
+                        let relative = target_blob.strip_prefix(&staging)?;
+                        let mut dir = staging.clone();
+                        for part in relative.parent().into_iter().flat_map(Path::components) {
+                            dir.push(part);
+                            if created_dirs.insert(dir.clone()) {
+                                crate::private_fs::create_private_dir(&dir)?;
+                                scratch.record_entry(&dir, None)?;
+                            }
+                        }
+                        let mut dst = crate::private_fs::create_private_file(&target_blob)?;
+                        scratch.record_entry(&target_blob, Some(&dst))?;
+                        let (hash, size) = copy_hashed(&source, &mut dst)?;
+                        ensure!(hash == entry.hash && size == entry.size, "backup blob mismatch");
+                    }
+                }
+                InBackup::No(_) => {}
             }
-            let mut dst = crate::private_fs::create_private_file(&target_blob)?;
-            scratch.record_entry(&target_blob, Some(&dst))?;
-            let (hash, size) = copy_hashed(&source, &mut dst)?;
-            ensure!(hash == entry.hash && size == entry.size, "backup blob mismatch");
         }
         {
             // Fixed categories from here on: SQLite's text can quote what the snapshot's schema
@@ -937,6 +1061,12 @@ pub async fn run_local_nightly_step(cfg: &Config) -> Option<PathBuf> {
         {
             let snapshot = create(&task_cfg, None)?;
             rotate(&task_cfg)?;
+            // a nightly snapshot on the current schema exists: the pre-migration databases are a
+            // rollback aid for the newest upgrades only (M4)
+            let old = rotate_pre_migration(&task_cfg)?;
+            if old > 0 {
+                tracing::info!(removed = old, "rotated old pre-migration snapshots");
+            }
             return Ok::<_, anyhow::Error>(Some(snapshot));
         }
         Ok(None)
@@ -963,6 +1093,60 @@ pub async fn run_local_nightly_step(cfg: &Config) -> Option<PathBuf> {
             None
         }
     }
+}
+
+/// Pre-migration snapshots kept once a nightly snapshot on the current schema exists: the newest
+/// two. They held the database as it was before an upgrade; a purge cannot reach them, so every one
+/// older than the purge keeps its content until rotation removes it (M4, M5).
+pub const KEEP_PRE_MIGRATION: usize = 2;
+
+/// Delete all but the newest [`KEEP_PRE_MIGRATION`] pre-migration snapshots. Called after a nightly
+/// snapshot has been taken on the current schema: from that point the old databases are a rollback
+/// aid for one or two upgrades, not an archive that keeps everything purged for ever (M4).
+pub fn rotate_pre_migration(cfg: &Config) -> anyhow::Result<usize> {
+    let root = cfg.backup_dir();
+    let Ok(entries) = fs::read_dir(&root) else { return Ok(0) };
+    let mut found: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.file_name().is_some_and(|n| {
+                    let n = n.to_string_lossy();
+                    n.starts_with("pre-migrate-") && n.ends_with(".db")
+                })
+        })
+        .collect();
+    // `pre-migrate-<unix ms>.db`: the name sorts by age
+    found.sort();
+    let mut removed = 0;
+    while found.len() > KEEP_PRE_MIGRATION {
+        let oldest = found.remove(0);
+        if fs::remove_file(&oldest).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// The snapshots that exist now and so predate a purge about to run: nightly snapshots and
+/// pre-migration databases. A purge never writes them; each one also holds a copy of its target
+/// until rotation removes it (M4). The CLI prints this before it asks to go on.
+pub fn snapshots_before_purge(cfg: &Config) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let root = cfg.backup_dir();
+    let mut nightly = Vec::new();
+    let mut pre = Vec::new();
+    for path in fs::read_dir(&root).into_iter().flatten().flatten().map(|e| e.path()) {
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
+        if path.is_dir() && name.starts_with("chorus-") {
+            nightly.push(path);
+        } else if name.starts_with("pre-migrate-") && name.ends_with(".db") {
+            pre.push(path);
+        }
+    }
+    nightly.sort();
+    pre.sort();
+    (nightly, pre)
 }
 
 /// Check once a minute; missed backup time is caught up when `serve` starts later that day.
@@ -1400,6 +1584,37 @@ mod tests {
         file.set_len(64 * 1024 * 1024 + 1).unwrap();
         let error = check_restorable(&root.0, &work).unwrap_err();
         assert!(format!("{error:#}").contains("manifest exceeds the byte limit"), "{error:#}");
+    }
+
+    /// M4 (round 2): pre-migration snapshots are a rollback aid for the newest upgrades, not an
+    /// archive: once a nightly snapshot on the current schema exists the oldest of them rotate away
+    /// (the newest two stay), so a purge's target does not live on in every one ever written.
+    #[test]
+    fn a_nightly_snapshot_rotates_old_pre_migration_ones() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = target.join(format!("backup-premigrate-test-{:016x}", rand::random::<u64>()));
+        fs::create_dir_all(&root).unwrap();
+        for stamp in 1..=4 {
+            fs::write(root.join(format!("pre-migrate-{stamp:013}.db")), b"old").unwrap();
+        }
+        // the newest two stay
+        fs::write(root.join("pre-migrate-0000000000005.db"), b"old").unwrap();
+        fs::write(root.join("chorus-20260101-040000-00000001.tmp"), b"not a snapshot").unwrap();
+        let mut cfg = Config::default();
+        cfg.backup.dir = Some(root.clone());
+        let removed = rotate_pre_migration(&cfg).unwrap();
+        assert_eq!(removed, 3, "everything but the newest two went");
+        let left: Vec<String> = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("pre-migrate-"))
+            .collect();
+        assert_eq!(left.len(), 2, "{left:?}");
+        assert!(root.join("chorus-20260101-040000-00000001.tmp").exists(), "and nothing else is touched");
+        let (nightly, pre) = snapshots_before_purge(&cfg);
+        assert!(nightly.is_empty() && pre.len() == 2, "a purge is told what predates it");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

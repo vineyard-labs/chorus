@@ -306,3 +306,115 @@ fn named_front_histories_export_as_csv_and_sqlite_tables() {
     drop(copy);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Named fronts written into `account`, as the clients do: a layer, a named front, one switch and
+/// an empty one an hour later.
+fn seed_named_fronts(conn: &Connection) -> (String, String) {
+    use chorus_server::ingest;
+    use serde_json::json;
+    let scope = format!("account:{ALICE}");
+    ingest::grant(conn, ALICE, &scope).unwrap();
+    let t0 = 1_790_000_000_000;
+    let kai = chorus_core::id::new_id(5, [5; 10]);
+    let work = chorus_core::id::new_id(6, [6; 10]);
+    ingest::server_op(conn, ALICE, "member.create", &scope, Some(&kai), json!({"name": "Kai"}), t0).unwrap();
+    ingest::server_op(
+        conn,
+        ALICE,
+        "front.layer",
+        &scope,
+        Some(ALICE),
+        json!({"layer_id": "quiet", "name": "Quiet", "level": 5}),
+        t0 + 1,
+    )
+    .unwrap();
+    ingest::server_op(conn, ALICE, "front.define", &scope, Some(&work), json!({"name": "Work"}), t0 + 2).unwrap();
+    let entry = json!([{"subject_type": "member", "subject_id": kai, "layer_id": "quiet", "is_primary": true}]);
+    ingest::server_op(
+        conn,
+        ALICE,
+        "front.change",
+        &scope,
+        Some(&work),
+        json!({"action": "switch", "entries": entry, "note": "a, \"quoted\" note"}),
+        t0 + 3_600_000,
+    )
+    .unwrap();
+    ingest::server_op(
+        conn,
+        ALICE,
+        "front.change",
+        &scope,
+        Some(&work),
+        json!({"action": "switch", "entries": []}),
+        t0 + 7_200_000,
+    )
+    .unwrap();
+    (kai, work)
+}
+
+/// G3b: an export runs on its own read-only snapshot (`exports::read_snapshot`). It used to ask
+/// `fronts::current` whether the account has named fronts, and that repairs a stale cache by
+/// writing, which fails on a read-only connection — so an invalid cache failed the whole export.
+/// Now it asks without repairing: the rows are what a valid cache gives, and the snapshot writes
+/// nothing. The routes that do repair (on the writer) still do.
+#[tokio::test]
+async fn an_invalid_named_front_cache_does_not_fail_an_export() {
+    use chorus_server::{exports, fronts};
+
+    async fn csv(client: &reqwest::Client, base: &str, name: &str) -> String {
+        let response = client.get(format!("{base}/csv/{name}")).bearer_auth("alice-session").send().await.unwrap();
+        let status = response.status();
+        let text = response.text().await.unwrap();
+        assert_eq!(status, 200, "csv/{name} failed: {text}");
+        text
+    }
+
+    let conn = seed();
+    let (_, work) = seed_named_fronts(&conn);
+    assert!(fronts::rebuild_account(&conn, ALICE).unwrap().is_some(), "Alice configured named fronts");
+    let mut cfg = Config::default();
+    cfg.server.data_dir = common::http_test_dir("export-invalid-cache-test");
+    let test_dir = cfg.server.data_dir.clone();
+    std::fs::create_dir_all(&cfg.server.data_dir).unwrap();
+    db::backup_to(&conn, &cfg.db_path()).unwrap();
+    drop(conn);
+    let state = app::Shared::new(db::open(&cfg.db_path()).unwrap(), cfg.clone()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/api/v1/exports", listener.local_addr().unwrap());
+    let serving = state.clone();
+    let server = tokio::spawn(async move { axum::serve(listener, app::router(serving)).await.unwrap() });
+    let client = reqwest::Client::new();
+    let valid = (csv(&client, &base, "named_switches").await, csv(&client, &base, "named_front_intervals").await);
+    assert_eq!(valid.0.lines().filter(|l| l.starts_with(&work)).count(), 2, "real rows, not header only");
+
+    {
+        let writer = db::open(&cfg.db_path()).unwrap();
+        writer.execute("UPDATE front_system_cache SET projection_version = 0 WHERE account_id = ?1", [ALICE]).unwrap();
+        let rows: i64 = writer
+            .query_row("SELECT count(*) FROM front_system_cache WHERE account_id = ?1", [ALICE], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1, "there is a cache row to invalidate");
+    }
+    let invalid = (csv(&client, &base, "named_switches").await, csv(&client, &base, "named_front_intervals").await);
+    assert_eq!(invalid, valid, "an invalid cache must not change what is exported");
+    {
+        let writer = db::open(&cfg.db_path()).unwrap();
+        let version: i64 = writer
+            .query_row("SELECT projection_version FROM front_system_cache WHERE account_id = ?1", [ALICE], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 0, "the export wrote through its read-only snapshot");
+        // the routes that deliberately take the writer keep repairing the cache
+        assert!(fronts::current(&writer, ALICE).unwrap().is_some());
+        let repaired: i64 = writer
+            .query_row("SELECT projection_version FROM front_system_cache WHERE account_id = ?1", [ALICE], |r| r.get(0))
+            .unwrap();
+        assert_ne!(repaired, 0, "the repair path still repairs");
+        let direct = String::from_utf8(exports::csv(&writer, ALICE, "named_switches").unwrap().unwrap()).unwrap();
+        assert_eq!(direct, valid.0);
+    }
+    server.abort();
+    let _ = server.await;
+    drop(client);
+    common::release(state, &test_dir).await;
+}

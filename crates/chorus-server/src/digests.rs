@@ -22,6 +22,23 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(Digest, i64)> {
 /// Read a usable row without filling a missing one (also usable on a read-only snapshot).
 const FULL: i64 = i64::MIN;
 
+/// Visibility-predicate rule version stamped in `server_meta` (D3 r7 Group F / Astra 11, D-442).
+/// Bump whenever sync visibility changes so persisted `scope_digest` rows computed under an older
+/// rule are never served and are recomputed cleanly after upgrade:
+/// - v1 (implicit / absent): original 1-hop visibility and payload-first message subject.
+/// - v2: entity-first `chorus_core::op::message_subject` (Group A) and cycle-safe recursive
+///   ancestor visibility/history/perms with no 32-hop cap (Group B).
+/// - v3: unified bounded `ancestry.rs` walk enforcing D-442's 32-level nesting cap (depth > 32
+///   and NULL `space_id` fail closed).
+///
+/// Rollback note (D3 r7 Opus 8): because the rule stamp lives once in `server_meta` rather than
+/// per row, downgrading to an older binary that still leaves `digest_rule_version` untouched and
+/// then upgrading back to this binary without clearing `scope_digest` could observe rows written
+/// by the older binary; operators rolling back across visibility-rule versions should run a
+/// `scope_digest` clear (or `project::rebuild`) before serving traffic.
+pub const RULE_VERSION: &str = "3";
+const RULE_VERSION_KEY: &str = "digest_rule_version";
+
 /// How many D-075 cutoffs one pair keeps beside its full row (the full row does not count).
 pub const WINDOWS_PER_PAIR: usize = 4;
 
@@ -33,13 +50,27 @@ fn cached_in(conn: &Connection, account: &str, scope: &str, window: i64) -> anyh
     let entry = conn
         .prepare_cached(
             "SELECT op_count, xor FROM scope_digest WHERE scope=?1 AND account_id=?2 AND window_at=?3
-             AND at_seq = (SELECT coalesce(max(seq), 0) FROM op WHERE scope = ?1)",
+             AND at_seq = (SELECT coalesce(max(seq), 0) FROM op WHERE scope = ?1)
+             AND (SELECT value FROM server_meta WHERE key = 'digest_rule_version') = ?4",
         )?
-        .query_row(params![scope, account, window], |r| {
+        .query_row(params![scope, account, window, RULE_VERSION], |r| {
             Ok(Digest { count: r.get::<_, i64>(0)? as u64, xor: r.get(1)? })
         })
         .optional()?;
     Ok(entry)
+}
+
+/// A current row for this pair and cutoff, or `None`: never refolds and never fills. Kept for a
+/// caller that must not refold under the writer (the catch-up handoff reads it outside the writer;
+/// the fan-out's recheck still needs the truth, see `app/sync.rs`).
+pub fn cached_now(
+    conn: &Connection,
+    account: &str,
+    scope: &str,
+    window: Option<i64>,
+) -> anyhow::Result<Option<Digest>> {
+    let cutoff = if scope.starts_with("space:") { window.unwrap_or(FULL) } else { FULL };
+    cached_in(conn, account, scope, cutoff)
 }
 
 /// Same wire digest as the reference. Each pair keeps its full row plus up to
@@ -80,8 +111,56 @@ pub fn digest_in(conn: &Connection, account: &str, scope: &str, window: Option<i
     result
 }
 
-/// Mark one window row as used now. Recency is a per-pair counter (`used_at` = the pair's largest
-/// value plus one), so no clock or global state decides which cutoff goes; a read-only snapshot
+/// The digest at the scope's current end, with that end, for a caller that must not refold under
+/// the writer (the catch-up handoff). A current row is returned as it is; a cold one is refolded in
+/// `oplog`-sized pages. Both read the end and the digest from the same snapshot, so the pair is
+/// consistent; the caller stores it with [`remember`] once it has proven the end is still current.
+pub fn digest_at(conn: &Connection, account: &str, scope: &str, window: Option<i64>) -> anyhow::Result<(i64, Digest)> {
+    let cutoff = if scope.starts_with("space:") { window.unwrap_or(FULL) } else { FULL };
+    let seq = oplog::max_seq(conn, scope)?;
+    match cached_in(conn, account, scope, cutoff)? {
+        Some(digest) => {
+            metrics::get().digests_cached.fetch_add(1, Relaxed);
+            Ok((seq, digest))
+        }
+        None => {
+            metrics::get().digests_recomputed.fetch_add(1, Relaxed);
+            Ok((seq, visibility::visible_digest_in(conn, account, scope, window)?))
+        }
+    }
+}
+
+/// Store a digest the caller computed itself at the scope's current end, when no current row is
+/// there (the catch-up handoff: a cold digest refolded outside the writer). It never overwrites a
+/// current row, so it cannot make a warm cache colder or staler.
+pub fn remember(
+    conn: &Connection,
+    account: &str,
+    scope: &str,
+    window: Option<i64>,
+    digest: Digest,
+) -> anyhow::Result<()> {
+    let cutoff = if scope.starts_with("space:") { window.unwrap_or(FULL) } else { FULL };
+    if cached_in(conn, account, scope, cutoff)?.is_some() {
+        // This device asked for this cutoff: it must outlive the pair's other windows.
+        if cutoff != FULL {
+            touch(conn, account, scope, cutoff)?;
+        }
+        return Ok(());
+    }
+    if conn.is_readonly("main")? || conn.pragma_query_value(None, "query_only", |r| r.get::<_, bool>(0))? {
+        return Ok(());
+    }
+    let seq = oplog::max_seq(conn, scope)?;
+    store(conn, account, scope, cutoff, &digest, seq)?;
+    if cutoff != FULL {
+        touch(conn, account, scope, cutoff)?;
+        evict(conn, account, scope)?;
+    }
+    Ok(())
+}
+
+/// Mark one window row as used now. Recency is a per-pair counter (`used_at` = the pair's largest/// value plus one), so no clock or global state decides which cutoff goes; a read-only snapshot
 /// cannot record the use and simply leaves the order alone. The full row never needs one.
 fn touch(conn: &Connection, account: &str, scope: &str, window: i64) -> anyhow::Result<()> {
     if conn.is_readonly("main")? || conn.pragma_query_value(None, "query_only", |r| r.get::<_, bool>(0))? {
@@ -111,7 +190,21 @@ fn evict(conn: &Connection, account: &str, scope: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Drop any `scope_digest` rows computed under an older visibility rule and stamp [`RULE_VERSION`].
+/// Safe and fast to call at startup and before any cache write: a no-op once stamped.
+pub fn ensure_rule_version(conn: &Connection) -> anyhow::Result<bool> {
+    if crate::db::meta(conn, RULE_VERSION_KEY)?.as_deref() == Some(RULE_VERSION) {
+        return Ok(false);
+    }
+    change_visibility_version(conn)?;
+    let n = conn.execute("DELETE FROM scope_digest", [])?;
+    metrics::get().digests_dropped.fetch_add(n as u64, Relaxed);
+    crate::db::set_meta(conn, RULE_VERSION_KEY, RULE_VERSION)?;
+    Ok(true)
+}
+
 fn store(conn: &Connection, account: &str, scope: &str, window: i64, digest: &Digest, seq: i64) -> anyhow::Result<()> {
+    ensure_rule_version(conn)?;
     conn.prepare_cached("INSERT INTO scope_digest(scope,account_id,window_at,op_count,xor,at_seq) VALUES (?1,?2,?3,?4,?5,?6)
         ON CONFLICT(scope,account_id,window_at) DO UPDATE SET op_count=excluded.op_count,xor=excluded.xor,at_seq=excluded.at_seq")?
         .execute(params![scope, account, window, i64::try_from(digest.count)?, digest.xor, seq])?;
@@ -122,13 +215,16 @@ pub fn clear(conn: &Connection) -> anyhow::Result<()> {
     change_visibility_version(conn)?;
     let n = conn.execute("DELETE FROM scope_digest", [])?;
     metrics::get().digests_dropped.fetch_add(n as u64, Relaxed);
+    crate::db::set_meta(conn, RULE_VERSION_KEY, RULE_VERSION)?;
     Ok(())
 }
 
 /// A transactionally updated witness for snapshot catch-up. Ordinary appends do not move it.
-/// Missing on older databases means zero; no log or projection migration is needed.
+/// Missing on older databases means zero; includes [`RULE_VERSION`] so upgrades invalidate
+/// in-flight snapshot bases as well as persisted rows.
 pub(crate) fn visibility_version(conn: &Connection) -> anyhow::Result<String> {
-    Ok(crate::db::meta(conn, "digest_visibility_version")?.unwrap_or_else(|| "0".into()))
+    let v = crate::db::meta(conn, "digest_visibility_version")?.unwrap_or_else(|| "0".into());
+    Ok(format!("{RULE_VERSION}:{v}"))
 }
 
 fn change_visibility_version(conn: &Connection) -> anyhow::Result<()> {
@@ -152,7 +248,7 @@ fn change_visibility_version(conn: &Connection) -> anyhow::Result<()> {
 /// see NOTES "Order-independent projectors"). The no-effect kinds listed below were proven unable
 /// to move any input, and each of them has a rule-table row saying why. Anything unrecognised in a
 /// space or channel stays risky until someone proves otherwise.
-pub(crate) fn visibility_changing(conn: &Connection, o: &Op) -> anyhow::Result<bool> {
+pub(crate) fn visibility_changing(conn: &Connection, o: &Op) -> rusqlite::Result<bool> {
     if !o.scope.starts_with("space:") {
         // Account and server scopes are not read by a space predicate at all (follows, buckets,
         // blocks, prefs, profiles, read marks and posts change views and notifications).
@@ -160,22 +256,28 @@ pub(crate) fn visibility_changing(conn: &Connection, o: &Op) -> anyhow::Result<b
     }
     match o.kind.as_str() {
         // Predicate inputs, or rows a predicate reads, directly.
-        "space.create"
-        | "space.join"
-        | "space.leave"
-        | "space.set_role"
-        | "space.set_roles"
-        | "space.set_permission"
-        | "channel.create"
-        | "channel.set_permission"
-        | "space.delete"
-        | "space.restore" => Ok(true),
+        "space.create" | "space.join" | "space.leave" | "space.set_role" | "space.set_roles" | "channel.create"
+        | "space.delete" | "space.restore" => Ok(true),
+        // A permission override moves a predicate only when it names the one it reads: `view` on a
+        // channel, `history` on a space. `send`, `react`, `pin`, `invite` and `manage` are not
+        // visibility inputs, so such an op neither moves the witness nor drops a row (D8 audit: the
+        // load traffic's "deny pin to everyone" was refolding every member's digest every 5 s).
+        "space.set_permission" | "channel.set_permission" => Ok(permission_moves_visibility(o)),
         // The full space fold: names/settings, but also `roles` (NOTES, projectors).
         "space.set" => Ok(true),
         // Proven unable to move a predicate input, even through its own projector or the fold.
         "space.set_sharing" | "channel.set" | "channel.archive" | "channel.unarchive" | "channel.delete"
         | "channel.restore" | "message.delete" | "message.restore" | "message.poll_close" | "message.pin"
         | "message.unpin" | "message.poll_tally" => Ok(false),
+        // The tables these write are not read by any visibility predicate: a reaction, an ack and a
+        // checklist tick travel with their message (`visibility.rs` asks about the message, never
+        // the new row), a read mark is the account's own and reaches nobody, and an attachment's
+        // visibility is the message link that named it (`visible_attachment_sql` joins
+        // `item_attachment` to `message`; the attachment row's own columns are not read). One op in
+        // ten at 2 M ops is a read mark (D8): bumping the witness for it discarded catch-up
+        // segments for nothing.
+        "reaction.add" | "reaction.remove" | "read.mark" | "read.set" | "attachment.create" | "attachment.set"
+        | "handover.ack" | "checklist.set" => Ok(false),
         "message.send" | "message.forward" => {
             // A completely new message without files cannot alter any old lookup. The indexed
             // checks include all scopes, out-of-order reactions/edits, and threads before parents.
@@ -201,13 +303,49 @@ pub(crate) fn visibility_changing(conn: &Connection, o: &Op) -> anyhow::Result<b
     }
 }
 
+/// Whether a permission override op names a permission that a visibility predicate reads: `view`
+/// on a channel (`can_sql`), `history` on a space (the history rule). Every other permission -
+/// `send`, `react`, `thread`, `pin`, `manage`, `attach`, `poll`, `aside`, `invite` - is not read by
+/// `visibility.rs` or `perms.rs`'s predicates, so an override naming only those moves nothing.
+pub(crate) fn permission_moves_visibility(o: &Op) -> bool {
+    let names = |perm: &str| {
+        ["allow", "deny"].iter().any(|key| {
+            o.payload
+                .get(*key)
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|list| list.iter().any(|v| v.as_str() == Some(perm)))
+        })
+    };
+    match o.kind.as_str() {
+        "channel.set_permission" => names("view"),
+        "space.set_permission" => names("history"),
+        _ => true,
+    }
+}
+
+/// Whether an op of a batch means the devices holding its scope must check their digest again:
+/// membership, a role definition or assignment, or a permission override that names `view` or
+/// `history`. The fan-out sends those devices a `caught`; the others need nothing.
+pub(crate) fn rechecking(o: &Op) -> bool {
+    match o.kind.as_str() {
+        "space.join" | "space.leave" | "space.set_role" | "space.set_roles" => true,
+        "channel.set_permission" | "space.set_permission" => permission_moves_visibility(o),
+        _ => false,
+    }
+}
+
 /// Whether `o` may change which scopes an account holds, so the fan-out index must recompute it.
-/// Narrower than [`visibility_changing`] on purpose: only membership and a guest's channel
-/// override add or remove a `scope_access` row (`space.create` adds the owner's), and a permission
-/// or edit op is not worth a `scopes_of` query per connected account.
+/// Narrower than [`visibility_changing`] on purpose: only membership, a guest's channel override
+/// and the `channel.create` that can complete one add or remove a `scope_access` row
+/// (`space.create` adds the owner's), and a permission or edit op is not worth a `scopes_of` query
+/// per connected account.
 pub(crate) fn scope_changing(o: &Op) -> bool {
+    // A channel create can complete an account override that named the channel before it existed
+    // (an offline device's order): the override granted nothing while the channel was unknown
+    // (`perms::refresh_guest` joins `channel_permission` to `channel`), so a connected guest's
+    // scope list has to be recomputed once the channel arrives.
     o.scope.starts_with("space:")
-        && (o.kind.starts_with("space.") || matches!(o.kind.as_str(), "channel.set_permission"))
+        && (o.kind.starts_with("space.") || matches!(o.kind.as_str(), "channel.set_permission" | "channel.create"))
 }
 
 /// Called after insertion but BEFORE changing projections, in the same accept savepoint.
@@ -277,10 +415,16 @@ fn invalidate(conn: &Connection, o: &Op) -> anyhow::Result<usize> {
             "space.set_roles" => for_members()?,
             // Only `history` is read here, for the named account or for the members a role-level
             // override applies to (a guest has no role, so `one_sql` never reaches a role rule).
-            "space.set_permission" => match (target, target_id) {
-                (Some("account"), Some(account)) => for_account(account)?,
-                _ => for_members()?,
-            },
+            "space.set_permission" => {
+                if !permission_moves_visibility(o) {
+                    0
+                } else {
+                    match (target, target_id) {
+                        (Some("account"), Some(account)) => for_account(account)?,
+                        _ => for_members()?,
+                    }
+                }
+            }
             // A rename (and icon, colour, description, settings) runs the full entity fold of the
             // space, which recomputes every space column - including `roles`, a visibility input.
             // The role projectors now agree with that fold in any arrival order, so nothing should
@@ -302,10 +446,18 @@ fn invalidate(conn: &Connection, o: &Op) -> anyhow::Result<usize> {
             // can move an id an old or forged log already had elsewhere (the server refuses that
             // now, but a log that predates the check can be replayed): be wide rather than guess.
             "channel.create" => everywhere()?,
-            "channel.set_permission" => match (target, target_id) {
-                (Some("account"), Some(account)) => for_account(account)?,
-                _ => for_members()?,
-            },
+            // A channel override moves a predicate only when it names `view`; the other channel
+            // permissions are not read by `can_sql`.
+            "channel.set_permission" => {
+                if !permission_moves_visibility(o) {
+                    0
+                } else {
+                    match (target, target_id) {
+                        (Some("account"), Some(account)) => for_account(account)?,
+                        _ => for_members()?,
+                    }
+                }
+            }
             // Proved to change no visibility input (NOTES' rule table); listed one by one so a
             // kind added later falls through to `everywhere` until someone proves it safe.
             // `channel.set` cannot change `space_id`/`kind`/`parent_message_id`/`special`
@@ -331,14 +483,20 @@ fn invalidate(conn: &Connection, o: &Op) -> anyhow::Result<usize> {
             _ => everywhere()?,
         }
     } else {
-        // Not a space- or message-scoped op: no space predicate reads it (follows, buckets,
-        // blocks, prefs and account/profile ops change views and notifications, not predicates).
-        0
+        // A space-scoped kind this file does not know: the proven no-effect kinds returned before
+        // `invalidate` was called, so anything reaching here is a kind added later, and that is
+        // exactly where a new visibility input would appear. Drop every cached row: returning 0
+        // left a stale row behind a witness that had already moved (`poll.*` in a space is the
+        // shape of it).
+        everywhere()?
     })
 }
 
 /// After all projections for this op; hidden appends still advance the row's watermark.
 pub(crate) fn after_project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
+    if ensure_rule_version(conn)? {
+        return Ok(());
+    }
     let rows = conn
         .prepare_cached("SELECT account_id,op_count,xor,at_seq,window_at FROM scope_digest WHERE scope=?1")?
         .query_map([&o.scope], |r| {

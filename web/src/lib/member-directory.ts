@@ -6,7 +6,7 @@ import { groups, members, membership, type GroupRow, type MemberRow } from './da
 import { bodyPresence, frontLayers } from './front-view';
 import { orderedMembers } from './member-order';
 import { audienceLabel, audienceOf, isPrivate } from './profile-audience';
-import { memberSubsystems } from './subsystems';
+import { memberSubsystems, subsystemParts } from './subsystems';
 import type { Projection } from './sync/client';
 
 type Rows = Record<string, { exists: boolean; fields: Record<string, unknown> }>;
@@ -85,8 +85,8 @@ export function subsystemOf(p: Projection, accountId: string, memberId: string):
 
 /** Active members directly inside [memberId], never themselves. */
 export function partsOf(p: Projection, accountId: string, memberId: string): MemberRow[] {
-  const g = subsystemOf(p, accountId, memberId);
-  return g ? groupMembers(p, g.id).filter((m) => m.id !== memberId) : [];
+  const inside = new Set(subsystemParts(p, accountId)(memberId));
+  return inside.size ? orderedMembers(members(p).filter((m) => inside.has(m.id))) : [];
 }
 
 /** Whether putting [candidate] inside [memberId] would put them inside themselves. */

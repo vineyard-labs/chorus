@@ -298,14 +298,25 @@ async fn session(State(s): State<AppState>, Json(b): Json<SessionIn>) -> Result<
             }
             Err(e) => return Err(e.into()),
         };
-        let is_admin: bool = conn
+        // D-152/D-167 (G5): an enrolled device of a suspended account signs in as usual — a long
+        // suspension outlives its session, and the account still reads and exports — and learns of
+        // the suspension here, after proving it holds the device's key. Every write is refused
+        // (`suspended`) until the operator resumes it.
+        let (is_admin, account_id): (bool, String) = conn
             .query_row(
-                "SELECT a.is_admin FROM account a JOIN device d ON d.account_id = a.id WHERE d.id = ?1",
+                "SELECT a.is_admin, a.id FROM account a JOIN device d ON d.account_id = a.id WHERE d.id = ?1",
                 [&b.device_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .map_err(anyhow::Error::from)?;
-        Ok(Json(json!({"session": token, "expires_at": now + ttl, "is_admin": is_admin})).into_response())
+        let suspended = crate::accounts::suspended(&conn, &account_id)?;
+        Ok(Json(json!({
+            "session": token,
+            "expires_at": now + ttl,
+            "is_admin": is_admin,
+            "suspended": suspended,
+        }))
+        .into_response())
     })
     .await?
 }
@@ -320,9 +331,12 @@ async fn emoji_list(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        s.authenticate(&mut conn, bearer(&headers)?, now_ms())?;
+    let class = crate::metrics::current_class();
+    s.db_task_lazy_write(class, move |s, writer| {
+        let mut conn = if writer { s.db.write(class) } else { s.db.read(class) };
+        if who_lazy(s, &mut conn, &headers, writer)?.is_none() {
+            return Ok(None);
+        }
         let mut stmt = conn
             .prepare(
                 "SELECT id, name, aliases, category, blob_hash, is_animated FROM custom_emoji
@@ -344,9 +358,9 @@ async fn emoji_list(
             .map_err(anyhow::Error::from)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(anyhow::Error::from)?;
-        Ok(Json(json!({"emoji": rows})))
+        Ok(Some(Json(json!({"emoji": rows}))))
     })
-    .await?
+    .await
 }
 
 /// A one-use, 1-day invite that links another device to the caller's account (API.md §2.1).
@@ -358,6 +372,7 @@ async fn device_invite(
         let now = now_ms();
         let mut conn = s.db.write(crate::metrics::current_class());
         let who = s.authenticate(&mut conn, bearer(&headers)?, now)?;
+        may_write(&conn, &who.account_id)?;
         let code = auth::create_invite(
             &conn,
             auth::InviteKind::Device,
@@ -377,6 +392,34 @@ async fn device_invite(
         ))
     })
     .await?
+}
+
+/// The body of [`device_revoke`], inside its transaction: authenticate, check the device is the
+/// caller's (a signed-out one too: D-352's repeat answers 204, a stranger's is 404 either way), and
+/// revoke it. The first successful request fixes the revocation time and the wipe choice, with the
+/// session invalidation; a repeat - a lost reply retried with either choice - changes neither.
+fn revoke_owned_device(
+    s: &AppState,
+    conn: &mut db::Guard<'_>,
+    headers: &axum::http::HeaderMap,
+    id: &str,
+    wipe: bool,
+) -> Result<(), ApiError> {
+    let me = who(s, conn, headers)?;
+    if id == me.device_id {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "bad_request", "this is the device you're using".into()));
+    }
+    let owner: Option<String> = rusqlite::OptionalExtension::optional(conn.query_row(
+        "SELECT account_id FROM device WHERE id = ?1",
+        [id],
+        |r| r.get(0),
+    ))
+    .map_err(anyhow::Error::from)?;
+    if owner.as_deref() != Some(me.account_id.as_str()) {
+        return Err(ApiError(StatusCode::NOT_FOUND, "not_found", "no such device".into()));
+    }
+    auth::revoke_device(conn, id, now_ms(), wipe)?;
+    Ok(())
 }
 
 /// Sign out another device of the same account (a lost phone): its sessions end, its socket is
@@ -401,20 +444,18 @@ async fn device_revoke(
                 .map_err(|e| ApiError(StatusCode::BAD_REQUEST, "bad_request", e.to_string()))?
         };
         let mut conn = s.db.write(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
-        if id == me.device_id {
-            return Err(ApiError(StatusCode::BAD_REQUEST, "bad_request", "this is the device you're using".into()));
+        // D-352: who asks, whose device it is and the revocation are one IMMEDIATE transaction. The
+        // operator CLI writes through its own SQLite connection, so a lookup outside it could see a
+        // device that is deleted (or a session that is revoked) before the update runs - and the
+        // handler would answer 204 for a revocation that matched nothing (review round 2, Sol-8).
+        conn.execute_batch("BEGIN IMMEDIATE").map_err(anyhow::Error::from)?;
+        let decided = revoke_owned_device(&s, &mut conn, &headers, &id, wipe)
+            .and_then(|()| conn.execute_batch("COMMIT").map_err(|e| ApiError::from(anyhow::Error::from(e))));
+        if decided.is_err() {
+            // a refusal, or a commit that failed: the writer must not be left inside the transaction
+            let _ = conn.execute_batch("ROLLBACK");
         }
-        let owner: Option<String> = rusqlite::OptionalExtension::optional(conn.query_row(
-            "SELECT account_id FROM device WHERE id = ?1 AND revoked_at IS NULL",
-            [&id],
-            |r| r.get(0),
-        ))
-        .map_err(anyhow::Error::from)?;
-        if owner.as_deref() != Some(me.account_id.as_str()) {
-            return Err(ApiError(StatusCode::NOT_FOUND, "not_found", "no such device".into()));
-        }
-        auth::revoke_device(&conn, &id, now_ms(), wipe)?;
+        decided?;
         let mut peers = s.peers.lock().unwrap_or_else(|e| e.into_inner());
         typing::disconnect(&conn, &mut peers.by_device, &id, now_ms());
         peers.remove(&id);
@@ -444,16 +485,62 @@ fn who(s: &AppState, conn: &mut db::Guard<'_>, headers: &axum::http::HeaderMap) 
     Ok(s.authenticate(conn, bearer(headers)?, now_ms())?)
 }
 
+/// [who] for a GET that starts on the Read lane: None when the session is due for its once-a-minute
+/// refresh (that writes its expiry and the device's touch), so the caller asks for the writer and
+/// authenticates again there rather than promoting its snapshot in place (D2).
+fn who_lazy(
+    s: &AppState,
+    conn: &mut db::Guard<'_>,
+    headers: &axum::http::HeaderMap,
+    writer: bool,
+) -> Result<Option<auth::Authed>, ApiError> {
+    if writer {
+        return Ok(Some(who(s, conn, headers)?));
+    }
+    Ok(s.authenticate_on_read(conn, bearer(headers)?, now_ms())?)
+}
+
+/// D-167: a suspended account's devices and tokens read and export; everything that writes is
+/// refused, with a code an app can recognise. The op path has its own answer (a held ack in
+/// `ingest`); this is the one every REST write uses.
+fn may_write(conn: &rusqlite::Connection, account: &str) -> Result<(), ApiError> {
+    if crate::accounts::suspended(conn, account)? {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "suspended",
+            "this account is suspended: it can read and export, but not write".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// [`who`], then the suspension check: for a handler that changes stored state on the account's
+/// behalf. Reads keep calling `who`.
+fn writing(s: &AppState, conn: &mut db::Guard<'_>, headers: &axum::http::HeaderMap) -> Result<auth::Authed, ApiError> {
+    let me = who(s, conn, headers)?;
+    may_write(conn, &me.account_id)?;
+    Ok(me)
+}
+
+/// [`principal`], then the suspension check (API tokens belong to their account).
+fn writing_principal(
+    s: &AppState,
+    conn: &mut db::Guard<'_>,
+    headers: &axum::http::HeaderMap,
+) -> Result<crate::api_data::Principal, ApiError> {
+    let p = principal(s, conn, headers)?;
+    may_write(conn, &p.account_id)?;
+    Ok(p)
+}
+
 async fn follows_list(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
-        Ok(Json(follows::list(&conn, &me.account_id)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        session_repair(s, &headers, writer, |conn, me| Ok(Json(follows::list(conn, &me.account_id)?)))
     })
-    .await?
+    .await
 }
 
 #[derive(Deserialize)]
@@ -469,7 +556,7 @@ async fn follow_request(
 ) -> Result<Response, ApiError> {
     s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
         let mut conn = s.db.write(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
+        let me = writing(&s, &mut conn, &headers)?;
         let asked = follows::ask(&conn, &me.account_id, &b.target, now_ms())?;
         if let Some(o) = asked.op {
             fan_out(&s, &conn, &[o], None)?;
@@ -489,7 +576,7 @@ async fn follow_prefs(
 ) -> Result<StatusCode, ApiError> {
     s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
         let mut conn = s.db.write(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
+        let me = writing(&s, &mut conn, &headers)?;
         let o = follows::set_prefs(&conn, &me.account_id, &id, prefs, now_ms())?;
         fan_out(&s, &conn, &[o], None)?;
         Ok(StatusCode::NO_CONTENT)
@@ -503,14 +590,14 @@ async fn follow_view(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
-        crate::notifier::view_of_follower(&conn, &me.account_id, &id)?
-            .map(Json)
-            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "not one of your followers".into()))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        session_repair(s, &headers, writer, |conn, me| {
+            crate::notifier::view_of_follower(conn, &me.account_id, &id)?
+                .map(Json)
+                .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "not one of your followers".into()))
+        })
     })
-    .await?
+    .await
 }
 
 async fn follow_end(
@@ -520,7 +607,7 @@ async fn follow_end(
 ) -> Result<StatusCode, ApiError> {
     s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
         let mut conn = s.db.write(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
+        let me = writing(&s, &mut conn, &headers)?;
         if let Some(o) = follows::end(&conn, &me.account_id, &id, now_ms())? {
             fan_out(&s, &conn, &[o], None)?;
         }
@@ -536,10 +623,15 @@ async fn push_register(
     Json(b): Json<crate::push::Registration>,
 ) -> Result<StatusCode, ApiError> {
     let preliminary = headers.clone();
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        who(&s, &mut s.db.read(crate::metrics::current_class()), &preliminary)
-    })
-    .await??;
+    // The credential is checked before the endpoint is resolved; a due session refresh runs on the
+    // writer instead of promoting this read (D2).
+    let class = crate::metrics::current_class();
+    let _ = s
+        .db_task_lazy_write(class, move |s, writer| {
+            let mut conn = if writer { s.db.write(class) } else { s.db.read(class) };
+            who_lazy(s, &mut conn, &preliminary, writer)
+        })
+        .await?;
     if let Some(token) = b.endpoint.trim().strip_prefix("fcm:") {
         // an FCM token, sent through Google's API, never as a URL (fcm.rs)
         if crate::fcm::get().is_none() {
@@ -560,7 +652,7 @@ async fn push_register(
     }
     s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
         let mut conn = s.db.write(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
+        let me = writing(&s, &mut conn, &headers)?;
         crate::push::register(&conn, &me.device_id, &b)
             .map_err(|e| ApiError(StatusCode::BAD_REQUEST, "bad_request", e.to_string()))?;
         Ok(StatusCode::NO_CONTENT)
@@ -587,7 +679,7 @@ async fn push_vapid(State(s): State<AppState>) -> Result<Json<serde_json::Value>
 async fn push_unregister(State(s): State<AppState>, headers: axum::http::HeaderMap) -> Result<StatusCode, ApiError> {
     s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
         let mut conn = s.db.write(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
+        let me = writing(&s, &mut conn, &headers)?;
         crate::push::unregister(&conn, &me.device_id)?;
         Ok(StatusCode::NO_CONTENT)
     })
@@ -600,7 +692,7 @@ async fn push_test(State(s): State<AppState>, headers: axum::http::HeaderMap) ->
         .db_task(crate::metrics::current_class(), WorkLane::Write, move |s| -> Result<_, ApiError> {
             Ok({
                 let mut conn = s.db.write(crate::metrics::current_class());
-                let me = who(&s, &mut conn, &headers)?;
+                let me = writing(&s, &mut conn, &headers)?;
                 crate::push::prepare_test(&conn, &me.account_id, &me.device_id)?
             })
         })
@@ -609,7 +701,16 @@ async fn push_test(State(s): State<AppState>, headers: axum::http::HeaderMap) ->
         let message = "this device hasn't turned notifications on".to_string();
         return Err(ApiError(StatusCode::CONFLICT, "no_push", message));
     };
-    let sent = crate::push::send(&o, s.cfg.security.webhook_targets(), s.cfg.push.ntfy_url.as_deref()).await;
+    let limits = s.cfg.push.limits();
+    let started = std::time::Instant::now();
+    let sent = tokio::time::timeout(
+        limits.timeout,
+        crate::push::send(&o, s.cfg.security.webhook_targets(), s.cfg.push.ntfy_url.as_deref(), limits.timeout),
+    )
+    .await
+    .unwrap_or(crate::push::Sent::Timeout);
+    let timed_out = matches!(sent, crate::push::Sent::Timeout);
+    crate::push::note_metrics(&o, &sent, started.elapsed(), timed_out);
     let device = o.device_id.clone();
     let sent = s
         .db_task(crate::metrics::current_class(), WorkLane::Write, move |s| -> anyhow::Result<_> {
@@ -622,6 +723,10 @@ async fn push_test(State(s): State<AppState>, headers: axum::http::HeaderMap) ->
         crate::push::Sent::Gone => {
             let message = "the push service no longer knows this device; turn notifications off and on".to_string();
             Err(ApiError(StatusCode::BAD_GATEWAY, "push_gone", message))
+        }
+        crate::push::Sent::Timeout => {
+            let message = "the push service did not answer in time; the server log has details".to_string();
+            Err(ApiError(StatusCode::BAD_GATEWAY, "push_failed", message))
         }
         crate::push::Sent::Failed => {
             let message = "the push service refused or couldn't be reached; the server log has details".to_string();
@@ -727,8 +832,24 @@ fn lazy_repair<T>(
     }
 }
 
-/// Admin endpoints take a signed-in device of an admin account (not API tokens).
-fn require_admin(s: &AppState, conn: &mut db::Guard<'_>, headers: &axum::http::HeaderMap) -> Result<(), ApiError> {
+/// The lazy shape for session-authenticated GETs (D2): read first, and when the session turns out to
+/// be due for its refresh, run the same body again on the writer. The body is a pure read, so any
+/// error it raises is the answer - unlike [lazy_repair] there is no lazy repair to retry.
+fn session_repair<T>(
+    s: &AppState,
+    headers: &axum::http::HeaderMap,
+    writer: bool,
+    body: impl FnOnce(&db::Guard<'_>, &auth::Authed) -> Result<T, ApiError>,
+) -> Result<Option<T>, ApiError> {
+    let class = crate::metrics::current_class();
+    let mut conn = if writer { s.db.write(class) } else { s.db.read(class) };
+    let Some(me) = who_lazy(s, &mut conn, headers, writer)? else { return Ok(None) };
+    body(&conn, &me).map(Some)
+}
+
+/// Admin endpoints take a signed-in device of an admin account (not API tokens). Returns the
+/// admin's account id, for callers that then check whether it may write (D-167).
+fn require_admin(s: &AppState, conn: &mut db::Guard<'_>, headers: &axum::http::HeaderMap) -> Result<String, ApiError> {
     let who = s.authenticate(conn, bearer(headers)?, now_ms())?;
     let is_admin: bool = conn
         .query_row("SELECT is_admin FROM account WHERE id=?1", [&who.account_id], |r| r.get(0))
@@ -736,7 +857,25 @@ fn require_admin(s: &AppState, conn: &mut db::Guard<'_>, headers: &axum::http::H
     if !is_admin {
         return Err(ApiError(StatusCode::FORBIDDEN, "forbidden", "admin account required".into()));
     }
-    Ok(())
+    Ok(who.account_id)
+}
+
+/// [require_admin] for a GET that starts on the Read lane (D2): None when the session is due for its
+/// once-a-minute refresh, so the caller asks for the writer instead of promoting its snapshot.
+fn require_admin_lazy(
+    s: &AppState,
+    conn: &mut db::Guard<'_>,
+    headers: &axum::http::HeaderMap,
+    writer: bool,
+) -> Result<Option<()>, ApiError> {
+    let Some(who) = who_lazy(s, conn, headers, writer)? else { return Ok(None) };
+    let is_admin: bool = conn
+        .query_row("SELECT is_admin FROM account WHERE id=?1", [&who.account_id], |r| r.get(0))
+        .map_err(anyhow::Error::from)?;
+    if !is_admin {
+        return Err(ApiError(StatusCode::FORBIDDEN, "forbidden", "admin account required".into()));
+    }
+    Ok(Some(()))
 }
 
 async fn admin_health(
@@ -772,7 +911,8 @@ async fn admin_health(
             }
         })
         .await?;
-    // The disk part (sizes, last backup, free space) runs with no database guard held.
+    // The disk part (sizes, last backup, free space) runs with no database guard held. Its manifest
+    // scan moves itself onto a blocking thread (`health::snapshot_disk`), never the async worker.
     for (key, value) in crate::health::snapshot_disk(&s.cfg).await?.as_object().cloned().unwrap_or_default() {
         health[key] = value;
     }
@@ -796,34 +936,41 @@ async fn metrics_text(State(s): State<AppState>, headers: axum::http::HeaderMap)
     if !s.cfg.server.metrics {
         return Err(ApiError(StatusCode::NOT_FOUND, "not_found", "no such route".into()));
     }
-    let peers = s.peers.lock().unwrap_or_else(|e| e.into_inner()).len();
+    // Neither lock is taken on the async worker: the count and the rest of /metrics run on the
+    // blocking lane (B1). A `/metrics` scrape during a cold digest refold must not stall the only
+    // async worker, and `fan_out` holds the peers lock across SQL for a while.
     let sockets: Vec<queue::Queue> = s.queues.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
     // Counting a large op log belongs on the blocking pool, like the existing export reads.
     let live = s
         .clone()
-        .db_task(Class::Other, WorkLane::Read, move |_| -> Result<crate::metrics::Live, ApiError> {
-            let mut conn = s.db.read(Class::Other);
-            require_admin(&s, &mut conn, &headers)?;
+        .db_task_lazy_write(Class::Other, move |_, writer| -> Result<Option<crate::metrics::Live>, ApiError> {
+            let peers = s.peers.lock().unwrap_or_else(|e| e.into_inner()).len();
+            let mut conn = if writer { s.db.write(Class::Other) } else { s.db.read(Class::Other) };
+            if require_admin_lazy(&s, &mut conn, &headers, writer)?.is_none() {
+                return Ok(None);
+            }
             let size = |p: std::path::PathBuf| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
             let db_path = s.cfg.db_path();
             let (offsite_last_success_ms, offsite_last_failure_ms) = crate::offsite::recorded_times(&conn);
-            Ok(crate::metrics::Live {
+            Ok(Some(crate::metrics::Live {
                 peers,
                 queue_max: sockets.iter().map(|q| q.queued_ops()).max().unwrap_or(0),
                 queue_bytes: sockets.iter().map(|q| q.queued_bytes()).sum(),
                 queue_ops: sockets.iter().map(|q| q.queued_ops()).sum(),
                 snapshot_oldest_ms: s.db.oldest_snapshot_ms(),
+                spool_permits: s.spools.permits_in_use(),
+                spool_files: s.spools.get().0,
+                spool_bytes: s.spools.get().1,
                 db_bytes: size(db_path.clone()),
                 wal_bytes: size(db_path.with_extension("db-wal")),
-                op_count: conn
-                    .query_row("SELECT count(*) FROM op WHERE status='applied'", [], |r| r.get(0))
-                    .map_err(anyhow::Error::from)?,
+                op_count: crate::oplog::applied_count(&conn).map_err(ApiError::from)?,
+                disk: crate::disk::report(&s.cfg),
                 disk_free: crate::export_job::free_space(&s.cfg.server.data_dir),
                 offsite_last_success_ms,
                 offsite_last_failure_ms,
-            })
+            }))
         })
-        .await??;
+        .await?;
     let body = crate::metrics::render(&live);
     Ok(([(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], body).into_response())
 }
@@ -835,7 +982,8 @@ async fn admin_reconcile_close(
 ) -> Result<StatusCode, ApiError> {
     s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
         let mut conn = s.db.write(crate::metrics::current_class());
-        require_admin(&s, &mut conn, &headers)?;
+        let admin = require_admin(&s, &mut conn, &headers)?;
+        may_write(&conn, &admin)?;
         crate::reconcile::close(&conn)?;
         tracing::info!("restore window closed from the admin view");
         Ok(StatusCode::NO_CONTENT)
@@ -844,20 +992,17 @@ async fn admin_reconcile_close(
 }
 
 async fn export_ops(State(s): State<AppState>, headers: axum::http::HeaderMap) -> Result<Response, ApiError> {
-    let p = s
-        .db_task(crate::metrics::current_class(), WorkLane::Read, move |s| -> Result<_, ApiError> {
-            Ok({
-                let mut conn = s.db.read(crate::metrics::current_class());
-                let p = principal(&s, &mut conn, &headers)?;
+    let account = s
+        .db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+            lazy_repair(s, &headers, writer, |_, p| {
                 if !p.allows("export") {
                     return Err(crate::api_data::DataError::Scope("export").into());
                 }
-                p
+                Ok(p.account_id.clone())
             })
         })
-        .await??;
+        .await?;
     let path = s.cfg.db_path();
-    let account = p.account_id;
     let export_slot = s.export_slots.clone().acquire_owned().await.map_err(anyhow::Error::from)?;
     let bytes = tokio::task::spawn_blocking(move || {
         let _slot = export_slot;
@@ -881,20 +1026,17 @@ async fn export_csv(
     headers: axum::http::HeaderMap,
     Path(name): Path<String>,
 ) -> Result<Response, ApiError> {
-    let p = s
-        .db_task(crate::metrics::current_class(), WorkLane::Read, move |s| -> Result<_, ApiError> {
-            Ok({
-                let mut conn = s.db.read(crate::metrics::current_class());
-                let p = principal(&s, &mut conn, &headers)?;
+    let account = s
+        .db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+            lazy_repair(s, &headers, writer, |_, p| {
                 if !p.allows("export") {
                     return Err(crate::api_data::DataError::Scope("export").into());
                 }
-                p
+                Ok(p.account_id.clone())
             })
         })
-        .await??;
+        .await?;
     let path = s.cfg.db_path();
-    let account = p.account_id;
     let csv_name = name.clone();
     let export_slot = s.export_slots.clone().acquire_owned().await.map_err(anyhow::Error::from)?;
     let bytes = tokio::task::spawn_blocking(move || {
@@ -987,18 +1129,18 @@ async fn export_start(
 
 /// The account's latest export job (the web page picks up where it was), or 204.
 async fn export_latest(State(s): State<AppState>, headers: axum::http::HeaderMap) -> Result<Response, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        if !p.allows("export") {
-            return Err(crate::api_data::DataError::Scope("export").into());
-        }
-        Ok(match crate::export_job::latest(&conn, &p.account_id)? {
-            Some(v) => Json(v).into_response(),
-            None => StatusCode::NO_CONTENT.into_response(),
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| {
+            if !p.allows("export") {
+                return Err(crate::api_data::DataError::Scope("export").into());
+            }
+            Ok(match crate::export_job::latest(conn, &p.account_id)? {
+                Some(v) => Json(v).into_response(),
+                None => StatusCode::NO_CONTENT.into_response(),
+            })
         })
     })
-    .await?
+    .await
 }
 
 async fn job_get(
@@ -1006,17 +1148,17 @@ async fn job_get(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        if !p.allows("export") {
-            return Err(crate::api_data::DataError::Scope("export").into());
-        }
-        crate::export_job::view(&conn, &p.account_id, &id)?
-            .map(Json)
-            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "no such job".into()))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| {
+            if !p.allows("export") {
+                return Err(crate::api_data::DataError::Scope("export").into());
+            }
+            crate::export_job::view(conn, &p.account_id, &id)?
+                .map(Json)
+                .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "no such job".into()))
+        })
     })
-    .await?
+    .await
 }
 
 /// Cancel a job, or delete its finished file now.
@@ -1136,21 +1278,18 @@ async fn export_download(
 }
 
 async fn export_sqlite(State(s): State<AppState>, headers: axum::http::HeaderMap) -> Result<Response, ApiError> {
-    let p = s
-        .db_task(crate::metrics::current_class(), WorkLane::Read, move |s| -> Result<_, ApiError> {
-            Ok({
-                let mut conn = s.db.read(crate::metrics::current_class());
-                let p = principal(&s, &mut conn, &headers)?;
+    let account = s
+        .db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+            lazy_repair(s, &headers, writer, |_, p| {
                 if !p.allows("export") {
                     return Err(crate::api_data::DataError::Scope("export").into());
                 }
-                p
+                Ok(p.account_id.clone())
             })
         })
-        .await??;
+        .await?;
     let path = s.cfg.db_path();
     let work_dir = s.cfg.server.data_dir.join("export-work");
-    let account = p.account_id;
     let export_slot = s.export_slots.clone().acquire_owned().await.map_err(anyhow::Error::from)?;
     let bytes = tokio::task::spawn_blocking(move || {
         let _slot = export_slot;
@@ -1182,7 +1321,7 @@ async fn tokens_create(
 ) -> Result<Response, ApiError> {
     s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
         let mut conn = s.db.write(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
+        let p = writing_principal(&s, &mut conn, &headers)?;
         let v = crate::api_data::create_token(&conn, &p, &b.name, &b.scopes, now_ms())?;
         Ok((StatusCode::CREATED, Json(v)).into_response())
     })
@@ -1193,12 +1332,10 @@ async fn tokens_list(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        Ok(Json(crate::api_data::list_tokens(&conn, &p)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| Ok(Json(crate::api_data::list_tokens(conn, p)?)))
     })
-    .await?
+    .await
 }
 
 async fn tokens_revoke(
@@ -1262,12 +1399,10 @@ async fn members_list(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        Ok(Json(crate::api_data::members(&conn, &p)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| Ok(Json(crate::api_data::members(conn, p)?)))
     })
-    .await?
+    .await
 }
 
 async fn search_messages(
@@ -1286,12 +1421,10 @@ async fn search_posts(
     headers: axum::http::HeaderMap,
     axum::extract::Query(q): axum::extract::Query<crate::posts::PostSearch>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        Ok(Json(crate::posts::search(&conn, &p, &q)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| Ok(Json(crate::posts::search(conn, p, &q)?)))
     })
-    .await?
+    .await
 }
 
 /// Your feeds and the ones shared with you (feeds.rs, SPEC §6.4).
@@ -1299,12 +1432,10 @@ async fn feeds_list(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        Ok(Json(crate::feeds::list(&conn, &p)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| Ok(Json(crate::feeds::list(conn, p)?)))
     })
-    .await?
+    .await
 }
 
 async fn feed_items(
@@ -1346,12 +1477,12 @@ async fn space_channels(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        Ok(Json(crate::messages::channels(&conn, &p, &id)?.ok_or_else(|| not_found("space"))?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| {
+            Ok(Json(crate::messages::channels(conn, p, &id)?.ok_or_else(|| not_found("space"))?))
+        })
     })
-    .await?
+    .await
 }
 
 async fn channel_messages(
@@ -1360,12 +1491,12 @@ async fn channel_messages(
     Path(id): Path<String>,
     axum::extract::Query(q): axum::extract::Query<crate::messages::Page>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        Ok(Json(crate::messages::list(&conn, &p, &id, &q)?.ok_or_else(|| not_found("channel"))?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| {
+            Ok(Json(crate::messages::list(conn, p, &id, &q)?.ok_or_else(|| not_found("channel"))?))
+        })
     })
-    .await?
+    .await
 }
 
 /// Other accounts' reads of our messages (D-131): only when both accounts opted in, never cached.
@@ -1374,13 +1505,13 @@ async fn channel_reads(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        let body = crate::receipts::reads(&conn, &p, &id)?.ok_or_else(|| not_found("channel"))?;
-        Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], Json(body)).into_response())
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| {
+            let body = crate::receipts::reads(conn, p, &id)?.ok_or_else(|| not_found("channel"))?;
+            Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], Json(body)).into_response())
+        })
     })
-    .await?
+    .await
 }
 
 async fn message_thread(
@@ -1389,12 +1520,12 @@ async fn message_thread(
     Path(id): Path<String>,
     axum::extract::Query(q): axum::extract::Query<crate::messages::Page>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        Ok(Json(crate::messages::thread(&conn, &p, &id, &q)?.ok_or_else(|| not_found("message"))?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| {
+            Ok(Json(crate::messages::thread(conn, p, &id, &q)?.ok_or_else(|| not_found("message"))?))
+        })
     })
-    .await?
+    .await
 }
 
 async fn message_revisions(
@@ -1402,12 +1533,12 @@ async fn message_revisions(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        Ok(Json(crate::messages::revisions(&conn, &p, &id)?.ok_or_else(|| not_found("message"))?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| {
+            Ok(Json(crate::messages::revisions(conn, p, &id)?.ok_or_else(|| not_found("message"))?))
+        })
     })
-    .await?
+    .await
 }
 
 async fn channel_send(
@@ -1418,7 +1549,7 @@ async fn channel_send(
 ) -> Result<Response, ApiError> {
     s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
         let mut conn = s.db.write(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
+        let p = writing_principal(&s, &mut conn, &headers)?;
         let o = crate::messages::send(&conn, &p, &id, &b, now_ms())?.ok_or_else(|| not_found("channel"))?;
         fan_out(&s, &conn, std::slice::from_ref(&o), None)?;
         let message = crate::messages::one(&conn, &p, o.entity().unwrap_or_default())?;
@@ -1428,38 +1559,63 @@ async fn channel_send(
     .await?
 }
 
-/// Posts are account-scoped data with an explicit audience. Only signed-in devices can use the
-/// cross-account view; API tokens remain limited to their own-account data APIs.
-/// Posts a device can read, or (API tokens with `read:posts`) the token's own account's.
-fn posts_principal(
+/// Posts are account-scoped data with an explicit audience: a device can read the cross-account
+/// view, an API token (with `read:posts`) only its own account's. This is [principal_lazy] for those
+/// GETs - None when the request needs the writer (a due session refresh, or an API token, which
+/// records its use on every call - D2) - and the scope is checked on whichever pass answered.
+fn posts_principal_lazy(
     s: &AppState,
     conn: &mut db::Guard<'_>,
     headers: &axum::http::HeaderMap,
-) -> Result<crate::api_data::Principal, ApiError> {
-    let p = principal(s, conn, headers)?;
+    writer: bool,
+) -> Result<Option<crate::api_data::Principal>, ApiError> {
+    let Some(p) = principal_lazy(s, conn, headers, writer)? else { return Ok(None) };
     if !p.allows("read:posts") {
         return Err(crate::api_data::DataError::Scope("read:posts").into());
     }
-    Ok(p)
+    Ok(Some(p))
+}
+
+/// [lazy_repair] for the posts GETs, whose principal also carries the `read:posts` scope.
+fn posts_repair<T>(
+    s: &AppState,
+    headers: &axum::http::HeaderMap,
+    writer: bool,
+    body: impl FnOnce(&db::Guard<'_>, &crate::api_data::Principal) -> Result<T, ApiError>,
+) -> Result<Option<T>, ApiError> {
+    let class = crate::metrics::current_class();
+    let mut conn = if writer { s.db.write(class) } else { s.db.read(class) };
+    let Some(p) = posts_principal_lazy(s, &mut conn, headers, writer)? else { return Ok(None) };
+    match body(&conn, &p) {
+        Ok(value) => Ok(Some(value)),
+        // a read that needs the writer (a projection repair) runs again where writing is allowed
+        Err(_) if !writer => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 async fn posts_list(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
-    axum::extract::Query(mut q): axum::extract::Query<crate::posts::PostQuery>,
+    axum::extract::Query(q): axum::extract::Query<crate::posts::PostQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = posts_principal(&s, &mut conn, &headers)?;
-        if !p.is_device() {
-            if q.account.as_deref().is_some_and(|a| a != p.account_id) {
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        posts_repair(s, &headers, writer, |conn, p| {
+            if !p.is_device() && q.account.as_deref().is_some_and(|a| a != p.account_id) {
                 return Ok(Json(json!({"items": []})));
             }
-            q.account = Some(p.account_id.clone());
-        }
-        Ok(Json(crate::posts::list(&conn, &p.account_id, &q)?))
+            // The token's own account is the only one it may list; a device keeps the query as sent.
+            let q = crate::posts::PostQuery {
+                author: q.author.clone(),
+                kind: q.kind.clone(),
+                before: q.before,
+                limit: q.limit,
+                account: if p.is_device() { q.account.clone() } else { Some(p.account_id.clone()) },
+            };
+            Ok(Json(crate::posts::list(conn, &p.account_id, &q)?))
+        })
     })
-    .await?
+    .await
 }
 
 #[derive(Deserialize)]
@@ -1475,15 +1631,15 @@ async fn posts_activity(
     headers: axum::http::HeaderMap,
     axum::extract::Query(q): axum::extract::Query<ActivityQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = posts_principal(&s, &mut conn, &headers)?;
-        if !p.is_device() {
-            return Ok(Json(json!({"items": [], "reply_counts": {}, "reactions": {}})));
-        }
-        Ok(Json(crate::posts::activity(&conn, &p.account_id, q.before, q.limit.unwrap_or(50))?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        posts_repair(s, &headers, writer, |conn, p| {
+            if !p.is_device() {
+                return Ok(Json(json!({"items": [], "reply_counts": {}, "reactions": {}})));
+            }
+            Ok(Json(crate::posts::activity(conn, &p.account_id, q.before, q.limit.unwrap_or(50))?))
+        })
     })
-    .await?
+    .await
 }
 
 #[derive(Deserialize)]
@@ -1497,52 +1653,52 @@ async fn post_one(
     Path(id): Path<String>,
     axum::extract::Query(q): axum::extract::Query<PostDetailQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = posts_principal(&s, &mut conn, &headers)?;
-        let own_only = !p.is_device();
-        let mut item = crate::posts::one(&conn, &p.account_id, &id)?
-            .filter(|item| !own_only || item["account_id"].as_str() == Some(p.account_id.as_str()))
-            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "post unavailable".into()))?;
-        let mut replies = crate::posts::replies(&conn, &p.account_id, &id, q.depth.unwrap_or(1).min(3))?;
-        if own_only {
-            own_replies(&mut replies, &p.account_id);
-        }
-        // the thread view's context above a reply, under the same read rule (API.md §3)
-        let mut ancestors = crate::posts::ancestors(&conn, &p.account_id, &item)?;
-        if own_only {
-            // the chain ends at the first parent from another account, as own replies do
-            let own = |a: &serde_json::Value| a["account_id"].as_str() == Some(p.account_id.as_str());
-            let keep = ancestors.iter().rev().take_while(|a| own(a)).count();
-            ancestors.drain(..ancestors.len() - keep);
-            set_own_counts(&mut replies);
-            item["reply_count"] = json!(replies.len());
-        } else {
-            item["reply_count"] = json!(crate::posts::reply_count(&conn, &p.account_id, &id)?);
-        }
-        let mut quotes = crate::posts::quotes(&conn, &p.account_id, &id)?;
-        if own_only {
-            quotes.retain(|q| q["account_id"].as_str() == Some(p.account_id.as_str()));
-        }
-        // every post the thread shows brings what it quotes, under the same read rule
-        let viewer = p.account_id.as_str();
-        let quoted = |post: &mut serde_json::Value| -> anyhow::Result<()> {
-            crate::posts::attach_quoted(&conn, viewer, post)?;
-            if own_only && post["quoted"]["account_id"].as_str().is_some_and(|a| a != viewer) {
-                post.as_object_mut().map(|o| o.remove("quoted"));
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        posts_repair(s, &headers, writer, |conn, p| {
+            let own_only = !p.is_device();
+            let mut item = crate::posts::one(conn, &p.account_id, &id)?
+                .filter(|item| !own_only || item["account_id"].as_str() == Some(p.account_id.as_str()))
+                .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "post unavailable".into()))?;
+            let mut replies = crate::posts::replies(conn, &p.account_id, &id, q.depth.unwrap_or(1).min(3))?;
+            if own_only {
+                own_replies(&mut replies, &p.account_id);
             }
-            Ok(())
-        };
-        quoted(&mut item)?;
-        for post in ancestors.iter_mut().chain(replies.iter_mut()).chain(quotes.iter_mut()) {
-            quoted(post)?;
-        }
-        item["replies"] = json!(replies);
-        item["ancestors"] = json!(ancestors);
-        item["quotes"] = json!(quotes);
-        Ok(Json(item))
+            // the thread view's context above a reply, under the same read rule (API.md §3)
+            let mut ancestors = crate::posts::ancestors(conn, &p.account_id, &item)?;
+            if own_only {
+                // the chain ends at the first parent from another account, as own replies do
+                let own = |a: &serde_json::Value| a["account_id"].as_str() == Some(p.account_id.as_str());
+                let keep = ancestors.iter().rev().take_while(|a| own(a)).count();
+                ancestors.drain(..ancestors.len() - keep);
+                set_own_counts(&mut replies);
+                item["reply_count"] = json!(replies.len());
+            } else {
+                item["reply_count"] = json!(crate::posts::reply_count(conn, &p.account_id, &id)?);
+            }
+            let mut quotes = crate::posts::quotes(conn, &p.account_id, &id)?;
+            if own_only {
+                quotes.retain(|q| q["account_id"].as_str() == Some(p.account_id.as_str()));
+            }
+            // every post the thread shows brings what it quotes, under the same read rule
+            let viewer = p.account_id.as_str();
+            let quoted = |post: &mut serde_json::Value| -> anyhow::Result<()> {
+                crate::posts::attach_quoted(conn, viewer, post)?;
+                if own_only && post["quoted"]["account_id"].as_str().is_some_and(|a| a != viewer) {
+                    post.as_object_mut().map(|o| o.remove("quoted"));
+                }
+                Ok(())
+            };
+            quoted(&mut item)?;
+            for post in ancestors.iter_mut().chain(replies.iter_mut()).chain(quotes.iter_mut()) {
+                quoted(post)?;
+            }
+            item["replies"] = json!(replies);
+            item["ancestors"] = json!(ancestors);
+            item["quotes"] = json!(quotes);
+            Ok(Json(item))
+        })
     })
-    .await?
+    .await
 }
 
 /// `GET /posts/{id}/revisions`: an edited post's earlier versions, same read rule as the post.
@@ -1551,16 +1707,16 @@ async fn post_revisions(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = posts_principal(&s, &mut conn, &headers)?;
-        let own_only = !p.is_device();
-        let item = crate::posts::one(&conn, &p.account_id, &id)?
-            .filter(|item| !own_only || item["account_id"].as_str() == Some(p.account_id.as_str()))
-            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "post unavailable".into()))?;
-        Ok(Json(crate::messages::post_revisions(&conn, &item)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        posts_repair(s, &headers, writer, |conn, p| {
+            let own_only = !p.is_device();
+            let item = crate::posts::one(conn, &p.account_id, &id)?
+                .filter(|item| !own_only || item["account_id"].as_str() == Some(p.account_id.as_str()))
+                .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "post unavailable".into()))?;
+            Ok(Json(crate::messages::post_revisions(conn, &item)?))
+        })
     })
-    .await?
+    .await
 }
 
 /// API tokens read only their own account's posts: drop other accounts' replies (and theirs).
@@ -1590,24 +1746,22 @@ async fn profile_one(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        crate::api_journal::profile(&conn, &p, &id)?.map(Json).ok_or_else(|| not_found("member"))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| {
+            crate::api_journal::profile(conn, p, &id)?.map(Json).ok_or_else(|| not_found("member"))
+        })
     })
-    .await?
+    .await
 }
 
 async fn lists_list(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        Ok(Json(crate::api_journal::lists(&conn, &p)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| Ok(Json(crate::api_journal::lists(conn, p)?)))
     })
-    .await?
+    .await
 }
 
 async fn list_timeline(
@@ -1616,12 +1770,12 @@ async fn list_timeline(
     Path(id): Path<String>,
     axum::extract::Query(q): axum::extract::Query<crate::api_journal::TimelineQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        crate::api_journal::list_timeline(&conn, &p, &id, &q)?.map(Json).ok_or_else(|| not_found("list"))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| {
+            crate::api_journal::list_timeline(conn, p, &id, &q)?.map(Json).ok_or_else(|| not_found("list"))
+        })
     })
-    .await?
+    .await
 }
 
 /// Log a switch from a script, NFC tag or Tasker (`write:front`, api_writes.rs).
@@ -1632,7 +1786,7 @@ async fn front_switch(
 ) -> Result<Response, ApiError> {
     s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
         let mut conn = s.db.write(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
+        let p = writing_principal(&s, &mut conn, &headers)?;
         let o = crate::api_writes::switch(&conn, &p, &b, now_ms())?;
         fan_out(&s, &conn, std::slice::from_ref(&o), None)?;
         let mut v = json!({"switch_id": o.entity_id, "op_id": o.id, "occurred_at": o.occurred_at});
@@ -1675,12 +1829,10 @@ async fn spaces_list(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
-        Ok(Json(crate::spaces::list(&conn, &me.account_id)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        session_repair(s, &headers, writer, |conn, me| Ok(Json(crate::spaces::list(conn, &me.account_id)?)))
     })
-    .await?
+    .await
 }
 
 async fn spaces_create(
@@ -1690,7 +1842,7 @@ async fn spaces_create(
 ) -> Result<Response, ApiError> {
     s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
         let mut conn = s.db.write(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
+        let me = writing(&s, &mut conn, &headers)?;
         let (id, ops) =
             crate::spaces::create(&conn, &me.account_id, &b.kind, b.name.as_deref(), &b.accounts, now_ms())?;
         let created = !ops.is_empty();
@@ -1709,7 +1861,7 @@ async fn spaces_add(
 ) -> Result<StatusCode, ApiError> {
     s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
         let mut conn = s.db.write(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
+        let me = writing(&s, &mut conn, &headers)?;
         let ops = crate::spaces::add(&conn, &me.account_id, &id, &b.accounts, now_ms())?;
         fan_out(&s, &conn, &ops, None)?;
         Ok(StatusCode::NO_CONTENT)
@@ -1724,7 +1876,7 @@ async fn spaces_leave(
 ) -> Result<StatusCode, ApiError> {
     s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
         let mut conn = s.db.write(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
+        let me = writing(&s, &mut conn, &headers)?;
         let ops = crate::spaces::leave(&conn, &me.account_id, &id, now_ms())?;
         fan_out(&s, &conn, &ops, None)?;
         Ok(StatusCode::NO_CONTENT)
@@ -1737,12 +1889,10 @@ async fn spaces_authors(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
-        Ok(Json(crate::spaces::authors(&conn, &me.account_id, &id)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        session_repair(s, &headers, writer, |conn, me| Ok(Json(crate::spaces::authors(conn, &me.account_id, &id)?)))
     })
-    .await?
+    .await
 }
 
 /// D-133: the fronting status other accounts share with this space, as revealed (space_fronts.rs).
@@ -1751,23 +1901,19 @@ async fn spaces_fronts(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
-        Ok(Json(crate::space_fronts::list(&conn, &me.account_id, &id)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        session_repair(s, &headers, writer, |conn, me| Ok(Json(crate::space_fronts::list(conn, &me.account_id, &id)?)))
     })
-    .await?
+    .await
 }
 
 // ─── more reads (api_reads.rs) ───────────────────────────────────────────────
 
 async fn me(State(s): State<AppState>, headers: axum::http::HeaderMap) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        Ok(Json(crate::api_reads::me(&conn, &p)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| Ok(Json(crate::api_reads::me(conn, p)?)))
     })
-    .await?
+    .await
 }
 
 async fn member_one(
@@ -1775,50 +1921,44 @@ async fn member_one(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        crate::api_reads::member(&conn, &p, &id)?
-            .map(Json)
-            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "no such member".into()))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| {
+            crate::api_reads::member(conn, p, &id)?
+                .map(Json)
+                .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "no such member".into()))
+        })
     })
-    .await?
+    .await
 }
 
 async fn groups_list(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        Ok(Json(crate::api_reads::groups(&conn, &p)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| Ok(Json(crate::api_reads::groups(conn, p)?)))
     })
-    .await?
+    .await
 }
 
 async fn fields_list(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        Ok(Json(crate::api_reads::fields(&conn, &p)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| Ok(Json(crate::api_reads::fields(conn, p)?)))
     })
-    .await?
+    .await
 }
 
 async fn states_list(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        Ok(Json(crate::api_reads::states(&conn, &p)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| Ok(Json(crate::api_reads::states(conn, p)?)))
     })
-    .await?
+    .await
 }
 
 async fn front_daily(
@@ -1959,12 +2099,12 @@ async fn notifications(
     headers: axum::http::HeaderMap,
     axum::extract::Query(q): axum::extract::Query<NotificationsQ>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
-        Ok(Json(crate::notifier::list_for(&conn, &me.account_id, Some(&me.device_id), q.after.unwrap_or(0), 100)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        session_repair(s, &headers, writer, |conn, me| {
+            Ok(Json(crate::notifier::list_for(conn, &me.account_id, Some(&me.device_id), q.after.unwrap_or(0), 100)?))
+        })
     })
-    .await?
+    .await
 }
 
 /// A follower's view of another account: only what has been revealed (NOTIFICATIONS.md §5).
@@ -1973,14 +2113,14 @@ async fn account_view(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
-        crate::notifier::follower_view(&conn, &me.account_id, &id)?
-            .map(Json)
-            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "you don't follow this account".into()))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        session_repair(s, &headers, writer, |conn, me| {
+            crate::notifier::follower_view(conn, &me.account_id, &id)?
+                .map(Json)
+                .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "you don't follow this account".into()))
+        })
     })
-    .await?
+    .await
 }
 
 /// Friend profiles (D-101): the members of an account this one may open.
@@ -1989,24 +2129,20 @@ async fn account_members(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
-        Ok(Json(crate::profiles::members(&conn, &me.account_id, &id)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        session_repair(s, &headers, writer, |conn, me| Ok(Json(crate::profiles::members(conn, &me.account_id, &id)?)))
     })
-    .await?
+    .await
 }
 
 async fn relationship_targets(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
-        Ok(Json(crate::profiles::targets(&conn, &me.account_id)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        session_repair(s, &headers, writer, |conn, me| Ok(Json(crate::profiles::targets(conn, &me.account_id)?)))
     })
-    .await?
+    .await
 }
 
 /// One friend profile: only the parts and fields shared with this account (D-101).
@@ -2015,18 +2151,19 @@ async fn account_member(
     headers: axum::http::HeaderMap,
     Path((id, member)): Path<(String, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
-        let mut profile = crate::profiles::profile(&conn, &me.account_id, &id, &member)?
-            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not_found", "this profile isn't shared with you".into()))?;
-        // whether this account hears about the member's posts (D-106)
-        if me.account_id != id {
-            profile["post_alerts"] = json!(crate::post_alerts::status(&conn, &me.account_id, &member)?);
-        }
-        Ok(Json(profile))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        session_repair(s, &headers, writer, |conn, me| {
+            let mut profile = crate::profiles::profile(conn, &me.account_id, &id, &member)?.ok_or_else(|| {
+                ApiError(StatusCode::NOT_FOUND, "not_found", "this profile isn't shared with you".into())
+            })?;
+            // whether this account hears about the member's posts (D-106)
+            if me.account_id != id {
+                profile["post_alerts"] = json!(crate::post_alerts::status(conn, &me.account_id, &member)?);
+            }
+            Ok(Json(profile))
+        })
     })
-    .await?
+    .await
 }
 
 // ─── post alerts (post_alerts.rs, D-106) ─────────────────────────────────────
@@ -2054,7 +2191,7 @@ async fn alert_request(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
         let mut conn = s.db.write(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
+        let me = writing(&s, &mut conn, &headers)?;
         let status = crate::post_alerts::request(&conn, &me.account_id, &id, &member, now_ms())?;
         Ok(Json(json!({"post_alerts": status})))
     })
@@ -2069,7 +2206,7 @@ async fn alert_cancel(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
         let mut conn = s.db.write(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
+        let me = writing(&s, &mut conn, &headers)?;
         crate::post_alerts::cancel(&conn, &me.account_id, &member)?;
         Ok(Json(json!({"post_alerts": crate::post_alerts::status(&conn, &me.account_id, &member)?})))
     })
@@ -2088,14 +2225,14 @@ async fn person_alerts(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
-        let member = person_member_of(&conn, &me.account_id, &id)?;
-        let status = crate::post_alerts::status(&conn, &me.account_id, &member)?;
-        Ok(Json(json!({"member_id": member, "post_alerts": status})))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        session_repair(s, &headers, writer, |conn, me| {
+            let member = person_member_of(conn, &me.account_id, &id)?;
+            let status = crate::post_alerts::status(conn, &me.account_id, &member)?;
+            Ok(Json(json!({"member_id": member, "post_alerts": status})))
+        })
     })
-    .await?
+    .await
 }
 
 /// Ask to hear about a followed person's posts (their own member).
@@ -2106,7 +2243,7 @@ async fn person_alert_request(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
         let mut conn = s.db.write(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
+        let me = writing(&s, &mut conn, &headers)?;
         let member = person_member_of(&conn, &me.account_id, &id)?;
         let status = crate::post_alerts::request(&conn, &me.account_id, &id, &member, now_ms())?;
         Ok(Json(json!({"member_id": member, "post_alerts": status})))
@@ -2121,7 +2258,7 @@ async fn person_alert_cancel(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
         let mut conn = s.db.write(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
+        let me = writing(&s, &mut conn, &headers)?;
         let member = person_member_of(&conn, &me.account_id, &id)?;
         crate::post_alerts::cancel(&conn, &me.account_id, &member)?;
         Ok(Json(
@@ -2136,12 +2273,10 @@ async fn alerts_incoming(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
-        Ok(Json(crate::post_alerts::incoming(&conn, &me.account_id)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        session_repair(s, &headers, writer, |conn, me| Ok(Json(crate::post_alerts::incoming(conn, &me.account_id)?)))
     })
-    .await?
+    .await
 }
 
 /// Say yes to a request (the asker is told).
@@ -2152,7 +2287,7 @@ async fn alert_approve(
 ) -> Result<StatusCode, ApiError> {
     s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
         let mut conn = s.db.write(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
+        let me = writing(&s, &mut conn, &headers)?;
         crate::post_alerts::decide(&conn, &me.account_id, &account, &member, true, now_ms())?;
         Ok(StatusCode::NO_CONTENT)
     })
@@ -2167,7 +2302,7 @@ async fn alert_decline(
 ) -> Result<StatusCode, ApiError> {
     s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
         let mut conn = s.db.write(crate::metrics::current_class());
-        let me = who(&s, &mut conn, &headers)?;
+        let me = writing(&s, &mut conn, &headers)?;
         crate::post_alerts::decide(&conn, &me.account_id, &account, &member, false, now_ms())?;
         Ok(StatusCode::NO_CONTENT)
     })
@@ -2192,12 +2327,10 @@ async fn webhooks_list(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    s.db_task(crate::metrics::current_class(), WorkLane::Read, move |s| {
-        let mut conn = s.db.read(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
-        Ok(Json(crate::webhooks::list(&conn, &p)?))
+    s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
+        lazy_repair(s, &headers, writer, |conn, p| Ok(Json(crate::webhooks::list(conn, p)?)))
     })
-    .await?
+    .await
 }
 
 async fn webhooks_create(
@@ -2212,7 +2345,7 @@ async fn webhooks_create(
         .url;
     s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
         let mut conn = s.db.write(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
+        let p = writing_principal(&s, &mut conn, &headers)?;
         let v = crate::webhooks::create(&conn, &p, url.as_str(), &b.events, now_ms())?;
         Ok((StatusCode::CREATED, Json(v)).into_response())
     })
@@ -2227,7 +2360,7 @@ async fn webhooks_update(
 ) -> Result<StatusCode, ApiError> {
     s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
         let mut conn = s.db.write(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
+        let p = writing_principal(&s, &mut conn, &headers)?;
         crate::webhooks::update(&conn, &p, &id, b.enabled, b.events.as_deref())?;
         Ok(StatusCode::NO_CONTENT)
     })
@@ -2241,7 +2374,7 @@ async fn webhooks_remove(
 ) -> Result<StatusCode, ApiError> {
     s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
         let mut conn = s.db.write(crate::metrics::current_class());
-        let p = principal(&s, &mut conn, &headers)?;
+        let p = writing_principal(&s, &mut conn, &headers)?;
         crate::webhooks::remove(&conn, &p, &id)?;
         Ok(StatusCode::NO_CONTENT)
     })
@@ -2259,7 +2392,7 @@ async fn webhooks_test(
         .db_task(crate::metrics::current_class(), WorkLane::Write, move |s| -> Result<_, ApiError> {
             Ok({
                 let mut conn = s.db.write(crate::metrics::current_class());
-                let p = principal(&s, &mut conn, &headers)?;
+                let p = writing_principal(&s, &mut conn, &headers)?;
                 crate::webhooks::test(&conn, &p, &id, now_ms())?
             })
         })

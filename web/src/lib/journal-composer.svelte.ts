@@ -3,9 +3,11 @@
 // everything. No markup: the surfaces in ui/journal/ draw it.
 import { tick } from 'svelte';
 import { validBucketAudience } from './bucket-controls';
-import { audienceOf, liveAudience, POST_AUDIENCE, type Audience } from './profile-audience';
+import { audienceOf, liveAudience, POST_AUDIENCE, PRIVATE, replyWarningFromFollows, type Audience } from './profile-audience';
 import { core } from './core';
-import { buckets, members, selfMember, type MemberRow } from './data';
+import { bucketAssignments, buckets, members, selfMember, type MemberRow } from './data';
+import { friends } from './friends-state.svelte';
+import type { ReplyTarget } from './journal-compose.svelte';
 import { canWriteAs } from './posts';
 import { sync, type Projection } from './sync/client';
 import { bodyAuthors } from './front-view';
@@ -18,15 +20,16 @@ import { stepIndex, suggest, suggestionAt, applySuggestion, type Suggestion } fr
 import { inline, link, linkProblem, type Sel } from './format-text';
 
 export const MAX_FILES = 10;
-type ReplyVisibility = 'private' | 'followers' | 'server';
 type Launch = { kind?: JournalDraft['kind']; quote?: string; author?: string; audience?: Audience };
 
 export interface PendingFile { file: File; alt: string; spoiler: boolean; url: string }
 export interface Attach {
   /** who the surface suggests writing as (the profile's member, the timeline's "react as") */
   authors?: string[];
-  /** a reply's starting audience: the thread's (another account's post starts server-wide) */
-  replyVisibility?: ReplyVisibility;
+  /** a reply's starting audience (D-440: mapped from the parent post's audience) */
+  replyAudience?: Audience;
+  /** parent post's account & handle when replying to another account's post (for the visibility warning) */
+  replyTarget?: ReplyTarget | null;
 }
 
 /** What a send would create, without the files (they are staged first): the `post.create` payload. */
@@ -56,7 +59,8 @@ export class Composer {
   readonly replyTo: string | null;
   projection = $state.raw<Projection | null>(null);
   suggested = $state<string[]>([]);
-  replyVisibility = $state<ReplyVisibility>('private');
+  replyAudience = $state<Audience>(PRIVATE);
+  replyTarget = $state<ReplyTarget | null>(null);
   draft = $state<JournalDraft>(emptyDraft());
   pending = $state<PendingFile[]>([]);
   restored = $state(false);
@@ -78,9 +82,19 @@ export class Composer {
   // a new post starts with the account's default audience (D-117); a reply with the thread's
   readonly savedDefault = $derived.by(() => (this.projection?.rows.pref?.[`||${POST_AUDIENCE}`] ?? this.projection?.rows.pref?.[`${this.accountId}||${POST_AUDIENCE}`])?.fields.value);
   readonly accountDefault = $derived(liveAudience(audienceOf(this.savedDefault), new Set(this.availableBuckets.map((b) => b.id))));
-  readonly start = $derived.by<Audience>(() => this.replyTo ? { mode: this.replyVisibility } : this.accountDefault);
+  readonly start = $derived.by<Audience>(() => this.replyTo ? this.replyAudience : this.accountDefault);
   readonly startBuckets = $derived(this.start.mode === 'buckets' ? this.start.bucket_ids : []);
   readonly audience = $derived<Audience>(this.draft.visibility === 'buckets' ? { mode: 'buckets', bucket_ids: this.draft.bucketIds } : { mode: this.draft.visibility });
+  readonly replyWarning = $derived.by<string | null>(() => {
+    if (!this.replyTo || !this.replyTarget || !this.projection) return null;
+    return replyWarningFromFollows(this.audience, {
+      ownAccountId: this.accountId,
+      targetAccountId: this.replyTarget.accountId,
+      follows: friends.followsLoaded ? { following: friends.following, followers: friends.followers } : null,
+      bucketAssignments: bucketAssignments(this.projection),
+      liveBuckets: new Set(this.availableBuckets.map((b) => b.id)),
+    });
+  });
 
   /** our members this account may write as */
   readonly writers = $derived<MemberRow[]>(this.projection ? members(this.projection).filter((m) => canWriteAs(this.projection!, m.id, this.accountId)) : []);
@@ -109,9 +123,17 @@ export class Composer {
 
   /** A surface showing this draft: hands over the live projection, and loads the draft the first time. */
   attach(projection: Projection, opts: Attach = {}) {
+    const untouched = this.loaded && !this.isOccupied;
     this.projection = projection;
     if (opts.authors) this.suggested = opts.authors;
-    if (opts.replyVisibility) this.replyVisibility = opts.replyVisibility;
+    if (opts.replyAudience !== undefined) {
+      this.replyAudience = opts.replyAudience;
+      if (this.replyTo && untouched) {
+        this.draft.visibility = this.start.mode;
+        this.draft.bucketIds = [...this.startBuckets];
+      }
+    }
+    if (opts.replyTarget !== undefined) this.replyTarget = opts.replyTarget;
     if (this.loaded) return;
     const saved = loadDraft(this.accountId, this.context);
     this.draft = saved ?? emptyDraft(this.start.mode, this.startBuckets);

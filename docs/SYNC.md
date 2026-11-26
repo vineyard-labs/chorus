@@ -283,7 +283,8 @@ Reviews are computed by the server (it knows `seq`) and sync down as rows.
 // S→C
 {"t":"welcome","server_time":1790000000123,"epoch":"…","account_id":"…","offset_ms":-340,
  "scopes":["account:…","space:…"],"snapshot":["space:new…"],"core_min":"1.0.0",
- "reconcile":false}
+ "reconcile":false,
+ "read_only":"suspended"}   // optional: absent when the account may write; "upgrade_required" wins
 
 // C→S: outbox, in creation order, ≤ 500 ops or 1 MB per batch
 {"t":"push","batch":"b-17","ops":[{…op envelope…}]}          // "restore":true for reconcile pushes
@@ -356,35 +357,44 @@ account display name (or “Someone”).
    4 in flight. Each ack assigns `seq`/`occurred_at`; rejected ops move to *Sync issues* and are
    reverted locally (§6.5).
 3. **Catch-up**: for each scope, server sends ops with `seq > cursor`, oldest first, in pages of
-   at most 1 000 ops. It is **segmented**: one segment pages at most 64 pages from a fresh
-   read-only WAL snapshot (256 KiB payload/metadata budget per page; one larger op may still
-   advance a page) and then gives the catch-up lane back, so a long history never holds one lane
+   at most 1 000 ops. `welcome` comes first (the client's epoch and scope handling runs before any
+   op, and the device is **not** a peer yet), then the catch-up is **segmented**: one segment pages
+   at most `[server] sync_catchup_pages` pages (default 64; 256 KiB payload/metadata budget per
+   page; one larger op may still advance a page) and at most 2 MiB spooled, from a fresh read-only
+   WAL snapshot, and then gives the catch-up lane back, so a long history never holds one lane
    permission or one snapshot across its whole length (a snapshot pins the WAL until it closes;
-   `/metrics` reports the oldest open one). Per-scope cursors carry across segments, so a segment
-   continues where the last stopped. The unpublished serialized prefix keeps at most 64 KiB in
-   memory, then spills into an unlinked temporary file.
-   A short writer-held handoff then validates the account's scopes (for a hello) or the one scope
-   (for a push-triggered pull), folds a bounded tail (4 096 ops and one 256 KiB page per scope)
-   into the prefix, computes every scope's digest **at that sequence under the writer** (`caught`
-   is never a prediction seeded from a snapshot, so it cannot be stale), queues the prefix and
-   registers the peer. Live fan-out uses that same writer, so it cannot enter between enqueue and
-   registration. A pull pauses live ops for its own scope until its prefix/tail is queued; other
-   scopes keep receiving live ops. These are ordinary `ops` and `caught` frames, not a new wire
-   snapshot format; table-row snapshots remain later work (§9.3).
-   A tail longer than that allowance asks for another segment; after 8 handoffs that still find
-   one, the rest is read in the same bounded pages **while the writer is held** (the log cannot
-   grow, so that pass terminates). At most 4 restarts are allowed per catch-up: a hello restarts
-   when its account's scope list changed, and a pull **from zero** — the repair path, whose end
-   the client does not re-check — when the visibility witness changed. At the bound the device is
-   told `{"t":"error","code":"catchup_restarting"}` and closed; it reconnects with its cursors, so
-   no progress is lost and the lane is not held by a device that cannot finish. The server never
-   resets a cursor to zero. The lane semaphore is fair and is released between segments, so other
-   devices' catch-ups are admitted between segments.
+   `/metrics` reports the oldest open one and the spool). Per-scope cursors carry across segments.
+   Each segment records the **visibility witness** (`digests::visibility_version`) read from its own
+   snapshot and is published under a short writer hold only if that witness and the account's scope
+   list are unchanged — anything that could change which earlier ops someone can see bumps the
+   witness before it is accepted, so what is queued is exactly what the account may see under the
+   state that writer holds. A changed witness costs **that segment only**: it is staged again from
+   the cursors the device has actually been sent, so a reconnect loses at most one segment. The
+   segment's prefix keeps at most 64 KiB in memory, then spills into an unlinked temporary file; a
+   socket's next segment is not staged until its queue has drained below its byte bound, so a slow
+   device costs its own time and one segment of spool, nothing else.
+   The final segment's handoff, under the writer, folds a bounded tail (2 048 ops and one 256 KiB
+   page per scope) into the prefix, appends each scope's `caught` digest **at that sequence** and a
+   `scope` frame for a scope gained or lost since `welcome`, queues everything and registers the
+   peer. Live fan-out uses that same writer, so it cannot enter between enqueue and registration. A
+   pull pauses live ops for its own scope until its frames are queued; other scopes keep receiving
+   live ops. These are ordinary `ops` and `caught` frames, not a new wire snapshot format.
+   A tail longer than the allowance is **another segment**; there is no writer-held drain. A digest
+   that is not cached is refolded **outside** the writer (in `oplog`-sized pages) and the handoff
+   only adds a bounded delta to it, so the work under the writer at a handoff does not grow with the
+   history. After 8 discarded segments the device is told
+   `{"t":"error","code":"catchup_restarting"}` and closed; it reconnects with its cursors, so no
+   progress is lost and the lane is not held by a device that cannot finish. The server never resets
+   a cursor to zero. A restore (epoch change) during a catch-up closes it the same way, and the
+   reconnect takes the reconcile path above. The lane semaphore is fair and is released between
+   segments, so other devices' catch-ups are admitted between segments.
 4. **Digest check** after catch-up (§6.4); mismatch → re-snapshot that scope (outbox preserved).
-   A hello's pages may be published after an op became hidden or visible mid-catch-up: the digest
-   computed at the handoff then disagrees with what the device holds and it re-pulls that scope,
-   which is the same repair a catch-up always ends with. Only a pull from zero must be exact,
-   because the client sweeps what it did not receive and does not compare again.
+   A page published before an op becomes hidden or visible is what the account could see when it was
+   sent; the digest computed at the handoff then disagrees with what the device holds and it
+   re-pulls that scope, which is the same one-round repair a catch-up always ends with. Only a pull
+   from zero must be exact, because the client sweeps what it did not receive and does not compare
+   again — and its segments are validated the same way, so a page it has been sent is never one the
+   account could not see at the time.
 
 5. **Live**: new ops are pushed as they're accepted (fan-out to every connected device that can
    read them, including other devices of the same account).
@@ -400,10 +410,16 @@ reconnects with its existing cursors and catches up through the paged path above
 lost, per-connection order stays `seq` order, and a client that already saw a frame sees it again
 only if it had not advanced its cursor past it, which the engine tolerates (ops are idempotent
 by id). A stalled device costs its bounded queue, its socket and whatever part of one paged prefix
-is resident (at most 64 KiB); it cannot slow another device, the writer or fan-out. Pausing the
-live stream instead and resuming from a cursor was rejected: it needs the queued ops kept (the
-memory the bound exists to cap) or re-read from the log per device, and it makes "complete" depend
-on a resumption that a permanently dead device never reaches.
+is resident (at most 64 KiB); it cannot slow another device, the writer or fan-out. Frames that
+arrive while the socket's work waits for a lane are kept in order, but bounded too (8 frames and
+4 MiB, each charged from the same frame budget): a client that keeps sending is closed with
+`rate_limited` rather than growing memory before its Hello or while a catch-up holds the lane. A
+fan-out frame is split so it never exceeds the byte bound (and never carries more than 512 ops),
+and a push batch is capped at four times the client's own `BATCH_OPS` (2 000 ops), refused with a
+retryable `rate_limited` beyond it. Pausing the live stream instead and resuming from a cursor was
+rejected: it needs the queued ops kept (the memory the bound exists to cap) or re-read from the log
+per device, and it makes "complete" depend on a resumption that a permanently dead device never
+reaches.
 
 ### 6.4 Digests
 
@@ -449,6 +465,72 @@ skips it until then, `tick(now)` sends it once the time has come, `held()` lists
 and `cancel_held(id)` drops one before it is sent (it leaves through `Changes.removed`). Other
 retryable errors stay pending and go again with the next pump, as before.
 
+**A dependent of a held op (same batch).** The server judges a batch's ops in order. When it
+answers an op `later` without storing it (`slow_mode`, `blob_pending`, `unknown_parent`), a later
+op in the **same** batch that names that op's entity — its own entity id or member id, or any string
+in its payload, equal to that entity id — is answered `later` too, with the same code and wait, and
+nothing is stored for either. So a message and a reaction (or pin, thread, vote as that member) sent
+together into a slow-mode channel are both held, not the parent held and the child refused for good
+("no such message" is not retryable, so a client would have dropped it). Both go again with their
+own ids, which ingest accepts idempotently. New clients will not batch a dependent with its parent;
+installed ones still do.
+**A parent that has not arrived (D-167 finding 6).** An op is never sent before the op that
+creates what it names: it waits while any op of this device it has not had accepted yet creates
+that entity — one in flight or held, or still pending anywhere in the outbox, ahead of it or
+**behind** it. The rule does not depend on the outbox being in creation order: a resume that
+merges another tab's list (`reload_meta`), a tab adopting another's ops (`adopt_local`) or two
+tabs writing in the same millisecond can leave a dependent first, and the engine holds it
+(`ClientEngine::pump`, `fill_batch`). The entities created by pending ops come from
+`ClientStore::pending_creates`, recomputed once per `pump`: a pass over the outbox ids (a 10 000-op
+outbox costs one pass per pump, and `pending` walks past the remembered blocked ids, so at most
+`MAX_IN_FLIGHT` passes, not one per op). An op is never blocked by the entity it creates itself,
+and `waiting()` reports how many ops the last pump found waiting, for the UI's "N waiting to
+sync". A true cycle — two pending ops each naming what the other creates — cannot resolve by
+waiting: the earliest in creation order goes and the server decides (a well-formed client does not
+make one). That check runs only after the walk has read the *whole* outbox - a scan cut short by
+the bound may stop before the creator a dependent names, which is a chain, not a cycle - and it
+re-reads the outbox against the in-flight set rather than only the ops the call examined (a pump
+skips what an earlier one remembered, and one of those may name an op that has since gone in
+flight: that is waiting, not cycling). A scan cut short at either point leaves the outbox alone.
+
+The server refuses such an op for good (`forbidden`, `retry: false`: it cannot tell "not there
+yet" from "never there"), and a refused op is never sent again, so this is what keeps a dependent
+offline write — a reaction to a message held through a suspension, a send into a channel made
+offline, an op by a member made offline — from being lost when a held parent is answered after it.
+Waiting for the same batch matters because the server answers a batch op by op and can hold the
+parent (`slow_mode`, `blob_pending`) without storing it, then judge the dependent against a log
+that lacks it. The cost is one round trip per level of dependency among unsent ops; independent
+ops are not delayed, and a head of blocked ops does not hold up the batch (`fill_batch` walks past
+them, bounded by `PUMP_SCAN`). "Creates what it names" is exact: a create, an append (a message, a
+post, an attachment), or a `set` on a table whose only writes are upserts — an edit, a reaction, a
+read mark or a `set` on an existing entity never blocks anything.
+
+The clocks are part of the answer (SYNC 3.1): `absorb` observes the HLCs of the ops a tab takes
+over, and `restore` advances past the newest op it restored even when no `hlc_last` was saved, so
+an op this device makes is always newer than everything it already holds — two tabs in the same
+millisecond included. The outbox's own HLC sort (`relist_unsent`) is display order; nothing about
+safety relies on it.
+
+**Suspended accounts (D-167).** While an account is suspended the server refuses every op it pushes
+with `{"code":"suspended","retry":true,"retry_after_ms":30000}`: the held-op path above keeps the op
+on the device (never `reject`, so nothing is lost) and sends it again half a minute later, without a
+push/ack spin. Pulls, catch-up and digests are unaffected, so the device still reads everything it
+may read, and an account resumed later gets its queued writes accepted on the next try. REST writes
+answer `403 suspended`, uploads `403 suspended`, and a new sign-in `403 suspended`; exporting stays
+possible (D-167: read and export, no writes).
+
+**A dependent across batches (`unknown_parent`).** When the parent is not in the same batch, the
+device decides from what it knows of the op that creates the entity (`ClientStore::parent_state`):
+its own creating op still unconfirmed (held by slow mode, waiting for an upload, offline, or being
+restored) — the dependent waits for it with no time or attempt cap, because the parent's own hold
+already bounds the wait; a creating op it rejected or dismissed from *Sync issues* — the dependent
+goes to *Sync issues* at once; a creating op it has confirmed that the server no longer knows (it
+was erased) — the same; a parent it has never had — the dependent waits at most 5 answers or
+5 minutes (`UNKNOWN_PARENT_MAX_RETRIES`, `UNKNOWN_PARENT_MAX_HOLD_MS`), then goes to *Sync issues*.
+This holds only for ops the server answers with `unknown_parent`: today `message.edit` and poll
+vote, close and nudge. A reaction, a pin or a new thread on a message the server has not accepted
+yet is refused for good (`forbidden`) — a known gap, PROGRESS.md I-D3c.
+
 Local tables mirror the server's (`op` with `seq` nullable for pending ops, plus projections).
 
 ```
@@ -465,11 +547,17 @@ user action
   inverse per op.
 - **Duplicates**: incoming op whose id is already local → set its `seq`, no re-apply.
 - **Repair** (`caught` digest ≠ local): the engine re-pulls the scope from 0, remembering which
-  ids the re-pull delivers; at the next `caught` for that scope it **sweeps** — confirmed ops of
-  the scope that weren't delivered are dropped (`ClientStore::evict`; pending and restoring ops
-  stay) and reported in `Changes.removed` so storage deletes them too. The repair ends there even
-  if the digests still differ; the next catch-up tries again, so a divergence can never become a
-  pull loop. This is how a device forgets a channel it lost `view` on (§4.2). A scope that goes
+  ids arrive while it is repairing; at the next `caught` for that scope it **sweeps** — confirmed
+  ops of the scope that weren't delivered are dropped (`ClientStore::evict`; pending and restoring
+  ops stay) and reported in `Changes.removed` so storage deletes them too. The digest is then
+  compared again, and one that still differs starts another repair: what a sweep is judged against
+  can hold more than the pull delivered, because the server stops live fan-out for a scope only
+  once it has processed the pull — an op fanned out in between is recorded as arrived while the
+  pull's snapshot (taken after a permission change hid it) does not contain it. Repairs are bounded
+  per connection (`REPAIR_ATTEMPTS`, three), so a divergence a full pull cannot settle stops
+  pulling and is left to the next catch-up: a device agrees with the server, or knows it does not
+  and retries later, but never a pull loop. This is how a device forgets a channel it lost `view`
+  on (§4.2). A scope that goes
   away (`scope.remove`, or missing from `welcome`) is forgotten (`ClientStore::forget`): its
   confirmed ops *and* the copies it was restoring to a restored server go; only the device's own
   unsent ops stay, to be refused with a reason. An ack for a batch whose scope went away while

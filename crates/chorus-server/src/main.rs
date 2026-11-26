@@ -115,6 +115,10 @@ enum Cmd {
         /// One op.
         #[arg(long)]
         op: Option<String>,
+        /// Go on even though the server is running: every server write fails for the duration
+        /// (about a minute per GB), so prefer a quiet time or stopping the service.
+        #[arg(long)]
+        online: bool,
         #[arg(long)]
         yes: bool,
     },
@@ -144,6 +148,30 @@ enum Cmd {
         #[arg(long, default_value_t = 1)]
         uses: u32,
     },
+    /// Operator powers (D-167): suspend, resume, set a file quota, or show an account.
+    Account {
+        #[command(subcommand)]
+        action: AccountCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum AccountCmd {
+    /// Read and export only; nothing is deleted, and every write is refused until `resume`.
+    Suspend {
+        /// The account id (or its handle, with or without @).
+        account: String,
+        /// Why: kept with the suspension and shown in `account show`.
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
+    /// Let the account write again (idempotent).
+    Resume { account: String },
+    /// Set the account's stored-file quota in MiB, or `none` to go back to the config default;
+    /// `0` means no limit for this account. Files already stored are untouched.
+    Quota { account: String, value: String },
+    /// What is recorded about the account: suspension, quota, file use and the operator log.
+    Show { account: String },
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -252,40 +280,45 @@ fn main() -> anyhow::Result<()> {
     let mut cfg = if cli.dev { Config::dev() } else { Config::load(Some(&cli.config))? };
     match cmd {
         // Chorus Home's settings page restarts the server with the new file (home.rs)
-        Cmd::Serve => loop {
-            let conn = chorus_server::open_and_migrate(&cfg)?;
-            if cli.dev && conn.query_row("SELECT count(*) = 0 FROM account", [], |r| r.get::<_, bool>(0))? {
-                let code = chorus_server::auth::create_invite(
-                    &conn,
-                    chorus_server::auth::InviteKind::System,
-                    None,
-                    "dev",
-                    7 * 86_400_000,
-                    10,
-                    chorus_server::now_ms(),
-                )?;
-                println!("dev invite: {}/i/{code}", cfg.server.public_url.trim_end_matches('/'));
+        Cmd::Serve => {
+            // one server per data directory, and a lock the purge CLI can ask: a WAL-mode
+            // `BEGIN EXCLUSIVE` cannot tell an idle server from a stopped one (round 3 finding 9)
+            let _server_lock = chorus_server::server_lock::ServerLock::hold(&cfg)?;
+            loop {
+                let conn = chorus_server::open_and_migrate(&cfg)?;
+                if cli.dev && conn.query_row("SELECT count(*) = 0 FROM account", [], |r| r.get::<_, bool>(0))? {
+                    let code = chorus_server::auth::create_invite(
+                        &conn,
+                        chorus_server::auth::InviteKind::System,
+                        None,
+                        "dev",
+                        7 * 86_400_000,
+                        10,
+                        chorus_server::now_ms(),
+                    )?;
+                    println!("dev invite: {}/i/{code}", cfg.server.public_url.trim_end_matches('/'));
+                }
+                let fixed = chorus_server::auth::backfill_self_members(&conn, chorus_server::now_ms())?;
+                if fixed > 0 {
+                    tracing::info!(accounts = fixed, "gave person accounts their self member (D-003)");
+                }
+                let told = chorus_server::handles::backfill_account_handles(&conn, chorus_server::now_ms())?;
+                if told > 0 {
+                    tracing::info!(accounts = told, "wrote account handles into the op log (D-126)");
+                }
+                let made = chorus_server::handover::backfill(&conn, chorus_server::now_ms())?;
+                if made > 0 {
+                    tracing::info!(channels = made, "made Handover and Notes channels (D-132)");
+                }
+                let state = chorus_server::app::Shared::new(conn, cfg.clone())?;
+                // a fresh runtime each time: dropping it ends the last run's background tasks
+                cfg.server.runtime()?.block_on(chorus_server::app::serve(state))?;
+                if !chorus_server::home::take_restart() {
+                    break;
+                }
+                cfg = Config::load(Some(&cli.config))?;
             }
-            let fixed = chorus_server::auth::backfill_self_members(&conn, chorus_server::now_ms())?;
-            if fixed > 0 {
-                tracing::info!(accounts = fixed, "gave person accounts their self member (D-003)");
-            }
-            let told = chorus_server::handles::backfill_account_handles(&conn, chorus_server::now_ms())?;
-            if told > 0 {
-                tracing::info!(accounts = told, "wrote account handles into the op log (D-126)");
-            }
-            let made = chorus_server::handover::backfill(&conn, chorus_server::now_ms())?;
-            if made > 0 {
-                tracing::info!(channels = made, "made Handover and Notes channels (D-132)");
-            }
-            let state = chorus_server::app::Shared::new(conn, cfg.clone())?;
-            // a fresh runtime each time: dropping it ends the last run's background tasks
-            cfg.server.runtime()?.block_on(chorus_server::app::serve(state))?;
-            if !chorus_server::home::take_restart() {
-                break;
-            }
-            cfg = Config::load(Some(&cli.config))?;
-        },
+        }
         Cmd::Install { no_browser } => home_install(no_browser)?,
         Cmd::Uninstall { delete_data } => home_uninstall(delete_data)?,
         Cmd::Service => home_service(cli.config)?,
@@ -301,6 +334,28 @@ fn main() -> anyhow::Result<()> {
             println!("integrity: {ok}\nschema version: {}\nops: {ops}", db::schema_version(&conn)?);
             if chorus_server::reconcile::open(&conn, chorus_server::now_ms())? {
                 println!("restore window: open (see chorus-server reconcile-status)");
+            }
+            // D-167: the same disk alarm /metrics and /admin/health carry; an alarm fails `check`,
+            // so a nightly check on the server notices a filling disk.
+            let report = chorus_server::disk::report(&cfg);
+            let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+            println!("disk alarm: below {:.1} GiB", gib(report.threshold_bytes));
+            let mut alarmed = false;
+            for (name, volume) in report.volumes() {
+                match volume.free_bytes {
+                    Some(free) => {
+                        let on = volume.alarm == Some(true);
+                        alarmed |= on;
+                        println!("  {name}: {:.1} GiB free{}", gib(free), if on { " (ALARM)" } else { "" });
+                    }
+                    None => println!("  {name}: free space not reported on this platform"),
+                }
+            }
+            if alarmed {
+                anyhow::bail!(
+                    "disk alarm: a volume is below {:.1} GiB free (D-167; `[server] disk_alarm_gb`)",
+                    gib(report.threshold_bytes)
+                );
             }
         }
         Cmd::ReconcileStatus => {
@@ -348,6 +403,7 @@ fn main() -> anyhow::Result<()> {
             println!("{}", snapshot.display());
             if to.is_none() {
                 backup::rotate(&cfg)?;
+                backup::rotate_pre_migration(&cfg)?;
             }
         }
         Cmd::Restore { from, into } => {
@@ -496,7 +552,7 @@ fn main() -> anyhow::Result<()> {
             println!("Account unread badges count other accounts only: see shared spaces and the Junipers DM.");
             println!("Skipped: internal account unread badges (same-account messages are excluded by clients).");
         }
-        Cmd::Purge { message, op, account, yes } => {
+        Cmd::Purge { message, op, account, online, yes } => {
             use chorus_server::purge::{self, Target};
             let (target, asked) = match (message, op, account) {
                 (Some(m), None, None) => (Target::Message(m.clone()), format!("message {m}")),
@@ -504,8 +560,45 @@ fn main() -> anyhow::Result<()> {
                 (None, None, Some(a)) => (Target::Account(a.clone()), format!("account {a}")),
                 _ => anyhow::bail!("say what to purge: --message <id>, --op <id> or --account <id>"),
             };
-            let mut conn = chorus_server::open_and_migrate(&cfg)?;
-            purge::check(&conn, &target)?;
+            // never migrate here: the pre-migration snapshot would keep what this erases (D-458)
+            anyhow::ensure!(cfg.db_path().is_file(), "database does not exist: {}", cfg.db_path().display());
+            let mut conn = db::open(&cfg.db_path())?;
+            anyhow::ensure!(
+                db::pending_migrations(&conn)? == 0,
+                "the database needs migrating first: start the server once (it backs up and migrates), then purge"
+            );
+            // A running server holds `.server.lock` for its whole run: ask it before anything is
+            // finished or written, so an idle server is never missed (a WAL-mode BEGIN EXCLUSIVE
+            // succeeds against it) and an earlier purge's work is not run under it (round 3
+            // finding 9). `--online` is the operator saying they know.
+            if !online && chorus_server::server_lock::held(&cfg)? {
+                anyhow::bail!(
+                    "a server is running on this data directory (it holds {}). A purge while it runs stops \
+                     every server write for about a minute per GB; stop the service first, or pass --online \
+                     to go on anyway",
+                    cfg.server.data_dir.join(chorus_server::server_lock::FILE).display()
+                );
+            }
+            // A purge an earlier run could not finish is finished here first, whatever this
+            // command then finds to purge (D-462).
+            let finished = purge::finish_pending(&cfg, &conn)?;
+            if let Some(p) = &finished {
+                println!(
+                    "finished an earlier purge ({} op(s), asked {}): its files, its audit line and the scrub are done",
+                    p.ids.len(),
+                    p.asked
+                );
+            }
+            if let Err(error) = purge::check(&conn, &target) {
+                // "purged before" only when it was THIS account that the finished purge erased: an
+                // untouched admin id or a typo must still report its own error (round 3 finding 9)
+                if matches!(target, Target::Account(a) if finished.as_ref().and_then(|p| p.account.as_deref()) == Some(a.as_str()))
+                {
+                    println!("nothing left to purge for {asked}: it was purged before");
+                    return Ok(());
+                }
+                return Err(error);
+            }
             let ids = purge::ops_for(&conn, &target)?;
             let whole_account = matches!(target, Target::Account(_));
             if whole_account {
@@ -518,6 +611,37 @@ fn main() -> anyhow::Result<()> {
             }
             println!("This erases {} op(s) for {asked} from the server for good.", ids.len());
             println!("Devices that already synced them keep their copies. Projections are rebuilt.");
+            // what a purge cannot reach, said plainly (M4, M5, D-460)
+            let (nightly, pre) = backup::snapshots_before_purge(&cfg);
+            if !nightly.is_empty() || !pre.is_empty() {
+                println!(
+                    "{} backup snapshot(s) and {} pre-migration snapshot(s) predate this purge and keep a copy \
+                     of it until rotation removes them (see docs/OPS.md §5).",
+                    nightly.len(),
+                    pre.len()
+                );
+            }
+            // A running server holds the database: every write of it fails for the whole purge
+            // (about a minute per GB), so refusing unless the operator asked for it is the safe
+            // default (M3).
+            let live = {
+                let free = conn.execute_batch("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE; COMMIT").is_ok();
+                let _ = conn.execute_batch("PRAGMA busy_timeout = 5000");
+                !free
+            };
+            if live && !online {
+                anyhow::bail!(
+                    "the database is in use (is the server running?). A purge while it runs stops every server \
+                     write for about a minute per GB; run it at a quiet time, stop the service first, or pass \
+                     --online to go on anyway"
+                );
+            }
+            println!(
+                "Writes stop for the whole purge: about a minute per GB of database. Devices retry; web \
+                 actions fail. The scrub rebuilds the database on disk, so free about twice its size \
+                 there; it does not need that much RAM."
+            );
+            println!("Quotes and forwards of a purged message are other people's own copies and stay (D-460).");
             if !yes {
                 print!("Type purge to go on: ");
                 std::io::Write::flush(&mut std::io::stdout())?;
@@ -542,10 +666,26 @@ fn main() -> anyhow::Result<()> {
             if kind == InviteKind::Device && account.is_none() {
                 anyhow::bail!("--account is required for device invites");
             }
+            // D-167 (G5): a suspended account enrolls no new device (its existing devices still
+            // sign in and read). The operator is told plainly; the API's answer stays an
+            // indistinguishable invalid code.
+            let mut invite_account = account.clone();
+            if kind == InviteKind::Device {
+                let given = account.as_deref().unwrap_or_default();
+                let (id, _) = chorus_server::accounts::resolve(&conn, given)?;
+                anyhow::ensure!(
+                    !chorus_server::accounts::suspended(&conn, &id)?,
+                    "{id} is suspended: its devices can sign in and read, but no new device may be enrolled \
+                     until it is resumed"
+                );
+                // Store the id, not what the operator typed: they may know the handle, but the
+                // invite's account (and the link's, D-153) has to name the account itself.
+                invite_account = Some(id);
+            }
             let code = auth::create_invite(
                 &conn,
                 kind,
-                account.as_deref(),
+                invite_account.as_deref(),
                 "cli",
                 days * 24 * 3_600_000,
                 uses,
@@ -555,6 +695,91 @@ fn main() -> anyhow::Result<()> {
             if let Some(lan) = chorus_server::tls::home_invite(&cfg, &code) {
                 println!("on the home wifi (phones): {lan}");
             }
+        }
+        Cmd::Account { action } => account_command(&cfg, action)?,
+    }
+    Ok(())
+}
+
+/// `chorus-server account …` (D-167). Resolves a handle or an id, refuses an admin account (the
+/// operator would shut themselves out of the server's own administration), and prints what changed.
+fn account_command(cfg: &Config, action: AccountCmd) -> anyhow::Result<()> {
+    use chorus_server::accounts;
+    let conn = chorus_server::open_and_migrate(cfg)?;
+    let now = chorus_server::now_ms();
+    let resolve = |given: &str| accounts::resolve(&conn, given);
+    match action {
+        AccountCmd::Suspend { account, reason } => {
+            let (id, admin) = resolve(&account)?;
+            anyhow::ensure!(
+                !admin,
+                "{id} is an admin account: suspending it would shut the operator out of the server"
+            );
+            let changed = accounts::suspend(&conn, &id, &reason, now)?;
+            if changed {
+                tracing::info!(account = %id, %reason, "account suspended (D-167: read and export only)");
+                println!("{id}: suspended{}", if reason.is_empty() { String::new() } else { format!(" ({reason})") });
+            } else {
+                println!("{id}: already suspended");
+            }
+        }
+        AccountCmd::Resume { account } => {
+            let (id, _) = resolve(&account)?;
+            if accounts::resume(&conn, &id, now)? {
+                tracing::info!(account = %id, "account resumed");
+                println!("{id}: resumed");
+            } else {
+                println!("{id}: not suspended");
+            }
+        }
+        AccountCmd::Quota { account, value } => {
+            let (id, _) = resolve(&account)?;
+            let quota = match value.to_lowercase().as_str() {
+                "none" | "default" => None,
+                other => {
+                    let mb: u64 = other
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("quota is MiB (whole number, 0 = no limit) or `none`"))?;
+                    Some(mb.saturating_mul(1024 * 1024))
+                }
+            };
+            accounts::set_quota(&conn, &id, quota, now)?;
+            let effective = accounts::quota_bytes(&conn, cfg, &id)?;
+            println!("{id}: quota {}", if effective == 0 { "none".to_string() } else { format!("{effective} bytes") });
+        }
+        AccountCmd::Show { account } => {
+            let (id, admin) = resolve(&account)?;
+            let status = accounts::status(&conn, &id)?.unwrap_or(accounts::Status {
+                suspended_at: None,
+                reason: String::new(),
+                quota_bytes: None,
+            });
+            let (used, files) = accounts::usage(&conn, &id)?;
+            let effective = accounts::quota_bytes(&conn, cfg, &id)?;
+            let source = match status.quota_bytes {
+                Some(0) => "override:none",
+                Some(_) => "override",
+                None => "config",
+            };
+            let recent: Vec<serde_json::Value> = accounts::records(&conn, &id, 10)?
+                .into_iter()
+                .map(|r| serde_json::json!({"at": r.at, "action": r.action, "detail": r.detail}))
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "account": id,
+                    "admin": admin,
+                    "suspended": status.suspended_at.is_some(),
+                    "suspended_at": status.suspended_at,
+                    "suspend_reason": status.reason,
+                    "quota_bytes": effective,
+                    "quota_source": source,
+                    "used_bytes": used,
+                    "files": files,
+                    "operator_log": recent,
+                }))?
+            );
         }
     }
     Ok(())

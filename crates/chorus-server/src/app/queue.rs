@@ -20,11 +20,18 @@ use super::*;
 /// Header, framing and enum allowance for one queued item.
 const FRAME_OVERHEAD: usize = 64;
 
+/// The most ops one fan-out frame may carry, however small they are (A4). The client's own batch
+/// limit is [`chorus_core::sync::BATCH_OPS`] (500), and this is above it.
+pub(crate) const MAX_FRAME_OPS: usize = 512;
+
 /// One queued item and what it costs while it waits.
 pub(super) struct Queued {
     pub(super) item: Outgoing,
     bytes: usize,
     ops: usize,
+    /// A catch-up prefix: counted separately from its resident bytes, because a spilled prefix's
+    /// memory part is 0 and its disk part is not in the queue's byte bound.
+    paged: bool,
 }
 
 /// A handle on one socket's queue: the sender, and the counters both sides share. Clones are the
@@ -41,10 +48,16 @@ pub(super) struct Counters {
     /// Accounted bytes and ops waiting (or being written) for this socket.
     bytes: AtomicUsize,
     ops: AtomicUsize,
+    /// Catch-up prefixes waiting (or being written): a spilled one costs ~0 resident bytes, so it
+    /// needs a count of its own to bound how many a slow device can hold.
+    paged: AtomicUsize,
     overflowed: AtomicBool,
     /// Wakes the socket so it can close itself; level-triggered, so a dropped waiter cannot lose
     /// the wake-up (a `Notify` permit can disappear that way).
     overflow: tokio::sync::watch::Sender<bool>,
+    /// (bytes, ops) after every release, so a catch-up can wait for the queue to drain before
+    /// staging its next segment without polling.
+    progress: tokio::sync::watch::Sender<(usize, usize)>,
     max_bytes: usize,
     max_ops: usize,
 }
@@ -57,8 +70,10 @@ impl Queue {
             counters: Arc::new(Counters {
                 bytes: AtomicUsize::new(0),
                 ops: AtomicUsize::new(0),
+                paged: AtomicUsize::new(0),
                 overflowed: AtomicBool::new(false),
                 overflow: tokio::sync::watch::Sender::new(false),
+                progress: tokio::sync::watch::Sender::new((0, 0)),
                 max_bytes,
                 max_ops,
             }),
@@ -79,6 +94,12 @@ impl Queue {
         self.counters.ops.load(Relaxed)
     }
 
+    /// Catch-up prefixes waiting or being written. A spilled one keeps ~0 resident bytes, so the
+    /// catch-up stages its next segment only once this is 0 (S1/Ha1).
+    pub(super) fn paged_outstanding(&self) -> usize {
+        self.counters.paged.load(Relaxed)
+    }
+
     pub(super) fn overflowed(&self) -> bool {
         self.counters.overflowed.load(Acquire)
     }
@@ -91,6 +112,18 @@ impl Queue {
     /// What the socket writer needs to charge back and to watch for overflow.
     pub(super) fn counters(&self) -> Arc<Counters> {
         self.counters.clone()
+    }
+
+    /// The byte bound this queue was made with (0 = none): a catch-up waits until its next segment
+    /// fits before staging it (SYNC §6.3b).
+    pub(super) fn max_bytes(&self) -> usize {
+        self.counters.max_bytes
+    }
+
+    /// A receiver that changes whenever an item is released: the catch-up's drain wait
+    /// (`SocketStep::Drain`) uses it instead of polling.
+    pub(super) fn progress(&self) -> tokio::sync::watch::Receiver<(usize, usize)> {
+        self.counters.progress.subscribe()
     }
 
     /// Resolves once the queue has overflowed (immediately if it already has).
@@ -148,9 +181,6 @@ impl Queue {
         }
         let waiting = c.bytes.fetch_add(bytes, Relaxed) + bytes;
         let queued = c.ops.fetch_add(ops, Relaxed) + ops;
-        let m = crate::metrics::get();
-        m.queue_bytes_high.fetch_max(waiting as u64, Relaxed);
-        m.queue_ops_high.fetch_max(queued as u64, Relaxed);
         let over = (c.max_bytes > 0 && waiting > c.max_bytes) || (c.max_ops > 0 && queued > c.max_ops);
         let alone = waiting == bytes && queued == ops;
         if over && !alone {
@@ -159,34 +189,51 @@ impl Queue {
             self.mark_overflowed();
             return false;
         }
-        if self.tx.send(Queued { item, bytes, ops }).is_err() {
+        if self.tx.send(Queued { item, bytes, ops, paged: false }).is_err() {
             // the writer is gone: give back what was charged
             self.release(bytes, ops);
             return false;
         }
+        // Only what is really queued counts towards the peak: a refused frame (above) or one the
+        // writer has gone (below) must not raise the high-water mark (A7).
+        let m = crate::metrics::get();
+        m.queue_bytes_high.fetch_max(waiting as u64, Relaxed);
+        m.queue_ops_high.fetch_max(queued as u64, Relaxed);
         true
     }
 
     /// Charge and enqueue without consulting the bound (a spooled prefix, the closing frame).
     fn admit_outside(&self, item: Outgoing, bytes: usize, ops: usize) -> bool {
         let c = &*self.counters;
+        let paged = matches!(item, Outgoing::Paged(_));
         let waiting = c.bytes.fetch_add(bytes, Relaxed) + bytes;
         let queued = c.ops.fetch_add(ops, Relaxed) + ops;
+        if paged {
+            c.paged.fetch_add(1, Relaxed);
+        }
+        if self.tx.send(Queued { item, bytes, ops, paged }).is_err() {
+            self.release_item(bytes, ops, paged);
+            return false;
+        }
         let m = crate::metrics::get();
         m.queue_bytes_high.fetch_max(waiting as u64, Relaxed);
         m.queue_ops_high.fetch_max(queued as u64, Relaxed);
-        if self.tx.send(Queued { item, bytes, ops }).is_err() {
-            self.release(bytes, ops);
-            return false;
-        }
         true
     }
 
     /// Give back what a dequeued item was charged, once it is no longer held.
     pub(super) fn release(&self, bytes: usize, ops: usize) {
+        self.release_item(bytes, ops, false);
+    }
+
+    fn release_item(&self, bytes: usize, ops: usize, paged: bool) {
         let c = &*self.counters;
         let _ = c.bytes.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(bytes)));
         let _ = c.ops.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(ops)));
+        if paged {
+            let _ = c.paged.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(1)));
+        }
+        c.progress.send_replace((c.bytes.load(Relaxed), c.ops.load(Relaxed)));
     }
 
     fn mark_overflowed(&self) {
@@ -201,16 +248,26 @@ impl Queue {
 /// the counters, never the sender, so the channel really ends when the socket's `Queue` is dropped.
 impl Queued {
     pub(super) fn take(self, counters: &Arc<Counters>) -> (Outgoing, impl FnOnce()) {
-        let (bytes, ops) = (self.bytes, self.ops);
+        let (bytes, ops, paged) = (self.bytes, self.ops, self.paged);
         let held = counters.clone();
-        (self.item, move || Counters::release(&held, bytes, ops))
+        (self.item, move || Counters::release(&held, bytes, ops, paged))
+    }
+
+    /// Give back what a queued item was charged without delivering it: the writer has gone and
+    /// nobody else holds these counts (`run_socket`'s drain wait watches them).
+    pub(super) fn discard(self, counters: &Arc<Counters>) {
+        Counters::release(counters, self.bytes, self.ops, self.paged);
     }
 }
 
 impl Counters {
-    fn release(c: &Arc<Counters>, bytes: usize, ops: usize) {
+    fn release(c: &Arc<Counters>, bytes: usize, ops: usize, paged: bool) {
         let _ = c.bytes.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(bytes)));
         let _ = c.ops.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(ops)));
+        if paged {
+            let _ = c.paged.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(1)));
+        }
+        c.progress.send_replace((c.bytes.load(Relaxed), c.ops.load(Relaxed)));
     }
 }
 

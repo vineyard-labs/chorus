@@ -1,0 +1,247 @@
+{
+  "description": "§5.3 step 5: with T the edges of transitive types and N the others, x reaches y when a path uses at most one N edge. Types are editable (§5.1), so a Contains type turned non-transitive stops after one level, and two non-transitive edges are not a path.",
+  "cases": [
+    {
+      "name": "a Contains type edited to transitive: false stops after one level",
+      "why": "§5.1/§5.3 step 5: the flag is the type's, and a non-transitive edge may appear once in a path",
+      "config": {
+        "account_id": "acct",
+        "members": { "garden": { "id": "garden" }, "moss": { "id": "moss" }, "wren": { "id": "wren" } },
+        "groups": {
+          "gA": { "id": "gA", "kind": "subsystem", "members": ["moss"] },
+          "gB": { "id": "gB", "kind": "subsystem", "members": ["wren"] }
+        },
+        "types": {
+          "contains": {
+            "id": "contains",
+            "directional": true,
+            "transitive": false,
+            "exclusive": true,
+            "priority": 0,
+            "effects": { "see": "back", "act": "back", "one_shown": "off", "side": "back", "posts": "forward" }
+          }
+        },
+        "relations": [
+          {
+            "id": "r-garden",
+            "type_id": "contains",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "garden" },
+              { "role": "to", "kind": "group", "id": "gA" }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000001"
+          },
+          {
+            "id": "r-moss",
+            "type_id": "contains",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "moss" },
+              { "role": "to", "kind": "group", "id": "gB" }
+            ],
+            "created_seq": 2,
+            "link_clock": "000000000002-0000-00000001"
+          }
+        ]
+      },
+      "at": 100,
+      "presence": { "layers": {}, "fronts": {} },
+      "chats": { "c": { "id": "c", "kind": "member_dm", "space": "dm", "listed": ["garden"] } },
+      "expect": {
+        "counted": {
+          "here": [],
+          "edges": {
+            "act": [
+              { "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": false },
+              { "from": "wren", "to": "moss", "relation": "r-moss", "reltype": "contains", "kind": "direct", "transitive": false }
+            ],
+            "posts": [
+              { "from": "garden", "to": "moss", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": false },
+              { "from": "moss", "to": "wren", "relation": "r-moss", "reltype": "contains", "kind": "direct", "transitive": false }
+            ],
+            "see": [
+              { "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": false },
+              { "from": "wren", "to": "moss", "relation": "r-moss", "reltype": "contains", "kind": "direct", "transitive": false }
+            ],
+            "side": [
+              { "from": "moss", "to": "garden", "relation": "r-garden", "reltype": "contains", "kind": "direct", "transitive": false },
+              { "from": "wren", "to": "moss", "relation": "r-moss", "reltype": "contains", "kind": "direct", "transitive": false }
+            ]
+          },
+          "shown": [],
+          "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } }
+        },
+        "queries": [
+          { "call": "profile_posts", "member": "garden", "expect": ["garden", "moss"] },
+          { "call": "profile_posts", "member": "moss", "expect": ["moss", "wren"] },
+          {
+            "call": "chat",
+            "channel": "c",
+            "expect": {
+              "visible": false,
+              "kept": ["garden", "moss"],
+              "speakers": ["garden", "moss"],
+              "closed_for_us": false,
+              "why": [
+                { "listed": { "chat": "c", "member": "garden" } },
+                { "edge": { "relation": "r-garden", "reltype": "contains", "effect": "see", "from": "moss", "to": "garden" } }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "one non-transitive edge in a path is allowed",
+      "why": "§5.3 step 5: a path may use at most one N edge, so T then N reaches",
+      "config": {
+        "account_id": "acct",
+        "members": { "a": { "id": "a" }, "b": { "id": "b" }, "c": { "id": "c" } },
+        "types": {
+          "chain": { "id": "chain", "directional": true, "transitive": true, "effects": { "posts": "forward" } },
+          "once": { "id": "once", "directional": true, "transitive": false, "effects": { "posts": "forward" } }
+        },
+        "relations": [
+          {
+            "id": "r-ab",
+            "type_id": "chain",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "a" },
+              { "role": "to", "kind": "member", "id": "b" }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000001"
+          },
+          {
+            "id": "r-bc",
+            "type_id": "once",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "b" },
+              { "role": "to", "kind": "member", "id": "c" }
+            ],
+            "created_seq": 2,
+            "link_clock": "000000000002-0000-00000001"
+          }
+        ]
+      },
+      "at": 100,
+      "presence": { "layers": {}, "fronts": {} },
+      "chats": {},
+      "expect": {
+        "counted": {
+          "here": [],
+          "edges": {
+            "posts": [
+              { "from": "a", "to": "b", "relation": "r-ab", "reltype": "chain", "kind": "direct", "transitive": true },
+              { "from": "b", "to": "c", "relation": "r-bc", "reltype": "once", "kind": "direct", "transitive": false }
+            ]
+          },
+          "shown": [],
+          "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } }
+        },
+        "queries": [{ "call": "profile_posts", "member": "a", "expect": ["a", "b", "c"] }]
+      }
+    },
+    {
+      "name": "two non-transitive edges are not a path",
+      "why": "§5.3 step 5: a second N edge stops the reach",
+      "config": {
+        "account_id": "acct",
+        "members": { "a": { "id": "a" }, "b": { "id": "b" }, "c": { "id": "c" } },
+        "types": {
+          "once": { "id": "once", "directional": true, "transitive": false, "effects": { "posts": "forward" } }
+        },
+        "relations": [
+          {
+            "id": "r-ab",
+            "type_id": "once",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "a" },
+              { "role": "to", "kind": "member", "id": "b" }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000001"
+          },
+          {
+            "id": "r-bc",
+            "type_id": "once",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "b" },
+              { "role": "to", "kind": "member", "id": "c" }
+            ],
+            "created_seq": 2,
+            "link_clock": "000000000002-0000-00000001"
+          }
+        ]
+      },
+      "at": 100,
+      "presence": { "layers": {}, "fronts": {} },
+      "chats": {},
+      "expect": {
+        "counted": {
+          "here": [],
+          "edges": {
+            "posts": [
+              { "from": "a", "to": "b", "relation": "r-ab", "reltype": "once", "kind": "direct", "transitive": false },
+              { "from": "b", "to": "c", "relation": "r-bc", "reltype": "once", "kind": "direct", "transitive": false }
+            ]
+          },
+          "shown": [],
+          "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } }
+        },
+        "queries": [{ "call": "profile_posts", "member": "a", "expect": ["a", "b"] }]
+      }
+    },
+    {
+      "name": "N then T reaches, because only the count of N edges matters",
+      "why": "§5.3 step 5: the rule counts N edges, it does not order them",
+      "config": {
+        "account_id": "acct",
+        "members": { "a": { "id": "a" }, "b": { "id": "b" }, "c": { "id": "c" } },
+        "types": {
+          "chain": { "id": "chain", "directional": true, "transitive": true, "effects": { "posts": "forward" } },
+          "once": { "id": "once", "directional": true, "transitive": false, "effects": { "posts": "forward" } }
+        },
+        "relations": [
+          {
+            "id": "r-ab",
+            "type_id": "once",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "a" },
+              { "role": "to", "kind": "member", "id": "b" }
+            ],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000001"
+          },
+          {
+            "id": "r-bc",
+            "type_id": "chain",
+            "ends": [
+              { "role": "from", "kind": "member", "id": "b" },
+              { "role": "to", "kind": "member", "id": "c" }
+            ],
+            "created_seq": 2,
+            "link_clock": "000000000002-0000-00000001"
+          }
+        ]
+      },
+      "at": 100,
+      "presence": { "layers": {}, "fronts": {} },
+      "chats": {},
+      "expect": {
+        "counted": {
+          "here": [],
+          "edges": {
+            "posts": [
+              { "from": "a", "to": "b", "relation": "r-ab", "reltype": "once", "kind": "direct", "transitive": false },
+              { "from": "b", "to": "c", "relation": "r-bc", "reltype": "chain", "kind": "direct", "transitive": true }
+            ]
+          },
+          "shown": [],
+          "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } }
+        },
+        "queries": [{ "call": "profile_posts", "member": "a", "expect": ["a", "b", "c"] }]
+      }
+    }
+  ]
+}

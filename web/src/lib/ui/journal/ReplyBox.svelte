@@ -7,20 +7,21 @@
   import Composer from './Composer.svelte';
   import { whoOf } from './who';
   import { composerFor, contextOf } from '../../journal-composer.svelte';
-  import { openComposer } from '../../journal-compose.svelte';
+  import { openComposer, type ReplyTarget } from '../../journal-compose.svelte';
+  import type { Audience } from '../../profile-audience';
   import type { Projection } from '../../sync/client';
 
-  let { projection, replyTo, replyVisibility, replyNames, authors, dark, onsent }: {
-    projection: Projection; replyTo: string; replyVisibility: 'private' | 'followers' | 'server'; replyNames: string;
+  let { projection, replyTo, replyAudience, replyTarget, replyNames, authors, dark, onsent }: {
+    projection: Projection; replyTo: string; replyAudience: Audience; replyTarget?: ReplyTarget | null; replyNames: string;
     authors?: string[]; dark: boolean; onsent?: () => void;
   } = $props();
   const phone = new MediaQuery('max-width: 640px', false);
   const c = $derived(composerFor(contextOf(replyTo)));
   $effect.pre(() => {
-    const p = projection, a = authors, v = replyVisibility;
-    untrack(() => c.attach(p, { authors: a, replyVisibility: v }));
+    const p = projection, a = authors, ra = replyAudience, rt = replyTarget;
+    untrack(() => c.attach(p, { authors: a, replyAudience: ra, replyTarget: rt }));
   });
-  const open = (inline = false) => openComposer({ replyTo, replyNames, replyVisibility, inline });
+  const open = (inline = false) => openComposer({ replyTo, replyNames, replyAudience, replyTarget, inline });
   const said = $derived(c.draft.body.trim().split('\n')[0]);
 </script>
 
@@ -30,7 +31,7 @@
     <button type="button" class="ask" class:said={!!said} onclick={() => open()}>{said || 'Post your reply'}</button>
   </div>
 {:else}
-  <Composer {c} {projection} {dark} surface="reply" {authors} {replyVisibility} {onsent} onexpand={() => open(true)} />
+  <Composer {c} {projection} {dark} surface="reply" {authors} {replyAudience} {replyTarget} {onsent} onexpand={() => open(true)} />
 {/if}
 
 <style>

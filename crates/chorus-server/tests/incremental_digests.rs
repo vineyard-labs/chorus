@@ -53,9 +53,44 @@ fn fresh(n: u64) -> String {
 }
 
 fn apply_in(conn: &Connection, author: u8, at: &str, kind: &str, entity: &str, payload: Value, clock: u64) {
+    apply_at(conn, author, at, kind, entity, payload, clock, 0)
+}
+
+/// The generated sequence's path: `step` is the op's position in that sequence — the same in every
+/// arrival order — so the id derived from it is stable across orders yet unique per occurrence.
+#[allow(clippy::too_many_arguments)]
+fn apply_step(
+    conn: &Connection,
+    author: u8,
+    space: u8,
+    kind: &str,
+    entity: &str,
+    payload: Value,
+    clock: u64,
+    step: u64,
+) {
+    apply_at(conn, author, &scope(space), kind, entity, payload, clock, step)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_in_step(
+    conn: &Connection,
+    author: u8,
+    at: &str,
+    kind: &str,
+    entity: &str,
+    payload: Value,
+    clock: u64,
+    step: u64,
+) {
+    apply_at(conn, author, at, kind, entity, payload, clock, step)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_at(conn: &Connection, author: u8, at: &str, kind: &str, entity: &str, payload: Value, clock: u64, step: u64) {
     let next: i64 = conn.query_row("SELECT coalesce(max(seq),0)+1 FROM op", [], |r| r.get(0)).unwrap();
     let mut op = Op {
-        id: new_id(next as u64 + 1000, [240; 10]),
+        id: digest_id(author, at, kind, entity, &payload, clock, step),
         kind: kind.into(),
         v: 1,
         scope: at.into(),
@@ -83,7 +118,59 @@ fn apply_in(conn: &Connection, author: u8, at: &str, kind: &str, entity: &str, p
 }
 
 fn apply(conn: &Connection, author: u8, space: u8, kind: &str, entity: &str, payload: Value, clock: u64) {
-    apply_in(conn, author, &scope(space), kind, entity, payload, clock);
+    apply_step(conn, author, space, kind, entity, payload, clock, 0);
+}
+
+/// A deterministic op id: a hash of what the op is *and its position in the generated sequence*,
+/// never of when it arrived. The core's tie-break at an equal clock orders by id, so an id that
+/// grew with `seq` would make the same ops behave differently in two arrival orders; the step keeps
+/// two otherwise identical steps in one run from colliding on one id.
+fn digest_id(author: u8, at: &str, kind: &str, entity: &str, payload: &Value, clock: u64, step: u64) -> String {
+    let text = format!("{author}|{at}|{kind}|{entity}|{clock}|{step}|{payload}");
+    let mut a: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut b: u64 = 0x8422_2325_cbf2_9ce4;
+    for byte in text.bytes() {
+        a ^= u64::from(byte);
+        a = a.wrapping_mul(1_099_511_628_211);
+        b = b.rotate_left(9) ^ u64::from(byte);
+        b = b.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    let mut random = [0u8; 10];
+    random[..8].copy_from_slice(&a.to_be_bytes());
+    random[8..].copy_from_slice(&b.to_be_bytes()[..2]);
+    new_id(1, random)
+}
+
+/// An op of a kind this build does not know, in a space: inserted and projected without validation
+/// (there is no catalogue entry to validate against), which is the shape a newer client's op has on
+/// an older server.
+fn apply_unknown(conn: &Connection, author: u8, space: u8, clock: u64, n: u64) {
+    let next: i64 = conn.query_row("SELECT coalesce(max(seq),0)+1 FROM op", [], |r| r.get(0)).unwrap();
+    let op = Op {
+        id: new_id(clock, [n as u8; 10]),
+        kind: "poll.cast".into(),
+        v: 1,
+        scope: scope(space),
+        entity_id: Some(fresh(600 + n)),
+        hlc: Hlc::new(clock, 0, 1),
+        device_at: clock as i64,
+        tz_offset_min: 0,
+        mono: None,
+        boot_id: None,
+        time_source: TimeSource::Auto,
+        seen_seq: 0,
+        member_id: None,
+        payload: json!({"poll_id": fresh(700 + n)}),
+        seq: None,
+        account_id: Some(id(author)),
+        device_id: Some(id(200)),
+        occurred_at: Some(clock as i64),
+        received_at: Some(next),
+    };
+    conn.execute_batch("SAVEPOINT unknown_kind").unwrap();
+    let op = Op { seq: Some(oplog::insert(conn, &op, false, false).unwrap()), ..op };
+    project::after_insert(conn, &op).unwrap();
+    conn.execute_batch("RELEASE unknown_kind").unwrap();
 }
 
 fn setup(conn: &Connection) {
@@ -211,11 +298,43 @@ proptest! {
             // to update is warm — and the cutoff repeats on the next step, so it was asked for
             // again rather than filled at comparison time.
             prop_assert!(warm(&conn, &[None, Some(cutoff)]) > 0);
-            // The three shapes no single (kind, entity, payload) step can make (C2): a rejoin of
-            // one account, and an op in an `account:` or `server` scope.
-            match kind % 40 {
-                37 => {
-                    apply_in(
+            // Whole steps no single (kind, entity, payload) tuple can make: a rejoin of one
+            // account, an op in an `account:` or `server` scope, and a kind an older server does
+            // not know. One modulus, disjoint from the tuple arms below, so no step steals a kind
+            // from them (a shared modulus used to clip `attachment.set` and the new arms).
+            match kind % 44 {
+                40 => {
+                    // A leave followed by a join of the same account: the rejoin is what the
+                    // history rule hides earlier messages behind, and one step could never make it.
+                    let member = ACCOUNTS[(value as usize / 5) % ACCOUNTS.len()];
+                    apply_step(&conn, a, s, "space.leave", &id(s), json!({"account_id": id(member)}), clock, i as u64);
+                    apply_step(
+                        &conn,
+                        a,
+                        s,
+                        "space.join",
+                        &id(s),
+                        json!({"account_id": id(member)}),
+                        clock + 1,
+                        i as u64,
+                    );
+                    digests::verify(&conn).unwrap();
+                    prop_assert!(warm(&conn, &[None, Some(cutoff)]) > 0);
+                    check(&conn, &[None, Some(cutoff)]);
+                    continue;
+                }
+                41 => {
+                    // A kind this build does not know, in a space: risky by default, so the
+                    // witness moves and every cached row goes - and the cache must still equal a
+                    // refold afterwards.
+                    apply_unknown(&conn, a, s, clock, i as u64);
+                    digests::verify(&conn).unwrap();
+                    prop_assert!(warm(&conn, &[None, Some(cutoff)]) > 0);
+                    check(&conn, &[None, Some(cutoff)]);
+                    continue;
+                }
+                42 => {
+                    apply_in_step(
                         &conn,
                         a,
                         &format!("account:{}", id(a)),
@@ -223,14 +342,15 @@ proptest! {
                         &fresh(400 + i as u64),
                         json!({"text":"a post in my own account"}),
                         clock,
+                        i as u64,
                     );
                     digests::verify(&conn).unwrap();
                     prop_assert!(warm(&conn, &[None, Some(cutoff)]) > 0);
                     check(&conn, &[None, Some(cutoff)]);
                     continue;
                 }
-                38 => {
-                    apply_in(
+                43 => {
+                    apply_in_step(
                         &conn,
                         a,
                         "server",
@@ -238,18 +358,8 @@ proptest! {
                         &fresh(500 + i as u64),
                         json!({"name":format!("e{i}"),"blob_hash":"a".repeat(64)}),
                         clock,
+                        i as u64,
                     );
-                    digests::verify(&conn).unwrap();
-                    prop_assert!(warm(&conn, &[None, Some(cutoff)]) > 0);
-                    check(&conn, &[None, Some(cutoff)]);
-                    continue;
-                }
-                39 => {
-                    // A leave followed by a join of the same account: the rejoin is what the
-                    // history rule hides earlier messages behind, and one step could never make it.
-                    let member = ACCOUNTS[(value as usize / 5) % ACCOUNTS.len()];
-                    apply(&conn, a, s, "space.leave", &id(s), json!({"account_id": id(member)}), clock);
-                    apply(&conn, a, s, "space.join", &id(s), json!({"account_id": id(member)}), clock + 1);
                     digests::verify(&conn).unwrap();
                     prop_assert!(warm(&conn, &[None, Some(cutoff)]) > 0);
                     check(&conn, &[None, Some(cutoff)]);
@@ -257,7 +367,7 @@ proptest! {
                 }
                 _ => {}
             }
-            let (k, e, p): (&str, String, Value) = match kind%37 {
+            let (k, e, p): (&str, String, Value) = match kind % 40 {
                 0 => ("message.edit",id(m),json!({"message_id":id(m),"text":"edit before send"})),
                 1 | 2 => ("message.send",id(m),json!({"channel_id":id(s+10),"text":"hi","visibility":{"mode":if flag {"all"} else {"system_only"}}})),
                 3 => ("message.forward",id(m),json!({"channel_id":id(s+10),"text":"forward","attachments":[id(60+value%2)]})),
@@ -305,9 +415,18 @@ proptest! {
                 35 => ("read.mark",id(m),json!({"channel_id":id(s+10),"message_id":id(m)})),
                 // SET with fields: `alt_text` and `is_spoiler` are not visibility inputs
                 36 => ("attachment.set",id(60+value%2),json!({"alt_text":"a label","is_spoiler":flag})),
+                // A SET of the read state: the pull-load traffic's most common op, and neither
+                // `read.mark` nor `read.set` moves a predicate input.
+                37 => ("read.set",id(m),json!({"channel_id":id(s+10),"message_id":id(m)})),
+                // A role for the guest, who never joins this fixture, and one other than "custom":
+                // the assignment has to survive until (and past) a join.
+                38 => ("space.set_role",id(s),json!({"account_id":id(GUEST),"role":if flag {"member"} else {"read_only"}})),
+                // A guest's channel override on one of the ids a late `channel.create` may make
+                // (arm 19) and its revoke: the allow can arrive before the channel exists.
+                39 => ("channel.set_permission",id(31+value%3),json!({"target_type":"account","target_id":id(GUEST),"allow":if flag {json!(["view"])} else {json!([])},"deny":if flag {json!([])} else {json!(["view"])}})),
                 _ => unreachable!("every arm of the generator's kind space is covered"),
             };
-            apply(&conn,a,s,k,&e,p,clock);
+            apply_step(&conn, a, s, k, &e, p, clock, i as u64);
             // Every row that survived the op, in every scope and for every account and cutoff,
             // must still be a full refold: that is what a drop that is too narrow breaks.
             digests::verify(&conn).unwrap();
@@ -379,6 +498,83 @@ fn new_message_storm_preserves_warmed_rows_and_rollback_preserves_digests() {
     assert_eq!(warm(&conn, &[None]), 20);
     apply(&conn, 1, 10, "message.send", &fresh(7), json!({"channel_id":id(20),"text":"after the rebuild"}), 1000);
     check(&conn, &[None]);
+}
+
+/// The witness decides whether a catch-up segment is published, so an ordinary space op that
+/// cannot move a visibility input leaves it alone (a read mark is one op in ten at 2 M ops, D8),
+/// and a space kind nobody proved must drop every cached row - the moved witness would otherwise
+/// keep a stale row alive. (The 76f5518a review: reaction, read, attachment, ack and tick ops
+/// were on the risky default.)
+#[test]
+fn ordinary_space_kinds_leave_the_witness_alone_and_an_unknown_one_drops_every_row() {
+    let mut conn = db::open_memory().unwrap();
+    db::migrate(&mut conn).unwrap();
+    setup(&conn);
+    let witness = |c: &Connection| -> i64 {
+        c.query_row(
+            "SELECT coalesce((SELECT CAST(value AS INTEGER) FROM server_meta WHERE key='digest_visibility_version'), 0)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let count = warm(&conn, &[None]);
+    assert!(count > 0);
+    check(&conn, &[None]);
+    let ordinary = [
+        ("reaction.add", id(100), json!({"target_type":"message","target_id":id(100),"member_id":id(80),"emoji":"x"})),
+        (
+            "reaction.remove",
+            id(100),
+            json!({"target_type":"message","target_id":id(100),"member_id":id(80),"emoji":"x"}),
+        ),
+        ("read.mark", id(100), json!({"channel_id":id(20),"message_id":id(100)})),
+        ("read.set", id(100), json!({"channel_id":id(20),"message_id":id(100)})),
+        ("attachment.create", id(61), json!({"blob_hash":"a".repeat(64),"name":"file"})),
+        ("attachment.set", id(61), json!({"alt_text":"a label"})),
+        ("handover.ack", id(100), json!({"message_id":id(100),"member_id":id(80)})),
+        ("checklist.set", id(100), json!({"message_id":id(100),"member_id":id(80),"item_id":"a","done":true})),
+    ];
+    for (kind, entity, payload) in ordinary {
+        let before = witness(&conn);
+        apply(&conn, 1, 10, kind, &entity, payload, 60);
+        assert_eq!(witness(&conn), before, "{kind} moves no witness");
+        assert_eq!(digests::verify(&conn).unwrap(), count, "{kind} drops no warmed row");
+        check(&conn, &[None]);
+    }
+    // A kind this build does not know, in a space: risky by default, so the witness moves and every
+    // cached row goes.
+    let before = witness(&conn);
+    {
+        let next: i64 = conn.query_row("SELECT coalesce(max(seq),0)+1 FROM op", [], |r| r.get(0)).unwrap();
+        let op = Op {
+            id: new_id(next as u64 + 1000, [241; 10]),
+            kind: "poll.cast".into(),
+            v: 1,
+            scope: scope(10),
+            entity_id: Some(id(120)),
+            hlc: Hlc::new(90, 0, 1),
+            device_at: 90,
+            tz_offset_min: 0,
+            mono: None,
+            boot_id: None,
+            time_source: TimeSource::Auto,
+            seen_seq: 0,
+            member_id: None,
+            payload: json!({"poll_id": id(120)}),
+            seq: None,
+            account_id: Some(id(1)),
+            device_id: Some(id(200)),
+            occurred_at: Some(90),
+            received_at: Some(next),
+        };
+        conn.execute_batch("SAVEPOINT unknown_kind").unwrap();
+        let op = Op { seq: Some(oplog::insert(&conn, &op, false, false).unwrap()), ..op };
+        project::after_insert(&conn, &op).unwrap();
+        conn.execute_batch("RELEASE unknown_kind").unwrap();
+    }
+    assert_eq!(witness(&conn), before + 1, "an unknown space kind is risky by default");
+    assert_eq!(digests::verify(&conn).unwrap(), 0, "and drops every cached row");
 }
 
 #[test]
@@ -898,6 +1094,63 @@ fn account_scopes_keep_their_rows_across_follows_and_buckets() {
     for s in SPACES {
         assert!(stored(&conn, &id(2), &scope(s), None));
     }
+}
+
+/// D8's scale audit: a permission override that names no visibility permission (`send`, `pin`,
+/// `invite`, `react`) moves no predicate input, so it drops no digest row and moves no witness.
+/// The load traffic's "deny pin to everyone" every 5 s used to drop every member's rows and refold
+/// their digests; it now costs nothing.
+#[test]
+fn a_permission_change_that_names_no_view_or_history_keeps_every_warm_row() {
+    let mut conn = db::open_memory().unwrap();
+    db::migrate(&mut conn).unwrap();
+    setup(&conn);
+    assert_eq!(warm(&conn, &[None]), 20);
+    check(&conn, &[None]);
+    let count = digests::verify(&conn).unwrap();
+    for (kind, entity, payload) in [
+        (
+            "channel.set_permission",
+            id(20),
+            json!({"target_type":"role","target_id":"everyone","allow":[],"deny":["pin","send"]}),
+        ),
+        (
+            "channel.set_permission",
+            id(20),
+            json!({"target_type":"account","target_id":id(2),"allow":["react"],"deny":[]}),
+        ),
+        (
+            "space.set_permission",
+            id(10),
+            json!({"target_type":"role","target_id":"everyone","allow":["invite"],"deny":[]}),
+        ),
+        (
+            "space.set_permission",
+            id(10),
+            json!({"target_type":"account","target_id":id(GUEST),"allow":[],"deny":["invite"]}),
+        ),
+    ] {
+        apply(&conn, 1, 10, kind, &entity, payload.clone(), 30);
+        assert_eq!(digests::verify(&conn).unwrap(), count, "{kind} {payload} drops no warmed row");
+        check(&conn, &[None]);
+    }
+    // A `view` override in the same position still drops, so the rule is about the permission,
+    // not about the kind.
+    apply(
+        &conn,
+        1,
+        10,
+        "channel.set_permission",
+        &id(20),
+        json!({"target_type":"role","target_id":"everyone","allow":[],"deny":["view"]}),
+        31,
+    );
+    assert_eq!(
+        digests::verify(&conn).unwrap(),
+        5,
+        "a view denial still drops every member's and the owner's row (the guest's five stay)"
+    );
+    after_change(&conn, None, 32);
 }
 
 /// Astra's sequence (HIGH): a role definition arriving *after* a newer one must not win. The role

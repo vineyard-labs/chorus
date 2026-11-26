@@ -169,6 +169,15 @@ pub fn peek_invite(conn: &Connection, code: &str, now: i64) -> Result<InvitePeek
     match inv {
         Some((kind, account, expires_at, max_uses, uses)) if expires_at >= now && uses < max_uses => {
             let account_id = if kind == "device" { account } else { None };
+            // D-167 (G5): a suspended account enrols no new device. A stranger holding the link must
+            // not learn that from the peek either - it answers exactly as it does an unknown code,
+            // or the 200-with-an-account-id would reveal the account and its suspension while
+            // redeeming the same link says "invalid".
+            if let Some(id) = &account_id
+                && crate::accounts::suspended(conn, id)?
+            {
+                return Err(AuthError::BadInvite);
+            }
             Ok(InvitePeek { kind, account_id })
         }
         _ => Err(AuthError::BadInvite),
@@ -199,6 +208,16 @@ pub fn redeem(
         .optional()?;
     let Some((kind, inv_account, expires_at, max_uses, uses)) = inv else { return Err(AuthError::BadInvite) };
     if expires_at < now || uses >= max_uses {
+        return Err(AuthError::BadInvite);
+    }
+    // D-167 (G5): a suspended account enrolls no new device. Refused exactly as an invalid code is
+    // (same error, and the code is not used up, so it works again after a resume): the caller has
+    // authenticated nothing and must not learn that the account exists or is suspended. The
+    // account's existing devices still sign in (the session handler) and renew.
+    if kind == "device"
+        && let Some(account) = &inv_account
+        && crate::accounts::suspended(&tx, account)?
+    {
         return Err(AuthError::BadInvite);
     }
     tx.execute("UPDATE invite SET uses = uses + 1 WHERE code_hash = ?1", [hash(code)])?;
@@ -469,14 +488,16 @@ pub fn device_active(conn: &Connection, device_id: &str) -> bool {
 }
 
 /// Sign a device out; `wipe` asks it to erase its copy at once rather than after
-/// [`SIGNED_OUT_KEEP_MS`] (D-152).
-pub fn revoke_device(conn: &Connection, device_id: &str, now: i64, wipe: bool) -> anyhow::Result<()> {
-    conn.execute(
-        "UPDATE device SET revoked_at = ?2, wipe_on_signout = ?3 WHERE id = ?1",
+/// [`SIGNED_OUT_KEEP_MS`] (D-152). Only the first call fixes the time and the choice: a repeat
+/// leaves both as they were and answers `false` (D-352), so a retried request cannot move the
+/// moment a device was signed out or rewrite what it is told to do when it renews.
+pub fn revoke_device(conn: &Connection, device_id: &str, now: i64, wipe: bool) -> anyhow::Result<bool> {
+    let first = conn.execute(
+        "UPDATE device SET revoked_at = ?2, wipe_on_signout = ?3 WHERE id = ?1 AND revoked_at IS NULL",
         params![device_id, now, wipe],
     )?;
     conn.execute("DELETE FROM session WHERE device_id = ?1", [device_id])?;
-    Ok(())
+    Ok(first > 0)
 }
 
 #[cfg(test)]

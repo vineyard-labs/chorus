@@ -4,6 +4,7 @@
   // profile looks like our own members' (ProfileHeader), with the posts we may read (owner, 2026-11-06).
   import { core } from '../core';
   import { apiFetch } from '../http';
+  import { friends } from '../friends-state.svelte';
   import { roleColor } from '../member-list';
   import { apiBase } from '../sync/device';
   import { sync } from '../sync/client';
@@ -73,6 +74,7 @@
     const account = accountId;
     let cancelled = false;
     void get('/follows').then((j) => {
+      if (j) friends.rememberFollows(j.following, j.followers);
       const f = [...(j?.following ?? []), ...(j?.followers ?? [])].find((x: { account: { id: string } }) => x.account.id === account);
       if (!cancelled && f) owner = { name: f.account.display_name ?? (f.account.handle ? `@${f.account.handle}` : 'Friend'), avatar_blob: f.account.avatar_blob ?? null };
     }).catch(() => {});

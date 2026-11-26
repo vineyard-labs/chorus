@@ -1158,6 +1158,18 @@ mod tests {
         op(i, "front.change", front, json!({"action":"switch","entries":[entry(member, layer)]}))
     }
 
+    /// Finding 1 (D-443): the tombstone the purge writes keeps the structural fields, so a front op
+    /// carrying them must be treated as purged by `from_op` (and so by every fold that reads it).
+    #[test]
+    fn a_structured_tombstone_is_not_projected_as_a_front_op() {
+        let purged = op(1, "front.define", CHORUS, json!({"purged": true, "space_id": "s"}));
+        assert!(Event::from_op(BODY, &purged).unwrap().is_none(), "a structured tombstone is purged");
+        let bare = op(2, "front.define", CHORUS, json!({"purged": true}));
+        assert!(Event::from_op(BODY, &bare).unwrap().is_none());
+        // a real definition in the same scope is still one
+        assert!(Event::from_op(BODY, &op(3, "front.define", CHORUS, json!({"name": "Chorus"}))).unwrap().is_some());
+    }
+
     fn assert_permutations(ops: &[Op]) -> FoldResult {
         let result = fold(BODY, ops);
         let mut reversed = ops.to_vec();
@@ -1644,5 +1656,32 @@ mod tests {
             }
             assert_permutations(&ops);
         }
+    }
+
+    #[test]
+    fn a_purged_op_is_absent_from_the_fold() {
+        // D-262: an erased op is opaque everywhere (`op::is_purged`), so every fold treats it as if
+        // it had never been there — it neither applies nor blocks what follows.
+        let a = op(
+            1,
+            "front.change",
+            BODY,
+            json!({"action":"switch","entries":[{"subject_type":"member","subject_id":"kai"}]}),
+        );
+        let mut erased = op(
+            2,
+            "front.change",
+            BODY,
+            json!({"action":"switch","entries":[{"subject_type":"member","subject_id":"rin"}]}),
+        );
+        erased.payload = json!({"purged": true});
+        let c =
+            op(3, "front.change", BODY, json!({"action":"add","entry":{"subject_type":"member","subject_id":"ash"}}));
+        let with = fold(BODY, &[a.clone(), erased.clone(), c.clone()]);
+        let without = fold(BODY, &[a, c]);
+        assert_eq!(with.system, without.system);
+        assert_eq!(with.resolved, without.resolved);
+        assert!(Event::from_op(BODY, &erased).unwrap().is_none());
+        assert!(fold(BODY, &[erased]).histories.is_empty());
     }
 }

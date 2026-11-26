@@ -1,0 +1,101 @@
+{
+  "description": "§1.6's closed cycle: a chain of two symmetric relations is not a cycle (each pair goes out and back along the same relation), while a directed cycle through different relations is.",
+  "cases": [
+    {
+      "name": "two adjacent symmetric relations are not a closed cycle",
+      "why": "§12.2's Sol-Luna-Lune: going out and back along one relation is not a cycle (§1.6, D-181)",
+      "config": {
+        "account_id": "acct",
+        "members": { "sol": { "id": "sol" }, "luna": { "id": "luna" }, "lune": { "id": "lune" } },
+        "types": { "dual": { "id": "dual", "is_symmetric": true, "priority": 20, "effects": { "see": "both" } } },
+        "relations": [
+          {
+            "id": "r-sol-luna",
+            "type_id": "dual",
+            "ends": [{ "role": "peer", "kind": "member", "id": "sol" }, { "role": "peer", "kind": "member", "id": "luna" }],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000001"
+          },
+          {
+            "id": "r-luna-lune",
+            "type_id": "dual",
+            "ends": [{ "role": "peer", "kind": "member", "id": "luna" }, { "role": "peer", "kind": "member", "id": "lune" }],
+            "created_seq": 2,
+            "link_clock": "000000000002-0000-00000001"
+          }
+        ]
+      },
+      "at": 100,
+      "presence": { "layers": {}, "fronts": {} },
+      "chats": {},
+      "expect": {
+        "closed": [],
+        "counted": {
+          "here": [],
+          "edges": {
+            "see": [
+              { "from": "lune", "to": "luna", "relation": "r-luna-lune", "reltype": "dual", "kind": "direct", "transitive": false },
+              { "from": "sol", "to": "luna", "relation": "r-sol-luna", "reltype": "dual", "kind": "direct", "transitive": false },
+              { "from": "luna", "to": "lune", "relation": "r-luna-lune", "reltype": "dual", "kind": "direct", "transitive": false },
+              { "from": "luna", "to": "sol", "relation": "r-sol-luna", "reltype": "dual", "kind": "direct", "transitive": false }
+            ]
+          },
+          "shown": [],
+          "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } }
+        },
+        "queries": [{ "call": "profile_posts", "member": "sol", "expect": ["sol"] }]
+      }
+    },
+    {
+      "name": "a three-member cycle through three relations is a closed cycle",
+      "why": "§1.6: a directed cycle that does not go out and back along one relation is reported",
+      "config": {
+        "account_id": "acct",
+        "members": { "a": { "id": "a" }, "b": { "id": "b" }, "c": { "id": "c" } },
+        "types": { "chain": { "id": "chain", "directional": true, "transitive": true, "priority": 10, "effects": { "see": "forward" } } },
+        "relations": [
+          {
+            "id": "r-ab",
+            "type_id": "chain",
+            "ends": [{ "role": "from", "kind": "member", "id": "a" }, { "role": "to", "kind": "member", "id": "b" }],
+            "created_seq": 1,
+            "link_clock": "000000000001-0000-00000001"
+          },
+          {
+            "id": "r-bc",
+            "type_id": "chain",
+            "ends": [{ "role": "from", "kind": "member", "id": "b" }, { "role": "to", "kind": "member", "id": "c" }],
+            "created_seq": 2,
+            "link_clock": "000000000002-0000-00000001"
+          },
+          {
+            "id": "r-ca",
+            "type_id": "chain",
+            "ends": [{ "role": "from", "kind": "member", "id": "c" }, { "role": "to", "kind": "member", "id": "a" }],
+            "created_seq": 3,
+            "link_clock": "000000000003-0000-00000001"
+          }
+        ]
+      },
+      "at": 100,
+      "presence": { "layers": {}, "fronts": {} },
+      "chats": {},
+      "expect": {
+        "closed": [["a", "b", "c"]],
+        "counted": {
+          "here": [],
+          "edges": {
+            "see": [
+              { "from": "c", "to": "a", "relation": "r-ca", "reltype": "chain", "kind": "direct", "transitive": true },
+              { "from": "a", "to": "b", "relation": "r-ab", "reltype": "chain", "kind": "direct", "transitive": true },
+              { "from": "b", "to": "c", "relation": "r-bc", "reltype": "chain", "kind": "direct", "transitive": true }
+            ]
+          },
+          "shown": [],
+          "present": { "acct": { "access": [], "authorship": [], "chat_alerts": [], "mentions": [], "reading": [] } }
+        },
+        "queries": []
+      }
+    }
+  ]
+}
