@@ -909,9 +909,9 @@ fn open_slot_json(slot: &crate::seal::op::OpenSlot) -> Value {
 const OPEN_SLOTS_DEPTH: usize = 2 + envelope::MAX_DEPTH;
 
 /// Put each opened value back at its path: `[{"path","value"}]`, exactly the paths
-/// `seal_op_open_plan` returned for this op. A list that does not cover those paths, a value that
-/// is itself an envelope, and a plain value shaped like an envelope are `bad_input`. A value nests
-/// at most [`envelope::MAX_DEPTH`] containers (§3.4), as the opener reads one.
+/// `seal_op_open_plan` returned for this op. A list that does not cover those paths, a sealed path
+/// in the op that is not an envelope, and a plain value shaped like an envelope are `bad_input`. A
+/// value nests at most [`envelope::MAX_DEPTH`] containers (§3.4), as the opener reads one.
 pub fn seal_op_open_finish(op_json: &str, slots_json: &str) -> Result<String, String> {
     let (o, payload) = op_and_payload(op_json)?;
     let kind = class_kind(&o)?.to_string();

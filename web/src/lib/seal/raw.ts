@@ -36,6 +36,7 @@ import type { SealKey } from './keys';
 import { fileOpen as fileOpenBytes, fileSeal as fileSealBytes } from './file';
 import type { FileSealed, FileSealInput, FileOpenInput } from './file';
 import { openOp as openOpPage } from './op';
+import { sealOpOpenPlanJson } from './layout';
 import type { SealCreatedOp } from './layout';
 import { SealError } from './errors';
 
@@ -194,6 +195,12 @@ export async function openOp(opJson: string, createdJson: string, keysJson: stri
   const i = inputs();
   try {
     const [opText, createdText, keysText] = [i.text(opJson), i.text(createdJson), i.text(keysJson)];
+    // core's order, as `api::seal_op_open` reads its arguments (laneB E1d, Neon 4): the op and the
+    // creating op are validated — serde's parse with its depth bound, the kind, the creator — before
+    // a key is decoded, so an op it refuses is `bad_input` even when the key text is no base64url.
+    // `created_op` trims, so '' and ' ' are both an op that binds its own values.
+    const createdTrimmed = createdText.trim();
+    await sealOpOpenPlanJson(opText, createdTrimmed);
     const parsed = (text: string): unknown => {
       try {
         return JSON.parse(text) as unknown;
@@ -202,21 +209,35 @@ export async function openOp(opJson: string, createdJson: string, keysJson: stri
       }
     };
     const op = parsed(opText);
-    const created = (createdText === '' ? null : parsed(createdText)) as SealCreatedOp | null;
+    const created = (createdTrimmed === '' ? null : parsed(createdTrimmed)) as SealCreatedOp | null;
     const entries = parsed(keysText);
     if (entries === null || typeof entries !== 'object' || Array.isArray(entries)) throw new SealError('bad_input');
-    const map: Record<string, SealKey[]> = {};
+    // every rule and every secret is checked and decoded here, synchronously, before one is
+    // imported: a bad entry a later one carries cannot leave an earlier decode alive past
+    // `finally`, and no promise exists yet to be left without a rejection handler (Neon 3). A
+    // string with a lone surrogate is no text at all, so it is `bad_input` before `unb64` can
+    // call it `bad_base64`, as serde refuses the escape.
+    const lists: { rule: string; secrets: Bytes[] }[] = [];
     for (const [rule, list] of Object.entries(entries as Record<string, unknown>)) {
+      const name = i.text(rule);
       if (!Array.isArray(list)) throw new SealError('bad_input');
-      const keys = list.map((item) => {
-        if (typeof item !== 'string') throw new SealError('bad_input');
-        return useDecoded(item, async (bytes) => {
-          if (bytes.length !== 32) throw new SealError('bad_input');
-          return await importSecret(bytes);
-        });
-      });
-      map[i.text(rule)] = await Promise.all(keys);
+      const secrets: Bytes[] = [];
+      for (const item of list as unknown[]) {
+        const bytes = i.own(unb64(i.text(item)));
+        if (bytes.length !== 32) throw new SealError('bad_input');
+        secrets.push(bytes);
+      }
+      lists.push({ rule: name, secrets });
     }
+    // a null prototype, so a "__proto__" rule is an ordinary entry and cannot reparent the map:
+    // core's `BTreeMap` ignores an unused entry, while the opener's `snapshotKeys` refuses a map
+    // whose prototype is not `Object.prototype` or `null`
+    const map = Object.create(null) as Record<string, SealKey[]>;
+    await Promise.all(
+      lists.map(async ({ rule, secrets }) => {
+        map[rule] = await Promise.all(secrets.map((secret) => importSecret(secret)));
+      }),
+    );
     return await openOpPage({ op, created, keys: map });
   } finally {
     i.clear();
