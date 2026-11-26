@@ -53,6 +53,7 @@ use chorus_core::front_system::{Presence, System};
 use chorus_core::hlc::Hlc;
 use chorus_core::identity::access::{self, ChannelKind, Chat, Malformed, SpaceKind};
 use chorus_core::identity::{Config, DEFAULT_LIMIT, Group, GroupKind, Member, Prefs, State};
+use chorus_core::op::Op;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
@@ -162,6 +163,141 @@ fn resolve_policy(conn: &Connection, account: &str, at: i64, channel: &str) -> a
 
 const CLOSED: access::ChatPolicy =
     access::ChatPolicy { kept: access::Kept::Closed, speakers: access::Speakers::Closed };
+
+// ─── invalidation: what an accepted op changes (ACCESS-0, D-448) ─────────────────────────────
+
+/// Which part of the identity answer one op invalidates (`docs/ACCESS.md` §4.3 "Lazy
+/// invalidation"). [`classify`] is the one classification, and [`after_project`] applies it inside
+/// the op's transaction; the cache itself keys on the counters it writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Touch {
+    /// Nothing the resolver reads: an ordinary message, a read mark, a reaction, a post, a draft.
+    Nothing,
+    /// A front op: stage 2's presence refolds, stages 1 and 3 stay (`presence_seq`).
+    Presence,
+    /// A member, group, state, relation or identity-pref op: a cold resolve (`config_seq`).
+    Config,
+    /// A `channel.*` op: stage 4's own lists in that channel's space (`space.chats_seq`).
+    Chats,
+    /// A message that may complete a waiting thread: [`Touch::Chats`] only when it is the parent of
+    /// a thread channel (the projector resolves it against `channel(parent_message_id)`).
+    ChatsIfParent,
+}
+
+/// The one place that decides which part of the identity answer an op kind changes. Every
+/// `op::CATALOGUE` kind is listed, so the test at the bottom fails when a new one appears.
+///
+/// `pref.set` is [`Touch::Config`] here and narrowed on its key by [`classify`]: only the prefs the
+/// loader reads as `Config` count (`chat_exclude:*`, `chat.hide_private`,
+/// `identity.fronting_layers`, `identity.limit`, `member_subsystem:*`); `chat_hidden:`,
+/// `notify_member:` and the rest reach nothing stages 1–3 read.
+fn classified(kind: &str) -> Option<Touch> {
+    use Touch::{Chats, ChatsIfParent, Config, Nothing, Presence};
+    Some(match kind {
+        // a front op refolds presence only; `Config` carries none of it today
+        "front.switch" | "front.add" | "front.remove" | "front.update" | "front.retract"
+        | "front.unretract" | "front.amend" | "front.review_resolve" | "front.define" | "front.layer"
+        | "front.change" => Presence,
+
+        // the resolver's configuration rows and the identity prefs
+        "member.create" | "member.set" | "member.archive" | "member.unarchive" | "member.delete"
+        | "member.restore" | "group.create" | "group.set" | "group.delete" | "group.restore"
+        | "group.add_member" | "group.remove_member" | "state.create" | "state.set" | "state.delete"
+        | "state.restore" | "reltype.set" | "reltype.delete" | "relationship.set"
+        | "relationship.delete" | "pref.set" | "system.set" => Config,
+
+        // stage 4 reads a channel row's own list and its thread parent channel
+        "channel.create" | "channel.set" | "channel.archive" | "channel.unarchive" | "channel.delete"
+        | "channel.restore" | "channel.set_permission" => Chats,
+        // a late parent message fills a waiting thread's parent channel
+        "message.send" | "message.forward" => ChatsIfParent,
+
+        // everything else, kind by kind
+        "account.set" | "field.define" | "field.set_def" | "field.delete_def" | "field.set_value"
+        | "space.create" | "space.set" | "space.delete" | "space.restore" | "space.join"
+        | "space.leave" | "space.set_role" | "space.set_roles" | "space.set_permission"
+        | "space.set_sharing" | "message.edit" | "message.delete" | "message.restore"
+        | "message.pin" | "message.unpin" | "handover.ack" | "checklist.set" | "reaction.add"
+        | "reaction.remove" | "read.mark" | "read.set" | "attachment.create" | "attachment.set"
+        | "post.create" | "post.edit" | "post.delete" | "post.restore" | "post.set_visibility"
+        | "post.react" | "post.unreact" | "post.attachment" | "draft.set" | "draft.delete"
+        | "highlight.add" | "highlight.remove" | "highlight.reorder" | "poll.vote"
+        | "message.poll_tally" | "post.poll_tally" | "message.poll_close" | "post.poll_close"
+        | "poll.nudge" | "list.set" | "list.delete" | "list.add" | "list.remove" | "feed.set"
+        | "feed.delete" | "bucket.set" | "bucket.delete" | "bucket.assign" | "bucket.unassign"
+        | "follow.request" | "follow.accept" | "follow.set_ceiling" | "follow.set_prefs"
+        | "follow.end" | "stage.save" | "stage.delete" | "emoji.create" | "emoji.set"
+        | "emoji.delete" | "emoji.restore" => Nothing,
+
+        _ => return None,
+    })
+}
+
+/// The prefs whose value the loader reads as `Config` (IDENTITY §1.2).
+fn identity_pref(key: Option<&str>) -> bool {
+    let Some(key) = key else { return false };
+    key.starts_with("chat_exclude:")
+        || key.starts_with("member_subsystem:")
+        || matches!(key, "chat.hide_private" | "identity.fronting_layers" | "identity.limit")
+}
+
+/// [`classified`], with a `pref.set` narrowed on its key.
+pub fn classify(o: &Op) -> Touch {
+    match classified(&o.kind) {
+        Some(Touch::Config) if o.kind == "pref.set" => {
+            if identity_pref(o.payload.get("key").and_then(Value::as_str)) { Touch::Config } else { Touch::Nothing }
+        }
+        Some(touch) => touch,
+        // a kind this build does not know (`op::validate` refuses it anyway): nothing to bump
+        None => Touch::Nothing,
+    }
+}
+
+/// Apply [`classify`] for one accepted op, inside its transaction (`project::after_insert`).
+///
+/// `o.seq` is the op's row in the log, set before projection; the pair `(seq, op_id)` is unique, so
+/// a rolled-back op's counters never collide with the next op's (ACCESS.md §4.3). Nothing here
+/// writes `identity_cache.config`: a read handle (`Db::read()`, `PRAGMA query_only = ON`) may run
+/// this only through an op's own write transaction.
+pub fn after_project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
+    let seq = o.seq.unwrap_or(0);
+    match classify(o) {
+        Touch::Nothing => Ok(()),
+        Touch::Presence => match o.scope.strip_prefix("account:") {
+            Some(account) => bump_presence(conn, account, seq, &o.id),
+            None => Ok(()),
+        },
+        Touch::Config => match o.scope.strip_prefix("account:") {
+            Some(account) => bump_config(conn, account, seq, &o.id),
+            None => Ok(()),
+        },
+        Touch::Chats => match o.entity() {
+            Some(channel) => {
+                conn.prepare_cached(BUMP_CHATS_BY_CHANNEL)?.execute(params![seq, o.id, channel])?;
+                Ok(())
+            }
+            None => Ok(()),
+        },
+        Touch::ChatsIfParent => match o.entity() {
+            Some(message) => {
+                // the probe and the bump are one statement: no waiting thread, no row changed
+                conn.prepare_cached(BUMP_CHATS_BY_PARENT)?.execute(params![seq, o.id, message])?;
+                Ok(())
+            }
+            None => Ok(()),
+        },
+    }
+}
+
+fn bump_presence(conn: &Connection, account: &str, seq: i64, op_id: &str) -> anyhow::Result<()> {
+    conn.prepare_cached(BUMP_PRESENCE)?.execute(params![account, seq, op_id])?;
+    Ok(())
+}
+
+fn bump_config(conn: &Connection, account: &str, seq: i64, op_id: &str) -> anyhow::Result<()> {
+    conn.prepare_cached(BUMP_CONFIG)?.execute(params![account, seq, op_id])?;
+    Ok(())
+}
 
 thread_local! {
     static LOADS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -460,6 +596,27 @@ const FRONT_LATER: &str = "SELECT max(coalesce(occurred_at, device_at)) FROM op
                        'front.remove','front.update','front.retract','front.amend')
           AND coalesce(occurred_at, device_at) > ?2";
 
+/// The accounts in the identity cache's own rows are bumped by their own ops only, in the op's
+/// transaction (`after_project`): `config_seq` is the last op that changed a `Config` input, and
+/// `presence_seq` the last front op. The pair `(seq, op_id)` is unique, so a rolled-back op's bump
+/// never matches the next op's cache key (ACCESS.md §4.3).
+const BUMP_CONFIG: &str = "INSERT INTO identity_cache(account_id, config_seq, config_op_id) VALUES (?1, ?2, ?3)
+        ON CONFLICT(account_id) DO UPDATE SET config_seq = excluded.config_seq, config_op_id = excluded.config_op_id";
+
+const BUMP_PRESENCE: &str = "INSERT INTO identity_cache(account_id, presence_seq, presence_op_id) VALUES (?1, ?2, ?3)
+        ON CONFLICT(account_id) DO UPDATE SET presence_seq = excluded.presence_seq, presence_op_id = excluded.presence_op_id";
+
+/// A `channel.*` op's space, through the channel row it just projected (primary key). One indexed
+/// `space` write per channel op: a space has a bounded number of channels, and stage 4 is the only
+/// reader of the revision.
+const BUMP_CHATS_BY_CHANNEL: &str =
+    "UPDATE space SET chats_seq = ?1, chats_op_id = ?2 WHERE id IN (SELECT space_id FROM channel WHERE id = ?3)";
+
+/// A message that is a waiting thread's parent: the same bump, found through `channel`'s
+/// `parent_message_id` index (0033), so an ordinary message changes no row.
+const BUMP_CHATS_BY_PARENT: &str = "UPDATE space SET chats_seq = ?1, chats_op_id = ?2
+        WHERE id IN (SELECT space_id FROM channel WHERE parent_message_id = ?3 AND kind = 'thread')";
+
 /// Every statement the loader runs, for the plan test.
 pub fn statements() -> Vec<(&'static str, String)> {
     vec![
@@ -473,5 +630,146 @@ pub fn statements() -> Vec<(&'static str, String)> {
         ("channels", CHANNELS.clone()),
         ("legacy front", LEGACY_FRONT.to_string()),
         ("front later", FRONT_LATER.to_string()),
+        ("bump config", BUMP_CONFIG.to_string()),
+        ("bump presence", BUMP_PRESENCE.to_string()),
+        ("bump chats by channel", BUMP_CHATS_BY_CHANNEL.to_string()),
+        ("bump chats by parent", BUMP_CHATS_BY_PARENT.to_string()),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chorus_core::hlc::Hlc;
+    use serde_json::json;
+
+    fn op(kind: &str, scope: &str, entity: &str, payload: Value, seq: i64) -> Op {
+        Op {
+            id: format!("op-{seq}"),
+            kind: kind.into(),
+            v: 1,
+            scope: scope.into(),
+            entity_id: Some(entity.into()),
+            hlc: Hlc::new(1, 0, 1),
+            device_at: 1,
+            tz_offset_min: 0,
+            mono: None,
+            boot_id: None,
+            time_source: chorus_core::time::TimeSource::Auto,
+            seen_seq: 0,
+            member_id: None,
+            payload,
+            seq: Some(seq),
+            account_id: None,
+            device_id: None,
+            occurred_at: None,
+            received_at: None,
+        }
+    }
+
+    /// ACCESS-0 (D-448, ACCESS.md §5.1): every kind `chorus_core::op::CATALOGUE` allows must be
+    /// classified here, so a new op kind cannot invalidate nothing by accident.
+    #[test]
+    fn every_catalogue_kind_is_classified() {
+        let unknown: Vec<&str> =
+            chorus_core::op::CATALOGUE.iter().map(|k| k.kind).filter(|k| classified(k).is_none()).collect();
+        assert!(unknown.is_empty(), "no `classified` arm for: {unknown:?}");
+        // a kind outside the catalogue is never classified either (the table lists only real kinds)
+        assert_eq!(classified("no.such_kind"), None);
+    }
+
+    /// Only the prefs `identity_load::load` reads as `Config` bump it; `chat_hidden:`,
+    /// `notify_member:` and the rest reach no stage.
+    #[test]
+    fn only_the_identity_prefs_change_the_config_revision() {
+        let touch = |key: Value| classify(&op("pref.set", "account:a", "p", json!({"key": key}), 1));
+        for key in [
+            "chat_exclude:c1",
+            "chat.hide_private",
+            "identity.fronting_layers",
+            "identity.limit",
+            "member_subsystem:m1",
+        ] {
+            assert_eq!(touch(json!(key)), Touch::Config, "{key} is a `Config` input");
+        }
+        for key in ["chat_hidden:c1", "notify_member:m1.dms", "notify_channel:c1", "follow_ceiling"] {
+            assert_eq!(touch(json!(key)), Touch::Nothing, "{key} reaches no stage");
+        }
+        // a payload with no key, or a non-string one, is not an identity pref
+        assert_eq!(classify(&op("pref.set", "account:a", "p", json!({}), 1)), Touch::Nothing);
+        assert_eq!(classify(&op("pref.set", "account:a", "p", json!({"key": 3}), 1)), Touch::Nothing);
+    }
+
+    fn chats(conn: &Connection) -> (i64, String) {
+        conn.query_row("SELECT chats_seq, chats_op_id FROM space WHERE id = 's'", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap()
+    }
+
+    fn cache(conn: &Connection) -> (i64, String, i64, String) {
+        conn.query_row(
+            "SELECT config_seq, config_op_id, presence_seq, presence_op_id FROM identity_cache WHERE account_id = 'a'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap()
+    }
+
+    /// `after_project` writes one counter pair per op and leaves every other column alone; `config`
+    /// stays NULL (the resolved `Config` lives in the process LRU: a read handle may run this under
+    /// `PRAGMA query_only`, which must never write it).
+    #[test]
+    fn the_projector_bumps_only_the_counters_an_op_changes() {
+        let mut c = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut c).unwrap();
+        c.execute("INSERT INTO space(id, kind, owner_account_id, created_at) VALUES ('s','internal','a',0)", [])
+            .unwrap();
+        c.execute("INSERT INTO channel(id, space_id, kind, name, created_at) VALUES ('c','s','text','c',0)", [])
+            .unwrap();
+
+        // an ordinary message is nobody's parent: nothing at all, no row even
+        after_project(&c, &op("message.send", "space:s", "m1", json!({}), 1)).unwrap();
+        let rows: i64 = c.query_row("SELECT count(*) FROM identity_cache", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0, "a message created an identity_cache row");
+        assert_eq!(chats(&c), (0, String::new()));
+
+        // a front op bumps presence only
+        after_project(&c, &op("front.switch", "account:a", "f1", json!({}), 2)).unwrap();
+        assert_eq!(cache(&c), (0, String::new(), 2, "op-2".into()));
+        // a member op bumps config only, keeping presence
+        after_project(&c, &op("member.set", "account:a", "m1", json!({}), 3)).unwrap();
+        assert_eq!(cache(&c), (3, "op-3".into(), 2, "op-2".into()));
+        // a non-identity pref changes nothing
+        after_project(&c, &op("pref.set", "account:a", "p1", json!({"key": "chat_hidden:c"}), 4)).unwrap();
+        assert_eq!(cache(&c), (3, "op-3".into(), 2, "op-2".into()));
+        // an identity pref does
+        after_project(&c, &op("pref.set", "account:a", "p2", json!({"key": "chat_exclude:c"}), 5)).unwrap();
+        assert_eq!(cache(&c), (5, "op-5".into(), 2, "op-2".into()));
+        // a channel op bumps its space's chats
+        after_project(&c, &op("channel.set", "space:s", "c", json!({}), 6)).unwrap();
+        assert_eq!(chats(&c), (6, "op-6".into()));
+        // a message nobody waits under changes nothing ...
+        after_project(&c, &op("message.send", "space:s", "m2", json!({}), 7)).unwrap();
+        assert_eq!(chats(&c), (6, "op-6".into()));
+        // ... but the one a thread is waiting for fills it
+        c.execute(
+            "INSERT INTO channel(id, space_id, kind, name, parent_message_id, created_at)
+             VALUES ('t','s','thread','t','m3',0)",
+            [],
+        )
+        .unwrap();
+        after_project(&c, &op("message.send", "space:s", "m3", json!({}), 8)).unwrap();
+        assert_eq!(chats(&c), (8, "op-8".into()));
+        // a config op outside an account scope (it never validates) still writes nothing
+        after_project(&c, &op("member.set", "space:s", "m1", json!({}), 9)).unwrap();
+        assert_eq!(cache(&c), (5, "op-5".into(), 2, "op-2".into()));
+
+        let config: Option<String> =
+            c.query_row("SELECT config FROM identity_cache WHERE account_id = 'a'", [], |r| r.get(0)).unwrap();
+        assert!(config.is_none(), "the row's `config` is the writer's alone (NULL in slice 0)");
+        let version: i64 =
+            c.query_row("SELECT version FROM identity_cache WHERE account_id = 'a'", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, 0);
+    }
 }
