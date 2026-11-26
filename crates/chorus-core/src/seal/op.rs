@@ -2,7 +2,8 @@
 //!
 //! [`plan`] says what has to be encrypted and with which associated data; the caller seals each
 //! slot with the key its rule names and [`finish`] puts the envelopes back into the op. [`open`]
-//! reads an op back, and [`check`] is the server's keyless view of a sealed op at ingest.
+//! reads an op back through [`open_plan`] and [`open_finish`], and [`check`] is the server's
+//! keyless view of a sealed op at ingest.
 //!
 //! None of these decides which key seals a value: that policy (§4) is the caller's, so plan is
 //! pure and `check` needs no keys at all. [`plan`] is also the definition of the associated data:
@@ -145,58 +146,76 @@ pub fn finish(kind: &str, payload: &Value, sealed: &[(String, Value)]) -> Result
     Ok(out)
 }
 
-/// Open every sealed value of an op: parse the envelope, ask `resolve` for the keys the rule names
-/// and open it with the associated data [`plan`] builds (§8.3). Every failure is reported as
-/// `(path, code)` and nothing is changed unless every value opens. A sealed path holding a plain
-/// value is [`Error::MustSeal`]; a plain path holding something shaped like an envelope is
-/// `bad_envelope` (§3.1). An empty path in a failure means the op itself could not be classified.
-#[cfg(feature = "seal")]
-pub fn open(
-    op: OpParts<'_>,
-    created: Option<classes::Created<'_>>,
-    resolve: impl Fn(KeyRule, Option<&'static str>, &[[u8; envelope::KID_LEN]]) -> Vec<[u8; 32]>,
-) -> Result<Value, Vec<(String, &'static str)>> {
-    let classified = match classes::classify(op.kind, op.payload) {
-        Ok(c) => c,
-        Err(_) => return Err(vec![(String::new(), "bad_input")]),
-    };
-    open_classified(op, &classified, created, resolve)
+/// One sealed value to open: where it lives, the key its rule names, the associated data [`plan`]
+/// builds, and the envelope as it stands.
+#[derive(Clone, Debug)]
+pub struct OpenSlot {
+    pub path: String,
+    pub rule: KeyRule,
+    /// The audience field whose key opens it; `None` for every other rule ([`KeyRule::field`]).
+    pub field: Option<&'static str>,
+    pub coordinates: OwnedCoordinates,
+    /// The plain values the envelope binds, in §3.3's order, as `(name, canonical JSON text)`.
+    pub bound: Vec<(String, String)>,
+    /// The associated data §3.3 binds this value's path, row and bound values to.
+    pub ad: Vec<u8>,
+    /// The key ids the envelope names, in its own order: what the caller is asked for.
+    pub kids: Vec<[u8; envelope::KID_LEN]>,
+    /// The envelope as the payload carries it, for a caller that opens it with its own cipher.
+    pub envelope: Value,
+    /// The parsed envelope, kept so [`open`] does not read the same value twice (D-443). Only the
+    /// cipher build reads it: the web opens `envelope` with WebCrypto.
+    #[cfg(feature = "seal")]
+    parsed: envelope::Envelope,
 }
 
-/// [`open`] for a payload that is already classified. `present` refuses a sealed path the payload
-/// cannot resolve, so an op is never opened with one of its sealed values skipped.
-#[cfg(feature = "seal")]
-fn open_classified(
-    op: OpParts<'_>,
-    classified: &classes::Classified,
-    created: Option<classes::Created<'_>>,
-    resolve: impl Fn(KeyRule, Option<&'static str>, &[[u8; envelope::KID_LEN]]) -> Vec<[u8; 32]>,
-) -> Result<Value, Vec<(String, &'static str)>> {
+/// What to open in one op (§8.3): the slots to open, and the paths that are already refused. One
+/// failure is `(path, code)`; an empty path means the op itself could not be classified.
+#[derive(Clone, Debug)]
+pub struct OpenPlan {
+    pub slots: Vec<OpenSlot>,
+    pub failures: Vec<(String, &'static str)>,
+}
+
+/// What to open in this op, without a cipher: a slot for every sealed path present, with the AD
+/// [`plan`] builds and the envelope as it stands. A sealed path holding a plain value is
+/// `must_seal`; a malformed envelope is its parse code; a plain path holding something shaped like
+/// an envelope is `bad_envelope` (§3.1). A path that cannot be classified is `bad_input` for the
+/// whole op, as in [`open`].
+pub fn open_plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> OpenPlan {
+    let classified = match classes::classify(op.kind, op.payload) {
+        Ok(classified) => classified,
+        Err(_) => return OpenPlan { slots: Vec::new(), failures: vec![(String::new(), "bad_input")] },
+    };
+    let presented = match present(op.kind, &classified, op.payload) {
+        Ok(presented) => presented,
+        Err(_) => return OpenPlan { slots: Vec::new(), failures: vec![(String::new(), "bad_input")] },
+    };
+    let mut slots = Vec::with_capacity(presented.len());
     let mut failures: Vec<(String, &'static str)> = Vec::new();
-    let mut opened: Vec<(String, Value)> = Vec::new();
-    for sealed in present(op.kind, classified, op.payload).map_err(|_| vec![(String::new(), "bad_input")])? {
+    for sealed in presented {
         let path = sealed.path;
         let value = sealed.value;
         if !envelope::looks_sealed(value) {
             failures.push((path, "must_seal"));
             continue;
         }
-        let env = match envelope::Envelope::from_value(value) {
-            Ok(env) => env,
+        let parsed = match envelope::Envelope::from_value(value) {
+            Ok(parsed) => parsed,
             Err(e) => {
                 failures.push((path, e.code()));
                 continue;
             }
         };
         let coordinates = match classes::coordinates(op, &path) {
-            Ok(c) => c,
+            Ok(coordinates) => coordinates,
             Err(_) => {
                 failures.push((path, "bad_input"));
                 continue;
             }
         };
         let bound = match classes::bound_values_opt(op.kind, op.account_id, op.payload, &path, created) {
-            Ok(b) => b,
+            Ok(bound) => bound,
             Err(_) => {
                 failures.push((path, "bad_input"));
                 continue;
@@ -209,53 +228,102 @@ fn open_classified(
                 continue;
             }
         };
-        let kids: Vec<[u8; envelope::KID_LEN]> = match &env.sealer {
+        let kids: Vec<[u8; envelope::KID_LEN]> = match &parsed.sealer {
             envelope::Sealer::Key(kid) => vec![*kid],
             envelope::Sealer::Wraps(wraps) => wraps.iter().map(|(kid, _)| *kid).collect(),
         };
-        let keys = resolve(rule_of(classified, &path), field_of(classified, &path), &kids);
-        let plain = match cipher::open(&env, cipher::held_in(&keys), &ad) {
-            Ok(plain) => plain,
-            Err(e) => {
-                failures.push((path, e.code()));
-                continue;
-            }
-        };
-        match envelope::parse_bounded(&plain, envelope::MAX_DEPTH) {
-            Ok(value) => opened.push((path, value)),
-            // the opener's own refusal code (`bad_input`), as `api::seal_open` and the page's and
-            // worker's openers answer: one code for "the plaintext is no JSON value" (laneB F8, Neon 7)
-            Err(e) => failures.push((path, e.code())),
-        }
+        slots.push(OpenSlot {
+            field: sealed.rule.field(),
+            path,
+            rule: sealed.rule,
+            coordinates,
+            bound,
+            ad,
+            kids,
+            envelope: value.clone(),
+            #[cfg(feature = "seal")]
+            parsed,
+        });
     }
     // §3.1: a plain value must not look sealed; the server refuses such an op as a new write
-    for path in plain_envelopes(classified, op.payload) {
+    for path in plain_envelopes(&classified, op.payload) {
         failures.push((path, "bad_envelope"));
     }
-    if !failures.is_empty() {
-        crate::sort::by(&mut failures, |a, b| a.0.cmp(&b.0));
-        return Err(failures);
+    crate::sort::by(&mut failures, |a, b| a.0.cmp(&b.0));
+    OpenPlan { slots, failures }
+}
+
+/// Put each opened value back at its path and return the payload (§8.3). Refuses a slot list that
+/// is not exactly the sealed paths of this payload — a missing, extra or duplicate path — a sealed
+/// path whose value is no envelope, and a plain value shaped like an envelope (`bad_envelope`,
+/// §3.1). Nothing is changed unless the whole list matches.
+pub fn open_finish(kind: &str, payload: &Value, opened: &[(String, Value)]) -> Result<Value, String> {
+    let classified = classes::classify(kind, payload).map_err(|_| format!("{kind}: bad_input"))?;
+    let want = present(kind, &classified, payload).map_err(|_| format!("{kind}: bad_input"))?;
+    // every sealed path present must still be an envelope: an opened value belongs where one was
+    for sealed in &want {
+        if !envelope::looks_sealed(sealed.value) {
+            return Err(format!("{kind}: {}: must_seal", sealed.path));
+        }
+        envelope::Envelope::from_value(sealed.value).map_err(|e| format!("{kind}: {}: {}", sealed.path, e.code()))?;
     }
-    let mut out = op.payload.clone();
+    if let Some(path) = plain_envelopes(&classified, payload).first() {
+        return Err(format!("{kind}: {path}: bad_envelope (a plain value shaped like an envelope)"));
+    }
+    let mut seen: Vec<&str> = Vec::with_capacity(opened.len());
+    for (path, _) in opened {
+        if seen.contains(&path.as_str()) {
+            return Err(format!("{kind}: {path} is opened twice"));
+        }
+        seen.push(path);
+    }
+    seen.sort_unstable();
+    let mut expected: Vec<&str> = want.iter().map(|p| p.path.as_str()).collect();
+    expected.sort_unstable();
+    if seen != expected {
+        let missing: Vec<&str> = expected.iter().copied().filter(|p| !seen.contains(p)).collect();
+        let extra: Vec<&str> = seen.iter().copied().filter(|p| !expected.contains(p)).collect();
+        return Err(format!("{kind}: slots do not match the sealed paths (missing {missing:?}, extra {extra:?})"));
+    }
+    let mut out = payload.clone();
     for (path, value) in opened {
-        let Some(segments) = classified.segments(&path) else {
-            return Err(vec![(path, "bad_input")]);
-        };
-        if !set(&mut out, segments, value) {
-            return Err(vec![(path, "bad_input")]);
+        let segments =
+            classified.segments(path).ok_or_else(|| format!("{kind}: the sealed path {path} has no segments"))?;
+        if !set(&mut out, segments, value.clone()) {
+            return Err(format!("{kind}: {path} is not in the payload"));
         }
     }
     Ok(out)
 }
 
+/// Open every sealed value of an op: ask `resolve` for the keys each slot's rule names and open it
+/// with the associated data [`plan`] builds (§8.3). Every failure is reported as `(path, code)` and
+/// nothing is changed unless every value opens. The classification, the AD and the refill are
+/// [`open_plan`]'s and [`open_finish`]'s: this is the cipher loop between them (D-443).
 #[cfg(feature = "seal")]
-fn rule_of(classified: &classes::Classified, path: &str) -> KeyRule {
-    classified.sealed.iter().find(|(p, _)| p == path).map_or(KeyRule::Private, |(_, rule)| *rule)
-}
-
-#[cfg(feature = "seal")]
-fn field_of(classified: &classes::Classified, path: &str) -> Option<&'static str> {
-    rule_of(classified, path).field()
+pub fn open(
+    op: OpParts<'_>,
+    created: Option<classes::Created<'_>>,
+    resolve: impl Fn(KeyRule, Option<&'static str>, &[[u8; envelope::KID_LEN]]) -> Vec<[u8; 32]>,
+) -> Result<Value, Vec<(String, &'static str)>> {
+    let OpenPlan { slots, mut failures } = open_plan(op, created);
+    let mut opened: Vec<(String, Value)> = Vec::with_capacity(slots.len());
+    for slot in slots {
+        let keys = resolve(slot.rule, slot.field, &slot.kids);
+        // the opener's own refusal code (`bad_input`), as `api::seal_open` and the page's and
+        // worker's openers answer: one code for "the plaintext is no JSON value" (laneB F8, Neon 7)
+        let result = cipher::open(&slot.parsed, cipher::held_in(&keys), &slot.ad)
+            .and_then(|plain| envelope::parse_bounded(&plain, envelope::MAX_DEPTH));
+        match result {
+            Ok(value) => opened.push((slot.path, value)),
+            Err(e) => failures.push((slot.path, e.code())),
+        }
+    }
+    if !failures.is_empty() {
+        crate::sort::by(&mut failures, |a, b| a.0.cmp(&b.0));
+        return Err(failures);
+    }
+    open_finish(op.kind, op.payload, &opened).map_err(|_| vec![(String::new(), "bad_input")])
 }
 
 /// The server's keyless view of a sealed op (§8.2): every sealed path present holds a well-formed
@@ -670,11 +738,11 @@ mod tests {
         );
         assert!(present("message.send", &fabricated, &payload).is_err());
         assert_eq!(check_classified("message.send", &fabricated, &payload), vec![(String::new(), "bad_input")]);
-        let op_parts = parts("message.send", "space:s1", Some("msg1"), &payload);
-        assert_eq!(
-            open_classified(op_parts, &fabricated, None, resolve_all).unwrap_err(),
-            vec![(String::new(), "bad_input")]
-        );
+        // `open` classifies the op itself, so an op `classify` refuses is one `bad_input` failure
+        let aliased = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
+            "quote.text":"secret"});
+        let op_parts = parts("message.send", "space:s1", Some("msg1"), &aliased);
+        assert_eq!(open(op_parts, None, resolve_all).unwrap_err(), vec![(String::new(), "bad_input")]);
 
         // plan drops only the absent value: `cw: null` makes no slot, and every other sealed path
         // still does
@@ -1051,5 +1119,172 @@ mod tests {
             open(parts("message.send", "space:s1", Some("msg1"), &sealed), None, resolve_all).unwrap_err(),
             vec![("text".into(), "bad_input")]
         );
+    }
+}
+
+/// The keyless half of opening an op (§8.3): [`open_plan`] names every sealed path with the AD and
+/// envelope to open, and [`open_finish`] puts the opened values back. No cipher is involved, so
+/// these run in core's default build (the web's opener is WebCrypto's) and `open` is only the loop
+/// between them.
+#[cfg(test)]
+mod open_tests {
+    use super::*;
+    use serde_json::json;
+
+    const KID: [u8; envelope::KID_LEN] = [0x33; 16];
+
+    fn parts<'a>(kind: &'a str, payload: &'a Value) -> OpParts<'a> {
+        OpParts {
+            kind,
+            scope: Some("space:s1"),
+            entity_id: Some("msg1"),
+            account_id: Some("acc"),
+            event_id: Some("op_1"),
+            payload,
+        }
+    }
+
+    /// A well-formed `k` envelope carrying `ct` bytes: no cipher is needed to read one.
+    fn envelope(kid: [u8; envelope::KID_LEN], nonce: [u8; envelope::NONCE_LEN], ct: usize) -> Value {
+        envelope::Envelope { nonce, ct: vec![0x7a; ct], sealer: envelope::Sealer::Key(kid) }.to_value()
+    }
+
+    fn message(text: Value, entities: Value) -> Value {
+        json!({"channel_id":"ch1","authors":["m1"],"text":text,"entities":entities})
+    }
+
+    fn sealed_message() -> Value {
+        message(envelope(KID, [1; 12], 32), envelope(KID, [2; 12], 32))
+    }
+
+    #[test]
+    fn open_plan_names_every_sealed_path_with_its_key_ad_and_envelope() {
+        let payload = sealed_message();
+        let op = parts("message.send", &payload);
+        let planned = open_plan(op, None);
+        assert!(planned.failures.is_empty(), "{:?}", planned.failures);
+        let paths: Vec<&str> = planned.slots.iter().map(|s| s.path.as_str()).collect();
+        assert_eq!(paths, vec!["entities", "text"]);
+        let text = planned.slots.iter().find(|s| s.path == "text").unwrap();
+        assert_eq!(text.rule, KeyRule::Space);
+        assert_eq!(text.field, None);
+        assert_eq!(text.kids, vec![KID]);
+        assert_eq!(text.envelope, envelope(KID, [1; 12], 32));
+        // the AD and bound values are the ones `plan` builds: one definition of §3.3's input
+        let want = plan(op, None).unwrap();
+        let expected = want.iter().find(|s| s.path == "text").unwrap();
+        assert_eq!(text.ad, expected.ad);
+        assert_eq!(text.bound, expected.bound);
+        assert_eq!(text.coordinates.path, expected.coordinates.path);
+        // an audience rule names its field, so a caller resolves the key it seals with
+        let member = json!({"display_name": envelope(KID, [3; 12], 32), "visibility": {"mode": "friends"}});
+        let planned = open_plan(parts("member.set", &member), None);
+        assert!(planned.failures.is_empty(), "{:?}", planned.failures);
+        let name = planned.slots.iter().find(|s| s.path == "display_name").unwrap();
+        assert_eq!(name.rule, KeyRule::Audience("visibility"));
+        assert_eq!(name.field, Some("visibility"));
+    }
+
+    #[test]
+    fn open_plan_reports_structural_and_envelope_failures_sorted() {
+        let payload = json!({"channel_id": {"$s": 1}, "authors": ["m1"],
+            "text": "plain", "entities": {"$s": 1, "c": "AA"}});
+        let planned = open_plan(parts("message.send", &payload), None);
+        assert!(planned.slots.is_empty(), "{:?}", planned.slots);
+        assert_eq!(
+            planned.failures,
+            vec![
+                ("channel_id".into(), "bad_envelope"),
+                ("entities".into(), "bad_envelope"),
+                ("text".into(), "must_seal"),
+            ]
+        );
+    }
+
+    #[test]
+    fn open_plan_refuses_an_unclassifiable_payload_as_one_bad_input() {
+        // an aliased path (a literal dot) is what `classify` refuses
+        let aliased = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
+            "quote.text":"secret"});
+        let planned = open_plan(parts("message.send", &aliased), None);
+        assert!(planned.slots.is_empty());
+        assert_eq!(planned.failures, vec![(String::new(), "bad_input")]);
+        // a sealed path a null leaves absent is not a slot; every other one still is
+        let nulls = message(envelope(KID, [1; 12], 32), envelope(KID, [2; 12], 32));
+        let mut nulls = nulls;
+        nulls["cw"] = Value::Null;
+        let planned = open_plan(parts("message.send", &nulls), None);
+        assert_eq!(planned.slots.len(), 2, "{:?}", planned.slots);
+    }
+
+    #[test]
+    fn open_finish_refills_every_path() {
+        let payload = sealed_message();
+        let finished = open_finish(
+            "message.send",
+            &payload,
+            &[("entities".into(), json!([])), ("text".into(), json!("Morning, all."))],
+        )
+        .unwrap();
+        assert_eq!(finished["text"], json!("Morning, all."));
+        assert_eq!(finished["entities"], json!([]));
+        assert_eq!(finished["channel_id"], json!("ch1"));
+        assert_eq!(finished["authors"], json!(["m1"]));
+    }
+
+    #[test]
+    fn open_finish_refuses_a_slot_list_that_does_not_match() {
+        let payload = sealed_message();
+        let full = || vec![("entities".to_string(), json!([])), ("text".to_string(), json!("hi"))];
+        assert!(open_finish("message.send", &payload, &full()).is_ok());
+        // one missing
+        let short = vec![("text".to_string(), json!("hi"))];
+        assert!(open_finish("message.send", &payload, &short).unwrap_err().contains("missing"), "{short:?}");
+        // one extra
+        let mut extra = full();
+        extra.push(("channel_id".to_string(), json!("ch1")));
+        assert!(open_finish("message.send", &payload, &extra).unwrap_err().contains("extra"));
+        // the same path twice
+        let twice = vec![
+            ("text".to_string(), json!("hi")),
+            ("text".to_string(), json!("again")),
+            ("entities".to_string(), json!([])),
+        ];
+        assert!(open_finish("message.send", &payload, &twice).unwrap_err().contains("twice"));
+    }
+
+    #[test]
+    fn open_finish_refuses_a_payload_whose_sealed_values_are_not_envelopes() {
+        let payload = sealed_message();
+        let opened = [("entities".to_string(), json!([])), ("text".to_string(), json!("hi"))];
+        // a plain value where an envelope belongs (§2.1)
+        let mut plain = payload.clone();
+        plain["text"] = json!("plain");
+        assert!(open_finish("message.send", &plain, &opened).unwrap_err().contains("must_seal"));
+        // a malformed envelope
+        let mut malformed = payload.clone();
+        malformed["text"] = json!({"$s": 1});
+        assert!(open_finish("message.send", &malformed, &opened).unwrap_err().contains("bad_envelope"));
+        // an envelope on a plain path (§3.1)
+        let mut spoofed = payload.clone();
+        spoofed["channel_id"] = payload["text"].clone();
+        assert!(open_finish("message.send", &spoofed, &opened).unwrap_err().contains("bad_envelope"));
+        // an op that cannot be classified at all
+        let aliased = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],"quote.text":"x"});
+        assert!(open_finish("message.send", &aliased, &[]).is_err());
+    }
+
+    #[test]
+    fn an_open_slot_carries_the_creating_op_s_binding() {
+        let created = json!({"channel_id":"ch1","authors":["m1"],"attachments":["a1"],"text":"hi","entities":[]});
+        let creator = classes::Created { account_id: "acc_creator", payload: &created };
+        let edit = json!({"message_id":"msg1","text": envelope(KID, [4; 12], 32),"entities": Value::Null});
+        let op = parts("message.edit", &edit);
+        let planned = open_plan(op, Some(creator));
+        assert_eq!(planned.slots.len(), 1, "{:?}", planned.slots);
+        // the slot's AD is the one `plan` binds with the creating op, not the edit's own account
+        let expected = plan(op, Some(creator)).unwrap();
+        assert_eq!(planned.slots[0].ad, expected[0].ad);
+        assert_eq!(planned.slots[0].bound, expected[0].bound);
     }
 }

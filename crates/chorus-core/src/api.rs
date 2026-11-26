@@ -851,6 +851,82 @@ pub fn seal_op_finish(op_json: &str, slots_json: &str) -> Result<String, String>
     Ok(js(&with_payload(&o, finished)))
 }
 
+/// What to open in one op (§8.3), without a cipher: `{"slots": [{"path","rule","field",
+/// "coordinates","bound","ad","kids","envelope"}], "failures": [[path, code], …]}`. `ad` and each
+/// kid are base64url; `envelope` is the value as the payload carries it. A path that is already
+/// refused (`must_seal`, `bad_envelope`, …) is in `failures` with its code; the slots beside it are
+/// still named, so a caller opens everything it can. An op that cannot be classified is one
+/// failure with an empty path, as `seal_op_open` answers.
+pub fn seal_op_open_plan(op_json: &str, created_json: &str) -> Result<String, String> {
+    let (o, payload) = op_and_payload(op_json)?;
+    let kind = class_kind(&o)?.to_string();
+    let created = created_op(created_json)?;
+    let creator = created
+        .as_ref()
+        .map(|(account, payload)| crate::seal::classes::Created { account_id: account.as_str(), payload });
+    let parts = crate::seal::classes::OpParts {
+        kind: &kind,
+        scope: o.get("scope").and_then(Value::as_str),
+        entity_id: o.get("entity_id").and_then(Value::as_str),
+        account_id: o.get("account_id").and_then(Value::as_str),
+        event_id: o.get("id").and_then(Value::as_str),
+        payload: &payload,
+    };
+    let plan = crate::seal::op::open_plan(parts, creator);
+    let slots: Vec<Value> = plan.slots.iter().map(open_slot_json).collect();
+    let failures: Vec<Value> = plan.failures.into_iter().map(|(path, code)| serde_json::json!([path, code])).collect();
+    Ok(js(&serde_json::json!({"slots": slots, "failures": failures})))
+}
+
+/// One slot to open as `seal_op_open_plan` answers it: the path, the key its rule names, the
+/// coordinates and bound values behind its AD (base64url), its kid list, and the envelope.
+fn open_slot_json(slot: &crate::seal::op::OpenSlot) -> Value {
+    let bound: Vec<Value> = slot
+        .bound
+        .iter()
+        .map(|(name, text)| serde_json::json!([name, serde_json::from_str::<Value>(text).unwrap_or(Value::Null)]))
+        .collect();
+    let kids: Vec<String> = slot.kids.iter().map(|kid| enc::b64(kid)).collect();
+    serde_json::json!({
+        "path": slot.path,
+        "rule": slot.rule.name(),
+        "field": slot.field,
+        "coordinates": {
+            "scope": slot.coordinates.scope,
+            "table": slot.coordinates.table,
+            "row": slot.coordinates.row,
+            "path": slot.coordinates.path,
+        },
+        "bound": bound,
+        "ad": enc::b64(&slot.ad),
+        "kids": kids,
+        "envelope": slot.envelope,
+    })
+}
+
+/// The slots document of `seal_op_open_finish` nests a value one array and one object deep, so its
+/// bound is 2 + [`envelope::MAX_DEPTH`]: a value of 128 containers is read, 129 is `bad_input`.
+const OPEN_SLOTS_DEPTH: usize = 2 + envelope::MAX_DEPTH;
+
+/// Put each opened value back at its path: `[{"path","value"}]`, exactly the paths
+/// `seal_op_open_plan` returned for this op. A list that does not cover those paths, a value that
+/// is itself an envelope, and a plain value shaped like an envelope are `bad_input`. A value nests
+/// at most [`envelope::MAX_DEPTH`] containers (§3.4), as the opener reads one.
+pub fn seal_op_open_finish(op_json: &str, slots_json: &str) -> Result<String, String> {
+    let (o, payload) = op_and_payload(op_json)?;
+    let kind = class_kind(&o)?.to_string();
+    let slots = bounded_json(slots_json, OPEN_SLOTS_DEPTH)?;
+    let list = slots.as_array().ok_or_else(bad_input)?;
+    let mut opened: Vec<(String, Value)> = Vec::with_capacity(list.len());
+    for slot in list {
+        let path = text(slot, "path")?;
+        let value = slot.get("value").cloned().ok_or_else(bad_input)?;
+        opened.push((path, value));
+    }
+    let finished = crate::seal::op::open_finish(&kind, &payload, &opened).map_err(|_| bad_input())?;
+    Ok(js(&with_payload(&o, finished)))
+}
+
 /// Open every sealed value of an op against the caller's keys.
 ///
 /// `keys_json` is the simplest resolver a vector can express: `{"<rule>": ["<b64 key>", …]}`, and
@@ -2121,6 +2197,120 @@ mod tests {
         assert_eq!(
             feed_filter(&date, &items, &js(&serde_json::json!({"now":100,"dates":{"2026-09-01":92}}))).unwrap(),
             "[1,2,3]"
+        );
+    }
+
+    // ---- opening a whole op without the cipher (E1d) ----
+
+    /// A well-formed `k` envelope as the vectors carry one (no cipher is needed to parse it).
+    fn open_test_envelope(kid: &[u8; 16], nonce: &[u8; 12]) -> Value {
+        serde_json::json!({
+            "$s": 1,
+            "c": crate::seal::enc::b64(&[0x7a; 48]),
+            "k": crate::seal::enc::b64(kid),
+            "n": crate::seal::enc::b64(nonce),
+        })
+    }
+
+    fn open_test_op(payload: Value) -> Value {
+        serde_json::json!({
+            "account_id": "acc", "entity_id": "msg1", "kind": "message.send",
+            "scope": "space:s1", "payload": payload,
+        })
+    }
+
+    fn open_test_message(text: Value, entities: Value) -> Value {
+        serde_json::json!({
+            "channel_id": "ch1", "authors": ["m1"], "text": text, "entities": entities,
+        })
+    }
+
+    fn nested_open_value(depth: usize) -> Value {
+        (0..depth).fold(serde_json::json!("x"), |inner, _| serde_json::json!([inner]))
+    }
+
+    #[test]
+    fn seal_op_open_plan_is_keyless_and_names_the_envelope_and_its_ad() {
+        let kid = [0x33; 16];
+        let env = open_test_envelope(&kid, &[1; 12]);
+        let op = open_test_op(open_test_message(env.clone(), open_test_envelope(&kid, &[2; 12])));
+        let out: Value = serde_json::from_str(&seal_op_open_plan(&op.to_string(), "").unwrap()).unwrap();
+        assert_eq!(out["failures"], serde_json::json!([]), "{out}");
+        let slots = out["slots"].as_array().unwrap();
+        assert_eq!(slots.len(), 2, "{out}");
+        assert_eq!(slots[0]["path"], serde_json::json!("entities"));
+        assert_eq!(slots[1]["path"], serde_json::json!("text"));
+        assert_eq!(slots[1]["rule"], serde_json::json!("space"));
+        assert_eq!(slots[1]["field"], Value::Null);
+        assert_eq!(slots[1]["envelope"], env);
+        assert_eq!(slots[1]["kids"], serde_json::json!([crate::seal::enc::b64(&kid)]));
+        let ad = crate::seal::enc::unb64(slots[1]["ad"].as_str().unwrap(), "ad").unwrap();
+        assert!(ad.starts_with(b"chorus-seal/1\0"), "{slots:?}");
+    }
+
+    #[test]
+    fn seal_op_open_plan_reports_failures_and_still_names_the_slots() {
+        let kid = [0x33; 16];
+        let op = open_test_op(open_test_message(serde_json::json!("plain"), open_test_envelope(&kid, &[2; 12])));
+        let out: Value = serde_json::from_str(&seal_op_open_plan(&op.to_string(), "").unwrap()).unwrap();
+        assert_eq!(out["failures"], serde_json::json!([["text", "must_seal"]]), "{out}");
+        // the path that can be opened is still named, so a caller opens everything it can
+        assert_eq!(out["slots"][0]["path"], serde_json::json!("entities"), "{out}");
+        // an op that cannot be classified is one failure and no slots
+        let aliased = open_test_op(serde_json::json!({
+            "channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],"quote.text":"secret",
+        }));
+        let out: Value = serde_json::from_str(&seal_op_open_plan(&aliased.to_string(), "").unwrap()).unwrap();
+        assert_eq!(out["slots"], serde_json::json!([]));
+        assert_eq!(out["failures"], serde_json::json!([["", "bad_input"]]));
+    }
+
+    #[test]
+    fn seal_op_open_finish_refills_every_path() {
+        let kid = [0x33; 16];
+        let op =
+            open_test_op(open_test_message(open_test_envelope(&kid, &[1; 12]), open_test_envelope(&kid, &[2; 12])));
+        let slots = serde_json::json!([{"path": "entities", "value": []}, {"path": "text", "value": "hi"}]);
+        let out: Value =
+            serde_json::from_str(&seal_op_open_finish(&op.to_string(), &slots.to_string()).unwrap()).unwrap();
+        assert_eq!(out["payload"]["text"], serde_json::json!("hi"));
+        assert_eq!(out["payload"]["entities"], serde_json::json!([]));
+        assert_eq!(out["kind"], serde_json::json!("message.send"));
+        // a slot list that is not exactly the sealed paths is bad_input
+        for bad in [
+            serde_json::json!([{"path": "text", "value": "hi"}]),
+            serde_json::json!([{"path":"entities","value":[]},{"path":"text","value":"hi"},
+                {"path":"channel_id","value":"ch1"}]),
+            serde_json::json!([{"path":"entities","value":[]},{"path":"text","value":"a"},
+                {"path":"text","value":"b"}]),
+            // a slot with no value
+            serde_json::json!([{"path":"entities"},{"path":"text","value":"hi"}]),
+        ] {
+            assert_eq!(seal_op_open_finish(&op.to_string(), &bad.to_string()), Err(bad_input()), "{bad}");
+        }
+    }
+
+    /// The slots document nests the value one array and one object deep, so the bound is 2 +
+    /// `envelope::MAX_DEPTH`: 128 containers in a value pass, 129 are `bad_input` (§3.4).
+    #[test]
+    fn seal_op_open_finish_allows_a_value_at_the_nesting_limit_and_refuses_one_past_it() {
+        let limit = envelope::MAX_DEPTH;
+        let kid = [0x33; 16];
+        let op = serde_json::json!({
+            "account_id": "acc", "entity_id": "row", "kind": "stage.save", "scope": "account:acc",
+            "payload": {"name": Value::Null, "definition": open_test_envelope(&kid, &[1; 12])},
+        });
+        let slots =
+            |depth: usize| serde_json::json!([{"path": "definition", "value": nested_open_value(depth)}]).to_string();
+        let text = seal_op_open_finish(&op.to_string(), &slots(limit)).unwrap();
+        // the answer nests past serde's own recursion limit, so it is read as `parse_bounded` reads one
+        let out = crate::seal::envelope::parse_bounded(text.as_bytes(), OPEN_SLOTS_DEPTH + 2)
+            .expect("a value at the limit is read");
+        assert_eq!(out["payload"]["definition"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            seal_op_open_finish(&op.to_string(), &slots(limit + 1)),
+            Err(bad_input()),
+            "a value one container past the limit must be bad_input"
         );
     }
 }

@@ -492,8 +492,23 @@ pub fn seal_op_finish(op_json: &str, slots_json: &str) -> Result<String, JsError
     wrap(api::seal_op_finish(op_json, slots_json))
 }
 
+/// What to open in one op (§8.3), without a cipher: `{slots: [{path, rule, field, coordinates,
+/// bound, ad, kids, envelope}], failures: [[path, code], …]}`. The page opens each slot with
+/// WebCrypto and puts the values back with [`seal_op_open_finish`].
+#[wasm_bindgen(js_name = sealOpOpenPlan)]
+pub fn seal_op_open_plan(op_json: &str, created_json: &str) -> Result<String, JsError> {
+    wrap(api::seal_op_open_plan(op_json, created_json))
+}
+
+/// The op with each opened value put back at its path: `[{path, value}]` in, the op out.
+#[wasm_bindgen(js_name = sealOpOpenFinish)]
+pub fn seal_op_open_finish(op_json: &str, slots_json: &str) -> Result<String, JsError> {
+    wrap(api::seal_op_open_finish(op_json, slots_json))
+}
+
 /// The server's keyless view of a sealed op (§8.2): `{ok, failures: [[path, code], …]}`. Opening an
-/// op needs the cipher, which this build leaves to WebCrypto, so `seal_op_open` is not exported.
+/// op needs the cipher, which this build leaves to WebCrypto, so `seal_op_open` is not exported;
+/// the page opens one through [`seal_op_open_plan`] and [`seal_op_open_finish`].
 #[wasm_bindgen(js_name = sealOpCheck)]
 pub fn seal_op_check(op_json: &str) -> Result<String, JsError> {
     wrap(api::seal_op_check(op_json))

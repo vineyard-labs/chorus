@@ -17,7 +17,7 @@ use std::collections::BTreeSet;
 use chorus_core::api;
 use chorus_core::op::{self, CATALOGUE};
 use chorus_core::seal::classes::{Created, KeyRule, OpParts, SERVER_READ_PREF_KEYS, SERVER_READ_PREF_PREFIXES};
-use chorus_core::seal::op::{check, finish, open, plan};
+use chorus_core::seal::op::{check, finish, open, open_plan, plan};
 use chorus_core::seal::{ad, cipher, enc, envelope, pad};
 use proptest::prelude::*;
 use serde_json::{Map, Value, json};
@@ -494,6 +494,28 @@ fn round_trip(kind: &str, payload: &Value) {
     let paths: Vec<&str> = slots.iter().map(|s| s.path.as_str()).collect();
     let sealed_paths: Vec<&str> = again.iter().map(|s| s.path.as_str()).collect();
     assert_eq!(paths, sealed_paths, "{kind}: the sealed op's paths");
+    // the keyless opener names the same paths with the same ADs, so the cipher loop it feeds opens
+    // exactly what the plan sealed (E1d, D-443)
+    let opener = open_plan(
+        OpParts {
+            kind,
+            scope: Some("space:s1"),
+            entity_id: Some("ent1"),
+            account_id: Some("acc"),
+            event_id: Some("op_1"),
+            payload: &sealed,
+        },
+        creator,
+    );
+    assert!(opener.failures.is_empty(), "{kind}: open_plan: {:?}", opener.failures);
+    let open_paths: Vec<&str> = opener.slots.iter().map(|s| s.path.as_str()).collect();
+    assert_eq!(paths, open_paths, "{kind}: the opener's slots");
+    for slot in &opener.slots {
+        let planned = slots.iter().find(|s| s.path == slot.path).unwrap_or_else(|| panic!("{kind}: {}", slot.path));
+        assert_eq!(slot.ad, planned.ad, "{kind}: {} AD", slot.path);
+        assert_eq!(slot.bound, planned.bound, "{kind}: {} bound values", slot.path);
+        assert_eq!(slot.rule, planned.rule, "{kind}: {} rule", slot.path);
+    }
     // every value opens with the key its rule names
     let resolve = |rule: KeyRule, _field: Option<&'static str>, _kids: &[[u8; 16]]| vec![key(rule)];
     let opened = open(
@@ -1017,4 +1039,76 @@ fn a_plan_refuses_an_envelope_shape_at_a_plain_path() {
     let mut plain = payload.clone();
     plain["color"] = json!("#88aacc");
     assert!(plan(OpParts { payload: &plain, ..parts }, None).is_ok());
+}
+
+// ---- the keyless opener at the op entry points (E1d): one plan, one finish (D-443) ----
+
+/// A structural refusal (`must_seal`) and a cipher one (`no_key`) arrive together, sorted by path,
+/// and `open_plan` names the slot the cipher loop would open beside the refusal it already knows.
+#[test]
+fn a_structural_and_a_cipher_failure_arrive_together() {
+    let payload = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[]});
+    let slots = plan(parts_of("message.send", &payload), None).unwrap();
+    let mut sealed = finish("message.send", &payload, &seal_all(&slots)).unwrap();
+    sealed["text"] = json!("plain");
+    let op = parts_of("message.send", &sealed);
+    let opener = open_plan(op, None);
+    assert_eq!(opener.failures, vec![("text".to_string(), "must_seal")]);
+    let paths: Vec<&str> = opener.slots.iter().map(|s| s.path.as_str()).collect();
+    assert_eq!(paths, vec!["entities"]);
+    let wrong = |_: KeyRule, _: Option<&'static str>, _: &[[u8; 16]]| vec![[0x99; 32]];
+    assert_eq!(
+        open(op, None, wrong).unwrap_err(),
+        vec![("entities".to_string(), "no_key"), ("text".to_string(), "must_seal")]
+    );
+}
+
+#[test]
+fn open_plan_refuses_an_envelope_at_a_plain_path_beside_the_slots() {
+    let payload = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[]});
+    let slots = plan(parts_of("message.send", &payload), None).unwrap();
+    let mut sealed = finish("message.send", &payload, &seal_all(&slots)).unwrap();
+    // `reply_to` is plain and bound by nothing, so the ADs of the sealed paths do not change
+    sealed["reply_to"] = sealed["text"].clone();
+    let opener = open_plan(parts_of("message.send", &sealed), None);
+    assert_eq!(opener.failures, vec![("reply_to".to_string(), "bad_envelope")]);
+    // `text` and `entities` are still slots: the refusal is one path, not the whole op
+    let paths: Vec<&str> = opener.slots.iter().map(|s| s.path.as_str()).collect();
+    assert_eq!(paths, vec!["entities", "text"]);
+    // the entry point says the same, and the JSON finish takes exactly its slots
+    let op = json!({"account_id": "acc", "entity_id": "m1", "kind": "message.send", "scope": "space:s1",
+        "payload": sealed});
+    let planned: Value = serde_json::from_str(&api::seal_op_open_plan(&op.to_string(), "").unwrap()).unwrap();
+    assert_eq!(planned["failures"], json!([["reply_to", "bad_envelope"]]));
+    assert_eq!(planned["slots"].as_array().unwrap().len(), 2);
+}
+
+/// The JSON finish is the one refill: a list that is not exactly the opener's paths is `bad_input`,
+/// and a list that matches puts every value back where the plan said it lived.
+#[test]
+fn the_json_finish_refills_the_opener_s_paths_and_nothing_else() {
+    let payload = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[]});
+    let slots = plan(parts_of("message.send", &payload), None).unwrap();
+    let sealed = finish("message.send", &payload, &seal_all(&slots)).unwrap();
+    let op = json!({"account_id": "acc", "entity_id": "m1", "kind": "message.send", "scope": "space:s1",
+        "payload": sealed});
+    let opened = json!([{"path": "entities", "value": []}, {"path": "text", "value": "opened"}]);
+    let finished: Value =
+        serde_json::from_str(&api::seal_op_open_finish(&op.to_string(), &opened.to_string()).unwrap()).unwrap();
+    assert_eq!(finished["payload"]["text"], json!("opened"));
+    assert_eq!(finished["payload"]["entities"], json!([]));
+    assert_eq!(finished["payload"]["channel_id"], json!("ch1"));
+    for bad in [
+        json!([{"path": "text", "value": "opened"}]),
+        json!([{"path":"entities","value":[]},{"path":"text","value":"opened"},{"path":"channel_id","value":"ch1"}]),
+        json!([{"path":"entities","value":[]},{"path":"text","value":"a"},{"path":"text","value":"b"}]),
+    ] {
+        assert_eq!(api::seal_op_open_finish(&op.to_string(), &bad.to_string()), Err("bad_input".to_string()), "{bad}");
+    }
+    // a value one container past §3.4's limit is `bad_input`, at the limit it is read
+    let limit = envelope::MAX_DEPTH;
+    let deep =
+        |depth: usize| json!([{"path": "entities", "value": nested_value(depth)}, {"path": "text", "value": "x"}]);
+    assert!(api::seal_op_open_finish(&op.to_string(), &deep(limit).to_string()).is_ok());
+    assert_eq!(api::seal_op_open_finish(&op.to_string(), &deep(limit + 1).to_string()), Err("bad_input".to_string()));
 }
