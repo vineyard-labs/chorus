@@ -1467,12 +1467,14 @@ fn an_op_purge_of_a_member_leaves_a_shared_space_namesakes_live_message_alone() 
             params![new_id(NOW as u64, [n; 10]), recipient, payload.to_string()],
         );
     };
-    // B's live message in the shared space: the snapshot names "Alex", but the message is B's
+    // B's live message in the shared space: the snapshot names "Alex", but the message is B's. Its
+    // base title never carries a kept chat's " · for <name>" suffix (that names the recipient's own
+    // member and only appears in kept DMs), so the namesake row here is a shared-space one.
     note(
         &w.c,
         21,
         A,
-        json!({"t": "message", "kind": "mention", "title": "Alex · for Alex", "text": "zqxbnamesakenote",
+        json!({"t": "message", "kind": "mention", "title": "Alex · #general", "text": "zqxbnamesakenote",
                "message_id": B_MESSAGE, "scope": shared, "sender": {"name": "Alex"}}),
     );
     // A's own live message: its name-only snapshot still goes
@@ -1508,11 +1510,78 @@ fn an_op_purge_of_a_member_leaves_a_shared_space_namesakes_live_message_alone() 
     }
 }
 
+/// Purge r6 Finding #1: a kept DM's " · for <name>" title suffix and a poll nudge's "<who> nudged
+/// <name>" title name the *recipient's* own members, never the sender's. Another account's live
+/// message (its `message.account_id` is not the purge author's) must not spare them, while a kept
+/// title that names an unpurged member of the recipient stays.
+#[test]
+fn an_op_purge_of_a_member_clears_kept_dm_titles_and_poll_nudges_on_another_accounts_live_message() {
+    let mut w = world();
+    let sa = format!("account:{A}");
+    let shared = format!("space:{SHARED}");
+    const KAI_NEW: &str = "0192f8c2-0000-7000-8000-000000000a31";
+    const B_MESSAGE: &str = "0192f8c2-0000-7000-8000-000000000b31";
+
+    let kai = w.push(A, "member.create", &sa, KAI_NEW, json!({"name": "Kai"}));
+    w.push(
+        B,
+        "message.send",
+        &shared,
+        B_MESSAGE,
+        json!({"channel_id": GENERAL, "authors": [JUNE], "text": "zqxr6live", "entities": []}),
+    );
+    let note = |c: &Connection, n: u8, kind: &str, payload: Value| {
+        exec(
+            c,
+            "INSERT INTO notification(id,recipient_account_id,kind,source_op_id,payload,created_at,due_at,delivered_at)
+             VALUES (?1,?2,?3,NULL,?4,0,0,0)",
+            params![new_id(NOW as u64, [n; 10]), A, kind, payload.to_string()],
+        );
+    };
+    // (a) a kept DM's title suffix names A's own kept member "Kai" (reply_as is another, unpurged)
+    note(
+        &w.c,
+        31,
+        "dm",
+        json!({"t": "message", "kind": "dm", "title": "June · for Kai", "text": "zqxr6keptdm",
+               "message_id": B_MESSAGE, "scope": shared, "sender": {"name": "June"}, "reply_as": KAI2}),
+    );
+    // (b) an orphaned poll nudge (no source op) names A's nudged member "Kai"
+    note(
+        &w.c,
+        32,
+        "poll_nudge",
+        json!({"t": "poll", "kind": "poll_nudge", "title": "Kaitlyn nudged Kai", "text": "zqxr6nudge",
+               "message_id": B_MESSAGE, "scope": shared, "sender": {"name": "Kaitlyn"}}),
+    );
+    // (c) control: the suffix names A's unpurged "Bob", so the row stays
+    note(
+        &w.c,
+        33,
+        "dm",
+        json!({"t": "message", "kind": "dm", "title": "Kai · for Bob", "text": "zqxr6control",
+               "message_id": B_MESSAGE, "scope": shared, "sender": {"name": "Kai"}}),
+    );
+
+    purge::run(&w.cfg, &mut w.c, &purge::Target::Op(kai.id), "test").unwrap();
+
+    for marker in ["zqxr6keptdm", "zqxr6nudge"] {
+        assert!(
+            rows_with(&w.c, marker).is_empty(),
+            "{marker} survived purging A's Kai: {:?}",
+            rows_with(&w.c, marker)
+        );
+    }
+    assert!(
+        !rows_with(&w.c, "zqxr6control").is_empty(),
+        "a kept title naming A's unpurged Bob was falsely deleted"
+    );
+}
+
 /// Round 4 finding 5: a name-only snapshot is scoped to the purge author. Another account's
 /// notification from its own member with the same name must survive.
 #[test]
-fn an_op_purge_of_a_member_leaves_another_accounts_same_named_member_alone() {
-    let mut w = world();
+fn an_op_purge_of_a_member_leaves_another_accounts_same_named_member_alone() {    let mut w = world();
     const C: &str = "0192f8c2-0000-7000-8000-0000000000c4";
     const OTHER: &str = "0192f8c2-0000-7000-8000-0000000000d4";
     exec(

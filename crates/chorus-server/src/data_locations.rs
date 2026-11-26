@@ -224,10 +224,12 @@ pub const TABLES: &[Table] = &[
         // recipients' rows included (D-457). A purged member, state or front op also takes the
         // author's switch rows, whose payload snapshot the names and states (D-461); a purged
         // member's ids go from every row that names them, including a co-authored message or post
-        // (round 4 finding 5). A name-only snapshot (`sender.name`, a title such as a kept chat's
-        // "for <name>" or a poll nudge) is matched only inside the purge author's own account,
-        // spaces and notifications, so an unrelated account's member with the same name survives;
-        // a live message another account wrote keeps its snapshot in a shared space too (round 5
+        // (round 4 finding 5). A name-only snapshot has two owners (round 6 finding 1): a kept
+        // chat's "· for <name>" title suffix and a poll nudge's names are the *recipient's* own
+        // members, so those branches never let another account's live message spare them; a
+        // `sender.name` or a base title is the *sender's* snapshot and is matched only for the
+        // purge author's own content, so an unrelated account's member with the same name survives
+        // and a live message another account wrote keeps its snapshot in a shared space (round 5
         // finding 5).
         erase: Erase::Rules(&[Rule {
             targets: EVERY,
@@ -248,35 +250,64 @@ pub const TABLES: &[Table] = &[
                 "   OR json_extract(payload, '$.sender.id') IN (SELECT id FROM temp.purge_member)",
                 "   OR json_extract(payload, '$.account_id') = ?1",
                 "   OR json_extract(payload, '$.target_account_id') = ?1",
-                "   OR ((",
-                "        recipient_account_id IN (SELECT id FROM temp.purge_author)",
-                "     OR json_extract(payload, '$.account_id') IN (SELECT id FROM temp.purge_author)",
-                "     OR json_extract(payload, '$.target_account_id') IN (SELECT id FROM temp.purge_author)",
-                "     OR json_extract(payload, '$.scope') IN (SELECT 'space:' || id FROM temp.purge_author_space))",
-                // ... and only for the author's own content: a live message another account wrote
-                // keeps its snapshot in a shared space, whatever a same-named member of the
-                // author is called (round 5 finding 5)
-                "    AND NOT EXISTS (SELECT 1 FROM message m",
-                "                     WHERE m.id = json_extract(payload, '$.message_id')",
-                "                       AND m.account_id NOT IN (SELECT id FROM temp.purge_author))",
-                "    AND (",
-                "        json_extract(payload, '$.sender.name') IN (SELECT name FROM temp.purge_member_name)",
-                "     OR EXISTS (",
-                "          SELECT 1 FROM temp.purge_member_name n",
-                "           WHERE json_type(payload, '$.title') = 'text'",
-                "             AND (",
+                "   OR (",
+                // (a) the recipient's own name snapshots: a kept chat's " · for <name>" suffix
+                // always names the recipient's kept member, and every member named in a
+                // `poll_nudge` is the recipient's own (D-136), so another account's live message
+                // must never spare these rows.
+                "        (recipient_account_id IN (SELECT id FROM temp.purge_author)",
+                "     AND (",
+                "        (kind = 'poll_nudge' AND (",
+                "            json_extract(payload, '$.sender.name') IN (SELECT name FROM temp.purge_member_name)",
+                "         OR EXISTS (SELECT 1 FROM temp.purge_member_name n",
+                "                     WHERE json_type(payload, '$.title') = 'text'",
+                "                       AND (",
                 word_match!("json_extract(payload, '$.title')"),
-                "               OR ",
+                "                         OR ",
                 suffix_match!("json_extract(payload, '$.title')"),
-                "               OR ",
-                after_delim!("json_extract(payload, '$.title')", "' · for '"),
-                "               OR ",
+                "                         OR ",
                 after_delim!("json_extract(payload, '$.title')", "' nudged '"),
-                "               OR ",
+                "                         OR ",
                 after_delim!("json_extract(payload, '$.title')", "' and '"),
-                "               OR ",
+                "                         OR ",
                 after_delim!("json_extract(payload, '$.title')", "' & '"),
-                "))))))"
+                "                       )))",
+                "     OR EXISTS (SELECT 1 FROM temp.purge_member_name n",
+                "                 WHERE json_type(payload, '$.title') = 'text'",
+                "                   AND ",
+                after_delim!("json_extract(payload, '$.title')", "' · for '"),
+                "        )))",
+                "    )",
+                // (b) the sender's snapshot, and only for the author's own content: a live message
+                // another account wrote keeps its snapshot in a shared space, whatever a
+                // same-named member of the author is called (round 5 finding 5)
+                "   OR (",
+                "        (recipient_account_id IN (SELECT id FROM temp.purge_author)",
+                "      OR json_extract(payload, '$.account_id') IN (SELECT id FROM temp.purge_author)",
+                "      OR json_extract(payload, '$.target_account_id') IN (SELECT id FROM temp.purge_author)",
+                "      OR json_extract(payload, '$.scope') IN (SELECT 'space:' || id FROM temp.purge_author_space))",
+                "     AND NOT EXISTS (SELECT 1 FROM message m",
+                "                      WHERE m.id = json_extract(payload, '$.message_id')",
+                "                        AND m.account_id NOT IN (SELECT id FROM temp.purge_author))",
+                "     AND (",
+                "        json_extract(payload, '$.sender.name') IN (SELECT name FROM temp.purge_member_name)",
+                "      OR EXISTS (SELECT 1 FROM temp.purge_member_name n",
+                "                  WHERE json_type(payload, '$.title') = 'text'",
+                "                    AND (",
+                word_match!("json_extract(payload, '$.title')"),
+                "                      OR ",
+                suffix_match!("json_extract(payload, '$.title')"),
+                "                      OR ",
+                after_delim!("json_extract(payload, '$.title')", "' · for '"),
+                "                      OR ",
+                after_delim!("json_extract(payload, '$.title')", "' nudged '"),
+                "                      OR ",
+                after_delim!("json_extract(payload, '$.title')", "' and '"),
+                "                      OR ",
+                after_delim!("json_extract(payload, '$.title')", "' & '"),
+                "                    )))",
+                "   ))",
+                "))"
             ),
         }]),
         unreached: &[],
