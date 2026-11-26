@@ -46,6 +46,7 @@
 //! the tests can print each plan.
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use chorus_core::front::SubjectType;
 use chorus_core::front_projection::{Current, Index};
@@ -143,12 +144,16 @@ fn policy(
     if !shortcut {
         return resolve_policy(conn, account, at, channel);
     }
-    let space: Option<(Option<String>, bool)> = conn
+    let space: Option<(Option<String>, bool, i64, String)> = conn
         .prepare_cached(SPACE_FOR_POLICY)?
-        .query_row(params![account, space_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .query_row(params![account, space_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         .optional()?;
     // a space that is not projected has no chats to load: the full resolve finds none either
-    let Some((kind, readable)) = space else { return Ok(CLOSED) };
+    let Some((kind, readable, chats_seq, chats_op_id)) = space else { return Ok(CLOSED) };
+    // a space the loader would not load is closed, exactly as the full resolve answers it
+    if !readable {
+        return Ok(CLOSED);
+    }
     let shared = !matches!(kind.as_deref(), None | Some("internal" | "dm"));
     if shared && !excluded_on_chain(conn, account, hops)? {
         return Ok(shortcut_answer(readable, hops));
@@ -162,7 +167,7 @@ fn policy(
     {
         return Ok(shortcut_answer(readable, hops));
     }
-    resolve_policy(conn, account, at, channel)
+    answer(conn, account, at, channel, space_id, chats_seq, &chats_op_id)
 }
 
 /// The answer 4b and 4c agree on: open when the space is readable and no hop is archived or
@@ -211,8 +216,344 @@ const CLOSED: access::ChatPolicy =
     access::ChatPolicy { kept: access::Kept::Closed, speakers: access::Speakers::Closed };
 
 /// The shortcut's open answer: nothing limits this chat's kept set or speakers.
-const OPEN: access::ChatPolicy =
-    access::ChatPolicy { kept: access::Kept::Open, speakers: access::Speakers::Open };
+const OPEN: access::ChatPolicy = access::ChatPolicy { kept: access::Kept::Open, speakers: access::Speakers::Open };
+
+// ─── the cache (ACCESS.md §4.3, D-448) ───────────────────────────────────────────────────────────
+
+/// How many resolved accounts one thread keeps. §13's account is a few hundred KB of `Config` plus
+/// its resolved `Counted`, so this is a bounded few MB per thread and covers `fanout_50_accounts`.
+const IDENTITY_LRU: usize = 32;
+/// How many spaces' `Chats` one thread keeps: a space's chats are its channels, never its history.
+const CHATS_LRU: usize = 32;
+
+/// One account's resolved stages 1–3 at one counter state, good for `[valid_from, valid_until)`.
+///
+/// The key is `(generation, account, config_seq, config_op_id, presence_seq, presence_op_id)`: the
+/// generation is a random token per database and per rebuild/purge/restore, and `(seq, op_id)` is
+/// unique per op, so an entry filled inside a `SAVEPOINT` that later rolls back can never answer a
+/// later op (ACCESS.md §4.3 "Rollback-safe cache key").
+struct IdentityEntry {
+    generation: String,
+    account: String,
+    config_seq: i64,
+    config_op_id: String,
+    presence_seq: i64,
+    presence_op_id: String,
+    valid_from: i64,
+    valid_until: i64,
+    config: Rc<Config>,
+    resolution: Rc<chorus_core::identity::Resolution>,
+}
+
+impl IdentityEntry {
+    fn matches(&self, generation: &str, account: &str, key: (i64, &str, i64, &str)) -> bool {
+        self.generation == generation
+            && self.account == account
+            && self.config_seq == key.0
+            && self.config_op_id == key.1
+            && self.presence_seq == key.2
+            && self.presence_op_id == key.3
+    }
+
+    fn same_config(&self, generation: &str, account: &str, config_seq: i64, config_op_id: &str) -> bool {
+        self.generation == generation
+            && self.account == account
+            && self.config_seq == config_seq
+            && self.config_op_id == config_op_id
+    }
+}
+
+/// One space's `Chats` at one revision of its channel rows (`space.(chats_seq, chats_op_id)`).
+struct ChatsEntry {
+    generation: String,
+    space_id: String,
+    seq: i64,
+    op_id: String,
+    chats: Rc<access::Chats>,
+}
+
+#[derive(Default)]
+struct Caches {
+    /// Most recently used first.
+    identity: Vec<IdentityEntry>,
+    chats: Vec<ChatsEntry>,
+}
+
+thread_local! {
+    static CACHES: std::cell::RefCell<Caches> = std::cell::RefCell::new(Caches::default());
+    /// Set only by [`NoCacheFillGuard`]: a synthetic dry run's `SAVEPOINT` adds nothing.
+    static NO_FILL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static MISSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static WARM_FRONT_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static BYPASSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// What the identity cache did on this thread since [`reset_cache_stats`].
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheStats {
+    /// An exact `(generation, account, config, presence)` hit inside its interval.
+    pub hits: u64,
+    /// A full load and resolve.
+    pub misses: u64,
+    /// A front change answered by re-resolving the cached `Config` with fresh presence only.
+    pub warm_front_hits: u64,
+    /// A historical query (a front op after `at`) answered cold, without reading or filling the LRU.
+    pub bypasses: u64,
+}
+
+/// [`CacheStats`] for this thread. The fan-out and equivalence tests read it; nothing else does.
+#[doc(hidden)]
+pub fn cache_stats() -> CacheStats {
+    CacheStats {
+        hits: HITS.with(std::cell::Cell::get),
+        misses: MISSES.with(std::cell::Cell::get),
+        warm_front_hits: WARM_FRONT_HITS.with(std::cell::Cell::get),
+        bypasses: BYPASSES.with(std::cell::Cell::get),
+    }
+}
+
+#[doc(hidden)]
+pub fn reset_cache_stats() {
+    HITS.with(|c| c.set(0));
+    MISSES.with(|c| c.set(0));
+    WARM_FRONT_HITS.with(|c| c.set(0));
+    BYPASSES.with(|c| c.set(0));
+}
+
+/// Disables cache fills on this thread for its lifetime (ACCESS.md §6.1 A.3): a synthetic dry run
+/// that rolls its `SAVEPOINT` back adds no entry. Production fills inside `SAVEPOINT accept_op` and
+/// `Db::read()` are deliberately allowed: the key's `(seq, op_id)` pair makes them rollback-safe.
+#[doc(hidden)]
+pub struct NoCacheFillGuard {
+    previous: bool,
+}
+
+impl NoCacheFillGuard {
+    pub fn new() -> Self {
+        NoCacheFillGuard { previous: NO_FILL.with(|n| n.replace(true)) }
+    }
+}
+
+impl Default for NoCacheFillGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for NoCacheFillGuard {
+    fn drop(&mut self) {
+        NO_FILL.with(|n| n.set(self.previous));
+    }
+}
+
+fn filling() -> bool {
+    !NO_FILL.with(std::cell::Cell::get)
+}
+
+/// The cache path of [`policy`]: an exact hit, a warm presence-only re-resolve, or a cold load. A
+/// historical query (a configured account with a front op after `at`) bypasses the LRU entirely:
+/// stages 2–3 are folded per query there (IDENTITY §1.7).
+#[allow(clippy::too_many_arguments)]
+fn answer(
+    conn: &Connection,
+    account: &str,
+    at: i64,
+    channel: &str,
+    space_id: &str,
+    chats_seq: i64,
+    chats_op_id: &str,
+) -> anyhow::Result<access::ChatPolicy> {
+    let generation = crate::db::generation(conn)?;
+    let current = crate::fronts::current(conn, account)?;
+    let (front_le, front_gt) =
+        if current.is_some() { op_front_bounds(conn, account, at)? } else { legacy_front_bounds(conn, account, at)? };
+    if front_gt != i64::MAX {
+        BYPASSES.with(|c| c.set(c.get() + 1));
+        return resolve_policy(conn, account, at, channel);
+    }
+    let (config_seq, config_op_id, presence_seq, presence_op_id) = identity_row(conn, account)?;
+    let key = (config_seq, config_op_id.as_str(), presence_seq, presence_op_id.as_str());
+    let hit = CACHES.with(|c| {
+        c.borrow()
+            .identity
+            .iter()
+            .find(|e| e.matches(&generation, account, key))
+            .map(|e| (e.valid_from, e.valid_until, e.config.clone(), e.resolution.clone()))
+    });
+    if let Some((valid_from, valid_until, config, resolution)) = hit
+        && valid_from <= at
+        && at < valid_until
+    {
+        HITS.with(|c| c.set(c.get() + 1));
+        let chats = chats_for(conn, &generation, account, space_id, chats_seq, chats_op_id)?;
+        return Ok(access::server_chat_policy(&config, resolution.counted.value(), &chats, channel));
+    }
+    // a front change keeps `Config` and the edges: reuse a cached config of this exact revision
+    let warm = CACHES.with(|c| {
+        c.borrow()
+            .identity
+            .iter()
+            .find(|e| e.same_config(&generation, account, config_seq, &config_op_id))
+            .map(|e| e.config.clone())
+    });
+    let (config, resolution) = match warm {
+        Some(config) => {
+            WARM_FRONT_HITS.with(|c| c.set(c.get() + 1));
+            let presence = presence_at(conn, account, at, current, front_gt)?;
+            let moment = chorus_core::identity::Moment { at, presence: &presence, reader: None };
+            let resolution = chorus_core::identity::resolve(&config, &moment);
+            (config, Rc::new(resolution))
+        }
+        None => {
+            MISSES.with(|c| c.set(c.get() + 1));
+            let loaded = load(conn, account, at)?;
+            let moment = chorus_core::identity::Moment { at, presence: &loaded.presence, reader: None };
+            let resolution = chorus_core::identity::resolve(&loaded.config, &moment);
+            (Rc::new(loaded.config), Rc::new(resolution))
+        }
+    };
+    // IDENTITY §1.7: the presence fold and the timed rows bound how long this answer holds
+    let (timed_le, timed_gt) = timed_bounds(&config, at);
+    let entry = IdentityEntry {
+        generation: generation.clone(),
+        account: account.to_string(),
+        config_seq,
+        config_op_id,
+        presence_seq,
+        presence_op_id,
+        valid_from: front_le.max(timed_le),
+        valid_until: front_gt.min(timed_gt),
+        config: config.clone(),
+        resolution: resolution.clone(),
+    };
+    if filling() {
+        CACHES.with(|c| {
+            let mut c = c.borrow_mut();
+            c.identity.retain(|e| {
+                !e.matches(
+                    &entry.generation,
+                    &entry.account,
+                    (entry.config_seq, entry.config_op_id.as_str(), entry.presence_seq, entry.presence_op_id.as_str()),
+                )
+            });
+            c.identity.insert(0, entry);
+            c.identity.truncate(IDENTITY_LRU);
+        });
+    }
+    let chats = chats_for(conn, &generation, account, space_id, chats_seq, chats_op_id)?;
+    Ok(access::server_chat_policy(&config, resolution.counted.value(), &chats, channel))
+}
+
+/// One space's chats, from the LRU when its revision matches, else from the database.
+fn chats_for(
+    conn: &Connection,
+    generation: &str,
+    account: &str,
+    space_id: &str,
+    seq: i64,
+    op_id: &str,
+) -> anyhow::Result<Rc<access::Chats>> {
+    let cached = CACHES.with(|c| {
+        c.borrow()
+            .chats
+            .iter()
+            .find(|e| e.generation == generation && e.space_id == space_id && e.seq == seq && e.op_id == op_id)
+            .map(|e| e.chats.clone())
+    });
+    if let Some(chats) = cached {
+        return Ok(chats);
+    }
+    let chats = Rc::new(read_chats(conn, CHATS_IN_SPACE.as_str(), params![account, space_id])?);
+    if filling() {
+        CACHES.with(|c| {
+            let mut c = c.borrow_mut();
+            c.chats.retain(|e| {
+                !(e.generation == generation && e.space_id == space_id && e.seq == seq && e.op_id == op_id)
+            });
+            c.chats.insert(
+                0,
+                ChatsEntry {
+                    generation: generation.to_string(),
+                    space_id: space_id.to_string(),
+                    seq,
+                    op_id: op_id.to_string(),
+                    chats: chats.clone(),
+                },
+            );
+            c.chats.truncate(CHATS_LRU);
+        });
+    }
+    Ok(chats)
+}
+
+/// The account's cache row: `(config_seq, config_op_id, presence_seq, presence_op_id)`, `(0, "",
+/// 0, "")` when it has none yet (ACCESS.md §4.3).
+fn identity_row(conn: &Connection, account: &str) -> anyhow::Result<(i64, String, i64, String)> {
+    Ok(conn
+        .prepare_cached(IDENTITY_ROW)?
+        .query_row(params![account], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .optional()?
+        .unwrap_or_else(|| (0, String::new(), 0, String::new())))
+}
+
+/// `(latest front boundary <= at, earliest front boundary > at)` for a configured account, in ONE
+/// pass over its front ops (`op_scope_seq` covers `(scope, seq)`). `[i64::MIN, i64::MAX)` when it
+/// has none. Includes every front kind, `front.unretract` among them.
+fn op_front_bounds(conn: &Connection, account: &str, at: i64) -> anyhow::Result<(i64, i64)> {
+    let (le, gt): (Option<i64>, Option<i64>) = conn
+        .prepare_cached(FRONT_BOUNDS)?
+        .query_row(params![format!("account:{account}"), at], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok((le.unwrap_or(i64::MIN), gt.unwrap_or(i64::MAX)))
+}
+
+/// The same pair for a legacy account, from its `front_interval` rows (IDENTITY §1.7).
+fn legacy_front_bounds(conn: &Connection, account: &str, at: i64) -> anyhow::Result<(i64, i64)> {
+    let (start_le, end_le, start_gt, end_gt): (Option<i64>, Option<i64>, Option<i64>, Option<i64>) = conn
+        .prepare_cached(LEGACY_FRONT_BOUNDS)?
+        .query_row(params![account, at], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+    let le = [start_le, end_le].into_iter().flatten().max().unwrap_or(i64::MIN);
+    let gt = [start_gt, end_gt].into_iter().flatten().min().unwrap_or(i64::MAX);
+    Ok((le, gt))
+}
+
+/// `(latest timed boundary <= at, earliest timed boundary > at)` over the timed rows stages 1–3
+/// read (IDENTITY §1.7): the time-rule transitions and their coverage, lineage remaps' windows, and
+/// blend compositions' `since_at`. Nothing in I1 is timed, so this is `[MIN, MAX)` today and the
+/// cache's interval is the presence bounds'; a slice that adds a timed row gets it for free.
+fn timed_bounds(config: &Config, at: i64) -> (i64, i64) {
+    let mut le = i64::MIN;
+    let mut gt = i64::MAX;
+    let mut consider = |b: i64| {
+        if b <= at {
+            le = le.max(b);
+        } else {
+            gt = gt.min(b);
+        }
+    };
+    for (t, _) in &config.time_rules.transitions {
+        consider(*t);
+    }
+    consider(config.time_rules.covered_until);
+    for remap in &config.lineage.remaps {
+        consider(remap.effective_at);
+        if let Some(until) = remap.until_at {
+            consider(until);
+        }
+    }
+    for part in config.members.values().flat_map(|m| m.composition.iter()) {
+        if let Some(since) = part.since_at {
+            consider(since);
+        }
+    }
+    for part in config.states.values().flat_map(|s| s.composition.iter()) {
+        if let Some(since) = part.since_at {
+            consider(since);
+        }
+    }
+    (le, gt)
+}
 
 // ─── invalidation: what an accepted op changes (ACCESS-0, D-448) ─────────────────────────────
 
@@ -245,39 +586,122 @@ fn classified(kind: &str) -> Option<Touch> {
     use Touch::{Chats, ChatsIfParent, Config, Nothing, Presence};
     Some(match kind {
         // a front op refolds presence only; `Config` carries none of it today
-        "front.switch" | "front.add" | "front.remove" | "front.update" | "front.retract"
-        | "front.unretract" | "front.amend" | "front.review_resolve" | "front.define" | "front.layer"
+        "front.switch"
+        | "front.add"
+        | "front.remove"
+        | "front.update"
+        | "front.retract"
+        | "front.unretract"
+        | "front.amend"
+        | "front.review_resolve"
+        | "front.define"
+        | "front.layer"
         | "front.change" => Presence,
 
         // the resolver's configuration rows and the identity prefs
-        "member.create" | "member.set" | "member.archive" | "member.unarchive" | "member.delete"
-        | "member.restore" | "group.create" | "group.set" | "group.delete" | "group.restore"
-        | "group.add_member" | "group.remove_member" | "state.create" | "state.set" | "state.delete"
-        | "state.restore" | "reltype.set" | "reltype.delete" | "relationship.set"
-        | "relationship.delete" | "pref.set" | "system.set" => Config,
+        "member.create"
+        | "member.set"
+        | "member.archive"
+        | "member.unarchive"
+        | "member.delete"
+        | "member.restore"
+        | "group.create"
+        | "group.set"
+        | "group.delete"
+        | "group.restore"
+        | "group.add_member"
+        | "group.remove_member"
+        | "state.create"
+        | "state.set"
+        | "state.delete"
+        | "state.restore"
+        | "reltype.set"
+        | "reltype.delete"
+        | "relationship.set"
+        | "relationship.delete"
+        | "pref.set"
+        | "system.set" => Config,
 
         // stage 4 reads a channel row's own list and its thread parent channel
-        "channel.create" | "channel.set" | "channel.archive" | "channel.unarchive" | "channel.delete"
-        | "channel.restore" | "channel.set_permission" => Chats,
+        "channel.create"
+        | "channel.set"
+        | "channel.archive"
+        | "channel.unarchive"
+        | "channel.delete"
+        | "channel.restore"
+        | "channel.set_permission" => Chats,
         // a late parent message fills a waiting thread's parent channel
         "message.send" | "message.forward" => ChatsIfParent,
 
         // everything else, kind by kind
-        "account.set" | "field.define" | "field.set_def" | "field.delete_def" | "field.set_value"
-        | "space.create" | "space.set" | "space.delete" | "space.restore" | "space.join"
-        | "space.leave" | "space.set_role" | "space.set_roles" | "space.set_permission"
-        | "space.set_sharing" | "message.edit" | "message.delete" | "message.restore"
-        | "message.pin" | "message.unpin" | "handover.ack" | "checklist.set" | "reaction.add"
-        | "reaction.remove" | "read.mark" | "read.set" | "attachment.create" | "attachment.set"
-        | "post.create" | "post.edit" | "post.delete" | "post.restore" | "post.set_visibility"
-        | "post.react" | "post.unreact" | "post.attachment" | "draft.set" | "draft.delete"
-        | "highlight.add" | "highlight.remove" | "highlight.reorder" | "poll.vote"
-        | "message.poll_tally" | "post.poll_tally" | "message.poll_close" | "post.poll_close"
-        | "poll.nudge" | "list.set" | "list.delete" | "list.add" | "list.remove" | "feed.set"
-        | "feed.delete" | "bucket.set" | "bucket.delete" | "bucket.assign" | "bucket.unassign"
-        | "follow.request" | "follow.accept" | "follow.set_ceiling" | "follow.set_prefs"
-        | "follow.end" | "stage.save" | "stage.delete" | "emoji.create" | "emoji.set"
-        | "emoji.delete" | "emoji.restore" => Nothing,
+        "account.set"
+        | "field.define"
+        | "field.set_def"
+        | "field.delete_def"
+        | "field.set_value"
+        | "space.create"
+        | "space.set"
+        | "space.delete"
+        | "space.restore"
+        | "space.join"
+        | "space.leave"
+        | "space.set_role"
+        | "space.set_roles"
+        | "space.set_permission"
+        | "space.set_sharing"
+        | "message.edit"
+        | "message.delete"
+        | "message.restore"
+        | "message.pin"
+        | "message.unpin"
+        | "handover.ack"
+        | "checklist.set"
+        | "reaction.add"
+        | "reaction.remove"
+        | "read.mark"
+        | "read.set"
+        | "attachment.create"
+        | "attachment.set"
+        | "post.create"
+        | "post.edit"
+        | "post.delete"
+        | "post.restore"
+        | "post.set_visibility"
+        | "post.react"
+        | "post.unreact"
+        | "post.attachment"
+        | "draft.set"
+        | "draft.delete"
+        | "highlight.add"
+        | "highlight.remove"
+        | "highlight.reorder"
+        | "poll.vote"
+        | "message.poll_tally"
+        | "post.poll_tally"
+        | "message.poll_close"
+        | "post.poll_close"
+        | "poll.nudge"
+        | "list.set"
+        | "list.delete"
+        | "list.add"
+        | "list.remove"
+        | "feed.set"
+        | "feed.delete"
+        | "bucket.set"
+        | "bucket.delete"
+        | "bucket.assign"
+        | "bucket.unassign"
+        | "follow.request"
+        | "follow.accept"
+        | "follow.set_ceiling"
+        | "follow.set_prefs"
+        | "follow.end"
+        | "stage.save"
+        | "stage.delete"
+        | "emoji.create"
+        | "emoji.set"
+        | "emoji.delete"
+        | "emoji.restore" => Nothing,
 
         _ => return None,
     })
@@ -295,7 +719,11 @@ fn identity_pref(key: Option<&str>) -> bool {
 pub fn classify(o: &Op) -> Touch {
     match classified(&o.kind) {
         Some(Touch::Config) if o.kind == "pref.set" => {
-            if identity_pref(o.payload.get("key").and_then(Value::as_str)) { Touch::Config } else { Touch::Nothing }
+            if identity_pref(o.payload.get("key").and_then(Value::as_str)) {
+                Touch::Config
+            } else {
+                Touch::Nothing
+            }
         }
         Some(touch) => touch,
         // a kind this build does not know (`op::validate` refuses it anyway): nothing to bump
@@ -483,22 +911,7 @@ pub fn load(conn: &Connection, account: &str, at: i64) -> anyhow::Result<Loaded>
     }
 
     // ── chats ────────────────────────────────────────────────────────────────
-    let mut chats = BTreeMap::new();
-    {
-        let mut st = conn.prepare_cached(CHANNELS.as_str())?;
-        let mut rows = st.query(params![account])?;
-        while let Some(row) = rows.next()? {
-            let id: String = row.get(0)?;
-            let kind: Option<String> = row.get(1)?;
-            let space: Option<String> = row.get(2)?;
-            let listed = match row.get::<_, Option<String>>(3)? {
-                None => Ok(Vec::new()),
-                Some(raw) => listed(&raw),
-            };
-            let chat = chat(id.clone(), kind, space, listed, row.get(4)?, row.get(5)?, row.get(6)?);
-            chats.insert(id, chat);
-        }
-    }
+    let chats = read_chats(conn, CHANNELS.as_str(), params![account])?;
 
     let presence = presence(conn, account, at)?;
     Ok(Loaded {
@@ -506,6 +919,25 @@ pub fn load(conn: &Connection, account: &str, at: i64) -> anyhow::Result<Loaded>
         presence,
         chats,
     })
+}
+
+/// The [`CHANNELS`]-shaped rows a statement returns, as stage 4's `Chats`.
+fn read_chats(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> anyhow::Result<access::Chats> {
+    let mut chats = BTreeMap::new();
+    let mut st = conn.prepare_cached(sql)?;
+    let mut rows = st.query(args)?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let kind: Option<String> = row.get(1)?;
+        let space: Option<String> = row.get(2)?;
+        let listed = match row.get::<_, Option<String>>(3)? {
+            None => Ok(Vec::new()),
+            Some(raw) => listed(&raw),
+        };
+        let chat = chat(id.clone(), kind, space, listed, row.get(4)?, row.get(5)?, row.get(6)?);
+        chats.insert(id, chat);
+    }
+    Ok(chats)
 }
 
 /// `member_ids` exactly as §1.2 wants it: a list of ids, or `Malformed` for any other stored shape
@@ -558,8 +990,36 @@ fn chat(
 /// Stage 2's input: a configured account's current front system (refolded for a past time, as
 /// `fronts::purpose_members` does), or a legacy account's `front_interval` rows as `System::legacy`.
 fn presence(conn: &Connection, account: &str, at: i64) -> anyhow::Result<Current> {
-    if let Some(mut current) = crate::fronts::current(conn, account)? {
-        if front_ops_later(conn, account, at)? {
+    let current = crate::fronts::current(conn, account)?;
+    // `next_front != i64::MAX` is exactly "a front op is later than `at`": the system is refolded
+    presence_with_current(conn, account, at, current)
+}
+
+fn presence_with_current(
+    conn: &Connection,
+    account: &str,
+    at: i64,
+    current: Option<Current>,
+) -> anyhow::Result<Current> {
+    let next_front = if current.is_some() {
+        op_front_bounds(conn, account, at)?.1
+    } else {
+        legacy_front_bounds(conn, account, at)?.1
+    };
+    presence_at(conn, account, at, current, next_front)
+}
+
+/// [`presence`] with the front boundaries already read: the cache path reads them first, because a
+/// configured account with a front op after `at` bypasses the LRU entirely.
+fn presence_at(
+    conn: &Connection,
+    account: &str,
+    at: i64,
+    current: Option<Current>,
+    next_front: i64,
+) -> anyhow::Result<Current> {
+    if let Some(mut current) = current {
+        if next_front != i64::MAX {
             let ops: Vec<chorus_core::op::Op> =
                 crate::fronts::account_ops(conn, account)?.into_iter().filter(|o| o.time() <= at).collect();
             current = Index::from_ops(account, &ops).current;
@@ -588,15 +1048,6 @@ fn presence(conn: &Connection, account: &str, at: i64) -> anyhow::Result<Current
     Ok(Current { resolved: system.resolve(), system })
 }
 
-fn front_ops_later(conn: &Connection, account: &str, at: i64) -> anyhow::Result<bool> {
-    let later: Option<i64> = conn
-        .prepare_cached(FRONT_LATER)?
-        .query_row(params![format!("account:{account}"), at], |r| r.get(0))
-        .optional()?
-        .flatten();
-    Ok(later.is_some())
-}
-
 // ─── statements (each with its plan printed by the tests) ─────────────────────
 
 /// `member_account` covers `account_id`.
@@ -623,17 +1074,27 @@ const PREFS: &str = "SELECT key, value, hlc FROM pref WHERE account_id = ?1 AND 
 const EXCLUDED_CHANNELS: &str = "SELECT substr(key, 14) FROM pref WHERE account_id = ?1 AND device_id = ''
         AND key >= 'chat_exclude:' AND key < 'chat_exclude;'";
 
-/// A walked chain's space for [`chat_policy_after`]: its kind, and whether the loader would load
-/// its chats for `?1` (live, and in the account's `scope_access`, as [`CHANNELS`] reads them).
-/// Primary-key lookups on `space` and `scope_access`.
+/// A walked chain's space for [`chat_policy_after`]: its kind, whether the loader would load its
+/// chats for `?1` (live, and in the account's `scope_access`, as [`CHANNELS`] reads them), and the
+/// `Chats` revision the projector bumps. Primary-key lookups on `space` and `scope_access`, at no
+/// extra query: the revision rides along with the kind.
 const SPACE_FOR_POLICY: &str = "SELECT s.kind, s.deleted_at IS NULL
-        AND EXISTS (SELECT 1 FROM scope_access WHERE account_id = ?1 AND scope = 'space:' || s.id)
+        AND EXISTS (SELECT 1 FROM scope_access WHERE account_id = ?1 AND scope = 'space:' || s.id),
+        s.chats_seq, s.chats_op_id
         FROM space s WHERE s.id = ?2";
 
 /// The account's own spaces come from `scope_access` (primary key `(account_id, scope)`); each
 /// thread's parent channel is one primary-key hop, resolved in the ancestry module (D-443). The
 /// statement is built once (it names the message-channel choke point) and cached.
 static CHANNELS: std::sync::LazyLock<String> = std::sync::LazyLock::new(crate::ancestry::account_chats);
+
+/// [`CHANNELS`] for one space (`?2`): stage 4's `Chats` for the space the answered chain is in.
+static CHATS_IN_SPACE: std::sync::LazyLock<String> = std::sync::LazyLock::new(crate::ancestry::account_chats_in_space);
+
+/// The account's invalidation counters (`identity_cache`'s primary key); a missing row is
+/// `(0, '', 0, '')` (ACCESS.md §4.3).
+const IDENTITY_ROW: &str = "SELECT config_seq, config_op_id, presence_seq, presence_op_id
+        FROM identity_cache WHERE account_id = ?1";
 
 /// Whether a DM hop's stored list (`?2`, the JSON text when it is an array of strings) names any of
 /// `?1`'s members. Every `member` row counts, archived and deleted included, exactly as
@@ -646,12 +1107,24 @@ const MEMBER_NAMED: &str = "SELECT EXISTS(SELECT 1 FROM member m JOIN json_each(
 const LEGACY_FRONT: &str = "SELECT subject_type, subject_id, level, is_primary FROM front_interval
         WHERE account_id = ?1 AND start_at <= ?2 AND (end_at IS NULL OR end_at > ?2) ORDER BY position";
 
-/// `op_scope_seq` covers `(scope, seq)`; this asks whether any front op is later than `at`.
-const FRONT_LATER: &str = "SELECT max(coalesce(occurred_at, device_at)) FROM op
-        WHERE scope = ?1 AND status = 'applied'
+/// A legacy account's front boundaries (§1.7): the latest interval edge at or before `at` and the
+/// earliest one after it. `fi_account_end` / `fi_account_time` cover these rows.
+const LEGACY_FRONT_BOUNDS: &str = "SELECT max(CASE WHEN start_at <= ?2 THEN start_at END),
+        max(CASE WHEN end_at IS NOT NULL AND end_at <= ?2 THEN end_at END),
+        min(CASE WHEN start_at > ?2 THEN start_at END),
+        min(CASE WHEN end_at IS NOT NULL AND end_at > ?2 THEN end_at END)
+        FROM front_interval WHERE account_id = ?1";
+
+/// A configured account's front boundaries (§1.7), in ONE pass over its front ops: the latest front
+/// op at or before `?2`, and the earliest one after it. `op_scope_seq` covers `(scope, seq)`. Every
+/// front kind is here — `'front.unretract'` was missing from the old "is anything later" probe, so
+/// an unretract after `at` left the system unrefolded.
+const FRONT_BOUNDS: &str = "SELECT max(CASE WHEN coalesce(occurred_at, device_at) <= ?2
+                                          THEN coalesce(occurred_at, device_at) END),
+        min(CASE WHEN coalesce(occurred_at, device_at) > ?2 THEN coalesce(occurred_at, device_at) END)
+        FROM op WHERE scope = ?1 AND status = 'applied'
           AND kind IN ('front.define','front.layer','front.change','front.switch','front.add',
-                       'front.remove','front.update','front.retract','front.amend')
-          AND coalesce(occurred_at, device_at) > ?2";
+                       'front.remove','front.update','front.retract','front.unretract','front.amend')";
 
 /// The accounts in the identity cache's own rows are bumped by their own ops only, in the op's
 /// transaction (`after_project`): `config_seq` is the last op that changed a `Config` input, and
@@ -684,10 +1157,13 @@ pub fn statements() -> Vec<(&'static str, String)> {
         ("prefs", PREFS.to_string()),
         ("excluded channels", EXCLUDED_CHANNELS.to_string()),
         ("space for policy", SPACE_FOR_POLICY.to_string()),
+        ("identity row", IDENTITY_ROW.to_string()),
         ("named members", MEMBER_NAMED.to_string()),
         ("channels", CHANNELS.clone()),
+        ("chats in space", CHATS_IN_SPACE.clone()),
         ("legacy front", LEGACY_FRONT.to_string()),
-        ("front later", FRONT_LATER.to_string()),
+        ("legacy front bounds", LEGACY_FRONT_BOUNDS.to_string()),
+        ("front bounds", FRONT_BOUNDS.to_string()),
         ("bump config", BUMP_CONFIG.to_string()),
         ("bump presence", BUMP_PRESENCE.to_string()),
         ("bump chats by channel", BUMP_CHATS_BY_CHANNEL.to_string()),
@@ -759,10 +1235,8 @@ mod tests {
     }
 
     fn chats(conn: &Connection) -> (i64, String) {
-        conn.query_row("SELECT chats_seq, chats_op_id FROM space WHERE id = 's'", [], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
-        .unwrap()
+        conn.query_row("SELECT chats_seq, chats_op_id FROM space WHERE id = 's'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
     }
 
     fn cache(conn: &Connection) -> (i64, String, i64, String) {

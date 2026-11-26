@@ -82,7 +82,8 @@ const PARENT_TOKENS: [&str; 4] = ["parent_message_id", "parent_channel", "parent
 
 /// The public functions and statements of `ancestry.rs` that read ONE hop of a thread chain (a
 /// parent link, or what sits one hop up). Calling one in a loop elsewhere walks the chain again.
-const ONE_HOP_READERS: [&str; 4] = ["thread_parent_meta", "thread_parent_id", "channel_structure", "account_chats"];
+const ONE_HOP_READERS: [&str; 5] =
+    ["thread_parent_meta", "thread_parent_id", "channel_structure", "account_chats", "account_chats_in_space"];
 
 /// The rest of `ancestry.rs`'s public items: whole-chain answers (a walk, or a bounded SQL walk)
 /// and plain values. Every public item there is in exactly one of the two lists

@@ -1,0 +1,423 @@
+//! ACCESS-0 (D-448) invalidation proof: `identity_cache_equals_cold_resolve_after_every_op`.
+//!
+//! `docs/ACCESS.md` §4.3 and §6.6 R3-1: the identity cache may answer only with the answer a cold
+//! load and resolve give, after every op kind that can change one, after a rebuild and a purge, and
+//! across a `SAVEPOINT` that rolls back. The comparison is `identity_load::chat_policy` (shortcut,
+//! then cache) against `identity_load::resolved` (always cold) for every account and every channel
+//! of a small world that holds what each classification arm needs: a configured account with named
+//! fronts and a legacy one, a shared space with a thread, an internal space, a DM with a kept chat,
+//! a guest, an exclusion, `chat.hide_private`, `identity.*`, `state.*`, `member_subsystem:`,
+//! joins/leaves, `channel.*` and a late parent message.
+//!
+//! Timed bounds (`at1 < front op < at2`) are asked in both orders for both kinds of account, and the
+//! cache's own counters say which path answered: a config op must miss, a front op must re-resolve
+//! from the cached config alone, and a historical question must bypass the LRU without filling it.
+
+mod common;
+
+use chorus_core::hlc::Hlc;
+use chorus_core::id::new_id;
+use chorus_core::op::Op;
+use chorus_core::time::{ClockSample, TimeSource};
+use chorus_core::{identity::access, op};
+use chorus_server::identity_load::{self, CacheStats};
+use chorus_server::{config, db, ingest, project, purge};
+use common::identity::{World, dm, internal};
+use serde_json::json;
+
+/// A time after every front op this test writes, so a question at it is the live one (`World`'s own
+/// clock is `NOW + n * 1000`, far below this; the timed-bounds cases sit below it too).
+const LIVE: i64 = common::identity::NOW + 1_950_000_000;
+
+fn session(account: &str) -> ingest::Session {
+    ingest::Session {
+        account_id: account.into(),
+        device_id: "phone".into(),
+        sample: ClockSample { server_time: common::identity::NOW, mono: None, boot_id: None, offset_ms: 0 },
+    }
+}
+
+/// An op built by hand, for the ids and times the test chooses.
+fn op_of(kind: &str, scope: &str, entity: &str, payload: serde_json::Value, at: i64) -> Op {
+    Op {
+        id: new_id(at as u64, [0x51; 10]),
+        kind: kind.into(),
+        v: 1,
+        scope: scope.into(),
+        entity_id: Some(entity.into()),
+        hlc: Hlc::new(at as u64, 0, 1),
+        device_at: at,
+        tz_offset_min: 0,
+        mono: None,
+        boot_id: None,
+        time_source: TimeSource::Auto,
+        seen_seq: 0,
+        member_id: None,
+        payload,
+        seq: None,
+        account_id: None,
+        device_id: None,
+        occurred_at: None,
+        received_at: None,
+    }
+}
+
+/// Every channel id in the world.
+fn channels(w: &World) -> Vec<String> {
+    let mut st = w.c.prepare("SELECT id FROM channel ORDER BY id").unwrap();
+    st.query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+}
+
+/// What one `chat_policy` answer paid.
+#[derive(Clone, Copy, Debug, Default)]
+struct Paid {
+    loads: u64,
+    stats: CacheStats,
+}
+
+impl Paid {
+    /// How many times the identity cache ran: one is the only sensible number for an answer that
+    /// was not a shortcut.
+    fn cache(&self) -> u64 {
+        self.stats.hits + self.stats.misses + self.stats.warm_front_hits + self.stats.bypasses
+    }
+}
+
+/// One answer through the cache beside the cold resolve's, at `at`.
+fn answer_at(w: &World, account: &str, channel: &str, at: i64, stage: &str) -> (access::ChatPolicy, Paid) {
+    let loads = identity_load::loads_on_this_thread();
+    identity_load::reset_cache_stats();
+    let fast = identity_load::chat_policy(&w.c, account, at, channel).unwrap();
+    let paid = Paid { loads: identity_load::loads_on_this_thread() - loads, stats: identity_load::cache_stats() };
+    let full = identity_load::resolved(&w.c, account, at, channel).unwrap();
+    assert_eq!(fast, full, "{stage}: {account} in {channel} at {at}");
+    (fast, paid)
+}
+
+/// Every account's answer in every channel at [`LIVE`], through the cache and cold.
+fn compare(w: &World, accounts: &[&str], stage: &str) {
+    for a in accounts {
+        for ch in &channels(w) {
+            answer_at(w, a, ch, LIVE, stage);
+        }
+    }
+}
+
+/// One accepted op pushed as `who`, so a refused step fails loudly.
+fn push(w: &mut World, who: &str, o: Op, at: i64) {
+    let kind = o.kind.clone();
+    let (r, new) = ingest::accept(&w.c, &session(who), o, at, false).unwrap();
+    assert!(r.error.is_none(), "{kind}: {:?}", r.error);
+    assert!(new.is_some());
+}
+
+/// A `message.send` with a chosen entity id (so a thread can wait for it), through ingest; returns
+/// the accepted op.
+fn send_message(w: &mut World, who: &str, space: &str, channel: &str, member: &str, id: &str, at: i64) -> Op {
+    let o = op_of(
+        "message.send",
+        &format!("space:{space}"),
+        id,
+        json!({"channel_id": channel, "authors": [member], "text": "late parent", "entities": []}),
+        at,
+    );
+    let (r, new) = ingest::accept(&w.c, &session(who), o, at, false).unwrap();
+    assert!(r.error.is_none(), "message.send: {:?}", r.error);
+    new.expect("accepted").op
+}
+
+/// A hand-written table edit stands in for an op the projector would have bumped a revision for
+/// (ACCESS-0): only ops bump, so a test that plants rows must bump them itself.
+fn plant_chats(w: &World) {
+    w.c.execute("UPDATE space SET chats_seq = chats_seq + 1, chats_op_id = chats_op_id || 'x'", []).unwrap();
+}
+
+#[test]
+fn identity_cache_equals_cold_resolve_after_every_op() {
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let bob = w.account("person", "bob");
+    let carol = w.account("person", "carol");
+    let am = w.member(&alice, "A");
+    let am2 = w.member(&alice, "A2");
+    let bm = w.member(&bob, "B");
+    let bm2 = w.member(&bob, "B2");
+    let _cm = w.member(&carol, "C");
+    let acct = format!("account:{alice}");
+    let accounts = [alice.as_str(), bob.as_str(), carol.as_str()];
+
+    // a configured account: named fronts and layers, so stages 2–3 have work to cache
+    for (i, layer) in ["front", "cocon", "quiet"].iter().enumerate() {
+        w.layer(&alice, layer, &layer.to_uppercase(), 10 + i as i32);
+    }
+    w.define(
+        &alice,
+        &alice.clone(),
+        json!({
+            "name": "Body",
+            "authorship_layers": ["front"],
+            "purpose_layers": {"access": ["front", "cocon"], "chat_alerts": ["front"], "mentions": ["front"], "reading": ["front", "quiet"]}
+        }),
+    );
+    w.named_switch(&alice, &alice.clone(), json!([World::named_entry_primary("front", &am)]));
+    // a legacy account: the unconfigured `front`/`cocon` levels
+    w.legacy_switch(&bob, json!([World::entry_primary("front", &bm)]));
+
+    // a shared space with a thread, a DM with a general and a kept chat, an internal space
+    let shared = w.space(&alice, "shared", "Shared");
+    let shared_scope = format!("space:{shared}");
+    w.join(&alice, &shared, &bob);
+    let root = w.channel(&alice, &shared, "text", "root", json!({}));
+    let side = w.channel(&alice, &shared, "text", "side", json!({}));
+    let first = w.say(&alice, &shared, &root, &[am.as_str()], "first");
+    let _thread = w.channel(&alice, &shared, "thread", "t", json!({"parent_message_id": first}));
+    let (dm_space, general) = dm(&mut w, &alice, &bob);
+    let dm_scope = format!("space:{dm_space}");
+    let kept = w.private_channel(&alice, &dm_space, "kept", &[am.as_str()]);
+    let home = internal(&mut w, &alice);
+    let _own = w.private_channel(&alice, &home, "own", &[am.as_str()]);
+    // carol is a guest: no membership, `view` on the root alone
+    w.op(
+        &alice,
+        "channel.set_permission",
+        &shared_scope,
+        &root,
+        json!({"target_type": "account", "target_id": carol, "allow": ["view"], "deny": []}),
+    );
+
+    // the cold answers, and every (account, channel) pair warmed
+    compare(&w, &accounts, "as built");
+
+    // a warm answer is an exact hit and loads nothing
+    let (_, paid) = answer_at(&w, &alice, &kept, LIVE, "warm");
+    assert_eq!(paid.loads, 0, "a warm answer loads nothing");
+    assert_eq!((paid.stats.hits, paid.cache()), (1, 1), "and it is an exact hit: {paid:?}");
+
+    // ── config ops: a cold resolve each, and the answers still agree ────────
+    w.op(&alice, "member.set", &acct, &am2, json!({"name": "A2 renamed"}));
+    compare(&w, &accounts, "member.set");
+    w.archive(&alice, &am2);
+    compare(&w, &accounts, "member.archive");
+    w.delete(&alice, &am2);
+    compare(&w, &accounts, "member.delete");
+    w.op(&alice, "member.restore", &acct, &am2, json!({}));
+    compare(&w, &accounts, "member.restore");
+
+    let group = w.group(&alice, "Parts", "subsystem");
+    w.group_member(&alice, &group, &am2);
+    compare(&w, &accounts, "group.create and group.add_member");
+    w.subsystem(&alice, &am, &group);
+    compare(&w, &accounts, "member_subsystem: pref");
+
+    let state = w.id();
+    w.op(&alice, "state.create", &acct, &state, json!({"name": "Sleepy"}));
+    compare(&w, &accounts, "state.create");
+    w.op(&alice, "state.set", &acct, &state, json!({"name": "Very sleepy"}));
+    compare(&w, &accounts, "state.set");
+    w.op(&alice, "state.delete", &acct, &state, json!({}));
+    compare(&w, &accounts, "state.delete");
+    w.op(&alice, "state.restore", &acct, &state, json!({}));
+    compare(&w, &accounts, "state.restore");
+
+    w.pref(&bob, &format!("chat_exclude:{root}"), json!([bm]));
+    compare(&w, &accounts, "chat_exclude: on the chain");
+    w.pref(&bob, &format!("chat_exclude:{root}"), json!(null));
+    compare(&w, &accounts, "chat_exclude: cleared");
+    w.pref(&alice, "chat.hide_private", json!(false));
+    compare(&w, &accounts, "chat.hide_private off");
+    w.pref(&alice, "chat.hide_private", json!(true));
+    compare(&w, &accounts, "chat.hide_private on");
+    w.pref(&alice, "identity.fronting_layers", json!(["front", "cocon", "quiet"]));
+    compare(&w, &accounts, "identity.fronting_layers");
+    w.pref(&alice, "identity.limit", json!(4));
+    compare(&w, &accounts, "identity.limit");
+    // prefs that are not `Config` inputs touch nothing; the answers must still agree
+    w.pref(&alice, &format!("chat_hidden:{root}"), json!(1));
+    compare(&w, &accounts, "chat_hidden: (not a Config input)");
+    w.pref(&alice, &format!("notify_member:{am}"), json!({"dms": "always"}));
+    compare(&w, &accounts, "notify_member: (not a Config input)");
+
+    // ── front ops: presence only, and the cached config answers ─────────────
+    w.named_switch(
+        &alice,
+        &alice.clone(),
+        json!([World::named_entry_primary("front", &am), World::named_entry("cocon", &am2)]),
+    );
+    // before anything warms the new presence key: the front change reuses the cached config
+    let (_, paid) = answer_at(&w, &alice, &kept, LIVE, "warm presence");
+    assert_eq!(paid.loads, 0, "a front change re-resolves from the cached config");
+    assert_eq!(paid.stats.warm_front_hits, 1, "{paid:?}");
+    compare(&w, &accounts, "front.change (named switch)");
+    compare(&w, &accounts, "front.switch (legacy)");
+    // `front.retract` and `front.unretract` are front ops too (the old probe missed the unretract)
+    let switched = w.named_switch(&alice, &alice.clone(), json!([World::named_entry_primary("front", &am2)]));
+    let target = w.id();
+    let at = common::identity::NOW + 60_000_000;
+    push(&mut w, &alice, op_of("front.retract", &acct, &target, json!({"target_op_id": switched.id}), at), at);
+    compare(&w, &accounts, "front.retract");
+    let flag = w.id();
+    let at = common::identity::NOW + 61_000_000;
+    push(&mut w, &alice, op_of("front.unretract", &acct, &flag, json!({"target_op_id": switched.id}), at), at);
+    compare(&w, &accounts, "front.unretract");
+
+    // ── channel ops: stage 4's lists ────────────────────────────────────────
+    w.op(&alice, "channel.set", &shared_scope, &root, json!({"name": "Root renamed"}));
+    compare(&w, &accounts, "channel.set");
+    w.op(&alice, "channel.archive", &shared_scope, &side, json!({}));
+    compare(&w, &accounts, "channel.archive");
+    w.op(&alice, "channel.unarchive", &shared_scope, &side, json!({}));
+    compare(&w, &accounts, "channel.unarchive");
+    let new_channel = w.id();
+    w.op(
+        &alice,
+        "channel.create",
+        &shared_scope,
+        &new_channel,
+        json!({"space_id": shared, "kind": "text", "name": "new"}),
+    );
+    compare(&w, &accounts, "channel.create");
+    w.op(
+        &alice,
+        "channel.set_permission",
+        &shared_scope,
+        &side,
+        json!({"target_type": "account", "target_id": carol, "allow": ["view"], "deny": []}),
+    );
+    compare(&w, &accounts, "channel.set_permission");
+
+    // a guest who joins and leaves the space
+    w.join(&alice, &shared, &carol);
+    compare(&w, &accounts, "space.join");
+    w.op(&carol, "space.leave", &shared_scope, &shared, json!({"account_id": carol}));
+    compare(&w, &accounts, "space.leave");
+
+    // a DM member list edit moves the chat into the D-098 branch and out again
+    w.op(&alice, "channel.set", &dm_scope, &kept, json!({"member_ids": [am, am2]}));
+    compare(&w, &accounts, "channel.set member_ids");
+    w.op(&alice, "channel.set", &dm_scope, &kept, json!({"member_ids": [am]}));
+    compare(&w, &accounts, "channel.set member_ids back");
+
+    // ── a late parent message fills a waiting thread ────────────────────────
+    let late_parent = w.id();
+    let late_thread = w.id();
+    w.c.execute(
+        "INSERT INTO channel(id, space_id, kind, name, parent_message_id, created_at)
+         VALUES (?1, ?2, 'thread', 'late', ?3, 0)",
+        rusqlite::params![late_thread, shared, late_parent],
+    )
+    .unwrap();
+    plant_chats(&w);
+    let (waiting, _) = answer_at(&w, &alice, &late_thread, LIVE, "a thread waiting for its parent");
+    compare(&w, &accounts, "a thread waiting for its parent");
+    let at = common::identity::NOW + 62_000_000;
+    send_message(&mut w, &alice, &shared, &root, &am, &late_parent, at);
+    compare(&w, &accounts, "the late parent arrives");
+    let (filled, _) = answer_at(&w, &alice, &late_thread, LIVE, "the filled thread");
+    assert_ne!(waiting, filled, "the late parent must change the thread's answer, not a stale chats cache");
+
+    // ── a dry run whose SAVEPOINT rolls back ────────────────────────────────
+    w.c.execute_batch("SAVEPOINT dry_run").unwrap();
+    {
+        let at = common::identity::NOW + 63_000_000;
+        push(&mut w, &alice, op_of("member.set", &acct, &am2, json!({"name": "Dry run"}), at), at);
+        // fill the cache from inside the savepoint: its key carries the dry run's own (seq, op_id)
+        let (_, paid) = answer_at(&w, &alice, &kept, LIVE, "inside the dry run");
+        assert_eq!(paid.stats.misses, 1, "{paid:?}");
+    }
+    w.c.execute_batch("ROLLBACK TO dry_run; RELEASE dry_run").unwrap();
+    compare(&w, &accounts, "a rolled-back dry run");
+    // the next real op bumps with its own (seq, op_id) and misses: no dry-run entry answers it
+    w.op(&alice, "member.set", &acct, &am2, json!({"name": "Real"}));
+    let (_, paid) = answer_at(&w, &alice, &kept, LIVE, "after the rollback");
+    assert_eq!(paid.stats.misses, 1, "the next real op misses: {paid:?}");
+    compare(&w, &accounts, "after the rollback");
+
+    // ── NoCacheFillGuard: a synthetic dry run adds nothing ──────────────────
+    w.op(&alice, "member.set", &acct, &am2, json!({"name": "Guarded"}));
+    {
+        let _guard = identity_load::NoCacheFillGuard::new();
+        let (_, first) = answer_at(&w, &alice, &kept, LIVE, "under the guard");
+        let (_, second) = answer_at(&w, &alice, &kept, LIVE, "under the guard again");
+        assert_eq!((first.stats.misses, second.stats.misses), (1, 1), "the guard filled the cache: {second:?}");
+    }
+    let (_, third) = answer_at(&w, &alice, &kept, LIVE, "the guard dropped");
+    assert_eq!(third.stats.misses, 1, "nothing was cached while the guard was up: {third:?}");
+    compare(&w, &accounts, "the guard dropped");
+
+    // ── timed bounds: `at1 < front op < at2`, both query orders ─────────────
+    // bob's own exclusion on his DM's general chat keeps 4c off, so his answers take the cache path
+    w.pref(&bob, &format!("chat_exclude:{general}"), json!([bm]));
+    let tick = 400_000;
+    let t_configured = common::identity::NOW + 1_900_000_000;
+    let t_legacy = t_configured + tick;
+    w.named_switch_at(&alice, &alice.clone(), json!([World::named_entry_primary("front", &am)]), t_configured);
+    w.legacy_switch_at(&bob, json!([World::entry_primary("front", &bm2)]), t_legacy);
+    for (who, channel, t) in [(&alice, &kept, t_configured), (&bob, &general, t_legacy)] {
+        // future first, then past, then future again
+        let (f_answer, future) = answer_at(&w, who, channel, t + tick / 2, "at2");
+        assert_eq!(future.stats.bypasses, 0, "a live question is cached: {future:?}");
+        let (p_answer, past) = answer_at(&w, who, channel, t - tick / 2, "at1");
+        assert_eq!(
+            (past.stats.bypasses, past.cache()),
+            (1, 1),
+            "a historical question bypasses ({who} in {channel} at {}): {future:?} / {p_answer:?} / {past:?} / live was {f_answer:?}",
+            t - tick / 2
+        );
+        let (_, past_again) = answer_at(&w, who, channel, t - tick / 2, "at1 again");
+        assert_eq!(past_again.stats.bypasses, 1, "and is answered cold again: {past_again:?}");
+        // the other order: the past before any future answer
+        let (_, past_first) = answer_at(&w, who, channel, t - tick / 4, "at1 first");
+        assert_eq!(past_first.stats.bypasses, 1, "{past_first:?}");
+        let (_, future_again) = answer_at(&w, who, channel, t + tick / 4, "at2 after");
+        assert_eq!(future_again.cache(), 1, "{future_again:?}");
+    }
+    compare(&w, &accounts, "after the timed bounds");
+
+    // ── hits inside ingest::accept ──────────────────────────────────────────
+    compare(&w, &accounts, "warm for the fan-out");
+    let at = common::identity::NOW + 64_000_000;
+    let loads = identity_load::loads_on_this_thread();
+    identity_load::reset_cache_stats();
+    let id = w.id();
+    send_message(&mut w, &alice, &dm_space, &kept, &am, &id, at);
+    assert_eq!(identity_load::loads_on_this_thread() - loads, 0, "an accepted op loaded identity data");
+    assert!(
+        identity_load::cache_stats().hits >= 1,
+        "the write path's policy must come from the cache inside accept: {:?}",
+        identity_load::cache_stats()
+    );
+    compare(&w, &accounts, "after an accepted message");
+
+    // ── a rebuild starts the cache over ─────────────────────────────────────
+    let before = db::generation(&w.c).unwrap();
+    project::rebuild(&mut w.c).unwrap();
+    assert_ne!(before, db::generation(&w.c).unwrap(), "a rebuild rotates the generation token");
+    // the first question after it knows nothing: every entry is keyed on the old token
+    let (_, paid) = answer_at(&w, &alice, &kept, LIVE, "after a rebuild");
+    assert_eq!(paid.stats.misses, 1, "every entry is unreachable after a rebuild: {paid:?}");
+    compare(&w, &accounts, "after a rebuild");
+
+    // ── a purge rebuilds within its transaction, and rotates too ────────────
+    let dir = common::http_test_dir("identity-cache-purge");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut cfg = config::Config::default();
+    cfg.server.data_dir = dir.clone();
+    let before = db::generation(&w.c).unwrap();
+    if let Err(error) = purge::run(&cfg, &mut w.c, &purge::Target::Message(first.clone()), "ACCESS-0 test") {
+        panic!("purge: {error:#}");
+    }
+    assert_ne!(before, db::generation(&w.c).unwrap(), "a purge rotates the generation token");
+    compare(&w, &accounts, "after a purge");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// D-448: two databases never share a generation token, so two in-memory worlds (and a rolled-back
+/// test) can never answer from each other's entries. The token is random, not a counter.
+#[test]
+fn a_second_world_starts_from_a_different_generation() {
+    let a = World::new();
+    let b = World::new();
+    assert_ne!(db::generation(&a.c).unwrap(), db::generation(&b.c).unwrap());
+    assert_eq!(db::generation(&a.c).unwrap().len(), 32);
+    let _ = op::CATALOGUE.len();
+}

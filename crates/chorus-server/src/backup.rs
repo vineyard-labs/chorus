@@ -239,8 +239,10 @@ fn verify_rebuild(database: &Path) -> anyhow::Result<()> {
                 // ACCESS-0: invalidation counters, not an answer: a rebuild starts them at their
                 // defaults (0/''), so only the authoritative columns are compared.
                 "identity_cache" => continue,
-                "space" => "id, kind, owner_account_id, name, icon, color, description, settings, roles,
-                            created_at, deleted_at, clocks, roles_hlc, roles_op",
+                "space" => {
+                    "id, kind, owner_account_id, name, icon, color, description, settings, roles,
+                            created_at, deleted_at, clocks, roles_hlc, roles_op"
+                }
                 "front_review" => "id, account_id, switch_a, switch_b, resolution, resolved_at",
                 "read_state" => "channel_id, account_id, reader_member_id, last_read_message_id, last_read_message_at",
                 _ => "*",

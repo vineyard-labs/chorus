@@ -224,7 +224,18 @@ fn snapshot(conn: &Connection) -> Vec<(String, Vec<String>)> {
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    let skip = ["op", "server_meta", "account", "scope_access", "schema_migrations", "device", "session"];
+    let skip = [
+        "op",
+        "server_meta",
+        "account",
+        "scope_access",
+        "schema_migrations",
+        "device",
+        "session",
+        // ACCESS-0 (D-448): derived invalidation counters, and the projector bumps them in the op's
+        // own transaction; a rebuild starts them at their defaults.
+        "identity_cache",
+    ];
     tables
         .into_iter()
         .filter(|t| !skip.contains(&t.as_str()))
