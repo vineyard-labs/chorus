@@ -2131,3 +2131,77 @@ fn non_owner_cannot_delete_or_restore_unseen_or_purged_message() {
         }
     }
 }
+
+/// Differential leak fix: `read.mark` / `read.set` must reject purged message targets (even for
+/// the owner), hidden-channel `message_id`s paired with an open `channel_id`, and foreign-space
+/// `message_id`s.
+#[test]
+fn read_mark_rejects_purged_hidden_and_foreign_message_targets() {
+    use chorus_server::{config, purge};
+
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let bob = w.account("person", "bob");
+    let kai = w.member(&alice, "Kai");
+
+    let space_a = w.space(&alice, "shared", "SpaceA");
+    let scope_a = format!("space:{space_a}");
+    w.join(&alice, &space_a, &bob);
+    let open_a = w.channel(&alice, &space_a, "text", "open", json!({}));
+    let secret_a = w.channel(&alice, &space_a, "text", "secret", json!({}));
+    w.op(
+        &alice,
+        "channel.set_permission",
+        &scope_a,
+        &secret_a,
+        json!({"target_type": "account", "target_id": bob, "allow": [], "deny": ["view"]}),
+    );
+
+    let space_b = w.space(&alice, "shared", "SpaceB");
+    let chan_b = w.channel(&alice, &space_b, "text", "chanb", json!({}));
+
+    let secret_msg = w.say(&alice, &space_a, &secret_a, &[&kai], "secret");
+    let foreign_msg = w.say(&alice, &space_b, &chan_b, &[&kai], "foreign");
+    let doomed_msg = w.say(&alice, &space_a, &open_a, &[&kai], "purged");
+
+    let mut cfg = config::Config::default();
+    let dir = std::env::temp_dir().join(format!("chorus-read-purge-{}", w.id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    cfg.server.data_dir = dir.clone();
+    purge::run(&cfg, &mut w.c, &purge::Target::Message(doomed_msg.clone()), &alice).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    for (who, label, payload, expected_msg) in [
+        (
+            &bob,
+            "hidden channel message_id with open channel_id",
+            json!({"channel_id": open_a, "message_id": secret_msg, "reader_member_id": ""}),
+            "you don't have the view permission in this channel",
+        ),
+        (
+            &bob,
+            "foreign space message_id with open channel_id",
+            json!({"channel_id": open_a, "message_id": foreign_msg, "reader_member_id": ""}),
+            "that channel is in another space",
+        ),
+        (
+            &bob,
+            "purged message_id by non-author",
+            json!({"channel_id": open_a, "message_id": doomed_msg, "reader_member_id": ""}),
+            "you don't have the view permission in this channel",
+        ),
+        (
+            &alice,
+            "purged message_id by author/owner",
+            json!({"channel_id": open_a, "message_id": doomed_msg, "reader_member_id": ""}),
+            "that message was erased",
+        ),
+    ] {
+        let t = w.at();
+        let op = make_op(w.id(), "read.mark", &scope_a, Some(&doomed_msg), t, 46, payload);
+        let (ack, accepted) = ingest::accept(&w.c, &session(who, t), op, t, false).unwrap();
+        assert!(accepted.is_none(), "{label} must be rejected: {ack:?}");
+        assert_eq!(ack.error.as_ref().map(|e| e.code.as_str()), Some("forbidden"), "{label}: {ack:?}");
+        assert_eq!(ack.error.as_ref().map(|e| e.message.as_str()), Some(expected_msg), "{label}: {ack:?}");
+    }
+}

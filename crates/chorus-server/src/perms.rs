@@ -236,6 +236,16 @@ fn message_channel(conn: &Connection, message: &str) -> rusqlite::Result<Option<
         .optional()
 }
 
+fn erased_message_creator(conn: &Connection, entity_id: &str) -> rusqlite::Result<Option<Option<String>>> {
+    conn.prepare_cached(
+        "SELECT account_id FROM op WHERE entity_id = ?1
+           AND kind IN ('message.send', 'message.forward', 'post.create')
+         LIMIT 1",
+    )?
+    .query_row([entity_id], |r| r.get(0))
+    .optional()
+}
+
 /// Whether the op log has ever recorded an op for `entity_id` (including purged tombstones
 /// rewritten to `{"purged":true}` by `purge::run`), so a missing projection row is known erased
 /// rather than late-arriving (Opus 3 / Hydrogen 4).
@@ -245,11 +255,13 @@ fn message_channel(conn: &Connection, message: &str) -> rusqlite::Result<Option<
 /// help. Any other op on the id (an early `message.pin` or `message.delete` that reached the server
 /// before a held send) does not count: the target may still arrive. `polls` asks it too.
 pub(crate) fn target_erased(conn: &Connection, entity_id: &str) -> rusqlite::Result<bool> {
-    conn.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM op WHERE entity_id = ?1
-           AND kind IN ('message.send', 'message.forward', 'post.create'))",
-    )?
-    .query_row([entity_id], |r| r.get(0))
+    Ok(erased_message_creator(conn, entity_id)?.is_some())
+}
+
+fn channel_lacks_view(conn: &Connection, author: &str, space: &str, channel: &str) -> rusqlite::Result<bool> {
+    let has_root: bool =
+        conn.prepare_cached(&format!("SELECT {} IS NOT NULL", root_sql("?1")))?.query_row([channel], |r| r.get(0))?;
+    if has_root { Ok(!can(conn, author, channel, "view")?) } else { Ok(role(conn, author, space)?.is_none()) }
 }
 
 fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
@@ -315,21 +327,12 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     if owner != author
         && let Some(channel) = chat_target(conn, o)?
     {
-        let has_root: bool = conn
-            .prepare_cached(&format!("SELECT {} IS NOT NULL", root_sql("?1")))?
-            .query_row([&channel], |r| r.get(0))?;
         let perm_label = match o.kind.as_str() {
             "message.send" | "message.forward" => "send",
             "reaction.add" | "reaction.remove" => "react",
             _ => "view",
         };
-        if has_root {
-            if !can(conn, author, &channel, "view")? {
-                return Ok(Some(WriteDenial::forbidden(format!(
-                    "you don't have the {perm_label} permission in this channel"
-                ))));
-            }
-        } else if role(conn, author, space)?.is_none() {
+        if channel_lacks_view(conn, author, space, &channel)? {
             return Ok(Some(WriteDenial::forbidden(format!(
                 "you don't have the {perm_label} permission in this channel"
             ))));
@@ -375,6 +378,34 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
                 } else {
                     WriteDenial::forbidden("no such message")
                 }));
+            }
+        }
+    }
+    // `read.*` requires `view` on both `payload.channel_id` and `message_id`'s stored channel, and
+    // must fail on purged message targets even for the space owner.
+    if o.kind.starts_with("read.") {
+        if owner != author
+            && let Some(cid) = str_of(&o.payload, "channel_id")
+            && !can(conn, author, cid, "view")?
+        {
+            return Ok(Some(WriteDenial::forbidden("you don't have the view permission in this channel")));
+        }
+        if let Some(id) = message_target(o) {
+            match message_channel(conn, id)? {
+                Some((msg_ch, _)) if owner != author && !can(conn, author, &msg_ch, "view")? => {
+                    return Ok(Some(WriteDenial::forbidden("you don't have the view permission in this channel")));
+                }
+                Some(_) => {}
+                None => {
+                    if let Some(orig) = erased_message_creator(conn, id)? {
+                        let text = if orig.as_deref() == Some(author) {
+                            "that message was erased"
+                        } else {
+                            "you don't have the view permission in this channel"
+                        };
+                        return Ok(Some(WriteDenial::forbidden(text)));
+                    }
+                }
             }
         }
     }
@@ -803,6 +834,21 @@ pub(crate) fn pre_related_channel_denial(conn: &Connection, author: &str, o: &Op
         }
         return Ok(None);
     }
+    if o.kind.starts_with("read.") {
+        if let Some(cid) = str_of(&o.payload, "channel_id")
+            && crate::ancestry::channel_space(conn, cid)?.as_deref() == Some(space)
+            && channel_lacks_view(conn, author, space, cid)?
+        {
+            return Ok(Some("you don't have the view permission in this channel".into()));
+        }
+        if let Some((msg_ch, _)) = message_target(o).map(|m| message_channel(conn, m)).transpose()?.flatten()
+            && crate::ancestry::channel_space(conn, &msg_ch)?.as_deref() == Some(space)
+            && channel_lacks_view(conn, author, space, &msg_ch)?
+        {
+            return Ok(Some("you don't have the view permission in this channel".into()));
+        }
+        return Ok(None);
+    }
     let ch = if o.kind.starts_with("channel.") {
         o.entity().map(str::to_string)
     } else if matches!(o.kind.as_str(), "message.send" | "message.forward") {
@@ -820,8 +866,6 @@ pub(crate) fn pre_related_channel_denial(conn: &Connection, author: &str, o: &Op
     if crate::ancestry::channel_space(conn, &channel)?.as_deref() != Some(space) {
         return Ok(None);
     }
-    let has_root: bool =
-        conn.prepare_cached(&format!("SELECT {} IS NOT NULL", root_sql("?1")))?.query_row([&channel], |r| r.get(0))?;
     let perm_label = match o.kind.as_str() {
         "message.send" | "message.forward" => "send",
         "reaction.add" | "reaction.remove" => "react",
@@ -829,15 +873,11 @@ pub(crate) fn pre_related_channel_denial(conn: &Connection, author: &str, o: &Op
     };
     let has_ref = matches!(o.kind.as_str(), "message.send" | "message.forward")
         && ["reply_to_id", "reply_to", "forward_of_id"].iter().any(|k| str_of(&o.payload, k).is_some());
-    if has_root {
-        if !can(conn, author, &channel, "view")? {
-            return Ok(Some(format!("you don't have the {perm_label} permission in this channel")));
-        }
-        if has_ref && !can(conn, author, &channel, "send")? {
-            return Ok(Some("you don't have the send permission in this channel".into()));
-        }
-    } else if role(conn, author, space)?.is_none() {
+    if channel_lacks_view(conn, author, space, &channel)? {
         return Ok(Some(format!("you don't have the {perm_label} permission in this channel")));
+    }
+    if has_ref && !can(conn, author, &channel, "send")? {
+        return Ok(Some("you don't have the send permission in this channel".into()));
     }
     Ok(None)
 }
@@ -979,9 +1019,14 @@ fn foreign_space(conn: &Connection, o: &Op, space: &str) -> anyhow::Result<Optio
         }
     } else if k.starts_with("channel.") {
         ("channel", o.entity().map(channel_space).transpose()?.flatten())
-    } else if matches!(k, "message.send" | "message.forward")
-        || (k.starts_with("read.") && str_of(p, "channel_id").is_some())
-    {
+    } else if k.starts_with("read.") {
+        if let Some(cid) = str_of(p, "channel_id")
+            && channel_space(cid)?.is_some_and(|h| h != space)
+        {
+            return Ok(Some("channel"));
+        }
+        ("channel", message_target(o).map(message_space).transpose()?.flatten())
+    } else if matches!(k, "message.send" | "message.forward") {
         ("channel", str_of(p, "channel_id").map(channel_space).transpose()?.flatten())
     } else if k.starts_with("message.")
         || k.starts_with("reaction.")
