@@ -586,10 +586,10 @@ pub fn visible_channel_sql(
 ) -> String {
     let audience = match token_own_only {
         Some(flag) => format!(
-            "(vis_m.account_id = {account} OR ({flag} = 0 AND (vis_m.visibility IS NULL OR json_extract(vis_m.visibility, '$.mode') = 'all')))"
+            "(vis_m.account_id = {account} OR ({flag} = 0 AND (vis_m.visibility IS NULL OR (json_valid(vis_m.visibility) AND json_extract(vis_m.visibility, '$.mode') = 'all'))))"
         ),
         None => format!(
-            "(vis_m.account_id = {account} OR vis_m.visibility IS NULL OR json_extract(vis_m.visibility, '$.mode') = 'all')"
+            "(vis_m.account_id = {account} OR vis_m.visibility IS NULL OR (json_valid(vis_m.visibility) AND json_extract(vis_m.visibility, '$.mode') = 'all'))"
         ),
     };
     let step_where = format!(

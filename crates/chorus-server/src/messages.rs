@@ -33,7 +33,7 @@ const COLS: &str = "m.id, m.channel_id, c.space_id, m.account_id, m.occurred_at,
 /// `?2` = the account, `?3` = 1 for an API token (own messages only).
 fn readable() -> String {
     format!(
-        "m.deleted_at IS NULL AND c.deleted_at IS NULL
+        "m.deleted_at IS NULL AND c.deleted_at IS NULL AND m.account_id IS NOT NULL
          AND EXISTS (SELECT 1 FROM scope_access sa WHERE sa.account_id=?2 AND sa.scope='space:'||c.space_id)
          AND (m.account_id=?2 OR ({} AND ?3 = 0))",
         visible_message_sql("?2")
@@ -169,7 +169,7 @@ pub struct Page {
 /// avoids re-walking thread ancestry CTEs for every scanned message row in `page()`.
 fn readable_in_verified_channel() -> String {
     format!(
-        "m.deleted_at IS NULL
+        "m.deleted_at IS NULL AND m.account_id IS NOT NULL
          AND (m.account_id=?2 OR ({PUBLIC_MESSAGE_SQL} AND {} AND ?3 = 0))",
         history_sql("?2", "m")
     )
@@ -569,5 +569,48 @@ mod tests {
         // an explicit empty authorship selection selects nobody; two members leave no default
         front_op(&conn, 2, "front.define", json!({"authorship_layers":[]}));
         assert!(matches!(default_author(&conn, BODY, "c"), Err(DataError::Bad(_))));
+    }
+
+    #[test]
+    fn damaged_message_rows_fail_closed_and_preserve_siblings() {
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        for a in ["author", "reader"] {
+            conn.execute("INSERT INTO account(id,kind,created_at) VALUES (?1,'person',0)", [a]).unwrap();
+            conn.execute("INSERT INTO scope_access(account_id,scope) VALUES (?1,'space:sp')", [a]).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO space(id,kind,owner_account_id,name,created_at) VALUES ('sp','shared','author','S',0)",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO space_member(space_id,account_id,role,joined_hlc,joined_at) VALUES ('sp','reader','member','1:0:1',0)", []).unwrap();
+        conn.execute("INSERT INTO channel(id,space_id,kind,name,created_at) VALUES ('ch','sp','text','c',0)", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO message(id,channel_id,account_id,device_id,occurred_at,received_at,kind,text,visibility)
+             VALUES ('m_ok','ch','author','d',10,10,'text','ok',NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message(id,channel_id,account_id,device_id,occurred_at,received_at,kind,text,visibility)
+             VALUES ('m_bad_vis','ch','author','d',11,11,'text','bad','{bad-json')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message(id,channel_id,account_id,device_id,occurred_at,received_at,kind,text,visibility)
+             VALUES ('m_null_acct','ch',NULL,'d',12,12,'text','null',NULL)",
+            [],
+        )
+        .unwrap();
+
+        let reader = Principal::owner("reader");
+        assert!(one(&conn, &reader, "m_bad_vis").unwrap().is_none(), "malformed visibility must fail closed");
+        assert!(one(&conn, &reader, "m_null_acct").unwrap().is_none(), "NULL account_id must fail closed");
+        let page = list(&conn, &reader, "ch", &Page::default()).unwrap().expect("channel readable");
+        let ids: Vec<&str> = page["items"].as_array().unwrap().iter().filter_map(|v| v["id"].as_str()).collect();
+        assert_eq!(ids, vec!["m_ok"], "healthy sibling must stay readable");
     }
 }

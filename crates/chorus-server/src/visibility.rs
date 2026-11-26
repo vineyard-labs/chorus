@@ -12,7 +12,8 @@ use crate::oplog;
 
 /// A message's own visibility is public (`NULL` is the legacy/default public value).
 /// Ancestor visibility is enforced recursively by [`visible_channel_expr_sql`].
-pub const PUBLIC_MESSAGE_SQL: &str = "(m.visibility IS NULL OR json_extract(m.visibility, '$.mode') = 'all')";
+pub const PUBLIC_MESSAGE_SQL: &str =
+    "(m.visibility IS NULL OR (json_valid(m.visibility) AND json_extract(m.visibility, '$.mode') = 'all'))";
 
 pub fn is_public(value: Option<&Value>) -> bool {
     value.is_none_or(|v| v.is_null() || v.get("mode").and_then(Value::as_str) == Some("all"))
