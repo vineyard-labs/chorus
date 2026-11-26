@@ -409,6 +409,18 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
             }
         }
     }
+    // G5 before G6: poll_close author & channel checks precede `read_only` on deleted chats.
+    if o.kind == "message.poll_close"
+        && let Some(id) = message_target(o)
+        && let Some((stored_ch, stored_owner)) = message_channel(conn, id)?
+    {
+        if stored_owner.as_deref() != Some(author) {
+            return Ok(Some(WriteDenial::forbidden("only the poll's author can close it")));
+        }
+        if !stored_ch.is_empty() && str_of(&o.payload, "channel_id") != Some(stored_ch.as_str()) {
+            return Ok(Some(WriteDenial::forbidden("a poll closes where it was posted")));
+        }
+    }
     // D-271 / D-273: an archived or deleted chat, a deleted space or an erased (purged) thread
     // parent is read-only for everyone who can see the chat, with its own code (`chat_read_only`)
     // and reason. A soft-deleted (restorable) parent leaves the thread open.
@@ -907,6 +919,30 @@ fn chat_target(conn: &Connection, o: &Op) -> rusqlite::Result<Option<String>> {
     }
 }
 
+/// Target channel and archive-sensitivity for `read_only` (G6 State): speaking writes
+/// (`check_archived = true`) are refused in both archived and deleted chats; non-speaking chat
+/// actions (`delete`, `restore`, `pin`, `unpin`, `poll_close`, thread `channel.create`) are
+/// refused in deleted chats, deleted spaces, and erased-parent threads (`check_archived = false`),
+/// staying allowed in archived chats (`ACCESS.md` §2.10).
+fn state_target(conn: &Connection, o: &Op) -> rusqlite::Result<Option<(String, bool)>> {
+    let message_ch = |id: Option<&str>| -> rusqlite::Result<Option<String>> {
+        Ok(match id {
+            Some(m) => message_channel(conn, m)?.map(|(c, _)| c),
+            None => None,
+        })
+    };
+    match o.kind.as_str() {
+        "message.send" | "message.forward" | "message.edit" | "reaction.add" | "reaction.remove" => {
+            Ok(chat_target(conn, o)?.map(|ch| (ch, true)))
+        }
+        "message.delete" | "message.restore" | "message.pin" | "message.unpin" | "message.poll_close" => {
+            Ok(message_ch(message_target(o))?.map(|ch| (ch, false)))
+        }
+        "channel.create" => Ok(message_ch(str_of(&o.payload, "parent_message_id"))?.map(|ch| (ch, false))),
+        _ => Ok(None),
+    }
+}
+
 /// D-271's refusal code: the chat is read-only for everyone. The op lands in Sync issues with the
 /// reason, so a message written offline before the change is never silently lost.
 pub const READ_ONLY: &str = "chat_read_only";
@@ -916,13 +952,13 @@ const SPACE_DELETED: &str = "This space was deleted";
 const PARENT_ERASED: &str = "The message this thread belongs to was deleted";
 const GONE: &str = "This thread's chat can't be found";
 
-/// D-271 (owner, 2026-11-22): why a speaking write is refused because its chat is read-only, for
-/// every account, in a DM or shared space (an internal space is the account's own and keeps its
-/// rules). The chat is read-only when its space is deleted, when it or a channel above it (a
-/// thread's parent channel, up to the root) is archived or deleted, or when a thread's parent
-/// message was erased. A chain that leaves the space or loops is closed too, with its own text.
-/// An unprojected target is an early reference and is left alone, as is a target in another
-/// space (`foreign_space` refuses that). Each hop is a primary-key lookup.
+/// D-271 (owner, 2026-11-22) + ACCESS.md §2.10: why a write is refused because its chat is
+/// read-only, for every account, in a DM or shared space (an internal space is the account's own
+/// and keeps its rules). Deleted spaces, deleted channels, and erased-parent threads close all
+/// chat writes (`state_target`); archived channels close only speaking writes. A chain that leaves
+/// the space or loops is closed too, with its own text. An unprojected target is an early reference
+/// and is left alone, as is a target in another space (`foreign_space` refuses that). Each hop is
+/// a primary-key lookup.
 pub fn read_only(conn: &Connection, o: &Op) -> anyhow::Result<Option<String>> {
     let Some(space) = o.scope.strip_prefix("space:") else { return Ok(None) };
     let row: Option<(Option<String>, bool)> = conn
@@ -933,7 +969,7 @@ pub fn read_only(conn: &Connection, o: &Op) -> anyhow::Result<Option<String>> {
     if matches!(kind.as_deref(), None | Some("internal")) {
         return Ok(None);
     }
-    let Some(channel) = chat_target(conn, o)? else { return Ok(None) };
+    let Some((channel, check_archived)) = state_target(conn, o)? else { return Ok(None) };
     let outcome = crate::ancestry::walk(conn, &channel)?;
     if matches!(outcome, crate::ancestry::WalkOutcome::MissingChannel) {
         return Ok(None);
@@ -951,7 +987,7 @@ pub fn read_only(conn: &Connection, o: &Op) -> anyhow::Result<Option<String>> {
         if step.channel.deleted {
             return Ok(Some(DELETED.into()));
         }
-        if step.channel.archived {
+        if check_archived && step.channel.archived {
             return Ok(Some(ARCHIVED.into()));
         }
     }

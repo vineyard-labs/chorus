@@ -2205,3 +2205,106 @@ fn read_mark_rejects_purged_hidden_and_foreign_message_targets() {
         assert_eq!(ack.error.as_ref().map(|e| e.message.as_str()), Some(expected_msg), "{label}: {ack:?}");
     }
 }
+
+/// ACCESS.md §2.10 / F12: deleted chats (and deleted spaces / erased-parent threads) refuse
+/// moderation, restore, pin/unpin, poll_close, and child thread creation with `chat_read_only`
+/// (after `view` and G5 ownership checks), while archived chats still keep those non-speaking
+/// actions allowed.
+#[test]
+fn deleted_chat_refuses_moderation_restore_pin_poll_close_and_keeps_archived_open() {
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let bob = w.account("person", "bob");
+    let kai = w.member(&alice, "Kai");
+    let space = w.space(&alice, "shared", "Space");
+    let scope = format!("space:{space}");
+    w.join(&alice, &space, &bob);
+
+    let arch_ch = w.channel(&alice, &space, "text", "arch", json!({}));
+    let del_ch = w.channel(&alice, &space, "text", "del", json!({}));
+    let sec_del_ch = w.channel(&alice, &space, "text", "sec-del", json!({}));
+    w.op(
+        &alice,
+        "channel.set_permission",
+        &scope,
+        &sec_del_ch,
+        json!({"target_type": "account", "target_id": bob, "allow": [], "deny": ["view"]}),
+    );
+
+    let m_arch = w.say(&alice, &space, &arch_ch, &[&kai], "in arch");
+    w.op(&alice, "message.delete", &scope, &m_arch, json!({}));
+    let m_arch_pin = w.say(&alice, &space, &arch_ch, &[&kai], "pin in arch");
+    let m_del = w.say(&alice, &space, &del_ch, &[&kai], "in del");
+    let m_del_deleted = w.say(&alice, &space, &del_ch, &[&kai], "deleted before ch delete");
+    w.op(&alice, "message.delete", &scope, &m_del_deleted, json!({}));
+    let m_poll = w.id();
+    w.op(
+        &alice,
+        "message.send",
+        &scope,
+        &m_poll,
+        json!({
+            "channel_id": del_ch,
+            "authors": [kai],
+            "text": "poll",
+            "entities": [],
+            "poll": {
+                "question": "Q?",
+                "options": [{"id": "a", "text": "A"}, {"id": "b", "text": "B"}],
+                "multiple": false
+            }
+        }),
+    );
+    let m_sec = w.say(&alice, &space, &sec_del_ch, &[&kai], "hidden");
+
+    w.op(&alice, "channel.archive", &scope, &arch_ch, json!({}));
+    w.op(&alice, "channel.delete", &scope, &del_ch, json!({}));
+    w.op(&alice, "channel.delete", &scope, &sec_del_ch, json!({}));
+
+    // Archived chat keeps non-speaking pin & restore allowed
+    let t = w.at();
+    let pin_arch = make_op(w.id(), "message.pin", &scope, Some(&m_arch_pin), t, 1, json!({"pinned": true}));
+    assert!(ingest::accept(&w.c, &session(&alice, t), pin_arch, t, false).unwrap().1.is_some());
+    let t = w.at();
+    let res_arch = make_op(w.id(), "message.restore", &scope, Some(&m_arch), t, 2, json!({}));
+    assert!(ingest::accept(&w.c, &session(&alice, t), res_arch, t, false).unwrap().1.is_some());
+
+    // Deleted chat refuses moderation, restore (F12: even before G8 restore!), pin, poll_close, and child thread
+    for (label, kind, eid, payload) in [
+        ("delete", "message.delete", m_del.as_str(), json!({})),
+        ("restore", "message.restore", m_del_deleted.as_str(), json!({})),
+        ("pin", "message.pin", m_del.as_str(), json!({"pinned": true})),
+        ("poll_close", "message.poll_close", m_poll.as_str(), json!({"channel_id": del_ch})),
+        (
+            "thread",
+            "channel.create",
+            "unused-ch",
+            json!({"space_id": space, "kind": "thread", "name": "t", "parent_message_id": m_del}),
+        ),
+    ] {
+        let t = w.at();
+        let ent = if kind == "channel.create" { w.id() } else { eid.to_string() };
+        let op = make_op(w.id(), kind, &scope, Some(&ent), t, 3, payload);
+        let (ack, accepted) = ingest::accept(&w.c, &session(&alice, t), op, t, false).unwrap();
+        assert!(accepted.is_none(), "{label} in deleted chat must fail: {ack:?}");
+        assert_eq!(ack.error.as_ref().map(|e| e.code.as_str()), Some("chat_read_only"), "{label}: {ack:?}");
+        assert_eq!(
+            ack.error.as_ref().map(|e| e.message.as_str()),
+            Some("This channel was deleted"),
+            "{label}: {ack:?}"
+        );
+    }
+
+    // G5 before G6: non-author poll_close in deleted chat still returns poll_close author denial,
+    // and non-viewer on hidden deleted channel gets `forbidden` (never leaks chat_read_only).
+    let t = w.at();
+    let bob_close = make_op(w.id(), "message.poll_close", &scope, Some(&m_poll), t, 4, json!({"channel_id": del_ch}));
+    let (ack_bc, _) = ingest::accept(&w.c, &session(&bob, t), bob_close, t, false).unwrap();
+    assert_eq!(ack_bc.error.as_ref().map(|e| e.code.as_str()), Some("forbidden"));
+    assert_eq!(ack_bc.error.as_ref().map(|e| e.message.as_str()), Some("only the poll's author can close it"));
+
+    let t = w.at();
+    let bob_sec = make_op(w.id(), "message.delete", &scope, Some(&m_sec), t, 5, json!({}));
+    let (ack_bs, _) = ingest::accept(&w.c, &session(&bob, t), bob_sec, t, false).unwrap();
+    assert_eq!(ack_bs.error.as_ref().map(|e| e.code.as_str()), Some("forbidden"));
+}
