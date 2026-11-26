@@ -19,22 +19,22 @@ use crate::oplog;
 /// tombstone - and every reader below treats those as hidden, never public (fail closed).
 pub fn message_meta_sql(id: &str, column: &str) -> String {
     let from_tombstone = match column {
-        "channel_id" => "json_extract(t.payload, '$.channel_id')".to_string(),
-        "visibility" => "CASE WHEN json_type(t.payload, '$.visibility.mode') = 'text'
-                           THEN json_object('mode', json_extract(t.payload, '$.visibility.mode')) END"
+        "channel_id" => "json_extract(vm_t.payload, '$.channel_id')".to_string(),
+        "visibility" => "CASE WHEN json_type(vm_t.payload, '$.visibility.mode') = 'text'
+                           THEN json_object('mode', json_extract(vm_t.payload, '$.visibility.mode')) END"
             .to_string(),
-        "received_at" => "t.received_at".to_string(),
-        "account_id" => "t.account_id".to_string(),
+        "received_at" => "vm_t.received_at".to_string(),
+        "account_id" => "vm_t.account_id".to_string(),
         _ => panic!("not a message structural column: {column}"),
     };
     format!(
-        "coalesce((SELECT m.{column} FROM message m WHERE m.id = {id}),
-                  (SELECT {from_tombstone} FROM op t
-                    WHERE t.entity_id = {id} AND t.kind IN ('message.send', 'message.forward')
-                      AND NOT EXISTS (SELECT 1 FROM message m2 WHERE m2.id = {id})
+        "coalesce((SELECT vm_m.{column} FROM message vm_m WHERE vm_m.id = {id}),
+                  (SELECT {from_tombstone} FROM op vm_t
+                    WHERE vm_t.entity_id = {id} AND vm_t.kind IN ('message.send', 'message.forward')
+                      AND NOT EXISTS (SELECT 1 FROM message vm_m2 WHERE vm_m2.id = {id})
                       AND {}
-                    ORDER BY t.hlc LIMIT 1))",
-        crate::data_locations::is_purged_sql("t")
+                    ORDER BY vm_t.hlc LIMIT 1))",
+        crate::data_locations::is_purged_sql("vm_t")
     )
 }
 
@@ -43,10 +43,10 @@ pub fn message_meta_sql(id: &str, column: &str) -> String {
 /// erased, which fails closed rather than passing.
 pub fn message_known_sql(id: &str) -> String {
     format!(
-        "(EXISTS (SELECT 1 FROM message m WHERE m.id = {id})
-          OR EXISTS (SELECT 1 FROM op t WHERE t.entity_id = {id}
-                       AND t.kind IN ('message.send', 'message.forward') AND {}))",
-        crate::data_locations::is_purged_sql("t")
+        "(EXISTS (SELECT 1 FROM message vm_m WHERE vm_m.id = {id})
+          OR EXISTS (SELECT 1 FROM op vm_k WHERE vm_k.entity_id = {id}
+                       AND vm_k.kind IN ('message.send', 'message.forward') AND {}))",
+        crate::data_locations::is_purged_sql("vm_k")
     )
 }
 
@@ -60,10 +60,10 @@ pub fn message_channel_sql(id: &str) -> String {
 /// message itself is gone.
 pub fn message_erased_sql(id: &str) -> String {
     format!(
-        "(NOT EXISTS (SELECT 1 FROM message m WHERE m.id = {id})
-          AND EXISTS (SELECT 1 FROM op t WHERE t.entity_id = {id}
-                        AND t.kind IN ('message.send', 'message.forward') AND {}))",
-        crate::data_locations::is_purged_sql("t")
+        "(NOT EXISTS (SELECT 1 FROM message vm_m WHERE vm_m.id = {id})
+          AND EXISTS (SELECT 1 FROM op vm_e WHERE vm_e.entity_id = {id}
+                        AND vm_e.kind IN ('message.send', 'message.forward') AND {}))",
+        crate::data_locations::is_purged_sql("vm_e")
     )
 }
 
@@ -83,7 +83,7 @@ pub fn message_account_sql(id: &str) -> String {
 pub fn message_public_sql(id: &str) -> String {
     let vis = message_meta_sql(id, "visibility");
     format!(
-        "coalesce(((EXISTS (SELECT 1 FROM message mp WHERE mp.id = {id}) AND {vis} IS NULL)
+        "coalesce(((EXISTS (SELECT 1 FROM message vm_mp WHERE vm_mp.id = {id}) AND {vis} IS NULL)
           OR json_extract({vis}, '$.mode') = 'all'), 0)"
     )
 }
@@ -419,12 +419,12 @@ pub fn poll_target_erased_for(conn: &Connection, author: &str, id: &str) -> anyh
     if message_erased(conn, id)? {
         let Some((scope, sender)) = conn
             .prepare_cached(&format!(
-                "SELECT t.scope, t.account_id FROM op t
-                  WHERE t.entity_id = ?1 AND t.kind IN ('message.send', 'message.forward')
-                    AND NOT EXISTS (SELECT 1 FROM message m WHERE m.id = ?1)
+                "SELECT vm_t.scope, vm_t.account_id FROM op vm_t
+                  WHERE vm_t.entity_id = ?1 AND vm_t.kind IN ('message.send', 'message.forward')
+                    AND NOT EXISTS (SELECT 1 FROM message vm_m WHERE vm_m.id = ?1)
                     AND {}
-                  ORDER BY t.hlc LIMIT 1",
-                crate::data_locations::is_purged_sql("t")
+                  ORDER BY vm_t.hlc LIMIT 1",
+                crate::data_locations::is_purged_sql("vm_t")
             ))?
             .query_row([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))
             .optional()?

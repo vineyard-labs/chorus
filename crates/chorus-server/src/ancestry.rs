@@ -512,9 +512,9 @@ pub type ParentMeta = (Option<String>, Option<String>, Option<String>, Option<St
 pub fn thread_parent_meta(conn: &Connection, thread_id: &str) -> rusqlite::Result<Option<ParentMeta>> {
     conn.prepare_cached(&format!(
         "SELECT ch.name, ch.icon, ch.color, ch.avatar_blob
-         FROM channel t JOIN channel ch ON ch.id = {}
-         WHERE t.id = ?1 AND t.kind = 'thread'",
-        crate::visibility::message_channel_sql("t.parent_message_id")
+         FROM channel th JOIN channel ch ON ch.id = {}
+         WHERE th.id = ?1 AND th.kind = 'thread'",
+        crate::visibility::message_channel_sql("th.parent_message_id")
     ))?
     .query_row([thread_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
     .optional()

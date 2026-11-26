@@ -1573,24 +1573,33 @@ mod tests {
     const PARENT_CHANNEL_MODULES: [&str; 3] = ["ancestry.rs", "visibility.rs", "data_locations.rs"];
 
     /// Live-message readers that may read one message's channel by id. Each proves the row readable
-    /// in the same statement (`readable()`, a `poll`/`poll_nudge` still live, `deleted_at IS NULL`)
-    /// and none of them answers the ancestry question. `perms.rs` and `identity_load.rs` are
-    /// deliberately absent: a raw `message` channel lookup there is always a violation (D-443).
-    const LIVE_MESSAGE_READERS: [(&str, &str); 4] = [
+    /// in the same statement (`readable()`, a `poll`/`poll_nudge` still live, `deleted_at IS NULL`,
+    /// `visible_message_sql`) and none of them answers the ancestry question for another write.
+    /// `perms::message_channel` and `identity_load.rs` are deliberately absent: a raw `message`
+    /// channel lookup there is always a violation (D-443, round 6 finding 4).
+    const LIVE_MESSAGE_READERS: [(&str, &str); 10] = [
         ("activity.rs", "poll_nudge"),
+        // a notification's delivery check: is this one message readable by the recipient?
+        ("activity.rs", "source_accessible_for_delivery"),
         ("messages.rs", "link_replies"),
+        ("messages.rs", "readable_by"),
+        ("messages.rs", "one_impl"),
         ("polls.rs", "parent"),
+        ("polls.rs", "can_read"),
+        ("perms.rs", "special_denied"),
         ("search_view.rs", "message"),
+        ("spaces.rs", "message_author_cards"),
     ];
 
     /// The parent-channel rule's source scan, over `(file name, whole text)` pairs (round 4
-    /// finding 4): the "which channel is this message in" lookup lives in
+    /// finding 4, round 6 finding 4): the "which channel is this message in" lookup lives in
     /// [`PARENT_CHANNEL_MODULES`] alone. The scan reads SQL out of string literals (140-char-wide
-    /// Rust strings included) with `//` and `/* */` comments and strings blanked, normalizes
-    /// whitespace and ASCII case exactly as `tests/common/source_scan.rs` does, and flags a
-    /// statement that selects `channel_id` (before `FROM message`) or joins `message`, keyed by one
-    /// message's `id` - a bulk read of a channel's own `channel_id` column is not a lookup. Only
-    /// the [`LIVE_MESSAGE_READERS`] functions are exempt.
+    /// Rust strings included) with `//` and `/* */` comments, strings and char literals blanked,
+    /// normalizes whitespace and ASCII case exactly as `tests/common/source_scan.rs` does, and
+    /// flags a statement that reads `channel_id` from one message - `FROM message` (whatever the
+    /// column order) or `JOIN message` - keyed by one message's `id`. A bulk read of a channel's
+    /// own `channel_id` column is not a lookup. Only the [`LIVE_MESSAGE_READERS`] functions are
+    /// exempt.
     fn parent_channel_rule_violations(sources: &[(String, String)]) -> Vec<String> {
         let mut problems = Vec::new();
         for (name, text) in sources {
@@ -1622,17 +1631,14 @@ mod tests {
     }
 
     /// Whether the normalized SQL `sql` resolves a channel from ONE message by its id: a
-    /// `SELECT ... channel_id ... FROM message` or a `JOIN message ... channel_id`, filtered by
-    /// `id = ?`. A statement that reads a channel's own `channel_id` column in bulk is not the
-    /// parent-channel lookup.
+    /// `FROM message` (any column order, including `m.channel_id` after it) or a `JOIN message`,
+    /// mentioning `channel_id`, filtered by `id = ?`. A statement that reads a channel's own
+    /// `channel_id` column in bulk is not the parent-channel lookup.
     fn looks_up_a_message_channel(sql: &str) -> bool {
         let padded = format!("{sql} ");
-        let selects = sql.find("select").is_some_and(|sel| {
-            let rest = &sql[sel..];
-            rest.find("channel_id").is_some_and(|ch| rest[ch..].contains(" from message "))
-        });
-        let joins = padded.contains(" join message ") && sql.contains("channel_id");
-        (selects || joins) && filters_one_message_id(&padded)
+        (padded.contains(" from message ") || padded.contains(" join message "))
+            && sql.contains("channel_id")
+            && filters_one_message_id(&padded)
     }
 
     /// Whether `sql` names one row by its `id` (`id = ?1`, `m.id=?`): a token `id`, then `=`, then
@@ -1740,19 +1746,42 @@ mod tests {
                 i = end + 1;
                 continue;
             }
+            // a char or byte-char literal (`'x'`, `'"'`, `b'"'`, `'\"'`): its contents are not
+            // code, and a `'` that starts one must not be read as an opening string quote (round 6
+            // finding 4). A lifetime (`'a`, `'static`, `'_`) stays code.
+            if c == '\'' {
+                if chars.get(i + 1) == Some(&'\\') {
+                    // every escape has at least one char after the `\`, so the closing quote is at
+                    // least at i + 3 (stops on the escaped `'` of `'\''` itself)
+                    let mut k = (i + 3).min(chars.len());
+                    while k < chars.len() && chars[k] != '\'' {
+                        k += 1;
+                    }
+                    blank(&mut code, i + 1, k);
+                    i = k + 1;
+                    continue;
+                }
+                if chars.get(i + 2) == Some(&'\'') {
+                    blank(&mut code, i + 1, i + 2);
+                    i += 3;
+                    continue;
+                }
+            }
             i += 1;
         }
         (code, literals)
     }
 
     /// The name of the function whose body contains the char `at` in `code`, or `""` for a
-    /// top-level item (a `const`/`static`). `code` has comments and string contents blanked, so a
-    /// `fn` named in prose is never mistaken for a definition.
+    /// top-level item (a `const`/`static`) - including an item declared after a function's closing
+    /// `}` (round 6 finding 4). `code` has comments, strings and char literals blanked, so a `fn`
+    /// named in prose is never mistaken for a definition.
     fn enclosing_fn(code: &[char], at: usize) -> String {
         let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+        let at = at.min(code.len());
         let mut best = None;
         let mut i = 0;
-        while i + 2 < at.min(code.len()) {
+        while i + 2 < at {
             if code[i] == 'f'
                 && code[i + 1] == 'n'
                 && code.get(i + 2).is_some_and(|c| c.is_whitespace())
@@ -1762,8 +1791,23 @@ mod tests {
             }
             i += 1;
         }
-        let Some(at) = best else { return String::new() };
-        let mut k = at + 2;
+        let Some(fn_at) = best else { return String::new() };
+        // the last `fn` before `at` only encloses it while its body's braces are still open
+        let Some(open) = (fn_at..at).find(|&k| code[k] == '{') else { return String::new() };
+        let mut depth = 0usize;
+        for c in &code[open..at] {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return String::new();
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut k = fn_at + 2;
         while code.get(k).is_some_and(|c| c.is_whitespace()) {
             k += 1;
         }
@@ -1779,6 +1823,39 @@ mod tests {
             .into_iter()
             .map(|(path, text)| (path.file_name().unwrap_or_default().to_string_lossy().into_owned(), text))
             .collect()
+    }
+
+    /// Purge r6 finding 5: the message SQL helpers and `thread_parent_meta` prefix their own table
+    /// aliases (`vm_m`, `vm_m2`, `vm_t`, `vm_mp`, `vm_k`, `vm_e`, `th`), so a caller's outer alias
+    /// (`t`, `m`, `m2`, `mp`) can never bind to an inner table by accident.
+    #[test]
+    fn the_message_sql_helpers_prefix_their_internal_aliases() {
+        let sqls = [
+            crate::visibility::message_channel_sql("?1"),
+            crate::visibility::message_account_sql("?1"),
+            crate::visibility::message_public_sql("?1"),
+            crate::visibility::message_known_sql("?1"),
+            crate::visibility::message_erased_sql("?1"),
+            crate::visibility::message_history_sql("?2", "?1"),
+        ];
+        for sql in &sqls {
+            let padded = format!(" {} ", sql);
+            for bare in [
+                " from message m ",
+                " from message m)",
+                " from message mp ",
+                " from message m2 ",
+                " from op t ",
+                " op t ",
+                " message m ",
+            ] {
+                assert!(!padded.contains(bare), "an internal alias leaks (`{bare}`) in: {sql}");
+            }
+            assert!(sql.contains("vm_"), "the helpers namespace their aliases: {sql}");
+        }
+        let ancestry = named_sources().into_iter().find(|(name, _)| name == "ancestry.rs").map(|(_, t)| t).unwrap();
+        assert!(!ancestry.contains("FROM channel t "), "thread_parent_meta still binds its parent channel as `t`");
+        assert!(ancestry.contains("FROM channel th "), "thread_parent_meta namespaces its parent channel as `th`");
     }
 
     #[test]
@@ -1830,6 +1907,25 @@ mod tests {
                 "fn g() {\n    let sql = \"SELECT c.id FROM channel c JOIN message m ON m.channel_id = c.id WHERE m.id = ?1\";\n}"
                     .to_string(),
             ),
+            // round 6 finding 4: a char literal holding a quote must not desync the lexer and
+            // blind the rest of the file (this is how `app/http.rs` used to hide SQL)
+            (
+                "app/http.rs".to_string(),
+                "fn export_sqlite() {\n    let _ = '\"';\n    let sql = \"SELECT channel_id FROM message WHERE id = ?1\";\n}"
+                    .to_string(),
+            ),
+            // round 6 finding 4: a message's channel resolved by joining `channel` on `channel_id`
+            (
+                "perms.rs".to_string(),
+                "fn g() {\n    let _ = '\"';\n    let sql = \"SELECT c.id FROM message m JOIN channel c ON c.id = m.channel_id WHERE m.id = ?1\";\n}"
+                    .to_string(),
+            ),
+            // round 6 finding 4: an item after an exempted fn's closing brace is not that fn
+            (
+                "activity.rs".to_string(),
+                "fn poll_nudge() {}\nconst SQL: &str = \"SELECT channel_id FROM message WHERE id = ?1\";"
+                    .to_string(),
+            ),
             // the two modules the rule lives in are allowed
             (
                 "visibility.rs".to_string(),
@@ -1841,8 +1937,10 @@ mod tests {
             ),
         ];
         let problems = parent_channel_rule_violations(&planted);
-        assert_eq!(problems.len(), 4, "{problems:?}");
-        assert_eq!(problems.iter().filter(|p| p.contains("perms.rs")).count(), 2, "{problems:?}");
+        assert_eq!(problems.len(), 7, "{problems:?}");
+        assert_eq!(problems.iter().filter(|p| p.contains("perms.rs")).count(), 3, "{problems:?}");
+        assert_eq!(problems.iter().filter(|p| p.contains("app/http.rs")).count(), 1, "{problems:?}");
+        assert_eq!(problems.iter().filter(|p| p.contains("activity.rs")).count(), 1, "{problems:?}");
         assert!(problems.iter().any(|p| p.contains("identity_load.rs")), "{problems:?}");
         assert!(problems.iter().any(|p| p.contains("elsewhere.rs")), "{problems:?}");
     }
