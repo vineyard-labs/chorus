@@ -842,6 +842,58 @@ fn a_later_blob_error_does_not_leave_an_earlier_hash_to_replay() {
     assert!(!h1_path.exists(), "the first file was deleted");
 }
 
+/// Round 4 finding 9b: `pending.uploads` is persisted one processed entry at a time, exactly like
+/// `pending.blobs`. An error on the second must not leave the first queued for a replay whose file
+/// is already gone.
+#[test]
+fn a_later_upload_error_does_not_leave_an_earlier_file_to_replay() {
+    let w = world();
+    let h1 = format!("{:064x}", 21u32);
+    let h2 = format!("{:064x}", 22u32);
+    let n1 = format!("{h1}.{B}.part");
+    let n2 = format!("{h2}.{B}.part");
+    for (h, n) in [(&h1, &n1), (&h2, &n2)] {
+        let path = w.cfg.blob_dir().join(&h[..2]).join(&h[2..4]).join(n);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"bytes").unwrap();
+        exec(&w.c, "INSERT INTO blob_cleanup(hash,account_id,name,at) VALUES (?1,?2,?3,0)", params![h, B, n]);
+    }
+    let entry = |h: &str, n: &str| (h.to_string(), B.to_string(), n.to_string());
+    let pending = purge::Pending {
+        run: "r9b".into(),
+        at: NOW,
+        asked: "account".into(),
+        ids: vec![],
+        authors: vec![B.to_string()],
+        account: None,
+        blobs: vec![],
+        uploads: vec![entry(&h1, &n1), entry(&h2, &n2)],
+        deleted: vec![],
+        exports_done: true,
+    };
+    exec(
+        &w.c,
+        "INSERT INTO server_meta(key,value) VALUES ('purge_pending',?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [serde_json::to_string(&pending).unwrap()],
+    );
+    exec(
+        &w.c,
+        &format!(
+            "CREATE TEMP TRIGGER abort_part2 BEFORE DELETE ON blob_cleanup WHEN old.hash = '{h2}' \
+             BEGIN SELECT RAISE(ABORT, 'injected'); END"
+        ),
+        [],
+    );
+    assert!(purge::finish_pending(&w.cfg, &w.c).is_err(), "the injected error must stop the loop");
+    let left: String =
+        w.c.query_row("SELECT value FROM server_meta WHERE key = 'purge_pending'", [], |r| r.get(0)).unwrap();
+    let left: purge::Pending = serde_json::from_str(&left).unwrap();
+    assert_eq!(left.uploads, vec![entry(&h2, &n2)], "a finished upload entry stayed queued for a replay");
+    let h1_path = w.cfg.blob_dir().join(&h1[..2]).join(&h1[2..4]).join(&n1);
+    assert!(!h1_path.exists(), "the first part file was deleted");
+}
+
 /// The CLI finds a purge an earlier run could not finish, even when the target is gone by now: it
 /// finishes it instead of saying there is nothing to purge.
 #[test]
@@ -1382,6 +1434,78 @@ fn an_op_purge_of_a_member_clears_poll_nudges_and_kept_titles_when_another_name_
         !rows_with(&w.c, "zqxprefixcontrol").is_empty(),
         "a prefix-sharing name without whole-word Kai was falsely deleted"
     );
+}
+
+/// Purge r5 Finding #5: the name-only rule is scoped to the purge author's *content*, not only
+/// the space. A and B share space S and both have a member named "Alex"; B's live message in S
+/// carries B's "Alex" in its notification snapshot, so purging A's "Alex" must leave it alone.
+#[test]
+fn an_op_purge_of_a_member_leaves_a_shared_space_namesakes_live_message_alone() {
+    let mut w = world();
+    let sa = format!("account:{A}");
+    let sb = format!("account:{B}");
+    let shared = format!("space:{SHARED}");
+    const ALEX_A: &str = "0192f8c2-0000-7000-8000-000000000a21";
+    const ALEX_B: &str = "0192f8c2-0000-7000-8000-000000000b21";
+    const B_MESSAGE: &str = "0192f8c2-0000-7000-8000-0000000003b1";
+
+    let alex_a = w.push(A, "member.create", &sa, ALEX_A, json!({"name": "Alex"}));
+    w.push(B, "member.create", &sb, ALEX_B, json!({"name": "Alex"}));
+    w.push(
+        B,
+        "message.send",
+        &shared,
+        B_MESSAGE,
+        json!({"channel_id": GENERAL, "authors": [ALEX_B], "text": "zqxbnamesake", "entities": []}),
+    );
+
+    let note = |c: &Connection, n: u8, recipient: &str, payload: Value| {
+        exec(
+            c,
+            "INSERT INTO notification(id,recipient_account_id,kind,source_op_id,payload,created_at,due_at,delivered_at)
+             VALUES (?1,?2,'message',NULL,?3,0,0,0)",
+            params![new_id(NOW as u64, [n; 10]), recipient, payload.to_string()],
+        );
+    };
+    // B's live message in the shared space: the snapshot names "Alex", but the message is B's
+    note(
+        &w.c,
+        21,
+        A,
+        json!({"t": "message", "kind": "mention", "title": "Alex · for Alex", "text": "zqxbnamesakenote",
+               "message_id": B_MESSAGE, "scope": shared, "sender": {"name": "Alex"}}),
+    );
+    // A's own live message: its name-only snapshot still goes
+    note(
+        &w.c,
+        22,
+        A,
+        json!({"t": "message", "kind": "mention", "title": "Alex · for Alex", "text": "zqxanamesakenote",
+               "message_id": M, "scope": shared, "sender": {"name": "Alex"}}),
+    );
+    // an orphaned snapshot (its message is gone) still goes
+    note(
+        &w.c,
+        23,
+        A,
+        json!({"t": "message", "kind": "mention", "title": "Alex · for Alex", "text": "zqxonamesakenote",
+               "scope": shared, "sender": {"name": "Alex"}}),
+    );
+
+    purge::run(&w.cfg, &mut w.c, &purge::Target::Op(alex_a.id), "test").unwrap();
+
+    assert!(
+        !rows_with(&w.c, "zqxbnamesakenote").is_empty(),
+        "B's live message in the shared space lost its notification: {:?}",
+        rows_with(&w.c, "zqxbnamesakenote")
+    );
+    for marker in ["zqxanamesakenote", "zqxonamesakenote"] {
+        assert!(
+            rows_with(&w.c, marker).is_empty(),
+            "{marker} survived purging A's Alex: {:?}",
+            rows_with(&w.c, marker)
+        );
+    }
 }
 
 /// Round 4 finding 5: a name-only snapshot is scoped to the purge author. Another account's

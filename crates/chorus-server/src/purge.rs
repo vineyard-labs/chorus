@@ -406,37 +406,37 @@ fn finish_recorded(cfg: &Config, conn: &Connection, recorded: &Pending) -> anyho
     } else {
         Some(crate::blobs::UploadPurgeGuard::exclusive(cfg)?)
     };
-    for (hash, account, name) in &pending.uploads {
-        if !crate::blobs::valid_hash(hash) || name.is_empty() {
-            continue;
-        }
-        let Some(dir) = crate::blobs::sharded(&cfg.blob_dir(), hash).parent().map(std::path::Path::to_path_buf) else {
-            continue;
-        };
-        let file = dir.join(name);
-        if name == hash {
-            // the shared destination is a stored file: the one "who still needs these bytes" rule
-            // decides, never this loop (D-456)
-            if drop_unused_blob(cfg, conn, hash, &pending.authors, &mut named)? {
-                pending.deleted.push(hash.clone());
+    // Each upload entry is dropped from `pending.uploads` before the next, like `pending.blobs`
+    // below: an error on a later entry must not replay an earlier one whose part was already
+    // unlinked (round 5 finding 5).
+    while let Some((hash, account, name)) = pending.uploads.first().cloned() {
+        if crate::blobs::valid_hash(&hash)
+            && !name.is_empty()
+            && let Some(dir) = crate::blobs::sharded(&cfg.blob_dir(), &hash).parent().map(std::path::Path::to_path_buf)
+        {
+            let file = dir.join(&name);
+            if name == hash {
+                // the shared destination is a stored file: the one "who still needs these bytes"
+                // rule decides, never this loop (D-456)
+                if drop_unused_blob(cfg, conn, &hash, &pending.authors, &mut named)? {
+                    pending.deleted.push(hash.clone());
+                }
+                crate::blobs::cleanup_done(conn, &hash, &account, &file)?;
+            } else {
+                match std::fs::remove_file(&file) {
+                    Ok(()) => crate::blobs::cleanup_done(conn, &hash, &account, &file)?,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        crate::blobs::cleanup_done(conn, &hash, &account, &file)?
+                    }
+                    Err(e) => tracing::warn!(
+                        blob = %hash,
+                        error = %e,
+                        "purge: an upload's file cannot be removed yet; the expiry sweep retries it"
+                    ),
+                }
             }
-            crate::blobs::cleanup_done(conn, hash, account, &file)?;
-            continue;
         }
-        match std::fs::remove_file(&file) {
-            Ok(()) => crate::blobs::cleanup_done(conn, hash, account, &file)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                crate::blobs::cleanup_done(conn, hash, account, &file)?
-            }
-            Err(e) => tracing::warn!(
-                blob = %hash,
-                error = %e,
-                "purge: an upload's file cannot be removed yet; the expiry sweep retries it"
-            ),
-        }
-    }
-    if !pending.uploads.is_empty() {
-        pending.uploads.clear();
+        pending.uploads.remove(0);
         save_pending(conn, &pending)?;
     }
     step(3)?;
