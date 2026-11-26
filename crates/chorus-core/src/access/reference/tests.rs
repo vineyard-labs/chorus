@@ -1101,3 +1101,39 @@ fn gate_g3_iterative_erased_ancestor_hold_vs_read_only_and_depth_32() {
     let ans33 = judge_write(&b.world(), &Subject::owner(&owner, false), &create33, Mode::Live, 405);
     assert_eq!(ans33.code(), Some("thread_too_deep"), "depth 33 must refuse: {ans33}");
 }
+
+#[test]
+fn guest_receives_space_name_not_owner_leave_while_own_leave_returns() {
+    let mut b = WorldBuilder::new();
+    let owner = b.add_account(1, "system", false);
+    let guest = b.add_account(2, "system", false);
+    let sp = id(2, 1);
+    let ch = id(3, 1);
+    let sc = format!("space:{sp}");
+    b.push(3, &owner, &sc, "space.create", Some(&sp), json!({"kind": "shared", "name": "Club"}));
+    b.push(4, &owner, &sc, "space.join", Some(&sp), json!({"account_id": owner}));
+    b.push(5, &owner, &sc, "channel.create", Some(&ch), json!({"space_id": sp, "kind": "text", "name": "open"}));
+    b.push(6, &owner, &sc, "space.join", Some(&sp), json!({"account_id": guest}));
+    b.push(
+        7,
+        &owner,
+        &sc,
+        "channel.set_permission",
+        Some(&ch),
+        json!({"target_type": "account", "target_id": guest, "allow": ["view"], "deny": []}),
+    );
+    b.push(8, &owner, &sc, "space.leave", Some(&sp), json!({"account_id": guest}));
+    let w = b.world();
+    let create_op = b.ops.iter().find(|o| o.kind == "space.create").unwrap().clone();
+    let kick_op = b.ops.iter().find(|o| o.kind == "space.leave").unwrap().clone();
+    assert!(receives(&w, &guest, &create_op, 10), "guest receives space.create");
+    assert!(!receives(&w, &guest, &kick_op, 10), "guest/removed member must not receive owner's space.leave");
+
+    // Own space.leave authored by the leaving member still returns to them (§2.6)
+    let mut b2 = b;
+    b2.push(9, &owner, &sc, "space.join", Some(&sp), json!({"account_id": guest}));
+    b2.push(10, &guest, &sc, "space.leave", Some(&sp), json!({"account_id": guest}));
+    let own_leave = b2.ops.last().unwrap().clone();
+    let w2 = b2.world();
+    assert!(receives(&w2, &guest, &own_leave, 12), "own space.leave returns to the leaving author");
+}

@@ -432,11 +432,20 @@ fn op_receive_object(w: &World, account: &str, op: &Op) -> Option<Object> {
     }
     if k.starts_with("space.") {
         let sid = op.entity().unwrap_or("");
-        // Own `space.leave` is handled specially when the account is leaving (§2.6)
-        if k == "space.leave" && op.payload.get("account_id").and_then(Value::as_str) == Some(account) {
+        // Own `space.leave` returns to its author even as the last op of the scope (§2.6, §4.5).
+        if k == "space.leave" && op.account_id.as_deref() == Some(account) {
             return None;
         }
-        // Own `space.set_sharing` stays readable in the space (`exist` on space)
+        // A guest only receives the space's name (`space.create` / `space.set`), never membership or
+        // other space-wide ops (§2.6).
+        if !matches!(k, "space.create" | "space.set")
+            && !w
+                .spaces
+                .get(sid)
+                .is_some_and(|sp| sp.owner == account || sp.members.get(account).is_some_and(|m| m.is_present))
+        {
+            return None;
+        }
         return Some(classify_space(w, sid));
     }
     if k.starts_with("attachment.") {
@@ -476,7 +485,7 @@ fn receive_non_chat_op(w: &World, account: &str, op: &Op) -> bool {
         }
         s if s.starts_with("space:") => {
             let sid = s.strip_prefix("space:").unwrap_or("");
-            if k == "space.leave" && op.payload.get("account_id").and_then(Value::as_str) == Some(account) {
+            if k == "space.leave" && op.account_id.as_deref() == Some(account) {
                 return w.spaces.contains_key(sid) && w.accounts.get(account).is_some_and(|a| a.exists);
             }
             false
