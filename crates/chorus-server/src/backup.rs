@@ -123,20 +123,31 @@ impl Snapshot {
         self.directory.join(DATABASE_NAME)
     }
 
-    /// How many blobs the snapshot lists (what a restore publishes).
+    /// How many blobs the snapshot lists (what a restore publishes): the registry says whether a
+    /// snapshot has a file pool at all (`InBackup::Blobs`), so a registry without one publishes none.
     pub(crate) fn blob_count(&self) -> usize {
-        self.manifest.blobs.len()
+        if takes(InBackup::Blobs) { self.manifest.blobs.len() } else { 0 }
     }
 
-    /// The bytes a restore writes: the database plus every blob the manifest lists. `None` cannot be
-    /// reported as a size (it overflows a `u64`).
+    /// The bytes a restore writes: what the registry says a snapshot takes - the database plus every
+    /// blob the manifest lists. `None` cannot be reported as a size (it overflows a `u64`).
     pub(crate) fn content_bytes(&self) -> anyhow::Result<u64> {
-        let database = fs::symlink_metadata(self.database_path())?.len();
-        self.manifest
-            .blobs
-            .iter()
-            .try_fold(database, |total, blob| total.checked_add(blob.size))
-            .context("the snapshot's size total is too large")
+        let mut total = Some(0u64);
+        for loc in data_locations::FILES {
+            match loc.backup {
+                InBackup::Database => {
+                    let size = fs::symlink_metadata(self.database_path())?.len();
+                    total = total.and_then(|sum| sum.checked_add(size));
+                }
+                InBackup::Blobs => {
+                    for blob in &self.manifest.blobs {
+                        total = total.and_then(|sum| sum.checked_add(blob.size));
+                    }
+                }
+                InBackup::No(_) => {}
+            }
+        }
+        total.context("the snapshot's size total is too large")
     }
 
     /// The manifest names exactly the blobs the database marks complete (L1): the restore's own
@@ -145,34 +156,61 @@ impl Snapshot {
         check_inventory(&self.database_path(), &mut self.manifest.blobs)
     }
 
-    /// Every member, one at a time and in a fixed order (manifest, database, then each blob the
-    /// manifest lists), each stat'd and shape-checked at its own step: a 100,000-blob set costs one
-    /// member here, not a `Vec` of names and paths.
+    /// Every member, one at a time and in registry order (the manifest, then one member per
+    /// `InBackup` entry in `data_locations::FILES`), each stat'd and shape-checked at its own step: a
+    /// 100,000-blob set costs one member here, not a `Vec` of names and paths.
     pub(crate) fn members(&self) -> Members<'_> {
-        Members { snapshot: self, step: 0, blobs: self.manifest.blobs.iter() }
+        self.members_of(data_locations::FILES)
     }
+
+    /// [`Snapshot::members`] against another registry, which is how the H4 test proves the members
+    /// come from `data_locations::FILES` and not from a layout of this module's own.
+    pub(crate) fn members_of(&self, locations: &'static [data_locations::Location]) -> Members<'_> {
+        Members { snapshot: self, manifest: true, locations: locations.iter(), blobs: None }
+    }
+}
+
+/// Does the registry say a snapshot takes this kind of location (`InBackup`, D-443 (b))? A backup,
+/// a restore and everything that describes a snapshot ask here instead of assuming a database or a
+/// file pool exists.
+fn takes(kind: InBackup) -> bool {
+    data_locations::FILES.iter().any(|loc| match (&loc.backup, &kind) {
+        (InBackup::Database, InBackup::Database) | (InBackup::Blobs, InBackup::Blobs) => true,
+        _ => false,
+    })
 }
 
 pub(crate) struct Members<'a> {
     snapshot: &'a Snapshot,
-    step: usize,
-    blobs: std::slice::Iter<'a, BlobEntry>,
+    /// The manifest member has not been yielded yet.
+    manifest: bool,
+    locations: std::slice::Iter<'static, data_locations::Location>,
+    /// The blob members of the `InBackup::Blobs` location the walk is inside.
+    blobs: Option<std::slice::Iter<'a, BlobEntry>>,
 }
 
 impl Iterator for Members<'_> {
     type Item = anyhow::Result<Member>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let member = match self.step {
-            0 => manifest_member(self.snapshot),
-            1 => database_member(self.snapshot),
-            _ => {
-                let blob = self.blobs.next()?;
-                blob_member(self.snapshot, blob)
+        if self.manifest {
+            self.manifest = false;
+            return Some(manifest_member(self.snapshot));
+        }
+        loop {
+            if let Some(blobs) = self.blobs.as_mut() {
+                if let Some(blob) = blobs.next() {
+                    return Some(blob_member(self.snapshot, blob));
+                }
+                self.blobs = None;
             }
-        };
-        self.step += 1;
-        Some(member)
+            let location = self.locations.next()?;
+            match location.backup {
+                InBackup::Database => return Some(database_member(self.snapshot)),
+                InBackup::Blobs => self.blobs = Some(self.snapshot.manifest.blobs.iter()),
+                InBackup::No(_) => {}
+            }
+        }
     }
 }
 
@@ -249,9 +287,12 @@ pub(crate) fn is_blob_member(name: &str) -> bool {
 
 /// Is `name` a name a snapshot archive contains? Checked as a whole string before any path is built,
 /// so a member can never name a path outside the destination (Windows `..\x`, `C:\x`,
-/// `\\server\share`, or a slash path with `..`).
+/// `\\server\share`, or a slash path with `..`). The database and the blob pool are members only
+/// because the registry says a snapshot takes them (`InBackup`, D-443 (b)).
 pub(crate) fn is_member_name(name: &str) -> bool {
-    own_member(name, MANIFEST_NAME) || own_member(name, DATABASE_NAME) || is_blob_member(name)
+    own_member(name, MANIFEST_NAME)
+        || (takes(InBackup::Database) && own_member(name, DATABASE_NAME))
+        || (takes(InBackup::Blobs) && is_blob_member(name))
 }
 
 fn local_stamp() -> anyhow::Result<(String, String)> {
@@ -1377,6 +1418,55 @@ mod tests {
             snapshot.content_bytes().unwrap(),
             fs::metadata(snapshot.database_path()).unwrap().len() + b"attachment".len() as u64
         );
+    }
+
+    /// H4 (D-443 (a)): one function says what a snapshot contains, and it reads the registry
+    /// (`data_locations::FILES`, `InBackup`) rather than a list of its own, so the packer, the
+    /// archive reader, the download's blob count and the health size total all follow the first
+    /// `InBackup` location somebody adds instead of silently leaving it out of every upload.
+    #[test]
+    fn the_snapshot_members_are_driven_by_the_registry() {
+        /// A registry shaped like the next `InBackup` addition, not the one that ships: two
+        /// databases and no file pool. Nothing in `backup` may know the members it takes.
+        static TWO_DATABASES: &[data_locations::Location] = &[
+            data_locations::Location {
+                name: "first database",
+                path: None,
+                shape: data_locations::Shape::Tree,
+                erase: data_locations::FileErase::OutOfReach("a test"),
+                backup: InBackup::Database,
+            },
+            data_locations::Location {
+                name: "second database",
+                path: None,
+                shape: data_locations::Shape::Tree,
+                erase: data_locations::FileErase::OutOfReach("a test"),
+                backup: InBackup::Database,
+            },
+        ];
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = crate::private_fs::Tree(target.join(format!("backup-registry-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&root.0).unwrap();
+        let (_cfg, path) = snapshot_with_one_attachment(&root.0);
+        let snapshot = Snapshot::open(&path).unwrap();
+
+        let names = |locations: &'static [data_locations::Location]| -> Vec<String> {
+            snapshot.members_of(locations).map(|member| member.unwrap().name).collect()
+        };
+        // What ships: the manifest, the registry's database, and the registry's file pool.
+        let shipped = names(data_locations::FILES);
+        assert_eq!(shipped.len(), FIXED_MEMBERS + snapshot.blob_count(), "{shipped:?}");
+        assert_eq!(shipped[0], format!("{ARCHIVE_ROOT}/{MANIFEST_NAME}"));
+        assert_eq!(shipped[1], format!("{ARCHIVE_ROOT}/{DATABASE_NAME}"));
+        assert!(is_blob_member(&shipped[2]), "{shipped:?}");
+
+        // Two database locations are two members, and no file pool is no blob member: the
+        // enumeration counts the registry, not a hard-coded layout.
+        let two = names(TWO_DATABASES);
+        assert_eq!(two.len(), 1 + TWO_DATABASES.len(), "a manifest and one member per database location: {two:?}");
+        assert_eq!(two[0], shipped[0]);
+        assert!(two[1..].iter().all(|name| name == &format!("{ARCHIVE_ROOT}/{DATABASE_NAME}")), "{two:?}");
+        assert!(!two.iter().any(|name| is_blob_member(name)), "no file pool, no blob member: {two:?}");
     }
 
     /// M1 (R8-9): a pool entry whose name is right and whose bytes are wrong is what a power loss

@@ -660,7 +660,10 @@ pub const TABLES: &[Table] = &[
         content: &[],
         plain: &[
             ("key", "a setting's name"),
-            ("value", "server settings and counters: instance id, epoch, schema version, VAPID key, last error"),
+            (
+                "value",
+                "server settings and counters: instance id, epoch, schema version, VAPID key, last error, offsite receipts and last offsite failure (no content)",
+            ),
         ],
         erase: Erase::Rules(&[]),
         unreached: &[],
@@ -917,6 +920,15 @@ pub const FILES: &[Location] = &[
         shape: Shape::Named("pre-migrate-"),
         erase: FileErase::OutOfReach(
             "taken before a migration and rotated to the newest two once a nightly snapshot on the current schema exists (D-457); a purge refuses an unmigrated database, so it never makes one of its own target (D-458)",
+        ),
+        backup: InBackup::No("it is a backup"),
+    },
+    Location {
+        name: "offsite objects",
+        path: None,
+        shape: Shape::Tree,
+        erase: FileErase::OutOfReach(
+            "age-encrypted copies of local snapshots in the owner's bucket; only its lifecycle rule removes them (D-425)",
         ),
         backup: InBackup::No("it is a backup"),
     },
@@ -1483,6 +1495,39 @@ mod tests {
             }
         }
         problems
+    }
+
+    /// H1 (D-443 (b)): an offsite object is a full copy of the database and every listed file, kept
+    /// by the owner's bucket for as long as its lifecycle rule says. It is a place user data lives,
+    /// so it must be declared: what a purge cannot reach, and why a backup does not take it.
+    #[test]
+    fn the_offsite_object_is_registered_where_user_data_lives() {
+        let offsite = FILES
+            .iter()
+            .find(|loc| loc.name == "offsite objects")
+            .expect("an offsite object copies user content and must be declared in data_locations::FILES");
+        assert!(offsite.path.is_none(), "it lives in the owner's bucket, not in the data or backup directory");
+        assert!(matches!(offsite.shape, Shape::Tree), "objects under a prefix are one tree");
+        let FileErase::OutOfReach(reason) = offsite.erase else {
+            panic!("no purge on this machine can reach an offsite object; it says OutOfReach and why");
+        };
+        assert!(reason.contains("age"), "the reason says the copies are encrypted: {reason}");
+        assert!(reason.contains("lifecycle rule"), "and what does remove them (D-425): {reason}");
+        let InBackup::No(reason) = offsite.backup else {
+            panic!("a backup must not take a backup");
+        };
+        assert_eq!(reason, "it is a backup");
+
+        // The receipts it keeps are settings, not content: server_meta declares them and says so.
+        let meta = TABLES.iter().find(|t| t.name == "server_meta").expect("server_meta is declared");
+        assert!(meta.content.is_empty(), "a setting holds no message or post text");
+        assert!(
+            meta.plain.iter().any(|(_, what)| what.contains("offsite receipts")
+                && what.contains("offsite failure")
+                && what.contains("no content")),
+            "the offsite receipts and last failure are declared: {:?}",
+            meta.plain
+        );
     }
 
     /// L1 (round 2): every table the rebuild keeps (`project::RETAINED`) is a registry entry, so a

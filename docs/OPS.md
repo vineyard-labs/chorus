@@ -177,14 +177,19 @@ chorus-server purge --message <id> | --op <id> | --account <id> [--yes] [--onlin
                                         # unless --online. Run every
                                         # CLI subcommand on a service host as `sudo -u chorus
                                         # chorus-server ...` so files it creates stay the service's.
-                                        # What stays: devices that synced keep their copy; backup and
-                                        # pre-migration snapshots taken before the purge keep a copy
-                                        # until rotation removes them (the command lists how many);
-                                        # quotes and forwards of a purged message are other people's
-                                        # own messages (D-460); the webhook retry queue and socket
-                                        # buffers hold a copy for up to about 14 h; and a follower's
-                                        # front history about a purged member/state/front op goes
-                                        # (D-461).
+                                        # What stays: devices, old backups and offsite objects keep
+                                        # copies - devices that synced keep their own, backup and
+                                        # pre-migration snapshots taken before the purge keep one
+                                        # until rotation removes them (the command lists how many),
+                                        # and every offsite object uploaded before the purge keeps
+                                        # one until the bucket's lifecycle rule expires it. A purge
+                                        # that must reach the offsite ones needs the bucket's objects
+                                        # older than the purge deleted by hand: the server never
+                                        # deletes from the bucket (D-425). Quotes and forwards of a
+                                        # purged message are other people's own messages (D-460);
+                                        # the webhook retry queue and socket buffers hold a copy for
+                                        # up to about 14 h; and a follower's front history about a
+                                        # purged member/state/front op goes (D-461).
 chorus-server seed --to <new dir>       # test data for the SPEC §9 budgets
 chorus-server reconcile-status          # after a restore: is the restore window open, which devices are back
 chorus-server reconcile-close           # close it once they all are (it closes by itself 7 days after)
@@ -250,6 +255,12 @@ The server holds only the public half of the key, so the check and the restore r
 is: on the owner's PC. The server **never deletes** anything offsite: retention is the bucket's
 lifecycle rule.
 
+**A purge does not reach the offsite copies.** A `chorus-server purge` rewrites the live database
+and empties the local copies it can, but devices that synced, backups taken before it and **every
+offsite object uploaded before it** keep a copy until their own rotation or the bucket's lifecycle
+rule removes them, and an `offsite restore` of an old object brings the purged text back (`offsite
+objects` in `data_locations::FILES`). A purge that must reach the offsite copies needs the bucket's
+objects older than the purge deleted by hand; the server never deletes from the bucket (D-425).
 
 **Owner setup, once.**
 
