@@ -494,7 +494,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
             match message_channel(conn, id)? {
                 Some((channel, owner)) if owner.as_deref() == Some(author) => need(Some(&channel), "view")?,
                 Some((channel, _)) => need(Some(&channel), "manage")?,
-                None => role.is_none().then(|| "no such message".into()),
+                None => Some("no such message".into()),
             }
         }
         _ if k.starts_with("reaction.") => {

@@ -2096,3 +2096,38 @@ fn reply_to_id_and_forward_of_id_require_channel_view() {
         );
     }
 }
+
+/// Differential leak fix: a non-owner space member without `manage` must NOT be allowed to accept
+/// `message.delete` / `message.restore` on an unseen or purged foreign message id.
+#[test]
+fn non_owner_cannot_delete_or_restore_unseen_or_purged_message() {
+    use chorus_server::{config, purge};
+
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let bob = w.account("person", "bob");
+    let kai = w.member(&alice, "Kai");
+    let space = w.space(&alice, "shared", "Shared");
+    let scope = format!("space:{space}");
+    w.join(&alice, &space, &bob);
+    let open = w.channel(&alice, &space, "text", "open", json!({}));
+
+    let doomed = w.say(&alice, &space, &open, &[&kai], "bye");
+    let mut cfg = config::Config::default();
+    let dir = std::env::temp_dir().join(format!("chorus-del-purge-{}", w.id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    cfg.server.data_dir = dir.clone();
+    purge::run(&cfg, &mut w.c, &purge::Target::Message(doomed.clone()), &alice).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let unseen = w.id();
+    for target in [&doomed, &unseen] {
+        for kind in ["message.delete", "message.restore"] {
+            let t = w.at();
+            let op = make_op(w.id(), kind, &scope, Some(target), t, 45, json!({}));
+            let (ack, accepted) = ingest::accept(&w.c, &session(&bob, t), op, t, false).unwrap();
+            assert!(accepted.is_none(), "non-owner {kind} on {target} must be rejected: {ack:?}");
+            assert_eq!(ack.error.as_ref().map(|e| e.code.as_str()), Some("forbidden"));
+        }
+    }
+}
