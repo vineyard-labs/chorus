@@ -748,6 +748,35 @@ fn replay_mode_and_blobs_and_notify_payload() {
     w = b.world();
     let payload_off = notify_payload(&w, &peer, &send_op, 12).expect("notify payload");
     assert_eq!(payload_off.sender_name, "User 1");
+    assert_eq!(payload_off.reply_as, None);
+
+    // `notify_chat.reply_as_mentioned` suggests first mentioned non-author member of recipient
+    let peer_mem = id(25, 25);
+    b.push(12, &peer, &format!("account:{peer}"), "member.create", Some(&peer_mem), json!({"name": "PeerMem"}));
+    b.push(
+        13,
+        &peer,
+        &format!("account:{peer}"),
+        "pref.set",
+        None,
+        json!({"device": "", "key": "notify_chat", "value": {"reply_as_mentioned": true}}),
+    );
+    let mention_op = b.push(
+        14,
+        &owner,
+        &sc,
+        "message.send",
+        Some(&id(26, 26)),
+        json!({
+            "channel_id": ch,
+            "text": "hi @PeerMem",
+            "authors": [kai],
+            "entities": [{"type": "mention", "offset": 3, "length": 8, "target_type": "member", "target_id": peer_mem}]
+        }),
+    );
+    w = b.world();
+    let payload_reply = notify_payload(&w, &peer, &mention_op, 15).expect("notify payload with reply_as");
+    assert_eq!(payload_reply.reply_as.as_deref(), Some(peer_mem.as_str()));
 
     // Replay mode allows preserved op in closed/ro channel while skipping hold/create-only/G6-G8
     let replay_send = make_op(

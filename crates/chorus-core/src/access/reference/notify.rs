@@ -114,7 +114,7 @@ pub fn notify_payload(w: &World, recipient: &str, source: &Op, now: i64) -> Opti
     let policy = chat_policy(w, recipient, cid, now);
     let (title, reply_as) = match policy.kept {
         Kept::Closed => return None,
-        Kept::Open => (base_title, None),
+        Kept::Open => (base_title, mentioned_reply_as(w, recipient, source, &author_ids, &policy)),
         Kept::Members(kept) => {
             let first_name = w.member_shown_name(kept.first()).unwrap_or_else(|| "Someone".into());
             let title = format!("{base_title} · for {first_name}");
@@ -189,6 +189,36 @@ fn poll_nudge_payload(w: &World, subj: &Subject, recipient: &str, source: &Op, n
         named_members: named_ids,
         reply_as: None,
     })
+}
+
+fn mentioned_reply_as(
+    w: &World,
+    recipient: &str,
+    source: &Op,
+    author_ids: &[&str],
+    policy: &id_access::ChatPolicy,
+) -> Option<String> {
+    let pref = w.prefs.get(&(recipient.to_string(), String::new(), "notify_chat".into()))?;
+    if pref.value.get("reply_as_mentioned").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    source
+        .payload
+        .get("entities")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|e| {
+            e.get("type").and_then(Value::as_str) == Some("mention")
+                && e.get("target_type").and_then(Value::as_str) == Some("member")
+        })
+        .filter_map(|e| e.get("target_id").and_then(Value::as_str))
+        .find(|m| {
+            !author_ids.contains(m)
+                && w.members.get(*m).is_some_and(|rec| rec.account_id == recipient)
+                && policy.speakers.allows(Some(m))
+        })
+        .map(str::to_string)
 }
 
 fn chat_policy(w: &World, account: &str, channel: &str, now: i64) -> id_access::ChatPolicy {
