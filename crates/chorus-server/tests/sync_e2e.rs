@@ -4159,7 +4159,10 @@ async fn a_permission_change_between_segments_never_sends_what_it_hides() {
                         json!({"target_type":"account","target_id":guest_account,"allow":[],"deny":["view"]}),
                     )
                     .await;
-                phone.drain(Q).await;
+                // The change must be committed before the catch-up can finish, so take its real ack
+                // instead of a 250 ms quiet gap that a loaded host can miss (Neon r2 #4).
+                let acked = acks(next_ack(&mut phone).await);
+                assert!(acked.iter().all(|r| r.seq.is_some() && r.error.is_none()), "{acked:?}");
                 changed = true;
             } else if changed && newcomer.engine.repairing().iter().any(|sc| sc == &scope) {
                 // The digest mismatch has started a repair that re-pulls the scope from zero. Those
@@ -4421,6 +4424,8 @@ async fn reg_id3c_online_attachment_send_waits_for_attachment_create() {
     assert!(upload(&s, &phone.token, &hash, blob).await);
     phone.engine.now += 60_000;
     phone.flush().await;
+    let released = acks(next_ack(&mut phone).await);
+    assert!(released.iter().all(|r| r.seq.is_some() && r.error.is_none()), "{released:?}");
     phone.drain(Q).await;
     assert!(phone.store.rejected.is_empty(), "{:?}", phone.store.rejected);
     assert!(phone.store.confirmed().any(|o| o.id == att_op));
@@ -4592,6 +4597,11 @@ async fn non_creating_dependents_wait_for_held_or_in_flight_creating_parents() {
     let ack_m2 = acks(next_ack(&mut phone).await);
     assert_eq!(ack_m2[0].id, m2_op);
     assert!(ack_m2[0].seq.is_some());
+    // The ack above released `pin_m2` (its parent is confirmed now): take its own ack, not a
+    // 250 ms quiet gap that a loaded host can miss (Neon r2 #4).
+    let ack_pin_m2 = acks(next_ack(&mut phone).await);
+    assert_eq!(ack_pin_m2[0].id, pin_m2);
+    assert!(ack_pin_m2[0].seq.is_some(), "{:?}", ack_pin_m2[0]);
     phone.drain(Q).await;
 
     // 4. Unblock att1 and let slow_mode_s=2 expire; flush & confirm everything.
@@ -4601,6 +4611,10 @@ async fn non_creating_dependents_wait_for_held_or_in_flight_creating_parents() {
     friend.engine.now += 60_000;
     phone.flush().await;
     friend.flush().await;
+    let released = acks(next_ack(&mut phone).await);
+    assert!(released.iter().all(|r| r.seq.is_some() && r.error.is_none()), "{released:?}");
+    let released_friend = acks(next_ack(&mut friend).await);
+    assert!(released_friend.iter().all(|r| r.seq.is_some() && r.error.is_none()), "{released_friend:?}");
     phone.drain(Q).await;
     friend.drain(Q).await;
     assert!(phone.store.rejected.is_empty(), "{:?}", phone.store.rejected);
@@ -4611,6 +4625,125 @@ async fn non_creating_dependents_wait_for_held_or_in_flight_creating_parents() {
     for op_id in [&fm1_op, &pin_fm1] {
         assert!(friend.store.confirmed().any(|o| o.id == *op_id), "friend op {op_id} should confirm");
     }
+}
+
+/// Group 3 / Neon r2 #1 (ACCESS §3.1, D-443): a `post.react` and a `relationship.set` naming a
+/// member whose `member.create` is held `blob_pending` are children of that create — in one
+/// offline batch and in separate online batches — so they wait instead of being refused for good
+/// (`forbidden`, `retry: false`) for naming a member the log does not have yet, and both confirm
+/// once the avatar blob is uploaded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_react_and_relationship_wait_for_held_member_create() {
+    let s = start().await;
+    let a = enrol(&s, auth::InviteKind::System, None, 130, "post_react_deps").await;
+    let acct = a["account_id"].as_str().unwrap().to_string();
+    let acct_scope = format!("account:{acct}");
+    let mut phone = Device::new(&a, 130);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+
+    let kai = new_id(13, [130; 10]);
+    phone.create("member.create", &acct_scope, &kai, json!({"name": "Kai"})).await;
+    let rt = new_id(13, [131; 10]);
+    phone.create("reltype.set", &acct_scope, &rt, json!({"name": "friend"})).await;
+    let post_id = new_id(13, [132; 10]);
+    phone.create("post.create", &acct_scope, &post_id, json!({"text": "a post to react to"})).await;
+    let settled = acks(next_ack(&mut phone).await);
+    assert!(settled.iter().all(|r| r.seq.is_some() && r.error.is_none()), "{settled:?}");
+
+    // 1. Offline single batch: [member.create(M, unproven avatar), post.react, relationship.set].
+    let blob1: &'static [u8] = b"post-react-relationship member avatar one";
+    let hash1 = stranger_blob(&s, 133, "stranger_react_one", blob1).await;
+    let m1 = new_id(13, [134; 10]);
+    phone.disconnect();
+    let m1_op = phone.queue("member.create", &acct_scope, &m1, json!({"name": "Mira", "avatar_blob": hash1}));
+    let react = phone.queue(
+        "post.react",
+        &acct_scope,
+        &post_id,
+        json!({"target_type": "post", "target_id": post_id, "emoji": "💜", "member_id": m1}),
+    );
+    let rel1 = new_id(13, [135; 10]);
+    let rel_op = phone.queue(
+        "relationship.set",
+        &acct_scope,
+        &rel1,
+        json!({"from_member_id": kai, "to_kind": "member", "to_id": m1, "type_id": rt}),
+    );
+    assert_eq!(phone.store.parent_state(&react), ParentState::Pending, "post.react waits for its member");
+    assert_eq!(phone.store.parent_state(&rel_op), ParentState::Pending, "relationship waits for its member");
+
+    phone.connect(&s).await;
+    let results = acks(next_ack(&mut phone).await);
+    let by_id: std::collections::HashMap<&str, &chorus_core::sync::AckResult> =
+        results.iter().map(|r| (r.id.as_str(), r)).collect();
+    for (id, what) in [(&m1_op, "member.create"), (&react, "post.react"), (&rel_op, "relationship.set")] {
+        assert_eq!(
+            by_id[id.as_str()].error.as_ref().map(|e| (e.code.as_str(), e.retry)),
+            Some(("blob_pending", true)),
+            "{what} must wait for the avatar, never be refused for good: {:?}",
+            by_id[id.as_str()]
+        );
+    }
+    assert!(phone.store.rejected.is_empty(), "{:?}", phone.store.rejected);
+
+    assert!(upload(&s, &phone.token, &hash1, blob1).await);
+    phone.engine.now += 60_000;
+    phone.flush().await;
+    let released = acks(next_ack(&mut phone).await);
+    assert!(released.iter().all(|r| r.seq.is_some() && r.error.is_none()), "{released:?}");
+    for id in [&m1_op, &react, &rel_op] {
+        assert!(phone.store.confirmed().any(|o| o.id == *id), "offline batch op {id} should confirm");
+    }
+
+    // 2. Online, separate batches: the held member's dependents stay home and never touch the server.
+    let blob2: &'static [u8] = b"post-react-relationship member avatar two";
+    let hash2 = stranger_blob(&s, 136, "stranger_react_two", blob2).await;
+    let m2 = new_id(13, [137; 10]);
+    let m2_op = phone.queue("member.create", &acct_scope, &m2, json!({"name": "Nia", "avatar_blob": hash2}));
+    phone.flush().await;
+    let ack_m2 = acks(next_ack(&mut phone).await);
+    assert_eq!(ack_m2[0].error.as_ref().map(|e| e.code.as_str()), Some("blob_pending"));
+
+    let react2 = phone.queue(
+        "post.react",
+        &acct_scope,
+        &post_id,
+        json!({"target_type": "post", "target_id": post_id, "emoji": "💚", "member_id": m2}),
+    );
+    let rel2 = new_id(13, [138; 10]);
+    let rel2_op = phone.queue(
+        "relationship.set",
+        &acct_scope,
+        &rel2,
+        json!({"from_member_id": kai, "to_kind": "member", "to_id": m2, "type_id": rt}),
+    );
+    assert!(
+        phone.engine.pump(&phone.store).is_empty(),
+        "online post.react and relationship.set must stay home while member.create(m2) is held"
+    );
+    assert_eq!(phone.store.parent_state(&react2), ParentState::Pending);
+    assert_eq!(phone.store.parent_state(&rel2_op), ParentState::Pending);
+    for op_id in [&react2, &rel2_op] {
+        let early: i64 = s
+            .state
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM op WHERE id = ?1", [op_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(early, 0, "the server must not judge {op_id} before its member exists");
+    }
+
+    assert!(upload(&s, &phone.token, &hash2, blob2).await);
+    phone.engine.now += 60_000;
+    phone.flush().await;
+    let released2 = acks(next_ack(&mut phone).await);
+    assert!(released2.iter().all(|r| r.seq.is_some() && r.error.is_none()), "{released2:?}");
+    for id in [&m2_op, &react2, &rel2_op] {
+        assert!(phone.store.confirmed().any(|o| o.id == *id), "online op {id} should confirm");
+    }
+    assert!(phone.store.rejected.is_empty(), "{:?}", phone.store.rejected);
 }
 
 /// Group 3: a non-creating op failing with a retryable hold (2nd `poll.nudge` hitting
@@ -4783,6 +4916,17 @@ async fn thread_sharing_parent_message_id_ws_held_and_rejected_cases() {
     assert_eq!(phone.store.parent_state(&ch_after_reject), ParentState::Rejected);
 
     let pin_m2 = phone.create("message.pin", &space, &shared_id_2, json!({"message_id": shared_id_2})).await;
+    // The pin's ack may arrive after the earlier `ch_after_reject` ack (both were pushed near each
+    // other): take real acks, never a 250 ms quiet gap (Neon r2 #4).
+    let mut pin_confirmed = false;
+    for _ in 0..2 {
+        let ack = acks(next_ack(&mut phone).await);
+        pin_confirmed |= ack.iter().any(|r| r.id == pin_m2 && r.seq.is_some() && r.error.is_none());
+        if pin_confirmed {
+            break;
+        }
+    }
+    assert!(pin_confirmed, "the M2 pin must be accepted after T2's rejection");
     phone.drain(Q).await;
     assert_eq!(phone.store.parent_state(&pin_m2), ParentState::Confirmed);
     assert!(phone.store.confirmed().any(|o| o.id == pin_m2), "M2 pin must confirm after T2 rejection");
