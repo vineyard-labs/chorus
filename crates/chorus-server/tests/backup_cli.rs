@@ -324,3 +324,59 @@ fn offsite_receipts_prints_no_flag_or_marker_from_a_damaged_record() {
         assert!(stderr.contains("damaged"), "{stderr}");
     }
 }
+
+/// Astra R2-14: the backup before a migration logs a fixed event, never the configured backup
+/// directory (a secret mistakenly put in that path must not reach the service log), and it still
+/// writes the copy there.
+#[test]
+fn the_backup_before_a_migration_logs_no_configured_path() {
+    let fixture = Fixture::at_schema(3);
+    let marker = "synthetic-backup-dir-marker";
+    let backups = fixture.root.join(format!("backups-{marker}"));
+    let config = format!(
+        "[server]\ndata_dir = '{}'\n[backup]\ndir = '{}'\n",
+        toml_path(&fixture.root.join("data")),
+        toml_path(&backups)
+    );
+    fs::write(fixture.root.join("chorus.toml"), config).unwrap();
+    let migrated = Command::new(env!("CARGO_BIN_EXE_chorus-server"))
+        .env("RUST_LOG", "info")
+        .arg("--config")
+        .arg(fixture.root.join("chorus.toml"))
+        .arg("migrate")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = (String::from_utf8_lossy(&migrated.stdout), String::from_utf8_lossy(&migrated.stderr));
+    assert!(migrated.status.success(), "{stderr}");
+    assert!(stdout.contains("backed up") || stderr.contains("backed up"), "the event is logged: {stdout}{stderr}");
+    assert!(!stdout.contains(marker) && !stderr.contains(marker), "the path reached the log: {stdout}{stderr}");
+    let copies: Vec<_> = fs::read_dir(&backups)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("pre-migrate-"))
+        .collect();
+    assert_eq!(copies.len(), 1, "the copy was made");
+}
+
+/// Astra R2-14: a manual backup whose database copy fails (here: a schema naming a collation this
+/// SQLite does not have, which `VACUUM INTO` must create) reports one fixed category, never the
+/// schema's text.
+#[test]
+fn a_backup_whose_copy_fails_reports_no_schema_text() {
+    let fixture = Fixture::new();
+    let marker = "synthetic_collation_marker_3d";
+    let live = Connection::open(fixture.root.join("data").join("chorus.db")).unwrap();
+    live.execute_batch(&format!(
+        "CREATE TABLE {marker}_t (x TEXT);
+         PRAGMA writable_schema=ON;
+         UPDATE sqlite_master SET sql = 'CREATE TABLE {marker}_t (x TEXT COLLATE {marker})' WHERE name = '{marker}_t';
+         PRAGMA writable_schema=OFF;"
+    ))
+    .unwrap();
+    drop(live);
+    let backup = fixture.run(&["backup"]);
+    let stderr = String::from_utf8_lossy(&backup.stderr);
+    assert!(!backup.status.success(), "the copy must fail");
+    assert!(!stderr.contains(marker), "schema text reached stderr: {stderr}");
+    assert!(stderr.contains("the database copy failed"), "{stderr}");
+}

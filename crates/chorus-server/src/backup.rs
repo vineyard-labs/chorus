@@ -221,7 +221,7 @@ impl Iterator for Members<'_> {
 }
 
 fn stat_member(path: &Path) -> anyhow::Result<u64> {
-    Ok(std::fs::metadata(path).map_err(|_| anyhow::anyhow!("reading a snapshot file failed"))?.len())
+    Ok(std::fs::metadata(path).map_err(redacted("reading a snapshot file failed"))?.len())
 }
 
 fn manifest_member(snapshot: &Snapshot) -> anyhow::Result<Member> {
@@ -251,8 +251,7 @@ fn database_member(snapshot: &Snapshot) -> anyhow::Result<Member> {
 
 fn blob_member(snapshot: &Snapshot, blob: &BlobEntry) -> anyhow::Result<Member> {
     let path = blob_path(&snapshot.pool, &blob.hash)?;
-    let size =
-        std::fs::metadata(&path).map_err(|_| anyhow::anyhow!("the snapshot's manifest lists a missing blob"))?.len();
+    let size = std::fs::metadata(&path).map_err(redacted("the snapshot's manifest lists a missing blob"))?.len();
     ensure!(size == blob.size, "a blob's size does not match the snapshot manifest");
     Ok(Member { kind: MemberKind::Blob, name: blob_member_name(&blob.hash)?, path, size, sha256: blob.hash.clone() })
 }
@@ -385,19 +384,18 @@ fn prepare_private_root(root: &Path) -> anyhow::Result<()> {
             Ok(mut marker) => marker
                 .write_all(b"Chorus backups: snapshots, their blob pool and pre-migration copies.\n")
                 .and_then(|()| marker.sync_all())
-                .map_err(|_| anyhow::anyhow!("marking the backup directory failed"))?,
+                .map_err(redacted("marking the backup directory failed"))?,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(_) => anyhow::bail!("marking the backup directory failed"),
         }
     }
     crate::private_fs::ensure_private_dir(root)
-        .map_err(|_| anyhow::anyhow!("the backup directory could not be made owner-only"))?;
+        .map_err(redacted("the backup directory could not be made owner-only"))?;
     let pool = root.join(BLOB_POOL);
     if pool.symlink_metadata().is_err() {
         create(&pool, "backup blob pool")?;
     }
-    crate::private_fs::ensure_private_dir(&pool)
-        .map_err(|_| anyhow::anyhow!("the backup blob pool could not be made owner-only"))
+    crate::private_fs::ensure_private_dir(&pool).map_err(redacted("the backup blob pool could not be made owner-only"))
 }
 
 /// The complete files the copied database names, into the shared pool under `root`. A pool entry
@@ -466,6 +464,13 @@ fn copy_blobs(
     Ok(blobs)
 }
 
+/// The one redaction for what a backup, the pre-migration copy and a restore report at their public
+/// boundary: SQLite's text can quote the database's own schema, and IO and open errors can name a
+/// configured path, so the caller's error is replaced by a fixed category (Astra R8-12, R2-14).
+pub(crate) fn redacted<E>(category: &'static str) -> impl FnOnce(E) -> anyhow::Error {
+    move |_| anyhow::anyhow!(category)
+}
+
 /// Which attachments a snapshot holds: every blob its database marks complete, by hash. The one
 /// answer the writer (what it copies and lists) and every reader (the inventory check of the
 /// restore, the check and the offsite pack) ask, so they cannot disagree (Astra R2-12).
@@ -484,8 +489,7 @@ pub(crate) fn generation(conn: &Connection) -> anyhow::Result<i64> {
 /// The purge counter a snapshot's database copy was taken at (the offsite upload re-checks it
 /// against the live database before an object becomes visible, Astra R2-2).
 pub(crate) fn snapshot_generation(copy: &Path) -> anyhow::Result<i64> {
-    let copied =
-        open_immutable_readonly(copy).map_err(|_| anyhow::anyhow!("the snapshot's database could not be read"))?;
+    let copied = open_immutable_readonly(copy).map_err(redacted("the snapshot's database could not be read"))?;
     generation(&copied)
 }
 
@@ -602,8 +606,9 @@ fn take(
         for loc in data_locations::FILES {
             match loc.backup {
                 InBackup::Database => {
-                    let source = db::open(&cfg.db_path())?;
-                    db::backup_to(&source, &database)?;
+                    let source =
+                        db::open(&cfg.db_path()).map_err(redacted("the server database could not be opened"))?;
+                    db::backup_to(&source, &database).map_err(redacted("the database copy failed"))?;
                     AFTER_DB_COPY.with(|c| {
                         if let Some(f) = c.borrow().as_ref() {
                             f(&cfg.db_path());
@@ -649,7 +654,7 @@ fn take(
         let mut dirs: Vec<PathBuf> = new_dirs.into_iter().collect();
         dirs.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
         for dir in dirs.iter().map(PathBuf::as_path).chain([pool.as_path(), snapshot.as_path()]) {
-            crate::private_fs::sync_dir(dir).map_err(|_| anyhow::anyhow!("the snapshot could not be made durable"))?;
+            crate::private_fs::sync_dir(dir).map_err(redacted("the snapshot could not be made durable"))?;
         }
         Ok(true)
     })();
@@ -781,7 +786,7 @@ fn read_bounded_manifest(snapshot: &Path) -> anyhow::Result<BoundedManifest> {
         }
     }
     ensure!(reader.bytes <= max_bytes, "{oversize}");
-    let manifest = parsed.map_err(|_| anyhow::anyhow!("the snapshot manifest is not the expected JSON"))?;
+    let manifest = parsed.map_err(redacted("the snapshot manifest is not the expected JSON"))?;
     ensure!(manifest.format == 1, "unsupported snapshot manifest format");
     let sha256 = format!("{:x}", reader.hasher.finalize());
     Ok(BoundedManifest {
@@ -963,8 +968,8 @@ fn verify_rebuild(database: &Path) -> anyhow::Result<()> {
     // One fixed category on both the open and the copy: SQLite's text can quote what the snapshot's
     // schema supplies, and the copy's own errors name the staging path (Astra R8-12).
     let source = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|_| anyhow::anyhow!("the snapshot's database could not be opened"))?;
-    let copied = db::backup_to(&source, &verify).map_err(|_| anyhow::anyhow!("the rebuild verification copy failed"));
+        .map_err(redacted("the snapshot's database could not be opened"))?;
+    let copied = db::backup_to(&source, &verify).map_err(redacted("the rebuild verification copy failed"));
     drop(source);
     // Only a file this run made is ever removed: `backup_to` creates it exclusively, so an error
     // there means the verification file is somebody else's and stays.
@@ -1131,23 +1136,22 @@ fn stage(
         {
             // Fixed categories from here on: SQLite's text can quote what the snapshot's schema
             // supplies, and the open helper names the staging path (Astra R8-12).
-            let mut conn =
-                db::open(&database).map_err(|_| anyhow::anyhow!("the snapshot's database could not be opened"))?;
+            let mut conn = db::open(&database).map_err(redacted("the snapshot's database could not be opened"))?;
             let integrity: String = conn
                 .query_row("PRAGMA integrity_check", [], |r| r.get(0))
-                .map_err(|_| anyhow::anyhow!("the snapshot's database could not be checked"))?;
+                .map_err(redacted("the snapshot's database could not be checked"))?;
             ensure!(integrity == "ok", "SQLite integrity check failed");
             // a snapshot from an older build: bring the copy (never the snapshot) to this schema
             // first, so the rebuild below and the server that opens it agree on the tables
             db::migrate(&mut conn)
-                .map_err(|_| anyhow::anyhow!("the snapshot's database could not be migrated to this version"))?;
+                .map_err(redacted("the snapshot's database could not be migrated to this version"))?;
             verify_rebuild(&database)?;
             (|| -> anyhow::Result<()> {
                 let epoch = db::meta(&conn, "epoch")?.and_then(|s| s.parse::<u64>().ok()).unwrap_or(1) + 1;
                 db::set_meta(&conn, "epoch", &epoch.to_string())?;
                 crate::reconcile::start(&conn, crate::now_ms())
             })()
-            .map_err(|_| anyhow::anyhow!("the restored database could not be prepared for serving"))?;
+            .map_err(redacted("the restored database could not be prepared for serving"))?;
         }
         // Every directory entry this run made is on disk before the tree is published, and the
         // publication before success is reported, so a power loss after "restored" cannot lose part
@@ -1155,7 +1159,7 @@ fn stage(
         let mut dirs: Vec<PathBuf> = created_dirs.into_iter().collect();
         dirs.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
         for dir in dirs.iter().chain(std::iter::once(&staging)) {
-            sync_dir(dir).map_err(|_| anyhow::anyhow!("the restored tree could not be made durable"))?;
+            sync_dir(dir).map_err(redacted("the restored tree could not be made durable"))?;
         }
         Ok(())
     })();

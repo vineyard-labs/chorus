@@ -103,8 +103,10 @@ pub fn open_and_migrate(cfg: &config::Config) -> anyhow::Result<Connection> {
         let root = backup::private_root(&root)?;
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis();
         let dest = root.path().join(format!("pre-migrate-{stamp}.db"));
-        db::backup_to(&conn, &dest)?;
-        tracing::info!(backup = %dest.display(), "backed up before migrating");
+        // A fixed event and a fixed category: the configured backup path never reaches the log,
+        // and SQLite's text (which can quote the schema) never reaches stderr (Astra R2-14).
+        db::backup_to(&conn, &dest).map_err(backup::redacted("the backup before migrating failed"))?;
+        tracing::info!("backed up the database before migrating (a pre-migrate copy in the backup directory)");
     }
     db::migrate(&mut conn)?;
     // a purge a stop cut short, or whose scrub didn't finish: before anything reads or copies the
