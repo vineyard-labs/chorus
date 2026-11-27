@@ -487,10 +487,9 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
                 return Ok(Some(WriteDenial::forbidden("only its author can edit a message")));
             }
             Some(_) => {}
+            // (an erased message keeps its D-463 tombstone, so `message_channel` is `Some` for it;
+            // `None` is an id never seen, and `target_hold` answers those first in a projected space)
             None => {
-                if crate::visibility::message_erased(conn, id)? {
-                    return Ok(Some(WriteDenial::forbidden("that message was erased")));
-                }
                 let is_space_member = owner == author || role(conn, author, space)?.is_some();
                 return Ok(Some(if is_space_member {
                     WriteDenial::later("unknown_parent", "that message isn't here yet", 30_000)
