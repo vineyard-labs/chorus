@@ -474,20 +474,7 @@ fn receive_non_chat_op(w: &World, account: &str, op: &Op) -> bool {
     }
     match &op.scope {
         s if s == "server" => k.starts_with("emoji."),
-        s if s.starts_with("account:") => {
-            let owner = s.strip_prefix("account:").unwrap_or("");
-            if k == "message.poll_tally" || k == "post.poll_tally" {
-                return owner == account;
-            }
-            if matches!(k, "poll.vote" | "poll.nudge") {
-                return owner == account;
-            }
-            if k.starts_with("follow.") {
-                return owner == account
-                    || op.payload.get("follower_account_id").and_then(Value::as_str) == Some(account);
-            }
-            owner == account
-        }
+        s if s.starts_with("account:") => s.strip_prefix("account:") == Some(account),
         s if s.starts_with("space:") => {
             let sid = s.strip_prefix("space:").unwrap_or("");
             if k == "space.leave" && op.account_id.as_deref() == Some(account) {

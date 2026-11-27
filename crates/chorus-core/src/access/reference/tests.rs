@@ -1220,3 +1220,22 @@ fn message_poll_close_on_non_poll_message_refused() {
     assert_eq!(ans.code(), Some("forbidden"), "closing a non-poll message must be refused: {ans}");
     assert_eq!(ans.text(), Some("no such poll"));
 }
+
+#[test]
+fn follow_ops_stay_in_target_account_scope() {
+    let mut b = WorldBuilder::new();
+    let target = b.add_account(1, "system", true);
+    let follower = b.add_account(2, "person", false);
+    let fid = id(10, 1);
+    let req = b.push(
+        3,
+        &target,
+        &format!("account:{target}"),
+        "follow.request",
+        Some(&fid),
+        json!({"follower_account_id": follower, "target_account_id": target}),
+    );
+    let w = b.world();
+    assert!(receives(&w, &target, &req, 10), "target account receives follow.request in own account scope");
+    assert!(!receives(&w, &follower, &req, 10), "follower never receives target account's follow.request op");
+}
