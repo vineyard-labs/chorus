@@ -435,6 +435,16 @@ paired with another file. An older value of the same field still opens (the oper
 it); that is the limit of §1.1. Members of a space share its key, so binding the account stops
 the operator, not a member with the operator's help (§1.1).
 
+**One op's AD, all its sealed fields together, is capped at 8 MiB** (D-465). Every field of a
+message binds the whole `attachments` list, so N fields over an M-byte list are N × M bytes of AD
+from one op of a few hundred kilobytes. A plan that would build more than 8 MiB is refused
+`bad_input` with no slots, by the writer and by every reader (the reader's `bad_input` has an
+empty path, §8.3), and the expansion is measured from lengths before any AD is allocated, in
+checked integer arithmetic, so a 32-bit build refuses rather than wrapping. No honest record comes
+near it: §8.3's 256 KiB payload cap allows roughly 1 300 quote-item fields over a 128 KiB
+`attachments` list, about 170 MiB, so a reader must apply this cap rather than assume the payload
+alone bounds it.
+
 ### 3.4 Padding
 
 Plaintext = the value as core's canonical JSON text (UTF-8, `len` bytes), then `0x80`, then
@@ -1912,6 +1922,9 @@ readers who left.
 
 - A key the device doesn't hold yet: the field reads as *locked* ("Can't be read yet"); the
   entity is re-projected when the key arrives.
+- A record whose payload is larger than the 256 KiB the server accepts (`op::validate`) is refused
+  as one `bad_input` with an empty path, before any field is read; and one whose sealed fields
+  together bind more than 8 MiB of associated data is refused the same way (D-465, §3.3).
 - An op §4.11 requires to be authenticated that isn't, or a key record whose MAC or signature
   doesn't verify: the record **fails** as below, with the reason "Not written by this account's
   devices" or "This chat's keys don't check out", and unlike below its plain structure is not
