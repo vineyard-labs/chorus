@@ -106,125 +106,99 @@ fn items_after(code: &[char], at: usize) -> Vec<String> {
     out
 }
 
-/// Skip leading `#[…]` attributes (nested `[…]` counted) and an optional `pub` / `pub(…)`
-/// visibility from `i`, returning where the item keyword starts.
-fn item_start(code: &[char], mut i: usize) -> usize {
-    i = skip_ws(code, i);
-    while code.get(i) == Some(&'#') {
-        i = skip_ws(code, i + 1);
-        if code.get(i) == Some(&'!') {
-            i = skip_ws(code, i + 1);
-        }
-        if code.get(i) != Some(&'[') {
-            return i;
-        }
+/// The `(start, end)` char range of every `use` declaration: from the `use` keyword through its
+/// terminating `;` at bracket depth 0. Strings and comments are already blanked by the lexer, so a
+/// brace or `;` inside a literal cannot open or end a span, and an attribute holding `;`
+/// (`#[doc = concat!(stringify!(;))] use …`) is simply behind the start.
+fn use_statement_ranges(code: &[char]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for at in keyword_at(code, "use") {
+        let mut i = at + 3;
         let mut depth = 0usize;
+        let mut end = code.len();
         while i < code.len() {
             match code[i] {
-                '[' => depth += 1,
-                ']' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        i += 1;
-                        break;
-                    }
+                '{' | '(' | '[' => depth += 1,
+                '}' | ')' | ']' => depth = depth.saturating_sub(1),
+                ';' if depth == 0 => {
+                    end = i + 1;
+                    break;
                 }
                 _ => {}
             }
             i += 1;
         }
-        i = skip_ws(code, i);
+        out.push((at, end));
     }
-    if starts_with_at(code, i, "pub") && code.get(i + 3).is_none_or(|c| !is_ident(*c)) {
-        i = skip_ws(code, i + 3);
-        if code.get(i) == Some(&'(') {
-            let mut depth = 0usize;
-            while i < code.len() {
-                match code[i] {
-                    '(' => depth += 1,
-                    ')' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            i += 1;
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                i += 1;
-            }
-            i = skip_ws(code, i);
-        }
-    }
-    i
+    out
 }
 
-/// Is `at` inside a `use` declaration? A module rename only matters there: `identity as &dyn
-/// age::Identity` is a cast of a value, and the scan must not read it as an import alias.
-///
-/// The statement may be wrapped in attributes and a visibility (`#[allow(…)] pub(crate) use …`),
-/// may span lines, and may name its module inside a use tree (`use a::{b::{c as d}}`): walking
-/// backward crosses a `{` only when `::` precedes it, and crosses a `}` that closes a use-tree
-/// group — the group its matching `{` opens, when that `{` follows `::` — so a module alias that
-/// comes after a sibling group (`use a::{b::{self, C}, x as y};`) is still read as an import. Only
-/// `;` and the `}` or `{` of a non-use-tree group end the statement.
-fn in_use_statement(code: &[char], at: usize) -> bool {
-    let mut start = 0;
-    let mut i = at;
-    while i > 0 {
-        i -= 1;
-        if code[i] == ';' {
-            start = i + 1;
-            break;
-        }
-        if code[i] == '}' {
-            // the `}` of an earlier sibling group in the same use tree: skip the whole group and
-            // keep walking, since the statement's `use` is outside it
-            let mut depth = 0usize;
-            let mut open = None;
-            let mut j = i;
-            loop {
-                if code[j] == '}' {
-                    depth += 1;
-                } else if code[j] == '{' {
-                    depth -= 1;
-                    if depth == 0 {
-                        open = Some(j);
-                        break;
-                    }
-                }
-                if j == 0 {
+/// Does the `::{…}` group opening at `open` alias its own `self` (`access::{self as acc}`)? Only an
+/// item at the group's top level can be `self`, so nested groups that alias their own modules do not
+/// count.
+fn self_item_is_aliased(code: &[char], open: usize) -> bool {
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < code.len() {
+        match code[i] {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
                     break;
                 }
-                j -= 1;
             }
-            if let Some(o) = open {
-                let mut b = o;
-                while b > 0 && code[b - 1].is_whitespace() {
-                    b -= 1;
+            c if depth == 1 && is_ident(c) => {
+                let start = i;
+                let mut k = i;
+                while k < code.len() && is_ident(code[k]) {
+                    k += 1;
                 }
-                if b >= 2 && code[b - 1] == ':' && code[b - 2] == ':' {
-                    i = o;
-                    continue;
+                if code[start..k].iter().collect::<String>() == "self" {
+                    let after = skip_ws(code, k);
+                    if starts_with_at(code, after, "as") && code.get(after + 2).is_none_or(|c| !is_ident(*c)) {
+                        return true;
+                    }
                 }
+                i = k;
+                continue;
             }
-            start = i + 1;
-            break;
+            _ => {}
         }
-        if code[i] == '{' {
-            let mut b = i;
-            while b > 0 && code[b - 1].is_whitespace() {
-                b -= 1;
-            }
-            // `use a::{…}` continues the statement; a block brace ends it
-            if !(b >= 2 && code[b - 1] == ':' && code[b - 2] == ':') {
-                start = i + 1;
-                break;
+        i += 1;
+    }
+    false
+}
+
+/// One pass over every `use` statement, read forward. Any `as` straight after `access` or `identity`
+/// renames the module; so does a `{self as …}` group directly under it. Reading forward from the
+/// `use` keyword means the statement's shape never matters — the prefix may be optional (`use {…}`),
+/// groups may double (`use a::{{…}}`) or nest, and an attribute before the statement is behind the
+/// start. A module rename only matters in a `use`: `identity as &dyn age::Identity` is a cast of a
+/// value, and a `use` range never reaches it.
+fn renamed_module_violations(
+    rel: &str,
+    code: &[char],
+    in_test: &impl Fn(usize) -> bool,
+    line_of: &impl Fn(usize) -> usize,
+) -> Vec<String> {
+    let ranges = use_statement_ranges(code);
+    let in_use = |pos: usize| ranges.iter().any(|&(s, e)| pos >= s && pos < e);
+    let mut out = Vec::new();
+    for module in UNRENAMEABLE {
+        let len = module.chars().count();
+        for at in keyword_at(code, module).into_iter().filter(|p| !in_test(*p) && in_use(*p)) {
+            let sep = skip_ws(code, at + len);
+            let aliased = starts_with_at(code, sep, "as") && code.get(sep + 2).is_none_or(|c| !is_ident(*c))
+                || starts_with_at(code, sep, "::")
+                    && code.get(skip_ws(code, sep + 2)) == Some(&'{')
+                    && self_item_is_aliased(code, skip_ws(code, sep + 2));
+            if aliased {
+                out.push(format!("{rel}:{}: `{module}` is renamed by a `use` outside {ALLOWED}", line_of(at)));
             }
         }
     }
-    let start = item_start(code, start);
-    starts_with_at(code, start, "use") && code.get(start + 3).is_some_and(|c| c.is_whitespace())
+    out
 }
 
 /// Is the loader's name at `at` the module declaration (`pub mod identity_load;`) in `lib.rs`? That
@@ -336,6 +310,7 @@ fn scan_source(rel: &str, full: &str) -> Vec<String> {
         }
     }
     out.extend(loader_violations(rel, code, &in_test, &line_of));
+    out.extend(renamed_module_violations(rel, code, &in_test, &line_of));
     for name in BANNED_IDENTS {
         for at in keyword_at(code, name).into_iter().filter(|p| !in_test(*p)) {
             out.push(format!("{rel}:{}: `{name}` outside {ALLOWED}", line_of(at)));
@@ -344,28 +319,12 @@ fn scan_source(rel: &str, full: &str) -> Vec<String> {
     for (module, items) in BANNED_PATHS {
         for at in keyword_at(code, module).into_iter().filter(|p| !in_test(*p)) {
             let sep = skip_ws(code, at + module.chars().count());
-            // `use …::access as acc;` / `use …::identity_load as il;`: an alias renames the choke
-            // point into a token the scan cannot follow, so the alias alone is the violation
-            if UNRENAMEABLE.contains(module)
-                && in_use_statement(code, at)
-                && starts_with_at(code, sep, "as")
-                && code.get(sep + 2).is_none_or(|c| !is_ident(*c))
-            {
-                out.push(format!("{rel}:{}: `{module} as …` (a renamed module) outside {ALLOWED}", line_of(at)));
-                continue;
-            }
             if !starts_with_at(code, sep, "::") {
                 continue;
             }
             for item in items_after(code, sep + 2) {
                 if items.contains(&item.as_str()) {
                     out.push(format!("{rel}:{}: `{module}::{item}` outside {ALLOWED}", line_of(at)));
-                } else if item == "self" && UNRENAMEABLE.contains(module) {
-                    // `use …::access::{self as acc};` imports the module under another name
-                    out.push(format!(
-                        "{rel}:{}: `{module}::{{self …}}` (a renamed module) outside {ALLOWED}",
-                        line_of(at)
-                    ));
                 }
             }
         }
@@ -480,6 +439,38 @@ fn guard_catches_core_calls_loads_aliases_and_exclusion_reads() {
         ("the loader module itself re-exported", "use crate::identity_load;\n"),
         ("loader alias via a self group", "use crate::identity_load::{self as il};\nfn f() { il::load(conn, a, 0); }"),
         ("loader glob", "use crate::identity_load::*;\n"),
+        // --- `use` read forward: groups with no `::` before their `{`, and attributes holding `;` ---
+        ("bare group module alias", "use {chorus_core::identity::access as acc};\nfn f() { acc::chat(); }"),
+        ("bare group identity alias", "use {chorus_core::identity as id};\nfn f() { id::resolve(&c, &m); }"),
+        ("bare group loader alias", "use {crate::identity_load as il};\nfn f() { il::load(conn, a, 0); }"),
+        ("doubled braced loader alias", "use crate::{{identity_load as il}};\nfn f() { il::load(conn, a, 0); }"),
+        ("doubled braced identity alias", "use chorus_core::{{identity as id}};\nfn f() { id::resolve(&c, &m); }"),
+        (
+            "doubled braced group before the alias",
+            "use crate::{{db::Conn}, identity_load as il};\nfn f() { il::load(conn, a, 0); }",
+        ),
+        (
+            "doubled braced access alias",
+            "use chorus_core::{{model::Op}, identity::access as acc};\nfn f() { acc::chat(); }",
+        ),
+        ("identity alias in a bare doubled group", "use {{crate::identity as id}};\nfn f() { id::resolve(&c, &m); }"),
+        ("nested group under identity", "use crate::{identity::{access as acc}};\nfn f() { acc::chat(); }"),
+        (
+            "attribute holding a semicolon",
+            "#[doc = concat!(stringify!(;))] use chorus_core::identity::access as acc;\nfn f() { acc::chat(); }",
+        ),
+        (
+            "attribute holding a block",
+            "#[doc = concat!(stringify!({}))] use crate::identity::access as acc;\nfn f() { acc::chat(); }",
+        ),
+        (
+            "attribute holding a semicolon before a loader alias",
+            "#[doc = concat!(stringify!(;))] use crate::identity_load as il;\nfn f() { il::load(conn, a, 0); }",
+        ),
+        (
+            "self group after a bare group",
+            "use {chorus_core::identity::{self as id}};\nfn f() { id::resolve(&c, &m); }",
+        ),
     ];
     for (what, text) in cases {
         assert!(!scan_source("activity.rs", text).is_empty(), "{what} must be caught: {text}");
