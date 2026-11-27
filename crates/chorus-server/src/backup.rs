@@ -219,8 +219,16 @@ fn take(cfg: &Config, root: &Path) -> anyhow::Result<Option<PathBuf>> {
     }
 }
 
-fn verify_rebuild(database: &Path) -> anyhow::Result<()> {
-    let verify = database.with_extension("verify.db");
+/// `space`'s authoritative columns: every column a rebuild reproduces exactly.
+///
+/// `chats_seq` and `chats_op_id` are excluded: they are the identity cache's invalidation counters
+/// (`docs/ACCESS.md` §4.3), bumped by the live projector in the op's own transaction and reset to
+/// `(0, '')` by a rebuild. One list, so `verify_rebuild` and the ingest fuzz snapshot cannot drift
+/// apart (Neon, ACCESS-0 r2 finding 4).
+pub const SPACE_AUTHORITATIVE_COLS: &str = "id, kind, owner_account_id, name, icon, color, description, settings, roles,
+            created_at, deleted_at, clocks, roles_hlc, roles_op";
+
+fn verify_rebuild(database: &Path) -> anyhow::Result<()> {    let verify = database.with_extension("verify.db");
     let result = (|| -> anyhow::Result<()> {
         let source = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         db::backup_to(&source, &verify)?;
@@ -239,10 +247,7 @@ fn verify_rebuild(database: &Path) -> anyhow::Result<()> {
                 // ACCESS-0: invalidation counters, not an answer: a rebuild starts them at their
                 // defaults (0/''), so only the authoritative columns are compared.
                 "identity_cache" => continue,
-                "space" => {
-                    "id, kind, owner_account_id, name, icon, color, description, settings, roles,
-                            created_at, deleted_at, clocks, roles_hlc, roles_op"
-                }
+                "space" => SPACE_AUTHORITATIVE_COLS,
                 "front_review" => "id, account_id, switch_a, switch_b, resolution, resolved_at",
                 "read_state" => "channel_id, account_id, reader_member_id, last_read_message_id, last_read_message_at",
                 _ => "*",

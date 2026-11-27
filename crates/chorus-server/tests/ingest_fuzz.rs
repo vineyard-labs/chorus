@@ -240,8 +240,12 @@ fn snapshot(conn: &Connection) -> Vec<(String, Vec<String>)> {
         .into_iter()
         .filter(|t| !skip.contains(&t.as_str()))
         .map(|t| {
+            // ACCESS-0 (Neon r2 finding 4): `space`'s two trailing columns are the identity cache's
+            // invalidation counters, bumped live and reset by a rebuild (backup::verify_rebuild
+            // skips them for the same reason): compare the authoritative columns only.
+            let cols = if t == "space" { chorus_server::backup::SPACE_AUTHORITATIVE_COLS } else { "*" };
             let mut rows: Vec<String> = conn
-                .prepare(&format!("SELECT * FROM \"{t}\""))
+                .prepare(&format!("SELECT {cols} FROM \"{t}\""))
                 .unwrap()
                 .query_map([], |r| {
                     let n = r.as_ref().column_count();
@@ -260,6 +264,73 @@ fn snapshot(conn: &Connection) -> Vec<(String, Vec<String>)> {
             (t, rows)
         })
         .collect()
+}
+
+/// ACCESS-0 (Neon r2 finding 4): live ingest bumps `space.(chats_seq, chats_op_id)` inside an op's
+/// transaction, while a rebuild resets them to `(0, '')` (they are cache invalidation counters, not
+/// data). The world snapshot must compare the authoritative columns only, or a batch that accepts
+/// both a `space.create` and a `channel.*` op in that space fails its live-vs-rebuild comparison.
+#[test]
+fn rebuild_matches_live_snapshot_after_space_and_channel_ops() {
+    let mut w = world();
+    let space = w.space.clone();
+    let channel = new_id(NOW as u64 + 7, [0x44; 10]);
+    let ops = [
+        Op {
+            id: new_id(NOW as u64 + 1, [0x41; 10]),
+            kind: "space.create".into(),
+            v: 1,
+            scope: format!("space:{space}"),
+            entity_id: Some(space.clone()),
+            hlc: Hlc::new(NOW as u64 + 1, 0, 1),
+            device_at: NOW + 1,
+            tz_offset_min: 0,
+            mono: None,
+            boot_id: None,
+            time_source: TimeSource::Auto,
+            seen_seq: 0,
+            member_id: None,
+            payload: json!({"kind": "shared", "name": "Snapshot"}),
+            seq: None,
+            account_id: None,
+            device_id: None,
+            occurred_at: None,
+            received_at: None,
+        },
+        Op {
+            id: new_id(NOW as u64 + 2, [0x42; 10]),
+            kind: "channel.create".into(),
+            v: 1,
+            scope: format!("space:{space}"),
+            entity_id: Some(channel),
+            hlc: Hlc::new(NOW as u64 + 2, 0, 1),
+            device_at: NOW + 2,
+            tz_offset_min: 0,
+            mono: None,
+            boot_id: None,
+            time_source: TimeSource::Auto,
+            seen_seq: 0,
+            member_id: None,
+            payload: json!({"space_id": space, "kind": "text", "name": "snap"}),
+            seq: None,
+            account_id: None,
+            device_id: None,
+            occurred_at: None,
+            received_at: None,
+        },
+    ];
+    for (i, o) in ops.into_iter().enumerate() {
+        let kind = o.kind.clone();
+        let (r, new) = ingest::accept(&w.conn, &session(&w.account), o, NOW + 1 + i as i64, false).unwrap();
+        assert!(r.error.is_none(), "{kind}: {:?}", r.error);
+        assert!(new.is_some(), "{kind} was not accepted");
+    }
+    let live = snapshot(&w.conn);
+    project::rebuild(&mut w.conn).unwrap();
+    let rebuilt = snapshot(&w.conn);
+    for ((t, a), (_, b)) in live.iter().zip(&rebuilt) {
+        assert_eq!(a, b, "table {t} differs after a rebuild");
+    }
 }
 
 #[test]
