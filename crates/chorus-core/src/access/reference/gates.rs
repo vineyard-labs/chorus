@@ -1768,12 +1768,13 @@ fn g8_right_write(
 
     // Restore (`restore::allowed`, D-053: creator or latest deleter, never moderator by role)
     if k.ends_with(".restore") {
-        let Some((table, eid)) = op::spec(k).and_then(|s| op.entity().map(|id| (s.table.to_string(), id.to_string())))
-        else {
+        // D-443: "which row does this op write as its own" is `sync::written_dep`, so the reference
+        // finds the creator and deletes of the restored row exactly as `restore::allowed`'s callers do.
+        let Some(dep) = crate::sync::written_dep(op) else {
             return record_write_fail(trace, Gate::G8Right, "restore_target", "forbidden", "no such item".into());
         };
-        let related = w.entity_ops.get(&(table, eid.clone())).map(Vec::as_slice).unwrap_or(&[]);
-        if !restore::allowed(k, &op.scope, &eid, author, related.iter()) {
+        let related = w.entity_ops.get(&(dep.table.to_string(), dep.id.clone())).map(Vec::as_slice).unwrap_or(&[]);
+        if !restore::allowed(k, &op.scope, &dep.id, author, related.iter()) {
             return record_write_fail(
                 trace,
                 Gate::G8Right,

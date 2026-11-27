@@ -43,6 +43,12 @@ const OTHER_TABLE_ENTITY_FNS: &[(&str, &str, &str)] = &[
     (CORE_SYNC, "written_dep", "which row does this op write as its own"),
     // the row an op writes into, for the ownership check
     ("crates/chorus-server/src/ingest.rs", "foreign_item", "does another account own the row"),
+    // the reference oracle's own copy of that ownership check (same question, same answer)
+    (
+        "crates/chorus-core/src/access/reference/gates.rs",
+        "check_foreign_item_owner",
+        "does another account own the row",
+    ),
     // the home table of the entity an op touches, for the scope check
     ("crates/chorus-server/src/ingest.rs", "foreign_scope", "does this entity come from its own space"),
     // a new op's payload value rules (`message_id` must be the op's entity, D3 r7)
