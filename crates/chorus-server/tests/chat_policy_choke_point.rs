@@ -15,7 +15,8 @@
 //! - **a renamed module**: inside any `use` statement, `access`/`identity` followed by `as`, or a
 //!   `{self as …}` group under it. Every `use` is read forward to its terminating `;`, so the shape
 //!   of the tree (a bare group `use {…}`, doubled braces, nesting, an attribute carrying a `;`) does
-//!   not matter. The statement is the range; `identity as &dyn age::Identity` is not in one;
+//!   not matter. The statement is the range; `identity as &dyn age::Identity` is not in one, and
+//!   neither is a precise-capture bound (`impl Sized + use<'a>`), which is not a statement;
 //! - **the loader's name**: every occurrence of the token `identity_load` that does not start a `::`
 //!   path (the `pub mod identity_load;` in `lib.rs` is the exception), and any `::{…}` group under it
 //!   naming `self` or `*`. This is what catches a macro pasting the name (`import!(identity_load)`)
@@ -136,10 +137,14 @@ fn items_after(code: &[char], at: usize) -> Vec<String> {
 /// The `(start, end)` char range of every `use` declaration: from the `use` keyword through its
 /// terminating `;` at bracket depth 0. Strings and comments are already blanked by the lexer, so a
 /// brace or `;` inside a literal cannot open or end a span, and an attribute holding `;`
-/// (`#[doc = concat!(stringify!(;))] use …`) is simply behind the start.
+/// (`#[doc = concat!(stringify!(;))] use …`) is simply behind the start. A `use` right before `<` is
+/// a precise-capture bound (`impl Sized + use<'a>`, edition 2024), not a statement, and opens nothing.
 fn use_statement_ranges(code: &[char]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     for at in keyword_at(code, "use") {
+        if code.get(skip_ws(code, at + 3)) == Some(&'<') {
+            continue;
+        }
         let mut i = at + 3;
         let mut depth = 0usize;
         let mut end = code.len();
@@ -769,6 +774,11 @@ macro_rules! decode_op {
         chorus_core::model::$op::decode(b)
     };
 }
+/// A precise-capture bound is not a `use` statement, so it opens no range around the cast below.
+fn capture<'a>() -> impl Sized + use<'a> {
+    let _ = identity as &dyn age::Identity;
+}
+const AFTER_CAPTURE: u8 = 0;
 "#;
     assert_eq!(scan_source("perms.rs", fine), Vec::<String>::new());
 }
