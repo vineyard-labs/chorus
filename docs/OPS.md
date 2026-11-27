@@ -363,7 +363,10 @@ download, no key, no new state.
 
 **Reading the result.** `GET /admin/health` has an `offsite` object: whether it is configured, the
 public recipient, `last_success_at` (the newest receipt's time), `last_upload` (its bytes and
-SHA-256), `last_failure_at`, and `receipts_readable`. `/metrics` (admin, `[server] metrics = true`)
+SHA-256), `last_failure_at`, and `receipts_readable` (false when the stored receipts do not parse
+or any one is not the shape this server writes: then no receipt field is shown, `offsite receipts`
+fails with "the recorded offsite receipts are damaged" and prints no flags, and the next upload
+fails rather than overwrite them). `/metrics` (admin, `[server] metrics = true`)
 has `chorus_offsite_last_success_timestamp` and `chorus_offsite_last_failure_timestamp` (seconds
 since the epoch; 0 = never). Both are read from the database the same way, so a restart does not
 reset them. **Alert on the age of `last_success_at`, not on `last_failure_at`:** a failed attempt is

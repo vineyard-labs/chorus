@@ -71,10 +71,19 @@ impl Receipt {
         format!("--object {} --bytes {} --sha256 {}", self.object, self.bytes, self.sha256)
     }
 
-    /// The shape of a receipt typed in by the owner, checked before anything is fetched.
+    /// The one shape a receipt has, wherever it comes from: typed in by the owner (checked before
+    /// anything is fetched), recorded after an upload, or read back from `server_meta` (Astra R2-5).
+    /// The object is a key this server generates - letters, digits, `.`, `_`, `-` and `/`, no empty,
+    /// `.` or `..` segment, not starting with `-`, ending `.age`, at most 1024 bytes - so the
+    /// `--object` flag it is printed into is safe to paste into a shell.
     pub fn validate(&self) -> anyhow::Result<()> {
+        let key = &self.object;
         ensure!(
-            self.object.ends_with(".age") && !self.object.chars().any(char::is_control),
+            key.len() <= 1024
+                && key.ends_with(".age")
+                && !key.starts_with('-')
+                && key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+                && !key.split('/').any(|segment| segment.is_empty() || segment == "." || segment == ".."),
             "not an offsite backup object"
         );
         ensure!(self.bytes > 0, "the receipt's byte count must be positive");
@@ -82,6 +91,7 @@ impl Receipt {
             self.sha256.len() == 64 && self.sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
             "the receipt's SHA-256 must be 64 lowercase hex digits"
         );
+        ensure!(self.uploaded_at_ms >= 0, "the receipt's upload time is not a time");
         Ok(())
     }
 }
@@ -153,12 +163,20 @@ const LAST_FAILURE_KIND: &str = "offsite_last_failure_kind";
 /// About a year of nightly uploads; a bucket's lifecycle rule has usually expired older objects.
 pub const KEEP_RECEIPTS: usize = 400;
 
-/// The recorded receipts, newest first. A value that does not parse is an error, never "none".
+/// The recorded receipts, newest first: the one reader of them (health, `/metrics`, the CLI, the
+/// probe and the next upload's record all come here). A value that does not parse, or any receipt
+/// that is not [`Receipt::validate`]'s shape, is one fixed error - never "none", and never a field of
+/// it (Astra R2-5: a restored or damaged value must not reach health or the copyable CLI output).
 pub fn receipts(conn: &Connection) -> anyhow::Result<Vec<Receipt>> {
     match db::meta(conn, RECEIPTS)? {
         None => Ok(Vec::new()),
         Some(text) => {
-            serde_json::from_str(&text).map_err(|_| anyhow::anyhow!("the recorded offsite receipts are unreadable"))
+            let damaged = || anyhow::anyhow!("the recorded offsite receipts are damaged");
+            let list: Vec<Receipt> = serde_json::from_str(&text).map_err(|_| damaged())?;
+            if list.iter().any(|receipt| receipt.validate().is_err()) {
+                return Err(damaged());
+            }
+            Ok(list)
         }
     }
 }
@@ -168,6 +186,7 @@ pub fn record_upload(conn: &mut Connection, receipt: &Receipt) -> anyhow::Result
     // IMMEDIATE, not DEFERRED (L2): the transaction writes, and in WAL mode a commit by the server's
     // writer between a deferred read and its upgrade returns SQLITE_BUSY_SNAPSHOT, which
     // `busy_timeout` does not retry - the upload completed and its receipt would be lost.
+    receipt.validate()?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mut list = receipts(&tx)?;
     list.insert(0, receipt.clone());
@@ -333,12 +352,46 @@ mod tests {
         assert!(!health.to_string().contains(marker), "{health}");
     }
 
+    /// Astra R2-5: a stored receipt list that parses but holds a marker in the digest, or an object
+    /// name that is not shell-safe, reaches neither health nor the CLI: health says the receipts are
+    /// unreadable and reports no upload, and the reader returns one fixed error.
+    #[test]
+    fn a_damaged_stored_receipt_reaches_neither_health_nor_the_cli() {
+        let marker = "synthetic-receipt-marker";
+        let mut cfg = crate::config::Config::default();
+        cfg.offsite.endpoint = "https://storage.example".into();
+        cfg.offsite.bucket = "b".into();
+        cfg.offsite.recipient = crypto::keygen().1;
+        for stored in [
+            serde_json::json!([{"object": "chorus/s/x.age", "bytes": 5, "sha256": marker, "uploaded_at_ms": 7}]),
+            serde_json::json!([{"object": format!("chorus/$(echo {marker})/x.age"), "bytes": 5,
+                                "sha256": "a".repeat(64), "uploaded_at_ms": 7}]),
+            serde_json::json!([{"object": "chorus/s/x.age", "bytes": 5, "sha256": "a".repeat(64), "uploaded_at_ms": 7},
+                               {"object": "chorus/s/y.age; rm -rf ~", "bytes": 5, "sha256": "a".repeat(64)}]),
+        ] {
+            let conn = migrated();
+            db::set_meta(&conn, RECEIPTS, &stored.to_string()).unwrap();
+            let error = receipts(&conn).unwrap_err().to_string();
+            assert_eq!(error, "the recorded offsite receipts are damaged");
+            let health = health(&cfg.offsite, &conn);
+            assert_eq!(health["receipts_readable"], false, "{health}");
+            assert_eq!(health["last_upload"], serde_json::Value::Null, "{health}");
+            assert_eq!(health["last_success_at"], serde_json::Value::Null, "{health}");
+            assert!(!health.to_string().contains(marker), "{health}");
+        }
+    }
+
     #[test]
     fn a_typed_receipt_is_checked_before_anything_is_fetched() {
         assert!(receipt(1).validate().is_ok());
         for bad in [
             Receipt { object: "chorus/s/x.json".into(), ..receipt(1) },
             Receipt { object: "chorus/s/x\n.age".into(), ..receipt(1) },
+            Receipt { object: "chorus/$(id)/x.age".into(), ..receipt(1) },
+            Receipt { object: "chorus/s x.age".into(), ..receipt(1) },
+            Receipt { object: "-chorus/x.age".into(), ..receipt(1) },
+            Receipt { object: "chorus/../x.age".into(), ..receipt(1) },
+            Receipt { uploaded_at_ms: -1, ..receipt(1) },
             Receipt { bytes: 0, ..receipt(1) },
             Receipt { sha256: "A".repeat(64), ..receipt(1) },
             Receipt { sha256: "a".repeat(63), ..receipt(1) },
