@@ -2388,3 +2388,56 @@ fn cannot_create_thread_on_soft_deleted_message() {
         assert!(accepted.is_none(), "thread create on soft-deleted parent must fail: {ack:?}");
     }
 }
+
+/// ACCESS.md §2.3: physically purged messages must be rejected even for the space owner/author across
+/// `reaction.*`, `message.delete/restore/pin/unpin`, returning `"that message was erased"` for own
+/// erased targets and `"no such message"` for another account's erased target.
+#[test]
+fn purged_message_refuses_owner_reaction_and_moderation_without_author_oracle() {
+    use chorus_server::{config, purge};
+
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let bob = w.account("person", "bob");
+    let kai = w.member(&alice, "Kai");
+    let pat = w.member(&bob, "Pat");
+    let space = w.space(&alice, "shared", "Space");
+    let scope = format!("space:{space}");
+    w.join(&alice, &space, &bob);
+    let ch = w.channel(&alice, &space, "text", "open", json!({}));
+
+    let alice_msg = w.say(&alice, &space, &ch, &[&kai], "alice purged");
+    let bob_msg = w.say(&bob, &space, &ch, &[&pat], "bob purged");
+
+    let mut cfg = config::Config::default();
+    let dir = std::env::temp_dir().join(format!("chorus-purge-react-{}", w.id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    cfg.server.data_dir = dir.clone();
+    purge::run(&cfg, &mut w.c, &purge::Target::Message(alice_msg.clone()), &alice).unwrap();
+    purge::run(&cfg, &mut w.c, &purge::Target::Message(bob_msg.clone()), &bob).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    for (label, target, expected_msg) in [
+        ("own purged", alice_msg.as_str(), "that message was erased"),
+        ("other purged", bob_msg.as_str(), "no such message"),
+    ] {
+        for (kind, entity, payload) in [
+            (
+                "reaction.add",
+                None,
+                json!({"target_type": "message", "target_id": target, "member_id": kai, "emoji": "💜"}),
+            ),
+            ("message.delete", Some(target), json!({})),
+            ("message.restore", Some(target), json!({})),
+            ("message.pin", Some(target), json!({"pinned": true})),
+            ("message.unpin", Some(target), json!({})),
+        ] {
+            let t = w.at();
+            let op = make_op(w.id(), kind, &scope, entity, t, 20, payload);
+            let (ack, accepted) = ingest::accept(&w.c, &session(&alice, t), op, t, false).unwrap();
+            assert!(accepted.is_none(), "{label} {kind} must fail: {ack:?}");
+            assert_eq!(ack.error.as_ref().map(|e| e.code.as_str()), Some("forbidden"), "{label} {kind}");
+            assert_eq!(ack.error.as_ref().map(|e| e.message.as_str()), Some(expected_msg), "{label} {kind}");
+        }
+    }
+}

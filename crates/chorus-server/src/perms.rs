@@ -409,6 +409,30 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
             }
         }
     }
+    // `reaction.*` (message), `message.delete/restore/pin/unpin/poll_close`, `handover.ack`, and
+    // `checklist.set` must reject purged message targets even for the space owner (`ACCESS.md` §2.3).
+    // Own erased targets say "was erased"; another account's erased target takes the never-seen answer.
+    if (matches!(
+        o.kind.as_str(),
+        "message.delete"
+            | "message.restore"
+            | "message.pin"
+            | "message.unpin"
+            | "message.poll_close"
+            | "handover.ack"
+            | "checklist.set"
+    ) || (o.kind.starts_with("reaction.") && str_of(&o.payload, "target_type") != Some("post")))
+        && let Some(id) = message_target(o)
+        && message_channel(conn, id)?.is_none()
+        && let Some(orig) = erased_message_creator(conn, id)?
+    {
+        let text = if orig.as_deref() == Some(author) {
+            if o.kind == "message.poll_close" { "that poll was erased" } else { "that message was erased" }
+        } else {
+            "no such message"
+        };
+        return Ok(Some(WriteDenial::forbidden(text)));
+    }
     // G5 before G6: poll_close author & channel checks precede `read_only` on deleted chats.
     if o.kind == "message.poll_close"
         && let Some(id) = message_target(o)
