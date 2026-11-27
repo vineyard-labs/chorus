@@ -1115,10 +1115,25 @@ pub fn after_project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
 /// The chain below names a sequence of stored rows, and an op id does not determine one: a rolled-back
 /// batch is resent with the same client-assigned id, while the server re-stamps `occurred_at` on every
 /// attempt (`ingest::accept` → `time::correct`, from the receive time and the session's clock sample),
-/// and a client's outbox may resent a queued id with a coalesced payload. `seq` is deliberately absent
-/// (a rolled-back rowid is handed out again); everything the presence/config/chats readers fold goes
-/// in, so two stored rows with the same id but a different time, HLC or payload are two revisions
-/// (Opus, ACCESS-0 r4 finding M1′).
+/// and a client's outbox may resent a queued id with a coalesced payload. Everything the
+/// presence/config/chats readers fold goes in, so two stored rows with the same id but a different
+/// time, HLC or payload are two revisions (Opus, ACCESS-0 r4 finding M1′).
+///
+/// In: `id`, `kind`, `v`, `scope`, `entity_id`, `member_id`, `hlc`, `occurred_at`, `device_at`, the
+/// canonical payload, and `account_id` (the pref projection keys a `pref.set` on it, not on its scope).
+/// Left out, each because no reader of these counters folds it (ACCESS-0 r4 N1):
+///
+/// - `seq`: a SQLite rowid; a rolled-back one is handed out again, so it would name no history;
+/// - `received_at`: the server's receive stamp; the readers order by `occurred_at`/`hlc` (time rules,
+///   fronts) and never by when the server got the op;
+/// - `device_id`: a device pref names its device in the payload (`device`), which is in;
+/// - `tz_offset_min`, `mono`, `boot_id`, `time_source`, `time_suspect`: clock evidence `time::correct`
+///   already turned into `occurred_at`, which is in;
+/// - `seen_seq`: the sender's sync cursor, never projected;
+/// - `restored`: a restore replay stores the op as first written; the flag changes no folded field.
+///
+/// **A reader that starts folding another op column must add it here**, or two different histories
+/// could share a revision and a cache entry.
 fn stored_op_digest(o: &Op) -> String {
     fn field(b: &mut Vec<u8>, bytes: &[u8]) {
         b.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
@@ -1139,8 +1154,11 @@ fn stored_op_digest(o: &Op) -> String {
     field(&mut b, &o.occurred_at.unwrap_or_default().to_le_bytes());
     b.push(u8::from(o.occurred_at.is_some()));
     field(&mut b, &o.device_at.to_le_bytes());
+    opt_field(&mut b, o.account_id.as_deref());
     // the payload exactly as the projector reads it: `serde_json` prints one `Value` the same way
-    // every time, and these payloads are small (a message's text is not on a bumping op)
+    // every time. Config and presence ops carry small payloads; a `message.send`/`forward` that is a
+    // waiting thread's late parent (`Touch::ChatsIfParent`) carries the whole message, text included,
+    // so `bump_chats` digests it once for all the spaces it bumps (ACCESS-0 r4 N2).
     field(&mut b, &serde_json::to_vec(&o.payload).unwrap_or_default());
     crate::hex(&Sha256::digest(&b)[..16])
 }
@@ -1156,11 +1174,11 @@ fn stored_op_digest(o: &Op) -> String {
 /// same history yields the same id, and the same history yields the same answer — whether the fill
 /// happened in a committed op, a `SAVEPOINT accept_op` that rolled back, or a whole batch that did
 /// (Opus, ACCESS-0 r3 finding M1, r4 finding M1′).
-fn chained_rev(prev: &str, o: &Op) -> String {
+fn chained_rev(prev: &str, digest: &str) -> String {
     let mut h = Sha256::new();
     h.update(prev.as_bytes());
     h.update([0u8]);
-    h.update(stored_op_digest(o).as_bytes());
+    h.update(digest.as_bytes());
     crate::hex(&h.finalize()[..16])
 }
 
@@ -1171,13 +1189,13 @@ fn stored_rev(conn: &Connection, sql: &str, key: &str) -> anyhow::Result<String>
 }
 
 fn bump_presence(conn: &Connection, account: &str, seq: i64, o: &Op) -> anyhow::Result<()> {
-    let rev = chained_rev(&stored_rev(conn, PRESENCE_REV, account)?, o);
+    let rev = chained_rev(&stored_rev(conn, PRESENCE_REV, account)?, &stored_op_digest(o));
     conn.prepare_cached(BUMP_PRESENCE)?.execute(params![account, seq, rev])?;
     Ok(())
 }
 
 fn bump_config(conn: &Connection, account: &str, seq: i64, o: &Op) -> anyhow::Result<()> {
-    let rev = chained_rev(&stored_rev(conn, CONFIG_REV, account)?, o);
+    let rev = chained_rev(&stored_rev(conn, CONFIG_REV, account)?, &stored_op_digest(o));
     conn.prepare_cached(BUMP_CONFIG)?.execute(params![account, seq, rev])?;
     Ok(())
 }
@@ -1190,8 +1208,13 @@ fn bump_chats(conn: &Connection, finder: &str, key: &str, seq: i64, o: &Op) -> a
         .prepare_cached(finder)?
         .query_map(params![key], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;
+    if spaces.is_empty() {
+        return Ok(());
+    }
+    // one digest of the op for every space it bumps (a late parent's payload is a whole message)
+    let digest = stored_op_digest(o);
     for (space, prev) in spaces {
-        conn.prepare_cached(BUMP_CHATS)?.execute(params![seq, chained_rev(&prev, o), space])?;
+        conn.prepare_cached(BUMP_CHATS)?.execute(params![seq, chained_rev(&prev, &digest), space])?;
     }
     Ok(())
 }
@@ -1651,6 +1674,11 @@ pub fn statements() -> Vec<(&'static str, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The revision a bump of `o` chains onto `prev` (production digests the op once per bump).
+    fn chained_rev(prev: &str, o: &Op) -> String {
+        super::chained_rev(prev, &stored_op_digest(o))
+    }
     use chorus_core::hlc::Hlc;
     use serde_json::json;
 
@@ -1983,11 +2011,15 @@ mod tests {
         rehlc.hlc = Hlc::new(2, 0, 9);
         let mut rekinded = base.clone();
         rekinded.kind = "front.define".into();
+        // the pref projection keys on the op's account, not its scope (ACCESS-0 r4 N1)
+        let mut reaccounted = base.clone();
+        reaccounted.account_id = Some("another".into());
         for (why, other) in [
             ("a re-stamped time", &restamped),
             ("a changed payload", &repayloaded),
             ("another HLC", &rehlc),
             ("another kind", &rekinded),
+            ("another account", &reaccounted),
         ] {
             assert_ne!(stored_op_digest(&base), stored_op_digest(other), "{why} must be another digest");
             assert_ne!(chained_rev("", &base), chained_rev("", other), "{why} must be another revision");

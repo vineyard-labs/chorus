@@ -737,8 +737,15 @@ G7 goes through one function, `identity::policy(conn, account, channel, now)` (s
      `[valid_from, valid_until)`. Each `*_op_id` is a **chained revision id**, `rev = H(prev_rev ‖
      digest(op as stored))` (`chained_rev`/`stored_op_digest` in `identity_load.rs`), not the op id:
      the key names the counter's whole history, so a fill can only ever be reused by the same
-     history. The digest covers the stored row — `id`, `kind`, `v`, `scope`, `entity_id`,
-     `member_id`, `hlc`, `occurred_at`, `device_at` and the canonical payload, not `seq` — because an
+     history. The digest covers every field of the stored row a counter's reader folds — `id`, `kind`,
+     `v`, `scope`, `entity_id`, `member_id`, `hlc`, `occurred_at`, `device_at`, `account_id` (the pref
+     projection keys on it) and the canonical payload — and leaves out, because no such reader folds
+     them (ACCESS-0 r4 N1): `seq` (a rolled-back rowid is reused), `received_at` (readers order by
+     `occurred_at`/`hlc`), `device_id` (a device pref names its device in the payload), `tz_offset_min`,
+     `mono`, `boot_id`, `time_source`, `time_suspect` (clock evidence already folded into
+     `occurred_at`), `seen_seq` (never projected) and `restored` (a replay stores the op as first
+     written); a reader that starts folding another op column must add it to the digest. It is
+     computed once per bump, once for all the spaces a late parent message bumps (N2). It is needed because an
      op id alone does **not** determine a stored row: the server re-stamps `occurred_at` on every
      attempt (`ingest::accept` → `time::correct`, from the receive time and the session's clock
      sample), and a client outbox can resend a queued id with a coalesced payload, so the same id can
