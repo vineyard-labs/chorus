@@ -1935,9 +1935,11 @@ pub fn rebuild_swap_timed(
         }
         // everything no projection derives, copied as it is (in one pass, through the source's
         // connection, which holds the lock)
+        /// `(table, source row count)` per copied table, and `server_meta`'s keys for the swap check.
+        type CopiedRows = (Vec<(String, i64)>, Vec<String>);
         src.execute("ATTACH DATABASE ?1 AS fresh", [fresh.to_string_lossy().as_ref()])?;
         src.execute_batch("PRAGMA fresh.journal_mode = OFF; PRAGMA fresh.synchronous = OFF")?;
-        let copied = (|| -> anyhow::Result<Vec<(String, i64)>> {
+        let copied = (|| -> anyhow::Result<CopiedRows> {
             let tables: Vec<(String, String)> = src
                 .prepare("SELECT name, coalesce(sql, '') FROM fresh.sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")?
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -1948,6 +1950,7 @@ pub fn rebuild_swap_timed(
                 .map(|(n, _)| n.as_str())
                 .collect();
             let mut counts = Vec::new();
+            let mut meta_keys: Vec<String> = Vec::new();
             // the rows held their CHECKs in the source; checking each op's JSON again is most of
             // a copy's work
             src.execute_batch("PRAGMA ignore_check_constraints = ON; BEGIN")?;
@@ -1970,16 +1973,25 @@ pub fn rebuild_swap_timed(
                 )?;
                 let n: i64 = src.query_row(&format!("SELECT count(*) FROM main.\"{name}\""), [], |r| r.get(0))?;
                 counts.push((name.clone(), n));
+                if name == "server_meta" {
+                    // the check below runs on the fresh file alone: record the source's keys here,
+                    // while it is still attached (a lost key must fail the swap, a gained one — the
+                    // rotated generation token — must not)
+                    meta_keys = src
+                        .prepare("SELECT key FROM main.server_meta")?
+                        .query_map([], |r| r.get(0))?
+                        .collect::<Result<_, _>>()?;
+                }
             }
             src.execute_batch("COMMIT")?;
-            Ok(counts)
+            Ok((counts, meta_keys))
         })();
         if copied.is_err() && !src.is_autocommit() {
             let _ = src.execute_batch("ROLLBACK");
         }
         src.execute_batch("PRAGMA ignore_check_constraints = OFF")?;
         src.execute_batch("DETACH DATABASE fresh")?;
-        let copied = copied?;
+        let (copied, meta_keys) = copied?;
         time("(copy the log and server tables)", t.elapsed());
         let n = {
             let mut out = Connection::open(&fresh)?;
@@ -1998,7 +2010,7 @@ pub fn rebuild_swap_timed(
             let t = std::time::Instant::now();
             let check: String = out.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
             ensure!(check == "ok", "the rebuilt database fails its check: {check}");
-            ensure_copied_rows_kept(&out, &copied)?;
+            ensure_copied_rows_kept(&out, &copied, &meta_keys)?;
             time("(check)", t.elapsed());
             // the server runs it in WAL mode; switching is instant on a file nobody else has open
             out.execute_batch("PRAGMA locking_mode = NORMAL")?;
@@ -2048,21 +2060,27 @@ pub fn rebuild_swap_timed(
 /// The copy check a swapped rebuild runs before it swaps: every table it copied keeps all its rows.
 ///
 /// `server_meta` is copied as it is, but the fresh file's migrate and the rebuild add rows of their
-/// own (the D-448 identity-cache generation token, at least), so it may gain rows — and must never
-/// lose one: `epoch`, `purge_generation`, `instance_id` and the rest are server state a rebuild has
-/// no right to drop (Neon, ACCESS-0 r2 finding 5; Opus, r3 finding L2).
-fn ensure_copied_rows_kept(out: &Connection, copied: &[(String, i64)]) -> anyhow::Result<()> {
+/// own (the D-448 identity-cache generation token, at least, whose value is rotated, not kept), so it
+/// may gain rows — and must never lose one: `epoch`, `purge_generation`, `instance_id` and the rest
+/// are server state a rebuild has no right to drop. Counts cannot see a row-for-row swap, so that one
+/// table is checked by **keys**: every key the source had is still there, whatever its value
+/// (Neon, ACCESS-0 r2 finding 5; Opus, r3 finding L2 and r4 finding N-a).
+fn ensure_copied_rows_kept(out: &Connection, copied: &[(String, i64)], meta_keys: &[String]) -> anyhow::Result<()> {
     for (name, want) in copied {
         // a complete reconstruction legitimately replaces retained rows
         if RETAINED.contains(&name.as_str()) {
             continue;
         }
-        let got: i64 = out.query_row(&format!("SELECT count(*) FROM \"{name}\""), [], |r| r.get(0))?;
         if name == "server_meta" {
-            anyhow::ensure!(got >= *want, "{name} lost rows in the rebuild ({got} of {want})");
-        } else {
-            anyhow::ensure!(got == *want, "{name} lost rows in the rebuild ({got} of {want})");
+            let mut present = out.prepare("SELECT EXISTS(SELECT 1 FROM server_meta WHERE key = ?1)")?;
+            for key in meta_keys {
+                let there: bool = present.query_row([key], |r| r.get(0))?;
+                anyhow::ensure!(there, "{name} lost the row {key:?} in the rebuild");
+            }
+            continue;
         }
+        let got: i64 = out.query_row(&format!("SELECT count(*) FROM \"{name}\""), [], |r| r.get(0))?;
+        anyhow::ensure!(got == *want, "{name} lost rows in the rebuild ({got} of {want})");
     }
     Ok(())
 }
@@ -2358,23 +2376,41 @@ fn rebuild_on(
 mod tests {
     use super::*;
 
-    /// ACCESS-0 (Opus r3 finding L2): `rebuild_swap` skips `server_meta` entirely because the fresh
-    /// file's migrate legitimately *adds* the D-448 generation token. Skipping it also hid a real
-    /// loss of `epoch`, `purge_generation`, `instance_id` and the rest, so the check now asks for
-    /// `got >= want` for that table: a lost row still fails the swap.
+    /// ACCESS-0 (Opus r3 finding L2, r4 finding N-a): `rebuild_swap` skips `server_meta` because the
+    /// fresh file's migrate legitimately *adds* the D-448 generation token, and the rebuild rotates
+    /// its value. Skipping it also hid a real loss of `epoch`, `purge_generation`, `instance_id` and
+    /// the rest, so the check asks for every **key**: a lost row still fails the swap, while a gained
+    /// one — with the old value replaced — does not. Counting rows cannot tell those apart.
     #[test]
     fn a_lost_server_meta_row_fails_the_swap() {
         let mut c = crate::db::open_memory().unwrap();
         crate::db::migrate(&mut c).unwrap();
-        let rows: i64 = c.query_row("SELECT count(*) FROM server_meta", [], |r| r.get(0)).unwrap();
-        assert!(rows > 1, "the migrated database has server_meta rows");
+        let keys: Vec<String> = c
+            .prepare("SELECT key FROM server_meta")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(keys.len() > 1, "the migrated database has server_meta rows");
+        let counts = vec![("server_meta".to_string(), keys.len() as i64)];
+        ensure_copied_rows_kept(&c, &counts, &keys).expect("every source key is there, whatever its value");
 
-        // what the copy counted in the source, and what the fresh file holds after the rebuild
-        let copied = vec![("server_meta".to_string(), rows)];
-        ensure_copied_rows_kept(&c, &copied).expect("all of the source's rows are there, and the token may be added");
+        // the r4 case: one row lost and one gained (the rotated token, say) leaves the count alone
+        let lost = keys[0].clone();
+        c.execute("DELETE FROM server_meta WHERE key = ?1", [&lost]).unwrap();
+        c.execute("INSERT INTO server_meta(key, value) VALUES ('a_substitute', 'x')", []).unwrap();
+        ensure_copied_rows_kept(&c, &counts, &keys).expect_err("a row-for-row swap must fail the swap");
 
-        let lost = vec![("server_meta".to_string(), rows + 1)];
-        let error = ensure_copied_rows_kept(&c, &lost).expect_err("a lost server_meta row must fail the swap");
-        assert!(error.to_string().contains("server_meta lost rows in the rebuild"), "{error}");
+        // with the row back and another key added, the same counts and keys pass
+        c.execute("DELETE FROM server_meta WHERE key = 'a_substitute'", []).unwrap();
+        c.execute("INSERT INTO server_meta(key, value) VALUES (?1, 'restored')", [&lost]).unwrap();
+        c.execute("INSERT INTO server_meta(key, value) VALUES ('a_new_key', 'added')", []).unwrap();
+        ensure_copied_rows_kept(&c, &counts, &keys).expect("a gained row is not a loss");
+
+        // a lost row on its own fails, and the error names the key
+        c.execute("DELETE FROM server_meta WHERE key = ?1", [&lost]).unwrap();
+        let error = ensure_copied_rows_kept(&c, &counts, &keys).expect_err("a lost server_meta row must fail the swap");
+        assert!(error.to_string().contains(&format!("server_meta lost the row {lost:?}")), "{error}");
     }
 }

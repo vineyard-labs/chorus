@@ -3465,6 +3465,21 @@ machine is shared with other agents' builds this round: an earlier attempt while
 processes ran read 0.52–0.93 ms/op on shapes whose code path r3 does not touch; the numbers above
 are from a window with none running, and the gate is on the steady state.)
 
+**r4 re-check (2026-11-28).** Opus r4 M1′: the chained revision ids now hash the op **as stored**
+(`stored_op_digest`: id, kind, v, scope, entity, member, HLC, `occurred_at`, `device_at` and the
+canonical payload; `seq` excluded) instead of the id, because an id alone does not determine a stored
+row — the server re-stamps `occurred_at` on every attempt and an outbox can resend a queued id with a
+coalesced payload (ACCESS.md §4.3). That is one `serde_json` serialization of a small payload per
+bumping op on the write path and **nothing** on the read path. One release run of
+`fanout_identity_cache_gap` in a quiet window (no `cargo`/`rustc` running, no `gate.lock`): tiny world,
+d32 / flat — `Dm` 0.100 / 0.036, `DmKept` 0.046 / 0.046, `SharedExcludingHere` 0.457 / 0.294, quiet
+0.281 / 0.178, off-chain `SharedExcluding` 0.423 / 0.277 ms/op; §13 recipient shapes `Dm` 0.108,
+`DmKept` 0.296, `SharedExcludingHere` 0.477, quiet 0.267, off-chain 0.397 ms/op, with 8 cache hits/op
+and **0 cold loads** inside `ingest::accept`. All inside the 0.5 ms/op gate; the worst sample
+(`SharedExcludingHere`, 0.477) is the same shape as r3's 0.492 and r2's 0.421, so the new work is not
+visible at this resolution (an earlier run in the same round read 0.491 / 0.466 for it). The r4 N-a
+fix (`ensure_copied_rows_kept` checking `server_meta` by key) is on the rebuild's swap path only.
+
 
 
 ## What D3 leaves for ACCESS.md (2026-11-23, D3 r10)
