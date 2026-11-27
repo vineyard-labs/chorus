@@ -288,7 +288,10 @@ struct FrontEntry {
 }
 
 /// Stage 4's answer for one channel, keyed on everything it reads: the identity entry's counters,
-/// the space's chats revision and the channel itself.
+/// the space's chats revision and the channel itself, and good for the same
+/// `[valid_from, valid_until)` as the identity entry it was computed from: a timed config row that
+/// starts or ends inside that window changes the answer even when no op arrived (Neon, ACCESS-0 r2
+/// finding 2).
 struct AnswerEntry {
     generation: String,
     account: String,
@@ -300,6 +303,8 @@ struct AnswerEntry {
     chats_seq: i64,
     chats_op_id: String,
     channel: String,
+    valid_from: i64,
+    valid_until: i64,
     policy: access::ChatPolicy,
 }
 
@@ -434,6 +439,9 @@ fn answer(
             chats_seq,
             chats_op_id,
             channel,
+            at,
+            valid_from,
+            valid_until,
             &config,
             &resolution,
         );
@@ -471,6 +479,7 @@ fn answer(
     };
     // IDENTITY §1.7: the presence fold and the timed rows bound how long this answer holds
     let (timed_le, timed_gt) = timed_bounds(&config, at);
+    let (valid_from, valid_until) = (front_le.max(timed_le), front_gt.min(timed_gt));
     let entry = IdentityEntry {
         generation: generation.clone(),
         account: account.to_string(),
@@ -478,8 +487,8 @@ fn answer(
         config_op_id: config_op_id.clone(),
         presence_seq,
         presence_op_id: presence_op_id.clone(),
-        valid_from: front_le.max(timed_le),
-        valid_until: front_gt.min(timed_gt),
+        valid_from,
+        valid_until,
         config: config.clone(),
         resolution: resolution.clone(),
     };
@@ -497,11 +506,26 @@ fn answer(
             c.identity.truncate(IDENTITY_LRU);
         });
     }
-    answer_stage4(conn, &generation, account, key, space_id, chats_seq, chats_op_id, channel, &config, &resolution)
+    answer_stage4(
+        conn,
+        &generation,
+        account,
+        key,
+        space_id,
+        chats_seq,
+        chats_op_id,
+        channel,
+        at,
+        valid_from,
+        valid_until,
+        &config,
+        &resolution,
+    )
 }
 
 /// Stage 4 for one channel, from the answer memo when this exact `(identity entry, chats revision,
-/// channel)` was answered before, else by the one choke point and into the memo.
+/// channel)` was answered for a time inside the answer's `[valid_from, valid_until)`, else by the
+/// one choke point and into the memo.
 #[allow(clippy::too_many_arguments)]
 fn answer_stage4(
     conn: &Connection,
@@ -512,15 +536,18 @@ fn answer_stage4(
     chats_seq: i64,
     chats_op_id: &str,
     channel: &str,
+    at: i64,
+    valid_from: i64,
+    valid_until: i64,
     config: &Rc<Config>,
     resolution: &Rc<chorus_core::identity::Resolution>,
 ) -> anyhow::Result<access::ChatPolicy> {
     let cached = CACHES.with(|c| {
-        c.borrow()
-            .answers
-            .iter()
-            .find(|e| e.matches(generation, account, key, space_id, chats_seq, chats_op_id, channel))
-            .map(|e| e.policy.clone())
+        let mut c = c.borrow_mut();
+        let i = c.answers.iter().position(|e| {
+            e.holds(generation, account, key, space_id, chats_seq, chats_op_id, channel) && e.covers(at)
+        })?;
+        Some(c.answers[i].policy.clone())
     });
     if let Some(policy) = cached {
         return Ok(policy);
@@ -530,7 +557,10 @@ fn answer_stage4(
     if filling() {
         CACHES.with(|c| {
             let mut c = c.borrow_mut();
-            c.answers.retain(|e| !e.matches(generation, account, key, space_id, chats_seq, chats_op_id, channel));
+            // the same key answers for one interval at a time: a new interval replaces the old
+            c.answers.retain(|e| {
+                !e.holds(generation, account, key, space_id, chats_seq, chats_op_id, channel)
+            });
             c.answers.insert(
                 0,
                 AnswerEntry {
@@ -544,6 +574,8 @@ fn answer_stage4(
                     chats_seq,
                     chats_op_id: chats_op_id.to_string(),
                     channel: channel.to_string(),
+                    valid_from,
+                    valid_until,
                     policy: policy.clone(),
                 },
             );
@@ -554,8 +586,9 @@ fn answer_stage4(
 }
 
 impl AnswerEntry {
+    /// Whether this memo is about the same question (every key, but not the interval it holds for).
     #[allow(clippy::too_many_arguments)]
-    fn matches(
+    fn holds(
         &self,
         generation: &str,
         account: &str,
@@ -575,6 +608,11 @@ impl AnswerEntry {
             && self.chats_seq == chats_seq
             && self.chats_op_id == chats_op_id
             && self.channel == channel
+    }
+
+    /// Whether the memo was computed for `at`, not for another time in the same revision.
+    fn covers(&self, at: i64) -> bool {
+        self.valid_from <= at && at < self.valid_until
     }
 }
 
@@ -723,9 +761,10 @@ fn legacy_front_bounds(conn: &Connection, account: &str, at: i64) -> anyhow::Res
 }
 
 /// `(latest timed boundary <= at, earliest timed boundary > at)` over the timed rows stages 1–3
-/// read (IDENTITY §1.7): the time-rule transitions and their coverage, lineage remaps' windows, and
-/// blend compositions' `since_at`. Nothing in I1 is timed, so this is `[MIN, MAX)` today and the
-/// cache's interval is the presence bounds'; a slice that adds a timed row gets it for free.
+/// read (IDENTITY §1.7): the time-rule transitions and their coverage, lineage remaps' windows,
+/// relations' `since_at`/`until_at` (`expand` enforces those), and blend compositions' `since_at`.
+/// `TimeRules`' coverage only bounds when the account actually has time rules: the default
+/// `covered_until == 0` would otherwise clamp every interval to `[0, …)` for no reason.
 fn timed_bounds(config: &Config, at: i64) -> (i64, i64) {
     let mut le = i64::MIN;
     let mut gt = i64::MAX;
@@ -739,7 +778,17 @@ fn timed_bounds(config: &Config, at: i64) -> (i64, i64) {
     for (t, _) in &config.time_rules.transitions {
         consider(*t);
     }
-    consider(config.time_rules.covered_until);
+    if config.time_rules.version != 0 || !config.time_rules.transitions.is_empty() {
+        consider(config.time_rules.covered_until);
+    }
+    for rule in &config.relations {
+        if let Some(since) = rule.since_at {
+            consider(since);
+        }
+        if let Some(until) = rule.until_at {
+            consider(until);
+        }
+    }
     for remap in &config.lineage.remaps {
         consider(remap.effective_at);
         if let Some(until) = remap.until_at {
@@ -1472,6 +1521,91 @@ mod tests {
         // a payload with no key, or a non-string one, is not an identity pref
         assert_eq!(classify(&op("pref.set", "account:a", "p", json!({}), 1)), Touch::Nothing);
         assert_eq!(classify(&op("pref.set", "account:a", "p", json!({"key": 3}), 1)), Touch::Nothing);
+    }
+
+    /// ACCESS-0 (Neon r2 finding 2): a timed row bounds how long a cached answer holds, and stage 4's
+    /// memo must respect that interval too. `timed_bounds` ignored `config.relations` entirely and
+    /// always considered `TimeRules::default().covered_until == 0`, clamping the interval to `[0, …)`
+    /// and letting a stale `Kept::Closed` answer survive a timed boundary.
+    #[test]
+    fn answer_memo_and_timed_bounds_respect_timed_config_edges() {
+        let config = Config {
+            account_id: "a".into(),
+            relations: vec![chorus_core::identity::Relation {
+                id: "r".into(),
+                type_id: "see".into(),
+                since_at: Some(200),
+                until_at: Some(400),
+                ..chorus_core::identity::Relation::default()
+            }],
+            ..Config::default()
+        };
+        assert_eq!(timed_bounds(&config, 100), (i64::MIN, 200), "before the relation: only its start bounds");
+        assert_eq!(timed_bounds(&config, 300), (200, 400), "inside it: both edges bound");
+
+        // stage 4: an answer memoized for [100, 200) must not answer at 250, even though no op moved
+        // a counter — the re-resolved [200, MAX) interval changes the policy (Closed -> Open)
+        CACHES.with(|c| *c.borrow_mut() = Caches::default());
+        let conn = crate::db::open_memory().unwrap();
+        let chats: Rc<access::Chats> = Rc::new(std::collections::BTreeMap::from([(
+            "ch".to_string(),
+            access::Chat {
+                id: "ch".into(),
+                kind: access::ChannelKind::Text,
+                space: access::SpaceKind::Shared,
+                listed: Ok(Vec::new()),
+                thread_parent_channel: None,
+                archived: false,
+                deleted: false,
+            },
+        )]));
+        CACHES.with(|c| {
+            let mut c = c.borrow_mut();
+            c.chats.insert(0, ChatsEntry { generation: "gen".into(), space_id: "s".into(), seq: 7, op_id: "op-s".into(), chats });
+            c.answers.insert(
+                0,
+                AnswerEntry {
+                    generation: "gen".into(),
+                    account: "a".into(),
+                    config_seq: 3,
+                    config_op_id: "op-c".into(),
+                    presence_seq: 4,
+                    presence_op_id: "op-p".into(),
+                    space_id: "s".into(),
+                    chats_seq: 7,
+                    chats_op_id: "op-s".into(),
+                    channel: "ch".into(),
+                    valid_from: 100,
+                    valid_until: 200,
+                    policy: CLOSED,
+                },
+            );
+        });
+        // at 250: an empty legacy system, so stage 4 reads only the chats row and the counters
+        let system = System::legacy("a", Vec::new());
+        let presence = Current { resolved: system.resolve(), system };
+        let moment = chorus_core::identity::Moment { at: 250, presence: &presence, reader: None };
+        let resolution = Rc::new(chorus_core::identity::resolve(&config, &moment));
+        let policy = answer_stage4(
+            &conn,
+            "gen",
+            "a",
+            (3, "op-c", 4, "op-p"),
+            "s",
+            7,
+            "op-s",
+            "ch",
+            250,
+            200,
+            i64::MAX,
+            &Rc::new(config.clone()),
+            &resolution,
+        )
+        .unwrap();
+        assert_eq!(policy, OPEN, "a timed boundary must invalidate stage 4's memo");
+        let memoized =
+            CACHES.with(|c| c.borrow().answers.iter().find(|e| e.channel == "ch").map(|e| (e.valid_from, e.valid_until, e.policy.clone())));
+        assert_eq!(memoized, Some((200, i64::MAX, OPEN)), "and the new interval is what is memoized");
     }
 
     fn chats(conn: &Connection) -> (i64, String) {
