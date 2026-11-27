@@ -273,22 +273,12 @@ pub(crate) fn is_manifest_member(name: &str) -> bool {
 }
 
 /// Is `name` a blob member's name: `blobs/<aa>/<bb>/<hash>`, the sharding of its own hash? The only
-/// member kind a reader cannot know before it reads the archive.
+/// member kind a reader cannot know before it reads the archive. Answered by the writer's own
+/// naming: the leaf must be a valid hash and the whole name exactly what [`blob_member_name`] makes
+/// of it, so packing and unpacking can never disagree about the layout (Astra R2-12).
 pub(crate) fn is_blob_member(name: &str) -> bool {
-    if !name.is_ascii() || name.contains('\\') || name.contains(':') {
-        return false;
-    }
-    let parts: Vec<&str> = name.split('/').collect();
-    if parts.len() != 4 || parts[0] != BLOB_POOL {
-        return false;
-    }
-    let hash = parts[3];
-    parts[1].len() == 2
-        && parts[2].len() == 2
-        && hash.len() == 64
-        && hash.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        && &hash[..2] == parts[1]
-        && &hash[2..4] == parts[2]
+    let leaf = name.rsplit('/').next().unwrap_or_default();
+    crate::blobs::valid_hash(leaf) && blob_member_name(leaf).is_ok_and(|canonical| canonical == name)
 }
 
 /// Is `name` a name a snapshot archive contains? Checked as a whole string before any path is built,
@@ -422,7 +412,7 @@ fn copy_blobs(
     sync_file: &impl Fn(&File) -> std::io::Result<()>,
 ) -> anyhow::Result<Vec<BlobEntry>> {
     let copied = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let mut stmt = copied.prepare("SELECT hash, size FROM blob WHERE is_complete = 1 ORDER BY hash")?;
+    let mut stmt = snapshot_blobs(&copied)?;
     let rows = stmt.query_map([], |r| Ok(BlobEntry { hash: r.get(0)?, size: r.get::<_, i64>(1)? as u64 }))?;
     let mut blobs = Vec::new();
     for row in rows {
@@ -474,6 +464,13 @@ fn copy_blobs(
         blobs.push(entry);
     }
     Ok(blobs)
+}
+
+/// Which attachments a snapshot holds: every blob its database marks complete, by hash. The one
+/// answer the writer (what it copies and lists) and every reader (the inventory check of the
+/// restore, the check and the offsite pack) ask, so they cannot disagree (Astra R2-12).
+fn snapshot_blobs(database: &Connection) -> rusqlite::Result<rusqlite::Statement<'_>> {
+    database.prepare("SELECT hash, size FROM blob WHERE is_complete = 1 ORDER BY hash")
 }
 
 /// The purge counter (`server_meta.purge_generation`): a purge increments it inside its transaction,
@@ -915,8 +912,7 @@ fn check_inventory(database: &Path, blobs: &mut [BlobEntry]) -> anyhow::Result<(
     blobs.sort_unstable_by(|a, b| a.hash.cmp(&b.hash));
     let unreadable = |_| anyhow::anyhow!("could not read the restored database's blob inventory");
     let database = open_immutable_readonly(database).map_err(unreadable)?;
-    let mut statement =
-        database.prepare("SELECT hash, size FROM blob WHERE is_complete = 1 ORDER BY hash").map_err(unreadable)?;
+    let mut statement = snapshot_blobs(&database).map_err(unreadable)?;
     let mut rows = statement.query([]).map_err(unreadable)?;
     let mismatch = "the snapshot manifest's blob inventory differs from the complete blobs in its database";
     for blob in blobs.iter() {
@@ -1426,6 +1422,59 @@ mod tests {
         assert!(fs::rename(&outer.0, outer.0.with_extension("moved")).is_err());
         drop(pinned);
         fs::rename(&root, outer.0.join("moved")).unwrap();
+    }
+
+    /// Astra R2-12: one complete and one incomplete attachment through every side - create, pack,
+    /// unpack and the restore's checks - which all agree: only the complete one is a member, under
+    /// the one name the writer makes, and nothing else is accepted as a blob member.
+    #[test]
+    fn create_pack_unpack_and_restore_agree_on_which_attachments_belong() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-matrix-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (cfg, complete) = data_with_one_attachment(&src.0);
+        let partial_bytes = b"half an upl";
+        let partial = format!("{:x}", Sha256::digest(b"half an upload"));
+        let conn = db::open(&cfg.db_path()).unwrap();
+        conn.execute(
+            "INSERT INTO blob (hash, size, mime, stored_at, uploaded_by, received, is_complete) \
+             VALUES (?1, 14, 'text/plain', 0, 'test', ?2, 0)",
+            (&partial, partial_bytes.len() as i64),
+        )
+        .unwrap();
+        drop(conn);
+        let path = blob_path(&cfg.blob_dir(), &partial).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, partial_bytes).unwrap();
+
+        let snapshot = create(&cfg, None).unwrap();
+        let listed: Vec<String> =
+            Snapshot::open(&snapshot).unwrap().manifest().blobs.iter().map(|b| b.hash.clone()).collect();
+        assert_eq!(listed, vec![complete.clone()], "create lists the complete attachment only");
+        assert!(!blob_path(&cfg.backup_dir().join(BLOB_POOL), &partial).unwrap().exists(), "and copies only it");
+
+        let set = crate::offsite::set::Set::open(&snapshot).unwrap();
+        let mut tar = Vec::new();
+        crate::offsite::set::write_tar(&set, &mut tar).unwrap();
+        let unpacked = src.0.join("unpacked");
+        let names = crate::offsite::set::read_tar(&tar[..], &unpacked).unwrap();
+        let blobs: Vec<&String> = names.iter().filter(|name| is_blob_member(name)).collect();
+        assert_eq!(blobs, vec![&blob_member_name(&complete).unwrap()], "pack and unpack agree");
+        check_restorable(&unpacked.join(ARCHIVE_ROOT), &src.0).unwrap();
+
+        // the reader accepts exactly the writer's names
+        let name = blob_member_name(&complete).unwrap();
+        assert!(is_blob_member(&name));
+        for bad in [
+            name.replace('/', "\\"),
+            name.to_ascii_uppercase(),
+            format!("{BLOB_POOL}/{}/{}/{complete}", &complete[..2], &complete[..2]),
+            format!("{BLOB_POOL}/{complete}"),
+            format!("x/{name}"),
+            format!("{name}/"),
+        ] {
+            assert!(!is_blob_member(&bad), "{bad}");
+        }
     }
 
     #[test]

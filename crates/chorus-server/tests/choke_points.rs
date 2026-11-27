@@ -8,6 +8,8 @@
 
 use std::path::{Path, PathBuf};
 
+/// The snapshot inventory query (Astra R2-12): written exactly once in production.
+const SNAPSHOT_BLOBS_SQL: &str = "FROM blob WHERE is_complete = 1 ORDER BY hash";
 const ACQUIRE_ALLOWED: &[&str] = &["backup.rs", "private_fs.rs", "offsite/fetch.rs"];
 const PUBLISH_ALLOWED: &[&str] = &["backup.rs", "private_fs.rs"];
 const COPY_HASHED_ALLOWED: &[&str] = &["backup.rs"];
@@ -461,6 +463,36 @@ fn the_snapshot_layout_is_written_down_in_one_module() {
     violations.extend(occurrences(&files, "\"manifest.json\"", MANIFEST_ALLOWED));
     violations.extend(occurrences(&files, "\"chorus.db\"", DATABASE_ALLOWED));
     assert!(violations.is_empty(), "the snapshot layout is answered outside backup.rs:\n{}", violations.join("\n"));
+}
+
+/// Astra R2-12 (D-443): which attachments a snapshot holds is one SQL statement, written once in
+/// the whole production tree (`backup::snapshot_blobs`, which the writer and the inventory check
+/// share), and the shard layout of a blob name (`[..2]`/`[2..4]` of its hash) is spelled only by
+/// `blobs::sharded`: the archive's member names come from it on both sides.
+#[test]
+fn snapshot_eligibility_and_shard_names_are_answered_once() {
+    let files = production_sources(&source_root());
+    let inventory = occurrences(&files, SNAPSHOT_BLOBS_SQL, &[]);
+    assert_eq!(inventory.len(), 1, "the snapshot's attachment inventory is written more than once: {inventory:?}");
+    assert!(inventory[0].starts_with("backup.rs:"), "{inventory:?}");
+    let shards = occurrences(&files, "[2..4]", &["blobs.rs"]);
+    assert!(shards.is_empty(), "a blob's shard layout is spelled outside blobs::sharded:\n{}", shards.join("\n"));
+}
+
+/// The scan above is not vacuous: a second copy of the inventory SQL, even inside backup.rs, and a
+/// re-spelled shard check are caught.
+#[test]
+fn the_eligibility_scan_catches_a_second_copy() {
+    let planted = vec![(
+        "backup.rs".to_string(),
+        format!(
+            "fn a(c: &Connection) {{ c.prepare(\"{SNAPSHOT_BLOBS_SQL}\"); }}\n\
+             fn b(c: &Connection) {{ c.prepare(\"{SNAPSHOT_BLOBS_SQL}\"); }}\n\
+             fn c(h: &str, p: &[&str]) -> bool {{ &h[2..4] == p[2] }}\n"
+        ),
+    )];
+    assert_eq!(occurrences(&planted, SNAPSHOT_BLOBS_SQL, &[]).len(), 2);
+    assert_eq!(occurrences(&planted, "[2..4]", &["blobs.rs"]), vec!["backup.rs:3: [2..4]".to_string()]);
 }
 
 /// The layout scan is not vacuous: a planted hard-coded layout is caught.
