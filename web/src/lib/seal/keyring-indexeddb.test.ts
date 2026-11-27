@@ -148,7 +148,7 @@ describe('the IndexedDB keyring', () => {
     }
   });
 
-  it('refuses a pin that is not the verified public statement, and a corrupt stored one reads as absent (B6)', async () => {
+  it('refuses a pin that is not the verified public statement, and reports a corrupt stored one (B6, F5)', async () => {
     const backend = indexedDbBackend();
     for (const bad of [() => {}, new Proxy({}, {}), {}, { ...pinOf(), epoch: 0 }]) {
       let caught: unknown;
@@ -160,7 +160,8 @@ describe('the IndexedDB keyring', () => {
       expect(caught).toBeInstanceOf(SealError);
       expect((caught as SealError).code).toBe('bad_input');
     }
-    // a row another writer left behind is a miss, not a crash
+    // a row another writer left behind is "pin unreadable", never "no pin": reading it as first use
+    // would silently re-pin whatever the server shows now (laneB E1 fix-r2 F5)
     await openKeysDb();
     const raw = await openDB(KEYRING_DB, KEYRING_VERSION);
     try {
@@ -168,7 +169,12 @@ describe('the IndexedDB keyring', () => {
     } finally {
       raw.close();
     }
-    expect(await (await openKeyring()).getPin('account')).toBeUndefined();
+    await expect((await openKeyring()).getPin('account')).rejects.toMatchObject({
+      name: 'SealError',
+      code: 'bad_input',
+    });
+    // an account with no row at all is still a miss, which is what first use means
+    expect(await (await openKeyring()).getPin('other')).toBeUndefined();
   });
 
   it('skips a record another writer left behind', async () => {

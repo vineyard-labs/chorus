@@ -146,6 +146,7 @@ export interface KeyringBackend {
   putDevice(records: DeviceRecords): Promise<void>;
   getDevice(): Promise<DeviceRecords | undefined>;
   putPin(account: string, pin: Pin): Promise<void>;
+  /** The pin, or `undefined` only when the store has no row: an unreadable row is `bad_input` (F5). */
   getPin(account: string): Promise<Pin | undefined>;
   markSealed(scope: string): Promise<void>;
   isSealed(scope: string): Promise<boolean>;
@@ -410,12 +411,13 @@ export function indexedDbBackend(): KeyringBackend {
     async getPin(account) {
       const stored: unknown = await (await openKeysDb()).get('pins', account);
       if (stored === undefined) return undefined;
-      // a record another writer left behind, or an older one with more members, reads as its public
-      // statement; anything that is not one is a cache miss, as a corrupt key record is
+      // a record that does not project is an unreadable pin, never a miss (§4.7, F5): a miss is the
+      // only answer that means first use, and returning it here would silently re-pin whatever the
+      // server shows now instead of reporting that this account's keys changed
       try {
         return projectPin(stored);
       } catch {
-        return undefined;
+        throw new SealError('bad_input');
       }
     },
     async markSealed(scope) {
@@ -485,10 +487,11 @@ export async function openKeyring(backend: KeyringBackend = indexedDbBackend()):
       if (typeof account !== 'string' || account.length === 0) return undefined;
       const stored = await backend.getPin(account);
       if (stored === undefined) return undefined;
+      // unreadable is an error, never "no pin" (§4.7, laneB E1 fix-r2 F5)
       try {
         return projectPin(stored);
       } catch {
-        return undefined;
+        throw new SealError('bad_input');
       }
     },
     async markSealed(scope) {

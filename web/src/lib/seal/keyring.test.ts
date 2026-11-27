@@ -40,7 +40,11 @@ const pinOf = (account = PIN.account): Pin => ({ ...PIN, account });
  * `structuredClone` on the way in, and a way to put a corrupt record there directly (which is what
  * a store written by an older build, or by something that is not this module, looks like).
  */
-function memoryBackend(): KeyringBackend & { rawKey(record: unknown): void; rawDevice(record: unknown): void } {
+function memoryBackend(): KeyringBackend & {
+  rawKey(record: unknown): void;
+  rawDevice(record: unknown): void;
+  rawPin(account: string, record: unknown): void;
+} {
   const keys = new Map<string, StoredKey>();
   const pins = new Map<string, Pin>();
   const sealed = new Set<string>();
@@ -91,6 +95,9 @@ function memoryBackend(): KeyringBackend & { rawKey(record: unknown): void; rawD
     },
     rawDevice(record: unknown) {
       device = record as DeviceRecords;
+    },
+    rawPin(account: string, record: unknown) {
+      pins.set(account, record as Pin);
     },
   };
 }
@@ -231,6 +238,21 @@ describe('the keyring store', () => {
     await keyring.markSealed('space:s1');
     expect(await keyring.isSealed('space:s1')).toBe(true);
     expect(await keyring.isSealed('account:a1')).toBe(false);
+  });
+
+  it('reports an unreadable pin row as an error, never as no pin (F5)', async () => {
+    // a pin is the trust-on-first-use anchor (§4.7). A row that exists but does not project must not
+    // read as "no pin": the caller would then pin whatever the server shows now, a silent re-TOFU,
+    // instead of reporting that this account's keys changed
+    const backend = memoryBackend();
+    const keyring = await openKeyring(backend);
+    backend.rawPin('a2', { ...pinOf('a2'), epoch: 0 });
+    await expect(keyring.getPin('a2')).rejects.toMatchObject({ name: 'SealError', code: 'bad_input' });
+    // a store that hands back something that is not a record at all is unreadable too
+    backend.rawPin('a3', 'not a pin');
+    await expect(keyring.getPin('a3')).rejects.toMatchObject({ name: 'SealError', code: 'bad_input' });
+    // and a store that never had one still answers no pin, which is what first use means
+    expect(await keyring.getPin('a4')).toBeUndefined();
   });
 
   it('eraseAll leaves nothing (D-152)', async () => {
