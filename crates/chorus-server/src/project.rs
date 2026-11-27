@@ -2003,6 +2003,13 @@ pub fn rebuild_swap_timed(
                 if RETAINED.contains(&name.as_str()) {
                     continue;
                 }
+                // `server_meta` is copied as it is, but the fresh file's migrate and the rebuild add
+                // the D-448 identity-cache generation token: a source migrated by a build that wrote
+                // it after the migration's commit (or lost the write) legitimately gains that one
+                // row here (Neon, ACCESS-0 r2 finding 5).
+                if name == "server_meta" {
+                    continue;
+                }
                 let got: i64 = out.query_row(&format!("SELECT count(*) FROM \"{name}\""), [], |r| r.get(0))?;
                 ensure!(got == *want, "{name} lost rows in the rebuild ({got} of {want})");
             }

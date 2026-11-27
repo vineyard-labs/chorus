@@ -703,7 +703,10 @@ G7 goes through one function, `identity::policy(conn, account, channel, now)` (s
      `(presence_seq, presence_op_id)` in the op's tx. `identity_cache` is in `project::DERIVED` and
      `data_locations` (via `projections()`) and **skipped** in `backup::verify_rebuild` (`backup.rs`,
      like `scope_digest`); **`Db::read()` (`PRAGMA query_only = ON`) never writes `identity_cache.config`**
-     (LRU fills on reads; DB `config` is `NULL` in Slice 0 or writer-only).
+     (LRU fills on reads; DB `config` is `NULL` in Slice 0 or writer-only). The token is written in the
+     final migration's own transaction, and a database that has no token at all (migrated by an older
+     build, or with that write lost) has no usable cache key: `chat_policy` then bypasses all four LRUs
+     and answers from the cold resolve, never from a collapsed `("", 0, "", 0, "")` entry.
    - **Rollback-safe cache key and tx-snapshot fills.** Do **not** forbid fills inside `SAVEPOINT
      accept_op` or `Db::read()` (`BEGIN DEFERRED`). The LRU keys on `(generation, account_id, config_seq,
      config_op_id, presence_seq, presence_op_id)` and stores `(Config, Presence, Resolution)` with

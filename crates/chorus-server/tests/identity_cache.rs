@@ -532,6 +532,30 @@ fn assert_reads_without_writing(
     assert_eq!(&loaded, expected, "{stage}: load agrees with the cold resolve");
 }
 
+/// Neon r2 finding 5: before `db::migrate` wrote `server_meta.generation` inside the final migration's
+/// transaction, a crash between that commit and the token write left a v35 database with no
+/// `'generation'` row. `IDENTITY_ROW` then returns no row at all, `identity_row()` fell back to
+/// `("", 0, "", 0, "")` — silently discarding `identity_cache`'s real counters — and every later op
+/// kept hitting the same stale entry. With no generation token the cache must fail closed: bypass
+/// every LRU and answer from the cold resolve.
+#[test]
+fn missing_generation_fails_closed_instead_of_collapsing_counters() {
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let bob = w.account("person", "bob");
+    let am = w.member(&alice, "A");
+    let (dm_space, _general) = dm(&mut w, &alice, &bob);
+    let kept = w.private_channel(&alice, &dm_space, "kept", &[am.as_str()]);
+
+    w.c.execute("DELETE FROM server_meta WHERE key = 'generation'", []).unwrap();
+    let (warm, _) = answer_at(&w, &alice, &kept, LIVE, "without a generation token");
+
+    // an identity pref: the projector bumps `identity_cache`, but a collapsed key never sees it
+    w.pref(&alice, &format!("chat_exclude:{kept}"), json!([am]));
+    let (after, paid) = answer_at(&w, &alice, &kept, LIVE, "after a config op without a generation");
+    assert_ne!(warm, after, "the exclusion must change the answer ({paid:?})");
+}
+
 /// D-448: two databases never share a generation token, so two in-memory worlds (and a rolled-back
 /// test) can never answer from each other's entries. The token is random, not a counter.
 #[test]

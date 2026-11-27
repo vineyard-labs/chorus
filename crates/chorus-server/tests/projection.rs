@@ -525,9 +525,36 @@ fn a_swapped_rebuild_equals_an_in_place_one() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Neon r2 finding 5: a v35 database can lack `server_meta.generation` (before this fix the token was
+/// written after the migration's commit). `rebuild_swap` migrates its fresh file — which writes the
+/// token — and copies the source's `server_meta` rows as they are, so the rebuilt file legitimately
+/// has one more row than the source. That must not trip the "lost rows in the rebuild" check, and
+/// the swapped-in database must carry a token.
 #[test]
-fn thread_reverse_link_survives_arrival_order_and_rebuild() {
-    let (mut c, account, _, scope) = setup();
+fn a_swapped_rebuild_tolerates_a_database_without_a_generation_token() {
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "rebuild-swap-no-generation-{}-{:x}",
+        std::process::id(),
+        T
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("g.db");
+    {
+        let mut c = db::open(&path).unwrap();
+        db::migrate(&mut c).unwrap();
+        c.execute("DELETE FROM server_meta WHERE key = 'generation'", []).unwrap();
+        assert!(db::generation(&c).unwrap().is_empty(), "the source has no token");
+    }
+    project::rebuild_swap(&path).unwrap();
+    let c = db::open(&path).unwrap();
+    assert_eq!(db::generation(&c).unwrap().len(), 32, "the swapped-in database carries a token");
+    drop(c);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn thread_reverse_link_survives_arrival_order_and_rebuild() {    let (mut c, account, _, scope) = setup();
     let space_id = scope.strip_prefix("space:").unwrap();
     let channel = new_id(1, [211; 10]);
     let parent = new_id(1, [212; 10]);

@@ -332,7 +332,8 @@ pub struct CacheStats {
     pub misses: u64,
     /// A front change answered by re-resolving the cached `Config` with fresh presence only.
     pub warm_front_hits: u64,
-    /// A historical query (a front op after `at`) answered cold, without reading or filling the LRU.
+    /// A question answered cold without reading or filling the LRU: a historical one (a front op
+    /// after `at`), or any question on a database with no generation token.
     pub bypasses: u64,
 }
 
@@ -403,6 +404,14 @@ fn answer(
     chats_op_id: &str,
 ) -> anyhow::Result<access::ChatPolicy> {
     let (generation, config_seq, config_op_id, presence_seq, presence_op_id) = identity_row(conn, account)?;
+    // A database without a generation token (migrated before D-448 wrote it in the migration's own
+    // transaction, or with the write lost) has no usable cache key: `IDENTITY_ROW` returns no row and
+    // the collapsed ("", 0, "", 0, "") key would keep answering from an entry no op can invalidate.
+    // Fail closed: bypass every LRU and answer from the cold resolve (Neon, ACCESS-0 r2 finding 5).
+    if generation.is_empty() {
+        BYPASSES.with(|c| c.set(c.get() + 1));
+        return resolve_policy(conn, account, at, channel);
+    }
     let key = (config_seq, config_op_id.as_str(), presence_seq, presence_op_id.as_str());
     let hit = CACHES.with(|c| {
         c.borrow()

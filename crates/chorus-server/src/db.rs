@@ -146,12 +146,21 @@ pub fn migrate(conn: &mut Connection) -> anyhow::Result<usize> {
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![name],
         )?;
+        // D-448 (ACCESS-0): the generation token is written in the same transaction as the schema it
+        // belongs to, so a crash can never leave a migrated database without one (Neon, r2 finding 5:
+        // a missing token collapsed every cache key to ("", 0, "", 0, "") and served stale answers).
+        if i + 1 == MIGRATIONS.len() {
+            rotate_generation(&tx)?;
+        }
         tx.commit()?;
         tracing::info!(migration = name, "applied");
     }
-    // D-448 (ACCESS-0): a database this build has just prepared starts an identity cache generation
-    // no other database's in-memory entries can match (parallel in-memory test DBs included).
-    rotate_generation(conn)?;
+    // A database already at this build's schema still starts a new identity cache generation: an
+    // in-process entry from any earlier run of this binary must never answer (D-448). A database the
+    // loop just migrated was rotated above, inside its own transaction.
+    if from == MIGRATIONS.len() {
+        rotate_generation(conn)?;
+    }
     Ok(MIGRATIONS.len() - from)
 }
 
