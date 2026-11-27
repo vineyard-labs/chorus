@@ -52,6 +52,8 @@ windows-service = "0.8"
 home-bundle = ["dep:include_dir"]
 
 [dev-dependencies]
+# the access reference evaluator, for the differential and damaged suites only (ACCESS.md §6)
+chorus-core = { path = "../chorus-core", features = ["access-reference"] }
 proptest = "1"
 reqwest = { version = "0.13.5", features = ["json"] }
 tokio-tungstenite = "0.30.0"

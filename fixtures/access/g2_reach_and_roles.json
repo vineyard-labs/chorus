@@ -1,0 +1,564 @@
+{
+  "description": "G2 reach: guests exist(space) vs sibling channels, D-132 handover owner-only, D-160 overrides, D-453 own messages hidden",
+  "world": {
+    "ops": [
+      {
+        "id": "01a0c450-9311-7202-8202-020202020202",
+        "kind": "space.create",
+        "v": 1,
+        "scope": "space:01a0c450-6c0b-7b0b-8b0b-0b0b0b0b0b0b",
+        "entity_id": "01a0c450-6c0b-7b0b-8b0b-0b0b0b0b0b0b",
+        "hlc": "01a0c4506c01-0001-00000001",
+        "device_at": 1790000000001,
+        "tz_offset_min": 0,
+        "mono": null,
+        "boot_id": null,
+        "time_source": "auto",
+        "seen_seq": 1,
+        "member_id": null,
+        "payload": {
+          "kind": "internal",
+          "name": "Own"
+        },
+        "seq": 1,
+        "account_id": "01a0c450-6c01-7101-8101-010101010101",
+        "device_id": "dev1",
+        "occurred_at": 1790000000001,
+        "received_at": 1790000000001
+      },
+      {
+        "id": "01a0c450-9312-7303-8303-030303030303",
+        "kind": "channel.create",
+        "v": 1,
+        "scope": "space:01a0c450-6c0b-7b0b-8b0b-0b0b0b0b0b0b",
+        "entity_id": "01a0c450-6c0c-7c0c-8c0c-0c0c0c0c0c0c",
+        "hlc": "01a0c4506c02-0002-00000001",
+        "device_at": 1790000000002,
+        "tz_offset_min": 0,
+        "mono": null,
+        "boot_id": null,
+        "time_source": "auto",
+        "seen_seq": 2,
+        "member_id": null,
+        "payload": {
+          "kind": "text",
+          "name": "Handover",
+          "space_id": "01a0c450-6c0b-7b0b-8b0b-0b0b0b0b0b0b",
+          "special": "handover"
+        },
+        "seq": 2,
+        "account_id": "01a0c450-6c01-7101-8101-010101010101",
+        "device_id": "dev1",
+        "occurred_at": 1790000000002,
+        "received_at": 1790000000002
+      },
+      {
+        "id": "01a0c450-9313-7404-8404-040404040404",
+        "kind": "space.create",
+        "v": 1,
+        "scope": "space:01a0c450-6c0a-7a0a-8a0a-0a0a0a0a0a0a",
+        "entity_id": "01a0c450-6c0a-7a0a-8a0a-0a0a0a0a0a0a",
+        "hlc": "01a0c4506c03-0003-00000001",
+        "device_at": 1790000000003,
+        "tz_offset_min": 0,
+        "mono": null,
+        "boot_id": null,
+        "time_source": "auto",
+        "seen_seq": 3,
+        "member_id": null,
+        "payload": {
+          "kind": "shared",
+          "name": "Club"
+        },
+        "seq": 3,
+        "account_id": "01a0c450-6c01-7101-8101-010101010101",
+        "device_id": "dev1",
+        "occurred_at": 1790000000003,
+        "received_at": 1790000000003
+      },
+      {
+        "id": "01a0c450-9314-7505-8505-050505050505",
+        "kind": "space.join",
+        "v": 1,
+        "scope": "space:01a0c450-6c0a-7a0a-8a0a-0a0a0a0a0a0a",
+        "entity_id": "01a0c450-6c0a-7a0a-8a0a-0a0a0a0a0a0a",
+        "hlc": "01a0c4506c04-0004-00000001",
+        "device_at": 1790000000004,
+        "tz_offset_min": 0,
+        "mono": null,
+        "boot_id": null,
+        "time_source": "auto",
+        "seen_seq": 4,
+        "member_id": null,
+        "payload": {
+          "account_id": "01a0c450-6c01-7101-8101-010101010101"
+        },
+        "seq": 4,
+        "account_id": "01a0c450-6c01-7101-8101-010101010101",
+        "device_id": "dev1",
+        "occurred_at": 1790000000004,
+        "received_at": 1790000000004
+      },
+      {
+        "id": "01a0c450-9315-7606-8606-060606060606",
+        "kind": "space.join",
+        "v": 1,
+        "scope": "space:01a0c450-6c0a-7a0a-8a0a-0a0a0a0a0a0a",
+        "entity_id": "01a0c450-6c0a-7a0a-8a0a-0a0a0a0a0a0a",
+        "hlc": "01a0c4506c05-0005-00000001",
+        "device_at": 1790000000005,
+        "tz_offset_min": 0,
+        "mono": null,
+        "boot_id": null,
+        "time_source": "auto",
+        "seen_seq": 5,
+        "member_id": null,
+        "payload": {
+          "account_id": "01a0c450-6c03-7303-8303-030303030303"
+        },
+        "seq": 5,
+        "account_id": "01a0c450-6c01-7101-8101-010101010101",
+        "device_id": "dev1",
+        "occurred_at": 1790000000005,
+        "received_at": 1790000000005
+      },
+      {
+        "id": "01a0c450-9316-7707-8707-070707070707",
+        "kind": "channel.create",
+        "v": 1,
+        "scope": "space:01a0c450-6c0a-7a0a-8a0a-0a0a0a0a0a0a",
+        "entity_id": "01a0c450-6c0d-7d0d-8d0d-0d0d0d0d0d0d",
+        "hlc": "01a0c4506c06-0006-00000001",
+        "device_at": 1790000000006,
+        "tz_offset_min": 0,
+        "mono": null,
+        "boot_id": null,
+        "time_source": "auto",
+        "seen_seq": 6,
+        "member_id": null,
+        "payload": {
+          "kind": "text",
+          "name": "open",
+          "space_id": "01a0c450-6c0a-7a0a-8a0a-0a0a0a0a0a0a"
+        },
+        "seq": 6,
+        "account_id": "01a0c450-6c01-7101-8101-010101010101",
+        "device_id": "dev1",
+        "occurred_at": 1790000000006,
+        "received_at": 1790000000006
+      },
+      {
+        "id": "01a0c450-9317-7808-8808-080808080808",
+        "kind": "channel.create",
+        "v": 1,
+        "scope": "space:01a0c450-6c0a-7a0a-8a0a-0a0a0a0a0a0a",
+        "entity_id": "01a0c450-6c0e-7e0e-8e0e-0e0e0e0e0e0e",
+        "hlc": "01a0c4506c07-0007-00000001",
+        "device_at": 1790000000007,
+        "tz_offset_min": 0,
+        "mono": null,
+        "boot_id": null,
+        "time_source": "auto",
+        "seen_seq": 7,
+        "member_id": null,
+        "payload": {
+          "kind": "text",
+          "name": "vip",
+          "space_id": "01a0c450-6c0a-7a0a-8a0a-0a0a0a0a0a0a"
+        },
+        "seq": 7,
+        "account_id": "01a0c450-6c01-7101-8101-010101010101",
+        "device_id": "dev1",
+        "occurred_at": 1790000000007,
+        "received_at": 1790000000007
+      },
+      {
+        "id": "01a0c450-9318-7909-8909-090909090909",
+        "kind": "channel.set_permission",
+        "v": 1,
+        "scope": "space:01a0c450-6c0a-7a0a-8a0a-0a0a0a0a0a0a",
+        "entity_id": "01a0c450-6c0e-7e0e-8e0e-0e0e0e0e0e0e",
+        "hlc": "01a0c4506c08-0008-00000001",
+        "device_at": 1790000000008,
+        "tz_offset_min": 0,
+        "mono": null,
+        "boot_id": null,
+        "time_source": "auto",
+        "seen_seq": 8,
+        "member_id": null,
+        "payload": {
+          "allow": [
+            "view",
+            "send"
+          ],
+          "deny": [],
+          "target_id": "01a0c450-6c02-7202-8202-020202020202",
+          "target_type": "account"
+        },
+        "seq": 8,
+        "account_id": "01a0c450-6c01-7101-8101-010101010101",
+        "device_id": "dev1",
+        "occurred_at": 1790000000008,
+        "received_at": 1790000000008
+      },
+      {
+        "id": "01a0c450-9319-7a0a-8a0a-0a0a0a0a0a0a",
+        "kind": "message.send",
+        "v": 1,
+        "scope": "space:01a0c450-6c0a-7a0a-8a0a-0a0a0a0a0a0a",
+        "entity_id": "01a0c450-6c0f-7f0f-8f0f-0f0f0f0f0f0f",
+        "hlc": "01a0c4506c09-0009-00000001",
+        "device_at": 1790000000009,
+        "tz_offset_min": 0,
+        "mono": null,
+        "boot_id": null,
+        "time_source": "auto",
+        "seen_seq": 9,
+        "member_id": null,
+        "payload": {
+          "channel_id": "01a0c450-6c0e-7e0e-8e0e-0e0e0e0e0e0e",
+          "entities": [],
+          "text": "m own msg"
+        },
+        "seq": 9,
+        "account_id": "01a0c450-6c03-7303-8303-030303030303",
+        "device_id": "dev1",
+        "occurred_at": 1790000000009,
+        "received_at": 1790000000009
+      },
+      {
+        "id": "01a0c450-931a-7b0b-8b0b-0b0b0b0b0b0b",
+        "kind": "channel.set_permission",
+        "v": 1,
+        "scope": "space:01a0c450-6c0a-7a0a-8a0a-0a0a0a0a0a0a",
+        "entity_id": "01a0c450-6c0e-7e0e-8e0e-0e0e0e0e0e0e",
+        "hlc": "01a0c4506c0a-000a-00000001",
+        "device_at": 1790000000010,
+        "tz_offset_min": 0,
+        "mono": null,
+        "boot_id": null,
+        "time_source": "auto",
+        "seen_seq": 10,
+        "member_id": null,
+        "payload": {
+          "allow": [],
+          "deny": [
+            "view"
+          ],
+          "target_id": "01a0c450-6c03-7303-8303-030303030303",
+          "target_type": "account"
+        },
+        "seq": 10,
+        "account_id": "01a0c450-6c01-7101-8101-010101010101",
+        "device_id": "dev1",
+        "occurred_at": 1790000000010,
+        "received_at": 1790000000010
+      }
+    ],
+    "facts": {
+      "accounts": {
+        "01a0c450-6c01-7101-8101-010101010101": {
+          "id": "01a0c450-6c01-7101-8101-010101010101",
+          "kind": "system",
+          "handle": "owner",
+          "display_name": "OWNER",
+          "avatar_blob": null,
+          "is_admin": false,
+          "suspended": false,
+          "needs_ident_level": 0,
+          "exists": true
+        },
+        "01a0c450-6c02-7202-8202-020202020202": {
+          "id": "01a0c450-6c02-7202-8202-020202020202",
+          "kind": "system",
+          "handle": "guest",
+          "display_name": "GUEST",
+          "avatar_blob": null,
+          "is_admin": false,
+          "suspended": false,
+          "needs_ident_level": 0,
+          "exists": true
+        },
+        "01a0c450-6c03-7303-8303-030303030303": {
+          "id": "01a0c450-6c03-7303-8303-030303030303",
+          "kind": "system",
+          "handle": "member",
+          "display_name": "MEMBER",
+          "avatar_blob": null,
+          "is_admin": false,
+          "suspended": false,
+          "needs_ident_level": 0,
+          "exists": true
+        }
+      },
+      "blobs": {},
+      "op_meta": {},
+      "purged": {},
+      "follower_front_views": [],
+      "restore_windows": []
+    }
+  },
+  "queries": [
+    {
+      "query": "can",
+      "subject": {
+        "account": "01a0c450-6c02-7202-8202-020202020202",
+        "principal": {
+          "kind": "device",
+          "device_id": "device",
+          "ident_level": 255
+        },
+        "is_admin": false
+      },
+      "action": "exist",
+      "object": {
+        "kind": "space",
+        "id": "01a0c450-6c0a-7a0a-8a0a-0a0a0a0a0a0a"
+      },
+      "now": 1790000000025
+    },
+    {
+      "query": "can",
+      "subject": {
+        "account": "01a0c450-6c02-7202-8202-020202020202",
+        "principal": {
+          "kind": "device",
+          "device_id": "device",
+          "ident_level": 255
+        },
+        "is_admin": false
+      },
+      "action": "fetch",
+      "object": {
+        "kind": "channel",
+        "id": "01a0c450-6c0d-7d0d-8d0d-0d0d0d0d0d0d"
+      },
+      "now": 1790000000025
+    },
+    {
+      "query": "can",
+      "subject": {
+        "account": "01a0c450-6c02-7202-8202-020202020202",
+        "principal": {
+          "kind": "device",
+          "device_id": "device",
+          "ident_level": 255
+        },
+        "is_admin": false
+      },
+      "action": "fetch",
+      "object": {
+        "kind": "channel",
+        "id": "01a0c450-6c0e-7e0e-8e0e-0e0e0e0e0e0e"
+      },
+      "now": 1790000000025
+    },
+    {
+      "query": "can",
+      "subject": {
+        "account": "01a0c450-6c03-7303-8303-030303030303",
+        "principal": {
+          "kind": "device",
+          "device_id": "device",
+          "ident_level": 255
+        },
+        "is_admin": false
+      },
+      "action": "fetch",
+      "object": {
+        "kind": "channel",
+        "id": "01a0c450-6c0c-7c0c-8c0c-0c0c0c0c0c0c"
+      },
+      "now": 1790000000025
+    },
+    {
+      "query": "can",
+      "subject": {
+        "account": "01a0c450-6c03-7303-8303-030303030303",
+        "principal": {
+          "kind": "device",
+          "device_id": "device",
+          "ident_level": 255
+        },
+        "is_admin": false
+      },
+      "action": "fetch",
+      "object": {
+        "kind": "message",
+        "id": "01a0c450-6c0f-7f0f-8f0f-0f0f0f0f0f0f"
+      },
+      "now": 1790000000025
+    },
+    {
+      "query": "receives",
+      "account": "01a0c450-6c03-7303-8303-030303030303",
+      "op": {
+        "id": "01a0c450-9319-7a0a-8a0a-0a0a0a0a0a0a",
+        "kind": "message.send",
+        "v": 1,
+        "scope": "space:01a0c450-6c0a-7a0a-8a0a-0a0a0a0a0a0a",
+        "entity_id": "01a0c450-6c0f-7f0f-8f0f-0f0f0f0f0f0f",
+        "hlc": "01a0c4506c09-0009-00000001",
+        "device_at": 1790000000009,
+        "tz_offset_min": 0,
+        "mono": null,
+        "boot_id": null,
+        "time_source": "auto",
+        "seen_seq": 9,
+        "member_id": null,
+        "payload": {
+          "channel_id": "01a0c450-6c0e-7e0e-8e0e-0e0e0e0e0e0e",
+          "entities": [],
+          "text": "m own msg"
+        },
+        "seq": 9,
+        "account_id": "01a0c450-6c03-7303-8303-030303030303",
+        "device_id": "dev1",
+        "occurred_at": 1790000000009,
+        "received_at": 1790000000009
+      },
+      "now": 1790000000025
+    },
+    {
+      "query": "judge_write",
+      "subject": {
+        "account": "01a0c450-6c03-7303-8303-030303030303",
+        "principal": {
+          "kind": "device",
+          "device_id": "device",
+          "ident_level": 255
+        },
+        "is_admin": false
+      },
+      "op": {
+        "id": "01a0c450-6cc9-79c9-89c9-c9c9c9c9c9c9",
+        "kind": "message.edit",
+        "v": 1,
+        "scope": "space:01a0c450-6c0a-7a0a-8a0a-0a0a0a0a0a0a",
+        "entity_id": "01a0c450-6c0f-7f0f-8f0f-0f0f0f0f0f0f",
+        "hlc": "01a0c4506c14-0000-00000001",
+        "device_at": 1790000000020,
+        "tz_offset_min": 0,
+        "mono": null,
+        "boot_id": null,
+        "time_source": "auto",
+        "seen_seq": 0,
+        "member_id": null,
+        "payload": {
+          "entities": [],
+          "text": "edited"
+        },
+        "account_id": "01a0c450-6c03-7303-8303-030303030303",
+        "device_id": "dev1"
+      },
+      "mode": "live",
+      "now": 1790000000025
+    },
+    {
+      "query": "receives",
+      "account": "01a0c450-6c03-7303-8303-030303030303",
+      "op": {
+        "id": "01a0c450-6cca-7aca-8aca-cacacacacaca",
+        "kind": "space.leave",
+        "v": 1,
+        "scope": "space:01a0c450-6c0a-7a0a-8a0a-0a0a0a0a0a0a",
+        "entity_id": "01a0c450-6c0a-7a0a-8a0a-0a0a0a0a0a0a",
+        "hlc": "01a0c4506c14-0000-00000001",
+        "device_at": 1790000000020,
+        "tz_offset_min": 0,
+        "mono": null,
+        "boot_id": null,
+        "time_source": "auto",
+        "seen_seq": 0,
+        "member_id": null,
+        "payload": {
+          "account_id": "01a0c450-6c03-7303-8303-030303030303"
+        },
+        "account_id": "01a0c450-6c03-7303-8303-030303030303",
+        "device_id": "dev1"
+      },
+      "now": 1790000000025
+    },
+    {
+      "query": "export_set",
+      "account": "01a0c450-6c03-7303-8303-030303030303"
+    }
+  ],
+  "answers": [
+    {
+      "kind": "decision",
+      "decision": {
+        "status": "allow"
+      },
+      "decided_by": "G8Right"
+    },
+    {
+      "kind": "decision",
+      "decision": {
+        "status": "deny",
+        "code": "forbidden",
+        "text": "no such channel",
+        "unknown": true
+      },
+      "decided_by": "G2Reach"
+    },
+    {
+      "kind": "decision",
+      "decision": {
+        "status": "allow"
+      },
+      "decided_by": "G8Right"
+    },
+    {
+      "kind": "decision",
+      "decision": {
+        "status": "deny",
+        "code": "forbidden",
+        "text": "no such channel",
+        "unknown": true
+      },
+      "decided_by": "G2Reach"
+    },
+    {
+      "kind": "decision",
+      "decision": {
+        "status": "deny",
+        "code": "forbidden",
+        "text": "no such message",
+        "unknown": true
+      },
+      "decided_by": "G2Reach"
+    },
+    {
+      "kind": "bool",
+      "value": false
+    },
+    {
+      "kind": "decision",
+      "decision": {
+        "status": "deny",
+        "code": "forbidden",
+        "text": "you don't have the view permission in this channel",
+        "unknown": false
+      },
+      "decided_by": "G2Reach"
+    },
+    {
+      "kind": "bool",
+      "value": true
+    },
+    {
+      "kind": "export_set",
+      "export": {
+        "ops": [
+          "01a0c450-9319-7a0a-8a0a-0a0a0a0a0a0a"
+        ],
+        "messages": [
+          "01a0c450-6c0f-7f0f-8f0f-0f0f0f0f0f0f"
+        ],
+        "posts": [],
+        "blobs": []
+      }
+    }
+  ]
+}

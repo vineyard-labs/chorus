@@ -41,6 +41,17 @@ fn make_op(id: String, kind: &str, scope: &str, entity: Option<&str>, at: i64, n
     }
 }
 
+/// Store `o` as a restore replays it (ACCESS.md §2.2: holds are skipped on replay). Since §2.3 holds
+/// a live early pin, delete or reaction on a message the server has not seen, a restore is how such
+/// an op still reaches the log before its target.
+fn replay(c: &rusqlite::Connection, account: &str, mut o: Op, at: i64) -> ingest::Accepted {
+    chorus_server::reconcile::start(c, at).unwrap();
+    o.account_id = Some(account.to_string());
+    o.occurred_at = Some(at);
+    let (ack, accepted) = ingest::accept(c, &session(account, at), o, at, true).unwrap();
+    accepted.unwrap_or_else(|| panic!("a restore replays it: {ack:?}"))
+}
+
 fn session(account: &str, at: i64) -> ingest::Session {
     ingest::Session {
         account_id: account.into(),
@@ -1305,15 +1316,20 @@ fn group_e_refusal_order_matrix() {
             json!({"channel_id": secret, "authors": [gmem], "text": "probe", "entities": []}),
         );
         assert_eq!(got_guest, live_guest, "{state}: hidden #secret must not leak read-only to guest");
-        // Reaction on `alice_secret` also refuses with `forbidden`, never `chat_read_only`
-        let (rcode, _) = w.refusal(
+        // Reaction on `alice_secret` takes §2.3's never-seen answer (held for a member, as for an
+        // unknown id; review r2 finding 6), never `chat_read_only`
+        let (rcode, rmsg) = w.refusal(
             &bob,
             "reaction.add",
             &scope,
             &alice_secret,
             json!({"target_type": "message", "target_id": alice_secret, "member_id": pat, "emoji": "heart"}),
         );
-        assert_eq!(rcode, "forbidden", "{state}: reaction on hidden #secret must be forbidden");
+        assert_eq!(
+            (rcode.as_str(), rmsg.as_str()),
+            ("unknown_parent", "that message isn't here yet"),
+            "{state}: reaction on hidden #secret is never seen"
+        );
 
         // 2. Thread under Alice's private aside in `#open`: Bob MUST get `forbidden` ("private"), never `chat_read_only`
         let id3 = w.id();
@@ -1448,7 +1464,8 @@ fn refusal_order_checks_view_before_edit_author_and_repeat_send() {
         json!({"target_type": "account", "target_id": bob, "allow": [], "deny": ["view"]}),
     );
 
-    // 1. Bob editing Alice's message in hidden `#secret` must get channel view denial, NOT author oracle.
+    // 1. Bob editing Alice's message in hidden `#secret` gets §2.3's never-seen answer (held, as an
+    //    unknown id is for a member; review r2 finding 6), NOT the author oracle.
     let (ecode, emsg) = w.refusal(
         &bob,
         "message.edit",
@@ -1456,9 +1473,9 @@ fn refusal_order_checks_view_before_edit_author_and_repeat_send() {
         &alice_secret,
         json!({"message_id": alice_secret, "text": "probe", "entities": []}),
     );
-    assert_eq!(ecode, "forbidden");
     assert_eq!(
-        emsg, "you don't have the view permission in this channel",
+        (ecode.as_str(), emsg.as_str()),
+        ("unknown_parent", "that message isn't here yet"),
         "hidden edit must not leak 'only its author can edit': got {emsg:?}"
     );
 
@@ -1579,8 +1596,9 @@ fn an_edit_and_poll_to_a_purged_message_are_refused_not_held() {
 
 /// D3 r9 item 5 (r8 Opus 5): only the creating op in the log means "erased". An early
 /// `message.pin` or `message.delete` on a message whose send is still held (slow mode, an upload)
-/// puts its id in the log before the send; an edit or a vote arriving then must still be held
-/// (`unknown_parent`, retry), not refused for good as "erased".
+/// puts its id in the log before the send (today through a restore replay: §2.3 holds it live); an
+/// edit or a vote arriving then must still be held (`unknown_parent`, retry), not refused for good
+/// as "erased".
 #[test]
 fn an_early_pin_or_delete_does_not_make_a_held_message_look_erased() {
     let mut w = World::new();
@@ -1594,8 +1612,7 @@ fn an_early_pin_or_delete_does_not_make_a_held_message_look_erased() {
     let pinned = w.id();
     let t = w.at();
     let pin = make_op(w.id(), "message.pin", &scope, Some(&pinned), t, 90, json!({"pinned": true}));
-    let (ack, accepted) = ingest::accept(&w.c, &session(&alice, t), pin, t, false).unwrap();
-    assert!(ack.error.is_none() && accepted.is_some(), "an early pin is stored: {:?}", ack.error);
+    replay(&w.c, &alice, pin, t);
     let edit = make_op(
         w.id(),
         "message.edit",
@@ -1611,8 +1628,7 @@ fn an_early_pin_or_delete_does_not_make_a_held_message_look_erased() {
     // the delete reaches the server before the poll message it deletes
     let poll_msg = w.id();
     let delete = make_op(w.id(), "message.delete", &scope, Some(&poll_msg), t + 2, 92, json!({}));
-    let (ack, accepted) = ingest::accept(&w.c, &session(&alice, t + 2), delete, t + 2, false).unwrap();
-    assert!(ack.error.is_none() && accepted.is_some(), "an early delete is stored: {:?}", ack.error);
+    replay(&w.c, &alice, delete, t + 2);
     let vote = make_op(
         w.id(),
         "poll.vote",
@@ -1651,8 +1667,8 @@ fn backfill_includes_earlier_owner_reaction_keyed_only_by_target_id() {
         10,
         json!({"target_type": "message", "target_id": m1, "member_id": kai, "emoji": "💜"}),
     );
-    let (ack, accepted) = ingest::accept(&w.c, &session(&alice, t1), react, t1, false).unwrap();
-    let react_op = accepted.unwrap_or_else(|| panic!("owner out-of-order reaction.add must be accepted: {ack:?}")).op;
+    // a live early reaction is held (ACCESS.md §2.3); a restore replays one ahead of its message
+    let react_op = replay(&w.c, &alice, react, t1).op;
     assert!(!visibility::op_visible_to(&w.c, &bob, &react_op).unwrap(), "hidden before M1 arrives");
 
     let t2 = w.at();
@@ -1972,4 +1988,544 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
         // Now the fresh digest IS cached under the current rule version
         assert_eq!(digests::cached(&w.c, &bob, &scope).unwrap(), Some(fresh));
     }
+}
+
+#[test]
+fn reply_to_id_and_forward_of_id_require_channel_view() {
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let bob = w.account("person", "bob");
+    let kai = w.member(&alice, "Kai");
+    let pat = w.member(&bob, "Pat");
+
+    let shared = w.space(&alice, "shared", "Shared");
+    let scope = format!("space:{shared}");
+    w.join(&alice, &shared, &bob);
+    let open = w.channel(&alice, &shared, "text", "open", json!({}));
+    let secret = w.channel(&alice, &shared, "text", "secret", json!({}));
+    w.op(
+        &alice,
+        "channel.set_permission",
+        &scope,
+        &secret,
+        json!({"target_type": "account", "target_id": bob, "allow": [], "deny": ["view"]}),
+    );
+
+    let internal = w.space(&alice, "internal", "Internal");
+    let notes = w.channel(&alice, &internal, "text", "notes", json!({}));
+
+    let pub_msg = w.say(&alice, &shared, &open, &[&kai], "public");
+    let secret_msg = w.say(&alice, &shared, &secret, &[&kai], "secret");
+    let internal_msg = w.say(&alice, &internal, &notes, &[&kai], "internal private");
+    let at = w.at();
+    let aside_msg =
+        w.say_at(&alice, &shared, &open, &[&kai], "system aside", at, json!({"visibility": {"mode": "system_only"}}));
+    let deleted_msg = w.say(&alice, &shared, &open, &[&kai], "deleted later");
+    w.op(&alice, "message.delete", &scope, &deleted_msg, json!({"message_id": deleted_msg}));
+
+    for (label, target) in [
+        ("secret_channel", &secret_msg),
+        ("internal_space", &internal_msg),
+        ("system_aside", &aside_msg),
+        ("soft_deleted", &deleted_msg),
+    ] {
+        for field in ["reply_to_id", "forward_of_id"] {
+            let t = w.at();
+            let op = make_op(
+                w.id(),
+                "message.send",
+                &scope,
+                Some(&w.id()),
+                t,
+                40,
+                json!({
+                    "channel_id": open,
+                    "authors": [pat],
+                    "text": format!("probe {field}"),
+                    "entities": [],
+                    field: target
+                }),
+            );
+            assert!(
+                !visibility::related_write_allowed(&w.c, &bob, &op).unwrap(),
+                "{label} {field}: related_write_allowed must refuse hidden/cross-space/deleted target"
+            );
+            let (ack, accepted) = ingest::accept(&w.c, &session(&bob, t), op, t, false).unwrap();
+            assert!(accepted.is_none(), "{label} {field}: ingest must reject: {ack:?}");
+        }
+    }
+
+    // Control: referencing a readable public message in #open stays allowed.
+    for field in ["reply_to_id", "forward_of_id"] {
+        let t = w.at();
+        let op = make_op(
+            w.id(),
+            "message.send",
+            &scope,
+            Some(&w.id()),
+            t,
+            41,
+            json!({
+                "channel_id": open,
+                "authors": [pat],
+                "text": format!("ok {field}"),
+                "entities": [],
+                field: pub_msg
+            }),
+        );
+        assert!(visibility::related_write_allowed(&w.c, &bob, &op).unwrap(), "control {field} allowed");
+    }
+
+    // Channel send/view denial must precede reply_to/forward_of_id checks and never emit an
+    // "another account" ownership oracle when destination permission is absent.
+    w.op(
+        &alice,
+        "channel.set_permission",
+        &scope,
+        &open,
+        json!({"target_type": "account", "target_id": bob, "allow": [], "deny": ["send"]}),
+    );
+    let unknown_id = w.id();
+    for target in [&secret_msg, &aside_msg, &unknown_id] {
+        let t = w.at();
+        let probe = make_op(
+            w.id(),
+            "message.send",
+            &scope,
+            Some(&w.id()),
+            t,
+            42,
+            json!({
+                "channel_id": open,
+                "authors": [pat],
+                "text": "probe",
+                "entities": [],
+                "reply_to": target
+            }),
+        );
+        let (ack, accepted) = ingest::accept(&w.c, &session(&bob, t), probe, t, false).unwrap();
+        assert!(accepted.is_none());
+        assert_eq!(
+            ack.error.as_ref().map(|e| e.message.as_str()),
+            Some("you don't have the send permission in this channel"),
+            "hidden/aside/unknown reply_to in send-denied channel must return identical channel refusal: {ack:?}"
+        );
+    }
+}
+
+/// Differential leak fix: a non-owner space member without `manage` must NOT be allowed to accept
+/// `message.delete` / `message.restore` on an unseen or purged foreign message id.
+#[test]
+fn non_owner_cannot_delete_or_restore_unseen_or_purged_message() {
+    use chorus_server::{config, purge};
+
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let bob = w.account("person", "bob");
+    let kai = w.member(&alice, "Kai");
+    let space = w.space(&alice, "shared", "Shared");
+    let scope = format!("space:{space}");
+    w.join(&alice, &space, &bob);
+    let open = w.channel(&alice, &space, "text", "open", json!({}));
+
+    let doomed = w.say(&alice, &space, &open, &[&kai], "bye");
+    let mut cfg = config::Config::default();
+    let dir = std::env::temp_dir().join(format!("chorus-del-purge-{}", w.id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    cfg.server.data_dir = dir.clone();
+    purge::run(&cfg, &mut w.c, &purge::Target::Message(doomed.clone()), &alice).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let unseen = w.id();
+    // Never accepted. Another account's erased message is never seen, and an id the server has not
+    // seen yet is held for a present member: one answer for both (ACCESS.md §2.3; review r2
+    // findings 6 and 7).
+    for (target, code) in [(&doomed, "unknown_parent"), (&unseen, "unknown_parent")] {
+        for kind in ["message.delete", "message.restore"] {
+            let t = w.at();
+            let op = make_op(w.id(), kind, &scope, Some(target), t, 45, json!({}));
+            let (ack, accepted) = ingest::accept(&w.c, &session(&bob, t), op, t, false).unwrap();
+            assert!(accepted.is_none(), "non-owner {kind} on {target} must be rejected: {ack:?}");
+            assert_eq!(ack.error.as_ref().map(|e| e.code.as_str()), Some(code), "{kind} on {target}: {ack:?}");
+        }
+    }
+}
+
+/// Differential leak fix: `read.mark` / `read.set` must reject purged message targets (even for
+/// the owner), hidden-channel `message_id`s paired with an open `channel_id`, and foreign-space
+/// `message_id`s.
+#[test]
+fn read_mark_rejects_purged_hidden_and_foreign_message_targets() {
+    use chorus_server::{config, purge};
+
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let bob = w.account("person", "bob");
+    let kai = w.member(&alice, "Kai");
+
+    let space_a = w.space(&alice, "shared", "SpaceA");
+    let scope_a = format!("space:{space_a}");
+    w.join(&alice, &space_a, &bob);
+    let open_a = w.channel(&alice, &space_a, "text", "open", json!({}));
+    let secret_a = w.channel(&alice, &space_a, "text", "secret", json!({}));
+    w.op(
+        &alice,
+        "channel.set_permission",
+        &scope_a,
+        &secret_a,
+        json!({"target_type": "account", "target_id": bob, "allow": [], "deny": ["view"]}),
+    );
+
+    let space_b = w.space(&alice, "shared", "SpaceB");
+    let chan_b = w.channel(&alice, &space_b, "text", "chanb", json!({}));
+
+    let secret_msg = w.say(&alice, &space_a, &secret_a, &[&kai], "secret");
+    let foreign_msg = w.say(&alice, &space_b, &chan_b, &[&kai], "foreign");
+    let doomed_msg = w.say(&alice, &space_a, &open_a, &[&kai], "purged");
+
+    let mut cfg = config::Config::default();
+    let dir = std::env::temp_dir().join(format!("chorus-read-purge-{}", w.id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    cfg.server.data_dir = dir.clone();
+    purge::run(&cfg, &mut w.c, &purge::Target::Message(doomed_msg.clone()), &alice).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    for (who, label, payload, expected_msg) in [
+        (
+            &bob,
+            "hidden channel message_id with open channel_id",
+            json!({"channel_id": open_a, "message_id": secret_msg, "reader_member_id": ""}),
+            "you don't have the view permission in this channel",
+        ),
+        (
+            &bob,
+            "foreign space message_id with open channel_id",
+            json!({"channel_id": open_a, "message_id": foreign_msg, "reader_member_id": ""}),
+            "that channel is in another space",
+        ),
+        (
+            &bob,
+            "purged message_id by non-author",
+            json!({"channel_id": open_a, "message_id": doomed_msg, "reader_member_id": ""}),
+            "you don't have the view permission in this channel",
+        ),
+        (
+            &alice,
+            "purged message_id by author/owner",
+            json!({"channel_id": open_a, "message_id": doomed_msg, "reader_member_id": ""}),
+            "that message was erased",
+        ),
+    ] {
+        let t = w.at();
+        let op = make_op(w.id(), "read.mark", &scope_a, Some(&doomed_msg), t, 46, payload);
+        let (ack, accepted) = ingest::accept(&w.c, &session(who, t), op, t, false).unwrap();
+        assert!(accepted.is_none(), "{label} must be rejected: {ack:?}");
+        assert_eq!(ack.error.as_ref().map(|e| e.code.as_str()), Some("forbidden"), "{label}: {ack:?}");
+        assert_eq!(ack.error.as_ref().map(|e| e.message.as_str()), Some(expected_msg), "{label}: {ack:?}");
+    }
+}
+
+/// ACCESS.md §2.10 / F12: deleted chats (and deleted spaces / erased-parent threads) refuse
+/// moderation, restore, pin/unpin, poll_close, and child thread creation with `chat_read_only`
+/// (after `view` and G5 ownership checks), while archived chats still keep those non-speaking
+/// actions allowed.
+#[test]
+fn deleted_chat_refuses_moderation_restore_pin_poll_close_and_keeps_archived_open() {
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let bob = w.account("person", "bob");
+    let kai = w.member(&alice, "Kai");
+    let space = w.space(&alice, "shared", "Space");
+    let scope = format!("space:{space}");
+    w.join(&alice, &space, &bob);
+
+    let arch_ch = w.channel(&alice, &space, "text", "arch", json!({}));
+    let del_ch = w.channel(&alice, &space, "text", "del", json!({}));
+    let sec_del_ch = w.channel(&alice, &space, "text", "sec-del", json!({}));
+    w.op(
+        &alice,
+        "channel.set_permission",
+        &scope,
+        &sec_del_ch,
+        json!({"target_type": "account", "target_id": bob, "allow": [], "deny": ["view"]}),
+    );
+
+    let m_arch = w.say(&alice, &space, &arch_ch, &[&kai], "in arch");
+    w.op(&alice, "message.delete", &scope, &m_arch, json!({}));
+    let m_arch_pin = w.say(&alice, &space, &arch_ch, &[&kai], "pin in arch");
+    let m_del = w.say(&alice, &space, &del_ch, &[&kai], "in del");
+    let m_del_deleted = w.say(&alice, &space, &del_ch, &[&kai], "deleted before ch delete");
+    w.op(&alice, "message.delete", &scope, &m_del_deleted, json!({}));
+    let m_poll = w.id();
+    w.op(
+        &alice,
+        "message.send",
+        &scope,
+        &m_poll,
+        json!({
+            "channel_id": del_ch,
+            "authors": [kai],
+            "text": "poll",
+            "entities": [],
+            "poll": {
+                "question": "Q?",
+                "options": [{"id": "a", "text": "A"}, {"id": "b", "text": "B"}],
+                "multiple": false
+            }
+        }),
+    );
+    let m_sec = w.say(&alice, &space, &sec_del_ch, &[&kai], "hidden");
+
+    w.op(&alice, "channel.archive", &scope, &arch_ch, json!({}));
+    w.op(&alice, "channel.delete", &scope, &del_ch, json!({}));
+    w.op(&alice, "channel.delete", &scope, &sec_del_ch, json!({}));
+
+    // Archived chat keeps non-speaking pin & restore allowed
+    let t = w.at();
+    let pin_arch = make_op(w.id(), "message.pin", &scope, Some(&m_arch_pin), t, 1, json!({"pinned": true}));
+    assert!(ingest::accept(&w.c, &session(&alice, t), pin_arch, t, false).unwrap().1.is_some());
+    let t = w.at();
+    let res_arch = make_op(w.id(), "message.restore", &scope, Some(&m_arch), t, 2, json!({}));
+    assert!(ingest::accept(&w.c, &session(&alice, t), res_arch, t, false).unwrap().1.is_some());
+
+    // Deleted chat refuses moderation, restore (F12: even before G8 restore!), pin, poll_close, and child thread
+    for (label, kind, eid, payload) in [
+        ("delete", "message.delete", m_del.as_str(), json!({})),
+        ("restore", "message.restore", m_del_deleted.as_str(), json!({})),
+        ("pin", "message.pin", m_del.as_str(), json!({"pinned": true})),
+        ("poll_close", "message.poll_close", m_poll.as_str(), json!({"channel_id": del_ch})),
+        (
+            "thread",
+            "channel.create",
+            "unused-ch",
+            json!({"space_id": space, "kind": "thread", "name": "t", "parent_message_id": m_del}),
+        ),
+    ] {
+        let t = w.at();
+        let ent = if kind == "channel.create" { w.id() } else { eid.to_string() };
+        let op = make_op(w.id(), kind, &scope, Some(&ent), t, 3, payload);
+        let (ack, accepted) = ingest::accept(&w.c, &session(&alice, t), op, t, false).unwrap();
+        assert!(accepted.is_none(), "{label} in deleted chat must fail: {ack:?}");
+        assert_eq!(ack.error.as_ref().map(|e| e.code.as_str()), Some("chat_read_only"), "{label}: {ack:?}");
+        assert_eq!(
+            ack.error.as_ref().map(|e| e.message.as_str()),
+            Some("This channel was deleted"),
+            "{label}: {ack:?}"
+        );
+    }
+
+    // G5 before G6: non-author poll_close in deleted chat still returns poll_close author denial,
+    // and non-viewer on hidden deleted channel gets `forbidden` (never leaks chat_read_only).
+    let t = w.at();
+    let bob_close = make_op(w.id(), "message.poll_close", &scope, Some(&m_poll), t, 4, json!({"channel_id": del_ch}));
+    let (ack_bc, _) = ingest::accept(&w.c, &session(&bob, t), bob_close, t, false).unwrap();
+    assert_eq!(ack_bc.error.as_ref().map(|e| e.code.as_str()), Some("forbidden"));
+    assert_eq!(ack_bc.error.as_ref().map(|e| e.message.as_str()), Some("only the poll's author can close it"));
+
+    let t = w.at();
+    let bob_sec = make_op(w.id(), "message.delete", &scope, Some(&m_sec), t, 5, json!({}));
+    let (ack_bs, _) = ingest::accept(&w.c, &session(&bob, t), bob_sec, t, false).unwrap();
+    // §2.3's never-seen answer for a member (review r2 finding 6), never `chat_read_only`
+    assert_eq!(ack_bs.error.as_ref().map(|e| e.code.as_str()), Some("unknown_parent"));
+}
+
+/// ACCESS.md §2.3 / §6.3: non-space-members (channel guests) cannot refer to an unknown/missing
+/// `reply_to` or `forward_of_id` target (matches hidden targets: `forbidden`, `"no such message"`).
+#[test]
+fn guest_reply_or_forward_missing_message_refused() {
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let charlie = w.account("person", "charlie");
+    let kai = w.member(&alice, "Kai");
+    let cam = w.member(&charlie, "Cam");
+    let space = w.space(&alice, "shared", "Space");
+    let scope = format!("space:{space}");
+    let open_ch = w.channel(&alice, &space, "text", "open", json!({}));
+    let secret_ch = w.channel(&alice, &space, "text", "secret", json!({}));
+    let secret_msg = w.say(&alice, &space, &secret_ch, &[&kai], "secret");
+    let missing_msg = w.id();
+
+    // Charlie is a channel guest on `open_ch` only (NOT a space_member of `space`)
+    w.op(
+        &alice,
+        "channel.set_permission",
+        &scope,
+        &open_ch,
+        json!({"target_type": "account", "target_id": charlie, "allow": ["view", "send"], "deny": []}),
+    );
+
+    for (label, key, target) in [
+        ("guest reply_to hidden", "reply_to", secret_msg.as_str()),
+        ("guest reply_to missing", "reply_to", missing_msg.as_str()),
+        ("guest forward_of_id missing", "forward_of_id", missing_msg.as_str()),
+    ] {
+        let t = w.at();
+        let mid = w.id();
+        let op = make_op(
+            w.id(),
+            "message.send",
+            &scope,
+            Some(&mid),
+            t,
+            10,
+            json!({"channel_id": open_ch, "authors": [cam], "text": "hi", "entities": [], key: target}),
+        );
+        let (ack, accepted) = ingest::accept(&w.c, &session(&charlie, t), op, t, false).unwrap();
+        assert!(accepted.is_none(), "{label} must be denied: {ack:?}");
+        assert_eq!(ack.error.as_ref().map(|e| e.code.as_str()), Some("forbidden"), "{label}");
+        assert_eq!(ack.error.as_ref().map(|e| e.message.as_str()), Some("no such message"), "{label}");
+    }
+}
+
+/// Creating a new thread whose `parent_message_id` is soft-deleted must be refused (only existing
+/// threads keep open under D-273 when their parent is soft-deleted).
+#[test]
+fn cannot_create_thread_on_soft_deleted_message() {
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let bob = w.account("person", "bob");
+    let kai = w.member(&alice, "Kai");
+    let space = w.space(&alice, "shared", "Space");
+    let scope = format!("space:{space}");
+    w.join(&alice, &space, &bob);
+    let ch = w.channel(&alice, &space, "text", "open", json!({}));
+    let msg = w.say(&alice, &space, &ch, &[&kai], "will delete");
+    w.op(&alice, "message.delete", &scope, &msg, json!({}));
+
+    for who in [&alice, &bob] {
+        let t = w.at();
+        let th_id = w.id();
+        let op = make_op(
+            w.id(),
+            "channel.create",
+            &scope,
+            Some(&th_id),
+            t,
+            15,
+            json!({"space_id": space, "kind": "thread", "name": "t", "parent_message_id": msg}),
+        );
+        let (ack, accepted) = ingest::accept(&w.c, &session(who, t), op, t, false).unwrap();
+        assert!(accepted.is_none(), "thread create on soft-deleted parent must fail: {ack:?}");
+    }
+}
+
+/// ACCESS.md §2.3: physically purged messages must be rejected even for the space owner/author across
+/// `reaction.*`, `message.delete/restore/pin/unpin`, returning `"that message was erased"` for own
+/// erased targets and `"no such message"` for another account's erased target.
+#[test]
+fn purged_message_refuses_owner_reaction_and_moderation_without_author_oracle() {
+    use chorus_server::{config, purge};
+
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let bob = w.account("person", "bob");
+    let kai = w.member(&alice, "Kai");
+    let pat = w.member(&bob, "Pat");
+    let space = w.space(&alice, "shared", "Space");
+    let scope = format!("space:{space}");
+    w.join(&alice, &space, &bob);
+    let ch = w.channel(&alice, &space, "text", "open", json!({}));
+
+    let alice_msg = w.say(&alice, &space, &ch, &[&kai], "alice purged");
+    let bob_msg = w.say(&bob, &space, &ch, &[&pat], "bob purged");
+
+    let mut cfg = config::Config::default();
+    let dir = std::env::temp_dir().join(format!("chorus-purge-react-{}", w.id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    cfg.server.data_dir = dir.clone();
+    purge::run(&cfg, &mut w.c, &purge::Target::Message(alice_msg.clone()), &alice).unwrap();
+    purge::run(&cfg, &mut w.c, &purge::Target::Message(bob_msg.clone()), &bob).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // another account's erased message takes the never-seen row: for the space's owner, a hold
+    // (ACCESS.md §2.3; review r2 finding 6)
+    for (label, target, expected_code, expected_msg) in [
+        ("own purged", alice_msg.as_str(), "forbidden", "that message was erased"),
+        ("other purged", bob_msg.as_str(), "unknown_parent", "that message isn't here yet"),
+    ] {
+        for (kind, entity, payload) in [
+            (
+                "reaction.add",
+                None,
+                json!({"target_type": "message", "target_id": target, "member_id": kai, "emoji": "💜"}),
+            ),
+            ("message.delete", Some(target), json!({})),
+            ("message.restore", Some(target), json!({})),
+            ("message.pin", Some(target), json!({"pinned": true})),
+            ("message.unpin", Some(target), json!({})),
+        ] {
+            let t = w.at();
+            let op = make_op(w.id(), kind, &scope, entity, t, 20, payload);
+            let (ack, accepted) = ingest::accept(&w.c, &session(&alice, t), op, t, false).unwrap();
+            assert!(accepted.is_none(), "{label} {kind} must fail: {ack:?}");
+            assert_eq!(ack.error.as_ref().map(|e| e.code.as_str()), Some(expected_code), "{label} {kind}");
+            assert_eq!(ack.error.as_ref().map(|e| e.message.as_str()), Some(expected_msg), "{label} {kind}");
+        }
+    }
+
+    // Own purged message referenced in reply_to / forward_of_id refuses with "that message was erased"
+    for field in ["reply_to", "forward_of_id"] {
+        let t = w.at();
+        let mid = w.id();
+        let op = make_op(
+            w.id(),
+            "message.send",
+            &scope,
+            Some(&mid),
+            t,
+            21,
+            json!({"channel_id": ch, "authors": [kai], "text": "ref purged", "entities": [], field: alice_msg}),
+        );
+        let (ack, accepted) = ingest::accept(&w.c, &session(&alice, t), op, t, false).unwrap();
+        assert!(accepted.is_none(), "reply/forward own purged ({field}) must fail: {ack:?}");
+        assert_eq!(ack.error.as_ref().map(|e| e.code.as_str()), Some("forbidden"));
+        assert_eq!(ack.error.as_ref().map(|e| e.message.as_str()), Some("that message was erased"));
+    }
+}
+
+/// ACCESS.md §2.7 / §2.8: an own-only API token (`read:messages`, not `is_device()`) cannot
+/// read its own account's message via `messages::one` when an ancestor message in the thread chain
+/// was authored by another account, nor when channel `view` was revoked.
+#[test]
+fn token_own_only_messages_one_enforces_ancestor_ownership_and_view() {
+    use chorus_server::{api_data, messages};
+
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let bob = w.account("person", "bob");
+    let kai = w.member(&alice, "Kai");
+    let pat = w.member(&bob, "Pat");
+    let space = w.space(&alice, "shared", "Space");
+    w.join(&alice, &space, &bob);
+    let ch = w.channel(&alice, &space, "text", "open", json!({}));
+
+    let alice_root = w.say(&alice, &space, &ch, &[&kai], "alice root");
+    let bob_thread = w.channel(&alice, &space, "thread", "sub", json!({"parent_message_id": alice_root}));
+    let bob_reply = w.say(&bob, &space, &bob_thread, &[&pat], "bob own reply under alice root");
+
+    let bob_own_parent = w.say(&bob, &space, &ch, &[&pat], "bob root");
+    let bob_own_thread = w.channel(&bob, &space, "thread", "own-sub", json!({"parent_message_id": bob_own_parent}));
+    let bob_own_chain_msg = w.say(&bob, &space, &bob_own_thread, &[&pat], "bob all own chain");
+
+    let bob_owner = api_data::Principal::owner(&bob);
+    let (t1, t2) = (w.at(), w.at());
+    let tok_row = api_data::create_token(&w.c, &bob_owner, "ro", &["read:messages".into()], t1).unwrap();
+    let tok_p = api_data::principal(&w.c, tok_row["token"].as_str().unwrap(), t2, 86_400_000).unwrap();
+
+    // Owner session can fetch bob_reply (ch is viewable and alice_root is public), but own-only
+    // token must NOT fetch bob_reply because ancestor `alice_root` was authored by alice.
+    assert!(messages::one(&w.c, &bob_owner, &bob_reply).unwrap().is_some());
+    assert!(messages::one(&w.c, &tok_p, &bob_reply).unwrap().is_none());
+    assert!(messages::one(&w.c, &tok_p, &bob_own_chain_msg).unwrap().is_some());
+
+    // Revoking `view` on `ch` hides own-chain message from the own-only token immediately.
+    let scope = format!("space:{space}");
+    w.op(
+        &alice,
+        "channel.set_permission",
+        &scope,
+        &ch,
+        json!({"target_type": "account", "target_id": bob, "allow": [], "deny": ["view"]}),
+    );
+    assert!(messages::one(&w.c, &tok_p, &bob_own_chain_msg).unwrap().is_none());
 }

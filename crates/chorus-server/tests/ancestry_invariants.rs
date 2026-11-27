@@ -89,7 +89,7 @@ const ONE_HOP_READERS: [&str; 5] =
 /// and plain values. Every public item there is in exactly one of the two lists
 /// (`every_public_ancestry_item_is_classified`), so a new one-hop reader can't slip past the loop
 /// rule unnamed.
-const WHOLE_CHAIN_OR_VALUE: [&str; 23] = [
+const WHOLE_CHAIN_OR_VALUE: [&str; 24] = [
     "MAX_THREAD_DEPTH",
     "TOO_DEEP_CODE",
     "TOO_DEEP_MESSAGE",
@@ -112,6 +112,7 @@ const WHOLE_CHAIN_OR_VALUE: [&str; 23] = [
     "descendant_threads_and_messages",
     "root_channel_sql",
     "visible_channel_sql",
+    "live_channel_sql",
     "channel_space_sql",
 ];
 
@@ -561,7 +562,8 @@ fn channel_create_refuses_nesting_beyond_32_levels() {
         &t33_carol,
         json!({"space_id": space, "kind": "thread", "name": "t33c", "parent_message_id": cur_msg}),
     );
-    assert_eq!(ccode, "forbidden", "viewer without root view must get forbidden, not thread_too_deep");
+    // a parent it may not see is never seen: held for a member (ACCESS.md §2.3), not thread_too_deep
+    assert_eq!(ccode, "unknown_parent", "viewer without root view must get the never-seen answer, not thread_too_deep");
 }
 
 /// Per-site ancestry matrix: every consumer site × every ancestry condition:
@@ -1092,4 +1094,147 @@ fn deep_chain_32_hot_paths_stay_bounded() {
         elapsed.as_secs_f64() < 10.0,
         "32-deep chain smoke budget exceeded 10 s in debug/gate profile: {elapsed:?}"
     );
+}
+
+/// ACCESS-1a regression (`gates.rs` G6State, D-271): deleting an ancestor (root) channel or space
+/// closes descendant live channels, REST reads, poll votes, and pending notification delivery even
+/// for the space owner/author and even though the leaf thread row still has `deleted_at IS NULL`,
+/// while preserving `Action::Receive` sync visibility (`op_visible_to` + `visible_digest`).
+#[test]
+fn deleted_root_channel_closes_reads_and_live_while_preserving_sync() {
+    use chorus_server::api_data::{create_token, principal};
+
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let bob = w.account("person", "bob");
+    let kai = w.member(&alice, "Kai");
+    let pat = w.member(&bob, "Pat");
+    let space = w.space(&alice, "shared", "Shared");
+    let scope = format!("space:{space}");
+    w.join(&alice, &space, &bob);
+    let root = w.channel(&alice, &space, "text", "root", json!({}));
+
+    let m0 = w.say(&alice, &space, &root, &[&kai], "root opener");
+    let t1 = w.channel(&alice, &space, "thread", "t1", json!({"parent_message_id": m0}));
+    let m1 = w.say(&alice, &space, &t1, &[&kai], "hop 1");
+    let t2 = w.channel(&alice, &space, "thread", "t2", json!({"parent_message_id": m1}));
+
+    let poll_def = json!({
+        "question": "Ready?",
+        "multiple": false,
+        "options": [{"id": "y", "text": "Yes"}, {"id": "n", "text": "No"}]
+    });
+    let leaf_alice_id = w.id();
+    let leaf_alice_op = w.op(
+        &alice,
+        "message.send",
+        &scope,
+        &leaf_alice_id,
+        json!({
+            "channel_id": t2,
+            "authors": [kai],
+            "text": "@bob check",
+            "entities": [{"type": "mention", "offset": 0, "length": 4, "target_type": "account", "target_id": bob}],
+            "poll": poll_def,
+        }),
+    );
+    let leaf_bob_id = w.say(&bob, &space, &t2, &[&pat], "bob reply");
+
+    let alice_p = Principal::owner(&alice);
+    let bob_p = Principal::owner(&bob);
+    let (t_tok1, t_tok2) = (w.at(), w.at());
+    let tok_row = create_token(&w.c, &alice_p, "ro", &["read:messages".into()], t_tok1).unwrap();
+    let alice_tok = principal(&w.c, tok_row["token"].as_str().unwrap(), t_tok2, 86_400_000).unwrap();
+
+    // Control: while `root` is live, Live / Fetch / Find / Poll all succeed in `t2`.
+    assert!(receipts::eligible_space(&w.c, &alice, &t2).is_some());
+    assert!(receipts::eligible_space(&w.c, &bob, &t2).is_some());
+    assert!(app::typing_channel_eligible(&w.c, &alice, &t2));
+    assert!(app::typing_channel_eligible(&w.c, &bob, &t2));
+    assert!(receipts::reads(&w.c, &bob_p, &t2).unwrap().is_some());
+    assert!(messages::list(&w.c, &bob_p, &t2, &messages::Page::default()).unwrap().is_some());
+    assert!(messages::one(&w.c, &alice_p, &leaf_alice_id).unwrap().is_some());
+    assert!(messages::one(&w.c, &alice_tok, &leaf_alice_id).unwrap().is_some());
+    assert!(messages::one(&w.c, &bob_p, &leaf_alice_id).unwrap().is_some());
+    assert!(search_view::CurrentView::new(&w.c, &bob_p).unwrap().channel_visible(&t2).unwrap());
+
+    // Deleting `root` leaves `t1`/`t2` rows non-deleted, yet closes all Fetch/Find/Live/Notify paths.
+    w.op(&alice, "channel.delete", &scope, &root, json!({}));
+
+    for (acct, p) in [(&alice, &alice_p), (&bob, &bob_p)] {
+        assert!(receipts::eligible_space(&w.c, acct, &t2).is_none(), "eligible_space must deny {acct}");
+        assert!(!app::typing_channel_eligible(&w.c, acct, &t2), "typing must deny {acct}");
+        assert!(receipts::reads(&w.c, p, &t2).unwrap().is_none(), "receipts::reads must deny {acct}");
+        assert!(
+            messages::list(&w.c, p, &t2, &messages::Page::default()).unwrap().is_none(),
+            "messages::list must deny {acct}"
+        );
+        assert!(messages::one(&w.c, p, &leaf_alice_id).unwrap().is_none(), "messages::one(alice_msg) must deny {acct}");
+        assert!(messages::one(&w.c, p, &leaf_bob_id).unwrap().is_none(), "messages::one(bob_msg) must deny {acct}");
+        let chs = messages::channels(&w.c, p, &space).unwrap().unwrap();
+        assert!(
+            !chs["items"].as_array().unwrap().iter().any(|c| c["id"] == t1 || c["id"] == t2),
+            "messages::channels must omit threads under deleted root for {acct}"
+        );
+        let mut view = search_view::CurrentView::new(&w.c, p).unwrap();
+        assert!(!view.channel_visible(&t2).unwrap(), "search_view channel_visible must deny {acct}");
+        assert!(!view.message(&leaf_alice_id).unwrap(), "search_view message must deny {acct}");
+    }
+    assert!(messages::one(&w.c, &alice_tok, &leaf_alice_id).unwrap().is_none(), "token messages::one must deny");
+
+    // Poll voting refuses in `t2`.
+    let vt = w.at();
+    let vote = make_op(
+        w.id(),
+        "poll.vote",
+        &format!("account:{bob}"),
+        Some(&leaf_alice_id),
+        vt,
+        93,
+        json!({"member_id": pat, "choices": ["y"]}),
+    );
+    assert!(polls::vote_denied(&w.c, &bob, &vote, vt).unwrap().is_some(), "poll vote under deleted root must fail");
+
+    // Queued notification for `@bob` must cancel rather than deliver.
+    let _ = w.due();
+    let delivered: i64 =
+        w.c.query_row(
+            "SELECT count(*) FROM notification WHERE recipient_account_id = ?1 AND delivered_at IS NOT NULL",
+            [&bob],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(delivered, 0, "notification in thread under deleted root must not deliver");
+
+    // Sync (`Action::Receive`) keeps seeing `leaf_alice_op` and digests keep agreeing.
+    assert!(
+        visibility::op_visible_to(&w.c, &bob, &leaf_alice_op).unwrap(),
+        "sync Receive must preserve deleted root thread op"
+    );
+    assert_eq!(
+        digests::digest_in(&w.c, &bob, &scope, None).unwrap(),
+        visibility::visible_digest(&w.c, &bob, &scope).unwrap(),
+        "sync digest must preserve deleted root agreement"
+    );
+
+    // Deleting a space similarly closes owner/member Fetch & Live while preserving sync Receive.
+    let s2 = w.space(&alice, "shared", "Space2");
+    let sc2 = format!("space:{s2}");
+    w.join(&alice, &s2, &bob);
+    let r2 = w.channel(&alice, &s2, "text", "gen", json!({}));
+    let r2_msg_id = w.id();
+    let r2_op = w.op(
+        &alice,
+        "message.send",
+        &sc2,
+        &r2_msg_id,
+        json!({"channel_id": r2, "authors": [kai], "text": "hi", "entities": []}),
+    );
+    w.op(&alice, "space.delete", &sc2, &s2, json!({}));
+    assert!(receipts::eligible_space(&w.c, &alice, &r2).is_none());
+    assert!(!app::typing_channel_eligible(&w.c, &alice, &r2));
+    assert!(messages::one(&w.c, &alice_p, &r2_msg_id).unwrap().is_none());
+    assert!(messages::one(&w.c, &bob_p, &r2_msg_id).unwrap().is_none());
+    assert!(messages::list(&w.c, &alice_p, &r2, &messages::Page::default()).unwrap().is_none());
+    assert!(visibility::op_visible_to(&w.c, &bob, &r2_op).unwrap());
 }

@@ -225,6 +225,10 @@ fn generated_worlds_answer_exactly_as_the_old_queries() {
             let owner_i = rng.below(3) as usize;
             let owner = owners[owner_i].clone();
             let space = w.space(&owner, "shared", &format!("S{sp}"));
+            // Messages of this space that are not currently deleted: a forward source must be
+            // Fetchable (D-149, `visibility::referenced_message_accessible`), a soft-deleted one
+            // is not.
+            let mut live: Vec<String> = Vec::new();
             let mut in_space = vec![owner_i];
             for (i, o) in owners.iter().enumerate() {
                 if i != owner_i && rng.chance(70) {
@@ -264,26 +268,29 @@ fn generated_worlds_answer_exactly_as_the_old_queries() {
                     w.say(&owners[who_i], &space, channel, &[&members[who_i][author_i]], &text)
                 };
                 msgs.push(m.clone());
+                live.push(m.clone());
                 let scope = format!("space:{space}");
                 if rng.chance(20) {
                     w.op(&owners[who_i], "message.delete", &scope, &m, json!({"message_id": m}));
+                    live.retain(|id| id != &m);
                     if rng.chance(50) {
                         w.op(&owners[who_i], "message.restore", &scope, &m, json!({"message_id": m}));
+                        live.push(m.clone());
                     }
                 }
             }
             // a thread under a message of this space, a forward, a guest channel, a permission
             // change and a late join: all after messages exist
             let scope = format!("space:{space}");
-            if let Some(parent) = msgs.last() {
+            if let Some(parent) = live.last() {
                 seen[0] = true;
                 let thread = w.channel(&owner, &space, "thread", "thread", json!({"parent_message_id": parent}));
                 let who_i = in_space[rng.below(in_space.len() as u64) as usize];
                 msgs.push(w.say(&owners[who_i], &space, &thread, &[&members[who_i][0]], "in a thread"));
             }
-            if rng.chance(25) && !msgs.is_empty() {
+            if rng.chance(25) && !live.is_empty() {
                 seen[1] = true;
-                let src = msgs[rng.below(msgs.len() as u64) as usize].clone();
+                let src = live[rng.below(live.len() as u64) as usize].clone();
                 let fwd = w.id();
                 let at = w.at();
                 w.op(
@@ -655,4 +662,44 @@ fn the_avatar_gate_costs_the_member_not_the_history() {
     }
     let big = run(&s, 7);
     assert!(big <= small * 8.0 + 2.0, "the gate grew with history: {small:.3} -> {big:.3} ms");
+}
+
+#[test]
+fn guest_cannot_see_space_member_list_via_accounts_in() {
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let bob = w.account("person", "bob");
+    let guest = w.account("person", "guest");
+    let kai = w.member(&alice, "Kai");
+    let rob = w.member(&bob, "Rob");
+
+    let space = w.space(&alice, "shared", "Garden");
+    let scope = format!("space:{space}");
+    w.join(&alice, &space, &bob);
+    let open = w.channel(&alice, &space, "text", "open", json!({}));
+    let secret = w.channel(&alice, &space, "text", "secret", json!({}));
+    w.op(
+        &alice,
+        "channel.set_permission",
+        &scope,
+        &open,
+        json!({"target_type": "account", "target_id": guest, "allow": ["view"], "deny": []}),
+    );
+    w.say(&bob, &space, &secret, &[&rob], "bob only in secret");
+    let _ = kai;
+
+    let listed = spaces::list(&w.c, &guest).unwrap();
+    let guest_space =
+        listed["items"].as_array().unwrap().iter().find(|s| s["id"] == space).expect("guest sees space entry");
+    assert_eq!(guest_space["guest"], true);
+    assert_eq!(guest_space["accounts"], json!([]), "guest must not learn full space member roster via spaces::list");
+    let auth_prod = spaces::authors(&w.c, &guest, &space).unwrap();
+    assert_eq!(auth_prod["accounts"], json!([]), "guest must not learn space member roster via spaces::authors");
+    let auth_ref = spaces::authors_reference(&w.c, &guest, &space).unwrap();
+    assert_eq!(auth_ref["accounts"], json!([]), "authors_reference must match authors");
+
+    // Control: full space member `bob` still sees present member accounts in the space.
+    let bob_listed = spaces::list(&w.c, &bob).unwrap();
+    let bob_space = bob_listed["items"].as_array().unwrap().iter().find(|s| s["id"] == space).unwrap();
+    assert_eq!(bob_space["accounts"].as_array().unwrap().len(), 2);
 }

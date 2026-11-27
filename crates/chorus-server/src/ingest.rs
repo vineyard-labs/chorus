@@ -147,6 +147,11 @@ fn accept_op(
         return Ok((AckResult::err(o.id, "bad_request", format!("invalid payload: {why}"), false), None));
     }
     let author = if preserved { o.account_id.clone().unwrap_or_default() } else { s.account_id.clone() };
+    // speaking as someone else's member (impersonation): G0 reads it from the payload alone, so it
+    // comes before G1's scope check (ACCESS.md §2.1, as the reference orders it)
+    if let Some(why) = foreign_speaker(conn, &author, &o)? {
+        return Ok((AckResult::err(o.id, "forbidden", why, false), None));
+    }
     let allowed = Scope::parse(&o.scope).is_some()
         && can_write(conn, &author, &o.scope)?
         && can_access(conn, &s.account_id, &o.scope)?;
@@ -174,8 +179,29 @@ fn accept_op(
     {
         return Ok((AckResult::err(o.id, "forbidden", "poll totals are computed by the server".into(), false), None));
     }
-    if !crate::visibility::related_write_allowed(conn, &author, &o)? {
-        return Ok((AckResult::err(o.id, "forbidden", "message is private to another account".into(), false), None));
+    // ACCESS.md §2.3: a hold-eligible write naming a message its author may not see, another
+    // account's erased message or an id never seen gets one answer, before anything else reads the
+    // target (`view`, asides, same space, authorship, state), so no text tells them apart.
+    if !preserved && let Some(denial) = crate::perms::target_hold(conn, &author, &o)? {
+        let ack = match denial.retry_after_ms {
+            Some(wait) => AckResult::later(o.id, denial.code, denial.message, wait),
+            None => AckResult::err(o.id, denial.code, denial.message, false),
+        };
+        return Ok((ack, None));
+    }
+    // Early channel reach (`view`, plus `send` on a referenced send) checked BEFORE the
+    // related-write rule, so a caller without permission in the target chat cannot probe
+    // `reply_to`/`forward_of_id` or aside existence/ownership inside a hidden channel.
+    if !preserved && let Some(why) = crate::perms::pre_related_channel_denial(conn, &author, &o)? {
+        return Ok((AckResult::err(o.id, "forbidden", why, false), None));
+    }
+    if !crate::visibility::related_write_allowed_in(conn, &author, &o, preserved)? {
+        let has_msg_ref = matches!(o.kind.as_str(), "message.send" | "message.forward")
+            && ["reply_to_id", "reply_to", "forward_of_id"]
+                .iter()
+                .any(|k| o.payload.get(*k).and_then(serde_json::Value::as_str).is_some());
+        let msg = if has_msg_ref { "no such message" } else { "that item is private" };
+        return Ok((AckResult::err(o.id, "forbidden", msg.into(), false), None));
     }
     // another scope's entity, or a payload naming another account's member, field or file
     if let Some(why) = foreign_scope(conn, &o)? {
@@ -201,9 +227,6 @@ fn accept_op(
         && !defer_message_owner
         && let Some(why) = foreign_item(conn, &author, &o)?
     {
-        return Ok((AckResult::err(o.id, "forbidden", why, false), None));
-    }
-    if let Some(why) = foreign_speaker(conn, &author, &o)? {
         return Ok((AckResult::err(o.id, "forbidden", why, false), None));
     }
     if !crate::profiles::relationship_write_allowed(conn, &author, &o)? {
@@ -314,6 +337,13 @@ fn accept_op(
         o.account_id = Some(s.account_id.clone());
         o.device_id = Some(s.device_id.clone());
         o.received_at = Some(now);
+    } else {
+        if o.device_id.is_none() {
+            o.device_id = Some(s.device_id.clone());
+        }
+        if o.received_at.is_none() {
+            o.received_at = Some(now);
+        }
     }
     // Storing and projecting run in a savepoint: an op the projection can't apply (a payload of a
     // shape `op::validate` let through) is refused on its own. Failing here would roll back the

@@ -79,12 +79,13 @@ pub fn message_account_sql(id: &str) -> String {
 
 /// Whether a message (an SQL expression) is public: a row's own visibility (NULL is the legacy
 /// default public value, any mode other than `all` is private), or a tombstone's mode `all`. A
-/// legacy bare `{"purged":true}` tombstone says nothing about who could see it, so it is private.
+/// legacy bare `{"purged":true}` tombstone says nothing about who could see it, so it is private,
+/// and a damaged row whose `visibility` is not JSON fails closed the same way (`ACCESS-1a`).
 pub fn message_public_sql(id: &str) -> String {
     let vis = message_meta_sql(id, "visibility");
     format!(
         "coalesce(((EXISTS (SELECT 1 FROM message vm_mp WHERE vm_mp.id = {id}) AND {vis} IS NULL)
-          OR json_extract({vis}, '$.mode') = 'all'), 0)"
+          OR (json_valid({vis}) AND json_extract({vis}, '$.mode') = 'all')), 0)"
     )
 }
 
@@ -104,7 +105,8 @@ pub fn message_own_or_public_sql(account: &str, id: &str) -> String {
 
 /// A message's own visibility is public (`NULL` is the legacy/default public value).
 /// Ancestor visibility is enforced recursively by [`visible_channel_expr_sql`].
-pub const PUBLIC_MESSAGE_SQL: &str = "(m.visibility IS NULL OR json_extract(m.visibility, '$.mode') = 'all')";
+pub const PUBLIC_MESSAGE_SQL: &str =
+    "(m.visibility IS NULL OR (json_valid(m.visibility) AND json_extract(m.visibility, '$.mode') = 'all'))";
 
 pub fn is_public(value: Option<&Value>) -> bool {
     value.is_none_or(|v| v.is_null() || v.get("mode").and_then(Value::as_str) == Some("all"))
@@ -112,13 +114,24 @@ pub fn is_public(value: Option<&Value>) -> bool {
 
 /// A message every account that may view its channel may see (not a private aside), for the
 /// account in the SQL expression `account` (e.g. `?2`): public itself, join history (D-133) on
-/// itself, and its channel (plus every ancestor thread hop up to the root) passes
+/// itself, and its channel (plus every live ancestor thread hop up to the root) passes
 /// [`visible_channel_expr_sql`]. Readers add "or it's their own".
 pub fn visible_message_sql(account: &str) -> String {
     format!(
         "({PUBLIC_MESSAGE_SQL} AND {} AND {})",
         history_sql(account, "m"),
         visible_channel_expr_sql(account, "m.channel_id", None),
+    )
+}
+
+/// Sync (`Action::Receive`) variant of [`message_visible_sql`], row or purged tombstone (D-463):
+/// soft-deleted channels and spaces still sync (`gates.rs` G6State, `digests::RULE_VERSION`).
+fn sync_visible_message_sql(account: &str, id: &str) -> String {
+    format!(
+        "({} AND {} AND {})",
+        message_public_sql(id),
+        message_history_sql(account, id),
+        sync_visible_channel_expr_sql(account, &message_channel_sql(id), None),
     )
 }
 
@@ -168,7 +181,8 @@ pub fn history_sql(account: &str, m: &str) -> String {
     )
 }
 
-/// Shared bounded ancestor walk (D-442, D-443): delegates to [`crate::ancestry::visible_channel_sql`].
+/// Shared bounded ancestor walk (D-442, D-443) requiring live space and live ancestor channels
+/// (`Fetch` / `Live` / `Notify` / `refer`).
 pub(crate) fn visible_channel_expr_sql(account: &str, channel: &str, token_own_only: Option<&str>) -> String {
     crate::ancestry::visible_channel_sql(
         account,
@@ -176,6 +190,20 @@ pub(crate) fn visible_channel_expr_sql(account: &str, channel: &str, token_own_o
         token_own_only,
         &history_cutoff_sql(account, "vis_k.space_id"),
         &crate::perms::can_sql(account, channel, "view"),
+        true,
+    )
+}
+
+/// Sync (`Action::Receive`) variant of [`visible_channel_expr_sql`]: soft-deleted channels and
+/// spaces still sync.
+fn sync_visible_channel_expr_sql(account: &str, channel: &str, token_own_only: Option<&str>) -> String {
+    crate::ancestry::visible_channel_sql(
+        account,
+        channel,
+        token_own_only,
+        &history_cutoff_sql(account, "vis_k.space_id"),
+        &crate::perms::can_sql(account, channel, "view"),
+        false,
     )
 }
 
@@ -190,9 +218,39 @@ pub fn message_visible_sql(account: &str, id: &str) -> String {
     )
 }
 
-/// A channel `c` the account may view whose entire thread ancestry is visible to it.
+/// May `account` see the message `id` (row or D-463 tombstone) as a write's target (`ACCESS.md`
+/// §2.9, G2-G4; the one answer `perms::target_hold` asks): its own or public, inside its history
+/// window, in a channel whose recorded root it may `view` with the whole ancestry visible. With
+/// `fetch` (a new thread's parent) the message itself must also be live (not soft-deleted). A
+/// closed chat passes here either way: its state is G6's to judge (`perms::read_only`).
+pub fn write_target_visible(conn: &Connection, account: &str, id: &str, fetch: bool) -> rusqlite::Result<bool> {
+    let sql = format!(
+        "SELECT {} AND {} AND {} AND {}",
+        message_own_or_public_sql("?2", "?1"),
+        message_history_sql("?2", "?1"),
+        sync_visible_channel_expr_sql("?2", &message_channel_sql("?1"), None),
+        if fetch {
+            "NOT EXISTS (SELECT 1 FROM message vm_d WHERE vm_d.id = ?1 AND vm_d.deleted_at IS NOT NULL)"
+        } else {
+            "1"
+        },
+    );
+    conn.prepare_cached(&sql)?.query_row(params![id, account], |r| r.get::<_, Option<bool>>(0)).map(|v| v == Some(true))
+}
+
+/// A live channel `c` the account may view whose entire live thread ancestry is visible to it.
 pub(crate) fn visible_channel_sql(account: &str) -> String {
     visible_channel_expr_sql(account, "c.id", None)
+}
+
+/// Sync (`Action::Receive`) variant of [`visible_channel_sql`].
+fn sync_visible_channel_sql(account: &str) -> String {
+    sync_visible_channel_expr_sql(account, "c.id", None)
+}
+
+/// Live G6 liveness check for `channel` (delegates to [`crate::ancestry::live_channel_sql`]).
+pub(crate) fn live_channel_sql(channel: &str) -> String {
+    crate::ancestry::live_channel_sql(channel)
 }
 
 /// Whether `account` can currently view `channel` (live channel, live space, `scope_access`, root
@@ -256,7 +314,7 @@ fn visible_attachment_sql(account: &str) -> String {
     format!(
         "EXISTS (SELECT 1 FROM item_attachment ia JOIN message m ON m.id = ia.owner_id
                  WHERE ia.owner_type = 'message' AND ia.attachment_id = a.id AND {})",
-        visible_message_sql(account)
+        sync_visible_message_sql(account, "m.id")
     )
 }
 
@@ -316,9 +374,75 @@ fn message_accessible(conn: &Connection, author: &str, id: &str) -> rusqlite::Re
     }
 }
 
+fn in_op_space(conn: &Connection, author: &str, scope: &str) -> rusqlite::Result<bool> {
+    let Some(space) = scope.strip_prefix("space:") else { return Ok(false) };
+    let projected: bool =
+        conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM space WHERE id = ?1)")?.query_row([space], |r| r.get(0))?;
+    // Unprojected spaces have no member/guest split yet (e.g. scrambled replay / pre-space tests);
+    // `ingest::accept` already verified `scope_access`.
+    if !projected {
+        return Ok(true);
+    }
+    // one answer to "is this account a member of the space" (D-443, review r2 finding 3)
+    crate::perms::is_member(conn, author, space)
+}
+
+/// A cross-message reference (`reply_to_id` / `reply_to` / `forward_of_id`) requires a readable
+/// destination channel (`channel_visible`), live message (`deleted_at IS NULL`), and ancestry.
+/// Unknown ids pass pre-1b only for owners/present space members (ACCESS.md §2.3, §6.3);
+/// non-members (guests) are denied immediately just like hidden references.
+///
+/// A restore replay (`replay`, ACCESS.md §2.2) keeps the rule the op was first judged by: the
+/// aside, history and ancestry check of `message_accessible` alone. A target soft-deleted or purged
+/// since, or a channel the author has lost `view` on since, must not refuse a reply the server
+/// already accepted, or the restore would lose it (review r2 finding 1).
+fn referenced_message_accessible(
+    conn: &Connection,
+    author: &str,
+    scope: &str,
+    id: &str,
+    replay: bool,
+) -> rusqlite::Result<bool> {
+    if replay {
+        return message_accessible(conn, author, id);
+    }
+    let row: Option<(Option<String>, Option<i64>)> = conn
+        .prepare_cached("SELECT channel_id, deleted_at FROM message WHERE id = ?1")?
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((channel_id, deleted_at)) = row else {
+        // An id the log has seen and purge erased keeps its structural tombstone (D-463). The
+        // caller's own erased message passes here so `perms::write_decision` can say exactly
+        // "that message was erased" (`ACCESS.md` §2.3); another account's erased reference takes
+        // the never-seen answer now instead of the pre-1b pass for genuinely unknown ids.
+        if message_erased(conn, id)? {
+            return Ok(erased_target_told(conn, author, id)? == Some(true));
+        }
+        return in_op_space(conn, author, scope);
+    };
+    let Some(ch) = channel_id else { return Ok(false) };
+    let space = scope.strip_prefix("space:").unwrap_or("");
+    let space_projected: bool =
+        conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM space WHERE id = ?1)")?.query_row([space], |r| r.get(0))?;
+    let channel_projected: bool =
+        conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM channel WHERE id = ?1)")?.query_row([&ch], |r| r.get(0))?;
+    // Scrambled-arrival / projection tests without space or channel DDL still run own_or_public &
+    // ancestry via `message_accessible`, while any projected space/channel enforces liveness + view.
+    if (space_projected || channel_projected) && (deleted_at.is_some() || !channel_visible(conn, author, &ch)?) {
+        return Ok(false);
+    }
+    message_accessible(conn, author, id)
+}
+
 /// A participant cannot mutate a private aside or private post owned by another account, even with
 /// a guessed id. Normal public-message authorization remains in the existing scope rules.
 pub fn related_write_allowed(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<bool> {
+    related_write_allowed_in(conn, author, o, false)
+}
+
+/// [`related_write_allowed`] in either of `judge_write`'s modes (ACCESS.md §2.2): `replay` is a
+/// preserved op inside an open restore window, judged by the references rule it was accepted under.
+pub fn related_write_allowed_in(conn: &Connection, author: &str, o: &Op, replay: bool) -> anyhow::Result<bool> {
     if o.kind == "post.create" {
         for post_id in [
             o.payload.get("reply_to").and_then(Value::as_str),
@@ -382,9 +506,9 @@ pub fn related_write_allowed(conn: &Connection, author: &str, o: &Op) -> anyhow:
         {
             return Ok(false);
         }
-        for key in ["reply_to", "forward_of_id"] {
+        for key in ["reply_to_id", "reply_to", "forward_of_id"] {
             if let Some(mid) = o.payload.get(key).and_then(Value::as_str)
-                && !message_accessible(conn, author, mid)?
+                && !referenced_message_accessible(conn, author, &o.scope, mid, replay)?
             {
                 return Ok(false);
             }
@@ -409,59 +533,26 @@ pub fn related_write_allowed(conn: &Connection, author: &str, o: &Op) -> anyhow:
     Ok(true)
 }
 
-/// May a `poll.*` op on `id` be told its target was erased (D-443, round 6 finding 3)? Only for an
-/// erased message the author could read (its tombstone's space is one the author has access to,
-/// and for another account's message the author can still read it and view its channel or owns the
-/// space) or the author's own erased `post.create`. Everything else - a live non-poll message or
-/// post, a foreign space, a hidden channel, a private aside, a legacy bare tombstone, another
-/// account's post - fails closed, so `poll.*` can never probe an id's existence or erasure.
-pub fn poll_target_erased_for(conn: &Connection, author: &str, id: &str) -> anyhow::Result<bool> {
+/// `ACCESS.md` §2.3's erased rows, answered once for every write (D-443; review r2 finding 5):
+/// `None` when `id` is not an erased message or post; `Some(true)` when it is one and `author`'s
+/// account wrote it, the only caller told "that message/poll was erased"; `Some(false)` for another
+/// account's erased target, which takes the never-seen answer, so the text is never an author,
+/// existence or erasure oracle. The author comes from the D-463 structural tombstone (a legacy
+/// bare tombstone has none, so nobody is told) or, for a post, from its purged `post.create`.
+pub fn erased_target_told(conn: &Connection, author: &str, id: &str) -> rusqlite::Result<Option<bool>> {
     if message_erased(conn, id)? {
-        let Some((scope, sender)) = conn
-            .prepare_cached(&format!(
-                "SELECT vm_t.scope, vm_t.account_id FROM op vm_t
-                  WHERE vm_t.entity_id = ?1 AND vm_t.kind IN ('message.send', 'message.forward')
-                    AND NOT EXISTS (SELECT 1 FROM message vm_m WHERE vm_m.id = ?1)
-                    AND {}
-                  ORDER BY vm_t.hlc LIMIT 1",
-                crate::data_locations::is_purged_sql("vm_t")
-            ))?
-            .query_row([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))
-            .optional()?
-        else {
-            return Ok(false);
-        };
-        let member: bool = conn
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM scope_access WHERE account_id = ?1 AND scope = ?2)")?
-            .query_row(params![author, scope], |r| r.get(0))?;
-        if !member {
-            return Ok(false);
-        }
-        if sender.as_deref() == Some(author) {
-            return Ok(true);
-        }
-        if !message_accessible(conn, author, id)? {
-            return Ok(false);
-        }
-        let channel: Option<String> =
-            conn.prepare_cached(&format!("SELECT {}", message_channel_sql("?1")))?.query_row([id], |r| r.get(0))?;
-        let Some(channel) = channel.filter(|c| !c.is_empty()) else { return Ok(false) };
-        let owned: bool = conn
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM channel c JOIN space s ON s.id = c.space_id
-                  WHERE c.id = ?1 AND s.owner_account_id = ?2)",
-            )?
-            .query_row(params![channel, author], |r| r.get(0))?;
-        return Ok(owned || crate::perms::can(conn, author, &channel, "view")?);
+        let own: bool = conn
+            .prepare_cached(&format!("SELECT coalesce({} = ?2, 0)", message_account_sql("?1")))?
+            .query_row(params![id, author], |r| r.get(0))?;
+        return Ok(Some(own));
     }
-    Ok(conn
-        .prepare_cached(&format!(
-            "SELECT NOT EXISTS (SELECT 1 FROM post WHERE id = ?1)
-               AND EXISTS (SELECT 1 FROM op WHERE entity_id = ?1 AND kind = 'post.create'
-                             AND account_id = ?2 AND {})",
-            crate::data_locations::is_purged_sql("op")
-        ))?
-        .query_row(params![id, author], |r| r.get(0))?)
+    conn.prepare_cached(&format!(
+        "SELECT max(account_id = ?2) FROM op
+          WHERE entity_id = ?1 AND kind = 'post.create' AND {}
+            AND NOT EXISTS (SELECT 1 FROM post WHERE id = ?1)",
+        crate::data_locations::is_purged_sql("op")
+    ))?
+    .query_row(params![id, author], |r| r.get::<_, Option<bool>>(0))
 }
 
 /// What the sync rule needs to know about the things an op points at, for one account.
@@ -535,8 +626,9 @@ impl Lookups for Direct<'_> {
     }
     fn message(&mut self, id: &str) -> anyhow::Result<bool> {
         // The row or a purged tombstone (D-463): a thread create under a purged public parent
-        // stays in sync, while a bare/aside tombstone fails closed.
-        let sql = format!("SELECT {}", message_visible_sql("?1", "?2"));
+        // stays in sync, while a bare/aside tombstone fails closed. Soft-deleted channels and
+        // spaces still sync (`Action::Receive`).
+        let sql = format!("SELECT {}", sync_visible_message_sql("?1", "?2"));
         Ok(self.conn.prepare_cached(&sql)?.query_row(params![self.account, id], |r| r.get(0))?)
     }
     fn channel(&mut self, id: &str) -> anyhow::Result<bool> {
@@ -678,14 +770,14 @@ fn visible_page(
             &asked.messages,
             &format!(
                 "SELECT x.id FROM (SELECT value AS id FROM json_each(json_array({{ids}}))) x WHERE {}",
-                message_visible_sql("?1", "x.id")
+                sync_visible_message_sql("?1", "x.id")
             ),
         )?,
         channels: matching_ids(
             conn,
             account,
             &asked.channels,
-            &format!("SELECT c.id FROM channel c WHERE c.id IN ({{ids}}) AND {}", visible_channel_sql("?1")),
+            &format!("SELECT c.id FROM channel c WHERE c.id IN ({{ids}}) AND {}", sync_visible_channel_sql("?1")),
         )?,
         attachments: matching_ids(
             conn,

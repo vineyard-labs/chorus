@@ -450,6 +450,7 @@ dependencies = [
 name = "chorus-core"
 version = "0.1.0"
 dependencies = [
+ "chorus-core",
  "proptest",
  "serde",
  "serde_json",

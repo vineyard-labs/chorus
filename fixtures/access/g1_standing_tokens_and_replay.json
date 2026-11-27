@@ -1,0 +1,805 @@
+{
+  "description": "G1 standing: suspended, upgrade_required, token own_only across ancestors, server-only kinds, and server scope",
+  "world": {
+    "ops": [
+      {
+        "id": "01a0c450-9311-7202-8202-020202020202",
+        "kind": "space.create",
+        "v": 1,
+        "scope": "space:01a0c450-6c0a-7a0a-8a0a-0a0a0a0a0a0a",
+        "entity_id": "01a0c450-6c0a-7a0a-8a0a-0a0a0a0a0a0a",
+        "hlc": "01a0c4506c01-0001-00000001",
+        "device_at": 1790000000001,
+        "tz_offset_min": 0,
+        "mono": null,
+        "boot_id": null,
+        "time_source": "auto",
+        "seen_seq": 1,
+        "member_id": null,
+        "payload": {
+          "kind": "shared",
+          "name": "Town"
+        },
+        "seq": 1,
+        "account_id": "01a0c450-6c01-7101-8101-010101010101",
+        "device_id": "dev1",
+        "occurred_at": 1790000000001,
+        "received_at": 1790000000001
+      },
+      {
+        "id": "01a0c450-9312-7303-8303-030303030303",
+        "kind": "space.join",
+        "v": 1,
+        "scope": "space:01a0c450-6c0a-7a0a-8a0a-0a0a0a0a0a0a",
+        "entity_id": "01a0c450-6c0a-7a0a-8a0a-0a0a0a0a0a0a",
+        "hlc": "01a0c4506c02-0002-00000001",
+        "device_at": 1790000000002,
+        "tz_offset_min": 0,
+        "mono": null,
+        "boot_id": null,
+        "time_source": "auto",
+        "seen_seq": 2,
+        "member_id": null,
+        "payload": {
+          "account_id": "01a0c450-6c01-7101-8101-010101010101"
+        },
+        "seq": 2,
+        "account_id": "01a0c450-6c01-7101-8101-010101010101",
+        "device_id": "dev1",
+        "occurred_at": 1790000000002,
+        "received_at": 1790000000002
+      },
+      {
+        "id": "01a0c450-9313-7404-8404-040404040404",
+        "kind": "space.join",
+        "v": 1,
+        "scope": "space:01a0c450-6c0a-7a0a-8a0a-0a0a0a0a0a0a",
+        "entity_id": "01a0c450-6c0a-7a0a-8a0a-0a0a0a0a0a0a",
+        "hlc": "01a0c4506c03-0003-00000001",
+        "device_at": 1790000000003,
+        "tz_offset_min": 0,
+        "mono": null,
+        "boot_id": null,
+        "time_source": "auto",
+        "seen_seq": 3,
+        "member_id": null,
+        "payload": {
+          "account_id": "01a0c450-6c02-7202-8202-020202020202"
+        },
+        "seq": 3,
+        "account_id": "01a0c450-6c01-7101-8101-010101010101",
+        "device_id": "dev1",
+        "occurred_at": 1790000000003,
+        "received_at": 1790000000003
+      },
+      {
+        "id": "01a0c450-9314-7505-8505-050505050505",
+        "kind": "space.join",
+        "v": 1,
+        "scope": "space:01a0c450-6c0a-7a0a-8a0a-0a0a0a0a0a0a",
+        "entity_id": "01a0c450-6c0a-7a0a-8a0a-0a0a0a0a0a0a",
+        "hlc": "01a0c4506c04-0004-00000001",
+        "device_at": 1790000000004,
+        "tz_offset_min": 0,
+        "mono": null,
+        "boot_id": null,
+        "time_source": "auto",
+        "seen_seq": 4,
+        "member_id": null,
+        "payload": {
+          "account_id": "01a0c450-6c03-7303-8303-030303030303"
+        },
+        "seq": 4,
+        "account_id": "01a0c450-6c01-7101-8101-010101010101",
+        "device_id": "dev1",
+        "occurred_at": 1790000000004,
+        "received_at": 1790000000004
+      },
+      {
+        "id": "01a0c450-9315-7606-8606-060606060606",
+        "kind": "channel.create",
+        "v": 1,
+        "scope": "space:01a0c450-6c0a-7a0a-8a0a-0a0a0a0a0a0a",
+        "entity_id": "01a0c450-6c0b-7b0b-8b0b-0b0b0b0b0b0b",
+        "hlc": "01a0c4506c05-0005-00000001",
+        "device_at": 1790000000005,
+        "tz_offset_min": 0,
+        "mono": null,
+        "boot_id": null,
+        "time_source": "auto",
+        "seen_seq": 5,
+        "member_id": null,
+        "payload": {
+          "kind": "text",
+          "name": "general",
+          "space_id": "01a0c450-6c0a-7a0a-8a0a-0a0a0a0a0a0a"
+        },
+        "seq": 5,
+        "account_id": "01a0c450-6c01-7101-8101-010101010101",
+        "device_id": "dev1",
+        "occurred_at": 1790000000005,
+        "received_at": 1790000000005
+      },
+      {
+        "id": "01a0c450-9316-7707-8707-070707070707",
+        "kind": "member.create",
+        "v": 1,
+        "scope": "account:01a0c450-6c01-7101-8101-010101010101",
+        "entity_id": "01a0c450-6c10-7010-9010-101010101010",
+        "hlc": "01a0c4506c06-0006-00000001",
+        "device_at": 1790000000006,
+        "tz_offset_min": 0,
+        "mono": null,
+        "boot_id": null,
+        "time_source": "auto",
+        "seen_seq": 6,
+        "member_id": null,
+        "payload": {
+          "name": "A"
+        },
+        "seq": 6,
+        "account_id": "01a0c450-6c01-7101-8101-010101010101",
+        "device_id": "dev1",
+        "occurred_at": 1790000000006,
+        "received_at": 1790000000006
+      },
+      {
+        "id": "01a0c450-9317-7808-8808-080808080808",
+        "kind": "member.create",
+        "v": 1,
+        "scope": "account:01a0c450-6c02-7202-8202-020202020202",
+        "entity_id": "01a0c450-6c11-7111-9111-111111111111",
+        "hlc": "01a0c4506c07-0007-00000001",
+        "device_at": 1790000000007,
+        "tz_offset_min": 0,
+        "mono": null,
+        "boot_id": null,
+        "time_source": "auto",
+        "seen_seq": 7,
+        "member_id": null,
+        "payload": {
+          "name": "B"
+        },
+        "seq": 7,
+        "account_id": "01a0c450-6c02-7202-8202-020202020202",
+        "device_id": "dev1",
+        "occurred_at": 1790000000007,
+        "received_at": 1790000000007
+      },
+      {
+        "id": "01a0c450-9318-7909-8909-090909090909",
+        "kind": "message.send",
+        "v": 1,
+        "scope": "space:01a0c450-6c0a-7a0a-8a0a-0a0a0a0a0a0a",
+        "entity_id": "01a0c450-6c0d-7d0d-8d0d-0d0d0d0d0d0d",
+        "hlc": "01a0c4506c08-0008-00000001",
+        "device_at": 1790000000008,
+        "tz_offset_min": 0,
+        "mono": null,
+        "boot_id": null,
+        "time_source": "auto",
+        "seen_seq": 8,
+        "member_id": null,
+        "payload": {
+          "authors": [
+            "01a0c450-6c10-7010-9010-101010101010"
+          ],
+          "channel_id": "01a0c450-6c0b-7b0b-8b0b-0b0b0b0b0b0b",
+          "entities": [],
+          "text": "a"
+        },
+        "seq": 8,
+        "account_id": "01a0c450-6c01-7101-8101-010101010101",
+        "device_id": "dev1",
+        "occurred_at": 1790000000008,
+        "received_at": 1790000000008
+      },
+      {
+        "id": "01a0c450-9319-7a0a-8a0a-0a0a0a0a0a0a",
+        "kind": "message.send",
+        "v": 1,
+        "scope": "space:01a0c450-6c0a-7a0a-8a0a-0a0a0a0a0a0a",
+        "entity_id": "01a0c450-6c0e-7e0e-8e0e-0e0e0e0e0e0e",
+        "hlc": "01a0c4506c09-0009-00000001",
+        "device_at": 1790000000009,
+        "tz_offset_min": 0,
+        "mono": null,
+        "boot_id": null,
+        "time_source": "auto",
+        "seen_seq": 9,
+        "member_id": null,
+        "payload": {
+          "authors": [
+            "01a0c450-6c11-7111-9111-111111111111"
+          ],
+          "channel_id": "01a0c450-6c0b-7b0b-8b0b-0b0b0b0b0b0b",
+          "entities": [],
+          "text": "b root"
+        },
+        "seq": 9,
+        "account_id": "01a0c450-6c02-7202-8202-020202020202",
+        "device_id": "dev1",
+        "occurred_at": 1790000000009,
+        "received_at": 1790000000009
+      },
+      {
+        "id": "01a0c450-931a-7b0b-8b0b-0b0b0b0b0b0b",
+        "kind": "channel.create",
+        "v": 1,
+        "scope": "space:01a0c450-6c0a-7a0a-8a0a-0a0a0a0a0a0a",
+        "entity_id": "01a0c450-6c0c-7c0c-8c0c-0c0c0c0c0c0c",
+        "hlc": "01a0c4506c0a-000a-00000001",
+        "device_at": 1790000000010,
+        "tz_offset_min": 0,
+        "mono": null,
+        "boot_id": null,
+        "time_source": "auto",
+        "seen_seq": 10,
+        "member_id": null,
+        "payload": {
+          "kind": "thread",
+          "name": "sub",
+          "parent_message_id": "01a0c450-6c0e-7e0e-8e0e-0e0e0e0e0e0e",
+          "space_id": "01a0c450-6c0a-7a0a-8a0a-0a0a0a0a0a0a"
+        },
+        "seq": 10,
+        "account_id": "01a0c450-6c01-7101-8101-010101010101",
+        "device_id": "dev1",
+        "occurred_at": 1790000000010,
+        "received_at": 1790000000010
+      },
+      {
+        "id": "01a0c450-931b-7c0c-8c0c-0c0c0c0c0c0c",
+        "kind": "message.send",
+        "v": 1,
+        "scope": "space:01a0c450-6c0a-7a0a-8a0a-0a0a0a0a0a0a",
+        "entity_id": "01a0c450-6c0f-7f0f-8f0f-0f0f0f0f0f0f",
+        "hlc": "01a0c4506c0b-000b-00000001",
+        "device_at": 1790000000011,
+        "tz_offset_min": 0,
+        "mono": null,
+        "boot_id": null,
+        "time_source": "auto",
+        "seen_seq": 11,
+        "member_id": null,
+        "payload": {
+          "channel_id": "01a0c450-6c0b-7b0b-8b0b-0b0b0b0b0b0b",
+          "entities": [],
+          "text": "b in a's thread?"
+        },
+        "seq": 11,
+        "account_id": "01a0c450-6c01-7101-8101-010101010101",
+        "device_id": "dev1",
+        "occurred_at": 1790000000011,
+        "received_at": 1790000000011
+      },
+      {
+        "id": "01a0c450-931c-7d0d-8d0d-0d0d0d0d0d0d",
+        "kind": "message.send",
+        "v": 1,
+        "scope": "space:01a0c450-6c0a-7a0a-8a0a-0a0a0a0a0a0a",
+        "entity_id": "01a0c450-6c12-7212-9212-121212121212",
+        "hlc": "01a0c4506c0c-000c-00000001",
+        "device_at": 1790000000012,
+        "tz_offset_min": 0,
+        "mono": null,
+        "boot_id": null,
+        "time_source": "auto",
+        "seen_seq": 12,
+        "member_id": null,
+        "payload": {
+          "authors": [
+            "01a0c450-6c10-7010-9010-101010101010"
+          ],
+          "channel_id": "01a0c450-6c0c-7c0c-8c0c-0c0c0c0c0c0c",
+          "entities": [],
+          "text": "in thread under bob"
+        },
+        "seq": 12,
+        "account_id": "01a0c450-6c01-7101-8101-010101010101",
+        "device_id": "dev1",
+        "occurred_at": 1790000000012,
+        "received_at": 1790000000012
+      }
+    ],
+    "facts": {
+      "accounts": {
+        "01a0c450-6c01-7101-8101-010101010101": {
+          "id": "01a0c450-6c01-7101-8101-010101010101",
+          "kind": "system",
+          "handle": "alice",
+          "display_name": "ALICE",
+          "avatar_blob": null,
+          "is_admin": false,
+          "suspended": false,
+          "needs_ident_level": 4,
+          "exists": true
+        },
+        "01a0c450-6c02-7202-8202-020202020202": {
+          "id": "01a0c450-6c02-7202-8202-020202020202",
+          "kind": "system",
+          "handle": "bob",
+          "display_name": "BOB",
+          "avatar_blob": null,
+          "is_admin": false,
+          "suspended": false,
+          "needs_ident_level": 0,
+          "exists": true
+        },
+        "01a0c450-6c03-7303-8303-030303030303": {
+          "id": "01a0c450-6c03-7303-8303-030303030303",
+          "kind": "system",
+          "handle": "susp",
+          "display_name": "SUSP",
+          "avatar_blob": null,
+          "is_admin": false,
+          "suspended": true,
+          "needs_ident_level": 0,
+          "exists": true
+        },
+        "01a0c450-6c04-7404-8404-040404040404": {
+          "id": "01a0c450-6c04-7404-8404-040404040404",
+          "kind": "person",
+          "handle": "admin",
+          "display_name": "ADMIN",
+          "avatar_blob": null,
+          "is_admin": true,
+          "suspended": false,
+          "needs_ident_level": 0,
+          "exists": true
+        }
+      },
+      "blobs": {},
+      "op_meta": {},
+      "purged": {},
+      "follower_front_views": [],
+      "restore_windows": []
+    }
+  },
+  "queries": [
+    {
+      "query": "judge_write",
+      "subject": {
+        "account": "01a0c450-6c01-7101-8101-010101010101",
+        "principal": {
+          "kind": "device",
+          "device_id": "old",
+          "ident_level": 2
+        },
+        "is_admin": false
+      },
+      "op": {
+        "id": "01a0c450-6cc9-79c9-89c9-c9c9c9c9c9c9",
+        "kind": "message.send",
+        "v": 1,
+        "scope": "space:01a0c450-6c0a-7a0a-8a0a-0a0a0a0a0a0a",
+        "entity_id": "01a0c450-6cca-7616-9616-161616161616",
+        "hlc": "01a0c4506c14-0000-00000001",
+        "device_at": 1790000000020,
+        "tz_offset_min": 0,
+        "mono": null,
+        "boot_id": null,
+        "time_source": "auto",
+        "seen_seq": 0,
+        "member_id": null,
+        "payload": {
+          "channel_id": "01a0c450-6c0b-7b0b-8b0b-0b0b0b0b0b0b",
+          "entities": [],
+          "text": "hi"
+        },
+        "account_id": "01a0c450-6c01-7101-8101-010101010101",
+        "device_id": "dev1"
+      },
+      "mode": "live",
+      "now": 1790000000025
+    },
+    {
+      "query": "judge_write",
+      "subject": {
+        "account": "01a0c450-6c01-7101-8101-010101010101",
+        "principal": {
+          "kind": "device",
+          "device_id": "old",
+          "ident_level": 2
+        },
+        "is_admin": false
+      },
+      "op": {
+        "id": "01a0c450-6ccb-7bcb-8bcb-cbcbcbcbcbcb",
+        "kind": "pref.set",
+        "v": 1,
+        "scope": "account:01a0c450-6c01-7101-8101-010101010101",
+        "entity_id": null,
+        "hlc": "01a0c4506c14-0000-00000001",
+        "device_at": 1790000000020,
+        "tz_offset_min": 0,
+        "mono": null,
+        "boot_id": null,
+        "time_source": "auto",
+        "seen_seq": 0,
+        "member_id": null,
+        "payload": {
+          "device": "old",
+          "key": "theme",
+          "value": "dark"
+        },
+        "account_id": "01a0c450-6c01-7101-8101-010101010101",
+        "device_id": "dev1"
+      },
+      "mode": "live",
+      "now": 1790000000025
+    },
+    {
+      "query": "judge_write",
+      "subject": {
+        "account": "01a0c450-6c01-7101-8101-010101010101",
+        "principal": {
+          "kind": "device",
+          "device_id": "old",
+          "ident_level": 2
+        },
+        "is_admin": false
+      },
+      "op": {
+        "id": "01a0c450-6ccc-7ccc-8ccc-cccccccccccc",
+        "kind": "pref.set",
+        "v": 1,
+        "scope": "account:01a0c450-6c01-7101-8101-010101010101",
+        "entity_id": null,
+        "hlc": "01a0c4506c14-0000-00000001",
+        "device_at": 1790000000020,
+        "tz_offset_min": 0,
+        "mono": null,
+        "boot_id": null,
+        "time_source": "auto",
+        "seen_seq": 0,
+        "member_id": null,
+        "payload": {
+          "device": "other",
+          "key": "theme",
+          "value": "dark"
+        },
+        "account_id": "01a0c450-6c01-7101-8101-010101010101",
+        "device_id": "dev1"
+      },
+      "mode": "live",
+      "now": 1790000000025
+    },
+    {
+      "query": "judge_write",
+      "subject": {
+        "account": "01a0c450-6c01-7101-8101-010101010101",
+        "principal": {
+          "kind": "device",
+          "device_id": "old",
+          "ident_level": 2
+        },
+        "is_admin": false
+      },
+      "op": {
+        "id": "01a0c450-6ccd-7dcd-8dcd-cdcdcdcdcdcd",
+        "kind": "read.mark",
+        "v": 1,
+        "scope": "space:01a0c450-6c0a-7a0a-8a0a-0a0a0a0a0a0a",
+        "entity_id": null,
+        "hlc": "01a0c4506c14-0000-00000001",
+        "device_at": 1790000000020,
+        "tz_offset_min": 0,
+        "mono": null,
+        "boot_id": null,
+        "time_source": "auto",
+        "seen_seq": 0,
+        "member_id": null,
+        "payload": {
+          "channel_id": "01a0c450-6c0b-7b0b-8b0b-0b0b0b0b0b0b",
+          "message_at": 1790000000008,
+          "message_id": "01a0c450-6c0d-7d0d-8d0d-0d0d0d0d0d0d"
+        },
+        "account_id": "01a0c450-6c01-7101-8101-010101010101",
+        "device_id": "dev1"
+      },
+      "mode": "live",
+      "now": 1790000000025
+    },
+    {
+      "query": "judge_write",
+      "subject": {
+        "account": "01a0c450-6c03-7303-8303-030303030303",
+        "principal": {
+          "kind": "device",
+          "device_id": "device",
+          "ident_level": 255
+        },
+        "is_admin": false
+      },
+      "op": {
+        "id": "01a0c450-6cce-7ece-8ece-cececececece",
+        "kind": "message.send",
+        "v": 1,
+        "scope": "space:01a0c450-6c0a-7a0a-8a0a-0a0a0a0a0a0a",
+        "entity_id": "01a0c450-6ccf-7b1b-9b1b-1b1b1b1b1b1b",
+        "hlc": "01a0c4506c14-0000-00000001",
+        "device_at": 1790000000020,
+        "tz_offset_min": 0,
+        "mono": null,
+        "boot_id": null,
+        "time_source": "auto",
+        "seen_seq": 0,
+        "member_id": null,
+        "payload": {
+          "channel_id": "01a0c450-6c0b-7b0b-8b0b-0b0b0b0b0b0b",
+          "entities": [],
+          "text": "hi"
+        },
+        "account_id": "01a0c450-6c03-7303-8303-030303030303",
+        "device_id": "dev1"
+      },
+      "mode": "live",
+      "now": 1790000000025
+    },
+    {
+      "query": "judge_write",
+      "subject": {
+        "account": "01a0c450-6c01-7101-8101-010101010101",
+        "principal": {
+          "kind": "device",
+          "device_id": "device",
+          "ident_level": 255
+        },
+        "is_admin": false
+      },
+      "op": {
+        "id": "01a0c450-6cd0-70d0-90d0-d0d0d0d0d0d0",
+        "kind": "message.poll_tally",
+        "v": 1,
+        "scope": "space:01a0c450-6c0a-7a0a-8a0a-0a0a0a0a0a0a",
+        "entity_id": "01a0c450-6c0d-7d0d-8d0d-0d0d0d0d0d0d",
+        "hlc": "01a0c4506c14-0000-00000001",
+        "device_at": 1790000000020,
+        "tz_offset_min": 0,
+        "mono": null,
+        "boot_id": null,
+        "time_source": "auto",
+        "seen_seq": 0,
+        "member_id": null,
+        "payload": {
+          "channel_id": "01a0c450-6c0b-7b0b-8b0b-0b0b0b0b0b0b",
+          "counts": {},
+          "voters": 0
+        },
+        "account_id": "01a0c450-6c01-7101-8101-010101010101",
+        "device_id": "dev1"
+      },
+      "mode": "live",
+      "now": 1790000000025
+    },
+    {
+      "query": "judge_write",
+      "subject": {
+        "account": "01a0c450-6c01-7101-8101-010101010101",
+        "principal": {
+          "kind": "device",
+          "device_id": "device",
+          "ident_level": 255
+        },
+        "is_admin": false
+      },
+      "op": {
+        "id": "01a0c450-6cd1-71d1-91d1-d1d1d1d1d1d1",
+        "kind": "emoji.create",
+        "v": 1,
+        "scope": "server",
+        "entity_id": "01a0c450-6cd2-7a0a-8a0a-0a0a0a0a0a0a",
+        "hlc": "01a0c4506c14-0000-00000001",
+        "device_at": 1790000000020,
+        "tz_offset_min": 0,
+        "mono": null,
+        "boot_id": null,
+        "time_source": "auto",
+        "seen_seq": 0,
+        "member_id": null,
+        "payload": {
+          "name": "ok_1"
+        },
+        "account_id": "01a0c450-6c01-7101-8101-010101010101",
+        "device_id": "dev1"
+      },
+      "mode": "live",
+      "now": 1790000000025
+    },
+    {
+      "query": "judge_write",
+      "subject": {
+        "account": "01a0c450-6c04-7404-8404-040404040404",
+        "principal": {
+          "kind": "device",
+          "device_id": "device",
+          "ident_level": 255
+        },
+        "is_admin": true
+      },
+      "op": {
+        "id": "01a0c450-6cd3-73d3-93d3-d3d3d3d3d3d3",
+        "kind": "emoji.create",
+        "v": 1,
+        "scope": "server",
+        "entity_id": "01a0c450-6cd4-7c0c-8c0c-0c0c0c0c0c0c",
+        "hlc": "01a0c4506c14-0000-00000001",
+        "device_at": 1790000000020,
+        "tz_offset_min": 0,
+        "mono": null,
+        "boot_id": null,
+        "time_source": "auto",
+        "seen_seq": 0,
+        "member_id": null,
+        "payload": {
+          "name": "ok_2"
+        },
+        "account_id": "01a0c450-6c04-7404-8404-040404040404",
+        "device_id": "dev1"
+      },
+      "mode": "live",
+      "now": 1790000000025
+    },
+    {
+      "query": "can",
+      "subject": {
+        "account": "01a0c450-6c01-7101-8101-010101010101",
+        "principal": {
+          "kind": "token",
+          "scopes": [
+            "read:messages"
+          ],
+          "own_only": true
+        },
+        "is_admin": false
+      },
+      "action": "fetch",
+      "object": {
+        "kind": "message",
+        "id": "01a0c450-6c0d-7d0d-8d0d-0d0d0d0d0d0d"
+      },
+      "now": 1790000000025
+    },
+    {
+      "query": "can",
+      "subject": {
+        "account": "01a0c450-6c01-7101-8101-010101010101",
+        "principal": {
+          "kind": "token",
+          "scopes": [
+            "read:messages"
+          ],
+          "own_only": true
+        },
+        "is_admin": false
+      },
+      "action": "fetch",
+      "object": {
+        "kind": "message",
+        "id": "01a0c450-6c0e-7e0e-8e0e-0e0e0e0e0e0e"
+      },
+      "now": 1790000000025
+    },
+    {
+      "query": "can",
+      "subject": {
+        "account": "01a0c450-6c01-7101-8101-010101010101",
+        "principal": {
+          "kind": "token",
+          "scopes": [
+            "read:messages"
+          ],
+          "own_only": true
+        },
+        "is_admin": false
+      },
+      "action": "fetch",
+      "object": {
+        "kind": "message",
+        "id": "01a0c450-6c12-7212-9212-121212121212"
+      },
+      "now": 1790000000025
+    }
+  ],
+  "answers": [
+    {
+      "kind": "decision",
+      "decision": {
+        "status": "deny",
+        "code": "upgrade_required",
+        "text": "Update Chorus to keep switching and posting",
+        "unknown": false
+      },
+      "decided_by": "G1Standing"
+    },
+    {
+      "kind": "decision",
+      "decision": {
+        "status": "allow"
+      },
+      "decided_by": "G8Right"
+    },
+    {
+      "kind": "decision",
+      "decision": {
+        "status": "deny",
+        "code": "upgrade_required",
+        "text": "Update Chorus to keep switching and posting",
+        "unknown": false
+      },
+      "decided_by": "G1Standing"
+    },
+    {
+      "kind": "decision",
+      "decision": {
+        "status": "allow"
+      },
+      "decided_by": "G8Right"
+    },
+    {
+      "kind": "decision",
+      "decision": {
+        "status": "deny",
+        "code": "suspended",
+        "text": "this account is suspended",
+        "unknown": false
+      },
+      "decided_by": "G1Standing"
+    },
+    {
+      "kind": "decision",
+      "decision": {
+        "status": "deny",
+        "code": "forbidden",
+        "text": "poll totals are computed by the server",
+        "unknown": false
+      },
+      "decided_by": "G1Standing"
+    },
+    {
+      "kind": "decision",
+      "decision": {
+        "status": "deny",
+        "code": "forbidden",
+        "text": "server not writable",
+        "unknown": false
+      },
+      "decided_by": "G1Standing"
+    },
+    {
+      "kind": "decision",
+      "decision": {
+        "status": "allow"
+      },
+      "decided_by": "G8Right"
+    },
+    {
+      "kind": "decision",
+      "decision": {
+        "status": "allow"
+      },
+      "decided_by": "G8Right"
+    },
+    {
+      "kind": "decision",
+      "decision": {
+        "status": "deny",
+        "code": "forbidden",
+        "text": "no such message",
+        "unknown": true
+      },
+      "decided_by": "G4Item"
+    },
+    {
+      "kind": "decision",
+      "decision": {
+        "status": "deny",
+        "code": "forbidden",
+        "text": "no such message",
+        "unknown": true
+      },
+      "decided_by": "G3Chain"
+    }
+  ]
+}

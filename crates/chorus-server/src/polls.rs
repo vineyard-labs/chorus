@@ -56,12 +56,18 @@ fn definition(stored: &str) -> Option<Poll> {
 
 /// Whether `account` may read the poll's parent now (the same rule as reading it).
 fn can_read(conn: &Connection, account: &str, id: &str, parent: &Parent) -> anyhow::Result<bool> {
-    let sql = if parent.channel.is_some() {
+    readable(conn, account, id, parent.channel.is_some())
+}
+
+/// Whether `account` may read message (`is_message`) or post `id` now, poll or not.
+fn readable(conn: &Connection, account: &str, id: &str, is_message: bool) -> anyhow::Result<bool> {
+    let sql = if is_message {
         format!(
             "SELECT EXISTS(SELECT 1 FROM message m JOIN channel c ON c.id = m.channel_id
                WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL
                  AND EXISTS (SELECT 1 FROM scope_access sa WHERE sa.account_id = ?2 AND sa.scope = 'space:'||c.space_id)
-                 AND (m.account_id = ?2 OR {}))",
+                 AND ((m.account_id = ?2 AND {}) OR {}))",
+            crate::visibility::live_channel_sql("m.channel_id"),
             crate::visibility::visible_message_sql("?2")
         )
     } else {
@@ -73,8 +79,45 @@ fn can_read(conn: &Connection, account: &str, id: &str, parent: &Parent) -> anyh
     Ok(conn.prepare_cached(&sql)?.query_row(params![id, account], |r| r.get(0))?)
 }
 
+/// A poll the caller cannot read answers as an unknown one (`ACCESS.md` §2.3: `poll.*` is
+/// `account:`-scoped, so the never-seen answer is the unknown-poll hold for anyone; review r2
+/// finding 2). Only its author, who lost `view`, is refused with the permission text (D-453).
+fn unreadable(parent: &Parent, author: &str) -> (String, bool) {
+    if parent.author == author {
+        ("you don't have the view permission in this channel".into(), false)
+    } else {
+        ("that poll isn't here yet".into(), true)
+    }
+}
+
 fn closed(parent: &Parent, now: i64) -> bool {
     parent.closed_at.is_some_and(|t| now >= t)
+}
+
+/// Why `parent(conn, id)` returned `None`: permanent `"no such poll"` when a message or post the
+/// caller can read has no poll, permanent `"that poll was erased"` when its creating op was
+/// purged and `author` may be told (D-443, round 6 finding 3), or retryable
+/// `"that poll isn't here yet"` otherwise: a target that has not arrived yet, and, the same answer,
+/// any row the caller cannot read (`ACCESS.md` §2.3; review r2 finding 4). `poll.*` is
+/// `account:`-scoped, so a stranger can send it: a permanent refusal for a row it cannot read
+/// would tell it the id is a message or post somewhere. Who is told a poll was erased is
+/// `visibility::erased_target_told` alone (its author only, as for every other write; review r2
+/// finding 5), so the text is not an existence or author oracle.
+fn missing_parent_reason(conn: &Connection, author: &str, id: &str) -> anyhow::Result<(&'static str, bool)> {
+    let row: Option<bool> = conn
+        .prepare_cached("SELECT 1 FROM message WHERE id = ?1 UNION ALL SELECT 0 FROM post WHERE id = ?1 LIMIT 1")?
+        .query_row([id], |r| r.get(0))
+        .optional()?;
+    if let Some(is_message) = row {
+        if readable(conn, author, id, is_message)? {
+            return Ok(("no such poll", false));
+        }
+        return Ok(("that poll isn't here yet", true));
+    }
+    if crate::visibility::erased_target_told(conn, author, id)? == Some(true) {
+        return Ok(("that poll was erased", false));
+    }
+    Ok(("that poll isn't here yet", true))
 }
 
 /// Why a live `poll.vote` from `author` is refused, if it is. `Err` with `retry` for a parent the
@@ -93,13 +136,11 @@ pub fn vote_denied(conn: &Connection, author: &str, o: &Op, now: i64) -> anyhow:
     }
     let id = o.entity().unwrap_or_default();
     let Some(parent) = parent(conn, id)? else {
-        if crate::visibility::poll_target_erased_for(conn, author, id)? {
-            return Ok(Some(("that poll was erased".into(), false)));
-        }
-        return Ok(Some(("that poll isn't here yet".into(), true)));
+        let (why, early) = missing_parent_reason(conn, author, id)?;
+        return Ok(Some((why.into(), early)));
     };
     if !can_read(conn, author, id, &parent)? {
-        return Ok(Some(("you can't vote on a poll you can't read".into(), false)));
+        return Ok(Some(unreadable(&parent, author)));
     }
     if closed(&parent, now) {
         return Ok(Some(("this poll has closed".into(), false)));
@@ -117,10 +158,8 @@ pub fn close_denied(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<O
     }
     let id = o.entity().unwrap_or_default();
     let Some(parent) = parent(conn, id)? else {
-        if crate::visibility::poll_target_erased_for(conn, author, id)? {
-            return Ok(Some(("that poll was erased".into(), false)));
-        }
-        return Ok(Some(("that poll isn't here yet".into(), true)));
+        let (why, early) = missing_parent_reason(conn, author, id)?;
+        return Ok(Some((why.into(), early)));
     };
     if parent.author != author {
         return Ok(Some(("only the poll's author can close it".into(), false)));
@@ -144,13 +183,16 @@ pub fn nudge_denied(conn: &Connection, author: &str, o: &Op, now: i64) -> anyhow
     let later = |code: &str, why: &str, wait: i64| Ok(Some(AckResult::later(o.id.clone(), code, why.into(), wait)));
     let id = o.entity().unwrap_or_default();
     let Some(parent) = parent(conn, id)? else {
-        if crate::visibility::poll_target_erased_for(conn, author, id)? {
-            return refuse("that poll was erased");
-        }
-        return later("unknown_parent", "that poll isn't here yet", 30_000);
+        return match missing_parent_reason(conn, author, id)? {
+            (why, true) => later("unknown_parent", why, 30_000),
+            (why, false) => refuse(why),
+        };
     };
     if !can_read(conn, author, id, &parent)? {
-        return refuse("you can't nudge on a poll you can't read");
+        return match unreadable(&parent, author) {
+            (why, true) => later("unknown_parent", &why, 30_000),
+            (why, false) => refuse(&why),
+        };
     }
     if closed(&parent, now) {
         return refuse("this poll has closed");

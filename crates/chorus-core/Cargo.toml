@@ -13,6 +13,9 @@ workspace = true
 [features]
 # Editor source maps, shared by native and web post editing (D-107); WASM stays budget-gated.
 editor = []
+# The access reference evaluator (ACCESS.md §3, D-445): built for tests only (core's own and the
+# server's differential), never into the wasm or FFI builds until slice 3 exports it (§3.3).
+access-reference = []
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -23,3 +26,5 @@ uuid = { version = "1", features = ["v5"] }
 
 [dev-dependencies]
 proptest = "1"
+# core's own integration tests (tests/access_fixtures.rs) need the reference
+chorus-core = { path = ".", features = ["access-reference"] }

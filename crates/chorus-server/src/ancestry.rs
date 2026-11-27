@@ -674,6 +674,10 @@ pub fn root_channel_sql(channel: &str) -> String {
 /// allowed per D-273), and satisfies both message audience and join history (`cutoff_expr`,
 /// evaluated against `vis_k.space_id`).
 ///
+/// When `require_live` is `true` (`Fetch` / `Live` / `Notify` / `refer`), the starting channel, its
+/// space (when projected), and every ancestor channel hop up to its root must also be live
+/// (`deleted_at IS NULL`, `gates.rs` G6State). Pass `false` for `Action::Receive` sync visibility.
+///
 /// Preserves the non-thread fast path so flat channels pay zero CTE overhead.
 pub fn visible_channel_sql(
     account: &str,
@@ -681,15 +685,18 @@ pub fn visible_channel_sql(
     token_own_only: Option<&str>,
     cutoff_expr: &str,
     view_expr: &str,
+    require_live: bool,
 ) -> String {
     let live_audience = match token_own_only {
         Some(flag) => format!(
-            "(vis_m.account_id = {account} OR ({flag} = 0 AND (vis_m.visibility IS NULL OR json_extract(vis_m.visibility, '$.mode') = 'all')))"
+            "(vis_m.account_id = {account} OR ({flag} = 0 AND (vis_m.visibility IS NULL OR (json_valid(vis_m.visibility) AND json_extract(vis_m.visibility, '$.mode') = 'all'))))"
         ),
         None => format!(
-            "(vis_m.account_id = {account} OR vis_m.visibility IS NULL OR json_extract(vis_m.visibility, '$.mode') = 'all')"
+            "(vis_m.account_id = {account} OR vis_m.visibility IS NULL OR (json_valid(vis_m.visibility) AND json_extract(vis_m.visibility, '$.mode') = 'all'))"
         ),
     };
+    let live_hop = if require_live { " AND vis_n.deleted_at IS NULL" } else { "" };
+
     // A purged tombstone has no legacy `NULL` meaning public: only `mode = "all"` is public and a
     // bare tombstone fails closed (D-463).
     let purged_audience = match token_own_only {
@@ -702,7 +709,7 @@ pub fn visible_channel_sql(
         "((vis_m.id IS NOT NULL AND {live_audience}) OR (vis_m.id IS NULL AND vis_o.id IS NOT NULL AND {purged_audience}))"
     );
     let step_where = format!(
-        " AND {audience}
+        "{live_hop} AND {audience}
           AND (vis_m.account_id = {account}
                OR (vis_m.id IS NULL AND vis_o.account_id = {account})
                OR (vis_up.cutoff IS NOT NULL AND coalesce(vis_m.received_at, vis_o.received_at, 0) >= vis_up.cutoff))"
@@ -714,12 +721,40 @@ pub fn visible_channel_sql(
         extra_step: ", vis_up.cutoff",
         step_where: &step_where,
     });
+    let live_start = if require_live {
+        "WHEN vis_k.deleted_at IS NOT NULL THEN 0
+            WHEN EXISTS (SELECT 1 FROM space vis_s WHERE vis_s.id = vis_k.space_id AND vis_s.deleted_at IS NOT NULL) THEN 0"
+    } else {
+        ""
+    };
     format!(
         "({view_expr} AND coalesce((SELECT CASE
             WHEN vis_k.space_id IS NULL THEN 0
+            {live_start}
             WHEN coalesce(vis_k.kind, 'text') <> 'thread' THEN 1
             ELSE ({cte} SELECT EXISTS (SELECT 1 FROM vis_up WHERE vis_up.kind <> 'thread'))
           END FROM channel vis_k WHERE vis_k.id = {channel}), 0))"
+    )
+}
+
+/// SQL boolean expression: `channel`, its space (when projected), and every ancestor channel hop
+/// up to its root within [`MAX_THREAD_DEPTH`] are live (`deleted_at IS NULL`) and form a valid
+/// same-space non-cyclic chain (G6 state check without per-account `view`, audience, or join history).
+pub fn live_channel_sql(channel: &str) -> String {
+    let cte = bounded_cte(&CteSpec {
+        alias: "live",
+        extra_cols: "",
+        extra_seed: "",
+        extra_step: "",
+        step_where: " AND live_n.deleted_at IS NULL",
+    });
+    format!(
+        "coalesce((SELECT CASE
+            WHEN live_k.space_id IS NULL OR live_k.deleted_at IS NOT NULL THEN 0
+            WHEN EXISTS (SELECT 1 FROM space live_s WHERE live_s.id = live_k.space_id AND live_s.deleted_at IS NOT NULL) THEN 0
+            WHEN coalesce(live_k.kind, 'text') <> 'thread' THEN 1
+            ELSE ({cte} SELECT EXISTS (SELECT 1 FROM live_up WHERE live_up.kind <> 'thread'))
+          END FROM channel live_k WHERE live_k.id = {channel}), 0)"
     )
 }
 

@@ -2422,15 +2422,17 @@ fn purged_message_and_aside_refuse_pin_and_do_not_leak_erasure() {
         (err.code, err.message)
     };
 
-    // (a) pin / unpin on purged public or aside is refused for both owner (B) and member (C)
+    // (a) pin / unpin on a purged public or aside is never accepted for the owner (B) or a member
+    // (C): another account's erased target takes the never-seen answer, held for them as an unknown
+    // id is (`ACCESS.md` §2.3; review r2 finding 6), whatever its audience was.
     for who in [B, C] {
         assert_eq!(
             reject(who, "message.pin", m_pub, json!({"pinned": true})),
-            ("forbidden".into(), "that message was erased".into()),
+            ("unknown_parent".into(), "that message isn't here yet".into())
         );
         assert_eq!(
             reject(who, "message.pin", m_aside, json!({"pinned": true})),
-            ("forbidden".into(), "message is private to another account".into()),
+            ("unknown_parent".into(), "that message isn't here yet".into())
         );
     }
 
@@ -2442,7 +2444,7 @@ fn purged_message_and_aside_refuse_pin_and_do_not_leak_erasure() {
             "0192f8c2-0000-7000-8000-000000000875",
             json!({"space_id": SHARED, "kind": "thread", "name": "zqxcf2t", "parent_message_id": m_aside}),
         ),
-        ("forbidden".into(), "message is private to another account".into()),
+        ("unknown_parent".into(), "the thread's message isn't here yet".into()),
     );
     assert_eq!(
         reject(
@@ -2451,21 +2453,21 @@ fn purged_message_and_aside_refuse_pin_and_do_not_leak_erasure() {
             "0192f8c2-0000-7000-8000-000000000876",
             json!({"channel_id": GENERAL, "authors": [JUNE], "text": "zqxcr", "entities": [], "reply_to": m_aside}),
         ),
-        ("forbidden".into(), "message is private to another account".into()),
+        ("forbidden".into(), "no such message".into()),
     );
     assert_eq!(
         reject(B, "message.delete", m_aside, json!({})),
-        ("forbidden".into(), "message is private to another account".into()),
+        ("unknown_parent".into(), "that message isn't here yet".into())
     );
 
-    // (c) purged hidden-channel message gives view/pin denial, never "that message was erased"
+    // (c) a purged hidden-channel message is never seen either, never "that message was erased"
     assert_eq!(
         reject(C, "message.delete", m_sec, json!({})),
-        ("forbidden".into(), "you don't have the view permission in this channel".into()),
+        ("unknown_parent".into(), "that message isn't here yet".into())
     );
     assert_eq!(
         reject(C, "message.pin", m_sec, json!({"pinned": true})),
-        ("forbidden".into(), "you don't have the pin permission in this channel".into()),
+        ("unknown_parent".into(), "that message isn't here yet".into())
     );
 }
 
@@ -2535,7 +2537,7 @@ fn poll_tally_and_repeat_send_do_not_leak_erasure_of_hidden_or_aside_messages() 
             m_aside,
             json!({"channel_id": GENERAL, "authors": [JUNE], "text": "probe", "entities": []}),
         ),
-        ("forbidden".into(), "message is private to another account".into()),
+        ("forbidden".into(), "that item is private".into()),
     );
 }
 
@@ -2558,6 +2560,8 @@ fn poll_vote_cannot_probe_purged_aside_or_foreign_space_message() {
     let m_poll = "0192f8c2-0000-7000-8000-0000000008b5";
     let post = "0192f8c2-0000-7000-8000-0000000008b6";
     let nonexistent = "0192f8c2-0000-7000-8000-0000000008ff";
+    let m_sec_live = "0192f8c2-0000-7000-8000-0000000008b7";
+    let m_home_live = "0192f8c2-0000-7000-8000-0000000008b8";
 
     w.push(C, "member.create", &sc, mem_c, json!({"name": "zqxcmemcf4"}));
     w.push(B, "space.join", &shared, SHARED, json!({"account_id": C}));
@@ -2600,6 +2604,21 @@ fn poll_vote_cannot_probe_purged_aside_or_foreign_space_message() {
         json!({"channel_id": GENERAL, "authors": [KAI], "text": "zqxcf4poll", "entities": [],
                "poll": {"options": [{"id": "a", "text": "Soup"}, {"id": "b", "text": "Rice"}]}}),
     );
+    // live, non-poll rows C cannot read: they stay (they are never purged below)
+    w.push(
+        A,
+        "message.send",
+        &shared,
+        m_sec_live,
+        json!({"channel_id": secret, "authors": [KAI], "text": "zqxcf4seclive", "entities": []}),
+    );
+    w.push(
+        A,
+        "message.send",
+        &format!("space:{HOME_A}"),
+        m_home_live,
+        json!({"channel_id": NOTES, "authors": [KAI], "text": "zqxcf4homelive", "entities": []}),
+    );
     // A's own message in A's other space, which C is not a member of (PRIVATE lives in HOME_A)
     let post_op = w.push(
         A,
@@ -2632,7 +2651,6 @@ fn poll_vote_cannot_probe_purged_aside_or_foreign_space_message() {
         (m_sec, "a message in a hidden channel"),
         (m_aside, "a purged private aside"),
         (PRIVATE, "a message in a foreign space"),
-        (m_live, "a live non-poll message"),
         (nonexistent, "a nonexistent id"),
     ] {
         let vote = reject(C, "poll.vote", &sc, id, json!({"member_id": mem_c, "choices": ["a"]}));
@@ -2649,9 +2667,56 @@ fn poll_vote_cannot_probe_purged_aside_or_foreign_space_message() {
         );
     }
 
-    // An authorized reader of an erased, accessible poll is still told it was erased...
+    // Review r2 finding 4: a live message or post that is not a poll, which the caller cannot read,
+    // answers exactly as an unknown id: `poll.*` is `account:`-scoped, so anyone can send it, and a
+    // permanent "no such poll" would tell a stranger the id is a message or post somewhere.
+    for (id, why) in [
+        (m_sec_live, "a live message in a hidden channel"),
+        (m_home_live, "a live message in a foreign space"),
+        (P, "a followers-only post the caller does not follow"),
+    ] {
+        let vote = reject(C, "poll.vote", &sc, id, json!({"member_id": mem_c, "choices": ["a"]}));
+        assert_eq!((vote.0.as_str(), vote.1.as_str()), NOT_HERE, "poll.vote on {why}: {vote:?}");
+        let nudge = reject(C, "poll.nudge", &sc, id, json!({"member_ids": [mem_c], "by_member_id": mem_c}));
+        assert_eq!((nudge.0.as_str(), nudge.1.as_str()), NOT_HERE, "poll.nudge on {why}: {nudge:?}");
+    }
+
+    // A live message the caller can read that is not a poll is a permanent `no such poll`
+    // (`ACCESS.md` §2.3 G5, `access/reference/tests.rs`), never a hold and never "erased".
+    for (kind, scope, payload) in [
+        ("poll.vote", &sc, json!({"member_id": mem_c, "choices": ["a"]})),
+        ("poll.nudge", &sc, json!({"member_ids": [mem_c], "by_member_id": mem_c})),
+    ] {
+        let refused = reject(C, kind, scope, m_live, payload);
+        assert_eq!(
+            (refused.0.as_str(), refused.1.as_str()),
+            ("forbidden", "no such poll"),
+            "{kind} on a live non-poll message: {refused:?}"
+        );
+    }
+    // a non-author's close may be refused for its own (non-erasure) reason first, but never as
+    // "that poll was erased"
+    let close = reject(C, "message.poll_close", &shared, m_live, json!({"channel_id": GENERAL}));
+    assert_ne!(
+        (close.0.as_str(), close.1.as_str()),
+        ("forbidden", "that poll was erased"),
+        "message.poll_close on a live non-poll message: {close:?}"
+    );
+
+    // Review r2 finding 5 (`ACCESS.md` §2.3): only the account that wrote an erased poll is told it
+    // was erased. Another account, even one that could read the poll, gets the never-seen answer,
+    // which for the `account:`-scoped kinds is the unknown-poll hold...
+    let vote = reject(C, "poll.vote", &sc, m_poll, json!({"member_id": mem_c, "choices": ["a"]}));
+    assert_eq!((vote.0.as_str(), vote.1.as_str()), NOT_HERE, "a reader's vote on an erased poll: {vote:?}");
+    let nudge = reject(C, "poll.nudge", &sc, m_poll, json!({"member_ids": [mem_c], "by_member_id": mem_c}));
+    assert_eq!((nudge.0.as_str(), nudge.1.as_str()), NOT_HERE, "a reader's nudge on an erased poll: {nudge:?}");
+    // ...while its author is told, on every poll kind...
     assert_eq!(
-        reject(C, "poll.vote", &sc, m_poll, json!({"member_id": mem_c, "choices": ["a"]})),
+        reject(A, "poll.vote", &sa, m_poll, json!({"member_id": KAI, "choices": ["a"]})),
+        ("forbidden".into(), "that poll was erased".into()),
+    );
+    assert_eq!(
+        reject(A, "message.poll_close", &shared, m_poll, json!({"channel_id": GENERAL})),
         ("forbidden".into(), "that poll was erased".into()),
     );
     // ...and so is the author of an erased post.

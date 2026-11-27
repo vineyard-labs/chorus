@@ -3529,3 +3529,92 @@ deliberately left these for it; each has a PROGRESS.md row under track I (I-D3a 
   first, the `too_deep` guard after the channel lookup) or a 32-level cycle would start answering
   `too_deep`. A depth-32 chain also needs **32** parent hops in `exclusions`, not 31: §5.7 reads the
   root channel's own `chat_exclude:` row too, so the cap counts parent hops from the queried thread.
+
+## ACCESS-1a: the differential budget, the replay oracle, and drift triage (2026-11-27)
+
+`crates/chorus-server/tests/access_differential.rs` on the ACCESS-1a branch, `--profile gate`,
+in-memory SQLite, fixed seed `ACCESS_SEED = 0x000A_CCE5_51A0_5EED` (`RngSeed::Fixed`, ChaCha;
+`PROPTEST_CASES` does not reach it, `ACCESS_CASES` does, `DEFAULT_DEBUG_CASES`/`DEFAULT_GATE_CASES`
+when it is unset):
+
+| Run | Cases (+ baseline) | Steps | Wall | us/step |
+| --- | --- | --- | --- | --- |
+| verify (`DEFAULT_GATE_CASES`) | 88 | 1683 | 36.7 s | 21.8 ms |
+| `ACCESS_CASES=24` | 24 | 453 | 11.0-11.5 s | 24-25 ms |
+| `--quick` debug (`DEFAULT_DEBUG_CASES`) | 12 | 229 | 9.6 s | 42 ms |
+
+`ACCESS.md` §6.2 assumed 80 ms/step; the measured step is ~22 ms in `--profile gate` (the 1a read
+matrix is unbatched, but worlds are <= 45 objects and the write probes roll back inside a
+SAVEPOINT), so 88 cases buy ~37 s of real work against the 50 s line while keeping §6.2's floor of
+12 cases. Two runs with the same seed produced identical step counts and identical drift hit maps;
+only the wall clock moved. `python scripts/verify.py` runs the whole workspace under
+`PROPTEST_CASES=64`, which this test ignores on purpose.
+
+Three findings from triaging the first runs:
+
+- **An accepted op id is replay, not an access decision.** `ingest::accept` answers with the
+  original op's ack and applies nothing (`SYNC.md` §4.2). The harness judged the replayed
+  `message.send` with `judge_write`, so a deleted-space denial arrived as an "unlisted" mismatch.
+  It now checks the replay contract itself (same ack, no new op, payload never applied) and skips
+  the judgement: one of §6.1's accepted oracles, beside the three id-collision cases it names.
+- **A read-matrix difference may only be attributed to a documented product change.** D-453 (the
+  author's own message after losing `view`), D-454 (the guest/member history floor, decided from
+  the reference's own floor inputs rather than by direction), or the pre-Row-4 `CurrentView` front
+  source. The last is accepted only for a live, public message the account can still `Fetch`, so
+  the difference is Find-specific; a hidden, deleted, or unfetchable hit fails the build as a
+  leak. The earlier blanket "find -> search drift, anything else -> guest drift" mapping would
+  have swallowed exactly the leaks §6.3 says are fixed in 1a and never listed.
+- **The pre-1b search drift needed a purpose-built case.** Alpha fronts `AlphaSub`,
+  `chat_exclude:` hides all his own members in `#open` (reference Find folds it in G7
+  `chat().visible`), then Bravo posts there. `CurrentView::message` answers from
+  `api_data::current_front` without the exclusion and returns the message. All ten
+  `fixtures/access/known_drift.json` entries reproduce on both suites; none is a leak.
+
+## ACCESS-1a review round 2: a differential that can fail, and the new budget (2026-11-28)
+
+The first harness compared only allow/deny and retry, and three drift classifiers matched on
+direction alone, so the leaks the test exists for went green (review r2 finding 2). What changed:
+
+- **Answers are compared whole.** Tier A.1, A.3 and the A.4 probes compare `(code, text, retry)`
+  with `judge_write` (`compare_answers`); one classifier, `classify_answer_drift`, names each listed
+  difference by its exact condition (op kind, both full answers, and the world facts the entry is
+  about, e.g. "the reply names an id the log has never seen, and every other id it names is one the
+  sender may fetch"). Anything else is unlisted and fails.
+- **A.4 is every standing x every hold-eligible kind, every fourth step.** Owner, member, guest or
+  outsider, stranger x 15 kinds (`message.edit/delete/restore/pin/unpin/poll_close`, reactions,
+  `handover.ack`, `checklist.set`, a thread's parent, `reply_to`, `forward_of_id`, `poll.vote`,
+  `poll.nudge`); the two ops differ only in the target id. Each is also checked against the
+  reference. Listed exceptions: §6.3's pre-1b unknown-reply pass, the owner's thread on an unarrived
+  parent (both D-446, waiting on `ACCESS-core-deps`) and D-454's history floor.
+- **Receive for erased ids is checked every step** (`check_erased_target_receives`), and two
+  never-seen ids join the read matrix every step. D-463's "an op naming a purged message syncs to
+  whoever could read what the purge kept" is the reference's own `receives` rule now, not a drift
+  entry: server-allows-reference-denies is the Leak class and is never listed.
+- **The checks are proved to fail** (`access_differential_catches_planted_leaks`): a test-only
+  `Plant` rewrites the real server's answers the way each regression the review names would (a
+  reply into a hidden channel accepted, "that message was erased" told to every account, an op
+  naming an erased message synced to everyone). The same case passes with no plant and fails with
+  each one, at the check meant to catch it. Production code has no fault switch.
+
+The stronger checks found real differences, fixed rather than listed: the server answered a
+hidden or erased-by-another target with the permission, "private" or authorship text where §2.3
+gives the never-seen answer (now `perms::target_hold`, before anything reads the target); poll
+votes on unreadable polls were refused, not held; G0's member-ownership check ran after G1's scope
+check; a restore by a non-deleter was told about `manage`; a send into another space's channel the
+sender cannot view said "in another space". Four were the reference misreading a decision:
+`receives` for ops naming an erased message (D-463), a vote on a readable non-poll message, a
+second account's vote treated as a D-119 first-scope collision (D-086), and a thread on a live
+message in a deleted chat held instead of `chat_read_only` (D-271).
+
+Budget: A.4 is about 4 x 15 x 2 dry runs plus as many reference judgements every fourth step, so a
+`--profile gate` step is now ~66-69 ms (was ~22 ms). `DEFAULT_GATE_CASES` is 40 (781 steps, 54 s on
+the shared machine), `DEFAULT_DEBUG_CASES` stays 12 (244 steps, 30 s); every
+`known_drift.json` entry still reproduces at both counts. `ACCESS_SEED` and `ACCESS_CASES` may be
+set from the environment (`scripts/access-nightly.py` passes a date seed and >= 100 cases).
+
+**Shared target directory trap.** Worktrees that share one `CARGO_TARGET_DIR` (the
+`chorus-env-revisit-*.ps1` scripts) also share fingerprints for path dependencies, because cargo
+hashes a workspace member's package id relative to the workspace root. When another worktree builds
+its own `chorus-core` with a newer mtime, this worktree's build reuses it: here that showed up as
+"cannot find `access` in `chorus_core`". Touching `crates/chorus-core/src/lib.rs` forces the local
+copy to rebuild; do it before a gate in a worktree that shares the target directory.

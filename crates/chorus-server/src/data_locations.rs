@@ -1586,7 +1586,8 @@ mod tests {
         ("messages.rs", "readable_by"),
         ("messages.rs", "one_impl"),
         ("polls.rs", "parent"),
-        ("polls.rs", "can_read"),
+        // the poll target rule: a poll (or any message) the caller can read now (finding 4)
+        ("polls.rs", "readable"),
         ("perms.rs", "special_denied"),
         ("search_view.rs", "message"),
         ("spaces.rs", "message_author_cards"),

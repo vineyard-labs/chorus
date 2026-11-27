@@ -461,7 +461,7 @@ fn kept_chat_rule(
 
 pub fn message_sql(account: &str, channels: &str, front: &str, cutoffs: &str, token: &str) -> String {
     format!(
-        r#"m.deleted_at IS NULL AND m.channel_id IN (SELECT value FROM json_each({channels}))
+        r#"m.deleted_at IS NULL AND m.account_id IS NOT NULL AND m.channel_id IN (SELECT value FROM json_each({channels}))
       AND ({token}=0 OR m.account_id={account})
       AND NOT EXISTS(SELECT 1 FROM json_each({cutoffs}) h WHERE h.key=m.channel_id AND m.occurred_at<=h.value)
       AND {history}

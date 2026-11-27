@@ -470,7 +470,10 @@ fn nobody_speaks_as_another_accounts_member() {
 /// what it names: `ClientEngine::pump` does not send an op naming the entity of an in-flight or
 /// held op of the same device (`chorus-core/src/sync.rs`, D-167 finding 6), which is what stops a
 /// reaction to a message held through a suspension from being refused. A dependent op sent early
-/// is still refused, and accepted by the same id once the parent is here.
+/// is still refused, and accepted by the same id once the parent is here. ACCESS.md §2.3 later
+/// made the hold-eligible kinds from a present member a bounded hold instead (`unknown_parent`, the
+/// device's retry cap ends it): an own edit (D3 r7 Group C), a moderation op (delete, restore,
+/// pin; review r2 finding 7) and a reaction (review r2 finding 6).
 #[test]
 fn a_dependent_op_sent_before_its_parent_is_refused_until_the_parent_arrives() {
     let (c, a, b) = setup();
@@ -498,14 +501,29 @@ fn a_dependent_op_sent_before_its_parent_is_refused_until_the_parent_arrives() {
         assert!(!e.retry, "{kind}: the client would keep it forever, so it must not send it early: {e:?}");
         assert_eq!(e.retry_after_ms, None, "{kind}");
     };
-    // a reaction to and a pin on a message that has not arrived
-    refused(
-        90,
-        "reaction.add",
-        Some(unknown_message.clone()),
-        json!({"target_type": "message", "target_id": unknown_message, "emoji": "👍", "member_id": a}),
-    );
-    refused(92, "message.pin", Some(unknown_message.clone()), json!({}));
+    // a reaction to and a pin on a message that has not arrived are held for a member (§2.3)
+    {
+        let mut o = op(
+            90,
+            "reaction.add",
+            &sy,
+            json!({"target_type": "message", "target_id": unknown_message, "emoji": "👍", "member_id": a}),
+            NOW,
+        );
+        o.entity_id = Some(unknown_message.clone());
+        let (r, new) = ingest::accept(&c, &s, o, NOW, false).unwrap();
+        let e = r.error.expect("an early reaction is held");
+        assert!(e.retry && e.code == "unknown_parent", "a member's early reaction waits for its message: {e:?}");
+        assert!(new.is_none());
+    }
+    {
+        let mut o = op(92, "message.pin", &sy, json!({}), NOW);
+        o.entity_id = Some(unknown_message.clone());
+        let (r, new) = ingest::accept(&c, &s, o, NOW, false).unwrap();
+        let e = r.error.expect("an early pin is held");
+        assert!(e.retry && e.code == "unknown_parent", "a member's early pin waits for its message: {e:?}");
+        assert!(new.is_none());
+    }
     // an own edit that arrives before its send is held until the send lands (D3 r7 Group C): the
     // client keeps it behind its send, and the same id is accepted once the parent is here
     {
@@ -781,4 +799,31 @@ fn enrolment_writes_the_account_handle_into_the_log_once() {
         })
         .unwrap();
     assert_eq!(serde_json::from_str::<Value>(&payload).unwrap(), json!({"handle": "stars"}));
+}
+
+#[test]
+fn preserved_restore_fills_missing_device_and_received_at() {
+    let (c, a, b) = setup();
+    let shared = format!("space:{}", new_id(1, [9; 10]));
+    for acct in [&a, &b] {
+        ingest::grant(&c, acct, &shared).unwrap();
+    }
+    db::set_meta(&c, "restore_open", "1").unwrap();
+    let mut o = op(
+        9,
+        "message.send",
+        &shared,
+        json!({"channel_id": "c", "authors": [], "text": "legacy", "entities": [{"type": "bold", "offset": 0, "length": 6}]}),
+        NOW - 1000,
+    );
+    o.account_id = Some(b.clone());
+    o.occurred_at = Some(NOW - 999);
+    // device_id and received_at intentionally omitted (None)
+    let (ack, accepted) = ingest::accept(&c, &session(&a, 0), o, NOW, true).unwrap();
+    assert!(ack.error.is_none(), "expected preserved op without device_id to succeed: {ack:?}");
+    let accepted = accepted.expect("op accepted");
+    assert_eq!(accepted.op.account_id.as_deref(), Some(b.as_str()));
+    assert_eq!(accepted.op.occurred_at, Some(NOW - 999));
+    assert_eq!(accepted.op.device_id.as_deref(), Some("dev"));
+    assert_eq!(accepted.op.received_at, Some(NOW));
 }

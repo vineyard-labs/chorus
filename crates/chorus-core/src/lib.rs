@@ -41,5 +41,9 @@ pub mod text;
 pub mod ticks;
 pub mod time;
 
+/// D-445 pure access reference evaluator (slice 1a). Test-only until slice 3 exports it to the
+/// clients (ACCESS.md §3.3): the `access-reference` feature, which no shipped build enables.
+#[cfg(any(test, feature = "access-reference"))]
+pub mod access;
 /// D-091 portable member-position reference; client fallbacks share its fixtures.
 pub mod member_order;
