@@ -590,7 +590,7 @@ impl S3 {
                 Ok(text)
             })
             .await?;
-        let objects = parse_list(&body);
+        let objects = parse_list(&body)?;
         let truncated = tag_value(&body, "IsTruncated").as_deref() == Some("true");
         let next = if truncated {
             let token = tag_value(&body, "NextContinuationToken").unwrap_or_default();
@@ -828,24 +828,25 @@ pub fn xml_unescape(text: &str) -> String {
     out
 }
 
-/// `<Contents>` blocks of a ListObjectsV2 answer.
-fn parse_list(xml: &str) -> Vec<Object> {
+/// `<Contents>` blocks of a ListObjectsV2 answer. Every record must be whole and carry a non-empty
+/// key and a size that is a number: a listing that does not is a listing error, never an object of
+/// size 0 or a record that silently disappears, so nothing is concluded about a copy from it (Astra
+/// R2-15). The error names no remote text.
+fn parse_list(xml: &str) -> Result<Vec<Object>, S3Error> {
+    let malformed = || S3Error::Xml("a listing record has no valid key or size".into());
     let mut out = Vec::new();
     let mut rest = xml;
     while let Some(start) = rest.find("<Contents>") {
         rest = &rest[start + "<Contents>".len()..];
-        let Some(end) = rest.find("</Contents>") else { break };
+        let end = rest.find("</Contents>").ok_or_else(malformed)?;
         let block = &rest[..end];
         rest = &rest[end + "</Contents>".len()..];
-        let Some(key) = tag_value(block, "Key") else { continue };
-        out.push(Object {
-            key,
-            size: tag_value(block, "Size").and_then(|s| s.parse().ok()).unwrap_or(0),
-            last_modified: tag_value(block, "LastModified").unwrap_or_default(),
-        });
+        let key = tag_value(block, "Key").filter(|key| !key.is_empty()).ok_or_else(malformed)?;
+        let size = tag_value(block, "Size").and_then(|s| s.trim().parse().ok()).ok_or_else(malformed)?;
+        out.push(Object { key, size, last_modified: tag_value(block, "LastModified").unwrap_or_default() });
     }
     out.sort_by(|a, b| a.key.cmp(&b.key));
-    out
+    Ok(out)
 }
 
 /// Lowercase hex of some bytes (a digest, an ETag).
@@ -869,7 +870,7 @@ mod tests {
         let xml = "<ListBucketResult><Contents><Key>chorus/a.age</Key><Size>12</Size>\
                    <LastModified>2026-11-17T00:00:00Z</LastModified></Contents>\
                    <Contents><Key>chorus/b.age</Key><Size>3</Size></Contents></ListBucketResult>";
-        let objects = parse_list(xml);
+        let objects = parse_list(xml).unwrap();
         assert_eq!(objects.len(), 2);
         assert_eq!(objects[1].key, "chorus/b.age");
         assert_eq!(objects[0].size, 12);
@@ -933,7 +934,7 @@ mod tests {
 
     #[test]
     fn xml_entities_before_multibyte_text_are_safe_in_listing_keys() {
-        let objects = parse_list("<Contents><Key>chorus/&amp;猫猫猫.age</Key><Size>1</Size></Contents>");
+        let objects = parse_list("<Contents><Key>chorus/&amp;猫猫猫.age</Key><Size>1</Size></Contents>").unwrap();
         assert_eq!(objects[0].key, "chorus/&猫猫猫.age");
     }
 

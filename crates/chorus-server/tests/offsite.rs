@@ -1625,6 +1625,39 @@ async fn a_transient_probe_error_does_not_claim_the_old_copy_is_missing_or_short
     assert_eq!(recorded(&o.cfg).len(), 2);
 }
 
+/// Astra R2-15: a listing that names the old receipt's key with an invalid size, or a record with
+/// no key, is not evidence about the copy: it is a listing error ("checking an older offsite copy
+/// failed"), never "missing or short".
+#[tokio::test]
+async fn a_malformed_listing_is_a_listing_error_not_a_missing_copy() {
+    let key = "chorus/server/2026-10-19-0ld0-0.age";
+    for body in [
+        format!(
+            "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>{key}</Key>\
+             <Size>not-a-size</Size></Contents></ListBucketResult>"
+        ),
+        format!(
+            "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>{key}</Key></Contents></ListBucketResult>"
+        ),
+        "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Size>4096</Size></Contents></ListBucketResult>"
+            .to_string(),
+        format!("<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>{key}</Key><Size>4096</Size>"),
+    ] {
+        let o = owner("probe-malformed").await;
+        let now = chorus_server::now_ms();
+        let old =
+            Receipt { object: key.into(), bytes: 4096, sha256: "b".repeat(64), uploaded_at_ms: now - 36 * 86_400_000 };
+        let mut conn = rusqlite::Connection::open(o.cfg.db_path()).unwrap();
+        offsite::record_upload(&mut conn, &old).unwrap();
+        // tonight's own listing is answered normally; the probe's is malformed
+        o.stand.raw_list_after(1, &body);
+        offsite::run_nightly(&o.cfg, &o.snapshot).await;
+        assert_eq!(recorded(&o.cfg).len(), 2, "tonight's upload is recorded");
+        let answer = health::snapshot_db(&conn, 0, &o.cfg.offsite).unwrap();
+        assert_eq!(answer["offsite"]["last_failure"], "checking an older offsite copy failed", "{body}: {answer}");
+    }
+}
+
 #[tokio::test]
 async fn an_old_receipt_whose_object_is_missing_or_short_is_a_recorded_failure() {
     // D-459 (b): each night, the newest receipt at least 35 days old is checked by listing its exact

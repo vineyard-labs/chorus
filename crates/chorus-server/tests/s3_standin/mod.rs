@@ -84,6 +84,8 @@ struct Inner {
     /// transient-error test).
     list_requests: AtomicUsize,
     fail_list_after: Mutex<Option<usize>>,
+    /// Answer every list request after the first `n` with this 200 body (a malformed listing).
+    raw_list_after: Mutex<Option<(usize, String)>>,
     echo_next_error: Mutex<Option<String>>,
     requests: AtomicUsize,
     refused: AtomicUsize,
@@ -128,6 +130,7 @@ impl StandIn {
             listed_size: Mutex::new(None),
             list_requests: AtomicUsize::new(0),
             fail_list_after: Mutex::new(None),
+            raw_list_after: Mutex::new(None),
             echo_next_error: Mutex::new(None),
             requests: AtomicUsize::new(0),
             refused: AtomicUsize::new(0),
@@ -171,6 +174,12 @@ impl StandIn {
     /// with a 503 (a transient storage error during the nightly old-copy probe).
     pub fn fail_list_after(&self, successful: usize) {
         *self.inner.fail_list_after.lock().unwrap() = Some(successful);
+    }
+
+    /// Let the first `successful` list requests be answered normally, then answer every one with a
+    /// 200 carrying `body` (a listing that looks like one but is malformed).
+    pub fn raw_list_after(&self, successful: usize, body: &str) {
+        *self.inner.raw_list_after.lock().unwrap() = Some((successful, body.to_string()));
     }
 
     pub fn refused(&self) -> usize {
@@ -507,6 +516,12 @@ async fn handle(
             let list_number = inner.list_requests.fetch_add(1, Ordering::Relaxed) + 1;
             if inner.fail_list_after.lock().unwrap().is_some_and(|after| list_number > after) {
                 return (StatusCode::SERVICE_UNAVAILABLE, xml_error("ServiceUnavailable", "try again")).into_response();
+            }
+            let raw = inner.raw_list_after.lock().unwrap().clone();
+            if let Some((after, body)) = raw
+                && list_number > after
+            {
+                return (StatusCode::OK, body).into_response();
             }
             // A 200 that is not a listing: an error body or arbitrary bytes (a broken proxy).
             match *inner.listing.lock().unwrap() {

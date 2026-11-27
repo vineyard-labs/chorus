@@ -374,7 +374,8 @@ download, no key, no new state.
   `GET /admin/health` then says `"last_failure": "an older offsite copy is missing or short"`.
   Nothing is repaired or deleted: check a newer receipt, then fix the bucket's rule or credentials
   and keep a copy of the older objects you still need. A probe that could not get an answer at all
-  (a network error, a 5xx, a credentials problem) is not that alarm: it records
+  (a network error, a 5xx, a credentials problem, or a listing with a record that has no valid key
+or size) is not that alarm: it records
   `"checking an older offsite copy failed"` instead, and the object is probed again the next night.
 
 **Reading the result.** `GET /admin/health` has an `offsite` object: whether it is configured, the
