@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use chorus_core::front_projection::Current;
 use chorus_core::front_system::System;
-use chorus_core::identity::access::{self, ChannelKind, Chat, ChatPolicy, Kept, Speakers, SpaceKind};
+use chorus_core::identity::access::{self, ChannelKind, Chat, ChatPolicy, Kept, SpaceKind, Speakers};
 use chorus_core::identity::{self, Config, Moment, Reason};
 use serde_json::json;
 
