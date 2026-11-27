@@ -17,9 +17,6 @@ import { WORDS } from './bip39-english';
 /** Twelve words, 132 bits: the secret's 128 and the checksum's 4 (§4.9). */
 const RECOVERY_WORDS = 12;
 
-/** The ASCII whitespace a typed code may carry: U+0009, U+000A, U+000C, U+000D, U+0020 (§4.9). */
-const ASCII_SPACE = /[\t\n\f\r ]+/;
-
 const INDEX = new Map<string, number>(WORDS.map((word, index) => [word, index]));
 
 /**
@@ -54,27 +51,41 @@ export async function recoveryCode(secret: Bytes): Promise<string> {
   }
 }
 
+/** Whether a code unit is one of §4.9's five ASCII separators. */
+function isSeparator(code: number): boolean {
+  return code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d || code === 0x20;
+}
+
 /**
- * A typed code back to its 16 secret bytes, in §4.9's five steps: trim and split on runs of ASCII
+ * A typed code back to its 16 secret bytes, in §4.9's five steps: split on runs of ASCII
  * whitespace, fold A-Z to a-z and nothing else (no Unicode case folding, no NFKD), require exactly
  * twelve words of the list compared as bytes, then check the four checksum bits. Any other code
  * point — a no-break space, U+0085, U+FEFF, an ideographic space, a full-width letter, the Kelvin
  * sign — is part of a token, so that token is not a word of the list. Anything wrong is `typo`.
+ *
+ * The split is one forward scan over the five separators: empty tokens are skipped and a thirteenth
+ * word is refused when it is reached, so a pasted phrase with a long run of spaces costs its own
+ * length, never its square (laneB E1 Astra B8).
  */
 export async function decodeRecoveryCode(typed: string): Promise<Bytes> {
   const text = inputs().text(typed);
   const indices: number[] = [];
-  const trimmed = text.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '');
-  if (trimmed !== '') {
-    for (const token of trimmed.split(ASCII_SPACE)) {
-      if (indices.length === RECOVERY_WORDS) throw new SealError('typo');
-      // ASCII only: `ch.toUpperCase()` would fold ſ, ı and ß into letters of the list
-      let folded = '';
-      for (const ch of token) folded += ch >= 'A' && ch <= 'Z' ? ch.toLowerCase() : ch;
-      const index = INDEX.get(folded);
-      if (index === undefined) throw new SealError('typo');
-      indices.push(index);
+  let start = -1;
+  for (let i = 0; i <= text.length; i += 1) {
+    if (i < text.length && !isSeparator(text.charCodeAt(i))) {
+      if (start < 0) start = i;
+      continue;
     }
+    if (start < 0) continue;
+    const token = text.slice(start, i);
+    start = -1;
+    if (indices.length === RECOVERY_WORDS) throw new SealError('typo');
+    // ASCII only: `ch.toUpperCase()` would fold ſ, ı and ß into letters of the list
+    let folded = '';
+    for (const ch of token) folded += ch >= 'A' && ch <= 'Z' ? ch.toLowerCase() : ch;
+    const index = INDEX.get(folded);
+    if (index === undefined) throw new SealError('typo');
+    indices.push(index);
   }
   if (indices.length !== RECOVERY_WORDS) throw new SealError('typo');
   const secret = new Uint8Array(16);

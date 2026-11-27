@@ -61,6 +61,17 @@ describe('a recovery code', () => {
     expect(await decodeRecoveryCode(messy)).toEqual(s);
   });
 
+  it('reads a long paste in one linear pass, however long the run of separators is', async () => {
+    const s = unb64('AAECAwQFBgcICQoLDA0ODw');
+    const words = (await recoveryCode(s)).split(' ');
+    // a separator run between two words: the old unanchored trailing trim could retry the
+    // end-of-string assertion from every space, so this paste was quadratic (Astra B8)
+    const pasted = `${words.slice(0, 6).join(' ')}${' '.repeat(200_000)}${words.slice(6).join(' ')}`;
+    expect(await decodeRecoveryCode(pasted)).toEqual(s);
+    // the scan stops at the thirteenth word, whatever separators follow it
+    expect(await codeOf(() => decodeRecoveryCode(`${words.join(' ')}${' '.repeat(200_000)}zoo`))).toBe('typo');
+  });
+
   it('refuses anything else as a typo, without deriving anything', async () => {
     const s = unb64('AAECAwQFBgcICQoLDA0ODw');
     const words = (await recoveryCode(s)).split(' ');
