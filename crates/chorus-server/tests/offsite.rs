@@ -1001,19 +1001,14 @@ async fn an_xml_escaped_listing_names_the_real_key() {
     assert!(listed.iter().any(|object| object.key == key), "the real key is listed: {listed:?}");
     assert_eq!(s3.get_bytes(key).await.unwrap(), b"object", "and the key is usable as it is");
 
-    // end to end: upload under a prefix with an ampersand, then restore by its receipt
-    let dir = test_dir("xml-prefix");
-    let mut cfg = seeded(&dir.0);
-    let identity_file = dir.0.join("offsite.key");
-    let public = offsite::keygen(&identity_file).unwrap();
-    cfg.offsite = storage_config(&stand.base, &public, &dir.0);
-    cfg.offsite.prefix = "chorus&backups".into();
-    let snapshot = backup::create(&cfg, None).unwrap();
-    let uploaded = offsite::upload(&cfg, &snapshot).await.unwrap();
-    assert!(uploaded.receipt.object.starts_with("chorus&backups/"), "{}", uploaded.receipt.object);
-    let into = dir.0.join("restored");
-    let verdict = offsite::restore(&cfg, &identity_file, &uploaded.receipt, &into).await.unwrap();
-    assert!(verdict.ok, "{}: {:?}", verdict.paragraph(), verdict.lines);
+    // A prefix with an ampersand is not a configuration this server accepts (N1, Astra R2-5): the
+    // key would be printed into a pasted `--object`, so neither the config nor a receipt naming it
+    // is taken. The listing above still names such a key exactly as storage holds it.
+    let mut offsite = config(&stand.base);
+    offsite.prefix = "chorus&backups".into();
+    assert!(offsite.validate().is_err());
+    let receipt = Receipt { object: key.into(), bytes: 6, sha256: sha256_hex(b"object"), uploaded_at_ms: 0 };
+    assert!(receipt.validate().is_err());
 }
 
 #[tokio::test]
