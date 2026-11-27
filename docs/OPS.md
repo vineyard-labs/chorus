@@ -443,10 +443,24 @@ rather not have it there at all.
 while decrypting (the ciphertext is then removed), and the unpacked tree and the restore's staged
 copy while restoring: allow about twice the backup.
 
-**Without Chorus.** `age -d -i offsite.key -o set.tar <object>.age` then `tar -xf set.tar` gives
-`snapshot/` and `blobs/`; `chorus-server restore --from snapshot --into <new data dir>` (with the
-`blobs/` beside `snapshot/`) applies it with every check. That path cannot compare the object with
-a receipt, so compare `sha256sum <object>.age` with one yourself.
+**Without Chorus.** The decrypted tar is the whole database and every attachment in plaintext, so
+work in a new owner-only directory from the start. On Linux or macOS:
+
+```
+umask 077
+mkdir -m 700 chorus-recovery && cd chorus-recovery
+age -d -i offsite.key -o set.tar <object>.age
+tar -xf set.tar
+```
+
+On Windows, make the directory inside your own profile (`%USERPROFILE%`, which other accounts
+cannot read) or restrict a new one first:
+`mkdir C:\chorus-recovery && icacls C:\chorus-recovery /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F"`.
+Every file in the tar is mode 0600; it has no directory entries, so the directories follow the
+umask. That gives `snapshot/` and `blobs/`; `chorus-server restore --from snapshot --into <new data
+dir>` (with the `blobs/` beside `snapshot/`) applies it with every check. That path cannot compare
+the object with a receipt, so compare `sha256sum <object>.age` with one yourself. Delete the whole
+`chorus-recovery` directory (with `set.tar`) when you are done.
 
 **When something fails.** A failed attempt shows in `last_failure_at` and the server log, and is
 retried the next night; one bad night heals itself. (A crash or restart during the upload records

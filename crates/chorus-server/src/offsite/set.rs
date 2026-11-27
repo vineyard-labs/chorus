@@ -117,7 +117,10 @@ fn header(out: &mut dyn Write, name: &str, size: u64) -> anyhow::Result<u64> {
     let mut block = [0u8; BLOCK];
     let (prefix, leaf) = split_name(name);
     put(&mut block[0..100], leaf.as_bytes());
-    put(&mut block[100..108], b"0000644\0");
+    // Owner-only (Astra R2-6): `tar -xf` by hand applies the member's mode, and these are the
+    // plaintext database and attachments. The archive has no directory members: the directories
+    // a manual extraction makes follow the umask OPS §5 sets first (077).
+    put(&mut block[100..108], b"0000600\0");
     put(&mut block[108..116], b"0000000\0");
     put(&mut block[116..124], b"0000000\0");
     put(&mut block[124..136], format!("{size:011o}\0").as_bytes());
@@ -408,6 +411,95 @@ mod tests {
         let error = write_tar(&set, &mut Vec::new()).unwrap_err();
         assert_eq!(format!("{error:#}"), "a snapshot file does not match its manifest's digest");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Every member header of a tar this module wrote: (name, mode field).
+    fn member_modes(tar: &[u8]) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at + BLOCK <= tar.len() && tar[at..at + BLOCK].iter().any(|b| *b != 0) {
+            let block = &tar[at..at + BLOCK];
+            let size = octal(&block[124..136]).unwrap();
+            out.push((field(&block[0..100]), field(&block[100..108])));
+            at += BLOCK + (size as usize).div_ceil(BLOCK) * BLOCK;
+        }
+        out
+    }
+
+    /// Astra R2-6: every member - the database, the manifest and each attachment - is written
+    /// owner-only, so a manual `tar -xf` never makes the plaintext readable by other accounts.
+    #[test]
+    fn every_member_is_written_owner_only() {
+        let root = crate::offsite::Tree(temp("modes"));
+        let (snapshot, _) = small_set(&root.0);
+        let mut tar = Vec::new();
+        write_tar(&Set::open(&snapshot).unwrap(), &mut tar).unwrap();
+        let modes = member_modes(&tar);
+        assert_eq!(modes.len(), 3, "{modes:?}");
+        for (name, mode) in &modes {
+            assert_eq!(mode, "0000600", "{name}");
+        }
+    }
+
+    /// Astra R2-6, the manual path OPS §5 documents: even with the usual 022 umask, `tar -xf` of the
+    /// set leaves no file another account can read (Unix only: the system `tar`).
+    #[cfg(unix)]
+    #[test]
+    fn a_manual_extraction_under_umask_022_leaves_no_readable_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = crate::offsite::Tree(temp("manual"));
+        let (snapshot, _) = small_set(&root.0);
+        let tar_path = root.0.join("set.tar");
+        let mut file = File::create(&tar_path).unwrap();
+        write_tar(&Set::open(&snapshot).unwrap(), &mut file).unwrap();
+        drop(file);
+        let out = root.0.join("out");
+        std::fs::create_dir(&out).unwrap();
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("umask 022 && tar -xf \"$1\" -C \"$2\"")
+            .arg("sh")
+            .arg(&tar_path)
+            .arg(&out)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let mut stack = vec![out];
+        let mut files = 0;
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let meta = entry.metadata().unwrap();
+                if meta.is_dir() {
+                    stack.push(entry.path());
+                } else {
+                    files += 1;
+                    assert_eq!(meta.permissions().mode() & 0o077, 0, "{:?}", entry.path());
+                }
+            }
+        }
+        assert_eq!(files, 3);
+    }
+
+    /// A one-blob snapshot directory with its pool, as `Set::open` reads it; returns it and the
+    /// blob's hash.
+    fn small_set(root: &Path) -> (PathBuf, String) {
+        let snapshot = root.join("chorus-20261117-040000-00c0ffee");
+        let blobs = root.join("blobs");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        let hash = format!("{:x}", Sha256::digest(b"a blob"));
+        std::fs::create_dir_all(blobs.join(&hash[..2]).join(&hash[2..4])).unwrap();
+        std::fs::write(blobs.join(&hash[..2]).join(&hash[2..4]).join(&hash), b"a blob").unwrap();
+        database_with_blobs(&snapshot.join("chorus.db"), &[(&hash, 6)]);
+        let database_sha256 = sha256(&snapshot.join("chorus.db"));
+        std::fs::write(
+            snapshot.join("manifest.json"),
+            format!(
+                "{{\"format\":1,\"created_at_ms\":1763000000000,\"database_sha256\":\"{database_sha256}\",\
+                  \"blobs\":[{{\"hash\":\"{hash}\",\"size\":6}}]}}"
+            ),
+        )
+        .unwrap();
+        (snapshot, hash)
     }
 
     /// A snapshot database that marks `blobs` complete (the inventory `Set::open` now checks).
