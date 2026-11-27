@@ -3977,6 +3977,10 @@ mod tests {
             }
         }
         assert_eq!(rows, 0, "the purge had not committed and rebuilt before it waited for the lock");
+        // and it is still waiting: the upload lock is held until `drop(upload)` below, so a purge
+        // that skipped the lock would have finished by now (the 300 ms above cannot tell "waiting"
+        // from "slow", this can)
+        assert!(finished.try_recv().is_err(), "the purge still waits for the lock after its commit");
         drop(seen);
         drop(upload);
         let ids = finished
