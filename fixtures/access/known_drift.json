@@ -1,0 +1,82 @@
+[
+  {
+    "id": "d453_own_message_visible",
+    "suite": "both",
+    "area": "read_matrix",
+    "tracking": "D-453",
+    "rule": "Q48/Q51: author sees own message after losing view until 1c access notices",
+    "summary": "Before Slice 1c replaces author-wide self-read with access notices (D-453), pre-1b server lets an author read their own messages in channels where `view` was revoked."
+  },
+  {
+    "id": "d454_guest_or_history_drift",
+    "suite": "both",
+    "area": "read_matrix",
+    "tracking": "D-454",
+    "rule": "Q49/Q54: guest pre-let-in messages and earliest-floor history differences until 1c",
+    "summary": "Before Slice 1c adds `let_in_at` and guest channel `history` overrides (D-454), channel guests see pre-let-in messages."
+  },
+  {
+    "id": "pre1b_scope_before_unproven_blob",
+    "suite": "differential",
+    "area": "write_hold",
+    "tracking": "ACCESS-1b",
+    "rule": "ingest scope_writable (G1) runs before unproven_blob hold (G0) pre-1b",
+    "summary": "Before Slice 1b reorders write gates strictly G0->G8, ingest rejects unwritable scope (`forbidden`, retry=false) before checking unproven blob holds (`blob_pending`, retry=true)."
+  },
+  {
+    "id": "pre1b_hold_vs_deny",
+    "suite": "differential",
+    "area": "write_hold",
+    "tracking": "ACCESS-1b",
+    "rule": "pre-1b polls::vote_denied / nudge_denied / channel.create / target ops return forbidden instead of 30s hold",
+    "summary": "Before Slice 1b routes write target holds through §2.3 apply_hold_rule, hidden/unreadable targets return forbidden (retry=false) instead of Pending(unknown_parent, 30s)."
+  },
+  {
+    "id": "pre1b_reply_or_forward_hidden_denied_not_held",
+    "suite": "differential",
+    "area": "write_hold",
+    "tracking": "ACCESS-1b",
+    "rule": "pre-1b visibility::related_write_allowed returns forbidden on hidden reply_to_id/forward_of_id instead of Pending(unknown_parent)",
+    "summary": "After 1a closes the view leak in related_write_allowed, hidden cross-channel/aside/deleted targets are denied immediately (forbidden) before 1b unifies them with Pending(unknown_parent, 30s)."
+  },
+  {
+    "id": "pre1b_reply_or_forward_unknown_parent",
+    "suite": "differential",
+    "area": "write_hold",
+    "tracking": "ACCESS-1b",
+    "rule": "pre-1b visibility::referenced_message_accessible passes unknown reply_to/forward_of_id instead of Pending(unknown_parent, 30s) (ACCESS.md §6.3)",
+    "summary": "Before Slice 1b holds cross-message references naming an unarrived parent with Pending(unknown_parent, 30s) alongside ACCESS-core-deps, pre-1b visibility.rs lets unknown reply_to/forward_of_id pass ingest for offline-first ordering."
+  },
+  {
+    "id": "pre1b_oracle_hidden_view_vs_unknown",
+    "suite": "both",
+    "area": "hidden_unknown",
+    "tracking": "ACCESS-1b",
+    "rule": "pre-1b perms.rs view check vs unknown_parent hold (§2.3)",
+    "summary": "Before Slice 1b unifies hidden and unknown target responses under §2.3 apply_hold_rule, pre-1b perms.rs returns channel permission denial (`forbidden`) when target exists in a hidden channel vs `unknown_parent` when target does not exist (never leaking author/owner/channel-change)."
+  },
+  {
+    "id": "pre1b_current_front_search_drift",
+    "suite": "both",
+    "area": "search",
+    "tracking": "ACCESS-1b",
+    "rule": "CurrentView pre-Row-4 uses current_front without chat_exclude or subsystem widening",
+    "summary": "Before identity Row 4/5 switches search_view::CurrentView onto identity::access::chat and audience, CurrentView reads api_data::current_front directly without chat_exclude or with_parts widening."
+  },
+  {
+    "id": "damaged_author_own_row_drift",
+    "suite": "damaged",
+    "area": "damaged",
+    "tracking": "ACCESS-1b",
+    "rule": "pre-1b messages::one returns author's own row before G0 shape check on damaged visibility/channel_id",
+    "summary": "Before Slice 1b enforces G0 shape validation on stored visibility/channel rows, visible_message_sql checks `m.account_id = viewer` first for the author only; all non-authors still fail closed."
+  },
+  {
+    "id": "purged_tombstone_retained_for_author",
+    "suite": "differential",
+    "area": "sync_and_export",
+    "tracking": "ACCESS-1b",
+    "rule": "Server retains author's purged {\"purged\":true} tombstone op in authored exports and own op_visible_to while reference export_set/Receive omits purged tombstones",
+    "summary": "Purged tombstone ops contain only {\"purged\":true} (no content) and stay in their author's oplog/export until reference/server agree on purged tombstone sync & export."
+  }
+]

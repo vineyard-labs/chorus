@@ -2716,3 +2716,43 @@ deliberately left these for it; each has a PROGRESS.md row under track I (I-D3a 
   closed), sharing `kept_chat_rule` with (d).
   `tests/fanout_agreement.rs` pins (a) against (b), whole and windowed. ACCESS.md slice 1 merges
   them into one.
+
+## ACCESS-1a: the differential budget, the replay oracle, and drift triage (2026-11-27)
+
+`crates/chorus-server/tests/access_differential.rs` on the ACCESS-1a branch, `--profile gate`,
+in-memory SQLite, fixed seed `ACCESS_SEED = 0x000A_CCE5_51A0_5EED` (`RngSeed::Fixed`, ChaCha;
+`PROPTEST_CASES` does not reach it, `ACCESS_CASES` does, `DEFAULT_DEBUG_CASES`/`DEFAULT_GATE_CASES`
+when it is unset):
+
+| Run | Cases (+ baseline) | Steps | Wall | us/step |
+| --- | --- | --- | --- | --- |
+| verify (`DEFAULT_GATE_CASES`) | 88 | 1683 | 36.7 s | 21.8 ms |
+| `ACCESS_CASES=24` | 24 | 453 | 11.0-11.5 s | 24-25 ms |
+| `--quick` debug (`DEFAULT_DEBUG_CASES`) | 12 | 229 | 9.6 s | 42 ms |
+
+`ACCESS.md` §6.2 assumed 80 ms/step; the measured step is ~22 ms in `--profile gate` (the 1a read
+matrix is unbatched, but worlds are <= 45 objects and the write probes roll back inside a
+SAVEPOINT), so 88 cases buy ~37 s of real work against the 50 s line while keeping §6.2's floor of
+12 cases. Two runs with the same seed produced identical step counts and identical drift hit maps;
+only the wall clock moved. `python scripts/verify.py` runs the whole workspace under
+`PROPTEST_CASES=64`, which this test ignores on purpose.
+
+Three findings from triaging the first runs:
+
+- **An accepted op id is replay, not an access decision.** `ingest::accept` answers with the
+  original op's ack and applies nothing (`SYNC.md` §4.2). The harness judged the replayed
+  `message.send` with `judge_write`, so a deleted-space denial arrived as an "unlisted" mismatch.
+  It now checks the replay contract itself (same ack, no new op, payload never applied) and skips
+  the judgement: one of §6.1's accepted oracles, beside the three id-collision cases it names.
+- **A read-matrix difference may only be attributed to a documented product change.** D-453 (the
+  author's own message after losing `view`), D-454 (the guest/member history floor, decided from
+  the reference's own floor inputs rather than by direction), or the pre-Row-4 `CurrentView` front
+  source. The last is accepted only for a live, public message the account can still `Fetch`, so
+  the difference is Find-specific; a hidden, deleted, or unfetchable hit fails the build as a
+  leak. The earlier blanket "find -> search drift, anything else -> guest drift" mapping would
+  have swallowed exactly the leaks §6.3 says are fixed in 1a and never listed.
+- **The pre-1b search drift needed a purpose-built case.** Alpha fronts `AlphaSub`,
+  `chat_exclude:` hides all his own members in `#open` (reference Find folds it in G7
+  `chat().visible`), then Bravo posts there. `CurrentView::message` answers from
+  `api_data::current_front` without the exclusion and returns the message. All ten
+  `fixtures/access/known_drift.json` entries reproduce on both suites; none is a leak.
