@@ -85,10 +85,11 @@ describe('openOp: the page opens a whole op (§8.3)', () => {
       segments: [],
     };
     const result = await openOp({ op: { ...op, payload }, keys: { space: [key] } });
+    // `entities` is locked, not a record failure (A10); `segments` (a plain value at a sealed
+    // path) and `text` (a ciphertext that is not JSON) are corruption, so the record still fails
     expect(result).toEqual({
       ok: false,
       failures: [
-        ['entities', 'no_key'],
         ['segments', 'must_seal'],
         ['text', 'bad_input'],
       ],
@@ -250,14 +251,10 @@ describe('openOp: the page opens a whole op (§8.3)', () => {
       },
     };
     const result = await openOp({ op: { ...op, payload }, keys: { space: [key] } });
-    // '😀' is 0xd83d 0xde00 in UTF-16 and 0xf0 0x9f 0x98 0x80 in UTF-8: JS's `<` reverses these
-    expect(result).toEqual({
-      ok: false,
-      failures: [
-        ['poll.options.！.text', 'must_seal'],
-        ['poll.options.😀.text', 'no_key'],
-      ],
-    });
+    // '😀' is 0xd83d 0xde00 in UTF-16 and 0xf0 0x9f 0x98 0x80 in UTF-8: JS's `<` reverses these.
+    // The 😀 value's key is not held, so it is locked, not a failure; the plain ！ value is
+    // corruption and fails the record, so only that path is reported here (A10)
+    expect(result).toEqual({ ok: false, failures: [['poll.options.！.text', 'must_seal']] });
     // core's own order for two structural failures, which the opener must not reverse either
     const bothPlain = { ...plain, poll: { ...plain.poll, options: [{ id: '！', text: 'a' }, { id: '😀', text: 'b' }] } };
     const corePlan = await sealOpOpenPlan({ ...op, payload: bothPlain });

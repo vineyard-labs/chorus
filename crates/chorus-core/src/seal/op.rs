@@ -19,6 +19,7 @@ use serde_json::Value;
 #[cfg(feature = "seal")]
 use super::cipher;
 use super::classes::{self, KeyRule, OpParts, OwnedCoordinates, Segment};
+use super::error::Error;
 use super::{ad, envelope, pad};
 
 /// Why an envelope cannot stand for a value of `rule` (§3.5): a card is never a `w` envelope; each
@@ -263,12 +264,27 @@ pub struct OpenSlot {
     parsed: envelope::Envelope,
 }
 
-/// What to open in one op (§8.3): the slots to open, and the paths that are already refused. One
-/// failure is `(path, code)`; an empty path means the op itself could not be classified.
+/// What to open in one op (§8.3): the slots to open, the paths that are already refused, and the
+/// paths whose envelope is a later version this build cannot read. One failure is `(path, code)`;
+/// an empty path means the op itself could not be classified.
 #[derive(Clone, Debug)]
 pub struct OpenPlan {
     pub slots: Vec<OpenSlot>,
     pub failures: Vec<(String, &'static str)>,
+    /// Sealed paths holding an envelope of a `$s` newer than this build (§3.1): the field shows
+    /// "needs a newer Chorus", and the record does not fail. Kept apart from `failures` so a newer
+    /// field beside a readable one does not hide it (laneB E1 Astra A10).
+    pub newer: Vec<(String, u64)>,
+}
+
+/// What opening one op produced (§8.3): the payload with every value that opened put back and the
+/// other sealed paths left `null`, and the paths that are locked (no key held yet) or hold a newer
+/// envelope. A locked field beside a readable one never hides it (laneB E1 Astra A10).
+#[derive(Clone, Debug)]
+pub struct Opened {
+    pub op: Value,
+    pub locked: Vec<String>,
+    pub newer: Vec<String>,
 }
 
 /// What to open in this op, without a cipher: a slot for every sealed path present, with the AD
@@ -279,14 +295,15 @@ pub struct OpenPlan {
 pub fn open_plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> OpenPlan {
     let classified = match classes::classify(op.kind, op.payload) {
         Ok(classified) => classified,
-        Err(_) => return OpenPlan { slots: Vec::new(), failures: vec![(String::new(), "bad_input")] },
+        Err(_) => return OpenPlan { slots: Vec::new(), failures: vec![(String::new(), "bad_input")], newer: Vec::new() },
     };
     let presented = match present(op.kind, &classified, op.payload) {
         Ok(presented) => presented,
-        Err(_) => return OpenPlan { slots: Vec::new(), failures: vec![(String::new(), "bad_input")] },
+        Err(_) => return OpenPlan { slots: Vec::new(), failures: vec![(String::new(), "bad_input")], newer: Vec::new() },
     };
     let mut slots = Vec::with_capacity(presented.len());
     let mut failures: Vec<(String, &'static str)> = Vec::new();
+    let mut newer: Vec<(String, u64)> = Vec::new();
     // A1: one classification for the whole op, and one set of shared bound values; A2: the AD
     // expansion is measured before it is built and refused past the cap as one bad_input
     let common = classes::bound_common(op.kind, op.account_id, op.payload, created);
@@ -300,6 +317,12 @@ pub fn open_plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Open
         }
         let parsed = match envelope::Envelope::from_value(value) {
             Ok(parsed) => parsed,
+            // §3.1: a newer `$s` is "needs a newer Chorus", not a malformed envelope; it is kept
+            // apart from the failures so a readable sibling still opens (A10)
+            Err(Error::NewerVersion(version)) => {
+                newer.push((path, version));
+                continue;
+            }
             Err(e) => {
                 failures.push((path, e.code()));
                 continue;
@@ -331,14 +354,14 @@ pub fn open_plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Open
             }
         }
         let Some(len) = ad_len(&coordinates, &bound) else {
-            return OpenPlan { slots: Vec::new(), failures: vec![(String::new(), "bad_input")] };
+            return OpenPlan { slots: Vec::new(), failures: vec![(String::new(), "bad_input")], newer: Vec::new() };
         };
         let Some(total) = ad_bytes.checked_add(len) else {
-            return OpenPlan { slots: Vec::new(), failures: vec![(String::new(), "bad_input")] };
+            return OpenPlan { slots: Vec::new(), failures: vec![(String::new(), "bad_input")], newer: Vec::new() };
         };
         ad_bytes = total;
         if ad_bytes > MAX_PLAN_AD_BYTES {
-            return OpenPlan { slots: Vec::new(), failures: vec![(String::new(), "bad_input")] };
+            return OpenPlan { slots: Vec::new(), failures: vec![(String::new(), "bad_input")], newer: Vec::new() };
         }
         let ad = match ad::ad(&coordinates.borrow(), &bound) {
             Ok(ad) => ad,
@@ -369,7 +392,8 @@ pub fn open_plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Open
         failures.push((path, "bad_envelope"));
     }
     crate::sort::by(&mut failures, |a, b| a.0.cmp(&b.0));
-    OpenPlan { slots, failures }
+    crate::sort::by(&mut newer, |a, b| a.0.cmp(&b.0));
+    OpenPlan { slots, failures, newer }
 }
 
 /// Put each opened value back at its path and return the payload (§8.3). Refuses a slot list that
@@ -384,8 +408,13 @@ pub fn open_finish(kind: &str, payload: &Value, opened: &[(String, Value)]) -> R
         if !envelope::looks_sealed(sealed.value) {
             return Err(format!("{kind}: {}: must_seal", sealed.path));
         }
-        let env = envelope::Envelope::from_value(sealed.value)
-            .map_err(|e| format!("{kind}: {}: {}", sealed.path, e.code()))?;
+        let env = match envelope::Envelope::from_value(sealed.value) {
+            Ok(env) => env,
+            // §3.1: a later `$s` does not fail the record; the value may be refilled as null beside
+            // the values this build could read (A10)
+            Err(Error::NewerVersion(_)) => continue,
+            Err(e) => return Err(format!("{kind}: {}: {}", sealed.path, e.code())),
+        };
         if let Some(code) = envelope_form_problem(sealed.rule, &env) {
             return Err(format!("{kind}: {}: {code}", sealed.path));
         }
@@ -425,17 +454,21 @@ pub fn open_finish(kind: &str, payload: &Value, opened: &[(String, Value)]) -> R
 }
 
 /// Open every sealed value of an op: ask `resolve` for the keys each slot's rule names and open it
-/// with the associated data [`plan`] builds (§8.3). Every failure is reported as `(path, code)` and
-/// nothing is changed unless every value opens. The classification, the AD and the refill are
-/// [`open_plan`]'s and [`open_finish`]'s: this is the cipher loop between them (D-443).
+/// with the associated data [`plan`] builds (§8.3). A value whose key the device does not hold yet
+/// is reported as locked and a later-version field as newer; both leave their path `null` and never
+/// hide a sibling that opened. Any other failure — a tag that does not verify, bad padding, bad
+/// JSON, a plain value where an envelope belongs — fails the record as a whole, with nothing
+/// opened. The classification, the AD and the refill are [`open_plan`]'s and [`open_finish`]'s:
+/// this is the cipher loop between them (D-443).
 #[cfg(feature = "seal")]
 pub fn open(
     op: OpParts<'_>,
     created: Option<classes::Created<'_>>,
     resolve: impl Fn(KeyRule, Option<&'static str>, &[[u8; envelope::KID_LEN]]) -> Vec<[u8; 32]>,
-) -> Result<Value, Vec<(String, &'static str)>> {
-    let OpenPlan { slots, mut failures } = open_plan(op, created);
+) -> Result<Opened, Vec<(String, &'static str)>> {
+    let OpenPlan { slots, mut failures, newer } = open_plan(op, created);
     let mut opened: Vec<(String, Value)> = Vec::with_capacity(slots.len());
+    let mut locked: Vec<String> = Vec::new();
     for slot in slots {
         let keys = resolve(slot.rule, slot.field, &slot.kids);
         // the opener's own refusal code (`bad_input`), as `api::seal_open` and the page's and
@@ -443,10 +476,10 @@ pub fn open(
         let result = cipher::open(&slot.parsed, cipher::held_in(&keys), &slot.ad)
             .and_then(|plain| envelope::parse_bounded(&plain, envelope::MAX_DEPTH));
         match result {
-            // §3.6: an authenticated file key that decodes to anything but 32 bytes is not content
-            // an attachment can use; the field fails as a corrupt value at this path (Astra A3)
             Ok(value) if file_key_problem(&slot.path, &value) => failures.push((slot.path, "bad_input")),
             Ok(value) => opened.push((slot.path, value)),
+            // §8.3: a key the device does not hold yet leaves that field locked, not the record
+            Err(Error::NoKey) => locked.push(slot.path),
             Err(e) => failures.push((slot.path, e.code())),
         }
     }
@@ -454,7 +487,15 @@ pub fn open(
         crate::sort::by(&mut failures, |a, b| a.0.cmp(&b.0));
         return Err(failures);
     }
-    open_finish(op.kind, op.payload, &opened).map_err(|_| vec![(String::new(), "bad_input")])
+    // the refill needs every sealed path present: locked and newer values stay `null`, and the
+    // caller learns which paths they are from the answer
+    let newer_paths: Vec<String> = newer.iter().map(|(path, _)| path.clone()).collect();
+    let mut refill = opened;
+    for path in locked.iter().chain(newer_paths.iter()) {
+        refill.push((path.clone(), Value::Null));
+    }
+    let op = open_finish(op.kind, op.payload, &refill).map_err(|_| vec![(String::new(), "bad_input")])?;
+    Ok(Opened { op, locked, newer: newer_paths })
 }
 
 /// The server's keyless view of a sealed op (§8.2): every sealed path present holds a well-formed
@@ -684,6 +725,35 @@ mod tests {
     }
 
     #[test]
+    fn a_locked_or_newer_field_does_not_hide_a_readable_sibling() {
+        // §8.3: a missing key leaves the field locked and §3.1: a newer envelope shows so; neither
+        // fails the record beside a field that opened (Astra A10)
+        let payload = json!({"name":"Kai","display_name":"Kai",
+            "field_visibility":{"name":{"mode":"private"}},"visibility":{"mode":"friends"}});
+        let record = parts("member.set", "account:acc", Some("mem1"), &payload);
+        let slots = plan(record, None).unwrap();
+        let sealed = finish("member.set", &payload, &seal_all(&slots)).unwrap();
+        let read = |_: KeyRule, field: Option<&'static str>, _: &[[u8; 16]]| -> Vec<[u8; 32]> {
+            if field == Some("visibility") { vec![KEY] } else { Vec::new() }
+        };
+        // the friends-visible display name opens; the private name is locked
+        let opened = open(parts("member.set", "account:acc", Some("mem1"), &sealed), None, read).unwrap();
+        assert_eq!(opened.locked, vec!["name".to_string()]);
+        assert_eq!(opened.newer, Vec::<String>::new());
+        assert_eq!(opened.op["display_name"], json!("Kai"));
+        assert_eq!(opened.op["name"], Value::Null);
+
+        // the same record with the name's envelope at a later version: newer, not failed
+        let mut later = sealed.clone();
+        later["name"] = json!({"$s":2});
+        let opened = open(parts("member.set", "account:acc", Some("mem1"), &later), None, resolve_all).unwrap();
+        assert_eq!(opened.newer, vec!["name".to_string()]);
+        assert_eq!(opened.locked, Vec::<String>::new());
+        assert_eq!(opened.op["display_name"], json!("Kai"));
+        assert_eq!(opened.op["name"], Value::Null);
+    }
+
+    #[test]
     fn a_card_is_never_a_multi_audience_envelope() {
         let kid = super::super::enc::b64(&[0x33; 16]);
         let ct = super::super::enc::b64(&[0u8; 48]);
@@ -755,7 +825,7 @@ mod tests {
         assert!(envelope::looks_sealed(&sealed["text"]));
         assert_eq!(sealed["channel_id"], json!("ch1"));
         assert!(check("message.send", &sealed).is_empty(), "{:?}", check("message.send", &sealed));
-        let opened = open(parts("message.send", "space:s1", Some("msg1"), &sealed), None, resolve_all).unwrap();
+        let opened = open(parts("message.send", "space:s1", Some("msg1"), &sealed), None, resolve_all).unwrap().op;
         assert_eq!(opened, payload);
     }
 
@@ -773,7 +843,10 @@ mod tests {
         assert!(pad::is_padded_len((env.ct.len() - envelope::TAG_LEN) as u64));
         assert_eq!(cipher::open(&env, cipher::held_in(&[KEY]), &text.ad).unwrap(), text.canonical);
         let sealed = finish("message.send", &payload, &seal_all(&slots)).unwrap();
-        assert_eq!(open(parts("message.send", "space:s1", Some("msg1"), &sealed), None, resolve_all).unwrap(), payload);
+        assert_eq!(
+            open(parts("message.send", "space:s1", Some("msg1"), &sealed), None, resolve_all).unwrap().op,
+            payload
+        );
     }
 
     #[test]
@@ -836,10 +909,13 @@ mod tests {
         let payload = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[]});
         let slots = plan(parts("message.send", "space:s1", Some("msg1"), &payload), None).unwrap();
         let sealed = finish("message.send", &payload, &seal_all(&slots)).unwrap();
-        // a wrong key: every path fails, and the closed op is untouched
+        // a wrong key: every path is locked, and the result is still readable with nulls in place
         let wrong = |_: KeyRule, _: Option<&'static str>, _: &[[u8; 16]]| vec![[0x22; 32]];
-        let failures = open(parts("message.send", "space:s1", Some("msg1"), &sealed), None, wrong).unwrap_err();
-        assert_eq!(failures, vec![("entities".into(), "no_key"), ("text".into(), "no_key")]);
+        let opened = open(parts("message.send", "space:s1", Some("msg1"), &sealed), None, wrong).unwrap();
+        assert_eq!(opened.locked, vec!["entities".to_string(), "text".to_string()]);
+        assert_eq!(opened.newer, Vec::<String>::new());
+        assert_eq!(opened.op["entities"], Value::Null);
+        assert_eq!(opened.op["text"], Value::Null);
         // a plain value in a sealed path (§2.1) and an envelope in a plain one (§3.1)
         let mut mixed = sealed.clone();
         mixed["text"] = json!("plain");
@@ -869,12 +945,13 @@ mod tests {
         assert!(check("pref.set", &sealed).is_empty());
         for key in [a, b] {
             let held = move |_: KeyRule, _: Option<&'static str>, _: &[[u8; 16]]| vec![key];
-            let opened = open(parts("pref.set", "account:acc", None, &sealed), None, held).unwrap();
+            let opened = open(parts("pref.set", "account:acc", None, &sealed), None, held).unwrap().op;
             assert_eq!(opened, payload);
         }
         let none = |_: KeyRule, _: Option<&'static str>, _: &[[u8; 16]]| Vec::new();
-        let failures = open(parts("pref.set", "account:acc", None, &sealed), None, none).unwrap_err();
-        assert_eq!(failures, vec![("value.sealed".into(), "no_key")]);
+        let opened = open(parts("pref.set", "account:acc", None, &sealed), None, none).unwrap();
+        assert_eq!(opened.locked, vec!["value.sealed".to_string()]);
+        assert_eq!(opened.op["value"]["sealed"], Value::Null);
     }
 
     #[test]
@@ -888,7 +965,7 @@ mod tests {
         let sealed = finish("message.edit", &edit, &seal_all(&slots)).unwrap();
         // opened with the same created op
         let opened =
-            open(parts("message.edit", "space:s1", Some("msg1"), &sealed), Some(creator), resolve_all).unwrap();
+            open(parts("message.edit", "space:s1", Some("msg1"), &sealed), Some(creator), resolve_all).unwrap().op;
         assert_eq!(opened, edit);
         // without it the op cannot be opened at all: the creating op is required, not optional
         let failures = open(parts("message.edit", "space:s1", Some("msg1"), &sealed), None, resolve_all).unwrap_err();
@@ -908,7 +985,7 @@ mod tests {
         assert_eq!(slots[0].bound[0], ("account".to_string(), "\"acc_creator\"".to_string()));
         let sealed = finish("message.edit", &edit, &seal_all(&slots)).unwrap();
         let sealed_parts = parts("message.edit", "space:s1", Some("msg1"), &sealed);
-        let opened = open(sealed_parts, Some(creator), resolve_all).unwrap();
+        let opened = open(sealed_parts, Some(creator), resolve_all).unwrap().op;
         assert_eq!(opened, edit);
         // the editor's own account is not the binding: opening with the edit's account as creator
         // fails
@@ -1052,7 +1129,7 @@ mod tests {
             resolve_all,
         )
         .unwrap();
-        assert_eq!(opened, payload);
+        assert_eq!(opened.op, payload);
     }
 
     #[test]
@@ -1127,7 +1204,7 @@ mod tests {
                 let sealed = finish(kind, &payload, &envelopes).unwrap();
                 let op = parts(kind, "account:acc", Some("mem_kai"), &sealed);
                 let owner = open(op, None, |_, field, _| profile_key(field).into_iter().collect()).unwrap();
-                assert_eq!(owner, payload);
+                assert_eq!(owner.op, payload);
                 // a reader holding only the friends key opens exactly the parts resolved to friends
                 let friends = key_of(&json!({"mode":"friends"}));
                 let friend =
@@ -1142,12 +1219,12 @@ mod tests {
                     .collect();
                 closed.sort();
                 match friend {
-                    Ok(_) => assert!(closed.is_empty(), "{kind}: opened {closed:?} without their keys"),
-                    Err(failures) => {
-                        let mut got: Vec<String> = failures.into_iter().map(|(path, _)| path).collect();
+                    Ok(opened) => {
+                        let mut got = opened.locked.clone();
                         got.sort();
-                        assert_eq!(got, closed, "{kind}");
+                        assert_eq!(got, closed, "{kind}: locked fields");
                     }
+                    Err(failures) => panic!("{kind}: a locked field failed the record: {failures:?}"),
                 }
             }
         }
@@ -1173,7 +1250,7 @@ mod tests {
             vec![("entities".into(), "bad_input"), ("text".into(), "bad_input")]
         );
         // with it, the same op opens
-        assert_eq!(open(sealed_op, Some(creator), resolve_all).unwrap(), edit);
+        assert_eq!(open(sealed_op, Some(creator), resolve_all).unwrap().op, edit);
     }
 
     /// Astra b3-8: poll and checklist ids are legal data and may hold `.` or `*` (poll.rs,
@@ -1197,7 +1274,7 @@ mod tests {
         let sealed = finish("message.send", &payload, &seal_all(&slots)).unwrap();
         assert!(check("message.send", &sealed).is_empty(), "{:?}", check("message.send", &sealed));
         // the ids are untouched, so a vote or a tick still references the element
-        let opened = open(parts("message.send", "space:s1", Some("m1"), &sealed), None, resolve_all).unwrap();
+        let opened = open(parts("message.send", "space:s1", Some("m1"), &sealed), None, resolve_all).unwrap().op;
         assert_eq!(opened, payload);
         assert_eq!(opened["poll"]["options"][0]["id"], json!("v1.a"));
         assert_eq!(opened["handover"]["checklist"][1]["id"], json!("d*2"));
@@ -1242,7 +1319,10 @@ mod tests {
         assert!(paths.contains(&"quote.items.2.text"), "{paths:?}");
         let sealed = finish("message.send", &honest, &seal_all(&slots)).unwrap();
         assert!(check("message.send", &sealed).is_empty());
-        assert_eq!(open(parts("message.send", "space:s1", Some("msg1"), &sealed), None, resolve_all).unwrap(), honest);
+        assert_eq!(
+            open(parts("message.send", "space:s1", Some("msg1"), &sealed), None, resolve_all).unwrap().op,
+            honest
+        );
     }
 
     /// A path is resolved by the kind of segment it was built with: an `Id` never matches by
@@ -1342,7 +1422,7 @@ mod tests {
                         let sealed = finish("message.send", &payload, &seal_all(&slots)).unwrap();
                         assert!(check("message.send", &sealed).is_empty(), "{ids:?}");
                         let opened =
-                            open(parts("message.send", "space:s1", Some("m1"), &sealed), None, resolve_all).unwrap();
+                            open(parts("message.send", "space:s1", Some("m1"), &sealed), None, resolve_all).unwrap().op;
                         assert_eq!(opened, payload, "{ids:?}");
                         for i in 0..n {
                             assert!(envelope::looks_sealed(&sealed["poll"]["options"][i]["text"]), "{ids:?}");

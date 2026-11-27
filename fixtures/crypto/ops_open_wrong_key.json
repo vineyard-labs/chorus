@@ -4,27 +4,39 @@
     "",
     "{\"private\":[\"mZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZk\"],\"space\":[\"mZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZk\"]}"
   ],
-  "description": "opening with a key the envelope does not name fails every sealed path with no_key, and nothing is opened",
+  "description": "opening with a key the envelope does not name leaves every sealed path locked: the op is delivered with those fields null, not failed (§8.3)",
   "expect": {
-    "failures": [
-      [
-        "entities",
-        "no_key"
-      ],
-      [
-        "quote.entities",
-        "no_key"
-      ],
-      [
-        "quote.text",
-        "no_key"
-      ],
-      [
-        "text",
-        "no_key"
-      ]
+    "locked": [
+      "entities",
+      "quote.entities",
+      "quote.text",
+      "text"
     ],
-    "ok": false
+    "ok": true,
+    "op": {
+      "account_id": "acc_vayne",
+      "entity_id": "msg_1",
+      "kind": "message.send",
+      "payload": {
+        "attachments": [
+          "att_1"
+        ],
+        "authors": [
+          "mem_kai"
+        ],
+        "channel_id": "chg_general",
+        "entities": null,
+        "quote": {
+          "entities": null,
+          "length": 7,
+          "message_id": "msg_2",
+          "offset": 0,
+          "text": null
+        },
+        "text": null
+      },
+      "scope": "space:spc_lanterns"
+    }
   },
   "fn": "seal_op_open"
 }

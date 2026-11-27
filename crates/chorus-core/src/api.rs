@@ -875,7 +875,9 @@ pub fn seal_op_open_plan(op_json: &str, created_json: &str) -> Result<String, St
     let plan = crate::seal::op::open_plan(parts, creator);
     let slots: Vec<Value> = plan.slots.iter().map(open_slot_json).collect();
     let failures: Vec<Value> = plan.failures.into_iter().map(|(path, code)| serde_json::json!([path, code])).collect();
-    Ok(js(&serde_json::json!({"slots": slots, "failures": failures})))
+    // a later-version field is named beside readable siblings, not in `failures` (§3.1, A10)
+    let newer: Vec<String> = plan.newer.into_iter().map(|(path, _)| path).collect();
+    Ok(js(&serde_json::json!({"slots": slots, "failures": failures, "newer": newer})))
 }
 
 /// One slot to open as `seal_op_open_plan` answers it: the path, the key its rule names, the
@@ -966,7 +968,18 @@ pub fn seal_op_open(op_json: &str, created_json: &str, keys_json: &str) -> Resul
         named.as_ref().and_then(|n| held.get(n)).or_else(|| held.get(name)).cloned().unwrap_or_default()
     };
     match crate::seal::op::open(parts, creator, resolve) {
-        Ok(opened) => Ok(js(&serde_json::json!({"ok": true, "op": with_payload(&o, opened)}))),
+        Ok(opened) => {
+            let mut out = serde_json::json!({"ok": true, "op": with_payload(&o, opened.op)});
+            // a locked or newer field is named, so a reader can show "Can't be read yet" / "needs a
+            // newer Chorus" beside the values that did open (§8.3, A10); absent when none
+            if !opened.locked.is_empty() {
+                out["locked"] = serde_json::json!(opened.locked);
+            }
+            if !opened.newer.is_empty() {
+                out["newer"] = serde_json::json!(opened.newer);
+            }
+            Ok(js(&out))
+        }
         Err(failures) => {
             let failures: Vec<Value> =
                 failures.into_iter().map(|(path, code)| serde_json::json!([path, code])).collect();

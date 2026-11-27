@@ -48,7 +48,9 @@ export interface OpenOpInput {
   keys: KeyResolver | Record<string, readonly SealKey[]>;
 }
 
-export type OpenOpResult = { ok: true; op: unknown } | { ok: false; failures: [string, string][] };
+export type OpenOpResult =
+  | { ok: true; op: unknown; locked?: string[]; newer?: string[] }
+  | { ok: false; failures: [string, string][] };
 
 /**
  * The keys as the call keeps them: a snapshot of a record map, or the caller's resolver. Exported
@@ -197,6 +199,10 @@ export async function openOpPlanned(
 ): Promise<OpenOpResult> {
   const failures: [string, string][] = plan.failures.map(([path, code]) => [path, code]);
   const opened: { path: string; value: unknown }[] = [];
+  // §8.3: a field whose key is not held yet, or whose envelope is newer, is reported beside the
+  // values that opened; it must not hide them (laneB E1 Astra A10)
+  const locked: string[] = [];
+  const newer: string[] = [...(plan.newer ?? [])];
   for (const slot of plan.slots) {
     // the keys first, outside the cipher's try: only `open` failures are the op's
     const held = 'map' in keys ? mapKeys(keys.map, slot) : await resolverKeys(i, keys.resolve, slot);
@@ -209,13 +215,22 @@ export async function openOpPlanned(
       if (fileKeyProblem(slot.path, value)) failures.push([slot.path, 'bad_input']);
       else opened.push({ path: slot.path, value });
     } catch (e) {
-      // every slot is attempted: one bad path must not hide another
-      if (e instanceof SealError) failures.push([slot.path, e.code]);
-      else throw e;
+      if (!(e instanceof SealError)) throw e;
+      if (e.code === 'no_key') locked.push(slot.path);
+      else failures.push([slot.path, e.code]);
     }
   }
+  // a corrupt value (a bad tag, bad padding, bad JSON, a plain value at a sealed path) fails the
+  // record as a whole; nothing is delivered from it
   if (failures.length > 0) return { ok: false, failures: ordered(failures) };
-  return { ok: true, op: await sealOpOpenFinishJson(opJson, jsonWithNegativeZero(opened)) };
+  // the refill needs every sealed path: a locked or newer field stays null, and the caller learns
+  // which paths they are
+  const nulls = [...locked, ...newer].map((path) => ({ path, value: null }));
+  const op = await sealOpOpenFinishJson(opJson, jsonWithNegativeZero([...opened, ...nulls]));
+  const result: { ok: true; op: unknown; locked?: string[]; newer?: string[] } = { ok: true, op };
+  if (locked.length > 0) result.locked = locked;
+  if (newer.length > 0) result.newer = newer;
+  return result;
 }
 
 /**

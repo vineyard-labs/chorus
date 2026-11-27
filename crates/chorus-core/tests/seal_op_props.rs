@@ -558,7 +558,7 @@ fn round_trip(kind: &str, payload: &Value) {
         resolve,
     )
     .unwrap_or_else(|failures| panic!("{kind}: open: {failures:?}\n{sealed}"));
-    assert_eq!(&opened, payload, "{kind}: open gave the op back");
+    assert_eq!(&opened.op, payload, "{kind}: open gave the op back");
 }
 
 proptest! {
@@ -666,7 +666,7 @@ fn a_sealed_feed_tree_opens_at_any_depth() {
     assert!(slots.iter().any(|s| s.path == "query_ast.args.1.args.1.args.0.value"), "{slots:?}");
     let sealed = finish("feed.set", &payload, &seal_all(&slots)).unwrap();
     assert!(check("feed.set", &sealed).is_empty(), "{:?}", check("feed.set", &sealed));
-    let opened = open(parts_of("feed.set", &sealed), None, |rule, _, _| vec![key(rule)]).unwrap();
+    let opened = open(parts_of("feed.set", &sealed), None, |rule, _, _| vec![key(rule)]).unwrap().op;
     assert_eq!(opened, payload);
 }
 
@@ -1019,7 +1019,7 @@ fn accepted_plan_round_trips(kind: &str, payload: &Value) {
         resolve,
     )
     .unwrap_or_else(|failures| panic!("{kind}: plan accepted an op open refuses: {failures:?}\n{payload}"));
-    assert_eq!(&opened, payload, "{kind}: open gave the op back");
+    assert_eq!(&opened.op, payload, "{kind}: open gave the op back");
 }
 
 proptest! {
@@ -1084,10 +1084,9 @@ fn a_structural_and_a_cipher_failure_arrive_together() {
     let paths: Vec<&str> = opener.slots.iter().map(|s| s.path.as_str()).collect();
     assert_eq!(paths, vec!["entities"]);
     let wrong = |_: KeyRule, _: Option<&'static str>, _: &[[u8; 16]]| vec![[0x99; 32]];
-    assert_eq!(
-        open(op, None, wrong).unwrap_err(),
-        vec![("entities".to_string(), "no_key"), ("text".to_string(), "must_seal")]
-    );
+    // `entities` is locked (no longer a record failure); `text`'s plain value is corruption, which
+    // still fails the record as a whole (A10)
+    assert_eq!(open(op, None, wrong).unwrap_err(), vec![("text".to_string(), "must_seal")]);
 }
 
 #[test]

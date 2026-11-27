@@ -397,6 +397,8 @@ export interface SealOpOpenPlan {
   slots: SealOpOpenSlot[];
   /** `[path, code]`; an empty path means the op itself could not be classified. */
   failures: [string, string][];
+  /** Sealed paths holding a newer `$s` than this build reads: shown as "needs a newer Chorus". */
+  newer: string[];
 }
 
 /**
