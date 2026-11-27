@@ -42,7 +42,10 @@
 //! - a token assembled at run time or by `concat!`, `stringify!` over a split word, or a path parsed
 //!   from a string that never holds the whole name in one literal;
 //! - a macro that passes a whole path metavariable (`$p:path`) and calls it: only a call site that
-//!   spells the banned path is seen.
+//!   spells the banned path is seen;
+//! - a macro whose metavariable carries only the module (`$m::chat(..)` called as `call!(access)`) or a
+//!   token-tree prefix (`$($p)*::chat`): the path after the paste names the item, not the module, and
+//!   nothing is glued before it. Only the loader is caught that way, by its token rule.
 
 mod common;
 
