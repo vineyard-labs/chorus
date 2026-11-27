@@ -212,6 +212,10 @@ const RULES: &[Rule] = &[
                 reason: "digest invalidation check for threads targeting a message",
             },
             AllowEntry {
+                file: "crates/chorus-server/src/identity_load.rs",
+                reason: "ACCESS-0: `BUMP_CHATS_BY_PARENT` finds a waiting thread's parent through `channel(parent_message_id)` for the `Chats` revision, not a visibility walk",
+            },
+            AllowEntry {
                 file: "crates/chorus-server/src/messages.rs",
                 reason: "`messages::channels` read DTO column/key `parent_message_id`",
             },
@@ -229,6 +233,10 @@ const RULES: &[Rule] = &[
                 reason: "`related_write_allowed` & `visible_with` payload field extraction until Slice 1b",
             },
             AllowEntry { file: "crates/chorus-core/src/op.rs", reason: "core op schema field & thread validation" },
+            AllowEntry {
+                file: "crates/chorus-core/src/sync.rs",
+                reason: "ACCESS-core-deps: `sync::deps` payload field extraction (`parent_message_id`, `reply_to`, `forward_of_id`, `channel_id`) for the parent-state lattice",
+            },
             AllowEntry {
                 file: "crates/chorus-core/src/access/reference/effects.rs",
                 reason: "reference effects model",
@@ -260,8 +268,20 @@ const RULES: &[Rule] = &[
                 reason: "notification fan-out & delivery recheck consuming `Kept::*`",
             },
             AllowEntry {
+                file: "crates/chorus-server/src/backup.rs",
+                reason: "ACCESS-0: `verify_rebuild` skips `identity_cache` (counters a rebuild resets), like `scope_digest`",
+            },
+            AllowEntry {
+                file: "crates/chorus-server/src/db.rs",
+                reason: "ACCESS-0: the migration catalogue names `0039_identity_cache` and `rotate_generation` owns `server_meta.generation`",
+            },
+            AllowEntry {
                 file: "crates/chorus-server/src/perms.rs",
                 reason: "write gate speaker policy consuming `Speakers::*` until Slice 1b",
+            },
+            AllowEntry {
+                file: "crates/chorus-server/src/project.rs",
+                reason: "ACCESS-0: `DERIVED` lists `identity_cache` as a table the rebuild clears",
             },
             AllowEntry {
                 file: "crates/chorus-server/src/search_view.rs",
