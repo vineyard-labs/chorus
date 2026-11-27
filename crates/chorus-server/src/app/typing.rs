@@ -1,7 +1,7 @@
 //! WebSocket-only presence. No op, persistence, event stream or webhook path.
 use std::collections::HashMap;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -45,17 +45,11 @@ pub(super) struct DeviceTyping {
 #[derive(Default)]
 pub(super) struct Starts(HashMap<(String, String), i64>);
 
+/// The channel's space and kind when typing may flow in it for `account` right now: the `live` read
+/// rule (`access::read::live_channel`); an internal space (no kind) has no typing frames.
 pub(crate) fn channel(conn: &Connection, account: &str, channel: &str) -> Option<(String, String)> {
-    if !crate::visibility::channel_visible(conn, account, channel).unwrap_or(false) {
-        return None;
-    }
-    conn.query_row(
-        "SELECT s.id, s.kind FROM channel c JOIN space s ON s.id=c.space_id WHERE c.id=?1 AND c.deleted_at IS NULL AND s.deleted_at IS NULL",
-        [channel],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )
-    .optional()
-    .ok()?
+    let (space, kind) = crate::access::read::live_channel(conn, account, channel)?;
+    Some((space, kind?))
 }
 
 fn shared(conn: &Connection, account: &str) -> bool {

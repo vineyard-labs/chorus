@@ -267,7 +267,7 @@ fn write_record(file: &mut std::fs::File, text: &str) -> std::io::Result<()> {
 fn visible(conn: &Connection, account: &str, window: Option<i64>, ops: Vec<Op>) -> anyhow::Result<Vec<Op>> {
     ops.into_iter()
         .filter(|o| !chorus_core::sync::outside_window(o, window))
-        .filter_map(|o| match crate::visibility::op_visible_to(conn, account, &o) {
+        .filter_map(|o| match crate::access::read::op_visible_to(conn, account, &o) {
             Ok(true) => Some(Ok(o)),
             Ok(false) => None,
             Err(error) => Some(Err(error)),
@@ -565,7 +565,7 @@ fn handoff(s: &AppState, conn: &Connection, c: &mut Catchup, queue: &queue::Queu
             if oplog::scope_after(conn, scope, *base_at, HANDOFF_OPS + 1)?.len() > HANDOFF_OPS {
                 return Ok(Fate::NeedDigest);
             }
-            let delta = crate::visibility::digest_between(conn, &c.account, scope, c.window, *base_at, *last)?;
+            let delta = crate::access::read::digest_between(conn, &c.account, scope, c.window, *base_at, *last)?;
             for (total, part) in digest.xor.iter_mut().zip(delta.xor) {
                 *total ^= part;
             }
@@ -1406,7 +1406,7 @@ mod tests {
             })
             .expect("the handoff ends with the scope's digest");
         let conn = s.db.read(Class::Other);
-        let want = crate::visibility::visible_digest_in(&conn, &id(2), &scope(10), None).unwrap();
+        let want = crate::access::read::visible_digest_in(&conn, &id(2), &scope(10), None).unwrap();
         drop(conn);
         assert_eq!(to, last);
         assert_eq!(digest, want, "the bounded delta still gives the exact digest");

@@ -557,7 +557,7 @@ pub fn channel_structure(conn: &Connection, channel_id: &str) -> rusqlite::Resul
         .optional()
 }
 
-/// Downward iterative traversal for `visibility::backfill_for_public_send`: collects descendant
+/// Downward iterative traversal for `crate::access::read::backfill_for_public_send`: collects descendant
 /// threads (and messages in them) started under `message_id` in `space`, bounded to
 /// [`MAX_THREAD_DEPTH`] levels.
 pub fn descendant_threads_and_messages(
@@ -821,4 +821,17 @@ pub fn live_channel_sql(channel: &str) -> String {
 /// SQL expression returning a channel's `space_id` (`NULL` fails closed in callers).
 pub fn channel_space_sql(channel: &str) -> String {
     format!("(SELECT hc.space_id FROM channel hc WHERE hc.id = {channel})")
+}
+
+/// The one answer to "which channel is this message in, and who sent it" for permission checks
+/// (D-443, round 4 finding 4): the projected row or the purged tombstone that keeps both fields
+/// (D-463). An unknown id is `None` (an early reference).
+pub(crate) fn message_channel(conn: &Connection, message: &str) -> rusqlite::Result<Option<(String, Option<String>)>> {
+    let sql = format!(
+        "SELECT coalesce({}, ''), {} WHERE {}",
+        crate::access::chain::message_channel_sql("?1"),
+        crate::access::chain::message_account_sql("?1"),
+        crate::access::chain::message_known_sql("?1"),
+    );
+    conn.prepare_cached(&sql)?.query_row([message], |r| Ok((r.get::<_, String>(0)?, r.get(1)?))).optional()
 }

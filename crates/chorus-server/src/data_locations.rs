@@ -1575,7 +1575,7 @@ mod tests {
 
     /// Live-message readers that may read one message's channel by id. Each proves the row readable
     /// in the same statement (`readable()`, a `poll`/`poll_nudge` still live, `deleted_at IS NULL`,
-    /// `visible_message_sql`) and none of them answers the ancestry question for another write.
+    /// `shared_message_sql`) and none of them answers the ancestry question for another write.
     /// `perms::message_channel` and `identity_load.rs` are deliberately absent: a raw `message`
     /// channel lookup there is always a violation (D-443, round 6 finding 4).
     const LIVE_MESSAGE_READERS: [(&str, &str); 10] = [
@@ -1583,7 +1583,7 @@ mod tests {
         // a notification's delivery check: is this one message readable by the recipient?
         ("activity.rs", "source_accessible_for_delivery"),
         ("messages.rs", "link_replies"),
-        ("messages.rs", "readable_by"),
+        ("read.rs", "readable_by"),
         ("messages.rs", "one_impl"),
         ("polls.rs", "parent"),
         // the poll target rule: a poll (or any message) the caller can read now (finding 4)

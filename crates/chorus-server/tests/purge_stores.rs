@@ -2053,7 +2053,7 @@ fn a_history_gated_thread_stays_hidden_after_its_parent_is_purged() {
     );
     let hidden = |w: &World| {
         assert!(messages::one(&w.c, &api_data::Principal::owner(C), in_thread).unwrap().is_none(), "REST");
-        assert!(!chorus_server::visibility::op_visible_to(&w.c, C, &inside).unwrap(), "sync");
+        assert!(!chorus_server::access::read::op_visible_to(&w.c, C, &inside).unwrap(), "sync");
         let listed = messages::channels(&w.c, &api_data::Principal::owner(C), SHARED).unwrap().unwrap();
         assert!(
             !listed["items"].as_array().unwrap().iter().any(|c| c["id"] == json!(thread)),
@@ -2069,7 +2069,7 @@ fn a_history_gated_thread_stays_hidden_after_its_parent_is_purged() {
     // because its `message` row is gone: the history rule reads the tombstone's receive time.
     let purged_parent = chorus_server::oplog::by_id(&w.c, &parent_op.id).unwrap().unwrap();
     assert!(
-        !chorus_server::visibility::op_visible_to(&w.c, C, &purged_parent).unwrap(),
+        !chorus_server::access::read::op_visible_to(&w.c, C, &purged_parent).unwrap(),
         "a pre-join tombstone leaked in sync: {purged_parent:?}"
     );
     // the author, who wrote it, still reads it
@@ -2111,7 +2111,7 @@ fn a_thread_under_a_purged_forwarded_aside_stays_hidden() {
     purge::run(&w.cfg, &mut w.c, &purge::Target::Op(forward.id.clone()), "test").unwrap();
     let seen = messages::one(&w.c, &api_data::Principal::owner(B), in_thread).unwrap();
     assert!(seen.is_none(), "erasing a forwarded aside made its thread public: {seen:?}");
-    assert!(!chorus_server::visibility::op_visible_to(&w.c, B, &inside).unwrap(), "sync served it");
+    assert!(!chorus_server::access::read::op_visible_to(&w.c, B, &inside).unwrap(), "sync served it");
     // the forward's tombstone keeps the mode the check reads
     let payload: String = w.c.query_row("SELECT payload FROM op WHERE id = ?1", [&forward.id], |r| r.get(0)).unwrap();
     assert!(payload.contains("\"mode\":\"aside\""), "{payload}");
@@ -2153,9 +2153,9 @@ fn a_legacy_bare_tombstone_fails_closed_while_a_purged_public_parent_keeps_its_t
     );
     let listed = messages::channels(&w.c, &api_data::Principal::owner(B), SHARED).unwrap().unwrap();
     assert!(listed["items"].as_array().unwrap().iter().any(|c| c["id"] == json!(thread)), "{listed}");
-    assert!(chorus_server::visibility::op_visible_to(&w.c, B, &inside).unwrap(), "sync hid it");
+    assert!(chorus_server::access::read::op_visible_to(&w.c, B, &inside).unwrap(), "sync hid it");
     assert!(
-        chorus_server::visibility::op_visible_to(&w.c, B, &thread_create).unwrap(),
+        chorus_server::access::read::op_visible_to(&w.c, B, &thread_create).unwrap(),
         "sync withheld the thread's channel.create although it served the replies"
     );
     let b_principal = api_data::Principal::owner(B);
@@ -2169,8 +2169,8 @@ fn a_legacy_bare_tombstone_fails_closed_while_a_purged_public_parent_keeps_its_t
     assert!(seen.is_none(), "a legacy bare tombstone opened its thread: {seen:?}");
     let listed = messages::channels(&w.c, &api_data::Principal::owner(B), SHARED).unwrap().unwrap();
     assert!(!listed["items"].as_array().unwrap().iter().any(|c| c["id"] == json!(thread)), "{listed}");
-    assert!(!chorus_server::visibility::op_visible_to(&w.c, B, &inside).unwrap());
-    assert!(!chorus_server::visibility::op_visible_to(&w.c, B, &thread_create).unwrap());
+    assert!(!chorus_server::access::read::op_visible_to(&w.c, B, &inside).unwrap());
+    assert!(!chorus_server::access::read::op_visible_to(&w.c, B, &thread_create).unwrap());
 }
 
 /// Finding 2: `message_accessible` returned `true` when the parent had no row, so another account
@@ -2221,7 +2221,7 @@ fn writes_into_a_thread_under_an_erased_aside_are_refused() {
     let err_author = ack_author.error.as_ref().expect("D-271 refuses the author under an erased aside too");
     assert_eq!(
         (err_author.code.as_str(), err_author.message.as_str()),
-        (chorus_server::perms::READ_ONLY, "The message this thread belongs to was deleted")
+        (chorus_server::access::state::READ_ONLY, "The message this thread belongs to was deleted")
     );
     // and a legacy bare tombstone refuses a write too
     exec(&w.c, "UPDATE op SET payload = '{\"purged\":true}' WHERE id = ?1", [&aside_op.id]);
@@ -2324,11 +2324,11 @@ fn real_purge_of_public_thread_parent_enforces_d271_for_all_accounts_and_hides_r
             "0192f8c2-0000-7000-8000-000000000867",
             json!({"channel_id": t_open, "authors": [JUNE], "text": "zqxclateb", "entities": []}),
         ),
-        (chorus_server::perms::READ_ONLY.into(), RO_MSG.into()),
+        (chorus_server::access::state::READ_ONLY.into(), RO_MSG.into()),
     );
     assert_eq!(
         reject(B, "message.edit", r_b, json!({"message_id": r_b, "text": "zqxcbedit", "entities": []})),
-        (chorus_server::perms::READ_ONLY.into(), RO_MSG.into()),
+        (chorus_server::access::state::READ_ONLY.into(), RO_MSG.into()),
     );
     assert_eq!(
         reject(
@@ -2337,7 +2337,7 @@ fn real_purge_of_public_thread_parent_enforces_d271_for_all_accounts_and_hides_r
             r_b,
             json!({"target_type": "message", "target_id": r_b, "emoji": "💜", "member_id": JUNE}),
         ),
-        (chorus_server::perms::READ_ONLY.into(), RO_MSG.into()),
+        (chorus_server::access::state::READ_ONLY.into(), RO_MSG.into()),
     );
     assert_eq!(
         reject(
@@ -2346,7 +2346,7 @@ fn real_purge_of_public_thread_parent_enforces_d271_for_all_accounts_and_hides_r
             "0192f8c2-0000-7000-8000-000000000868",
             json!({"channel_id": t_open, "authors": [KAI], "text": "zqxclatea", "entities": []}),
         ),
-        (chorus_server::perms::READ_ONLY.into(), RO_MSG.into()),
+        (chorus_server::access::state::READ_ONLY.into(), RO_MSG.into()),
     );
     assert_eq!(
         reject(

@@ -25,7 +25,7 @@ use chorus_server::{
     app, exports, follows, ingest, messages, oplog, project, purge, receipts, reconcile,
     search::{self, MessageQuery},
     search_view::CurrentView,
-    spaces, visibility,
+    spaces,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{
@@ -2475,7 +2475,7 @@ ref={ref_ans:#?}",
                 })?;
             }
             4 => {
-                // visibility::op_visible_to + scope_access vs reference receives() for sample ops
+                // chorus_server::access::read::op_visible_to + scope_access vs reference receives() for sample ops
                 db_op(&self.env, |c| -> Result<(), TestCaseError> {
                     for op in self.reflog.ops.iter().rev().take(6) {
                         let Ok(Some(srv_op)) = oplog::by_id(c, &op.id) else { continue };
@@ -2550,7 +2550,7 @@ ref={ref_ans:#?}",
                 db_op(&self.env, |c| -> Result<(), TestCaseError> {
                     let scopes = ingest::scopes_of(c, acct).unwrap();
                     let sc_shared = format!("space:{}", self.sp_shared);
-                    let _ = visibility::visible_digest_in(c, acct, &sc_shared, None).unwrap();
+                    let _ = chorus_server::access::read::visible_digest_in(c, acct, &sc_shared, None).unwrap();
                     for sc in scopes {
                         if let Some(sid) = sc.strip_prefix("space:")
                             && !can(&w, &subj, Action::Exist, &Object::Space(sid.into()), self.now).is_allowed()
@@ -2771,7 +2771,7 @@ fn server_receives(c: &rusqlite::Connection, w: &World, acct: &str, op: &Op) -> 
     if plant() == Plant::SyncErasedToAll && subject_id(op).is_some_and(|id| w.erased.contains_key(&id)) {
         return true;
     }
-    visibility::op_visible_to(c, acct, op).unwrap()
+    chorus_server::access::read::op_visible_to(c, acct, op).unwrap()
 }
 
 /// Message visibility that every reader in the chat may fetch (`mode: all` or unset).

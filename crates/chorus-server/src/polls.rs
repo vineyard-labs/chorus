@@ -67,8 +67,8 @@ fn readable(conn: &Connection, account: &str, id: &str, is_message: bool) -> any
                WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL
                  AND EXISTS (SELECT 1 FROM scope_access sa WHERE sa.account_id = ?2 AND sa.scope = 'space:'||c.space_id)
                  AND ((m.account_id = ?2 AND {}) OR {}))",
-            crate::visibility::live_channel_sql("m.channel_id"),
-            crate::visibility::visible_message_sql("?2")
+            crate::access::read::live_channel_sql("m.channel_id"),
+            crate::access::read::shared_message_sql("?2")
         )
     } else {
         format!(

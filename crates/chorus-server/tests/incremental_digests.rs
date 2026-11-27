@@ -10,7 +10,7 @@
 mod common;
 
 use chorus_core::{hlc::Hlc, id::new_id, op::Op, time::TimeSource};
-use chorus_server::{db, digests, oplog, project, visibility};
+use chorus_server::{db, digests, oplog, project};
 use proptest::prelude::*;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
@@ -254,7 +254,7 @@ fn check(conn: &Connection, windows: &[Option<i64>]) {
                     "no warm row to compare for account {a}, space {s}, window {w:?}"
                 );
                 let actual = digests::digest_in(conn, &id(a), &scope(s), *w).unwrap();
-                let full = visibility::visible_digest_in(conn, &id(a), &scope(s), *w).unwrap();
+                let full = chorus_server::access::read::visible_digest_in(conn, &id(a), &scope(s), *w).unwrap();
                 assert_eq!(actual, full, "account {a}, scope {s}, window {w:?}");
             }
         }
@@ -634,7 +634,7 @@ fn readonly_miss_does_not_fill_and_writer_fill_is_reused() {
     let db = db::Db::new(conn, 2).unwrap();
     {
         let reader = db.read(chorus_server::metrics::Class::RestRead);
-        let full = visibility::visible_digest(&reader, &id(2), &scope(10)).unwrap();
+        let full = chorus_server::access::read::visible_digest(&reader, &id(2), &scope(10)).unwrap();
         assert_eq!(digests::digest_in(&reader, &id(2), &scope(10), None).unwrap(), full);
         assert_eq!(digests::verify(&reader).unwrap(), 0);
     }
@@ -647,7 +647,7 @@ fn readonly_miss_does_not_fill_and_writer_fill_is_reused() {
     assert_eq!(digests::verify(&reader).unwrap(), 1);
     assert_eq!(
         digests::digest_in(&reader, &id(2), &scope(10), None).unwrap(),
-        visibility::visible_digest_in(&reader, &id(2), &scope(10), None).unwrap()
+        chorus_server::access::read::visible_digest_in(&reader, &id(2), &scope(10), None).unwrap()
     );
 }
 
@@ -798,8 +798,8 @@ fn space_role_definition_and_assignment_hide_earlier_messages() {
     digests::verify(&conn).unwrap();
     apply(&conn, 1, 10, "space.set_role", &id(10), json!({"account_id":id(2),"role":"custom"}), 31);
     after_change(&conn, None, 2);
-    let reader = visibility::visible_digest_in(&conn, &id(2), &scope(10), None).unwrap();
-    let owner = visibility::visible_digest_in(&conn, &id(1), &scope(10), None).unwrap();
+    let reader = chorus_server::access::read::visible_digest_in(&conn, &id(2), &scope(10), None).unwrap();
+    let owner = chorus_server::access::read::visible_digest_in(&conn, &id(1), &scope(10), None).unwrap();
     assert_ne!(reader, owner, "the stripped role really did change what account 2 can see");
 }
 
@@ -821,7 +821,10 @@ fn a_space_history_denial_hides_messages_from_before_a_rejoin() {
             .find(|o| o.entity_id.as_deref() == Some(id(57).as_str()))
             .unwrap()
     };
-    assert!(visibility::op_visible_to(&conn, &id(2), &message(&conn)).unwrap(), "history is on for members");
+    assert!(
+        chorus_server::access::read::op_visible_to(&conn, &id(2), &message(&conn)).unwrap(),
+        "history is on for members"
+    );
     // Denying `history` for *everyone* (a role-level space permission) hides the message for every
     // account whose current stretch began after it — not for the author, and not for account 3,
     // which never left. A rule that dropped only the op's author would leave account 2's row stale.
@@ -835,7 +838,7 @@ fn a_space_history_denial_hides_messages_from_before_a_rejoin() {
         23,
     );
     assert!(
-        !visibility::op_visible_to(&conn, &id(2), &message(&conn)).unwrap(),
+        !chorus_server::access::read::op_visible_to(&conn, &id(2), &message(&conn)).unwrap(),
         "the history rule really did hide the earlier message for account 2"
     );
     // Nothing is compared by counts here: the denial also *adds* an op. The dropped row is what
@@ -921,7 +924,7 @@ fn a_late_channel_create_reveals_messages_that_named_it() {
     apply(&conn, 1, 10, "channel.create", &id(40), json!({"space_id":id(10),"kind":"text","name":"late"}), 21);
     after_change(&conn, None, 6);
     assert_eq!(
-        visibility::visible_digest_in(&conn, &id(2), &scope(10), None).unwrap(),
+        chorus_server::access::read::visible_digest_in(&conn, &id(2), &scope(10), None).unwrap(),
         digests::digest_in(&conn, &id(2), &scope(10), None).unwrap(),
         "account 2 now sees the message and its own channel"
     );
@@ -1047,7 +1050,7 @@ fn a_message_edit_that_links_a_file_reveals_the_earlier_attach_op() {
             .unwrap();
         println!(
             "DBG BEFORE joined {joined:?} history {hist} message visible {}",
-            chorus_server::visibility::op_visible_to(&conn, &id(2), &msg).unwrap()
+            chorus_server::access::read::op_visible_to(&conn, &id(2), &msg).unwrap()
         );
     }
     // A plain edit: no file on the op itself (it is not a send), no reference to the edited id,
@@ -1077,7 +1080,7 @@ fn account_scopes_keep_their_rows_across_follows_and_buckets() {
     setup(&conn);
     let account = format!("account:{}", id(2));
     let mut digest = digests::digest_in(&conn, &id(2), &account, None).unwrap();
-    assert_eq!(digest, visibility::visible_digest_in(&conn, &id(2), &account, None).unwrap());
+    assert_eq!(digest, chorus_server::access::read::visible_digest_in(&conn, &id(2), &account, None).unwrap());
     let rows = digests::verify(&conn).unwrap();
     assert_eq!(rows, 1);
     // Nothing here may touch a space row: account-scope ops are outside the risky sets.
@@ -1087,7 +1090,7 @@ fn account_scopes_keep_their_rows_across_follows_and_buckets() {
     assert_eq!(digests::verify(&conn).unwrap(), rows + 20, "no row was dropped by either op");
     digest = digests::digest_in(&conn, &id(2), &account, None).unwrap();
     assert!(digest.count >= 2, "both appends landed in the account digest");
-    assert_eq!(digest, visibility::visible_digest_in(&conn, &id(2), &account, None).unwrap());
+    assert_eq!(digest, chorus_server::access::read::visible_digest_in(&conn, &id(2), &account, None).unwrap());
     // A window cutoff is only a space-scope idea; the account row stays the full one.
     assert_eq!(digests::digest_in(&conn, &id(2), &account, Some(5)).unwrap(), digest);
     assert_eq!(digests::verify(&conn).unwrap(), rows + 20);
@@ -1167,7 +1170,7 @@ fn an_older_role_definition_arriving_last_cannot_undo_a_newer_one() {
     apply(&conn, 1, 10, "space.set_role", &id(10), json!({"account_id": id(2), "role": "custom"}), 5);
     apply(&conn, 1, 10, "message.send", &id(50), json!({"channel_id": id(20), "text": "for the custom role"}), 6);
     let visible = |conn: &Connection| {
-        visibility::op_visible_to(
+        chorus_server::access::read::op_visible_to(
             conn,
             &id(2),
             &oplog::scope_after(conn, &scope(10), 0, 100)

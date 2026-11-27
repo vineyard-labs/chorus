@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chorus_core::perms::{self as core_perms, Level, Levels, Place};
 use chorus_core::sync::Digest;
-use chorus_server::{api_data::Principal, db, messages, oplog, search, visibility};
+use chorus_server::{api_data::Principal, db, messages, oplog, search};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
@@ -272,7 +272,7 @@ fn nothing_reaches_an_account_the_rule_denies() {
             let mut per_op = Digest::default();
             for (o, (id, author, channel, about)) in log.iter().zip(&ops) {
                 assert_eq!(&o.id, id);
-                let visible = visibility::op_visible_to(&c, a, o).unwrap();
+                let visible = chorus_server::access::read::op_visible_to(&c, a, o).unwrap();
                 if visible {
                     per_op.add(&o.id);
                 }
@@ -309,7 +309,7 @@ fn nothing_reaches_an_account_the_rule_denies() {
                 }
             }
             assert_eq!(
-                visibility::visible_digest(&c, a, "space:s").unwrap(),
+                chorus_server::access::read::visible_digest(&c, a, "space:s").unwrap(),
                 per_op,
                 "seed {seed}: batched digest for {a}"
             );

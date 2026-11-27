@@ -170,32 +170,12 @@ const RULES: &[Rule] = &[
                 reason: "the bounded chain CTE applies the item rule at every ancestor (G3, ACCESS.md §2.8)",
             },
             AllowEntry {
-                file: "crates/chorus-server/src/visibility.rs",
-                reason: "Slice 1a `PUBLIC_MESSAGE_SQL`, `visible_message_sql`, and `history_sql` until Slice 1b `access/item.rs`",
+                file: "crates/chorus-server/src/access/read.rs",
+                reason: "the read compositions over the item rule (`shared_message_sql`, `message_sql`, the receive rule)",
             },
             AllowEntry {
                 file: "crates/chorus-server/src/search_view.rs",
                 reason: "Slice 1a search message audience & history SQL until Slice 1b/Row 4 `access/`",
-            },
-            AllowEntry {
-                file: "crates/chorus-server/src/messages.rs",
-                reason: "Slice 1a message REST read path using `visibility` helpers until Slice 1b `access/`",
-            },
-            AllowEntry {
-                file: "crates/chorus-server/src/activity.rs",
-                reason: "Slice 1a notification fan-out & delivery recheck using `visible_message_sql` until Slice 1b `access/`",
-            },
-            AllowEntry {
-                file: "crates/chorus-server/src/polls.rs",
-                reason: "Slice 1a poll target read check using `visible_message_sql` until Slice 1b `access/`",
-            },
-            AllowEntry {
-                file: "crates/chorus-server/src/receipts.rs",
-                reason: "Slice 1a read receipt message filter using `visible_message_sql` until Slice 1b `access/`",
-            },
-            AllowEntry {
-                file: "crates/chorus-server/src/spaces.rs",
-                reason: "Slice 1a author cards / avatar visibility using `visible_message_sql` until Slice 1b `access/`",
             },
             AllowEntry {
                 file: "crates/chorus-server/src/posts.rs",
@@ -238,7 +218,11 @@ const RULES: &[Rule] = &[
             },
             AllowEntry {
                 file: "crates/chorus-server/src/visibility.rs",
-                reason: "`related_write_allowed` & `visible_with` payload field extraction until Slice 1b",
+                reason: "`related_write_allowed` payload field extraction until slice 1b stage C (`access::write`)",
+            },
+            AllowEntry {
+                file: "crates/chorus-server/src/access/subject.rs",
+                reason: "`subject::thread_parent`: the one read of a `channel.*` op's `parent_message_id` key (K1)",
             },
             AllowEntry { file: "crates/chorus-core/src/op.rs", reason: "core op schema field & thread validation" },
             AllowEntry {
@@ -392,8 +376,8 @@ const RULES: &[Rule] = &[
                 reason: "space/author/avatar read scope check until Slice 1b `access/`",
             },
             AllowEntry {
-                file: "crates/chorus-server/src/visibility.rs",
-                reason: "`channel_visible` SQL scope check until Slice 1b `access/`",
+                file: "crates/chorus-server/src/access/read.rs",
+                reason: "the read rule's reach (`channel_visible`, `message_sql`, `readable_channel_space`)",
             },
         ],
     },
@@ -427,11 +411,11 @@ const RULES: &[Rule] = &[
             },
             AllowEntry {
                 file: "crates/chorus-server/src/perms.rs",
-                reason: "`message_target` wrapper over `op::message_subject` until Slice 1b `access/`",
+                reason: "`write_decision` calling `restore::allowed` until slice 1b stage C (`access::write`)",
             },
             AllowEntry {
-                file: "crates/chorus-server/src/visibility.rs",
-                reason: "`related_write_allowed` & `visible_with` calling `op::message_subject` until Slice 1b `access/`",
+                file: "crates/chorus-server/src/access/subject.rs",
+                reason: "`subject::of`, the server's one caller of `op::message_subject` (ACCESS.md §4.1, K1)",
             },
         ],
     },

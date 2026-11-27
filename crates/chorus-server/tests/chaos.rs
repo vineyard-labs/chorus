@@ -15,7 +15,7 @@
 //! re-send after the restore is missing. And no
 //! device ever received an op its account wasn't allowed to see when it was sent: every `ops`
 //! frame is recorded with its arrival time, then the server's op log is replayed through the
-//! server's own projection and the rule (`ingest::can_access` + `visibility::op_visible_to`) is
+//! server's own projection and the rule (`ingest::can_access` + `chorus_server::access::read::op_visible_to`) is
 //! asked at each state the frame may have been sent from (see [`leaks`]).
 //!
 //! b-phone is a windowed browser tab (D-075): it keeps only the message-family ops received in
@@ -37,7 +37,7 @@ use chorus_core::op::Op;
 use chorus_core::projector::Projector;
 use chorus_core::sync::{ClientEngine, ClientStore, ClockReading, Frame, MemStore, outside_window};
 use chorus_core::time::TimeSource;
-use chorus_server::{db, ingest, oplog, project, visibility};
+use chorus_server::{db, ingest, oplog, project};
 use common::{Rng, ServerProc, pubkey, toml_path};
 use futures_util::{SinkExt, StreamExt};
 use rusqlite::{Connection, OpenFlags};
@@ -1261,7 +1261,7 @@ fn leaks(log: &Path, deliveries: &[&Delivery], account_of: &dyn Fn(usize) -> Str
                 let visible = access
                     && oplog::by_id(&tx, op_id)
                         .unwrap()
-                        .is_some_and(|op| visibility::op_visible_to(&tx, &account, &op).unwrap());
+                        .is_some_and(|op| chorus_server::access::read::op_visible_to(&tx, &account, &op).unwrap());
                 !visible
             });
             if unseen.is_empty() {
@@ -1332,7 +1332,9 @@ fn converged(w: &World) -> Vec<String> {
                 let Some(last) = page.last().and_then(|o| o.seq) else { break };
                 after = last;
                 for o in page {
-                    if visibility::op_visible_to(&conn, account, &o).unwrap() && !outside_window(&o, window) {
+                    if chorus_server::access::read::op_visible_to(&conn, account, &o).unwrap()
+                        && !outside_window(&o, window)
+                    {
                         want.insert(o.id.clone(), o);
                     }
                 }
@@ -1358,7 +1360,7 @@ fn converged(w: &World) -> Vec<String> {
                     problems.push(format!("{name}: holds {} {id} in {scope}, which it may not see", o.kind));
                 }
             }
-            let digest = visibility::visible_digest_in(&conn, account, scope, window).unwrap();
+            let digest = chorus_server::access::read::visible_digest_in(&conn, account, scope, window).unwrap();
             if dev.store.digest(scope) != digest {
                 problems.push(format!("{name}: digest of {scope} differs from the server's"));
             }

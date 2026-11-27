@@ -1493,7 +1493,7 @@ pub(crate) fn fan_out(
     }
     let mut deliver: BTreeMap<i64, Op> = fresh.iter().filter_map(|o| o.seq.map(|seq| (seq, o.clone()))).collect();
     for o in fresh {
-        for earlier in crate::visibility::backfill_for_public_send(conn, o)? {
+        for earlier in crate::access::read::backfill_for_public_send(conn, o)? {
             if let Some(seq) = earlier.seq {
                 deliver.entry(seq).or_insert(earlier);
             }
@@ -1568,7 +1568,7 @@ pub(crate) fn fan_out(
             let visible = match seen.get(&key) {
                 Some(visible) => *visible,
                 None => {
-                    let visible = crate::visibility::op_visible_to(conn, &p.account, o)?;
+                    let visible = crate::access::read::op_visible_to(conn, &p.account, o)?;
                     seen.insert(key, visible);
                     visible
                 }
@@ -1663,7 +1663,7 @@ fn fan_out_reference(
     emit_live_events(s, conn, fresh);
     let mut deliver: BTreeMap<i64, Op> = fresh.iter().filter_map(|o| o.seq.map(|seq| (seq, o.clone()))).collect();
     for o in fresh {
-        for earlier in crate::visibility::backfill_for_public_send(conn, o)? {
+        for earlier in crate::access::read::backfill_for_public_send(conn, o)? {
             if let Some(seq) = earlier.seq {
                 deliver.entry(seq).or_insert(earlier);
             }
@@ -1697,7 +1697,7 @@ fn fan_out_reference(
                 && !p.paused.contains(&o.scope)
                 && !chorus_core::sync::outside_window(o, p.window)
         }) {
-            if crate::visibility::op_visible_to(conn, &p.account, o)? {
+            if crate::access::read::op_visible_to(conn, &p.account, o)? {
                 by_scope.entry(o.scope.as_str()).or_default().push(o.clone());
             }
         }

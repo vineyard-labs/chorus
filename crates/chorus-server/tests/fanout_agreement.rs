@@ -7,7 +7,7 @@
 //! (D-133), `view` denied on the root, guests (an account outside the space with `view` on the
 //! root), and a kept chat (D-098) with a thread under it — every message op's fan-out
 //! recipient set (`activity::recipients`) must equal the set of accounts sync would send it to
-//! (`visibility::op_visible_to` over the scope's accounts), the notifications queued must stay
+//! (`chorus_server::access::read::op_visible_to` over the scope's accounts), the notifications queued must stay
 //! inside that set, and each account's batched digest (the SQL page path), whole and windowed,
 //! must equal the digest of the ops `op_visible_to` lets it receive.
 
@@ -20,7 +20,7 @@ use chorus_core::identity::access;
 use chorus_core::op::Op;
 use chorus_core::sync::Digest;
 use chorus_core::time::{ClockSample, TimeSource};
-use chorus_server::{activity, ingest, oplog, visibility};
+use chorus_server::{activity, ingest, oplog};
 use common::identity::World;
 use serde_json::{Value, json};
 
@@ -135,7 +135,7 @@ fn sync_set(w: &World, o: &Op) -> BTreeSet<String> {
     let all: Vec<String> = st.query_map([&o.scope], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
     all.into_iter()
         .filter(|a| o.account_id.as_deref() != Some(a.as_str()))
-        .filter(|a| visibility::op_visible_to(&w.c, a, o).unwrap())
+        .filter(|a| chorus_server::access::read::op_visible_to(&w.c, a, o).unwrap())
         .collect()
 }
 
@@ -388,7 +388,7 @@ fn fanout_recipients_equal_sync_recipients_over_generated_worlds() {
             for a in &b.accounts {
                 let mut expected = Digest::default();
                 let mut windowed = Digest::default();
-                for o in all.iter().filter(|o| visibility::op_visible_to(&b.w.c, a, o).unwrap()) {
+                for o in all.iter().filter(|o| chorus_server::access::read::op_visible_to(&b.w.c, a, o).unwrap()) {
                     expected.add(&o.id);
                     if !chorus_core::sync::outside_window(o, window) {
                         windowed.add(&o.id);
@@ -400,12 +400,12 @@ fn fanout_recipients_equal_sync_recipients_over_generated_worlds() {
                 ) > 0;
                 if has_scope {
                     assert_eq!(
-                        visibility::visible_digest(&b.w.c, a, scope).unwrap(),
+                        chorus_server::access::read::visible_digest(&b.w.c, a, scope).unwrap(),
                         expected,
                         "seed {seed}: digest of {a} in {scope} disagrees with op_visible_to"
                     );
                     assert_eq!(
-                        visibility::visible_digest_in(&b.w.c, a, scope, window).unwrap(),
+                        chorus_server::access::read::visible_digest_in(&b.w.c, a, scope, window).unwrap(),
                         windowed,
                         "seed {seed}: digest of {a} in {scope} windowed at {window:?} disagrees with op_visible_to"
                     );

@@ -1269,7 +1269,7 @@ impl Rig {
                     let digests: BTreeMap<String, Digest> = scopes
                         .into_iter()
                         .map(|s| {
-                            let d = chorus_server::visibility::visible_digest_in(&conn, &a.id, &s, None).unwrap();
+                            let d = chorus_server::access::read::visible_digest_in(&conn, &a.id, &s, None).unwrap();
                             (s, d)
                         })
                         .collect();

@@ -15,7 +15,7 @@
 //! - **Guests.** An account override that allows `view` works for an account that isn't in the
 //!   space at all: that is how one internal channel is shared with a partner. The server grants
 //!   such a guest the space's scope ([`refresh_guest`]) and the sync rule
-//!   (`visibility::op_visible_to`) lets through only the channels it may view, plus the space's
+//!   (`crate::access::read::op_visible_to`) lets through only the channels it may view, plus the space's
 //!   name. Guests have no role, so only account overrides apply to them.
 //! - An unknown channel grants nothing (ops that name it wait until it arrives).
 //! - **Special channels** (D-132: Handover, Notes to ourselves) are the space owner's alone,
@@ -29,7 +29,9 @@ pub use chorus_core::identity::access::Kept;
 use chorus_core::identity::access::Speakers;
 use chorus_core::op::Op;
 
+use crate::access::chain::message_channel;
 use crate::access::rights::{can, can_space, is_member, role, root_sql};
+use crate::access::state::{PARENT_ERASED, READ_ONLY, chat_target};
 
 /// Every permission (D-133: the core list, `chorus_core::perms::PERMISSIONS`).
 pub use chorus_core::perms::PERMISSIONS as PERMS;
@@ -66,19 +68,6 @@ pub fn slow_mode(conn: &Connection, author: &str, o: &Op, now: i64) -> anyhow::R
     Ok((wait > 0).then(|| {
         (format!("slow mode: one message every {seconds} s here; sending in {} s", (wait + 999) / 1000), wait)
     }))
-}
-
-/// The one answer to "which channel is this message in, and who sent it" for permission checks
-/// (D-443, round 4 finding 4): the projected row or the purged tombstone that keeps both fields
-/// (D-463). An unknown id is `None` (an early reference).
-fn message_channel(conn: &Connection, message: &str) -> rusqlite::Result<Option<(String, Option<String>)>> {
-    let sql = format!(
-        "SELECT coalesce({}, ''), {} WHERE {}",
-        crate::access::chain::message_channel_sql("?1"),
-        crate::access::chain::message_account_sql("?1"),
-        crate::access::chain::message_known_sql("?1"),
-    );
-    conn.prepare_cached(&sql)?.query_row([message], |r| Ok((r.get::<_, String>(0)?, r.get(1)?))).optional()
 }
 
 /// The refusal text for a write naming an erased target (`ACCESS.md` §2.3), given
@@ -129,9 +118,9 @@ pub fn target_hold(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<Op
     let Some(space_owner) = space_owner else { return Ok(None) };
     let (target, fetch) = match o.kind.as_str() {
         "message.edit" | "message.delete" | "message.restore" | "message.pin" | "message.unpin"
-        | "message.poll_close" | "handover.ack" | "checklist.set" => (message_target(o), false),
+        | "message.poll_close" | "handover.ack" | "checklist.set" => (crate::access::subject::of(o), false),
         "reaction.add" | "reaction.remove" if str_of(&o.payload, "target_type") != Some("post") => {
-            (message_target(o), false)
+            (crate::access::subject::of(o), false)
         }
         "channel.create" => (str_of(&o.payload, "parent_message_id"), true),
         _ => return Ok(None),
@@ -186,13 +175,6 @@ fn channel_lacks_view(conn: &Connection, author: &str, space: &str, channel: &st
 
 fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
-}
-
-/// The message a message/reaction/read op acts on: `chorus_core::op::message_subject` (D3 r7
-/// Group A), shared across validation, permissions, foreign-space, related-write, and sync
-/// visibility so every site follows the projector's rule.
-fn message_target(o: &Op) -> Option<&str> {
-    chorus_core::op::message_subject(o)
 }
 
 /// Refusal or retryable hold returned by [`write_decision`].
@@ -263,7 +245,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
         // every `message.*` op is judged against its message's channel before anything about the
         // message itself (D3 r7 Group E; round 6 finding 2): a hidden channel never reveals whether
         // the message exists, was purged, or is another account's private aside.
-        None if o.kind.starts_with("message.") => message_target(o)
+        None if o.kind.starts_with("message.") => crate::access::subject::of(o)
             .map(|m| message_channel(conn, m))
             .transpose()?
             .flatten()
@@ -289,7 +271,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     if (o.kind.starts_with("message.")
         || o.kind.starts_with("reaction.")
         || matches!(o.kind.as_str(), "handover.ack" | "checklist.set"))
-        && let Some(id) = message_target(o)
+        && let Some(id) = crate::access::subject::of(o)
         && !id.is_empty()
         && let Some(told) = crate::visibility::erased_target_told(conn, author, id)?
     {
@@ -299,7 +281,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     // is always refused (D3 r8 / Opus 4 & Hydrogen 1), checked AFTER channel `view` (Opus 5):
     // exact op-id retries are already answered idempotently at `ingest.rs`.
     if matches!(o.kind.as_str(), "message.send" | "message.forward")
-        && let Some(id) = message_target(o)
+        && let Some(id) = crate::access::subject::of(o)
         && let Some((stored_channel, stored_owner)) = message_channel(conn, id)?
     {
         if stored_owner.as_deref().is_some_and(|sender| sender != author) {
@@ -318,7 +300,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     // cannot have ownership, read-only, or speaker policy checked yet, so members/owners get a
     // retryable `unknown_parent` hold (D3 r7 Group C).
     if o.kind == "message.edit"
-        && let Some(id) = message_target(o)
+        && let Some(id) = crate::access::subject::of(o)
     {
         match message_channel(conn, id)? {
             Some((_, Some(sender))) if sender != author => {
@@ -351,7 +333,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
         // account's erased message answer exactly alike (review r2 finding 8); only the erased
         // message's own author is told it was erased.
         const NEVER_SEEN: &str = "you don't have the view permission in this channel";
-        if let Some(id) = message_target(o) {
+        if let Some(id) = crate::access::subject::of(o) {
             let Some((msg_ch, _)) = message_channel(conn, id)? else {
                 return Ok(Some(WriteDenial::forbidden(NEVER_SEEN)));
             };
@@ -376,7 +358,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     }
     // G5 before G6: poll_close author & channel checks precede `read_only` on deleted chats.
     if o.kind == "message.poll_close"
-        && let Some(id) = message_target(o)
+        && let Some(id) = crate::access::subject::of(o)
         && let Some((stored_ch, stored_owner)) = message_channel(conn, id)?
     {
         if stored_owner.as_deref() != Some(author) {
@@ -417,7 +399,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     // D-271 / D-273: an archived or deleted chat, a deleted space or an erased (purged) thread
     // parent is read-only for everyone who can see the chat, with its own code (`chat_read_only`)
     // and reason. A soft-deleted (restorable) parent leaves the thread open.
-    if let Some(why) = read_only(conn, o)? {
+    if let Some(why) = crate::access::state::of(conn, o)? {
         return Ok(Some(WriteDenial::read_only(why)));
     }
     // private chats (D-098) are a DM's only (D-155), but an exclusion is hard in any chat outside
@@ -552,14 +534,15 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
             refused
         }
         "message.pin" | "message.unpin" => {
-            let channel = message_target(o).map(|m| message_channel(conn, m)).transpose()?.flatten().map(|(c, _)| c);
+            let channel =
+                crate::access::subject::of(o).map(|m| message_channel(conn, m)).transpose()?.flatten().map(|(c, _)| c);
             if channel.is_none() {
                 return Ok(Some(unarrived()));
             }
             need(channel.as_deref(), "pin")?
         }
         _ if k.starts_with("message.") => {
-            let id = message_target(o).unwrap_or_default();
+            let id = crate::access::subject::of(o).unwrap_or_default();
             match message_channel(conn, id)? {
                 Some((channel, owner)) if owner.as_deref() == Some(author) => need(Some(&channel), "view")?,
                 Some((channel, _)) => need(Some(&channel), "manage")?,
@@ -567,7 +550,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
             }
         }
         _ if k.starts_with("reaction.") => {
-            let Some(id) = message_target(o) else {
+            let Some(id) = crate::access::subject::of(o) else {
                 return Ok(Some(WriteDenial::forbidden("no such message")));
             };
             match message_channel(conn, id)? {
@@ -840,7 +823,7 @@ fn attribution(conn: &Connection, o: &Op) -> anyhow::Result<Vec<Vec<String>>> {
     let p = &o.payload;
     Ok(match o.kind.as_str() {
         "message.send" | "message.forward" | "message.edit" => {
-            let id = message_target(o).unwrap_or_default();
+            let id = crate::access::subject::of(o).unwrap_or_default();
             let existing = if id.is_empty() { Vec::new() } else { crate::oplog::for_entity(conn, id)? };
             chorus_core::model::fold_message(existing.iter(), o, id).attribution
         }
@@ -882,7 +865,8 @@ pub(crate) fn pre_related_channel_denial(conn: &Connection, author: &str, o: &Op
         {
             return Ok(Some("you don't have the view permission in this channel".into()));
         }
-        if let Some((msg_ch, _)) = message_target(o).map(|m| message_channel(conn, m)).transpose()?.flatten()
+        if let Some((msg_ch, _)) =
+            crate::access::subject::of(o).map(|m| message_channel(conn, m)).transpose()?.flatten()
             && crate::access::chain::channel_space(conn, &msg_ch)?.as_deref() == Some(space)
             && channel_lacks_view(conn, author, space, &msg_ch)?
         {
@@ -899,7 +883,7 @@ pub(crate) fn pre_related_channel_denial(conn: &Connection, author: &str, o: &Op
         || o.kind.starts_with("handover.")
         || o.kind.starts_with("checklist.")
     {
-        message_target(o).map(|m| message_channel(conn, m)).transpose()?.flatten().map(|(c, _)| c)
+        crate::access::subject::of(o).map(|m| message_channel(conn, m)).transpose()?.flatten().map(|(c, _)| c)
     } else {
         None
     };
@@ -916,114 +900,6 @@ pub(crate) fn pre_related_channel_denial(conn: &Connection, author: &str, o: &Op
         return Ok(Some("you don't have the send permission in this channel".into()));
     }
     Ok(None)
-}
-
-/// The chat a speaking write (`message.send`/`forward`/`edit`, `reaction.*`) goes into: for a
-/// send/forward targeting an already-projected message, the stored message's channel (D3 r7 Group
-/// C / Astra 6: omitting `channel_id` on a repeat send cannot detach it from its chat); otherwise
-/// the send's `payload.channel_id`, or the channel of the message an edit or reaction changes.
-/// `None` for other ops and unprojected edit/reaction targets.
-fn chat_target(conn: &Connection, o: &Op) -> rusqlite::Result<Option<String>> {
-    let p = &o.payload;
-    let target = |id: Option<&str>| -> rusqlite::Result<Option<String>> {
-        Ok(match id {
-            Some(m) => message_channel(conn, m)?.map(|(c, _)| c),
-            None => None,
-        })
-    };
-    match o.kind.as_str() {
-        "message.send" | "message.forward" => {
-            if let Some(existing) = target(message_target(o))? {
-                return Ok(Some(existing));
-            }
-            Ok(str_of(p, "channel_id").map(str::to_string))
-        }
-        "message.edit" | "reaction.add" | "reaction.remove" => target(message_target(o)),
-        _ => Ok(None),
-    }
-}
-
-/// Target channel and archive-sensitivity for `read_only` (G6 State): speaking writes
-/// (`check_archived = true`) are refused in both archived and deleted chats; non-speaking chat
-/// actions (`delete`, `restore`, `pin`, `unpin`, `poll_close`, thread `channel.create`) are
-/// refused in deleted chats, deleted spaces, and erased-parent threads (`check_archived = false`),
-/// staying allowed in archived chats (`ACCESS.md` §2.10).
-fn state_target(conn: &Connection, o: &Op) -> rusqlite::Result<Option<(String, bool)>> {
-    let message_ch = |id: Option<&str>| -> rusqlite::Result<Option<String>> {
-        Ok(match id {
-            Some(m) => message_channel(conn, m)?.map(|(c, _)| c),
-            None => None,
-        })
-    };
-    match o.kind.as_str() {
-        "message.send" | "message.forward" | "message.edit" | "reaction.add" | "reaction.remove" => {
-            Ok(chat_target(conn, o)?.map(|ch| (ch, true)))
-        }
-        "message.delete" | "message.restore" | "message.pin" | "message.unpin" | "message.poll_close" => {
-            Ok(message_ch(message_target(o))?.map(|ch| (ch, false)))
-        }
-        "channel.create" => Ok(message_ch(str_of(&o.payload, "parent_message_id"))?.map(|ch| (ch, false))),
-        _ => Ok(None),
-    }
-}
-
-/// D-271's refusal code: the chat is read-only for everyone. The op lands in Sync issues with the
-/// reason, so a message written offline before the change is never silently lost.
-pub const READ_ONLY: &str = "chat_read_only";
-const ARCHIVED: &str = "This channel was archived";
-const DELETED: &str = "This channel was deleted";
-const SPACE_DELETED: &str = "This space was deleted";
-const PARENT_ERASED: &str = "The message this thread belongs to was deleted";
-const GONE: &str = "This thread's chat can't be found";
-
-/// D-271 (owner, 2026-11-22) + ACCESS.md §2.10: why a write is refused because its chat is
-/// read-only, for every account, in a DM or shared space (an internal space is the account's own
-/// and keeps its rules). Deleted spaces, deleted channels, and erased-parent threads close all
-/// chat writes (`state_target`); archived channels close only speaking writes. A chain that leaves
-/// the space or loops is closed too, with its own text. An unprojected target is an early reference
-/// and is left alone, as is a target in another space (`foreign_space` refuses that). Each hop is
-/// a primary-key lookup.
-pub fn read_only(conn: &Connection, o: &Op) -> anyhow::Result<Option<String>> {
-    let Some(space) = o.scope.strip_prefix("space:") else { return Ok(None) };
-    let row: Option<(Option<String>, bool)> = conn
-        .prepare_cached("SELECT kind, deleted_at IS NOT NULL FROM space WHERE id = ?1")?
-        .query_row([space], |r| Ok((r.get(0)?, r.get(1)?)))
-        .optional()?;
-    let Some((kind, space_deleted)) = row else { return Ok(None) };
-    if matches!(kind.as_deref(), None | Some("internal")) {
-        return Ok(None);
-    }
-    let Some((channel, check_archived)) = state_target(conn, o)? else { return Ok(None) };
-    let outcome = crate::access::chain::walk(conn, &channel)?;
-    if matches!(outcome, crate::access::chain::WalkOutcome::MissingChannel) {
-        return Ok(None);
-    }
-    if let Some(first) = outcome.hops().first()
-        && let Some(home) = first.channel.space_id.as_deref()
-        && home != space
-    {
-        return Ok(None);
-    }
-    if space_deleted {
-        return Ok(Some(SPACE_DELETED.into()));
-    }
-    for step in outcome.hops() {
-        if step.channel.deleted {
-            return Ok(Some(DELETED.into()));
-        }
-        if check_archived && step.channel.archived {
-            return Ok(Some(ARCHIVED.into()));
-        }
-    }
-    // D-271/D-463: a purged parent keeps its thread's structure for reading, never for writing.
-    if outcome.has_purged_parent() {
-        return Ok(Some(PARENT_ERASED.into()));
-    }
-    match outcome {
-        crate::access::chain::WalkOutcome::Root { space_id, .. } if space_id == space => Ok(None),
-        crate::access::chain::WalkOutcome::MissingParentMessage { .. } => Ok(Some(PARENT_ERASED.into())),
-        _ => Ok(Some(GONE.into())),
-    }
 }
 
 /// The refusal text. In a DM it is D-098's (§5.7 reuses it for an exclusion there): the chat is
@@ -1090,7 +966,7 @@ fn foreign_space(conn: &Connection, o: &Op, space: &str) -> anyhow::Result<Optio
         {
             return Ok(Some("channel"));
         }
-        ("channel", message_target(o).map(message_space).transpose()?.flatten())
+        ("channel", crate::access::subject::of(o).map(message_space).transpose()?.flatten())
     } else if matches!(k, "message.send" | "message.forward") {
         ("channel", str_of(p, "channel_id").map(channel_space).transpose()?.flatten())
     } else if k.starts_with("message.")
@@ -1102,7 +978,7 @@ fn foreign_space(conn: &Connection, o: &Op, space: &str) -> anyhow::Result<Optio
         if k.starts_with("reaction.") && str_of(p, "target_type") == Some("post") {
             return Ok(None);
         }
-        ("message", message_target(o).map(message_space).transpose()?.flatten())
+        ("message", crate::access::subject::of(o).map(message_space).transpose()?.flatten())
     } else {
         return Ok(None);
     };

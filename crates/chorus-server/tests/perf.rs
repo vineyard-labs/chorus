@@ -297,7 +297,7 @@ fn remove_db(path: &std::path::Path) {
 #[test]
 #[ignore]
 fn history_rule_budget() {
-    use chorus_server::{api_data::Principal, messages, visibility};
+    use chorus_server::{api_data::Principal, messages};
     let total: i64 = std::env::var("CHORUS_PERF_MSGS").ok().and_then(|s| s.parse().ok()).unwrap_or(100_000);
     let mut c = db::open_memory().unwrap();
     db::migrate(&mut c).unwrap();
@@ -335,7 +335,7 @@ fn history_rule_budget() {
         )
         .unwrap();
         let t = Instant::now();
-        let d = visibility::visible_digest(&c, "b", "space:s").unwrap();
+        let d = chorus_server::access::read::visible_digest(&c, "b", "space:s").unwrap();
         let digest = t.elapsed().as_secs_f64();
         let t = Instant::now();
         let page = messages::Page { before: Some(total / 2), ..Default::default() };
@@ -530,7 +530,7 @@ const INGEST_MS_PER_OP: f64 = 1000.0 / 2000.0;
 #[test]
 #[ignore]
 fn deep_thread_chain_32_budgets() {
-    use chorus_server::{api_data::Principal, digests, messages, visibility};
+    use chorus_server::{api_data::Principal, digests, messages};
 
     let msgs_at_depth: i64 = std::env::var("CHORUS_PERF_DEEP_MSGS").ok().and_then(|s| s.parse().ok()).unwrap_or(5_000);
     let (c, leaf, sample_ops) = chain_world(32, msgs_at_depth);
@@ -540,7 +540,7 @@ fn deep_thread_chain_32_budgets() {
     let t = Instant::now();
     let mut vis_ok = 0usize;
     for o in &sample_ops {
-        if visibility::op_visible_to(&c, "a1", o).unwrap() {
+        if chorus_server::access::read::op_visible_to(&c, "a1", o).unwrap() {
             vis_ok += 1;
         }
     }

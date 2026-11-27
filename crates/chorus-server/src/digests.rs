@@ -12,7 +12,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use chorus_core::{op::Op, sync::Digest};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::{metrics, oplog, visibility};
+use crate::{metrics, oplog};
 
 #[allow(dead_code)] // no caller since cache reads dropped at_seq; kept for the other readers
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(Digest, i64)> {
@@ -90,13 +90,13 @@ pub fn digest_in(conn: &Connection, account: &str, scope: &str, window: Option<i
     let readonly: bool =
         conn.is_readonly("main")? || conn.pragma_query_value(None, "query_only", |r| r.get::<_, bool>(0))?;
     if readonly {
-        return visibility::visible_digest_in(conn, account, scope, window);
+        return crate::access::read::visible_digest_in(conn, account, scope, window);
     }
     // The first fill may be at hello, outside a batch. Protect its whole refold and insertion
     // with a snapshot, including when the caller already owns an ingest transaction.
     conn.execute_batch("SAVEPOINT fill_scope_digest")?;
     let result = (|| {
-        let digest = visibility::visible_digest_in(conn, account, scope, window)?;
+        let digest = crate::access::read::visible_digest_in(conn, account, scope, window)?;
         store(conn, account, scope, cutoff, &digest, oplog::max_seq(conn, scope)?)?;
         if cutoff != FULL {
             touch(conn, account, scope, cutoff)?;
@@ -125,7 +125,7 @@ pub fn digest_at(conn: &Connection, account: &str, scope: &str, window: Option<i
         }
         None => {
             metrics::get().digests_recomputed.fetch_add(1, Relaxed);
-            Ok((seq, visibility::visible_digest_in(conn, account, scope, window)?))
+            Ok((seq, crate::access::read::visible_digest_in(conn, account, scope, window)?))
         }
     }
 }
@@ -529,7 +529,7 @@ pub(crate) fn after_project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
             continue;
         }
         if !chorus_core::sync::outside_window(o, (window != FULL).then_some(window))
-            && visibility::op_visible_to(conn, &account, o)?
+            && crate::access::read::op_visible_to(conn, &account, o)?
         {
             digest.add(&o.id);
         }
@@ -555,7 +555,7 @@ pub fn verify(conn: &Connection) -> anyhow::Result<usize> {
         .collect::<Result<Vec<_>, _>>()?;
     for (scope, account, actual, at, window) in &rows {
         anyhow::ensure!(*at == oplog::max_seq(conn, scope)?, "stale digest row for {scope}/{account}");
-        let full = visibility::visible_digest_in(conn, account, scope, (*window != FULL).then_some(*window))?;
+        let full = crate::access::read::visible_digest_in(conn, account, scope, (*window != FULL).then_some(*window))?;
         anyhow::ensure!(*actual == full, "cached digest differs for {scope}/{account}: {actual:?} != {full:?}");
     }
     Ok(rows.len())

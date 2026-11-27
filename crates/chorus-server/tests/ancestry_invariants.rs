@@ -23,9 +23,7 @@ use chorus_core::hlc::Hlc;
 use chorus_core::op::Op;
 use chorus_core::time::{ClockSample, TimeSource};
 use chorus_server::api_data::Principal;
-use chorus_server::{
-    app, digests, identity_load, ingest, messages, perms, polls, receipts, search_view, spaces, visibility,
-};
+use chorus_server::{app, digests, identity_load, ingest, messages, perms, polls, receipts, search_view, spaces};
 use common::identity::World;
 use common::source_scan::{block_end, collect_rs_files, is_ident, keyword_at, lex, skip_ws, test_module_ranges};
 use serde_json::{Value, json};
@@ -82,7 +80,7 @@ const PARENT_TOKENS: [&str; 4] = ["parent_message_id", "parent_channel", "parent
 
 /// The public functions and statements of `access/chain.rs` that read ONE hop of a thread chain (a
 /// parent link, or what sits one hop up). Calling one in a loop elsewhere walks the chain again.
-const ONE_HOP_READERS: [&str; 7] = [
+const ONE_HOP_READERS: [&str; 8] = [
     "thread_parent_meta",
     "thread_parent_id",
     "channel_structure",
@@ -90,6 +88,7 @@ const ONE_HOP_READERS: [&str; 7] = [
     "account_chats_in_space",
     "message_meta_sql",
     "message_channel_sql",
+    "message_channel",
 ];
 
 /// The rest of `access/chain.rs`'s public items: whole-chain answers (a walk, or a bounded SQL walk)
@@ -776,15 +775,15 @@ fn per_site_ancestry_matrix() {
             "{case}: chorus_server::access::rights::can(view)"
         );
 
-        // 2. sync visibility (`visibility::op_visible_to`)
+        // 2. sync visibility (`chorus_server::access::read::op_visible_to`)
         assert_eq!(
-            visibility::op_visible_to(&w.c, &bob, &leaf_op).unwrap(),
+            chorus_server::access::read::op_visible_to(&w.c, &bob, &leaf_op).unwrap(),
             expect_bob_visible,
-            "{case}: visibility::op_visible_to"
+            "{case}: chorus_server::access::read::op_visible_to"
         );
 
         // 3. digests agree with reference visibility
-        let ref_d = visibility::visible_digest(&w.c, &bob, &scope).unwrap();
+        let ref_d = chorus_server::access::read::visible_digest(&w.c, &bob, &scope).unwrap();
         let cached_d = digests::digest_in(&w.c, &bob, &scope, None).unwrap();
         assert_eq!(cached_d, ref_d, "{case}: digests::digest_in matches visible_digest");
 
@@ -852,7 +851,7 @@ fn per_site_ancestry_matrix() {
             "{case}: identity_load::chat_policy's shortcut against the full resolve"
         );
 
-        // 9. perms::read_only + ingest write for Bob
+        // 9. access::state::of + ingest write for Bob
         let send_t = w.at();
         let send_bob = make_op(
             w.id(),
@@ -864,9 +863,9 @@ fn per_site_ancestry_matrix() {
             json!({"channel_id": leaf_ch, "authors": [pat], "text": "reply", "entities": []}),
         );
         assert_eq!(
-            perms::read_only(&w.c, &send_bob).unwrap().is_none(),
+            chorus_server::access::state::of(&w.c, &send_bob).unwrap().is_none(),
             expect_open_policy,
-            "{case}: perms::read_only"
+            "{case}: access::state::of"
         );
         let (_, accepted) = ingest::accept(&w.c, &session(&bob, send_t), send_bob, send_t, false).unwrap();
         assert_eq!(accepted.is_some(), expect_bob_visible, "{case}: ingest send by Bob");
@@ -1084,11 +1083,11 @@ fn deep_chain_32_hot_paths_stay_bounded() {
     let reader = &others[0];
     let started = std::time::Instant::now();
     for o in &deep_ops {
-        assert!(visibility::op_visible_to(&w.c, reader, o).unwrap());
+        assert!(chorus_server::access::read::op_visible_to(&w.c, reader, o).unwrap());
     }
     digests::clear(&w.c).unwrap();
     let d_cold = digests::digest_in(&w.c, reader, &scope, None).unwrap();
-    let d_ref = visibility::visible_digest(&w.c, reader, &scope).unwrap();
+    let d_ref = chorus_server::access::read::visible_digest(&w.c, reader, &scope).unwrap();
     assert_eq!(d_cold, d_ref);
     let page = messages::list(
         &w.c,
@@ -1222,12 +1221,12 @@ fn deleted_root_channel_closes_reads_and_live_while_preserving_sync() {
 
     // Sync (`Action::Receive`) keeps seeing `leaf_alice_op` and digests keep agreeing.
     assert!(
-        visibility::op_visible_to(&w.c, &bob, &leaf_alice_op).unwrap(),
+        chorus_server::access::read::op_visible_to(&w.c, &bob, &leaf_alice_op).unwrap(),
         "sync Receive must preserve deleted root thread op"
     );
     assert_eq!(
         digests::digest_in(&w.c, &bob, &scope, None).unwrap(),
-        visibility::visible_digest(&w.c, &bob, &scope).unwrap(),
+        chorus_server::access::read::visible_digest(&w.c, &bob, &scope).unwrap(),
         "sync digest must preserve deleted root agreement"
     );
 
@@ -1250,5 +1249,5 @@ fn deleted_root_channel_closes_reads_and_live_while_preserving_sync() {
     assert!(messages::one(&w.c, &alice_p, &r2_msg_id).unwrap().is_none());
     assert!(messages::one(&w.c, &bob_p, &r2_msg_id).unwrap().is_none());
     assert!(messages::list(&w.c, &alice_p, &r2, &messages::Page::default()).unwrap().is_none());
-    assert!(visibility::op_visible_to(&w.c, &bob, &r2_op).unwrap());
+    assert!(chorus_server::access::read::op_visible_to(&w.c, &bob, &r2_op).unwrap());
 }

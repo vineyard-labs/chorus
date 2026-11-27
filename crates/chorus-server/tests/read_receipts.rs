@@ -10,7 +10,7 @@ use chorus_core::reading::Mark;
 use chorus_core::ticks::{Msg, Tick, ticks_for};
 use chorus_core::time::{ClockSample, TimeSource};
 use chorus_server::api_data::Principal;
-use chorus_server::{db, ingest, receipts, visibility};
+use chorus_server::{db, ingest, receipts};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
@@ -165,8 +165,8 @@ fn own_members_reading_needs_no_setting_and_never_leaves_the_account() {
     assert_eq!(ticks_for(&[msg(&w.kai)], &marks, &[]), vec![Tick::Read], "Rin read Kai's message");
     assert_eq!(ticks_for(&[msg(&rin)], &marks, &[]), vec![Tick::Saved], "nobody's own reading is a receipt");
     // the mark reaches our own devices, never the other account
-    assert!(visibility::op_visible_to(&w.c, &a, &op).unwrap());
-    assert!(!visibility::op_visible_to(&w.c, &b, &op).unwrap(), "read marks stay account-private");
+    assert!(chorus_server::access::read::op_visible_to(&w.c, &a, &op).unwrap());
+    assert!(!chorus_server::access::read::op_visible_to(&w.c, &b, &op).unwrap(), "read marks stay account-private");
     // and with both accounts opted in it still is not a cross-account receipt
     w.share(&a, true);
     w.share(&b, true);
@@ -278,7 +278,7 @@ fn member_rows_never_make_a_receipt() {
     let june = w.june.clone();
     let op = w.read(&b, &m, &june);
     assert!(w.reads(&a).is_empty(), "June's own mark would say who was fronting");
-    assert!(!visibility::op_visible_to(&w.c, &a, &op).unwrap());
+    assert!(!chorus_server::access::read::op_visible_to(&w.c, &a, &op).unwrap());
     w.read(&b, &m, "");
     assert_eq!(w.reads(&a).len(), 1, "the account row does");
 }

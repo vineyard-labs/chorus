@@ -9,7 +9,7 @@
 //! Queued on live ingest of `message.send`, `message.forward` and `front.*` (never on rebuild), delivered by the
 //! notifier loop within seconds, as an inbox row plus an encrypted push. In a shared space the
 //! author's own account is never notified. Another account hears only about a message sync would
-//! send it (`visibility::op_visible_to`): restricted (not public) messages, and messages in a
+//! send it (`crate::access::read::op_visible_to`): restricted (not public) messages, and messages in a
 //! thread under one, notify nobody else.
 
 use std::collections::BTreeMap;
@@ -314,15 +314,15 @@ fn own_kind(
 /// sync would send the op to (D-147, D-443, NOTIFICATIONS §5). Each one's own settings and the
 /// chat policy then narrow who is actually notified.
 pub fn recipients(conn: &Connection, o: &Op) -> anyhow::Result<Vec<String>> {
-    recipients_with(conn, o, &mut crate::visibility::Chains::default())
+    recipients_with(conn, o, &mut crate::access::read::Chains::default())
 }
 
 /// [`recipients`], walking each channel once into `chains` for the rest of the fan-out to reuse.
-fn recipients_with(conn: &Connection, o: &Op, chains: &mut crate::visibility::Chains) -> anyhow::Result<Vec<String>> {
+fn recipients_with(conn: &Connection, o: &Op, chains: &mut crate::access::read::Chains) -> anyhow::Result<Vec<String>> {
     let Some(author) = o.account_id.as_deref() else { return Ok(Vec::new()) };
     let mut st = conn.prepare_cached("SELECT account_id FROM scope_access WHERE scope = ?1 AND account_id <> ?2")?;
     let others: Vec<String> = st.query_map(params![o.scope, author], |r| r.get(0))?.collect::<Result<_, _>>()?;
-    crate::visibility::op_recipients(conn, o, others, chains)
+    crate::access::read::op_recipients(conn, o, others, chains)
 }
 
 /// Queue notifications for a freshly accepted op (inside the ingest transaction).
@@ -377,7 +377,7 @@ pub fn on_op(conn: &Connection, o: &Op, now: i64) -> anyhow::Result<()> {
     }
     // one walk of the chain for the whole fan-out: the sync rule, every chat policy and the
     // queue reuse it, and each recipient's policy is worked out once (D3 r9, r10)
-    let mut chains = crate::visibility::Chains::default();
+    let mut chains = crate::access::read::Chains::default();
     let others = recipients_with(conn, o, &mut chains)?;
     let mut policies = Policies::default();
     if others.is_empty() {
@@ -476,7 +476,7 @@ impl Policies {
     fn of(
         &mut self,
         conn: &Connection,
-        chains: &mut crate::visibility::Chains,
+        chains: &mut crate::access::read::Chains,
         account: &str,
         channel: &str,
     ) -> anyhow::Result<&ChatPolicy> {
@@ -973,7 +973,7 @@ fn queue(
     o: &Op,
     why: BTreeMap<String, &'static str>,
     meta: &ChannelMeta,
-    chains: &mut crate::visibility::Chains,
+    chains: &mut crate::access::read::Chains,
     mut policies: Policies,
     now: i64,
 ) -> anyhow::Result<()> {
@@ -1110,8 +1110,8 @@ fn source_accessible_for_delivery(conn: &Connection, recipient: &str, p: &Value)
                   AND EXISTS (SELECT 1 FROM scope_access sa WHERE sa.account_id = ?2 AND sa.scope = 'space:' || s.id)
                   AND ((m.account_id = ?2 AND {chan_vis}) OR {msg_vis})
              )",
-            chan_vis = crate::visibility::visible_channel_expr_sql("?2", "m.channel_id", None),
-            msg_vis = crate::visibility::visible_message_sql("?2"),
+            chan_vis = crate::access::read::visible_channel_expr_sql("?2", "m.channel_id", None),
+            msg_vis = crate::access::read::shared_message_sql("?2"),
         );
         return Ok(conn.prepare_cached(&sql)?.query_row(params![message, recipient], |r| r.get::<_, bool>(0))?);
     }
@@ -1126,7 +1126,7 @@ fn source_accessible_for_delivery(conn: &Connection, recipient: &str, p: &Value)
                   AND EXISTS (SELECT 1 FROM scope_access sa WHERE sa.account_id = ?2 AND sa.scope = 'space:' || s.id)
                   AND {chan_vis}
              )",
-            chan_vis = crate::visibility::visible_channel_sql("?2"),
+            chan_vis = crate::access::read::visible_channel_sql("?2"),
         );
         return Ok(conn.prepare_cached(&sql)?.query_row(params![channel, recipient], |r| r.get::<_, bool>(0))?);
     }

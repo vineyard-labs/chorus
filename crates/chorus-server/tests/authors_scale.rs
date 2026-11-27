@@ -493,7 +493,7 @@ fn a_dm_space_cannot_withhold_its_member_names() {
 /// ancestry. A thread hanging under a private aside is exactly such a chat: `access::rights::can_sql` asks
 /// only the *root* channel for `view`, and in a DM both participants view it, so the aside's thread
 /// leaked its member card and avatar to the other side. Both production queries must route through
-/// `visibility::visible_channel_sql`, as `public_author_source` (the reference) always did.
+/// `chorus_server::access::read::visible_channel_sql`, as `public_author_source` (the reference) always did.
 #[test]
 fn dm_thread_under_aside_hides_member_card_and_avatar() {
     let mut w = World::new();

@@ -300,8 +300,8 @@ fn public_author_source(space: Option<&str>) -> String {
  JOIN member lm ON lm.id = x.value
  JOIN space_member sm ON sm.space_id = c.space_id AND sm.account_id = lm.account_id AND sm.is_present
  WHERE c.deleted_at IS NULL{only} AND {}",
-        crate::visibility::visible_message_sql("?2"),
-        crate::visibility::visible_channel_sql("?2")
+        crate::access::read::shared_message_sql("?2"),
+        crate::access::read::visible_channel_sql("?2")
     )
 }
 
@@ -309,7 +309,7 @@ fn public_author_source(space: Option<&str>) -> String {
 /// two message branches visit only this space's channels and messages (migration 0033's
 /// `channel_space`; the plan is `SEARCH c USING INDEX channel_space` then `message_channel_time`).
 /// The DM branch is unchanged: it reads `channel.member_ids`, not messages, and admits a kept chat
-/// only when its whole thread ancestry is visible ([`crate::visibility::visible_channel_sql`]) — a
+/// only when its whole thread ancestry is visible ([`crate::access::read::visible_channel_sql`]) — a
 /// chat hanging under a private aside names no one to the other side (D-443).
 fn space_author_source() -> String {
     let branch = |authors: &str| {
@@ -320,7 +320,7 @@ fn space_author_source() -> String {
  WHERE c.deleted_at IS NULL AND c.space_id = ?1
    AND NOT EXISTS (SELECT 1 FROM space_sharing ss
                    WHERE ss.space_id = c.space_id AND ss.account_id = m.account_id AND ss.member_names = 0)",
-            crate::visibility::visible_message_sql("?2")
+            crate::access::read::shared_message_sql("?2")
         )
     };
     format!(
@@ -332,7 +332,7 @@ fn space_author_source() -> String {
  WHERE c.deleted_at IS NULL AND c.space_id = ?1 AND {}",
         branch("message_author"),
         branch("message_segment_author"),
-        crate::visibility::visible_channel_sql("?2")
+        crate::access::read::visible_channel_sql("?2")
     )
 }
 
@@ -340,7 +340,7 @@ fn space_author_source() -> String {
 /// is that message's author rows (`message_author`/`message_segment_author` by primary key), its
 /// channel and the reader's own rows. Every clause of [`public_author_source`] that decides whether
 /// a card may be shown is kept, evaluated on this one message: the message and its channel are not
-/// deleted, `visible_message_sql` (`?2` = the reader), the account withholding its member names
+/// deleted, `shared_message_sql` (`?2` = the reader), the account withholding its member names
 /// (D-133), `member.deleted_at`, and the reader's own account. `ORDER BY mb.id` is the order
 /// [`authors_reference`] returns (its `DISTINCT` sorts by the first column, the member id).
 pub fn message_author_cards(conn: &Connection, me: &str, message: &str) -> anyhow::Result<Vec<Value>> {
@@ -355,7 +355,7 @@ pub fn message_author_cards(conn: &Connection, me: &str, message: &str) -> anyho
                            WHERE ss.space_id = c.space_id AND ss.account_id = m.account_id AND ss.member_names = 0)
            AND mb.deleted_at IS NULL AND mb.account_id != ?2
          ORDER BY mb.id",
-        crate::visibility::visible_message_sql("?2")
+        crate::access::read::shared_message_sql("?2")
     );
     let mut st = conn.prepare_cached(&sql)?;
     let mut members: Vec<Value> = st.query_map(params![message, me, message], card_of)?.collect::<Result<_, _>>()?;
@@ -422,7 +422,7 @@ pub fn authors_reference(conn: &Connection, me: &str, space: &str) -> Result<Val
 /// audit). This one starts from the members whose avatar is that blob (`member_avatar_blob`) and
 /// asks whether the reader could see one of their cards anywhere: a message of theirs the reader
 /// can see in a space the reader is in, or a kept DM chat naming them while their account is
-/// present. The clauses are the same fragments the cards use (`visible_message_sql`,
+/// present. The clauses are the same fragments the cards use (`shared_message_sql`,
 /// `visible_channel_sql`, the D-133 member-names rule, the D-098 DM participant set).
 pub fn author_avatar_visible(conn: &Connection, viewer: &str, hash: &str) -> rusqlite::Result<bool> {
     let message_branch = |authors: &str| {
@@ -436,7 +436,7 @@ pub fn author_avatar_visible(conn: &Connection, viewer: &str, hash: &str) -> rus
                                           AND ss.member_names = 0)
                         AND EXISTS (SELECT 1 FROM scope_access sa
                                     WHERE sa.account_id = ?2 AND sa.scope = 'space:' || c.space_id))",
-            visible = crate::visibility::visible_message_sql("?2")
+            visible = crate::access::read::shared_message_sql("?2")
         )
     };
     let sql = format!(
@@ -456,7 +456,7 @@ pub fn author_avatar_visible(conn: &Connection, viewer: &str, hash: &str) -> rus
              ))",
         own = message_branch("message_author"),
         segment = message_branch("message_segment_author"),
-        can_view = crate::visibility::visible_channel_sql("?2"),
+        can_view = crate::access::read::visible_channel_sql("?2"),
     );
     conn.prepare_cached(&sql)?.query_row(params![hash, viewer], |r| r.get(0))
 }

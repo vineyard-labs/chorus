@@ -198,7 +198,7 @@ fn group_a_op_subject_matrix() {
     //    with `entity_id` pointing at a hidden message (secret channel OR private aside) and
     //    `payload.message_id = pub_msg` must NOT leak to Bob via `op_visible_to`, backfill,
     //    reference digest, or cached/incremental digest.
-    let baseline_ref = visibility::visible_digest(&w.c, &bob, &scope).unwrap();
+    let baseline_ref = chorus_server::access::read::visible_digest(&w.c, &bob, &scope).unwrap();
     let baseline_cached = digests::digest_in(&w.c, &bob, &scope, None).unwrap();
     assert_eq!(baseline_cached, baseline_ref);
 
@@ -224,18 +224,18 @@ fn group_a_op_subject_matrix() {
             chorus_server::project::after_insert(&w.c, &op).unwrap();
 
             assert!(
-                !visibility::op_visible_to(&w.c, &bob, &op).unwrap(),
+                !chorus_server::access::read::op_visible_to(&w.c, &bob, &op).unwrap(),
                 "historical {kind} on {label} with payload.message_id=pub_msg must stay hidden from Bob"
             );
             assert!(
-                visibility::op_visible_to(&w.c, &alice, &op).unwrap(),
+                chorus_server::access::read::op_visible_to(&w.c, &alice, &op).unwrap(),
                 "control: Alice still sees her own historical {kind}"
             );
         }
     }
 
     // Both digest paths for Bob must stay identical to the baseline (zero contribution from hidden ops).
-    let after_ref = visibility::visible_digest(&w.c, &bob, &scope).unwrap();
+    let after_ref = chorus_server::access::read::visible_digest(&w.c, &bob, &scope).unwrap();
     let after_cached = digests::digest_in(&w.c, &bob, &scope, None).unwrap();
     assert_eq!(
         after_ref, baseline_ref,
@@ -247,10 +247,14 @@ fn group_a_op_subject_matrix() {
     let late_id = w.id();
     let late_send =
         w.op(&alice, "message.send", &scope, &late_id, json!({"channel_id": open, "authors": [kai], "text": "hi"}));
-    let backfilled = visibility::backfill_for_public_send(&w.c, &late_send).unwrap();
+    let backfilled = chorus_server::access::read::backfill_for_public_send(&w.c, &late_send).unwrap();
     for b in backfilled {
         if b.entity() == Some(secret_msg.as_str()) || b.entity() == Some(aside_poll.as_str()) {
-            assert!(!visibility::op_visible_to(&w.c, &bob, &b).unwrap(), "backfill leaked hidden op {}", b.kind);
+            assert!(
+                !chorus_server::access::read::op_visible_to(&w.c, &bob, &b).unwrap(),
+                "backfill leaked hidden op {}",
+                b.kind
+            );
         }
     }
 
@@ -262,15 +266,18 @@ fn group_a_op_subject_matrix() {
         &pub_msg,
         json!({"message_id": pub_msg, "text": "public edited", "entities": []}),
     );
-    assert!(visibility::op_visible_to(&w.c, &bob, &control_edit).unwrap(), "control: matching edit on pub_msg visible");
+    assert!(
+        chorus_server::access::read::op_visible_to(&w.c, &bob, &control_edit).unwrap(),
+        "control: matching edit on pub_msg visible"
+    );
     let mut expected_control = Digest::default();
     let all_ops = oplog::scope_after(&w.c, &scope, 0, 1000).unwrap();
     for o in &all_ops {
-        if visibility::op_visible_to(&w.c, &bob, o).unwrap() {
+        if chorus_server::access::read::op_visible_to(&w.c, &bob, o).unwrap() {
             expected_control.add(&o.id);
         }
     }
-    assert_eq!(visibility::visible_digest(&w.c, &bob, &scope).unwrap(), expected_control);
+    assert_eq!(chorus_server::access::read::visible_digest(&w.c, &bob, &scope).unwrap(), expected_control);
     assert_eq!(digests::digest_in(&w.c, &bob, &scope, None).unwrap(), expected_control);
     let _ = (NOW, pat, new_id);
 }
@@ -389,23 +396,23 @@ fn group_b_ancestor_walk_matrix() {
 
         // 1. Sync visibility
         assert_eq!(
-            visibility::op_visible_to(&w.c, &bob, &m3_op).unwrap(),
+            chorus_server::access::read::op_visible_to(&w.c, &bob, &m3_op).unwrap(),
             expect,
             "{case}: sync visibility of M3 send"
         );
         assert_eq!(
-            visibility::op_visible_to(&w.c, &bob, &m3_edit).unwrap(),
+            chorus_server::access::read::op_visible_to(&w.c, &bob, &m3_edit).unwrap(),
             expect,
             "{case}: sync visibility of M3 edit"
         );
         assert_eq!(
-            visibility::op_visible_to(&w.c, &bob, &t3_op).unwrap(),
+            chorus_server::access::read::op_visible_to(&w.c, &bob, &t3_op).unwrap(),
             expect,
             "{case}: sync visibility of T3 channel.create"
         );
 
         // 2. Both digest paths agree and match visibility
-        let ref_digest = visibility::visible_digest(&w.c, &bob, &scope).unwrap();
+        let ref_digest = chorus_server::access::read::visible_digest(&w.c, &bob, &scope).unwrap();
         let cached_digest = digests::digest_in(&w.c, &bob, &scope, None).unwrap();
         assert_eq!(cached_digest, ref_digest, "{case}: cached digest matches reference");
 
@@ -955,7 +962,7 @@ fn a_distinct_repeat_send_cannot_change_an_existing_message() {
     assert_eq!(notifs_bob, 0, "repeat send on aside must queue 0 notifications for Bob");
     assert_eq!(
         digests::digest_in(&w.c, &bob, &scope, None).unwrap(),
-        visibility::visible_digest(&w.c, &bob, &scope).unwrap()
+        chorus_server::access::read::visible_digest(&w.c, &bob, &scope).unwrap()
     );
 }
 
@@ -1647,7 +1654,7 @@ fn an_early_pin_or_delete_does_not_make_a_held_message_look_erased() {
 
 /// Hydrogen 5: an owner's out-of-order `reaction.add` carrying `entity_id: None` and only
 /// `payload.target_id = M1` (`target_type: "message"`) must be returned by
-/// `visibility::backfill_for_public_send` when `M1`'s public `message.send` arrives.
+/// `chorus_server::access::read::backfill_for_public_send` when `M1`'s public `message.send` arrives.
 #[test]
 fn backfill_includes_earlier_owner_reaction_keyed_only_by_target_id() {
     let mut w = World::new();
@@ -1672,7 +1679,7 @@ fn backfill_includes_earlier_owner_reaction_keyed_only_by_target_id() {
     );
     // a live early reaction is held (ACCESS.md §2.3); a restore replays one ahead of its message
     let react_op = replay(&w.c, &alice, react, t1).op;
-    assert!(!visibility::op_visible_to(&w.c, &bob, &react_op).unwrap(), "hidden before M1 arrives");
+    assert!(!chorus_server::access::read::op_visible_to(&w.c, &bob, &react_op).unwrap(), "hidden before M1 arrives");
 
     let t2 = w.at();
     let send = make_op(
@@ -1686,8 +1693,8 @@ fn backfill_includes_earlier_owner_reaction_keyed_only_by_target_id() {
     );
     let send_op = ingest::accept(&w.c, &session(&alice, t2), send, t2, false).unwrap().1.unwrap().op;
 
-    assert!(visibility::op_visible_to(&w.c, &bob, &react_op).unwrap(), "visible once M1 arrives");
-    let backfilled = visibility::backfill_for_public_send(&w.c, &send_op).unwrap();
+    assert!(chorus_server::access::read::op_visible_to(&w.c, &bob, &react_op).unwrap(), "visible once M1 arrives");
+    let backfilled = chorus_server::access::read::backfill_for_public_send(&w.c, &send_op).unwrap();
     assert!(
         backfilled.iter().any(|op| op.id == react_op.id),
         "backfill_for_public_send must include earlier owner reaction keyed only by target_id"
@@ -1964,7 +1971,7 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
         let t2 = w.channel(&alice, &space, "thread", "t2", json!({"parent_message_id": m1}));
         let _m2 = w.say(&alice, &space, &t2, &[&kai], "m2 nested under aside");
 
-        let fresh = visibility::visible_digest(&w.c, &bob, &scope).unwrap();
+        let fresh = chorus_server::access::read::visible_digest(&w.c, &bob, &scope).unwrap();
         let max_seq = oplog::max_seq(&w.c, &scope).unwrap();
 
         // Simulate a pre-upgrade DB: stale `scope_digest` row at current `max_seq` + missing/old rule version

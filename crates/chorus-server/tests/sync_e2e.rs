@@ -1889,7 +1889,7 @@ async fn a_guest_override_before_its_channel_streams_once_the_channel_arrives() 
             .values()
             .find(|o| o.kind == "message.send" && o.entity_id.as_deref() == Some(msg.as_str()))
             .cloned();
-        let visible = op.map(|o| chorus_server::visibility::op_visible_to(&conn, &guest_account, &o).unwrap());
+        let visible = op.map(|o| chorus_server::access::read::op_visible_to(&conn, &guest_account, &o).unwrap());
         (status, visible)
     };
     assert_eq!(status.as_deref(), Some("applied"), "the server applied the message");
@@ -3914,7 +3914,7 @@ fn visible_ops(state: &app::AppState, account: &str, scope: &str) -> Vec<String>
         let Some(last) = page.last().and_then(|o| o.seq) else { break };
         after = last;
         for o in &page {
-            if chorus_server::visibility::op_visible_to(&conn, account, o).unwrap() {
+            if chorus_server::access::read::op_visible_to(&conn, account, o).unwrap() {
                 ids.push(o.id.clone());
             }
         }
@@ -4036,7 +4036,7 @@ async fn a_hidden_confirmed_op_is_evicted_by_the_digest_repair() {
     assert!(laptop.store.pending(&Default::default(), usize::MAX, false).is_empty());
     {
         let conn = s.state.db.lock().unwrap();
-        let expected = chorus_server::visibility::visible_digest_in(&conn, &friend_id, &scope, None).unwrap();
+        let expected = chorus_server::access::read::visible_digest_in(&conn, &friend_id, &scope, None).unwrap();
         assert_eq!(laptop.store.digest(&scope), expected, "the device's digest equals the server's");
     }
 
@@ -4297,7 +4297,7 @@ async fn a_stalled_device_is_closed_at_its_queue_bound_and_catches_up_in_order()
         assert!(back.store.confirmed().any(|o| o.id == *id), "the stalled device caught up on {id}");
     }
     let conn = s.state.db.lock().unwrap();
-    let expected = chorus_server::visibility::visible_digest_in(&conn, &acct, &space, None).unwrap();
+    let expected = chorus_server::access::read::visible_digest_in(&conn, &acct, &space, None).unwrap();
     assert_eq!(back.store.digest(&space), expected, "its digest agrees with the server's");
     drop(conn);
     s.state.shutdown();
@@ -4529,7 +4529,7 @@ async fn a_long_history_catch_up_finishes_under_steady_writes() {
     assert_eq!(held, visible, "exactly the server's visible ops");
     {
         let conn = s.state.db.lock().unwrap();
-        let expected = chorus_server::visibility::visible_digest_in(&conn, &account, &scope, None).unwrap();
+        let expected = chorus_server::access::read::visible_digest_in(&conn, &account, &scope, None).unwrap();
         assert_eq!(newcomer.store.digest(&scope), expected, "the device's digest equals the server's");
     }
     println!("{sent} steady writes during the catch-up; {} pages caught", caught.len());
@@ -4561,7 +4561,7 @@ async fn two_new_devices_finish_their_catch_ups_together() {
     assert_eq!(held_in(&first, &scope), visible);
     assert_eq!(held_in(&second, &scope), visible);
     let conn = s.state.db.lock().unwrap();
-    let expected = chorus_server::visibility::visible_digest_in(&conn, &account, &scope, None).unwrap();
+    let expected = chorus_server::access::read::visible_digest_in(&conn, &account, &scope, None).unwrap();
     assert_eq!(first.store.digest(&scope), expected);
     assert_eq!(second.store.digest(&scope), expected);
     drop(conn);
@@ -4775,7 +4775,7 @@ async fn a_permission_change_between_segments_never_sends_what_it_hides() {
     let visible = visible_ops(&s.state, &guest_account, &scope);
     assert_eq!(held_in(&newcomer, &scope), visible, "the device ends with exactly the visible set");
     let conn = s.state.db.lock().unwrap();
-    let expected = chorus_server::visibility::visible_digest_in(&conn, &guest_account, &scope, None).unwrap();
+    let expected = chorus_server::access::read::visible_digest_in(&conn, &guest_account, &scope, None).unwrap();
     assert_eq!(newcomer.store.digest(&scope), expected, "its digest matches the server's");
     drop(conn);
     drop(newcomer);
@@ -4882,7 +4882,7 @@ async fn a_catch_up_holds_one_segment_and_resumes_from_its_published_cursor() {
     newcomer.drain(Q).await;
     assert_eq!(held_in(&newcomer, &scope), visible_ops(&s.state, &account, &scope), "complete after the reconnect");
     let conn = s.state.db.lock().unwrap();
-    let expected = chorus_server::visibility::visible_digest_in(&conn, &account, &scope, None).unwrap();
+    let expected = chorus_server::access::read::visible_digest_in(&conn, &account, &scope, None).unwrap();
     assert_eq!(newcomer.store.digest(&scope), expected);
     drop(conn);
     println!("{sent} writes during a one-page-per-segment catch-up that lost its socket");

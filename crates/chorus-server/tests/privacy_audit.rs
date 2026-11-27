@@ -810,7 +810,7 @@ fn a28_history_from_before_joining_stays_unreadable_by_every_path() {
     // D-133: with `history` denied, a member reads only messages the server received since its
     // latest join: not through REST, search, files, catch-up, the digest, reactions, threads, poll
     // tallies or read receipts, and it can't act on them either
-    use chorus_server::{api_data::Principal, messages, oplog, receipts, search, search_view, visibility};
+    use chorus_server::{api_data::Principal, messages, oplog, receipts, search, search_view};
     let w = World::new();
     let space = w.space(&w.alice);
     let scope = format!("space:{space}");
@@ -881,7 +881,7 @@ fn a28_history_from_before_joining_stays_unreadable_by_every_path() {
     let log = oplog::scope_after(&w.c, &scope, 0, 10_000).unwrap();
     let mut digest = chorus_core::sync::Digest::default();
     for o in &log {
-        let shown = visibility::op_visible_to(&w.c, &w.mallory, o).unwrap();
+        let shown = chorus_server::access::read::op_visible_to(&w.c, &w.mallory, o).unwrap();
         if shown {
             digest.add(&o.id);
         }
@@ -889,7 +889,11 @@ fn a28_history_from_before_joining_stays_unreadable_by_every_path() {
         assert!(!(shown && about_old), "catch-up sent {} about the old message", o.kind);
     }
     assert!(log.iter().any(|o| o.kind == "message.poll_tally"), "setup: tallies were published");
-    assert_eq!(visibility::visible_digest(&w.c, &w.mallory, &scope).unwrap(), digest, "the digest disagrees");
+    assert_eq!(
+        chorus_server::access::read::visible_digest(&w.c, &w.mallory, &scope).unwrap(),
+        digest,
+        "the digest disagrees"
+    );
     // acting on it: no reaction, reply, thread or vote
     let rin = w.member(&w.mallory, "Rin", json!({"mode": "server"}));
     let tries = [
@@ -1115,6 +1119,10 @@ fn a31_another_account_cannot_take_tick_see_or_be_given_our_handover() {
     // name and kind go to anyone with the scope, as for any guest)
     let ops = chorus_server::oplog::scope_after(&w.c, &scope, 0, 1000).unwrap();
     for o in ops.iter().filter(|o| !o.kind.starts_with("space.")) {
-        assert!(!chorus_server::visibility::op_visible_to(&w.c, &w.mallory, o).unwrap(), "{} reached Mallory", o.kind);
+        assert!(
+            !chorus_server::access::read::op_visible_to(&w.c, &w.mallory, o).unwrap(),
+            "{} reached Mallory",
+            o.kind
+        );
     }
 }
