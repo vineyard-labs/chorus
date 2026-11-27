@@ -820,8 +820,13 @@ fn verify_rebuild(database: &Path) -> anyhow::Result<()> {
     // The copy is `db::backup_to`, the one way a copy of the database is made (D-457), and it
     // creates the destination exclusively and owner-only: a preexisting `chorus.verify.db` is never
     // overwritten, and nothing here deletes a file this run did not make.
-    let source = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let copied = db::backup_to(&source, &verify).context("the rebuild verification copy failed");
+    //
+    // One fixed category on both the open and the copy: SQLite's text can quote what the snapshot's
+    // schema supplies, and the copy's own errors name the staging path (Astra R8-12).
+    let source = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|_| anyhow::anyhow!("the snapshot's database could not be opened"))?;
+    let copied = db::backup_to(&source, &verify)
+        .map_err(|_| anyhow::anyhow!("the rebuild verification copy failed"));
     drop(source);
     // Only a file this run made is ever removed: `backup_to` creates it exclusively, so an error
     // there means the verification file is somebody else's and stays.
@@ -1845,6 +1850,27 @@ mod tests {
             b"do not delete preexisting verification file",
             "a preexisting chorus.verify.db must survive a failed rebuild check"
         );
+    }
+
+    /// A copy that fails inside `verify_rebuild` reports one fixed category: neither SQLite's own
+    /// text (which can quote what the snapshot's schema supplies) nor the staging path joins the
+    /// chain that `restore` and `offsite check` print (Astra R8-12).
+    #[test]
+    fn a_failed_rebuild_copy_reports_one_fixed_category() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let marker = "verify-copy-marker-8f21";
+        let root = crate::private_fs::Tree(target.join(format!("backup-{marker}-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&root.0).unwrap();
+        let db_path = root.0.join("chorus.db");
+        let mut conn = db::open(&db_path).unwrap();
+        db::migrate(&mut conn).unwrap();
+        drop(conn);
+        // the copy's destination is taken, so the copy cannot be made at all
+        fs::write(db_path.with_extension("verify.db"), b"not this run's file").unwrap();
+        let error = verify_rebuild(&db_path).unwrap_err();
+        let text = format!("{error:#}");
+        assert_eq!(text, "the rebuild verification copy failed", "{text}");
+        assert!(!text.contains(marker), "the staging path reached the error: {text}");
     }
 
     #[test]

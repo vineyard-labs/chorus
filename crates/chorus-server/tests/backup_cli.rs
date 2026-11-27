@@ -239,3 +239,43 @@ fn a_restore_that_fails_while_applying_reports_no_schema_text_or_destination() {
     assert!(!stderr.contains(path_marker), "the destination reached stderr: {stderr}");
     assert!(!destination.exists(), "a failed restore publishes nothing");
 }
+
+/// A snapshot that carries schema text of its own may verify, then fail while it is checked: the
+/// restore must fail and print nothing the snapshot supplied (Astra R8-12).
+///
+/// `CREATE TABLE … COLLATE <unknown>` is refused at DDL time, so the shape planted here is the one
+/// an interrupted or hostile snapshot can leave: a schema row with no b-tree. `integrity_check`
+/// walks the staged copy before the rebuild's `VACUUM INTO` and refuses it with a fixed category, so
+/// this pins the end-to-end promise (no snapshot text on stderr, nothing published) for whichever
+/// check catches it first.
+#[test]
+fn a_restore_whose_verify_copy_fails_reports_no_schema_text() {
+    let fixture = Fixture::new();
+    let backup = fixture.run(&["backup"]);
+    assert!(backup.status.success(), "{}", String::from_utf8_lossy(&backup.stderr));
+    let snapshot = PathBuf::from(String::from_utf8(backup.stdout).unwrap().trim());
+    let marker = "synthetic_schema_marker_7c1e";
+    let snapshot_db = snapshot.join("chorus.db");
+    let edited = Connection::open(&snapshot_db).unwrap();
+    edited
+        .execute_batch(&format!(
+            "CREATE TABLE {marker} (x TEXT);
+             PRAGMA writable_schema=ON;
+             UPDATE sqlite_master SET rootpage = 0 WHERE type = 'table' AND name = '{marker}';
+             PRAGMA writable_schema=OFF;"
+        ))
+        .unwrap();
+    drop(edited);
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(snapshot.join("manifest.json")).unwrap()).unwrap();
+    manifest["database_sha256"] = format!("{:x}", Sha256::digest(fs::read(&snapshot_db).unwrap())).into();
+    fs::write(snapshot.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+    let destination = fixture.root.join("restored-verify-copy");
+    let restore =
+        fixture.run(&["restore", "--from", &snapshot.to_string_lossy(), "--into", &destination.to_string_lossy()]);
+    assert!(!restore.status.success(), "a snapshot whose rebuild copy fails must not restore");
+    let stderr = String::from_utf8_lossy(&restore.stderr);
+    assert!(!stderr.contains(marker), "schema text reached stderr: {stderr}");
+    assert!(!destination.exists(), "a failed restore publishes nothing");
+}
