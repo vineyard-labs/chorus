@@ -1771,7 +1771,16 @@ fn g8_right_write(
 
     let Some(space_id) = op.scope.strip_prefix("space:") else { return Ok(()) };
     let Some(sp) = w.spaces.get(space_id) else { return Ok(()) };
+    let check_poll_present = |trace: &mut Vec<TraceStep>| -> Result<(), (&'static str, String)> {
+        if !op.entity().and_then(|id| w.messages.get(id)).is_some_and(|m| m.poll.is_some()) {
+            return record_write_fail(trace, Gate::G8Right, "poll_missing", "forbidden", "no such poll".into());
+        }
+        Ok(())
+    };
     if sp.owner == author {
+        if k == "message.poll_close" {
+            return check_poll_present(trace);
+        }
         return Ok(());
     }
     let role = sp.members.get(author).filter(|m| m.is_present).and_then(|m| m.role.as_deref());
@@ -1880,7 +1889,8 @@ fn g8_right_write(
         return check_perm(if is_own { "view" } else { "manage" });
     }
     if k == "message.poll_close" {
-        return check_perm("view");
+        check_perm("view")?;
+        return check_poll_present(trace);
     }
     if k.starts_with("read.") {
         return check_perm("view");

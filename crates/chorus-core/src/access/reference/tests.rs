@@ -1202,3 +1202,21 @@ fn read_marks_never_leave_authoring_account_and_return_to_reader() {
         "reader receives their own read.mark on another account's readable message"
     );
 }
+
+#[test]
+fn message_poll_close_on_non_poll_message_refused() {
+    let mut b = WorldBuilder::new();
+    let alpha = b.add_account(1, "system", true);
+    let sp = id(2, 1);
+    let ch = id(3, 1);
+    let sc = format!("space:{sp}");
+    let msg = id(4, 1);
+    b.push(3, &alpha, &sc, "space.create", Some(&sp), json!({"kind": "shared", "name": "Club"}));
+    b.push(4, &alpha, &sc, "space.join", Some(&sp), json!({"account_id": alpha}));
+    b.push(5, &alpha, &sc, "channel.create", Some(&ch), json!({"space_id": sp, "kind": "text", "name": "open"}));
+    b.push(6, &alpha, &sc, "message.send", Some(&msg), json!({"channel_id": ch, "text": "plain", "entities": []}));
+    let close = make_op(7, 7, 7, &alpha, &sc, "message.poll_close", Some(&msg), json!({"channel_id": ch}));
+    let ans = judge_write(&b.world(), &Subject::owner(&alpha, false), &close, Mode::Live, 10);
+    assert_eq!(ans.code(), Some("forbidden"), "closing a non-poll message must be refused: {ans}");
+    assert_eq!(ans.text(), Some("no such poll"));
+}
