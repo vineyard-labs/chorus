@@ -240,9 +240,9 @@ An honest device acting on its own uploading (`blob_pending`) or slow-mode-held 
 thread, `reply_to`/`forward_of_id`, or send into a held thread (`I-D3c`) — hits `Pending(unknown_parent)`
 (or `Deny(forbidden)` for the unaccepted thread). Core's `ClientStore::parent_state` (`Rejected > Pending
 > Unknown > Confirmed` over `deps(op)`) and `ClientEngine::pump` (typed `(table, entity)` send ordering:
-a dependent waits for the op that creates what it names, in flight, held or still pending) and the
-server's transitive same-batch `held` propagation (`app/sync.rs:1376-1382`, over `sync::deps` +
-`op::creates`) (`ACCESS-core-deps`, §3.1, §7) must land before slice 1b's ingest
+a dependent waits for the op that creates what it names, in flight, held or still pending — restore
+copies included) and the server's transitive same-batch `held` propagation (`app/sync.rs:1386-1420`,
+over `sync::deps` + `sync::stored_dep`) (`ACCESS-core-deps`, §3.1, §7) must land before slice 1b's ingest
 commit so honest flows wait uncapped instead of hitting *Sync issues*'s 5-retry cap (D3 `64734a03`).
 Remaining capped holds are forged ops plus an owner's early `reaction.add` (r7 Hydrogen 5). Outside this
 rule: `blob_pending` (G0) and causal holds for an op whose own entity the projector does not know.
@@ -605,15 +605,20 @@ code and text. Shared with server only: data types, `op` (validation, `message_s
     op of a synthetic cycle, so the pump cannot deadlock and the outbox order cannot decide a chain
     (`a_scan_cut_short_by_the_bound_is_not_a_cycle`, `a_cycle_of_two_pending_ops_does_not_deadlock`).
     Creating entities are classified only by `op::creates` (+ `op::set_upserts` for upsert-only tables,
-    through `op::creates_for_send`), never by a payload walk; keying by `(table, entity)` means a thread
+    through `op::creates_for_send`), never by a payload walk, and the `(table, entity)` pair they make
+    is built in exactly one place, `sync::created_dep` (`sync::stored_dep` is its `op::creates`-only
+    wrapper), so the pump and `parent_state` agree: `pending_creates` walks the new and the restoring
+    outbox, and a refused upsert-only parent reads `Rejected` at once
+    (`an_upsert_only_parent_holds_and_reads_rejected_like_a_create`,
+    `a_held_restore_copy_holds_a_new_op_that_names_it`). Keying by `(table, entity)` means a thread
     sharing its parent message's UUID never collides. Rejected/dismissed ops leave `in_flight`/`held`
     (`rejected` lets dependents push and fail via `parent_state`), so `pump` never waits forever.
     Cases: `reg_id3c_reply_to_own_uploading_message`, `reg_id3c_thread_and_reply_on_slow_mode_message`,
     `reg_id3c_transitive_hold_3op`, `reg_id3c_multi_dep_confirmed_plus_pending_or_unknown`.
-  - **Server same-batch transitive `held` (`crates/chorus-server/src/app/sync.rs:1376-1427`):** when a
+  - **Server same-batch transitive `held` (`crates/chorus-server/src/app/sync.rs:1386-1420`):** when a
     single `Frame::Push` batch holds a dependent op `o` whose `chorus_core::sync::deps` match an
-    earlier held `(table, entity)` and `o` creates an entity (`held_entity` = `op::creates` + a
-    non-empty `op.entity()`), also push `(table, entity, code, wait)` into `held` (if absent) before
+    earlier held `(table, entity)` and `o` creates an entity (`sync::stored_dep` = `op::creates` +
+    `sync::created_dep`), also push `(table, entity, code, wait)` into `held` (if absent) before
     `continue;`, so offline reconnect batches `[M1, T1, M3]` and >30 s upload retries hold `M3`
     instead of rejecting it with `Deny(forbidden)`. `reg_id3c_transitive_hold_3op` and the raw-batch
     half of the cases above cover both single-batch offline push and online retry while `M1` is held.

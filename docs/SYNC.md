@@ -466,25 +466,35 @@ and `cancel_held(id)` drops one before it is sent (it leaves through `Changes.re
 retryable errors stay pending and go again with the next pump, as before.
 
 **A dependent of a held op (same batch).** The server judges a batch's ops in order. When it
-answers an op `later` without storing it (`slow_mode`, `blob_pending`, `unknown_parent`), a later
-op in the **same** batch that names that op's entity — a typed `(table, entity)` from
+answers a **creating** op `later` without storing it (`slow_mode`, `blob_pending`, `unknown_parent`),
+a later op in the **same** batch that names that op's entity — a typed `(table, entity)` from
 `chorus_core::sync::deps`, matched in the same table (`"poll"` matching a `"message"` or `"post"`) —
 is answered `later` too, with the same code and wait, and nothing is stored for either. So a message
 and a reaction (or pin, thread, vote as that member) sent together into a slow-mode channel are both
 held, not the parent held and the child refused for good ("no such message" is not retryable, so a
 client would have dropped it). Both go again with their own ids, which ingest accepts idempotently.
-New clients will not batch a dependent with its parent; installed ones still do, and the table makes
-the hold exact: a thread that shares its parent message's UUID is not held by a hold on the message.
+Only creating ops hold anything (`op::creates`, through `sync::stored_dep`): a `poll.nudge`
+`nudge_cooldown` or a `channel.set` `blob_pending` holds no sibling, so an edit or a rename behind
+it is judged normally. New clients will not batch a dependent with its parent; installed ones still
+do. A thread that names a held message is held with it, whatever its own id; the table makes the
+hold exact in the other direction: a held (or refused) same-UUID thread never holds or poisons an
+edit or pin on the message.
 **A parent that has not arrived (D-167 finding 6).** An op is never sent before the op that
 creates what it names: it waits while any op of this device it has not had accepted yet creates
 that entity — one in flight or held, or still pending anywhere in the outbox, ahead of it or
-**behind** it. The rule does not depend on the outbox being in creation order: a resume that
+**behind** it — and that includes the copies a restore puts back into the outbox (SYNC §7.3): a
+restoring create is on its way like a new one, so a reaction or reply on a message whose restored
+copy is held (its file not on the restored server yet) waits for it too. The rule does not depend
+on the outbox being in creation order: a resume that
 merges another tab's list (`reload_meta`), a tab adopting another's ops (`adopt_local`) or two
 tabs writing in the same millisecond can leave a dependent first, and the engine holds it
 (`ClientEngine::pump`, `fill_batch`). The entities created by pending ops come from
 `ClientStore::pending_creates`, recomputed once per `pump`: a pass over the outbox ids (a 10 000-op
 outbox costs one pass per pump, and `pending` walks past the remembered blocked ids, so at most
-`MAX_IN_FLIGHT` passes, not one per op). Both sides of the comparison are `(table, entity)` pairs
+`MAX_IN_FLIGHT` passes, not one per op). The classifier is `chorus_core::sync::created_dep`, the one
+answer to "which `(table, entity)` does this op create" (D-443), so the send rule and
+`parent_state` cannot disagree about an upsert-only parent. Both sides of the comparison are
+`(table, entity)` pairs
 (`crate::sync::Dep`), so a thread sharing its parent message's UUID never collides or falsely
 blocks. An op is never blocked by the entity it creates itself,
 and `waiting()` reports how many ops the last pump found waiting, for the UI's "N waiting to
