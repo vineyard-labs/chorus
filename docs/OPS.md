@@ -270,7 +270,16 @@ and empties the local copies it can, but devices that synced, backups taken befo
 offsite object uploaded before it** keep a copy until their own rotation or the bucket's lifecycle
 rule removes them, and an `offsite restore` of an old object brings the purged text back (`offsite
 objects` in `data_locations::FILES`). A purge that must reach the offsite copies needs the bucket's
-objects older than the purge deleted by hand; the server never deletes from the bucket (D-425).
+objects older than the purge deleted by hand, once the purge has finished; the server never deletes
+from the bucket (D-425), and the purge command reminds you when offsite is configured. No object of
+a snapshot taken before a purge can appear after it: right before an upload completes its object,
+it checks in one transaction that no purge has committed since its snapshot was taken (otherwise it
+aborts the upload, records a failed night, and the next night uploads a newer snapshot) and records
+that it is publishing; a purge refuses while that record is fresh ("an offsite backup is being
+published right now"; run it again a few minutes later, nothing was changed). So every offsite copy
+of what a purge erased completed before the purge did, and "delete the objects older than the
+purge" covers all of them. Unfinished multipart parts of an abandoned upload are aborted, and the
+bucket's `AbortIncompleteMultipartUpload` rule removes any a crash left.
 
 **Owner setup, once.**
 

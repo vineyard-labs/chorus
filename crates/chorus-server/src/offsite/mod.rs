@@ -87,8 +87,67 @@ impl Receipt {
 }
 
 /// The `server_meta` keys: the receipts (newest first, JSON), the last failed night's time and its
-/// kind (no content, D-459).
+/// kind (no content, D-459), and when an object started being published (no content).
 const RECEIPTS: &str = "offsite_receipts";
+const PUBLISHING: &str = "offsite_publishing_since";
+/// How long a publication holds off a purge. The completion is the only request that makes an object
+/// visible: at most three tries of 120 s each, and the upload gives up on it after
+/// [`PUBLISH_DEADLINE`]. A marker older than this belongs to an upload that has finished or stopped
+/// (a crash), so a purge then goes ahead.
+const PUBLISH_HOLD_MS: i64 = 15 * 60_000;
+/// How long the upload waits for its completion before it abandons it (and leaves the marker to age
+/// out, since a completion that timed out on this side may still land).
+pub(crate) const PUBLISH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// A purge committed after the snapshot was taken: its object must never become visible (Astra
+/// R2-2). The upload is abandoned and the next night uploads a newer snapshot.
+#[derive(Debug)]
+pub struct PurgeOvertook;
+
+impl std::fmt::Display for PurgeOvertook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a purge committed after this snapshot was taken; the upload was abandoned before it completed")
+    }
+}
+
+impl std::error::Error for PurgeOvertook {}
+
+/// Right before an object is completed: in one IMMEDIATE transaction - so a purge's own IMMEDIATE
+/// transaction is either wholly before or wholly after it - require that no purge committed since
+/// the snapshot was taken (`generation`, its copy's counter), and record that an object is being
+/// published. A purge that comes after refuses while the record is fresh ([`refuse_while_publishing`]),
+/// so an object of a pre-purge snapshot can only become visible before the purge commits, never
+/// after it (Astra R2-2).
+pub(crate) fn begin_publish(conn: &mut Connection, generation: i64, now: i64) -> anyhow::Result<()> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if crate::backup::generation(&tx)? != generation {
+        return Err(PurgeOvertook.into());
+    }
+    db::set_meta(&tx, PUBLISHING, &now.to_string())?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// The completion was answered: the object is visible (or certainly will not be), so purges may go on.
+pub(crate) fn end_publish(conn: &Connection) -> anyhow::Result<()> {
+    conn.execute("DELETE FROM server_meta WHERE key = ?1", [PUBLISHING])?;
+    Ok(())
+}
+
+/// Called by a purge inside its IMMEDIATE transaction, before it changes anything: refuse while an
+/// object of an older snapshot is being published (Astra R2-2). A marker from the future or older
+/// than [`PUBLISH_HOLD_MS`] does not hold a purge.
+pub fn refuse_while_publishing(conn: &Connection, now: i64) -> anyhow::Result<()> {
+    let since = db::meta(conn, PUBLISHING)?.and_then(|at| at.parse::<i64>().ok());
+    if let Some(since) = since {
+        anyhow::ensure!(
+            !(since <= now && now - since < PUBLISH_HOLD_MS),
+            "an offsite backup is being published right now; nothing was purged. Run the purge again in a few \
+             minutes"
+        );
+    }
+    Ok(())
+}
 const LAST_FAILURE: &str = "offsite_last_failure_at";
 const LAST_FAILURE_KIND: &str = "offsite_last_failure_kind";
 /// About a year of nightly uploads; a bucket's lifecycle rule has usually expired older objects.

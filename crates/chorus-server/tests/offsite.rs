@@ -540,7 +540,13 @@ async fn measured_hundred_thousand_blobs_child() {
     // The snapshot's own database lists all 100,000 blobs: `Set::open` checks the manifest against it
     // (L1), so a synthetic set has to be an honest one.
     let mut database = rusqlite::Connection::open(snapshot.join("chorus.db")).unwrap();
-    database.execute_batch("CREATE TABLE blob (hash TEXT UNIQUE, size INTEGER, is_complete INTEGER)").unwrap();
+    // and the purge counter every real snapshot carries (the upload re-checks it, Astra R2-2)
+    database
+        .execute_batch(
+            "CREATE TABLE blob (hash TEXT UNIQUE, size INTEGER, is_complete INTEGER);
+             CREATE TABLE server_meta (key TEXT PRIMARY KEY, value TEXT)",
+        )
+        .unwrap();
     {
         let transaction = database.transaction().unwrap();
         {
@@ -634,7 +640,13 @@ async fn an_upload_that_loses_a_blob_mid_stream_aborts_the_multipart() {
     // The database lists both blobs, so `Set::open`'s inventory check (L1) passes and the failure is
     // the second blob's file being gone when the tar reaches it, mid-stream.
     let database = rusqlite::Connection::open(snapshot.join("chorus.db")).unwrap();
-    database.execute_batch("CREATE TABLE blob (hash TEXT UNIQUE, size INTEGER, is_complete INTEGER)").unwrap();
+    // and the purge counter every real snapshot carries (the upload re-checks it, Astra R2-2)
+    database
+        .execute_batch(
+            "CREATE TABLE blob (hash TEXT UNIQUE, size INTEGER, is_complete INTEGER);
+             CREATE TABLE server_meta (key TEXT PRIMARY KEY, value TEXT)",
+        )
+        .unwrap();
     for (hash, bytes) in [(&big, size), (&missing, 1)] {
         database.execute("INSERT INTO blob VALUES (?1, ?2, 1)", rusqlite::params![hash, bytes as i64]).unwrap();
     }
@@ -1455,6 +1467,69 @@ async fn an_upload_storage_does_not_hold_at_the_sent_size_is_not_recorded() {
     offsite::run_nightly(&o.cfg, &o.snapshot).await;
     assert!(recorded(&o.cfg).is_empty(), "and none for an object storage does not list");
     assert_eq!(o.stand.keys().len(), 2, "both attempts are in the bucket; neither got a receipt");
+}
+
+/// One op the seeded server holds, to purge.
+fn an_op(cfg: &Config) -> String {
+    rusqlite::Connection::open(cfg.db_path())
+        .unwrap()
+        .query_row("SELECT id FROM op WHERE kind = 'member.create' ORDER BY id LIMIT 1", [], |r| r.get(0))
+        .unwrap()
+}
+
+fn purge_op(cfg: &Config, op: &str) -> anyhow::Result<Vec<String>> {
+    let mut conn = db::open(&cfg.db_path()).unwrap();
+    chorus_server::purge::run(cfg, &mut conn, &chorus_server::purge::Target::Op(op.to_string()), "test")
+}
+
+/// Astra R2-2: a purge that commits while the parts stream is never followed by an object of the
+/// older snapshot: the upload re-checks the purge generation before it completes, aborts, and
+/// records no receipt. The bucket holds no copy of what the purge erased, with nothing to clean up.
+#[tokio::test]
+async fn a_purge_between_parts_and_completion_abandons_the_upload() {
+    let o = owner("purge-mid-upload").await;
+    let (cfg, op) = (o.cfg.clone(), an_op(&o.cfg));
+    let purged = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let seen = purged.clone();
+    o.stand.on_part(move || *seen.lock().unwrap() = Some(purge_op(&cfg, &op).map(drop).map_err(|e| e.to_string())));
+    offsite::run_nightly(&o.cfg, &o.snapshot).await;
+    assert_eq!(*purged.lock().unwrap(), Some(Ok(())), "the purge committed while the parts were uploading");
+    assert!(o.stand.keys().is_empty(), "no object of the pre-purge snapshot ever became visible");
+    assert_eq!(o.stand.open_uploads(), 0, "and its parts were aborted");
+    assert!(recorded(&o.cfg).is_empty(), "no receipt");
+    let conn = rusqlite::Connection::open(o.cfg.db_path()).unwrap();
+    let answer = health::snapshot_db(&conn, 0, &o.cfg.offsite).unwrap();
+    assert_eq!(answer["offsite"]["last_failure"], "an offsite upload failed", "{answer}");
+}
+
+/// Astra R2-2: while an object is being published (its completion is in flight), a purge refuses
+/// before it changes anything; run again once the upload has finished, it goes ahead. The object is
+/// then older than the purge, so the OPS cleanup (delete the objects completed before the purge)
+/// leaves no restorable copy of what it erased.
+#[tokio::test]
+async fn a_purge_waits_for_an_object_being_published() {
+    let o = owner("purge-while-publishing").await;
+    let (cfg, op) = (o.cfg.clone(), an_op(&o.cfg));
+    let during = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let seen = during.clone();
+    let hook_op = op.clone();
+    o.stand.on_complete(move || *seen.lock().unwrap() = Some(purge_op(&cfg, &hook_op).map_err(|e| e.to_string())));
+    offsite::run_nightly(&o.cfg, &o.snapshot).await;
+    let refused = during.lock().unwrap().take().expect("the purge ran while the object was being completed");
+    let refusal = refused.expect_err("a purge must not commit while an older snapshot is being published");
+    assert!(refusal.contains("being published"), "{refusal}");
+    let receipts = recorded(&o.cfg);
+    assert_eq!(receipts.len(), 1, "the upload itself went on");
+    let generation = |cfg: &Config| db::meta(&db::open(&cfg.db_path()).unwrap(), "purge_generation").unwrap();
+    assert_eq!(generation(&o.cfg), None, "and nothing of the purge was committed");
+
+    // Afterwards the purge goes ahead, and the cleanup OPS §5 asks for removes every object that
+    // completed before it: no restorable copy of the purged op is left.
+    purge_op(&o.cfg, &op).unwrap();
+    for key in o.stand.keys() {
+        assert!(o.stand.remove(&key));
+    }
+    assert!(o.stand.keys().is_empty());
 }
 
 #[tokio::test]

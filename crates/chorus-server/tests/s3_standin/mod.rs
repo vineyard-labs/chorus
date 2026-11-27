@@ -24,6 +24,8 @@ use axum::routing::any;
 pub const ACCESS_KEY: &str = "AKIDOFFSITETEST";
 pub const SECRET: &str = "offsite/test/secret+key/EXAMPLE";
 
+type Hook = Box<dyn FnOnce() + Send>;
+
 #[derive(Clone)]
 struct ObjectMeta {
     file: PathBuf,
@@ -66,6 +68,11 @@ struct Inner {
     uploads: Mutex<BTreeMap<String, Upload>>,
     fail_part_once: Mutex<Option<u32>>,
     fail_complete_once: Mutex<Option<(String, String, u32)>>,
+    /// Run once when the next part arrives, before it is stored (a purge between parts).
+    on_part: Mutex<Option<Hook>>,
+    /// Run once when the next completion arrives, before it is answered (a purge while the object
+    /// is being published).
+    on_complete: Mutex<Option<Hook>>,
     page_size: AtomicUsize,
     /// Escape keys and tokens in listing XML, as a standards-compliant provider does.
     escape_listing: AtomicBool,
@@ -113,6 +120,8 @@ impl StandIn {
             virtual_bucket: Mutex::new(None),
             fail_part_once: Mutex::new(None),
             fail_complete_once: Mutex::new(None),
+            on_part: Mutex::new(None),
+            on_complete: Mutex::new(None),
             page_size: AtomicUsize::new(usize::MAX),
             escape_listing: AtomicBool::new(false),
             listing: Mutex::new(Listing::Normal),
@@ -172,6 +181,16 @@ impl StandIn {
     /// it was sent, for the secret tests).
     pub fn echo_next_error(&self, text: &str) {
         *self.inner.echo_next_error.lock().unwrap() = Some(text.to_string());
+    }
+
+    /// Run `hook` once, when the next part arrives and before it is stored.
+    pub fn on_part(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.inner.on_part.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    /// Run `hook` once, when the next completion arrives and before it is answered.
+    pub fn on_complete(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.inner.on_complete.lock().unwrap() = Some(Box::new(hook));
     }
 
     /// Fail the next upload of this part number once, with a 500 (the retry test).
@@ -368,6 +387,10 @@ async fn handle(
                 }
             };
             let upload_id = param("uploadId").unwrap_or_default();
+            let hook = inner.on_part.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
             // A 500 for one part, once: the retry test. Read and clear the flag in one short lock.
             let fail_now = {
                 let mut flag = inner.fail_part_once.lock().unwrap();
@@ -397,6 +420,10 @@ async fn handle(
         }
         Method::POST if param("uploadId").is_some() => {
             let upload_id = param("uploadId").unwrap_or_default();
+            let hook = inner.on_complete.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
             // A completion that answers 200 with an error body, or with no result: the upload stays
             // open so the client's retry (or abort) decides what happens next.
             let fail = {

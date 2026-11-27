@@ -106,10 +106,11 @@ pub async fn upload(cfg: &Config, snapshot: &Path) -> anyhow::Result<Uploaded> {
 
     // Read the finished set on a blocking thread: no file IO on the worker.
     let snapshot = snapshot.to_path_buf();
-    let (backup_set, server) = tokio::task::spawn_blocking(move || {
+    let (backup_set, server, generation) = tokio::task::spawn_blocking(move || {
         let set = set::Set::open(&snapshot)?;
         let server = server_id(&set.snapshot().database_path());
-        Ok::<_, anyhow::Error>((set, server))
+        let generation = crate::backup::snapshot_generation(&set.snapshot().database_path())?;
+        Ok::<_, anyhow::Error>((set, server, generation))
     })
     .await
     .context("the backup set could not be read")??;
@@ -189,7 +190,30 @@ pub async fn upload(cfg: &Config, snapshot: &Path) -> anyhow::Result<Uploaded> {
         let _ = client.abort_multipart(&object, &upload_id).await;
         anyhow::bail!("the upload sent different bytes than it encrypted");
     }
-    client.complete_multipart(&object, &upload_id, &etags).await?;
+    // Astra R2-2: the completion is what makes the object visible. A purge that committed since the
+    // snapshot was taken abandons it here; otherwise the publication is recorded so a purge waits
+    // for it, and the object can only appear before the purge commits (then it is one of the objects
+    // older than the purge that OPS §5 says to delete), never after.
+    if let Err(error) = record(cfg, move |conn| crate::offsite::begin_publish(conn, generation, crate::now_ms())).await
+    {
+        let _ = client.abort_multipart(&object, &upload_id).await;
+        return Err(error);
+    }
+    match tokio::time::timeout(crate::offsite::PUBLISH_DEADLINE, client.complete_multipart(&object, &upload_id, &etags))
+        .await
+    {
+        Ok(Ok(())) => {
+            // Best effort: a marker left behind ages out and only delays a purge a few minutes.
+            let _ = record(cfg, |conn| crate::offsite::end_publish(conn)).await;
+        }
+        // An unanswered completion may still land: the marker stays and ages out, holding purges
+        // off until then.
+        Ok(Err(error)) => return Err(error.into()),
+        Err(_) => {
+            let _ = client.abort_multipart(&object, &upload_id).await;
+            return Err(S3Error::Refused("the completion did not answer in time".into()).into());
+        }
+    }
     // D-459 (a): the completion answer is the provider's word; one listing of the exact key is the
     // object. Confirm it is there at the size that was sent before the night can count as a success:
     // a provider that acknowledged a completion it did not store, or stored short, fails here with no
@@ -339,6 +363,9 @@ pub async fn run_nightly(cfg: &Config, snapshot: &Path) {
                 // The object exists, but without a receipt the owner cannot verify it: not a success.
                 Err(_) => Err("the upload finished but its receipt could not be recorded".to_string()),
             }
+        }
+        Err(error) if error.downcast_ref::<crate::offsite::PurgeOvertook>().is_some() => {
+            Err(crate::offsite::PurgeOvertook.to_string())
         }
         Err(error) => Err(error
             .downcast_ref::<S3Error>()

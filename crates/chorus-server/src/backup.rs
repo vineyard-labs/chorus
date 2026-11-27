@@ -435,8 +435,16 @@ fn copy_blobs(
 /// so a copy holding a lower value was taken before that purge committed (D-461's sibling rule for
 /// backups: M1, round 2). A database error propagates rather than reading as `0`, which would make a
 /// stale copy look current (round 3 finding 11).
-fn generation(conn: &Connection) -> anyhow::Result<i64> {
+pub(crate) fn generation(conn: &Connection) -> anyhow::Result<i64> {
     Ok(db::meta(conn, "purge_generation")?.and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+/// The purge counter a snapshot's database copy was taken at (the offsite upload re-checks it
+/// against the live database before an object becomes visible, Astra R2-2).
+pub(crate) fn snapshot_generation(copy: &Path) -> anyhow::Result<i64> {
+    let copied =
+        open_immutable_readonly(copy).map_err(|_| anyhow::anyhow!("the snapshot's database could not be read"))?;
+    generation(&copied)
 }
 
 /// Is `copy` (a database copy) as new as `live`? False when a purge committed while the copy was

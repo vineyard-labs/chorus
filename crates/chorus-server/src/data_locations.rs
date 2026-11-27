@@ -662,7 +662,7 @@ pub const TABLES: &[Table] = &[
             ("key", "a setting's name"),
             (
                 "value",
-                "server settings and counters: instance id, epoch, schema version, VAPID key, last error, offsite receipts and last offsite failure (no content)",
+                "server settings and counters: instance id, epoch, schema version, VAPID key, last error, offsite receipts, last offsite failure and when an offsite object started being published (no content)",
             ),
         ],
         erase: Erase::Rules(&[]),

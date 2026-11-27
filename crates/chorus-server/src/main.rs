@@ -621,6 +621,13 @@ fn main() -> anyhow::Result<()> {
                     pre.len()
                 );
             }
+            // the registry's remote copies (`offsite objects`): out of this machine's reach (D-425)
+            if cfg.offsite.configured() {
+                println!(
+                    "Offsite backup objects uploaded before this purge keep a copy of it. Once the purge has \
+                     finished, delete the bucket's objects older than it by hand (see docs/OPS.md §5)."
+                );
+            }
             // A running server holds the database: every write of it fails for the whole purge
             // (about a minute per GB), so refusing unless the operator asked for it is the safe
             // default (M3).

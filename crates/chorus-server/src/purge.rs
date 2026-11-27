@@ -287,6 +287,10 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
     let (ids, pending) = {
         // chosen under the write lock, so nothing arriving meanwhile is missed
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // An offsite object of an older snapshot that is being completed would appear after this
+        // purge: wait for it instead (Astra R2-2). An upload that comes after this commit sees the
+        // new generation and abandons its object.
+        crate::offsite::refuse_while_publishing(&tx, crate::now_ms())?;
         let ids = ops_for(&tx, target)?;
         if ids.is_empty() && account.is_none() {
             return Ok(ids);
