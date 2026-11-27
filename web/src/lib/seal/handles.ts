@@ -130,6 +130,22 @@ export interface HeldParts {
 }
 
 /**
+ * Held keys grouped by kid, each key's `kid` read once, same-kid candidates kept in the order they
+ * were given. A wrap list is read against this index, so W named wraps cost W lookups rather than
+ * W × H comparisons before any tag is checked (laneB E1 Astra B1). Internal to the seal modules.
+ */
+export function indexByKid<T extends { readonly kid: string }>(keys: readonly T[]): Map<string, T[]> {
+  const byKid = new Map<string, T[]>();
+  for (const key of keys) {
+    const kid = key.kid;
+    const same = byKid.get(kid);
+    if (same) same.push(key);
+    else byKid.set(kid, [key]);
+  }
+  return byKid;
+}
+
+/**
  * The held keys this module issued. A handle proves its purpose, not which secret it came from: two
  * `seal` handles of different secrets look alike. So the tuple is what is registered: a `{ kid,
  * seal, wrap }` made from one secret (`importSecret`) or from one validated stored record (the

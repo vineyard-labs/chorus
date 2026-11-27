@@ -21,7 +21,7 @@ import { parseOpenedJson, serdeJson, SERDE_DEPTH } from './opened-json';
 import { aesOpen, aesSeal, key32, nonce12, unwrapWith, wrapWith } from './crypto';
 import type { SealKey } from './keys';
 import { contentKey, sealKeyOf } from './keys';
-import { heldKey } from './handles';
+import { heldKey, indexByKid } from './handles';
 import type { HeldParts } from './handles';
 import { pad, unpad } from './pad';
 import { SealError } from './errors';
@@ -400,11 +400,13 @@ async function openOwned(env: ParsedEnvelope, keys: HeldParts[], ad: Bytes): Pro
   return decodeValue(await aesOpen(key.seal, env.nonce, env.ct, ad));
 }
 
+/** Open a `w` envelope against an index of the held keys built once (laneB E1 Astra B1). */
 async function openWrapped(env: Extract<ParsedEnvelope, { form: 'w' }>, keys: HeldParts[], ad: Bytes): Promise<unknown> {
   // §3.5: the first wrap under a key we hold that opens decides; a failed one is skipped
+  const byKid = indexByKid(keys);
   let anyNamed = false;
   for (const wrap of env.wraps) {
-    const candidates = keys.filter((k) => k.kid === wrap.kidText);
+    const candidates = byKid.get(wrap.kidText) ?? [];
     if (candidates.length === 0) continue;
     anyNamed = true;
     for (const key of candidates) {

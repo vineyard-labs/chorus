@@ -104,9 +104,13 @@ pub fn open(env: &Envelope, held: impl Fn(&[u8; KID_LEN]) -> Option<[u8; KEY_LEN
     Ok(unpad(&padded)?.to_vec())
 }
 
-/// A `held` lookup over a list of keys.
+/// A `held` lookup over a list of keys. The key ids are derived once, when the lookup is made: a
+/// record naming many keys the device does not hold costs one derivation per held key, not one per
+/// named key times one per held key (laneB E1 Astra A6).
 pub fn held_in(keys: &[[u8; KEY_LEN]]) -> impl Fn(&[u8; KID_LEN]) -> Option<[u8; KEY_LEN]> + '_ {
-    move |kid| keys.iter().find(|k| kid_secret_bytes(*k) == *kid).copied()
+    let index: std::collections::HashMap<[u8; KID_LEN], [u8; KEY_LEN]> =
+        keys.iter().map(|k| (kid_secret_bytes(k), *k)).collect();
+    move |kid| index.get(kid).copied()
 }
 
 /// The blob or thumbnail key of a file key `F`.
@@ -230,6 +234,28 @@ mod tests {
         let expected: Vec<(String, [u8; 12])> =
             keys.iter().zip(&nonces).map(|(k, n)| (b64(&kid_secret_bytes(*k)), *n)).collect();
         assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn unknown_wrap_ids_do_not_rederive_every_held_key() {
+        // A record may name many wrap ids the device does not hold; each miss used to derive every
+        // held key's id again (W × H HKDFs before the expected `no_key`). The index derives each
+        // held key's id once, so W lookups cost H derivations in all (Astra A6).
+        let held: Vec<[u8; 32]> = (1..=8u8).map(|i| [i; 32]).collect();
+        crate::keys::crypto::tests_counter::reset();
+        let lookup = held_in(&held);
+        let after_build = crate::keys::crypto::tests_counter::get();
+        assert_eq!(after_build, held.len(), "one HKDF per held key, once");
+        for i in 0..64u8 {
+            let missing = [i ^ 0x55; 16];
+            assert!(lookup(&missing).is_none());
+        }
+        assert_eq!(
+            crate::keys::crypto::tests_counter::get(),
+            after_build,
+            "64 misses must not derive a kid: the index is built once"
+        );
+        assert_eq!(lookup(&kid_secret_bytes(&held[3])), Some(held[3]));
     }
 
     #[test]

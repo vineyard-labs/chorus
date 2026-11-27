@@ -87,7 +87,33 @@ pub const ECIES_LABEL: &str = "chorus/v1/ecies";
 
 /// `HKDF-SHA256(ikm = x, salt = empty, info = label)`, 32 bytes.
 pub fn hkdf(x: &[u8], label: Label) -> [u8; KEY_LEN] {
+    #[cfg(test)]
+    tests_counter::note();
     hkdf_raw(&[], x, label.text().as_bytes())
+}
+
+/// A count of HKDF calls, for the regressions that pin how much work a reader does before a tag is
+/// checked (`seal::cipher::held_in`, laneB E1 Astra A6). Test builds only; per thread, so tests
+/// running in parallel do not share a count.
+#[cfg(test)]
+pub(crate) mod tests_counter {
+    use std::cell::Cell;
+
+    thread_local! {
+        static HKDF_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn note() {
+        HKDF_CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(crate) fn reset() {
+        HKDF_CALLS.with(|c| c.set(0));
+    }
+
+    pub(crate) fn get() -> usize {
+        HKDF_CALLS.with(Cell::get)
+    }
 }
 
 fn hkdf_raw(salt: &[u8], ikm: &[u8], info: &[u8]) -> [u8; KEY_LEN] {

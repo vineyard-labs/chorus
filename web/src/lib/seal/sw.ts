@@ -14,6 +14,7 @@ import { checkKeyShape, Inputs, utf8Length, wellFormed, wellFormedDeep } from '.
 import type { KeyShape } from './boundary';
 import { clearBytes } from './bytes';
 import { jsonArrayCopy, jsonElements } from './elements';
+import { indexByKid } from './handles';
 import { isReadKey } from './keyring-read';
 import { LONE_SURROGATE, parseOpenedJson, serdeJson, SERDE_DEPTH } from './opened-json';
 
@@ -577,9 +578,12 @@ export async function openW(envelope: unknown, keys: SwHeldKey[], ad: Bytes): Pr
 async function openWrapped(
   env: Extract<SwEnvelope, { form: 'w' }>, keys: SwHeldKey[], associatedData: Bytes,
 ): Promise<unknown> {
+  // group the held keys by kid once: a wrap list is then read with a map lookup per wrap, not a
+  // filter over every held key (W × H comparisons; laneB E1 Astra B1)
+  const byKid = indexByKid(keys);
   let named = false;
   for (const wrap of env.wraps) {
-    const candidates = keys.filter((k) => k.kid === wrap.kidText);
+    const candidates = byKid.get(wrap.kidText) ?? [];
     if (candidates.length === 0) continue;
     named = true;
     for (const key of candidates) {

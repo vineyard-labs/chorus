@@ -10,6 +10,8 @@ import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { Inputs } from './boundary';
 import { unb64 } from './bytes';
 import { open, parseEnvelope, seal, sealMulti } from './envelope';
+import { indexByKid } from './handles';
+import type { HeldParts } from './handles';
 import { eciesUnwrapRaw, eciesWrapWithKey, generateExchangeKey } from './device';
 import { importExchangePublic } from './crypto';
 import type { Audience } from './envelope';
@@ -87,6 +89,28 @@ describe('the version is classified before the keys, as core reads it', () => {
     // ... and the same envelope without it is still read
     expect(parseEnvelope(parsed(kEnvelope)).form).toBe('k');
     expect(swParseEnvelope(parsed(kEnvelope)).form).toBe('k');
+  });
+});
+
+describe('a wrap list is read against a held-key index built once (laneB E1 Astra B1)', () => {
+  it('reads each held key id once and does not touch the list again for any number of wraps', () => {
+    let reads = 0;
+    const held = Array.from({ length: 8 }, (_, i) => {
+      const key = { seal: {}, wrap: {} } as Record<string, unknown>;
+      Object.defineProperty(key, 'kid', {
+        enumerable: true,
+        get: () => {
+          reads += 1;
+          return `kid${i}`;
+        },
+      });
+      return key;
+    }) as unknown as HeldParts[];
+    const index = indexByKid(held);
+    expect(reads).toBe(held.length);
+    // 64 named wraps, 56 of them misses: no further read of the held list
+    for (let i = 0; i < 64; i += 1) expect(index.get(`kid${i % 16}`)).toEqual(i % 16 < 8 ? [held[i % 16]] : undefined);
+    expect(reads).toBe(held.length);
   });
 });
 
