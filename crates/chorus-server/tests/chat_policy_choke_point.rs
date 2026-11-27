@@ -157,14 +157,50 @@ fn item_start(code: &[char], mut i: usize) -> usize {
 ///
 /// The statement may be wrapped in attributes and a visibility (`#[allow(…)] pub(crate) use …`),
 /// may span lines, and may name its module inside a use tree (`use a::{b::{c as d}}`): walking
-/// backward crosses a `{` only when `::` precedes it, and only `;` or an item's closing `}` end
-/// the statement.
+/// backward crosses a `{` only when `::` precedes it, and crosses a `}` that closes a use-tree
+/// group — the group its matching `{` opens, when that `{` follows `::` — so a module alias that
+/// comes after a sibling group (`use a::{b::{self, C}, x as y};`) is still read as an import. Only
+/// `;` and the `}` or `{` of a non-use-tree group end the statement.
 fn in_use_statement(code: &[char], at: usize) -> bool {
     let mut start = 0;
     let mut i = at;
     while i > 0 {
         i -= 1;
-        if code[i] == ';' || code[i] == '}' {
+        if code[i] == ';' {
+            start = i + 1;
+            break;
+        }
+        if code[i] == '}' {
+            // the `}` of an earlier sibling group in the same use tree: skip the whole group and
+            // keep walking, since the statement's `use` is outside it
+            let mut depth = 0usize;
+            let mut open = None;
+            let mut j = i;
+            loop {
+                if code[j] == '}' {
+                    depth += 1;
+                } else if code[j] == '{' {
+                    depth -= 1;
+                    if depth == 0 {
+                        open = Some(j);
+                        break;
+                    }
+                }
+                if j == 0 {
+                    break;
+                }
+                j -= 1;
+            }
+            if let Some(o) = open {
+                let mut b = o;
+                while b > 0 && code[b - 1].is_whitespace() {
+                    b -= 1;
+                }
+                if b >= 2 && code[b - 1] == ':' && code[b - 2] == ':' {
+                    i = o;
+                    continue;
+                }
+            }
             start = i + 1;
             break;
         }
@@ -303,6 +339,22 @@ fn guard_catches_core_calls_loads_aliases_and_exclusion_reads() {
         ("module alias in braced use", "use chorus_core::identity::{access as acc};\nfn f() { acc::chat(); }"),
         ("loader alias in braced use", "use crate::{identity_load as il};\nfn f() { il::load(conn, a, 0); }"),
         ("identity alias in braced use", "use chorus_core::{identity as id};\nfn f() { id::resolve(&c, &m); }"),
+        (
+            "loader alias after a nested group",
+            "use crate::{db::{self, Conn}, identity_load as il};\nfn f() { il::load(conn, a, 0); }",
+        ),
+        (
+            "module alias after a nested group",
+            "use chorus_core::{model::{Op}, identity::access as acc};\nfn f() { acc::chat(); }",
+        ),
+        (
+            "identity alias after a nested group",
+            "use chorus_core::{model::{Op}, identity as id};\nfn f() { id::resolve(&c, &m); }",
+        ),
+        (
+            "loader alias after a deeply nested group",
+            "use a::{b::{c::{d}}, identity_load as il};\nfn f() { il::load(conn, a, 0); }",
+        ),
         ("pub(crate) module alias", "pub(crate) use crate::identity_load as il;\n"),
         ("attributed module alias", "#[allow(unused_imports)] use crate::identity_load as il;\n"),
         ("multiline module alias", "use\n    crate::identity_load as il;\n"),
