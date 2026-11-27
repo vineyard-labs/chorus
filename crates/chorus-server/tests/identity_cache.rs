@@ -30,6 +30,10 @@ use serde_json::json;
 /// clock is `NOW + n * 1000`, far below this; the timed-bounds cases sit below it too).
 const LIVE: i64 = common::identity::NOW + 1_950_000_000;
 
+/// The closed answer [`access::ChatPolicy`] gives for an archived chain or a hidden chat.
+const CLOSED: access::ChatPolicy =
+    access::ChatPolicy { kept: access::Kept::Closed, speakers: access::Speakers::Closed };
+
 fn session(account: &str) -> ingest::Session {
     ingest::Session {
         account_id: account.into(),
@@ -106,10 +110,20 @@ fn compare(w: &World, accounts: &[&str], stage: &str) {
 
 /// One accepted op pushed as `who`, so a refused step fails loudly.
 fn push(w: &mut World, who: &str, o: Op, at: i64) {
+    let _ = accept(&w.c, who, o, at);
+}
+
+/// The same, on any connection: the write path's own connection, or a transaction a test holds.
+fn accept(conn: &Connection, who: &str, o: Op, at: i64) -> Op {
     let kind = o.kind.clone();
-    let (r, new) = ingest::accept(&w.c, &session(who), o, at, false).unwrap();
+    let (r, new) = ingest::accept(conn, &session(who), o, at, false).unwrap();
     assert!(r.error.is_none(), "{kind}: {:?}", r.error);
-    assert!(new.is_some());
+    new.expect("accepted").op
+}
+
+/// A named switch (`front.change`, action `switch`) at `at`, for the rollback rounds.
+fn named_switch_op(account: &str, front: &str, entry: serde_json::Value, at: i64) -> Op {
+    op_of("front.change", &format!("account:{account}"), front, json!({"action": "switch", "entries": [entry]}), at)
 }
 
 /// A `message.send` with a chosen entity id (so a thread can wait for it), through ingest; returns
@@ -131,6 +145,28 @@ fn send_message(w: &mut World, who: &str, space: &str, channel: &str, member: &s
 /// (ACCESS-0): only ops bump, so a test that plants rows must bump them itself.
 fn plant_chats(w: &World) {
     w.c.execute("UPDATE space SET chats_seq = chats_seq + 1, chats_op_id = chats_op_id || 'x'", []).unwrap();
+}
+
+/// ACCESS-0 (Opus r3 M1): one whole-batch rollback that leaves a cache fill at `(N+1, X)`, then a
+/// committed op `b` at `N` and a retry of `x` that lands on `N+1` again — the second way a
+/// rolled-back key can be reused, after a *different* prefix. `x` must not be answered from the
+/// rolled-back batch's fill, whichever counter it (and `b`) bumps. Fills are made inside the
+/// batch on purpose: the write path's speaker check and fan-out fill there.
+fn rollback_then_retry(w: &mut World, who: &str, y: Op, x: Op, b: Op, accounts: &[&str], stage: &str) {
+    let (y_at, x_at, b_at) = (y.device_at, x.device_at, b.device_at);
+    let t = w.c.unchecked_transaction().unwrap();
+    accept(&t, who, y, y_at);
+    let seq = accept(&t, who, x.clone(), x_at).seq.expect("an accepted op has its seq");
+    for a in accounts {
+        for ch in &channels(w) {
+            identity_load::chat_policy(&t, a, LIVE, ch).unwrap();
+        }
+    }
+    drop(t); // the whole batch never happened
+    accept(&w.c, who, b, b_at);
+    let again = accept(&w.c, who, x, x_at);
+    assert_eq!(again.seq, Some(seq), "{stage}: the retry must reuse the rolled-back seq");
+    compare(w, accounts, stage);
 }
 
 #[test]
@@ -337,6 +373,44 @@ fn identity_cache_equals_cold_resolve_after_every_op() {
     let (_, paid) = answer_at(&w, &alice, &kept, LIVE, "after the rollback");
     assert_eq!(paid.stats.misses, 1, "the next real op misses: {paid:?}");
     compare(&w, &accounts, "after the rollback");
+
+    // ── a whole batch that rolls back, retried onto the rolled-back seqs ────
+    // `op.seq` is a rowid without AUTOINCREMENT, so a rolled-back seq is handed out again; a
+    // retry can put the same op id back at the same seq after a *different* prefix. Each round
+    // rolls back a batch [Y, X] (X at N+1), commits `b` at N and retries X at N+1 again (Opus r3
+    // M1). One round per counter the key carries: config, presence, chats.
+    let at = w.at();
+    let y = op_of("member.set", &acct, &am2, json!({"name": "Rolled back"}), at);
+    let at = w.at();
+    let x = op_of("pref.set", &acct, &w.id(), json!({"device": "", "key": "identity.limit", "value": 2}), at);
+    let at = w.at();
+    let b = op_of(
+        "pref.set",
+        &acct,
+        &w.id(),
+        json!({"device": "", "key": format!("chat_exclude:{root}"), "value": [am]}),
+        at,
+    );
+    rollback_then_retry(&mut w, &alice, y, x, b, &accounts, "a batch rollback (config retry)");
+
+    let at = w.at();
+    let y = op_of("member.set", &acct, &am2, json!({"name": "Rolled back again"}), at);
+    let at = w.at();
+    let x = named_switch_op(&alice, &alice, World::named_entry_primary("front", &am), at);
+    let at = w.at();
+    let b = named_switch_op(&alice, &alice, World::named_entry_primary("front", &am2), at);
+    rollback_then_retry(&mut w, &alice, y, x, b, &accounts, "a batch rollback (presence retry)");
+
+    let at = w.at();
+    let y = op_of("member.set", &acct, &am2, json!({"name": "Rolled back once more"}), at);
+    let at = w.at();
+    let x = op_of("channel.set", &shared_scope, &side, json!({"name": "Side renamed"}), at);
+    let at = w.at();
+    let b = op_of("channel.archive", &shared_scope, &side, json!({}), at);
+    rollback_then_retry(&mut w, &alice, y, x, b, &accounts, "a batch rollback (chats retry)");
+    // and the archive really did change an answer: the round above was not vacuous
+    let (archived, _) = answer_at(&w, &alice, &side, LIVE, "the archived side");
+    assert_eq!(archived, CLOSED, "an archived chat is closed");
 
     // ── NoCacheFillGuard: a synthetic dry run adds nothing ──────────────────
     w.op(&alice, "member.set", &acct, &am2, json!({"name": "Guarded"}));
@@ -569,4 +643,57 @@ fn a_second_world_starts_from_a_different_generation() {
     assert_ne!(db::generation(&a.c).unwrap(), db::generation(&b.c).unwrap());
     assert_eq!(db::generation(&a.c).unwrap().len(), 32);
     let _ = op::CATALOGUE.len();
+}
+
+/// ACCESS-0 (Opus r3 M1, blocks merge): `op.seq` is `INTEGER PRIMARY KEY` without AUTOINCREMENT
+/// (`0001_init.sql`), so SQLite hands a rolled-back seq out again. `(seq, op_id)` therefore does
+/// **not** name one history: a batch that filled its caches at `(N+1, X)` and rolled back can see the
+/// same `(N+1, X)` arrive again after a *different* committed prefix (device B landed at `N`), and
+/// before the fix the stale entry answered it — a stale D-098 kept set and D-264 speaker list, held
+/// until the next config op, an eviction or a restart (D-448's exactness promise).
+///
+/// The fix chains each revision id (`rev = H(prev_rev ‖ op_id)`), so a key names the whole bump
+/// history: the same `(seq, op_id)` after another prefix is a different revision and misses.
+#[test]
+fn batch_rollback_then_reordered_retry_cannot_reuse_a_key() {
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let bob = w.account("person", "bob");
+    let am = w.member(&alice, "A");
+    let am2 = w.member(&alice, "A2");
+    let acct = format!("account:{alice}");
+    // alice's DM chat `kept` lists her own member `am`: the D-098 kept set and speaker list
+    let (dm_space, _general) = dm(&mut w, &alice, &bob);
+    let kept = w.private_channel(&alice, &dm_space, "kept", &[am.as_str()]);
+    let baseline = identity_load::resolved(&w.c, &alice, LIVE, &kept).unwrap();
+
+    // the ids and times first: the transaction below borrows `w.c`
+    let y_at = w.at();
+    let y = op_of("member.set", &acct, &am2, json!({"name": "Rolled back"}), y_at);
+    let x_at = w.at();
+    let x = op_of("pref.set", &acct, &w.id(), json!({"device": "", "key": "identity.limit", "value": 2}), x_at);
+
+    let t = w.c.unchecked_transaction().unwrap();
+    accept(&t, &alice, y, y_at);
+    let seq = accept(&t, &alice, x.clone(), x_at).seq.expect("an accepted op has its seq");
+    // the speaker check of a message in `kept` reads the policy: warm it inside the batch
+    identity_load::reset_cache_stats();
+    let inside = identity_load::chat_policy(&t, &alice, LIVE, &kept).unwrap();
+    assert_eq!(inside, identity_load::resolved(&t, &alice, LIVE, &kept).unwrap(), "inside the batch");
+    assert_eq!(identity_load::cache_stats().misses, 1, "the batch fills the cache at its own key");
+    drop(t); // rollback: nothing in the batch happened
+
+    // device B commits a `chat_exclude:` at the seq the rolled-back `Y` held ...
+    w.pref(&alice, &format!("chat_exclude:{kept}"), json!([am]));
+    // ... so the retry of `X` lands at the same `(seq, op_id)` as the rolled-back fill
+    let again = accept(&w.c, &alice, x, x_at);
+    assert_eq!(again.seq, Some(seq), "the retry reuses the rolled-back seq");
+
+    identity_load::reset_cache_stats();
+    let fast = identity_load::chat_policy(&w.c, &alice, LIVE, &kept).unwrap();
+    let paid = identity_load::cache_stats();
+    let cold = identity_load::resolved(&w.c, &alice, LIVE, &kept).unwrap();
+    assert_eq!(fast, cold, "the retry must not be answered from the rolled-back batch: {paid:?}");
+    assert_eq!((paid.hits, paid.misses), (0, 1), "the retry's key is a different history: {paid:?}");
+    assert_ne!(cold, baseline, "the committed exclusion changes the answer, so the test is not vacuous");
 }

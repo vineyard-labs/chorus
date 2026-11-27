@@ -710,10 +710,15 @@ G7 goes through one function, `identity::policy(conn, account, channel, now)` (s
    - **Rollback-safe cache key and tx-snapshot fills.** Do **not** forbid fills inside `SAVEPOINT
      accept_op` or `Db::read()` (`BEGIN DEFERRED`). The LRU keys on `(generation, account_id, config_seq,
      config_op_id, presence_seq, presence_op_id)` and stores `(Config, Presence, Resolution)` with
-     `[valid_from, valid_until)`: a rolled-back op at `(N+1, op_id=X)` never collides with the next real
-     op `(N+1, op_id=Y != X)`, while production `message.send` fan-out inside `accept_op` safely warms
-     recipients' already-committed entries at once. Keep an optional `no_cache_fill` guard **only** for
-     synthetic test dry-run `SAVEPOINT`s (§6.1 A.3) to avoid LRU churn.
+     `[valid_from, valid_until)`. Each `*_op_id` is a **chained revision id**, `rev = H(prev_rev ‖
+     op_id)` (`chained_rev` in `identity_load.rs`), not the op id: the key names the counter's whole
+     history, so a fill can only ever be reused by the same history. That is the stronger guarantee
+     Opus r3 M1 asked for: `op.seq` is a SQLite rowid without AUTOINCREMENT, so a rolled-back seq is
+     handed out again and the same `(seq, op_id)` can come back after a *different* committed prefix
+     (a `SAVEPOINT` rollback, a whole-batch rollback, and a retry that reuses the rowid); with
+     chaining that is a different revision id and a miss, while production `message.send` fan-out
+     inside `accept_op` safely warms recipients' entries. Keep an optional `no_cache_fill` guard
+     **only** for synthetic test dry-run `SAVEPOINT`s (§6.1 A.3) to avoid LRU churn.
    - **Timed and presence bounds (`[valid_from, valid_until)`).** Reconciled with IDENTITY §1.7 (cache
      **current**, non-historical presence only): `valid_from = max(latest_front_boundary_le_at,
      prev_timed_boundary)` and `valid_until = min(next_future_front_boundary_gt_at, next_timed_boundary)`

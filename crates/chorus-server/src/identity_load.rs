@@ -58,6 +58,7 @@ use chorus_core::identity::{Config, DEFAULT_LIMIT, Group, GroupKind, Member, Pre
 use chorus_core::op::Op;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 /// The resolver's inputs for one account at one time: `Config`, the presence stage 2 reads, and the
 /// chats stage 4 judges.
@@ -241,9 +242,10 @@ const FRONT_REVISIONS: usize = 2;
 /// One account's resolved stages 1–3 at one counter state, good for `[valid_from, valid_until)`.
 ///
 /// The key is `(generation, account, config_seq, config_op_id, presence_seq, presence_op_id)`: the
-/// generation is a random token per database and per rebuild/purge/restore, and `(seq, op_id)` is
-/// unique per op, so an entry filled inside a `SAVEPOINT` that later rolls back can never answer a
-/// later op (ACCESS.md §4.3 "Rollback-safe cache key").
+/// generation is a random token per database and per rebuild/purge/restore, and each `*_op_id` is a
+/// **chained** revision id ([`chained_rev`]) naming that counter's whole history, so an entry filled
+/// inside a `SAVEPOINT` or a batch that later rolls back can never answer a later op (ACCESS.md
+/// §4.3 "Rollback-safe cache key").
 struct IdentityEntry {
     generation: String,
     account: String,
@@ -371,7 +373,8 @@ pub fn reset_cache_stats() {
 
 /// Disables cache fills on this thread for its lifetime (ACCESS.md §6.1 A.3): a synthetic dry run
 /// that rolls its `SAVEPOINT` back adds no entry. Production fills inside `SAVEPOINT accept_op` and
-/// `Db::read()` are deliberately allowed: the key's `(seq, op_id)` pair makes them rollback-safe.
+/// `Db::read()` are deliberately allowed: every key carries a chained revision id ([`chained_rev`]),
+/// which makes them rollback-safe by construction.
 #[doc(hidden)]
 pub struct NoCacheFillGuard {
     previous: bool,
@@ -1047,10 +1050,11 @@ pub fn classify(o: &Op) -> Touch {
 
 /// Apply [`classify`] for one accepted op, inside its transaction (`project::after_insert`).
 ///
-/// `o.seq` is the op's row in the log, set before projection; the pair `(seq, op_id)` is unique, so
-/// a rolled-back op's counters never collide with the next op's (ACCESS.md §4.3). Nothing here
-/// writes `identity_cache.config`: a read handle (`Db::read()`, `PRAGMA query_only = ON`) may run
-/// this only through an op's own write transaction.
+/// `o.seq` is the op's row in the log, set before projection; every counter below stores a
+/// **chained** revision id rather than the op id (see [`chained_rev`]), so a key names the whole
+/// history of that counter and no rolled-back fill can answer a later op (ACCESS.md §4.3). Nothing
+/// here writes `identity_cache.config`: a read handle (`Db::query_only`) may run this only through
+/// an op's own write transaction.
 pub fn after_project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
     let seq = o.seq.unwrap_or(0);
     match classify(o) {
@@ -1064,37 +1068,70 @@ pub fn after_project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
             None => Ok(()),
         },
         Touch::Chats => match o.entity() {
-            Some(channel) => {
-                conn.prepare_cached(BUMP_CHATS_BY_CHANNEL)?.execute(params![seq, o.id, channel])?;
-                Ok(())
-            }
+            Some(channel) => bump_chats(conn, CHATS_SPACES_BY_CHANNEL, channel, seq, &o.id),
             None => Ok(()),
         },
         Touch::SpaceChats => match o.entity() {
-            Some(space) => {
-                conn.prepare_cached(BUMP_CHATS_BY_SPACE)?.execute(params![seq, o.id, space])?;
-                Ok(())
-            }
+            Some(space) => bump_chats(conn, CHATS_SPACES_BY_SPACE, space, seq, &o.id),
             None => Ok(()),
         },
         Touch::ChatsIfParent => match o.entity() {
             Some(message) => {
-                // the probe and the bump are one statement: no waiting thread, no row changed
-                conn.prepare_cached(BUMP_CHATS_BY_PARENT)?.execute(params![seq, o.id, message])?;
-                Ok(())
+                // the probe and the bump are one indexed lookup: no waiting thread, no row changed
+                bump_chats(conn, CHATS_SPACES_BY_PARENT, message, seq, &o.id)
             }
             None => Ok(()),
         },
     }
 }
 
+/// One counter's revision id: `H(previous revision ‖ op id)`, 32 hex characters.
+///
+/// The cache keys are `(generation, account, config_rev, presence_rev, …)` and
+/// `(generation, space, chats_rev)`, and they must name one *history*, not one op: `op.seq` is a
+/// SQLite rowid without AUTOINCREMENT, so a rolled-back seq is handed out again and the same
+/// `(seq, op_id)` can arrive after a different committed prefix. Chaining the previous revision makes
+/// reuse impossible by construction: a different history yields a different id (SHA-256), the same
+/// history yields the same id, and the same history yields the same answer — whether the fill
+/// happened in a committed op, a `SAVEPOINT accept_op` that rolled back, or a whole batch that did
+/// (Opus, ACCESS-0 r3 finding M1).
+fn chained_rev(prev: &str, op_id: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(prev.as_bytes());
+    h.update([0u8]);
+    h.update(op_id.as_bytes());
+    crate::hex(&h.finalize()[..16])
+}
+
+/// The stored revision a bump chains onto (`''` when the row does not exist yet).
+fn stored_rev(conn: &Connection, sql: &str, key: &str) -> anyhow::Result<String> {
+    let rev: Option<String> = conn.prepare_cached(sql)?.query_row(params![key], |r| r.get(0)).optional()?;
+    Ok(rev.unwrap_or_default())
+}
+
 fn bump_presence(conn: &Connection, account: &str, seq: i64, op_id: &str) -> anyhow::Result<()> {
-    conn.prepare_cached(BUMP_PRESENCE)?.execute(params![account, seq, op_id])?;
+    let rev = chained_rev(&stored_rev(conn, PRESENCE_REV, account)?, op_id);
+    conn.prepare_cached(BUMP_PRESENCE)?.execute(params![account, seq, rev])?;
     Ok(())
 }
 
 fn bump_config(conn: &Connection, account: &str, seq: i64, op_id: &str) -> anyhow::Result<()> {
-    conn.prepare_cached(BUMP_CONFIG)?.execute(params![account, seq, op_id])?;
+    let rev = chained_rev(&stored_rev(conn, CONFIG_REV, account)?, op_id);
+    conn.prepare_cached(BUMP_CONFIG)?.execute(params![account, seq, rev])?;
+    Ok(())
+}
+
+/// The same bump for a space's chats: every reached space chains its own stored revision, so the
+/// per-space key names that space's channel history (a message can be a waiting parent in more than
+/// one space).
+fn bump_chats(conn: &Connection, finder: &str, key: &str, seq: i64, op_id: &str) -> anyhow::Result<()> {
+    let spaces: Vec<(String, String)> = conn
+        .prepare_cached(finder)?
+        .query_map(params![key], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    for (space, prev) in spaces {
+        conn.prepare_cached(BUMP_CHATS)?.execute(params![seq, chained_rev(&prev, op_id), space])?;
+    }
     Ok(())
 }
 
@@ -1471,29 +1508,36 @@ const LEGACY_EDGES: &str = "SELECT start_at FROM front_interval WHERE account_id
 
 /// The accounts in the identity cache's own rows are bumped by their own ops only, in the op's
 /// transaction (`after_project`): `config_seq` is the last op that changed a `Config` input, and
-/// `presence_seq` the last front op. The pair `(seq, op_id)` is unique, so a rolled-back op's bump
-/// never matches the next op's cache key (ACCESS.md §4.3).
+/// `presence_seq` the last front op. Each stores a **chained** revision id ([`chained_rev`]), not
+/// the op id, so the key names the counter's whole history and a rolled-back `(seq, op_id)` cannot
+/// answer after another prefix (ACCESS.md §4.3, Opus r3 M1).
+const CONFIG_REV: &str = "SELECT coalesce(config_op_id, '') FROM identity_cache WHERE account_id = ?1";
+
+const PRESENCE_REV: &str = "SELECT coalesce(presence_op_id, '') FROM identity_cache WHERE account_id = ?1";
+
 const BUMP_CONFIG: &str = "INSERT INTO identity_cache(account_id, config_seq, config_op_id) VALUES (?1, ?2, ?3)
         ON CONFLICT(account_id) DO UPDATE SET config_seq = excluded.config_seq, config_op_id = excluded.config_op_id";
 
 const BUMP_PRESENCE: &str = "INSERT INTO identity_cache(account_id, presence_seq, presence_op_id) VALUES (?1, ?2, ?3)
         ON CONFLICT(account_id) DO UPDATE SET presence_seq = excluded.presence_seq, presence_op_id = excluded.presence_op_id";
 
-/// A `channel.*` op's space, through the channel row it just projected (primary key). One indexed
-/// `space` write per channel op: a space has a bounded number of channels, and stage 4 is the only
-/// reader of the revision.
-const BUMP_CHATS_BY_CHANNEL: &str =
-    "UPDATE space SET chats_seq = ?1, chats_op_id = ?2 WHERE id IN (SELECT space_id FROM channel WHERE id = ?3)";
+/// A `channel.*` op's space: through the channel row it just projected (primary key). Stage 4 is the
+/// only reader of the revision.
+const CHATS_SPACES_BY_CHANNEL: &str =
+    "SELECT s.id, s.chats_op_id FROM space s WHERE s.id IN (SELECT space_id FROM channel WHERE id = ?1)";
 
 /// A `space.create`/`space.set` op's own row (the entity): the same revision, because the space's
 /// kind is part of what stage 4 reads, and a later create is an LWW upsert that leaves this pair
 /// alone (Neon, ACCESS-0 r2 finding 3).
-const BUMP_CHATS_BY_SPACE: &str = "UPDATE space SET chats_seq = ?1, chats_op_id = ?2 WHERE id = ?3";
+const CHATS_SPACES_BY_SPACE: &str = "SELECT id, chats_op_id FROM space WHERE id = ?1";
 
 /// A message that is a waiting thread's parent: the same bump, found through `channel`'s
 /// `parent_message_id` index (`0026_scope_digest.sql`), so an ordinary message changes no row.
-const BUMP_CHATS_BY_PARENT: &str = "UPDATE space SET chats_seq = ?1, chats_op_id = ?2
-        WHERE id IN (SELECT space_id FROM channel WHERE parent_message_id = ?3 AND kind = 'thread')";
+const CHATS_SPACES_BY_PARENT: &str = "SELECT s.id, s.chats_op_id FROM space s
+        WHERE s.id IN (SELECT space_id FROM channel WHERE parent_message_id = ?1 AND kind = 'thread')";
+
+/// One space's chats revision: `(seq, chained revision id)`. `rebuild` resets it to `(0, '')`.
+const BUMP_CHATS: &str = "UPDATE space SET chats_seq = ?1, chats_op_id = ?2 WHERE id = ?3";
 
 /// Every statement the loader runs, for the plan test.
 pub fn statements() -> Vec<(&'static str, String)> {
@@ -1514,11 +1558,14 @@ pub fn statements() -> Vec<(&'static str, String)> {
         ("front bounds", FRONT_BOUNDS.to_string()),
         ("front times", FRONT_TIMES.to_string()),
         ("legacy edges", LEGACY_EDGES.to_string()),
+        ("config revision", CONFIG_REV.to_string()),
+        ("presence revision", PRESENCE_REV.to_string()),
+        ("chats spaces by channel", CHATS_SPACES_BY_CHANNEL.to_string()),
+        ("chats spaces by space", CHATS_SPACES_BY_SPACE.to_string()),
+        ("chats spaces by parent", CHATS_SPACES_BY_PARENT.to_string()),
         ("bump config", BUMP_CONFIG.to_string()),
         ("bump presence", BUMP_PRESENCE.to_string()),
-        ("bump chats by channel", BUMP_CHATS_BY_CHANNEL.to_string()),
-        ("bump chats by space", BUMP_CHATS_BY_SPACE.to_string()),
-        ("bump chats by parent", BUMP_CHATS_BY_PARENT.to_string()),
+        ("bump chats", BUMP_CHATS.to_string()),
     ]
 }
 
@@ -1763,7 +1810,8 @@ mod tests {
 
     /// `after_project` writes one counter pair per op and leaves every other column alone; `config`
     /// stays NULL (the resolved `Config` lives in the process LRU: a read handle may run this under
-    /// `PRAGMA query_only`, which must never write it).
+    /// `PRAGMA query_only`, which must never write it). The revision ids are chained
+    /// ([`chained_rev`]), so the assertion walks the same chain the projector builds (Opus r3 M1).
     #[test]
     fn the_projector_bumps_only_the_counters_an_op_changes() {
         let mut c = crate::db::open_memory().unwrap();
@@ -1780,23 +1828,27 @@ mod tests {
         assert_eq!(chats(&c), (0, String::new()));
 
         // a front op bumps presence only
+        let p2 = chained_rev("", "op-2");
         after_project(&c, &op("front.switch", "account:a", "f1", json!({}), 2)).unwrap();
-        assert_eq!(cache(&c), (0, String::new(), 2, "op-2".into()));
+        assert_eq!(cache(&c), (0, String::new(), 2, p2.clone()));
         // a member op bumps config only, keeping presence
+        let c3 = chained_rev("", "op-3");
         after_project(&c, &op("member.set", "account:a", "m1", json!({}), 3)).unwrap();
-        assert_eq!(cache(&c), (3, "op-3".into(), 2, "op-2".into()));
+        assert_eq!(cache(&c), (3, c3.clone(), 2, p2.clone()));
         // a non-identity pref changes nothing
         after_project(&c, &op("pref.set", "account:a", "p1", json!({"key": "chat_hidden:c"}), 4)).unwrap();
-        assert_eq!(cache(&c), (3, "op-3".into(), 2, "op-2".into()));
-        // an identity pref does
+        assert_eq!(cache(&c), (3, c3.clone(), 2, p2.clone()));
+        // an identity pref does, and chains the config revision it found
+        let c5 = chained_rev(&c3, "op-5");
         after_project(&c, &op("pref.set", "account:a", "p2", json!({"key": "chat_exclude:c"}), 5)).unwrap();
-        assert_eq!(cache(&c), (5, "op-5".into(), 2, "op-2".into()));
+        assert_eq!(cache(&c), (5, c5.clone(), 2, p2.clone()));
         // a channel op bumps its space's chats
+        let s6 = chained_rev("", "op-6");
         after_project(&c, &op("channel.set", "space:s", "c", json!({}), 6)).unwrap();
-        assert_eq!(chats(&c), (6, "op-6".into()));
+        assert_eq!(chats(&c), (6, s6.clone()));
         // a message nobody waits under changes nothing ...
         after_project(&c, &op("message.send", "space:s", "m2", json!({}), 7)).unwrap();
-        assert_eq!(chats(&c), (6, "op-6".into()));
+        assert_eq!(chats(&c), (6, s6.clone()));
         // ... but the one a thread is waiting for fills it
         c.execute(
             "INSERT INTO channel(id, space_id, kind, name, parent_message_id, created_at)
@@ -1804,17 +1856,20 @@ mod tests {
             [],
         )
         .unwrap();
+        let s8 = chained_rev(&s6, "op-8");
         after_project(&c, &op("message.send", "space:s", "m3", json!({}), 8)).unwrap();
-        assert_eq!(chats(&c), (8, "op-8".into()));
+        assert_eq!(chats(&c), (8, s8.clone()));
         // a config op outside an account scope (it never validates) still writes nothing
         after_project(&c, &op("member.set", "space:s", "m1", json!({}), 9)).unwrap();
-        assert_eq!(cache(&c), (5, "op-5".into(), 2, "op-2".into()));
+        assert_eq!(cache(&c), (5, c5, 2, p2));
         // a space's own row is stage 4's too: a second create is an LWW upsert that can change the
         // space's kind (and with it every chat's D-098/D-264 branch) without touching a channel
+        let s10 = chained_rev(&s8, "op-10");
         after_project(&c, &op("space.create", "space:s", "s", json!({"kind": "dm"}), 10)).unwrap();
-        assert_eq!(chats(&c), (10, "op-10".into()));
+        assert_eq!(chats(&c), (10, s10.clone()));
+        let s11 = chained_rev(&s10, "op-11");
         after_project(&c, &op("space.set", "space:s", "s", json!({"name": "Renamed"}), 11)).unwrap();
-        assert_eq!(chats(&c), (11, "op-11".into()));
+        assert_eq!(chats(&c), (11, s11));
 
         let config: Option<String> =
             c.query_row("SELECT config FROM identity_cache WHERE account_id = 'a'", [], |r| r.get(0)).unwrap();
