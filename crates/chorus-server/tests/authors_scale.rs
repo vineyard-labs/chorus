@@ -225,6 +225,10 @@ fn generated_worlds_answer_exactly_as_the_old_queries() {
             let owner_i = rng.below(3) as usize;
             let owner = owners[owner_i].clone();
             let space = w.space(&owner, "shared", &format!("S{sp}"));
+            // Messages of this space that are not currently deleted: a forward source must be
+            // Fetchable (D-149, `visibility::referenced_message_accessible`), a soft-deleted one
+            // is not.
+            let mut live: Vec<String> = Vec::new();
             let mut in_space = vec![owner_i];
             for (i, o) in owners.iter().enumerate() {
                 if i != owner_i && rng.chance(70) {
@@ -264,26 +268,29 @@ fn generated_worlds_answer_exactly_as_the_old_queries() {
                     w.say(&owners[who_i], &space, channel, &[&members[who_i][author_i]], &text)
                 };
                 msgs.push(m.clone());
+                live.push(m.clone());
                 let scope = format!("space:{space}");
                 if rng.chance(20) {
                     w.op(&owners[who_i], "message.delete", &scope, &m, json!({"message_id": m}));
+                    live.retain(|id| id != &m);
                     if rng.chance(50) {
                         w.op(&owners[who_i], "message.restore", &scope, &m, json!({"message_id": m}));
+                        live.push(m.clone());
                     }
                 }
             }
             // a thread under a message of this space, a forward, a guest channel, a permission
             // change and a late join: all after messages exist
             let scope = format!("space:{space}");
-            if let Some(parent) = msgs.last() {
+            if let Some(parent) = live.last() {
                 seen[0] = true;
                 let thread = w.channel(&owner, &space, "thread", "thread", json!({"parent_message_id": parent}));
                 let who_i = in_space[rng.below(in_space.len() as u64) as usize];
                 msgs.push(w.say(&owners[who_i], &space, &thread, &[&members[who_i][0]], "in a thread"));
             }
-            if rng.chance(25) && !msgs.is_empty() {
+            if rng.chance(25) && !live.is_empty() {
                 seen[1] = true;
-                let src = msgs[rng.below(msgs.len() as u64) as usize].clone();
+                let src = live[rng.below(live.len() as u64) as usize].clone();
                 let fwd = w.id();
                 let at = w.at();
                 w.op(
