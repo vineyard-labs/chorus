@@ -407,11 +407,16 @@ pub(crate) fn classify_post(w: &World, id: &str) -> Object {
 
 fn op_receive_object(w: &World, account: &str, op: &Op) -> Option<Object> {
     let k = op.kind.as_str();
-    if let Some(msg_id) = op::message_subject(op) {
+    if k.starts_with("read.") {
         // read.* never leaves the authoring account (SYNC §4.2, Appendix A)
-        if k.starts_with("read.") {
-            return Some(Object::ReadMark(msg_id.to_string()));
+        if op.account_id.as_deref() != Some(account) {
+            return None;
         }
+        return op::message_subject(op)
+            .map(|id| classify_message(w, id))
+            .or_else(|| op.payload.get("channel_id").and_then(Value::as_str).map(|cid| classify_channel(w, cid)));
+    }
+    if let Some(msg_id) = op::message_subject(op) {
         // Account-scoped poll.vote never leaves the voter's account (D-086)
         if k == "poll.vote" {
             return None;

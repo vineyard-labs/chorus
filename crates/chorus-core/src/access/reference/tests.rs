@@ -1169,3 +1169,36 @@ fn export_set_excludes_server_poll_tally_ops_d086() {
     assert!(!exp.ops.contains(&tally.id), "D-086: server poll_tally ops must not enter export_set");
     assert!(exp.messages.contains(&poll_msg), "poll parent message remains exported");
 }
+
+#[test]
+fn read_marks_never_leave_authoring_account_and_return_to_reader() {
+    let mut b = WorldBuilder::new();
+    let alpha = b.add_account(1, "system", true);
+    let bravo = b.add_account(2, "system", false);
+    let sp = id(2, 1);
+    let ch = id(3, 1);
+    let sc = format!("space:{sp}");
+    let msg = id(4, 1);
+    b.push(3, &alpha, &sc, "space.create", Some(&sp), json!({"kind": "shared", "name": "Club"}));
+    b.push(4, &alpha, &sc, "space.join", Some(&sp), json!({"account_id": alpha}));
+    b.push(5, &alpha, &sc, "space.join", Some(&sp), json!({"account_id": bravo}));
+    b.push(6, &alpha, &sc, "channel.create", Some(&ch), json!({"space_id": sp, "kind": "text", "name": "open"}));
+    b.push(7, &alpha, &sc, "message.send", Some(&msg), json!({"channel_id": ch, "text": "hello", "entities": []}));
+    let mark = b.push(
+        8,
+        &bravo,
+        &sc,
+        "read.mark",
+        Some(&msg),
+        json!({"channel_id": ch, "message_id": msg, "reader_member_id": ""}),
+    );
+    let w = b.world();
+    assert!(
+        !receives(&w, &alpha, &mark, 10),
+        "space owner / message author must not receive another account's read.mark"
+    );
+    assert!(
+        receives(&w, &bravo, &mark, 10),
+        "reader receives their own read.mark on another account's readable message"
+    );
+}
