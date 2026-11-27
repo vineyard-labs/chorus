@@ -835,3 +835,124 @@ pub(crate) fn message_channel(conn: &Connection, message: &str) -> rusqlite::Res
     );
     conn.prepare_cached(&sql)?.query_row([message], |r| Ok((r.get::<_, String>(0)?, r.get(1)?))).optional()
 }
+
+// ─── the recorded root (migration 0040, `docs/ACCESS.md` §4.6) ─────────────────────────────────
+
+/// SQL: the `(root_channel_id, depth)` a channel row `t` (an alias) is placed at, from structural
+/// ids only (D-123, D-463): a root channel (not a `thread`, a non-empty space) is its own root at
+/// depth 0; a thread takes its parent message's channel's recorded root, one level deeper, when that
+/// channel (from the message row or its purged tombstone, [`message_channel_sql`]) is placed, in the
+/// thread's own non-empty space, and the thread stays within [`MAX_THREAD_DEPTH`]. Anything else is
+/// unplaced (`NULL`, failing closed). By induction this is [`walk`]'s `root_channel_id()` and
+/// `depth()` for every chain that reaches a root (`tests/channel_root.rs`); a cycle is never placed.
+fn placement_sql(t: &str) -> String {
+    format!(
+        "CASE WHEN coalesce({t}.space_id, '') = '' THEN NULL
+              WHEN coalesce({t}.kind, 'text') <> 'thread' THEN {t}.id
+              ELSE (SELECT rp.root_channel_id FROM channel rp
+                     WHERE rp.id = {parent} AND rp.space_id = {t}.space_id
+                       AND rp.root_channel_id IS NOT NULL AND rp.depth < {cap})
+         END,
+         CASE WHEN coalesce({t}.space_id, '') = '' THEN NULL
+              WHEN coalesce({t}.kind, 'text') <> 'thread' THEN 0
+              ELSE (SELECT rp.depth + 1 FROM channel rp
+                     WHERE rp.id = {parent} AND rp.space_id = {t}.space_id
+                       AND rp.root_channel_id IS NOT NULL AND rp.depth < {cap})
+         END",
+        parent = message_channel_sql(&format!("nullif({t}.parent_message_id, '')")),
+        cap = MAX_THREAD_DEPTH,
+    )
+}
+
+/// Place one channel from its structure ([`placement_sql`]), overwriting whatever its row holds (a
+/// re-projected row, or a payload that named the columns), and settle the threads waiting below it
+/// when it is placed. The projector calls it after every `channel.*` op.
+pub(crate) fn place_channel(conn: &Connection, channel_id: &str) -> rusqlite::Result<()> {
+    conn.prepare_cached(&format!(
+        "UPDATE channel AS t SET (root_channel_id, depth) = (SELECT {}) WHERE t.id = ?1",
+        placement_sql("t")
+    ))?
+    .execute([channel_id])?;
+    let space: Option<String> = conn
+        .prepare_cached("SELECT space_id FROM channel WHERE id = ?1 AND root_channel_id IS NOT NULL")?
+        .query_row([channel_id], |r| r.get(0))
+        .optional()?;
+    if let Some(space) = space {
+        settle_roots(conn, &space)?;
+    }
+    Ok(())
+}
+
+/// A late `message.send`/`forward` (`message_id`): the threads waiting on it as their parent (the
+/// `channel(parent_message_id)` index, an empty probe for nearly every message) are placed now,
+/// with their whole subtree.
+pub(crate) fn place_waiting_on(conn: &Connection, message_id: &str) -> rusqlite::Result<()> {
+    let space: Option<String> = conn
+        .prepare_cached(
+            "SELECT space_id FROM channel WHERE parent_message_id = ?1 AND root_channel_id IS NULL
+               AND coalesce(space_id, '') <> '' LIMIT 1",
+        )?
+        .query_row([message_id], |r| r.get(0))
+        .optional()?;
+    if let Some(space) = space {
+        settle_roots(conn, &space)?;
+    }
+    Ok(())
+}
+
+/// Late fill, the whole subtree (§4.6): place every unplaced thread of `space` whose parent's
+/// channel is placed, breadth first, until a round places nothing (at most `MAX_THREAD_DEPTH`
+/// rounds, one level each). Unplaced threads are rare (`channel(space_id, root_channel_id)`), so a
+/// round is one index probe when nothing waits.
+fn settle_roots(conn: &Connection, space: &str) -> rusqlite::Result<()> {
+    let mut st = conn.prepare_cached(&format!(
+        "UPDATE channel AS t SET (root_channel_id, depth) = (SELECT {})
+          WHERE t.space_id = ?1 AND t.root_channel_id IS NULL AND t.kind = 'thread'
+            AND (SELECT rp.root_channel_id FROM channel rp
+                  WHERE rp.id = {} AND rp.space_id = t.space_id AND rp.depth < {})
+                IS NOT NULL",
+        placement_sql("t"),
+        message_channel_sql("nullif(t.parent_message_id, '')"),
+        MAX_THREAD_DEPTH,
+    ))?;
+    for _ in 0..MAX_THREAD_DEPTH {
+        if st.execute([space])? == 0 {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Record every channel's root from scratch (the 0040 migration and the end of a rebuild): roots
+/// first, then one thread level per statement, so the result is the same fixpoint the projector's
+/// incremental placement reaches in any arrival order.
+pub fn fill_roots(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute("UPDATE channel SET root_channel_id = NULL, depth = NULL", [])?;
+    conn.execute(
+        "UPDATE channel SET root_channel_id = id, depth = 0
+          WHERE coalesce(kind, 'text') <> 'thread' AND coalesce(space_id, '') <> ''",
+        [],
+    )?;
+    let mut st = conn.prepare(&format!(
+        "UPDATE channel AS t SET (root_channel_id, depth) = (SELECT {})
+          WHERE t.root_channel_id IS NULL AND t.kind = 'thread' AND coalesce(t.space_id, '') <> ''
+            AND (SELECT rp.root_channel_id FROM channel rp
+                  WHERE rp.id = {} AND rp.space_id = t.space_id AND rp.depth = ?1 - 1)
+                IS NOT NULL",
+        placement_sql("t"),
+        message_channel_sql("nullif(t.parent_message_id, '')"),
+    ))?;
+    for level in 1..=MAX_THREAD_DEPTH as i64 {
+        if st.execute([level])? == 0 {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// The recorded `(root_channel_id, depth)` of a channel (`None` when unknown or unplaced).
+pub fn recorded_root(conn: &Connection, channel_id: &str) -> rusqlite::Result<Option<(String, usize)>> {
+    conn.prepare_cached("SELECT root_channel_id, depth FROM channel WHERE id = ?1 AND root_channel_id IS NOT NULL")?
+        .query_row([channel_id], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as usize)))
+        .optional()
+}

@@ -540,9 +540,17 @@ CREATE TABLE channel (
   sort_key TEXT,
   special TEXT CHECK (special IS NULL OR special IN ('handover','notes')),  -- D-132 (0025): the channel's role, set at creation
   created_at INTEGER NOT NULL, archived_at INTEGER, deleted_at INTEGER,
-  clocks TEXT NOT NULL DEFAULT '{}'
+  clocks TEXT NOT NULL DEFAULT '{}',
+  -- 0040 (ACCESS.md §4.6): the recorded root of the thread chain and the depth below it (a root channel
+  -- is its own root at 0; NULL = not placed: a parent not arrived, another space, a cycle, deeper than
+  -- 32). Derived from structural ids only (`parent_message_id`, the parent's `channel_id`, kept by a
+  -- purge on the op row, D-463); `access::chain` places it, never a payload
+  root_channel_id TEXT,
+  depth INTEGER
 );
 CREATE INDEX channel_special ON channel(space_id, special) WHERE special IS NOT NULL;
+CREATE INDEX channel_root ON channel(root_channel_id);
+CREATE INDEX channel_unplaced ON channel(space_id) WHERE root_channel_id IS NULL;
 
 -- D-132 (0025): who took a handover (`handover.ack`, LWW per (message, member)) and the ticks on
 -- its checklist (`checklist.set`, LWW per (message, item)); derived, rebuilt from the log.

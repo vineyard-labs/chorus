@@ -1,0 +1,302 @@
+//! The recorded root (`channel.root_channel_id` + `depth`, migration 0040, `docs/ACCESS.md` §4.6):
+//! derived from structural ids only, equal to `access::chain::walk` for every channel after every
+//! op in any arrival order, rebuild-equal (purged parents included, D-463), refilled by a replayed
+//! migration, and reached through its indexes.
+
+mod common;
+
+use chorus_core::hlc::Hlc;
+use chorus_core::id::new_id;
+use chorus_core::op::Op;
+use chorus_core::time::TimeSource;
+use chorus_server::access::chain::{self, WalkOutcome};
+use chorus_server::{db, oplog, project};
+use common::Rng;
+use rusqlite::Connection;
+use serde_json::{Value, json};
+
+const T0: i64 = 1_790_000_000_000;
+
+fn id(n: u8) -> String {
+    new_id(1, [n; 10])
+}
+
+fn op(n: usize, kind: &str, scope: &str, entity: &str, payload: Value) -> Op {
+    let at = T0 + n as i64 * 1000;
+    let mut r = [7u8; 10];
+    r[..8].copy_from_slice(&(n as u64).to_be_bytes());
+    Op {
+        id: new_id(at as u64, r),
+        kind: kind.into(),
+        v: 1,
+        scope: scope.into(),
+        entity_id: Some(entity.into()),
+        hlc: Hlc::new(at as u64, 0, 1),
+        device_at: at,
+        tz_offset_min: 0,
+        mono: None,
+        boot_id: None,
+        time_source: TimeSource::Auto,
+        seen_seq: 0,
+        member_id: None,
+        payload,
+        seq: None,
+        account_id: Some(id(1)),
+        device_id: Some("d".into()),
+        occurred_at: Some(at),
+        received_at: Some(at),
+    }
+}
+
+fn fresh() -> Connection {
+    let mut c = db::open_memory().unwrap();
+    db::migrate(&mut c).unwrap();
+    c.execute("INSERT INTO account(id, kind, created_at) VALUES (?1, 'system', 0)", [id(1)]).unwrap();
+    c
+}
+
+/// Store and project one op the way ingest does after its checks (this is a projection test:
+/// arrival orders the access gates would hold are exactly the late fills under test).
+fn apply(c: &Connection, o: &Op) {
+    oplog::insert(c, o, false, false).unwrap();
+    project::after_insert(c, o).unwrap();
+}
+
+fn space_scope(n: u8) -> String {
+    format!("space:{}", id(n))
+}
+
+/// A space with a root channel, a thread chain three levels deep under it (with a message at each
+/// level), a thread whose parent message lives in another space (never placed), and two threads
+/// whose parents are in each other (a cycle, never placed).
+fn world() -> Vec<Op> {
+    let s = space_scope(10);
+    let s_id = id(10);
+    let s2 = space_scope(11);
+    let s2_id = id(11);
+    let (root, other) = (id(20), id(21));
+    let (t1, t2, t3, cross, cyc_a, cyc_b) = (id(30), id(31), id(32), id(33), id(34), id(35));
+    let (m0, m1, m2, m_other, m_a, m_b) = (id(40), id(41), id(42), id(43), id(44), id(45));
+    let author = id(50);
+    let send = |n, ch: &str, m: &str, sc: &str| {
+        op(n, "message.send", sc, m, json!({"channel_id": ch, "authors": [author], "text": "x", "entities": []}))
+    };
+    let thread = |n, ch: &str, parent: &str| {
+        op(
+            n,
+            "channel.create",
+            &s,
+            ch,
+            json!({"space_id": s_id, "kind": "thread", "name": "t", "parent_message_id": parent}),
+        )
+    };
+    vec![
+        op(0, "space.create", &s, &s_id, json!({"kind": "internal", "name": "Home"})),
+        op(1, "space.create", &s2, &s2_id, json!({"kind": "internal", "name": "Away"})),
+        op(2, "channel.create", &s, &root, json!({"space_id": s_id, "kind": "text", "name": "general"})),
+        op(3, "channel.create", &s2, &other, json!({"space_id": s2_id, "kind": "text", "name": "away"})),
+        send(4, &root, &m0, &s),
+        thread(5, &t1, &m0),
+        send(6, &t1, &m1, &s),
+        thread(7, &t2, &m1),
+        send(8, &t2, &m2, &s),
+        thread(9, &t3, &m2),
+        send(10, &other, &m_other, &s2),
+        thread(11, &cross, &m_other),
+        thread(12, &cyc_a, &m_b),
+        thread(13, &cyc_b, &m_a),
+        send(14, &cyc_a, &m_a, &s),
+        send(15, &cyc_b, &m_b, &s),
+    ]
+}
+
+/// `(id, root_channel_id, depth)` of every channel, as recorded.
+fn recorded(c: &Connection) -> Vec<(String, Option<String>, Option<i64>)> {
+    let mut st = c.prepare("SELECT id, root_channel_id, depth FROM channel ORDER BY id").unwrap();
+    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect()
+}
+
+/// Every channel's recorded root equals the walk's answer.
+fn assert_equals_walk(c: &Connection, what: &str) {
+    for (ch, root, depth) in recorded(c) {
+        let walked = match chain::walk(c, &ch).unwrap() {
+            WalkOutcome::Root { hops, .. } => Some((hops.last().unwrap().channel.id.clone(), hops.len() as i64 - 1)),
+            _ => None,
+        };
+        let stored = root.map(|r| (r, depth.expect("a placed channel has a depth")));
+        assert_eq!(stored, walked, "{what}: channel {ch}");
+        assert_eq!(
+            chain::recorded_root(c, &ch).unwrap().map(|(r, d)| (r, d as i64)),
+            walked,
+            "{what}: recorded_root({ch})"
+        );
+    }
+}
+
+#[test]
+fn the_recorded_root_equals_the_walk_after_every_op_in_any_arrival_order() {
+    let ops = world();
+    let mut first: Option<Vec<(String, Option<String>, Option<i64>)>> = None;
+    for seed in 1..=40u64 {
+        let mut order = ops.clone();
+        let mut r = Rng(seed * 0x9e37_79b9 | 1);
+        if seed > 1 {
+            for i in (1..order.len()).rev() {
+                order.swap(i, r.below(i as u64 + 1) as usize);
+            }
+        }
+        let mut c = fresh();
+        for (k, o) in order.iter().enumerate() {
+            apply(&c, o);
+            assert_equals_walk(&c, &format!("seed {seed} after op {k} ({})", o.kind));
+        }
+        let live = recorded(&c);
+        // the three-level chain is placed, the cross-space thread and the cycle are not
+        let depth_of = |ch: &str| live.iter().find(|(i, ..)| i == ch).and_then(|(_, _, d)| *d);
+        assert_eq!(depth_of(&id(32)), Some(3), "seed {seed}");
+        assert_eq!(depth_of(&id(33)), None, "seed {seed}: a parent in another space");
+        assert_eq!((depth_of(&id(34)), depth_of(&id(35))), (None, None), "seed {seed}: a cycle");
+        // the same fixpoint in every order, and rebuild-equal
+        match &first {
+            None => first = Some(live.clone()),
+            Some(f) => assert_eq!(&live, f, "seed {seed}: arrival order changed a root"),
+        }
+        project::rebuild(&mut c).unwrap();
+        assert_eq!(recorded(&c), live, "seed {seed}: rebuild");
+    }
+}
+
+/// Erase a message the way a purge leaves it (D-463): no row, its send rewritten to a tombstone
+/// that keeps the structural keys.
+fn erase(c: &Connection, message: &str, channel: &str) {
+    c.execute(
+        "UPDATE op SET payload = json_object('purged', json('true'), 'channel_id', ?2,
+                                             'visibility', json_object('mode', 'all'))
+          WHERE entity_id = ?1 AND kind = 'message.send'",
+        rusqlite::params![message, channel],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_purged_parent_keeps_its_threads_placed_across_rebuilds_and_late_arrivals() {
+    let ops = world();
+    // the chain arrives, then the middle parent is purged and the projections rebuilt
+    let mut c = fresh();
+    for o in &ops {
+        apply(&c, o);
+    }
+    let before = recorded(&c);
+    erase(&c, &id(41), &id(30));
+    project::rebuild(&mut c).unwrap();
+    assert_eq!(c.query_row("SELECT count(*) FROM message WHERE id = ?1", [id(41)], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    assert_eq!(recorded(&c), before, "the tombstone keeps the parent's channel (D-463)");
+    assert_equals_walk(&c, "after purge + rebuild");
+
+    // a late root: everything below `general` arrives first, the purged parent's tombstone already in
+    // the log, then the root channel itself places the whole subtree in one settle
+    let mut c = fresh();
+    let root_create = ops.iter().position(|o| o.entity_id.as_deref() == Some(id(20).as_str())).unwrap();
+    for (k, o) in ops.iter().enumerate() {
+        if k != root_create {
+            apply(&c, o);
+        }
+    }
+    erase(&c, &id(41), &id(30));
+    c.execute("DELETE FROM message WHERE id = ?1", [id(41)]).unwrap();
+    assert_eq!(chain::recorded_root(&c, &id(32)).unwrap(), None, "waiting for its root");
+    apply(&c, &ops[root_create]);
+    assert_eq!(
+        chain::recorded_root(&c, &id(32)).unwrap(),
+        Some((id(20), 3)),
+        "the whole subtree, through the tombstone"
+    );
+    assert_equals_walk(&c, "late root over a purged parent");
+    let live = recorded(&c);
+    project::rebuild(&mut c).unwrap();
+    assert_eq!(recorded(&c), live, "rebuild-equal");
+}
+
+#[test]
+fn the_depth_cap_and_forged_columns_fail_closed() {
+    let c = fresh();
+    let s = space_scope(10);
+    let s_id = id(10);
+    apply(&c, &op(0, "space.create", &s, &s_id, json!({"kind": "internal", "name": "Home"})));
+    let root = id(20);
+    apply(&c, &op(1, "channel.create", &s, &root, json!({"space_id": s_id, "kind": "text", "name": "g"})));
+    // 33 nested threads: levels 1..=32 are placed, the 33rd is past D-442's cap
+    let mut parent_channel = root.clone();
+    let mut n = 2;
+    let mut threads = Vec::new();
+    for level in 1..=33u32 {
+        let m = new_id(100 + u64::from(level), [3; 10]);
+        let t = new_id(200 + u64::from(level), [4; 10]);
+        apply(
+            &c,
+            &op(
+                n,
+                "message.send",
+                &s,
+                &m,
+                json!({"channel_id": parent_channel, "authors": [id(50)], "text": "x", "entities": []}),
+            ),
+        );
+        apply(
+            &c,
+            &op(
+                n + 1,
+                "channel.create",
+                &s,
+                &t,
+                json!({"space_id": s_id, "kind": "thread", "name": "t", "parent_message_id": m}),
+            ),
+        );
+        n += 2;
+        threads.push(t.clone());
+        parent_channel = t;
+    }
+    assert_eq!(chain::recorded_root(&c, &threads[31]).unwrap(), Some((root.clone(), 32)));
+    assert_eq!(chain::recorded_root(&c, &threads[32]).unwrap(), None, "depth 33 is past the cap");
+    assert_equals_walk(&c, "a 33-deep chain");
+    // a payload naming the columns never places a channel: the projector re-places it from structure
+    apply(
+        &c,
+        &op(n, "channel.set", &s, &threads[32], json!({"fields": {"root_channel_id": root, "depth": 1, "name": "x"}})),
+    );
+    assert_eq!(chain::recorded_root(&c, &threads[32]).unwrap(), None, "a forged root is overwritten");
+    assert_equals_walk(&c, "after a forged channel.set");
+}
+
+#[test]
+fn a_replayed_migration_refills_every_root() {
+    let mut c = fresh();
+    for o in &world() {
+        apply(&c, o);
+    }
+    let live = recorded(&c);
+    c.execute("UPDATE channel SET root_channel_id = NULL, depth = NULL", []).unwrap();
+    // one migration behind: 0040 runs again (replayable, like 0039) and its fill runs with it
+    let len = db::MIGRATIONS.len();
+    db::set_meta(&c, "schema_version", &(len - 1).to_string()).unwrap();
+    db::set_meta(&c, "last_migration", db::MIGRATIONS[len - 2].0).unwrap();
+    assert_eq!(db::MIGRATIONS[len - 1].0, "0040_channel_root");
+    assert_eq!(db::migrate(&mut c).unwrap(), 1);
+    assert_eq!(recorded(&c), live);
+    assert_equals_walk(&c, "after the migration's fill");
+}
+
+#[test]
+fn the_root_indexes_are_used() {
+    let c = fresh();
+    let plan = |sql: &str| -> String {
+        let mut st = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        st.query_map([], |r| r.get::<_, String>(3)).unwrap().map(Result::unwrap).collect::<Vec<_>>().join(" | ")
+    };
+    let p = plan("SELECT id FROM channel WHERE root_channel_id = 'r'");
+    assert!(p.contains("channel_root"), "{p}");
+    let p = plan("SELECT id FROM channel WHERE space_id = 's' AND root_channel_id IS NULL AND kind = 'thread'");
+    assert!(p.contains("channel_unplaced"), "{p}");
+    let p = plan("SELECT space_id FROM channel WHERE parent_message_id = 'm' AND root_channel_id IS NULL");
+    assert!(p.contains("channel_parent_message"), "{p}");
+}

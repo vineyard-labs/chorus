@@ -66,6 +66,18 @@ fn project_insert(conn: &Connection, o: &Op) -> anyhow::Result<()> {
     if o.kind == "channel.create" {
         refresh_channel_guests(conn, o.entity().unwrap_or(""))?;
     }
+    // ACCESS-1b (ACCESS.md §4.6): the recorded root. A channel op re-places its channel (whatever
+    // the row now holds), a message some thread waits on places that thread's whole subtree. A
+    // rebuild records every root once at its end instead (`access::chain::fill_roots`).
+    if !REBUILDING.with(|r| r.get())
+        && let Some(id) = o.entity()
+    {
+        if o.kind.starts_with("channel.") {
+            crate::access::chain::place_channel(conn, id)?;
+        } else if matches!(o.kind.as_str(), "message.send" | "message.forward") {
+            crate::access::chain::place_waiting_on(conn, id)?;
+        }
+    }
     Ok(())
 }
 
@@ -2348,6 +2360,9 @@ fn rebuild_on(
         [],
     )?;
     time("(thread links)", t.elapsed());
+    let t = std::time::Instant::now();
+    crate::access::chain::fill_roots(tx)?;
+    time("(channel roots)", t.elapsed());
     let t = std::time::Instant::now();
     rebuild_daily(tx)?;
     time("(daily totals)", t.elapsed());

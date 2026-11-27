@@ -51,6 +51,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0037_blob_promotion", include_str!("../migrations/0037_blob_promotion.sql")),
     ("0038_blob_cleanup", include_str!("../migrations/0038_blob_cleanup.sql")),
     ("0039_identity_cache", include_str!("../migrations/0039_identity_cache.sql")),
+    ("0040_channel_root", include_str!("../migrations/0040_channel_root.sql")),
 ];
 
 pub fn open(path: &Path) -> anyhow::Result<Connection> {
@@ -135,6 +136,9 @@ pub fn migrate(conn: &mut Connection) -> anyhow::Result<usize> {
         }
         if *name == "0018_post_history_diffs" {
             crate::post_history::backfill(&tx)?;
+        }
+        if *name == "0040_channel_root" {
+            crate::access::chain::fill_roots(&tx)?;
         }
         tx.execute(
             "INSERT INTO server_meta(key, value) VALUES ('schema_version', ?1)
