@@ -32,8 +32,10 @@ pub use world::{
     ProfileRelationshipRecord, PurgeFact, SpaceMemberRecord, SpaceRecord, World,
 };
 
-/// D-442: maximum nested thread depth allowed above a message.
-pub const MAX_THREAD_DEPTH: usize = 32;
+/// D-442: maximum nested thread depth allowed above a message. Defined once, in
+/// [`crate::identity::access`] (ACCESS-core-cap), and re-exported here so a reference answer and a
+/// server answer can never disagree about where the cap is.
+pub use crate::identity::access::MAX_THREAD_DEPTH;
 pub const TOO_DEEP_CODE: &str = "thread_too_deep";
 pub const TOO_DEEP_MESSAGE: &str = "Threads can't nest deeper than 32 levels";
 pub const READ_ONLY_CODE: &str = "chat_read_only";
