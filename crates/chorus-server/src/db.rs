@@ -187,7 +187,12 @@ pub fn set_meta(conn: &Connection, key: &str, value: &str) -> anyhow::Result<()>
 /// compact file, so no free page, freed cell or WAL frame of the source reaches it (D-457): a
 /// row deleted or purged before the copy is not in it, whatever its pages still hold.
 pub fn backup_to(conn: &Connection, dest: &Path) -> anyhow::Result<()> {
-    if let Some(dir) = dest.parent() {
+    // Named for SQLite first: a destination that has no SQLite name must fail before anything is
+    // created, or the copy would leave an empty file behind.
+    //
+    // A bare relative name (`out.db`) has an empty parent, which is no directory to create.
+    let target = crate::backup::sqlite_uri(dest, "mode=rw").context("the backup destination has no SQLite name")?;
+    if let Some(dir) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
     // SQLite accepts an existing empty file, so create it here rather than letting the copy make it
@@ -196,10 +201,9 @@ pub fn backup_to(conn: &Connection, dest: &Path) -> anyhow::Result<()> {
     let file = crate::private_fs::create_private_file(dest)
         .context("the backup destination already exists or could not be created")?;
     drop(file);
-    // Named for SQLite by a URI built from the native path, never a lossy string: under a non-UTF-8
-    // parent `to_string_lossy` names a different file, and the copy would then fail its digest
-    // (R8-10). The destination exists and is empty, so `mode=rw` (not `rwc`) is right.
-    let target = crate::backup::sqlite_uri(dest, "mode=rw").context("the backup destination has no SQLite name")?;
+    // The URI was built from the native path, never a lossy string: under a non-UTF-8 parent
+    // `to_string_lossy` names a different file, and the copy would then fail its digest (R8-10).
+    // The destination exists and is empty, so `mode=rw` (not `rwc`) is right.
     let result = conn.execute("VACUUM main INTO ?1", [target.as_str()]);
     if let Err(error) = result {
         // The file is this call's own (created exclusively above), so it may remove it.
@@ -212,6 +216,44 @@ pub fn backup_to(conn: &Connection, dest: &Path) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A bare relative destination has an empty parent, which is not a directory to create: the copy
+    /// must land beside the process, the same way `backup::create` and the restore treat the empty
+    /// parent. (`create_dir_all("")` happens to be a no-op in this std, so this pins the intent.)
+    #[test]
+    fn a_bare_relative_destination_copies_beside_the_process() {
+        let conn = open_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t (x)").unwrap();
+        let name = format!("chorus-backup-to-bare-{:016x}.db", rand::random::<u64>());
+        let dest = Path::new(&name);
+        assert_eq!(dest.parent(), Some(Path::new("")), "the case under test");
+        let result = backup_to(&conn, dest);
+        let copied = dest.exists();
+        let _ = std::fs::remove_file(&dest);
+        result.unwrap();
+        assert!(copied, "the copy was written beside the process");
+    }
+
+    /// The destination's SQLite name is resolved before anything is created: a name SQLite cannot
+    /// take must not leave an empty file behind.
+    #[cfg(windows)]
+    #[test]
+    fn a_destination_without_a_sqlite_name_leaves_no_file_behind() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        use std::path::PathBuf;
+
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = PathBuf::from(target).join(format!("db-uri-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let conn = open_memory().unwrap();
+        // a lone surrogate is a path Windows accepts but `Path::to_str` (and so the URI) refuses
+        let dest = root.join(OsString::from_wide(&[0xD800]));
+        let error = backup_to(&conn, &dest).unwrap_err().to_string();
+        assert!(error.contains("no SQLite name"), "{error}");
+        assert!(!dest.exists(), "a failed name left an empty file behind");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn migrates_fresh_and_is_idempotent() {
