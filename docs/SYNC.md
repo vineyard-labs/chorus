@@ -484,17 +484,26 @@ creates what it names: it waits while any op of this device it has not had accep
 that entity — one in flight or held, or still pending anywhere in the outbox, ahead of it or
 **behind** it — and that includes the copies a restore puts back into the outbox (SYNC §7.3): a
 restoring create is on its way like a new one, so a reaction or reply on a message whose restored
-copy is held (its file not on the restored server yet) waits for it too. The rule does not depend
-on the outbox being in creation order: a resume that
+copy is held (its file not on the restored server yet) waits for it too. **Restore copies obey the
+same rule among themselves**: a restored reaction never leaves in the batch after its restored
+message while that message is in flight or held — outside the restore window the server judges both
+as fresh ops, and its same-batch hold does not reach into the next batch, so the reaction would be
+refused for good (`a_restoring_reaction_waits_across_a_batch_boundary`). A restore copy waits only
+for other restore copies, never for a new op (it was accepted once, after its parents, which are on
+the server or in the restore set), so the two queues cannot wait on each other in a cycle. The rule
+does not depend on the outbox being in creation order: a resume that
 merges another tab's list (`reload_meta`), a tab adopting another's ops (`adopt_local`) or two
 tabs writing in the same millisecond can leave a dependent first, and the engine holds it
-(`ClientEngine::pump`, `fill_batch`). The entities created by pending ops come from
-`ClientStore::pending_creates`, recomputed once per `pump`: a pass over the outbox ids (a 10 000-op
-outbox costs one pass per pump, and `pending` walks past the remembered blocked ids, so at most
-`MAX_IN_FLIGHT` passes, not one per op). A restoring copy is classified once, when its batch is
-pushed, and its pair is kept while the copy is in flight or held (`ClientEngine`'s record), so a
-40 000-op restore is not re-classified on every pump of its drain
-(`a_large_restore_is_classified_once_not_once_per_pump`). The classifier is
+(`ClientEngine::pump`, `fill_batch`). The entities created by pending new ops come
+from `ClientStore::pending_creates`, recomputed once per `pump`: a pass over the outbox ids (a
+10 000-op outbox costs one pass per pump, and `pending` walks past the remembered blocked ids, so at
+most `MAX_IN_FLIGHT` passes, not one per op). The restore copies' come from
+`ClientStore::restoring_creates`, indexed by created pair once per connection and again only when
+copies are added (`ClientStore::restore_version`), so a 40 000-op restore is classified once, not
+on every pump of its drain (`a_large_restore_is_classified_once_not_once_per_pump`). An entry of
+that index holds nothing once its op has left: every check asks `ClientStore::unaccepted` first, so
+an acked, refused, pulled, forgotten or cancelled copy never needs an event to release what waits on
+it. The classifier is
 `chorus_core::sync::created_dep`, the one
 answer to "which `(table, entity)` does this op create" (D-443), so the send rule and
 `parent_state` cannot disagree about an upsert-only parent. Both sides of the comparison are
@@ -586,7 +595,11 @@ user action
   unsent ops stay, to be refused with a reason. An ack for a batch whose scope went away while
   it was in flight forgets that scope again: the server acks an op it already has by id before
   asking about access, which would otherwise confirm it on a device that no longer reads the
-  scope (found by the simulator, §9.2).
+  scope (found by the simulator, §9.2). A `caught` for a scope whose restore copies (§7.3) are
+  still on their way is settled — sweep and compare — only once the last is answered
+  (`ClientStore::restoring_in`): the server acks a copy it has by id before asking about access,
+  so a copy confirmed after the sweep would stay although the account no longer sees it
+  (`a_digest_check_waits_for_the_scopes_restore_copies`).
 - **Backoff**: reconnect immediately on network change (Android `ConnectivityManager` callback,
   web `online` event) and on a push tickle; otherwise exponential 1 s → 5 min with ±30 % jitter.
 - **Liveness and sign-out (web, D-148)**: the connection is one state machine,

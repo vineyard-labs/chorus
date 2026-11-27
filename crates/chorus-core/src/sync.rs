@@ -330,21 +330,43 @@ pub trait ClientStore {
     /// Pending ops excluding `skip`: new local ops in creation order (`restore == false`) or
     /// ops being restored to the server after a restore (`restore == true`).
     fn pending(&self, skip: &BTreeSet<String>, limit: usize, restore: bool) -> Vec<Op>;
-    /// The `(table, entity)` each unsent op of this device brings into being, with its op id, in
-    /// creation order: what the send-ordering rule needs to see without depending on the order of
-    /// the outbox (`ClientEngine::pump`). Unsent includes the copies a restore puts back into the
-    /// outbox (SYNC §7.3): a restoring create is on its way exactly like a new one, so a dependent
-    /// that names it must wait for it too. The default asks [`ClientStore::pending`] for both; a
-    /// store that can walk its outbox without copying the ops over overrides it, and may then leave
-    /// the restore copies out (they are classified once, when their batch is pushed, and the pump
-    /// keeps the ones in flight or held — see `ClientEngine::restore_creates`).
+    /// The `(table, entity)` each unsent **new** op of this device brings into being, with its op id,
+    /// in creation order: what the send-ordering rule needs to see without depending on the order of
+    /// the outbox (`ClientEngine::pump`, SYNC §6.5). Read once per pump. The restore copies are not
+    /// here: they are [`ClientStore::restoring_creates`], indexed once per connection.
     fn pending_creates(&self) -> Vec<(String, Dep)> {
         self.pending(&BTreeSet::new(), usize::MAX, false)
             .into_iter()
-            .chain(self.pending(&BTreeSet::new(), usize::MAX, true))
             .filter_map(|o| created_dep(&o).map(|dep| (o.id.clone(), dep)))
             .collect()
     }
+    /// The `(table, entity)` each unaccepted **restore copy** (SYNC §7.3) creates, with its op id. A
+    /// restoring create is on its way like a new one, so whatever names it waits for it — a new op
+    /// and another restore copy alike. The engine indexes this once per connection, and again only
+    /// when [`ClientStore::restore_version`] says copies were added, never on every pump.
+    fn restoring_creates(&self) -> Vec<(String, Dep)> {
+        self.pending(&BTreeSet::new(), usize::MAX, true)
+            .into_iter()
+            .filter_map(|o| created_dep(&o).map(|dep| (o.id.clone(), dep)))
+            .collect()
+    }
+    /// Changes whenever ops are added to the restoring set (a demotion, a reload of the saved
+    /// outbox, a copy loaded or taken over): the engine rebuilds its index of
+    /// [`ClientStore::restoring_creates`] when it does. Removals need no change — every use of the
+    /// index asks [`ClientStore::unaccepted`] first. A store that never restores keeps the default.
+    fn restore_version(&self) -> u64 {
+        0
+    }
+    /// Whether a restore copy of `scope` is still on its way (unsent, in flight or held): a digest
+    /// check of the scope is settled only once none is, because an ack that confirms a copy after
+    /// the sweep would keep an op the account may no longer see (SYNC §6.5, the repair).
+    fn restoring_in(&self, scope: &str) -> bool {
+        self.pending(&BTreeSet::new(), usize::MAX, true).iter().any(|o| o.scope == scope)
+    }
+    /// Whether `id` is an op of this device still on its way: in the outbox (new or restoring), not
+    /// accepted, not refused, not dropped. What a recorded creator is checked against before it may
+    /// hold anything (an acked, refused, forgotten, pulled or cancelled one never does).
+    fn unaccepted(&self, id: &str) -> bool;
     /// Put every confirmed op of a scope back into the outbox, flagged restore, keeping its
     /// stamps except `seq` (SYNC.md §7.3).
     fn demote_for_restore(&mut self, scope: &str);
@@ -552,18 +574,114 @@ pub(crate) fn written_dep(op: &Op) -> Option<Dep> {
     Some(Dep { table: entity_table(op)?, id: id.to_string() })
 }
 
-/// Whether `dep` is one of the `(table, entity)` pairs in `blockers` still has to be created —
-/// `"poll"` matching a `"message"` or `"post"` blocker, as [`Dep::matches_table`] says.
-fn names_uncreated(dep: &Dep, blockers: &BTreeSet<Dep>) -> bool {
-    let has = |table: &'static str| blockers.get(&Dep { table, id: dep.id.clone() }).is_some();
-    has(dep.table) || (dep.table == "poll" && (has("message") || has("post")))
+/// Who still has to create each `(table, entity)` pair (SYNC §6.5): what the send-ordering rule
+/// checks every candidate against, for both queues of the outbox.
+#[derive(Debug, Default)]
+struct Creators {
+    /// The new outbox's creating ops, by the pair they create: read from
+    /// [`ClientStore::pending_creates`] at the start of every pump, so never stale.
+    new: BTreeMap<Dep, Vec<String>>,
+    /// The restore copies' creating ops, by the pair they create, with the
+    /// [`ClientStore::restore_version`] they were read at: indexed once per connection (and again
+    /// only when copies are added), so a 40 000-op restore is not re-classified on every pump of its
+    /// drain. A copy that has gone since (acked, refused, pulled, forgotten, cancelled) is dropped the
+    /// first time a check meets it: every hit asks [`ClientStore::unaccepted`] first, so an entry
+    /// can never hold anything after its op left.
+    restore: Option<(u64, BTreeMap<Dep, BTreeSet<String>>)>,
 }
 
-/// The first entity `op` names that one of `blockers` still has to create, if any: what makes an op
-/// wait in [`ClientEngine::pump`]. `own` is the `(table, entity)` the op itself creates (a creating
-/// op does not wait for itself, not even an upsert `set` whose `deps` include its own row).
-fn blocking_dep(op: &Op, blockers: &BTreeSet<Dep>, own: Option<&Dep>) -> Option<Dep> {
-    deps(op).into_iter().find(|dep| Some(dep) != own && names_uncreated(dep, blockers))
+impl Creators {
+    /// Read what the outbox's pending ops create: the new outbox every time, the restore copies
+    /// when the store says they changed (or nothing has been indexed on this connection). Returns
+    /// how many new and how many restoring creates it classified.
+    fn refresh(&mut self, store: &dyn ClientStore) -> (usize, usize) {
+        self.new.clear();
+        let creates = store.pending_creates();
+        let seen = creates.len();
+        for (id, dep) in creates {
+            self.new.entry(dep).or_default().push(id);
+        }
+        let version = store.restore_version();
+        let mut restoring = 0;
+        if self.restore.as_ref().is_none_or(|(at, _)| *at != version) {
+            let mut index: BTreeMap<Dep, BTreeSet<String>> = BTreeMap::new();
+            for (id, dep) in store.restoring_creates() {
+                restoring += 1;
+                index.entry(dep).or_default().insert(id);
+            }
+            self.restore = Some((version, index));
+        }
+        (seen, restoring)
+    }
+
+    /// Whether an unaccepted op other than `me` creates `dep` — `"poll"` matching a `"message"` or
+    /// `"post"`, as [`Dep::matches_table`] says — and if so whether that creator is out of this
+    /// queue's hands (`true`: in flight or held, in `taken`, or for a new op a restore copy, which
+    /// never waits for a new op) or only unsent in the same queue (`false`: a chain, or a cycle).
+    ///
+    /// A restore copy (`restore`) waits only for restore copies: it was accepted once, after its
+    /// parents, which are on the server or in the restore set. So the two queues never wait on each
+    /// other in a cycle, and a new op waiting on a restore copy is never cycling.
+    fn waits_on(
+        &mut self,
+        dep: &Dep,
+        me: &str,
+        restore: bool,
+        taken: &BTreeSet<String>,
+        store: &dyn ClientStore,
+    ) -> Option<bool> {
+        let tables: &[&'static str] =
+            if dep.table == "poll" { &["poll", "message", "post"] } else { std::slice::from_ref(&dep.table) };
+        let mut found: Option<bool> = None;
+        for &table in tables {
+            let key = Dep { table, id: dep.id.clone() };
+            if let Some((_, index)) = self.restore.as_mut()
+                && let Some(ids) = index.get_mut(&key)
+            {
+                ids.retain(|id| store.unaccepted(id));
+                if ids.is_empty() {
+                    index.remove(&key);
+                } else if ids.iter().any(|c| c != me) {
+                    let out_of_hand = !restore || ids.iter().any(|c| c != me && taken.contains(c));
+                    found = Some(found.unwrap_or(false) || out_of_hand);
+                }
+            }
+            if !restore
+                && let Some(ids) = self.new.get(&key)
+                && ids.iter().any(|c| c != me)
+            {
+                let out_of_hand = ids.iter().any(|c| c != me && taken.contains(c));
+                found = Some(found.unwrap_or(false) || out_of_hand);
+            }
+        }
+        found
+    }
+
+    /// The first entity `op` names that an unaccepted op still has to create, if any — one whose
+    /// creator is out of this queue's hands first — and whether it is ([`Creators::waits_on`]). An
+    /// op never waits for the entity it creates itself, not even an upsert `set` whose `deps`
+    /// include its own row.
+    fn blocker(
+        &mut self,
+        op: &Op,
+        restore: bool,
+        taken: &BTreeSet<String>,
+        store: &dyn ClientStore,
+    ) -> Option<(Dep, bool)> {
+        let own = created_dep(op);
+        let mut first: Option<(Dep, bool)> = None;
+        for dep in deps(op) {
+            if Some(&dep) == own.as_ref() {
+                continue;
+            }
+            match self.waits_on(&dep, &op.id, restore, taken, store) {
+                Some(true) => return Some((dep, true)),
+                Some(false) if first.is_none() => first = Some((dep, false)),
+                _ => {}
+            }
+        }
+        first
+    }
 }
 
 /// Maximum `unknown_parent` retry attempts before moving a held op to *Sync issues* (Opus 3 / Hydrogen 4),
@@ -601,6 +719,10 @@ pub struct ClientEngine {
     repairing: HashMap<String, BTreeSet<String>>,
     /// Repairs started per scope on this connection, against [`REPAIR_ATTEMPTS`].
     repair_attempts: HashMap<String, u8>,
+    /// `caught` digests of scopes whose restore copies were still on their way when it came: the
+    /// sweep and the comparison wait until none is ([`ClientStore::restoring_in`]), since a copy
+    /// confirmed after the sweep would stay although the account may no longer see it.
+    deferred_caught: BTreeMap<String, Digest>,
     /// Keep only message-family ops written since this time (SYNC §6.5), `None`: everything.
     /// Takes effect at the next connect.
     pub window: Option<i64>,
@@ -608,24 +730,24 @@ pub struct ClientEngine {
     /// may be sent again. [`ClientEngine::pump`] skips them until then; `now` is the device
     /// time of the latest event, set by the caller (`Replica::on_frame`, `tick`, `create`).
     pub held: BTreeMap<String, i64>,
-    /// Pending ops this engine found waiting on an entity it has not had accepted, with the
-    /// `(table, entity)` dependency that blocks each. They are skipped without spending the scan
-    /// budget, so a head of blocked ops cannot starve the outbox behind them; an entry goes when
-    /// its blocker is no longer unconfirmed. Bounded by the outbox (one entry per waiting op).
-    blocked_pending: BTreeMap<String, Dep>,
-    /// What the restore copies this engine pushed create, by op id, while they are in flight or
-    /// held (SYNC §7.3). The store no longer walks its whole restore set on every pump, so this is
-    /// where a new op's wait for a restoring create comes from; an entry goes as soon as its copy
-    /// is neither in flight nor held. Bounded by `MAX_IN_FLIGHT * BATCH_OPS` plus the held copies,
-    /// never by the size of the restore.
-    restore_creates: BTreeMap<String, Dep>,
+    /// Pending ops (of either queue) this engine found waiting on an entity it has not had
+    /// accepted, with the `(table, entity)` dependency that blocks each and whether the op is a
+    /// restore copy. They are skipped without spending the scan budget, so a head of blocked ops
+    /// cannot starve the outbox behind them; an entry goes when its blocker is no longer
+    /// unaccepted. Bounded by the outbox (one entry per waiting op).
+    blocked_pending: BTreeMap<String, (Dep, bool)>,
+    /// Who still has to create what (both queues): see [`Creators`].
+    creators: Creators,
     /// Candidate ops the last `pump` examined (tests: the walk's cost, see [`PUMP_SCAN`]).
     #[cfg(test)]
     pub scanned: std::cell::Cell<usize>,
-    /// Pending creates the last `pump` classified, store walk plus recorded restore copies (tests:
-    /// this must not grow with the restoring set, see `a_large_restore_is_classified_once`).
+    /// New-outbox creates the last `pump` classified (tests).
     #[cfg(test)]
     pub creates_seen: std::cell::Cell<usize>,
+    /// Restore copies classified since the engine was made (tests: each once per connection, not
+    /// once per pump, see `a_large_restore_is_classified_once`).
+    #[cfg(test)]
+    pub restore_classified: std::cell::Cell<usize>,
     /// First device time (`now`) an op received `unknown_parent`, to bound hold duration.
     unknown_parent_since: BTreeMap<String, i64>,
     /// Number of `unknown_parent` acks received per op id, to bound retry count.
@@ -646,14 +768,17 @@ impl ClientEngine {
             read_only: None,
             repairing: HashMap::new(),
             repair_attempts: HashMap::new(),
+            deferred_caught: BTreeMap::new(),
             window: None,
             held: BTreeMap::new(),
             blocked_pending: BTreeMap::new(),
-            restore_creates: BTreeMap::new(),
+            creators: Creators::default(),
             #[cfg(test)]
             scanned: std::cell::Cell::new(0),
             #[cfg(test)]
             creates_seen: std::cell::Cell::new(0),
+            #[cfg(test)]
+            restore_classified: std::cell::Cell::new(0),
             unknown_parent_since: BTreeMap::new(),
             unknown_parent_retries: BTreeMap::new(),
             now: 0,
@@ -663,6 +788,8 @@ impl ClientEngine {
     pub fn on_connect(&mut self, store: &mut dyn ClientStore, clock: ClockReading, token: &str) -> Frame {
         self.state = ClientState::AwaitWelcome;
         self.in_flight.clear();
+        // the restore copies are indexed again on every connection (SYNC §6.5)
+        self.creators.restore = None;
         // what the window left behind goes before the digests are taken
         if let Some(w) = self.window {
             store.trim(w);
@@ -708,71 +835,56 @@ impl ClientEngine {
         // held ops whose time has come go out again with the rest
         let now = self.now;
         self.held.retain(|_, until| *until > now);
-        // What cannot be named yet, wherever it sits in the outbox: the `(table, entity)` pairs
-        // the ops this device has not had accepted yet bring into being — new ones and the copies
-        // a restore puts back (SYNC §7.3). `hard` is those in flight or held (they are still
-        // pending in the store, but the walk skips their ids, so they must be read from here);
-        // `soft` is every pending create, including the ones behind the candidate — the rule must
-        // not depend on the outbox being in creation order, because a merge after a restart or
-        // another tab's list can put a dependent first.
-        let unsent: BTreeSet<String> =
-            self.in_flight.values().flatten().map(|(id, _)| id.clone()).chain(self.held.keys().cloned()).collect();
-        // A restoring copy's pair was worked out once, when its batch was pushed: that is what
-        // lets the store's walk skip the whole restore set instead of re-classifying it on every
-        // pump of a large restore (LOW 2). An entry goes when its copy is no longer in flight or
-        // held (acked, refused, forgotten).
-        self.restore_creates.retain(|id, _| unsent.contains(id));
-        let creates = store.pending_creates();
+        // What cannot be named yet, wherever it sits in the outbox: the `(table, entity)` pairs the
+        // ops this device has not had accepted yet bring into being — new ones (read every pump)
+        // and the copies a restore puts back (SYNC §7.3, indexed once per connection). The rule
+        // must not depend on the outbox being in creation order, because a merge after a restart or
+        // another tab's list can put a dependent first, and it holds between restore copies as much
+        // as for new ops: a restored reaction in the batch after its held restored message would
+        // be refused for good (Astra r6 #1).
+        let mut creators = std::mem::take(&mut self.creators);
+        let (_new_seen, _restore_seen) = creators.refresh(store);
         #[cfg(test)]
-        self.creates_seen.set(creates.len() + self.restore_creates.len());
-        let restore_creates = self.restore_creates.values().cloned();
-        let mut hard: BTreeSet<Dep> = crate::sort::set(
-            creates.iter().filter(|(id, _)| unsent.contains(id)).map(|(_, dep)| dep.clone()).chain(restore_creates),
-        );
-        let soft: BTreeSet<Dep> =
-            crate::sort::set(creates.iter().map(|(_, dep)| dep.clone()).chain(self.restore_creates.values().cloned()));
+        {
+            self.creates_seen.set(_new_seen);
+            self.restore_classified.set(self.restore_classified.get() + _restore_seen);
+        }
         // An entry stays while the dependency it waits on is still unaccepted. The op it belongs
         // to need not create anything itself: a reaction or a read mark waiting on a pending
-        // message is exactly the case this map exists for, and requiring the blocked op's own id
-        // to be a creating op's dropped every such entry on the next pump, which then re-examined
-        // the same head for ever (review round 2, Sol-3). An entry whose op is no longer pending
-        // is harmless: it only costs one skipped id until its blocker resolves.
-        self.blocked_pending.retain(|_id, dep| names_uncreated(dep, &hard) || names_uncreated(dep, &soft));
+        // message is exactly the case this map exists for (review round 2, Sol-3). An entry whose
+        // op is no longer pending is harmless: it only costs one skipped id until its blocker
+        // resolves.
+        let none = BTreeSet::new();
+        self.blocked_pending.retain(|id, (dep, restore)| creators.waits_on(dep, id, *restore, &none, store).is_some());
         // Ops being restored after a server restore go first, in their own batches.
         for restore in [true, false] {
             while self.in_flight.len() < MAX_IN_FLIGHT {
+                // in flight or held, including the batches this pump chose: what they create is out
+                // of reach until their ack, so a dependent waits a round trip per level (P-3)
                 let taken: BTreeSet<String> = crate::sort::set(
                     self.in_flight.values().flatten().map(|(id, _)| id.clone()).chain(self.held.keys().cloned()),
                 );
-                let ops = self.fill_batch(store, &taken, &hard, &soft, restore);
+                let ops = self.fill_batch(store, &taken, &mut creators, restore);
                 if ops.is_empty() {
                     break;
                 }
-                // chosen now: what it creates is as unreachable as an in-flight op's for the rest of
-                // this pump, so the dependent behind it waits for the next ack (P-3). A restore copy
-                // keeps its pair recorded until its batch is answered.
-                if restore {
-                    for o in &ops {
-                        if let Some(dep) = created_dep(o) {
-                            self.restore_creates.insert(o.id.clone(), dep);
-                        }
-                    }
-                }
-                hard.extend(ops.iter().filter_map(created_dep));
                 self.next_batch += 1;
                 let batch = format!("b{}", self.next_batch);
                 self.in_flight.insert(batch.clone(), ops.iter().map(|o| (o.id.clone(), o.scope.clone())).collect());
                 out.push(Frame::Push { batch, ops, restore });
             }
         }
+        self.creators = creators;
         out
     }
 
-    /// Up to [`BATCH_OPS`] ops that may go now, walking the outbox in creation order. An op waits if
-    /// it names an entity that some op of this device it has not had accepted yet creates, wherever
-    /// that op sits: in flight or held (`hard`), or still pending anywhere in the outbox (`soft`) —
-    /// including behind the candidate, which is why the outbox order cannot decide this. The op's own
-    /// created entity never counts (a creating op does not wait for itself).
+    /// Up to [`BATCH_OPS`] ops of one queue (new ops, or restore copies when `restore`) that may go
+    /// now, walking it in order. An op waits if it names an entity that some op of this device it
+    /// has not had accepted yet creates, wherever that op sits: in flight or held (in `taken`), or
+    /// still pending anywhere in the outbox — including behind the candidate, which is why the
+    /// outbox order cannot decide this ([`Creators::blocker`]). The op's own created entity never
+    /// counts (a creating op does not wait for itself). Restore copies obey the same rule against
+    /// the other restore copies (Astra r6 #1).
     ///
     /// The wait is what keeps a dependent write from being refused for good: the server refuses an
     /// op whose parent it has not seen (`forbidden`, no retry) and a refused op is never sent again.
@@ -788,14 +900,9 @@ impl ClientEngine {
         &mut self,
         store: &dyn ClientStore,
         taken: &BTreeSet<String>,
-        hard: &BTreeSet<Dep>,
-        soft: &BTreeSet<Dep>,
+        creators: &mut Creators,
         restore: bool,
     ) -> Vec<Op> {
-        if restore {
-            // re-sends of ops the server once accepted: checked then, so no ordering rule
-            return store.pending(taken, BATCH_OPS, true);
-        }
         let mut skip = taken.clone();
         skip.extend(self.blocked_pending.keys().cloned());
         let mut chosen: Vec<Op> = Vec::new();
@@ -806,7 +913,7 @@ impl ClientEngine {
         let mut exhausted_all = false;
         while chosen.len() < BATCH_OPS && scanned < PUMP_SCAN {
             let want = BATCH_OPS - chosen.len();
-            let page = store.pending(&skip, want, false);
+            let page = store.pending(&skip, want, restore);
             let n = page.len();
             scanned += n;
             if n == 0 {
@@ -815,15 +922,10 @@ impl ClientEngine {
             }
             let exhausted = n < want;
             for op in page {
-                let own = created_dep(&op);
-                let hard_hit = blocking_dep(&op, hard, own.as_ref());
-                let reason = hard_hit.clone().or_else(|| blocking_dep(&op, soft, own.as_ref()));
-                if let Some(dep) = reason {
-                    self.blocked_pending.insert(op.id.clone(), dep);
+                if let Some((dep, out_of_hand)) = creators.blocker(&op, restore, taken, store) {
+                    self.blocked_pending.insert(op.id.clone(), (dep, restore));
                     skip.insert(op.id.clone());
-                    if hard_hit.is_some() {
-                        hard_seen = true;
-                    }
+                    hard_seen |= out_of_hand;
                     continue;
                 }
                 self.blocked_pending.remove(&op.id);
@@ -855,7 +957,7 @@ impl ClientEngine {
             let mut skip = taken.clone();
             let mut all = false;
             while !hard_waiting && seen < PUMP_SCAN {
-                let page = store.pending(&skip, BATCH_OPS, false);
+                let page = store.pending(&skip, BATCH_OPS, restore);
                 let n = page.len();
                 seen += n;
                 if n == 0 {
@@ -864,10 +966,9 @@ impl ClientEngine {
                 }
                 let short = n < BATCH_OPS;
                 for op in page {
-                    let own = created_dep(&op);
-                    let hard_hit = blocking_dep(&op, hard, own.as_ref());
+                    let out_of_hand = creators.blocker(&op, restore, taken, store).is_some_and(|(_, w)| w);
                     skip.insert(op.id.clone());
-                    if hard_hit.is_some() {
+                    if out_of_hand {
                         hard_waiting = true;
                         break;
                     }
@@ -937,6 +1038,23 @@ impl ClientEngine {
         out.push(Frame::Pull { scope: scope.to_string(), after: 0 });
     }
 
+    /// A scope's catch-up or re-pull ended with the server's digest: end a repair (what the re-pull
+    /// didn't deliver, the account no longer sees) and compare.
+    fn settle_caught(&mut self, store: &mut dyn ClientStore, scope: &str, digest: Digest, out: &mut Vec<Frame>) {
+        if let Some(seen) = self.repairing.remove(scope) {
+            store.evict(scope, &seen);
+        }
+        // Whether that ended a repair or this was a plain digest check, the device must not treat a
+        // scope as repaired while its digest still differs. Live ops can land in a repair's set:
+        // the server stops fan-out only once it has processed the pull, so an op fanned out in
+        // between is recorded as delivered when the pull's snapshot does not have it (a permission
+        // change hid it meanwhile). The sweep then keeps it and only the digest says so - so
+        // compare, and repair again (bounded).
+        if store.digest(scope) != digest {
+            self.start_repair(store, scope, out);
+        }
+    }
+
     pub fn on_frame(&mut self, store: &mut dyn ClientStore, frame: Frame) -> Vec<Frame> {
         let mut out = Vec::new();
         match frame {
@@ -951,6 +1069,7 @@ impl ClientEngine {
                 }
                 self.repairing.clear();
                 self.repair_attempts.clear();
+                self.deferred_caught.clear();
                 store.set_scopes(&scopes);
                 self.state = ClientState::Live;
                 if reconcile {
@@ -1027,9 +1146,9 @@ impl ClientEngine {
                         }
                         (_, _, Some(AckError { retry_after_ms: Some(ms), .. })) => {
                             // while it waits, ops that name what it creates wait for it too: it
-                            // stays pending, so `pump` reads what it creates from the store — and
-                            // for a restore copy still on its way (SYNC §7.3), from the batch
-                            // record `restore_creates`, which keeps an entry while it is held
+                            // stays unaccepted, so `pump` still counts it among the creators — a
+                            // new op through the store's walk, a restore copy (SYNC §7.3) through
+                            // the engine's index of them (`Creators`)
                             self.held.insert(r.id.clone(), self.now.saturating_add(ms));
                         }
                         _ => {} // retryable: stays pending
@@ -1047,6 +1166,14 @@ impl ClientEngine {
                 if let Some(w) = self.window {
                     let ids: Vec<String> = flown.iter().map(|(id, _)| id.clone()).collect();
                     store.trim_ids(w, &ids);
+                }
+                // a digest check that waited for this scope's restore copies can be settled now
+                let ready: Vec<String> =
+                    self.deferred_caught.keys().filter(|scope| !store.restoring_in(scope)).cloned().collect();
+                for scope in ready {
+                    if let Some(digest) = self.deferred_caught.remove(&scope) {
+                        self.settle_caught(store, &scope, digest, &mut out);
+                    }
                 }
                 out.extend(self.pump(store));
             }
@@ -1066,24 +1193,20 @@ impl ClientEngine {
                 if to > store.cursor(&scope) {
                     store.set_cursor(&scope, to);
                 }
-                // A re-pull ended: what it didn't deliver, the account no longer sees.
-                if let Some(seen) = self.repairing.remove(&scope) {
-                    store.evict(&scope, &seen);
-                }
-                // Whether that ended a repair or this was a plain digest check, the device must not
-                // treat a scope as repaired while its digest still differs. Live ops can land in a
-                // repair's set: the server stops fan-out only once it has processed the pull, so an
-                // op fanned out in between is recorded as delivered when the pull's snapshot does
-                // not have it (a permission change hid it meanwhile). The sweep then keeps it and
-                // only the digest says so - so compare, and repair again (bounded).
-                if store.digest(&scope) != digest {
-                    self.start_repair(store, &scope, &mut out);
+                // Restore copies of the scope still on their way: an ack can confirm one after the
+                // sweep, which would then keep an op the account may no longer see (the server acks
+                // an op it has by id before asking about access). Settle when the last is answered.
+                if store.restoring_in(&scope) {
+                    self.deferred_caught.insert(scope, digest);
+                } else {
+                    self.settle_caught(store, &scope, digest, &mut out);
                 }
             }
             Frame::Scope { add, remove } => {
                 let mut s: BTreeSet<String> = crate::sort::set(store.scopes());
                 for r in &remove {
                     s.remove(r);
+                    self.deferred_caught.remove(r);
                     self.repairing.remove(r);
                     self.repair_attempts.remove(r);
                     store.forget(r);
@@ -1135,6 +1258,10 @@ pub struct MemStore {
     /// parent was rejected even after dismissal without colliding across tables.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty", deserialize_with = "de_dismissed_parents")]
     pub(crate) dismissed_parents: BTreeSet<(String, String)>,
+    /// [`ClientStore::restore_version`]: bumped whenever restore copies are added (a demotion, a
+    /// reload of the saved outbox, a copy loaded or taken over), so the engine re-indexes them.
+    #[serde(skip)]
+    pub(crate) restore_version: u64,
 }
 
 fn de_dismissed_parents<'de, D: serde::Deserializer<'de>>(
@@ -1260,11 +1387,20 @@ impl ClientStore for MemStore {
         }
     }
     fn pending_creates(&self) -> Vec<(String, Dep)> {
-        // no op copies: this runs once per pump. New ops only: the restore copies are classified
-        // once, when their batch is pushed (`ClientEngine::restore_creates`), so a 40 000-op restore
-        // is not re-classified on every pump of its drain. (The trait default walks both, for a
-        // store that cannot tell the engine what it pushed.)
+        // no op copies: this runs once per pump
         self.pending_ops(false).filter_map(|o| created_dep(o).map(|dep| (o.id.clone(), dep))).collect()
+    }
+    fn restoring_creates(&self) -> Vec<(String, Dep)> {
+        self.pending_ops(true).filter_map(|o| created_dep(o).map(|dep| (o.id.clone(), dep))).collect()
+    }
+    fn restore_version(&self) -> u64 {
+        self.restore_version
+    }
+    fn unaccepted(&self, id: &str) -> bool {
+        self.ops.get(id).is_some_and(|o| o.seq.is_none()) && !self.rejected.contains_key(id)
+    }
+    fn restoring_in(&self, scope: &str) -> bool {
+        self.pending_ops(true).any(|o| o.scope == scope)
     }
 
     fn pending(&self, skip: &BTreeSet<String>, limit: usize, restore: bool) -> Vec<Op> {
@@ -1286,6 +1422,7 @@ impl ClientStore for MemStore {
             self.touched.insert(id.clone());
             self.restoring.push(id);
         }
+        self.restore_version += 1;
         self.meta_dirty = true;
     }
     fn digest(&self, scope: &str) -> Digest {
@@ -2253,8 +2390,8 @@ mod tests {
     /// pushed op, restore batches included, and `held_creates` kept it while held; the merge onto
     /// the typed choke point briefly moved that answer onto `pending_creates`, which walks only the
     /// new outbox, so a reaction, reply or thread on a held restore copy went out at once and was
-    /// refused for good (`forbidden`, no retry). The pump now keeps the pair of every restore copy
-    /// it pushed (`restore_creates`) for as long as the copy is in flight or held.
+    /// refused for good (`forbidden`, no retry). Now the
+    /// engine indexes every restore copy (`Creators`) and checks a new op against it.
     #[test]
     fn a_held_restore_copy_holds_a_new_op_that_names_it() {
         let scope = "space:s";
@@ -2299,9 +2436,94 @@ mod tests {
         assert_eq!(pushed(&out), vec![react.id.clone()], "then the reaction goes out");
     }
 
-    /// A store that keeps `ClientStore::pending_creates`'s default: everything else is the
-    /// `MemStore` inside. Delegating `pending` is enough for the default to see both of its walks,
-    /// and a restoring copy has no other observer here.
+    /// Astra r6 finding 1: the ordering rule holds between restore copies too. A restored message
+    /// M closes one 500-op restore batch and its restored reaction R opens the next; outside the
+    /// restore window the server judges both as fresh ops, holds M (slow mode) and — its held list
+    /// starting empty for each push — refuses R for good ("no such message"). R must not leave
+    /// while M is in flight or held, and goes exactly once when M is accepted.
+    #[test]
+    fn a_restoring_reaction_waits_across_a_batch_boundary() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let msg = |n: i64| {
+            let mut m = local(
+                n,
+                scope,
+                "message.send",
+                &format!("m{n}"),
+                serde_json::json!({"channel_id": "c1", "text": "hi"}),
+            );
+            m.seq = Some(n);
+            m
+        };
+        let filler: Vec<Op> = (1..BATCH_OPS as i64).map(msg).collect();
+        let m = msg(BATCH_OPS as i64);
+        let mut r = local(
+            BATCH_OPS as i64 + 1,
+            scope,
+            "reaction.add",
+            "r1",
+            serde_json::json!({"target_id": m.entity_id.clone().unwrap(), "emoji": "x"}),
+        );
+        r.seq = Some(BATCH_OPS as i64 + 1);
+        for o in filler.iter().chain([&m, &r]) {
+            store.put_remote(o.clone());
+        }
+        store.demote_for_restore(scope);
+
+        let mut sent_r = 0usize;
+        let mut count = |frames: &[Frame]| {
+            for f in frames {
+                if let Frame::Push { ops, restore, .. } = f {
+                    for o in ops.iter().filter(|o| o.id == r.id) {
+                        assert!(restore, "a restore copy leaves flagged restore");
+                        let _ = o;
+                        sent_r += 1;
+                    }
+                }
+            }
+        };
+        let out = engine.pump(&store);
+        count(&out);
+        let first = batches(&out);
+        assert_eq!(first[0].1.last(), Some(&m.id), "M closes the first restore batch");
+        assert!(!pushed(&out).contains(&r.id), "R does not go in the next batch while M is in flight");
+
+        // M held (slow mode); the filler accepted
+        let mut results: Vec<AckResult> = filler
+            .iter()
+            .enumerate()
+            .map(|(i, o)| {
+                let mut a = AckResult::ok(o);
+                a.seq = Some(1_000 + i as i64);
+                a
+            })
+            .collect();
+        results.push(AckResult::later(m.id.clone(), "slow_mode", "wait".into(), 30_000));
+        let out = engine.on_frame(&mut store, Frame::Ack { batch: first[0].0.clone(), results });
+        count(&out);
+        assert!(!pushed(&out).contains(&r.id), "holding M emits no R");
+
+        // the hold ends: M goes again, R still waits for its answer
+        engine.now += 31_000;
+        let out = engine.pump(&store);
+        count(&out);
+        assert_eq!(pushed(&out), vec![m.id.clone()], "M goes again alone");
+        let again = batches(&out);
+        let out = engine.on_frame(&mut store, accepted(&again[0].0, std::slice::from_ref(&m.id), 5_000));
+        count(&out);
+        assert_eq!(pushed(&out), vec![r.id.clone()], "accepting M releases R");
+        let last = batches(&out);
+        let out = engine.on_frame(&mut store, accepted(&last[0].0, std::slice::from_ref(&r.id), 5_001));
+        count(&out);
+        assert!(engine.pump(&store).is_empty());
+        assert_eq!(sent_r, 1, "R went exactly once");
+    }
+
+    /// A store that keeps the defaults of `ClientStore::pending_creates` and
+    /// `ClientStore::restoring_creates`: everything else is the `MemStore` inside. Delegating
+    /// `pending` is enough for the defaults to see both queues.
     struct DefaultCreates(MemStore);
 
     impl ClientStore for DefaultCreates {
@@ -2359,39 +2581,70 @@ mod tests {
         fn parent_state(&self, id: &str) -> ParentState {
             self.0.parent_state(id)
         }
+        fn restore_version(&self) -> u64 {
+            self.0.restore_version()
+        }
+        fn unaccepted(&self, id: &str) -> bool {
+            self.0.unaccepted(id)
+        }
     }
 
-    /// The default `pending_creates` asks the store for both walks (LOW 5): a store that keeps it
-    /// reports the pair a restore copy creates, so a dependent behind that copy waits even where
-    /// the store cannot tell the engine what it pushed. `MemStore`'s override walks the new outbox
-    /// only, and the engine keeps the restoring copies it pushed, so this is the only place the
-    /// default's restore branch is exercised.
+    /// A digest check of a scope whose restore copies are still on their way waits for them. The
+    /// server acks a copy it has by id before asking about access, so a copy answered after the
+    /// check would be confirmed here although the account no longer sees it, and nothing would
+    /// sweep it. Ordering restore copies (a dependent copy waits a round trip) made that ack-after
+    /// -check order common; it was already possible for any restore over `MAX_IN_FLIGHT` batches.
     #[test]
-    fn the_pending_creates_default_reports_a_restoring_copy() {
+    fn a_digest_check_waits_for_the_scopes_restore_copies() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let mut m = local(1, scope, "message.send", "m1", serde_json::json!({"channel_id": "c1", "text": "hi"}));
+        m.seq = Some(1);
+        store.put_remote(m.clone());
+        store.demote_for_restore(scope);
+        let first = batches(&engine.pump(&store));
+        assert_eq!(pushed_of(&first), vec![m.id.clone()]);
+        // the server's catch-up says the account sees nothing in the scope (its view was denied)
+        let out = engine.on_frame(&mut store, Frame::Caught { scope: scope.into(), to: 0, digest: Digest::default() });
+        assert!(out.is_empty(), "not settled while the copy is on its way: {out:?}");
+        // the copy is acked by id; now the check runs, finds the digests differ and repairs
+        let out = engine.on_frame(&mut store, accepted(&first[0].0, std::slice::from_ref(&m.id), 7));
+        assert!(
+            out.iter().any(|f| matches!(f, Frame::Pull { scope: s, after: 0 } if s == scope)),
+            "the deferred check repairs the scope: {out:?}"
+        );
+        engine.on_frame(&mut store, Frame::Caught { scope: scope.into(), to: 0, digest: Digest::default() });
+        assert!(!store.ops.contains_key(&m.id), "the re-pull did not deliver it: swept");
+        assert_eq!(store.digest(scope), Digest::default());
+    }
+
+    /// The defaults split the outbox the way the engine reads it: `pending_creates` is the new
+    /// outbox (read every pump), `restoring_creates` the restore copies (indexed once per
+    /// connection). A store that keeps the defaults reports the pair a restore copy creates in the
+    /// second, so a dependent behind that copy waits for it.
+    #[test]
+    fn the_restoring_creates_default_reports_a_restoring_copy() {
         let scope = "space:s";
         let mut store = DefaultCreates(MemStore::default());
         let mut m = local(1, scope, "message.send", "m1", serde_json::json!({"channel_id": "c1", "text": "hi"}));
         m.seq = Some(1);
         store.put_remote(m.clone());
         assert!(store.pending_creates().is_empty(), "a confirmed op creates nothing new");
+        assert!(store.restoring_creates().is_empty(), "nor is it being restored");
         store.demote_for_restore(scope);
-        assert_eq!(
-            store.pending_creates(),
-            vec![(m.id.clone(), Dep { table: "message", id: "m1".into() })],
-            "the default walks the restoring copies as well as the new outbox"
-        );
-        assert!(
-            store.0.pending_creates().is_empty(),
-            "the override leaves the restoring copies to the engine's batch record"
-        );
+        let made = vec![(m.id.clone(), Dep { table: "message", id: "m1".into() })];
+        assert_eq!(store.restoring_creates(), made, "the default walks the restoring copies");
+        assert!(store.pending_creates().is_empty(), "and leaves them out of the new outbox");
+        assert_eq!(store.0.restoring_creates(), made, "the override agrees");
     }
 
     /// A server restored from a backup demotes every confirmed op of every scope (`Welcome`
     /// `reconcile`), and the copies drain 500 at a time. What each one creates must be worked out
-    /// once, when its batch is pushed, not once per copy on every pump: 40 000 restoring ops over
-    /// about 20 pumps is otherwise 800 000 classifications (LOW 2). `creates_seen` is the cost of
-    /// one pump — the store's pending creates it has to read plus the restore copies it recorded —
-    /// and it must stay bounded by the ops in flight, whatever the restore's size.
+    /// once — the engine indexes the restore copies once per connection — not once per copy on
+    /// every pump: 40 000 restoring ops over about 80 pumps is otherwise 3.2 million
+    /// classifications (LOW 2). `restore_classified` counts every restore copy the engine has
+    /// classified; over the whole drain it is the size of the restore, once.
     #[test]
     fn a_large_restore_is_classified_once_not_once_per_pump() {
         let scope = "space:s";
@@ -2410,24 +2663,22 @@ mod tests {
             store.put_remote(m);
         }
         store.demote_for_restore(scope);
-        let bound = BATCH_OPS * MAX_IN_FLIGHT;
-        let cost = |engine: &ClientEngine, pump: usize| {
-            assert!(
-                engine.creates_seen.get() <= bound,
-                "pump {pump} classified {} pending creates for a {restoring}-op restore, over the {bound} in flight",
-                engine.creates_seen.get()
-            );
-        };
-        let mut pump = 1;
+        let before = engine.restore_classified.get();
         let mut queue = batches(&engine.pump(&store));
-        cost(&engine, pump);
         assert_eq!(queue.len(), MAX_IN_FLIGHT, "the first pump fills the pipeline with restore batches");
+        let mut pumps = 1;
         while let Some((batch, ids)) = queue.pop() {
             let out = engine.on_frame(&mut store, accepted(&batch, &ids, 1));
-            pump += 1;
-            cost(&engine, pump);
+            pumps += 1;
+            assert_eq!(engine.creates_seen.get(), 0, "no new op to classify");
             queue.extend(batches(&out));
         }
+        assert!(pumps > 20, "the drain took {pumps} pumps");
+        assert_eq!(
+            engine.restore_classified.get() - before,
+            restoring as usize,
+            "each restore copy classified once over {pumps} pumps, not once per pump"
+        );
         assert!(
             store.pending(&BTreeSet::new(), usize::MAX, true).is_empty(),
             "every restoring copy went back through the outbox"
@@ -3426,12 +3677,21 @@ mod tests {
             Some(&b_entity),
             serde_json::json!({"channel_id": a_entity, "text": "cycle"}),
         );
-        // Neither is blocked by anything already unaccepted: each is only in the other's way.
-        let hard = BTreeSet::new();
-        let soft: BTreeSet<Dep> = crate::sort::set([created_dep(&a), created_dep(&b)].into_iter().flatten());
-        assert_eq!(blocking_dep(&a, &soft, created_dep(&a).as_ref()).map(|d| d.id), Some(b_entity.clone()));
-        assert_eq!(blocking_dep(&b, &soft, created_dep(&b).as_ref()).map(|d| d.id), Some(a_entity.clone()));
-        assert_eq!(blocking_dep(&a, &hard, created_dep(&a).as_ref()), None, "nothing in flight blocks it");
+        // Neither is blocked by anything out of the queue's hands: each is only in the other's way.
+        let mut creators = Creators::default();
+        for o in [&a, &b] {
+            creators.new.entry(created_dep(o).unwrap()).or_default().push(o.id.clone());
+        }
+        let none = BTreeSet::new();
+        let empty = MemStore::default();
+        assert_eq!(creators.blocker(&a, false, &none, &empty).map(|(d, w)| (d.id, w)), Some((b_entity.clone(), false)));
+        assert_eq!(creators.blocker(&b, false, &none, &empty).map(|(d, w)| (d.id, w)), Some((a_entity.clone(), false)));
+        let flying = crate::sort::set([b.id.clone()]);
+        assert_eq!(
+            creators.blocker(&a, false, &flying, &empty).map(|(_, w)| w),
+            Some(true),
+            "a creator in flight puts the wait out of the queue's hands"
+        );
 
         let mut store = MemStore::default();
         let mut engine = live_engine(&mut store);

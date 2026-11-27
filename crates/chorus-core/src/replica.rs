@@ -192,6 +192,10 @@ impl Replica {
             // before the one it just absorbed (SYNC §6.1)
             self.clock.observe(o.hlc, o.hlc.pt);
             self.store.touched.insert(o.id.clone());
+            if self.store.restoring.contains(&o.id) {
+                // a restore copy this tab did not hold yet: the engine indexes it again
+                self.store.restore_version += 1;
+            }
             self.store.ops.insert(o.id.clone(), o);
         }
         for id in removed {
@@ -215,6 +219,7 @@ impl Replica {
             self.store.local_order = m.local_order;
             self.store.rejected = m.rejected;
             self.store.restoring = m.restoring;
+            self.store.restore_version += 1;
             self.store.dismissed_parents.extend(m.dismissed_parents);
             for id in mine {
                 if !self.store.local_order.contains(&id) {
@@ -242,6 +247,9 @@ impl Replica {
     /// Persisted ops (a slice of them). A copy this session already holds wins.
     pub fn add_ops(&mut self, ops: Vec<Op>) {
         for o in ops {
+            if self.store.restoring.contains(&o.id) && !self.store.ops.contains_key(&o.id) {
+                self.store.restore_version += 1;
+            }
             self.store.ops.entry(o.id.clone()).or_insert(o);
         }
     }
@@ -540,6 +548,7 @@ impl MemStore {
             touched: Default::default(),
             removed: Default::default(),
             dismissed_parents: self.dismissed_parents.clone(),
+            restore_version: 0,
         }
     }
 }

@@ -567,6 +567,9 @@ impl ClientStore for Lite {
     }
     fn trim(&mut self, _window: i64) {}
     fn trim_ids(&mut self, _window: i64, _ids: &[String]) {}
+    fn unaccepted(&self, id: &str) -> bool {
+        self.pending.contains_key(id) && !self.rejected.contains_key(id)
+    }
     fn parent_state(&self, id: &str) -> ParentState {
         // Lite keeps only the ids of confirmed ops, so it can tell a rejected or pending parent
         // from one it never had, not a confirmed one
