@@ -1,6 +1,6 @@
 {
   "args": [
-    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"att_1\",\"kind\":\"attachment.create\",\"payload\":{\"alt_text\":\"A note\",\"blob_hash\":\"h1\",\"file_key\":\"Fh3k\",\"filename\":\"a.txt\",\"is_spoiler\":false,\"mime\":\"text/plain\",\"size\":12,\"thumb_blob_hash\":\"h2\"},\"scope\":\"space:spc_lanterns\"}",
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"att_1\",\"kind\":\"attachment.create\",\"payload\":{\"alt_text\":\"A note\",\"blob_hash\":\"h1\",\"file_key\":\"REREREREREREREREREREREREREREREREREREREREREQ\",\"filename\":\"a.txt\",\"is_spoiler\":false,\"mime\":\"text/plain\",\"size\":12,\"thumb_blob_hash\":\"h2\"},\"scope\":\"space:spc_lanterns\"}",
     ""
   ],
   "description": "an attachment: its words and its file key under the key of the item that lists it — what to seal, with each value's associated data and padded plaintext (ENCRYPTION 3.3, 3.4)",
@@ -64,7 +64,7 @@
       },
       "field": null,
       "path": "file_key",
-      "canonical": "IkZoM2si",
+      "canonical": "IlJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVJFUkVSRVEi",
       "rule": "attached"
     },
     {

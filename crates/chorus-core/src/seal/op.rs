@@ -21,6 +21,35 @@ use super::cipher;
 use super::classes::{self, KeyRule, OpParts, OwnedCoordinates, Segment};
 use super::{ad, envelope, pad};
 
+/// Whether `path` names a sealed file key (§3.6): the record's `file_key`, `avatar_key` or
+/// `banner_key`, each carried as the JSON string `b64(F)` for 32 bytes of `F`.
+fn is_file_key_path(path: &str) -> bool {
+    matches!(path, "file_key" | "avatar_key" | "banner_key")
+}
+
+/// Whether `value` is a sealed file key: a JSON string that decodes to exactly 32 bytes (§3.6).
+fn is_file_key(value: &Value) -> bool {
+    value.as_str().is_some_and(|text| super::enc::unb64(text, "file_key").is_ok_and(|bytes| bytes.len() == 32))
+}
+
+/// Why a value a writer plans, a reader opened or a caller refills cannot stand at `path` (§3.6):
+/// a file key that is not `b64(F)` for 32 bytes, or a card whose `avatar_key` (inside the card's own
+/// value, not a sealed path) is not. `None` when the value is fine.
+fn file_key_problem(path: &str, value: &Value) -> bool {
+    if is_file_key_path(path) {
+        return !is_file_key(value);
+    }
+    // §4.5's card carries its avatar key inside the card, so `card` is judged whole: absent or null
+    // is a card without an avatar, anything else must decode to 32 bytes
+    if path == "card" {
+        return match value.get("avatar_key") {
+            None | Some(Value::Null) => false,
+            Some(avatar) => !is_file_key(avatar),
+        };
+    }
+    false
+}
+
 /// One value to seal: where it lives, what its envelope binds, its associated data and its
 /// plaintext (the value's canonical JSON text, §3.4).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,6 +131,11 @@ pub fn plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Result<Ve
         let coordinates = classes::coordinates(op, &path)?;
         let bound = classes::bound_values_opt(op.kind, op.account_id, op.payload, &path, created)?;
         let ad = ad::ad(&coordinates.borrow(), &bound).map_err(|e| e.code().to_string())?;
+        // §3.6: a file key (or a card's avatar key) is `b64(F)` for 32 bytes; a writer that holds
+        // another string cannot seal a key any reader would use, so it is refused before encryption
+        if file_key_problem(&path, sealed.value) {
+            return Err(format!("{}: {path}: bad_input (a file key is the base64url of 32 bytes)", op.kind));
+        }
         // §3.4: a fraction, an integer outside ±(2^53 - 1) or nesting past the limit has no text
         // every platform reproduces, so it can never be a sealed value: the same check the
         // single-value entry points use refuses it here, before anything is encrypted
@@ -287,6 +321,11 @@ pub fn open_finish(kind: &str, payload: &Value, opened: &[(String, Value)]) -> R
     }
     let mut out = payload.clone();
     for (path, value) in opened {
+        // §3.6: the refill is a reader boundary too — a caller cannot hand back a file key that
+        // decodes to another length, or a card whose avatar key does (Astra A3)
+        if file_key_problem(path, value) {
+            return Err(format!("{kind}: {path}: bad_input (a file key is the base64url of 32 bytes)"));
+        }
         let segments =
             classified.segments(path).ok_or_else(|| format!("{kind}: the sealed path {path} has no segments"))?;
         if !set(&mut out, segments, value.clone()) {
@@ -315,6 +354,9 @@ pub fn open(
         let result = cipher::open(&slot.parsed, cipher::held_in(&keys), &slot.ad)
             .and_then(|plain| envelope::parse_bounded(&plain, envelope::MAX_DEPTH));
         match result {
+            // §3.6: an authenticated file key that decodes to anything but 32 bytes is not content
+            // an attachment can use; the field fails as a corrupt value at this path (Astra A3)
+            Ok(value) if file_key_problem(&slot.path, &value) => failures.push((slot.path, "bad_input")),
             Ok(value) => opened.push((slot.path, value)),
             Err(e) => failures.push((slot.path, e.code())),
         }
@@ -484,6 +526,42 @@ mod tests {
 
     fn resolve_all(_rule: KeyRule, _field: Option<&'static str>, _kids: &[[u8; 16]]) -> Vec<[u8; 32]> {
         vec![KEY]
+    }
+
+    #[test]
+    fn a_file_key_must_decode_to_exactly_32_bytes() {
+        // §3.6: the reader refuses a key that doesn't decode to 32 bytes. The writer is held to the
+        // same rule, so it cannot seal one no reader will deliver (Astra A3).
+        let good_key = super::super::enc::b64(&[0x44; 32]);
+        let bad = json!({"blob_hash":"h1","thumb_blob_hash":null,"size":12,"filename":"a.txt","file_key":"Fh3k"});
+        let err = plan(parts("attachment.create", "space:s1", Some("att1"), &bad), None).unwrap_err();
+        assert!(err.contains("file_key"), "{err}");
+        let good =
+            json!({"blob_hash":"h1","thumb_blob_hash":null,"size":12,"filename":"a.txt","file_key":good_key.clone()});
+        let slots = plan(parts("attachment.create", "space:s1", Some("att1"), &good), None).unwrap();
+        let sealed = finish("attachment.create", &good, &seal_all(&slots)).unwrap();
+        // the refill is a reader boundary too: a caller cannot hand back a short key
+        let short_key: Vec<(String, Value)> = slots
+            .iter()
+            .map(|s| {
+                let value = if s.path == "file_key" { json!("Fh3k") } else { good[s.path.as_str()].clone() };
+                (s.path.clone(), value)
+            })
+            .collect();
+        let err = open_finish("attachment.create", &sealed, &short_key).unwrap_err();
+        assert!(err.contains("file_key"), "{err}");
+
+        // a card's avatar key is inside the card value: absent or null is a card with no avatar,
+        // anything else must be b64(F) for 32 bytes
+        let card = json!({"of_type":"member","of_id":"m1","card":{"name":"Kai","avatar_blob":"h","avatar_key":"Fh3k"}});
+        let err = plan(parts("card.set", "account:acc", Some("c1"), &card), None).unwrap_err();
+        assert!(err.contains("card"), "{err}");
+        let no_avatar =
+            json!({"of_type":"member","of_id":"m1","card":{"name":"Kai","avatar_blob":"h","avatar_key":null}});
+        assert!(plan(parts("card.set", "account:acc", Some("c1"), &no_avatar), None).is_ok());
+        assert!(!file_key_problem("file_key", &json!(good_key)));
+        assert!(file_key_problem("card", &json!({"avatar_key":"Fh3k"})));
+        assert!(!file_key_problem("card", &json!({"avatar_key":null})));
     }
 
     #[test]
