@@ -628,9 +628,7 @@ fn answer_stage4(
         CACHES.with(|c| {
             let mut c = c.borrow_mut();
             // the same key answers for one interval at a time: a new interval replaces the old
-            c.answers.retain(|e| {
-                !e.holds(generation, account, key, space_id, chats_seq, chats_op_id, channel)
-            });
+            c.answers.retain(|e| !e.holds(generation, account, key, space_id, chats_seq, chats_op_id, channel));
             c.answers.insert(
                 0,
                 AnswerEntry {
@@ -1235,8 +1233,7 @@ fn load_config(conn: &Connection, account: &str) -> anyhow::Result<Config> {
         }
     }
 
-    let config =
-        Config { account_id: account.to_string(), limit, members, groups, states, prefs, ..Config::default() };
+    let config = Config { account_id: account.to_string(), limit, members, groups, states, prefs, ..Config::default() };
     Ok(config)
 }
 
@@ -1626,7 +1623,10 @@ mod tests {
         )]));
         CACHES.with(|c| {
             let mut c = c.borrow_mut();
-            c.chats.insert(0, ChatsEntry { generation: "gen".into(), space_id: "s".into(), seq: 7, op_id: "op-s".into(), chats });
+            c.chats.insert(
+                0,
+                ChatsEntry { generation: "gen".into(), space_id: "s".into(), seq: 7, op_id: "op-s".into(), chats },
+            );
             c.answers.insert(
                 0,
                 AnswerEntry {
@@ -1668,8 +1668,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(policy, OPEN, "a timed boundary must invalidate stage 4's memo");
-        let memoized =
-            CACHES.with(|c| c.borrow().answers.iter().find(|e| e.channel == "ch").map(|e| (e.valid_from, e.valid_until, e.policy.clone())));
+        let memoized = CACHES.with(|c| {
+            c.borrow()
+                .answers
+                .iter()
+                .find(|e| e.channel == "ch")
+                .map(|e| (e.valid_from, e.valid_until, e.policy.clone()))
+        });
         assert_eq!(memoized, Some((200, i64::MAX, OPEN)), "and the new interval is what is memoized");
     }
 
@@ -1720,8 +1725,8 @@ mod tests {
         for seq in 2..34 {
             put_identity(identity_entry("g", "busy", 1, seq));
         }
-        let busy: Vec<i64> =
-            CACHES.with(|c| c.borrow().identity.iter().filter(|e| e.account == "busy").map(|e| e.presence_seq).collect());
+        let busy: Vec<i64> = CACHES
+            .with(|c| c.borrow().identity.iter().filter(|e| e.account == "busy").map(|e| e.presence_seq).collect());
         assert_eq!(busy, vec![33, 32], "the two newest revisions, most recent first");
         // ... and the other accounts stay in the cache
         let others = CACHES.with(|c| c.borrow().identity.iter().filter(|e| e.account != "busy").count());
@@ -1742,7 +1747,8 @@ mod tests {
         CACHES.with(|c| *c.borrow_mut() = Caches::default());
     }
 
-    fn chats(conn: &Connection) -> (i64, String) {        conn.query_row("SELECT chats_seq, chats_op_id FROM space WHERE id = 's'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+    fn chats(conn: &Connection) -> (i64, String) {
+        conn.query_row("SELECT chats_seq, chats_op_id FROM space WHERE id = 's'", [], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap()
     }
 

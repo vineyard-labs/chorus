@@ -554,7 +554,8 @@ fn a_swapped_rebuild_tolerates_a_database_without_a_generation_token() {
 }
 
 #[test]
-fn thread_reverse_link_survives_arrival_order_and_rebuild() {    let (mut c, account, _, scope) = setup();
+fn thread_reverse_link_survives_arrival_order_and_rebuild() {
+    let (mut c, account, _, scope) = setup();
     let space_id = scope.strip_prefix("space:").unwrap();
     let channel = new_id(1, [211; 10]);
     let parent = new_id(1, [212; 10]);

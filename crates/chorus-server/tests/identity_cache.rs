@@ -493,9 +493,8 @@ fn chat_policy_and_load_never_write_under_query_only() {
     let purged: i64 =
         w.c.query_row("SELECT count(*) FROM front_system_cache WHERE account_id = ?1", [&alice], |r| r.get(0)).unwrap();
     assert_eq!(purged, 0, "a purged named front leaves no cache row");
-    let named: i64 = w
-        .c
-        .query_row(
+    let named: i64 =
+        w.c.query_row(
             "SELECT count(*) FROM op WHERE id = ?1 AND kind = 'front.define' AND status = 'applied'",
             [&define.id],
             |r| r.get(0),
