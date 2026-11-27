@@ -73,9 +73,9 @@ pub fn lex(text: &str) -> Lexed {
             blank(&mut code, start, i);
             continue;
         }
-        // raw strings: r"…", r#"…"#, br"…" (the `r` must start a token)
-        let starts_token =
-            i == 0 || !is_ident(chars[i - 1]) || (chars[i - 1] == 'b' && (i < 2 || !is_ident(chars[i - 2])));
+        // raw strings: r"…", r#"…"#, br"…", cr"…" (the `r` must start a token; `b`/`c` prefix it)
+        let prefixed = i >= 1 && matches!(chars[i - 1], 'b' | 'c') && (i == 1 || !is_ident(chars[i - 2]));
+        let starts_token = i == 0 || !is_ident(chars[i - 1]) || prefixed;
         if c == 'r' && starts_token {
             let mut j = i + 1;
             let mut hashes = 0;
@@ -223,4 +223,31 @@ pub fn test_module_ranges(code: &[char]) -> Vec<(usize, usize)> {
         i += attr.len();
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn string_at(lexed: &Lexed, n: usize) -> String {
+        let (s, e) = lexed.strings[n];
+        lexed.chars[s..e].iter().collect()
+    }
+
+    /// A C raw string (`cr"…"`, `cr#"…"#`) is one literal, as `r"…"` is. Read as an ordinary
+    /// string, its `\"` pairs with the next literal's opening quote and blanks the code between
+    /// them, which hid violations from every guard sharing this lexer (D7 r4).
+    #[test]
+    fn a_c_raw_string_is_one_literal() {
+        let text = r##"const A: &CStr = cr"\";
+const B: &CStr = cr#"\"#;
+let x = 1;
+"##;
+        let lexed = lex(text);
+        assert_eq!(lexed.strings.len(), 2, "{:?}", lexed.strings);
+        assert_eq!(string_at(&lexed, 0), "\\");
+        assert_eq!(string_at(&lexed, 1), "\\");
+        let code: String = lexed.code.iter().collect();
+        assert!(code.contains("let x = 1;"), "code after a C raw string must stay code: {code}");
+    }
 }

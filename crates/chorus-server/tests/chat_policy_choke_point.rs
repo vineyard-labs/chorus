@@ -598,6 +598,14 @@ fn guard_catches_core_calls_loads_aliases_and_exclusion_reads() {
         ),
         ("a raw string names the loader", "const S: &str = r\"identity_load\";"),
         ("a byte string names the loader", "const S: &[u8] = b\"identity_load\";"),
+        (
+            "a raw C string cannot blank the code after it",
+            "const _: &core::ffi::CStr = cr\"\\\";\nfn f() { let p = access::server_chat_policy(&c, v, &chats, ch); }\nconst _: &str = \"\";",
+        ),
+        (
+            "a raw C string with a hash cannot blank the code after it",
+            "const _: &core::ffi::CStr = cr#\"\\\"#;\nfn f() { let p = access::server_chat_policy(&c, v, &chats, ch); }\nconst _: &str = \"\";",
+        ),
         ("the loader module itself re-exported", "use crate::identity_load;\n"),
         ("loader alias via a self group", "use crate::identity_load::{self as il};\nfn f() { il::load(conn, a, 0); }"),
         ("loader glob", "use crate::identity_load::*;\n"),
