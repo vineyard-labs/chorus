@@ -17,6 +17,7 @@ import {
   hkdf,
   hmacSha256,
   importHmacKey,
+  importExchangePublic,
   importSigningPrivate,
   importSigningPublic,
   key32,
@@ -393,7 +394,14 @@ export async function sealRootMacCheck(
 ): Promise<boolean> {
   o = record(o);
   const statement = rootMacStatement(o, o.roster, o.revoked, o.below);
-  return checkTag(statement, async () => kmacOf(o.kmac), o.tag);
+  return checkTag(statement, async () => {
+    const kmac = await kmacOf(o.kmac);
+    // §4.9: acceptance refuses a record whose embedded keys are not points on the curve, even with
+    // a genuine MAC (laneB E1 A9)
+    await importExchangePublic(canonicalSpki(unb64(o.exchange_spki)));
+    await importSigningPublic(canonicalSpki(unb64(o.sign_spki)));
+    return kmac;
+  }, o.tag);
 }
 
 /** The two signature purposes of a root statement (§4.9). */
@@ -440,6 +448,11 @@ export async function sealRootSigCheck(
   const sig = signatureShape(unb64(sigText));
   const key = await importSigningPublic(canonicalSpki(unb64(signingSpki)));
   if (otherKey) return false;
+  // §4.9: both embedded keys are points on the curve; a valid signature over a record whose
+  // exchange or signing key is not one cannot make it usable, because ECIES refuses the key
+  // (laneB E1 A9)
+  await importExchangePublic(canonicalSpki(unb64(o.exchange_spki)));
+  await importSigningPublic(canonicalSpki(unb64(o.sign_spki)));
   return verifyWith(key, statement, sig);
 }
 

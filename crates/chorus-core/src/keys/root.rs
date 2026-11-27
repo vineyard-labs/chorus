@@ -214,6 +214,10 @@ mod sealed {
             tag: &[u8; crypto::KEY_LEN],
         ) -> Result<bool> {
             let statement = self.mac_statement_for(roster, revoked, below)?;
+            // §4.9: a root's two embedded public keys are points on the curve; a record whose key is
+            // not one is refused at acceptance even when its MAC verifies (laneB E1 Astra A9).
+            crypto::public_from_spki(&self.exchange_spki)?;
+            crypto::public_from_spki(&self.sign_spki)?;
             Ok(crypto::mac_verify(kmac, &statement, tag))
         }
 
@@ -238,6 +242,11 @@ mod sealed {
             if signer == Signer::SelfKey && spki.as_slice() != self.sign_spki {
                 return Ok(false);
             }
+            // §4.9: a root's two embedded public keys are points on the curve. A signature over a
+            // record whose exchange or signing key is not one cannot make it usable: ECIES refuses
+            // the key later, so the record is refused here, at acceptance (laneB E1 Astra A9).
+            crypto::public_from_spki(&self.exchange_spki)?;
+            crypto::public_from_spki(&self.sign_spki)?;
             Ok(crypto::verifies(&q, &statement, &sig))
         }
     }

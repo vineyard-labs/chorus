@@ -38,6 +38,13 @@ DEVICE_SIG = "SvwQ-aeUA8j5nRHsdbSsGU1MEIBRQzMEJJerIFZIPwxgNj3A3ZL-2iv8b05N_zMF6P
 OTHER_KEY_SIG = ("hWYoJZg0p6aKfwCvN8Wi_MwV1atwcxsEnNQW2D_-yVlGWUsSi2BHz0F4zgXp8Q6-Bk_D3ThoJ699miVV1"
                  "zWRxQ")
 
+# A 91-byte canonical SPKI whose coordinates are x = y = 0: the shape every reader checks, not a
+# point on P-256. A9's vector signs a root that carries it, so the signature is genuine but the
+# exchange key it names is unusable.
+OFF_CURVE_EXCHANGE = ("MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE" + "A" * 86)
+# That record's `root-self` signature (device-produced; the anchor states the expected answer).
+OFF_CURVE_EXCHANGE_SIG = "sqrFce1JecXYkfdvFMJlWKEJDs-Unadrp1gdi4ZVc7qX6PYSnTostJ0QhQmBPD_ARrsiqpo4w-YpJT2nW4R1XA"
+
 # ---- §4.9's encodings ----
 
 
@@ -452,6 +459,14 @@ def build():
         [js(dict(moved, kmac=b64(KMAC), roster=ROSTER, revoked=REVOKED, below=epoch1_tag, tag=tag1))],
         "one changed field (at) breaks the MAC: false",
         tag1 == root_mac(moved, KMAC, ROSTER, REVOKED, epoch1_tag))
+    # A9: the MAC path is an acceptance boundary too. A record whose exchange key has the canonical
+    # shape but is not on P-256 is refused even with a genuine MAC.
+    off_root = dict(ROOT, exchange_spki=OFF_CURVE_EXCHANGE)
+    off_tag = root_mac(off_root, KMAC, ROSTER, REVOKED, epoch1_tag)
+    put("root_mac_check_off_curve_exchange.json", "seal_root_mac_check",
+        [js(dict(off_root, kmac=b64(KMAC), roster=ROSTER, revoked=REVOKED, below=epoch1_tag, tag=off_tag))],
+        "a root whose exchange key is not a point on P-256 is refused even when its MAC verifies "
+        "(ENCRYPTION 4.9)", error("bad_point"))
     # §4.9 gives a Kmac and a tag 32 bytes: a shorter one is not a shorter secret, it is bad_length
     put("root_mac_short_kmac.json", "seal_root_mac",
         [js(dict(ROOT, kmac=SHORT, roster=ROSTER, revoked=REVOKED, below=epoch1_tag))], LENGTH, error("bad_length"))
@@ -512,6 +527,13 @@ def build():
     put("root_self_check_other_key_sig.json", "seal_root_sig_check",
         [js(dict(ROOT, signer="self", signing_spki=G4_SPKI, sig=OTHER_KEY_SIG))],
         "a valid signature by another key is not this root's self signature: false", False, ecdsa=True)
+    # A9: a genuine `root-self` signature over a record whose exchange key has the canonical shape
+    # but is not a point on P-256. Acceptance refuses the record rather than treating it as usable.
+    put("root_self_check_off_curve_exchange.json", "seal_root_sig_check",
+        [js(dict(ROOT, exchange_spki=OFF_CURVE_EXCHANGE, signer="self", signing_spki=G5_SPKI,
+                 sig=OFF_CURVE_EXCHANGE_SIG))],
+        "a valid signature over an exchange key that is not a point on P-256 is bad_point (ENCRYPTION 4.9)",
+        error("bad_point"))
     # §4.8: a root's epochs start at 1, and only `self` and `chain` sign one
     put("root_fields_epoch0.json", "seal_root_fields", [js(dict(ROOT, epoch=0))],
         "a root epoch starts at 1, so epoch 0 has no statement (ENCRYPTION 4.8)", error("bad_input"))
