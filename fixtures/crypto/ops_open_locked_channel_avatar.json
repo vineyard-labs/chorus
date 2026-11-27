@@ -1,0 +1,27 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"chn_general\",\"kind\":\"channel.set\",\"payload\":{\"avatar_blob\":\"av\",\"avatar_key\":{\"$s\":1,\"c\":\"w6juiDuJOp1Ue3pX65Mlk_cbKTAXSoPyBc-oGM8_RH3RijWO6dRFkQ0v_fsNtduk\",\"k\":\"0sZvhVnrQKNe6Dgp8XsBgQ\",\"n\":\"BAQEBAQEBAQEBAQE\"},\"topic\":{\"$s\":1,\"c\":\"C-2VfzW8ZYRQHHblOxtF4Z3f1WvTNshJXY1Iy1keQ2Q3et97cBZdcgly8ZJWa0LW\",\"k\":\"0sZvhVnrQKNe6Dgp8XsBgQ\",\"n\":\"AgICAgICAgICAgIC\"}},\"scope\":\"space:spc_lanterns\"}",
+    "",
+    "{}"
+  ],
+  "description": "a channel avatar sealed under a space key the reader does not hold: channel and topic are locked and null, and the record opens (8.3; 3.6's 32 bytes judge a key that was opened)",
+  "expect": {
+    "locked": [
+      "avatar_key",
+      "topic"
+    ],
+    "ok": true,
+    "op": {
+      "account_id": "acc_vayne",
+      "entity_id": "chn_general",
+      "kind": "channel.set",
+      "payload": {
+        "avatar_blob": "av",
+        "avatar_key": null,
+        "topic": null
+      },
+      "scope": "space:spc_lanterns"
+    }
+  },
+  "fn": "seal_op_open"
+}

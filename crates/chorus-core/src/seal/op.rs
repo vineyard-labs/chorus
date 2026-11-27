@@ -444,8 +444,11 @@ pub fn open_finish(kind: &str, payload: &Value, opened: &[(String, Value)]) -> R
     let mut out = payload.clone();
     for (path, value) in opened {
         // §3.6: the refill is a reader boundary too — a caller cannot hand back a file key that
-        // decodes to another length, or a card whose avatar key does (Astra A3)
-        if file_key_problem(path, value) {
+        // decodes to another length, or a card whose avatar key does (Astra A3). A `null` is not
+        // judged: it is the refill of a locked or newer field (§8.3, §3.1), the only legitimate
+        // null at a sealed path, and a key the reader never opened has no length to check
+        // (laneB E1 fix-r2 F1)
+        if !value.is_null() && file_key_problem(path, value) {
             return Err(format!("{kind}: {path}: bad_input (a file key is the base64url of 32 bytes)"));
         }
         let segments =
@@ -755,6 +758,38 @@ mod tests {
         assert_eq!(opened.locked, Vec::<String>::new());
         assert_eq!(opened.op["display_name"], json!("Kai"));
         assert_eq!(opened.op["name"], Value::Null);
+    }
+
+    #[test]
+    fn a_locked_or_newer_file_key_does_not_fail_the_record() {
+        // §3.6 makes a sealed file key `b64(F)` for 32 bytes, but a field the reader cannot open is
+        // still §8.3's *locked* (or §3.1's *newer*) one: its refill is null, and null is not a key of
+        // the wrong length, so the profile's other parts still open (laneB E1 fix-r2 F1).
+        let good_key = super::super::enc::b64(&[0x44; 32]);
+        let payload = json!({"display_name":"Kai","banner_blob":"bn","banner_key":good_key.clone(),
+            "field_visibility":{"banner":{"mode":"private"}},"visibility":{"mode":"friends"}});
+        let slots = plan(parts("member.set", "account:acc", Some("mem1"), &payload), None).unwrap();
+        let sealed = finish("member.set", &payload, &seal_all(&slots)).unwrap();
+        let read = |_: KeyRule, field: Option<&'static str>, _: &[[u8; 16]]| -> Vec<[u8; 32]> {
+            if field == Some("visibility") { vec![KEY] } else { Vec::new() }
+        };
+        let opened = open(parts("member.set", "account:acc", Some("mem1"), &sealed), None, read).unwrap();
+        assert_eq!(opened.locked, vec!["banner_key".to_string()]);
+        assert_eq!(opened.newer, Vec::<String>::new());
+        assert_eq!(opened.op["banner_key"], Value::Null);
+        assert_eq!(opened.op["display_name"], json!("Kai"));
+
+        // the same for a file key whose envelope is a later version: `newer`, not bad_input
+        let file = json!({"blob_hash":"h1","thumb_blob_hash":"h2","size":12,"filename":"a.txt",
+            "file_key":good_key});
+        let slots = plan(parts("attachment.create", "space:s1", Some("att1"), &file), None).unwrap();
+        let mut later = finish("attachment.create", &file, &seal_all(&slots)).unwrap();
+        later["file_key"] = json!({"$s":2});
+        let opened = open(parts("attachment.create", "space:s1", Some("att1"), &later), None, resolve_all).unwrap();
+        assert_eq!(opened.newer, vec!["file_key".to_string()]);
+        assert_eq!(opened.locked, Vec::<String>::new());
+        assert_eq!(opened.op["file_key"], Value::Null);
+        assert_eq!(opened.op["filename"], json!("a.txt"));
     }
 
     #[test]
