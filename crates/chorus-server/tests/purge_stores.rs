@@ -2422,17 +2422,17 @@ fn purged_message_and_aside_refuse_pin_and_do_not_leak_erasure() {
         (err.code, err.message)
     };
 
-    // (a) pin / unpin on a purged public or aside is refused for both owner (B) and member (C).
-    // The public one takes the never-seen answer for another account's erased target
-    // (`ACCESS.md` §2.3); the aside stays the private-aside refusal.
+    // (a) pin / unpin on a purged public or aside is never accepted for the owner (B) or a member
+    // (C): another account's erased target takes the never-seen answer, held for them as an unknown
+    // id is (`ACCESS.md` §2.3; review r2 finding 6), whatever its audience was.
     for who in [B, C] {
         assert_eq!(
             reject(who, "message.pin", m_pub, json!({"pinned": true})),
-            ("forbidden".into(), "no such message".into()),
+            ("unknown_parent".into(), "that message isn't here yet".into())
         );
         assert_eq!(
             reject(who, "message.pin", m_aside, json!({"pinned": true})),
-            ("forbidden".into(), "that item is private".into()),
+            ("unknown_parent".into(), "that message isn't here yet".into())
         );
     }
 
@@ -2444,7 +2444,7 @@ fn purged_message_and_aside_refuse_pin_and_do_not_leak_erasure() {
             "0192f8c2-0000-7000-8000-000000000875",
             json!({"space_id": SHARED, "kind": "thread", "name": "zqxcf2t", "parent_message_id": m_aside}),
         ),
-        ("forbidden".into(), "that item is private".into()),
+        ("unknown_parent".into(), "the thread's message isn't here yet".into()),
     );
     assert_eq!(
         reject(
@@ -2455,16 +2455,19 @@ fn purged_message_and_aside_refuse_pin_and_do_not_leak_erasure() {
         ),
         ("forbidden".into(), "no such message".into()),
     );
-    assert_eq!(reject(B, "message.delete", m_aside, json!({})), ("forbidden".into(), "that item is private".into()),);
+    assert_eq!(
+        reject(B, "message.delete", m_aside, json!({})),
+        ("unknown_parent".into(), "that message isn't here yet".into())
+    );
 
-    // (c) purged hidden-channel message gives view/pin denial, never "that message was erased"
+    // (c) a purged hidden-channel message is never seen either, never "that message was erased"
     assert_eq!(
         reject(C, "message.delete", m_sec, json!({})),
-        ("forbidden".into(), "you don't have the view permission in this channel".into()),
+        ("unknown_parent".into(), "that message isn't here yet".into())
     );
     assert_eq!(
         reject(C, "message.pin", m_sec, json!({"pinned": true})),
-        ("forbidden".into(), "you don't have the pin permission in this channel".into()),
+        ("unknown_parent".into(), "that message isn't here yet".into())
     );
 }
 

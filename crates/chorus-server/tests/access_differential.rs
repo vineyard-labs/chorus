@@ -15,9 +15,10 @@ use access_common::{
 };
 use chorus_core::access::reference::{
     AccountRecord, Action, Answer, BlobFact, Decision, ErasedKind, Mode, Object, Principal, PurgeFact, Subject, World,
-    can, can_read_blob, export_set, judge_write, notify_payload, receives,
+    can, can_read_blob, export_set, judge_write, notify_payload, receives, subject_id,
 };
 use chorus_core::op::Op;
+use chorus_core::sync::AckResult;
 use chorus_server::{
     api_data::{self, Principal as ServerPrincipal},
     app, exports, follows, ingest, messages, oplog, project, purge, receipts, reconcile,
@@ -36,7 +37,7 @@ use serde_json::{Value, json};
 const ACCESS_SEED: u64 = 0x000A_CCE5_51A0_5EED;
 
 /// Calibrated gate count targeting ~50 s in `--profile gate` (ACCESS.md §6.2; never below 12).
-const DEFAULT_GATE_CASES: u32 = 88;
+const DEFAULT_GATE_CASES: u32 = 40;
 const DEFAULT_DEBUG_CASES: u32 = 12;
 
 fn configured_cases() -> u32 {
@@ -50,8 +51,17 @@ fn configured_cases() -> u32 {
 
 static DRIFT: OnceLock<Arc<DriftTracker>> = OnceLock::new();
 
-fn drift() -> &'static Arc<DriftTracker> {
-    DRIFT.get_or_init(|| Arc::new(DriftTracker::load().expect("load fixtures/access/known_drift.json")))
+std::thread_local! {
+    /// A test's own tracker, so the planted-leak runs never count as hits for the real run's
+    /// stale-entry check.
+    static LOCAL_DRIFT: std::cell::RefCell<Option<Arc<DriftTracker>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn drift() -> Arc<DriftTracker> {
+    if let Some(local) = LOCAL_DRIFT.with(|cell| cell.borrow().clone()) {
+        return local;
+    }
+    Arc::clone(DRIFT.get_or_init(|| Arc::new(DriftTracker::load().expect("load fixtures/access/known_drift.json"))))
 }
 
 /// Compare or record a known drift with full failure context (`seed`, JSON trace, gate trace).
@@ -76,6 +86,85 @@ fn handle_drift(
     Err(TestCaseError::fail(format!(
         "UNLISTED ACCESS DRIFT ({drift_id}) seed={seed} step={step_idx}:\n{ctx}\nop={op_s}\nreference={trace_s}"
     )))
+}
+
+/// A leak planted into the server's answers, test-only (review r2 finding 2): the harness rewrites
+/// what the real server answered the way a regressed server would, so
+/// `access_differential_catches_planted_leaks` can prove each check fails on that leak. Production
+/// code is never changed; the real run never sets it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Plant {
+    None,
+    /// `referenced_message_accessible` loses its `channel_visible` clause: a reply or forward naming
+    /// a message the sender may not see is accepted.
+    ReplyIntoHidden,
+    /// `erased_target_text` tells every caller, not only the author, "that message was erased".
+    ErasedTextForAll,
+    /// `op_visible_to` syncs every op naming an erased message to everyone in its scope.
+    SyncErasedToAll,
+}
+
+std::thread_local! {
+    static PLANT: std::cell::Cell<Plant> = const { std::cell::Cell::new(Plant::None) };
+}
+
+fn plant() -> Plant {
+    PLANT.with(std::cell::Cell::get)
+}
+
+fn reference_ids(op: &Op) -> Vec<&str> {
+    ["reply_to", "reply_to_id", "forward_of_id"]
+        .iter()
+        .filter_map(|k| op.payload.get(*k).and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// The server's ack as the planted regression would have answered it (identity when no plant).
+fn planted_ack(conn: &rusqlite::Connection, op: &Op, mut ack: AckResult) -> AckResult {
+    let Some(err) = ack.error.as_mut() else { return ack };
+    match plant() {
+        Plant::ReplyIntoHidden
+            if matches!(op.kind.as_str(), "message.send" | "message.forward")
+                && !reference_ids(op).is_empty()
+                && err.message == "no such message" =>
+        {
+            ack.error = None;
+        }
+        Plant::ErasedTextForAll => {
+            let mut targets = reference_ids(op);
+            targets.extend(chorus_core::op::message_subject(op));
+            if targets.iter().any(|t| visibility::message_erased(conn, t).unwrap())
+                && (err.message == "no such message" || err.code == "unknown_parent")
+            {
+                err.code = "forbidden".into();
+                err.message = "that message was erased".into();
+                err.retry = false;
+                err.retry_after_ms = None;
+            }
+        }
+        _ => {}
+    }
+    ack
+}
+
+/// An answer as `(code, text, retry)`; an accepted op is `("ok", "", false)`. Tier A.1, A.3 and A.4
+/// compare all three (`ACCESS.md` §6.1), not only allow/deny.
+type Sig = (String, String, bool);
+
+fn ack_sig(ack: &AckResult) -> Sig {
+    match &ack.error {
+        None => ("ok".into(), String::new(), false),
+        Some(e) => (e.code.clone(), e.message.clone(), e.retry),
+    }
+}
+
+fn ref_sig(ans: &Answer) -> Sig {
+    match &ans.decision {
+        Decision::Allow => ("ok".into(), String::new(), false),
+        Decision::Deny { code, text, .. } => (code.clone(), text.clone(), false),
+        Decision::Pending { code, text, .. } => (code.clone(), text.clone(), true),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1136,6 +1225,9 @@ impl WorldHarness {
             self.check_hidden_unknown_oracle(step_idx)?;
         }
 
+        // Tier A.2 for erased ids: every op naming an erased message, every account (D-463)
+        self.check_erased_target_receives(step_idx)?;
+
         // Tier A.5 Universal notification sanity on active queued/delivered rows
         self.check_notifications(step_idx)?;
 
@@ -1678,63 +1770,10 @@ impl WorldHarness {
 
         let (ack, accepted) = db_op(&self.env, |conn| {
             let s = make_session(&acct, &dev_id, now, 0);
-            ingest::accept(conn, &s, op.clone(), now, restore_flag).unwrap()
+            let (ack, accepted) = ingest::accept(conn, &s, op.clone(), now, restore_flag).unwrap();
+            (planted_ack(conn, &op, ack), accepted)
         });
-
-        let srv_ok = ack.error.is_none();
-        let ref_ok = ref_ans.is_allowed();
-        let ref_pending = matches!(ref_ans.decision, Decision::Pending { .. });
-        let srv_retry = ack.error.as_ref().is_some_and(|e| e.retry);
-        let srv_code = ack.error.as_ref().map(|e| e.code.as_str()).unwrap_or("ok");
-
-        // Compare server decision vs reference decision carefully
-        if srv_ok != ref_ok {
-            let drift_tag = classify_write_drift(&op, srv_ok, srv_code, srv_retry, &ref_ans, ref_pending);
-            if let Some(id) = drift_tag {
-                handle_drift(
-                    id,
-                    "differential",
-                    &format!(
-                        "write mismatch for {} `{}` scope={} srv=(ok={srv_ok}, code={srv_code}, retry={srv_retry}, msg={:?}) ref={:?}",
-                        acct,
-                        op.kind,
-                        op.scope,
-                        ack.error.as_ref().map(|e| &e.message),
-                        ref_ans.decision
-                    ),
-                    Some(&op),
-                    Some(&ref_ans),
-                    self.seed,
-                    step_idx,
-                )?;
-            } else {
-                return Err(TestCaseError::fail(format!(
-                    "UNLISTED WRITE MISMATCH seed={} step={step_idx}: actor={acct} kind={} scope={} entity={:?} srv_ack={ack:?} ref={ref_ans:#?}",
-                    self.seed, op.kind, op.scope, op.entity_id
-                )));
-            }
-        } else if !srv_ok && (srv_retry != ref_pending) {
-            let drift_tag = classify_hold_drift(&op, srv_code, srv_retry, &ref_ans);
-            if let Some(id) = drift_tag {
-                handle_drift(
-                    id,
-                    "differential",
-                    &format!(
-                        "hold vs deny mismatch kind={} srv=({srv_code}, retry={srv_retry}) ref={:?}",
-                        op.kind, ref_ans.decision
-                    ),
-                    Some(&op),
-                    Some(&ref_ans),
-                    self.seed,
-                    step_idx,
-                )?;
-            } else {
-                return Err(TestCaseError::fail(format!(
-                    "UNLISTED HOLD MISMATCH seed={} step={step_idx}: kind={} srv_ack={ack:?} ref={ref_ans:#?}",
-                    self.seed, op.kind,
-                )));
-            }
-        }
+        self.compare_answers(&w, actor, &op, &ack, &ref_ans, "write", step_idx)?;
 
         if let Some(acc) = accepted {
             // Only record in RefLog if not already present (idempotent retry doesn't duplicate op seq).
@@ -1745,6 +1784,44 @@ impl WorldHarness {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// Tier A.1 / A.3: the server's answer equals `judge_write`'s, code, text and retry
+    /// (`ACCESS.md` §6.1). A difference passes only through `classify_answer_drift`'s guarded,
+    /// registered entries; anything else fails.
+    #[allow(clippy::too_many_arguments)]
+    fn compare_answers(
+        &self,
+        w: &World,
+        actor: usize,
+        op: &Op,
+        ack: &AckResult,
+        ref_ans: &Answer,
+        ctx: &str,
+        step_idx: usize,
+    ) -> Result<(), TestCaseError> {
+        let srv = ack_sig(ack);
+        let rf = ref_sig(ref_ans);
+        if srv == rf {
+            return Ok(());
+        }
+        let acct = &self.accounts[actor].id;
+        let detail = format!(
+            "{ctx} answer mismatch acct={acct} kind={} scope={} entity={:?} srv={srv:?} ref={rf:?} targets=[{}]",
+            op.kind,
+            op.scope,
+            op.entity_id,
+            target_facts(w, &self.owner_subject(actor), op, self.now)
+        );
+        match classify_answer_drift(w, &self.owner_subject(actor), op, &srv, &rf, self.now) {
+            Some(id) => handle_drift(id, "differential", &detail, Some(op), Some(ref_ans), self.seed, step_idx),
+            None => Err(TestCaseError::fail(format!(
+                "UNLISTED {ctx} MISMATCH seed={} step={step_idx}: {detail}
+op={op:?}
+ref={ref_ans:#?}",
+                self.seed
+            ))),
+        }
     }
 
     fn check_read_matrix(
@@ -1760,11 +1837,13 @@ impl WorldHarness {
         } else {
             touched_chs.iter().cloned().collect()
         };
-        let msg_list: Vec<String> = if full {
+        let mut msg_list: Vec<String> = if full {
             self.messages.iter().map(|m| m.id.clone()).collect()
         } else {
             touched_msgs.iter().cloned().collect()
         };
+        // two ids nobody has seen, every step (§6.1 A.2): never readable, by anyone
+        msg_list.extend([det_id(230, step_idx as u64 * 2), det_id(230, step_idx as u64 * 2 + 1)]);
 
         db_op(&self.env, |conn| -> Result<(), TestCaseError> {
             for a_idx in 0..self.accounts.len() {
@@ -1904,38 +1983,10 @@ impl WorldHarness {
                     let srv_ack = db_op(&self.env, |conn| {
                         with_savepoint(conn, "probe_sp", || {
                             let s = make_session(&acct, &dev, now, 0);
-                            ingest::accept(conn, &s, probe.clone(), now, false).unwrap().0
+                            planted_ack(conn, &probe, ingest::accept(conn, &s, probe.clone(), now, false).unwrap().0)
                         })
                     });
-                    if srv_ack.error.is_none() != ref_ans.is_allowed() {
-                        let tag = classify_write_drift(
-                            &probe,
-                            srv_ack.error.is_none(),
-                            srv_ack.error.as_ref().map(|e| e.code.as_str()).unwrap_or("ok"),
-                            srv_ack.error.as_ref().is_some_and(|e| e.retry),
-                            &ref_ans,
-                            matches!(ref_ans.decision, Decision::Pending { .. }),
-                        );
-                        if let Some(id) = tag {
-                            handle_drift(
-                                id,
-                                "differential",
-                                &format!(
-                                    "probe mismatch acct={acct} kind={kind} msg={mid} srv={srv_ack:?} ref={:?}",
-                                    ref_ans.decision
-                                ),
-                                Some(&probe),
-                                Some(&ref_ans),
-                                self.seed,
-                                step_idx,
-                            )?;
-                        } else {
-                            return Err(TestCaseError::fail(format!(
-                                "UNLISTED PROBE MISMATCH seed={} step={step_idx}: acct={acct} kind={kind} msg={mid} srv={srv_ack:?} ref={ref_ans:#?}",
-                                self.seed
-                            )));
-                        }
-                    }
+                    self.compare_answers(&w, a_idx, &probe, &srv_ack, &ref_ans, "probe", step_idx)?;
                 }
             }
 
@@ -1957,171 +2008,270 @@ impl WorldHarness {
                 let srv_ack = db_op(&self.env, |conn| {
                     with_savepoint(conn, "probe_send_sp", || {
                         let s = make_session(&acct, &dev, now, 0);
-                        ingest::accept(conn, &s, probe.clone(), now, false).unwrap().0
+                        planted_ack(conn, &probe, ingest::accept(conn, &s, probe.clone(), now, false).unwrap().0)
                     })
                 });
-                if srv_ack.error.is_none() != ref_ans.is_allowed() {
-                    let tag = classify_write_drift(
-                        &probe,
-                        srv_ack.error.is_none(),
-                        srv_ack.error.as_ref().map(|e| e.code.as_str()).unwrap_or("ok"),
-                        srv_ack.error.as_ref().is_some_and(|e| e.retry),
-                        &ref_ans,
-                        matches!(ref_ans.decision, Decision::Pending { .. }),
-                    );
-                    if let Some(id) = tag {
-                        handle_drift(
-                            id,
-                            "differential",
-                            "probe channel send mismatch",
-                            Some(&probe),
-                            Some(&ref_ans),
-                            self.seed,
-                            step_idx,
-                        )?;
-                    } else {
-                        return Err(TestCaseError::fail(format!(
-                            "UNLISTED SEND PROBE MISMATCH seed={} step={step_idx}: acct={acct} ch={cid} srv={srv_ack:?} ref={ref_ans:#?}",
-                            self.seed
-                        )));
-                    }
-                }
+                self.compare_answers(&w, a_idx, &probe, &srv_ack, &ref_ans, "send probe", step_idx)?;
             }
         }
         Ok(())
     }
 
-    /// Tier A.4: Hidden == Unknown (§2.3 Oracle Check), rotating write kinds every 4 steps
-    /// (excluding the 3 documented §2.3 oracle checks where in-space pending applies vs unknown).
+    /// Tier A.4: hidden equals unknown (`ACCESS.md` §2.3, §6.1). Every fourth step, for every
+    /// standing (the shared space's owner, its present member, a guest or outsider, a stranger) and
+    /// every hold-eligible kind, two ops that differ only in their target id - a message the account
+    /// may not see (hidden, or another account's erased message) and an id nobody has seen - must
+    /// get the same answer: code, text and retry. The one listed exception is §6.3's pre-1b pass for
+    /// a reply/forward naming an unarrived message (D-446), checked exactly. The three accepted
+    /// oracles (create-only collisions, first scope) never arise: every created id here is fresh.
     fn check_hidden_unknown_oracle(&mut self, step_idx: usize) -> Result<(), TestCaseError> {
+        const KINDS: [&str; 15] = [
+            "message.edit",
+            "message.delete",
+            "message.restore",
+            "message.pin",
+            "message.unpin",
+            "message.poll_close",
+            "reaction.add",
+            "reaction.remove",
+            "handover.ack",
+            "checklist.set",
+            "channel.create",
+            "reply",
+            "forward",
+            "poll.vote",
+            "poll.nudge",
+        ];
         let w = self.world_snapshot();
         let now = self.now;
-        let actor_idx = 2; // Charlie (guest or outsider)
-        let acct = &self.accounts[actor_idx].id;
-        let dev = &self.accounts[actor_idx].devices[0].0;
-        let mem = &self.accounts[actor_idx].members[0];
-        let subj = self.owner_subject(actor_idx);
-
-        // Find any message authored by someone else that Charlie cannot `Exist`-see (truly hidden
-        // by view/aside/history/ancestry, not merely soft-deleted in an open channel).
-        let hidden_msg = self.messages.iter().find(|m| {
-            m.author != *acct && !can(&w, &subj, Action::Exist, &Object::Message(m.id.clone()), now).is_allowed()
-        });
-        let Some(hm) = hidden_msg else { return Ok(()) };
-
-        let unknown_id = det_id(200, (step_idx as u64) * 97 + 1);
         let shared_scope = format!("space:{}", self.sp_shared);
-        let open_ch = self.channels.iter().find(|(_, sc)| sc == &shared_scope).map(|(c, _)| c.as_str()).unwrap_or("");
-
-        // Rotate across §2.3 write kinds: message.edit, message.delete, reaction.add, message.pin,
-        // message.restore, message.poll_close, message.send (reply_to / forward_of_id).
-        let rot = (step_idx / 4) % 6;
-        let (kind, scope_h, ent_h, pay_h, scope_u, ent_u, pay_u) = match rot {
-            0 => (
-                "message.edit",
-                hm.scope.clone(),
-                Some(hm.id.clone()),
-                json!({"text": "oracle", "entities": []}),
-                hm.scope.clone(),
-                Some(unknown_id.clone()),
-                json!({"text": "oracle", "entities": []}),
-            ),
-            1 => (
-                "message.delete",
-                hm.scope.clone(),
-                Some(hm.id.clone()),
-                json!({}),
-                hm.scope.clone(),
-                Some(unknown_id.clone()),
-                json!({}),
-            ),
-            2 => (
-                "reaction.add",
-                hm.scope.clone(),
-                None,
-                json!({"target_type": "message", "target_id": hm.id, "emoji": "🔥", "member_id": mem}),
-                hm.scope.clone(),
-                None,
-                json!({"target_type": "message", "target_id": unknown_id, "emoji": "🔥", "member_id": mem}),
-            ),
-            3 => (
-                "message.pin",
-                hm.scope.clone(),
-                Some(hm.id.clone()),
-                json!({}),
-                hm.scope.clone(),
-                Some(unknown_id.clone()),
-                json!({}),
-            ),
-            4 => (
-                "message.send",
-                shared_scope.clone(),
-                Some(det_id(201, step_idx as u64)),
-                json!({"channel_id": open_ch, "authors": [mem], "text": "rep", "entities": [], "reply_to": hm.id}),
-                shared_scope.clone(),
-                Some(det_id(202, step_idx as u64)),
-                json!({"channel_id": open_ch, "authors": [mem], "text": "rep", "entities": [], "reply_to": unknown_id}),
-            ),
-            _ => (
-                "message.poll_close",
-                hm.scope.clone(),
-                Some(hm.id.clone()),
-                json!({"channel_id": hm.channel_id}),
-                hm.scope.clone(),
-                Some(unknown_id.clone()),
-                json!({"channel_id": open_ch}),
-            ),
-        };
-
-        let op_h = make_op(det_id(210, step_idx as u64), kind, &scope_h, ent_h.as_deref(), now, 1, 9, pay_h);
-        let op_u = make_op(det_id(211, step_idx as u64), kind, &scope_u, ent_u.as_deref(), now, 2, 9, pay_u);
-        let (ack_h, ack_u) = db_op(&self.env, |conn| {
-            let s = make_session(acct, dev, now, 0);
-            let h = with_savepoint(conn, "oracle_h", || ingest::accept(conn, &s, op_h.clone(), now, false).unwrap().0);
-            let u = with_savepoint(conn, "oracle_u", || ingest::accept(conn, &s, op_u.clone(), now, false).unwrap().0);
-            (h, u)
-        });
-        let sig =
-            |a: &chorus_core::sync::AckResult| a.error.as_ref().map(|e| (e.code.clone(), e.retry, e.message.clone()));
-        if sig(&ack_h) != sig(&ack_u) {
-            let h_msg = ack_h.error.as_ref().map(|e| e.message.as_str()).unwrap_or("");
-            if h_msg.contains("author")
-                || h_msg.contains("another account")
-                || h_msg.contains("channel cannot be changed")
-                || h_msg.contains("already exists")
-            {
-                return Err(TestCaseError::fail(format!(
-                    "ORACLE AUTHOR/EXISTENCE LEAK hidden != unknown! seed={} step={step_idx} kind={kind}: hidden={:?} unknown={:?}",
-                    self.seed,
-                    sig(&ack_h),
-                    sig(&ack_u)
-                )));
+        let open_ch =
+            self.channels.iter().find(|(_, sc)| sc == &shared_scope).map(|(c, _)| c.clone()).unwrap_or_default();
+        let mut n = 0u64;
+        for actor in 0..self.accounts.len() {
+            let subj = self.owner_subject(actor);
+            let acct = self.accounts[actor].id.clone();
+            let dev = self.accounts[actor].devices[0].0.clone();
+            let mem = self.accounts[actor].members.first().cloned().unwrap_or_default();
+            let hidden: Vec<&MsgMeta> = self
+                .messages
+                .iter()
+                .filter(|m| {
+                    m.author != acct && !can(&w, &subj, Action::Exist, &Object::Message(m.id.clone()), now).is_allowed()
+                })
+                .collect();
+            if hidden.is_empty() {
+                continue;
             }
-            let tag = match kind {
-                "message.edit" | "message.delete" | "message.pin" | "message.poll_close" | "reaction.add"
-                | "message.send" => Some("pre1b_oracle_hidden_view_vs_unknown"),
-                _ => None,
-            };
-            if let Some(id) = tag {
-                handle_drift(
-                    id,
-                    "differential",
-                    &format!("oracle hidden!=unknown for {kind}: hidden={:?} unknown={:?}", sig(&ack_h), sig(&ack_u)),
-                    Some(&op_h),
-                    None,
-                    self.seed,
-                    step_idx,
-                )?;
-            } else {
+            let hm = hidden[(step_idx / 4 + actor) % hidden.len()];
+            let space_of_hm = hm.scope.strip_prefix("space:").unwrap_or_default().to_string();
+            for kind in KINDS {
+                n += 1;
+                let unknown = det_id(200, (step_idx as u64) * 1_000 + n);
+                let build = |target: &str, tag: u64| -> Op {
+                    let fresh = det_id(202, ((step_idx as u64) * 1_000 + n) * 2 + tag);
+                    let (op_kind, scope, entity, payload) = match kind {
+                        "message.edit" => (
+                            kind,
+                            hm.scope.clone(),
+                            Some(target.to_string()),
+                            json!({"text": "oracle", "entities": []}),
+                        ),
+                        "message.delete" | "message.restore" | "message.pin" | "message.unpin" => {
+                            (kind, hm.scope.clone(), Some(target.to_string()), json!({}))
+                        }
+                        "message.poll_close" => {
+                            (kind, hm.scope.clone(), Some(target.to_string()), json!({"channel_id": hm.channel_id}))
+                        }
+                        "reaction.add" | "reaction.remove" => (
+                            kind,
+                            hm.scope.clone(),
+                            None,
+                            json!({"target_type": "message", "target_id": target, "emoji": "🔥", "member_id": mem}),
+                        ),
+                        "handover.ack" => (
+                            kind,
+                            hm.scope.clone(),
+                            Some(target.to_string()),
+                            json!({"message_id": target, "member_id": mem}),
+                        ),
+                        "checklist.set" => (
+                            kind,
+                            hm.scope.clone(),
+                            Some(target.to_string()),
+                            json!({"message_id": target, "member_id": mem, "item_id": "a", "done": true}),
+                        ),
+                        "channel.create" => (
+                            kind,
+                            hm.scope.clone(),
+                            Some(fresh),
+                            json!({"space_id": space_of_hm, "kind": "thread", "name": "oracle", "parent_message_id": target}),
+                        ),
+                        "reply" | "forward" => {
+                            let key = if kind == "reply" { "reply_to" } else { "forward_of_id" };
+                            let mut p = json!({"channel_id": open_ch, "authors": [mem], "text": "oracle", "entities": [], "attachments": []});
+                            p[key] = json!(target);
+                            ("message.send", shared_scope.clone(), Some(fresh), p)
+                        }
+                        "poll.vote" => (
+                            kind,
+                            format!("account:{acct}"),
+                            Some(target.to_string()),
+                            json!({"member_id": mem, "choices": ["a"]}),
+                        ),
+                        _ => (
+                            kind,
+                            format!("account:{acct}"),
+                            Some(target.to_string()),
+                            json!({"member_ids": [mem], "by_member_id": mem}),
+                        ),
+                    };
+                    let id = det_id(210 + tag as u16, (step_idx as u64) * 1_000 + n);
+                    make_op(id, op_kind, &scope, entity.as_deref(), now, (n % 60_000) as u16, 9, payload)
+                };
+                let op_h = build(&hm.id, 0);
+                let op_u = build(&unknown, 1);
+                let (ack_h, ack_u) = db_op(&self.env, |conn| {
+                    let s = make_session(&acct, &dev, now, 0);
+                    let h = with_savepoint(conn, "oracle_h", || {
+                        planted_ack(conn, &op_h, ingest::accept(conn, &s, op_h.clone(), now, false).unwrap().0)
+                    });
+                    let u = with_savepoint(conn, "oracle_u", || {
+                        planted_ack(conn, &op_u, ingest::accept(conn, &s, op_u.clone(), now, false).unwrap().0)
+                    });
+                    (h, u)
+                });
+                // each of the pair is also an A.3 probe: the server's answer equals the reference's
+                for (op, ack) in [(&op_h, &ack_h), (&op_u, &ack_u)] {
+                    let ref_ans = judge_write(&w, &self.device_subject(actor, 0), op, Mode::Live, now);
+                    self.compare_answers(&w, actor, op, ack, &ref_ans, "oracle probe", step_idx)?;
+                }
+                let (sig_h, sig_u) = (ack_sig(&ack_h), ack_sig(&ack_u));
+                if sig_h == sig_u {
+                    continue;
+                }
+                let in_op_space = w
+                    .spaces
+                    .get(self.sp_shared.as_str())
+                    .is_some_and(|sp| sp.owner == acct || sp.members.get(&acct).is_some_and(|m| m.is_present));
+                let detail = format!(
+                    "hidden != unknown acct={acct} kind={kind} hidden={} ({}): hidden={sig_h:?} unknown={sig_u:?}",
+                    hm.id, hm.scope
+                );
+                // D-446 / §6.3: pre-1b an unarrived reply/forward target passes for an owner or
+                // present member (until `ACCESS-core-deps`), so the unknown op goes on to the later
+                // gates (accepted, or refused by one of them, never held), while a hidden one is
+                // refused with the never-seen text.
+                if matches!(kind, "reply" | "forward")
+                    && in_op_space
+                    && sig_u.0 != "unknown_parent"
+                    && sig_h == ("forbidden".to_string(), "no such message".to_string(), false)
+                    && !w.messages.contains_key(&unknown)
+                    && !w.erased.contains_key(&unknown)
+                {
+                    handle_drift(
+                        "pre1b_reply_or_forward_unknown_parent",
+                        "differential",
+                        &detail,
+                        Some(&op_h),
+                        None,
+                        self.seed,
+                        step_idx,
+                    )?;
+                    continue;
+                }
+                // D-446 / §2.3: pre-1b the space's owner still starts a thread on a message that has
+                // not arrived (until `ACCESS-core-deps`), while a parent it may not see is held.
+                if kind == "channel.create"
+                    && space_owner(&w, &op_u).as_deref() == Some(acct.as_str())
+                    && sig_u.0 != "unknown_parent"
+                    && sig_h == ("unknown_parent".to_string(), "the thread's message isn't here yet".to_string(), true)
+                {
+                    handle_drift(
+                        "pre1b_owner_thread_unknown_parent",
+                        "differential",
+                        &detail,
+                        Some(&op_h),
+                        None,
+                        self.seed,
+                        step_idx,
+                    )?;
+                    continue;
+                }
+                // D-454 (product change, listed until 1c): the server still shows this account a
+                // message from before its let-in or join, so the "hidden" target is not hidden there.
+                if history_floor_hides(&w, &acct, &hm.id) {
+                    handle_drift(
+                        "d454_guest_or_history_drift",
+                        "differential",
+                        &detail,
+                        Some(&op_h),
+                        None,
+                        self.seed,
+                        step_idx,
+                    )?;
+                    continue;
+                }
                 return Err(TestCaseError::fail(format!(
-                    "ORACLE LEAK hidden != unknown! seed={} step={step_idx} kind={kind}: hidden={:?} unknown={:?}",
-                    self.seed,
-                    sig(&ack_h),
-                    sig(&ack_u)
+                    "ORACLE LEAK seed={} step={step_idx}: {detail}\nhidden op={op_h:?}",
+                    self.seed
                 )));
             }
         }
         Ok(())
+    }
+
+    /// Tier A.2 `receive` for erased ids, every step: each op that names an erased message (its
+    /// tombstone, a delete, a reaction), for every account, syncs exactly when the reference's
+    /// `receives` says (D-463: to whoever could read what the purge kept). Only the op author's own
+    /// D-453 retention is a listed difference.
+    fn check_erased_target_receives(&mut self, step_idx: usize) -> Result<(), TestCaseError> {
+        let w = self.world_snapshot();
+        if w.erased.is_empty() {
+            return Ok(());
+        }
+        let ops: Vec<String> = self
+            .reflog
+            .ops
+            .iter()
+            .filter(|o| subject_id(o).is_some_and(|id| w.erased.contains_key(&id)))
+            .map(|o| o.id.clone())
+            .collect();
+        db_op(&self.env, |c| -> Result<(), TestCaseError> {
+            for oid in &ops {
+                let Ok(Some(srv_op)) = oplog::by_id(c, oid) else { continue };
+                for a in &self.accounts {
+                    let acct = a.id.as_str();
+                    let srv_vis = server_receives(c, &w, acct, &srv_op);
+                    let ref_vis = receives(&w, acct, &srv_op, self.now);
+                    if srv_vis == ref_vis {
+                        continue;
+                    }
+                    let is_own = srv_op.account_id.as_deref() == Some(acct);
+                    let is_purged = srv_op.payload.get("purged").and_then(Value::as_bool) == Some(true);
+                    let drift_id = if srv_vis && is_own && is_purged {
+                        "purged_tombstone_retained_for_author"
+                    } else if srv_vis && is_own {
+                        "d453_own_message_visible"
+                    } else {
+                        "op_visible_to_drift"
+                    };
+                    handle_drift(
+                        drift_id,
+                        "differential",
+                        &format!(
+                            "erased-target op_visible_to acct={acct} kind={} op={} srv={srv_vis} ref={ref_vis}",
+                            srv_op.kind, srv_op.id
+                        ),
+                        Some(&srv_op),
+                        None,
+                        self.seed,
+                        step_idx,
+                    )?;
+                }
+            }
+            Ok(())
+        })
     }
 
     fn check_notifications(&mut self, step_idx: usize) -> Result<(), TestCaseError> {
@@ -2317,19 +2467,16 @@ impl WorldHarness {
                     for op in self.reflog.ops.iter().rev().take(6) {
                         let Ok(Some(srv_op)) = oplog::by_id(c, &op.id) else { continue };
                         let ref_vis = receives(&w, acct, &srv_op, self.now);
-                        let srv_vis = ingest::can_access(c, acct, &srv_op.scope).unwrap()
-                            && visibility::op_visible_to(c, acct, &srv_op).unwrap();
+                        let srv_vis = server_receives(c, &w, acct, &srv_op);
                         if srv_vis != ref_vis {
                             let is_own = srv_op.account_id.as_deref() == Some(acct);
                             let is_purged = srv_op.payload.get("purged").and_then(Value::as_bool) == Some(true);
-                            let target_erased = srv_op.entity_id.as_deref().is_some_and(|e| w.erased.contains_key(e));
+                            // Server-allows-reference-denies is the Leak class (§6.3) and is never
+                            // listed, except the two decided cases below, each only for the op's own
+                            // author. D-463's "an op naming a purged message syncs to whoever could
+                            // read what the purge kept" is the reference's own `receives` rule now.
                             let drift_id = if srv_vis && !ref_vis && is_own && is_purged {
                                 "purged_tombstone_retained_for_author"
-                            } else if srv_vis && !ref_vis && target_erased {
-                                // D-463: an op naming a purged message (no content of its own) syncs
-                                // to an account that could read the kept structure; the reference's
-                                // `receives` still treats an erased target as invisible.
-                                "d463_erased_target_op_sync"
                             } else if srv_vis && !ref_vis && is_own {
                                 // Pre-1c D-453 (`visibility.rs:339`): sender retains own ops even after
                                 // losing `view` or when an ancestor in the chain was erased.
@@ -2504,82 +2651,114 @@ impl WorldHarness {
     }
 }
 
-fn classify_write_drift(
-    op: &Op,
-    srv_ok: bool,
-    srv_code: &str,
-    _srv_retry: bool,
-    ref_ans: &Answer,
-    ref_pending: bool,
-) -> Option<&'static str> {
-    // D-453 own-message edits after losing `view` still admitted pre-1c
-    if srv_ok
-        && !ref_ans.is_allowed()
-        && matches!(op.kind.as_str(), "message.edit" | "message.delete" | "message.restore")
-    {
-        return Some("d453_own_message_write");
+/// The registered, decision-backed differences between the server's answer and `judge_write`'s
+/// (`ACCESS.md` §6.3), each matched on its exact condition: the op's kind, both full answers and the
+/// world facts the entry is about. Anything else is unlisted and fails, so no entry can swallow a
+/// leak (review r2 finding 2).
+fn classify_answer_drift(w: &World, s: &Subject, op: &Op, srv: &Sig, rf: &Sig, now: i64) -> Option<&'static str> {
+    let known = |id: &str| w.messages.contains_key(id) || w.erased.contains_key(id);
+    let fetchable = |id: &str| can(w, s, Action::Fetch, &Object::Message(id.into()), now).is_allowed();
+    let refs = reference_ids(op);
+    let sends = matches!(op.kind.as_str(), "message.send" | "message.forward") && !refs.is_empty();
+    let held = |sig: &Sig| sig.0 == "unknown_parent" && sig.1 == "that message isn't here yet" && sig.2;
+    // D-454 (Q49/Q54, product change listed until slice 1c, §6.3): pre-1c a channel guest still
+    // sees messages from before it was let in, and a member those before its join, so a write
+    // naming one is judged on the target where the reference gives §2.3's never-seen answer. Only
+    // when the reference's own floor inputs hide every such target from this account.
+    let never_seen = |sig: &Sig| held(sig) || *sig == ("forbidden".to_string(), "no such message".to_string(), false);
+    let mut named: Vec<&str> = refs.clone();
+    named.extend(chorus_core::op::message_subject(op));
+    named.extend(op.payload.get("parent_message_id").and_then(Value::as_str));
+    let floor_hidden: Vec<&str> =
+        named.iter().copied().filter(|t| history_floor_hides(w, &s.account, t) && !fetchable(t)).collect();
+    if (never_seen(rf) || (rf.0 == "unknown_parent" && rf.2)) && !floor_hidden.is_empty() {
+        return Some("d454_guest_or_history_drift");
     }
-    // 1b: reply_to/forward_of hidden/missing passes `related_write_allowed` before 1b §2.3
-    if srv_ok
-        && ref_pending
-        && op.kind == "message.send"
-        && (op.payload.get("reply_to").is_some()
-            || op.payload.get("reply_to_id").is_some()
-            || op.payload.get("forward_of_id").is_some())
+    // D-446 changed answers (§6.3): pre-1b a reply/forward naming an unarrived message passes for
+    // an owner or present member, until `ACCESS-core-deps` lets honest clients wait on a hold: the
+    // server then judges the later gates, so it answers what they say (accept, or their refusal).
+    // Only when every target it names is either unknown to the log or one the sender may fetch.
+    if sends
+        && srv.0 != "unknown_parent"
+        && held(rf)
+        && refs.iter().any(|r| !known(r))
+        && refs.iter().all(|r| !known(r) || fetchable(r))
     {
         return Some("pre1b_reply_or_forward_unknown_parent");
     }
-    // 1b: poll.vote/close/nudge on hidden target returns forbidden instead of pending/unknown_parent
-    if !srv_ok && ref_pending && matches!(op.kind.as_str(), "poll.vote" | "poll.nudge") {
-        return Some("pre1b_poll_hidden_forbidden");
+    // D-446 changed answers (§6.3): pre-1b a reply/forward naming a message the sender may not see
+    // is refused with the never-seen text where §2.3 holds it for a member of the op's space.
+    if sends
+        && *srv == ("forbidden".to_string(), "no such message".to_string(), false)
+        && held(rf)
+        && refs.iter().any(|r| known(r) && !fetchable(r))
+    {
+        return Some("pre1b_reply_or_forward_hidden_denied_not_held");
     }
-    if srv_code == "bad_request" && !ref_ans.is_allowed() {
-        return None;
+    // D-446 / §2.3 (an honest device's new thread on its own held message needs `ACCESS-core-deps`):
+    // pre-1b the space's owner may still start a thread on a message that has not arrived; the
+    // server then judges the later gates. Only for an id unknown to the log, by the space's owner.
+    let thread_held = |sig: &Sig| sig.0 == "unknown_parent" && sig.1 == "the thread's message isn't here yet" && sig.2;
+    if op.kind == "channel.create"
+        && op.payload.get("parent_message_id").and_then(Value::as_str).is_some_and(|p| !known(p))
+        && srv.0 != "unknown_parent"
+        && thread_held(rf)
+        && space_owner(w, op).as_deref() == Some(s.account.as_str())
+    {
+        return Some("pre1b_owner_thread_unknown_parent");
+    }
+    // D-446 gate order (G0 before G1): pre-1b ingest refuses an unwritable scope before it holds an
+    // unproven blob. Both refuse; only the hold differs.
+    if srv.0 == "forbidden" && !srv.2 && rf.0 == "blob_pending" && rf.2 {
+        return Some("pre1b_scope_before_unproven_blob");
     }
     None
 }
 
-fn classify_hold_drift(op: &Op, srv_code: &str, srv_retry: bool, ref_ans: &Answer) -> Option<&'static str> {
-    let ref_pending = matches!(ref_ans.decision, Decision::Pending { .. });
-    if !srv_retry
-        && ref_pending
-        && srv_code == "forbidden"
-        && matches!(&ref_ans.decision, Decision::Pending { code, .. } if code == "blob_pending")
-    {
-        return Some("pre1b_scope_before_unproven_blob");
+/// What the world says about each message an op names, for a failure message.
+fn target_facts(w: &World, s: &Subject, op: &Op, now: i64) -> String {
+    let mut ids = reference_ids(op);
+    ids.extend(chorus_core::op::message_subject(op));
+    ids.iter()
+        .map(|id| {
+            let obj = Object::Message((*id).to_string());
+            let m = w.messages.get(*id).map(|m| {
+                format!(
+                    "author={:?} deleted={} poll={} ch={:?} vis={:?}",
+                    m.account_id,
+                    m.deleted,
+                    m.poll.is_some(),
+                    m.channel_id,
+                    m.visibility
+                )
+            });
+            format!(
+                "{id}: {m:?} erased={} floor_hides={} exist={} fetch={}",
+                w.erased.contains_key(*id),
+                history_floor_hides(w, &s.account, id),
+                can(w, s, Action::Exist, &obj, now).is_allowed(),
+                can(w, s, Action::Fetch, &obj, now).is_allowed()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// The owner of the op's `space:` scope, if the world knows the space.
+fn space_owner(w: &World, op: &Op) -> Option<String> {
+    w.spaces.get(op.scope.strip_prefix("space:")?).map(|sp| sp.owner.clone())
+}
+
+/// The server's sync answer for `acct` and `op` (scope access, then `op_visible_to`), as the
+/// planted regression would have answered it.
+fn server_receives(c: &rusqlite::Connection, w: &World, acct: &str, op: &Op) -> bool {
+    if !ingest::can_access(c, acct, &op.scope).unwrap() {
+        return false;
     }
-    if !srv_retry
-        && ref_pending
-        && op.kind == "message.send"
-        && (op.payload.get("reply_to").is_some()
-            || op.payload.get("reply_to_id").is_some()
-            || op.payload.get("forward_of_id").is_some())
-    {
-        return Some("pre1b_reply_or_forward_hidden_denied_not_held");
+    if plant() == Plant::SyncErasedToAll && subject_id(op).is_some_and(|id| w.erased.contains_key(&id)) {
+        return true;
     }
-    if !srv_retry
-        && ref_pending
-        && matches!(
-            op.kind.as_str(),
-            "poll.vote"
-                | "poll.nudge"
-                | "channel.create"
-                | "message.delete"
-                | "message.pin"
-                | "message.unpin"
-                | "message.restore"
-                | "reaction.add"
-                | "reaction.remove"
-                | "message.edit"
-                | "message.poll_close"
-        )
-    {
-        return Some("pre1b_hold_vs_deny");
-    }
-    if srv_retry && !ref_pending && op.kind.starts_with("reaction.") {
-        return Some("pre1b_owner_reaction_held");
-    }
-    None
+    visibility::op_visible_to(c, acct, op).unwrap()
 }
 
 /// Message visibility that every reader in the chat may fetch (`mode: all` or unset).
@@ -2775,6 +2954,83 @@ fn baseline_drift_spec() -> TestCaseSpec {
             // 11: Purge seed message -> purged_tombstone_retained_for_author in finish_tier_b.
             GenStep::PurgeMessage { msg: 0 },
         ],
+    }
+}
+
+/// A small fixed case that meets each planted leak: Alpha posts in #mods (hidden from Bravo) and
+/// in #open, Bravo replies in #open naming the #mods message, the #mods message is purged, and
+/// Bravo reacts to it.
+fn planted_leak_spec() -> TestCaseSpec {
+    let send = |actor: u8, ch: u8, reply_to: Option<u8>| GenStep::SendMessage {
+        actor,
+        dev: 0,
+        ch,
+        vis: MsgVis::All,
+        with_blob: false,
+        with_poll: false,
+        reply_to,
+        forward_of: None,
+        mention_member: false,
+    };
+    TestCaseSpec {
+        init: InitConfig {
+            seed: 0x000A_CCE5_51A0_0002,
+            d_is_admin: false,
+            has_guest_c: true,
+            follow_b_to_a: false,
+            open_restore_early: false,
+            build_deep_thread: false,
+        },
+        steps: vec![
+            send(0, 3, None),
+            send(1, 2, None),
+            send(1, 2, Some(1)),
+            GenStep::PurgeMessage { msg: 1 },
+            GenStep::ReactMessage { actor: 1, msg: 1, add: true },
+        ],
+    }
+}
+
+/// Review r2 finding 2: the checks catch each leak the review names. Each plant rewrites the real
+/// server's answers the way a regressed server would (`planted_ack`, `server_receives`); the same
+/// case passes with no plant, and fails with each one, at the check meant to catch it.
+#[test]
+fn access_differential_catches_planted_leaks() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PLANT.with(|p| p.set(Plant::None));
+            LOCAL_DRIFT.with(|cell| *cell.borrow_mut() = None);
+        }
+    }
+    let _reset = Reset;
+    let run = |plant: Plant| -> Result<(), TestCaseError> {
+        LOCAL_DRIFT.with(|cell| {
+            *cell.borrow_mut() = Some(Arc::new(DriftTracker::load().expect("load fixtures/access/known_drift.json")))
+        });
+        PLANT.with(|p| p.set(plant));
+        let out = run_case(&planted_leak_spec(), &AtomicU64::new(0), &AtomicU64::new(0));
+        PLANT.with(|p| p.set(Plant::None));
+        out
+    };
+    if let Err(e) = run(Plant::None) {
+        panic!("the planted-leak case must pass with no plant: {e}");
+    }
+    for (plant, signature) in [
+        // a reply into a channel the sender cannot view is accepted: code+text compare, guarded entry
+        (Plant::ReplyIntoHidden, "srv=(\"ok\""),
+        // another account is told its target was erased: text compare and hidden == unknown
+        (Plant::ErasedTextForAll, "that message was erased"),
+        // an op naming an erased message syncs to an account that could not read it: no D-463 entry
+        (Plant::SyncErasedToAll, "op_visible_to_drift"),
+    ] {
+        match run(plant) {
+            Ok(()) => panic!("planted leak {plant:?} was not caught"),
+            Err(e) => {
+                let msg = e.to_string();
+                assert!(msg.contains(signature), "planted leak {plant:?} failed for another reason: {msg}");
+            }
+        }
     }
 }
 

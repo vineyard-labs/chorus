@@ -218,6 +218,26 @@ pub fn message_visible_sql(account: &str, id: &str) -> String {
     )
 }
 
+/// May `account` see the message `id` (row or D-463 tombstone) as a write's target (`ACCESS.md`
+/// §2.9, G2-G4; the one answer `perms::target_hold` asks): its own or public, inside its history
+/// window, in a channel whose recorded root it may `view` with the whole ancestry visible. With
+/// `fetch` (a new thread's parent) the message itself must also be live (not soft-deleted). A
+/// closed chat passes here either way: its state is G6's to judge (`perms::read_only`).
+pub fn write_target_visible(conn: &Connection, account: &str, id: &str, fetch: bool) -> rusqlite::Result<bool> {
+    let sql = format!(
+        "SELECT {} AND {} AND {} AND {}",
+        message_own_or_public_sql("?2", "?1"),
+        message_history_sql("?2", "?1"),
+        sync_visible_channel_expr_sql("?2", &message_channel_sql("?1"), None),
+        if fetch {
+            "NOT EXISTS (SELECT 1 FROM message vm_d WHERE vm_d.id = ?1 AND vm_d.deleted_at IS NOT NULL)"
+        } else {
+            "1"
+        },
+    );
+    conn.prepare_cached(&sql)?.query_row(params![id, account], |r| r.get::<_, Option<bool>>(0)).map(|v| v == Some(true))
+}
+
 /// A live channel `c` the account may view whose entire live thread ancestry is visible to it.
 pub(crate) fn visible_channel_sql(account: &str) -> String {
     visible_channel_expr_sql(account, "c.id", None)

@@ -472,8 +472,8 @@ fn nobody_speaks_as_another_accounts_member() {
 /// reaction to a message held through a suspension from being refused. A dependent op sent early
 /// is still refused, and accepted by the same id once the parent is here. ACCESS.md §2.3 later
 /// made the hold-eligible kinds from a present member a bounded hold instead (`unknown_parent`, the
-/// device's retry cap ends it): an own edit (D3 r7 Group C) and a moderation op (delete, restore,
-/// pin; review r2 finding 7).
+/// device's retry cap ends it): an own edit (D3 r7 Group C), a moderation op (delete, restore,
+/// pin; review r2 finding 7) and a reaction (review r2 finding 6).
 #[test]
 fn a_dependent_op_sent_before_its_parent_is_refused_until_the_parent_arrives() {
     let (c, a, b) = setup();
@@ -501,13 +501,21 @@ fn a_dependent_op_sent_before_its_parent_is_refused_until_the_parent_arrives() {
         assert!(!e.retry, "{kind}: the client would keep it forever, so it must not send it early: {e:?}");
         assert_eq!(e.retry_after_ms, None, "{kind}");
     };
-    // a reaction to and a pin on a message that has not arrived
-    refused(
-        90,
-        "reaction.add",
-        Some(unknown_message.clone()),
-        json!({"target_type": "message", "target_id": unknown_message, "emoji": "👍", "member_id": a}),
-    );
+    // a reaction to and a pin on a message that has not arrived are held for a member (§2.3)
+    {
+        let mut o = op(
+            90,
+            "reaction.add",
+            &sy,
+            json!({"target_type": "message", "target_id": unknown_message, "emoji": "👍", "member_id": a}),
+            NOW,
+        );
+        o.entity_id = Some(unknown_message.clone());
+        let (r, new) = ingest::accept(&c, &s, o, NOW, false).unwrap();
+        let e = r.error.expect("an early reaction is held");
+        assert!(e.retry && e.code == "unknown_parent", "a member's early reaction waits for its message: {e:?}");
+        assert!(new.is_none());
+    }
     {
         let mut o = op(92, "message.pin", &sy, json!({}), NOW);
         o.entity_id = Some(unknown_message.clone());

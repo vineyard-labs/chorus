@@ -41,6 +41,17 @@ fn make_op(id: String, kind: &str, scope: &str, entity: Option<&str>, at: i64, n
     }
 }
 
+/// Store `o` as a restore replays it (ACCESS.md §2.2: holds are skipped on replay). Since §2.3 holds
+/// a live early pin, delete or reaction on a message the server has not seen, a restore is how such
+/// an op still reaches the log before its target.
+fn replay(c: &rusqlite::Connection, account: &str, mut o: Op, at: i64) -> ingest::Accepted {
+    chorus_server::reconcile::start(c, at).unwrap();
+    o.account_id = Some(account.to_string());
+    o.occurred_at = Some(at);
+    let (ack, accepted) = ingest::accept(c, &session(account, at), o, at, true).unwrap();
+    accepted.unwrap_or_else(|| panic!("a restore replays it: {ack:?}"))
+}
+
 fn session(account: &str, at: i64) -> ingest::Session {
     ingest::Session {
         account_id: account.into(),
@@ -1305,15 +1316,20 @@ fn group_e_refusal_order_matrix() {
             json!({"channel_id": secret, "authors": [gmem], "text": "probe", "entities": []}),
         );
         assert_eq!(got_guest, live_guest, "{state}: hidden #secret must not leak read-only to guest");
-        // Reaction on `alice_secret` also refuses with `forbidden`, never `chat_read_only`
-        let (rcode, _) = w.refusal(
+        // Reaction on `alice_secret` takes §2.3's never-seen answer (held for a member, as for an
+        // unknown id; review r2 finding 6), never `chat_read_only`
+        let (rcode, rmsg) = w.refusal(
             &bob,
             "reaction.add",
             &scope,
             &alice_secret,
             json!({"target_type": "message", "target_id": alice_secret, "member_id": pat, "emoji": "heart"}),
         );
-        assert_eq!(rcode, "forbidden", "{state}: reaction on hidden #secret must be forbidden");
+        assert_eq!(
+            (rcode.as_str(), rmsg.as_str()),
+            ("unknown_parent", "that message isn't here yet"),
+            "{state}: reaction on hidden #secret is never seen"
+        );
 
         // 2. Thread under Alice's private aside in `#open`: Bob MUST get `forbidden` ("private"), never `chat_read_only`
         let id3 = w.id();
@@ -1448,7 +1464,8 @@ fn refusal_order_checks_view_before_edit_author_and_repeat_send() {
         json!({"target_type": "account", "target_id": bob, "allow": [], "deny": ["view"]}),
     );
 
-    // 1. Bob editing Alice's message in hidden `#secret` must get channel view denial, NOT author oracle.
+    // 1. Bob editing Alice's message in hidden `#secret` gets §2.3's never-seen answer (held, as an
+    //    unknown id is for a member; review r2 finding 6), NOT the author oracle.
     let (ecode, emsg) = w.refusal(
         &bob,
         "message.edit",
@@ -1456,9 +1473,9 @@ fn refusal_order_checks_view_before_edit_author_and_repeat_send() {
         &alice_secret,
         json!({"message_id": alice_secret, "text": "probe", "entities": []}),
     );
-    assert_eq!(ecode, "forbidden");
     assert_eq!(
-        emsg, "you don't have the view permission in this channel",
+        (ecode.as_str(), emsg.as_str()),
+        ("unknown_parent", "that message isn't here yet"),
         "hidden edit must not leak 'only its author can edit': got {emsg:?}"
     );
 
@@ -1579,8 +1596,9 @@ fn an_edit_and_poll_to_a_purged_message_are_refused_not_held() {
 
 /// D3 r9 item 5 (r8 Opus 5): only the creating op in the log means "erased". An early
 /// `message.pin` or `message.delete` on a message whose send is still held (slow mode, an upload)
-/// puts its id in the log before the send; an edit or a vote arriving then must still be held
-/// (`unknown_parent`, retry), not refused for good as "erased".
+/// puts its id in the log before the send (today through a restore replay: §2.3 holds it live); an
+/// edit or a vote arriving then must still be held (`unknown_parent`, retry), not refused for good
+/// as "erased".
 #[test]
 fn an_early_pin_or_delete_does_not_make_a_held_message_look_erased() {
     let mut w = World::new();
@@ -1594,8 +1612,7 @@ fn an_early_pin_or_delete_does_not_make_a_held_message_look_erased() {
     let pinned = w.id();
     let t = w.at();
     let pin = make_op(w.id(), "message.pin", &scope, Some(&pinned), t, 90, json!({"pinned": true}));
-    let (ack, accepted) = ingest::accept(&w.c, &session(&alice, t), pin, t, false).unwrap();
-    assert!(ack.error.is_none() && accepted.is_some(), "an early pin is stored: {:?}", ack.error);
+    replay(&w.c, &alice, pin, t);
     let edit = make_op(
         w.id(),
         "message.edit",
@@ -1611,8 +1628,7 @@ fn an_early_pin_or_delete_does_not_make_a_held_message_look_erased() {
     // the delete reaches the server before the poll message it deletes
     let poll_msg = w.id();
     let delete = make_op(w.id(), "message.delete", &scope, Some(&poll_msg), t + 2, 92, json!({}));
-    let (ack, accepted) = ingest::accept(&w.c, &session(&alice, t + 2), delete, t + 2, false).unwrap();
-    assert!(ack.error.is_none() && accepted.is_some(), "an early delete is stored: {:?}", ack.error);
+    replay(&w.c, &alice, delete, t + 2);
     let vote = make_op(
         w.id(),
         "poll.vote",
@@ -1651,8 +1667,8 @@ fn backfill_includes_earlier_owner_reaction_keyed_only_by_target_id() {
         10,
         json!({"target_type": "message", "target_id": m1, "member_id": kai, "emoji": "💜"}),
     );
-    let (ack, accepted) = ingest::accept(&w.c, &session(&alice, t1), react, t1, false).unwrap();
-    let react_op = accepted.unwrap_or_else(|| panic!("owner out-of-order reaction.add must be accepted: {ack:?}")).op;
+    // a live early reaction is held (ACCESS.md §2.3); a restore replays one ahead of its message
+    let react_op = replay(&w.c, &alice, react, t1).op;
     assert!(!visibility::op_visible_to(&w.c, &bob, &react_op).unwrap(), "hidden before M1 arrives");
 
     let t2 = w.at();
@@ -2121,9 +2137,10 @@ fn non_owner_cannot_delete_or_restore_unseen_or_purged_message() {
     let _ = std::fs::remove_dir_all(&dir);
 
     let unseen = w.id();
-    // Never accepted. Another account's erased message is never seen (refused); an id the server
-    // has not seen yet is held for a present member, as ACCESS.md §2.3 says (review r2 finding 7).
-    for (target, code) in [(&doomed, "forbidden"), (&unseen, "unknown_parent")] {
+    // Never accepted. Another account's erased message is never seen, and an id the server has not
+    // seen yet is held for a present member: one answer for both (ACCESS.md §2.3; review r2
+    // findings 6 and 7).
+    for (target, code) in [(&doomed, "unknown_parent"), (&unseen, "unknown_parent")] {
         for kind in ["message.delete", "message.restore"] {
             let t = w.at();
             let op = make_op(w.id(), kind, &scope, Some(target), t, 45, json!({}));
@@ -2308,7 +2325,8 @@ fn deleted_chat_refuses_moderation_restore_pin_poll_close_and_keeps_archived_ope
     let t = w.at();
     let bob_sec = make_op(w.id(), "message.delete", &scope, Some(&m_sec), t, 5, json!({}));
     let (ack_bs, _) = ingest::accept(&w.c, &session(&bob, t), bob_sec, t, false).unwrap();
-    assert_eq!(ack_bs.error.as_ref().map(|e| e.code.as_str()), Some("forbidden"));
+    // §2.3's never-seen answer for a member (review r2 finding 6), never `chat_read_only`
+    assert_eq!(ack_bs.error.as_ref().map(|e| e.code.as_str()), Some("unknown_parent"));
 }
 
 /// ACCESS.md §2.3 / §6.3: non-space-members (channel guests) cannot refer to an unknown/missing
@@ -2419,9 +2437,11 @@ fn purged_message_refuses_owner_reaction_and_moderation_without_author_oracle() 
     purge::run(&cfg, &mut w.c, &purge::Target::Message(bob_msg.clone()), &bob).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 
-    for (label, target, expected_msg) in [
-        ("own purged", alice_msg.as_str(), "that message was erased"),
-        ("other purged", bob_msg.as_str(), "no such message"),
+    // another account's erased message takes the never-seen row: for the space's owner, a hold
+    // (ACCESS.md §2.3; review r2 finding 6)
+    for (label, target, expected_code, expected_msg) in [
+        ("own purged", alice_msg.as_str(), "forbidden", "that message was erased"),
+        ("other purged", bob_msg.as_str(), "unknown_parent", "that message isn't here yet"),
     ] {
         for (kind, entity, payload) in [
             (
@@ -2438,7 +2458,7 @@ fn purged_message_refuses_owner_reaction_and_moderation_without_author_oracle() 
             let op = make_op(w.id(), kind, &scope, entity, t, 20, payload);
             let (ack, accepted) = ingest::accept(&w.c, &session(&alice, t), op, t, false).unwrap();
             assert!(accepted.is_none(), "{label} {kind} must fail: {ack:?}");
-            assert_eq!(ack.error.as_ref().map(|e| e.code.as_str()), Some("forbidden"), "{label} {kind}");
+            assert_eq!(ack.error.as_ref().map(|e| e.code.as_str()), Some(expected_code), "{label} {kind}");
             assert_eq!(ack.error.as_ref().map(|e| e.message.as_str()), Some(expected_msg), "{label} {kind}");
         }
     }

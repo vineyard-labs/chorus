@@ -147,6 +147,11 @@ fn accept_op(
         return Ok((AckResult::err(o.id, "bad_request", format!("invalid payload: {why}"), false), None));
     }
     let author = if preserved { o.account_id.clone().unwrap_or_default() } else { s.account_id.clone() };
+    // speaking as someone else's member (impersonation): G0 reads it from the payload alone, so it
+    // comes before G1's scope check (ACCESS.md §2.1, as the reference orders it)
+    if let Some(why) = foreign_speaker(conn, &author, &o)? {
+        return Ok((AckResult::err(o.id, "forbidden", why, false), None));
+    }
     let allowed = Scope::parse(&o.scope).is_some()
         && can_write(conn, &author, &o.scope)?
         && can_access(conn, &s.account_id, &o.scope)?;
@@ -173,6 +178,16 @@ fn accept_op(
         && !(preserved && o.device_id.as_deref() == Some(SERVER_DEVICE))
     {
         return Ok((AckResult::err(o.id, "forbidden", "poll totals are computed by the server".into(), false), None));
+    }
+    // ACCESS.md §2.3: a hold-eligible write naming a message its author may not see, another
+    // account's erased message or an id never seen gets one answer, before anything else reads the
+    // target (`view`, asides, same space, authorship, state), so no text tells them apart.
+    if !preserved && let Some(denial) = crate::perms::target_hold(conn, &author, &o)? {
+        let ack = match denial.retry_after_ms {
+            Some(wait) => AckResult::later(o.id, denial.code, denial.message, wait),
+            None => AckResult::err(o.id, denial.code, denial.message, false),
+        };
+        return Ok((ack, None));
     }
     // Early channel reach (`view`, plus `send` on a referenced send) checked BEFORE the
     // related-write rule, so a caller without permission in the target chat cannot probe
@@ -212,9 +227,6 @@ fn accept_op(
         && !defer_message_owner
         && let Some(why) = foreign_item(conn, &author, &o)?
     {
-        return Ok((AckResult::err(o.id, "forbidden", why, false), None));
-    }
-    if let Some(why) = foreign_speaker(conn, &author, &o)? {
         return Ok((AckResult::err(o.id, "forbidden", why, false), None));
     }
     if !crate::profiles::relationship_write_allowed(conn, &author, &o)? {

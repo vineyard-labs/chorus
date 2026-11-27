@@ -231,8 +231,10 @@ fn post_polls_follow_the_post_audience_and_stay_out_of_exports() {
         json!({"kind": "note", "authors": [kai], "text": "Dinner?", "entities": [],
         "visibility": {"mode": "followers"}, "poll": poll}),
     );
-    // not a follower yet: it can't read the post, so it can't vote
-    assert_eq!(w.vote(&b, &post, &june, json!(["a"])).unwrap().code, "forbidden");
+    // not a follower yet: it can't read the post, so it can't vote; the post is as never seen to
+    // it (ACCESS.md §2.3: the unknown-poll hold, review r2 finding 2), so the vote waits
+    let refused = w.vote(&b, &post, &june, json!(["a"])).unwrap();
+    assert_eq!((refused.code.as_str(), refused.retry), ("unknown_parent", true), "{refused:?}");
     w.c.execute(
         "INSERT INTO follow(id,follower_account_id,target_account_id,status,created_at) VALUES ('f',?1,?2,'active',0)",
         params![b, a],
@@ -527,7 +529,8 @@ fn nudges_follow_the_members_rules_and_stop_when_the_poll_closes() {
     assert_eq!(w.nudge(&a, &msg, json!([kai]), None), None);
     assert!(w.nudges(&a).is_empty());
 
-    // a poll the server hasn't seen waits for it; one the account can't read is refused
+    // a poll the server hasn't seen waits for it, and so does one the account can't read: the
+    // same never-seen answer (ACCESS.md §2.3; review r2 finding 2)
     let early = w.nudge(&a, &new_id(NOW as u64, [63; 10]), json!([kai]), None).unwrap();
     assert!(early.retry, "{early:?}");
     let private = new_id(NOW as u64, [64; 10]);
@@ -540,7 +543,8 @@ fn nudges_follow_the_members_rules_and_stop_when_the_poll_closes() {
         json!({"authors": [june], "text": "?", "entities": [],
         "kind": "note", "visibility": {"mode": "private"}, "poll": poll}),
     );
-    assert_eq!(w.nudge(&a, &private, json!([kai]), None).unwrap().code, "forbidden");
+    let unreadable = w.nudge(&a, &private, json!([kai]), None).unwrap();
+    assert_eq!((unreadable.code.as_str(), unreadable.retry), ("unknown_parent", true), "{unreadable:?}");
 
     // closed: no more nudges
     w.c.execute("UPDATE poll_nudge SET nudged_at = 0", []).unwrap();

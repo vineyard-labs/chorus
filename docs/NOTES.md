@@ -3473,3 +3473,52 @@ Three findings from triaging the first runs:
   `chat().visible`), then Bravo posts there. `CurrentView::message` answers from
   `api_data::current_front` without the exclusion and returns the message. All ten
   `fixtures/access/known_drift.json` entries reproduce on both suites; none is a leak.
+
+## ACCESS-1a review round 2: a differential that can fail, and the new budget (2026-11-28)
+
+The first harness compared only allow/deny and retry, and three drift classifiers matched on
+direction alone, so the leaks the test exists for went green (review r2 finding 2). What changed:
+
+- **Answers are compared whole.** Tier A.1, A.3 and the A.4 probes compare `(code, text, retry)`
+  with `judge_write` (`compare_answers`); one classifier, `classify_answer_drift`, names each listed
+  difference by its exact condition (op kind, both full answers, and the world facts the entry is
+  about, e.g. "the reply names an id the log has never seen, and every other id it names is one the
+  sender may fetch"). Anything else is unlisted and fails.
+- **A.4 is every standing x every hold-eligible kind, every fourth step.** Owner, member, guest or
+  outsider, stranger x 15 kinds (`message.edit/delete/restore/pin/unpin/poll_close`, reactions,
+  `handover.ack`, `checklist.set`, a thread's parent, `reply_to`, `forward_of_id`, `poll.vote`,
+  `poll.nudge`); the two ops differ only in the target id. Each is also checked against the
+  reference. Listed exceptions: §6.3's pre-1b unknown-reply pass, the owner's thread on an unarrived
+  parent (both D-446, waiting on `ACCESS-core-deps`) and D-454's history floor.
+- **Receive for erased ids is checked every step** (`check_erased_target_receives`), and two
+  never-seen ids join the read matrix every step. D-463's "an op naming a purged message syncs to
+  whoever could read what the purge kept" is the reference's own `receives` rule now, not a drift
+  entry: server-allows-reference-denies is the Leak class and is never listed.
+- **The checks are proved to fail** (`access_differential_catches_planted_leaks`): a test-only
+  `Plant` rewrites the real server's answers the way each regression the review names would (a
+  reply into a hidden channel accepted, "that message was erased" told to every account, an op
+  naming an erased message synced to everyone). The same case passes with no plant and fails with
+  each one, at the check meant to catch it. Production code has no fault switch.
+
+The stronger checks found real differences, fixed rather than listed: the server answered a
+hidden or erased-by-another target with the permission, "private" or authorship text where §2.3
+gives the never-seen answer (now `perms::target_hold`, before anything reads the target); poll
+votes on unreadable polls were refused, not held; G0's member-ownership check ran after G1's scope
+check; a restore by a non-deleter was told about `manage`; a send into another space's channel the
+sender cannot view said "in another space". Four were the reference misreading a decision:
+`receives` for ops naming an erased message (D-463), a vote on a readable non-poll message, a
+second account's vote treated as a D-119 first-scope collision (D-086), and a thread on a live
+message in a deleted chat held instead of `chat_read_only` (D-271).
+
+Budget: A.4 is about 4 x 15 x 2 dry runs plus as many reference judgements every fourth step, so a
+`--profile gate` step is now ~66-69 ms (was ~22 ms). `DEFAULT_GATE_CASES` is 40 (781 steps, 54 s on
+the shared machine), `DEFAULT_DEBUG_CASES` stays 12 (244 steps, 30 s); every
+`known_drift.json` entry still reproduces at both counts. `ACCESS_SEED` and `ACCESS_CASES` may be
+set from the environment (`scripts/access-nightly.py` passes a date seed and >= 100 cases).
+
+**Shared target directory trap.** Worktrees that share one `CARGO_TARGET_DIR` (the
+`chorus-env-revisit-*.ps1` scripts) also share fingerprints for path dependencies, because cargo
+hashes a workspace member's package id relative to the workspace root. When another worktree builds
+its own `chorus-core` with a newer mtime, this worktree's build reuses it: here that showed up as
+"cannot find `access` in `chorus_core`". Touching `crates/chorus-core/src/lib.rs` forces the local
+copy to rebuild; do it before a gate in a worktree that shares the target directory.

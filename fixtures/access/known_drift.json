@@ -24,14 +24,6 @@
     "summary": "Before Slice 1b reorders write gates strictly G0->G8, ingest rejects unwritable scope (`forbidden`, retry=false) before checking unproven blob holds (`blob_pending`, retry=true)."
   },
   {
-    "id": "pre1b_hold_vs_deny",
-    "suite": "differential",
-    "area": "write_hold",
-    "tracking": "ACCESS-1b",
-    "rule": "pre-1b polls::vote_denied / nudge_denied / channel.create / target ops return forbidden instead of 30s hold",
-    "summary": "Before Slice 1b routes write target holds through §2.3 apply_hold_rule, hidden/unreadable targets return forbidden (retry=false) instead of Pending(unknown_parent, 30s)."
-  },
-  {
     "id": "pre1b_reply_or_forward_hidden_denied_not_held",
     "suite": "differential",
     "area": "write_hold",
@@ -48,12 +40,12 @@
     "summary": "Before Slice 1b holds cross-message references naming an unarrived parent with Pending(unknown_parent, 30s) alongside ACCESS-core-deps, pre-1b visibility.rs lets unknown reply_to/forward_of_id pass ingest for offline-first ordering."
   },
   {
-    "id": "pre1b_oracle_hidden_view_vs_unknown",
-    "suite": "both",
-    "area": "hidden_unknown",
-    "tracking": "ACCESS-1b",
-    "rule": "pre-1b perms.rs view check vs unknown_parent hold (§2.3)",
-    "summary": "Before Slice 1b unifies hidden and unknown target responses under §2.3 apply_hold_rule, pre-1b perms.rs returns channel permission denial (`forbidden`) when target exists in a hidden channel vs `unknown_parent` when target does not exist (never leaking author/owner/channel-change)."
+    "id": "pre1b_owner_thread_unknown_parent",
+    "suite": "differential",
+    "area": "write_hold",
+    "tracking": "D-446",
+    "rule": "pre-1b perms::target_hold lets the space owner's channel.create name a parent_message_id the log has never seen, instead of Pending(unknown_parent, 30s) (ACCESS.md §2.3, honest-device paragraph)",
+    "summary": "Until ACCESS-core-deps lets a device wait on its own uploading or slow-mode-held message, the space owner's new thread on a message that has not arrived passes as before slice 1a; a member's is held and a parent the owner may not see takes the never-seen answer."
   },
   {
     "id": "pre1b_current_front_search_drift",
@@ -70,14 +62,6 @@
     "tracking": "ACCESS-1b",
     "rule": "pre-1b messages::one returns author's own row before G0 shape check on damaged visibility/channel_id",
     "summary": "Before Slice 1b enforces G0 shape validation on stored visibility/channel rows, visible_message_sql checks `m.account_id = viewer` first for the author only; all non-authors still fail closed."
-  },
-  {
-    "id": "d463_erased_target_op_sync",
-    "suite": "differential",
-    "area": "sync_and_export",
-    "tracking": "D-463",
-    "rule": "an op naming a purged message syncs to accounts that could read its kept structure",
-    "summary": "Purge r6 keeps a purged message's channel, author, receive time and visibility mode (D-463), and visibility::op_visible_to syncs an op that names it (a delete, a reaction) to accounts that could read it; the reference's `receives` still treats an erased target as invisible."
   },
   {
     "id": "purged_tombstone_retained_for_author",

@@ -304,8 +304,12 @@ impl World {
         assert_eq!(err, None, "setup: space");
         id
     }
+    /// Not accepted: refused, or held (`blob_pending`; `unknown_parent`, ACCESS.md §2.3's answer
+    /// for a target the account may not see, which the device drops after its retry cap).
     fn refused(&self, err: Option<String>) -> bool {
-        err.is_some_and(|e| e.starts_with("forbidden") || e.starts_with("blob_pending"))
+        err.is_some_and(|e| {
+            e.starts_with("forbidden") || e.starts_with("blob_pending") || e.starts_with("unknown_parent")
+        })
     }
     fn stored_blob(&self, hash: &str, uploader: &str) {
         self.c

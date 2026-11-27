@@ -258,6 +258,88 @@ fn erased_target_text(o: &Op, told: bool) -> &'static str {
     }
 }
 
+/// The permission a write into a channel is refused for ("you don't have the <perm> permission in
+/// this channel"), named in one place for every refusal (`ACCESS.md` §2.3; review r2 nit), as the
+/// reference's `perm_label_for_op` names it.
+pub(crate) fn perm_label(o: &Op) -> &'static str {
+    match o.kind.as_str() {
+        "message.send" | "message.forward" => "send",
+        "reaction.add" | "reaction.remove" => "react",
+        "message.pin" | "message.unpin" => "pin",
+        "channel.create" if o.payload.get("parent_message_id").is_some_and(|v| !v.is_null()) => "thread",
+        k if k.starts_with("channel.") => "manage",
+        _ => "view",
+    }
+}
+
+/// `ACCESS.md` §2.3's hold rule for a write's message target, answered in one place (D-446; review
+/// r2 findings 2 and 6). A hold-eligible write naming a message its author may not see, another
+/// account's erased message, or an id the server never saw gets one answer, from the op's kind and
+/// the author's standing in the op's own space only: `unknown_parent` (a hold) for the space's owner
+/// or a present member, `forbidden` "no such message" for anyone else. It runs before every other
+/// check that reads the target (`view` on its channel, asides, same space, authorship, state), so no
+/// refusal text tells a hidden target from an unknown one. Only the author's own targets differ, and
+/// they reveal nothing: a message it can no longer see is refused with the permission text (D-453),
+/// an erased one is "that message was erased". `None`: the target is visible (or the op names none,
+/// or the space is not projected yet); the remaining rules decide.
+pub fn target_hold(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<Option<WriteDenial>> {
+    let Some(space) = o.scope.strip_prefix("space:") else { return Ok(None) };
+    let space_owner: Option<String> = conn
+        .prepare_cached("SELECT owner_account_id FROM space WHERE id = ?1")?
+        .query_row([space], |r| r.get(0))
+        .optional()?;
+    let Some(space_owner) = space_owner else { return Ok(None) };
+    let (target, fetch) = match o.kind.as_str() {
+        "message.edit" | "message.delete" | "message.restore" | "message.pin" | "message.unpin"
+        | "message.poll_close" | "handover.ack" | "checklist.set" => (message_target(o), false),
+        "reaction.add" | "reaction.remove" if str_of(&o.payload, "target_type") != Some("post") => {
+            (message_target(o), false)
+        }
+        "channel.create" => (str_of(&o.payload, "parent_message_id"), true),
+        _ => return Ok(None),
+    };
+    let Some(id) = target.filter(|t| !t.is_empty()) else { return Ok(None) };
+    let never_seen = || -> rusqlite::Result<WriteDenial> {
+        Ok(if is_member(conn, author, space)? {
+            let text = if o.kind == "channel.create" {
+                "the thread's message isn't here yet"
+            } else {
+                "that message isn't here yet"
+            };
+            WriteDenial::later("unknown_parent", text, 30_000)
+        } else {
+            WriteDenial::forbidden("no such message")
+        })
+    };
+    if let Some(told) = crate::visibility::erased_target_told(conn, author, id)? {
+        return Ok(Some(if told { WriteDenial::forbidden(erased_target_text(o, true)) } else { never_seen()? }));
+    }
+    let Some((channel, sender)) = message_channel(conn, id)? else {
+        // §2.3 / §6.3: until `ACCESS-core-deps` lets a device wait on its own held (uploading,
+        // slow-mode) message, the space owner's new thread on a message that has not arrived yet
+        // passes, as before this slice (`thread_reverse_link_survives_arrival_order_and_rebuild`).
+        if o.kind == "channel.create" && space_owner == author {
+            return Ok(None);
+        }
+        return Ok(Some(never_seen()?));
+    };
+    // A broken chain (a parent row gone without its D-463 tombstone, a cycle, a foreign hop) is a
+    // damaged input: its answers stay with the later rules until slice 1b (ACCESS.md §6.3).
+    if !matches!(crate::ancestry::walk(conn, &channel)?, crate::ancestry::WalkOutcome::Root { .. }) {
+        return Ok(None);
+    }
+    if crate::visibility::write_target_visible(conn, author, id, fetch)? {
+        return Ok(None);
+    }
+    if sender.as_deref() == Some(author) {
+        return Ok(Some(WriteDenial::forbidden(format!(
+            "you don't have the {} permission in this channel",
+            perm_label(o)
+        ))));
+    }
+    Ok(Some(never_seen()?))
+}
+
 fn channel_lacks_view(conn: &Connection, author: &str, space: &str, channel: &str) -> rusqlite::Result<bool> {
     let has_root: bool =
         conn.prepare_cached(&format!("SELECT {} IS NOT NULL", root_sql("?1")))?.query_row([channel], |r| r.get(0))?;
@@ -315,6 +397,20 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
         .query_row([space], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
     let Some((owner, kind)) = row else { return Ok(None) };
+    // A send into another space's channel the author may not view gets the view-first permission
+    // text (D3 r8, ACCESS.md §2.3 "any other write into a channel"): "in another space" would tell
+    // it the channel exists. Only a channel it can see is named as being elsewhere (G5).
+    if matches!(o.kind.as_str(), "message.send" | "message.forward")
+        && let Some(ch) = chat_target(conn, o)?
+        && let Some(ch_space) = crate::ancestry::channel_space(conn, &ch)?
+        && ch_space != space
+        && channel_lacks_view(conn, author, &ch_space, &ch)?
+    {
+        return Ok(Some(WriteDenial::forbidden(format!(
+            "you don't have the {} permission in this channel",
+            perm_label(o)
+        ))));
+    }
     // Whatever the op points at (a channel, a message, a thread's parent) must be in the op's own
     // space, whoever the author is: otherwise an op in one space could put a message, reaction,
     // pin or thread into another space's channel.
@@ -339,18 +435,12 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     };
     if owner != author
         && let Some(channel) = view_channel
+        && channel_lacks_view(conn, author, space, &channel)?
     {
-        let perm_label = match o.kind.as_str() {
-            "message.send" | "message.forward" => "send",
-            "reaction.add" | "reaction.remove" => "react",
-            "message.pin" | "message.unpin" => "pin",
-            _ => "view",
-        };
-        if channel_lacks_view(conn, author, space, &channel)? {
-            return Ok(Some(WriteDenial::forbidden(format!(
-                "you don't have the {perm_label} permission in this channel"
-            ))));
-        }
+        return Ok(Some(WriteDenial::forbidden(format!(
+            "you don't have the {} permission in this channel",
+            perm_label(o)
+        ))));
     }
     // A purged message has a structural tombstone but nothing mutable or pinnable (D-453, D-463):
     // refuse every `message.*` and `reaction.*` op naming one, after `view` and before the
@@ -541,6 +631,15 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
             }
             Ok(()) => {}
         }
+    }
+    // D-053 (G8): only a message's creator or its latest deleter restores it, whatever its role;
+    // asked before the moderator permission, as the reference orders G8, so a non-deleter is told
+    // why. `ingest` asks the same rule again for every other kind's restore.
+    if o.kind == "message.restore"
+        && let Some(id) = o.entity()
+        && !chorus_core::restore::allowed(&o.kind, &o.scope, id, author, crate::oplog::for_entity(conn, id)?.iter())
+    {
+        return Ok(Some(WriteDenial::forbidden("only the creator or deleting account may restore this item")));
     }
     if owner == author {
         return Ok(None);
@@ -971,16 +1070,10 @@ pub(crate) fn pre_related_channel_denial(conn: &Connection, author: &str, o: &Op
     if crate::ancestry::channel_space(conn, &channel)?.as_deref() != Some(space) {
         return Ok(None);
     }
-    let perm_label = match o.kind.as_str() {
-        "message.send" | "message.forward" => "send",
-        "reaction.add" | "reaction.remove" => "react",
-        "message.pin" | "message.unpin" => "pin",
-        _ => "view",
-    };
     let has_ref = matches!(o.kind.as_str(), "message.send" | "message.forward")
         && ["reply_to_id", "reply_to", "forward_of_id"].iter().any(|k| str_of(&o.payload, k).is_some());
     if channel_lacks_view(conn, author, space, &channel)? {
-        return Ok(Some(format!("you don't have the {perm_label} permission in this channel")));
+        return Ok(Some(format!("you don't have the {} permission in this channel", perm_label(o))));
     }
     if has_ref && !can(conn, author, &channel, "send")? {
         return Ok(Some("you don't have the send permission in this channel".into()));

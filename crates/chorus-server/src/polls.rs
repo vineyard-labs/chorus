@@ -79,6 +79,17 @@ fn readable(conn: &Connection, account: &str, id: &str, is_message: bool) -> any
     Ok(conn.prepare_cached(&sql)?.query_row(params![id, account], |r| r.get(0))?)
 }
 
+/// A poll the caller cannot read answers as an unknown one (`ACCESS.md` §2.3: `poll.*` is
+/// `account:`-scoped, so the never-seen answer is the unknown-poll hold for anyone; review r2
+/// finding 2). Only its author, who lost `view`, is refused with the permission text (D-453).
+fn unreadable(parent: &Parent, author: &str) -> (String, bool) {
+    if parent.author == author {
+        ("you don't have the view permission in this channel".into(), false)
+    } else {
+        ("that poll isn't here yet".into(), true)
+    }
+}
+
 fn closed(parent: &Parent, now: i64) -> bool {
     parent.closed_at.is_some_and(|t| now >= t)
 }
@@ -129,7 +140,7 @@ pub fn vote_denied(conn: &Connection, author: &str, o: &Op, now: i64) -> anyhow:
         return Ok(Some((why.into(), early)));
     };
     if !can_read(conn, author, id, &parent)? {
-        return Ok(Some(("you can't vote on a poll you can't read".into(), false)));
+        return Ok(Some(unreadable(&parent, author)));
     }
     if closed(&parent, now) {
         return Ok(Some(("this poll has closed".into(), false)));
@@ -178,7 +189,10 @@ pub fn nudge_denied(conn: &Connection, author: &str, o: &Op, now: i64) -> anyhow
         };
     };
     if !can_read(conn, author, id, &parent)? {
-        return refuse("you can't nudge on a poll you can't read");
+        return match unreadable(&parent, author) {
+            (why, true) => later("unknown_parent", &why, 30_000),
+            (why, false) => refuse(&why),
+        };
     }
     if closed(&parent, now) {
         return refuse("this poll has closed");

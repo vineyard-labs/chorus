@@ -462,7 +462,8 @@ fn channel_create_refuses_nesting_beyond_32_levels() {
         &t33_carol,
         json!({"space_id": space, "kind": "thread", "name": "t33c", "parent_message_id": cur_msg}),
     );
-    assert_eq!(ccode, "forbidden", "viewer without root view must get forbidden, not thread_too_deep");
+    // a parent it may not see is never seen: held for a member (ACCESS.md §2.3), not thread_too_deep
+    assert_eq!(ccode, "unknown_parent", "viewer without root view must get the never-seen answer, not thread_too_deep");
 }
 
 /// Per-site ancestry matrix: every consumer site × every ancestry condition:
