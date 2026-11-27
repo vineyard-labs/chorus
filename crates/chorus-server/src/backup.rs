@@ -582,6 +582,13 @@ fn take(
         file.write_all(&serde_json::to_vec_pretty(&manifest)?)?;
         file.sync_all()?;
         drop(file);
+        // Complete means the restore's own reader accepts it: the bounded manifest (its byte and
+        // blob limits) and the inventory against the copied database. A snapshot every restore and
+        // offsite pack would refuse is never published, so it can never be reported as a backup or
+        // rotate a good one away (Astra R2-1).
+        Snapshot::open(&snapshot)
+            .and_then(|mut written| written.check_inventory())
+            .map_err(|error| anyhow::anyhow!("the snapshot would not restore, so it was not kept: {error}"))?;
         // a purge committed while the blobs were copied: the snapshot predates it and kept what it
         // erased, so it is never published (M1)
         if !copy_is_current(&database, &db::open(&cfg.db_path())?)? {
@@ -633,6 +640,29 @@ fn publish_pool_blob(part: &Path, target: &Path) -> std::io::Result<()> {
 pub(crate) const MAX_INNER_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) const MAX_INNER_MANIFEST_BLOBS: usize = 500_000;
 
+/// Tests only: smaller manifest bounds (bytes, blobs) for snapshots under one backup directory, so
+/// both edges can be reached without writing 64 MiB or 500,000 files (and other tests running at the
+/// same time keep the real ones).
+#[cfg(test)]
+static TEST_LIMITS: std::sync::Mutex<Vec<(PathBuf, (u64, usize))>> = std::sync::Mutex::new(Vec::new());
+
+/// The manifest bounds the reader enforces, and so what a snapshot must fit to be published: one
+/// answer for the writer's check and every reader (Astra R2-1).
+fn manifest_limits(snapshot: &Path) -> (u64, usize) {
+    #[cfg(test)]
+    if let Some((_, limits)) = TEST_LIMITS.lock().unwrap().iter().find(|(root, _)| snapshot.starts_with(root)) {
+        return *limits;
+    }
+    let _ = snapshot;
+    (MAX_INNER_MANIFEST_BYTES, MAX_INNER_MANIFEST_BLOBS)
+}
+
+thread_local! {
+    /// The blob bound of the manifest being parsed on this thread (set by [`read_bounded_manifest`]
+    /// around its parse, which is synchronous).
+    static BLOB_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_INNER_MANIFEST_BLOBS) };
+}
+
 pub(crate) struct BoundedManifest {
     pub(crate) manifest: Manifest,
     pub(crate) bytes: u64,
@@ -648,13 +678,14 @@ fn read_checked_blobs<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Ve
         type Value = Vec<BlobEntry>;
 
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(formatter, "up to {MAX_INNER_MANIFEST_BLOBS} blob entries")
+            write!(formatter, "up to {} blob entries", BLOB_LIMIT.get())
         }
 
         fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut sequence: A) -> Result<Self::Value, A::Error> {
             let mut blobs = Vec::new();
+            let limit = BLOB_LIMIT.get();
             while let Some(blob) = sequence.next_element()? {
-                if blobs.len() == MAX_INNER_MANIFEST_BLOBS {
+                if blobs.len() == limit {
                     return Err(serde::de::Error::custom("too many blobs in the snapshot manifest"));
                 }
                 blobs.push(blob);
@@ -685,21 +716,21 @@ impl<R: Read> Read for HashingReader<R> {
 fn read_bounded_manifest(snapshot: &Path) -> anyhow::Result<BoundedManifest> {
     let file = File::open(snapshot.join("manifest.json")).context("the snapshot has no manifest.json")?;
     let oversize = "the snapshot manifest exceeds the byte limit";
-    ensure!(file.metadata()?.len() <= MAX_INNER_MANIFEST_BYTES, "{oversize}");
-    let mut reader = HashingReader {
-        inner: std::io::BufReader::new(file).take(MAX_INNER_MANIFEST_BYTES + 1),
-        hasher: Sha256::new(),
-        bytes: 0,
-    };
+    let (max_bytes, max_blobs) = manifest_limits(snapshot);
+    ensure!(file.metadata()?.len() <= max_bytes, "{oversize}");
+    let mut reader =
+        HashingReader { inner: std::io::BufReader::new(file).take(max_bytes + 1), hasher: Sha256::new(), bytes: 0 };
+    BLOB_LIMIT.set(max_blobs);
     let parsed: Result<Manifest<CheckedBlobs>, _> = serde_json::from_reader(&mut reader);
+    BLOB_LIMIT.set(MAX_INNER_MANIFEST_BLOBS);
     // Drain any remaining bytes up to the cap so the byte count and digest cover the whole file.
     let mut sink = [0u8; 8 * 1024];
-    while reader.bytes <= MAX_INNER_MANIFEST_BYTES {
+    while reader.bytes <= max_bytes {
         if reader.read(&mut sink)? == 0 {
             break;
         }
     }
-    ensure!(reader.bytes <= MAX_INNER_MANIFEST_BYTES, "{oversize}");
+    ensure!(reader.bytes <= max_bytes, "{oversize}");
     let manifest = parsed.map_err(|_| anyhow::anyhow!("the snapshot manifest is not the expected JSON"))?;
     ensure!(manifest.format == 1, "unsupported snapshot manifest format");
     let sha256 = format!("{:x}", reader.hasher.finalize());
@@ -1802,6 +1833,63 @@ mod tests {
         assert!(older.join(MANIFEST_NAME).is_file(), "rotation kept the good snapshot");
         let (nightly, _) = snapshots_before_purge(&cfg);
         assert_eq!(nightly.len(), 2, "but a purge is told the unfinished copy holds its data too: {nightly:?}");
+    }
+
+    /// Astra R2-1: a snapshot is complete only once the restore's own reader accepts it. One past
+    /// either manifest bound is refused, is never published, and the nightly step that made it does
+    /// not rotate: the last good snapshot survives. At the bound it is kept.
+    #[test]
+    fn a_snapshot_its_restore_would_refuse_is_never_published_and_never_rotates_a_good_one() {
+        struct Limits(PathBuf);
+        impl Limits {
+            fn set(&self, limits: (u64, usize)) {
+                let mut all = TEST_LIMITS.lock().unwrap();
+                all.retain(|(root, _)| root != &self.0);
+                all.push((self.0.clone(), limits));
+            }
+        }
+        impl Drop for Limits {
+            fn drop(&mut self) {
+                TEST_LIMITS.lock().unwrap().retain(|(root, _)| root != &self.0);
+            }
+        }
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-bounds-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (mut cfg, _) = data_with_one_attachment(&src.0);
+        cfg.backup.keep_daily = 1;
+        cfg.backup.keep_weekly = 0;
+        cfg.backup.keep_monthly = 0;
+        cfg.backup.time = "00:00".into();
+        let root = cfg.backup_dir();
+        let good = create(&cfg, None).unwrap();
+        let older = root.join("chorus-20200101-040000-0000beef");
+        fs::rename(&good, &older).unwrap();
+        let bytes = fs::metadata(older.join(MANIFEST_NAME)).unwrap().len();
+        let test_limits = Limits(root.clone());
+
+        // at each bound: kept (and removed again, so tonight is still to do)
+        for limits in [(bytes, MAX_INNER_MANIFEST_BLOBS), (MAX_INNER_MANIFEST_BYTES, 1)] {
+            test_limits.set(limits);
+            let kept = create(&cfg, None).unwrap();
+            safe_remove_snapshot(&root, &kept).unwrap();
+        }
+        // one past each bound: refused, nothing published
+        for limits in [(bytes - 1, MAX_INNER_MANIFEST_BLOBS), (MAX_INNER_MANIFEST_BYTES, 0)] {
+            test_limits.set(limits);
+            let error = format!("{:#}", create(&cfg, None).unwrap_err());
+            assert!(error.contains("would not restore"), "{error}");
+            assert_eq!(snapshots(&root).unwrap(), vec![older.clone()], "{limits:?}");
+        }
+        // and the nightly step reports the failure and does not rotate
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        assert!(runtime.block_on(run_local_nightly_step(&cfg)).is_none());
+        assert_eq!(snapshots(&root).unwrap(), vec![older.clone()], "the good snapshot survived rotation");
+        let conn = db::open(&cfg.db_path()).unwrap();
+        assert!(db::meta(&conn, "last_error").unwrap().is_some_and(|e| e.contains("local nightly backup failed")));
+        drop(conn);
+        drop(test_limits);
+        assert!(Snapshot::open(&older).is_ok(), "and still opens");
     }
 
     #[test]

@@ -212,6 +212,12 @@ chorus-server migrate                   # run pending schema migrations (also au
   interrupted run leaves under the unfinished name is never listed, never counts as tonight's
   backup and never takes a place in rotation; the next backup removes it once it is a day old, and
   the purge command counts it among the copies that predate a purge.
+- Before the rename, the snapshot must pass the restore's own reader: a manifest within its bounds
+  (64 MiB, 500,000 attachments) that lists exactly the attachments the copied database marks
+  complete. A snapshot the restore would refuse is not kept, the night records
+  `local nightly backup failed`, and rotation does not run, so the last good snapshot stays. (An
+  installation that outgrows the bound gets that alarm every night: raise the bound in the writer
+  and the reader together.)
 - Snapshot directories, the shared `backups/blobs/` pool and the pre-migration copies are
   owner-only (0700/0600, or a protected owner-only ACL on Windows; an older pool is tightened on
   the next backup), and a snapshot is reported only once its directory entries are synced.
