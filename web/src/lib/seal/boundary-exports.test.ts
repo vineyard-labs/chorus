@@ -447,6 +447,14 @@ spec(layout.sealOpOpenFinishJson, {
     { path: [1], kind: 'text' },
   ],
 });
+// the file-key rule the opener asks core for instead of keeping its own copy (F6)
+spec(layout.sealOpValueProblemJson, {
+  args: () => ['file_key', '"REREREREREREREREREREREREREREREREREREREREREQ"'],
+  slots: [
+    { path: [0], kind: 'text' },
+    { path: [1], kind: 'text' },
+  ],
+});
 spec(page.openOp, {
   args: () => [{ op: openVector(), keys: openKeyMap() }],
   slots: [
