@@ -179,6 +179,56 @@ export interface SwAdInput {
   row: string;
   path: string;
   bound?: [string, unknown][] | null;
+  /**
+   * The bound values as the wire wrote them: `[name, JSON text]`. A parsed value cannot say that a
+   * number was written `12e0` (§3.4 refuses it), so a worker reading wire text passes this instead
+   * of `bound` and gets core's judgement and canonical text (laneB E1 Astra B5).
+   */
+  boundJson?: [string, string][] | null;
+}
+
+/**
+ * A bound value's canonical JSON text from its own wire text, judged as `boundText` judges the
+ * parsed value: `null`, a string, an integer in ±(2^53 − 1) or a list of strings. The token itself
+ * is checked, so `12e0`, `1.0`, `-0` and a larger integer are refused rather than normalised first.
+ */
+function boundTextOf(jsonText: string): string {
+  if (typeof jsonText !== 'string' || LONE_SURROGATE.test(jsonText)) throw new SwError('bad_input');
+  const text = jsonText.replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, '');
+  if (text === 'null') return 'null';
+  if (text.startsWith('"')) {
+    let value: unknown;
+    try {
+      value = JSON.parse(text);
+    } catch {
+      throw new SwError('bad_input');
+    }
+    if (typeof value !== 'string') throw new SwError('bad_input');
+    return JSON.stringify(swText(value));
+  }
+  if (text.startsWith('[')) {
+    let value: unknown;
+    try {
+      value = JSON.parse(text);
+    } catch {
+      throw new SwError('bad_input');
+    }
+    if (!Array.isArray(value)) throw new SwError('bad_input');
+    const parts: string[] = [];
+    for (let i = 0; i < value.length; i++) {
+      const item: unknown = value[i];
+      if (typeof item !== 'string') throw new SwError('bad_input');
+      parts.push(JSON.stringify(swText(item)));
+    }
+    return `[${parts.join(',')}]`;
+  }
+  // an integer token, and only one: no fraction, exponent, leading zero or negative zero
+  if (/^-?(0|[1-9][0-9]*)$/.test(text)) {
+    const n = Number(text);
+    if (!Number.isSafeInteger(n) || Object.is(n, -0)) throw new SwError('bad_input');
+    return String(n);
+  }
+  throw new SwError('bad_input');
 }
 
 /** `AD = "chorus-seal/1" 0x00 lp(scope) lp(table) lp(row) lp(path) u16be(m) ‖ (lp(name) lp(value))×m`. */
@@ -187,11 +237,14 @@ export function buildAd(input: SwAdInput): Bytes {
   // a snapshot of plain JSON data: an accessor is refused, never called, and each member read once
   input = swInputs().jsonRecord(input) as unknown as SwAdInput;
   const coordinates = [input.scope, input.table, input.row, input.path].map(swText);
-  const bound = input.bound ?? [];
+  const bound = input.boundJson ?? input.bound ?? [];
   if (!Array.isArray(bound)) throw new SwError('bad_input');
   const values = bound.map((pair) => {
     if (!Array.isArray(pair) || pair.length !== 2) throw new SwError('bad_input');
-    return [swText(pair[0]), boundText(pair[1])] as const;
+    const name = swText(pair[0] as string);
+    // the wire text judges its own token; the parsed form is kept for callers that have values
+    const value = input.boundJson ? boundTextOf(pair[1] as string) : boundText(pair[1]);
+    return [name, value] as const;
   });
   // Core parses the bound values before it encodes the count or any field's length.
   if (bound.length > 0xffff) throw new SwError('too_long');

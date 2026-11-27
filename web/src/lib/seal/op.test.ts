@@ -34,6 +34,34 @@ async function spaceKey(): Promise<SealKey> {
 }
 
 describe('openOp: the page opens a whole op (§8.3)', () => {
+  it('opens the wire text as written, so a forbidden bound number is refused as core refuses it (B5)', async () => {
+    // the plan is taken from the text the caller has, not from a `JSON.parse` snapshot whose writer
+    // turns `12e0` back into `12` and authenticates a record the native reader refuses
+    const fixture = fx('ops_open_attachment');
+    const [opText, createdText] = fixture.args as string[];
+    await expect(openOp({ op: opText, created: createdText, keys: { attached: [await attachedKey()] } })).resolves.toMatchObject({
+      ok: true,
+    });
+    const exponent = opText.replace('"size":12', '"size":12e0');
+    expect(exponent).not.toBe(opText);
+    await expect(
+      openOp({ op: exponent, created: createdText, keys: { attached: [await attachedKey()] } }),
+    ).resolves.toEqual({
+      ok: false,
+      failures: [
+        ['alt_text', 'bad_input'],
+        ['file_key', 'bad_input'],
+        ['filename', 'bad_input'],
+        ['mime', 'bad_input'],
+      ],
+    });
+  });
+
+  /** The attachment vector's key, as `ops_open_attachment.json` carries it (32 × 0x33). */
+  async function attachedKey(): Promise<SealKey> {
+    return importSecret(new Uint8Array(32).fill(0x33));
+  }
+
   it('opens a message through a key map, as the vector says', async () => {
     const fixture = fx('ops_open_message');
     const op = JSON.parse(String(fixture.args[0])) as unknown;

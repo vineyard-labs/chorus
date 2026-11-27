@@ -113,6 +113,24 @@ describe('buildAd: the bound values of §3.3', () => {
     }
   });
 
+  it('judges a bound value by its wire text, refusing a forbidden number token before normalising it (B5)', () => {
+    const numeric = buildAd({ ...base, bound: [['size', 12]] });
+    expect(Array.from(buildAd({ ...base, boundJson: [['size', '12']] }))).toEqual(Array.from(numeric));
+    // a JSON escape is the same value as its canonical text
+    expect(Array.from(buildAd({ ...base, boundJson: [['e', '"\\u0041"']] }))).toEqual(
+      Array.from(buildAd({ ...base, bound: [['e', 'A']] })),
+    );
+    // whitespace around a token is accepted, as JSON text carries it
+    expect(Array.from(buildAd({ ...base, boundJson: [['n', ' null ']] }))).toEqual(
+      Array.from(buildAd({ ...base, bound: [['n', null]] })),
+    );
+    // §3.4 excludes a fraction, an exponent, negative zero and a larger integer; `JSON.parse` would
+    // turn each into a value this builder used to accept
+    for (const text of ['12e0', '1.2e1', '12.0', '-0', '1e0', '9007199254740992', '01', 'true', '{}', '[1]', '"a']) {
+      expect(codeOf(() => buildAd({ ...base, boundJson: [['n', text]] })), text).toBe('bad_input');
+    }
+  });
+
   it('refuses an unpaired surrogate in a value, a name or a coordinate', () => {
     expect(codeOf(() => buildAd({ ...base, bound: [['n', '\uD800']] }))).toBe('bad_input');
     expect(codeOf(() => buildAd({ ...base, bound: [['\uD800', 'x']] }))).toBe('bad_input');

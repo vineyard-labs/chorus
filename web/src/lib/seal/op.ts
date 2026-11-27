@@ -37,10 +37,15 @@ export type KeyResolver = (
 ) => readonly SealKey[] | Promise<readonly SealKey[]>;
 
 export interface OpenOpInput {
-  /** The op to open, as `sealOpOpenPlan` takes it (`{kind, scope?, …, payload}`). */
+  /**
+   * The op to open: `{kind, scope?, …, payload}` (snapshotted and written as JSON), or the wire's
+   * own JSON text as written, which keeps number tokens a parsed value loses (`12e0` for `12`); a
+   * forbidden bound number is then refused by core exactly as the native reader refuses it
+   * (laneB E1 Astra B5).
+   */
   op: unknown;
-  /** The creating op `{account_id, payload}` an edit binds; absent or `null` otherwise. */
-  created?: SealCreatedOp | null;
+  /** The creating op `{account_id, payload}` an edit binds, as an object or its JSON text. */
+  created?: SealCreatedOp | string | null;
   /**
    * The keys to open with: a record by rule (`{"space": [key]}`, or `"audience:<field>"` with the
    * bare rule as the fallback, as `api::seal_op_open` takes it), or a resolver called per slot.
@@ -246,8 +251,15 @@ export async function openOp(input: OpenOpInput): Promise<OpenOpResult> {
   const i = inputs();
   try {
     const o = i.record(input, ['op', 'created', 'keys']);
-    const opJson = i.opText(o.op);
-    const createdJson = o.created === undefined || o.created === null ? '' : i.opText(o.created);
+    // the wire's text, when the caller has it, goes to core as written: `JSON.parse` + a writer
+    // cannot recover that a bound number was `12e0`, which §3.4 refuses (B5)
+    const opJson = typeof o.op === 'string' ? i.text(o.op) : i.opText(o.op);
+    const createdJson =
+      o.created === undefined || o.created === null
+        ? ''
+        : typeof o.created === 'string'
+          ? i.text(o.created)
+          : i.opText(o.created);
     const keys = snapshotKeys(i, o.keys);
     const plan: SealOpOpenPlan = await sealOpOpenPlanJson(opJson, createdJson);
     return await openOpPlanned(i, opJson, plan, keys);
