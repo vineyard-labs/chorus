@@ -49,6 +49,25 @@ describe('public signature statement epoch', () => {
   });
 });
 
+it('judges a file length as the byte count it is before wasm narrows it (Astra A7)', async () => {
+  await loadCore(readFileSync(fileURLToPath(new URL('../core/pkg/chorus_wasm_bg.wasm', import.meta.url))));
+  const prefix = b64(new Uint8Array(7));
+  // a `u32` parameter would take 2^32 as 0 (an empty file), a fraction as its integer part and -1
+  // as u32::MAX; all are refused, and 2^32 is exactly the length §3.6's 4 GiB padded cap excludes
+  for (const len of [2 ** 32, 2 ** 32 + 1, 1.5, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+    let message = '';
+    try {
+      wasm.sealFilePlan(len, prefix);
+    } catch (e) {
+      message = (e as Error).message;
+    }
+    expect(message, String(len)).toBe('bad_size');
+  }
+  // the endpoint still plans: the largest length that pads to exactly the 4 GiB cap
+  const plan = JSON.parse(wasm.sealFilePlan(2 ** 32 - 1, prefix)) as { padded_len: number };
+  expect(plan.padded_len).toBe(2 ** 32);
+});
+
 it('refuses numeric layout arguments that wasm would silently truncate', async () => {
   const secret = b64(new Uint8Array(32));
   const prefix = b64(new Uint8Array(7));

@@ -450,9 +450,25 @@ pub fn seal_shamir_combine(shares_json: &str) -> Result<String, JsError> {
 }
 
 /// The chunk plan of a plain file of `len` bytes with a 7-byte prefix (§3.6).
+///
+/// The length is a JS number and is judged as the byte count it claims to be before anything
+/// narrows it: a wasm `u32` parameter takes a JS number modulo 2³² and drops a fraction, so 2³²
+/// planned an empty file and a fractional length silently became an integer. A length that is not
+/// a finite non-negative integer, or one past the largest the format can pad, is `bad_size`, the
+/// code `file::plan` answers for a padded length over 4 GiB (laneB E1 Astra A7).
 #[wasm_bindgen(js_name = sealFilePlan)]
-pub fn seal_file_plan(len: u32, prefix_b64: &str) -> Result<String, JsError> {
+pub fn seal_file_plan(len: f64, prefix_b64: &str) -> Result<String, JsError> {
+    let len = file_len(len)?;
     wrap(api::seal_file_plan(len, prefix_b64))
+}
+
+/// A file length as `api::seal_file_plan`'s `u32`, or `bad_size`: §3.6's largest plan is 4 GiB
+/// padded, so `u32::MAX` is a length that plans and 2³² is one core refuses.
+fn file_len(len: f64) -> Result<u32, JsError> {
+    if !len.is_finite() || len.fract() != 0.0 || len < 0.0 || len > f64::from(u32::MAX) {
+        return Err(JsError::new("bad_size"));
+    }
+    Ok(len as u32)
 }
 
 /// The sealed paths of one kind and the rule that names their key (§2.1): `[{path, rule, field}]`.
