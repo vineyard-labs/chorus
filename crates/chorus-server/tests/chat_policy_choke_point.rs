@@ -2,19 +2,45 @@
 //!
 //! `identity_load::chat_policy` / `chat_policy_after` are THE answer for writes, fan-out and delivery:
 //! they hold the shared-space shortcut and the full resolve behind it. No other file under
-//! `crates/chorus-server/src/` may answer the question its own way. Outside `identity_load.rs` (the
-//! whole allow-list) the source scan finds none of:
-//! - core's policy entry points: `server_chat_policy`, `may_speak`, `chat_at`, and `access::chat`,
-//!   `access::exclusions` and `identity::resolve` (by path, by `use` list, by alias, or through a
-//!   glob import); a module renamed by `use … as` or `{self as …}` is itself the violation, since
-//!   the scan cannot follow the new name;
-//! - the loader and the reference path: `identity_load::load`, `identity_load::resolved`;
-//! - the shortcut's own pieces (and round nine's): `excluded_on_chain`, `EXCLUDED_CHANNELS`,
-//!   `has_exclusions`, `HAS_EXCLUSIONS`, `resolve_policy`;
-//! - any string literal containing `chat_exclude` (reading the exclusion prefs).
+//! `crates/chorus-server/src/` may answer the question its own way.
 //!
-//! Comments and inline `#[cfg(test)] mod` blocks are not scanned. A planted copy of round nine's
-//! `perms.rs` shortcut, which answered shared chats from its own exclusion check, must go red.
+//! Outside `identity_load.rs` (the whole allow-list) the source scan finds none of:
+//!
+//! - **banned identifiers** that only the policy module may name: `server_chat_policy`, `may_speak`,
+//!   `chat_at`, `has_exclusions`, `HAS_EXCLUSIONS`, `excluded_on_chain`, `EXCLUDED_CHANNELS`,
+//!   `resolve_policy`;
+//! - **banned paths and use-tree items**: `access::{chat, chat_at, may_speak, server_chat_policy,
+//!   exclusions, *}`, `identity::{resolve, *}`, `identity_load::{load, resolved, has_exclusions,
+//!   excluded_on_chain, resolve_policy, *}`;
+//! - **a renamed module**: inside any `use` statement, `access`/`identity` followed by `as`, or a
+//!   `{self as …}` group under it. Every `use` is read forward to its terminating `;`, so the shape
+//!   of the tree (a bare group `use {…}`, doubled braces, nesting, an attribute carrying a `;`) does
+//!   not matter. The statement is the range; `identity as &dyn age::Identity` is not in one;
+//! - **the loader's name**: every occurrence of the token `identity_load` that does not start a `::`
+//!   path (the `pub mod identity_load;` in `lib.rs` is the exception), and any `::{…}` group under it
+//!   naming `self` or `*`. This is what catches a macro pasting the name (`import!(identity_load)`)
+//!   and a `#[path = "identity_load.rs"]` remount, neither of which looks like an alias;
+//! - **a macro paste**: inside a `macro_rules!` body, `$x` glued to `::` where the path already names
+//!   `crate`, `chorus_core`, `identity` or `access` (`crate::$m::load`, `identity::$m::resolve`), or
+//!   where the path after `$x::` continues into `identity`/`access`. An ordinary macro
+//!   (`$m::default()`) is not flagged;
+//! - **a string literal** naming `chat_exclude` (reading the exclusion prefs) or `identity_load`.
+//!
+//! Comments and inline `#[cfg(test)] mod` blocks are not scanned (a unit test may name anything);
+//! any other `#[cfg(test)]` item is. A planted copy of round nine's `perms.rs` shortcut, which
+//! answered shared chats from its own exclusion check, must go red.
+//!
+//! ## Stated limits
+//!
+//! This catches an agent or a person answering the question in the obvious places by accident. It is
+//! not a defence against code written to evade it, and it does not see:
+//!
+//! - proc macros and what they expand to, `include!` of generated code, build scripts, or anything
+//!   outside `crates/chorus-server/src/` (a client or core copy is guarded by its own tests);
+//! - a token assembled at run time or by `concat!`, `stringify!` over a split word, or a path parsed
+//!   from a string that never holds the whole name in one literal;
+//! - a macro that passes a whole path metavariable (`$p:path`) and calls it: only a call site that
+//!   spells the banned path is seen.
 
 mod common;
 
