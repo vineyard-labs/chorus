@@ -711,8 +711,14 @@ G7 goes through one function, `identity::policy(conn, account, channel, now)` (s
      accept_op` or `Db::read()` (`BEGIN DEFERRED`). The LRU keys on `(generation, account_id, config_seq,
      config_op_id, presence_seq, presence_op_id)` and stores `(Config, Presence, Resolution)` with
      `[valid_from, valid_until)`. Each `*_op_id` is a **chained revision id**, `rev = H(prev_rev ‖
-     op_id)` (`chained_rev` in `identity_load.rs`), not the op id: the key names the counter's whole
-     history, so a fill can only ever be reused by the same history. That is the stronger guarantee
+     digest(op as stored))` (`chained_rev`/`stored_op_digest` in `identity_load.rs`), not the op id:
+     the key names the counter's whole history, so a fill can only ever be reused by the same
+     history. The digest covers the stored row — `id`, `kind`, `v`, `scope`, `entity_id`,
+     `member_id`, `hlc`, `occurred_at`, `device_at` and the canonical payload, not `seq` — because an
+     op id alone does **not** determine a stored row: the server re-stamps `occurred_at` on every
+     attempt (`ingest::accept` → `time::correct`, from the receive time and the session's clock
+     sample), and a client outbox can resend a queued id with a coalesced payload, so the same id can
+     be stored twice with another time or content (Opus r4 M1′). That is the stronger guarantee
      Opus r3 M1 asked for: `op.seq` is a SQLite rowid without AUTOINCREMENT, so a rolled-back seq is
      handed out again and the same `(seq, op_id)` can come back after a *different* committed prefix
      (a `SAVEPOINT` rollback, a whole-batch rollback, and a retry that reuses the rowid); with

@@ -1075,55 +1075,92 @@ pub fn classify(o: &Op) -> Touch {
 /// Apply [`classify`] for one accepted op, inside its transaction (`project::after_insert`).
 ///
 /// `o.seq` is the op's row in the log, set before projection; every counter below stores a
-/// **chained** revision id rather than the op id (see [`chained_rev`]), so a key names the whole
-/// history of that counter and no rolled-back fill can answer a later op (ACCESS.md §4.3). Nothing
-/// here writes `identity_cache.config`: a read handle (`Db::query_only`) may run this only through
-/// an op's own write transaction.
+/// **chained** revision id rather than the op id ([`chained_rev`]), so a key names the whole
+/// history of that counter — the op *as stored*, time stamp and payload included — and no
+/// rolled-back fill can answer a later op (ACCESS.md §4.3). Nothing here writes
+/// `identity_cache.config`: a read handle (`Db::query_only`) may run this only through an op's own
+/// write transaction.
 pub fn after_project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
     let seq = o.seq.unwrap_or(0);
     match classify(o) {
         Touch::Nothing => Ok(()),
         Touch::Presence => match o.scope.strip_prefix("account:") {
-            Some(account) => bump_presence(conn, account, seq, &o.id),
+            Some(account) => bump_presence(conn, account, seq, o),
             None => Ok(()),
         },
         Touch::Config => match o.scope.strip_prefix("account:") {
-            Some(account) => bump_config(conn, account, seq, &o.id),
+            Some(account) => bump_config(conn, account, seq, o),
             None => Ok(()),
         },
         Touch::Chats => match o.entity() {
-            Some(channel) => bump_chats(conn, CHATS_SPACES_BY_CHANNEL, channel, seq, &o.id),
+            Some(channel) => bump_chats(conn, CHATS_SPACES_BY_CHANNEL, channel, seq, o),
             None => Ok(()),
         },
         Touch::SpaceChats => match o.entity() {
-            Some(space) => bump_chats(conn, CHATS_SPACES_BY_SPACE, space, seq, &o.id),
+            Some(space) => bump_chats(conn, CHATS_SPACES_BY_SPACE, space, seq, o),
             None => Ok(()),
         },
         Touch::ChatsIfParent => match o.entity() {
             Some(message) => {
                 // the probe and the bump are one indexed lookup: no waiting thread, no row changed
-                bump_chats(conn, CHATS_SPACES_BY_PARENT, message, seq, &o.id)
+                bump_chats(conn, CHATS_SPACES_BY_PARENT, message, seq, o)
             }
             None => Ok(()),
         },
     }
 }
 
-/// One counter's revision id: `H(previous revision ‖ op id)`, 32 hex characters.
+/// The fields of one op **as stored**, canonically encoded, 32 hex characters.
+///
+/// The chain below names a sequence of stored rows, and an op id does not determine one: a rolled-back
+/// batch is resent with the same client-assigned id, while the server re-stamps `occurred_at` on every
+/// attempt (`ingest::accept` → `time::correct`, from the receive time and the session's clock sample),
+/// and a client's outbox may resent a queued id with a coalesced payload. `seq` is deliberately absent
+/// (a rolled-back rowid is handed out again); everything the presence/config/chats readers fold goes
+/// in, so two stored rows with the same id but a different time, HLC or payload are two revisions
+/// (Opus, ACCESS-0 r4 finding M1′).
+fn stored_op_digest(o: &Op) -> String {
+    fn field(b: &mut Vec<u8>, bytes: &[u8]) {
+        b.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        b.extend_from_slice(bytes);
+    }
+    fn opt_field(b: &mut Vec<u8>, v: Option<&str>) {
+        b.push(u8::from(v.is_some()));
+        field(b, v.unwrap_or_default().as_bytes());
+    }
+    let mut b = Vec::with_capacity(128);
+    field(&mut b, o.id.as_bytes());
+    field(&mut b, o.kind.as_bytes());
+    field(&mut b, &o.v.to_le_bytes());
+    field(&mut b, o.scope.as_bytes());
+    opt_field(&mut b, o.entity_id.as_deref());
+    opt_field(&mut b, o.member_id.as_deref());
+    field(&mut b, o.hlc.to_string().as_bytes());
+    field(&mut b, &o.occurred_at.unwrap_or_default().to_le_bytes());
+    b.push(u8::from(o.occurred_at.is_some()));
+    field(&mut b, &o.device_at.to_le_bytes());
+    // the payload exactly as the projector reads it: `serde_json` prints one `Value` the same way
+    // every time, and these payloads are small (a message's text is not on a bumping op)
+    field(&mut b, &serde_json::to_vec(&o.payload).unwrap_or_default());
+    crate::hex(&Sha256::digest(&b)[..16])
+}
+
+/// One counter's revision id: `H(previous revision ‖ digest(op as stored))`, 32 hex characters.
 ///
 /// The cache keys are `(generation, account, config_rev, presence_rev, …)` and
 /// `(generation, space, chats_rev)`, and they must name one *history*, not one op: `op.seq` is a
 /// SQLite rowid without AUTOINCREMENT, so a rolled-back seq is handed out again and the same
-/// `(seq, op_id)` can arrive after a different committed prefix. Chaining the previous revision makes
-/// reuse impossible by construction: a different history yields a different id (SHA-256), the same
-/// history yields the same id, and the same history yields the same answer — whether the fill
+/// `(seq, op_id)` can arrive after a different committed prefix — and the same id can even be stored
+/// with a different `occurred_at` or payload ([`stored_op_digest`]). Chaining the previous revision
+/// makes reuse impossible by construction: a different history yields a different id (SHA-256), the
+/// same history yields the same id, and the same history yields the same answer — whether the fill
 /// happened in a committed op, a `SAVEPOINT accept_op` that rolled back, or a whole batch that did
-/// (Opus, ACCESS-0 r3 finding M1).
-fn chained_rev(prev: &str, op_id: &str) -> String {
+/// (Opus, ACCESS-0 r3 finding M1, r4 finding M1′).
+fn chained_rev(prev: &str, o: &Op) -> String {
     let mut h = Sha256::new();
     h.update(prev.as_bytes());
     h.update([0u8]);
-    h.update(op_id.as_bytes());
+    h.update(stored_op_digest(o).as_bytes());
     crate::hex(&h.finalize()[..16])
 }
 
@@ -1133,14 +1170,14 @@ fn stored_rev(conn: &Connection, sql: &str, key: &str) -> anyhow::Result<String>
     Ok(rev.unwrap_or_default())
 }
 
-fn bump_presence(conn: &Connection, account: &str, seq: i64, op_id: &str) -> anyhow::Result<()> {
-    let rev = chained_rev(&stored_rev(conn, PRESENCE_REV, account)?, op_id);
+fn bump_presence(conn: &Connection, account: &str, seq: i64, o: &Op) -> anyhow::Result<()> {
+    let rev = chained_rev(&stored_rev(conn, PRESENCE_REV, account)?, o);
     conn.prepare_cached(BUMP_PRESENCE)?.execute(params![account, seq, rev])?;
     Ok(())
 }
 
-fn bump_config(conn: &Connection, account: &str, seq: i64, op_id: &str) -> anyhow::Result<()> {
-    let rev = chained_rev(&stored_rev(conn, CONFIG_REV, account)?, op_id);
+fn bump_config(conn: &Connection, account: &str, seq: i64, o: &Op) -> anyhow::Result<()> {
+    let rev = chained_rev(&stored_rev(conn, CONFIG_REV, account)?, o);
     conn.prepare_cached(BUMP_CONFIG)?.execute(params![account, seq, rev])?;
     Ok(())
 }
@@ -1148,13 +1185,13 @@ fn bump_config(conn: &Connection, account: &str, seq: i64, op_id: &str) -> anyho
 /// The same bump for a space's chats: every reached space chains its own stored revision, so the
 /// per-space key names that space's channel history (a message can be a waiting parent in more than
 /// one space).
-fn bump_chats(conn: &Connection, finder: &str, key: &str, seq: i64, op_id: &str) -> anyhow::Result<()> {
+fn bump_chats(conn: &Connection, finder: &str, key: &str, seq: i64, o: &Op) -> anyhow::Result<()> {
     let spaces: Vec<(String, String)> = conn
         .prepare_cached(finder)?
         .query_map(params![key], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;
     for (space, prev) in spaces {
-        conn.prepare_cached(BUMP_CHATS)?.execute(params![seq, chained_rev(&prev, op_id), space])?;
+        conn.prepare_cached(BUMP_CHATS)?.execute(params![seq, chained_rev(&prev, o), space])?;
     }
     Ok(())
 }
@@ -1546,7 +1583,8 @@ const LEGACY_EDGES: &str = "SELECT start_at FROM front_interval WHERE account_id
 /// transaction (`after_project`): `config_seq` is the last op that changed a `Config` input, and
 /// `presence_seq` the last front op. Each stores a **chained** revision id ([`chained_rev`]), not
 /// the op id, so the key names the counter's whole history and a rolled-back `(seq, op_id)` cannot
-/// answer after another prefix (ACCESS.md §4.3, Opus r3 M1).
+/// answer after another prefix — nor can the same id re-stamped or re-payloaded by a retry
+/// (ACCESS.md §4.3, Opus r3 M1, r4 M1′).
 const CONFIG_REV: &str = "SELECT coalesce(config_op_id, '') FROM identity_cache WHERE account_id = ?1";
 
 const PRESENCE_REV: &str = "SELECT coalesce(presence_op_id, '') FROM identity_cache WHERE account_id = ?1";
@@ -1865,23 +1903,26 @@ mod tests {
         assert_eq!(chats(&c), (0, String::new()));
 
         // a front op bumps presence only
-        let p2 = chained_rev("", "op-2");
-        after_project(&c, &op("front.switch", "account:a", "f1", json!({}), 2)).unwrap();
+        let f1 = op("front.switch", "account:a", "f1", json!({}), 2);
+        let p2 = chained_rev("", &f1);
+        after_project(&c, &f1).unwrap();
         assert_eq!(cache(&c), (0, String::new(), 2, p2.clone()));
         // a member op bumps config only, keeping presence
-        let c3 = chained_rev("", "op-3");
-        after_project(&c, &op("member.set", "account:a", "m1", json!({}), 3)).unwrap();
+        let m1 = op("member.set", "account:a", "m1", json!({}), 3);
+        let c3 = chained_rev("", &m1);
+        after_project(&c, &m1).unwrap();
         assert_eq!(cache(&c), (3, c3.clone(), 2, p2.clone()));
         // a non-identity pref changes nothing
         after_project(&c, &op("pref.set", "account:a", "p1", json!({"key": "chat_hidden:c"}), 4)).unwrap();
         assert_eq!(cache(&c), (3, c3.clone(), 2, p2.clone()));
         // an identity pref does, and chains the config revision it found
-        let c5 = chained_rev(&c3, "op-5");
+        let c5 = chained_rev(&c3, &op("pref.set", "account:a", "p2", json!({"key": "chat_exclude:c"}), 5));
         after_project(&c, &op("pref.set", "account:a", "p2", json!({"key": "chat_exclude:c"}), 5)).unwrap();
         assert_eq!(cache(&c), (5, c5.clone(), 2, p2.clone()));
         // a channel op bumps its space's chats
-        let s6 = chained_rev("", "op-6");
-        after_project(&c, &op("channel.set", "space:s", "c", json!({}), 6)).unwrap();
+        let ch6 = op("channel.set", "space:s", "c", json!({}), 6);
+        let s6 = chained_rev("", &ch6);
+        after_project(&c, &ch6).unwrap();
         assert_eq!(chats(&c), (6, s6.clone()));
         // a message nobody waits under changes nothing ...
         after_project(&c, &op("message.send", "space:s", "m2", json!({}), 7)).unwrap();
@@ -1893,19 +1934,22 @@ mod tests {
             [],
         )
         .unwrap();
-        let s8 = chained_rev(&s6, "op-8");
-        after_project(&c, &op("message.send", "space:s", "m3", json!({}), 8)).unwrap();
+        let m8 = op("message.send", "space:s", "m3", json!({}), 8);
+        let s8 = chained_rev(&s6, &m8);
+        after_project(&c, &m8).unwrap();
         assert_eq!(chats(&c), (8, s8.clone()));
         // a config op outside an account scope (it never validates) still writes nothing
         after_project(&c, &op("member.set", "space:s", "m1", json!({}), 9)).unwrap();
         assert_eq!(cache(&c), (5, c5, 2, p2));
         // a space's own row is stage 4's too: a second create is an LWW upsert that can change the
         // space's kind (and with it every chat's D-098/D-264 branch) without touching a channel
-        let s10 = chained_rev(&s8, "op-10");
-        after_project(&c, &op("space.create", "space:s", "s", json!({"kind": "dm"}), 10)).unwrap();
+        let sp10 = op("space.create", "space:s", "s", json!({"kind": "dm"}), 10);
+        let s10 = chained_rev(&s8, &sp10);
+        after_project(&c, &sp10).unwrap();
         assert_eq!(chats(&c), (10, s10.clone()));
-        let s11 = chained_rev(&s10, "op-11");
-        after_project(&c, &op("space.set", "space:s", "s", json!({"name": "Renamed"}), 11)).unwrap();
+        let sp11 = op("space.set", "space:s", "s", json!({"name": "Renamed"}), 11);
+        let s11 = chained_rev(&s10, &sp11);
+        after_project(&c, &sp11).unwrap();
         assert_eq!(chats(&c), (11, s11));
 
         let config: Option<String> =
@@ -1914,5 +1958,44 @@ mod tests {
         let version: i64 =
             c.query_row("SELECT version FROM identity_cache WHERE account_id = 'a'", [], |r| r.get(0)).unwrap();
         assert_eq!(version, 0);
+    }
+
+    /// ACCESS-0 (Opus r4 M1′): the chain names the op **as stored**. An op id does not determine a
+    /// stored row — the server re-stamps `occurred_at` on every attempt, and a client's outbox may
+    /// resend an id with a coalesced payload — so every field the readers fold is in the digest.
+    #[test]
+    fn the_revision_is_the_stored_row_not_the_op_id() {
+        let base = op("front.switch", "account:a", "f1", json!({"entries": []}), 1);
+        let same = base.clone();
+        assert_eq!(stored_op_digest(&base), stored_op_digest(&same), "one stored row, one digest");
+        assert_eq!(chained_rev("", &base), chained_rev("", &same));
+
+        let mut restamped = base.clone();
+        restamped.occurred_at = Some(9_000);
+        let mut repayloaded = base.clone();
+        repayloaded.payload = json!({"entries": [{"subject_id": "am"}]});
+        let mut rehlc = base.clone();
+        rehlc.hlc = Hlc::new(2, 0, 9);
+        let mut rekinded = base.clone();
+        rekinded.kind = "front.define".into();
+        for (why, other) in [
+            ("a re-stamped time", &restamped),
+            ("a changed payload", &repayloaded),
+            ("another HLC", &rehlc),
+            ("another kind", &rekinded),
+        ] {
+            assert_ne!(stored_op_digest(&base), stored_op_digest(other), "{why} must be another digest");
+            assert_ne!(chained_rev("", &base), chained_rev("", other), "{why} must be another revision");
+        }
+        // `seq` is the log's rowid, handed out again after a rollback: not part of the row's identity
+        let mut resequenced = base.clone();
+        resequenced.seq = Some(4242);
+        assert_eq!(stored_op_digest(&base), stored_op_digest(&resequenced), "the seq is not the row");
+        // and the chain still names the whole sequence, not just the last row
+        assert_ne!(
+            chained_rev(&chained_rev("", &restamped), &base),
+            chained_rev(&chained_rev("", &repayloaded), &base),
+            "the same last op over another prefix is another history"
+        );
     }
 }
