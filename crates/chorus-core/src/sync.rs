@@ -340,7 +340,7 @@ pub trait ClientStore {
         self.pending(&BTreeSet::new(), usize::MAX, false)
             .into_iter()
             .chain(self.pending(&BTreeSet::new(), usize::MAX, true))
-            .filter_map(|o| created_entity(&o).map(|dep| (o.id.clone(), dep)))
+            .filter_map(|o| created_dep(&o).map(|dep| (o.id.clone(), dep)))
             .collect()
     }
     /// Put every confirmed op of a scope back into the outbox, flagged restore, keeping its
@@ -514,16 +514,26 @@ pub fn deps(op: &Op) -> BTreeSet<Dep> {
 
 /// The `(table, entity)` an op brings into being for send ordering, or `None`: a create or append
 /// ([`op::creates_for_send`]), or a `set` on a table whose only writes are upserts — the first set
-/// makes the row. Anchored to the D-443 classifiers (`op::creates` / `op::set_upserts`), never a
-/// payload walk of its own, so the client rule and the server's same-batch hold can never disagree
-/// about which entities exist yet.
-fn created_entity(op: &Op) -> Option<Dep> {
+/// makes the row. This is the one answer to "which `(table, entity)` does this op create" (D-443):
+/// `ClientEngine::pump` and `ClientStore::parent_state` (through `MemStore::table_dep_state` and
+/// the load test's `Lite`) both read it, so an upsert-only parent that is refused reads `Rejected`
+/// rather than `Unknown`. Anchored to the D-443 classifiers (`op::creates` / `op::set_upserts`),
+/// never a payload walk of its own.
+pub fn created_dep(op: &Op) -> Option<Dep> {
     if !op::creates_for_send(op) {
         return None;
     }
     let table = op::spec(&op.kind)?.table;
     let id = op.entity().filter(|id| !id.is_empty())?;
     Some(Dep { table, id: id.to_string() })
+}
+
+/// [`created_dep`] restricted to stored creates and appends ([`op::creates`]): what the server's
+/// same-batch hold may propagate (ACCESS §3.1, SYNC §6.5). A `channel.set` held for its avatar
+/// must never hold the ops after it, so the hold does not use the upsert-only part of the send
+/// rule; a thin wrapper of [`created_dep`], never a second projection of its own.
+pub fn stored_dep(op: &Op) -> Option<Dep> {
+    if op::creates(op) { created_dep(op) } else { None }
 }
 
 /// Whether `dep` is one of the `(table, entity)` pairs in `blockers` still has to be created —
@@ -706,7 +716,7 @@ impl ClientEngine {
                 }
                 // chosen now: what it creates is as unreachable as an in-flight op's for the rest of
                 // this pump, so the dependent behind it waits for the next ack (P-3)
-                hard.extend(ops.iter().filter_map(created_entity));
+                hard.extend(ops.iter().filter_map(created_dep));
                 self.next_batch += 1;
                 let batch = format!("b{}", self.next_batch);
                 self.in_flight.insert(batch.clone(), ops.iter().map(|o| (o.id.clone(), o.scope.clone())).collect());
@@ -763,7 +773,7 @@ impl ClientEngine {
             }
             let exhausted = n < want;
             for op in page {
-                let own = created_entity(&op);
+                let own = created_dep(&op);
                 let hard_hit = blocking_dep(&op, hard, own.as_ref());
                 let reason = hard_hit.clone().or_else(|| blocking_dep(&op, soft, own.as_ref()));
                 if let Some(dep) = reason {
@@ -812,7 +822,7 @@ impl ClientEngine {
                 }
                 let short = n < BATCH_OPS;
                 for op in page {
-                    let own = created_entity(&op);
+                    let own = created_dep(&op);
                     let hard_hit = blocking_dep(&op, hard, own.as_ref());
                     skip.insert(op.id.clone());
                     if hard_hit.is_some() {
@@ -1212,7 +1222,7 @@ impl ClientStore for MemStore {
         // in their own batches but stay unsent until acked, so a new dependent must see them too.
         self.pending_ops(false)
             .chain(self.pending_ops(true))
-            .filter_map(|o| created_entity(o).map(|dep| (o.id.clone(), dep)))
+            .filter_map(|o| created_dep(o).map(|dep| (o.id.clone(), dep)))
             .collect()
     }
 
@@ -1339,12 +1349,14 @@ impl MemStore {
         let mut rejected = self.dismissed_parents.contains(&(table.to_string(), dep_id.to_string()))
             || self.dismissed_parents.contains(&("*".to_string(), dep_id.to_string()));
         let mut pending = false;
-        for o in self.ops.values().filter(|o| {
-            o.id != skip_op_id
-                && o.entity() == Some(dep_id)
-                && op::creates(o)
-                && op::spec(&o.kind).is_some_and(|s| s.table == table)
-        }) {
+        // The one classifier for "which `(table, entity)` does this op create" (D-443): a create or
+        // append, or an upsert-only `set`, so a pending `list.set` reads `Pending` like a
+        // `message.send` reads `Pending` — the same answer the pump holds a dependent behind.
+        for o in self
+            .ops
+            .values()
+            .filter(|o| o.id != skip_op_id && created_dep(o).is_some_and(|dep| dep.table == table && dep.id == dep_id))
+        {
             if o.seq.is_some() && !self.restoring.contains(&o.id) {
                 confirmed = true;
                 break;
@@ -2243,6 +2255,39 @@ mod tests {
         assert!(engine.pump(&store).is_empty(), "the reaction waits for the restore copy's ack");
         let out = engine.on_frame(&mut store, accepted(&first[0].0, std::slice::from_ref(&m.id), 2));
         assert_eq!(pushed(&out), vec![react.id.clone()], "then the reaction goes out");
+    }
+
+    /// One answer to "which `(table, entity)` does this op create" (D-443) for the send rule and
+    /// `parent_state` alike. A table with no create op (`bucket`, `member_list`, `draft`, …) makes
+    /// its row on the first `set`, so the pump holds a dependent behind it — and a refused one must
+    /// read `Rejected` at once, not `Unknown` with its five-retry / five-minute cap, or an honest
+    /// dependent would wait minutes for a parent that will never arrive.
+    #[test]
+    fn an_upsert_only_parent_holds_and_reads_rejected_like_a_create() {
+        let scope = "account:a";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let bucket = local(1, scope, "bucket.set", "b1", serde_json::json!({"name": "one"}));
+        store.add_local(bucket.clone());
+        let first = batches(&engine.pump(&store));
+        assert_eq!(pushed_of(&first), vec![bucket.id.clone()], "the first `set` makes the bucket");
+        let assign = local(2, scope, "bucket.assign", "b1", serde_json::json!({"bucket_id": "b1", "member_id": "m"}));
+        store.add_local(assign.clone());
+        assert!(engine.pump(&store).is_empty(), "the assign waits while the bucket's set is in flight");
+        assert_eq!(
+            store.parent_state(&assign.id),
+            ParentState::Pending,
+            "parent_state reads the upsert as the creating op, like the pump does"
+        );
+        store.reject(
+            &bucket.id,
+            AckError { code: "forbidden".into(), message: "no".into(), retry: false, retry_after_ms: None },
+        );
+        assert_eq!(
+            store.parent_state(&assign.id),
+            ParentState::Rejected,
+            "a refused upsert-only parent is Rejected at once, not Unknown for five minutes"
+        );
     }
 
     /// Losing sight of ops (a channel's `view` taken away, SYNC.md §4.2): the mismatch starts a
@@ -3186,10 +3231,10 @@ mod tests {
         );
         // Neither is blocked by anything already unaccepted: each is only in the other's way.
         let hard = BTreeSet::new();
-        let soft: BTreeSet<Dep> = crate::sort::set([created_entity(&a), created_entity(&b)].into_iter().flatten());
-        assert_eq!(blocking_dep(&a, &soft, created_entity(&a).as_ref()).map(|d| d.id), Some(b_entity.clone()));
-        assert_eq!(blocking_dep(&b, &soft, created_entity(&b).as_ref()).map(|d| d.id), Some(a_entity.clone()));
-        assert_eq!(blocking_dep(&a, &hard, created_entity(&a).as_ref()), None, "nothing in flight blocks it");
+        let soft: BTreeSet<Dep> = crate::sort::set([created_dep(&a), created_dep(&b)].into_iter().flatten());
+        assert_eq!(blocking_dep(&a, &soft, created_dep(&a).as_ref()).map(|d| d.id), Some(b_entity.clone()));
+        assert_eq!(blocking_dep(&b, &soft, created_dep(&b).as_ref()).map(|d| d.id), Some(a_entity.clone()));
+        assert_eq!(blocking_dep(&a, &hard, created_dep(&a).as_ref()), None, "nothing in flight blocks it");
 
         let mut store = MemStore::default();
         let mut engine = live_engine(&mut store);

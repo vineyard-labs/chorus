@@ -391,11 +391,11 @@ impl Replica {
 
     fn drop_local_op(&mut self, id: &str) {
         if let Some(op) = self.store.ops.remove(id)
-            && crate::op::creates(&op)
-            && let Some(entity) = op.entity().filter(|e| !e.is_empty())
-            && let Some(spec) = crate::op::spec(&op.kind)
+            && let Some(dep) = crate::sync::created_dep(&op)
         {
-            self.store.dismissed_parents.insert((spec.table.to_string(), entity.to_string()));
+            // the one answer to "which entity did this op create" (D-443), so a refused or dismissed
+            // upsert-only parent (`list.set`) marks its dependents `Rejected` like a refused send
+            self.store.dismissed_parents.insert((dep.table.to_string(), dep.id));
         }
         self.store.local_order.retain(|x| x != id);
         self.store.dirty.remove(id);

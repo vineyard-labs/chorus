@@ -6,14 +6,19 @@
 //!    semantics inside `chorus_core::model`) — never re-coded elsewhere in `crates/`.
 //! 2. `crates/chorus-server/src/app/sync.rs` (non-test code) never inspects payload dependency
 //!    keys or defines ad-hoc walkers (`names_entity`, `payload_names`); it routes through
-//!    `chorus_core::sync::deps` and `chorus_core::op::creates`.
-//! 3. `crates/chorus-server/tests/load.rs` (`Lite::parent_state`) also routes through `deps` and
-//!    `creates` rather than open-coding `Action::Create | Action::Append`.
+//!    `chorus_core::sync::deps` and, for what a held op creates, `chorus_core::sync::stored_dep`.
+//! 3. `crates/chorus-server/tests/load.rs` (`Lite::parent_state`) and
+//!    `crates/chorus-core/src/replica.rs` (`Replica::drop_local_op`) route the "which
+//!    `(table, entity)` does this op create" question through `chorus_core::sync::created_dep`
+//!    rather than open-coding `op::spec(..).table` + `op.entity()`.
+//! 4. No function anywhere in `crates/` derives that pair by hand: it must call
+//!    `sync::created_dep` (the send rule, upsert-only `set`s included) or `sync::stored_dep` (the
+//!    server's same-batch hold, `op::creates` only).
 
 mod common;
 
 use common::source_scan::{
-    Lexed, collect_rs_files, is_ident, keyword_at, lex, skip_ws, starts_with_at, test_module_ranges,
+    Lexed, block_end, collect_rs_files, is_ident, keyword_at, lex, skip_ws, starts_with_at, test_module_ranges,
 };
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -21,6 +26,30 @@ use std::path::{Path, PathBuf};
 const ALLOWED_ACTION_CREATE_APPEND: &[&str] = &["crates/chorus-core/src/op.rs", "crates/chorus-core/src/model.rs"];
 const SERVER_SYNC: &str = "crates/chorus-server/src/app/sync.rs";
 const LOAD_TEST: &str = "crates/chorus-server/tests/load.rs";
+const CORE_SYNC: &str = "crates/chorus-core/src/sync.rs";
+const CORE_REPLICA: &str = "crates/chorus-core/src/replica.rs";
+
+/// The one place a created `(table, entity)` pair is built (D-443): `sync::created_dep`, and its
+/// thin `op::creates`-only wrapper `sync::stored_dep` for the server's same-batch hold.
+const CREATED_PAIR_FNS: &[(&str, &str)] = &[(CORE_SYNC, "created_dep"), (CORE_SYNC, "stored_dep")];
+
+/// Functions that read a projection table and an entity id but answer a different question, so they
+/// are not a second answer to "which `(table, entity)` does this op create". Each entry has to say
+/// which question it answers; anything not named here must call the choke point.
+const OTHER_TABLE_ENTITY_FNS: &[(&str, &str, &str)] = &[
+    // what an op names (its dependencies), not what it creates
+    (CORE_SYNC, "deps", "which entities does this op name"),
+    // whether restoring a known entity is allowed, from the ops that made and deleted it
+    ("crates/chorus-core/src/restore.rs", "allowed", "may this account restore this entity"),
+    // the row an op writes into, for the ownership check
+    ("crates/chorus-server/src/ingest.rs", "foreign_item", "does another account own the row"),
+    // the home table of the entity an op touches, for the scope check
+    ("crates/chorus-server/src/ingest.rs", "foreign_scope", "does this entity come from its own space"),
+    // a new op's payload value rules (`message_id` must be the op's entity, D3 r7)
+    ("crates/chorus-core/src/op.rs", "payload_shape", "is this payload well formed"),
+    // the element key a set op adds or removes
+    ("crates/chorus-server/src/project.rs", "element_set", "which element does this set op name"),
+];
 
 const FORBIDDEN_SYNC_IDENTS: &[&str] = &["names_entity", "payload_names"];
 const FORBIDDEN_SYNC_STRINGS: &[&str] = &[
@@ -110,6 +139,70 @@ fn has_call(code: &[char], excluded: &[(usize, usize)], module: &str, fn_name: &
     })
 }
 
+/// `(name, start, end)` of every function body in `code`: `start` at the `fn` keyword, `end` just
+/// past the closing brace. A trait declaration (`fn parent_state(&self) -> ParentState;`) has no
+/// body and is skipped.
+fn fn_ranges(code: &[char]) -> Vec<(String, usize, usize)> {
+    let mut out = Vec::new();
+    for pos in keyword_at(code, "fn") {
+        let name_start = skip_ws(code, pos + 2);
+        let Some((name, after)) = ident_at(code, name_start) else { continue };
+        let mut j = after;
+        while j < code.len() && code[j] != '{' && code[j] != ';' {
+            j += 1;
+        }
+        if code.get(j) != Some(&'{') {
+            continue;
+        }
+        out.push((name, pos, block_end(code, j)));
+    }
+    out
+}
+
+/// Whether `code` calls `<name>(` — the D-443 helper names, whatever the module qualifier.
+fn calls(code: &[char], name: &str) -> bool {
+    keyword_at(code, name).into_iter().any(|pos| {
+        let after = skip_ws(code, pos + name.len());
+        code.get(after) == Some(&'(')
+    })
+}
+
+/// Whether `code` contains `text` verbatim (`".table"`, `".entity()"`).
+fn contains(code: &[char], text: &str) -> bool {
+    let needle: Vec<char> = text.chars().collect();
+    !needle.is_empty() && code.windows(needle.len()).any(|w| w == needle.as_slice())
+}
+
+/// D-443: only `sync::created_dep` (and its thin `op::creates`-only wrapper `sync::stored_dep`)
+/// may turn an op into the `(table, entity)` it creates. Five sites used to build that pair by hand
+/// — the client pump's `created_entity`, the server batch hold's `held_entity`,
+/// `Replica::drop_local_op`, `MemStore::table_dep_state` and `load.rs`'s `Lite` — so a sixth copy
+/// (one that drops the empty-id filter, or uses `entity_table` instead of `spec.table`) would pass.
+/// The scan flags any function that reads a projection table from a spec and an entity id from the
+/// op; [`CREATED_PAIR_FNS`] and [`OTHER_TABLE_ENTITY_FNS`] (each with the question it really
+/// answers) are the only exceptions.
+fn scan_hand_rolled_created_pair(rel: &str, lexed: &Lexed, excluded: &[(usize, usize)], violations: &mut Vec<String>) {
+    for (name, start, end) in fn_ranges(&lexed.code) {
+        if in_ranges(excluded, start) {
+            continue;
+        }
+        let allowed = CREATED_PAIR_FNS.iter().any(|(f, n)| *f == rel && *n == name)
+            || OTHER_TABLE_ENTITY_FNS.iter().any(|(f, n, _)| *f == rel && *n == name);
+        if allowed {
+            continue;
+        }
+        let body = &lexed.code[start..end];
+        let reads_table = (calls(body, "spec") && contains(body, ".table")) || calls(body, "entity_table");
+        if reads_table && contains(body, ".entity()") {
+            let line = line_of(&lexed.chars, start);
+            violations.push(format!(
+                "{rel}:{line}: `{name}` derives a created `(table, entity)` pair by hand; \
+                 use `chorus_core::sync::created_dep` (send rule) or `stored_dep` (same-batch hold)"
+            ));
+        }
+    }
+}
+
 fn scan_action_create_append(rel: &str, lexed: &Lexed, excluded: &[(usize, usize)], violations: &mut Vec<String>) {
     if ALLOWED_ACTION_CREATE_APPEND.contains(&rel) {
         return;
@@ -195,6 +288,7 @@ fn scan_source(rel: &str, full: &str) -> Vec<String> {
     let mut violations = Vec::new();
 
     scan_action_create_append(&rel_norm, &lexed, &excluded, &mut violations);
+    scan_hand_rolled_created_pair(&rel_norm, &lexed, &excluded, &mut violations);
 
     if rel_norm == SERVER_SYNC {
         for ident in FORBIDDEN_SYNC_IDENTS {
@@ -221,8 +315,13 @@ fn scan_source(rel: &str, full: &str) -> Vec<String> {
         if !has_call(&lexed.code, &excluded, "sync", "deps") {
             violations.push(format!("{rel_norm}: non-test code must call `chorus_core::sync::deps`"));
         }
-        if !has_call(&lexed.code, &excluded, "op", "creates") {
-            violations.push(format!("{rel_norm}: non-test code must call `chorus_core::op::creates`"));
+        if !has_call(&lexed.code, &excluded, "sync", "stored_dep") {
+            violations.push(format!("{rel_norm}: non-test code must call `chorus_core::sync::stored_dep`"));
+        }
+        if has_call(&lexed.code, &excluded, "op", "spec") {
+            violations.push(format!(
+                "{rel_norm}: must not read `op::spec` for an entity; use `chorus_core::sync::stored_dep`"
+            ));
         }
     }
 
@@ -230,8 +329,24 @@ fn scan_source(rel: &str, full: &str) -> Vec<String> {
         if !has_call(&lexed.code, &excluded, "sync", "deps") {
             violations.push(format!("{rel_norm}: `Lite::parent_state` must call `chorus_core::sync::deps`"));
         }
-        if !has_call(&lexed.code, &excluded, "op", "creates") {
-            violations.push(format!("{rel_norm}: `Lite::parent_state` must call `chorus_core::op::creates`"));
+        if !has_call(&lexed.code, &excluded, "sync", "created_dep") {
+            violations.push(format!("{rel_norm}: `Lite::parent_state` must call `chorus_core::sync::created_dep`"));
+        }
+        if has_call(&lexed.code, &excluded, "op", "spec") {
+            violations.push(format!(
+                "{rel_norm}: `Lite::parent_state` must not read `op::spec`; use `chorus_core::sync::created_dep`"
+            ));
+        }
+    }
+
+    if rel_norm == CORE_REPLICA {
+        if !has_call(&lexed.code, &excluded, "sync", "created_dep") {
+            violations.push(format!("{rel_norm}: `Replica::drop_local_op` must call `crate::sync::created_dep`"));
+        }
+        if has_call(&lexed.code, &excluded, "op", "spec") {
+            violations.push(format!(
+                "{rel_norm}: `Replica::drop_local_op` must not read `op::spec`; use `crate::sync::created_dep`"
+            ));
         }
     }
 
@@ -331,8 +446,8 @@ fn guard_catches_planted_violations_and_ignores_tests_and_comments() {
             "by_member_id",
         ),
         (SERVER_SYNC, "fn f(o: &Op) -> bool { creates(o) }", "chorus_core::sync::deps"),
-        (SERVER_SYNC, "fn f(o: &Op) -> bool { !deps(o).is_empty() }", "chorus_core::op::creates"),
-        (LOAD_TEST, "fn f(o: &Op) -> bool { !deps(o).is_empty() }", "chorus_core::op::creates"),
+        (SERVER_SYNC, "fn f(o: &Op) -> bool { !deps(o).is_empty() }", "chorus_core::sync::stored_dep"),
+        (LOAD_TEST, "fn f(o: &Op) -> bool { !deps(o).is_empty() }", "chorus_core::sync::created_dep"),
         // A same-named helper in another module is not the choke point: the check is qualified.
         (
             SERVER_SYNC,
@@ -342,12 +457,25 @@ fn guard_catches_planted_violations_and_ignores_tests_and_comments() {
         (
             SERVER_SYNC,
             "fn f(o: &Op) -> bool { chorus_core::sync::deps(o).is_empty() && other::creates(o) }",
-            "chorus_core::op::creates",
+            "chorus_core::sync::stored_dep",
         ),
         (
             SERVER_SYNC,
             "fn f(o: &Op) -> bool { chorus_core::op::creates(o) && !chorus_core::sync::deps(o).is_empty() && o.payload.get(\"post_id\").is_some() }",
             "post_id",
+        ),
+        // The created `(table, entity)` pair built by hand: `held_entity`'s old shape, with the
+        // empty-id filter and through `spec.table` ...
+        (
+            SERVER_SYNC,
+            "fn held_entity(o: &Op) -> Option<(&'static str, String)> { let spec = chorus_core::op::spec(&o.kind)?; let e = o.entity().filter(|e| !e.is_empty())?; Some((spec.table, e.to_string())) }",
+            "derives a created `(table, entity)` pair by hand",
+        ),
+        // ... and without it, through `entity_table` instead.
+        (
+            CORE_REPLICA,
+            "fn drop_local_op(&mut self, o: &Op) { let table = crate::sync::entity_table(o); let id = o.entity(); let _ = (table, id); }",
+            "derives a created `(table, entity)` pair by hand",
         ),
     ] {
         let found = scan_source(rel, snippet);
@@ -377,11 +505,31 @@ fn guard_catches_planted_violations_and_ignores_tests_and_comments() {
         scan_source(
             SERVER_SYNC,
             "// names_entity payload_names \"parent_message_id\" Action::Create | Action::Append\n\
-             fn real(o: &Op) -> bool { chorus_core::op::creates(o) && !chorus_core::sync::deps(o).is_empty() }\n\
+             fn real(o: &Op) -> bool { chorus_core::sync::stored_dep(o).is_some() && !chorus_core::sync::deps(o).is_empty() }\n\
              #[cfg(test)]\nmod tests {\n\
                  fn t() { let _ = (\"reply_to\", \"attachments\", \"by_member_id\", \"forward_of_id\", names_entity); }\n\
              }\n",
         )
         .is_empty()
+    );
+    // The one function that may project the pair, and the named functions that answer a different
+    // question with the same two reads, pass; the same projection in any other function or file
+    // does not.
+    assert!(
+        scan_source(
+            CORE_SYNC,
+            "pub fn created_dep(op: &Op) -> Option<Dep> { let table = op::spec(&op.kind)?.table; \
+             let id = op.entity().filter(|id| !id.is_empty())?; Some(Dep { table, id: id.to_string() }) }"
+        )
+        .is_empty()
+    );
+    assert!(
+        scan_source(
+            "crates/chorus-server/src/project.rs",
+            "fn created_entity(op: &Op) -> Option<Dep> { let table = op::spec(&op.kind)?.table; \
+             let id = op.entity()?; Some(Dep { table, id: id.to_string() }) }"
+        )
+        .iter()
+        .any(|v| v.contains("derives a created `(table, entity)` pair by hand"))
     );
 }

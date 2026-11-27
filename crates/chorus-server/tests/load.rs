@@ -577,12 +577,13 @@ impl ClientStore for Lite {
             let mut dep_rejected = false;
             let mut dep_pending = false;
             for o in self.pending.values() {
-                if o.id == id || !chorus_core::op::creates(o) {
+                if o.id == id {
                     continue;
                 }
-                let Some(entity) = o.entity().filter(|e| !e.is_empty()) else { continue };
-                let Some(spec) = chorus_core::op::spec(&o.kind) else { continue };
-                if dep.id != entity || !dep.matches_table(spec.table) {
+                // the one answer to "which `(table, entity)` does this op create" (D-443), shared
+                // with `MemStore::table_dep_state`, so an upsert-only parent reads `Pending` here too
+                let Some(created) = chorus_core::sync::created_dep(o) else { continue };
+                if created.id != dep.id || !dep.matches_table(created.table) {
                     continue;
                 }
                 if self.rejected.contains_key(&o.id) {

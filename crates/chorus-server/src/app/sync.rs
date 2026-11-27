@@ -1427,15 +1427,11 @@ fn push(
 }
 
 /// The `(table, entity)` a creating op would make, for holding later dependents in the same batch
-/// (ACCESS §3.1, SYNC §6.5): `op::creates` plus a non-empty `op.entity()`. `None` for non-creating
-/// ops (a hold on an existing entity never blocks other ops) and for creating ops without an id.
+/// (ACCESS §3.1, SYNC §6.5): `sync::stored_dep`, the one answer to "which entity does this op
+/// create" (D-443), restricted to `op::creates` — a hold on an updated row never blocks other ops.
 fn held_entity(o: &Op) -> Option<(&'static str, String)> {
-    if !chorus_core::op::creates(o) {
-        return None;
-    }
-    let spec = chorus_core::op::spec(&o.kind)?;
-    let entity = o.entity().filter(|e| !e.is_empty())?;
-    Some((spec.table, entity.to_string()))
+    let dep = chorus_core::sync::stored_dep(o)?;
+    Some((dep.table, dep.id))
 }
 
 fn emit_live_events(s: &AppState, conn: &Connection, fresh: &[Op]) {
