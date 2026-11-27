@@ -433,6 +433,19 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
         };
         return Ok(Some(WriteDenial::forbidden(text)));
     }
+    // `message.send`/`message.forward` referencing the author's own purged message via `reply_to`
+    // or `forward_of_id` refuses with `"that message was erased"` (ACCESS.md §2.3, G4 before G6).
+    if matches!(o.kind.as_str(), "message.send" | "message.forward") {
+        for key in ["reply_to_id", "reply_to", "forward_of_id"] {
+            if let Some(mid) = str_of(&o.payload, key)
+                && message_channel(conn, mid)?.is_none()
+                && let Some(Some(orig)) = erased_message_creator(conn, mid)?
+                && orig == author
+            {
+                return Ok(Some(WriteDenial::forbidden("that message was erased")));
+            }
+        }
+    }
     // G5 before G6: poll_close author & channel checks precede `read_only` on deleted chats.
     if o.kind == "message.poll_close"
         && let Some(id) = message_target(o)

@@ -2440,4 +2440,23 @@ fn purged_message_refuses_owner_reaction_and_moderation_without_author_oracle() 
             assert_eq!(ack.error.as_ref().map(|e| e.message.as_str()), Some(expected_msg), "{label} {kind}");
         }
     }
+
+    // Own purged message referenced in reply_to / forward_of_id refuses with "that message was erased"
+    for field in ["reply_to", "forward_of_id"] {
+        let t = w.at();
+        let mid = w.id();
+        let op = make_op(
+            w.id(),
+            "message.send",
+            &scope,
+            Some(&mid),
+            t,
+            21,
+            json!({"channel_id": ch, "authors": [kai], "text": "ref purged", "entities": [], field: alice_msg}),
+        );
+        let (ack, accepted) = ingest::accept(&w.c, &session(&alice, t), op, t, false).unwrap();
+        assert!(accepted.is_none(), "reply/forward own purged ({field}) must fail: {ack:?}");
+        assert_eq!(ack.error.as_ref().map(|e| e.code.as_str()), Some("forbidden"));
+        assert_eq!(ack.error.as_ref().map(|e| e.message.as_str()), Some("that message was erased"));
+    }
 }
