@@ -33,7 +33,7 @@ import {
   verifyWith,
 } from './crypto';
 import { bytesEqual, clearBytes } from './bytes';
-import { attachedLength, isKeyOfShape } from './boundary';
+import { attachedLength, isKeyOfShape, inputs } from './boundary';
 import { KEYRING_DB, closeKeysDb, openKeysDb, readKey, readKeys, storedKey, wantedKids } from './keyring-read';
 import type { KeyringStoreName, StoredKey } from './keyring-read';
 import type { Bytes } from './bytes';
@@ -57,6 +57,66 @@ export interface KeyMeta {
   role: string;
   epoch?: number;
   scope?: string;
+}
+
+/**
+ * The verified public statement of another account's root that a pin keeps (§4.7): the fields of
+ * the epoch's statement (the signing key, the exchange key, `p`, reason and `at` together), never
+ * the `Kmac` that verified its MAC or any other secret a caller's record may carry. Written and read
+ * through [`projectPin`], so only these members ever reach IndexedDB or come back from it.
+ */
+export interface Pin {
+  readonly account: string;
+  readonly epoch: number;
+  readonly kid: string;
+  readonly p: string;
+  /** base64url of `SPKI(Xₑ)`. */
+  readonly exchange_spki: string;
+  /** base64url of `SPKI(Gₑ)`. */
+  readonly sign_spki: string;
+  readonly reason: string;
+  /** The writing device's HLC, its 26-character text. */
+  readonly at: string;
+}
+
+const PIN_FIELDS = [
+  'account',
+  'epoch',
+  'kid',
+  'p',
+  'exchange_spki',
+  'sign_spki',
+  'reason',
+  'at',
+] as const;
+
+/**
+ * The public statement of a pin, and nothing else: each listed member read once through the seal
+ * boundary, unlisted members (a `kmac` beside the record that was checked, a secret a caller left in
+ * the object) never read and never stored. A missing member, a non-string or an epoch outside §4.8's
+ * range is `bad_input` (laneB E1 Astra B6).
+ */
+export function projectPin(value: unknown): Pin {
+  const i = inputs();
+  try {
+    const o = i.record(value, PIN_FIELDS);
+    const epoch = o.epoch;
+    if (typeof epoch !== 'number' || !Number.isInteger(epoch) || epoch < 1 || epoch > 0xffff_ffff) {
+      throw new SealError('bad_input');
+    }
+    return Object.freeze({
+      account: i.text(o.account),
+      epoch,
+      kid: i.text(o.kid),
+      p: i.text(o.p),
+      exchange_spki: i.text(o.exchange_spki),
+      sign_spki: i.text(o.sign_spki),
+      reason: i.text(o.reason),
+      at: i.text(o.at),
+    });
+  } finally {
+    i.clear();
+  }
 }
 
 /** A key as the app hands it over and gets it back: the two handles and the caller's note. */
@@ -85,8 +145,8 @@ export interface KeyringBackend {
   allKeysForRole(role: string): Promise<StoredKey[]>;
   putDevice(records: DeviceRecords): Promise<void>;
   getDevice(): Promise<DeviceRecords | undefined>;
-  putPin(account: string, pin: unknown): Promise<void>;
-  getPin(account: string): Promise<unknown | undefined>;
+  putPin(account: string, pin: Pin): Promise<void>;
+  getPin(account: string): Promise<Pin | undefined>;
   markSealed(scope: string): Promise<void>;
   isSealed(scope: string): Promise<boolean>;
   /** Every key, pin and sealed scope gone (D-152); `onBlocked` says another context still holds it. */
@@ -101,8 +161,8 @@ export interface Keyring {
   allKeysForRole(role: string): Promise<KeyRecord[]>;
   putDevice(records: DeviceRecords): Promise<void>;
   getDevice(): Promise<DeviceRecords | undefined>;
-  putPin(account: string, pin: unknown): Promise<void>;
-  getPin(account: string): Promise<unknown | undefined>;
+  putPin(account: string, pin: Pin): Promise<void>;
+  getPin(account: string): Promise<Pin | undefined>;
   markSealed(scope: string): Promise<void>;
   isSealed(scope: string): Promise<boolean>;
   erase(onBlocked?: () => void): Promise<void>;
@@ -341,18 +401,22 @@ export function indexedDbBackend(): KeyringBackend {
       return (await (await openKeysDb()).get('device', 'device')) as DeviceRecords | undefined;
     },
     async putPin(account, pin) {
-      // a clone so the caller's object cannot change after this await; a value a structured clone
-      // cannot carry is `bad_input`, as a device record's is above (laneB F8, Neon 6)
-      let snapshot: unknown;
-      try {
-        snapshot = structuredClone(pin);
-      } catch {
-        throw new SealError('bad_input');
-      }
-      await (await openKeysDb()).put('pins', snapshot, account);
+      // only the public statement is stored: the projection reads the listed members once, before
+      // the first await, and never reads a secret beside them (laneB E1 Astra B6)
+      const statement = projectPin(pin);
+      if (statement.account !== account) throw new SealError('bad_input');
+      await (await openKeysDb()).put('pins', statement, account);
     },
     async getPin(account) {
-      return (await openKeysDb()).get('pins', account) as Promise<unknown | undefined>;
+      const stored: unknown = await (await openKeysDb()).get('pins', account);
+      if (stored === undefined) return undefined;
+      // a record another writer left behind, or an older one with more members, reads as its public
+      // statement; anything that is not one is a cache miss, as a corrupt key record is
+      try {
+        return projectPin(stored);
+      } catch {
+        return undefined;
+      }
     },
     async markSealed(scope) {
       await (await openKeysDb()).put('sealed_scopes', scope, scope);
@@ -412,11 +476,20 @@ export async function openKeyring(backend: KeyringBackend = indexedDbBackend()):
     },
     async putPin(account, pin) {
       if (typeof account !== 'string' || account.length === 0) throw new SealError('bad_input');
-      await backend.putPin(account, pin);
+      // projected once here as well, so a backend is never handed more than the public statement
+      const statement = projectPin(pin);
+      if (statement.account !== account) throw new SealError('bad_input');
+      await backend.putPin(account, statement);
     },
     async getPin(account) {
       if (typeof account !== 'string' || account.length === 0) return undefined;
-      return backend.getPin(account);
+      const stored = await backend.getPin(account);
+      if (stored === undefined) return undefined;
+      try {
+        return projectPin(stored);
+      } catch {
+        return undefined;
+      }
     },
     async markSealed(scope) {
       if (typeof scope !== 'string' || scope.length === 0) throw new SealError('bad_input');

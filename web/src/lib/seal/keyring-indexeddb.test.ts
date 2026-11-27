@@ -24,6 +24,19 @@ const ad = utf8('chorus-seal/1 keyring indexeddb test');
 const secretA = new Uint8Array(32).fill(0x11);
 const secretB = new Uint8Array(32).fill(0x22);
 
+/** A verified public root statement as `projectPin` takes it (`Pin`), with no secret beside it. */
+const PIN = {
+  account: 'a2',
+  epoch: 1,
+  kid: 'KIDKIDKIDKIDKIDKIDKID',
+  p: 'P',
+  exchange_spki: 'EXCHANGE',
+  sign_spki: 'SIGN',
+  reason: 'setup',
+  at: '2026-11-28T01:00:00.000000Z',
+};
+const pinOf = (account = PIN.account) => ({ ...PIN, account });
+
 /** This context's connection dropped and the database deleted, so each case starts from nothing. */
 async function freshDb(): Promise<void> {
   await closeKeysDb();
@@ -116,27 +129,46 @@ describe('the IndexedDB keyring', () => {
     expect(Object.isFrozen(right.wrap)).toBe(true);
   });
 
-  it('stores the pin as it was given before the database await (F2 sweep)', async () => {
+  it('stores only the pin’s public statement, with extra secret fields dropped before the await (B6)', async () => {
     const keyring = await openKeyring();
-    const pin = { nested: new Uint8Array([1, 2, 3]) };
+    const pin = { ...pinOf('account'), kmac: 'a-mac-secret', nested: new Uint8Array([1, 2, 3]) };
     const pending = keyring.putPin('account', pin);
-    pin.nested.fill(0);
+    pin.reason = 'changed';
     await pending;
-    expect(await keyring.getPin('account')).toEqual({ nested: new Uint8Array([1, 2, 3]) });
+    // the statement as it was before the await, and nothing a verifier held beside it
+    expect(await keyring.getPin('account')).toEqual(pinOf('account'));
+    const raw = await openDB(KEYRING_DB, KEYRING_VERSION);
+    try {
+      const stored = await raw.get('pins', 'account');
+      expect(stored).toEqual(pinOf('account'));
+      expect(Object.hasOwn(stored as object, 'kmac')).toBe(false);
+      expect(Object.hasOwn(stored as object, 'nested')).toBe(false);
+    } finally {
+      raw.close();
+    }
   });
 
-  it('refuses non-cloneable pin values on indexedDbBackend().putPin with bad_input (laneB F9, Neon 6)', async () => {
+  it('refuses a pin that is not the verified public statement, and a corrupt stored one reads as absent (B6)', async () => {
     const backend = indexedDbBackend();
-    for (const bad of [() => {}, new Proxy({}, {})]) {
+    for (const bad of [() => {}, new Proxy({}, {}), {}, { ...pinOf(), epoch: 0 }]) {
       let caught: unknown;
       try {
-        await backend.putPin('account', bad);
+        await backend.putPin('account', bad as never);
       } catch (e) {
         caught = e;
       }
       expect(caught).toBeInstanceOf(SealError);
       expect((caught as SealError).code).toBe('bad_input');
     }
+    // a row another writer left behind is a miss, not a crash
+    await openKeysDb();
+    const raw = await openDB(KEYRING_DB, KEYRING_VERSION);
+    try {
+      await raw.put('pins', { only: 'a secret' }, 'account');
+    } finally {
+      raw.close();
+    }
+    expect(await (await openKeyring()).getPin('account')).toBeUndefined();
   });
 
   it('skips a record another writer left behind', async () => {
@@ -302,8 +334,8 @@ describe('the IndexedDB keyring', () => {
     }
     expect(await keyring.getDevice()).toBeUndefined();
 
-    await keyring.putPin('a2', { account: 'a2', kid: 'abc' });
-    expect(await keyring.getPin('a2')).toEqual({ account: 'a2', kid: 'abc' });
+    await keyring.putPin('a2', pinOf('a2'));
+    expect(await keyring.getPin('a2')).toEqual(pinOf('a2'));
 
     await keyring.markSealed('space:s1');
     expect(await keyring.isSealed('space:s1')).toBe(true);

@@ -11,7 +11,7 @@ import { runInNewContext } from 'node:vm';
 import { openDB } from 'idb';
 import { generateExchangeKey, generateSigningKey, importSecret, open, seal } from './index';
 import { SealError } from './errors';
-import type { DeviceRecords, StoredKey, KeyringBackend } from './keyring';
+import type { DeviceRecords, StoredKey, KeyringBackend, Pin } from './keyring';
 import { deviceRecords, indexedDbBackend, openKeyring, readKeys } from './keyring';
 import { closeKeysDb, storedKey } from './keyring-read';
 import { adoptHandle, keyOf } from './handles';
@@ -22,6 +22,19 @@ const utf8 = (s: string) => new TextEncoder().encode(s);
 const nonce = new Uint8Array(12).fill(0xa1);
 const ad = utf8('chorus-seal/1 keyring test');
 
+/** A verified public root statement as `projectPin` takes it (`Pin`), with no secret beside it. */
+const PIN: Pin = {
+  account: 'a2',
+  epoch: 1,
+  kid: 'KIDKIDKIDKIDKIDKIDKID',
+  p: 'P',
+  exchange_spki: 'EXCHANGE',
+  sign_spki: 'SIGN',
+  reason: 'setup',
+  at: '2026-11-28T01:00:00.000000Z',
+};
+const pinOf = (account = PIN.account): Pin => ({ ...PIN, account });
+
 /**
  * A `Map` per store: the same shape as `KeyringBackend` (stored records, not handles), with a
  * `structuredClone` on the way in, and a way to put a corrupt record there directly (which is what
@@ -29,7 +42,7 @@ const ad = utf8('chorus-seal/1 keyring test');
  */
 function memoryBackend(): KeyringBackend & { rawKey(record: unknown): void; rawDevice(record: unknown): void } {
   const keys = new Map<string, StoredKey>();
-  const pins = new Map<string, unknown>();
+  const pins = new Map<string, Pin>();
   const sealed = new Set<string>();
   let device: DeviceRecords | undefined;
   return {
@@ -99,7 +112,7 @@ it('sends the original records and ids to the database after its connection open
     const record = storedShape(key.kid, key) as StoredKey & { key: { kid: string }; role: string };
     const device = { exchange: await generateExchangeKey(), signing: await generateSigningKey() };
     const point = device.exchange.publicPoint.slice();
-    const pin = { chain: ['first'] };
+    const pin = { ...PIN, account: 'acc', reason: 'first', kmac: 'a-mac-secret' };
     const kids = [key.kid];
     const pending = [
       backend.putKey(record),
@@ -110,7 +123,7 @@ it('sends the original records and ids to the database after its connection open
     record.key.kid = 'changed';
     record.role = 'other';
     device.exchange.publicPoint.fill(0);
-    pin.chain[0] = 'changed';
+    pin.reason = 'changed';
     kids[0] = 'other';
     connect(db);
     await Promise.all(pending);
@@ -119,7 +132,8 @@ it('sends the original records and ids to the database after its connection open
     const stored = Object.fromEntries(put.mock.calls.map(([store], i) => [store, values[i]]));
     expect(stored.keys).toMatchObject({ role: 'root', key: { kid: key.kid } });
     expect(stored.device).toMatchObject({ exchange: { publicPoint: point } });
-    expect(stored.pins).toEqual({ chain: ['first'] });
+    // the public statement as it was before the await, and no `kmac` beside it
+    expect(stored.pins).toEqual({ ...PIN, account: 'acc', reason: 'first' });
     expect(get).toHaveBeenCalledExactlyOnceWith(key.kid);
   } finally {
     await closeKeysDb();
@@ -206,10 +220,10 @@ describe('the keyring store', () => {
     await expect(crypto.subtle.exportKey('pkcs8', stored!.exchange.privateKey)).rejects.toThrow();
     await expect(crypto.subtle.exportKey('pkcs8', stored!.signing.privateKey)).rejects.toThrow();
 
-    // a pin is the caller's own record (§4.7): stored and returned as given
-    const pin = { account: 'a2', kid: 'abc', spki: 'AAAA', at: 7 };
+    // a pin stores only the verified public statement (§4.7): a kmac beside it is never read back
+    const pin = { ...pinOf('a2'), kmac: 'a-mac-secret' };
     await keyring.putPin('a2', pin);
-    expect(await keyring.getPin('a2')).toEqual(pin);
+    expect(await keyring.getPin('a2')).toEqual(pinOf('a2'));
     expect(await keyring.getPin('a3')).toBeUndefined();
 
     expect(await keyring.isSealed('space:s1')).toBe(false);
@@ -223,7 +237,7 @@ describe('the keyring store', () => {
     const keyring = await openKeyring(memoryBackend());
     const a = await importSecret(secretA);
     await keyring.putKey({ kid: a.kid, key: a, role: 'root' });
-    await keyring.putPin('a2', { account: 'a2' });
+    await keyring.putPin('a2', pinOf('a2'));
     await keyring.markSealed('space:s1');
     await keyring.putDevice({ exchange: await generateExchangeKey(), signing: await generateSigningKey() });
 
@@ -244,7 +258,11 @@ describe('the keyring store', () => {
     expect(await codeOf(() => keyring.putKey({ kid: a.kid.slice(0, 21), key: a, role: 'root' }))).toBe('bad_input');
     expect(await codeOf(() => keyring.putKey({ kid: a.kid, key: a, role: '' }))).toBe('bad_input');
     expect(await codeOf(() => keyring.markSealed(''))).toBe('bad_input');
-    expect(await codeOf(() => keyring.putPin('', {}))).toBe('bad_input');
+    expect(await codeOf(() => keyring.putPin('', pinOf()))).toBe('bad_input');
+    // a record that is not the verified statement is refused, not stored
+    expect(await codeOf(() => keyring.putPin('a2', {} as never))).toBe('bad_input');
+    expect(await codeOf(() => keyring.putPin('a2', { ...pinOf(), epoch: 0 }))).toBe('bad_input');
+    expect(await codeOf(() => keyring.putPin('a3', pinOf('a2')))).toBe('bad_input');
   });
 });
 
