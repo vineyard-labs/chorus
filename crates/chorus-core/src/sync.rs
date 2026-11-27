@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest as _, Sha256};
 
 use crate::op::{self, Op, OpError, Scope};
@@ -1288,8 +1288,8 @@ pub struct MemStore {
     /// Creation order of local ops not yet confirmed (compacted by [`MemStore::compact`]).
     pub local_order: Vec<String>,
     pub rejected: BTreeMap<String, AckError>,
-    /// Ops being restored to a restored server (demoted from confirmed).
-    pub restoring: Vec<String>,
+    /// Ops being restored to a restored server (demoted from confirmed), in the order they go.
+    pub restoring: RestoreQueue,
     /// Op ids changed since the last [`MemStore::take_dirty`].
     #[serde(skip)]
     pub dirty: BTreeSet<String>,
@@ -1335,6 +1335,107 @@ fn de_dismissed_parents<'de, D: serde::Deserializer<'de>>(
         .collect())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Restoring-list entries compared by membership questions on this thread (tests: the cost of
+    /// "is this op being restored", Astra r6 #4). An index lookup counts the depth of a binary
+    /// search over the entries, `log2(n) + 1`; the list walk it replaced counted every entry.
+    pub(crate) static RESTORE_COMPARES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The copies a restore put back into the outbox (SYNC §7.3), in the order they go, with an index:
+/// "is this op being restored" — asked for every new op on every pump, and on every ack, sweep and
+/// trim — is a lookup, not a walk of a list that can hold a whole restored history (Astra r6 #4:
+/// 10 000 fresh writes behind a 40 000-op restore was 400 million comparisons a pump). Saved as
+/// the plain list of ids it always was. Removing an id is a lookup too: the list keeps its slot
+/// until dead slots outnumber live ones, and every reader skips them.
+#[derive(Clone, Debug, Default)]
+pub struct RestoreQueue {
+    order: Vec<String>,
+    live: BTreeSet<String>,
+}
+
+impl RestoreQueue {
+    /// Whether `id` is in the queue.
+    pub fn contains(&self, id: &str) -> bool {
+        #[cfg(test)]
+        RESTORE_COMPARES.with(|c| c.set(c.get() + u64::from(usize::BITS - self.live.len().leading_zeros())));
+        self.live.contains(id)
+    }
+    /// The ids in the order they go.
+    pub fn iter(&self) -> impl Iterator<Item = &String> {
+        let compact = self.order.len() == self.live.len();
+        self.order.iter().filter(move |id| compact || self.live.contains(*id))
+    }
+    pub fn len(&self) -> usize {
+        self.live.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.live.is_empty()
+    }
+    /// The ids in order, as a list.
+    pub fn to_vec(&self) -> Vec<String> {
+        self.iter().cloned().collect()
+    }
+    /// Add `id` at the end (once).
+    pub fn push(&mut self, id: String) {
+        if self.live.contains(&id) {
+            return;
+        }
+        // a dead slot of the same id would read twice once the id is live again
+        self.compact();
+        self.live.insert(id.clone());
+        self.order.push(id);
+    }
+    /// Take `id` out; whether it was there.
+    pub fn remove(&mut self, id: &str) -> bool {
+        let was = self.live.remove(id);
+        if was && self.order.len() > 2 * self.live.len() + 64 {
+            self.compact();
+        }
+        was
+    }
+    /// Keep only the ids `keep` accepts.
+    pub fn retain(&mut self, mut keep: impl FnMut(&String) -> bool) {
+        self.live.retain(|id| keep(id));
+        self.compact();
+    }
+    fn compact(&mut self) {
+        if self.order.len() != self.live.len() {
+            let live = &self.live;
+            self.order.retain(|id| live.contains(id));
+        }
+    }
+}
+
+impl From<Vec<String>> for RestoreQueue {
+    fn from(ids: Vec<String>) -> Self {
+        let mut q = RestoreQueue::default();
+        for id in ids {
+            q.push(id);
+        }
+        q
+    }
+}
+
+impl PartialEq for RestoreQueue {
+    fn eq(&self, other: &Self) -> bool {
+        self.iter().eq(other.iter())
+    }
+}
+
+impl Serialize for RestoreQueue {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(self.iter())
+    }
+}
+
+impl<'de> Deserialize<'de> for RestoreQueue {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Vec::<String>::deserialize(d).map(RestoreQueue::from)
+    }
+}
+
 impl MemStore {
     pub fn add_local(&mut self, op: Op) {
         self.touched.insert(op.id.clone());
@@ -1376,12 +1477,18 @@ impl MemStore {
         self.ops.values().filter(|o| !self.rejected.contains_key(&o.id))
     }
 
+    /// Whether `id` is on the restoring list: every "is this op being restored" question of the
+    /// store goes through here, an index lookup ([`RestoreQueue::contains`]).
+    pub(crate) fn is_restoring(&self, id: &str) -> bool {
+        self.restoring.contains(id)
+    }
+
     fn pending_ops(&self, restore: bool) -> impl Iterator<Item = &Op> {
-        let order = if restore { &self.restoring } else { &self.local_order };
-        order
-            .iter()
+        let restoring = restore.then(|| self.restoring.iter()).into_iter().flatten();
+        let new = (!restore).then(|| self.local_order.iter().filter(|id| !self.is_restoring(id))).into_iter().flatten();
+        restoring
+            .chain(new)
             .filter(|id| !self.rejected.contains_key(*id))
-            .filter(move |id| restore || !self.restoring.contains(id))
             .filter_map(|id| self.ops.get(id))
             .filter(|o| o.seq.is_none())
     }
@@ -1410,8 +1517,7 @@ impl ClientStore for MemStore {
         self.meta_dirty = true;
     }
     fn put_remote(&mut self, op: Op) {
-        if self.rejected.remove(&op.id).is_some() || self.restoring.contains(&op.id) {
-            self.restoring.retain(|id| *id != op.id);
+        if self.rejected.remove(&op.id).is_some() | self.restoring.remove(&op.id) {
             self.meta_dirty = true;
         }
         self.dirty.insert(op.id.clone());
@@ -1424,8 +1530,7 @@ impl ClientStore for MemStore {
             self.dirty.insert(id.into());
             self.touched.insert(id.into());
         }
-        if self.restoring.iter().any(|x| x == id) {
-            self.restoring.retain(|x| x != id);
+        if self.restoring.remove(id) {
             self.meta_dirty = true;
         }
     }
@@ -1486,7 +1591,7 @@ impl ClientStore for MemStore {
         let gone: Vec<String> = self
             .ops
             .values()
-            .filter(|o| o.seq.is_some() && outside_window(o, Some(window)) && !self.restoring.contains(&o.id))
+            .filter(|o| o.seq.is_some() && outside_window(o, Some(window)) && !self.is_restoring(&o.id))
             .map(|o| o.id.clone())
             .collect();
         for id in gone {
@@ -1501,7 +1606,7 @@ impl ClientStore for MemStore {
             let out = self
                 .ops
                 .get(id)
-                .is_some_and(|o| o.seq.is_some() && outside_window(o, Some(window)) && !self.restoring.contains(id));
+                .is_some_and(|o| o.seq.is_some() && outside_window(o, Some(window)) && !self.is_restoring(id));
             if out {
                 self.ops.remove(id);
                 self.dirty.remove(id);
@@ -1512,7 +1617,7 @@ impl ClientStore for MemStore {
     }
     fn forget(&mut self, scope: &str) {
         self.evict(scope, &BTreeSet::new());
-        let restoring: Vec<String> =
+        let restoring: BTreeSet<String> =
             self.restoring.iter().filter(|id| self.ops.get(*id).is_some_and(|o| o.scope == scope)).cloned().collect();
         if restoring.is_empty() {
             return;
@@ -1530,7 +1635,7 @@ impl ClientStore for MemStore {
         let gone: Vec<String> = self
             .ops
             .values()
-            .filter(|o| o.scope == scope && o.seq.is_some() && !keep.contains(&o.id) && !self.restoring.contains(&o.id))
+            .filter(|o| o.scope == scope && o.seq.is_some() && !keep.contains(&o.id) && !self.is_restoring(&o.id))
             .map(|o| o.id.clone())
             .collect();
         for id in gone {
@@ -2750,6 +2855,76 @@ mod tests {
         assert_eq!(store.digest(scope), Digest::default());
     }
 
+    /// Astra r6 finding 4: a mixed outbox — 10 000 fresh writes behind a 40 000-op restore. Every
+    /// pump reads the new outbox (`pending_creates`), and each id there asks "is this a restore
+    /// copy?"; answered by walking the restoring list that is 400 million id comparisons before the
+    /// first batch, and again on every ack of the drain. `RESTORE_COMPARES` counts the ids those
+    /// questions compare: a pump must stay within a few dozen per op (an index lookup), not one per
+    /// restoring copy.
+    #[test]
+    fn a_mixed_outbox_costs_no_quadratic_restore_lookups() {
+        let scope = "space:s";
+        let (restoring, fresh) = (40_000i64, 10_000i64);
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        for n in 1..=restoring {
+            let mut m = local(
+                n,
+                scope,
+                "message.send",
+                &format!("m{n}"),
+                serde_json::json!({"channel_id": "c1", "text": "hi"}),
+            );
+            m.seq = Some(n);
+            store.put_remote(m);
+        }
+        store.demote_for_restore(scope);
+        for n in 0..fresh {
+            store.add_local(local(
+                100_000 + n,
+                scope,
+                "message.send",
+                &format!("f{n}"),
+                serde_json::json!({"channel_id": "c1", "text": "new"}),
+            ));
+        }
+        let bound = (restoring + fresh) as u64 * 32;
+        RESTORE_COMPARES.with(|c| c.set(0));
+        let first = batches(&engine.pump(&store));
+        let cost = RESTORE_COMPARES.with(|c| c.replace(0));
+        println!("first pump: {cost} restoring-id comparisons for {fresh} fresh + {restoring} restoring");
+        assert_eq!(first.len(), MAX_IN_FLIGHT, "the restore fills the pipeline");
+        assert!(cost <= bound, "the first pump compared {cost} restoring ids, over {bound}");
+        let (batch, ids) = first[0].clone();
+        engine.on_frame(&mut store, accepted(&batch, &ids, 1));
+        let cost = RESTORE_COMPARES.with(|c| c.replace(0));
+        println!("an ack of {} copies and its pump: {cost} restoring-id comparisons", ids.len());
+        assert!(cost <= bound, "an ack and its pump compared {cost} restoring ids, over {bound}");
+    }
+
+    /// The restoring list is saved as the plain list it always was, keeps its order through
+    /// removals, and an id taken out and put back is listed once, at the end.
+    #[test]
+    fn a_restore_queue_saves_as_a_list_and_keeps_its_order() {
+        let ids: Vec<String> = (0..200).map(|n| format!("o{n:03}")).collect();
+        let mut q = RestoreQueue::from(ids.clone());
+        for id in ids.iter().step_by(2) {
+            assert!(q.remove(id));
+        }
+        assert!(!q.remove("o000"), "already gone");
+        let odd: Vec<String> = ids.iter().skip(1).step_by(2).cloned().collect();
+        assert_eq!(q.to_vec(), odd);
+        q.push("o000".into());
+        q.push("o001".into());
+        let mut expect = odd.clone();
+        expect.push("o000".into());
+        assert_eq!(q.to_vec(), expect, "re-added once, at the end; a present id is not added twice");
+        let json = serde_json::to_string(&q).unwrap();
+        assert_eq!(json, serde_json::to_string(&expect).unwrap(), "saved as a list of ids");
+        assert_eq!(serde_json::from_str::<RestoreQueue>(&json).unwrap(), q);
+        assert!(q.contains("o001") && !q.contains("o002"));
+    }
+
     /// The defaults split the outbox the way the engine reads it: `pending_creates` is the new
     /// outbox (read every pump), `restoring_creates` the restore copies (indexed once per
     /// connection). A store that keeps the defaults reports the pair a restore copy creates in the
@@ -3021,7 +3196,7 @@ mod tests {
             .collect();
         assert_eq!(pushed.iter().map(|(_, ops)| ops.len()).sum::<usize>(), 4, "all go back, and the unsent one");
         engine.on_frame(&mut store, Frame::Scope { add: vec![], remove: vec!["space:s".into()] });
-        assert_eq!(store.restoring, vec![confirmed(3, "").id], "space:s's copies are gone");
+        assert_eq!(store.restoring.to_vec(), vec![confirmed(3, "").id], "space:s's copies are gone");
         assert!(store.ops.contains_key(&own.id), "its own unsent op stays, to be refused with a reason");
         // the server had them and acks them all
         for (batch, ops) in pushed {

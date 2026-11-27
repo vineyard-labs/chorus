@@ -4073,7 +4073,7 @@ async fn a_hidden_confirmed_op_is_evicted_by_the_digest_repair() {
     laptop.disconnect();
     laptop.store.demote_for_restore(&scope);
     assert!(laptop.store.pending(&Default::default(), usize::MAX, true).len() > 1, "the scope is queued for restore");
-    let copies: Vec<String> = laptop.store.restoring.clone();
+    let copies: Vec<String> = laptop.store.restoring.to_vec();
     tokio::time::sleep(Duration::from_millis(5)).await;
     phone
         .create(

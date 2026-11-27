@@ -503,7 +503,11 @@ copies are added (`ClientStore::restore_version`), so a 40 000-op restore is cla
 on every pump of its drain (`a_large_restore_is_classified_once_not_once_per_pump`). An entry of
 that index holds nothing once its op has left: every check asks `ClientStore::unaccepted` first, so
 an acked, refused, pulled, forgotten or cancelled copy never needs an event to release what waits on
-it. The classifier is
+it. Whether an op is a restore copy — asked for every new op on every pump, and on every ack,
+sweep and trim — is an index lookup (`MemStore::restoring` is a `RestoreQueue`: the ordered list it
+always was, saved as that list, plus an index), so 10 000 fresh writes behind a 40 000-op restore
+cost 10 000 lookups (160 000 comparisons) a pump, not 400 million comparisons
+(`a_mixed_outbox_costs_no_quadratic_restore_lookups`). The classifier is
 `chorus_core::sync::created_dep`, the one
 answer to "which `(table, entity)` does this op create" (D-443), so the send rule and
 `parent_state` cannot disagree about an upsert-only parent. Both sides of the comparison are

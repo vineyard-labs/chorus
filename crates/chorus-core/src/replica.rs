@@ -133,7 +133,7 @@ impl Replica {
     /// metadata last didn't know another tab's new ops (SYNC §6.1): without this a message
     /// written there and never sent was lost (R29).
     fn relist_unsent(&mut self) {
-        let listed = crate::sort::set(self.store.local_order.iter().chain(&self.store.restoring));
+        let listed = crate::sort::set(self.store.local_order.iter().chain(self.store.restoring.iter()));
         let mut unsent: Vec<(crate::hlc::Hlc, String)> = self
             .store
             .ops
