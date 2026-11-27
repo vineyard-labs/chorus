@@ -243,23 +243,12 @@ fn message_channel(conn: &Connection, message: &str) -> rusqlite::Result<Option<
     conn.prepare_cached(&sql)?.query_row([message], |r| Ok((r.get::<_, String>(0)?, r.get(1)?))).optional()
 }
 
-/// The author of an erased message, or `None` if `id` is not an erased message at all: the erasure
-/// answer is `visibility::message_erased` alone (D-443), and the author comes from the same D-463
-/// structural tombstone `message_channel` reads, so there is no second, op-log-based rule here.
-/// Only `ACCESS.md` §2.3 needs it: the account that authored an erased target is told it was
-/// erased, every other caller gets the never-seen answer, so a refusal never names an author.
-fn erased_message_author(conn: &Connection, id: &str) -> rusqlite::Result<Option<Option<String>>> {
-    if !crate::visibility::message_erased(conn, id)? {
-        return Ok(None);
-    }
-    Ok(message_channel(conn, id)?.map(|(_, sender)| sender))
-}
-
-/// The refusal text for a write naming an erased target (`ACCESS.md` §2.3): only the account that
-/// authored it is told it was erased; every other caller gets the never-seen answer, so the text
-/// never becomes an author or existence oracle (D-443, D-446).
-fn erased_target_text(o: &Op, sender: Option<&str>, author: &str) -> &'static str {
-    if sender != Some(author) {
+/// The refusal text for a write naming an erased target (`ACCESS.md` §2.3), given
+/// `visibility::erased_target_told` (`told`: the caller's account wrote it): only that account is
+/// told it was erased; every other caller gets the never-seen answer, so the text never becomes an
+/// author or existence oracle (D-443, D-446).
+fn erased_target_text(o: &Op, told: bool) -> &'static str {
+    if !told {
         return "no such message";
     }
     if matches!(o.kind.as_str(), "poll.vote" | "poll.nudge" | "message.poll_close") {
@@ -374,9 +363,9 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
         || matches!(o.kind.as_str(), "handover.ack" | "checklist.set"))
         && let Some(id) = message_target(o)
         && !id.is_empty()
-        && let Some(sender) = erased_message_author(conn, id)?
+        && let Some(told) = crate::visibility::erased_target_told(conn, author, id)?
     {
-        return Ok(Some(WriteDenial::forbidden(erased_target_text(o, sender.as_deref(), author))));
+        return Ok(Some(WriteDenial::forbidden(erased_target_text(o, told))));
     }
     // A distinct-op-id `message.send` / `message.forward` targeting an already-projected message
     // is always refused (D3 r8 / Opus 4 & Hydrogen 1), checked AFTER channel `view` (Opus 5):
@@ -451,8 +440,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     if matches!(o.kind.as_str(), "message.send" | "message.forward") {
         for key in ["reply_to_id", "reply_to", "forward_of_id"] {
             if let Some(mid) = str_of(&o.payload, key)
-                && let Some(Some(orig)) = erased_message_author(conn, mid)?
-                && orig == author
+                && crate::visibility::erased_target_told(conn, author, mid)? == Some(true)
             {
                 return Ok(Some(WriteDenial::forbidden("that message was erased")));
             }
@@ -488,12 +476,8 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
             Some(false) => {}
             Some(true) => return Ok(Some(WriteDenial::forbidden(missing_text(is_space_member()?)))),
             None => {
-                if let Some(orig) = erased_message_author(conn, parent)? {
-                    let text = if orig.as_deref() == Some(author) {
-                        "that message was erased"
-                    } else {
-                        missing_text(is_space_member()?)
-                    };
+                if let Some(told) = crate::visibility::erased_target_told(conn, author, parent)? {
+                    let text = if told { "that message was erased" } else { missing_text(is_space_member()?) };
                     return Ok(Some(WriteDenial::forbidden(text)));
                 }
                 if !is_space_member()? {

@@ -89,8 +89,9 @@ fn closed(parent: &Parent, now: i64) -> bool {
 /// `"that poll isn't here yet"` otherwise: a target that has not arrived yet, and, the same answer,
 /// any row the caller cannot read (`ACCESS.md` §2.3; review r2 finding 4). `poll.*` is
 /// `account:`-scoped, so a stranger can send it: a permanent refusal for a row it cannot read
-/// would tell it the id is a message or post somewhere. The erasure answer is
-/// `visibility::poll_target_erased_for` alone, so the text is not an existence or author oracle.
+/// would tell it the id is a message or post somewhere. Who is told a poll was erased is
+/// `visibility::erased_target_told` alone (its author only, as for every other write; review r2
+/// finding 5), so the text is not an existence or author oracle.
 fn missing_parent_reason(conn: &Connection, author: &str, id: &str) -> anyhow::Result<(&'static str, bool)> {
     let row: Option<bool> = conn
         .prepare_cached("SELECT 1 FROM message WHERE id = ?1 UNION ALL SELECT 0 FROM post WHERE id = ?1 LIMIT 1")?
@@ -102,7 +103,7 @@ fn missing_parent_reason(conn: &Connection, author: &str, id: &str) -> anyhow::R
         }
         return Ok(("that poll isn't here yet", true));
     }
-    if crate::visibility::poll_target_erased_for(conn, author, id)? {
+    if crate::visibility::erased_target_told(conn, author, id)? == Some(true) {
         return Ok(("that poll was erased", false));
     }
     Ok(("that poll isn't here yet", true))

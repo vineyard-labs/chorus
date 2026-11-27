@@ -2700,9 +2700,20 @@ fn poll_vote_cannot_probe_purged_aside_or_foreign_space_message() {
         "message.poll_close on a live non-poll message: {close:?}"
     );
 
-    // An authorized reader of an erased, accessible poll is still told it was erased...
+    // Review r2 finding 5 (`ACCESS.md` §2.3): only the account that wrote an erased poll is told it
+    // was erased. Another account, even one that could read the poll, gets the never-seen answer,
+    // which for the `account:`-scoped kinds is the unknown-poll hold...
+    let vote = reject(C, "poll.vote", &sc, m_poll, json!({"member_id": mem_c, "choices": ["a"]}));
+    assert_eq!((vote.0.as_str(), vote.1.as_str()), NOT_HERE, "a reader's vote on an erased poll: {vote:?}");
+    let nudge = reject(C, "poll.nudge", &sc, m_poll, json!({"member_ids": [mem_c], "by_member_id": mem_c}));
+    assert_eq!((nudge.0.as_str(), nudge.1.as_str()), NOT_HERE, "a reader's nudge on an erased poll: {nudge:?}");
+    // ...while its author is told, on every poll kind...
     assert_eq!(
-        reject(C, "poll.vote", &sc, m_poll, json!({"member_id": mem_c, "choices": ["a"]})),
+        reject(A, "poll.vote", &sa, m_poll, json!({"member_id": KAI, "choices": ["a"]})),
+        ("forbidden".into(), "that poll was erased".into()),
+    );
+    assert_eq!(
+        reject(A, "message.poll_close", &shared, m_poll, json!({"channel_id": GENERAL})),
         ("forbidden".into(), "that poll was erased".into()),
     );
     // ...and so is the author of an erased post.
