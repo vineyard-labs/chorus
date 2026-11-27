@@ -220,6 +220,20 @@ impl Replica {
             self.store.rejected = m.rejected;
             self.store.restoring = m.restoring;
             self.store.restore_version += 1;
+            // The saved restoring list is the truth (Astra r6 #2): the syncing tab demoted these
+            // ops for a restored server and saved them pending, but `absorb` kept this tab's older
+            // confirmed copies over those pending ones (a stale broadcast must not undo a
+            // confirmation). Left confirmed they are in neither queue and never restored, and
+            // with the new epoch saved no welcome reconciles again — so clear their old `seq` here.
+            // A copy the server already has is acked again with its stamp; nothing is sent twice.
+            for id in self.store.restoring.iter() {
+                if let Some(o) = self.store.ops.get_mut(id)
+                    && o.seq.is_some()
+                {
+                    o.seq = None;
+                    self.store.touched.insert(id.clone());
+                }
+            }
             self.store.dismissed_parents.extend(m.dismissed_parents);
             for id in mine {
                 if !self.store.local_order.contains(&id) {
@@ -1147,6 +1161,121 @@ mod tests {
         let on_server: Vec<&String> = server.log.iter().map(|o| &o.id).collect();
         assert_eq!(on_server.iter().filter(|id| **id == &o.id).count(), 1, "once");
         assert_eq!(on_server.iter().filter(|id| **id == &p.id).count(), 1, "the closed tab's op too");
+    }
+
+    /// Astra r6 finding 2: a tab taking over syncing in the middle of a reconcile. The leader saved
+    /// the new epoch, its demoted copy of message M and M's place on the restoring list, then closed
+    /// before M reached the server. The follower still held M confirmed (old epoch): `absorb` keeps
+    /// a confirmed copy over a pending one (a stale broadcast must not undo a confirmation), so after
+    /// `reload_meta` M was on the restoring list with an old `seq` - in neither queue - and with the
+    /// epoch already new, the next welcome does not reconcile again. M was never restored, and a
+    /// fresh reaction went out at once against a server without M. The saved outbox is the truth on
+    /// takeover: M goes first, flagged restore, and the reaction only after M's ack.
+    #[test]
+    fn takeover_replays_demoted_parent_before_fresh_reaction() {
+        let space = format!("space:{}", crate::id::new_id(1, [8; 10]));
+        let (channel, msg) = (crate::id::new_id(1, [2; 10]), crate::id::new_id(1, [3; 10]));
+        let scopes = vec![space.clone()];
+        let welcome = |epoch: &str, reconcile: bool| Frame::Welcome {
+            server_time: 5000,
+            epoch: epoch.into(),
+            account_id: "a".into(),
+            offset_ms: 0,
+            scopes: scopes.clone(),
+            max_seq: Default::default(),
+            reconcile,
+            core_min: String::new(),
+            read_only: None,
+        };
+        let clock = ClockReading { wall: 5000, mono: None, boot_id: None };
+        // both tabs hold M confirmed under the old epoch
+        let mut leader = Replica::new("dev", 1);
+        let (mut m, _) = leader
+            .create(
+                NewOp {
+                    kind: "message.send".into(),
+                    scope: space.clone(),
+                    entity_id: Some(msg.clone()),
+                    payload: json!({"channel_id": channel, "text": "hi", "authors": []}),
+                    member_id: None,
+                    user_time: None,
+                },
+                &now(1000),
+                [4; 10],
+            )
+            .unwrap();
+        m.seq = Some(7);
+        m.account_id = Some("a".into());
+        m.device_id = Some("dev".into());
+        m.received_at = Some(1000);
+        m.occurred_at = Some(1000);
+        let mut follower = Replica::new("dev", 1);
+        for r in [&mut leader, &mut follower] {
+            r.store.put_remote(m.clone());
+            r.store.compact();
+            r.store.set_epoch("e1");
+            r.store.set_scopes(&scopes);
+        }
+        leader.take_changes();
+        follower.take_changes();
+
+        // the leader reconciles with a restored server: M demoted and pushed, never answered
+        leader.connect(clock.clone(), "tok");
+        let out = leader.on_frame(welcome("e2", true), 5000);
+        assert!(
+            out.iter().any(|f| matches!(f, Frame::Push { restore: true, ops, .. } if ops[0].id == m.id)),
+            "the leader pushed M's restore copy"
+        );
+        let saved = leader.take_changes();
+        let saved_meta = saved.meta.clone().expect("the new epoch and restoring list are saved");
+        assert_eq!(saved_meta.restoring.iter().collect::<Vec<_>>(), vec![&m.id]);
+
+        // the leader's tab closes; the follower reads what it saved and takes over
+        follower.absorb(saved.ops.clone(), saved.removed.clone());
+        follower.reload_meta(Some(saved_meta), Some(saved.hlc_last), 5001);
+        follower.connect(clock, "tok");
+        let out = follower.on_frame(welcome("e2", false), 5001);
+        let pushes: Vec<(bool, Vec<String>, String)> = out
+            .iter()
+            .filter_map(|f| match f {
+                Frame::Push { batch, ops, restore } => {
+                    Some((*restore, ops.iter().map(|o| o.id.clone()).collect(), batch.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            pushes.iter().map(|(r, ids, _)| (*r, ids.clone())).collect::<Vec<_>>(),
+            vec![(true, vec![m.id.clone()])],
+            "M goes first, flagged restore"
+        );
+        let batch = pushes[0].2.clone();
+
+        // a fresh reaction on M waits for M's ack
+        let (react, frames) = follower
+            .create(
+                NewOp {
+                    kind: "reaction.add".into(),
+                    scope: space.clone(),
+                    entity_id: Some(crate::id::new_id(1, [9; 10])),
+                    payload: json!({"target_type": "message", "target_id": msg, "emoji": "wave"}),
+                    member_id: None,
+                    user_time: None,
+                },
+                &now(5002),
+                [6; 10],
+            )
+            .unwrap();
+        assert!(frames.is_empty(), "the reaction waits while M is in flight: {frames:?}");
+        let out = follower.on_frame(ack(&batch, std::slice::from_ref(&m.id), 1), 5003);
+        let sent: Vec<String> = out
+            .iter()
+            .flat_map(|f| match f {
+                Frame::Push { ops, restore: false, .. } => ops.iter().map(|o| o.id.clone()).collect(),
+                _ => Vec::new(),
+            })
+            .collect();
+        assert_eq!(sent, vec![react.id.clone()], "then the reaction");
     }
 
     #[test]

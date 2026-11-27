@@ -543,6 +543,14 @@ an op this device makes is always newer than everything it already holds — two
 millisecond included. The outbox's own HLC sort (`relist_unsent`) is display order; nothing about
 safety relies on it.
 
+A tab taking over syncing (`reload_meta`) treats the saved outbox as the truth over the copies in
+its memory: every op on the saved restoring list is a pending restore copy, even where this tab
+still held it confirmed from the old epoch (`absorb` keeps a confirmed copy over a pending one, so
+a stale broadcast cannot undo a confirmation). Otherwise a takeover in the middle of a reconcile
+leaves those ops in neither queue — and with the new epoch saved, no welcome reconciles again — so
+they were never restored and a new op naming one went out against a server without it
+(`takeover_replays_demoted_parent_before_fresh_reaction`).
+
 **Suspended accounts (D-167).** While an account is suspended the server refuses every op it pushes
 with `{"code":"suspended","retry":true,"retry_after_ms":30000}`: the held-op path above keeps the op
 on the device (never `reject`, so nothing is lost) and sends it again half a minute later, without a
