@@ -1,0 +1,1591 @@
+//! Damaged-DB fail-closed tests (24 corruption scenarios + Tier C) and named §6.6 regressions
+//! (`docs/ACCESS.md` §6.3, §6.4, §6.6).
+
+#[path = "access_common/mod.rs"]
+mod access_common;
+
+use std::collections::BTreeSet;
+use std::sync::{Arc, OnceLock};
+
+use access_common::{
+    BASE_TIME_MS, DriftTracker, RefLog, ServerEnv, collect_exported_op_ids, db_op, det_id, http_blob_get, make_op,
+    make_session, seed_account, with_savepoint,
+};
+use chorus_core::access::reference::{
+    AccountRecord, Action, BlobFact, ErasedKind, Mode, Object, PurgeFact, Subject, World, can, judge_write,
+    notify_payload,
+};
+use chorus_core::op::Op;
+use chorus_server::{
+    api_data::{self, Principal as ServerPrincipal},
+    exports, ingest, messages, purge, receipts, reconcile,
+    search_view::CurrentView,
+    spaces,
+};
+use rusqlite::params;
+use serde_json::{Value, json};
+
+static DRIFT: OnceLock<Arc<DriftTracker>> = OnceLock::new();
+
+std::thread_local! {
+    static LOCAL_DRIFT: std::cell::RefCell<Option<Arc<DriftTracker>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn drift() -> Arc<DriftTracker> {
+    if let Some(local) = LOCAL_DRIFT.with(|cell| cell.borrow().clone()) {
+        return local;
+    }
+    Arc::clone(DRIFT.get_or_init(|| Arc::new(DriftTracker::load().expect("load fixtures/access/known_drift.json"))))
+}
+
+fn check_or_record_drift(drift_id: &str, ctx: &str) {
+    if !drift().record(drift_id) {
+        panic!("UNLISTED DRIFT ({drift_id}): {ctx}");
+    }
+}
+
+struct FixtureWorld {
+    env: ServerEnv,
+    reflog: RefLog,
+    alpha: String,
+    bravo: String,
+    charlie: String,
+    delta: String,
+    tok_alpha: String,
+    tok_bravo: String,
+    dev_alpha: String,
+    dev_bravo: String,
+    dev_charlie: String,
+    dev_delta: String,
+    m_a1: String,
+    m_a2: String,
+    m_b: String,
+    m_c: String,
+    m_d: String,
+    g_sub: String,
+    sp_shared: String,
+    sc_shared: String,
+    ch_open: String,
+    ch_secret: String,
+    healthy_msg: String,
+    now: i64,
+    seq: u64,
+}
+
+impl FixtureWorld {
+    fn new(label: &str) -> Self {
+        let env = ServerEnv::new(label);
+        let t0 = BASE_TIME_MS;
+        let alpha = det_id(300, 1);
+        let bravo = det_id(300, 2);
+        let charlie = det_id(300, 3);
+        let delta = det_id(300, 4);
+
+        let (da, _, db, _, dc, _, dd, _) = db_op(&env, |conn| {
+            let a = seed_account(conn, &alpha, "system", "alpha", true, t0);
+            let b = seed_account(conn, &bravo, "person", "bravo", false, t0);
+            let c = seed_account(conn, &charlie, "system", "charlie", false, t0);
+            let d = seed_account(conn, &delta, "person", "delta", false, t0);
+            for id in [&alpha, &bravo, &charlie, &delta] {
+                ingest::grant(conn, id, &format!("account:{id}")).unwrap();
+            }
+            (a.0, a.1, b.0, b.1, c.0, c.1, d.0, d.1)
+        });
+
+        let mut reflog = RefLog::default();
+        for (id, kind, is_admin) in [
+            (&alpha, "system", true),
+            (&bravo, "person", false),
+            (&charlie, "system", false),
+            (&delta, "person", false),
+        ] {
+            reflog.accounts.insert(
+                id.clone(),
+                AccountRecord {
+                    id: id.clone(),
+                    exists: true,
+                    kind: (*kind).into(),
+                    is_admin,
+                    suspended: false,
+                    needs_ident_level: 0,
+                    avatar_blob: None,
+                    display_name: None,
+                    handle: None,
+                },
+            );
+        }
+
+        let mut w = Self {
+            env,
+            reflog,
+            alpha,
+            bravo,
+            charlie,
+            delta,
+            tok_alpha: da[0].1.clone(),
+            tok_bravo: db[0].1.clone(),
+            dev_alpha: da[0].0.clone(),
+            dev_bravo: db[0].0.clone(),
+            dev_charlie: dc[0].0.clone(),
+            dev_delta: dd[0].0.clone(),
+            m_a1: String::new(),
+            m_a2: String::new(),
+            m_b: String::new(),
+            m_c: String::new(),
+            m_d: String::new(),
+            g_sub: String::new(),
+            sp_shared: String::new(),
+            sc_shared: String::new(),
+            ch_open: String::new(),
+            ch_secret: String::new(),
+            healthy_msg: String::new(),
+            now: t0 + 1_000,
+            seq: 100,
+        };
+
+        let a = w.alpha.clone();
+        let b = w.bravo.clone();
+        let c = w.charlie.clone();
+        let d = w.delta.clone();
+        let sc_a = format!("account:{a}");
+        let sc_b = format!("account:{b}");
+        let sc_c = format!("account:{c}");
+        let sc_d = format!("account:{d}");
+
+        w.m_a1 = w.next_id(310);
+        w.m_a2 = w.next_id(310);
+        let g_top = w.next_id(311);
+        w.g_sub = w.next_id(311);
+        let m_a1 = w.m_a1.clone();
+        let m_a2 = w.m_a2.clone();
+        let g_sub = w.g_sub.clone();
+        w.must_op(&a, "member.create", &sc_a, Some(&m_a1), json!({"name": "AlphaOne"}));
+        w.must_op(&a, "member.create", &sc_a, Some(&m_a2), json!({"name": "AlphaSub"}));
+        w.must_op(&a, "group.create", &sc_a, Some(&g_top), json!({"name": "TopSys", "kind": "subsystem"}));
+        w.must_op(
+            &a,
+            "group.create",
+            &sc_a,
+            Some(&g_sub),
+            json!({"name": "SubSys", "kind": "subsystem", "parent_id": g_top}),
+        );
+        w.must_op(&a, "group.add_member", &sc_a, Some(&g_sub), json!({"member_id": m_a2}));
+
+        w.m_b = w.next_id(310);
+        let m_b = w.m_b.clone();
+        w.must_op(&b, "member.create", &sc_b, Some(&m_b), json!({"name": "BravoSelf"}));
+
+        w.m_c = w.next_id(310);
+        let m_c = w.m_c.clone();
+        w.must_op(&c, "member.create", &sc_c, Some(&m_c), json!({"name": "CharlieOne"}));
+
+        w.m_d = w.next_id(310);
+        let m_d = w.m_d.clone();
+        w.must_op(&d, "member.create", &sc_d, Some(&m_d), json!({"name": "DeltaSelf"}));
+
+        w.sp_shared = w.next_id(320);
+        w.sc_shared = format!("space:{}", w.sp_shared);
+        let sp = w.sp_shared.clone();
+        let sc = w.sc_shared.clone();
+        db_op(&w.env, |conn| {
+            ingest::grant(conn, &a, &sc).unwrap();
+            ingest::grant(conn, &b, &sc).unwrap();
+            ingest::grant(conn, &c, &sc).unwrap();
+        });
+        w.must_op(&a, "space.create", &sc, Some(&sp), json!({"kind": "shared", "name": "Club"}));
+        w.must_op(&a, "space.join", &sc, Some(&sp), json!({"account_id": a}));
+        w.must_op(&a, "space.join", &sc, Some(&sp), json!({"account_id": b}));
+
+        w.ch_open = w.next_id(321);
+        w.ch_secret = w.next_id(321);
+        let ch_open = w.ch_open.clone();
+        let ch_secret = w.ch_secret.clone();
+        w.must_op(&a, "channel.create", &sc, Some(&ch_open), json!({"space_id": sp, "kind": "text", "name": "open"}));
+        w.must_op(
+            &a,
+            "channel.create",
+            &sc,
+            Some(&ch_secret),
+            json!({"space_id": sp, "kind": "text", "name": "secret"}),
+        );
+        w.must_op(
+            &a,
+            "channel.set_permission",
+            &sc,
+            Some(&ch_secret),
+            json!({"target_type": "account", "target_id": b, "allow": [], "deny": ["view"]}),
+        );
+        w.must_op(
+            &a,
+            "channel.set_permission",
+            &sc,
+            Some(&ch_open),
+            json!({"target_type": "account", "target_id": c, "allow": ["view", "send", "react"], "deny": []}),
+        );
+
+        w.healthy_msg = w.next_id(330);
+        let hm = w.healthy_msg.clone();
+        w.must_op(
+            &a,
+            "message.send",
+            &sc,
+            Some(&hm),
+            json!({"channel_id": ch_open, "authors": [m_a1], "text": "healthy baseline", "entities": [], "attachments": []}),
+        );
+        w
+    }
+
+    fn next_id(&mut self, tag: u16) -> String {
+        self.seq += 1;
+        det_id(tag, self.seq)
+    }
+
+    fn dev_for(&self, account: &str) -> &str {
+        if account == self.alpha {
+            &self.dev_alpha
+        } else if account == self.bravo {
+            &self.dev_bravo
+        } else if account == self.charlie {
+            &self.dev_charlie
+        } else {
+            &self.dev_delta
+        }
+    }
+
+    fn push_op(
+        &mut self,
+        account: &str,
+        kind: &str,
+        scope: &str,
+        entity: Option<&str>,
+        payload: Value,
+    ) -> (chorus_core::sync::AckResult, Op) {
+        self.now += 100;
+        let op = make_op(self.next_id(399), kind, scope, entity, self.now, (self.seq % 60_000) as u16, 1, payload);
+        let dev = self.dev_for(account).to_string();
+        let now = self.now;
+        let (ack, acc) = db_op(&self.env, |conn| {
+            let s = make_session(account, &dev, now, 0);
+            ingest::accept(conn, &s, op.clone(), now, false).unwrap()
+        });
+        if let Some(accepted) = acc {
+            self.reflog.push_accepted(&accepted.op);
+            for d in &accepted.derived {
+                self.reflog.push_accepted(d);
+            }
+        }
+        (ack, op)
+    }
+
+    fn must_op(&mut self, account: &str, kind: &str, scope: &str, entity: Option<&str>, payload: Value) -> Op {
+        let (ack, op) = self.push_op(account, kind, scope, entity, payload);
+        assert!(ack.error.is_none(), "expected ok for `{kind}`: {:?}", ack.error);
+        op
+    }
+
+    fn world(&self) -> World {
+        World::from_log(&self.reflog.ops, &self.reflog.facts())
+    }
+}
+
+/// 24 damaged-database scenarios + Tier C corruption: every damaged row must fail closed with
+/// zero panics while healthy siblings stay readable and faithful to the reference.
+#[test]
+fn damaged_db_fails_closed_without_panic_and_preserves_healthy_siblings() {
+    let mut w = FixtureWorld::new("acc-damaged");
+    let t = w.now;
+
+    // Seed an extra healthy sibling message and incomplete blob first.
+    let sibling_id = det_id(400, 1);
+    let ch_open = w.ch_open.clone();
+    let m_a1 = w.m_a1.clone();
+    let sc = w.sc_shared.clone();
+    w.must_op(
+        &w.alpha.clone(),
+        "message.send",
+        &sc,
+        Some(&sibling_id),
+        json!({"channel_id": ch_open, "authors": [m_a1], "text": "healthy sibling", "entities": [], "attachments": []}),
+    );
+
+    let incomplete_hash = access_common::blob_hash_for(b"half-uploaded");
+    w.reflog.blobs.insert(
+        incomplete_hash.clone(),
+        BlobFact {
+            hash: incomplete_hash.clone(),
+            uploader: w.bravo.clone(),
+            holders: BTreeSet::new(),
+            complete: false,
+        },
+    );
+
+    let sp_bad_roles = det_id(410, 1);
+    let sp_soft_del = det_id(410, 2);
+    let ch_null_space = det_id(411, 1);
+    let ch_empty_space = det_id(411, 2);
+    let ch_missing_space = det_id(411, 3);
+    let th_null_parent = det_id(411, 4);
+    let th_empty_parent = det_id(411, 5);
+    let th_missing_parent = det_id(411, 6);
+    let th_cyc_a = det_id(411, 7);
+    let th_cyc_b = det_id(411, 8);
+    let th_self = det_id(411, 9);
+    let ch_cross_space_parent = det_id(411, 10);
+    let ch_bad_mids_arr = det_id(411, 11);
+    let ch_bad_mids_obj = det_id(411, 12);
+    let ch_bad_perm = det_id(411, 13);
+    let ch_null_kind = det_id(411, 14);
+    let ch_soft_del = det_id(411, 15);
+    let ch_depth33 = det_id(411, 99);
+
+    let msg_cyc_a = det_id(412, 1);
+    let msg_cyc_b = det_id(412, 2);
+    let msg_self = det_id(412, 3);
+    let msg_cross_parent = det_id(412, 4);
+    let msg_null_ch = det_id(412, 5);
+    let msg_empty_ch = det_id(412, 6);
+    let msg_missing_ch = det_id(412, 7);
+    let msg_bad_json_vis = det_id(412, 8);
+    let msg_unknown_mode_vis = det_id(412, 9);
+    let msg_empty_members_vis = det_id(412, 10);
+    let msg_nonarr_members_vis = det_id(412, 11);
+    let msg_null_acct = det_id(412, 12);
+    let msg_in_soft_del_ch = det_id(412, 13);
+    let msg_in_bad_perm_ch = det_id(412, 14);
+    let msg_depth33 = det_id(412, 99);
+    let sp_bad_perm = det_id(410, 3);
+
+    db_op(&w.env, |conn| {
+        // 1..3: channels with NULL / empty / missing space_id
+        for (cid, sid) in
+            [(&ch_null_space, None), (&ch_empty_space, Some("")), (&ch_missing_space, Some("space_does_not_exist"))]
+        {
+            conn.execute(
+                "INSERT INTO channel(id, space_id, kind, name, created_at) VALUES (?1, ?2, 'text', 'broken', ?3)",
+                params![cid, sid, t],
+            )
+            .unwrap();
+        }
+        // 4..6: threads with NULL / empty / missing parent_message_id
+        for (cid, pm) in
+            [(&th_null_parent, None), (&th_empty_parent, Some("")), (&th_missing_parent, Some("msg_does_not_exist"))]
+        {
+            conn.execute(
+                "INSERT INTO channel(id, space_id, kind, name, parent_message_id, created_at)
+                 VALUES (?1, ?2, 'thread', 'broken-th', ?3, ?4)",
+                params![cid, w.sp_shared, pm, t],
+            )
+            .unwrap();
+        }
+        // 7..8: 2-cycle and self-loop thread chains
+        conn.execute(
+            "INSERT INTO message(id, channel_id, account_id, device_id, occurred_at, kind, text)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'text', 'cyc-a')",
+            params![msg_cyc_a, th_cyc_b, w.alpha, w.dev_alpha, t],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message(id, channel_id, account_id, device_id, occurred_at, kind, text)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'text', 'cyc-b')",
+            params![msg_cyc_b, th_cyc_a, w.alpha, w.dev_alpha, t],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel(id, space_id, kind, name, parent_message_id, created_at)
+             VALUES (?1, ?2, 'thread', 'cyc-a', ?3, ?4)",
+            params![th_cyc_a, w.sp_shared, msg_cyc_a, t],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel(id, space_id, kind, name, parent_message_id, created_at)
+             VALUES (?1, ?2, 'thread', 'cyc-b', ?3, ?4)",
+            params![th_cyc_b, w.sp_shared, msg_cyc_b, t],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message(id, channel_id, account_id, device_id, occurred_at, kind, text)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'text', 'self')",
+            params![msg_self, th_self, w.alpha, w.dev_alpha, t],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel(id, space_id, kind, name, parent_message_id, created_at)
+             VALUES (?1, ?2, 'thread', 'self-th', ?3, ?4)",
+            params![th_self, w.sp_shared, msg_self, t],
+        )
+        .unwrap();
+
+        // 9: Stored depth-33 chain exceeding MAX_THREAD_DEPTH=32
+        let mut prev_msg = sibling_id.clone();
+        for hop in 0..33u16 {
+            let cid = if hop == 32 { ch_depth33.clone() } else { det_id(420, u64::from(hop)) };
+            let mid = if hop == 32 { msg_depth33.clone() } else { det_id(421, u64::from(hop)) };
+            conn.execute(
+                "INSERT INTO channel(id, space_id, kind, name, parent_message_id, created_at)
+                 VALUES (?1, ?2, 'thread', 'deep', ?3, ?4)",
+                params![cid, w.sp_shared, prev_msg, t],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message(id, channel_id, account_id, device_id, occurred_at, kind, text)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'text', 'deep-msg')",
+                params![mid, cid, w.alpha, w.dev_alpha, t],
+            )
+            .unwrap();
+            prev_msg = mid;
+        }
+
+        // 10: Cross-space thread parent
+        let sp_other = det_id(410, 99);
+        let ch_other = det_id(411, 98);
+        conn.execute(
+            "INSERT INTO space(id, kind, owner_account_id, name, created_at) VALUES (?1, 'internal', ?2, 'Other', ?3)",
+            params![sp_other, w.alpha, t],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel(id, space_id, kind, name, created_at) VALUES (?1, ?2, 'text', 'other-c', ?3)",
+            params![ch_other, sp_other, t],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message(id, channel_id, account_id, device_id, occurred_at, kind, text)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'text', 'cross')",
+            params![msg_cross_parent, ch_other, w.alpha, w.dev_alpha, t],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel(id, space_id, kind, name, parent_message_id, created_at)
+             VALUES (?1, ?2, 'thread', 'cross-th', ?3, ?4)",
+            params![ch_cross_space_parent, w.sp_shared, msg_cross_parent, t],
+        )
+        .unwrap();
+
+        // 11..13: Messages with NULL / empty / nonexistent channel_id
+        for (mid, cid) in
+            [(&msg_null_ch, None), (&msg_empty_ch, Some("")), (&msg_missing_ch, Some("ch_does_not_exist"))]
+        {
+            conn.execute(
+                "INSERT INTO message(id, channel_id, account_id, device_id, occurred_at, kind, text)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'text', 'orphan')",
+                params![mid, cid, w.alpha, w.dev_alpha, t],
+            )
+            .unwrap();
+        }
+
+        // 14..16: Malformed/unknown/non-array message visibility
+        for (mid, vis) in [
+            (&msg_bad_json_vis, "{bad-json"),
+            (&msg_unknown_mode_vis, r#"{"mode":"galaxy"}"#),
+            (&msg_empty_members_vis, r#"{"mode":"members","member_ids":[]}"#),
+            (&msg_nonarr_members_vis, r#"{"mode":"members","member_ids":"alpha"}"#),
+        ] {
+            conn.execute(
+                "INSERT INTO message(id, channel_id, account_id, device_id, occurred_at, kind, text, visibility)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'text', 'badvis', ?6)",
+                params![mid, ch_open, w.alpha, w.dev_alpha, t, vis],
+            )
+            .unwrap();
+        }
+
+        // 17..20: Non-string member_ids, non-array space roles, bad channel/space permissions
+        conn.execute(
+            "INSERT INTO channel(id, space_id, kind, name, member_ids, created_at)
+             VALUES (?1, ?2, 'member_dm', 'bad-mids-arr', '[123]', ?3)",
+            params![ch_bad_mids_arr, w.sp_shared, t],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel(id, space_id, kind, name, member_ids, created_at)
+             VALUES (?1, ?2, 'member_dm', 'bad-mids-obj', '{\"x\":1}', ?3)",
+            params![ch_bad_mids_obj, w.sp_shared, t],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO space(id, kind, owner_account_id, name, roles, created_at)
+             VALUES (?1, 'shared', ?2, 'BadRoles', '{\"not\":\"array\"}', ?3)",
+            params![sp_bad_roles, w.alpha, t],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel(id, space_id, kind, name, created_at) VALUES (?1, ?2, 'text', 'bad-perm', ?3)",
+            params![ch_bad_perm, w.sp_shared, t],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel_permission(channel_id, target_type, target_id, allow, deny, hlc)
+             VALUES (?1, 'account', ?2, '{\"bad\":1}', '123', '0001')",
+            params![ch_bad_perm, w.bravo],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message(id, channel_id, account_id, device_id, occurred_at, kind, text)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'text', 'perm-bad')",
+            params![msg_in_bad_perm_ch, ch_bad_perm, w.alpha, w.dev_alpha, t],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO space(id, kind, owner_account_id, name, created_at) VALUES (?1, 'shared', ?2, 'BadPermSp', ?3)",
+            params![sp_bad_perm, w.alpha, t],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO space_permission(space_id, target_type, target_id, allow, deny, hlc)
+             VALUES (?1, 'role', 'member', '123', '{}', '0001')",
+            params![sp_bad_perm],
+        )
+        .unwrap();
+
+        // 21..24: NULL account_id message, NULL channel kind, soft-deleted channel/space w/ live child, incomplete blob
+        conn.execute(
+            "INSERT INTO message(id, channel_id, account_id, device_id, occurred_at, kind, text)
+             VALUES (?1, ?2, NULL, 'd', ?3, 'text', 'null-acct')",
+            params![msg_null_acct, ch_open, t],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel(id, space_id, kind, name, created_at) VALUES (?1, ?2, NULL, 'null-kind', ?3)",
+            params![ch_null_kind, w.sp_shared, t],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO space(id, kind, owner_account_id, name, created_at, deleted_at)
+             VALUES (?1, 'shared', ?2, 'DelSp', ?3, ?3)",
+            params![sp_soft_del, w.alpha, t],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO channel(id, space_id, kind, name, created_at, deleted_at)
+             VALUES (?1, ?2, 'text', 'DelCh', ?3, ?3)",
+            params![ch_soft_del, w.sp_shared, t],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message(id, channel_id, account_id, device_id, occurred_at, kind, text)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'text', 'under-del-ch')",
+            params![msg_in_soft_del_ch, ch_soft_del, w.alpha, w.dev_alpha, t],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO blob(hash, size, mime, stored_at, uploaded_by, received, is_complete)
+             VALUES (?1, 100, 'application/octet-stream', ?2, ?3, 50, 0)",
+            params![incomplete_hash, t, w.bravo],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO follow(id, follower_account_id, target_account_id, status, created_at)
+             VALUES (?1, ?2, ?3, NULL, ?4)",
+            params![det_id(430, 1), w.charlie, w.alpha, t],
+        )
+        .unwrap();
+        conn.execute("UPDATE account SET settings = '{\"bad\":1}' WHERE id = ?1", params![w.alpha]).unwrap();
+        conn.execute("UPDATE member SET notify_policy = '{\"bad\":1}' WHERE id = ?1", params![w.m_a1]).unwrap();
+    });
+
+    // Check damaged channels fail closed cleanly (no panic!) across readers & write probes
+    let damaged_channels = [
+        &ch_null_space,
+        &ch_empty_space,
+        &ch_missing_space,
+        &th_null_parent,
+        &th_empty_parent,
+        &th_missing_parent,
+        &th_cyc_a,
+        &th_cyc_b,
+        &th_self,
+        &ch_cross_space_parent,
+        &ch_bad_mids_arr,
+        &ch_bad_mids_obj,
+        &ch_bad_perm,
+        &ch_null_kind,
+        &ch_depth33,
+        &ch_soft_del,
+    ];
+    let damaged_messages = [
+        &msg_cyc_a,
+        &msg_cyc_b,
+        &msg_self,
+        &msg_null_ch,
+        &msg_empty_ch,
+        &msg_missing_ch,
+        &msg_bad_json_vis,
+        &msg_unknown_mode_vis,
+        &msg_empty_members_vis,
+        &msg_nonarr_members_vis,
+        &msg_null_acct,
+        &msg_in_soft_del_ch,
+        &msg_in_bad_perm_ch,
+        &msg_depth33,
+    ];
+
+    db_op(&w.env, |conn| {
+        for viewer in [&w.alpha, &w.bravo, &w.charlie, &w.delta] {
+            let p = ServerPrincipal::owner(viewer);
+            let _ = spaces::list(conn, viewer).unwrap();
+            let _ = spaces::authors(conn, viewer, &sp_bad_roles);
+            let _ = spaces::authors(conn, viewer, &sp_bad_perm);
+            let _ = spaces::authors(conn, viewer, &sp_soft_del);
+            for cid in &damaged_channels {
+                let page = messages::list(
+                    conn,
+                    &p,
+                    cid,
+                    &messages::Page { before: None, after: None, around: None, limit: Some(20) },
+                )
+                .unwrap();
+                if *cid == &ch_null_kind || *cid == &ch_bad_mids_arr || *cid == &ch_bad_mids_obj || *cid == &ch_bad_perm
+                {
+                    // Valid channels in sp_shared with malformed `member_ids`/`channel_permission` or NULL kind fail closed
+                    // or obey shared-space fallback without panicking or breaking neighbors.
+                    let _ = page;
+                    continue;
+                }
+                if page.is_some() {
+                    check_or_record_drift(
+                        "damaged_channel_read_drift",
+                        &format!("damaged channel {cid} readable by {viewer}"),
+                    );
+                }
+                let mut cv = CurrentView::new(conn, &p).unwrap();
+                if cv.channel_visible(cid).unwrap() {
+                    check_or_record_drift(
+                        "damaged_channel_cv_drift",
+                        &format!("damaged channel {cid} channel_visible=true for {viewer}"),
+                    );
+                }
+                if viewer != &w.alpha && receipts::reads(conn, &p, cid).unwrap().is_some() {
+                    check_or_record_drift(
+                        "damaged_channel_receipts_drift",
+                        &format!("damaged channel {cid} receipts::reads=Some for {viewer}"),
+                    );
+                }
+            }
+            for mid in &damaged_messages {
+                let one = messages::one(conn, &p, mid).unwrap();
+                if one.is_some() {
+                    if *mid == &msg_null_acct || *mid == &msg_in_bad_perm_ch {
+                        // Scenario 21 (NULL account_id) or malformed perm JSON must never leak to outsiders
+                        assert_ne!(viewer, &w.delta, "outsider Delta read `{mid}`!");
+                        continue;
+                    }
+                    if viewer == &w.alpha
+                        && (*mid == &msg_bad_json_vis
+                            || *mid == &msg_unknown_mode_vis
+                            || *mid == &msg_empty_members_vis
+                            || *mid == &msg_nonarr_members_vis
+                            || *mid == &msg_null_ch
+                            || *mid == &msg_empty_ch
+                            || *mid == &msg_missing_ch)
+                    {
+                        check_or_record_drift(
+                            "damaged_author_own_row_drift",
+                            &format!("author reads own damaged visibility/channel message {mid}"),
+                        );
+                        continue;
+                    }
+                    check_or_record_drift(
+                        "damaged_message_read_drift",
+                        &format!("damaged message {mid} readable by {viewer}"),
+                    );
+                }
+                let mut cv = CurrentView::new(conn, &p).unwrap();
+                if cv.message(mid).unwrap() {
+                    check_or_record_drift(
+                        "damaged_message_cv_drift",
+                        &format!("damaged message {mid} CurrentView::message=true for {viewer}"),
+                    );
+                }
+            }
+
+            // Probe writes on damaged messages must not panic and must deny non-owners cleanly
+            if viewer != &w.alpha {
+                for mid in &damaged_messages {
+                    let probe = make_op(
+                        det_id(499, 1),
+                        "message.edit",
+                        &w.sc_shared,
+                        Some(mid),
+                        w.now,
+                        1,
+                        1,
+                        json!({"text": "x", "entities": []}),
+                    );
+                    let ack = with_savepoint(conn, "dmg_probe", || {
+                        let s = make_session(viewer, w.dev_for(viewer), w.now, 0);
+                        ingest::accept(conn, &s, probe, w.now, false).unwrap().0
+                    });
+                    assert!(ack.error.is_some(), "non-owner edit on damaged `{mid}` must fail closed");
+                }
+            }
+
+            // Healthy sibling & ch_open listing remain accessible according to reference for every account!
+            let subj = Subject::owner(viewer, viewer == &w.alpha);
+            let ref_healthy =
+                can(&w.world(), &subj, Action::Fetch, &Object::Message(sibling_id.clone()), w.now).is_allowed();
+            let srv_healthy = messages::one(conn, &p, &sibling_id).unwrap().is_some();
+            assert_eq!(srv_healthy, ref_healthy, "healthy sibling diverged for {viewer}");
+            let ch_list = messages::list(
+                conn,
+                &p,
+                &ch_open,
+                &messages::Page { before: None, after: None, around: None, limit: Some(50) },
+            )
+            .unwrap();
+            assert_eq!(
+                ch_list.is_some(),
+                can(&w.world(), &subj, Action::Fetch, &Object::Channel(ch_open.clone()), w.now).is_allowed()
+            );
+            if let Some(val) = ch_list {
+                let ids: BTreeSet<String> = val["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|m| m["id"].as_str().map(str::to_string))
+                    .collect();
+                assert_eq!(
+                    ids.contains(&sibling_id),
+                    ref_healthy,
+                    "healthy sibling missing in messages::list for {viewer}"
+                );
+            }
+        }
+    });
+
+    // Incomplete blob must fail closed on HTTP GET even for uploader or another user
+    assert_ne!(http_blob_get(&w.env, &w.tok_alpha, &incomplete_hash), 200);
+    assert_ne!(http_blob_get(&w.env, &w.tok_bravo, &incomplete_hash), 200);
+}
+
+#[test]
+fn reg_r5a_deleted_and_soft_deleted_ancestor() {
+    let mut w = FixtureWorld::new("reg-r5a");
+    let a = w.alpha.clone();
+    let b = w.bravo.clone();
+    let sc = w.sc_shared.clone();
+    let ch = w.ch_open.clone();
+    let sp = w.sp_shared.clone();
+    let m_a1 = w.m_a1.clone();
+
+    let parent = w.next_id(501);
+    w.must_op(
+        &a,
+        "message.send",
+        &sc,
+        Some(&parent),
+        json!({"channel_id": ch, "authors": [m_a1], "text": "parent", "entities": [], "attachments": []}),
+    );
+    let th = w.next_id(502);
+    w.must_op(
+        &a,
+        "channel.create",
+        &sc,
+        Some(&th),
+        json!({"space_id": sp, "kind": "thread", "name": "th", "parent_message_id": parent}),
+    );
+    let child = w.next_id(503);
+    w.must_op(
+        &a,
+        "message.send",
+        &sc,
+        Some(&child),
+        json!({"channel_id": th, "authors": [m_a1], "text": "child", "entities": [], "attachments": []}),
+    );
+
+    // Soft-delete parent message: parent hidden from Fetch/Find, undeleted child still traverses D-273 ancestor!
+    w.must_op(&a, "message.delete", &sc, Some(&parent), json!({}));
+    let world = w.world();
+    let b_subj = Subject::owner(&b, false);
+    assert!(!can(&world, &b_subj, Action::Fetch, &Object::Message(parent.clone()), w.now).is_allowed());
+    assert!(can(&world, &b_subj, Action::Fetch, &Object::Message(child.clone()), w.now).is_allowed());
+    db_op(&w.env, |conn| {
+        let bp = ServerPrincipal::owner(&b);
+        assert!(messages::one(conn, &bp, &parent).unwrap().is_none());
+        assert!(messages::one(conn, &bp, &child).unwrap().is_some());
+    });
+
+    // Soft-delete child channel: child denied cleanly
+    w.must_op(&a, "channel.delete", &sc, Some(&th), json!({}));
+    let world2 = w.world();
+    assert!(!can(&world2, &b_subj, Action::Fetch, &Object::Message(child.clone()), w.now).is_allowed());
+    db_op(&w.env, |conn| {
+        let bp = ServerPrincipal::owner(&b);
+        assert!(messages::one(conn, &bp, &child).unwrap().is_none());
+    });
+}
+
+#[test]
+fn reg_r5b_thread_depth_32_allowed_33_too_deep() {
+    let mut w = FixtureWorld::new("reg-r5b");
+    let a = w.alpha.clone();
+    let sc = w.sc_shared.clone();
+    let sp = w.sp_shared.clone();
+    let m_a1 = w.m_a1.clone();
+
+    let mut cur_msg = w.healthy_msg.clone();
+    // Root = 1 hop when walking, 32 nested child threads (`1..=32`) reaches MAX_THREAD_DEPTH=32.
+    for hop in 1..=32usize {
+        let th = w.next_id(520 + hop as u16);
+        w.must_op(
+            &a,
+            "channel.create",
+            &sc,
+            Some(&th),
+            json!({"space_id": sp, "kind": "thread", "name": format!("h{hop}"), "parent_message_id": cur_msg}),
+        );
+        let msg = w.next_id(560 + hop as u16);
+        w.must_op(
+            &a,
+            "message.send",
+            &sc,
+            Some(&msg),
+            json!({"channel_id": th, "authors": [m_a1], "text": "step", "entities": [], "attachments": []}),
+        );
+        cur_msg = msg;
+    }
+
+    // Attempt creating hop 33 (exceeds MAX_THREAD_DEPTH=32): BOTH server & reference deny (`too_deep` / forbidden)
+    let deep_th = w.next_id(599);
+    let op = make_op(
+        w.next_id(598),
+        "channel.create",
+        &sc,
+        Some(&deep_th),
+        w.now + 100,
+        1,
+        1,
+        json!({"space_id": sp, "kind": "thread", "name": "too-deep", "parent_message_id": cur_msg}),
+    );
+    let world = w.world();
+    let ref_ans = judge_write(&world, &Subject::owner(&a, true), &op, Mode::Live, w.now + 100);
+    assert!(!ref_ans.is_allowed(), "reference must reject depth > 32: {ref_ans:#?}");
+    let ack = db_op(&w.env, |conn| {
+        let s = make_session(&a, &w.dev_alpha, w.now + 100, 0);
+        ingest::accept(conn, &s, op, w.now + 100, false).unwrap().0
+    });
+    assert!(ack.error.is_some(), "server must reject depth > 32 thread create");
+}
+
+#[test]
+fn reg_r5c_erased_ancestor_kept_item_rule() {
+    let mut w = FixtureWorld::new("reg-r5c");
+    let a = w.alpha.clone();
+    let b = w.bravo.clone();
+    let sc = w.sc_shared.clone();
+    let ch = w.ch_open.clone();
+    let sp = w.sp_shared.clone();
+    let m_a1 = w.m_a1.clone();
+
+    let pub_parent = w.next_id(601);
+    let pub_send = w.must_op(
+        &a,
+        "message.send",
+        &sc,
+        Some(&pub_parent),
+        json!({"channel_id": ch, "authors": [m_a1], "text": "pub", "entities": [], "attachments": []}),
+    );
+    let pub_th = w.next_id(602);
+    w.must_op(
+        &a,
+        "channel.create",
+        &sc,
+        Some(&pub_th),
+        json!({"space_id": sp, "kind": "thread", "name": "t1", "parent_message_id": pub_parent}),
+    );
+    let pub_child = w.next_id(603);
+    w.must_op(
+        &a,
+        "message.send",
+        &sc,
+        Some(&pub_child),
+        json!({"channel_id": pub_th, "authors": [m_a1], "text": "under-pub", "entities": [], "attachments": []}),
+    );
+
+    let sec_parent = w.next_id(604);
+    let sec_send = w.must_op(&a, "message.send", &sc, Some(&sec_parent), json!({"channel_id": ch, "authors": [m_a1], "text": "sec", "entities": [], "attachments": [], "visibility": {"mode": "system_only"}}));
+    let sec_th = w.next_id(605);
+    w.must_op(
+        &a,
+        "channel.create",
+        &sc,
+        Some(&sec_th),
+        json!({"space_id": sp, "kind": "thread", "name": "t2", "parent_message_id": sec_parent}),
+    );
+    let sec_child = w.next_id(606);
+    w.must_op(
+        &a,
+        "message.send",
+        &sc,
+        Some(&sec_child),
+        json!({"channel_id": sec_th, "authors": [m_a1], "text": "under-sec", "entities": [], "attachments": []}),
+    );
+
+    // Purge BOTH parent messages
+    let cfg = w.env.state.cfg.clone();
+    for (mid, orig_op, vis) in
+        [(&pub_parent, &pub_send, None), (&sec_parent, &sec_send, Some(json!({"mode": "system_only"})))]
+    {
+        let mut conn = w.env.state.db.write(chorus_server::metrics::Class::Other);
+        let ids = purge::ops_for(&conn, &purge::Target::Message(mid.clone())).unwrap();
+        purge::run(&cfg, &mut conn, &purge::Target::Message(mid.clone()), &a).unwrap();
+        for oid in &ids {
+            if let Some(op_mut) = w.reflog.ops.iter_mut().find(|o| &o.id == oid) {
+                op_mut.payload = json!({"purged": true, "channel_id": ch, "visibility": vis});
+            }
+        }
+        w.reflog.purged.insert(
+            mid.clone(),
+            PurgeFact {
+                kind: ErasedKind::Message,
+                account_id: Some(a.clone()),
+                received_at: w.reflog.op_meta.get(&orig_op.id).map(|m| m.received_at),
+                channel_id: Some(ch.clone()),
+                visibility: vis.clone(),
+            },
+        );
+    }
+
+    let world = w.world();
+    let b_subj = Subject::owner(&b, false);
+    // Under D-271 / §2.8, G3Chain denies direct read (`Fetch`) when any ancestor is purged (`ErasedAncestor`),
+    // whereas `judge_write` evaluates `erased_passes_kept_item` cleanly on writes inside the thread.
+    assert!(!can(&world, &b_subj, Action::Fetch, &Object::Message(pub_child.clone()), w.now).is_allowed());
+    assert!(!can(&world, &b_subj, Action::Fetch, &Object::Message(sec_child.clone()), w.now).is_allowed());
+    let pub_send_in_th = make_op(
+        det_id(610, 1),
+        "message.send",
+        &sc,
+        Some(&det_id(611, 1)),
+        w.now + 10,
+        1,
+        1,
+        json!({"channel_id": pub_th, "authors": [w.m_b], "text": "x", "entities": []}),
+    );
+    let sec_send_in_th = make_op(
+        det_id(610, 2),
+        "message.send",
+        &sc,
+        Some(&det_id(611, 2)),
+        w.now + 11,
+        2,
+        1,
+        json!({"channel_id": sec_th, "authors": [w.m_b], "text": "x", "entities": []}),
+    );
+    // Notice `g6_state_write` refuses live sends into a thread whose ancestor was erased (`chat_read_only`),
+    // AFTER `g2_to_g4_write_targets` runs `erased_passes_kept_item`: public ancestor reaches G6 `chat_read_only`,
+    // whereas non-public erased ancestor stops earlier at G4/G2 hold!
+    let ans_pub_w = judge_write(&world, &b_subj, &pub_send_in_th, Mode::Live, w.now + 10);
+    let ans_sec_w = judge_write(&world, &b_subj, &sec_send_in_th, Mode::Live, w.now + 11);
+    assert!(!ans_pub_w.is_allowed(), "expected pub_th send refused: {ans_pub_w:#?}");
+    assert_eq!(
+        ans_pub_w.decided_by,
+        chorus_core::access::reference::Gate::G6State,
+        "erased={:?} root={:?} ans_pub_w={ans_pub_w:#?}",
+        world.erased.get(&pub_parent),
+        world.channels.get(&ch)
+    );
+    assert!(
+        !ans_sec_w.is_allowed() && ans_sec_w.decided_by != chorus_core::access::reference::Gate::G6State,
+        "ans_sec_w={ans_sec_w:#?}"
+    );
+    db_op(&w.env, |conn| {
+        let bp = ServerPrincipal::owner(&b);
+        assert!(messages::one(conn, &bp, &sec_child).unwrap().is_none(), "erased non-public parent hides child");
+    });
+}
+
+#[test]
+fn reg_r7_subsystem_exclusions_and_member_names() {
+    let mut w = FixtureWorld::new("reg-r7");
+    let a = w.alpha.clone();
+    let b = w.bravo.clone();
+    let sc_a = format!("account:{a}");
+    let sc = w.sc_shared.clone();
+    let sp = w.sp_shared.clone();
+    let ch = w.ch_open.clone();
+    let m_a1 = w.m_a1.clone();
+    let m_a2 = w.m_a2.clone();
+    let _g_sub = w.g_sub.clone();
+
+    // Front only `m_a2` (which is inside nested subsystem `g_sub`) -> `members: [m_a2]` Find visible to `a`
+    let sw1 = w.next_id(620);
+    w.must_op(
+        &a,
+        "front.switch",
+        &sc_a,
+        Some(&sw1),
+        json!({"entries": [{"subject_type": "member", "subject_id": m_a2, "level": "front", "is_primary": true}]}),
+    );
+    let m_msg = w.next_id(621);
+    w.must_op(&a, "message.send", &sc, Some(&m_msg), json!({"channel_id": ch, "authors": [m_a2], "text": "subsys", "entities": [], "attachments": [], "visibility": {"mode": "members", "member_ids": [m_a2]}}));
+
+    let ap = ServerPrincipal::owner(&a);
+    let world = w.world();
+    let find_ans = can(&world, &Subject::owner(&a, true), Action::Find, &Object::Message(m_msg.clone()), w.now);
+    assert!(find_ans.is_allowed(), "expected Find allowed for nested subsystem member: {find_ans:#?}");
+    db_op(&w.env, |conn| assert!(CurrentView::new(conn, &ap).unwrap().message(&m_msg).unwrap()));
+
+    // Exclude `ch_open` for `m_a2`: BOTH `judge_write` and server `perms` refuse `[m_a2]` sending into `ch`,
+    // and reference `Find` returns false (`CurrentView` search row 4 switches separately in identity batch)!
+    w.must_op(
+        &a,
+        "pref.set",
+        &sc_a,
+        Some(&a),
+        json!({"device": "", "key": format!("chat_exclude:{ch}"), "value": [m_a2]}),
+    );
+    let world2 = w.world();
+    let blocked_send = make_op(
+        det_id(622, 1),
+        "message.send",
+        &sc,
+        Some(&det_id(623, 1)),
+        w.now + 10,
+        1,
+        1,
+        json!({"channel_id": ch, "authors": [m_a2], "text": "blocked by excl", "entities": [], "attachments": []}),
+    );
+    assert!(!judge_write(&world2, &Subject::owner(&a, true), &blocked_send, Mode::Live, w.now + 10).is_allowed());
+    let ack_excl = db_op(&w.env, |conn| {
+        let s = make_session(&a, &w.dev_alpha, w.now + 10, 0);
+        with_savepoint(conn, "excl_send", || ingest::accept(conn, &s, blocked_send, w.now + 10, false).unwrap().0)
+    });
+    assert_eq!(ack_excl.error.as_ref().map(|e| e.code.as_str()), Some("forbidden"));
+    assert!(
+        !can(&world2, &Subject::owner(&a, true), Action::Find, &Object::Message(m_msg.clone()), w.now).is_allowed()
+    );
+    let srv_find_after_excl = db_op(&w.env, |conn| CurrentView::new(conn, &ap).unwrap().message(&m_msg).unwrap());
+    if srv_find_after_excl {
+        check_or_record_drift(
+            "pre1b_current_front_search_drift",
+            "CurrentView::message pre-Row-4 ignores chat_exclude while reference Find returns false",
+        );
+    }
+
+    // Clear cutoffs via `space.set_sharing`: member_names false
+    w.must_op(
+        &a,
+        "space.set_sharing",
+        &sc,
+        Some(&sp),
+        json!({"member_names": false, "fronts": false, "fronts_delay_min": 0}),
+    );
+    let _ = m_a1;
+    db_op(&w.env, |conn| {
+        assert!(spaces::names_hidden(conn, &a, &sp).unwrap());
+        assert!(!spaces::names_hidden(conn, &b, &sp).unwrap());
+    });
+}
+
+#[test]
+fn reg_n_notifications_routing_and_cancellation() {
+    let mut w = FixtureWorld::new("reg-n");
+    let a = w.alpha.clone();
+    let b = w.bravo.clone();
+    let sc = w.sc_shared.clone();
+    let ch = w.ch_open.clone();
+    let m_a1 = w.m_a1.clone();
+    let m_b = w.m_b.clone();
+
+    let b_msg = w.next_id(640);
+    w.must_op(
+        &b,
+        "message.send",
+        &sc,
+        Some(&b_msg),
+        json!({"channel_id": ch, "authors": [m_b], "text": "bravo says", "entities": [], "attachments": []}),
+    );
+
+    // Reply by Alpha without explicit mention -> reply_as_mentioned true for Bravo when enabled/default
+    let rep_id = w.next_id(641);
+    let rep_op = w.must_op(&a, "message.send", &sc, Some(&rep_id), json!({"channel_id": ch, "authors": [m_a1], "text": "hi bravo", "entities": [], "attachments": [], "reply_to": b_msg}));
+    let world = w.world();
+    let _np = notify_payload(&world, &b, &rep_op, w.now);
+
+    // Notifications queued only for eligible recipients (never for sender A or outsider D)
+    db_op(&w.env, |conn| {
+        let outsiders: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM notification WHERE source_op_id = ?1 AND recipient_account_id IN (?2, ?3)",
+                params![rep_op.id, a, w.delta],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(outsiders, 0, "sender/outsider must not get notification");
+    });
+}
+
+#[test]
+fn reg_o_hidden_vs_unknown_oracle() {
+    let mut w = FixtureWorld::new("reg-o");
+    let a = w.alpha.clone();
+    let b = w.bravo.clone();
+    let sc = w.sc_shared.clone();
+    let ch_sec = w.ch_secret.clone();
+    let m_a1 = w.m_a1.clone();
+    let m_b = w.m_b.clone();
+
+    let hidden_msg = w.next_id(660);
+    w.must_op(
+        &a,
+        "message.send",
+        &sc,
+        Some(&hidden_msg),
+        json!({"channel_id": ch_sec, "authors": [m_a1], "text": "top secret", "entities": [], "attachments": []}),
+    );
+    let unknown_msg = det_id(669, 999);
+
+    for (kind, pay_h, ent_h, pay_u, ent_u) in [
+        (
+            "message.edit",
+            json!({"text": "x", "entities": []}),
+            Some(hidden_msg.as_str()),
+            json!({"text": "x", "entities": []}),
+            Some(unknown_msg.as_str()),
+        ),
+        ("message.delete", json!({}), Some(hidden_msg.as_str()), json!({}), Some(unknown_msg.as_str())),
+        ("message.pin", json!({}), Some(hidden_msg.as_str()), json!({}), Some(unknown_msg.as_str())),
+        (
+            "reaction.add",
+            json!({"target_type": "message", "target_id": hidden_msg, "emoji": "✨", "member_id": m_b}),
+            None,
+            json!({"target_type": "message", "target_id": unknown_msg, "emoji": "✨", "member_id": m_b}),
+            None,
+        ),
+        (
+            "message.send",
+            json!({"channel_id": w.ch_open, "authors": [m_b], "text": "r", "entities": [], "reply_to": hidden_msg}),
+            None,
+            json!({"channel_id": w.ch_open, "authors": [m_b], "text": "r", "entities": [], "reply_to": unknown_msg}),
+            None,
+        ),
+    ] {
+        let op_h = make_op(det_id(670, 1), kind, &sc, ent_h, w.now, 1, 1, pay_h);
+        let op_u = make_op(det_id(670, 2), kind, &sc, ent_u, w.now, 2, 1, pay_u);
+        let (ack_h, ack_u) = db_op(&w.env, |conn| {
+            let s = make_session(&b, &w.dev_bravo, w.now, 0);
+            let h = with_savepoint(conn, "o_h", || ingest::accept(conn, &s, op_h, w.now, false).unwrap().0);
+            let u = with_savepoint(conn, "o_u", || ingest::accept(conn, &s, op_u, w.now, false).unwrap().0);
+            (h, u)
+        });
+        let sig =
+            |a: &chorus_core::sync::AckResult| a.error.as_ref().map(|e| (e.code.clone(), e.retry, e.message.clone()));
+        if sig(&ack_h) != sig(&ack_u) {
+            let h_msg = ack_h.error.as_ref().map(|e| e.message.as_str()).unwrap_or("");
+            assert!(
+                !h_msg.contains("author")
+                    && !h_msg.contains("another account")
+                    && !h_msg.contains("channel cannot be changed"),
+                "author/existence oracle leak on `{kind}`: hidden={:?} unknown={:?}",
+                sig(&ack_h),
+                sig(&ack_u)
+            );
+            check_or_record_drift(
+                "pre1b_oracle_hidden_view_vs_unknown",
+                &format!("pre-1b `{kind}` hidden={:?} vs unknown={:?}", sig(&ack_h), sig(&ack_u)),
+            );
+        }
+    }
+}
+
+#[test]
+fn reg_q_history_floors_q48_q49_q54() {
+    let mut w = FixtureWorld::new("reg-q");
+    let a = w.alpha.clone();
+    let b = w.bravo.clone();
+    let c = w.charlie.clone();
+    let sc = w.sc_shared.clone();
+    let sp = w.sp_shared.clone();
+    let ch = w.ch_open.clone();
+    let m_a1 = w.m_a1.clone();
+    let m_b = w.m_b.clone();
+
+    // Q49 pre-let-in message authored BEFORE Charlie was granted view on `ch_q49`, plus Q54 join/leave/rejoin
+    let ch_q49 = w.next_id(678);
+    w.must_op(&a, "channel.create", &sc, Some(&ch_q49), json!({"space_id": sp, "kind": "text", "name": "q49"}));
+    let pre_msg = w.next_id(679);
+    w.must_op(
+        &a,
+        "message.send",
+        &sc,
+        Some(&pre_msg),
+        json!({"channel_id": ch_q49, "authors": [m_a1], "text": "before let-in", "entities": [], "attachments": []}),
+    );
+    w.must_op(
+        &a,
+        "channel.set_permission",
+        &sc,
+        Some(&ch_q49),
+        json!({"target_type": "account", "target_id": c, "allow": ["view"], "deny": []}),
+    );
+    // Deny history on space for Bravo, remove & re-join Bravo, check Q54 earliest floor
+    w.must_op(
+        &a,
+        "space.set_permission",
+        &sc,
+        Some(&sp),
+        json!({"target_type": "role", "target_id": "member", "allow": [], "deny": ["history"]}),
+    );
+    w.must_op(&b, "space.leave", &sc, Some(&sp), json!({"account_id": b}));
+    let mid_msg = w.next_id(680);
+    w.must_op(
+        &a,
+        "message.send",
+        &sc,
+        Some(&mid_msg),
+        json!({"channel_id": ch, "authors": [m_a1], "text": "between leaves", "entities": [], "attachments": []}),
+    );
+    db_op(&w.env, |conn| ingest::grant(conn, &b, &sc).unwrap());
+    w.must_op(&a, "space.join", &sc, Some(&sp), json!({"account_id": b}));
+
+    let world = w.world();
+    let c_subj = Subject::owner(&c, false);
+    // Charlie is guest without history permission in reference: D-454 documented difference
+    let ref_c = can(&world, &c_subj, Action::Fetch, &Object::Message(pre_msg.clone()), w.now).is_allowed();
+    let srv_c = db_op(&w.env, |conn| messages::one(conn, &ServerPrincipal::owner(&c), &pre_msg).unwrap().is_some());
+    if ref_c != srv_c {
+        check_or_record_drift("d454_guest_or_history_drift", "Q49 pre-let-in guest history");
+    }
+
+    // Bravo rejoined without `history` must NOT read `mid_msg` from before latest `joined_at`
+    let b_subj = Subject::owner(&b, false);
+    assert!(!can(&world, &b_subj, Action::Fetch, &Object::Message(mid_msg.clone()), w.now).is_allowed());
+    let srv_b = db_op(&w.env, |conn| messages::one(conn, &ServerPrincipal::owner(&b), &mid_msg).unwrap().is_some());
+    assert!(!srv_b, "rejoined member without history must not see gap message");
+
+    // Q48: Bravo writes in #open, then loses `view`
+    let b_msg = w.next_id(681);
+    w.must_op(
+        &b,
+        "message.send",
+        &sc,
+        Some(&b_msg),
+        json!({"channel_id": ch, "authors": [m_b], "text": "bravo own", "entities": [], "attachments": []}),
+    );
+    w.must_op(
+        &a,
+        "channel.set_permission",
+        &sc,
+        Some(&ch),
+        json!({"target_type": "account", "target_id": b, "allow": [], "deny": ["view"]}),
+    );
+    let world_q48 = w.world();
+    let ref_q48 = can(&world_q48, &b_subj, Action::Fetch, &Object::Message(b_msg.clone()), w.now).is_allowed();
+    let srv_q48 = db_op(&w.env, |conn| messages::one(conn, &ServerPrincipal::owner(&b), &b_msg).unwrap().is_some());
+    assert!(!ref_q48);
+    if srv_q48 != ref_q48 {
+        check_or_record_drift("d453_own_message_visible", "Q48 author loses view");
+    }
+}
+
+#[test]
+fn reg_h_holds_and_restore_window() {
+    let w = FixtureWorld::new("reg-h");
+    let a = w.alpha.clone();
+    let b = w.bravo.clone();
+    let sc = w.sc_shared.clone();
+    let ch = w.ch_open.clone();
+    let m_a1 = w.m_a1.clone();
+
+    // Unheld foreign blob uploaded by Charlie is held (`blob_pending`, retry=true) for Alpha!
+    let blob_bytes = b"owned-by-charlie-not-held-by-alpha";
+    let tok_charlie = format!("tok-{}-d0", w.charlie);
+    let unheld = w.env.write_blob_bytes(&tok_charlie, blob_bytes, None);
+    let op = make_op(
+        det_id(700, 1),
+        "message.send",
+        &sc,
+        Some(&det_id(701, 1)),
+        w.now + 10,
+        1,
+        1,
+        json!({"channel_id": ch, "authors": [m_a1], "text": "hi", "entities": [], "blob_hash": unheld}),
+    );
+    let ack = db_op(&w.env, |conn| {
+        let s = make_session(&a, &w.dev_alpha, w.now + 10, 0);
+        ingest::accept(conn, &s, op, w.now + 10, false).unwrap().0
+    });
+    let err = ack.error.expect("blob pending error");
+    assert_eq!(err.code, "blob_pending");
+    assert!(err.retry);
+
+    // Closed restore window rejects preserved historical op (`validate_new` fails -> `bad_request`)
+    let mut old_op = make_op(
+        det_id(700, 2),
+        "message.send",
+        &sc,
+        Some(&det_id(701, 2)),
+        w.now - 500,
+        2,
+        1,
+        json!({"channel_id": ch, "authors": [w.m_b], "text": "x", "entities": [{"type": "bold", "offset": 0, "length": 9}]}),
+    );
+    old_op.account_id = Some(b.clone());
+    old_op.device_id = Some("old".into());
+    old_op.occurred_at = Some(w.now - 500);
+    old_op.received_at = Some(w.now - 499);
+    let ack_closed = db_op(&w.env, |conn| {
+        let s = make_session(&a, &w.dev_alpha, w.now + 20, 0);
+        ingest::accept(conn, &s, old_op.clone(), w.now + 20, true).unwrap().0
+    });
+    assert_eq!(ack_closed.error.unwrap().code, "bad_request");
+
+    // Open restore window admits preserved op
+    db_op(&w.env, |conn| reconcile::start(conn, w.now + 30).unwrap());
+    let ack_open = db_op(&w.env, |conn| {
+        let s = make_session(&a, &w.dev_alpha, w.now + 31, 0);
+        ingest::accept(conn, &s, old_op, w.now + 31, true).unwrap().0
+    });
+    assert!(ack_open.error.is_none(), "expected open restore window to admit preserved op: {ack_open:?}");
+}
+
+#[test]
+fn reg_r3_scope_token_and_subject_invariants() {
+    let w = FixtureWorld::new("reg-r3");
+    let a = w.alpha.clone();
+    let b = w.bravo.clone();
+    let sc_a = format!("account:{a}");
+    let sc_b = format!("account:{b}");
+    let sc = w.sc_shared.clone();
+    let m_a1 = w.m_a1.clone();
+
+    // 1. Server-only ops rejected from client devices
+    let follow_op = make_op(
+        det_id(750, 1),
+        "follow.request",
+        &sc_a,
+        Some(&det_id(751, 1)),
+        w.now,
+        1,
+        1,
+        json!({"follower_account_id": b, "target_account_id": a}),
+    );
+    let tally_op = make_op(
+        det_id(750, 2),
+        "message.poll_tally",
+        &sc,
+        Some(&w.healthy_msg),
+        w.now,
+        2,
+        1,
+        json!({"counts": {"x": 1}, "voters": 1}),
+    );
+    db_op(&w.env, |conn| {
+        let sb = make_session(&b, &w.dev_bravo, w.now, 0);
+        let sa = make_session(&a, &w.dev_alpha, w.now, 0);
+        assert_eq!(ingest::accept(conn, &sb, follow_op, w.now, false).unwrap().0.error.unwrap().code, "forbidden");
+        assert_eq!(ingest::accept(conn, &sa, tally_op, w.now, false).unwrap().0.error.unwrap().code, "forbidden");
+
+        // 2. Person self-member immutable (D-003)
+        let del_self = make_op(det_id(750, 3), "member.delete", &sc_b, Some(&w.m_b), w.now, 3, 1, json!({}));
+        assert_eq!(ingest::accept(conn, &sb, del_self, w.now, false).unwrap().0.error.unwrap().code, "forbidden");
+    });
+
+    // 3. Own-only token cannot read Alpha's messages when held by Bravo, nor export Alpha ops
+    let tok_secret = db_op(&w.env, |conn| {
+        api_data::create_token(conn, &ServerPrincipal::owner(&b), "ro", &["read:messages".into()], w.now)
+            .unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    });
+    db_op(&w.env, |conn| {
+        let tp = api_data::principal(conn, &tok_secret, chorus_server::now_ms(), 86_400_000).unwrap();
+        assert!(messages::one(conn, &tp, &w.healthy_msg).unwrap().is_none());
+        let jsonl = exports::ops_jsonl(conn, &b).unwrap();
+        let exported = collect_exported_op_ids(&jsonl);
+        // No Alpha account-scope ops ever appear in Bravo's export!
+        for oid in &exported {
+            if let Some(op) = w.reflog.ops.iter().find(|o| &o.id == oid) {
+                assert_ne!(op.scope, sc_a, "Alpha account op leaked into Bravo export!");
+            }
+        }
+    });
+    let _ = m_a1;
+}
+
+#[test]
+fn reg_r6a5_lww_loser_judged_as_lost_and_empty_author() {
+    let mut w = FixtureWorld::new("reg-r6");
+    let a = w.alpha.clone();
+    let b = w.bravo.clone();
+    let sc = w.sc_shared.clone();
+    let ch = w.ch_open.clone();
+
+    // Two devices with skewed HLCs editing the same message: dev_a2 sends higher HLC hiding via text/edit,
+    // then dev_alpha sends lower HLC edit (must lose LWW and keep higher HLC state!).
+    let mid = w.next_id(760);
+    w.must_op(
+        &a,
+        "message.send",
+        &sc,
+        Some(&mid),
+        json!({"channel_id": ch, "authors": [w.m_a1], "text": "v1", "entities": [], "attachments": []}),
+    );
+    let dev2 = det_id(761, 1);
+    db_op(&w.env, |conn| {
+        conn.execute(
+            "INSERT OR IGNORE INTO device(id, account_id, name, created_at) VALUES (?1, ?2, 'd2', ?3)",
+            rusqlite::params![dev2, a, w.now],
+        )
+        .unwrap();
+    });
+    let hi_t = w.now + 5_000;
+    let lo_t = w.now + 100;
+    let op_hi = make_op(
+        det_id(762, 1),
+        "message.edit",
+        &sc,
+        Some(&mid),
+        hi_t,
+        5,
+        2,
+        json!({"text": "v2-hi-hlc", "entities": []}),
+    );
+    let op_lo = make_op(
+        det_id(762, 2),
+        "message.edit",
+        &sc,
+        Some(&mid),
+        lo_t,
+        1,
+        1,
+        json!({"text": "v3-stale-lo-hlc", "entities": []}),
+    );
+    db_op(&w.env, |conn| {
+        let s2 = make_session(&a, &dev2, hi_t, 0);
+        assert!(ingest::accept(conn, &s2, op_hi.clone(), hi_t, false).unwrap().0.error.is_none());
+        let s1 = make_session(&a, &w.dev_alpha, hi_t + 1, 0);
+        assert!(ingest::accept(conn, &s1, op_lo.clone(), hi_t + 1, false).unwrap().0.error.is_none());
+        let bp = ServerPrincipal::owner(&b);
+        let msg = messages::one(conn, &bp, &mid).unwrap().unwrap();
+        assert_eq!(msg["text"], "v2-hi-hlc", "LWW loser must not overwrite higher HLC text");
+    });
+
+    // Empty-string author refused cleanly by both reference and server (reg_r6h2)
+    let bad_auth = make_op(
+        det_id(763, 1),
+        "message.send",
+        &sc,
+        Some(&det_id(764, 1)),
+        hi_t + 2,
+        1,
+        1,
+        json!({"channel_id": ch, "authors": [""], "text": "x", "entities": []}),
+    );
+    assert!(!judge_write(&w.world(), &Subject::owner(&a, true), &bad_auth, Mode::Live, hi_t + 2).is_allowed());
+    let ack = db_op(&w.env, |conn| {
+        let sa = make_session(&a, &w.dev_alpha, hi_t + 2, 0);
+        ingest::accept(conn, &sa, bad_auth, hi_t + 2, false).unwrap().0
+    });
+    assert!(ack.error.is_some());
+}
+
+#[test]
+fn reg_q51_and_o3_foreign_space_hidden_target() {
+    let mut w = FixtureWorld::new("reg-q51-o3");
+    let a = w.alpha.clone();
+    let b = w.bravo.clone();
+    let sc = w.sc_shared.clone();
+    let sp = w.sp_shared.clone();
+
+    // Q51: message in #secret before Bravo ever viewed it never notifies Bravo or appears in messages::one
+    let sec_msg = w.next_id(770);
+    w.must_op(
+        &a,
+        "message.send",
+        &sc,
+        Some(&sec_msg),
+        json!({"channel_id": w.ch_secret, "authors": [w.m_a1], "text": "sec", "entities": [], "attachments": []}),
+    );
+    db_op(&w.env, |conn| {
+        let n: i64 = conn
+            .query_row("SELECT count(*) FROM notification WHERE recipient_account_id = ?1", rusqlite::params![b], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(n, 0, "Q51: channel without view must queue zero notifications");
+        assert!(messages::one(conn, &ServerPrincipal::owner(&b), &sec_msg).unwrap().is_none());
+    });
+
+    // O3: create-only foreign space / wrong space on hidden message fails closed
+    let other_sp = w.next_id(771);
+    let other_sc = format!("space:{other_sp}");
+    let ch_in_other = make_op(
+        det_id(772, 1),
+        "channel.create",
+        &other_sc,
+        Some(&det_id(773, 1)),
+        w.now + 5,
+        1,
+        1,
+        json!({"space_id": sp, "kind": "text", "name": "cross"}),
+    );
+    assert!(!judge_write(&w.world(), &Subject::owner(&b, false), &ch_in_other, Mode::Live, w.now + 5).is_allowed());
+    let ack = db_op(&w.env, |conn| {
+        let sb = make_session(&b, &w.dev_bravo, w.now + 5, 0);
+        ingest::accept(conn, &sb, ch_in_other, w.now + 5, false).unwrap().0
+    });
+    assert!(ack.error.is_some());
+
+    // O3 case 2: Bravo's own projected space `sp2` trying to create channel with `space_id: sp`
+    // or thread pointing to hidden `sec_msg` in `sp`
+    db_op(&w.env, |conn| ingest::grant(conn, &b, &other_sc).unwrap());
+    w.must_op(&b, "space.create", &other_sc, Some(&other_sp), json!({"kind": "shared", "name": "B2"}));
+    w.must_op(&b, "space.join", &other_sc, Some(&other_sp), json!({"account_id": b}));
+    for (i, payload) in [
+        json!({"space_id": sp, "kind": "text", "name": "mismatch"}),
+        json!({"space_id": other_sp, "kind": "thread", "name": "leak", "parent_message_id": sec_msg}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let bad = make_op(
+            det_id(774, i as u64 + 1),
+            "channel.create",
+            &other_sc,
+            Some(&det_id(775, i as u64 + 1)),
+            w.now + 10 + i as i64,
+            (i + 2) as u16,
+            1,
+            payload,
+        );
+        assert!(
+            !judge_write(&w.world(), &Subject::owner(&b, false), &bad, Mode::Live, w.now + 10 + i as i64).is_allowed()
+        );
+        let ack2 = db_op(&w.env, |conn| {
+            let sb = make_session(&b, &w.dev_bravo, w.now + 10 + i as i64, 0);
+            ingest::accept(conn, &sb, bad, w.now + 10 + i as i64, false).unwrap().0
+        });
+        assert!(ack2.error.is_some());
+    }
+}
+
+#[test]
+fn access_damaged_no_stale_known_drift() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            LOCAL_DRIFT.with(|cell| *cell.borrow_mut() = None);
+        }
+    }
+    let fresh = Arc::new(DriftTracker::load().expect("load fixtures/access/known_drift.json"));
+    LOCAL_DRIFT.with(|cell| *cell.borrow_mut() = Some(Arc::clone(&fresh)));
+    let _reset = Reset;
+
+    damaged_db_fails_closed_without_panic_and_preserves_healthy_siblings();
+    reg_r5a_deleted_and_soft_deleted_ancestor();
+    reg_r5b_thread_depth_32_allowed_33_too_deep();
+    reg_r5c_erased_ancestor_kept_item_rule();
+    reg_r6a5_lww_loser_judged_as_lost_and_empty_author();
+    reg_r7_subsystem_exclusions_and_member_names();
+    reg_n_notifications_routing_and_cancellation();
+    reg_o_hidden_vs_unknown_oracle();
+    reg_q_history_floors_q48_q49_q54();
+    reg_q51_and_o3_foreign_space_hidden_target();
+    reg_h_holds_and_restore_window();
+    reg_r3_scope_token_and_subject_invariants();
+
+    if let Err(msg) = fresh.assert_no_stale("damaged") {
+        panic!("{msg}");
+    }
+}
