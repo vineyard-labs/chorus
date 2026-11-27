@@ -30,7 +30,7 @@ import { eciesUnwrapRaw, eciesWrapWithKey, sign as signHandle } from './device';
 import { open as openHandle, seal as sealHandle, sealMulti as sealMultiHandle, snapshotEnvelope } from './envelope';
 import { inputs } from './boundary';
 import type { EnvelopeK, EnvelopeW } from './envelope';
-import { canonicalBytes } from './json';
+import { canonicalBytes, compareText } from './json';
 import { importSecret } from './keys';
 import type { SealKey } from './keys';
 import { fileOpen as fileOpenBytes, fileSeal as fileSealBytes } from './file';
@@ -204,9 +204,10 @@ export async function openOp(opJson: string, createdJson: string, keysJson: stri
     // core's order, as `api::seal_op_open` reads its arguments (laneB E1d, Neon 4): the op and the
     // creating op are validated — serde's parse with its depth bound, the kind, the creator — before
     // a key is decoded, so an op it refuses is `bad_input` even when the key text is no base64url.
-    // `created_op` trims, so '' and ' ' are both an op that binds its own values.
-    const createdTrimmed = createdText.trim();
-    const plan = await sealOpOpenPlanJson(opText, createdTrimmed);
+    // The creating op's text is passed as the caller wrote it: core trims ASCII whitespace, not a
+    // byte-order mark (ECMAScript's `trim` does), so a document that starts with U+FEFF is
+    // `bad_input` on every reader (b7). '' and ' ' are still an op that binds its own values, in core.
+    const plan = await sealOpOpenPlanJson(opText, createdText);
     let entries: unknown;
     try {
       entries = serdeJson(keysText, SERDE_DEPTH);
@@ -222,7 +223,11 @@ export async function openOp(opJson: string, createdJson: string, keysJson: stri
     // string with a lone surrogate is no text at all, so it is `bad_input` before `unb64` can
     // call it `bad_base64`, as serde refuses the escape.
     const lists: { rule: string; secrets: Bytes[] }[] = [];
-    for (const [rule, list] of Object.entries(entries as Record<string, unknown>)) {
+    // core reads a rule map from a sorted BTreeMap; JSON text order (and JS property order) must not
+    // change which invalid entry is met first, so sort by the same comparator before validating
+    const rules = Object.keys(entries as Record<string, unknown>).sort(compareText);
+    for (const rule of rules) {
+      const list = (entries as Record<string, unknown>)[rule];
       const name = i.text(rule);
       if (!Array.isArray(list)) throw new SealError('bad_input');
       const secrets: Bytes[] = [];
