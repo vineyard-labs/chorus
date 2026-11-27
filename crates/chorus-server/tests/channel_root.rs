@@ -110,8 +110,11 @@ fn world() -> Vec<Op> {
     ]
 }
 
-/// `(id, root_channel_id, depth)` of every channel, as recorded.
-fn recorded(c: &Connection) -> Vec<(String, Option<String>, Option<i64>)> {
+/// `(id, root_channel_id, depth)` of one channel, as recorded.
+type Recorded = (String, Option<String>, Option<i64>);
+
+/// Every channel's [`Recorded`] row.
+fn recorded(c: &Connection) -> Vec<Recorded> {
     let mut st = c.prepare("SELECT id, root_channel_id, depth FROM channel ORDER BY id").unwrap();
     st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect()
 }
@@ -136,10 +139,10 @@ fn assert_equals_walk(c: &Connection, what: &str) {
 #[test]
 fn the_recorded_root_equals_the_walk_after_every_op_in_any_arrival_order() {
     let ops = world();
-    let mut first: Option<Vec<(String, Option<String>, Option<i64>)>> = None;
+    let mut first: Option<Vec<Recorded>> = None;
     for seed in 1..=40u64 {
         let mut order = ops.clone();
-        let mut r = Rng(seed * 0x9e37_79b9 | 1);
+        let mut r = Rng((seed * 0x9e37_79b9) | 1);
         if seed > 1 {
             for i in (1..order.len()).rev() {
                 order.swap(i, r.below(i as u64 + 1) as usize);
