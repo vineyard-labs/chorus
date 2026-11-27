@@ -1285,3 +1285,247 @@ fn follow_ops_stay_in_target_account_scope() {
     assert!(receives(&w, &target, &req, 10), "target account receives follow.request in own account scope");
     assert!(!receives(&w, &follower, &req, 10), "follower never receives target account's follow.request op");
 }
+
+/// D-463 (review r2 finding 2d): an op naming a purged message - its tombstone, a delete, a
+/// reaction - reaches exactly the accounts that could read what the purge kept: the kept channel's
+/// `view` and chain, the kept visibility mode (an aside only for its author), and the history floor
+/// on the kept receive time. Everyone else still never receives it.
+#[test]
+fn receives_ops_naming_an_erased_message_by_its_kept_structure_d463() {
+    let mut b = WorldBuilder::new();
+    let owner = b.add_account(1, "system", false);
+    let member = b.add_account(2, "person", false);
+    let sp = id(2, 1);
+    let open = id(3, 1);
+    let secret = id(3, 2);
+    let sc = format!("space:{sp}");
+    b.push(3, &owner, &sc, "space.create", Some(&sp), json!({"kind": "shared", "name": "Club"}));
+    b.push(4, &owner, &sc, "space.join", Some(&sp), json!({"account_id": owner}));
+    b.push(5, &owner, &sc, "space.join", Some(&sp), json!({"account_id": member}));
+    b.push(6, &owner, &sc, "channel.create", Some(&open), json!({"space_id": sp, "kind": "text", "name": "open"}));
+    b.push(7, &owner, &sc, "channel.create", Some(&secret), json!({"space_id": sp, "kind": "text", "name": "secret"}));
+    b.push(
+        8,
+        &owner,
+        &sc,
+        "channel.set_permission",
+        Some(&secret),
+        json!({"target_type": "account", "target_id": member, "allow": [], "deny": ["view"]}),
+    );
+    let (m_pub, m_aside, m_sec) = (id(4, 1), id(4, 2), id(4, 3));
+    let tomb_pub = b.push(
+        10,
+        &owner,
+        &sc,
+        "message.send",
+        Some(&m_pub),
+        json!({"purged": true, "channel_id": open, "visibility": {"mode": "all"}}),
+    );
+    let tomb_aside = b.push(
+        11,
+        &owner,
+        &sc,
+        "message.send",
+        Some(&m_aside),
+        json!({"purged": true, "channel_id": open, "visibility": {"mode": "system_only"}}),
+    );
+    let tomb_sec = b.push(
+        12,
+        &owner,
+        &sc,
+        "message.send",
+        Some(&m_sec),
+        json!({"purged": true, "channel_id": secret, "visibility": {"mode": "all"}}),
+    );
+    // a purge rewrites every op naming the message to a tombstone (`purge::ops_for`)
+    let del_pub = b.push(13, &owner, &sc, "message.delete", Some(&m_pub), json!({"purged": true}));
+    let del_sec = b.push(14, &owner, &sc, "message.delete", Some(&m_sec), json!({"purged": true}));
+    let w = b.world();
+    assert!(w.erased.contains_key(&m_pub) && w.erased.contains_key(&m_aside) && w.erased.contains_key(&m_sec));
+
+    // a public message in a channel the member views: its structure stays readable, so ops naming it sync
+    assert!(receives(&w, &member, &tomb_pub, 20), "member receives a public purged message's tombstone");
+    assert!(receives(&w, &member, &del_pub, 20), "member receives a delete naming a public purged message");
+    // another account's aside: never
+    assert!(!receives(&w, &member, &tomb_aside, 20), "member never receives another account's purged aside");
+    assert!(receives(&w, &owner, &tomb_aside, 20), "the aside's author keeps its own tombstone");
+    // a channel the member cannot view: never
+    assert!(!receives(&w, &member, &tomb_sec, 20), "no view on the kept channel: no tombstone");
+    assert!(!receives(&w, &member, &del_sec, 20), "no view on the kept channel: no delete naming it");
+    assert!(receives(&w, &owner, &del_sec, 20), "the owner views the kept channel");
+}
+
+/// Review r2 finding 2 (reference wrong, §6.3): `poll.vote`/`poll.nudge` naming a message the voter
+/// can read that is not a poll is "no such poll" (G8), like `message.poll_close`, for its author
+/// too; it is not an unknown poll (a hold, or the D-453 own-target text for its author). Only a
+/// message the voter may not see takes §2.3's never-seen answer.
+#[test]
+fn poll_vote_and_nudge_on_a_readable_non_poll_message_is_no_such_poll() {
+    let mut b = WorldBuilder::new();
+    let alpha = b.add_account(1, "system", true);
+    let bravo = b.add_account(2, "person", false);
+    let sp = id(2, 1);
+    let ch = id(3, 1);
+    let secret = id(3, 2);
+    let sc = format!("space:{sp}");
+    let (msg, hidden) = (id(4, 1), id(4, 2));
+    b.push(3, &alpha, &sc, "space.create", Some(&sp), json!({"kind": "shared", "name": "Club"}));
+    b.push(4, &alpha, &sc, "space.join", Some(&sp), json!({"account_id": alpha}));
+    b.push(5, &alpha, &sc, "space.join", Some(&sp), json!({"account_id": bravo}));
+    b.push(6, &alpha, &sc, "channel.create", Some(&ch), json!({"space_id": sp, "kind": "text", "name": "open"}));
+    b.push(7, &alpha, &sc, "channel.create", Some(&secret), json!({"space_id": sp, "kind": "text", "name": "s"}));
+    b.push(
+        8,
+        &alpha,
+        &sc,
+        "channel.set_permission",
+        Some(&secret),
+        json!({"target_type": "account", "target_id": bravo, "allow": [], "deny": ["view"]}),
+    );
+    let mb = id(5, 2);
+    b.push(9, &bravo, &format!("account:{bravo}"), "member.create", Some(&mb), json!({"name": "B"}));
+    let ma = id(5, 1);
+    b.push(9, &alpha, &format!("account:{alpha}"), "member.create", Some(&ma), json!({"name": "A"}));
+    b.push(10, &alpha, &sc, "message.send", Some(&msg), json!({"channel_id": ch, "text": "plain", "entities": []}));
+    b.push(11, &alpha, &sc, "message.send", Some(&hidden), json!({"channel_id": secret, "text": "s", "entities": []}));
+    let w = b.world();
+    for (who, member) in [(&alpha, &ma), (&bravo, &mb)] {
+        let scope = format!("account:{who}");
+        let vote =
+            make_op(20, 20, 20, who, &scope, "poll.vote", Some(&msg), json!({"member_id": member, "choices": ["a"]}));
+        let nudge = make_op(
+            21,
+            21,
+            21,
+            who,
+            &scope,
+            "poll.nudge",
+            Some(&msg),
+            json!({"member_ids": [member], "by_member_id": member}),
+        );
+        for op in [vote, nudge] {
+            let ans = judge_write(&w, &Subject::owner(who, false), &op, Mode::Live, 30);
+            assert_eq!(
+                (ans.code(), ans.text()),
+                (Some("forbidden"), Some("no such poll")),
+                "{} by {who}: {ans}",
+                op.kind
+            );
+        }
+    }
+    let scope = format!("account:{bravo}");
+    let vote =
+        make_op(22, 22, 22, &bravo, &scope, "poll.vote", Some(&hidden), json!({"member_id": mb, "choices": ["a"]}));
+    let ans = judge_write(&w, &Subject::owner(&bravo, false), &vote, Mode::Live, 30);
+    assert!(
+        matches!(ans.decision, crate::access::reference::Decision::Pending { .. }),
+        "a hidden message is never seen: {ans}"
+    );
+}
+
+/// Review r2 finding 2 (reference wrong, §6.3): a vote and a nudge name the poll, and each lives in
+/// its voter's own account (D-086), so the same poll id in another account's scope is not D-119's
+/// first-scope collision: a second account's vote is judged on the poll, as the server does.
+#[test]
+fn a_second_accounts_vote_on_the_same_poll_is_not_a_first_scope_collision() {
+    let mut b = WorldBuilder::new();
+    let alpha = b.add_account(1, "system", true);
+    let bravo = b.add_account(2, "person", false);
+    let sp = id(2, 1);
+    let ch = id(3, 1);
+    let sc = format!("space:{sp}");
+    let poll = id(4, 1);
+    b.push(3, &alpha, &sc, "space.create", Some(&sp), json!({"kind": "shared", "name": "Club"}));
+    b.push(4, &alpha, &sc, "space.join", Some(&sp), json!({"account_id": alpha}));
+    b.push(5, &alpha, &sc, "space.join", Some(&sp), json!({"account_id": bravo}));
+    b.push(6, &alpha, &sc, "channel.create", Some(&ch), json!({"space_id": sp, "kind": "text", "name": "open"}));
+    let (ma, mb) = (id(5, 1), id(5, 2));
+    b.push(7, &alpha, &format!("account:{alpha}"), "member.create", Some(&ma), json!({"name": "A"}));
+    b.push(7, &bravo, &format!("account:{bravo}"), "member.create", Some(&mb), json!({"name": "B"}));
+    b.push(
+        8,
+        &alpha,
+        &sc,
+        "message.send",
+        Some(&poll),
+        json!({"channel_id": ch, "text": "lunch?", "entities": [],
+               "poll": {"options": [{"id": "a", "text": "Soup"}, {"id": "b", "text": "Rice"}]}}),
+    );
+    b.push(
+        9,
+        &alpha,
+        &format!("account:{alpha}"),
+        "poll.vote",
+        Some(&poll),
+        json!({"member_id": ma, "choices": ["a"]}),
+    );
+    b.push(
+        9,
+        &alpha,
+        &format!("account:{alpha}"),
+        "poll.nudge",
+        Some(&poll),
+        json!({"member_ids": [ma], "by_member_id": ma}),
+    );
+    let w = b.world();
+    let scope = format!("account:{bravo}");
+    let vote =
+        make_op(20, 20, 20, &bravo, &scope, "poll.vote", Some(&poll), json!({"member_id": mb, "choices": ["b"]}));
+    let ans = judge_write(&w, &Subject::owner(&bravo, false), &vote, Mode::Live, 30);
+    assert!(ans.is_allowed(), "a second account votes on a poll it can read: {ans}");
+    let nudge =
+        make_op(21, 21, 21, &bravo, &scope, "poll.nudge", Some(&poll), json!({"member_ids": [mb], "by_member_id": mb}));
+    let ans = judge_write(&w, &Subject::owner(&bravo, false), &nudge, Mode::Live, 30);
+    assert!(ans.is_allowed(), "a second account nudges on a poll it can read: {ans}");
+}
+
+/// Review r2 finding 2 (reference wrong, D-271 / ACCESS.md §2.10): a new thread on a live message
+/// in a deleted chat is refused with `chat_read_only` for whoever can see the chat (G6), as every
+/// other non-speaking chat action there; the chat's state is not the parent's liveness (G4). Only a
+/// soft-deleted parent, or one the account may not see, takes §2.3's never-seen answer.
+#[test]
+fn a_thread_on_a_message_in_a_deleted_chat_is_read_only_not_held() {
+    let mut b = WorldBuilder::new();
+    let alpha = b.add_account(1, "system", true);
+    let bravo = b.add_account(2, "person", false);
+    let sp = id(2, 1);
+    let ch = id(3, 1);
+    let sc = format!("space:{sp}");
+    let (msg, gone) = (id(4, 1), id(4, 2));
+    b.push(3, &alpha, &sc, "space.create", Some(&sp), json!({"kind": "shared", "name": "Club"}));
+    b.push(4, &alpha, &sc, "space.join", Some(&sp), json!({"account_id": alpha}));
+    b.push(5, &alpha, &sc, "space.join", Some(&sp), json!({"account_id": bravo}));
+    b.push(6, &alpha, &sc, "channel.create", Some(&ch), json!({"space_id": sp, "kind": "text", "name": "open"}));
+    b.push(7, &alpha, &sc, "message.send", Some(&msg), json!({"channel_id": ch, "text": "parent", "entities": []}));
+    b.push(8, &alpha, &sc, "message.send", Some(&gone), json!({"channel_id": ch, "text": "gone", "entities": []}));
+    b.push(9, &alpha, &sc, "message.delete", Some(&gone), json!({}));
+    b.push(10, &alpha, &sc, "channel.delete", Some(&ch), json!({}));
+    let w = b.world();
+    for who in [&alpha, &bravo] {
+        let thread = make_op(
+            20,
+            20,
+            20,
+            who,
+            &sc,
+            "channel.create",
+            Some(&id(5, 1)),
+            json!({"space_id": sp, "kind": "thread", "name": "t", "parent_message_id": msg}),
+        );
+        let ans = judge_write(&w, &Subject::owner(who, false), &thread, Mode::Live, 30);
+        assert_eq!(ans.code(), Some("chat_read_only"), "a thread in a deleted chat is read-only for {who}: {ans}");
+    }
+    // a soft-deleted parent is not live: the never-seen answer (held for a member)
+    let thread = make_op(
+        21,
+        21,
+        21,
+        &bravo,
+        &sc,
+        "channel.create",
+        Some(&id(5, 2)),
+        json!({"space_id": sp, "kind": "thread", "name": "t2", "parent_message_id": gone}),
+    );
+    let ans = judge_write(&w, &Subject::owner(&bravo, false), &thread, Mode::Live, 30);
+    assert_eq!(ans.code(), Some("unknown_parent"), "a soft-deleted parent is never seen: {ans}");
+}

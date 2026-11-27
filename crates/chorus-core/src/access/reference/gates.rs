@@ -1099,7 +1099,14 @@ fn write_targets(w: &World, op: &Op) -> Vec<WriteTarget> {
     if matches!(k, "poll.vote" | "poll.nudge")
         && let Some(pid) = subject_id(op)
     {
+        // A message or post that is not a poll is judged as itself (G2-G4: may the voter see it?),
+        // so a visible one reaches G8's "no such poll" and only a hidden one takes §2.3's never-seen
+        // answer; it is not an unknown poll (review r2 finding 2).
         let obj = if w.posts.get(&pid).is_some_and(|post| post.poll.is_some()) {
+            Object::Post(pid)
+        } else if w.messages.get(&pid).is_some_and(|m| m.poll.is_none()) {
+            Object::Message(pid)
+        } else if w.posts.contains_key(&pid) {
             Object::Post(pid)
         } else {
             super::classify_poll(w, &pid)
@@ -1158,12 +1165,14 @@ fn g2_to_g4_write_targets(
     }
 
     for wt in targets {
-        let check_action =
-            if matches!(wt.kind, TargetKind::Reference | TargetKind::PollTarget | TargetKind::ThreadParent) {
-                Action::Fetch
-            } else {
-                Action::Exist
-            };
+        // A new thread's parent must exist for the subject and be live itself, but its chat's state
+        // (archived, deleted) is G6's: a thread in a deleted chat is `chat_read_only` for whoever
+        // can see the chat, as every non-speaking chat action there (D-271, §2.10; review r2).
+        let check_action = if matches!(wt.kind, TargetKind::Reference | TargetKind::PollTarget) {
+            Action::Fetch
+        } else {
+            Action::Exist
+        };
         let resolved = resolve_object_target(w, &wt.obj);
         // §2.8: Check erased ancestor case in G3 BEFORE applying hold rule, only on direct target
         // channels/subjects/thread-parents (never Reference or PollTarget, which take the hold rule).
@@ -1203,7 +1212,9 @@ fn g2_to_g4_write_targets(
         }
 
         let ans = eval_can(w, s, check_action, &wt.obj, now);
-        if !ans.is_allowed() {
+        let dead_parent =
+            wt.kind == TargetKind::ThreadParent && matches!(&resolved, ResolvedTarget::Message(m, _) if m.deleted);
+        if !ans.is_allowed() || dead_parent {
             return Some(apply_hold_rule(w, s, op, &wt.obj, wt.kind, trace));
         }
     }
@@ -2019,6 +2030,12 @@ fn check_foreign_scope(w: &World, op: &Op) -> Option<String> {
         return (op.scope.strip_prefix("account:") != op.entity())
             .then(|| format!("{} belongs to another account", spec.table));
     }
+    // A vote or nudge names its poll, and each lives in its voter's own account (D-086): the same
+    // poll id in another account's scope is every voter's, never a first-scope collision (the
+    // server's `home_table` has no row for them either; review r2 finding 2).
+    if matches!(op.kind.as_str(), "poll.vote" | "poll.nudge") {
+        return None;
+    }
     let id = op.entity()?;
     let existing_scope = w.entity_first_scope.get(&(spec.table.to_string(), id.to_string()))?;
     if existing_scope != &op.scope {
@@ -2551,6 +2568,25 @@ fn erased_ancestor_ok(w: &World, s: &Subject, space: &SpaceRecord, root: &Channe
         }
     }
     true
+}
+
+/// `receive` for an op naming an erased message (D-463, review r2 finding 2d): the account receives
+/// it exactly when it could read what the purge kept - it may `receive` the kept channel (reach,
+/// `view` on the recorded root, the chain) and the erased message passes the item rule on its kept
+/// author, receive time and visibility mode. Any other erased kind, or a tombstone that kept no
+/// channel (a legacy bare one), fails closed.
+pub(crate) fn erased_message_receivable(w: &World, s: &Subject, id: &str, now: i64) -> bool {
+    let Some(er) = w.erased.get(id).filter(|er| er.kind == super::ErasedKind::Message) else { return false };
+    let Some(ch) = er.channel_id.as_deref().and_then(|cid| w.channels.get(cid)) else { return false };
+    if !eval_can(w, s, Action::Receive, &Object::Channel(ch.id.clone()), now).is_allowed() {
+        return false;
+    }
+    let (space, root) = match walk_chain_raw(w, ch) {
+        Ok(walk) => (walk.space, walk.root),
+        Err(ChainError::ErasedAncestor { resolved_root: Some((root, space)), .. }) => (space, root),
+        Err(_) => return false,
+    };
+    erased_ancestor_ok(w, s, space, root, er)
 }
 
 fn message_is_public(vis: Option<&Value>) -> bool {

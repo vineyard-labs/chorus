@@ -271,6 +271,8 @@ pub fn receives(w: &World, account: &str, op: &Op, now: i64) -> bool {
             // Own-scope or server-wide ops (§1.2, §2.6, Appendix A)
             receive_non_chat_op(w, account, op)
         }
+        // D-463: an op naming an erased message syncs to whoever could read what the purge kept
+        Some(Object::Erased(id)) => gates::erased_message_receivable(w, &subj, &id, now),
         Some(obj) => can(w, &subj, Action::Receive, &obj, now).is_allowed(),
     }
 }
