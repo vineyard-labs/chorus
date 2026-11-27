@@ -733,6 +733,10 @@ G7 goes through one function, `identity::policy(conn, account, channel, now)` (s
      DEFAULT '')` on `space` and read them in `SPACE_FOR_POLICY` at zero extra queries; update in the op's
      tx on `channel.*` and late parent fills (`message.send`/`forward` resolving a thread's
      `parent_message_id`); key the `Chats` LRU on `(generation, space_id, chats_seq, chats_op_id)`.
+     The key carries no account because the rows are account-independent **only after** the
+     readability gate: `chats_for` takes a `ReadableSpace` proof that only `identity_load::policy`
+     constructs, after `SPACE_FOR_POLICY` said "readable", so a caller that skips the gate does not
+     compile (Opus r3 N1).
      `rebuild` clears `DERIVED` (resetting `space.(chats_seq, chats_op_id)` to `(0, '')` where single-op
      fast paths skip `after_insert`) and rotates `generation`; `backup::verify_rebuild` (`backup.rs`, like
      `front_review` and `read_state`) compares `space`'s authoritative columns excluding `chats_seq, chats_op_id`.

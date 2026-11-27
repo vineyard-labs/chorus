@@ -645,6 +645,39 @@ fn a_second_world_starts_from_a_different_generation() {
     let _ = op::CATALOGUE.len();
 }
 
+/// ACCESS-0 (Opus r3 finding N1): the `Chats` entry's key is `(generation, space, seq, op_id)`, with
+/// no account, so it is exact only because the readability gate runs first. The type system now
+/// enforces that (`chats_for` wants a `ReadableSpace`); this pins the behaviour it protects: an
+/// account that may not read the space is closed and warms nothing, so the next account that reads
+/// the space still gets the space's real chat list rather than the stranger's empty one.
+#[test]
+fn an_unreadable_space_does_not_answer_from_or_fill_a_readable_accounts_chats() {
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let bob = w.account("person", "bob");
+    let carol = w.account("person", "carol");
+    let bm = w.member(&bob, "B");
+    let shared = w.space(&alice, "shared", "Shared");
+    w.join(&alice, &shared, &bob);
+    let root = w.channel(&alice, &shared, "text", "root", json!({}));
+    // bob's exclusion on the chain keeps the 4b shortcut off: his answers read the space's `Chats`
+    w.pref(&bob, &format!("chat_exclude:{root}"), json!([bm]));
+    let (member, _) = answer_at(&w, &bob, &root, LIVE, "the member reads the space");
+    assert_ne!(member, CLOSED, "a member reads the space");
+
+    // carol is in neither the space nor its scope: the gate closes her before any chats are read
+    let (stranger, paid) = answer_at(&w, &carol, &root, LIVE, "a stranger");
+    assert_eq!(stranger, CLOSED, "a space outside the account's scope is closed ({paid:?})");
+    assert_eq!(paid.loads, 0, "an unreadable space is answered from the gate, not a load");
+
+    // bob re-resolves with the same chats revision (a config-only op): his answer must still be the
+    // space's own chats, not an empty list a stranger's read left under the shared key
+    w.pref(&bob, "chat.hide_private", json!(false));
+    let (again, paid) = answer_at(&w, &bob, &root, LIVE, "the member reads it again");
+    assert_eq!(again, member, "the stranger's answer did not replace the space's chats");
+    assert_eq!(paid.stats.hits, 0, "the config op made the identity entry miss: {paid:?}");
+}
+
 /// ACCESS-0 (Opus r3 M1, blocks merge): `op.seq` is `INTEGER PRIMARY KEY` without AUTOINCREMENT
 /// (`0001_init.sql`), so SQLite hands a rolled-back seq out again. `(seq, op_id)` therefore does
 /// **not** name one history: a batch that filled its caches at `(N+1, X)` and rolled back can see the

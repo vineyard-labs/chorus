@@ -156,6 +156,7 @@ fn policy(
     if !readable {
         return Ok(CLOSED);
     }
+    let readable_space = ReadableSpace;
     let shared = !matches!(kind.as_deref(), None | Some("internal" | "dm"));
     if shared && !excluded_on_chain(conn, account, hops)? {
         return Ok(shortcut_answer(readable, hops));
@@ -169,7 +170,7 @@ fn policy(
     {
         return Ok(shortcut_answer(readable, hops));
     }
-    answer(conn, account, at, channel, space_id, chats_seq, &chats_op_id)
+    answer(conn, account, at, channel, space_id, chats_seq, &chats_op_id, readable_space)
 }
 
 /// The answer 4b and 4c agree on: open when the space is readable and no hop is archived or
@@ -278,6 +279,12 @@ impl IdentityEntry {
 }
 
 /// One space's `Chats` at one revision of its channel rows (`space.(chats_seq, chats_op_id)`).
+///
+/// **Precondition (Opus, ACCESS-0 r3 finding N1):** the key carries no account, because the rows are
+/// account-independent only once `SPACE_FOR_POLICY` has said this account may read the space and the
+/// loader's `account_chats_in_space` has filtered `scope_access` for it. So a `Chats` row may only be
+/// read or filled through a [`ReadableSpace`] proof: the readability gate in [`policy`] is the one
+/// place that can make one, and it runs before any answer for this space.
 struct ChatsEntry {
     generation: String,
     space_id: String,
@@ -285,6 +292,13 @@ struct ChatsEntry {
     op_id: String,
     chats: Rc<access::Chats>,
 }
+
+/// Proof that the readability gate ([`SPACE_FOR_POLICY`]) said "readable" for this account and this
+/// space in this snapshot, before anything read or filled the space's [`Chats`](access::Chats)
+/// (ACCESS.md §4.3, D-443). [`policy`] is the only constructor, so a caller that skips the gate does
+/// not compile rather than caching an empty chat list under a key every account shares (Opus, r3 N1).
+#[derive(Clone, Copy)]
+struct ReadableSpace;
 
 /// An account's front boundaries (every applied front op's time and every `front_interval` edge) at
 /// one presence revision, ascending. Read once per revision: a fan-out asks "is a front op after
@@ -495,6 +509,7 @@ fn answer(
     space_id: &str,
     chats_seq: i64,
     chats_op_id: &str,
+    readable: ReadableSpace,
 ) -> anyhow::Result<access::ChatPolicy> {
     let (generation, config_seq, config_op_id, presence_seq, presence_op_id) = identity_row(conn, account)?;
     // A database without a generation token (migrated before D-448 wrote it in the migration's own
@@ -522,6 +537,7 @@ fn answer(
             valid_until,
             &config,
             &resolution,
+            readable,
         );
     }
     let boundaries = front_boundaries(conn, &generation, account, presence_seq, &presence_op_id)?;
@@ -591,6 +607,7 @@ fn answer(
         valid_until,
         &config,
         &resolution,
+        readable,
     )
 }
 
@@ -612,6 +629,7 @@ fn answer_stage4(
     valid_until: i64,
     config: &Rc<Config>,
     resolution: &Rc<chorus_core::identity::Resolution>,
+    readable: ReadableSpace,
 ) -> anyhow::Result<access::ChatPolicy> {
     let cached = CACHES.with(|c| {
         let mut c = c.borrow_mut();
@@ -625,7 +643,7 @@ fn answer_stage4(
     if let Some(policy) = cached {
         return Ok(policy);
     }
-    let chats = chats_for(conn, generation, account, space_id, chats_seq, chats_op_id)?;
+    let chats = chats_for(conn, readable, generation, account, space_id, chats_seq, chats_op_id)?;
     let policy = access::server_chat_policy(config, resolution.counted.value(), &chats, channel);
     if filling() {
         CACHES.with(|c| {
@@ -747,8 +765,12 @@ fn bounds_in(boundaries: &[i64], at: i64) -> (i64, i64) {
 }
 
 /// One space's chats, from the LRU when its revision matches, else from the database.
+///
+/// Takes the [`ReadableSpace`] proof rather than a bare `space_id`: the entry's key has no account
+/// (see [`ChatsEntry`]), so the readability gate must have run for this caller first.
 fn chats_for(
     conn: &Connection,
+    _readable: ReadableSpace,
     generation: &str,
     account: &str,
     space_id: &str,
@@ -1501,9 +1523,6 @@ macro_rules! front_ops_where {
     };
 }
 
-/// The predicate above, as the string the source scan and the tests can compare.
-const FRONT_OPS_WHERE: &str = front_ops_where!();
-
 /// A configured account's front boundaries (§1.7), in ONE pass over its front ops: the latest front
 /// op at or before `?2`, and the earliest one after it.
 const FRONT_BOUNDS: &str = concat!(
@@ -1729,6 +1748,7 @@ mod tests {
             i64::MAX,
             &Rc::new(config.clone()),
             &resolution,
+            ReadableSpace,
         )
         .unwrap();
         assert_eq!(policy, OPEN, "a timed boundary must invalidate stage 4's memo");
