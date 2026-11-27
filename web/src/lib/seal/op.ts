@@ -22,7 +22,7 @@ import { SealError } from './errors';
 import { heldKey } from './handles';
 import { compareText } from './json';
 import type { SealKey } from './keys';
-import { sealOpOpenFinishJson, sealOpOpenPlanJson } from './layout';
+import { sealOpOpenFinishJson, sealOpOpenPlanJson, sealOpValueProblemJson } from './layout';
 import type { SealCreatedOp, SealOpOpenPlan, SealOpOpenSlot } from './layout';
 
 /**
@@ -162,33 +162,6 @@ function ordered(failures: [string, string][]): [string, string][] {
   return failures.sort((a, b) => compareText(a[0], b[0]));
 }
 
-/** The sealed paths that carry a file key (§3.6): `b64(F)` for 32 bytes of `F`. */
-const FILE_KEY_PATHS = new Set(['file_key', 'avatar_key', 'banner_key']);
-
-function fileKeyOk(value: unknown): boolean {
-  if (typeof value !== 'string') return false;
-  try {
-    return unb64(value).length === 32;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Whether an opened (or planned) value cannot stand at `path`: a file key that is not `b64(F)` for
- * 32 bytes, or a card whose own `avatar_key` is not (§4.5, §3.6). A reader and a refill refuse it,
- * so an authenticated but unusable key never reaches the app (laneB E1 Astra A3).
- */
-function fileKeyProblem(path: string, value: unknown): boolean {
-  if (FILE_KEY_PATHS.has(path)) return !fileKeyOk(value);
-  if (path === 'card') {
-    if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
-    const avatar = (value as Record<string, unknown>).avatar_key;
-    return avatar !== undefined && avatar !== null && !fileKeyOk(avatar);
-  }
-  return false;
-}
-
 /**
  * The cipher loop and refill of one op whose plan is already read: every slot against the keys its
  * rule resolves to, then `open_finish` with the opened values. Exported for `./raw`'s vector
@@ -216,8 +189,12 @@ export async function openOpPlanned(
       // ciphertext holds is kept as `-0` by `jsonWithNegativeZero` below
       const ad = i.own(unb64(slot.ad));
       const value = await open({ envelope: slot.envelope, keys: held as SealKey[], ad });
-      // §3.6: an authenticated file key that decodes to anything but 32 bytes fails at its path
-      if (fileKeyProblem(slot.path, value)) failures.push([slot.path, 'bad_input']);
+      // §3.6: an authenticated file key (or a card's own avatar key) that is not 32 bytes fails at
+      // its path. Core answers the rule: the page keeps no copy of it (laneB E1 fix-r2 F6, D-443),
+      // and the value is written as `jsonWithNegativeZero` so a `-0` a legacy ciphertext holds still
+      // reaches core as itself.
+      const problem = await sealOpValueProblemJson(slot.path, jsonWithNegativeZero(value));
+      if (problem !== '') failures.push([slot.path, problem]);
       else opened.push({ path: slot.path, value });
     } catch (e) {
       if (!(e instanceof SealError)) throw e;

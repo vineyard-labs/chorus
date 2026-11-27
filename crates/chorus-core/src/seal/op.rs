@@ -61,6 +61,14 @@ fn file_key_problem(path: &str, value: &Value) -> bool {
     false
 }
 
+/// The file-key rule of §3.6 as one stable answer for a consumer outside core: why `value` cannot
+/// stand at `path` (a file key or a card's own `avatar_key` that is not `b64(F)` for 32 bytes), or
+/// `None` when it can. `api::seal_op_value_problem` is its only caller: the page asks core rather
+/// than keeping a second copy of the rule (laneB E1 fix-r2 F6, D-443).
+pub fn value_problem(path: &str, value: &Value) -> Option<&'static str> {
+    file_key_problem(path, value).then_some("bad_input")
+}
+
 /// The most associated-data bytes one op's plan may build. A message's every sealed field binds
 /// its `attachments` list, so N fields over an M-byte list are N × M bytes of AD; a hostile record
 /// with many fields and a long list would make a reader allocate far more than its own size before

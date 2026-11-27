@@ -530,6 +530,14 @@ pub fn seal_op_check(op_json: &str) -> Result<String, JsError> {
     wrap(api::seal_op_check(op_json))
 }
 
+/// The file-key rule of §3.6 for one value: `""` when the value (JSON text) can stand at `path`,
+/// else its code. The page asks this instead of keeping its own copy of the rule (laneB E1 fix-r2
+/// F6, D-443).
+#[wasm_bindgen(js_name = sealOpValueProblem)]
+pub fn seal_op_value_problem(path: &str, value_json: &str) -> Result<String, JsError> {
+    wrap(api::seal_op_value_problem(path, value_json))
+}
+
 // ---- stage 1's statements (docs/ENCRYPTION.md §4.1, §4.2, §4.8, §4.9) ----
 //
 // Only the ones that need no cipher: the statements themselves, the recovery secret's framing, the

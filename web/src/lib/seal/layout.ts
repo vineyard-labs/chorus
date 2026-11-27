@@ -444,6 +444,18 @@ export async function sealOpOpenFinish(
   return sealOpOpenFinishJson(opJson, slotsJson);
 }
 
+/**
+ * The file-key rule of §3.6 for one value, from core: `""` when `valueJson` can stand at `path`,
+ * else its code (`bad_input`). The page's opener asks this rather than keeping a second copy of
+ * core's rule, so a change to the sealed file-key paths cannot leave the two disagreeing (laneB E1
+ * fix-r2 F6, D-443).
+ */
+export async function sealOpValueProblemJson(path: string, valueJson: string): Promise<string> {
+  const i = inputs();
+  const [at, value] = [i.text(path), i.text(valueJson)];
+  return call(() => wasm.sealOpValueProblem(at, value), json<string>);
+}
+
 // ---- stage 1's statements (ENCRYPTION.md §4.1, §4.2, §4.8, §4.9) ----
 //
 // The ones that need no cipher, from the wasm export of `chorus_core::api`: the statements, the

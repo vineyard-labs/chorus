@@ -988,6 +988,16 @@ pub fn seal_op_open(op_json: &str, created_json: &str, keys_json: &str) -> Resul
     }
 }
 
+/// The file-key rule of §3.6 for one value a caller holds: `""` when `value` (JSON text) can stand at
+/// `path`, else its failure code, today `bad_input`. It is [`crate::seal::op::value_problem`], the
+/// same function the writer's plan, the opener and the refill use, exposed so the page does not keep
+/// a second copy of the rule (laneB E1 fix-r2 F6, D-443).
+pub fn seal_op_value_problem(path: &str, value_json: &str) -> Result<String, String> {
+    let value = bounded_json(value_json, envelope::MAX_DEPTH)?;
+    let code = crate::seal::op::value_problem(path, &value).unwrap_or_default();
+    Ok(js(&Value::String(code.to_string())))
+}
+
 /// The server's keyless view of a sealed op (§8.2): `{"ok": bool, "failures": [[path, code], …]}`
 /// (`must_seal`, `bad_envelope`, `bad_size`, `newer_version`).
 pub fn seal_op_check(op_json: &str) -> Result<String, String> {
