@@ -207,6 +207,11 @@ chorus-server migrate                   # run pending schema migrations (also au
   stale and takes the snapshot once more instead of publishing one that keeps what the purge
   erased. `chorus-server restore --from <snapshot> --into <new dir>` verifies checksums, integrity
   and a projection rebuild, then bumps the epoch.
+- A snapshot is built under `backups/.unfinished-chorus-<stamp>-<rand>/` and renamed to
+  `chorus-<stamp>-<rand>/` with one rename only once it is complete, current and synced. What an
+  interrupted run leaves under the unfinished name is never listed, never counts as tonight's
+  backup and never takes a place in rotation; the next backup removes it once it is a day old, and
+  the purge command counts it among the copies that predate a purge.
 - Snapshot directories, the shared `backups/blobs/` pool and the pre-migration copies are
   owner-only (0700/0600, or a protected owner-only ACL on Windows; an older pool is tightened on
   the next backup), and a snapshot is reported only once its directory entries are synced.

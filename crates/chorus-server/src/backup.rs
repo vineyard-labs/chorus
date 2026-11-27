@@ -322,9 +322,14 @@ pub(crate) fn is_plain_dir(path: &Path) -> bool {
 /// Remove one snapshot directory, named `chorus-…` directly inside `root`, without resolving it:
 /// canonicalizing an alias would delete the directory it points at.
 fn safe_remove_snapshot(root: &Path, snapshot: &Path) -> anyhow::Result<()> {
+    remove_named(root, snapshot, "chorus-")
+}
+
+/// Remove one plain directory directly inside `root` whose name starts with `prefix`.
+fn remove_named(root: &Path, snapshot: &Path, prefix: &str) -> anyhow::Result<()> {
     ensure!(
         snapshot.parent() == Some(root)
-            && snapshot.file_name().is_some_and(|n| n.to_string_lossy().starts_with("chorus-"))
+            && snapshot.file_name().is_some_and(|n| n.to_string_lossy().starts_with(prefix))
             && is_plain_dir(snapshot),
         "refusing to remove snapshot outside backup directory"
     );
@@ -453,6 +458,13 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests only: stop [`take`] dead (a panic, which skips its cleanup the way a crash or a kill
+    /// does) right after the manifest file is created and before a byte of it is written.
+    static INTERRUPT_IN_MANIFEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Arm (or disarm with `None`) what [`take`] runs after the database copy and before it copies any
 /// blob (round 3 finding 11's test).
 #[doc(hidden)]
@@ -479,22 +491,13 @@ fn create_with(
     ensure!(cfg.db_path().is_file(), "the server database does not exist");
     let root = to.map(Path::to_path_buf).unwrap_or_else(|| cfg.backup_dir());
     prepare_private_root(&root)?;
+    sweep_unfinished(&root);
     for attempt in 0..2 {
-        let Some(snapshot) = take(cfg, &root, &sync_file)? else {
-            // a purge committed while the copy was made: nothing of it was copied to the pool and
-            // nothing was published; take it again once.
-            if attempt == 0 {
-                tracing::warn!("a purge committed while the backup was taken; taking the snapshot again");
-            }
-            continue;
-        };
-        let live = db::open(&cfg.db_path())?;
-        if copy_is_current(&snapshot.join(DATABASE_NAME), &live)? {
+        if let Some(snapshot) = take(cfg, &root, &sync_file)? {
             return Ok(snapshot);
         }
-        // a purge committed while the blobs were copied: the snapshot predates it and kept what it
-        // erased. Nothing of it is published; take it again once.
-        safe_remove_snapshot(&root, &snapshot)?;
+        // a purge committed while the copy was made: nothing of it was published; take it again
+        // once.
         if attempt == 0 {
             tracing::warn!("a purge committed while the backup was taken; taking the snapshot again");
         }
@@ -502,13 +505,42 @@ fn create_with(
     anyhow::bail!("a purge kept committing while the backup was taken; no snapshot was kept")
 }
 
+/// What a snapshot is built under (`.unfinished-chorus-<stamp>-<rand>`) inside the backup
+/// directory. It does not start with `chorus-`, so the listing, the nightly schedule and rotation
+/// never see it: only a finished, checked and synced snapshot is renamed to `chorus-…` (Astra R2-3).
+pub(crate) const UNFINISHED: &str = ".unfinished-";
+
+/// How old an unfinished snapshot must be before a later backup removes it: a run that is still
+/// going (the CLI's `backup` beside the nightly one) is never swept from under itself.
+const UNFINISHED_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Remove what interrupted runs left: `.unfinished-chorus-…` plain directories directly inside
+/// `root` older than [`UNFINISHED_AFTER`]. Best effort: a failure here never stops a backup.
+fn sweep_unfinished(root: &Path) {
+    for path in fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path()) {
+        let old = fs::symlink_metadata(&path)
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|age| age >= UNFINISHED_AFTER);
+        if old && remove_named(root, &path, &format!("{UNFINISHED}chorus-")).is_ok() {
+            tracing::info!("removed a backup snapshot an interrupted run left unfinished");
+        }
+    }
+}
+
+/// Take one snapshot: build it under an unfinished name, check that it is current, make it
+/// durable, and only then publish it under its `chorus-…` name with one rename. `None` when a purge
+/// committed while it was taken (nothing is published).
 fn take(
     cfg: &Config,
     root: &Path,
     sync_file: &impl Fn(&File) -> std::io::Result<()>,
 ) -> anyhow::Result<Option<PathBuf>> {
     let (stamp, _) = local_stamp()?;
-    let snapshot = root.join(format!("chorus-{stamp}-{:08x}", rand::random::<u32>()));
+    let name = format!("chorus-{stamp}-{:08x}", rand::random::<u32>());
+    let published = root.join(&name);
+    let snapshot = root.join(format!("{UNFINISHED}{name}"));
     crate::private_fs::create_private_dir(&snapshot).context("creating the snapshot directory")?;
     let result = (|| -> anyhow::Result<bool> {
         // what a backup takes is what data_locations says it takes, in its order (the database
@@ -543,29 +575,49 @@ fn take(
         // Owner-only, like the database: a copy of every hash and size is a plaintext record of what
         // the system holds (D-424).
         let mut file = crate::private_fs::create_private_file(&snapshot.join(MANIFEST_NAME))?;
+        #[cfg(test)]
+        if INTERRUPT_IN_MANIFEST.get() {
+            panic!("interrupted while writing the manifest (test)");
+        }
         file.write_all(&serde_json::to_vec_pretty(&manifest)?)?;
         file.sync_all()?;
-        // The new blobs' entries, the snapshot's own and its entry in the backup directory are on
-        // disk before the snapshot is reported (and handed to offsite).
+        drop(file);
+        // a purge committed while the blobs were copied: the snapshot predates it and kept what it
+        // erased, so it is never published (M1)
+        if !copy_is_current(&database, &db::open(&cfg.db_path())?)? {
+            return Ok(false);
+        }
+        // The new blobs' entries and the snapshot's own are on disk before it is published.
         let pool = root.join(BLOB_POOL);
         let mut dirs: Vec<PathBuf> = new_dirs.into_iter().collect();
         dirs.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
-        for dir in dirs.iter().map(PathBuf::as_path).chain([pool.as_path(), snapshot.as_path(), root]) {
+        for dir in dirs.iter().map(PathBuf::as_path).chain([pool.as_path(), snapshot.as_path()]) {
             crate::private_fs::sync_dir(dir).map_err(|_| anyhow::anyhow!("the snapshot could not be made durable"))?;
         }
         Ok(true)
     })();
     match result {
-        Ok(true) => Ok(Some(snapshot)),
+        Ok(true) => {}
         Ok(false) => {
-            safe_remove_snapshot(root, &snapshot)?;
-            Ok(None)
+            remove_named(root, &snapshot, UNFINISHED)?;
+            return Ok(None);
         }
         Err(error) => {
-            safe_remove_snapshot(root, &snapshot)?;
-            Err(error)
+            remove_named(root, &snapshot, UNFINISHED)?;
+            return Err(error);
         }
     }
+    // Publish with one rename, then make the backup directory's entry durable before the snapshot
+    // is reported (and handed to offsite). A publication that cannot be made durable is taken back.
+    if published.symlink_metadata().is_ok() || fs::rename(&snapshot, &published).is_err() {
+        remove_named(root, &snapshot, UNFINISHED)?;
+        anyhow::bail!("the snapshot could not be published");
+    }
+    if crate::private_fs::sync_dir(root).is_err() {
+        safe_remove_snapshot(root, &published)?;
+        anyhow::bail!("the snapshot could not be made durable");
+    }
+    Ok(Some(published))
 }
 
 /// Move a finished `part-` file to its pool name. A failed move removes the part: neither a stale
@@ -1073,6 +1125,13 @@ pub(crate) fn snapshots(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
     Ok(found)
 }
 
+/// Is there a finished snapshot of `date` (`YYYYMMDD`) in `root`? What the nightly schedule asks:
+/// only a published snapshot counts, so an interrupted attempt is taken again (Astra R2-3).
+fn has_snapshot_for(root: &Path, date: &str) -> anyhow::Result<bool> {
+    let prefix = format!("chorus-{date}");
+    Ok(snapshots(root)?.iter().any(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&prefix))))
+}
+
 /// Keep the newest snapshot for each day, Monday-based week and month up to each configured count.
 pub fn rotate(cfg: &Config) -> anyhow::Result<()> {
     let root = cfg.backup_dir();
@@ -1104,12 +1163,7 @@ pub async fn run_local_nightly_step(cfg: &Config) -> Option<PathBuf> {
     let task_cfg = cfg.clone();
     let result = tokio::task::spawn_blocking(move || {
         let (stamp, time) = local_stamp()?;
-        let date = &stamp[..8];
-        if time >= task_cfg.backup.time
-            && !snapshots(&task_cfg.backup_dir())?
-                .iter()
-                .any(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&format!("chorus-{date}"))))
-        {
+        if time >= task_cfg.backup.time && !has_snapshot_for(&task_cfg.backup_dir(), &stamp[..8])? {
             let snapshot = create(&task_cfg, None)?;
             rotate(&task_cfg)?;
             // a nightly snapshot on the current schema exists: the pre-migration databases are a
@@ -1189,7 +1243,8 @@ pub fn snapshots_before_purge(cfg: &Config) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut pre = Vec::new();
     for path in fs::read_dir(&root).into_iter().flatten().flatten().map(|e| e.path()) {
         let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
-        if path.is_dir() && name.starts_with("chorus-") {
+        // an unfinished snapshot an interrupted run left holds a copy too, until it is swept
+        if path.is_dir() && (name.starts_with("chorus-") || name.starts_with(&format!("{UNFINISHED}chorus-"))) {
             nightly.push(path);
         } else if name.starts_with("pre-migrate-") && name.ends_with(".db") {
             pre.push(path);
@@ -1715,6 +1770,38 @@ mod tests {
         let (nightly, pre) = snapshots_before_purge(&cfg);
         assert!(nightly.is_empty() && pre.len() == 2, "a purge is told what predates it");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Astra R2-3: a run interrupted while it writes the manifest leaves nothing that scheduling,
+    /// the listing or rotation take for a finished snapshot: today's nightly is still taken, and the
+    /// good snapshot is kept over the unfinished attempt.
+    #[test]
+    fn an_interrupted_snapshot_is_invisible_to_scheduling_listing_and_rotation() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-interrupt-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (mut cfg, _) = data_with_one_attachment(&src.0);
+        cfg.backup.keep_daily = 1;
+        cfg.backup.keep_weekly = 0;
+        cfg.backup.keep_monthly = 0;
+        let root = cfg.backup_dir();
+        // a good snapshot from an earlier day
+        let good = create(&cfg, None).unwrap();
+        let older = root.join("chorus-20200101-040000-0000beef");
+        fs::rename(&good, &older).unwrap();
+
+        INTERRUPT_IN_MANIFEST.set(true);
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| create(&cfg, None)));
+        INTERRUPT_IN_MANIFEST.set(false);
+        assert!(interrupted.is_err(), "the run was cut short");
+
+        assert_eq!(snapshots(&root).unwrap(), vec![older.clone()], "the unfinished attempt is not listed");
+        let (stamp, _) = local_stamp().unwrap();
+        assert!(!has_snapshot_for(&root, &stamp[..8]).unwrap(), "the night is not counted as done");
+        rotate(&cfg).unwrap();
+        assert!(older.join(MANIFEST_NAME).is_file(), "rotation kept the good snapshot");
+        let (nightly, _) = snapshots_before_purge(&cfg);
+        assert_eq!(nightly.len(), 2, "but a purge is told the unfinished copy holds its data too: {nightly:?}");
     }
 
     #[test]

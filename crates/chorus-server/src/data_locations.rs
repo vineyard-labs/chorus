@@ -908,6 +908,15 @@ pub const FILES: &[Location] = &[
         backup: InBackup::No("it is the backup"),
     },
     Location {
+        name: "unfinished backup snapshots",
+        path: Some(backups),
+        shape: Shape::Named(".unfinished-chorus-"),
+        erase: FileErase::OutOfReach(
+            "a snapshot being built, or one an interrupted run left: never listed, scheduled or rotated as a backup; the next backup removes one a day old, and the purge command counts it with the snapshots that predate it",
+        ),
+        backup: InBackup::No("it is a backup in progress"),
+    },
+    Location {
         name: "backup file pool",
         path: Some(backups),
         shape: Shape::Named("blobs"),
