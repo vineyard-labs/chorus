@@ -2460,3 +2460,50 @@ fn purged_message_refuses_owner_reaction_and_moderation_without_author_oracle() 
         assert_eq!(ack.error.as_ref().map(|e| e.message.as_str()), Some("that message was erased"));
     }
 }
+
+/// ACCESS.md §2.7 / §2.8: an own-only API token (`read:messages`, not `is_device()`) cannot
+/// read its own account's message via `messages::one` when an ancestor message in the thread chain
+/// was authored by another account, nor when channel `view` was revoked.
+#[test]
+fn token_own_only_messages_one_enforces_ancestor_ownership_and_view() {
+    use chorus_server::{api_data, messages};
+
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let bob = w.account("person", "bob");
+    let kai = w.member(&alice, "Kai");
+    let pat = w.member(&bob, "Pat");
+    let space = w.space(&alice, "shared", "Space");
+    w.join(&alice, &space, &bob);
+    let ch = w.channel(&alice, &space, "text", "open", json!({}));
+
+    let alice_root = w.say(&alice, &space, &ch, &[&kai], "alice root");
+    let bob_thread = w.channel(&alice, &space, "thread", "sub", json!({"parent_message_id": alice_root}));
+    let bob_reply = w.say(&bob, &space, &bob_thread, &[&pat], "bob own reply under alice root");
+
+    let bob_own_parent = w.say(&bob, &space, &ch, &[&pat], "bob root");
+    let bob_own_thread = w.channel(&bob, &space, "thread", "own-sub", json!({"parent_message_id": bob_own_parent}));
+    let bob_own_chain_msg = w.say(&bob, &space, &bob_own_thread, &[&pat], "bob all own chain");
+
+    let bob_owner = api_data::Principal::owner(&bob);
+    let (t1, t2) = (w.at(), w.at());
+    let tok_row = api_data::create_token(&w.c, &bob_owner, "ro", &["read:messages".into()], t1).unwrap();
+    let tok_p = api_data::principal(&w.c, tok_row["token"].as_str().unwrap(), t2, 86_400_000).unwrap();
+
+    // Owner session can fetch bob_reply (ch is viewable and alice_root is public), but own-only
+    // token must NOT fetch bob_reply because ancestor `alice_root` was authored by alice.
+    assert!(messages::one(&w.c, &bob_owner, &bob_reply).unwrap().is_some());
+    assert!(messages::one(&w.c, &tok_p, &bob_reply).unwrap().is_none());
+    assert!(messages::one(&w.c, &tok_p, &bob_own_chain_msg).unwrap().is_some());
+
+    // Revoking `view` on `ch` hides own-chain message from the own-only token immediately.
+    let scope = format!("space:{space}");
+    w.op(
+        &alice,
+        "channel.set_permission",
+        &scope,
+        &ch,
+        json!({"target_type": "account", "target_id": bob, "allow": [], "deny": ["view"]}),
+    );
+    assert!(messages::one(&w.c, &tok_p, &bob_own_chain_msg).unwrap().is_none());
+}
