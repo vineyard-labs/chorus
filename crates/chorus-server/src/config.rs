@@ -147,6 +147,25 @@ impl Default for Offsite {
     }
 }
 
+/// D-464 (Astra R2-13): every request to storage carries a signed authorization and, with temporary
+/// credentials, the session token in its headers; age protects the backup body, not those. Plain
+/// `http://` is for a storage server on this machine (MinIO, the test stand-in): a loopback address
+/// or `localhost`. Every other endpoint must be `https://`.
+pub fn endpoint_transport_ok(url: &reqwest::Url) -> bool {
+    match url.scheme() {
+        "https" => true,
+        "http" => url.host_str().is_some_and(|host| {
+            let host = host.trim_start_matches('[').trim_end_matches(']');
+            host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        }),
+        _ => false,
+    }
+}
+
+/// The refusal for a plain-HTTP remote endpoint (D-464).
+pub const PLAIN_HTTP_REMOTE: &str = "offsite.endpoint must be https:// (plain http:// is allowed only for a storage server on this machine: a \
+     loopback address or localhost)";
+
 /// The one refusal for a routing value that looks like a secret: fixed text, never the value.
 pub const ROUTING_SECRET: &str = "offsite.prefix, offsite.bucket or offsite.endpoint looks like a secret (an age \
                                   private key or a credential); nothing is sent to storage with it";
@@ -225,6 +244,7 @@ impl Offsite {
                 url.query().is_none() && url.fragment().is_none(),
                 "offsite.endpoint must not carry a query or fragment"
             );
+            anyhow::ensure!(endpoint_transport_ok(&url), "{PLAIN_HTTP_REMOTE}");
         }
         Ok(())
     }
@@ -547,6 +567,29 @@ mod runtime_tests {
         for bad in ["a b", "x;rm -rf /", "$(id)", "quote'", "back\\slash", "tab\there", "tilde~"] {
             offsite.prefix = bad.into();
             assert!(offsite.validate().is_err(), "{bad}");
+        }
+    }
+
+    /// D-464 (Astra R2-13): a remote endpoint must be HTTPS; plain HTTP only on loopback.
+    #[test]
+    fn a_remote_plain_http_endpoint_is_refused() {
+        let mut offsite = Offsite::default();
+        for bad in
+            ["http://s3.example.net", "http://10.0.0.5:9000", "http://[::2]:9000", "http://127.0.0.1.example.net"]
+        {
+            offsite.endpoint = bad.into();
+            assert_eq!(offsite.validate().unwrap_err().to_string(), PLAIN_HTTP_REMOTE, "{bad}");
+        }
+        for good in [
+            "https://s3.example.net",
+            "http://127.0.0.1:9000",
+            "http://127.9.9.9:9000",
+            "http://localhost:9000",
+            "http://LOCALHOST",
+            "http://[::1]:9000",
+        ] {
+            offsite.endpoint = good.into();
+            assert!(offsite.validate().is_ok(), "{good}");
         }
     }
 

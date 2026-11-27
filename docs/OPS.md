@@ -315,7 +315,8 @@ bucket's `AbortIncompleteMultipartUpload` rule removes any a crash left.
 
 ```toml
 [offsite]
-endpoint = "https://s3.example.net"        # no bucket in it; MinIO: http://127.0.0.1:9000
+endpoint = "https://s3.example.net"        # no bucket in it; https:// unless on this machine (D-464):
+                                           # MinIO here: http://127.0.0.1:9000
 bucket = "chorus-backups"
 region = "us-east-1"                       # what the bucket was made in (SigV4 signs it)
 prefix = "chorus"                          # objects: <prefix>/<server id>/<UTC date>-<backup id>-<attempt>.age
@@ -330,7 +331,9 @@ All three of `endpoint`, `bucket` and `recipient` must be set; otherwise offsite
 nightly job skips it quietly. `region` defaults to `us-east-1`, `path_style` to true, `part_bytes`
 to 8 MiB. `part_bytes` is validated when the config is loaded: at least 5 MiB (a real provider's
 minimum for every part but the last) and a multiple of 64 KiB (what keeps a part a whole number of
-chunks). (`check_days` is gone with the server-side check, D-425; a config that still has it is
+chunks). Every request is signed and may carry a session token, so the endpoint must be `https://`
+unless it is a storage server on this machine (a loopback address or `localhost`, D-464): a remote
+`http://` endpoint is refused at load and before any request. (`check_days` is gone with the server-side check, D-425; a config that still has it is
 refused at load, so delete the line.) The prefix and bucket end up in every object key, every receipt and the
 `offsite receipts` output, so a routing value that carries an age private key (`AGE-SECRET-KEY-1…`,
 any case), one of the active credentials, or (in the prefix or bucket) an access key id or a long

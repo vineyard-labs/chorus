@@ -1490,6 +1490,24 @@ async fn a_secret_pasted_into_the_prefix_never_reaches_storage_or_a_receipt() {
     }
 }
 
+/// D-464 (Astra R2-13): a client for a remote plain-HTTP endpoint is never made, so no signed
+/// request or session token can be sent there; the refusal names neither credential.
+#[tokio::test]
+async fn a_remote_plain_http_endpoint_gets_no_signed_request() {
+    let mut offsite = config("http://storage.example.net:9000");
+    offsite.endpoint = "http://storage.example.net:9000".into();
+    let token = "SyntheticSessionTok3n";
+    let error = match S3::new(&offsite, Credentials::new(ACCESS_KEY, SECRET, Some(token.into()))) {
+        Ok(_) => panic!("a client for a remote http endpoint was made"),
+        Err(error) => error.to_string(),
+    };
+    assert_eq!(error, chorus_server::config::PLAIN_HTTP_REMOTE);
+    assert!(!error.contains(token) && !error.contains(SECRET));
+    // the loopback stand-in stays allowed
+    let stand = StandIn::start().await;
+    assert!(S3::new(&config(&stand.base), Credentials::new(ACCESS_KEY, SECRET, Some(token.into()))).is_ok());
+}
+
 /// One op the seeded server holds, to purge.
 fn an_op(cfg: &Config) -> String {
     rusqlite::Connection::open(cfg.db_path())

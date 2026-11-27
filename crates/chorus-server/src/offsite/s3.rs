@@ -109,6 +109,10 @@ impl S3 {
         if !matches!(endpoint.scheme(), "http" | "https") {
             return Err(S3Error::Config("offsite.endpoint must be http or https".into()));
         }
+        // D-464: no signed request (and no session token) over plain HTTP to another machine.
+        if !crate::config::endpoint_transport_ok(&endpoint) {
+            return Err(S3Error::Config(crate::config::PLAIN_HTTP_REMOTE.into()));
+        }
         if offsite.bucket.trim().is_empty() {
             return Err(S3Error::Config("offsite.bucket is empty".into()));
         }
