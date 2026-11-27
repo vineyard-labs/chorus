@@ -490,6 +490,9 @@ pub(crate) fn perm_list(v: Option<&Value>) -> BTreeSet<String> {
     v.and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
 }
 
+/// Is this op a purge tombstone? `chorus_core::op::is_purged` is the one rule (D-443): the
+/// reference reads the same payload marker the server and the projector do, so "erased" can never
+/// mean two different things across the two implementations.
 pub(crate) fn is_purged_op(op: &Op) -> bool {
-    op.payload.get("purged").and_then(Value::as_bool) == Some(true)
+    crate::op::is_purged(&op.payload)
 }
