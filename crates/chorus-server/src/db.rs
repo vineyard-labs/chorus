@@ -229,7 +229,7 @@ mod tests {
         assert_eq!(dest.parent(), Some(Path::new("")), "the case under test");
         let result = backup_to(&conn, dest);
         let copied = dest.exists();
-        let _ = std::fs::remove_file(&dest);
+        let _ = std::fs::remove_file(dest);
         result.unwrap();
         assert!(copied, "the copy was written beside the process");
     }
@@ -244,7 +244,7 @@ mod tests {
         use std::path::PathBuf;
 
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let root = PathBuf::from(target).join(format!("db-uri-{:016x}", rand::random::<u64>()));
+        let root = target.join(format!("db-uri-{:016x}", rand::random::<u64>()));
         std::fs::create_dir_all(&root).unwrap();
         let conn = open_memory().unwrap();
         // a lone surrogate is a path Windows accepts but `Path::to_str` (and so the URI) refuses
