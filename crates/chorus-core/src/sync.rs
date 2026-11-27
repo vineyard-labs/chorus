@@ -467,7 +467,9 @@ pub fn deps(op: &Op) -> BTreeSet<Dep> {
             add(&mut out, subj_table, Some(subj));
         }
     }
-    let p_str = |key: &str| op.payload.get(key).and_then(serde_json::Value::as_str);
+    // Empty strings are not ids: a malformed or legacy payload (`{"target_id": "", "post_id": p}`)
+    // must fall through to the next key (or `own`), never short-circuit on `Some("")`.
+    let p_str = |key: &str| op.payload.get(key).and_then(serde_json::Value::as_str).filter(|s| !s.is_empty());
     add(&mut out, "message", p_str("parent_message_id"));
     let reply_table = if op.kind.starts_with("post.") { "post" } else { "message" };
     add(&mut out, reply_table, p_str("reply_to"));
@@ -3926,6 +3928,32 @@ mod tests {
         store.put_remote(landed);
         let (_, ids) = batch_of(&engine.pump(&store)).expect("repost and quote go out once p1 confirms");
         assert_eq!(ids, vec![repost.id.clone(), quote.id.clone()]);
+    }
+
+    /// Neon r3 #2: an empty string is not an id. `post.react` with `{"target_id": "", "post_id": p1}`
+    /// must fall through to `post_id` (and then `own`) instead of short-circuiting on `Some("")`,
+    /// which would silently drop the dependency the server enforces.
+    #[test]
+    fn empty_payload_ids_fall_through_to_the_next_key() {
+        let account = "account:0192f8c2-0000-7000-8000-000000000002";
+        let p1 = crate::id::new_id(720, [7; 10]);
+        let react = local_op(
+            720,
+            "post.react",
+            account,
+            None,
+            serde_json::json!({"target_type": "post", "target_id": "", "post_id": p1, "emoji": "x"}),
+        );
+        assert_eq!(
+            deps(&react),
+            BTreeSet::from([Dep { table: "post", id: p1.clone() }]),
+            "an empty target_id falls through to post_id, never short-circuits"
+        );
+        let mut store = MemStore::default();
+        store.add_local(react.clone());
+        assert_eq!(store.parent_state(&react.id), ParentState::Unknown, "no creating op yet");
+        store.add_local(local_op(721, "post.create", account, Some(&p1), serde_json::json!({"text": "the post"})));
+        assert_eq!(store.parent_state(&react.id), ParentState::Pending, "it waits for the post it names");
     }
 
     #[test]

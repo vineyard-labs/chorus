@@ -4688,8 +4688,14 @@ async fn a_permission_change_between_segments_never_sends_what_it_hides() {
     // revocation has to hit someone for whom the override decides.
     let guest = enrol(&s, auth::InviteKind::Person, None, 185, "noor").await;
     let guest_account = guest["account_id"].as_str().unwrap().to_string();
-    phone.create("space.join", &scope, &space_id, json!({"account_id": guest_account})).await;
-    phone.drain(Q).await;
+    let join_op = phone.create("space.join", &scope, &space_id, json!({"account_id": guest_account})).await;
+    // Settle the join with its own ack: a quiet gap can miss it under load, and its unread ack
+    // would otherwise satisfy the permission change's wait (Neon r3 #3).
+    let joined = acks(next_ack(&mut phone).await);
+    assert!(
+        joined.iter().any(|r| r.id == join_op && r.seq.is_some() && r.error.is_none()),
+        "the join is accepted: {joined:?}"
+    );
     let newcomer_e = enrol(&s, auth::InviteKind::Device, Some(&guest_account), 184, "").await;
     let mut newcomer = Device::new(&newcomer_e, 184);
     newcomer.connect(&s).await;
@@ -4710,7 +4716,7 @@ async fn a_permission_change_between_segments_never_sends_what_it_hides() {
             if ops_frames == 2 {
                 // The catch-up is running and has published pages: deny this account `view` on
                 // channel A, mid-catch-up.
-                phone
+                let perm_op = phone
                     .create(
                         "channel.set_permission",
                         &scope,
@@ -4718,9 +4724,14 @@ async fn a_permission_change_between_segments_never_sends_what_it_hides() {
                         json!({"target_type":"account","target_id":guest_account,"allow":[],"deny":["view"]}),
                     )
                     .await;
-                // The change must be committed before the catch-up can finish, so take its real ack
-                // instead of a 250 ms quiet gap that a loaded host can miss (Neon r2 #4).
-                let acked = acks(next_ack(&mut phone).await);
+                // The change must be committed before the catch-up can finish, so take the ack that
+                // names this change (not any ack) instead of a 250 ms quiet gap (Neon r2 #4, r3 #3).
+                let acked = loop {
+                    let ack = acks(next_ack(&mut phone).await);
+                    if ack.iter().any(|r| r.id == perm_op) {
+                        break ack;
+                    }
+                };
                 assert!(acked.iter().all(|r| r.seq.is_some() && r.error.is_none()), "{acked:?}");
                 changed = true;
             } else if changed && newcomer.engine.repairing().iter().any(|sc| sc == &scope) {
