@@ -23,12 +23,11 @@ pub fn allowed<'a>(
         return true;
     }
     let Some(table) = op::spec(kind).map(|s| s.table) else { return false };
-    let relevant: Vec<&Op> = ops
-        .into_iter()
-        .filter(|o| {
-            o.scope == scope && o.entity() == Some(entity_id) && op::spec(&o.kind).is_some_and(|s| s.table == table)
-        })
-        .collect();
+    // The ops that write the row being restored: its creator and its deletes, never one that merely
+    // names it in a payload (`sync::written_dep`, D-443 — the creating half is `stored_dep`).
+    let target = crate::sync::Dep { table, id: entity_id.to_string() };
+    let relevant: Vec<&Op> =
+        ops.into_iter().filter(|o| o.scope == scope && crate::sync::written_dep(o).as_ref() == Some(&target)).collect();
     let creator = relevant.iter().copied().filter(|o| op::creates(o)).min_by_key(|o| (o.hlc, &o.id));
     let deleter = relevant
         .iter()

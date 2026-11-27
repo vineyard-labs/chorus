@@ -538,6 +538,20 @@ pub fn stored_dep(op: &Op) -> Option<Dep> {
     if op::creates(op) { created_dep(op) } else { None }
 }
 
+/// The `(table, entity)` row an op writes as its own: what it creates ([`stored_dep`], never a
+/// second derivation of it), or — for an edit, delete or other op on a row that already exists —
+/// the row `op.entity()` names, in the table that entity lives in ([`entity_table`]). The one
+/// answer to "which row does this op write" (D-443), used by `restore::allowed` to find both the
+/// creator and the deletes of an entity it is asked to restore. Payload-keyed kinds (`reaction.*`,
+/// `read.*`, …) write no row of their own, and say so.
+pub(crate) fn written_dep(op: &Op) -> Option<Dep> {
+    if op::creates(op) {
+        return stored_dep(op);
+    }
+    let id = op.entity().filter(|id| !id.is_empty())?;
+    Some(Dep { table: entity_table(op)?, id: id.to_string() })
+}
+
 /// Whether `dep` is one of the `(table, entity)` pairs in `blockers` still has to be created —
 /// `"poll"` matching a `"message"` or `"post"` blocker, as [`Dep::matches_table`] says.
 fn names_uncreated(dep: &Dep, blockers: &BTreeSet<Dep>) -> bool {
@@ -2331,6 +2345,26 @@ mod tests {
             store.pending(&BTreeSet::new(), usize::MAX, true).is_empty(),
             "every restoring copy went back through the outbox"
         );
+    }
+
+    /// The row an op writes as its own (D-443): its created pair for a creating op, its own entity
+    /// for an edit or a delete, and nothing for a payload-keyed kind whose `entity_id` is a parent.
+    /// This is what `restore::allowed` finds a create and its deletes with, so it must be the same
+    /// answer the pump uses for the created case.
+    #[test]
+    fn written_dep_is_the_created_pair_or_the_row_an_op_edits_or_deletes() {
+        let scope = "space:s";
+        let send = local(1, scope, "message.send", "m1", serde_json::json!({"channel_id": "c1", "text": "hi"}));
+        assert_eq!(written_dep(&send), stored_dep(&send), "a creating op's row is its created pair");
+        let target = Some(Dep { table: "message", id: "m1".into() });
+        assert_eq!(written_dep(&send), target);
+        let edit = local(2, scope, "message.edit", "m1", serde_json::json!({"text": "edited"}));
+        assert_eq!(written_dep(&edit), target, "an edit writes the same row and creates nothing");
+        assert_eq!(stored_dep(&edit), None);
+        let delete = local(3, scope, "message.delete", "m1", serde_json::json!({}));
+        assert_eq!(written_dep(&delete), target);
+        let react = local(4, scope, "reaction.add", "m1", serde_json::json!({"target_id": "m1", "emoji": "x"}));
+        assert_eq!(written_dep(&react), None, "a reaction writes its own row, not the message's");
     }
 
     /// One answer to "which `(table, entity)` does this op create" (D-443) for the send rule and

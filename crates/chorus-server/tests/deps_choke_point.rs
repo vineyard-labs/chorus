@@ -39,8 +39,8 @@ const CREATED_PAIR_FNS: &[(&str, &str)] = &[(CORE_SYNC, "created_dep"), (CORE_SY
 const OTHER_TABLE_ENTITY_FNS: &[(&str, &str, &str)] = &[
     // what an op names (its dependencies), not what it creates
     (CORE_SYNC, "deps", "which entities does this op name"),
-    // whether restoring a known entity is allowed, from the ops that made and deleted it
-    ("crates/chorus-core/src/restore.rs", "allowed", "may this account restore this entity"),
+    // the row an op writes as its own (created, edited or deleted); its created half is `stored_dep`
+    (CORE_SYNC, "written_dep", "which row does this op write as its own"),
     // the row an op writes into, for the ownership check
     ("crates/chorus-server/src/ingest.rs", "foreign_item", "does another account own the row"),
     // the home table of the entity an op touches, for the scope check
@@ -193,7 +193,7 @@ fn scan_hand_rolled_created_pair(rel: &str, lexed: &Lexed, excluded: &[(usize, u
         }
         let body = &lexed.code[start..end];
         let reads_table = (calls(body, "spec") && contains(body, ".table")) || calls(body, "entity_table");
-        if reads_table && contains(body, ".entity()") {
+        if reads_table && (contains(body, ".entity()") || contains(body, ".entity_id")) {
             let line = line_of(&lexed.chars, start);
             violations.push(format!(
                 "{rel}:{line}: `{name}` derives a created `(table, entity)` pair by hand; \
@@ -475,6 +475,12 @@ fn guard_catches_planted_violations_and_ignores_tests_and_comments() {
         (
             CORE_REPLICA,
             "fn drop_local_op(&mut self, o: &Op) { let table = crate::sync::entity_table(o); let id = o.entity(); let _ = (table, id); }",
+            "derives a created `(table, entity)` pair by hand",
+        ),
+        // ... and from the public `entity_id` field instead of its `entity()` accessor.
+        (
+            "crates/chorus-server/src/ingest.rs",
+            "fn made(o: &Op) -> Option<(&'static str, String)> { if !op::creates(o) { return None } let s = op::spec(&o.kind)?; Some((s.table, o.entity_id.clone()?)) }",
             "derives a created `(table, entity)` pair by hand",
         ),
     ] {
