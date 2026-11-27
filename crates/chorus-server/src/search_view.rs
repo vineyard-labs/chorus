@@ -44,7 +44,8 @@ impl<'a> CurrentView<'a> {
         if let Some(&ok) = self.channels.get(id) {
             return Ok(ok);
         }
-        let crate::ancestry::WalkOutcome::Root { space_id, hops } = crate::ancestry::walk(self.conn, id)? else {
+        let crate::access::chain::WalkOutcome::Root { space_id, hops } = crate::access::chain::walk(self.conn, id)?
+        else {
             self.channels.insert(id.to_string(), false);
             return Ok(false);
         };
@@ -230,7 +231,9 @@ impl<'a> CurrentView<'a> {
     /// already made it (`channel_space`, `readable()`, the channel list's SQL). Every hop's verdict
     /// is memoized, so a page of replies in sibling threads walks the shared part once.
     fn kept_chat_uncached(&mut self, channel: &str) -> Result<bool, DataError> {
-        let crate::ancestry::WalkOutcome::Root { space_id, hops } = crate::ancestry::walk(self.conn, channel)? else {
+        let crate::access::chain::WalkOutcome::Root { space_id, hops } =
+            crate::access::chain::walk(self.conn, channel)?
+        else {
             return Ok(false);
         };
         let Some(space_kind): Option<String> = self

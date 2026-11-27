@@ -2762,7 +2762,7 @@ fn an_internal_thread_keeps_parent_channel_meta_after_parent_purge() {
 
     purge::run(&w.cfg, &mut w.c, &purge::Target::Message(parent.into()), "test").unwrap();
 
-    let meta = chorus_server::ancestry::thread_parent_meta(&w.c, thread).unwrap();
+    let meta = chorus_server::access::chain::thread_parent_meta(&w.c, thread).unwrap();
     assert_eq!(
         meta,
         Some((Some("Journal".into()), Some("book".into()), Some("#abcdef".into()), None)),

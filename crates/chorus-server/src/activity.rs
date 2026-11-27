@@ -641,7 +641,7 @@ fn load_channel_meta(conn: &Connection, channel_id: &str) -> anyhow::Result<Chan
         .optional()?
         .unwrap_or_default();
     if m.kind.as_deref() == Some("thread")
-        && let Some((pname, picon, pcolor, pavatar)) = crate::ancestry::thread_parent_meta(conn, channel_id)?
+        && let Some((pname, picon, pcolor, pavatar)) = crate::access::chain::thread_parent_meta(conn, channel_id)?
     {
         if m.name.as_deref().is_none_or(|n| n.eq_ignore_ascii_case("thread") || n.trim().is_empty()) {
             m.name = pname;

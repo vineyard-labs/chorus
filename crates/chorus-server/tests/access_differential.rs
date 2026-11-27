@@ -20,6 +20,7 @@ use chorus_core::access::reference::{
 use chorus_core::op::Op;
 use chorus_core::sync::AckResult;
 use chorus_server::{
+    access,
     api_data::{self, Principal as ServerPrincipal},
     app, exports, follows, ingest, messages, oplog, project, purge, receipts, reconcile,
     search::{self, MessageQuery},
@@ -146,7 +147,7 @@ fn planted_ack(conn: &rusqlite::Connection, op: &Op, mut ack: AckResult) -> AckR
         Plant::ErasedTextForAll => {
             let mut targets = reference_ids(op);
             targets.extend(chorus_core::op::message_subject(op));
-            if targets.iter().any(|t| visibility::message_erased(conn, t).unwrap())
+            if targets.iter().any(|t| access::chain::message_erased(conn, t).unwrap())
                 && (err.message == "no such message" || err.code == "unknown_parent")
             {
                 err.code = "forbidden".into();

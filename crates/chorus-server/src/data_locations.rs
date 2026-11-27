@@ -1559,7 +1559,7 @@ mod tests {
     /// D-443 (round 4 findings 2/3/4): the purged-tombstone predicate and the "which channel is
     /// this message in" lookup each have one home. A raw `$.purged` lives only in this registry
     /// (which owns `is_purged_sql`); a parent-channel lookup by message id lives only in
-    /// `ancestry.rs` (walks) and `visibility.rs` (the SQL generators).
+    /// `access/chain.rs` (the walk and the structural SQL generators) and `visibility.rs`.
     fn purged_sql_violations(sources: &[(String, String)]) -> Vec<String> {
         sources
             .iter()
@@ -1569,9 +1569,9 @@ mod tests {
     }
 
     /// The one module that answers "which channel is this message in" (D-443): `visibility.rs`'s
-    /// SQL generators, over both the live row and the purge tombstone, and `ancestry.rs`'s walk.
+    /// SQL generators, over both the live row and the purge tombstone, and `access/chain.rs`'s walk.
     /// `data_locations.rs` is here because this guard holds the fixtures.
-    const PARENT_CHANNEL_MODULES: [&str; 3] = ["ancestry.rs", "visibility.rs", "data_locations.rs"];
+    const PARENT_CHANNEL_MODULES: [&str; 3] = ["chain.rs", "visibility.rs", "data_locations.rs"];
 
     /// Live-message readers that may read one message's channel by id. Each proves the row readable
     /// in the same statement (`readable()`, a `poll`/`poll_nudge` still live, `deleted_at IS NULL`,
@@ -1833,11 +1833,11 @@ mod tests {
     #[test]
     fn the_message_sql_helpers_prefix_their_internal_aliases() {
         let sqls = [
-            crate::visibility::message_channel_sql("?1"),
-            crate::visibility::message_account_sql("?1"),
+            crate::access::chain::message_channel_sql("?1"),
+            crate::access::chain::message_account_sql("?1"),
             crate::visibility::message_public_sql("?1"),
-            crate::visibility::message_known_sql("?1"),
-            crate::visibility::message_erased_sql("?1"),
+            crate::access::chain::message_known_sql("?1"),
+            crate::access::chain::message_erased_sql("?1"),
             crate::visibility::message_history_sql("?2", "?1"),
         ];
         for sql in &sqls {
@@ -1855,7 +1855,7 @@ mod tests {
             }
             assert!(sql.contains("vm_"), "the helpers namespace their aliases: {sql}");
         }
-        let ancestry = named_sources().into_iter().find(|(name, _)| name == "ancestry.rs").map(|(_, t)| t).unwrap();
+        let ancestry = named_sources().into_iter().find(|(name, _)| name == "chain.rs").map(|(_, t)| t).unwrap();
         assert!(!ancestry.contains("FROM channel t "), "thread_parent_meta still binds its parent channel as `t`");
         assert!(ancestry.contains("FROM channel th "), "thread_parent_meta namespaces its parent channel as `th`");
     }
@@ -1934,7 +1934,7 @@ mod tests {
                 "fn f() {\n    let sql = \"SELECT channel_id FROM message WHERE id = ?1\";\n}".to_string(),
             ),
             (
-                "ancestry.rs".to_string(),
+                "chain.rs".to_string(),
                 "fn f() {\n    let sql = \"SELECT channel_id FROM message WHERE id = ?1\";\n}".to_string(),
             ),
         ];

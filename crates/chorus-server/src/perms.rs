@@ -120,9 +120,9 @@ fn one_sql(account: &str, channel: &str, perm: &str) -> String {
 }
 
 /// SQL: the channel whose permissions the channel (an SQL expression) has. Delegates to the single
-/// bounded thread-ancestry SQL generator in [`crate::ancestry::root_channel_sql`] (D-442, D-443).
+/// bounded thread-ancestry SQL generator in [`crate::access::chain::root_channel_sql`] (D-442, D-443).
 pub(crate) fn root_sql(channel: &str) -> String {
-    crate::ancestry::root_channel_sql(channel)
+    crate::access::chain::root_channel_sql(channel)
 }
 
 /// SQL boolean: may the account (an SQL expression, e.g. `?2`) use `perm` in the channel (an SQL
@@ -236,9 +236,9 @@ fn role(conn: &Connection, account: &str, space: &str) -> rusqlite::Result<Optio
 fn message_channel(conn: &Connection, message: &str) -> rusqlite::Result<Option<(String, Option<String>)>> {
     let sql = format!(
         "SELECT coalesce({}, ''), {} WHERE {}",
-        crate::visibility::message_channel_sql("?1"),
-        crate::visibility::message_account_sql("?1"),
-        crate::visibility::message_known_sql("?1"),
+        crate::access::chain::message_channel_sql("?1"),
+        crate::access::chain::message_account_sql("?1"),
+        crate::access::chain::message_known_sql("?1"),
     );
     conn.prepare_cached(&sql)?.query_row([message], |r| Ok((r.get::<_, String>(0)?, r.get(1)?))).optional()
 }
@@ -325,7 +325,7 @@ pub fn target_hold(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<Op
     };
     // A broken chain (a parent row gone without its D-463 tombstone, a cycle, a foreign hop) is a
     // damaged input: its answers stay with the later rules until slice 1b (ACCESS.md §6.3).
-    if !matches!(crate::ancestry::walk(conn, &channel)?, crate::ancestry::WalkOutcome::Root { .. }) {
+    if !matches!(crate::access::chain::walk(conn, &channel)?, crate::access::chain::WalkOutcome::Root { .. }) {
         return Ok(None);
     }
     if crate::visibility::write_target_visible(conn, author, id, fetch)? {
@@ -402,7 +402,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     // it the channel exists. Only a channel it can see is named as being elsewhere (G5).
     if matches!(o.kind.as_str(), "message.send" | "message.forward")
         && let Some(ch) = chat_target(conn, o)?
-        && let Some(ch_space) = crate::ancestry::channel_space(conn, &ch)?
+        && let Some(ch_space) = crate::access::chain::channel_space(conn, &ch)?
         && ch_space != space
         && channel_lacks_view(conn, author, &ch_space, &ch)?
     {
@@ -618,14 +618,14 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
         }
         // D-271/D-463: a purged parent (or a chain through one) is erased: no new child thread,
         // for anyone. After the view check, so a hidden channel never discloses the parent's state.
-        match crate::ancestry::check_new_thread_depth(conn, parent)? {
-            Err(crate::ancestry::NewThreadRefusal::ParentErased) => {
+        match crate::access::chain::check_new_thread_depth(conn, parent)? {
+            Err(crate::access::chain::NewThreadRefusal::ParentErased) => {
                 return Ok(Some(WriteDenial::read_only(PARENT_ERASED)));
             }
-            Err(crate::ancestry::NewThreadRefusal::TooDeep) => {
+            Err(crate::access::chain::NewThreadRefusal::TooDeep) => {
                 return Ok(Some(WriteDenial::with_code(
-                    crate::ancestry::TOO_DEEP_CODE,
-                    crate::ancestry::TOO_DEEP_MESSAGE,
+                    crate::access::chain::TOO_DEEP_CODE,
+                    crate::access::chain::TOO_DEEP_MESSAGE,
                 )));
             }
             Ok(()) => {}
@@ -1030,7 +1030,7 @@ pub(crate) fn pre_related_channel_denial(conn: &Connection, author: &str, o: &Op
         if let Some(parent) = str_of(&o.payload, "parent_message_id")
             && let Some((parent_ch, _)) = message_channel(conn, parent)?
             && !parent_ch.is_empty()
-            && crate::ancestry::channel_space(conn, &parent_ch)?.as_deref() == Some(space)
+            && crate::access::chain::channel_space(conn, &parent_ch)?.as_deref() == Some(space)
             && !can(conn, author, &parent_ch, "view")?
         {
             return Ok(Some("you don't have the thread permission in this channel".into()));
@@ -1039,13 +1039,13 @@ pub(crate) fn pre_related_channel_denial(conn: &Connection, author: &str, o: &Op
     }
     if o.kind.starts_with("read.") {
         if let Some(cid) = str_of(&o.payload, "channel_id")
-            && crate::ancestry::channel_space(conn, cid)?.as_deref() == Some(space)
+            && crate::access::chain::channel_space(conn, cid)?.as_deref() == Some(space)
             && channel_lacks_view(conn, author, space, cid)?
         {
             return Ok(Some("you don't have the view permission in this channel".into()));
         }
         if let Some((msg_ch, _)) = message_target(o).map(|m| message_channel(conn, m)).transpose()?.flatten()
-            && crate::ancestry::channel_space(conn, &msg_ch)?.as_deref() == Some(space)
+            && crate::access::chain::channel_space(conn, &msg_ch)?.as_deref() == Some(space)
             && channel_lacks_view(conn, author, space, &msg_ch)?
         {
             return Ok(Some("you don't have the view permission in this channel".into()));
@@ -1066,7 +1066,7 @@ pub(crate) fn pre_related_channel_denial(conn: &Connection, author: &str, o: &Op
         None
     };
     let Some(channel) = ch else { return Ok(None) };
-    if crate::ancestry::channel_space(conn, &channel)?.as_deref() != Some(space) {
+    if crate::access::chain::channel_space(conn, &channel)?.as_deref() != Some(space) {
         return Ok(None);
     }
     let has_ref = matches!(o.kind.as_str(), "message.send" | "message.forward")
@@ -1156,8 +1156,8 @@ pub fn read_only(conn: &Connection, o: &Op) -> anyhow::Result<Option<String>> {
         return Ok(None);
     }
     let Some((channel, check_archived)) = state_target(conn, o)? else { return Ok(None) };
-    let outcome = crate::ancestry::walk(conn, &channel)?;
-    if matches!(outcome, crate::ancestry::WalkOutcome::MissingChannel) {
+    let outcome = crate::access::chain::walk(conn, &channel)?;
+    if matches!(outcome, crate::access::chain::WalkOutcome::MissingChannel) {
         return Ok(None);
     }
     if let Some(first) = outcome.hops().first()
@@ -1182,8 +1182,8 @@ pub fn read_only(conn: &Connection, o: &Op) -> anyhow::Result<Option<String>> {
         return Ok(Some(PARENT_ERASED.into()));
     }
     match outcome {
-        crate::ancestry::WalkOutcome::Root { space_id, .. } if space_id == space => Ok(None),
-        crate::ancestry::WalkOutcome::MissingParentMessage { .. } => Ok(Some(PARENT_ERASED.into())),
+        crate::access::chain::WalkOutcome::Root { space_id, .. } if space_id == space => Ok(None),
+        crate::access::chain::WalkOutcome::MissingParentMessage { .. } => Ok(Some(PARENT_ERASED.into())),
         _ => Ok(Some(GONE.into())),
     }
 }
@@ -1205,7 +1205,8 @@ fn refusal(dm: bool) -> String {
 fn foreign_space(conn: &Connection, o: &Op, space: &str) -> anyhow::Result<Option<&'static str>> {
     let p = &o.payload;
     let k = o.kind.as_str();
-    let channel_space = |id: &str| -> rusqlite::Result<Option<String>> { crate::ancestry::channel_space(conn, id) };
+    let channel_space =
+        |id: &str| -> rusqlite::Result<Option<String>> { crate::access::chain::channel_space(conn, id) };
     let message_space = |id: &str| -> rusqlite::Result<Option<String>> {
         match message_channel(conn, id)? {
             Some((channel, _)) => channel_space(&channel),
@@ -1218,7 +1219,7 @@ fn foreign_space(conn: &Connection, o: &Op, space: &str) -> anyhow::Result<Optio
             return Ok(Some("channel"));
         }
         if let Some(id) = o.entity() {
-            let existing = crate::ancestry::channel_structure(conn, id)?;
+            let existing = crate::access::chain::channel_structure(conn, id)?;
             if let Some((home, kind, parent, special)) = existing {
                 if home.as_deref().is_some_and(|home| home != space) {
                     return Ok(Some("channel"));

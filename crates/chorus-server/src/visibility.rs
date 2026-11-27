@@ -8,74 +8,10 @@ use chorus_core::sync::Digest;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde_json::Value;
 
+use crate::access::chain::{
+    message_account_sql, message_channel_sql, message_erased, message_known_sql, message_meta_sql,
+};
 use crate::oplog;
-
-/// The one answer to "what are this message's structural details" (D-443, round 3 finding 2): the
-/// value of `column` for the message `id` (an SQL expression) - its projected row, or, when a purge
-/// erased the row, its `message.send`/`message.forward` tombstone, which keeps exactly these fields
-/// (`data_locations::TOMBSTONE_KEYS`). `column` is one of `channel_id`, `visibility`, `received_at`,
-/// `account_id`; a tombstone's `visibility` is rebuilt as `{"mode": ...}` alone (the purge keeps no
-/// member ids or other keys), so `NULL` here means "no row and no tombstone" or a legacy bare
-/// tombstone - and every reader below treats those as hidden, never public (fail closed).
-pub fn message_meta_sql(id: &str, column: &str) -> String {
-    let from_tombstone = match column {
-        "channel_id" => "json_extract(vm_t.payload, '$.channel_id')".to_string(),
-        "visibility" => "CASE WHEN json_type(vm_t.payload, '$.visibility.mode') = 'text'
-                           THEN json_object('mode', json_extract(vm_t.payload, '$.visibility.mode')) END"
-            .to_string(),
-        "received_at" => "vm_t.received_at".to_string(),
-        "account_id" => "vm_t.account_id".to_string(),
-        _ => panic!("not a message structural column: {column}"),
-    };
-    format!(
-        "coalesce((SELECT vm_m.{column} FROM message vm_m WHERE vm_m.id = {id}),
-                  (SELECT {from_tombstone} FROM op vm_t
-                    WHERE vm_t.entity_id = {id} AND vm_t.kind IN ('message.send', 'message.forward')
-                      AND NOT EXISTS (SELECT 1 FROM message vm_m2 WHERE vm_m2.id = {id})
-                      AND {}
-                    ORDER BY vm_t.hlc LIMIT 1))",
-        crate::data_locations::is_purged_sql("vm_t")
-    )
-}
-
-/// SQL boolean: does `id` name a message at all - a projected row, or a send/forward tombstone?
-/// An unknown id is an early reference (left alone); a tombstone is a message that is known and
-/// erased, which fails closed rather than passing.
-pub fn message_known_sql(id: &str) -> String {
-    format!(
-        "(EXISTS (SELECT 1 FROM message vm_m WHERE vm_m.id = {id})
-          OR EXISTS (SELECT 1 FROM op vm_k WHERE vm_k.entity_id = {id}
-                       AND vm_k.kind IN ('message.send', 'message.forward') AND {}))",
-        crate::data_locations::is_purged_sql("vm_k")
-    )
-}
-
-/// The channel a message (an SQL expression) is in, from its row or its tombstone.
-pub fn message_channel_sql(id: &str) -> String {
-    message_meta_sql(id, "channel_id")
-}
-
-/// SQL boolean: `id` names a message that was physically erased by a purge (no projected row, but
-/// a purged `message.send`/`message.forward` tombstone). The structure survives (D-463); the
-/// message itself is gone.
-pub fn message_erased_sql(id: &str) -> String {
-    format!(
-        "(NOT EXISTS (SELECT 1 FROM message vm_m WHERE vm_m.id = {id})
-          AND EXISTS (SELECT 1 FROM op vm_e WHERE vm_e.entity_id = {id}
-                        AND vm_e.kind IN ('message.send', 'message.forward') AND {}))",
-        crate::data_locations::is_purged_sql("vm_e")
-    )
-}
-
-/// [`message_erased_sql`] from the database.
-pub fn message_erased(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
-    conn.prepare_cached(&format!("SELECT {}", message_erased_sql("?1")))?.query_row([id], |r| r.get(0))
-}
-
-/// The account a message was sent by, from its row or its tombstone.
-pub fn message_account_sql(id: &str) -> String {
-    message_meta_sql(id, "account_id")
-}
 
 /// Whether a message (an SQL expression) is public: a row's own visibility (NULL is the legacy
 /// default public value, any mode other than `all` is private), or a tombstone's mode `all`. A
@@ -159,7 +95,7 @@ fn history_cutoff_sql(account: &str, space: &str) -> String {
 /// never, failing closed), or the `history` permission. Projected channels with NULL `space_id`
 /// fail closed; unprojected early channels pass.
 fn history_of_sql(account: &str, channel: &str, received_at: &str, owner: &str) -> String {
-    let space = crate::ancestry::channel_space_sql(channel);
+    let space = crate::access::chain::channel_space_sql(channel);
     format!(
         "coalesce(({owner} = {account}
           OR (NOT EXISTS (SELECT 1 FROM channel hcn WHERE hcn.id = {channel} AND hcn.space_id IS NULL)
@@ -184,7 +120,7 @@ pub fn history_sql(account: &str, m: &str) -> String {
 /// Shared bounded ancestor walk (D-442, D-443) requiring live space and live ancestor channels
 /// (`Fetch` / `Live` / `Notify` / `refer`).
 pub(crate) fn visible_channel_expr_sql(account: &str, channel: &str, token_own_only: Option<&str>) -> String {
-    crate::ancestry::visible_channel_sql(
+    crate::access::chain::visible_channel_sql(
         account,
         channel,
         token_own_only,
@@ -197,7 +133,7 @@ pub(crate) fn visible_channel_expr_sql(account: &str, channel: &str, token_own_o
 /// Sync (`Action::Receive`) variant of [`visible_channel_expr_sql`]: soft-deleted channels and
 /// spaces still sync.
 fn sync_visible_channel_expr_sql(account: &str, channel: &str, token_own_only: Option<&str>) -> String {
-    crate::ancestry::visible_channel_sql(
+    crate::access::chain::visible_channel_sql(
         account,
         channel,
         token_own_only,
@@ -248,9 +184,9 @@ fn sync_visible_channel_sql(account: &str) -> String {
     sync_visible_channel_expr_sql(account, "c.id", None)
 }
 
-/// Live G6 liveness check for `channel` (delegates to [`crate::ancestry::live_channel_sql`]).
+/// Live G6 liveness check for `channel` (delegates to [`crate::access::chain::live_channel_sql`]).
 pub(crate) fn live_channel_sql(channel: &str) -> String {
-    crate::ancestry::live_channel_sql(channel)
+    crate::access::chain::live_channel_sql(channel)
 }
 
 /// Whether `account` can currently view `channel` (live channel, live space, `scope_access`, root
@@ -275,12 +211,12 @@ pub(crate) fn history_cutoff(conn: &Connection, account: &str, space: &str) -> r
 }
 
 /// Thread-ancestry walks shared by every account ONE op is judged for (D-443, D3 r9): each channel
-/// is walked once through [`crate::ancestry::walk`] and the outcome reused for every recipient of
+/// is walked once through [`crate::access::chain::walk`] and the outcome reused for every recipient of
 /// a fan-out, by the sync rule and the chat policy alike. Never keep one across ops: the walks
 /// would go stale as the chain changes.
 #[derive(Default)]
 pub(crate) struct Chains {
-    walks: HashMap<String, Rc<crate::ancestry::WalkOutcome>>,
+    walks: HashMap<String, Rc<crate::access::chain::WalkOutcome>>,
 }
 
 impl Chains {
@@ -288,11 +224,11 @@ impl Chains {
         &mut self,
         conn: &Connection,
         channel: &str,
-    ) -> rusqlite::Result<Rc<crate::ancestry::WalkOutcome>> {
+    ) -> rusqlite::Result<Rc<crate::access::chain::WalkOutcome>> {
         if let Some(walk) = self.walks.get(channel) {
             return Ok(walk.clone());
         }
-        let walk = Rc::new(crate::ancestry::walk(conn, channel)?);
+        let walk = Rc::new(crate::access::chain::walk(conn, channel)?);
         self.walks.insert(channel.to_string(), walk.clone());
         Ok(walk)
     }
@@ -326,18 +262,18 @@ fn post_readable(conn: &Connection, author: &str, id: &str) -> rusqlite::Result<
     Ok(conn.query_row(&sql, params![id, author], |r| r.get(0)).optional()?.unwrap_or(true))
 }
 
-/// Walk every ancestor channel/message of `channel_id` via [`crate::ancestry::walk`], verifying
+/// Walk every ancestor channel/message of `channel_id` via [`crate::access::chain::walk`], verifying
 /// audience (`stored_public`) and join history (`message_history_sql`) at every ancestor message,
-/// matching `ancestry::chain_admits`. An unprojected starting channel or a broken/erased public
+/// matching `access::chain::chain_admits`. An unprojected starting channel or a broken/erased public
 /// post-join chain passes here so `perms::write_decision` applies root `view` first and then
 /// `forbidden` / D-271 `chat_read_only`.
 fn channel_accessible(conn: &Connection, author: &str, channel_id: &str) -> rusqlite::Result<bool> {
-    let outcome = crate::ancestry::walk(conn, channel_id)?;
+    let outcome = crate::access::chain::walk(conn, channel_id)?;
     let hist_sql = format!("SELECT {}", crate::visibility::message_history_sql("?2", "?1"));
     for step in outcome.hops() {
         let Some(parent) = step.via_parent.as_ref() else { continue };
         if parent.account_id.as_deref() != Some(author) {
-            if !crate::ancestry::stored_public(parent.visibility.as_deref(), parent.purged) {
+            if !crate::access::chain::stored_public(parent.visibility.as_deref(), parent.purged) {
                 return Ok(false);
             }
             if !conn.prepare_cached(&hist_sql)?.query_row(params![&parent.id, author], |r| r.get::<_, bool>(0))? {
@@ -612,7 +548,7 @@ fn visible_with(account: &str, o: &Op, look: &mut dyn Lookups) -> anyhow::Result
 }
 
 /// Straight from the database, one question at a time; channel ancestry is walked once per op
-/// ([`Chains`]) and judged per account by [`crate::ancestry::chain_admits`].
+/// ([`Chains`]) and judged per account by [`crate::access::chain::chain_admits`].
 struct Direct<'a> {
     conn: &'a Connection,
     account: &'a str,
@@ -633,7 +569,7 @@ impl Lookups for Direct<'_> {
     }
     fn channel(&mut self, id: &str) -> anyhow::Result<bool> {
         let walk = self.chains.walk(self.conn, id)?;
-        Ok(crate::ancestry::chain_admits(self.conn, self.account, &walk)?)
+        Ok(crate::access::chain::chain_admits(self.conn, self.account, &walk)?)
     }
     fn attachment(&mut self, id: &str) -> anyhow::Result<bool> {
         let sql = format!("SELECT {} FROM (SELECT ?2 AS id) a", visible_attachment_sql("?1"));
@@ -906,7 +842,7 @@ pub fn backfill_for_public_send(conn: &Connection, o: &Op) -> anyhow::Result<Vec
     }
     // threads (and nested threads) started under this message before it arrived, and their messages
     let space = o.scope.strip_prefix("space:").unwrap_or_default();
-    let (threads, msgs) = crate::ancestry::descendant_threads_and_messages(conn, message_id, space)?;
+    let (threads, msgs) = crate::access::chain::descendant_threads_and_messages(conn, message_id, space)?;
     for thread in threads {
         earlier.extend(oplog::for_entity(conn, &thread)?);
     }

@@ -83,7 +83,7 @@ pub struct Loaded {
 /// cost × those recipients); the delivery worker once per chat notification it delivers; a write
 /// once when it needs the speaker rule.
 pub fn chat_policy(conn: &Connection, account: &str, at: i64, channel: &str) -> anyhow::Result<access::ChatPolicy> {
-    chat_policy_after(conn, account, at, channel, &crate::ancestry::walk(conn, channel)?)
+    chat_policy_after(conn, account, at, channel, &crate::access::chain::walk(conn, channel)?)
 }
 
 /// [`chat_policy`] with `channel`'s ancestry already walked: a fan-out walks it once per op and
@@ -120,7 +120,7 @@ pub fn chat_policy_after(
     account: &str,
     at: i64,
     channel: &str,
-    walk: &crate::ancestry::WalkOutcome,
+    walk: &crate::access::chain::WalkOutcome,
 ) -> anyhow::Result<access::ChatPolicy> {
     policy(conn, account, at, channel, walk, true)
 }
@@ -129,7 +129,7 @@ pub fn chat_policy_after(
 /// root. Public only so the tests can compare the shortcut with it; nothing else calls it.
 #[doc(hidden)]
 pub fn resolved(conn: &Connection, account: &str, at: i64, channel: &str) -> anyhow::Result<access::ChatPolicy> {
-    policy(conn, account, at, channel, &crate::ancestry::walk(conn, channel)?, false)
+    policy(conn, account, at, channel, &crate::access::chain::walk(conn, channel)?, false)
 }
 
 fn policy(
@@ -137,10 +137,10 @@ fn policy(
     account: &str,
     at: i64,
     channel: &str,
-    walk: &crate::ancestry::WalkOutcome,
+    walk: &crate::access::chain::WalkOutcome,
     shortcut: bool,
 ) -> anyhow::Result<access::ChatPolicy> {
-    let crate::ancestry::WalkOutcome::Root { space_id, hops } = walk else {
+    let crate::access::chain::WalkOutcome::Root { space_id, hops } = walk else {
         return Ok(CLOSED);
     };
     if !shortcut {
@@ -175,7 +175,7 @@ fn policy(
 
 /// The answer 4b and 4c agree on: open when the space is readable and no hop is archived or
 /// deleted, closed otherwise.
-fn shortcut_answer(readable: bool, hops: &[crate::ancestry::ChainStep]) -> access::ChatPolicy {
+fn shortcut_answer(readable: bool, hops: &[crate::access::chain::ChainStep]) -> access::ChatPolicy {
     let open = readable && !hops.iter().any(|h| h.channel.archived || h.channel.deleted);
     if open { OPEN } else { CLOSED }
 }
@@ -188,7 +188,7 @@ fn shortcut_answer(readable: bool, hops: &[crate::ancestry::ChainStep]) -> acces
 fn dm_lists_none_of_ours(
     conn: &Connection,
     account: &str,
-    hops: &[crate::ancestry::ChainStep],
+    hops: &[crate::access::chain::ChainStep],
 ) -> anyhow::Result<bool> {
     for hop in hops {
         let Some(raw) = hop.channel.member_ids.as_deref() else { continue };
@@ -1215,7 +1215,11 @@ pub fn loads_on_this_thread() -> u64 {
 /// (D3 merge, review finding 4b; before, any row of the account turned the shortcut off). One range
 /// read of `pref`'s primary key, over the exact keys the loader turns into
 /// `Config.prefs.chat_exclude` (an account has few), matched against the hops in memory.
-fn excluded_on_chain(conn: &Connection, account: &str, hops: &[crate::ancestry::ChainStep]) -> anyhow::Result<bool> {
+fn excluded_on_chain(
+    conn: &Connection,
+    account: &str,
+    hops: &[crate::access::chain::ChainStep],
+) -> anyhow::Result<bool> {
     let mut st = conn.prepare_cached(EXCLUDED_CHANNELS)?;
     let mut rows = st.query(params![account])?;
     while let Some(row) = rows.next()? {
@@ -1378,7 +1382,7 @@ fn listed(raw: &str) -> Result<Vec<String>, Malformed> {
     Ok(ids)
 }
 
-/// One chat row of [`crate::ancestry::ACCOUNT_CHATS`] as the core resolver reads it; the thread
+/// One chat row of [`crate::access::chain::ACCOUNT_CHATS`] as the core resolver reads it; the thread
 /// parent channel (one hop) is resolved by that statement, inside the ancestry module (D-443).
 fn chat(
     id: String,
@@ -1509,10 +1513,11 @@ const SPACE_FOR_POLICY: &str = "SELECT s.kind, s.deleted_at IS NULL
 /// The account's own spaces come from `scope_access` (primary key `(account_id, scope)`); each
 /// thread's parent channel is one primary-key hop, resolved in the ancestry module (D-443). The
 /// statement is built once (it names the message-channel choke point) and cached.
-static CHANNELS: std::sync::LazyLock<String> = std::sync::LazyLock::new(crate::ancestry::account_chats);
+static CHANNELS: std::sync::LazyLock<String> = std::sync::LazyLock::new(crate::access::chain::account_chats);
 
 /// [`CHANNELS`] for one space (`?2`): stage 4's `Chats` for the space the answered chain is in.
-static CHATS_IN_SPACE: std::sync::LazyLock<String> = std::sync::LazyLock::new(crate::ancestry::account_chats_in_space);
+static CHATS_IN_SPACE: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(crate::access::chain::account_chats_in_space);
 
 /// The account's invalidation counters and the database's generation token, one statement (the
 /// generation is a single `server_meta` row; the counters a primary-key lookup). `?2` is

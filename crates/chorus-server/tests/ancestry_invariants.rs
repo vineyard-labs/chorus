@@ -1,10 +1,10 @@
-//! Single-choke-point invariants for thread ancestry (`crates/chorus-server/src/ancestry.rs`, D-442, D-273, D-443).
+//! Single-choke-point invariants for thread ancestry (`crates/chorus-server/src/access/chain.rs`, D-442, D-273, D-443).
 //!
 //! 1. Source-scan guard: fails if any source file under `crates/chorus-server/src/` other than
-//!    `ancestry.rs` (the whole allow-list) contains a recursive CTE (`WITH RECURSIVE`) or a thread
+//!    `access/chain.rs` (the whole allow-list) contains a recursive CTE (`WITH RECURSIVE`) or a thread
 //!    parent-walk over `channel`/`message` (SQL in any line layout, a Rust loop, a recursive fn).
 //!    Whole files are scanned; only inline `#[cfg(test)] mod … { … }` blocks are removed, by
-//!    parsing. A loop around any one-hop reader `ancestry.rs` exports is a walk too; every public
+//!    parsing. A loop around any one-hop reader `access/chain.rs` exports is a walk too; every public
 //!    item there is classified as one-hop or whole-chain. Planted fixtures prove a walk in
 //!    `app/sync.rs` / `app/paged.rs`, and a loop over `ancestry::channel_structure`, are caught.
 //! 2. D-442 nesting cap: creating a thread at depth 32 succeeds; depth 33 is refused with code
@@ -76,20 +76,31 @@ fn filters_one_id(sql: &str) -> bool {
 }
 
 /// Names that read one thread hop: the parent link column, the core resolver's one-hop field, and
-/// every one-hop reader `ancestry.rs` exports ([`ONE_HOP_READERS`]). A loop around any of them
-/// outside ancestry.rs is a second walk.
+/// every one-hop reader `access/chain.rs` exports ([`ONE_HOP_READERS`]). A loop around any of them
+/// outside access/chain.rs is a second walk.
 const PARENT_TOKENS: [&str; 4] = ["parent_message_id", "parent_channel", "parent_meta", "thread_parent"];
 
-/// The public functions and statements of `ancestry.rs` that read ONE hop of a thread chain (a
+/// The public functions and statements of `access/chain.rs` that read ONE hop of a thread chain (a
 /// parent link, or what sits one hop up). Calling one in a loop elsewhere walks the chain again.
-const ONE_HOP_READERS: [&str; 5] =
-    ["thread_parent_meta", "thread_parent_id", "channel_structure", "account_chats", "account_chats_in_space"];
+const ONE_HOP_READERS: [&str; 7] = [
+    "thread_parent_meta",
+    "thread_parent_id",
+    "channel_structure",
+    "account_chats",
+    "account_chats_in_space",
+    "message_meta_sql",
+    "message_channel_sql",
+];
 
-/// The rest of `ancestry.rs`'s public items: whole-chain answers (a walk, or a bounded SQL walk)
+/// The rest of `access/chain.rs`'s public items: whole-chain answers (a walk, or a bounded SQL walk)
 /// and plain values. Every public item there is in exactly one of the two lists
 /// (`every_public_ancestry_item_is_classified`), so a new one-hop reader can't slip past the loop
 /// rule unnamed.
-const WHOLE_CHAIN_OR_VALUE: [&str; 24] = [
+const WHOLE_CHAIN_OR_VALUE: [&str; 28] = [
+    "message_known_sql",
+    "message_erased_sql",
+    "message_erased",
+    "message_account_sql",
     "MAX_THREAD_DEPTH",
     "TOO_DEEP_CODE",
     "TOO_DEEP_MESSAGE",
@@ -205,7 +216,7 @@ fn scan_source(rel: &str, full: &str) -> Vec<String> {
     violations
 }
 
-/// D-443 choke-point guard: NO file under `crates/chorus-server/src/` except `ancestry.rs` may
+/// D-443 choke-point guard: NO file under `crates/chorus-server/src/` except `access/chain.rs` may
 /// contain a recursive CTE or a thread parent-walk over `message`/`channel`.
 #[test]
 fn no_second_ancestry_walk_outside_ancestry_module() {
@@ -226,16 +237,16 @@ fn no_second_ancestry_walk_outside_ancestry_module() {
         violations.extend(scan_source(&rel, &full));
     }
 
-    assert!(found_ancestry, "crates/chorus-server/src/ancestry.rs must exist as the single ancestry choke point");
+    assert!(found_ancestry, "crates/chorus-server/src/access/chain.rs must exist as the single ancestry choke point");
     assert!(
         violations.is_empty(),
-        "Found ancestry walks outside crates/chorus-server/src/ancestry.rs:\n{}",
+        "Found ancestry walks outside crates/chorus-server/src/access/chain.rs:\n{}",
         violations.join("\n")
     );
 }
 
 /// The one file the guard allows a walk in (D-443: the allow-list names only the module).
-const ALLOWED: &str = "ancestry.rs";
+const ALLOWED: &str = "access/chain.rs";
 
 /// A planted second walk in the sync socket file, after a `#[cfg(test)]` module at its top (the
 /// real `app/sync.rs` opens with `#[cfg(test)] pub(crate) mod test_hooks`). Fixture text, not code.
@@ -324,7 +335,7 @@ fn guard_catches_a_planted_walk_in_app_paged() {
 
 /// A planted walk through the one-hop helper the r9 guard missed (r9 Opus 5):
 /// `ancestry::channel_structure` returns a channel's `parent_message_id`, and its SQL lives in
-/// ancestry.rs, so only the loop around it shows the walk. Fixture text, not code.
+/// access/chain.rs, so only the loop around it shows the walk. Fixture text, not code.
 const PLANTED_ONE_HOP: &str = r##"use crate::ancestry;
 
 pub fn root_of(conn: &rusqlite::Connection, start: &str) -> rusqlite::Result<String> {
@@ -349,7 +360,7 @@ fn guard_catches_a_loop_over_a_one_hop_ancestry_helper() {
     );
 }
 
-/// Every public item of `ancestry.rs` is classified as a one-hop reader (the loop rule names it) or
+/// Every public item of `access/chain.rs` is classified as a one-hop reader (the loop rule names it) or
 /// as a whole-chain answer or value (D3 r10, r9 Opus 5).
 #[test]
 fn every_public_ancestry_item_is_classified() {
@@ -375,14 +386,14 @@ fn every_public_ancestry_item_is_classified() {
     }
     assert!(names.len() > 10, "found only {names:?}");
     let both: Vec<&str> = ONE_HOP_READERS.iter().copied().filter(|n| WHOLE_CHAIN_OR_VALUE.contains(n)).collect();
-    assert!(both.is_empty(), "public items of ancestry.rs classified as BOTH one-hop and whole-chain: {both:?}");
+    assert!(both.is_empty(), "public items of access/chain.rs classified as BOTH one-hop and whole-chain: {both:?}");
     let unclassified: Vec<&String> = names
         .iter()
         .filter(|n| !ONE_HOP_READERS.contains(&n.as_str()) && !WHOLE_CHAIN_OR_VALUE.contains(&n.as_str()))
         .collect();
     assert!(
         unclassified.is_empty(),
-        "public items of ancestry.rs not classified as one-hop readers or whole-chain answers: {unclassified:?}"
+        "public items of access/chain.rs not classified as one-hop readers or whole-chain answers: {unclassified:?}"
     );
 }
 
@@ -409,7 +420,7 @@ fn depth_cap_definitions(files: &[(String, String)]) -> Vec<(String, usize)> {
 }
 
 /// ACCESS-core-cap (D-442, D-443): "how deep do threads nest" has ONE definition, in
-/// `chorus_core::identity::access`, which `ancestry.rs` re-exports. A second `const` (in the same
+/// `chorus_core::identity::access`, which `access/chain.rs` re-exports. A second `const` (in the same
 /// file) or a `static` anywhere else under `crates/*/src` is a second answer, even if it holds the
 /// same number today.
 fn the_one_depth_cap(definitions: &[(String, usize)]) -> Result<(), String> {
@@ -422,7 +433,7 @@ fn the_one_depth_cap(definitions: &[(String, usize)]) -> Result<(), String> {
     match definitions.first() {
         Some((rel, _)) if rel == CORE_DEPTH_CAP => Ok(()),
         Some((rel, _)) => Err(format!(
-            "the D-442 depth cap is defined in {rel}, not {CORE_DEPTH_CAP}; `crates/chorus-server/src/ancestry.rs` re-exports it"
+            "the D-442 depth cap is defined in {rel}, not {CORE_DEPTH_CAP}; `crates/chorus-server/src/access/chain.rs` re-exports it"
         )),
         None => unreachable!("one definition was counted above"),
     }

@@ -158,7 +158,7 @@ const RULES: &[Rule] = &[
         ],
         allow: &[
             AllowEntry {
-                file: "crates/chorus-server/src/ancestry.rs",
+                file: "crates/chorus-server/src/access/chain.rs",
                 reason: "Slice 1a bounded chain visibility & ancestor history cutoff until Slice 1b `access/chain.rs`",
             },
             AllowEntry {
@@ -204,7 +204,7 @@ const RULES: &[Rule] = &[
         patterns: &[MatchKind::StringSqlPhrase(&["WITH", "RECURSIVE"]), MatchKind::StringWord("parent_message_id")],
         allow: &[
             AllowEntry {
-                file: "crates/chorus-server/src/ancestry.rs",
+                file: "crates/chorus-server/src/access/chain.rs",
                 reason: "sole bounded thread-ancestry CTE and iterative walk until Slice 1b `access/chain.rs`",
             },
             AllowEntry {
@@ -336,7 +336,7 @@ const RULES: &[Rule] = &[
                 reason: "notification recipient reach & delivery check until Slice 1b `access/`",
             },
             AllowEntry {
-                file: "crates/chorus-server/src/ancestry.rs",
+                file: "crates/chorus-server/src/access/chain.rs",
                 reason: "ancestry reader scope check until Slice 1b `access/`",
             },
             AllowEntry {
