@@ -6,8 +6,9 @@
 //!
 //! A tar rather than a custom container so a restore is possible without this program: `age -d`
 //! and `tar -xf` on any machine the owner has. Only what we write is read back (regular files,
-//! names under 100 or split into the prefix field, sizes below 8 GiB), and a path that would
-//! escape the destination is refused.
+//! names under 100 or split into the prefix field, any size: octal below 8 GiB and GNU base-256
+//! from 8 GiB, which GNU tar, bsdtar and Python's tarfile read), and a path that would escape the
+//! destination is refused.
 
 use std::fs::File;
 use std::io::{Read, Write};
@@ -113,7 +114,6 @@ fn header(out: &mut dyn Write, name: &str, size: u64) -> anyhow::Result<u64> {
     ensure!(!name.is_empty() && !name.starts_with('/'), "a tar name must be relative: {name}");
     ensure!(!name.contains('\\') && !name.contains(':'), "a tar name has a Windows separator or drive: {name}");
     ensure!(!name.split('/').any(|part| part == ".."), "a tar name must not climb: {name}");
-    ensure!(size < 8 * 1024 * 1024 * 1024, "a tar entry is limited to 8 GiB");
     let mut block = [0u8; BLOCK];
     let (prefix, leaf) = split_name(name);
     put(&mut block[0..100], leaf.as_bytes());
@@ -123,7 +123,7 @@ fn header(out: &mut dyn Write, name: &str, size: u64) -> anyhow::Result<u64> {
     put(&mut block[100..108], b"0000600\0");
     put(&mut block[108..116], b"0000000\0");
     put(&mut block[116..124], b"0000000\0");
-    put(&mut block[124..136], format!("{size:011o}\0").as_bytes());
+    put(&mut block[124..136], &size_field(size));
     put(&mut block[136..148], b"00000000000\0");
     block[156] = b'0'; // a regular file
     put(&mut block[257..263], b"ustar\0");
@@ -137,6 +137,49 @@ fn header(out: &mut dyn Write, name: &str, size: u64) -> anyhow::Result<u64> {
     put(&mut block[148..156], format!("{sum:06o}\0 ").as_bytes());
     out.write_all(&block)?;
     Ok(BLOCK as u64)
+}
+
+/// ustar's octal size field holds 11 digits, so a member of 8 GiB or more (a large database) is
+/// written in GNU base-256: the high bit of the first byte set, the size big-endian in the rest
+/// (Astra R2-10). Every size below that stays plain octal, as before.
+const OCTAL_LIMIT: u64 = 8 * 1024 * 1024 * 1024;
+
+fn size_field(size: u64) -> [u8; 12] {
+    let mut field = [0u8; 12];
+    if size < OCTAL_LIMIT {
+        field[..12].copy_from_slice(format!("{size:011o}\0").as_bytes());
+    } else {
+        field[0] = 0x80;
+        field[4..].copy_from_slice(&size.to_be_bytes());
+    }
+    field
+}
+
+/// A member's size, from either encoding [`size_field`] writes. A negative base-256 value (first
+/// byte 0xff) or one past `u64` is refused.
+fn entry_size(field: &[u8]) -> Option<u64> {
+    if field[0] & 0x80 == 0 {
+        return octal(field);
+    }
+    if field[0] != 0x80 || field[1..4].iter().any(|b| *b != 0) {
+        return None;
+    }
+    Some(u64::from_be_bytes(field[4..12].try_into().ok()?))
+}
+
+/// The most bytes the encrypted set can take, from the manifest's sizes and the database's: every
+/// member's header and padding, the end blocks, and age's 16 bytes per 64 KiB chunk plus its
+/// header. An upper bound, so an upload that cannot fit one object fails before it starts.
+pub(crate) fn ciphertext_bound(set: &Set) -> anyhow::Result<u64> {
+    let snapshot = set.snapshot();
+    let members = (crate::backup::fixed_members() + snapshot.blob_count()) as u64;
+    let tar = snapshot
+        .content_bytes()?
+        .checked_add(snapshot.manifest_bytes())
+        .and_then(|n| n.checked_add(members.checked_mul(2 * BLOCK as u64)?))
+        .and_then(|n| n.checked_add(2 * BLOCK as u64))
+        .context("the snapshot's size total is too large")?;
+    tar.checked_add(tar.div_ceil(64 * 1024) * 16 + 1024).context("the snapshot's size total is too large")
 }
 
 fn put(field: &mut [u8], value: &[u8]) {
@@ -239,7 +282,7 @@ pub(super) fn read_tar_recording(
         ensure!(allowed_name(&name), "a tar entry has a name this restore does not accept");
         ensure!(names.len() < max_entries, "the archive has more entries than a snapshot can list");
         ensure!(seen.insert(name.clone()), "a tar entry is a duplicate");
-        let size = octal(&block[124..136]).context("a tar entry has a bad size")?;
+        let size = entry_size(&block[124..136]).context("a tar entry has a bad size")?;
         if crate::backup::is_manifest_member(&name) {
             ensure!(size <= crate::backup::MAX_INNER_MANIFEST_BYTES, "the snapshot manifest exceeds the byte limit");
         }
@@ -411,6 +454,45 @@ mod tests {
         let error = write_tar(&set, &mut Vec::new()).unwrap_err();
         assert_eq!(format!("{error:#}"), "a snapshot file does not match its manifest's digest");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Astra R2-10: a member of 8 GiB or more (a large database) gets a size the reader takes back
+    /// exactly, at the boundary and far past it, without writing a byte of its data; below it the
+    /// field stays octal. A negative or oversized base-256 size is refused.
+    #[test]
+    fn a_member_past_eight_gib_round_trips_its_size() {
+        for size in [0, 1, OCTAL_LIMIT - 1, OCTAL_LIMIT, OCTAL_LIMIT + 1, 3 * OCTAL_LIMIT + 7, u64::MAX] {
+            let mut block = Vec::new();
+            header(&mut block, "snapshot/chorus.db", size).unwrap();
+            assert_eq!(block.len(), BLOCK);
+            assert_eq!(entry_size(&block[124..136]), Some(size), "{size}");
+            assert_eq!(block[124] & 0x80 != 0, size >= OCTAL_LIMIT, "octal below 8 GiB only: {size}");
+            // and the checksum the header carries still matches (tar refuses a header otherwise)
+            let mut summed = block.clone();
+            summed[148..156].fill(b' ');
+            let sum: u32 = summed.iter().map(|b| u32::from(*b)).sum();
+            assert_eq!(octal(&block[148..155]), Some(u64::from(sum)));
+        }
+        let mut negative = [0u8; 12];
+        negative[0] = 0xff;
+        assert_eq!(entry_size(&negative), None);
+        let mut too_big = [0u8; 12];
+        too_big[0] = 0x80;
+        too_big[3] = 1;
+        assert_eq!(entry_size(&too_big), None);
+    }
+
+    /// Astra R2-10, through the reader: an archive whose database member says 8 GiB + 1 is read as
+    /// that size (it then ends early, as this synthetic stream holds no data), never as a bad size.
+    #[test]
+    fn the_reader_takes_a_base_256_size() {
+        let root = crate::offsite::Tree(temp("big"));
+        std::fs::create_dir(&root.0).unwrap();
+        let mut tar = Vec::new();
+        header(&mut tar, "snapshot/chorus.db", OCTAL_LIMIT + 1).unwrap();
+        tar.extend_from_slice(&[0u8; 4096]);
+        let error = format!("{:#}", read_tar_into(&tar[..], &root.0).unwrap_err());
+        assert_eq!(error, "the archive ends in the middle of a file");
     }
 
     /// Every member header of a tar this module wrote: (name, mode field).

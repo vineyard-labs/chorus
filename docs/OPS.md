@@ -351,7 +351,11 @@ blobs). Measured, with the default 8 MiB part, each memory test in a process of 
 written to `server_meta` in one synchronous transaction; only then does the night count as a
 success. A failure never touches the local snapshot: the error is logged without secrets, the
 failure time is recorded, and the next night tries again under a new key (a retry never replaces a
-completed object, so a receipt you already hold stays valid).
+completed object, so a receipt you already hold stays valid). A file of 8 GiB or more (a large
+database) is written with GNU tar's base-256 size, which GNU tar, bsdtar and Python's `tarfile`
+read. One object holds at most 10,000 parts of `part_bytes` (about 80 GiB at the 8 MiB default and
+cap): a snapshot that cannot fit fails before anything is sent and is recorded as a failed upload,
+the same alarm as any other, so the local and offsite backups never drift apart unnoticed.
 
 **What the night proves storage holds (D-459).** Two checks, both a listing of one exact key: no
 download, no key, no new state.

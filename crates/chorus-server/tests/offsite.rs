@@ -2126,3 +2126,46 @@ async fn a_progressing_read_finishes_and_a_trickling_one_is_cut() {
     assert!(verdict.lines.iter().any(|line| line.contains("making progress")), "{:?}", verdict.lines);
     assert_eq!(std::fs::read_dir(&work).unwrap().count(), 0);
 }
+
+/// Astra R2-10: a snapshot that cannot fit one object (10,000 parts) fails before anything is sent,
+/// and the night is recorded as a failed upload - the same alarm - so the local snapshots and the
+/// offsite copies never diverge silently. The 100 GiB attachment exists only in the manifest and the
+/// database: nothing that size is written.
+#[tokio::test]
+async fn a_snapshot_too_large_for_one_object_fails_before_sending_and_is_recorded() {
+    let stand = StandIn::start().await;
+    let dir = test_dir("too-large");
+    let mut cfg = seeded(&dir.0);
+    let (_, public) = crypto::keygen();
+    cfg.offsite = storage_config(&stand.base, &public, &dir.0);
+    let snapshot = cfg.backup_dir().join("chorus-20261119-000000-0badf00d");
+    std::fs::create_dir_all(&snapshot).unwrap();
+    let huge = "cc".repeat(32);
+    let size: u64 = 100 * 1024 * 1024 * 1024;
+    let database = rusqlite::Connection::open(snapshot.join("chorus.db")).unwrap();
+    database
+        .execute_batch(
+            "CREATE TABLE blob (hash TEXT UNIQUE, size INTEGER, is_complete INTEGER);
+             CREATE TABLE server_meta (key TEXT PRIMARY KEY, value TEXT)",
+        )
+        .unwrap();
+    database.execute("INSERT INTO blob VALUES (?1, ?2, 1)", rusqlite::params![huge, size as i64]).unwrap();
+    drop(database);
+    let database_sha256 = sha256_hex(&std::fs::read(snapshot.join("chorus.db")).unwrap());
+    std::fs::write(
+        snapshot.join("manifest.json"),
+        format!(
+            "{{\"format\":1,\"created_at_ms\":0,\"database_sha256\":\"{database_sha256}\",\"blobs\":[\
+             {{\"hash\":\"{huge}\",\"size\":{size}}}]}}"
+        ),
+    )
+    .unwrap();
+    let error = format!("{:#}", offsite::upload(&cfg, &snapshot).await.unwrap_err());
+    assert!(error.contains("larger than one offsite object"), "{error}");
+    assert_eq!(stand.requests(), 0, "nothing was sent");
+    offsite::run_nightly(&cfg, &snapshot).await;
+    assert_eq!(stand.requests(), 0);
+    let conn = rusqlite::Connection::open(cfg.db_path()).unwrap();
+    let answer = health::snapshot_db(&conn, 0, &cfg.offsite).unwrap();
+    assert_eq!(answer["offsite"]["last_failure"], "an offsite upload failed", "{answer}");
+}

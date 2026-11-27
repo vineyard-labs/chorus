@@ -115,6 +115,13 @@ pub async fn upload(cfg: &Config, snapshot: &Path) -> anyhow::Result<Uploaded> {
     .await
     .context("the backup set could not be read")??;
 
+    // Astra R2-10: an object has at most 10,000 parts. A snapshot that cannot fit fails here, before
+    // anything is sent, and is recorded like any failed upload, so the local backups and the offsite
+    // ones never diverge without the alarm.
+    ensure!(
+        set::ciphertext_bound(&backup_set)? <= 10_000 * part_bytes as u64,
+        "the snapshot is larger than one offsite object can hold (10,000 parts of offsite.part_bytes)"
+    );
     // Every attempt has a key of its own: a retry of the same snapshot never replaces an object an
     // earlier attempt completed (whose receipt the owner may already hold).
     let attempt = format!("{:08x}", rand::random::<u32>());
