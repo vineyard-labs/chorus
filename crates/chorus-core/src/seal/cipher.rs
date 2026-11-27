@@ -218,7 +218,7 @@ mod tests {
         // key it belongs to.
         let u = [6u8; 32];
         let v = [8u8; 32];
-        let mut keys = vec![&S, &T, &u, &v];
+        let mut keys = [&S, &T, &u, &v];
         keys.sort_by_key(|k| b64(&kid_secret_bytes(*k)));
         let descending: Vec<&[u8; 32]> = keys.iter().rev().copied().collect();
         let nonces: Vec<[u8; 12]> = (1..=4u8).map(|n| [n; 12]).collect();

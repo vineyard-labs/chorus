@@ -474,12 +474,11 @@ fn normalize_file_keys(kind: &str, payload: &Value) -> Value {
             }
         }
     }
-    if kind == "card.set" {
-        if let Some(card) = out.get_mut("card").and_then(Value::as_object_mut) {
-            if card.get("avatar_key").is_some_and(|v| !v.is_null()) {
-                card.insert("avatar_key".to_string(), good);
-            }
-        }
+    if kind == "card.set"
+        && let Some(card) = out.get_mut("card").and_then(Value::as_object_mut)
+        && card.get("avatar_key").is_some_and(|v| !v.is_null())
+    {
+        card.insert("avatar_key".to_string(), good);
     }
     out
 }

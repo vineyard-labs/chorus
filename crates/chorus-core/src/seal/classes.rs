@@ -1559,6 +1559,10 @@ fn bound_table(kind: &str) -> Result<&'static str, String> {
     }
 }
 
+/// The table whose values a sealed path of `kind` binds (§3.3), and the values every sealed path of
+/// the op shares.
+pub type SharedBounds = (&'static str, Vec<(String, String)>);
+
 /// The plain values every sealed path of this op shares, in §3.3's order, and the table they come
 /// from: a message's account, `channel_id`, `authors` and `attachments` are the same for every
 /// field, so a reader computes and serialises them once per op rather than once per field (laneB E1
@@ -1568,7 +1572,7 @@ pub fn bound_common(
     account_id: Option<&str>,
     payload: &Value,
     created: Option<Created<'_>>,
-) -> Result<(&'static str, Vec<(String, String)>), String> {
+) -> Result<SharedBounds, String> {
     let source = binding_payload(kind, payload, created.as_ref())?;
     let table = bound_table(kind)?;
     let mut common = Vec::new();

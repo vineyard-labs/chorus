@@ -212,10 +212,10 @@ pub fn finish(kind: &str, payload: &Value, sealed: &[(String, Value)]) -> Result
     for (path, envelope) in sealed {
         seen.push(path);
         let env = envelope::Envelope::from_value(envelope).map_err(|e| format!("{kind}: {path}: {}", e.code()))?;
-        if let Some(present) = want.iter().find(|p| p.path == *path) {
-            if let Some(code) = envelope_form_problem(present.rule, &env) {
-                return Err(format!("{kind}: {path}: {code}"));
-            }
+        if let Some(present) = want.iter().find(|p| p.path == *path)
+            && let Some(code) = envelope_form_problem(present.rule, &env)
+        {
+            return Err(format!("{kind}: {path}: {code}"));
         }
     }
     // one sorted pass names a duplicate, rather than comparing every name with every other (A1)
