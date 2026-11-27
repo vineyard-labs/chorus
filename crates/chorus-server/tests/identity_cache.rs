@@ -249,6 +249,11 @@ fn identity_cache_equals_cold_resolve_after_every_op() {
     assert_eq!(paid.loads, 0, "a front change re-resolves from the cached config");
     assert_eq!(paid.stats.warm_front_hits, 1, "{paid:?}");
     compare(&w, &accounts, "front.change (named switch)");
+    // a legacy account's `front.switch` takes the same warm path (Neon r2 finding 9)
+    w.legacy_switch(&bob, json!([World::entry_primary("front", &bm2)]));
+    let (_, paid) = answer_at(&w, &bob, &root, LIVE, "warm presence (legacy front.switch)");
+    assert_eq!(paid.loads, 0, "a legacy front switch re-resolves from the cached config");
+    assert_eq!(paid.stats.warm_front_hits, 1, "{paid:?}");
     compare(&w, &accounts, "front.switch (legacy)");
     // `front.retract` and `front.unretract` are front ops too (the old probe missed the unretract)
     let switched = w.named_switch(&alice, &alice.clone(), json!([World::named_entry_primary("front", &am2)]));

@@ -2,9 +2,10 @@
 //!
 //! `docs/IDENTITY.md` §1.2 says a device builds `Config` from its replica projection and the server
 //! builds it from SQL rows. This is the server half for the first slice (`chorus_core::identity`,
-//! I1), so the resolver can be compared with today's code before any call site is switched. It reads
-//! tables that exist today and nothing else: no new table, column, op kind or field, no migration,
-//! and no write — call it with a read guard (`db.read(class)`).
+//! I1). The loader itself writes nothing — call it with a read guard (`db.read(class)`): the cache
+//! entries it fills live in this process (`Caches`), and the persisted side of the cache is the
+//! `identity_cache` table (migration 0039) plus `server_meta.generation`, which the projector and
+//! `db::migrate` write, never a reader.
 //!
 //! # Which table and column each input comes from
 //!
@@ -74,12 +75,12 @@ pub struct Loaded {
 /// Most chats are answered without a resolve ([`chat_policy_after`]): a shared space for an
 /// account without a `chat_exclude:` row on this chain, or a DM that lists none of its members.
 /// The rest (a DM with a D-098 list naming one of ours, or an account with an exclusion row on the
-/// chain, even a cleared one) pay a cold load and resolve until `identity_cache` (§3.3) exists:
-/// 3.7–3.8 ms on §13's world (`tests/identity_cost.rs`, release), against SPEC §9's 0.5 ms for a
-/// whole ingested op. A fan-out pays it once per such recipient of a
-/// message (outside a DM only for recipients it notifies; the worst case is that cost × those
-/// recipients); the delivery worker once per chat notification it delivers; a write once when it
-/// needs the speaker rule.
+/// chain, even a cleared one) pay one cold load and resolve, which the cache of §4.3/D-448 then
+/// answers from: 3.7–3.8 ms on §13's world for that first answer (`tests/identity_cost.rs`,
+/// release), against SPEC §9's 0.5 ms for a whole ingested op. A fan-out pays it once per such
+/// recipient of a message (outside a DM only for recipients it notifies; the worst case is that
+/// cost × those recipients); the delivery worker once per chat notification it delivers; a write
+/// once when it needs the speaker rule.
 pub fn chat_policy(conn: &Connection, account: &str, at: i64, channel: &str) -> anyhow::Result<access::ChatPolicy> {
     chat_policy_after(conn, account, at, channel, &crate::ancestry::walk(conn, channel)?)
 }
@@ -221,14 +222,21 @@ const OPEN: access::ChatPolicy = access::ChatPolicy { kept: access::Kept::Open, 
 // ─── the cache (ACCESS.md §4.3, D-448) ───────────────────────────────────────────────────────────
 
 /// How many resolved accounts one thread keeps. §13's account is a few hundred KB of `Config` plus
-/// its resolved `Counted`, so this is a bounded few MB per thread and covers `fanout_50_accounts`.
-const IDENTITY_LRU: usize = 32;
+/// its resolved `Counted`, so this is a bounded few MB per thread and covers `fanout_50_accounts`
+/// (Neon, ACCESS-0 r2 finding 7: 32 did not).
+const IDENTITY_LRU: usize = 64;
 /// How many spaces' `Chats` one thread keeps: a space's chats are its channels, never its history.
 const CHATS_LRU: usize = 32;
 /// How many accounts' front boundaries one thread keeps (one per presence revision seen).
-const FRONTS_LRU: usize = 32;
+const FRONTS_LRU: usize = 64;
 /// How many stage-4 answers one thread keeps: `(identity entry, chats revision, channel)`.
-const ANSWERS_LRU: usize = 64;
+const ANSWERS_LRU: usize = 128;
+/// How many revisions of **one** account the identity and front caches keep: the current one and the
+/// one before it (a `SAVEPOINT` may have filled during an op that then rolled back). Without this cap
+/// one busy switcher fills the whole LRU with its own obsolete revisions and evicts every other
+/// account on the thread.
+const IDENTITY_REVISIONS: usize = 2;
+const FRONT_REVISIONS: usize = 2;
 
 /// One account's resolved stages 1–3 at one counter state, good for `[valid_from, valid_until)`.
 ///
@@ -391,6 +399,83 @@ fn filling() -> bool {
     !NO_FILL.with(std::cell::Cell::get)
 }
 
+/// The identity entry for this exact revision at `at`, promoted to the front of the LRU.
+fn cached_identity(
+    generation: &str,
+    account: &str,
+    key: (i64, &str, i64, &str),
+    at: i64,
+) -> Option<(i64, i64, Rc<Config>, Rc<chorus_core::identity::Resolution>)> {
+    CACHES.with(|c| {
+        let mut c = c.borrow_mut();
+        let i = c
+            .identity
+            .iter()
+            .position(|e| e.matches(generation, account, key) && e.valid_from <= at && at < e.valid_until)?;
+        let hit = {
+            let entry = &c.identity[i];
+            (entry.valid_from, entry.valid_until, entry.config.clone(), entry.resolution.clone())
+        };
+        promote(&mut c.identity, i);
+        Some(hit)
+    })
+}
+
+/// Move the entry at `i` to the front: a hit is the most recently used entry, so these caches are
+/// LRUs, not FIFOs (the busiest account must not be the first one evicted).
+fn promote<T>(entries: &mut [T], i: usize) {
+    entries[..=i].rotate_right(1);
+}
+
+/// Keep at most `keep` entries per `(generation, account)` (the list is most recently used first), so
+/// one account's revision churn cannot evict every other account from the LRU.
+fn cap_revisions<T>(entries: &mut Vec<T>, keep: usize, key: impl Fn(&T) -> (&str, &str)) {
+    let mut counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut over = Vec::with_capacity(entries.len());
+    for entry in entries.iter() {
+        let (generation, account) = key(entry);
+        let n = counts.entry((generation.to_string(), account.to_string())).or_default();
+        *n += 1;
+        over.push(*n > keep);
+    }
+    let mut over = over.into_iter();
+    entries.retain(|_| !over.next().unwrap_or(false));
+}
+
+/// A filled identity entry: the front of the LRU, the same revision replaced, one account's
+/// revisions capped, the LRU bounded.
+fn put_identity(entry: IdentityEntry) {
+    CACHES.with(|c| {
+        let mut c = c.borrow_mut();
+        c.identity.retain(|e| {
+            !e.matches(
+                &entry.generation,
+                &entry.account,
+                (entry.config_seq, entry.config_op_id.as_str(), entry.presence_seq, entry.presence_op_id.as_str()),
+            )
+        });
+        c.identity.insert(0, entry);
+        cap_revisions(&mut c.identity, IDENTITY_REVISIONS, |e| (&e.generation, &e.account));
+        c.identity.truncate(IDENTITY_LRU);
+    });
+}
+
+/// A filled front-boundaries entry, placed and capped like [`put_identity`].
+fn put_front(entry: FrontEntry) {
+    CACHES.with(|c| {
+        let mut c = c.borrow_mut();
+        c.fronts.retain(|e| {
+            !(e.generation == entry.generation
+                && e.account == entry.account
+                && e.presence_seq == entry.presence_seq
+                && e.presence_op_id == entry.presence_op_id)
+        });
+        c.fronts.insert(0, entry);
+        cap_revisions(&mut c.fronts, FRONT_REVISIONS, |e| (&e.generation, &e.account));
+        c.fronts.truncate(FRONTS_LRU);
+    });
+}
+
 /// The cache path of [`policy`]: an exact hit, a warm presence-only re-resolve, or a cold load.
 ///
 /// A historical question (a front boundary after `at`) bypasses the LRU entirely: stages 2–3 are
@@ -418,17 +503,7 @@ fn answer(
         return resolve_policy(conn, account, at, channel);
     }
     let key = (config_seq, config_op_id.as_str(), presence_seq, presence_op_id.as_str());
-    let hit = CACHES.with(|c| {
-        c.borrow()
-            .identity
-            .iter()
-            .find(|e| e.matches(&generation, account, key))
-            .map(|e| (e.valid_from, e.valid_until, e.config.clone(), e.resolution.clone()))
-    });
-    if let Some((valid_from, valid_until, config, resolution)) = hit
-        && valid_from <= at
-        && at < valid_until
-    {
+    if let Some((valid_from, valid_until, config, resolution)) = cached_identity(&generation, account, key, at) {
         HITS.with(|c| c.set(c.get() + 1));
         return answer_stage4(
             conn,
@@ -453,6 +528,9 @@ fn answer(
         return resolve_policy(conn, account, at, channel);
     }
     let current = crate::fronts::current_readonly(conn, account)?;
+    // stage 2's input once: the warm arm re-resolves from the cached config with it, the cold arm
+    // loads the config and reuses the same presence (Neon, ACCESS-0 r2 finding 8)
+    let presence = presence_at(conn, account, at, current, front_gt)?;
     // a front change keeps `Config` and the edges: reuse a cached config of this exact revision
     let warm = CACHES.with(|c| {
         c.borrow()
@@ -464,17 +542,18 @@ fn answer(
     let (config, resolution) = match warm {
         Some(config) => {
             WARM_FRONT_HITS.with(|c| c.set(c.get() + 1));
-            let presence = presence_at(conn, account, at, current, front_gt)?;
             let moment = chorus_core::identity::Moment { at, presence: &presence, reader: None };
             let resolution = chorus_core::identity::resolve(&config, &moment);
             (config, Rc::new(resolution))
         }
         None => {
             MISSES.with(|c| c.set(c.get() + 1));
-            let loaded = load(conn, account, at)?;
-            let moment = chorus_core::identity::Moment { at, presence: &loaded.presence, reader: None };
-            let resolution = chorus_core::identity::resolve(&loaded.config, &moment);
-            (Rc::new(loaded.config), Rc::new(resolution))
+            // only `Config` is needed here: stage 4 loads the answered chain's own space's chats, so
+            // the whole-world chat read `load` would do is skipped (Neon, ACCESS-0 r2 finding 8)
+            let config = Rc::new(load_config(conn, account)?);
+            let moment = chorus_core::identity::Moment { at, presence: &presence, reader: None };
+            let resolution = chorus_core::identity::resolve(&config, &moment);
+            (config, Rc::new(resolution))
         }
     };
     // IDENTITY §1.7: the presence fold and the timed rows bound how long this answer holds
@@ -493,18 +572,7 @@ fn answer(
         resolution: resolution.clone(),
     };
     if filling() {
-        CACHES.with(|c| {
-            let mut c = c.borrow_mut();
-            c.identity.retain(|e| {
-                !e.matches(
-                    &entry.generation,
-                    &entry.account,
-                    (entry.config_seq, entry.config_op_id.as_str(), entry.presence_seq, entry.presence_op_id.as_str()),
-                )
-            });
-            c.identity.insert(0, entry);
-            c.identity.truncate(IDENTITY_LRU);
-        });
+        put_identity(entry);
     }
     answer_stage4(
         conn,
@@ -547,7 +615,9 @@ fn answer_stage4(
         let i = c.answers.iter().position(|e| {
             e.holds(generation, account, key, space_id, chats_seq, chats_op_id, channel) && e.covers(at)
         })?;
-        Some(c.answers[i].policy.clone())
+        let policy = c.answers[i].policy.clone();
+        promote(&mut c.answers, i);
+        Some(policy)
     });
     if let Some(policy) = cached {
         return Ok(policy);
@@ -627,16 +697,16 @@ fn front_boundaries(
     presence_op_id: &str,
 ) -> anyhow::Result<Rc<Vec<i64>>> {
     let cached = CACHES.with(|c| {
-        c.borrow()
-            .fronts
-            .iter()
-            .find(|e| {
-                e.generation == generation
-                    && e.account == account
-                    && e.presence_seq == presence_seq
-                    && e.presence_op_id == presence_op_id
-            })
-            .map(|e| e.boundaries.clone())
+        let mut c = c.borrow_mut();
+        let i = c.fronts.iter().position(|e| {
+            e.generation == generation
+                && e.account == account
+                && e.presence_seq == presence_seq
+                && e.presence_op_id == presence_op_id
+        })?;
+        let boundaries = c.fronts[i].boundaries.clone();
+        promote(&mut c.fronts, i);
+        Some(boundaries)
     });
     if let Some(boundaries) = cached {
         return Ok(boundaries);
@@ -655,25 +725,12 @@ fn front_boundaries(
     times.dedup();
     let boundaries = Rc::new(times);
     if filling() {
-        CACHES.with(|c| {
-            let mut c = c.borrow_mut();
-            c.fronts.retain(|e| {
-                !(e.generation == generation
-                    && e.account == account
-                    && e.presence_seq == presence_seq
-                    && e.presence_op_id == presence_op_id)
-            });
-            c.fronts.insert(
-                0,
-                FrontEntry {
-                    generation: generation.to_string(),
-                    account: account.to_string(),
-                    presence_seq,
-                    presence_op_id: presence_op_id.to_string(),
-                    boundaries: boundaries.clone(),
-                },
-            );
-            c.fronts.truncate(FRONTS_LRU);
+        put_front(FrontEntry {
+            generation: generation.to_string(),
+            account: account.to_string(),
+            presence_seq,
+            presence_op_id: presence_op_id.to_string(),
+            boundaries: boundaries.clone(),
         });
     }
     Ok(boundaries)
@@ -698,11 +755,14 @@ fn chats_for(
     op_id: &str,
 ) -> anyhow::Result<Rc<access::Chats>> {
     let cached = CACHES.with(|c| {
-        c.borrow()
+        let mut c = c.borrow_mut();
+        let i = c
             .chats
             .iter()
-            .find(|e| e.generation == generation && e.space_id == space_id && e.seq == seq && e.op_id == op_id)
-            .map(|e| e.chats.clone())
+            .position(|e| e.generation == generation && e.space_id == space_id && e.seq == seq && e.op_id == op_id)?;
+        let chats = c.chats[i].chats.clone();
+        promote(&mut c.chats, i);
+        Some(chats)
     });
     if let Some(chats) = cached {
         return Ok(chats);
@@ -1044,8 +1104,9 @@ thread_local! {
     static LOADS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// How many times [`load`] ran on this thread. The write-path and fan-out tests pin which paths
-/// pay a cold resolve (D3 r3 finding 2, D3 r10); nothing else reads it.
+/// How many times a `Config` load ran on this thread ([`load`], or the cache's cold miss, which
+/// loads the config alone). The write-path and fan-out tests pin which paths pay a cold resolve
+/// (D3 r3 finding 2, D3 r10); nothing else reads it.
 #[doc(hidden)]
 pub fn loads_on_this_thread() -> u64 {
     LOADS.with(std::cell::Cell::get)
@@ -1070,8 +1131,9 @@ fn excluded_on_chain(conn: &Connection, account: &str, hops: &[crate::ancestry::
     Ok(false)
 }
 
-/// Build the resolver's inputs for `account` at `at` from today's tables. Read-only.
-pub fn load(conn: &Connection, account: &str, at: i64) -> anyhow::Result<Loaded> {
+/// The resolver's `Config` for `account` from today's tables. Read-only; counts as a load (the
+/// write-path and fan-out tests pin which paths pay a cold resolve).
+fn load_config(conn: &Connection, account: &str) -> anyhow::Result<Config> {
     LOADS.with(|n| n.set(n.get() + 1));
     // ── prefs ────────────────────────────────────────────────────────────────
     let mut prefs = Prefs::default();
@@ -1173,15 +1235,18 @@ pub fn load(conn: &Connection, account: &str, at: i64) -> anyhow::Result<Loaded>
         }
     }
 
+    let config =
+        Config { account_id: account.to_string(), limit, members, groups, states, prefs, ..Config::default() };
+    Ok(config)
+}
+
+/// Build the resolver's inputs for `account` at `at` from today's tables. Read-only.
+pub fn load(conn: &Connection, account: &str, at: i64) -> anyhow::Result<Loaded> {
+    let config = load_config(conn, account)?;
     // ── chats ────────────────────────────────────────────────────────────────
     let chats = read_chats(conn, CHANNELS.as_str(), params![account])?;
-
     let presence = presence(conn, account, at)?;
-    Ok(Loaded {
-        config: Config { account_id: account.to_string(), limit, members, groups, states, prefs, ..Config::default() },
-        presence,
-        chats,
-    })
+    Ok(Loaded { config, presence, chats })
 }
 
 /// The [`CHANNELS`]-shaped rows a statement returns, as stage 4's `Chats`.
@@ -1429,7 +1494,7 @@ const BUMP_CHATS_BY_CHANNEL: &str =
 const BUMP_CHATS_BY_SPACE: &str = "UPDATE space SET chats_seq = ?1, chats_op_id = ?2 WHERE id = ?3";
 
 /// A message that is a waiting thread's parent: the same bump, found through `channel`'s
-/// `parent_message_id` index (0033), so an ordinary message changes no row.
+/// `parent_message_id` index (`0026_scope_digest.sql`), so an ordinary message changes no row.
 const BUMP_CHATS_BY_PARENT: &str = "UPDATE space SET chats_seq = ?1, chats_op_id = ?2
         WHERE id IN (SELECT space_id FROM channel WHERE parent_message_id = ?3 AND kind = 'thread')";
 
@@ -1608,8 +1673,76 @@ mod tests {
         assert_eq!(memoized, Some((200, i64::MAX, OPEN)), "and the new interval is what is memoized");
     }
 
-    fn chats(conn: &Connection) -> (i64, String) {
-        conn.query_row("SELECT chats_seq, chats_op_id FROM space WHERE id = 's'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+    fn identity_entry(generation: &str, account: &str, config_seq: i64, presence_seq: i64) -> IdentityEntry {
+        let config = Rc::new(Config::default());
+        let system = System::legacy(account, Vec::new());
+        let presence = Current { resolved: system.resolve(), system };
+        let moment = chorus_core::identity::Moment { at: 0, presence: &presence, reader: None };
+        IdentityEntry {
+            generation: generation.into(),
+            account: account.into(),
+            config_seq,
+            config_op_id: format!("c{config_seq}"),
+            presence_seq,
+            presence_op_id: format!("p{presence_seq}"),
+            valid_from: i64::MIN,
+            valid_until: i64::MAX,
+            resolution: Rc::new(chorus_core::identity::resolve(&config, &moment)),
+            config,
+        }
+    }
+
+    /// ACCESS-0 (Neon r2 finding 7): a hit promotes (these are LRUs, not FIFOs), 50 follow-up
+    /// recipients fit, and one account's revision churn keeps only its two newest revisions.
+    #[test]
+    fn the_identity_lrus_promote_hits_and_cap_one_accounts_revisions() {
+        CACHES.with(|c| *c.borrow_mut() = Caches::default());
+        assert!(IDENTITY_LRU >= 50, "fanout_50_accounts fits: {IDENTITY_LRU}");
+        assert!(FRONTS_LRU >= 50, "{FRONTS_LRU}");
+        assert!(ANSWERS_LRU >= 128, "{ANSWERS_LRU}");
+
+        for i in 0..50 {
+            put_identity(identity_entry("g", &format!("a{i:02}"), 1, 1));
+        }
+        assert_eq!(CACHES.with(|c| c.borrow().identity.len()), 50, "a 50-recipient fan-out fits");
+        assert!(cached_identity("g", "a00", (1, "c1", 1, "p1"), 0).is_some(), "the first entry is usable");
+        assert_eq!(CACHES.with(|c| c.borrow().identity[0].account.clone()), "a00", "a hit is promoted to the front");
+
+        for i in 50..65 {
+            put_identity(identity_entry("g", &format!("a{i:02}"), 1, 1));
+        }
+        let accounts: Vec<String> = CACHES.with(|c| c.borrow().identity.iter().map(|e| e.account.clone()).collect());
+        assert_eq!(accounts.len(), IDENTITY_LRU);
+        assert!(accounts.iter().any(|a| a == "a00"), "the promoted entry survived the eviction");
+        assert!(!accounts.iter().any(|a| a == "a01"), "the oldest unpromoted entry went instead: {accounts:?}");
+
+        // one account switching fronts 32 times keeps only its two newest revisions ...
+        for seq in 2..34 {
+            put_identity(identity_entry("g", "busy", 1, seq));
+        }
+        let busy: Vec<i64> =
+            CACHES.with(|c| c.borrow().identity.iter().filter(|e| e.account == "busy").map(|e| e.presence_seq).collect());
+        assert_eq!(busy, vec![33, 32], "the two newest revisions, most recent first");
+        // ... and the other accounts stay in the cache
+        let others = CACHES.with(|c| c.borrow().identity.iter().filter(|e| e.account != "busy").count());
+        assert!(others >= 47, "the busy account evicted everyone else: {others}");
+
+        for seq in 2..34 {
+            put_front(FrontEntry {
+                generation: "g".into(),
+                account: "busy".into(),
+                presence_seq: seq,
+                presence_op_id: format!("p{seq}"),
+                boundaries: Rc::new(Vec::new()),
+            });
+        }
+        let fronts: Vec<i64> =
+            CACHES.with(|c| c.borrow().fronts.iter().filter(|e| e.account == "busy").map(|e| e.presence_seq).collect());
+        assert_eq!(fronts, vec![33, 32], "the front cache caps the same way: {fronts:?}");
+        CACHES.with(|c| *c.borrow_mut() = Caches::default());
+    }
+
+    fn chats(conn: &Connection) -> (i64, String) {        conn.query_row("SELECT chats_seq, chats_op_id FROM space WHERE id = 's'", [], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap()
     }
 
