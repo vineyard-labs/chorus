@@ -99,16 +99,89 @@ fn items_after(code: &[char], at: usize) -> Vec<String> {
     out
 }
 
+/// Skip leading `#[…]` attributes (nested `[…]` counted) and an optional `pub` / `pub(…)`
+/// visibility from `i`, returning where the item keyword starts.
+fn item_start(code: &[char], mut i: usize) -> usize {
+    i = skip_ws(code, i);
+    while code.get(i) == Some(&'#') {
+        i = skip_ws(code, i + 1);
+        if code.get(i) == Some(&'!') {
+            i = skip_ws(code, i + 1);
+        }
+        if code.get(i) != Some(&'[') {
+            return i;
+        }
+        let mut depth = 0usize;
+        while i < code.len() {
+            match code[i] {
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        i += 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        i = skip_ws(code, i);
+    }
+    if starts_with_at(code, i, "pub") && code.get(i + 3).is_none_or(|c| !is_ident(*c)) {
+        i = skip_ws(code, i + 3);
+        if code.get(i) == Some(&'(') {
+            let mut depth = 0usize;
+            while i < code.len() {
+                match code[i] {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            i += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            i = skip_ws(code, i);
+        }
+    }
+    i
+}
+
 /// Is `at` inside a `use` declaration? A module rename only matters there: `identity as &dyn
 /// age::Identity` is a cast of a value, and the scan must not read it as an import alias.
+///
+/// The statement may be wrapped in attributes and a visibility (`#[allow(…)] pub(crate) use …`),
+/// may span lines, and may name its module inside a use tree (`use a::{b::{c as d}}`): walking
+/// backward crosses a `{` only when `::` precedes it, and only `;` or an item's closing `}` end
+/// the statement.
 fn in_use_statement(code: &[char], at: usize) -> bool {
+    let mut start = 0;
     let mut i = at;
-    while i > 0 && !matches!(code[i - 1], ';' | '{' | '}') {
+    while i > 0 {
         i -= 1;
+        if code[i] == ';' || code[i] == '}' {
+            start = i + 1;
+            break;
+        }
+        if code[i] == '{' {
+            let mut b = i;
+            while b > 0 && code[b - 1].is_whitespace() {
+                b -= 1;
+            }
+            // `use a::{…}` continues the statement; a block brace ends it
+            if !(b >= 2 && code[b - 1] == ':' && code[b - 2] == ':') {
+                start = i + 1;
+                break;
+            }
+        }
     }
-    let statement: String = code[i..at].iter().collect();
-    let statement = statement.trim_start();
-    statement.starts_with("use ") || statement.starts_with("pub use ")
+    let start = item_start(code, start);
+    starts_with_at(code, start, "use") && code.get(start + 3).is_some_and(|c| c.is_whitespace())
 }
 
 /// Every place `rel` (a path under `src/`) answers the chat-policy question outside the choke point.
@@ -227,6 +300,12 @@ fn guard_catches_core_calls_loads_aliases_and_exclusion_reads() {
         ("module alias by use", "use chorus_core::identity::access as acc;\nfn f() { acc::chat(); }"),
         ("loader alias by use", "use crate::identity_load as il;\nfn f() { il::load(conn, a, 0); }"),
         ("module alias in a use list", "use chorus_core::identity::access::{self as acc};\n"),
+        ("module alias in braced use", "use chorus_core::identity::{access as acc};\nfn f() { acc::chat(); }"),
+        ("loader alias in braced use", "use crate::{identity_load as il};\nfn f() { il::load(conn, a, 0); }"),
+        ("identity alias in braced use", "use chorus_core::{identity as id};\nfn f() { id::resolve(&c, &m); }"),
+        ("pub(crate) module alias", "pub(crate) use crate::identity_load as il;\n"),
+        ("attributed module alias", "#[allow(unused_imports)] use crate::identity_load as il;\n"),
+        ("multiline module alias", "use\n    crate::identity_load as il;\n"),
         (
             "exclusion prefs in SQL",
             "const Q: &str = \"SELECT 1 FROM pref WHERE account_id=?1 AND key LIKE 'chat_exclude:%'\";",
@@ -269,6 +348,10 @@ fn f() {
 #[cfg(test)]
 mod tests {
     fn t() { let _ = crate::identity_load::load(conn, "a", 0); let _ = "chat_exclude:x"; }
+}
+/// A cast of a value named `identity` is not an import alias.
+fn cast(p: &dyn core::any::Any) {
+    let _ = identity as &dyn age::Identity;
 }
 "#;
     assert_eq!(scan_source("perms.rs", fine), Vec::<String>::new());
