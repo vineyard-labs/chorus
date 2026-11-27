@@ -52,8 +52,9 @@ fn blob_path(root: &Path, hash: &str) -> anyhow::Result<PathBuf> {
 // ─── what a snapshot contains, in one place ─────────────────────────────────
 //
 // D-443 (a): the local writer and restore, the offsite packer and reader, the download's blob count
-// and the health size total must not each hard-code the layout. Everything below is that one answer;
-// a later data-location registry plugs in here (H4).
+// and the health size total must not each hard-code the layout. Everything below is that one answer:
+// members are enumerated from the data-location registry (`data_locations::FILES`), and the count
+// that is not a blob is derived from it too.
 
 /// The archive directory a snapshot's own two files live under.
 pub(crate) const ARCHIVE_ROOT: &str = "snapshot";
@@ -61,8 +62,12 @@ pub(crate) const ARCHIVE_ROOT: &str = "snapshot";
 pub(crate) const BLOB_POOL: &str = "blobs";
 const MANIFEST_NAME: &str = "manifest.json";
 const DATABASE_NAME: &str = "chorus.db";
-/// The members that are not blobs: the manifest and the database.
-pub(crate) const FIXED_MEMBERS: usize = 2;
+
+/// The members that are not blobs: the manifest, plus one file per `InBackup::Database` location
+/// (the registry's answer, never a hard-coded count).
+pub(crate) fn fixed_members() -> usize {
+    1 + data_locations::FILES.iter().filter(|loc| matches!(loc.backup, InBackup::Database)).count()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MemberKind {
@@ -97,7 +102,9 @@ impl Snapshot {
     pub(crate) fn open(directory: &Path) -> anyhow::Result<Snapshot> {
         ensure!(directory.is_dir(), "the snapshot is not a directory");
         let bounded = read_bounded_manifest(directory)?;
-        ensure!(directory.join(DATABASE_NAME).is_file(), "the snapshot has no chorus.db");
+        if takes(InBackup::Database) {
+            ensure!(directory.join(DATABASE_NAME).is_file(), "the snapshot has no chorus.db");
+        }
         Ok(Snapshot {
             directory: directory.to_path_buf(),
             pool: directory.parent().unwrap_or_else(|| Path::new(".")).join(BLOB_POOL),
@@ -1403,7 +1410,7 @@ mod tests {
         let (_cfg, snapshot) = snapshot_with_one_attachment(&root.0);
         let snapshot = Snapshot::open(&snapshot).unwrap();
         let names: Vec<String> = snapshot.members().map(|member| member.unwrap().name).collect();
-        assert_eq!(names.len(), FIXED_MEMBERS + 1, "{names:?}");
+        assert_eq!(names.len(), fixed_members() + 1, "{names:?}");
         assert_eq!(names[0], format!("{ARCHIVE_ROOT}/{MANIFEST_NAME}"));
         assert_eq!(names[1], format!("{ARCHIVE_ROOT}/{DATABASE_NAME}"));
         let blob = names.last().unwrap();
@@ -1459,7 +1466,7 @@ mod tests {
         };
         // What ships: the manifest, the registry's database, and the registry's file pool.
         let shipped = names(data_locations::FILES);
-        assert_eq!(shipped.len(), FIXED_MEMBERS + snapshot.blob_count(), "{shipped:?}");
+        assert_eq!(shipped.len(), fixed_members() + snapshot.blob_count(), "{shipped:?}");
         assert_eq!(shipped[0], format!("{ARCHIVE_ROOT}/{MANIFEST_NAME}"));
         assert_eq!(shipped[1], format!("{ARCHIVE_ROOT}/{DATABASE_NAME}"));
         assert!(is_blob_member(&shipped[2]), "{shipped:?}");

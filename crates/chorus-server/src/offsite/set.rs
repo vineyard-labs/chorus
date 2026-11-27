@@ -203,9 +203,10 @@ pub(super) fn read_tar_recording(
     let mut names = Vec::new();
     let mut directories = std::collections::HashSet::new();
     let mut seen = std::collections::HashSet::new();
-    // The two snapshot files and at most the manifest reader's own blob limit: an archive cannot
-    // make more entries than a snapshot this build would restore (checked before creating one).
-    let max_entries = crate::backup::MAX_INNER_MANIFEST_BLOBS + crate::backup::FIXED_MEMBERS;
+    // The manifest, the registry's database files, and at most the manifest reader's own blob
+    // limit: an archive cannot make more entries than a snapshot this build would restore (checked
+    // before creating one).
+    let max_entries = crate::backup::MAX_INNER_MANIFEST_BLOBS + crate::backup::fixed_members();
     loop {
         let mut block = [0u8; BLOCK];
         if !read_exact(&mut input, &mut block)? {
