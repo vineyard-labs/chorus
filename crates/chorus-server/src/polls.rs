@@ -78,6 +78,24 @@ fn closed(parent: &Parent, now: i64) -> bool {
     parent.closed_at.is_some_and(|t| now >= t)
 }
 
+/// Why `parent(conn, id)` returned `None`: permanent `"no such poll"` when a live/tombstoned row
+/// exists without a poll definition, permanent `"that poll was erased"` when its creating op was
+/// purged, or retryable `"that poll isn't here yet"` when the target has not arrived yet.
+fn missing_parent_reason(conn: &Connection, id: &str) -> anyhow::Result<(&'static str, bool)> {
+    let row_exists: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM message WHERE id = ?1) OR EXISTS(SELECT 1 FROM post WHERE id = ?1)",
+        )?
+        .query_row([id], |r| r.get(0))?;
+    if row_exists {
+        return Ok(("no such poll", false));
+    }
+    if crate::perms::target_erased(conn, id)? {
+        return Ok(("that poll was erased", false));
+    }
+    Ok(("that poll isn't here yet", true))
+}
+
 /// Why a live `poll.vote` from `author` is refused, if it is. `Err` with `retry` for a parent the
 /// server hasn't seen yet: the device sends it again later. A vote that reaches the server at or
 /// after the poll's close is refused, even one held for its parent (D-136).
@@ -94,10 +112,8 @@ pub fn vote_denied(conn: &Connection, author: &str, o: &Op, now: i64) -> anyhow:
     }
     let id = o.entity().unwrap_or_default();
     let Some(parent) = parent(conn, id)? else {
-        if crate::perms::target_erased(conn, id)? {
-            return Ok(Some(("that poll was erased".into(), false)));
-        }
-        return Ok(Some(("that poll isn't here yet".into(), true)));
+        let (why, early) = missing_parent_reason(conn, id)?;
+        return Ok(Some((why.into(), early)));
     };
     if !can_read(conn, author, id, &parent)? {
         return Ok(Some(("you can't vote on a poll you can't read".into(), false)));
@@ -118,10 +134,8 @@ pub fn close_denied(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<O
     }
     let id = o.entity().unwrap_or_default();
     let Some(parent) = parent(conn, id)? else {
-        if crate::perms::target_erased(conn, id)? {
-            return Ok(Some(("that poll was erased".into(), false)));
-        }
-        return Ok(Some(("that poll isn't here yet".into(), true)));
+        let (why, early) = missing_parent_reason(conn, id)?;
+        return Ok(Some((why.into(), early)));
     };
     if parent.author != author {
         return Ok(Some(("only the poll's author can close it".into(), false)));
@@ -145,10 +159,10 @@ pub fn nudge_denied(conn: &Connection, author: &str, o: &Op, now: i64) -> anyhow
     let later = |code: &str, why: &str, wait: i64| Ok(Some(AckResult::later(o.id.clone(), code, why.into(), wait)));
     let id = o.entity().unwrap_or_default();
     let Some(parent) = parent(conn, id)? else {
-        if crate::perms::target_erased(conn, id)? {
-            return refuse("that poll was erased");
-        }
-        return later("unknown_parent", "that poll isn't here yet", 30_000);
+        return match missing_parent_reason(conn, id)? {
+            (why, true) => later("unknown_parent", why, 30_000),
+            (why, false) => refuse(why),
+        };
     };
     if !can_read(conn, author, id, &parent)? {
         return refuse("you can't nudge on a poll you can't read");

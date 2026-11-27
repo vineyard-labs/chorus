@@ -548,3 +548,29 @@ fn nudges_follow_the_members_rules_and_stop_when_the_poll_closes() {
     w.ok(&a, "message.poll_close", &space, &msg, json!({"channel_id": GENERAL}));
     assert_eq!(w.nudge(&a, &msg, json!([kai]), None).unwrap().code, "forbidden");
 }
+
+#[test]
+fn non_poll_message_returns_no_such_poll_permanently_not_erased_or_held() {
+    let mut w = W::new();
+    let a = w.a.clone();
+    let space = w.space.clone();
+    let kai = w.member(&a, 70, "Kai");
+    let plain = new_id(NOW as u64, [71; 10]);
+    w.ok(
+        &a,
+        "message.send",
+        &space,
+        &plain,
+        json!({"channel_id": GENERAL, "authors": [kai], "text": "plain", "entities": []}),
+    );
+
+    for err in [
+        w.push(&a, "message.poll_close", &space, &plain, json!({"channel_id": GENERAL})).unwrap(),
+        w.vote(&a, &plain, &kai, json!(["a"])).unwrap(),
+        w.nudge(&a, &plain, json!([kai]), None).unwrap(),
+    ] {
+        assert_eq!(err.code, "forbidden", "expected permanent forbidden on non-poll message: {err:?}");
+        assert_eq!(err.message, "no such poll", "{err:?}");
+        assert!(!err.retry, "non-poll message must not retry: {err:?}");
+    }
+}
