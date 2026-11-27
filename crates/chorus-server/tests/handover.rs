@@ -7,7 +7,7 @@ use chorus_core::hlc::Hlc;
 use chorus_core::id::new_id;
 use chorus_core::op::Op;
 use chorus_core::time::{ClockSample, TimeSource};
-use chorus_server::{auth, db, handover, ingest, perms, project};
+use chorus_server::{auth, db, handover, ingest, project};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::cell::Cell;
@@ -298,10 +298,13 @@ fn special_channels_are_never_shared_out() {
         params![h.space, w.bob],
     )
     .unwrap();
-    assert!(!perms::can(&w.c, &w.bob, &h.handover, "view").unwrap(), "Bob views Handover");
-    assert!(!perms::can(&w.c, &w.bob, &h.notes, "view").unwrap(), "Bob views Notes");
-    assert!(perms::can(&w.c, &w.bob, &general, "view").unwrap(), "setup: the rest of the space");
-    assert!(perms::can(&w.c, &w.alice, &h.handover, "send").unwrap());
+    assert!(!chorus_server::access::rights::can(&w.c, &w.bob, &h.handover, "view").unwrap(), "Bob views Handover");
+    assert!(!chorus_server::access::rights::can(&w.c, &w.bob, &h.notes, "view").unwrap(), "Bob views Notes");
+    assert!(
+        chorus_server::access::rights::can(&w.c, &w.bob, &general, "view").unwrap(),
+        "setup: the rest of the space"
+    );
+    assert!(chorus_server::access::rights::can(&w.c, &w.alice, &h.handover, "send").unwrap());
 }
 
 fn enrol(c: &mut Connection, kind: auth::InviteKind, seed: u8, handle: &str) -> String {

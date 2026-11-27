@@ -660,8 +660,14 @@ fn a_nested_shared_thread_keeps_its_root_channels_denial() {
     let nested = w.channel(&owner, &space, "thread", "second", json!({"parent_message_id": second}));
     for channel in [&root, &thread, &nested] {
         for perm in ["view", "send"] {
-            assert!(!perms::can(&w.c, &denied_account, channel, perm).unwrap(), "{perm} in {channel}: root deny");
-            assert!(perms::can(&w.c, &allowed_account, channel, perm).unwrap(), "{perm} in {channel}: control");
+            assert!(
+                !chorus_server::access::rights::can(&w.c, &denied_account, channel, perm).unwrap(),
+                "{perm} in {channel}: root deny"
+            );
+            assert!(
+                chorus_server::access::rights::can(&w.c, &allowed_account, channel, perm).unwrap(),
+                "{perm} in {channel}: control"
+            );
         }
     }
     let why = denied(&w, &denied_account, &space, &nested, &dee);

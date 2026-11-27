@@ -1984,13 +1984,13 @@ fn a_thread_in_a_restricted_channel_stays_denied_after_its_parent_is_purged() {
         in_thread,
         json!({"channel_id": thread, "authors": [KAI], "text": "zqxcinthead", "entities": []}),
     );
-    assert!(!chorus_server::perms::can(&w.c, C, thread, "view").unwrap(), "the deny hides the thread before");
+    assert!(!chorus_server::access::rights::can(&w.c, C, thread, "view").unwrap(), "the deny hides the thread before");
     assert!(messages::one(&w.c, &api_data::Principal::owner(C), in_thread).unwrap().is_none());
 
     purge::run(&w.cfg, &mut w.c, &purge::Target::Message(parent.into()), "test").unwrap();
 
     assert!(
-        !chorus_server::perms::can(&w.c, C, thread, "view").unwrap(),
+        !chorus_server::access::rights::can(&w.c, C, thread, "view").unwrap(),
         "erasing the parent fell back to the thread's own id and opened the restricted channel"
     );
     let seen = messages::one(&w.c, &api_data::Principal::owner(C), in_thread).unwrap();

@@ -400,7 +400,7 @@ fn invalidate(conn: &Connection, o: &Op) -> anyhow::Result<usize> {
         everywhere()?
     } else if kind.starts_with("space.") {
         match kind {
-            // Membership: `perms::is_member`, `can_sql`'s role join and the history rule's
+            // Membership: `access::rights::is_member`, `can_sql`'s role join and the history rule's
             // `joined_at` answer for that account only, in this space's items.
             "space.join" | "space.leave" => match named {
                 Some(account) => for_account(account)?,

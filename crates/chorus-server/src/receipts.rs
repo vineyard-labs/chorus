@@ -5,7 +5,7 @@
 //! accounts). What crosses is one fact: "this account has read up to your message X", and only when
 //!
 //! - the channel is in a `shared` or `dm` space (never `internal`) that both accounts can still
-//!   reach and whose channel both can view now (`perms::can`, `scope_access`);
+//!   reach and whose channel both can view now (`access::rights::can`, `scope_access`);
 //! - **both** accounts have `share_reads` on (account pref, `device_id = ''`, default off); and
 //! - the reader's mark was made **after** both accounts' latest switch-on of it, so turning it on
 //!   later never reveals earlier reading, and turning either off hides everything again (the next

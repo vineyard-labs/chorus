@@ -905,7 +905,8 @@ fn space_access(conn: &Connection, o: &Op, account: &str, present: bool) -> anyh
     let manages = match &owner {
         Some(ow) => {
             *ow == author
-                || (kind.as_deref() == Some("shared") && crate::perms::can_space(conn, &author, space, "invite")?)
+                || (kind.as_deref() == Some("shared")
+                    && crate::access::rights::can_space(conn, &author, space, "invite")?)
         }
         None => author == account,
     };

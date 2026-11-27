@@ -769,9 +769,13 @@ fn per_site_ancestry_matrix() {
 
         let bob_p = Principal::owner(&bob);
 
-        // 1. perms::can (root view permission — aside/history still have root view, broken/cap+1 do not)
+        // 1. chorus_server::access::rights::can (root view permission — aside/history still have root view, broken/cap+1 do not)
         let expect_perm_view = expect_open_policy;
-        assert_eq!(perms::can(&w.c, &bob, &leaf_ch, "view").unwrap(), expect_perm_view, "{case}: perms::can(view)");
+        assert_eq!(
+            chorus_server::access::rights::can(&w.c, &bob, &leaf_ch, "view").unwrap(),
+            expect_perm_view,
+            "{case}: chorus_server::access::rights::can(view)"
+        );
 
         // 2. sync visibility (`visibility::op_visible_to`)
         assert_eq!(

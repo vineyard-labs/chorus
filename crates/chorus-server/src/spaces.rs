@@ -186,7 +186,7 @@ pub fn add(
     if kind != "shared" {
         return Err(SpaceError::Bad("people can only be added to shared spaces".into()));
     }
-    if owner != me && !crate::perms::can_space(conn, me, space, "invite")? {
+    if owner != me && !crate::access::rights::can_space(conn, me, space, "invite")? {
         return Err(SpaceError::Forbidden("you don't have the invite permission in this space".into()));
     }
     check_invitees(conn, me, accounts)?;
@@ -230,8 +230,8 @@ pub fn list(conn: &Connection, me: &str) -> Result<Value, SpaceError> {
         st.query_map([me], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?;
     let mut items = Vec::new();
     for (id, kind, name, owner) in rows {
-        // one answer to "is this account a member of the space" (D-443): `perms::is_member`
-        let guest = !crate::perms::is_member(conn, me, &id)?;
+        // one answer to "is this account a member of the space" (D-443): `access::rights::is_member`
+        let guest = !crate::access::rights::is_member(conn, me, &id)?;
         items.push(json!({"id": id, "kind": kind, "name": name, "owner_account_id": owner, "guest": guest,
             "accounts": if guest { Vec::new() } else { accounts_in(conn, &id)? }}));
     }
@@ -239,7 +239,7 @@ pub fn list(conn: &Connection, me: &str) -> Result<Value, SpaceError> {
 }
 
 fn accounts_in_for(conn: &Connection, me: &str, space: &str) -> rusqlite::Result<Vec<Value>> {
-    if !crate::perms::is_member(conn, me, space)? {
+    if !crate::access::rights::is_member(conn, me, space)? {
         return Ok(Vec::new());
     }
     accounts_in(conn, space)

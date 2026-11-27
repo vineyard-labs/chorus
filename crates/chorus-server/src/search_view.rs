@@ -64,7 +64,7 @@ impl<'a> CurrentView<'a> {
             return Ok(false);
         };
         let root_id = &hops.last().expect("Root has at least one hop").channel.id;
-        if !crate::perms::can(self.conn, &self.p.account_id, root_id, "view")? {
+        if !crate::access::rights::can(self.conn, &self.p.account_id, root_id, "view")? {
             self.channels.insert(id.to_string(), false);
             return Ok(false);
         }

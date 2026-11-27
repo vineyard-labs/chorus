@@ -452,7 +452,7 @@ fn one_message_card_costs_the_message_not_the_history() {
 /// could disagree is `space.set_sharing {member_names:false}` in a **DM** space — the old DM branch
 /// lists a present participant through `channel.member_ids` without that condition, while the
 /// per-message path has only the message branch. Ingest refuses the setting: `space.set_sharing` is
-/// allowed only in shared spaces (`perms::can`, and `space_sharing` has no other writer). This test
+/// allowed only in shared spaces (`access::rights::can`, and `space_sharing` has no other writer). This test
 /// is that proof, and it compares the DM world itself for every viewer and its messages.
 #[test]
 fn a_dm_space_cannot_withhold_its_member_names() {
@@ -490,7 +490,7 @@ fn a_dm_space_cannot_withhold_its_member_names() {
 
 /// D3 merge regression (Neon r10 finding 1, privacy leak, D-443): the DM `member_ids` branch of the
 /// author cards and of the avatar gate lists a chat's kept members without reading that chat's
-/// ancestry. A thread hanging under a private aside is exactly such a chat: `perms::can_sql` asks
+/// ancestry. A thread hanging under a private aside is exactly such a chat: `access::rights::can_sql` asks
 /// only the *root* channel for `view`, and in a DM both participants view it, so the aside's thread
 /// leaked its member card and avatar to the other side. Both production queries must route through
 /// `visibility::visible_channel_sql`, as `public_author_source` (the reference) always did.

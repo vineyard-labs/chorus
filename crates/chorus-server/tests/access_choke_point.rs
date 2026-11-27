@@ -61,8 +61,12 @@ const RULES: &[Rule] = &[
         patterns: &[MatchKind::StringWord("channel_permission"), MatchKind::StringWord("space_permission")],
         allow: &[
             AllowEntry {
+                file: "crates/chorus-server/src/access/rights.rs",
+                reason: "the one channel/space permission evaluator (`can_sql`, `can_space_sql`, ACCESS.md §4.1)",
+            },
+            AllowEntry {
                 file: "crates/chorus-server/src/perms.rs",
-                reason: "Slice 1a channel/space permission evaluator & guest refresh until Slice 1b `access/`",
+                reason: "`special_denied` and `refresh_guest` until slice 1b stages B (`access::scope`) and C (`access::write`)",
             },
             AllowEntry {
                 file: "crates/chorus-server/src/project.rs",
@@ -84,8 +88,8 @@ const RULES: &[Rule] = &[
         }],
         allow: &[
             AllowEntry {
-                file: "crates/chorus-server/src/perms.rs",
-                reason: "Slice 1a membership/role permission SQL until Slice 1b `access/`",
+                file: "crates/chorus-server/src/access/rights.rs",
+                reason: "the membership and role joins of the one permission evaluator, `is_member`, `role`",
             },
             AllowEntry {
                 file: "crates/chorus-server/src/visibility.rs",
@@ -122,15 +126,15 @@ const RULES: &[Rule] = &[
         ],
     },
     // D-443, review r2 finding 3: "is this account a member of the space" (its owner, or present in
-    // it) has one answer, `perms::is_member`. The wider `space_member` rule above allows whole files,
+    // it) has one answer, `access::rights::is_member`. The wider `space_member` rule above allows whole files,
     // so a second copy inside one of them went unnoticed; this rule names the predicate itself.
     Rule {
-        name: "space membership predicate (owner OR present member): only `perms::is_member`",
+        name: "space membership predicate (owner OR present member): only `access::rights::is_member`",
         patterns: &[MatchKind::StringWordsAll(&["owner_account_id", "space_member", "is_present"])],
         allow: &[
             AllowEntry {
-                file: "crates/chorus-server/src/perms.rs",
-                reason: "`is_member` itself, and `perm_sql`'s owner/role folding that it agrees with",
+                file: "crates/chorus-server/src/access/rights.rs",
+                reason: "`is_member` itself, and `can_sql`'s owner/role folding that it agrees with",
             },
             AllowEntry {
                 file: "crates/chorus-server/src/data_locations.rs",
@@ -720,8 +724,8 @@ fn choke_point_catches_planted_bypasses_and_ignores_tests_and_comments() {
         "api_rogue_scope.rs",
         "api_rogue_subj.rs",
         "api_rogue_aud.rs",
-        "membership predicate (owner OR present member): only `perms::is_member`] pattern leaked outside allow-list in `crates/chorus-server/src/spaces.rs`",
-        "membership predicate (owner OR present member): only `perms::is_member`] pattern leaked outside allow-list in `crates/chorus-server/src/visibility.rs`",
+        "membership predicate (owner OR present member): only `access::rights::is_member`] pattern leaked outside allow-list in `crates/chorus-server/src/spaces.rs`",
+        "membership predicate (owner OR present member): only `access::rights::is_member`] pattern leaked outside allow-list in `crates/chorus-server/src/visibility.rs`",
     ] {
         assert!(
             violations.iter().any(|v| v.contains(expected_file)),

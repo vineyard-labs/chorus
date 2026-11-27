@@ -528,8 +528,8 @@ fn group_b_ancestor_walk_matrix() {
         cur_msg = w.say(&alice, &space, &cur_ch, &[&kai], &format!("hop {depth}"));
     }
     let bob_p = Principal::owner(&bob);
-    assert!(perms::can(&w.c, &bob, &cur_ch, "view").unwrap(), "32-hop thread keeps view");
-    assert!(perms::can(&w.c, &bob, &cur_ch, "send").unwrap(), "32-hop thread keeps send");
+    assert!(chorus_server::access::rights::can(&w.c, &bob, &cur_ch, "view").unwrap(), "32-hop thread keeps view");
+    assert!(chorus_server::access::rights::can(&w.c, &bob, &cur_ch, "send").unwrap(), "32-hop thread keeps send");
     assert!(messages::one(&w.c, &bob_p, &cur_msg).unwrap().is_some(), "32-hop message readable via REST");
     let mut view = search_view::CurrentView::new(&w.c, &bob_p).unwrap();
     assert!(view.message(&cur_msg).unwrap(), "32-hop message readable via search");
@@ -555,7 +555,10 @@ fn group_b_ancestor_walk_matrix() {
         &root,
         json!({"target_type": "account", "target_id": bob, "allow": [], "deny": ["view"]}),
     );
-    assert!(!perms::can(&w.c, &bob, &cur_ch, "view").unwrap(), "32-hop thread inherits root denial");
+    assert!(
+        !chorus_server::access::rights::can(&w.c, &bob, &cur_ch, "view").unwrap(),
+        "32-hop thread inherits root denial"
+    );
     assert!(messages::one(&w.c, &bob_p, &cur_msg).unwrap().is_none(), "32-hop message hidden after root denial");
     let mut view2 = search_view::CurrentView::new(&w.c, &bob_p).unwrap();
     assert!(!view2.message(&cur_msg).unwrap(), "32-hop search hidden after root denial");

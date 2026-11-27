@@ -1039,7 +1039,7 @@ fn a_message_edit_that_links_a_file_reveals_the_earlier_attach_op() {
                 |r| r.get(0),
             )
             .unwrap();
-        let hist = chorus_server::perms::can_space(&conn, &id(2), &id(10), "history").unwrap();
+        let hist = chorus_server::access::rights::can_space(&conn, &id(2), &id(10), "history").unwrap();
         let msg = chorus_server::oplog::scope_after(&conn, &scope(10), 0, 100)
             .unwrap()
             .into_iter()

@@ -84,7 +84,7 @@ fn history_cutoff_sql(account: &str, space: &str) -> String {
                        WHERE hsm.space_id = {space} AND hsm.account_id = {account} AND hsm.is_present)
               ELSE -9223372036854775808
          END",
-        crate::perms::can_space_sql(account, space, "history"),
+        crate::access::rights::can_space_sql(account, space, "history"),
     )
 }
 
@@ -102,7 +102,7 @@ fn history_of_sql(account: &str, channel: &str, received_at: &str, owner: &str) 
               AND (coalesce({received_at}, 0) >= coalesce((SELECT coalesce(hsm.joined_at, 9223372036854775807)
                      FROM space_member hsm WHERE hsm.space_id = {space} AND hsm.account_id = {account} AND hsm.is_present), -1)
                    OR {}))), 0)",
-        crate::perms::can_space_sql(account, &space, "history")
+        crate::access::rights::can_space_sql(account, &space, "history")
     )
 }
 
@@ -125,7 +125,7 @@ pub(crate) fn visible_channel_expr_sql(account: &str, channel: &str, token_own_o
         channel,
         token_own_only,
         &history_cutoff_sql(account, "vis_k.space_id"),
-        &crate::perms::can_sql(account, channel, "view"),
+        &crate::access::rights::can_sql(account, channel, "view"),
         true,
     )
 }
@@ -138,7 +138,7 @@ fn sync_visible_channel_expr_sql(account: &str, channel: &str, token_own_only: O
         channel,
         token_own_only,
         &history_cutoff_sql(account, "vis_k.space_id"),
-        &crate::perms::can_sql(account, channel, "view"),
+        &crate::access::rights::can_sql(account, channel, "view"),
         false,
     )
 }
@@ -320,7 +320,7 @@ fn in_op_space(conn: &Connection, author: &str, scope: &str) -> rusqlite::Result
         return Ok(true);
     }
     // one answer to "is this account a member of the space" (D-443, review r2 finding 3)
-    crate::perms::is_member(conn, author, space)
+    crate::access::rights::is_member(conn, author, space)
 }
 
 /// A cross-message reference (`reply_to_id` / `reply_to` / `forward_of_id`) requires a readable
@@ -558,7 +558,7 @@ struct Direct<'a> {
 
 impl Lookups for Direct<'_> {
     fn member(&mut self) -> anyhow::Result<bool> {
-        Ok(crate::perms::is_member(self.conn, self.account, self.space)?)
+        Ok(crate::access::rights::is_member(self.conn, self.account, self.space)?)
     }
     fn message(&mut self, id: &str) -> anyhow::Result<bool> {
         // The row or a purged tombstone (D-463): a thread create under a purged public parent
@@ -699,7 +699,7 @@ fn visible_page(
         visible_with(account, o, &mut asked)?;
     }
     let mut known = Known {
-        member: crate::perms::is_member(conn, account, space)?,
+        member: crate::access::rights::is_member(conn, account, space)?,
         messages: matching_ids(
             conn,
             account,

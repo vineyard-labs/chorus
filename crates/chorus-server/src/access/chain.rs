@@ -372,14 +372,14 @@ pub fn walk(conn: &Connection, channel_id: &str) -> rusqlite::Result<WalkOutcome
 
 /// THE per-account rule over a walked chain for sync (D-133, D-442, D-443): may `account` see the
 /// channel `outcome` was walked from? Only a chain that reached its root counts; the account needs
-/// `view` on the root channel (`perms::can`, which resolves every channel to its root), and every
+/// `view` on the root channel (`access::rights::can`, which resolves every channel to its root), and every
 /// ancestor message the chain passes through must be its own or both public (not an aside) and
 /// not hidden from it by join history. The SQL twin is [`visible_channel_sql`] (the batched digest
 /// path); `fanout_agreement` pins that the two agree.
 pub fn chain_admits(conn: &Connection, account: &str, outcome: &WalkOutcome) -> rusqlite::Result<bool> {
     let WalkOutcome::Root { space_id, hops } = outcome else { return Ok(false) };
     let Some(root) = hops.last() else { return Ok(false) };
-    if !crate::perms::can(conn, account, &root.channel.id, "view")? {
+    if !crate::access::rights::can(conn, account, &root.channel.id, "view")? {
         return Ok(false);
     }
     let mut cutoff: Option<Option<i64>> = None;
