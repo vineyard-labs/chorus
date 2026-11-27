@@ -144,6 +144,33 @@ describe('openOp: the page opens a whole op (§8.3)', () => {
     });
   });
 
+  it('refuses an op whose payload is past the 256 KiB the server accepts, before any field (F3)', async () => {
+    // core's op::validate caps a stored payload at 256 KiB; the reader applies the same cap as one
+    // bad_input with an empty path, before it classifies or resolves a single field, so a hostile op
+    // cannot make it do per-field work proportional to its own size
+    const key = await spaceKey();
+    const op = (text: string) => ({
+      kind: 'message.send',
+      scope: 'space:s1',
+      entity_id: 'm1',
+      account_id: 'acc',
+      payload: { channel_id: 'ch1', authors: ['m1'], text, entities: [] },
+    });
+    expect(await openOp({ op: op('x'.repeat(300_000)), keys: { space: [key] } })).toEqual({
+      ok: false,
+      failures: [['', 'bad_input']],
+    });
+    // a payload under the cap is still read, and reports its plain sealed paths
+    const under = await openOp({ op: op('x'.repeat(200_000)), keys: { space: [key] } });
+    expect(under).toEqual({
+      ok: false,
+      failures: [
+        ['entities', 'must_seal'],
+        ['text', 'must_seal'],
+      ],
+    });
+  });
+
   it('refuses a forged or re-tagged handle with bad_key, before opening anything', async () => {
     const key = await spaceKey();
     const op = JSON.parse(String(fx('ops_open_message').args[0])) as unknown;

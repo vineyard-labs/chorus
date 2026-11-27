@@ -820,6 +820,11 @@ pub struct Classified {
     /// The typed segments of every path above, keyed by its text. Private so it cannot drift from
     /// the paths: [`Classified::seal`] and [`Classified::mark_plain`] are the only writers.
     segments: std::collections::BTreeMap<String, Vec<Segment>>,
+    /// Each sealed path's rule, keyed by its text, for the same reason `segments` is private: one
+    /// writer. It answers "is this path sealed, and under which rule" in a lookup rather than a
+    /// scan of every sealed path, so N sealed fields do not cost N comparisons each (laneB E1
+    /// fix-r2 F3).
+    rules: std::collections::BTreeMap<String, KeyRule>,
 }
 
 impl Classified {
@@ -830,8 +835,15 @@ impl Classified {
         self.segments.get(path).map(Vec::as_slice)
     }
 
+    /// The rule `path` was recorded with, or `None` when no sealed path of this classification has
+    /// that name. One lookup, never a scan: the answer a per-field consumer needs (F3).
+    pub fn rule(&self, path: &str) -> Option<KeyRule> {
+        self.rules.get(path).copied()
+    }
+
     fn seal(&mut self, path: String, segments: Vec<Segment>, rule: KeyRule) -> Result<(), String> {
         self.remember(&path, segments)?;
+        self.rules.insert(path.clone(), rule);
         self.sealed.push((path, rule));
         Ok(())
     }
@@ -1401,7 +1413,7 @@ pub fn coordinates_classified(
     classified: &Classified,
     path: &str,
 ) -> Result<OwnedCoordinates, String> {
-    if !classified.sealed.iter().any(|(p, _)| p == path) {
+    if classified.rule(path).is_none() {
         return Err(format!("{}: {path} is not a sealed path of this op", op.kind));
     }
     let scope = op.scope.ok_or_else(|| format!("{}: an op needs its scope", op.kind))?;

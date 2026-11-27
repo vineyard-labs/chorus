@@ -65,8 +65,16 @@ fn file_key_problem(path: &str, value: &Value) -> bool {
 /// its `attachments` list, so N fields over an M-byte list are N × M bytes of AD; a hostile record
 /// with many fields and a long list would make a reader allocate far more than its own size before
 /// any tag is checked. The plan is refused `bad_input` past this cap, which is checked from lengths
-/// before any AD is built (laneB E1 Astra A2).
+/// before any AD is built (laneB E1 Astra A2, documented as D-465).
 pub const MAX_PLAN_AD_BYTES: usize = 8 * 1024 * 1024;
+
+/// Whether this payload is past the size the server accepts ([`crate::op::MAX_PAYLOAD_BYTES`], the
+/// same canonical JSON text `op::validate` measures). The open entry points refuse it as one
+/// `bad_input` before classify, resolve or build anything, so a reader's work follows the size of
+/// the records the server stores rather than a hostile op's (laneB E1 fix-r2 F3).
+fn over_payload_cap(payload: &Value) -> bool {
+    serde_json::to_vec(payload).map_or(true, |text| text.len() > crate::op::MAX_PAYLOAD_BYTES)
+}
 
 const AD_FRAME: &[u8] = b"chorus-seal/1\0";
 
@@ -113,13 +121,18 @@ struct Present<'a> {
 /// The sealed paths of this payload that hold a value, in classify's order (§2.2). A `null` is
 /// absent (§3.6). A path `classify` produced that this payload cannot resolve is an error, never a
 /// skip: an unresolvable sealed path is exactly how a value would go out in the clear.
-fn present<'a>(kind: &str, classified: &classes::Classified, payload: &'a Value) -> Result<Vec<Present<'a>>, String> {
+fn present<'a>(
+    kind: &str,
+    classified: &classes::Classified,
+    payload: &'a Value,
+    index: &IdIndex,
+) -> Result<Vec<Present<'a>>, String> {
     let mut out = Vec::with_capacity(classified.sealed.len());
     for (path, rule) in &classified.sealed {
         let Some(segments) = classified.segments(path) else {
             return Err(format!("{kind}: the sealed path {path} has no segments"));
         };
-        let Some(value) = at(payload, segments) else {
+        let Some(value) = at(payload, segments, index) else {
             // a path a consumer cannot find is exactly how a value would stay plain: refuse it
             return Err(format!("{kind}: the sealed path {path} cannot be resolved in the payload"));
         };
@@ -151,15 +164,17 @@ const ENVELOPE_DEPTH: usize = 3;
 /// here, before anything is sealed, rather than sealed into an op no reader accepts (b3-r3 A2).
 pub fn plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Result<Vec<Slot>, String> {
     let classified = classes::classify(op.kind, op.payload)?;
+    // one index of the payload's id-addressed arrays for the whole op (F3)
+    let index = IdIndex::new(op.payload);
     // a plain value shaped like an envelope is what `check` and `open` refuse (`bad_envelope`,
     // §3.1): refused here, by the same test, before anything is sealed around it (laneB F5, Astra 8)
-    if let Some(path) = plain_envelopes(&classified, op.payload).first() {
+    if let Some(path) = plain_envelopes(&classified, op.payload, &index).first() {
         return Err(format!("{}: {path}: bad_envelope (a plain value shaped like an envelope)", op.kind));
     }
     // the op as a caller re-plans it after sealing (every sealed path that holds a value holds an
     // envelope) is a path-stability check in the tests, not a plaintext to judge; a payload with
     // any plaintext left is judged as one
-    let presented = present(op.kind, &classified, op.payload)?;
+    let presented = present(op.kind, &classified, op.payload, &index)?;
     let already_sealed = !presented.is_empty() && presented.iter().all(|p| envelope::looks_sealed(p.value));
     let mut slots = Vec::with_capacity(classified.sealed.len());
     // the bound values every path shares are serialised once, not once per field (A1, A2)
@@ -207,13 +222,17 @@ pub fn plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Result<Ve
 /// can never be left plain by mistake, and no envelope can be put at a path that is not sealed.
 pub fn finish(kind: &str, payload: &Value, sealed: &[(String, Value)]) -> Result<Value, String> {
     let classified = classes::classify(kind, payload)?;
-    let want = present(kind, &classified, payload)?;
+    let index = IdIndex::new(payload);
+    let want = present(kind, &classified, payload, &index)?;
+    // each slot's rule, read once: the envelope-form check is then a lookup per slot, not a scan of
+    // every sealed path (laneB E1 Astra A1, fix-r2 F7)
+    let rules: std::collections::HashMap<&str, KeyRule> = want.iter().map(|p| (p.path.as_str(), p.rule)).collect();
     let mut seen: Vec<&str> = Vec::with_capacity(sealed.len());
     for (path, envelope) in sealed {
         seen.push(path);
         let env = envelope::Envelope::from_value(envelope).map_err(|e| format!("{kind}: {path}: {}", e.code()))?;
-        if let Some(present) = want.iter().find(|p| p.path == *path)
-            && let Some(code) = envelope_form_problem(present.rule, &env)
+        if let Some(rule) = rules.get(path.as_str())
+            && let Some(code) = envelope_form_problem(*rule, &env)
         {
             return Err(format!("{kind}: {path}: {code}"));
         }
@@ -231,10 +250,12 @@ pub fn finish(kind: &str, payload: &Value, sealed: &[(String, Value)]) -> Result
         return Err(format!("{kind}: slots do not match the sealed paths (missing {missing:?}, extra {extra:?})"));
     }
     let mut out = payload.clone();
+    // the clone's own id index, built before the first write (F3; see `open_finish`)
+    let out_index = IdIndex::new(&out);
     for (path, envelope) in sealed {
         let segments =
             classified.segments(path).ok_or_else(|| format!("{kind}: the sealed path {path} has no segments"))?;
-        if !set(&mut out, segments, envelope.clone()) {
+        if !set(&mut out, segments, envelope.clone(), &out_index) {
             return Err(format!("{kind}: {path} is not in the payload"));
         }
     }
@@ -293,13 +314,18 @@ pub struct Opened {
 /// an envelope is `bad_envelope` (§3.1). A path that cannot be classified is `bad_input` for the
 /// whole op, as in [`open`].
 pub fn open_plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> OpenPlan {
+    // F3: the payload cap first, so a hostile op's size never reaches classify or a per-field scan
+    if over_payload_cap(op.payload) {
+        return OpenPlan { slots: Vec::new(), failures: vec![(String::new(), "bad_input")], newer: Vec::new() };
+    }
     let classified = match classes::classify(op.kind, op.payload) {
         Ok(classified) => classified,
         Err(_) => {
             return OpenPlan { slots: Vec::new(), failures: vec![(String::new(), "bad_input")], newer: Vec::new() };
         }
     };
-    let presented = match present(op.kind, &classified, op.payload) {
+    let index = IdIndex::new(op.payload);
+    let presented = match present(op.kind, &classified, op.payload, &index) {
         Ok(presented) => presented,
         Err(_) => {
             return OpenPlan { slots: Vec::new(), failures: vec![(String::new(), "bad_input")], newer: Vec::new() };
@@ -392,7 +418,7 @@ pub fn open_plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Open
         });
     }
     // §3.1: a plain value must not look sealed; the server refuses such an op as a new write
-    for path in plain_envelopes(&classified, op.payload) {
+    for path in plain_envelopes(&classified, op.payload, &index) {
         failures.push((path, "bad_envelope"));
     }
     crate::sort::by(&mut failures, |a, b| a.0.cmp(&b.0));
@@ -405,8 +431,13 @@ pub fn open_plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Open
 /// path whose value is no envelope, and a plain value shaped like an envelope (`bad_envelope`,
 /// §3.1). Nothing is changed unless the whole list matches.
 pub fn open_finish(kind: &str, payload: &Value, opened: &[(String, Value)]) -> Result<Value, String> {
+    // F3: the refill boundary applies the same payload cap, before classify or any lookup
+    if over_payload_cap(payload) {
+        return Err(format!("{kind}: bad_input (the payload is past {} bytes)", crate::op::MAX_PAYLOAD_BYTES));
+    }
     let classified = classes::classify(kind, payload).map_err(|_| format!("{kind}: bad_input"))?;
-    let want = present(kind, &classified, payload).map_err(|_| format!("{kind}: bad_input"))?;
+    let index = IdIndex::new(payload);
+    let want = present(kind, &classified, payload, &index).map_err(|_| format!("{kind}: bad_input"))?;
     // every sealed path present must still be an envelope: an opened value belongs where one was
     for sealed in &want {
         if !envelope::looks_sealed(sealed.value) {
@@ -423,7 +454,7 @@ pub fn open_finish(kind: &str, payload: &Value, opened: &[(String, Value)]) -> R
             return Err(format!("{kind}: {}: {code}", sealed.path));
         }
     }
-    if let Some(path) = plain_envelopes(&classified, payload).first() {
+    if let Some(path) = plain_envelopes(&classified, payload, &index).first() {
         return Err(format!("{kind}: {path}: bad_envelope (a plain value shaped like an envelope)"));
     }
     let mut seen: Vec<&str> = Vec::with_capacity(opened.len());
@@ -442,6 +473,9 @@ pub fn open_finish(kind: &str, payload: &Value, opened: &[(String, Value)]) -> R
         return Err(format!("{kind}: slots do not match the sealed paths (missing {missing:?}, extra {extra:?})"));
     }
     let mut out = payload.clone();
+    // the clone's own id index: a set replaces a leaf, which can give an array a new address, so the
+    // index is built over the value that is written (F3)
+    let out_index = IdIndex::new(&out);
     for (path, value) in opened {
         // §3.6: the refill is a reader boundary too — a caller cannot hand back a file key that
         // decodes to another length, or a card whose avatar key does (Astra A3). A `null` is not
@@ -453,7 +487,7 @@ pub fn open_finish(kind: &str, payload: &Value, opened: &[(String, Value)]) -> R
         }
         let segments =
             classified.segments(path).ok_or_else(|| format!("{kind}: the sealed path {path} has no segments"))?;
-        if !set(&mut out, segments, value.clone()) {
+        if !set(&mut out, segments, value.clone(), &out_index) {
             return Err(format!("{kind}: {path} is not in the payload"));
         }
     }
@@ -519,7 +553,8 @@ pub fn check(kind: &str, payload: &Value) -> Vec<(String, &'static str)> {
 /// `bad_input`, never a silent pass.
 fn check_classified(kind: &str, classified: &classes::Classified, payload: &Value) -> Vec<(String, &'static str)> {
     let mut failures: Vec<(String, &'static str)> = Vec::new();
-    for sealed in match present(kind, classified, payload) {
+    let index = IdIndex::new(payload);
+    for sealed in match present(kind, classified, payload, &index) {
         Ok(p) => p,
         Err(_) => return vec![(String::new(), "bad_input")],
     } {
@@ -542,7 +577,7 @@ fn check_classified(kind: &str, classified: &classes::Classified, payload: &Valu
             }
         }
     }
-    for path in plain_envelopes(classified, payload) {
+    for path in plain_envelopes(classified, payload, &index) {
         failures.push((path, "bad_envelope"));
     }
     crate::sort::by(&mut failures, |a, b| a.0.cmp(&b.0));
@@ -552,27 +587,125 @@ fn check_classified(kind: &str, classified: &classes::Classified, payload: &Valu
 /// The plain paths of this payload whose value looks like an envelope (§3.1: an object with `$s`).
 /// One definition for [`plan`], which refuses the op, and [`check`] and [`open`], which report each
 /// as `bad_envelope`: a plan can never produce an op its checker or reader rejects (Astra 8).
-fn plain_envelopes(classified: &classes::Classified, payload: &Value) -> Vec<String> {
+fn plain_envelopes(classified: &classes::Classified, payload: &Value, index: &IdIndex) -> Vec<String> {
     classified
         .plain
         .iter()
-        .filter(|path| classified.segments(path).and_then(|s| at(payload, s)).is_some_and(envelope::looks_sealed))
+        .filter(|path| {
+            classified.segments(path).and_then(|s| at(payload, s, index)).is_some_and(envelope::looks_sealed)
+        })
         .cloned()
         .collect()
+}
+
+/// A count of the element visits an `Id` segment makes, for the regression that pins opening an op
+/// to work linear in its size (laneB E1 fix-r2 F3). Test builds only; per thread, as the tests run
+/// in parallel.
+#[cfg(test)]
+pub(crate) mod tests_counter {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ID_VISITS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn note_id_visit() {
+        ID_VISITS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(crate) fn id_visits() -> usize {
+        ID_VISITS.with(Cell::get)
+    }
+
+    pub(crate) fn reset() {
+        ID_VISITS.with(|c| c.set(0));
+    }
+}
+
+/// Count one element visit or one indexed lookup of an `Id` segment; nothing in a production build.
+#[inline]
+fn note_id_visit() {
+    #[cfg(test)]
+    tests_counter::note_id_visit();
+}
+
+/// A sealed path's rule, resolved by the payload.
+fn id_of(value: &Value) -> Option<&str> {
+    value.get("id").and_then(Value::as_str)
+}
+
+/// The element positions of every id-addressed array in one payload, built once per op: an `Id`
+/// segment is then one map lookup, not a scan of the array, so opening N sealed fields behind an
+/// array of K elements costs O(N + K) rather than N × K (laneB E1 fix-r2 F3). Keyed by the address
+/// of the array's elements, which does not move while the payload is only read.
+struct IdIndex {
+    /// Each array's id text to its element position. The texts are copied, so the index never
+    /// borrows the payload: one built over a clone can be used while the clone is written in place.
+    arrays: std::collections::HashMap<usize, std::collections::HashMap<String, usize>>,
+}
+
+impl IdIndex {
+    /// Every array of `root` that has an `id`-bearing element, in one pass over the payload and
+    /// with no recursion, so a deeply nested value cannot overflow the stack.
+    fn new(root: &Value) -> Self {
+        let mut arrays = std::collections::HashMap::new();
+        let mut stack: Vec<(&Value, usize)> = vec![(root, 0)];
+        while let Some((value, depth)) = stack.pop() {
+            match value {
+                Value::Array(items) => {
+                    let mut by_id = std::collections::HashMap::with_capacity(items.len());
+                    for (position, item) in items.iter().enumerate() {
+                        if let Some(id) = id_of(item) {
+                            note_id_visit();
+                            // the first element of an id wins, as `iter().find` answered
+                            by_id.entry(id.to_string()).or_insert(position);
+                        }
+                        stack.push((item, depth + 1));
+                    }
+                    if !by_id.is_empty() {
+                        arrays.insert(items.as_ptr() as usize, by_id);
+                    }
+                }
+                Value::Object(map) => {
+                    for value in map.values() {
+                        stack.push((value, depth + 1));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self { arrays }
+    }
+
+    /// The position `id` names in `items`: from the index, or by a scan when `items` is not the array
+    /// the index was built over (a refill may have replaced a value since), which answers exactly as
+    /// `iter().find` did. A position whose element no longer carries that id is stale, so the scan
+    /// answers instead.
+    fn position(&self, items: &[Value], id: &str) -> Option<usize> {
+        note_id_visit();
+        if let Some(by_id) = self.arrays.get(&(items.as_ptr() as usize))
+            && let Some(&position) = by_id.get(id)
+            && items.get(position).and_then(id_of) == Some(id)
+        {
+            return Some(position);
+        }
+        items.iter().position(|value| {
+            note_id_visit();
+            id_of(value) == Some(id)
+        })
+    }
 }
 
 /// The value at a path, resolved by the typed segments [`classes::classify`] produced: an object
 /// key finds a key, an `Id` finds the array element carrying that `id`, and an `Index` finds the
 /// element at that position. An id-addressed array is never searched by index and an
 /// index-addressed one never by id, so `{"id": "0"}` cannot stand in for the first element (§2.1).
-fn at<'a>(root: &'a Value, segments: &[Segment]) -> Option<&'a Value> {
+fn at<'a>(root: &'a Value, segments: &[Segment], index: &IdIndex) -> Option<&'a Value> {
     let mut cur = root;
     for segment in segments {
         cur = match (cur, segment) {
             (Value::Object(map), Segment::Key(key)) => map.get(key)?,
-            (Value::Array(items), Segment::Id(id)) => {
-                items.iter().find(|v| v.get("id").and_then(Value::as_str) == Some(id.as_str()))?
-            }
+            (Value::Array(items), Segment::Id(id)) => items.get(index.position(items, id)?)?,
             (Value::Array(items), Segment::Index(index)) => items.get(*index)?,
             _ => return None,
         };
@@ -581,8 +714,10 @@ fn at<'a>(root: &'a Value, segments: &[Segment]) -> Option<&'a Value> {
 }
 
 /// Put `value` at a path in place, resolved exactly as [`at`] does; `false` when the path does not
-/// resolve.
-fn set(root: &mut Value, segments: &[Segment], value: Value) -> bool {
+/// resolve. `index` is built over this payload, before the first write: a value replaced here can
+/// change an array's address, so a lookup that no longer matches falls back to a scan in
+/// [`IdIndex::position`] rather than answering from a stale entry.
+fn set(root: &mut Value, segments: &[Segment], value: Value, index: &IdIndex) -> bool {
     let Some((last, rest)) = segments.split_last() else { return false };
     let mut cur = root;
     for segment in rest {
@@ -591,12 +726,13 @@ fn set(root: &mut Value, segments: &[Segment], value: Value) -> bool {
                 Some(v) => v,
                 None => return false,
             },
-            (Value::Array(items), Segment::Id(id)) => {
-                match items.iter_mut().find(|v| v.get("id").and_then(Value::as_str) == Some(id.as_str())) {
+            (Value::Array(items), Segment::Id(id)) => match index.position(items, id) {
+                Some(position) => match items.get_mut(position) {
                     Some(v) => v,
                     None => return false,
-                }
-            }
+                },
+                None => return false,
+            },
             (Value::Array(items), Segment::Index(index)) => match items.get_mut(*index) {
                 Some(v) => v,
                 None => return false,
@@ -612,15 +748,16 @@ fn set(root: &mut Value, segments: &[Segment], value: Value) -> bool {
             }
             None => false,
         },
-        (Value::Array(items), Segment::Id(id)) => {
-            match items.iter_mut().find(|v| v.get("id").and_then(Value::as_str) == Some(id.as_str())) {
+        (Value::Array(items), Segment::Id(id)) => match index.position(items, id) {
+            Some(position) => match items.get_mut(position) {
                 Some(slot) => {
                     *slot = value;
                     true
                 }
                 None => false,
-            }
-        }
+            },
+            None => false,
+        },
         (Value::Array(items), Segment::Index(index)) => match items.get_mut(*index) {
             Some(slot) => {
                 *slot = value;
@@ -699,6 +836,50 @@ mod tests {
         classes::tests_counter::reset();
         assert!(plan(parts("message.send", "space:s1", Some("m1"), &payload), None).is_ok());
         assert_eq!(classes::tests_counter::get(), 1);
+        // F3: resolving a path must not rescan an id-addressed array per field. `poll.options` is
+        // id-addressed, so `n` options are `n` sealed paths through one array: the visits an `Id`
+        // segment makes are linear in the payload (one per element as the index is built, one per
+        // lookup), and a per-slot scan costs n × n.
+        let mut visits = Vec::new();
+        for n in [4usize, 8, 16] {
+            let payload = poll_message(n);
+            classes::tests_counter::reset();
+            tests_counter::reset();
+            let planned = open_plan(parts("message.send", "space:s1", Some("m1"), &payload), None);
+            assert_eq!(planned.failures.len(), n + 3, "{:?}", planned.failures);
+            visits.push(tests_counter::id_visits());
+            assert!(tests_counter::id_visits() <= 4 * n + 10, "{n} options: {} visits", tests_counter::id_visits());
+        }
+        assert!(visits[2] <= 2 * visits[1] && visits[1] <= 2 * visits[0], "linear, not squared: {visits:?}");
+    }
+
+    /// A message with `n` poll options, each with a sealed `text`: `n` sealed paths through one
+    /// id-addressed array.
+    fn poll_message(n: usize) -> Value {
+        let options: Vec<Value> = (0..n).map(|i| json!({"id": format!("o{i}"), "text": "x"})).collect();
+        json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
+               "poll":{"question":"q","multiple":false,"options":options}})
+    }
+
+    #[test]
+    fn an_op_past_the_payload_cap_is_refused_before_any_per_field_work() {
+        // F3: 256 KiB is the payload size `op::validate` lets the server store, and the only bound a
+        // hostile record was missing. The reader refuses a bigger op as one bad_input before it
+        // classifies, resolves or builds anything, so its cost follows the size the server accepts.
+        let over = json!({"channel_id":"ch1","authors":["m1"],
+            "text":"x".repeat(crate::op::MAX_PAYLOAD_BYTES),"entities":[]});
+        classes::tests_counter::reset();
+        let planned = open_plan(parts("message.send", "space:s1", Some("m1"), &over), None);
+        assert!(planned.slots.is_empty());
+        assert_eq!(planned.failures, vec![(String::new(), "bad_input")]);
+        assert_eq!(classes::tests_counter::get(), 0, "the cap is checked before the first classification");
+        assert!(open_finish("message.send", &over, &[]).is_err(), "the refill boundary refuses it too");
+
+        // one well under the cap is still classified, so the cap is not off by a payload
+        let under = json!({"channel_id":"ch1","authors":["m1"],
+            "text":"x".repeat(crate::op::MAX_PAYLOAD_BYTES - 500),"entities":[]});
+        let planned = open_plan(parts("message.send", "space:s1", Some("m1"), &under), None);
+        assert!(planned.failures.iter().all(|(_, code)| *code == "must_seal"), "{:?}", planned.failures);
     }
 
     #[test]
@@ -715,7 +896,8 @@ mod tests {
         let mut sealed = hostile.clone();
         for (path, _) in &classified.sealed {
             let segments = classified.segments(path).unwrap();
-            assert!(set(&mut sealed, segments, envelope.clone()));
+            let index = IdIndex::new(&sealed);
+            assert!(set(&mut sealed, segments, envelope.clone(), &index));
         }
         classes::tests_counter::reset();
         let planned = open_plan(parts("message.send", "space:s1", Some("m1"), &sealed), None);
@@ -1105,7 +1287,7 @@ mod tests {
             vec![("text".to_string(), vec![Segment::Key("missing".to_string())], KeyRule::Space)],
             Vec::new(),
         );
-        assert!(present("message.send", &fabricated, &payload).is_err());
+        assert!(present("message.send", &fabricated, &payload, &IdIndex::new(&payload)).is_err());
         assert_eq!(check_classified("message.send", &fabricated, &payload), vec![(String::new(), "bad_input")]);
         // `open` classifies the op itself, so an op `classify` refuses is one `bad_input` failure
         let aliased = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
@@ -1370,18 +1552,21 @@ mod tests {
     fn a_path_resolves_by_its_own_kind_of_segment_only() {
         let payload = json!([{"id":"0","text":"a"},{"text":"b"}]);
         let key = |k: &str| Segment::Key(k.to_string());
-        assert_eq!(at(&payload, &[Segment::Index(0), key("text")]), Some(&json!("a")));
-        assert_eq!(at(&payload, &[Segment::Id("0".into()), key("text")]), Some(&json!("a")));
-        assert_eq!(at(&payload, &[Segment::Index(1), key("text")]), Some(&json!("b")));
+        let index = IdIndex::new(&payload);
+        assert_eq!(at(&payload, &[Segment::Index(0), key("text")], &index), Some(&json!("a")));
+        assert_eq!(at(&payload, &[Segment::Id("0".into()), key("text")], &index), Some(&json!("a")));
+        assert_eq!(at(&payload, &[Segment::Index(1), key("text")], &index), Some(&json!("b")));
         // element 1 has no id "1", so an id-addressed path does not reach it
-        assert_eq!(at(&payload, &[Segment::Id("1".into()), key("text")]), None);
+        assert_eq!(at(&payload, &[Segment::Id("1".into()), key("text")], &index), None);
         // and an index-addressed path does not reach an element by what its `id` says
         let other = json!([{"id":"1","text":"first"},{"text":"second"}]);
-        assert_eq!(at(&other, &[Segment::Index(0), key("text")]), Some(&json!("first")));
-        assert_eq!(at(&other, &[Segment::Id("1".into()), key("text")]), Some(&json!("first")));
+        let other_index = IdIndex::new(&other);
+        assert_eq!(at(&other, &[Segment::Index(0), key("text")], &other_index), Some(&json!("first")));
+        assert_eq!(at(&other, &[Segment::Id("1".into()), key("text")], &other_index), Some(&json!("first")));
         let mut root = payload.clone();
-        assert!(set(&mut root, &[Segment::Index(1), key("text")], json!("B")));
-        assert!(set(&mut root, &[Segment::Id("0".into()), key("text")], json!("A")));
+        let root_index = IdIndex::new(&root);
+        assert!(set(&mut root, &[Segment::Index(1), key("text")], json!("B"), &root_index));
+        assert!(set(&mut root, &[Segment::Id("0".into()), key("text")], json!("A"), &root_index));
         assert_eq!(root, json!([{"id":"0","text":"A"},{"text":"B"}]));
     }
 
