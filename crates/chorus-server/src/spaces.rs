@@ -216,8 +216,7 @@ pub fn leave(conn: &Connection, me: &str, space: &str, now: i64) -> Result<Vec<i
 pub fn list(conn: &Connection, me: &str) -> Result<Value, SpaceError> {
     // yours, and (`guest: true`) spaces where only some channels are shared with you (perms.rs)
     let mut st = conn.prepare(
-        "SELECT s.id, s.kind, s.name, s.owner_account_id,
-                NOT EXISTS (SELECT 1 FROM space_member m WHERE m.space_id = s.id AND m.account_id = ?1 AND m.is_present)
+        "SELECT s.id, s.kind, s.name, s.owner_account_id
          FROM space s JOIN scope_access sa ON sa.account_id = ?1 AND sa.scope = 'space:' || s.id
          WHERE s.deleted_at IS NULL AND (s.owner_account_id = ?1 OR EXISTS (
              SELECT 1 FROM space_member m WHERE m.space_id = s.id AND m.account_id = ?1)
@@ -225,14 +224,14 @@ pub fn list(conn: &Connection, me: &str) -> Result<Value, SpaceError> {
                       WHERE c.space_id = s.id AND cp.target_type = 'account' AND cp.target_id = ?1))
          ORDER BY s.kind = 'internal' AND s.owner_account_id = ?1 DESC, s.kind, s.created_at",
     )?;
-    // (id, kind, name, owner, not a member)
-    type Row = (String, Option<String>, Option<String>, String, bool);
-    let rows: Vec<Row> = st
-        .query_map([me], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
-        .collect::<Result<_, _>>()?;
+    // (id, kind, name, owner)
+    type Row = (String, Option<String>, Option<String>, String);
+    let rows: Vec<Row> =
+        st.query_map([me], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?;
     let mut items = Vec::new();
-    for (id, kind, name, owner, not_member) in rows {
-        let guest = not_member && owner != me;
+    for (id, kind, name, owner) in rows {
+        // one answer to "is this account a member of the space" (D-443): `perms::is_member`
+        let guest = !crate::perms::is_member(conn, me, &id)?;
         items.push(json!({"id": id, "kind": kind, "name": name, "owner_account_id": owner, "guest": guest,
             "accounts": if guest { Vec::new() } else { accounts_in(conn, &id)? }}));
     }
@@ -240,13 +239,7 @@ pub fn list(conn: &Connection, me: &str) -> Result<Value, SpaceError> {
 }
 
 fn accounts_in_for(conn: &Connection, me: &str, space: &str) -> rusqlite::Result<Vec<Value>> {
-    let is_member: bool = conn
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM space WHERE id = ?1 AND owner_account_id = ?2)
-             OR EXISTS(SELECT 1 FROM space_member WHERE space_id = ?1 AND account_id = ?2 AND is_present)",
-        )?
-        .query_row(params![space, me], |r| r.get(0))?;
-    if !is_member {
+    if !crate::perms::is_member(conn, me, space)? {
         return Ok(Vec::new());
     }
     accounts_in(conn, space)

@@ -356,20 +356,15 @@ fn message_accessible(conn: &Connection, author: &str, id: &str) -> rusqlite::Re
 
 fn in_op_space(conn: &Connection, author: &str, scope: &str) -> rusqlite::Result<bool> {
     let Some(space) = scope.strip_prefix("space:") else { return Ok(false) };
-    let owner: Option<String> = conn
-        .prepare_cached("SELECT owner_account_id FROM space WHERE id = ?1")?
-        .query_row([space], |r| r.get(0))
-        .optional()?;
+    let projected: bool =
+        conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM space WHERE id = ?1)")?.query_row([space], |r| r.get(0))?;
     // Unprojected spaces have no member/guest split yet (e.g. scrambled replay / pre-space tests);
     // `ingest::accept` already verified `scope_access`.
-    let Some(owner) = owner else { return Ok(true) };
-    if owner == author {
+    if !projected {
         return Ok(true);
     }
-    conn.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM space_member WHERE space_id = ?1 AND account_id = ?2 AND is_present = 1)",
-    )?
-    .query_row(params![space, author], |r| r.get(0))
+    // one answer to "is this account a member of the space" (D-443, review r2 finding 3)
+    crate::perms::is_member(conn, author, space)
 }
 
 /// A cross-message reference (`reply_to_id` / `reply_to` / `forward_of_id`) requires a readable

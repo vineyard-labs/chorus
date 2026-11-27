@@ -35,6 +35,8 @@ enum MatchKind {
     StringSubstr(&'static str),
     /// String literal contains `anchor` word AND at least one of `companions` words/tokens.
     StringWordWithAny { anchor: &'static str, companions: &'static [&'static str] },
+    /// One non-test string literal holding every listed word (whole word, case-sensitive).
+    StringWordsAll(&'static [&'static str]),
     /// Case-insensitive multi-word sequence inside non-test string literals (e.g. `WITH RECURSIVE`).
     StringSqlPhrase(&'static [&'static str]),
     /// `scope_access` written (`INSERT`/`DELETE`/`UPDATE`) inside a single non-test SQL string.
@@ -116,6 +118,27 @@ const RULES: &[Rule] = &[
             AllowEntry {
                 file: "crates/chorus-server/src/data_locations.rs",
                 reason: "purge r6: `purge_author_space` seeds the author's own + present-member spaces (D-443 r4 f5)",
+            },
+        ],
+    },
+    // D-443, review r2 finding 3: "is this account a member of the space" (its owner, or present in
+    // it) has one answer, `perms::is_member`. The wider `space_member` rule above allows whole files,
+    // so a second copy inside one of them went unnoticed; this rule names the predicate itself.
+    Rule {
+        name: "space membership predicate (owner OR present member): only `perms::is_member`",
+        patterns: &[MatchKind::StringWordsAll(&["owner_account_id", "space_member", "is_present"])],
+        allow: &[
+            AllowEntry {
+                file: "crates/chorus-server/src/perms.rs",
+                reason: "`is_member` itself, and `perm_sql`'s owner/role folding that it agrees with",
+            },
+            AllowEntry {
+                file: "crates/chorus-server/src/data_locations.rs",
+                reason: "purge r6: the set of spaces an erased author owns or is present in (a set, not a check)",
+            },
+            AllowEntry {
+                file: "crates/chorus-server/src/digests.rs",
+                reason: "digest invalidation: the set of accounts a space's rules apply to (a set, not a check)",
             },
         ],
     },
@@ -507,6 +530,9 @@ fn matches_kind(src: &ParsedSource<'_>, kind: MatchKind) -> bool {
                 && companions.iter().any(|c| s.contains(c) || contains_word_ci(s, c, true))
         }),
         MatchKind::StringSqlPhrase(words) => src.lits.iter().any(|s| contains_sql_phrase(s, words)),
+        MatchKind::StringWordsAll(words) => {
+            src.lits.iter().any(|s| words.iter().all(|w| contains_word_ci(s, w, false)))
+        }
         MatchKind::ScopeAccessWrite => src.lits.iter().any(|s| {
             contains_word_ci(s, "scope_access", false)
                 && (contains_sql_phrase(s, &["INTO", "scope_access"])
@@ -632,6 +658,17 @@ fn choke_point_catches_planted_bypasses_and_ignores_tests_and_comments() {
         ),
         ("crates/chorus-server/src/api_rogue_subj.rs", "fn q(o: &Op) { let _ = chorus_core::op::message_subject(o); }"),
         ("crates/chorus-server/src/api_rogue_aud.rs", "fn q() -> &'static str { \"SELECT 1 FROM bucket_assignment\" }"),
+        // A fourth copy of "member of the space" inside files the wider `space_member` rule allows.
+        (
+            "crates/chorus-server/src/spaces.rs",
+            "fn q() -> &'static str { \"SELECT EXISTS(SELECT 1 FROM space WHERE id = ?1 AND owner_account_id = ?2)
+                 OR EXISTS(SELECT 1 FROM space_member WHERE space_id = ?1 AND account_id = ?2 AND is_present)\" }",
+        ),
+        (
+            "crates/chorus-server/src/visibility.rs",
+            "fn q() -> &'static str { \"SELECT 1 FROM space s LEFT JOIN space_member m ON m.space_id = s.id
+                 WHERE s.owner_account_id = ?1 OR (m.account_id = ?1 AND m.is_present)\" }",
+        ),
         // Non-access / comment / test module mentions must NEVER falsely fail
         (
             "crates/chorus-server/src/innocent_clean.rs",
@@ -663,6 +700,8 @@ fn choke_point_catches_planted_bypasses_and_ignores_tests_and_comments() {
         "api_rogue_scope.rs",
         "api_rogue_subj.rs",
         "api_rogue_aud.rs",
+        "membership predicate (owner OR present member): only `perms::is_member`] pattern leaked outside allow-list in `crates/chorus-server/src/spaces.rs`",
+        "membership predicate (owner OR present member): only `perms::is_member`] pattern leaked outside allow-list in `crates/chorus-server/src/visibility.rs`",
     ] {
         assert!(
             violations.iter().any(|v| v.contains(expected_file)),
