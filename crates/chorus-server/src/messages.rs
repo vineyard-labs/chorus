@@ -35,8 +35,9 @@ fn readable() -> String {
     format!(
         "m.deleted_at IS NULL AND c.deleted_at IS NULL AND m.account_id IS NOT NULL
          AND EXISTS (SELECT 1 FROM scope_access sa WHERE sa.account_id=?2 AND sa.scope='space:'||c.space_id)
-         AND ((?3 = 0 AND (m.account_id=?2 OR {vis_msg}))
+         AND ((?3 = 0 AND ((m.account_id=?2 AND {live_ch}) OR {vis_msg}))
               OR (?3 <> 0 AND m.account_id=?2 AND {tok_chan}))",
+        live_ch = crate::visibility::live_channel_sql("m.channel_id"),
         vis_msg = visible_message_sql("?2"),
         tok_chan = visible_channel_expr_sql("?2", "m.channel_id", Some("?3")),
     )

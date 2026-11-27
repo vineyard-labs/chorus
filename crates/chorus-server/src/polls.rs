@@ -61,7 +61,8 @@ fn can_read(conn: &Connection, account: &str, id: &str, parent: &Parent) -> anyh
             "SELECT EXISTS(SELECT 1 FROM message m JOIN channel c ON c.id = m.channel_id
                WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL
                  AND EXISTS (SELECT 1 FROM scope_access sa WHERE sa.account_id = ?2 AND sa.scope = 'space:'||c.space_id)
-                 AND (m.account_id = ?2 OR {}))",
+                 AND ((m.account_id = ?2 AND {}) OR {}))",
+            crate::visibility::live_channel_sql("m.channel_id"),
             crate::visibility::visible_message_sql("?2")
         )
     } else {

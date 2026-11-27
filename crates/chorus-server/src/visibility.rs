@@ -21,13 +21,23 @@ pub fn is_public(value: Option<&Value>) -> bool {
 
 /// A message every account that may view its channel may see (not a private aside), for the
 /// account in the SQL expression `account` (e.g. `?2`): public itself, join history (D-133) on
-/// itself, and its channel (plus every ancestor thread hop up to the root) passes
+/// itself, and its channel (plus every live ancestor thread hop up to the root) passes
 /// [`visible_channel_expr_sql`]. Readers add "or it's their own".
 pub fn visible_message_sql(account: &str) -> String {
     format!(
         "({PUBLIC_MESSAGE_SQL} AND {} AND {})",
         history_sql(account, "m"),
         visible_channel_expr_sql(account, "m.channel_id", None),
+    )
+}
+
+/// Sync (`Action::Receive`) variant of [`visible_message_sql`]: soft-deleted channels and spaces
+/// still sync (`gates.rs` G6State, `digests::RULE_VERSION`).
+fn sync_visible_message_sql(account: &str) -> String {
+    format!(
+        "({PUBLIC_MESSAGE_SQL} AND {} AND {})",
+        history_sql(account, "m"),
+        sync_visible_channel_expr_sql(account, "m.channel_id", None),
     )
 }
 
@@ -65,7 +75,8 @@ pub fn history_sql(account: &str, m: &str) -> String {
     )
 }
 
-/// Shared bounded ancestor walk (D-442, D-443): delegates to [`crate::ancestry::visible_channel_sql`].
+/// Shared bounded ancestor walk (D-442, D-443) requiring live space and live ancestor channels
+/// (`Fetch` / `Live` / `Notify` / `refer`).
 pub(crate) fn visible_channel_expr_sql(account: &str, channel: &str, token_own_only: Option<&str>) -> String {
     crate::ancestry::visible_channel_sql(
         account,
@@ -73,12 +84,36 @@ pub(crate) fn visible_channel_expr_sql(account: &str, channel: &str, token_own_o
         token_own_only,
         &history_cutoff_sql(account, "vis_k.space_id"),
         &crate::perms::can_sql(account, channel, "view"),
+        true,
     )
 }
 
-/// A channel `c` the account may view whose entire thread ancestry is visible to it.
+/// Sync (`Action::Receive`) variant of [`visible_channel_expr_sql`]: soft-deleted channels and
+/// spaces still sync.
+fn sync_visible_channel_expr_sql(account: &str, channel: &str, token_own_only: Option<&str>) -> String {
+    crate::ancestry::visible_channel_sql(
+        account,
+        channel,
+        token_own_only,
+        &history_cutoff_sql(account, "vis_k.space_id"),
+        &crate::perms::can_sql(account, channel, "view"),
+        false,
+    )
+}
+
+/// A live channel `c` the account may view whose entire live thread ancestry is visible to it.
 pub(crate) fn visible_channel_sql(account: &str) -> String {
     visible_channel_expr_sql(account, "c.id", None)
+}
+
+/// Sync (`Action::Receive`) variant of [`visible_channel_sql`].
+fn sync_visible_channel_sql(account: &str) -> String {
+    sync_visible_channel_expr_sql(account, "c.id", None)
+}
+
+/// Live G6 liveness check for `channel` (delegates to [`crate::ancestry::live_channel_sql`]).
+pub(crate) fn live_channel_sql(channel: &str) -> String {
+    crate::ancestry::live_channel_sql(channel)
 }
 
 /// Whether `account` can currently view `channel` (live channel, live space, `scope_access`, root
@@ -135,7 +170,7 @@ fn visible_attachment_sql(account: &str) -> String {
     format!(
         "EXISTS (SELECT 1 FROM item_attachment ia JOIN message m ON m.id = ia.owner_id
                  WHERE ia.owner_type = 'message' AND ia.attachment_id = a.id AND {})",
-        visible_message_sql(account)
+        sync_visible_message_sql(account)
     )
 }
 
@@ -389,7 +424,8 @@ impl Lookups for Direct<'_> {
         Ok(crate::perms::is_member(self.conn, self.account, self.space)?)
     }
     fn message(&mut self, id: &str) -> anyhow::Result<bool> {
-        let sql = format!("SELECT EXISTS(SELECT 1 FROM message m WHERE m.id = ?2 AND {})", visible_message_sql("?1"));
+        let sql =
+            format!("SELECT EXISTS(SELECT 1 FROM message m WHERE m.id = ?2 AND {})", sync_visible_message_sql("?1"));
         Ok(self.conn.prepare_cached(&sql)?.query_row(params![self.account, id], |r| r.get(0))?)
     }
     fn channel(&mut self, id: &str) -> anyhow::Result<bool> {
@@ -529,13 +565,13 @@ fn visible_page(
             conn,
             account,
             &asked.messages,
-            &format!("SELECT m.id FROM message m WHERE m.id IN ({{ids}}) AND {}", visible_message_sql("?1")),
+            &format!("SELECT m.id FROM message m WHERE m.id IN ({{ids}}) AND {}", sync_visible_message_sql("?1")),
         )?,
         channels: matching_ids(
             conn,
             account,
             &asked.channels,
-            &format!("SELECT c.id FROM channel c WHERE c.id IN ({{ids}}) AND {}", visible_channel_sql("?1")),
+            &format!("SELECT c.id FROM channel c WHERE c.id IN ({{ids}}) AND {}", sync_visible_channel_sql("?1")),
         )?,
         attachments: matching_ids(
             conn,
