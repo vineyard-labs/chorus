@@ -21,9 +21,10 @@
 //!   naming `self` or `*`. This is what catches a macro pasting the name (`import!(identity_load)`)
 //!   and a `#[path = "identity_load.rs"]` remount, neither of which looks like an alias;
 //! - **a macro paste**: inside a `macro_rules!` body, `$x` glued to `::` where the path names
-//!   `identity` or `access` anywhere, or where the segment right before `::$x` is `crate`/`chorus_core`
-//!   (`crate::$m::load`, `identity::$m::resolve`), or where the path after `$x::` continues into
-//!   `identity`/`access`. An ordinary macro (`$m::default()`, `crate::db::$f(..)`) is not flagged;
+//!   `identity`, `access` or `identity_load` anywhere, or where the segment right before `::$x` is
+//!   `crate`/`chorus_core` (`crate::$m::load`, `super::identity_load::$f`, `identity::$m::resolve`), or
+//!   where the path after `$x::` continues into `identity`/`access`. An ordinary macro (`$m::default()`,
+//!   `crate::db::$f(..)`) is not flagged;
 //! - **a string literal** naming `chat_exclude` (reading the exclusion prefs) or `identity_load`.
 //!
 //! Comments and inline `#[cfg(test)] mod` blocks are not scanned (a unit test may name anything);
@@ -414,8 +415,9 @@ fn idents_after(code: &[char], ceil: usize, mut at: usize) -> Vec<String> {
 /// `access` (the loader's own name is caught by [`loader_violations`]; `access` is an ordinary word
 /// and has to be judged by position). Two shapes are flagged:
 /// - `::$x` whose path names `identity`, `access` or `identity_load` anywhere, or whose segment right
-///   before the `::$x` is `crate`/`chorus_core` — `crate::$m::load(..)` and `identity::$m::resolve(..)`
-///   become a call to the choke point, while `crate::db::$f(..)` can only resolve inside `db`;
+///   before the `::$x` is `crate`/`chorus_core` — `crate::$m::load(..)`, `super::identity_load::$f(..)`
+///   and `identity::$m::resolve(..)` become a call to the choke point, while `crate::db::$f(..)` can
+///   only resolve inside `db`;
 /// - `$x::` whose path continues into `identity` or `access`.
 ///
 /// That is deliberately the whole rule: an ordinary macro (`$m::default()`) stays green, and this
@@ -429,7 +431,7 @@ fn macro_violations(
     /// A paste right after one of these reaches a whole crate (`crate::$m::load`).
     const DIRECT: &[&str] = &["crate", "chorus_core"];
     /// A paste anywhere in the path names the module itself, so it can reach its items.
-    const ANYWHERE: &[&str] = &["identity", "access"];
+    const ANYWHERE: &[&str] = &["identity", "access", "identity_load"];
     const TAIL: &[&str] = &["identity", "access"];
     let mut out = Vec::new();
     for (start, end) in macro_bodies(code) {
@@ -691,6 +693,14 @@ fn guard_catches_core_calls_loads_aliases_and_exclusion_reads() {
         (
             "macro pastes a core path inside a nested macro",
             "macro_rules! outer { () => { macro_rules! inner { ($m:ident) => { chorus_core::$m::exclusions(&c, m) }; } } }",
+        ),
+        (
+            "macro pastes the loader after super",
+            "macro_rules! via { ($f:ident) => { super::identity_load::$f(conn, a, 0) }; }\nfn f() { via!(load); }",
+        ),
+        (
+            "macro pastes the loader after self",
+            "macro_rules! via { ($f:ident) => { self::identity_load::$f(conn, a, 0) }; }\nfn f() { via!(load); }",
         ),
     ];
     for (what, text) in cases {
