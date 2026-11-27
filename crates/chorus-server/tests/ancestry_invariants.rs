@@ -384,6 +384,40 @@ fn every_public_ancestry_item_is_classified() {
     );
 }
 
+/// The one file allowed to define the thread depth cap: `chorus-core`'s stage-4 access module.
+const CORE_DEPTH_CAP: &str = "crates/chorus-core/src/identity/access.rs";
+
+/// ACCESS-core-cap (D-442, D-443): "how deep do threads nest" has ONE definition, in
+/// `chorus_core::identity::access`, which `ancestry.rs` re-exports. A `const MAX_THREAD_DEPTH`
+/// anywhere else under `crates/*/src` is a second answer, even if it holds the same number today.
+#[test]
+fn the_thread_depth_cap_is_defined_only_in_core() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let crates = root.join("crates");
+    let mut files = Vec::new();
+    collect_rs_files(&crates, &mut files);
+    assert!(files.len() > 20, "found only {} files under {}", files.len(), crates.display());
+    let mut definitions = Vec::new();
+    for path in files {
+        let rel = path.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+        // Library sources only: a test may hold a planted definition of its own.
+        if !rel.contains("/src/") {
+            continue;
+        }
+        let full = std::fs::read_to_string(&path).expect("read crates source");
+        let lexed = lex(&full);
+        let code: String = lexed.code.iter().filter(|c| !c.is_whitespace()).collect();
+        if code.contains("constMAX_THREAD_DEPTH") {
+            definitions.push(rel);
+        }
+    }
+    assert_eq!(
+        definitions,
+        vec![CORE_DEPTH_CAP.to_string()],
+        "the D-442 depth cap must be defined once, in {CORE_DEPTH_CAP}; `crates/chorus-server/src/ancestry.rs` re-exports it"
+    );
+}
+
 /// Only inline `#[cfg(test)]` modules are skipped, and comments naming the parent link are not walks;
 /// a recursive function over the link is.
 #[test]

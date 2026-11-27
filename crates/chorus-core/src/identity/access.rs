@@ -17,6 +17,12 @@ use serde::{Deserialize, Serialize};
 use super::expand::{Counted, Entry, Pool, Walk, reach};
 use super::{Config, Effect, Reason};
 
+/// D-442: threads nest at most this many levels under a root channel (root = depth 0, threads at
+/// depths 1..=32). The server refuses `channel.create` past it and fails closed on a pre-existing
+/// chain past it, so the device-side resolver below must answer the same way: this is the ONE
+/// definition (`crates/chorus-server/src/ancestry.rs` re-exports it rather than restating 32).
+pub const MAX_THREAD_DEPTH: usize = 32;
+
 /// §1.2: channels live in `space:` scopes, so they are passed beside `Config` (§1.7).
 pub type Chats = BTreeMap<String, Chat>;
 
