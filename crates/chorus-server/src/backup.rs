@@ -1039,7 +1039,9 @@ fn stage(
     sync_dir: impl Fn(&Path) -> std::io::Result<()>,
 ) -> anyhow::Result<crate::private_fs::Scratch> {
     ensure!(from.is_dir(), "backup directory does not exist");
-    let scratch_name = std::ffi::OsString::from(format!("chorus-restore-{:016x}", rand::random::<u64>()));
+    // what an interrupted restore or check left here (Astra R2-7)
+    crate::private_fs::sweep_abandoned(parent, crate::private_fs::RESTORE_SCRATCH, crate::private_fs::ABANDONED_AFTER);
+    let scratch_name = crate::private_fs::scratch_name(crate::private_fs::RESTORE_SCRATCH);
     let mut scratch = crate::private_fs::Scratch::acquire(parent, &scratch_name)
         .context("creating private restore staging directory")?;
     let staging = scratch.create_tree()?;

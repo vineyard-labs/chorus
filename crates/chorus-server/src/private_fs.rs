@@ -16,6 +16,43 @@ pub(crate) mod windows;
 /// The staged tree's name inside a scratch directory.
 const STAGING: &str = "tree";
 
+/// The owner's offsite check and restore download and unpack into `chorus-offsite-<16 hex>/` inside
+/// the `--work` directory or beside the destination (`data_locations::FILES`, "recovery scratch").
+pub(crate) const OFFSITE_SCRATCH: &str = "chorus-offsite-";
+/// The ordinary restore (and the check) stages into `chorus-restore-<16 hex>/` in the destination's
+/// parent or the work directory (`data_locations::FILES`, "recovery scratch").
+pub(crate) const RESTORE_SCRATCH: &str = "chorus-restore-";
+/// A scratch an interrupted run left is removed by a later run in the same directory once it is this
+/// old: never one a run still going is using (Astra R2-7).
+pub(crate) const ABANDONED_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// A fresh scratch name: `prefix` and 16 random hex digits.
+pub(crate) fn scratch_name(prefix: &str) -> std::ffi::OsString {
+    std::ffi::OsString::from(format!("{prefix}{:016x}", rand::random::<u64>()))
+}
+
+/// Remove what interrupted runs left in `parent`: plain directories named exactly `prefix` and 16
+/// lowercase hex digits (what [`scratch_name`] makes), last modified at least `older_than` ago. A
+/// run that is killed cannot clean up after itself, so the next one in the same directory does
+/// (Astra R2-7). Best effort; returns how many were removed.
+pub(crate) fn sweep_abandoned(parent: &Path, prefix: &str, older_than: std::time::Duration) -> usize {
+    let mut removed = 0;
+    for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some(id) = name.to_str().and_then(|n| n.strip_prefix(prefix)) else { continue };
+        if id.len() != 16 || !id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        let old = meta.modified().ok().and_then(|at| at.elapsed().ok()).is_some_and(|age| age >= older_than);
+        if meta.file_type().is_dir() && old && std::fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// File identity from the OS. Reparse points and symbolic links are never accepted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct EntryId(u64, u64);
@@ -417,6 +454,36 @@ mod tests {
     use std::io::Write;
 
     use super::*;
+
+    /// Astra R2-7: a scratch an interrupted run left is removed by the next run in that directory
+    /// once it is old enough; a fresh one, a look-alike name, a file and anything else are kept.
+    #[test]
+    fn an_abandoned_recovery_scratch_is_swept_and_nothing_else() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let parent = Tree(target.join(format!("sweep-{:016x}", rand::random::<u64>())));
+        std::fs::create_dir(&parent.0).unwrap();
+        let abandoned = parent.0.join(format!("{OFFSITE_SCRATCH}0123456789abcdef"));
+        std::fs::create_dir_all(abandoned.join("tree").join("snapshot")).unwrap();
+        std::fs::write(abandoned.join("tree").join("snapshot").join("chorus.db"), b"plaintext").unwrap();
+        let keep = [
+            format!("{OFFSITE_SCRATCH}ABCDEF0123456789"),
+            format!("{OFFSITE_SCRATCH}0123"),
+            format!("{RESTORE_SCRATCH}0123456789abcdef"),
+            "data".to_string(),
+        ];
+        for name in &keep {
+            std::fs::create_dir(parent.0.join(name)).unwrap();
+        }
+        std::fs::write(parent.0.join(format!("{OFFSITE_SCRATCH}fedcba9876543210")), b"a file").unwrap();
+        assert_eq!(sweep_abandoned(&parent.0, OFFSITE_SCRATCH, ABANDONED_AFTER), 0, "too fresh to be abandoned");
+        assert!(abandoned.exists());
+        assert_eq!(sweep_abandoned(&parent.0, OFFSITE_SCRATCH, std::time::Duration::ZERO), 1);
+        assert!(!abandoned.exists());
+        for name in &keep {
+            assert!(parent.0.join(name).is_dir(), "{name}");
+        }
+        assert!(parent.0.join(format!("{OFFSITE_SCRATCH}fedcba9876543210")).is_file());
+    }
 
     /// A directory for these tests: the target dir when there is one (the owner's C: is nearly
     /// full), else the system temporary directory.

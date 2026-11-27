@@ -435,9 +435,14 @@ corrupt final `age` chunk, or any check the ordinary restore makes leaves the de
 Choose a trusted destination parent: on Unix a group- or other-writable parent is refused; Windows
 needs a volume with persistent ACLs. A run that is **interrupted** (Ctrl-C, a crash, power loss) is
 the one case cleanup cannot cover: it can leave a `chorus-offsite-<id>/` (and possibly a
-`chorus-restore-<id>/`) in the `--work` directory or beside the destination. They are owner-only, but
-delete them by hand before you retry, and do not keep the work folder in a synced one if you would
-rather not have it there at all.
+`chorus-restore-<id>/`) in the `--work` directory or beside the destination. They are owner-only
+and hold the plaintext snapshot; the next check or restore in the same directory removes any that
+is a day old (only directories named exactly like that), and you may delete them by hand sooner
+once no run is going. Do not keep the work folder in a synced one if you would rather not have it
+there at all. `deploy/linux/install.sh --import` works in `/opt/chorus/import-work/` (0700, the
+`chorus` user): it is removed when the import ends, however it ends, and a leftover from a killed
+run is removed at the installer's next start. Both are declared in `data_locations::FILES`
+("recovery scratch", "installer import staging").
 
 **Space needed.** The ciphertext and the unpacked tree are on the destination's volume together
 while decrypting (the ciphertext is then removed), and the unpacked tree and the restore's staged

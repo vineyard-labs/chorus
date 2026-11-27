@@ -123,7 +123,11 @@ async fn run(
     let identity = crypto::identity(&std::fs::read_to_string(identity_file).context("reading the identity file")?)?;
     refuse_unsafe_parent(parent)?;
     let client = S3::new(offsite, credentials(offsite).await?)?;
-    let name = std::ffi::OsString::from(format!("chorus-offsite-{:016x}", rand::random::<u64>()));
+    // what an interrupted check or restore left here (Astra R2-7)
+    for prefix in [crate::private_fs::OFFSITE_SCRATCH, crate::private_fs::RESTORE_SCRATCH] {
+        crate::private_fs::sweep_abandoned(parent, prefix, crate::private_fs::ABANDONED_AFTER);
+    }
+    let name = crate::private_fs::scratch_name(crate::private_fs::OFFSITE_SCRATCH);
     let scratch =
         Scratch::acquire(parent, &name).map_err(|_| anyhow::anyhow!("the restore scratch directory is not free"))?;
     let mut lines = Vec::new();

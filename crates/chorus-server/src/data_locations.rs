@@ -969,6 +969,24 @@ pub const FILES: &[Location] = &[
         backup: InBackup::No("the previous install's data"),
     },
     Location {
+        name: "recovery scratch",
+        path: None,
+        shape: Shape::Named("chorus-offsite-"),
+        erase: FileErase::OutOfReach(
+            "owner-only chorus-offsite-<id>/ (download and unpacked snapshot) and chorus-restore-<id>/ (the restore's staged copy) in the --work directory or beside a restore's destination, wherever the owner runs it; the run removes them, and the next check or restore in that directory removes one an interrupted run left once it is a day old (OPS §5)",
+        ),
+        backup: InBackup::No("a working copy of a backup"),
+    },
+    Location {
+        name: "installer import staging",
+        path: Some(old_data_dir),
+        shape: Shape::Named("import-work"),
+        erase: FileErase::OutOfReach(
+            "`deploy/linux/install.sh --import` copies the snapshot to import-work/in and restores it to import-work/restored (0700, the chorus user); install.sh removes it when the import ends, on any exit, and a leftover at its next start",
+        ),
+        backup: InBackup::No("a copy of a backup being imported"),
+    },
+    Location {
         name: "in-memory copies (webhook retries, socket queues)",
         path: None,
         shape: Shape::Tree,
@@ -1537,6 +1555,29 @@ mod tests {
             "the offsite receipts and last failure are declared: {:?}",
             meta.plain
         );
+    }
+
+    /// Astra R2-7: the recovery scratch and the installer's import staging hold a full plaintext
+    /// database and its attachments. They are registered, and the registry names every prefix the
+    /// code makes them under, so removing either entry (or adding a scratch prefix) fails here.
+    #[test]
+    fn recovery_and_import_staging_are_registered() {
+        let scratch = FILES.iter().find(|loc| loc.name == "recovery scratch").expect("recovery scratch is registered");
+        let FileErase::OutOfReach(reason) = scratch.erase else { panic!("a purge cannot reach a caller's directory") };
+        for prefix in [crate::private_fs::OFFSITE_SCRATCH, crate::private_fs::RESTORE_SCRATCH] {
+            assert!(reason.contains(prefix), "{prefix} is named: {reason}");
+        }
+        assert!(matches!(scratch.backup, InBackup::No(_)));
+        let import =
+            FILES.iter().find(|loc| loc.name == "installer import staging").expect("import staging is registered");
+        assert!(matches!(import.shape, Shape::Named("import-work")));
+        let install = include_str!("../../../deploy/linux/install.sh");
+        assert!(install.contains("work=\"$OPT/import-work\""), "the registry names the directory install.sh uses");
+        // an interrupted import's leftover, under the data directory's parent as install.sh lays it out
+        let mut cfg = Config::default();
+        cfg.server.data_dir = PathBuf::from("/opt/chorus/data");
+        let leftover = PathBuf::from("/opt/chorus/import-work/in/chorus-20261101-040000-00000001/chorus.db");
+        assert!(import.covers(&cfg, &leftover));
     }
 
     /// H1 (round 3): a snapshot archives a database location as `snapshot/chorus.db`, the one name

@@ -83,7 +83,14 @@ fi
 case "$DOMAIN" in *[!a-zA-Z0-9.-]*|.*|*.) fail "that doesn't look like a domain name: $DOMAIN" ;; esac
 
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+# The import's work tree holds a plaintext copy of the database (data_locations: "installer import
+# staging"): removed on every exit, and a leftover from a run that was killed is removed now.
+IMPORT_WORK="$OPT/import-work"
+trap 'rm -rf "$TMP" "$IMPORT_WORK"' EXIT
+if [ -e "$IMPORT_WORK" ]; then
+  rm -rf "$IMPORT_WORK"
+  warn "removed $IMPORT_WORK, which an interrupted import left behind"
+fi
 fill() { sed -e "s#@DOMAIN@#$DOMAIN#g" "$1"; }
 
 say "Packages"
