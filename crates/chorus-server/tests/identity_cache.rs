@@ -700,8 +700,8 @@ fn an_unreadable_space_does_not_answer_from_or_fill_a_readable_accounts_chats() 
 /// before the fix the stale entry answered it — a stale D-098 kept set and D-264 speaker list, held
 /// until the next config op, an eviction or a restart (D-448's exactness promise).
 ///
-/// The fix chains each revision id (`rev = H(prev_rev ‖ op_id)`), so a key names the whole bump
-/// history: the same `(seq, op_id)` after another prefix is a different revision and misses.
+/// The fix chains each revision id (`rev = H(prev_rev ‖ digest(op as stored))`), so a key names the
+/// whole bump history: the same `(seq, op_id)` after another prefix is a different revision and misses.
 #[test]
 fn batch_rollback_then_reordered_retry_cannot_reuse_a_key() {
     let mut w = World::new();
@@ -744,4 +744,104 @@ fn batch_rollback_then_reordered_retry_cannot_reuse_a_key() {
     assert_eq!(fast, cold, "the retry must not be answered from the rolled-back batch: {paid:?}");
     assert_eq!((paid.hits, paid.misses), (0, 1), "the retry's key is a different history: {paid:?}");
     assert_ne!(cold, baseline, "the committed exclusion changes the answer, so the test is not vacuous");
+}
+
+/// ACCESS-0 (Opus r4 M1′): the chained revision names the op **as stored**, not its id. A phone whose
+/// wall clock runs 1 s fast has the server store `min(device_at, received_at)`, so an op resent 3 s
+/// after a rolled-back batch lands with the same id at a different `occurred_at` — and the presence
+/// revision must differ with it. Before the fix the retry reused `H(prefix ‖ op_id)` and the batch's
+/// fill answered a question between the two stamps as if the switch had already happened.
+#[test]
+fn a_retry_restamped_by_the_server_cannot_reuse_a_presence_key() {
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let bob = w.account("person", "bob");
+    let am = w.member(&alice, "A");
+    let am2 = w.member(&alice, "A2");
+    let acct = format!("account:{alice}");
+    let (dm_space, _general) = dm(&mut w, &alice, &bob);
+    // a chat `am` sees and `am2` does not: which member is fronting decides its answer
+    let kept = w.private_channel(&alice, &dm_space, "kept", &[am.as_str()]);
+    // alice's legacy `front_interval` presence: a switch is halved at the op's own time, so a
+    // question between two stored times is a different presence
+    let base_at = w.at();
+    w.legacy_switch_at(&alice, json!([World::entry_primary("front", &am2)]), base_at);
+    // D-264: an excluded member who is here hides the chat, so this chat's answer follows the front
+    w.pref(&alice, &format!("chat_exclude:{kept}"), json!([am]));
+
+    // the phone's clock runs 1 s fast: the server stores `min(device_at, received_at)`
+    let d = w.at();
+    let fast_clock = d + 1000;
+    let f = op_of("front.switch", &acct, &alice, json!({"entries": [World::entry_primary("front", &am)]}), fast_clock);
+    let t = w.c.unchecked_transaction().unwrap();
+    let first = accept(&t, &alice, f.clone(), d);
+    assert_eq!(first.occurred_at, Some(d), "the first attempt is stored at the receive time");
+    // the message in the batch reads the presence: the fill lands at this key
+    identity_load::reset_cache_stats();
+    let filled = identity_load::chat_policy(&t, &alice, LIVE, &kept).unwrap();
+    assert_eq!(filled, identity_load::resolved(&t, &alice, LIVE, &kept).unwrap(), "inside the batch");
+    assert_eq!(filled, CLOSED, "with `am` here and excluded, the chat is hidden");
+    assert!(identity_load::cache_stats().misses >= 1, "the batch fills the cache at its own key");
+    drop(t); // the whole batch never happened
+
+    // 3 s later the same op is resent: the same id is stored 1 s after the first stamp
+    let again = accept(&w.c, &alice, f, d + 3000);
+    assert_eq!(again.occurred_at, Some(fast_clock), "the retry is stored at `device_at`, 3 s later");
+    assert_eq!(again.id, first.id, "the retry is the same client op: only the stored row differs");
+
+    // a question between the two stamps: the retry says `am2` was still fronting then
+    let between = d + 500;
+    identity_load::reset_cache_stats();
+    let fast = identity_load::chat_policy(&w.c, &alice, between, &kept).unwrap();
+    let paid = identity_load::cache_stats();
+    let cold = identity_load::resolved(&w.c, &alice, between, &kept).unwrap();
+    assert_eq!(fast, cold, "the retry must not be answered from the rolled-back batch: {paid:?}");
+    assert_eq!(paid.hits, 0, "the retry's stored row is a different revision, so nothing hits: {paid:?}");
+    assert!(paid.misses + paid.bypasses >= 1, "the question was answered through the cache path: {paid:?}");
+
+    identity_load::reset_cache_stats();
+    let live = identity_load::chat_policy(&w.c, &alice, LIVE, &kept).unwrap();
+    assert_eq!(live, identity_load::resolved(&w.c, &alice, LIVE, &kept).unwrap());
+    assert_ne!(cold, live, "the switch really changes the answer, so the test is not vacuous");
+}
+
+/// ACCESS-0 (Opus r4 M1′), the other way in: an outbox that coalesces an edit before resending sends
+/// the same id with a changed payload. The two stored rows differ, so the config revision must too.
+#[test]
+fn a_retry_with_a_changed_payload_cannot_reuse_a_config_key() {
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let bob = w.account("person", "bob");
+    let am = w.member(&alice, "A");
+    let acct = format!("account:{alice}");
+    let (dm_space, _general) = dm(&mut w, &alice, &bob);
+    // `am` fronting keeps the listed chat open, so the exclusion below is what closes it
+    let kept = w.private_channel(&alice, &dm_space, "kept", &[am.as_str()]);
+    let front_at = w.at();
+    w.named_switch_at(&alice, &alice.clone(), json!([World::named_entry_primary("front", &am)]), front_at);
+    let exclude = format!("chat_exclude:{kept}");
+
+    let pref_at = w.at();
+    let queued = op_of("pref.set", &acct, &w.id(), json!({"device": "", "key": exclude, "value": [am]}), pref_at);
+    let t = w.c.unchecked_transaction().unwrap();
+    accept(&t, &alice, queued.clone(), pref_at);
+    identity_load::reset_cache_stats();
+    let inside = identity_load::chat_policy(&t, &alice, LIVE, &kept).unwrap();
+    assert_eq!(inside, identity_load::resolved(&t, &alice, LIVE, &kept).unwrap(), "inside the batch");
+    assert!(identity_load::cache_stats().misses >= 1, "the batch fills the cache at its own key");
+    drop(t); // the batch never happened
+
+    // the outbox coalesced the edit: the same id goes out with another value
+    let mut edited = queued;
+    edited.payload = json!({"device": "", "key": exclude, "value": []});
+    let stored = accept(&w.c, &alice, edited, pref_at);
+    assert_eq!(stored.payload.get("value"), Some(&json!([])), "the edit is the stored row");
+
+    identity_load::reset_cache_stats();
+    let fast = identity_load::chat_policy(&w.c, &alice, LIVE, &kept).unwrap();
+    let paid = identity_load::cache_stats();
+    let cold = identity_load::resolved(&w.c, &alice, LIVE, &kept).unwrap();
+    assert_eq!(fast, cold, "the edited op must not be answered from the rolled-back fill: {paid:?}");
+    assert!(paid.misses >= 1, "the edited payload is a different revision: {paid:?}");
+    assert_ne!(cold, inside, "the exclusion really changes the answer, so the test is not vacuous");
 }
