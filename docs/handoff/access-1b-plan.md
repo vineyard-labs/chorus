@@ -1,0 +1,99 @@
+# ACCESS-1b — one access module: the stage plan
+
+Owner of the plan: Claude Opus 5.5, 2026-11-28. Branch `t3/access-slice-1b`, created at `18747ff3`
+(`t3/merge-wave11`). Specs: `docs/ACCESS.md` §4 (4.1 the module table, 4.2, 4.3, 4.6, 4.7), §6.5,
+§7 "Slice 1b"; D-442..D-463. Migration **0040** is reserved for this slice in `NUMBERS.md`.
+
+Slice 1b moves every access check of the server into `crates/chorus-server/src/access/`, reads
+first and ingest (`write::judge`) last (§7). It changes no answer: every move keeps the logic of the
+function it moves, and `access_differential` (reference vs server) stays green at its default case
+count after every stage. A new difference is a bug to fix, never a new drift entry unless ACCESS.md
+names it.
+
+## Stages
+
+| Stage | What | Files | Guards that tighten |
+| --- | --- | --- | --- |
+| **A** (this task) | Skeleton + the **read** side: `access::{subject, chain, rights, item, read, state}`; migration 0040 (`channel.root_channel_id` + `depth`, whole-subtree late fill); `tests/access_callers.rs` for the read callers moved so far; ACCESS-0's two nits | new `access/{mod,subject,chain,rights,item,read,state}.rs`; `ancestry.rs` removed (all of it is `chain`); the read half of `visibility.rs` and the evaluator half of `perms.rs` removed; read callers in `messages.rs`, `search_view.rs`, `receipts.rs`, `app/typing.rs`, `spaces.rs`, `activity.rs`, `polls.rs`, `digests.rs`, `app/sync.rs`, `app/paged.rs`, `identity_load.rs`, `project.rs`; `db.rs` + `migrations/0040_channel_root.sql`; `identity_load.rs` (nits) | `access_choke_point`: every "until Slice 1b `access/`" entry of a file stage A empties is removed (the stale check forces it) and the moved generators are allowed only in their `access/` file; a new rule: the read entry points (`op_recipients`, `op_visible_to`, `visible_page`, `visible_digest_in`, `chain_admits`, `channel_visible`, `visible_channel_sql`, `visible_message_sql`, `history_sql`, `can_sql`, `can_space_sql`) are *defined* only in `access/`; `ancestry_invariants`' file names follow the move |
+| **B** | `identity::policy(conn, account, channel, now)` (threads `now`), `notify::{may, payload}`, `export::set`, `redact::row`, `scope::refresh` (the one `space:*` `scope_access` writer), `blob::can_read` chat branch, `read::space_sql` for guests (no member list) | `access/{identity,notify,export,redact,scope,blob}.rs`; `identity_load.rs` (policy part), `activity.rs`, `handover.rs`, `post_alerts.rs`, `exports.rs`, `export_job.rs`, `spaces.rs`, `blobs.rs`, `project.rs` (`space_access`), `perms::refresh_guest`, `ingest::grant` | `chat_policy_choke_point` names `access/identity.rs`; `scope_access` write rule allows `access/scope.rs` only; callers matrix grows a row per notify/export/redact/scope surface |
+| **C** (last, after ACCESS-core-deps, which has landed) | `write::judge(conn, session, op, mode, now)`: the access parts of `ingest::accept`, `perms::write_decision`, `foreign_space`, `special_denied`, `target_hold`, the write half of `visibility.rs` (`related_write_allowed(_in)`, `channel_accessible`, `message_accessible`, `referenced_message_accessible`, `write_target_visible`, `erased_target_told`), `polls::{vote,close,nudge}_denied` | `access/write.rs`; `ingest.rs`, `perms.rs` (removed), `visibility.rs` (removed), `polls.rs`, `fronts.rs` | `restore::allowed`/`subject_mismatch`/`message_subject` rule allows `access/{write,subject}.rs` only; `perms.rs`/`visibility.rs` leave every allow-list |
+| **D** | Benches and load gate against the baseline below; NOTES/PROGRESS | — | — |
+
+### Stage A, the order of moves (one commit each, each compiling with its targeted tests)
+
+1. `access/mod.rs` + `access/chain.rs`: `ancestry.rs` moved whole (`walk`, `chain_admits`,
+   `root_channel_sql`, `visible_channel_sql`, `live_channel_sql`, `channel_space(_sql)`,
+   `thread_parent_meta`, `thread_parent_id`, `channel_structure`, `descendant_threads_and_messages`,
+   `check_new_thread_depth`, `account_chats(_in_space)`), plus the erased/never-seen pair
+   (`visibility::message_erased(_sql)`, `message_known_sql`, the structural `message_meta_sql` family
+   — §4.1 "erased and never seen told apart"). `ancestry` is gone; callers name `access::chain`.
+2. `access/rights.rs`: `perms::{can_sql, can, can_space_sql, can_space, is_member}` and their private
+   SQL builders (`override_sql`, `base_sql`, `one_sql`, `root_sql`, `role`).
+3. `access/item.rs`: `visibility::{PUBLIC_MESSAGE_SQL, is_public, visible_message_sql,
+   message_public_sql, message_own_or_public_sql, message_history_sql, history_sql, history_cutoff(_sql),
+   history_of_sql, history_hidden_sql}` and `ancestry::stored_public`.
+4. `access/read.rs`: `visibility::{visible_channel_expr_sql, visible_channel_sql, message_visible_sql,
+   live_channel_sql, channel_visible, visible_attachment_sql, Chains, op_recipients, op_visible_to,
+   visible_page, visible_digest(_in), digest_between, filtered_digest, backfill_for_public_send}` (with
+   the `Lookups` passes), `messages::readable(_by)`, `receipts::eligible_space`'s check and
+   `app::typing::channel`'s check (both were `channel_visible` already). `CurrentView` keeps its
+   per-request caches but asks `read`/`item` for every answer (it already did through `visibility`).
+5. `access/subject.rs`: `subject::of(op)` (`perms::message_target`; the keys `visible_with` and the
+   write rules read). `access/state.rs`: `state::of` = `perms::read_only` and its texts.
+6. Migration 0040 + projector placement and late fill + rebuild + registry + tests.
+7. `tests/access_callers.rs`; `access_choke_point` tightened (definitions rule).
+8. ACCESS-0 nits: §4.3 and the `stored_op_digest` comment list the fields the digest omits and why;
+   the "a message's text is not on a bumping op" comment corrected (`ChatsIfParent` does hash a
+   message payload); `stored_op_digest(o)` computed once before the per-space loop of `bump_chats`.
+
+Not moved in stage A, by §4.1's table (a later stage moves them): the write half of `visibility.rs`
+and `perms.rs` (stage C), `identity_load::chat_policy*`, `perms::kept_answer`/`private_chat` (stage B),
+`perms::refresh_guest` (stage B, `scope`), `blobs::can_read` (stage B; §4.1 "1b, 4").
+
+### The recorded root (migration 0040, ACCESS.md §4.6)
+
+- `channel.root_channel_id`, `channel.depth`: a root channel (not `kind = 'thread'`, non-empty
+  `space_id`) records `(id, 0)`; a thread records `(R, d + 1)` when its parent message's channel (row
+  or D-463 tombstone, `chain::message_channel_sql`) is placed at `(R, d)`, is in the same non-empty
+  space, and `d + 1 ≤ 32`; anything else stays `NULL` (fails closed). By induction this equals
+  `chain::walk`'s `root_channel_id()`/`depth()` for every chain that reaches a root; a cycle can never
+  be placed (placement only flows down from a root).
+- Late fill, whole subtree: a `channel.*` create that places a channel, and a `message.send`/`forward`
+  some thread waits on (`channel(parent_message_id)` probe, empty for nearly every message), run one
+  settle loop over the space's unplaced threads (`channel(space_id, root_channel_id)` index), at most
+  33 rounds. A purged parent's channel comes from its purged op row.
+- The migration rebuilds `channel` (replayable, like 0039) and fills every thread by the walk
+  (`db::migrate` hook, as 0013/0018 do). Chains it cannot place stay `NULL`.
+- Stage A **records** the root and proves it equals the walk; readers keep walking (no answer
+  changes). Switching `rights::root_sql` to the recorded column is a stage-D option, taken only if a
+  bench blames the walk.
+
+### Finding-6 parity (owner/member reply to an unarrived vs a hidden message)
+
+D-446 lists `pre1b_owner_thread_unknown_parent` and `pre1b_reply_or_forward_unknown_parent` as drift
+until ACCESS-core-deps lands; it has (merge wave 11). Both close in **stage C** (`write::judge`): an
+unarrived target then gets §2.3's hold for an owner or present member, the same answer a hidden
+target gets, and the two drift entries are deleted. Not touched in stage A.
+
+## Benchmark baseline (measured before any change, release, `18747ff3`)
+
+Command: `cargo test --release -p chorus-server --test perf <name> -- --ignored --nocapture --exact`,
+three runs each; the load run with `CHORUS_LOAD_ACCOUNTS=60 DEVICES=150 OPS=60000 SECONDS=20 RATE=50
+REST_TRIALS=2` (`load_full`, release). Log: `F:\DunBuild\revisit-scratch\access-1b-bench-baseline.log`.
+The machine was **not quiet** (another worktree's `cargo` and a 4 GB `java` were running), so the
+strict micro-bench assertions failed at the margin on the unchanged tree; 1b is gated on **after ≤
+baseline + 5 %** measured the same way, not on the absolute budgets alone.
+
+| Bench | Baseline (3 runs) |
+| --- | --- |
+| `deep_thread_chain_32_budgets` fan-out d32 / d0 (ms/op) | 0.456 / 0.304, 0.394 / 0.271, 0.433 / 0.313 |
+| — sync `op_visible_to` (ms/op), REST page (ms), cold digest 5k ops (ms) | 0.079–0.091, 3.49–4.04, 31.3–36.2 |
+| `fanout_identity_cache_gap` tiny d32: `Dm` / `DmKept` / `SharedExcludingHere` / quiet / `SharedExcluding` | 0.097–0.118 / 0.043–0.052 / 0.418–0.535 / 0.284–0.350 / 0.413–0.520 (runs 1–2 failed the 0.5 assert at 0.535 and 0.520; run 3 passed) |
+| — §13 recipient d32 fan-out, same shapes | 0.106–0.128 / 0.297–0.394 / 0.419–0.501 / 0.273–0.311 / 0.434–0.498; 8 cache hits/op on `SharedExcludingHere` |
+| `ingest_and_rebuild_budgets` (1 M ops) | ingest 2 072 ops/s overall, slowest 10k window 1 574 (assert ≥ 2 000 failed); rebuild in place 65.3 s |
+| `load_full` 60 acc / 150 dev / 60k ops | seed 39.7 s (message.send 0.504 ms); cold p95 11 262 ms; a p95 524 ms; c p95 35.4 ms; b p95 300 ms; e (reconnect) p95 3 656 ms; total 94 s |
+
+## Status
+
+- [x] Plan, baseline.
+- [ ] Stage A steps 1–8, gate, after-benches, report `F:\DunBuild\revisit-scratch\access-1b-a-report.md`.
