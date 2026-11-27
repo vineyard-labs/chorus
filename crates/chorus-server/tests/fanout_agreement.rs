@@ -355,7 +355,8 @@ fn fanout_recipients_equal_sync_recipients_over_generated_worlds() {
             ) > 0,
         );
         for o in &b.ops {
-            let fan: BTreeSet<String> = activity::recipients(&b.w.c, o).unwrap().into_iter().collect();
+            let fan: BTreeSet<String> =
+                chorus_server::access::notify::recipients(&b.w.c, o).unwrap().into_iter().collect();
             let sync = sync_set(&b.w, o);
             assert_eq!(
                 fan, sync,

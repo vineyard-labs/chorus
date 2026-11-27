@@ -307,6 +307,10 @@ const RULES: &[Rule] = &[
                 reason: "notification fan-out & delivery recheck consuming `Kept::*`",
             },
             AllowEntry {
+                file: "crates/chorus-server/src/access/notify.rs",
+                reason: "`notify::may`/`payload`: a closed chat cancels, a kept chat names its members (D-098, D-449)",
+            },
+            AllowEntry {
                 file: "crates/chorus-server/src/backup.rs",
                 reason: "ACCESS-0: `verify_rebuild` skips `identity_cache` (counters a rebuild resets), like `scope_digest`",
             },
@@ -353,8 +357,8 @@ const RULES: &[Rule] = &[
         patterns: &[MatchKind::StringWord("scope_access")],
         allow: &[
             AllowEntry {
-                file: "crates/chorus-server/src/activity.rs",
-                reason: "notification recipient reach & delivery check until Slice 1b `access/`",
+                file: "crates/chorus-server/src/access/notify.rs",
+                reason: "`notify::recipients` (the accounts holding the scope) and the delivery recheck's reach",
             },
             AllowEntry {
                 file: "crates/chorus-server/src/access/chain.rs",

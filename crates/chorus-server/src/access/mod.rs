@@ -18,6 +18,7 @@
 pub mod chain;
 pub mod identity;
 pub mod item;
+pub mod notify;
 pub mod read;
 pub mod rights;
 pub mod scope;

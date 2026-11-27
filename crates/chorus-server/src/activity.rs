@@ -14,14 +14,14 @@
 
 use std::collections::BTreeMap;
 
-use chorus_core::identity::access::{ChatPolicy, Kept};
+use chorus_core::identity::access::Kept;
 use chorus_core::op::Op;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::push;
 
-fn name_of(conn: &Connection, member: &str) -> anyhow::Result<Option<String>> {
+pub(crate) fn name_of(conn: &Connection, member: &str) -> anyhow::Result<Option<String>> {
     Ok(conn
         .prepare_cached(concat!("SELECT ", crate::profiles::shown_name_sql!(""), " FROM member WHERE id = ?1"))?
         .query_row([member], |r| r.get(0))
@@ -310,21 +310,6 @@ fn own_kind(
     })
 }
 
-/// The accounts other than its author that a message's fan-out may notify: exactly the accounts
-/// sync would send the op to (D-147, D-443, NOTIFICATIONS §5). Each one's own settings and the
-/// chat policy then narrow who is actually notified.
-pub fn recipients(conn: &Connection, o: &Op) -> anyhow::Result<Vec<String>> {
-    recipients_with(conn, o, &mut crate::access::read::Chains::default())
-}
-
-/// [`recipients`], walking each channel once into `chains` for the rest of the fan-out to reuse.
-fn recipients_with(conn: &Connection, o: &Op, chains: &mut crate::access::read::Chains) -> anyhow::Result<Vec<String>> {
-    let Some(author) = o.account_id.as_deref() else { return Ok(Vec::new()) };
-    let mut st = conn.prepare_cached("SELECT account_id FROM scope_access WHERE scope = ?1 AND account_id <> ?2")?;
-    let others: Vec<String> = st.query_map(params![o.scope, author], |r| r.get(0))?.collect::<Result<_, _>>()?;
-    crate::access::read::op_recipients(conn, o, others, chains)
-}
-
 /// Queue notifications for a freshly accepted op (inside the ingest transaction).
 pub fn on_op(conn: &Connection, o: &Op, now: i64) -> anyhow::Result<()> {
     let Some(author) = o.account_id.as_deref() else { return Ok(()) };
@@ -378,8 +363,8 @@ pub fn on_op(conn: &Connection, o: &Op, now: i64) -> anyhow::Result<()> {
     // one walk of the chain for the whole fan-out: the sync rule, every chat policy and the
     // queue reuse it, and each recipient's policy is worked out once (D3 r9, r10)
     let mut chains = crate::access::read::Chains::default();
-    let others = recipients_with(conn, o, &mut chains)?;
-    let mut policies = Policies { now, of: BTreeMap::new() };
+    let others = crate::access::notify::recipients_with(conn, o, &mut chains)?;
+    let mut policies = crate::access::notify::Policies::at(now);
     if others.is_empty() {
         return queue(conn, o, why, &meta, &mut chains, policies, now);
     }
@@ -465,30 +450,6 @@ thread_local! {
 #[doc(hidden)]
 pub fn judge_every_recipient_on_this_thread(on: bool) {
     JUDGE_EVERY_RECIPIENT.with(|c| c.set(on));
-}
-
-/// The chat policy of each account one fan-out judges at its `now`, worked out once
-/// (`access::identity::policy_walked` over the op's one walk) and reused by [`queue`] (D3 r10).
-struct Policies {
-    now: i64,
-    of: BTreeMap<String, ChatPolicy>,
-}
-
-impl Policies {
-    fn of(
-        &mut self,
-        conn: &Connection,
-        chains: &mut crate::access::read::Chains,
-        account: &str,
-        channel: &str,
-    ) -> anyhow::Result<&ChatPolicy> {
-        if !self.of.contains_key(account) {
-            let walk = chains.walk(conn, channel)?;
-            let policy = crate::access::identity::policy_walked(conn, account, channel, &walk, self.now)?;
-            self.of.insert(account.to_string(), policy);
-        }
-        Ok(&self.of[account])
-    }
 }
 
 /// Our own members nudged to vote (D-136): one notification for the account's other devices, naming
@@ -976,7 +937,7 @@ fn queue(
     why: BTreeMap<String, &'static str>,
     meta: &ChannelMeta,
     chains: &mut crate::access::read::Chains,
-    mut policies: Policies,
+    mut policies: crate::access::notify::Policies,
     now: i64,
 ) -> anyhow::Result<()> {
     if why.is_empty() {
@@ -1094,50 +1055,6 @@ fn format_whom(names: &[String]) -> Option<String> {
     }
 }
 
-/// Delivery-time access check for any notification whose payload names a source message, channel,
-/// or post (D3 r7 Group D / Astra 2): verifies the source still exists undeleted in an undeleted
-/// channel and space, the recipient still holds `scope_access`, and the full Group B recursive
-/// ancestor walk (`view` on root + audience + join history at every ancestor) still admits it.
-fn source_accessible_for_delivery(conn: &Connection, recipient: &str, p: &Value) -> anyhow::Result<bool> {
-    if let Some(message) = p.get("message_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-        let sql = format!(
-            "SELECT EXISTS (
-                SELECT 1 FROM message m
-                JOIN channel c ON c.id = m.channel_id
-                JOIN space s ON s.id = c.space_id
-                WHERE m.id = ?1
-                  AND m.deleted_at IS NULL
-                  AND c.deleted_at IS NULL
-                  AND s.deleted_at IS NULL
-                  AND EXISTS (SELECT 1 FROM scope_access sa WHERE sa.account_id = ?2 AND sa.scope = 'space:' || s.id)
-                  AND ((m.account_id = ?2 AND {chan_vis}) OR {msg_vis})
-             )",
-            chan_vis = crate::access::read::visible_channel_expr_sql("?2", "m.channel_id", None),
-            msg_vis = crate::access::read::shared_message_sql("?2"),
-        );
-        return Ok(conn.prepare_cached(&sql)?.query_row(params![message, recipient], |r| r.get::<_, bool>(0))?);
-    }
-    if let Some(channel) = p.get("channel_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-        let sql = format!(
-            "SELECT EXISTS (
-                SELECT 1 FROM channel c
-                JOIN space s ON s.id = c.space_id
-                WHERE c.id = ?1
-                  AND c.deleted_at IS NULL
-                  AND s.deleted_at IS NULL
-                  AND EXISTS (SELECT 1 FROM scope_access sa WHERE sa.account_id = ?2 AND sa.scope = 'space:' || s.id)
-                  AND {chan_vis}
-             )",
-            chan_vis = crate::access::read::visible_channel_sql("?2"),
-        );
-        return Ok(conn.prepare_cached(&sql)?.query_row(params![channel, recipient], |r| r.get::<_, bool>(0))?);
-    }
-    if let Some(post) = p.get("post_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-        return crate::post_alerts::post_readable(conn, recipient, post);
-    }
-    Ok(true)
-}
-
 /// Re-evaluate a queued `poll_nudge` at delivery time (D3 r7 Group D / Astra 7; Hydrogen 7.3):
 /// filters the original nudge op's `member_ids` against the chat's current `Kept` membership
 /// (`Some(kept)` when kept, `None` when open) and current mention rules/votes. Returns `Ok(false)`
@@ -1205,34 +1122,22 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Vec<push::Outb
     for (id, recipient, payload, kind, source_op_id) in rows {
         let mut p: Value = serde_json::from_str(&payload).unwrap_or(json!({}));
         let mut payload_changed = false;
-        // a post alert or reply ping waits up to an hour (D-127): only if the post can still be
-        // read by its recipient then (D-106, D-147)
-        if matches!(kind.as_str(), "post" | "post_reply")
-            && !crate::post_alerts::still_deliverable(conn, &recipient, &kind, &p)?
-        {
-            conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
-            continue;
-        }
-        // Recheck full current access to the source message/channel/post at delivery (D3 r7 Group
-        // D / Astra 2): covers revoked root-channel `view`, hidden/pre-join ancestors, deleted
-        // source messages/channels/spaces, and lost scope access.
-        if matches!(kind.as_str(), "mention" | "dm" | "reply" | "message" | "member_dm" | "poll_nudge" | "handover")
-            && !source_accessible_for_delivery(conn, &recipient, &p)?
-        {
-            conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
-            continue;
-        }
-        // Recheck the chat's current `ChatPolicy` at delivery (D3 r5 Astra 5, D3 r7 Group D /
-        // Astra 7): cancel closed/excluded chats, re-filter `poll_nudge` targets against current
-        // `Kept::Members`, and refresh/cancel kept-chat `title` and `reply_as`.
-        if let Some(channel) = p.get("channel_id").and_then(Value::as_str).filter(|c| !c.is_empty()).map(str::to_string)
-        {
-            let policy = crate::access::identity::policy(conn, &recipient, &channel, now)?;
-            match policy.kept {
-                Kept::Closed => {
-                    conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
-                    continue;
-                }
+        // D-449: may it still reach the recipient now (the post, the source chain, the chat's
+        // policy, `access::notify::may`), and under which chat policy?
+        let chat = match crate::access::notify::may(conn, &recipient, &kind, &p, now)? {
+            crate::access::notify::Delivery::Cancel => {
+                conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
+                continue;
+            }
+            crate::access::notify::Delivery::Deliver => None,
+            crate::access::notify::Delivery::InChat(channel, policy) => Some((channel, policy)),
+        };
+        // Re-filter `poll_nudge` targets against the current `Kept::Members`, and refresh/cancel
+        // kept-chat `title` and `reply_as` (D3 r5 Astra 5, D3 r7 Group D / Astra 7).
+        if let Some((channel, policy)) = chat {
+            match &policy.kept {
+                // `notify::may` cancelled a closed chat already
+                Kept::Closed => {}
                 Kept::Members(kept) => {
                     if kind == "poll_nudge" {
                         if !refresh_poll_nudge(
@@ -1262,19 +1167,7 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Vec<push::Outb
                             conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;
                             continue;
                         }
-                        let base_title =
-                            p.get("_base_title").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| {
-                                let cur = p.get("title").and_then(Value::as_str).unwrap_or("");
-                                cur.rsplit_once(" · for ").map_or(cur, |(base, _)| base).to_string()
-                            });
-                        let name = name_of(conn, kept.first())?.unwrap_or_else(|| "Someone".into());
-                        p["title"] = json!(format!("{base_title} · for {name}"));
-                        if let Some(member) = kept.as_slice().iter().find(|m| policy.speakers.allows(Some(m))) {
-                            p["reply_as"] = json!(member);
-                        } else if let Some(obj) = p.as_object_mut() {
-                            obj.remove("reply_as");
-                        }
-                        payload_changed = true;
+                        payload_changed |= crate::access::notify::payload(conn, &mut p, &policy)?;
                     }
                 }
                 Kept::Open => {
@@ -1286,18 +1179,7 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Vec<push::Outb
                         }
                         payload_changed = true;
                     }
-                    if let Some(base) = p.get("_base_title").and_then(Value::as_str).map(str::to_string) {
-                        p["title"] = json!(base);
-                        payload_changed = true;
-                    }
-                    if let Some(reply_as) = p.get("reply_as").and_then(Value::as_str)
-                        && !policy.speakers.allows(Some(reply_as))
-                    {
-                        if let Some(obj) = p.as_object_mut() {
-                            obj.remove("reply_as");
-                        }
-                        payload_changed = true;
-                    }
+                    payload_changed |= crate::access::notify::payload(conn, &mut p, &policy)?;
                 }
             }
         }
