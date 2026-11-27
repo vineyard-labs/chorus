@@ -20,10 +20,10 @@
 //!   path (the `pub mod identity_load;` in `lib.rs` is the exception), and any `::{…}` group under it
 //!   naming `self` or `*`. This is what catches a macro pasting the name (`import!(identity_load)`)
 //!   and a `#[path = "identity_load.rs"]` remount, neither of which looks like an alias;
-//! - **a macro paste**: inside a `macro_rules!` body, `$x` glued to `::` where the path already names
-//!   `crate`, `chorus_core`, `identity` or `access` (`crate::$m::load`, `identity::$m::resolve`), or
-//!   where the path after `$x::` continues into `identity`/`access`. An ordinary macro
-//!   (`$m::default()`) is not flagged;
+//! - **a macro paste**: inside a `macro_rules!` body, `$x` glued to `::` where the path names
+//!   `identity` or `access` anywhere, or where the segment right before `::$x` is `crate`/`chorus_core`
+//!   (`crate::$m::load`, `identity::$m::resolve`), or where the path after `$x::` continues into
+//!   `identity`/`access`. An ordinary macro (`$m::default()`, `crate::db::$f(..)`) is not flagged;
 //! - **a string literal** naming `chat_exclude` (reading the exclusion prefs) or `identity_load`.
 //!
 //! Comments and inline `#[cfg(test)] mod` blocks are not scanned (a unit test may name anything);
@@ -413,8 +413,9 @@ fn idents_after(code: &[char], ceil: usize, mut at: usize) -> Vec<String> {
 /// the macro itself names no banned identifier and the call site only passes `identity_load` or
 /// `access` (the loader's own name is caught by [`loader_violations`]; `access` is an ordinary word
 /// and has to be judged by position). Two shapes are flagged:
-/// - `::$x` whose path already names `crate`, `chorus_core`, `identity` or `access`, which is how
-///   `crate::$m::load(..)` / `identity::$m::resolve(..)` become a call to the choke point;
+/// - `::$x` whose path names `identity`, `access` or `identity_load` anywhere, or whose segment right
+///   before the `::$x` is `crate`/`chorus_core` — `crate::$m::load(..)` and `identity::$m::resolve(..)`
+///   become a call to the choke point, while `crate::db::$f(..)` can only resolve inside `db`;
 /// - `$x::` whose path continues into `identity` or `access`.
 ///
 /// That is deliberately the whole rule: an ordinary macro (`$m::default()`) stays green, and this
@@ -425,7 +426,10 @@ fn macro_violations(
     in_test: &impl Fn(usize) -> bool,
     line_of: &impl Fn(usize) -> usize,
 ) -> Vec<String> {
-    const HEAD: &[&str] = &["crate", "chorus_core", "identity", "access"];
+    /// A paste right after one of these reaches a whole crate (`crate::$m::load`).
+    const DIRECT: &[&str] = &["crate", "chorus_core"];
+    /// A paste anywhere in the path names the module itself, so it can reach its items.
+    const ANYWHERE: &[&str] = &["identity", "access"];
     const TAIL: &[&str] = &["identity", "access"];
     let mut out = Vec::new();
     for (start, end) in macro_bodies(code) {
@@ -448,7 +452,9 @@ fn macro_violations(
             }
             if b >= start + 2 && code[b - 1] == ':' && code[b - 2] == ':' {
                 let names = idents_before(code, start, b - 2);
-                if names.iter().any(|n| HEAD.contains(&n.as_str())) {
+                let direct = names.first().is_some_and(|n| DIRECT.contains(&n.as_str()));
+                let anywhere = names.iter().any(|n| ANYWHERE.contains(&n.as_str()));
+                if direct || anywhere {
                     out.push(format!(
                         "{rel}:{}: a macro pastes `$…` after `::` in a path to the chat policy outside {ALLOWED}",
                         line_of(i)
@@ -739,6 +745,18 @@ macro_rules! pick_default {
 macro_rules! show {
     ($v:literal) => {
         format!("{}", $v)
+    };
+}
+/// Picking a sibling module's function or type by name is ordinary: `crate`/`chorus_core` is a paste
+/// only as the segment right before `::$x`.
+macro_rules! pick_fn {
+    ($f:ident) => {
+        crate::db::$f(conn)
+    };
+}
+macro_rules! decode_op {
+    ($op:ident) => {
+        chorus_core::model::$op::decode(b)
     };
 }
 "#;
