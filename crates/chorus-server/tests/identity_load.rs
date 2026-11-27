@@ -159,5 +159,14 @@ fn every_statement_is_a_lookup_or_a_bounded_read() {
             assert!(!step.starts_with("SCAN op"), "{name} scans op: {step}");
             assert!(!step.contains("SCAN message"), "{name} scans message: {step}");
         }
+        // ACCESS-0 (Neon #6): a front-only read must use the partial `op_front_scope_seq` index,
+        // which SQLite matches only when the statement itself says `kind GLOB 'front.*'`;
+        // `kind IN (...)` alone falls back to `op_scope_seq` and reads every op of the account.
+        if matches!(name, "front bounds" | "front times") {
+            assert!(
+                plan.iter().any(|step| step.contains("USING INDEX op_front_scope_seq")),
+                "{name} does not use op_front_scope_seq: {plan:?}"
+            );
+        }
     }
 }

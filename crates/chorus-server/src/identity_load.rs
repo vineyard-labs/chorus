@@ -1313,13 +1313,17 @@ const LEGACY_FRONT_BOUNDS: &str = "SELECT max(CASE WHEN start_at <= ?2 THEN star
         FROM front_interval WHERE account_id = ?1";
 
 /// A configured account's front boundaries (§1.7), in ONE pass over its front ops: the latest front
-/// op at or before `?2`, and the earliest one after it. `op_scope_seq` covers `(scope, seq)`. Every
-/// front kind is here — `'front.unretract'` was missing from the old "is anything later" probe, so
-/// an unretract after `at` left the system unrefolded.
+/// op at or before `?2`, and the earliest one after it. The partial `op_front_scope_seq` index
+/// (migration 0010) covers `(scope, seq)` for front ops only, and SQLite matches it only when the
+/// statement itself says `kind GLOB 'front.*'`; the `IN` list alone falls back to `op_scope_seq`
+/// and reads every op of the account (Neon, ACCESS-0 r2 finding 6). Every front kind is here —
+/// `'front.unretract'` was missing from the old "is anything later" probe, so an unretract after
+/// `at` left the system unrefolded.
 const FRONT_BOUNDS: &str = "SELECT max(CASE WHEN coalesce(occurred_at, device_at) <= ?2
                                           THEN coalesce(occurred_at, device_at) END),
         min(CASE WHEN coalesce(occurred_at, device_at) > ?2 THEN coalesce(occurred_at, device_at) END)
         FROM op WHERE scope = ?1 AND status = 'applied'
+          AND kind GLOB 'front.*'
           AND kind IN ('front.define','front.layer','front.change','front.switch','front.add',
                        'front.remove','front.update','front.retract','front.unretract','front.amend')";
 
@@ -1327,6 +1331,7 @@ const FRONT_BOUNDS: &str = "SELECT max(CASE WHEN coalesce(occurred_at, device_at
 /// [`front_boundaries`] memoizes, one list per presence revision.
 const FRONT_TIMES: &str = "SELECT coalesce(occurred_at, device_at) FROM op
         WHERE scope = ?1 AND status = 'applied'
+          AND kind GLOB 'front.*'
           AND kind IN ('front.define','front.layer','front.change','front.switch','front.add',
                        'front.remove','front.update','front.retract','front.unretract','front.amend')";
 
