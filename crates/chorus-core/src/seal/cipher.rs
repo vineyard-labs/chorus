@@ -222,11 +222,8 @@ mod tests {
         keys.sort_by_key(|k| b64(&kid_secret_bytes(*k)));
         let descending: Vec<&[u8; 32]> = keys.iter().rev().copied().collect();
         let nonces: Vec<[u8; 12]> = (1..=4u8).map(|n| [n; 12]).collect();
-        let aud: Vec<Audience<'_>> = descending
-            .iter()
-            .zip(&nonces)
-            .map(|(key, wrap_nonce)| Audience { key, wrap_nonce })
-            .collect();
+        let aud: Vec<Audience<'_>> =
+            descending.iter().zip(&nonces).map(|(key, wrap_nonce)| Audience { key, wrap_nonce }).collect();
         let env = seal_w(&[9; 32], &[3; 12], &aud, b"ad", b"[]").unwrap();
         let Sealer::Wraps(ws) = &env.sealer else { panic!("a w envelope") };
         let got: Vec<(String, [u8; 12])> =

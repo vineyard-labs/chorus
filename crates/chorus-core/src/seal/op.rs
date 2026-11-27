@@ -295,11 +295,15 @@ pub struct Opened {
 pub fn open_plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> OpenPlan {
     let classified = match classes::classify(op.kind, op.payload) {
         Ok(classified) => classified,
-        Err(_) => return OpenPlan { slots: Vec::new(), failures: vec![(String::new(), "bad_input")], newer: Vec::new() },
+        Err(_) => {
+            return OpenPlan { slots: Vec::new(), failures: vec![(String::new(), "bad_input")], newer: Vec::new() };
+        }
     };
     let presented = match present(op.kind, &classified, op.payload) {
         Ok(presented) => presented,
-        Err(_) => return OpenPlan { slots: Vec::new(), failures: vec![(String::new(), "bad_input")], newer: Vec::new() },
+        Err(_) => {
+            return OpenPlan { slots: Vec::new(), failures: vec![(String::new(), "bad_input")], newer: Vec::new() };
+        }
     };
     let mut slots = Vec::with_capacity(presented.len());
     let mut failures: Vec<(String, &'static str)> = Vec::new();
