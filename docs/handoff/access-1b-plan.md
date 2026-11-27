@@ -36,8 +36,11 @@ names it.
    live_channel_sql, channel_visible, visible_attachment_sql, Chains, op_recipients, op_visible_to,
    visible_page, visible_digest(_in), digest_between, filtered_digest, backfill_for_public_send}` (with
    the `Lookups` passes), `messages::readable(_by)`, `receipts::eligible_space`'s check and
-   `app::typing::channel`'s check (both were `channel_visible` already). `CurrentView` keeps its
-   per-request caches but asks `read`/`item` for every answer (it already did through `visibility`).
+   `app::typing::channel`'s check (both were `channel_visible` already; now one `read::live_channel`).
+   `visible_message_sql` became `read::shared_message_sql`, so the callers (activity, polls, receipts,
+   spaces) stop naming item-rule generators and leave the item rule's allow-list. `CurrentView`
+   (`search_view.rs`, the front-aware `find` with `chat_hidden:` cutoffs and the D-098 kept-chat rule)
+   stays where it is until stage B moves it with `access::identity`; it asks `chain`/`rights`/`item`.
 5. `access/subject.rs`: `subject::of(op)` (`perms::message_target`; the keys `visible_with` and the
    write rules read). `access/state.rs`: `state::of` = `perms::read_only` and its texts.
 6. Migration 0040 + projector placement and late fill + rebuild + registry + tests.
@@ -95,5 +98,9 @@ baseline + 5 %** measured the same way, not on the absolute budgets alone.
 
 ## Status
 
-- [x] Plan, baseline.
-- [ ] Stage A steps 1–8, gate, after-benches, report `F:\DunBuild\revisit-scratch\access-1b-a-report.md`.
+- [x] Plan, baseline (`3683a0f8`).
+- [x] Stage A steps 1-8: `608a9ecf` chain, `be7e1cf2` rights, `9e03e1ee` item, `592c4ee4` read + subject +
+  state (steps 4 and 5 in one commit), `cbf200c7` migration 0040, `a0c377cc` caller matrix + definitions
+  scan, `af593412` ACCESS-0 nits.
+- [ ] Stage A gate and after-benches, report `F:\DunBuild\revisit-scratch\access-1b-a-report.md`.
+- [ ] **Next: stage B** (`access::{identity, notify, export, redact, scope, blob}`, `CurrentView`), then stage C.

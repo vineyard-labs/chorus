@@ -3633,3 +3633,30 @@ hashes a workspace member's package id relative to the workspace root. When anot
 its own `chorus-core` with a newer mtime, this worktree's build reuses it: here that showed up as
 "cannot find `access` in `chorus_core`". Touching `crates/chorus-core/src/lib.rs` forces the local
 copy to rebuild; do it before a gate in a worktree that shares the target directory.
+
+## ACCESS-1b stage A: the access module's read side and the recorded root (2026-11-28)
+
+- **Where things went** (`docs/handoff/access-1b-plan.md` has the table): `ancestry.rs` is now
+  `access/chain.rs` whole, with the message-structure SQL (`message_meta_sql` family, erased vs never
+  seen) and `message_channel`; the permission evaluator is `access/rights.rs`; the item rule (asides,
+  the history window, `stored_public`) is `access/item.rs`; every read composition and the receive
+  rule (`op_recipients`, `op_visible_to`, the digest pages, `backfill_for_public_send`, the REST
+  `message_sql`, `readable_by`, `live_channel`) is `access/read.rs`; `subject::of` replaces
+  `perms::message_target`; `state::of` replaces `perms::read_only`. `visibility.rs` keeps only the
+  write half and `perms.rs` the write decisions until stage C. `CurrentView` (search's `find`) waits
+  for stage B with `access::identity`.
+- **Name-based guards follow file names.** `data_locations.rs`'s parent-channel scan keys on the
+  bare file name (`chain.rs`, `read.rs`), `ancestry_invariants` on `access/chain.rs` and on the list
+  of public items there (a new public fn in `chain.rs` must be classified one-hop or whole-chain), and
+  `access_choke_point` fails on a stale allow entry, so a move shows up as both a leak and a stale
+  entry until the lists are edited in the same commit.
+- **The recorded root is a fixpoint, not a walk.** `channel.root_channel_id`/`depth` place a root
+  channel at `(id, 0)` and a thread at its parent channel's root one deeper (same non-empty space,
+  ≤ 32); nothing else is placed. The projector re-places a channel after every `channel.*` op (a
+  `channel.set` payload may name the columns: the generic `.set` writes any payload key that is a
+  column) and settles the space's unplaced threads when a channel is placed or a waited-on message
+  arrives; a rebuild and the 0040 migration run `fill_roots` once. `tests/channel_root.rs` pins it
+  equal to `walk` after every op in 40 arrival orders, across a purge (the tombstone's `channel_id`),
+  a late root, the depth cap and a replayed migration. Readers still walk in stage A.
+- **Trap: Python on Windows writes CRLF** in text mode. Scripts that rewrite sources must open with
+  `newline=''` (`cargo fmt` turns most files back, not all).
