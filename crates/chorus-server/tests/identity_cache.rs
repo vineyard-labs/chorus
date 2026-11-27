@@ -21,7 +21,7 @@ use chorus_core::op::Op;
 use chorus_core::time::{ClockSample, TimeSource};
 use chorus_core::{identity::access, op};
 use chorus_server::identity_load::{self, CacheStats};
-use chorus_server::{config, db, ingest, project, purge};
+use chorus_server::{config, db, fronts, ingest, project, purge};
 use common::identity::{World, dm, internal};
 use rusqlite::Connection;
 use serde_json::json;
@@ -548,6 +548,12 @@ fn chat_policy_and_load_never_write_under_query_only() {
     // one named-front op, and nothing else named: after a purge `any_named` is false and no cache
     // row can ever be built again, while `has_named_ops` stays true
     let define = w.op(&alice, "front.define", &acct, &alice.clone(), json!({"name": "Body"}));
+    // the ordinary case first (Opus r3 N2): a current cache row answers the same through both reads
+    assert_eq!(
+        fronts::current_readonly(&w.c, &alice).unwrap(),
+        fronts::current(&w.c, &alice).unwrap(),
+        "an ordinary account"
+    );
 
     let expected = identity_load::resolved(&w.c, &alice, LIVE, &kept).unwrap();
 
@@ -580,7 +586,10 @@ fn chat_policy_and_load_never_write_under_query_only() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Both read surfaces on a connection that refuses writes, compared with the cold resolve.
+/// Both read surfaces on a connection that refuses writes, compared with the cold resolve. Then the
+/// same two states on a writable connection: `fronts::current_readonly` must equal `fronts::current`,
+/// which is the repairing read and the one every other caller uses (Opus, ACCESS-0 r3 finding N2 —
+/// comparing the read-only fold with itself proved only that it writes nothing).
 fn assert_reads_without_writing(
     conn: &Connection,
     account: &str,
@@ -608,6 +617,12 @@ fn assert_reads_without_writing(
         Err(error) => panic!("{stage}: chat_policy wrote on a read handle: {error:#}"),
     }
     assert_eq!(&loaded, expected, "{stage}: load agrees with the cold resolve");
+
+    // N2: on a writable connection the read-only fold is what `current` itself answers, in both the
+    // missing-cache-row and the purged-`front.define` state (where the repair can never build a row)
+    let readonly = fronts::current_readonly(conn, account).unwrap();
+    let repairing = fronts::current(conn, account).unwrap();
+    assert_eq!(readonly, repairing, "{stage}: current_readonly answers what fronts::current answers");
 }
 
 /// Neon r2 finding 5: before `db::migrate` wrote `server_meta.generation` inside the final migration's
