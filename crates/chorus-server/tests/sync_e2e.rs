@@ -200,10 +200,20 @@ impl Device {
 
     /// Push `ops` as one batch by hand and return its results: the server's same-batch hold for a
     /// client that sends a dependent with the op that creates what it names. This build's engine
-    /// never does (P-3), so what is under test here is the server, not the send ordering.
+    /// never does (P-3), so what is under test here is the server, not the send ordering. The ack
+    /// is matched by its batch, not taken as the next one on the socket: an earlier batch's ack can
+    /// still be unread (`settle_chain`, a slow ack under gate load), and then the results would be
+    /// another batch's (the trap `5c4df394` fixed for `space.join`). A skipped ack was already fed
+    /// to `engine.on_frame` by `next_ack`.
     async fn push_raw(&mut self, ops: Vec<Op>) -> Vec<chorus_core::sync::AckResult> {
-        self.send(vec![Frame::Push { batch: "installed-client".into(), ops, restore: false }]).await;
-        acks(next_ack(self).await)
+        const BATCH: &str = "installed-client";
+        self.send(vec![Frame::Push { batch: BATCH.into(), ops, restore: false }]).await;
+        loop {
+            let frame = next_ack(self).await;
+            if matches!(&frame, Frame::Ack { batch, .. } if batch == BATCH) {
+                return acks(frame);
+            }
+        }
     }
 
     /// Send whatever [`Device::pump`] would: the outbox, including an offline backlog.
