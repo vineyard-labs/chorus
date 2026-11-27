@@ -3580,3 +3580,16 @@ on offsite code.
   decryption proves nothing about origin. The receipt, obtained from the server rather than from
   storage, is what binds a restore to this server's upload; without one (the server is gone and no
   receipt was kept) the only check left is the owner comparing `sha256sum` by hand.
+
+## D7 H1 re-review: the web tests need a fresh `web/src/lib/core/pkg` (2026-11-27)
+
+`scripts/verify.py` builds `chorus-wasm` into the cargo target and then runs `npm test`, but it never
+runs `scripts/build-web-core.ps1`, which is what copies the built `.wasm` plus the `wasm-bindgen`
+shims into `web/src/lib/core/pkg/`. That directory is gitignored, so a worktree that never built it
+inherits a stale copy (or none), and the conformance tests that load the real bridge
+(`web/src/lib/core/validate.test.ts` and friends) then run against an old core: ten new
+`fixtures/validate/` cases failed as "expected to throw" while the Rust side passed, which reads
+like a validation bug and is not. Run `pwsh -NoProfile -File scripts/build-web-core.ps1` once in the
+worktree after any `chorus-core` / `chorus-wasm` change (`wasm-bindgen` CLI 0.2.129 processes the
+0.2.128 crate in this workspace without complaint).
+
