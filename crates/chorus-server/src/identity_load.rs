@@ -1702,9 +1702,9 @@ mod tests {
     #[test]
     fn the_identity_lrus_promote_hits_and_cap_one_accounts_revisions() {
         CACHES.with(|c| *c.borrow_mut() = Caches::default());
-        assert!(IDENTITY_LRU >= 50, "fanout_50_accounts fits: {IDENTITY_LRU}");
-        assert!(FRONTS_LRU >= 50, "{FRONTS_LRU}");
-        assert!(ANSWERS_LRU >= 128, "{ANSWERS_LRU}");
+        const { assert!(IDENTITY_LRU >= 50, "the identity LRU must cover fanout_50_accounts") };
+        const { assert!(FRONTS_LRU >= 50, "one boundary list per recipient of a 50-way fan-out") };
+        const { assert!(ANSWERS_LRU >= 128, "the stage-4 memo holds a fan-out's channels at once") };
 
         for i in 0..50 {
             put_identity(identity_entry("g", &format!("a{i:02}"), 1, 1));

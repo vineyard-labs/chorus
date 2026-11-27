@@ -445,11 +445,11 @@ fn space_create_updating_kind_invalidates_chats_and_answers() {
     let (as_dm, paid) = answer_at(&w, &alice, &ch, LIVE, "after the kind change");
     assert_ne!(as_dm, as_internal, "the space's kind change must change the answer ({paid:?})");
     match &as_dm.kept {
-        access::Kept::Members(ids) => assert_eq!(ids.as_slice(), [am1.clone()], "{as_dm:?}"),
+        access::Kept::Members(ids) => assert_eq!(ids.as_slice(), std::slice::from_ref(&am1), "{as_dm:?}"),
         other => panic!("a DM's D-098 list must limit the kept set, got {other:?} ({paid:?})"),
     }
     match &as_dm.speakers {
-        access::Speakers::Members(ids) => assert_eq!(ids.as_slice(), [am1.clone()], "{as_dm:?}"),
+        access::Speakers::Members(ids) => assert_eq!(ids.as_slice(), std::slice::from_ref(&am1), "{as_dm:?}"),
         other => panic!("a DM's D-098 list must limit the speakers, got {other:?} ({paid:?})"),
     }
 }
