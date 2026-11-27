@@ -200,7 +200,6 @@ chorus-server migrate                   # run pending schema migrations (also au
 ## 5. Backups (D-043)
 
 - Nightly at `backup.time`: a snapshot directory `backups/chorus-<stamp>-<rand>/` with
-- Nightly at `backup.time`: a snapshot directory `backups/chorus-<stamp>-<rand>/` with
   `chorus.db` (`VACUUM INTO`: rows and none of the source's free pages or WAL, D-457) and
   `manifest.json` (database sha256, blob list); blobs are immutable and copied once into
   `backups/blobs/` (D-064). A purge that commits while a snapshot is being taken bumps

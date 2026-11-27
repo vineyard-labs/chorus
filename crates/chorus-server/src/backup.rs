@@ -832,8 +832,7 @@ fn verify_rebuild(database: &Path) -> anyhow::Result<()> {
     // schema supplies, and the copy's own errors name the staging path (Astra R8-12).
     let source = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|_| anyhow::anyhow!("the snapshot's database could not be opened"))?;
-    let copied = db::backup_to(&source, &verify)
-        .map_err(|_| anyhow::anyhow!("the rebuild verification copy failed"));
+    let copied = db::backup_to(&source, &verify).map_err(|_| anyhow::anyhow!("the rebuild verification copy failed"));
     drop(source);
     // Only a file this run made is ever removed: `backup_to` creates it exclusively, so an error
     // there means the verification file is somebody else's and stays.
