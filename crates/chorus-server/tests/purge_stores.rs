@@ -2557,6 +2557,8 @@ fn poll_vote_cannot_probe_purged_aside_or_foreign_space_message() {
     let m_poll = "0192f8c2-0000-7000-8000-0000000008b5";
     let post = "0192f8c2-0000-7000-8000-0000000008b6";
     let nonexistent = "0192f8c2-0000-7000-8000-0000000008ff";
+    let m_sec_live = "0192f8c2-0000-7000-8000-0000000008b7";
+    let m_home_live = "0192f8c2-0000-7000-8000-0000000008b8";
 
     w.push(C, "member.create", &sc, mem_c, json!({"name": "zqxcmemcf4"}));
     w.push(B, "space.join", &shared, SHARED, json!({"account_id": C}));
@@ -2598,6 +2600,21 @@ fn poll_vote_cannot_probe_purged_aside_or_foreign_space_message() {
         m_poll,
         json!({"channel_id": GENERAL, "authors": [KAI], "text": "zqxcf4poll", "entities": [],
                "poll": {"options": [{"id": "a", "text": "Soup"}, {"id": "b", "text": "Rice"}]}}),
+    );
+    // live, non-poll rows C cannot read: they stay (they are never purged below)
+    w.push(
+        A,
+        "message.send",
+        &shared,
+        m_sec_live,
+        json!({"channel_id": secret, "authors": [KAI], "text": "zqxcf4seclive", "entities": []}),
+    );
+    w.push(
+        A,
+        "message.send",
+        &format!("space:{HOME_A}"),
+        m_home_live,
+        json!({"channel_id": NOTES, "authors": [KAI], "text": "zqxcf4homelive", "entities": []}),
     );
     // A's own message in A's other space, which C is not a member of (PRIVATE lives in HOME_A)
     let post_op = w.push(
@@ -2645,6 +2662,20 @@ fn poll_vote_cannot_probe_purged_aside_or_foreign_space_message() {
             ("forbidden", "that poll was erased"),
             "message.poll_close on {why}: {close:?}"
         );
+    }
+
+    // Review r2 finding 4: a live message or post that is not a poll, which the caller cannot read,
+    // answers exactly as an unknown id: `poll.*` is `account:`-scoped, so anyone can send it, and a
+    // permanent "no such poll" would tell a stranger the id is a message or post somewhere.
+    for (id, why) in [
+        (m_sec_live, "a live message in a hidden channel"),
+        (m_home_live, "a live message in a foreign space"),
+        (P, "a followers-only post the caller does not follow"),
+    ] {
+        let vote = reject(C, "poll.vote", &sc, id, json!({"member_id": mem_c, "choices": ["a"]}));
+        assert_eq!((vote.0.as_str(), vote.1.as_str()), NOT_HERE, "poll.vote on {why}: {vote:?}");
+        let nudge = reject(C, "poll.nudge", &sc, id, json!({"member_ids": [mem_c], "by_member_id": mem_c}));
+        assert_eq!((nudge.0.as_str(), nudge.1.as_str()), NOT_HERE, "poll.nudge on {why}: {nudge:?}");
     }
 
     // A live message the caller can read that is not a poll is a permanent `no such poll`

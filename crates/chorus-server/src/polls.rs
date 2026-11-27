@@ -56,7 +56,12 @@ fn definition(stored: &str) -> Option<Poll> {
 
 /// Whether `account` may read the poll's parent now (the same rule as reading it).
 fn can_read(conn: &Connection, account: &str, id: &str, parent: &Parent) -> anyhow::Result<bool> {
-    let sql = if parent.channel.is_some() {
+    readable(conn, account, id, parent.channel.is_some())
+}
+
+/// Whether `account` may read message (`is_message`) or post `id` now, poll or not.
+fn readable(conn: &Connection, account: &str, id: &str, is_message: bool) -> anyhow::Result<bool> {
+    let sql = if is_message {
         format!(
             "SELECT EXISTS(SELECT 1 FROM message m JOIN channel c ON c.id = m.channel_id
                WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL
@@ -78,20 +83,24 @@ fn closed(parent: &Parent, now: i64) -> bool {
     parent.closed_at.is_some_and(|t| now >= t)
 }
 
-/// Why `parent(conn, id)` returned `None`: permanent `"no such poll"` when a live/tombstoned row
-/// exists without a poll definition, permanent `"that poll was erased"` when its creating op was
+/// Why `parent(conn, id)` returned `None`: permanent `"no such poll"` when a message or post the
+/// caller can read has no poll, permanent `"that poll was erased"` when its creating op was
 /// purged and `author` may be told (D-443, round 6 finding 3), or retryable
-/// `"that poll isn't here yet"` when the target has not arrived yet. The erasure answer is
-/// `visibility::poll_target_erased_for` alone: a poll's erased state is never disclosed to an
-/// account that could not read the poll, so the text is not an existence or author oracle.
+/// `"that poll isn't here yet"` otherwise: a target that has not arrived yet, and, the same answer,
+/// any row the caller cannot read (`ACCESS.md` §2.3; review r2 finding 4). `poll.*` is
+/// `account:`-scoped, so a stranger can send it: a permanent refusal for a row it cannot read
+/// would tell it the id is a message or post somewhere. The erasure answer is
+/// `visibility::poll_target_erased_for` alone, so the text is not an existence or author oracle.
 fn missing_parent_reason(conn: &Connection, author: &str, id: &str) -> anyhow::Result<(&'static str, bool)> {
-    let row_exists: bool = conn
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM message WHERE id = ?1) OR EXISTS(SELECT 1 FROM post WHERE id = ?1)",
-        )?
-        .query_row([id], |r| r.get(0))?;
-    if row_exists {
-        return Ok(("no such poll", false));
+    let row: Option<bool> = conn
+        .prepare_cached("SELECT 1 FROM message WHERE id = ?1 UNION ALL SELECT 0 FROM post WHERE id = ?1 LIMIT 1")?
+        .query_row([id], |r| r.get(0))
+        .optional()?;
+    if let Some(is_message) = row {
+        if readable(conn, author, id, is_message)? {
+            return Ok(("no such poll", false));
+        }
+        return Ok(("that poll isn't here yet", true));
     }
     if crate::visibility::poll_target_erased_for(conn, author, id)? {
         return Ok(("that poll was erased", false));
