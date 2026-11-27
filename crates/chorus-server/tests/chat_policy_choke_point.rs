@@ -287,6 +287,167 @@ fn loader_violations(
     out
 }
 
+/// The `(start, end)` of every `macro_rules!` body, inside its `{}`, `()` or `[]` delimiters.
+fn macro_bodies(code: &[char]) -> Vec<(usize, usize)> {
+    let name_len = "macro_rules".chars().count();
+    let mut out = Vec::new();
+    for at in keyword_at(code, "macro_rules") {
+        let mut i = skip_ws(code, at + name_len);
+        if code.get(i) != Some(&'!') {
+            continue;
+        }
+        i = skip_ws(code, i + 1);
+        while i < code.len() && is_ident(code[i]) {
+            i += 1;
+        }
+        i = skip_ws(code, i);
+        let Some(&open) = code.get(i) else { continue };
+        let close = match open {
+            '{' => '}',
+            '(' => ')',
+            '[' => ']',
+            _ => continue,
+        };
+        let body_start = i + 1;
+        let mut depth = 0usize;
+        while i < code.len() {
+            if code[i] == open {
+                depth += 1;
+            } else if code[i] == close {
+                depth -= 1;
+                if depth == 0 {
+                    out.push((body_start, i));
+                    break;
+                }
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The path identifiers ending just before the `::` whose first colon is at `at`, walking back over
+/// whitespace and `::` (`a::b::` gives `["b", "a"]`).
+fn idents_before(code: &[char], floor: usize, mut at: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    loop {
+        let mut end = at;
+        while end > floor && code[end - 1].is_whitespace() {
+            end -= 1;
+        }
+        let mut start = end;
+        while start > floor && is_ident(code[start - 1]) {
+            start -= 1;
+        }
+        if start == end {
+            break;
+        }
+        out.push(code[start..end].iter().collect());
+        at = start;
+        let mut k = at;
+        while k > floor && code[k - 1].is_whitespace() {
+            k -= 1;
+        }
+        if k >= floor + 2 && code[k - 1] == ':' && code[k - 2] == ':' {
+            at = k - 2;
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// The path identifiers starting just past the `::` at `at` (`::a::b` gives `["a", "b"]`).
+fn idents_after(code: &[char], ceil: usize, mut at: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    loop {
+        let start = skip_ws(code, at);
+        let mut end = start;
+        while end < ceil && is_ident(code[end]) {
+            end += 1;
+        }
+        if start == end {
+            break;
+        }
+        out.push(code[start..end].iter().collect());
+        let mut k = end;
+        while k < ceil && code[k].is_whitespace() {
+            k += 1;
+        }
+        if k + 1 < ceil && code[k] == ':' && code[k + 1] == ':' {
+            at = k + 2;
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Inside a `macro_rules!` body a metavariable can carry the module's name from the call site, so
+/// the macro itself names no banned identifier and the call site only passes `identity_load` or
+/// `access` (the loader's own name is caught by [`loader_violations`]; `access` is an ordinary word
+/// and has to be judged by position). Two shapes are flagged:
+/// - `::$x` whose path already names `crate`, `chorus_core`, `identity` or `access`, which is how
+///   `crate::$m::load(..)` / `identity::$m::resolve(..)` become a call to the choke point;
+/// - `$x::` whose path continues into `identity` or `access`.
+///
+/// That is deliberately the whole rule: an ordinary macro (`$m::default()`) stays green, and this
+/// is a guard against an accident, not a defence against code written to evade it.
+fn macro_violations(
+    rel: &str,
+    code: &[char],
+    in_test: &impl Fn(usize) -> bool,
+    line_of: &impl Fn(usize) -> usize,
+) -> Vec<String> {
+    const HEAD: &[&str] = &["crate", "chorus_core", "identity", "access"];
+    const TAIL: &[&str] = &["identity", "access"];
+    let mut out = Vec::new();
+    for (start, end) in macro_bodies(code) {
+        if in_test(start) {
+            continue;
+        }
+        let mut i = start;
+        while i < end {
+            if code[i] != '$' || !code.get(i + 1).is_some_and(|c| is_ident(*c)) {
+                i += 1;
+                continue;
+            }
+            let mut var_end = i + 1;
+            while var_end < end && is_ident(code[var_end]) {
+                var_end += 1;
+            }
+            let mut b = i;
+            while b > start && code[b - 1].is_whitespace() {
+                b -= 1;
+            }
+            if b >= start + 2 && code[b - 1] == ':' && code[b - 2] == ':' {
+                let names = idents_before(code, start, b - 2);
+                if names.iter().any(|n| HEAD.contains(&n.as_str())) {
+                    out.push(format!(
+                        "{rel}:{}: a macro pastes `$…` after `::` in a path to the chat policy outside {ALLOWED}",
+                        line_of(i)
+                    ));
+                }
+            }
+            let mut f = var_end;
+            while f < end && code[f].is_whitespace() {
+                f += 1;
+            }
+            if f + 1 < end && code[f] == ':' && code[f + 1] == ':' {
+                let names = idents_after(code, end, f + 2);
+                if names.iter().any(|n| TAIL.contains(&n.as_str())) {
+                    out.push(format!(
+                        "{rel}:{}: a macro pastes `$…::` into a path naming `identity`/`access` outside {ALLOWED}",
+                        line_of(i)
+                    ));
+                }
+            }
+            i = var_end;
+        }
+    }
+    out
+}
+
 /// Every place `rel` (a path under `src/`) answers the chat-policy question outside the choke point.
 fn scan_source(rel: &str, full: &str) -> Vec<String> {
     if rel == ALLOWED {
@@ -311,6 +472,7 @@ fn scan_source(rel: &str, full: &str) -> Vec<String> {
     }
     out.extend(loader_violations(rel, code, &in_test, &line_of));
     out.extend(renamed_module_violations(rel, code, &in_test, &line_of));
+    out.extend(macro_violations(rel, code, &in_test, &line_of));
     for name in BANNED_IDENTS {
         for at in keyword_at(code, name).into_iter().filter(|p| !in_test(*p)) {
             out.push(format!("{rel}:{}: `{name}` outside {ALLOWED}", line_of(at)));
@@ -471,6 +633,25 @@ fn guard_catches_core_calls_loads_aliases_and_exclusion_reads() {
             "self group after a bare group",
             "use {chorus_core::identity::{self as id}};\nfn f() { id::resolve(&c, &m); }",
         ),
+        // --- a macro that pastes the module name into a path (round 4) ---
+        (
+            "macro pastes access into a use",
+            "macro_rules! import { ($m:ident) => { use chorus_core::identity::$m as acc; }; }\nimport!(access);\nfn f() { acc::chat(); }",
+        ),
+        (
+            "macro pastes a crate path",
+            "macro_rules! via { ($m:ident) => { crate::$m::chat(conn, a, 0) }; }\nfn f() { via!(access); }",
+        ),
+        (
+            "macro pastes a core crate path",
+            "macro_rules! via { ($m:ident) => { chorus_core::$m::resolve(&c, &m) }; }\nfn f() { via!(identity); }",
+        ),
+        ("macro pastes after identity", "macro_rules! m { ($m:ident) => { identity::$m::resolve(&c, &m) }; }\n"),
+        ("macro pastes after access", "macro_rules! m { ($m:ident) => { access::$m::chat(&c, v, &chats, ch) }; }\n"),
+        (
+            "macro pastes a core path inside a nested macro",
+            "macro_rules! outer { () => { macro_rules! inner { ($m:ident) => { chorus_core::$m::exclusions(&c, m) }; } } }",
+        ),
     ];
     for (what, text) in cases {
         assert!(!scan_source("activity.rs", text).is_empty(), "{what} must be caught: {text}");
@@ -513,6 +694,18 @@ mod tests {
 /// A cast of a value named `identity` is not an import alias.
 fn cast(p: &dyn core::any::Any) {
     let _ = identity as &dyn age::Identity;
+}
+/// Metavariables glued to `::` are only a violation next to `identity`/`access` (or behind
+/// `crate`/`chorus_core`); an ordinary call macro stays allowed.
+macro_rules! pick_default {
+    ($m:ident) => {
+        $m::default()
+    };
+}
+macro_rules! show {
+    ($v:literal) => {
+        format!("{}", $v)
+    };
 }
 "#;
     assert_eq!(scan_source("perms.rs", fine), Vec::<String>::new());
