@@ -2299,6 +2299,93 @@ mod tests {
         assert_eq!(pushed(&out), vec![react.id.clone()], "then the reaction goes out");
     }
 
+    /// A store that keeps `ClientStore::pending_creates`'s default: everything else is the
+    /// `MemStore` inside. Delegating `pending` is enough for the default to see both of its walks,
+    /// and a restoring copy has no other observer here.
+    struct DefaultCreates(MemStore);
+
+    impl ClientStore for DefaultCreates {
+        fn epoch(&self) -> Option<String> {
+            self.0.epoch()
+        }
+        fn set_epoch(&mut self, epoch: &str) {
+            self.0.set_epoch(epoch)
+        }
+        fn cursor(&self, scope: &str) -> i64 {
+            self.0.cursor(scope)
+        }
+        fn set_cursor(&mut self, scope: &str, seq: i64) {
+            self.0.set_cursor(scope, seq)
+        }
+        fn scopes(&self) -> Vec<String> {
+            self.0.scopes()
+        }
+        fn set_scopes(&mut self, scopes: &[String]) {
+            self.0.set_scopes(scopes)
+        }
+        fn put_remote(&mut self, op: Op) {
+            self.0.put_remote(op)
+        }
+        fn ack(&mut self, id: &str, stamp: &Stamp) {
+            self.0.ack(id, stamp)
+        }
+        fn reject(&mut self, id: &str, error: AckError) {
+            self.0.reject(id, error)
+        }
+        fn pending(&self, skip: &BTreeSet<String>, limit: usize, restore: bool) -> Vec<Op> {
+            self.0.pending(skip, limit, restore)
+        }
+        fn demote_for_restore(&mut self, scope: &str) {
+            self.0.demote_for_restore(scope)
+        }
+        fn digest(&self, scope: &str) -> Digest {
+            self.0.digest(scope)
+        }
+        fn reset_scope(&mut self, scope: &str) {
+            self.0.reset_scope(scope)
+        }
+        fn evict(&mut self, scope: &str, keep: &BTreeSet<String>) {
+            self.0.evict(scope, keep)
+        }
+        fn forget(&mut self, scope: &str) {
+            self.0.forget(scope)
+        }
+        fn trim(&mut self, window: i64) {
+            self.0.trim(window)
+        }
+        fn trim_ids(&mut self, window: i64, ids: &[String]) {
+            self.0.trim_ids(window, ids)
+        }
+        fn parent_state(&self, id: &str) -> ParentState {
+            self.0.parent_state(id)
+        }
+    }
+
+    /// The default `pending_creates` asks the store for both walks (LOW 5): a store that keeps it
+    /// reports the pair a restore copy creates, so a dependent behind that copy waits even where
+    /// the store cannot tell the engine what it pushed. `MemStore`'s override walks the new outbox
+    /// only, and the engine keeps the restoring copies it pushed, so this is the only place the
+    /// default's restore branch is exercised.
+    #[test]
+    fn the_pending_creates_default_reports_a_restoring_copy() {
+        let scope = "space:s";
+        let mut store = DefaultCreates(MemStore::default());
+        let mut m = local(1, scope, "message.send", "m1", serde_json::json!({"channel_id": "c1", "text": "hi"}));
+        m.seq = Some(1);
+        store.put_remote(m.clone());
+        assert!(store.pending_creates().is_empty(), "a confirmed op creates nothing new");
+        store.demote_for_restore(scope);
+        assert_eq!(
+            store.pending_creates(),
+            vec![(m.id.clone(), Dep { table: "message", id: "m1".into() })],
+            "the default walks the restoring copies as well as the new outbox"
+        );
+        assert!(
+            store.0.pending_creates().is_empty(),
+            "the override leaves the restoring copies to the engine's batch record"
+        );
+    }
+
     /// A server restored from a backup demotes every confirmed op of every scope (`Welcome`
     /// `reconcile`), and the copies drain 500 at a time. What each one creates must be worked out
     /// once, when its batch is pushed, not once per copy on every pump: 40 000 restoring ops over
