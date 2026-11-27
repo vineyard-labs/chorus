@@ -82,12 +82,20 @@ pub fn accept(
 ) -> anyhow::Result<(AckResult, Option<Accepted>)> {
     let (result, new) = accept_op(conn, s, o, now, restore)?;
     let m = crate::metrics::get();
-    let counter = match (&new, &result.error) {
-        (Some(_), _) => &m.ops_accepted,
-        (None, Some(_)) => &m.ops_rejected,
-        (None, None) => &m.ops_duplicate,
-    };
-    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // a `later` ack is a hold, not a refusal: counted separately and by why (D-076, D-167)
+    let held = result.error.as_ref().filter(|e| e.retry && e.retry_after_ms.is_some());
+    if new.is_some() {
+        m.ops_accepted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    } else if let Some(e) = held {
+        m.hold(&e.code);
+    } else if result.error.is_some() {
+        // a permanent refusal: nothing stored, and not a hold. Counting it as a duplicate made the
+        // rejection counter miss every refusal the server actually made (D1 review, finding 1).
+        m.ops_rejected.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        // the id was already in the log: a duplicate, which is a success for the device
+        m.ops_duplicate.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     Ok((result, new))
 }
 
@@ -100,6 +108,32 @@ fn accept_op(
 ) -> anyhow::Result<(AckResult, Option<Accepted>)> {
     if let Some(existing) = oplog::by_id(conn, &o.id)? {
         return Ok((AckResult::ok(&existing), None));
+    }
+    // D-167: a suspended account's devices read, export and sync down, but nothing they push is
+    // stored. `later` keeps the op pending on an unmodified client — it is held for
+    // `SUSPENDED_RETRY_MS` and sent again, never rejected — so an account suspended while a
+    // device was offline finds every op still on the device when it is resumed (SYNC §6.3).
+    // A duplicate above is acknowledged first: the op is already stored, nothing is lost.
+    //
+    // Only a *device's* push is refused. Server-made ops (`SERVER_DEVICE`, an API token's
+    // `token:<id>`) are the server acting, often for another account or for the account a
+    // cross-account action lands in (a follow written into the target's scope by follows::ask,
+    // an invite, a space membership change): refusing those made one account's action on a
+    // suspended account answer 500, which told the caller the account was suspended (G1). Every
+    // REST handler that writes for the caller already checks the caller's own suspension
+    // (`writing`/`writing_principal` in app/http.rs), and an API token's pseudo-device comes only
+    // from those handlers; derived and background server ops must never be refused.
+    let by_server = s.device_id == SERVER_DEVICE || s.device_id.starts_with("token:");
+    if !by_server && crate::accounts::suspended(conn, &s.account_id)? {
+        return Ok((
+            AckResult::later(
+                o.id,
+                "suspended",
+                "this account is suspended: it can read and export, not write".into(),
+                crate::accounts::SUSPENDED_RETRY_MS,
+            ),
+            None,
+        ));
     }
     // History may retain an old shape only inside the bounded restore window (SYNC §7.3).
     // The wire flag alone must not let a fresh write bypass today's value rules.
@@ -130,6 +164,19 @@ fn accept_op(
     if let Some(why) = crate::fronts::write_denied(conn, &author, &o)? {
         return Ok((AckResult::err(o.id, "forbidden", why, false), None));
     }
+    // Poll totals are derived by the server from account-private votes (D-086); a device that
+    // pushed one could publish made-up totals. Refused before any target check so a tally can
+    // never probe a message's existence, visibility or erasure (round 6 finding 2). A restore may
+    // carry the server's own original tally op back with it.
+    if matches!(o.kind.as_str(), "message.poll_tally" | "post.poll_tally")
+        && s.device_id != SERVER_DEVICE
+        && !(preserved && o.device_id.as_deref() == Some(SERVER_DEVICE))
+    {
+        return Ok((AckResult::err(o.id, "forbidden", "poll totals are computed by the server".into(), false), None));
+    }
+    // Early channel reach (`view`, plus `send` on a referenced send) checked BEFORE the
+    // related-write rule, so a caller without permission in the target chat cannot probe
+    // `reply_to`/`forward_of_id` or aside existence/ownership inside a hidden channel.
     if !preserved && let Some(why) = crate::perms::pre_related_channel_denial(conn, &author, &o)? {
         return Ok((AckResult::err(o.id, "forbidden", why, false), None));
     }
@@ -220,9 +267,6 @@ fn accept_op(
     }
     // Poll totals are derived by the server from account-private votes (D-086); a device that
     // pushed one could publish made-up totals.
-    if matches!(o.kind.as_str(), "message.poll_tally" | "post.poll_tally") && s.device_id != SERVER_DEVICE {
-        return Ok((AckResult::err(o.id, "forbidden", "poll totals are computed by the server".into(), false), None));
-    }
     if !preserved && o.kind.ends_with(".restore") {
         let related = oplog::for_entity(conn, o.entity().unwrap_or_default())?;
         if !restore::allowed(&o.kind, &o.scope, o.entity().unwrap_or_default(), &author, related.iter()) {

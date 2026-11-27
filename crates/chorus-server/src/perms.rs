@@ -230,32 +230,43 @@ fn role(conn: &Connection, account: &str, space: &str) -> rusqlite::Result<Optio
         .optional()
 }
 
+/// The one answer to "which channel is this message in, and who sent it" for permission checks
+/// (D-443, round 4 finding 4): the projected row or the purged tombstone that keeps both fields
+/// (D-463). An unknown id is `None` (an early reference).
 fn message_channel(conn: &Connection, message: &str) -> rusqlite::Result<Option<(String, Option<String>)>> {
-    conn.prepare_cached("SELECT channel_id, account_id FROM message WHERE id = ?1")?
-        .query_row([message], |r| Ok((r.get::<_, Option<String>>(0)?.unwrap_or_default(), r.get(1)?)))
-        .optional()
+    let sql = format!(
+        "SELECT coalesce({}, ''), {} WHERE {}",
+        crate::visibility::message_channel_sql("?1"),
+        crate::visibility::message_account_sql("?1"),
+        crate::visibility::message_known_sql("?1"),
+    );
+    conn.prepare_cached(&sql)?.query_row([message], |r| Ok((r.get::<_, String>(0)?, r.get(1)?))).optional()
 }
 
-fn erased_message_creator(conn: &Connection, entity_id: &str) -> rusqlite::Result<Option<Option<String>>> {
-    conn.prepare_cached(
-        "SELECT account_id FROM op WHERE entity_id = ?1
-           AND kind IN ('message.send', 'message.forward', 'post.create')
-         LIMIT 1",
-    )?
-    .query_row([entity_id], |r| r.get(0))
-    .optional()
+/// The author of an erased message, or `None` if `id` is not an erased message at all: the erasure
+/// answer is `visibility::message_erased` alone (D-443), and the author comes from the same D-463
+/// structural tombstone `message_channel` reads, so there is no second, op-log-based rule here.
+/// Only `ACCESS.md` §2.3 needs it: the account that authored an erased target is told it was
+/// erased, every other caller gets the never-seen answer, so a refusal never names an author.
+fn erased_message_author(conn: &Connection, id: &str) -> rusqlite::Result<Option<Option<String>>> {
+    if !crate::visibility::message_erased(conn, id)? {
+        return Ok(None);
+    }
+    Ok(message_channel(conn, id)?.map(|(_, sender)| sender))
 }
 
-/// Whether the op log has ever recorded an op for `entity_id` (including purged tombstones
-/// rewritten to `{"purged":true}` by `purge::run`), so a missing projection row is known erased
-/// rather than late-arriving (Opus 3 / Hydrogen 4).
-/// THE "was this target erased?" answer for a dependent op whose target is not projected (D-443,
-/// D3 r9): the log holds the op that CREATED it (`message.send` / `message.forward` / `post.create`;
-/// purge rewrites a payload but keeps the kind), so it existed and is gone, and waiting cannot
-/// help. Any other op on the id (an early `message.pin` or `message.delete` that reached the server
-/// before a held send) does not count: the target may still arrive. `polls` asks it too.
-pub(crate) fn target_erased(conn: &Connection, entity_id: &str) -> rusqlite::Result<bool> {
-    Ok(erased_message_creator(conn, entity_id)?.is_some())
+/// The refusal text for a write naming an erased target (`ACCESS.md` §2.3): only the account that
+/// authored it is told it was erased; every other caller gets the never-seen answer, so the text
+/// never becomes an author or existence oracle (D-443, D-446).
+fn erased_target_text(o: &Op, sender: Option<&str>, author: &str) -> &'static str {
+    if sender != Some(author) {
+        return "no such message";
+    }
+    if matches!(o.kind.as_str(), "poll.vote" | "poll.nudge" | "message.poll_close") {
+        "that poll was erased"
+    } else {
+        "that message was erased"
+    }
 }
 
 fn channel_lacks_view(conn: &Connection, author: &str, space: &str, channel: &str) -> rusqlite::Result<bool> {
@@ -321,15 +332,29 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     if let Some(elsewhere) = foreign_space(conn, o, space)? {
         return Ok(Some(WriteDenial::forbidden(format!("that {elsewhere} is in another space"))));
     }
-    // D3 r7 Group E / D3 r8 Opus 5: check channel `view` BEFORE edit-author, repeat-send /
+    // D3 r7 Group E / D3 r8 Opus 5: check channel `view` BEFORE erasure, edit-author, repeat-send /
     // channel-change / message-owner, and D-271 read-only checks so a hidden channel never leaks
-    // whether a message exists or whether the channel is closed.
+    // whether a message exists, was purged, or whether the channel is closed.
+    let view_channel = match chat_target(conn, o)? {
+        Some(ch) => Some(ch),
+        // every `message.*` op is judged against its message's channel before anything about the
+        // message itself (D3 r7 Group E; round 6 finding 2): a hidden channel never reveals whether
+        // the message exists, was purged, or is another account's private aside.
+        None if o.kind.starts_with("message.") => message_target(o)
+            .map(|m| message_channel(conn, m))
+            .transpose()?
+            .flatten()
+            .map(|(c, _)| c)
+            .filter(|c| !c.is_empty()),
+        None => None,
+    };
     if owner != author
-        && let Some(channel) = chat_target(conn, o)?
+        && let Some(channel) = view_channel
     {
         let perm_label = match o.kind.as_str() {
             "message.send" | "message.forward" => "send",
             "reaction.add" | "reaction.remove" => "react",
+            "message.pin" | "message.unpin" => "pin",
             _ => "view",
         };
         if channel_lacks_view(conn, author, space, &channel)? {
@@ -337,6 +362,21 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
                 "you don't have the {perm_label} permission in this channel"
             ))));
         }
+    }
+    // A purged message has a structural tombstone but nothing mutable or pinnable (D-453, D-463):
+    // refuse every `message.*` and `reaction.*` op naming one, after `view` and before the
+    // `owner == author` bypass. `handover.ack` and `checklist.set` name message targets too.
+    // Only the account that authored the erased target is told it was erased (`ACCESS.md` §2.3):
+    // another account's erased target takes the never-seen answer, so a dependent write can never
+    // use the refusal text as an author or existence oracle (D-443).
+    if (o.kind.starts_with("message.")
+        || o.kind.starts_with("reaction.")
+        || matches!(o.kind.as_str(), "handover.ack" | "checklist.set"))
+        && let Some(id) = message_target(o)
+        && !id.is_empty()
+        && let Some(sender) = erased_message_author(conn, id)?
+    {
+        return Ok(Some(WriteDenial::forbidden(erased_target_text(o, sender.as_deref(), author))));
     }
     // A distinct-op-id `message.send` / `message.forward` targeting an already-projected message
     // is always refused (D3 r8 / Opus 4 & Hydrogen 1), checked AFTER channel `view` (Opus 5):
@@ -369,7 +409,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
             }
             Some(_) => {}
             None => {
-                if target_erased(conn, id)? {
+                if crate::visibility::message_erased(conn, id)? {
                     return Ok(Some(WriteDenial::forbidden("that message was erased")));
                 }
                 let is_space_member = owner == author || role(conn, author, space)?.is_some();
@@ -390,56 +430,28 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
         {
             return Ok(Some(WriteDenial::forbidden("you don't have the view permission in this channel")));
         }
-        if let Some(id) = message_target(o) {
-            match message_channel(conn, id)? {
-                Some((msg_ch, _)) if owner != author && !can(conn, author, &msg_ch, "view")? => {
-                    return Ok(Some(WriteDenial::forbidden("you don't have the view permission in this channel")));
-                }
-                Some(_) => {}
-                None => {
-                    if let Some(orig) = erased_message_creator(conn, id)? {
-                        let text = if orig.as_deref() == Some(author) {
-                            "that message was erased"
-                        } else {
-                            "you don't have the view permission in this channel"
-                        };
-                        return Ok(Some(WriteDenial::forbidden(text)));
-                    }
-                }
+        if let Some(id) = message_target(o)
+            && let Some((msg_ch, sender)) = message_channel(conn, id)?
+        {
+            if owner != author && !can(conn, author, &msg_ch, "view")? {
+                return Ok(Some(WriteDenial::forbidden("you don't have the view permission in this channel")));
+            }
+            if crate::visibility::message_erased(conn, id)? {
+                let text = if sender.as_deref() == Some(author) {
+                    "that message was erased"
+                } else {
+                    "you don't have the view permission in this channel"
+                };
+                return Ok(Some(WriteDenial::forbidden(text)));
             }
         }
-    }
-    // `reaction.*` (message), `message.delete/restore/pin/unpin/poll_close`, `handover.ack`, and
-    // `checklist.set` must reject purged message targets even for the space owner (`ACCESS.md` §2.3).
-    // Own erased targets say "was erased"; another account's erased target takes the never-seen answer.
-    if (matches!(
-        o.kind.as_str(),
-        "message.delete"
-            | "message.restore"
-            | "message.pin"
-            | "message.unpin"
-            | "message.poll_close"
-            | "handover.ack"
-            | "checklist.set"
-    ) || (o.kind.starts_with("reaction.") && str_of(&o.payload, "target_type") != Some("post")))
-        && let Some(id) = message_target(o)
-        && message_channel(conn, id)?.is_none()
-        && let Some(orig) = erased_message_creator(conn, id)?
-    {
-        let text = if orig.as_deref() == Some(author) {
-            if o.kind == "message.poll_close" { "that poll was erased" } else { "that message was erased" }
-        } else {
-            "no such message"
-        };
-        return Ok(Some(WriteDenial::forbidden(text)));
     }
     // `message.send`/`message.forward` referencing the author's own purged message via `reply_to`
     // or `forward_of_id` refuses with `"that message was erased"` (ACCESS.md §2.3, G4 before G6).
     if matches!(o.kind.as_str(), "message.send" | "message.forward") {
         for key in ["reply_to_id", "reply_to", "forward_of_id"] {
             if let Some(mid) = str_of(&o.payload, key)
-                && message_channel(conn, mid)?.is_none()
-                && let Some(Some(orig)) = erased_message_creator(conn, mid)?
+                && let Some(Some(orig)) = erased_message_author(conn, mid)?
                 && orig == author
             {
                 return Ok(Some(WriteDenial::forbidden("that message was erased")));
@@ -476,7 +488,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
             Some(false) => {}
             Some(true) => return Ok(Some(WriteDenial::forbidden(missing_text(is_space_member()?)))),
             None => {
-                if let Some(orig) = erased_message_creator(conn, parent)? {
+                if let Some(orig) = erased_message_author(conn, parent)? {
                     let text = if orig.as_deref() == Some(author) {
                         "that message was erased"
                     } else {
@@ -530,8 +542,19 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
         {
             return Ok(Some(WriteDenial::forbidden("you don't have the thread permission in this channel")));
         }
-        if let Err(msg) = crate::ancestry::check_new_thread_depth(conn, parent)? {
-            return Ok(Some(WriteDenial::with_code(crate::ancestry::TOO_DEEP_CODE, msg)));
+        // D-271/D-463: a purged parent (or a chain through one) is erased: no new child thread,
+        // for anyone. After the view check, so a hidden channel never discloses the parent's state.
+        match crate::ancestry::check_new_thread_depth(conn, parent)? {
+            Err(crate::ancestry::NewThreadRefusal::ParentErased) => {
+                return Ok(Some(WriteDenial::read_only(PARENT_ERASED)));
+            }
+            Err(crate::ancestry::NewThreadRefusal::TooDeep) => {
+                return Ok(Some(WriteDenial::with_code(
+                    crate::ancestry::TOO_DEEP_CODE,
+                    crate::ancestry::TOO_DEEP_MESSAGE,
+                )));
+            }
+            Ok(()) => {}
         }
     }
     if owner == author {
@@ -610,7 +633,10 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
             }
         }
         _ if k.starts_with("reaction.") => {
-            match message_target(o).map(|m| message_channel(conn, m)).transpose()?.flatten() {
+            let Some(id) = message_target(o) else {
+                return Ok(Some(WriteDenial::forbidden("no such message")));
+            };
+            match message_channel(conn, id)? {
                 Some((channel, _)) => need(Some(&channel), "react")?,
                 None => Some("no such message".into()),
             }
@@ -950,6 +976,7 @@ pub(crate) fn pre_related_channel_denial(conn: &Connection, author: &str, o: &Op
     let perm_label = match o.kind.as_str() {
         "message.send" | "message.forward" => "send",
         "reaction.add" | "reaction.remove" => "react",
+        "message.pin" | "message.unpin" => "pin",
         _ => "view",
     };
     let has_ref = matches!(o.kind.as_str(), "message.send" | "message.forward")
@@ -1059,6 +1086,10 @@ pub fn read_only(conn: &Connection, o: &Op) -> anyhow::Result<Option<String>> {
         if check_archived && step.channel.archived {
             return Ok(Some(ARCHIVED.into()));
         }
+    }
+    // D-271/D-463: a purged parent keeps its thread's structure for reading, never for writing.
+    if outcome.has_purged_parent() {
+        return Ok(Some(PARENT_ERASED.into()));
     }
     match outcome {
         crate::ancestry::WalkOutcome::Root { space_id, .. } if space_id == space => Ok(None),

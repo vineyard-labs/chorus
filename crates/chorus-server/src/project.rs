@@ -1715,7 +1715,7 @@ fn read_state_scan(
 /// Derived tables that may also hold rows no op can rebuild (legacy post history whose source
 /// ops are gone, D-107): a rebuild keeps them, and `post_history::write` drops them only once a
 /// complete reconstruction from the log replaces them.
-const RETAINED: &[&str] = &["post_revision"];
+pub(crate) const RETAINED: &[&str] = &["post_revision"];
 
 pub(crate) const DERIVED: &[&str] = &[
     "scope_digest",
@@ -2059,9 +2059,42 @@ pub fn rebuild_timed(conn: &mut Connection, time: &mut dyn FnMut(&str, std::time
 
 fn rebuild_in(conn: &mut Connection, time: &mut dyn FnMut(&str, std::time::Duration)) -> anyhow::Result<u64> {
     let tx = conn.transaction()?;
+    let n = rebuild_on(&tx, time, None)?;
+    let t = std::time::Instant::now();
+    tx.commit()?;
+    time("(commit)", t.elapsed());
+    Ok(n)
+}
+
+/// [`rebuild`] inside the caller's transaction, for a purge (D-457): its rewrite of `purged`
+/// and every projection rebuilt from it commit together, so no reader ever sees the log purged
+/// and the projections not (or the other way round), and a failure changes nothing. The log is
+/// still decoded on a second connection, which sees only committed rows: it reads the ops in
+/// `purged` as `purged_payload`, which is what the transaction wrote.
+pub fn rebuild_within(
+    tx: &rusqlite::Transaction<'_>,
+    purged: &std::collections::HashSet<String>,
+    purged_payload: &str,
+) -> anyhow::Result<u64> {
+    let cache: i64 = tx.query_row("PRAGMA cache_size", [], |r| r.get(0))?;
+    tx.execute_batch("PRAGMA cache_size = -262144")?;
+    let overrides = Some((std::sync::Arc::new(purged.clone()), purged_payload.to_string()));
+    let result = rebuild_on(tx, &mut |_, _| {}, overrides);
+    tx.execute_batch(&format!("PRAGMA cache_size = {cache}"))?;
+    result
+}
+
+/// The ops a rebuild's log reader must read as rewritten, and what to read them as.
+type Overrides = Option<(std::sync::Arc<std::collections::HashSet<String>>, String)>;
+
+fn rebuild_on(
+    tx: &rusqlite::Transaction<'_>,
+    time: &mut dyn FnMut(&str, std::time::Duration),
+    overrides: Overrides,
+) -> anyhow::Result<u64> {
     // before anything is cleared: a post whose ops are all gone would vanish, stranding the
     // legacy history only this database still holds; refuse and change nothing
-    let stranded = crate::post_history::stranded(&tx)?;
+    let stranded = crate::post_history::stranded(tx)?;
     anyhow::ensure!(
         stranded.is_empty(),
         "{} post(s) keep edit history but have no post.create left in the op log ({}); a rebuild would drop them.          Nothing was changed: restore their ops from a backup first",
@@ -2138,7 +2171,7 @@ fn rebuild_in(conn: &mut Connection, time: &mut dyn FnMut(&str, std::time::Durat
                     return Ok(());
                 }
                 let t = std::time::Instant::now();
-                write_new_messages(&tx, run)?;
+                write_new_messages(tx, run)?;
                 time("(new messages, together)", t.elapsed());
                 run.clear();
                 anyhow::Ok(())
@@ -2156,9 +2189,9 @@ fn rebuild_in(conn: &mut Connection, time: &mut dyn FnMut(&str, std::time::Durat
                 let t = std::time::Instant::now();
                 REPLAYED_UPTO.with(|u| u.set(o.seq.unwrap_or(i64::MAX)));
                 match ready {
-                    Some(Some(p)) => write(&tx, p)?,
+                    Some(Some(p)) => write(tx, p)?,
                     Some(None) => {}
-                    None => after_insert(&tx, o)?,
+                    None => after_insert(tx, o)?,
                 }
                 time(&o.kind, t.elapsed());
             }
@@ -2199,7 +2232,14 @@ fn rebuild_in(conn: &mut Connection, time: &mut dyn FnMut(&str, std::time::Durat
                             let mut preparing: Option<std::thread::ScopedJoinHandle<anyhow::Result<Batch>>> = None;
                             loop {
                                 spent_back.try_iter().for_each(drop);
-                                let batch = oplog::applied_after_raw(&conn, seq, 1000)?;
+                                let mut batch = oplog::applied_after_raw(&conn, seq, 1000)?;
+                                if let Some((ids, payload)) = &overrides {
+                                    for (o, raw) in batch.iter_mut() {
+                                        if ids.contains(&o.id) {
+                                            raw.clone_from(payload);
+                                        }
+                                    }
+                                }
                                 if let Some(last) = batch.last() {
                                     seq = last.0.seq.unwrap_or(seq);
                                 }
@@ -2243,7 +2283,7 @@ fn rebuild_in(conn: &mut Connection, time: &mut dyn FnMut(&str, std::time::Durat
                 applied
             }),
             None => loop {
-                let batch = oplog::applied_after(&tx, seq, 1000)?;
+                let batch = oplog::applied_after(tx, seq, 1000)?;
                 let Some(last) = batch.last() else { return Ok(()) };
                 seq = last.seq.unwrap_or(seq);
                 apply(&batch.into_iter().map(|o| (o, None)).collect())?;
@@ -2269,10 +2309,10 @@ fn rebuild_in(conn: &mut Connection, time: &mut dyn FnMut(&str, std::time::Durat
     )?;
     time("(thread links)", t.elapsed());
     let t = std::time::Instant::now();
-    rebuild_daily(&tx)?;
+    rebuild_daily(tx)?;
     time("(daily totals)", t.elapsed());
     let t = std::time::Instant::now();
-    crate::fronts::backfill(&tx)?;
+    crate::fronts::backfill(tx)?;
     time("(named front current state)", t.elapsed());
     let t = std::time::Instant::now();
     tx.execute(
@@ -2281,9 +2321,6 @@ fn rebuild_in(conn: &mut Connection, time: &mut dyn FnMut(&str, std::time::Durat
     )?;
     tx.execute(POST_FTS_FILL, [])?;
     time("(search index)", t.elapsed());
-    let t = std::time::Instant::now();
-    tx.commit()?;
-    time("(commit)", t.elapsed());
     let _ = columns; // kept for diagnostics
     Ok(n)
 }

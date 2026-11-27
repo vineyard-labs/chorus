@@ -75,10 +75,20 @@ Rules:
 
 - Ops are never updated except `status`. Never deleted except by an explicit purge from the
   server CLI only (`chorus-server purge`, `purge.rs`; logged to `data/purge.log`): it rewrites
-  the payloads of purged ops to `{"purged":true}` and keeps their ids, so plain digests retain
+  the payloads of purged ops to `{"purged":true}` plus the structural fields it must keep
+  (`data_locations::TOMBSTONE_KEYS`: `channel_id`, `reply_to`, `visibility`, `thread_id`,
+  `parent_message_id`, `space_id` - where the content was and who could see it, never text, names,
+  notes or attachment ids; `visibility` keeps its mode alone, and a message that omitted it keeps
+  the public default) and keeps their ids, so plain digests retain
   those ids. Filtered per-account digests can change when projections disappear; their cache is
   cleared with the purge. Core treats such an op as opaque (`op::is_purged`): stored, never projected, on the
-  server and on every device that receives it. Apps cannot purge (D-053).
+  server and on every device that receives it, and a device may not send one (`op::validate_new`).
+  Apps cannot purge (D-053). Everything else that
+  can hold the target's content is declared in `data_locations.rs` (D-443, D-457) and erased in
+  the same transaction; the file is then rewritten so its free pages keep nothing.
+- A new table, or a new text/blob column on a table that is not a projection, must be declared in
+  `crates/chorus-server/src/data_locations.rs` (content, or plain with a reason, and its purge
+  rule); `the_schema_holds_no_unregistered_user_content` fails until it is.
 - Unknown `kind` or newer `v` from a newer client: stored and forwarded, projection skips it
   (forward compatibility). Older `v` is upcast in `chorus-core` before projection.
 - `rejected` ops (permission/validation failure) stay in the log for debugging, are sent back to
@@ -657,12 +667,63 @@ CREATE TABLE blob (
   is_complete INTEGER NOT NULL DEFAULT 0
 );
 
-CREATE TABLE blob_holder (                        -- sent a stored blob's bytes again (D-119)
+CREATE TABLE blob_holder (                        -- sent a stored blob's bytes again (D-119); completed holders only
   hash TEXT NOT NULL, account_id TEXT NOT NULL,
   received INTEGER NOT NULL DEFAULT 0, matches INTEGER NOT NULL DEFAULT 1,
   is_complete INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (hash, account_id)
 );
+
+-- In-progress uploads belong to one account (migration 0035; D1 review finding 3; R5 Group A):
+-- `blob` is shared by hash once a file is complete (D-119), but every in-progress upload — whether
+-- the hash is absent or already stored privately by another account — stages in `blob_upload` with
+-- its own offset, part file (`<hash>.<account>.part`), state (`receiving` / `verified` / `renamed`)
+-- and quota reservation. The first finished upload becomes the `blob` row; a later one becomes a
+-- completed `blob_holder` of it.
+CREATE TABLE blob_upload (
+  hash TEXT NOT NULL, account_id TEXT NOT NULL,
+  size INTEGER NOT NULL, mime TEXT NOT NULL,
+  received INTEGER NOT NULL DEFAULT 0,
+  stored_at INTEGER NOT NULL,                     -- last chunk received; expiry counts from it
+  legacy INTEGER NOT NULL DEFAULT 0,              -- 1: kept from a pre-0030 `blob` row; its part may
+                                                  -- still be `<hash>.part`, adopted on first touch
+  state TEXT NOT NULL DEFAULT 'receiving',        -- 'receiving' | 'verified' | 'renamed'
+  PRIMARY KEY (hash, account_id)
+);
+
+-- A verified upload's rename into the shared path is attributed before it happens (migration 0037,
+-- review round 2 Sol-1): a crash between the rename and the `blob` row leaves this record, and only
+-- its account may finish the promotion. A record whose `blob` row exists is stale. One exception
+-- (D-455): an account whose own part has just been hash-checked takes the record over when no `blob`
+-- row exists, because its bytes are the same file - the answer then matches an absent hash instead
+-- of a 409 that leaks another account's state.
+CREATE TABLE blob_promotion (
+  hash TEXT PRIMARY KEY, account_id TEXT NOT NULL,
+  size INTEGER NOT NULL, mime TEXT NOT NULL, at INTEGER NOT NULL
+);
+
+-- Part files (and orphaned/purged unpromoted destinations, `name = <hash>`) whose row is gone but
+-- whose unlink failed (migration 0038, Sol-7, R5 Group B/C): a purge or orphan-promotion repair
+-- records them in the commit that deletes the rows, a part made redundant is recorded in the
+-- promotion commit, and the expiry sweep retries them. Only a file name beside the hash's stored
+-- path; a destination entry (`name = <hash>`) is only unlinked when no `blob` or `blob_promotion`
+-- row owns the hash.
+CREATE TABLE blob_cleanup (
+  hash TEXT NOT NULL, account_id TEXT NOT NULL,
+  name TEXT NOT NULL,                             -- `<hash>.<account>.part`, `<hash>.part`, or `<hash>`
+  at INTEGER NOT NULL,
+  PRIMARY KEY (hash, account_id, name)
+);
+
+-- One probe answers "what state is this upload in" for HEAD, PUT, settle, expiry, startup and purge
+-- (D1 round 6, D-443): the row, its part (`receiving`), a complete part (`verify`), the destination
+-- under this account's attribution (`finish the rename`), or nothing recoverable (`retire`). A
+-- filesystem error is never "nothing to recover": the row, the attribution and the files stay and
+-- the next sweep retries. A retire or a hash mismatch deletes the attribution in the commit that
+-- records every file in `blob_cleanup`, then unlinks, then deletes the row - so no crash can leave
+-- a stale destination looking like a finished rename. Suspension and a lowered quota never drop a
+-- complete or verified upload: it waits (`state = 'verified' | 'renamed'`) and finishes after the
+-- resume or the raise.
 
 CREATE TABLE attachment (
   id TEXT PRIMARY KEY, account_id TEXT NOT NULL,
@@ -671,6 +732,20 @@ CREATE TABLE attachment (
   waveform TEXT,                                  -- reserved for voice (L1)
   thumb_blob_hash TEXT, alt_text TEXT, is_spoiler INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL, clocks TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE account_operator (                    -- D-167: server state, never an op
+  account_id TEXT PRIMARY KEY,
+  suspended_at INTEGER,                            -- NULL = may write; else when suspended
+  suspend_reason TEXT NOT NULL DEFAULT '',
+  quota_bytes INTEGER,                             -- NULL = [limits] blob_quota_mb; 0 = no limit
+  quota_set_at INTEGER
+);
+
+CREATE TABLE operator_log (                        -- what the operator did, kept with the data
+  id INTEGER PRIMARY KEY, at INTEGER NOT NULL,
+  account_id TEXT NOT NULL, action TEXT NOT NULL,  -- suspend | resume | quota
+  detail TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE item_attachment (
@@ -851,6 +926,28 @@ CREATE TABLE server_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);  -- schema
 
 Message-only extra modes: `{"mode":"members","member_ids":[…]}` (soft in-system),
 `{"mode":"system_only"}` (aside in a shared space).
+
+### 4.1a Operator powers (migration 0034, D-167)
+
+`account_operator` and `operator_log` are **server state, not ops**: neither may change anything
+an account's followers can see, and neither is derived from the log, so a rebuild leaves them
+alone and a backup/restore keeps them. One row per account that was ever acted on.
+
+- **Suspension** is `suspended_at` (NULL = may write) plus a reason. Reads and exports are
+  untouched. Every write is refused: ops with a held ack (`suspended`, `retry_after_ms`, SYNC §6.3)
+  so a device keeps them and sends them again; REST writes with `403 suspended`; uploads with
+  `403 suspended`; a new sign-in with `403 suspended`. Signing a device out, revoking an API token
+  and exporting stay possible (they only remove access or hand the account its own data).
+- **Quota** is `quota_bytes` (NULL = the `[limits] blob_quota_mb` default, 0 = no limit per
+  account). What it counts, per account: **the files it stores**, which is `blob.size` where
+  `blob.uploaded_by` is the account and `is_complete`, plus `blob.size` for rows in `blob_holder`
+  with `is_complete` that it did not upload. A file it can merely read (a friend's avatar, an
+  attachment in a channel it can see) is not counted; a file it re-sent to prove it holds it
+  (D-119) is, so a second account cannot use the first account's bytes as unlimited storage.
+  Incomplete uploads are not counted (an abandoned partial must not block the account forever);
+  the first chunk is refused when `use + total` would exceed the quota, and the completing chunk
+  is checked again. A lowered quota never deletes or hides anything: it only refuses the next
+  upload. `chorus-server account show` prints the use, the file count and the quota.
 
 ### 4.2 Front entry JSON
 

@@ -153,6 +153,10 @@ pub struct ParentHop {
     pub occurred_at: i64,
     pub received_at: Option<i64>,
     pub deleted: bool,
+    /// The parent message has no projected row; its structure comes from a purged
+    /// `message.send`/`message.forward` tombstone (D-463). A purged parent never becomes public by
+    /// omission: `visibility: None` fails closed.
+    pub purged: bool,
 }
 
 /// One step in the chain returned by [`walk`], ordered from the starting channel (`hops[0]`) up
@@ -221,6 +225,12 @@ impl WalkOutcome {
             _ => None,
         }
     }
+
+    /// Whether a hop in this chain resolved through a purged message tombstone. Reads and sync may
+    /// still follow the surviving structure (D-463), but the chat is read-only (D-271).
+    pub fn has_purged_parent(&self) -> bool {
+        self.hops().iter().any(|h| h.via_parent.as_ref().is_some_and(|p| p.purged))
+    }
 }
 
 /// THE iterative Rust ancestry walk (D-442, D-273, D-443).
@@ -238,6 +248,17 @@ pub fn walk(conn: &Connection, channel_id: &str) -> rusqlite::Result<WalkOutcome
         "SELECT channel_id, account_id, visibility, occurred_at, received_at, deleted_at IS NOT NULL
          FROM message WHERE id = ?1",
     )?;
+    // The same structural fields from a purged message's tombstone (D-463); a legacy bare
+    // `{"purged":true}` has no channel, so it still stops the walk (failing closed).
+    let mut tomb_st = conn.prepare_cached(&format!(
+        "SELECT json_extract(payload, '$.channel_id'), account_id,
+                CASE WHEN json_type(payload, '$.visibility.mode') = 'text'
+                     THEN json_object('mode', json_extract(payload, '$.visibility.mode')) END,
+                coalesce(occurred_at, 0), received_at
+           FROM op WHERE entity_id = ?1 AND kind IN ('message.send', 'message.forward')
+             AND {} ORDER BY hlc LIMIT 1",
+        crate::data_locations::is_purged_sql("op")
+    ))?;
 
     let mut cur = channel_id.to_string();
     let mut expected_space: Option<String> = None;
@@ -299,22 +320,47 @@ pub fn walk(conn: &Connection, channel_id: &str) -> rusqlite::Result<WalkOutcome
         let msg_row: Option<MsgRow> = msg_st
             .query_row([&parent_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
             .optional()?;
-        let Some((p_channel, p_account, p_vis, p_occ, p_rec, p_del)) = msg_row else {
-            hops.push(ChainStep { channel: hop_channel, via_parent: None });
-            return Ok(WalkOutcome::MissingParentMessage { hops, parent_message_id: parent_id });
+        let parent_hop = match msg_row {
+            Some((p_channel, p_account, p_vis, p_occ, p_rec, p_del)) => ParentHop {
+                id: parent_id,
+                channel_id: p_channel,
+                account_id: p_account,
+                visibility: p_vis,
+                occurred_at: p_occ,
+                received_at: p_rec,
+                deleted: p_del,
+                purged: false,
+            },
+            None => {
+                type TombRow = (Option<String>, Option<String>, Option<String>, i64, Option<i64>);
+                let tomb: Option<TombRow> = tomb_st
+                    .query_row([&parent_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+                    .optional()?;
+                let Some((p_channel, p_account, p_vis, p_occ, p_rec)) = tomb else {
+                    hops.push(ChainStep { channel: hop_channel, via_parent: None });
+                    return Ok(WalkOutcome::MissingParentMessage { hops, parent_message_id: parent_id });
+                };
+                ParentHop {
+                    id: parent_id,
+                    channel_id: p_channel,
+                    account_id: p_account,
+                    visibility: p_vis,
+                    occurred_at: p_occ,
+                    received_at: p_rec,
+                    deleted: false,
+                    purged: true,
+                }
+            }
         };
-        let parent_hop = ParentHop {
-            id: parent_id,
-            channel_id: p_channel.clone(),
-            account_id: p_account,
-            visibility: p_vis,
-            occurred_at: p_occ,
-            received_at: p_rec,
-            deleted: p_del,
-        };
-        let Some(next_ch) = p_channel.filter(|s| !s.is_empty()) else {
+        let Some(next_ch) = parent_hop.channel_id.clone().filter(|s| !s.is_empty()) else {
+            let purged = parent_hop.purged;
+            let parent_id = parent_hop.id.clone();
             hops.push(ChainStep { channel: hop_channel, via_parent: Some(parent_hop) });
-            return Ok(WalkOutcome::NullId { hops });
+            return Ok(if purged {
+                WalkOutcome::MissingParentMessage { hops, parent_message_id: parent_id }
+            } else {
+                WalkOutcome::NullId { hops }
+            });
         };
         hops.push(ChainStep { channel: hop_channel, via_parent: Some(parent_hop) });
         cur = next_ch;
@@ -338,7 +384,7 @@ pub fn chain_admits(conn: &Connection, account: &str, outcome: &WalkOutcome) -> 
         if parent.account_id.as_deref() == Some(account) {
             continue;
         }
-        if !stored_public(parent.visibility.as_deref()) {
+        if !stored_public(parent.visibility.as_deref(), parent.purged) {
             return Ok(false);
         }
         let floor = match cutoff {
@@ -353,38 +399,51 @@ pub fn chain_admits(conn: &Connection, account: &str, outcome: &WalkOutcome) -> 
 }
 
 /// A stored `message.visibility` that is public, read exactly as [`visible_channel_sql`] reads it:
-/// SQL `NULL`, or JSON whose `mode` is `"all"`.
-fn stored_public(visibility: Option<&str>) -> bool {
-    visibility.is_none_or(|s| {
-        serde_json::from_str::<serde_json::Value>(s)
-            .is_ok_and(|v| v.get("mode").and_then(serde_json::Value::as_str) == Some("all"))
-    })
+/// SQL `NULL`, or JSON whose `mode` is `"all"`. A purged tombstone's `NULL` means the legacy bare
+/// `{"purged":true}`, which says nothing about who saw the message, so it is not public.
+pub(crate) fn stored_public(visibility: Option<&str>, purged: bool) -> bool {
+    match visibility {
+        None => !purged,
+        Some(s) => serde_json::from_str::<serde_json::Value>(s)
+            .is_ok_and(|v| v.get("mode").and_then(serde_json::Value::as_str) == Some("all")),
+    }
 }
 
-/// D-442 creation-side depth check: returns `Err(TOO_DEEP_MESSAGE)` if creating a thread under
-/// `parent_message_id` would produce a chain deeper than [`MAX_THREAD_DEPTH`] (32) levels.
+/// Why creating a thread under `parent_message_id` is refused (D-271, D-442).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NewThreadRefusal {
+    /// The chain would nest deeper than [`MAX_THREAD_DEPTH`].
+    TooDeep,
+    /// The parent message was purged, or the chain runs through one (D-271, D-463).
+    ParentErased,
+}
+
+/// D-442 creation-side depth check: returns `Err` if creating a thread under
+/// `parent_message_id` would produce a chain deeper than [`MAX_THREAD_DEPTH`] (32) levels, or if
+/// the chain (or the parent itself) was erased by a purge (D-271).
 /// Unprojected parents pass (handled by existing parent-presence rules).
 pub fn check_new_thread_depth(
     conn: &Connection,
     parent_message_id: &str,
-) -> rusqlite::Result<Result<(), &'static str>> {
+) -> rusqlite::Result<Result<(), NewThreadRefusal>> {
+    if crate::visibility::message_erased(conn, parent_message_id)? {
+        return Ok(Err(NewThreadRefusal::ParentErased));
+    }
     let parent_channel: Option<String> = conn
-        .prepare_cached("SELECT channel_id FROM message WHERE id = ?1")?
+        .prepare_cached(&format!("SELECT {}", crate::visibility::message_channel_sql("?1")))?
         .query_row([parent_message_id], |r| r.get(0))
         .optional()?
         .flatten();
     let Some(parent_channel) = parent_channel.filter(|s| !s.is_empty()) else {
         return Ok(Ok(()));
     };
-    match walk(conn, &parent_channel)? {
-        WalkOutcome::Root { hops, .. } => {
-            if hops.len() > MAX_THREAD_DEPTH {
-                Ok(Err(TOO_DEEP_MESSAGE))
-            } else {
-                Ok(Ok(()))
-            }
-        }
-        WalkOutcome::TooDeep { .. } => Ok(Err(TOO_DEEP_MESSAGE)),
+    let outcome = walk(conn, &parent_channel)?;
+    if outcome.has_purged_parent() {
+        return Ok(Err(NewThreadRefusal::ParentErased));
+    }
+    match outcome {
+        WalkOutcome::Root { hops, .. } if hops.len() > MAX_THREAD_DEPTH => Ok(Err(NewThreadRefusal::TooDeep)),
+        WalkOutcome::TooDeep { .. } => Ok(Err(NewThreadRefusal::TooDeep)),
         _ => Ok(Ok(())),
     }
 }
@@ -402,7 +461,7 @@ pub fn channel_space(conn: &Connection, channel_id: &str) -> rusqlite::Result<Op
                 && let Some(parent_msg) = first.channel.parent_message_id.as_deref()
             {
                 let parent_ch: Option<String> = conn
-                    .prepare_cached("SELECT channel_id FROM message WHERE id = ?1")?
+                    .prepare_cached(&format!("SELECT {}", crate::visibility::message_channel_sql("?1")))?
                     .query_row([parent_msg], |r| r.get(0))
                     .optional()?
                     .flatten();
@@ -423,30 +482,40 @@ pub fn channel_space(conn: &Connection, channel_id: &str) -> rusqlite::Result<Op
 /// its `scope_access`, as `(id, kind, space kind, member_ids, thread parent channel, archived,
 /// deleted)`. The thread parent channel is the ONE hop the core resolver takes per chat
 /// (`Chat.thread_parent_channel`): the parent message's channel when it is in the same space. Per
-/// D-273 a soft-deleted parent message still resolves; only physical erasure yields `NULL`.
-pub const ACCOUNT_CHATS: &str = "SELECT c.id, c.kind, s.kind, c.member_ids,
+/// D-273 a soft-deleted parent message still resolves; a purged one keeps its channel in the
+/// tombstone (D-463), so its thread still resolves too. Only physical erasure (no row, no
+/// tombstone) yields `NULL`.
+pub fn account_chats() -> String {
+    format!(
+        "SELECT c.id, c.kind, s.kind, c.member_ids,
         CASE WHEN c.kind = 'thread' THEN
-          (SELECT pm.channel_id FROM message pm JOIN channel pc ON pc.id = pm.channel_id
-            WHERE pm.id = c.parent_message_id AND pc.space_id = c.space_id)
+          (SELECT pc.id FROM channel pc
+            WHERE pc.id = {parent} AND pc.space_id = c.space_id)
         END,
         c.archived_at IS NOT NULL, c.deleted_at IS NOT NULL
         FROM channel c JOIN space s ON s.id = c.space_id
         WHERE s.deleted_at IS NULL
           AND EXISTS (SELECT 1 FROM scope_access sa WHERE sa.account_id = ?1 AND sa.scope = 'space:' || s.id)
-        ORDER BY c.id";
+        ORDER BY c.id",
+        parent = crate::visibility::message_channel_sql("c.parent_message_id"),
+    )
+}
 
 /// Display metadata fallback `(name, icon, color, avatar_blob)` for a thread's immediate parent channel.
 pub type ParentMeta = (Option<String>, Option<String>, Option<String>, Option<String>);
 
 /// Display metadata fallback (name, icon, color, avatar_blob) from the immediate parent channel of
 /// the thread `thread_id`, for notification titles (`activity::load_channel_meta`). `None` for a
-/// channel that is not a thread or whose parent message is gone.
+/// channel that is not a thread or whose parent message is gone. The parent's channel comes from
+/// [`crate::visibility::message_channel_sql`], so a thread under a purged public parent keeps the
+/// fallback (D-463): the tombstone keeps the channel id.
 pub fn thread_parent_meta(conn: &Connection, thread_id: &str) -> rusqlite::Result<Option<ParentMeta>> {
-    conn.prepare_cached(
+    conn.prepare_cached(&format!(
         "SELECT ch.name, ch.icon, ch.color, ch.avatar_blob
-         FROM channel t JOIN message msg ON msg.id = t.parent_message_id JOIN channel ch ON ch.id = msg.channel_id
-         WHERE t.id = ?1 AND t.kind = 'thread'",
-    )?
+         FROM channel th JOIN channel ch ON ch.id = {}
+         WHERE th.id = ?1 AND th.kind = 'thread'",
+        crate::visibility::message_channel_sql("th.parent_message_id")
+    ))?
     .query_row([thread_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
     .optional()
 }
@@ -533,14 +602,18 @@ struct CteSpec<'a> {
 fn bounded_cte(spec: &CteSpec<'_>) -> String {
     let a = spec.alias;
     let max = MAX_THREAD_DEPTH;
+    let purged = crate::data_locations::is_purged_sql(&format!("{a}_o"));
     format!(
         "WITH RECURSIVE {a}_up(id, kind, parent, space, depth{ec}) AS (
            SELECT {a}_k.id, coalesce({a}_k.kind, 'text'), {a}_k.parent_message_id, {a}_k.space_id, 0{es}
            UNION ALL
            SELECT {a}_n.id, coalesce({a}_n.kind, 'text'), {a}_n.parent_message_id, {a}_n.space_id, {a}_up.depth + 1{et}
            FROM {a}_up
-           JOIN message {a}_m ON {a}_m.id = {a}_up.parent
-           JOIN channel {a}_n ON {a}_n.id = {a}_m.channel_id
+           LEFT JOIN message {a}_m ON {a}_m.id = {a}_up.parent
+           LEFT JOIN op {a}_o ON {a}_m.id IS NULL AND {a}_o.entity_id = {a}_up.parent
+             AND {a}_o.kind IN ('message.send', 'message.forward') AND {purged}
+           JOIN channel {a}_n
+             ON {a}_n.id = coalesce({a}_m.channel_id, json_extract({a}_o.payload, '$.channel_id'))
            WHERE {a}_up.kind = 'thread'
              AND {a}_up.depth < {max}
              AND {a}_up.space IS NOT NULL
@@ -589,7 +662,7 @@ pub fn visible_channel_sql(
     view_expr: &str,
     require_live: bool,
 ) -> String {
-    let audience = match token_own_only {
+    let live_audience = match token_own_only {
         Some(flag) => format!(
             "(vis_m.account_id = {account} OR ({flag} = 0 AND (vis_m.visibility IS NULL OR (json_valid(vis_m.visibility) AND json_extract(vis_m.visibility, '$.mode') = 'all'))))"
         ),
@@ -598,10 +671,23 @@ pub fn visible_channel_sql(
         ),
     };
     let live_hop = if require_live { " AND vis_n.deleted_at IS NULL" } else { "" };
+
+    // A purged tombstone has no legacy `NULL` meaning public: only `mode = "all"` is public and a
+    // bare tombstone fails closed (D-463).
+    let purged_audience = match token_own_only {
+        Some(flag) => format!(
+            "(vis_o.account_id = {account} OR ({flag} = 0 AND json_extract(vis_o.payload, '$.visibility.mode') = 'all'))"
+        ),
+        None => format!("(vis_o.account_id = {account} OR json_extract(vis_o.payload, '$.visibility.mode') = 'all')"),
+    };
+    let audience = format!(
+        "((vis_m.id IS NOT NULL AND {live_audience}) OR (vis_m.id IS NULL AND vis_o.id IS NOT NULL AND {purged_audience}))"
+    );
     let step_where = format!(
         "{live_hop} AND {audience}
           AND (vis_m.account_id = {account}
-               OR (vis_up.cutoff IS NOT NULL AND coalesce(vis_m.received_at, 0) >= vis_up.cutoff))"
+               OR (vis_m.id IS NULL AND vis_o.account_id = {account})
+               OR (vis_up.cutoff IS NOT NULL AND coalesce(vis_m.received_at, vis_o.received_at, 0) >= vis_up.cutoff))"
     );
     let cte = bounded_cte(&CteSpec {
         alias: "vis",

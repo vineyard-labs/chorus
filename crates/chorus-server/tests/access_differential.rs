@@ -983,7 +983,6 @@ impl WorldHarness {
                             let orig_kind = op_mut.kind.clone();
                             let orig_acct = op_mut.account_id.clone();
                             let ch = op_mut.payload.get("channel_id").and_then(Value::as_str).map(str::to_string);
-                            let vis = op_mut.payload.get("visibility").cloned();
                             let meta = self.reflog.op_meta.get(oid).cloned();
                             let ek = if orig_kind.starts_with("channel.") {
                                 ErasedKind::Channel
@@ -993,7 +992,23 @@ impl WorldHarness {
                                 ErasedKind::Message
                             };
                             let orig_eid = op_mut.entity_id.clone();
-                            op_mut.payload = json!({"purged": true, "channel_id": ch, "visibility": vis});
+                            // D-463: mirror the server's tombstone exactly (`data_locations::
+                            // erase_rows`): `visibility` is rebuilt as its mode alone, and a
+                            // message send/forward that omitted it (the public default) keeps
+                            // `{"mode":"all"}` so its thread keeps the audience it had. Anything
+                            // else keeps no visibility at all and stays "unknown, so hidden".
+                            let vis = match op_mut.payload.get("visibility").and_then(|v| v.get("mode")) {
+                                Some(Value::String(mode)) => Some(json!({"mode": mode})),
+                                _ if matches!(orig_kind.as_str(), "message.send" | "message.forward") => {
+                                    Some(json!({"mode": "all"}))
+                                }
+                                _ => None,
+                            };
+                            let mut tombstone = json!({"purged": true, "channel_id": ch});
+                            if let Some(v) = &vis {
+                                tombstone["visibility"] = v.clone();
+                            }
+                            op_mut.payload = tombstone;
                             let fact_id = orig_eid.unwrap_or_else(|| oid.clone());
                             self.reflog
                                 .purged
@@ -2307,8 +2322,14 @@ impl WorldHarness {
                         if srv_vis != ref_vis {
                             let is_own = srv_op.account_id.as_deref() == Some(acct);
                             let is_purged = srv_op.payload.get("purged").and_then(Value::as_bool) == Some(true);
+                            let target_erased = srv_op.entity_id.as_deref().is_some_and(|e| w.erased.contains_key(e));
                             let drift_id = if srv_vis && !ref_vis && is_own && is_purged {
                                 "purged_tombstone_retained_for_author"
+                            } else if srv_vis && !ref_vis && target_erased {
+                                // D-463: an op naming a purged message (no content of its own) syncs
+                                // to an account that could read the kept structure; the reference's
+                                // `receives` still treats an erased target as invisible.
+                                "d463_erased_target_op_sync"
                             } else if srv_vis && !ref_vis && is_own {
                                 // Pre-1c D-453 (`visibility.rs:339`): sender retains own ops even after
                                 // losing `view` or when an ancestor in the chain was erased.

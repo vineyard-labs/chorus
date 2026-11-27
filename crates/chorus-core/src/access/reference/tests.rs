@@ -978,6 +978,27 @@ fn gate_g3_iterative_erased_ancestor_hold_vs_read_only_and_depth_32() {
         json!({"channel_id": th_er, "text": "public leaf under erased", "entities": []}),
     );
 
+    // A purged **aside** parent (D-463): the thread's structure survives, but only the account that
+    // could read the aside keeps it.
+    let m_aside_erased = id(34, 34);
+    let th_aside_er = id(35, 35);
+    b.push(
+        19,
+        &owner,
+        &sc,
+        "message.send",
+        Some(&m_aside_erased),
+        json!({"purged": true, "channel_id": root, "visibility": {"mode": "system_only"}}),
+    );
+    b.push(
+        20,
+        &owner,
+        &sc,
+        "channel.create",
+        Some(&th_aside_er),
+        json!({"space_id": sp, "kind": "thread", "name": "tae", "parent_message_id": m_aside_erased}),
+    );
+
     let w = b.world();
     let mem_sub = Subject::owner(&member, false);
     // Sending into a channel hidden by an aside above an erased ancestor takes §2.3 permission text, never chat_read_only
@@ -1022,7 +1043,9 @@ fn gate_g3_iterative_erased_ancestor_hold_vs_read_only_and_depth_32() {
     let a2 = judge_write(&w, &mem_sub, &react_to_aside_below_erased, Mode::Live, 50);
     assert_eq!(a2.code(), Some("unknown_parent"), "aside leaf below erased must hold, got {a2}");
 
-    // `reply_to` in #general pointing into an erased-ancestor thread holds (`unknown_parent`), NOT G6 `chat_read_only`
+    // `reply_to` in #general naming a message inside a purged public parent's thread is allowed:
+    // D-463 keeps that thread's structure readable, so a reference to it is not a broken chain. The
+    // write itself lands in `#general`, which is open.
     let reply_into_erased_thread = make_op(
         52,
         50,
@@ -1034,7 +1057,7 @@ fn gate_g3_iterative_erased_ancestor_hold_vs_read_only_and_depth_32() {
         json!({"channel_id": root, "reply_to": m_pub_in_er, "text": "ref", "entities": []}),
     );
     let a3 = judge_write(&w, &mem_sub, &reply_into_erased_thread, Mode::Live, 50);
-    assert_eq!(a3.code(), Some("unknown_parent"), "reply_to into erased thread must hold, got {a3}");
+    assert!(a3.is_allowed(), "reply_to a readable erased-ancestor thread must pass, got {a3}");
 
     // Owner moderating thread whose parent was erased succeeds (`manage` resolves root); non-manager gets manage perm text
     let archive_erased_thread = make_op(53, 50, 50, &owner, &sc, "channel.archive", Some(&th_er), json!({}));
@@ -1043,6 +1066,29 @@ fn gate_g3_iterative_erased_ancestor_hold_vs_read_only_and_depth_32() {
     let member_archive_erased = make_op(54, 50, 50, &member, &sc, "channel.archive", Some(&th_er), json!({}));
     let a4_mem = judge_write(&w, &mem_sub, &member_archive_erased, Mode::Live, 50);
     assert_eq!(a4_mem.text(), Some("you don't have the manage permission in this channel"));
+
+    // Reads through an erased ancestor pass G3 and are not refused by G6 (D-463, §2.3 G3): the
+    // thread keeps its structure for an account that could read the purged message...
+    let ans = can(&w, &mem_sub, Action::Fetch, &Object::Channel(th_er.clone()), 50);
+    assert!(ans.is_allowed(), "Fetch on a thread under a purged public parent must pass: {ans}");
+    // ...while a purged aside parent stays hidden from another account (fail closed, no oracle).
+    assert!(!can(&w, &mem_sub, Action::Fetch, &Object::Channel(th_aside_er.clone()), 50).is_allowed());
+    assert!(
+        can(&w, &Subject::owner(&owner, false), Action::Fetch, &Object::Channel(th_aside_er.clone()), 50).is_allowed()
+    );
+    // and a write into the erased-parent thread is G6's read-only refusal, never a pass.
+    let write_under_public_erased = make_op(
+        55,
+        50,
+        50,
+        &member,
+        &sc,
+        "message.send",
+        Some(&id(42, 42)),
+        json!({"channel_id": th_er, "text": "hi", "entities": []}),
+    );
+    let a5 = judge_write(&w, &mem_sub, &write_under_public_erased, Mode::Live, 50);
+    assert_eq!(a5.code(), Some("chat_read_only"), "write under erased parent must be read-only: {a5}");
 
     // 2. Step-by-step depth 32 creation MUST be allowed; 33 MUST be refused (`thread_too_deep`)
     let mut cur_ch = root.clone();

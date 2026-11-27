@@ -197,9 +197,13 @@ pub(crate) async fn resolve_checked(
 
 /// An HTTP client that connects only to the checked address and never follows a redirect.
 pub(crate) fn pinned_client(target: &Target) -> Result<reqwest::Client, String> {
-    let mut http = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none());
+    pinned_client_within(target, std::time::Duration::from_secs(15))
+}
+
+/// [`pinned_client`] with a caller-chosen request timeout, so a push's `[push] timeout_seconds`
+/// governs the whole HTTP request on every transport (F2) while the webhook sender keeps its 15 s.
+pub(crate) fn pinned_client_within(target: &Target, timeout: std::time::Duration) -> Result<reqwest::Client, String> {
+    let mut http = reqwest::Client::builder().timeout(timeout).redirect(reqwest::redirect::Policy::none());
     if let (Some(pin), Some(host)) = (target.pin, target.url.host_str()) {
         http = http.resolve(host, pin);
     } else if let Some(guard) = &target.guard {

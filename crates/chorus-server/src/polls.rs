@@ -80,8 +80,11 @@ fn closed(parent: &Parent, now: i64) -> bool {
 
 /// Why `parent(conn, id)` returned `None`: permanent `"no such poll"` when a live/tombstoned row
 /// exists without a poll definition, permanent `"that poll was erased"` when its creating op was
-/// purged, or retryable `"that poll isn't here yet"` when the target has not arrived yet.
-fn missing_parent_reason(conn: &Connection, id: &str) -> anyhow::Result<(&'static str, bool)> {
+/// purged and `author` may be told (D-443, round 6 finding 3), or retryable
+/// `"that poll isn't here yet"` when the target has not arrived yet. The erasure answer is
+/// `visibility::poll_target_erased_for` alone: a poll's erased state is never disclosed to an
+/// account that could not read the poll, so the text is not an existence or author oracle.
+fn missing_parent_reason(conn: &Connection, author: &str, id: &str) -> anyhow::Result<(&'static str, bool)> {
     let row_exists: bool = conn
         .prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM message WHERE id = ?1) OR EXISTS(SELECT 1 FROM post WHERE id = ?1)",
@@ -90,7 +93,7 @@ fn missing_parent_reason(conn: &Connection, id: &str) -> anyhow::Result<(&'stati
     if row_exists {
         return Ok(("no such poll", false));
     }
-    if crate::perms::target_erased(conn, id)? {
+    if crate::visibility::poll_target_erased_for(conn, author, id)? {
         return Ok(("that poll was erased", false));
     }
     Ok(("that poll isn't here yet", true))
@@ -112,7 +115,7 @@ pub fn vote_denied(conn: &Connection, author: &str, o: &Op, now: i64) -> anyhow:
     }
     let id = o.entity().unwrap_or_default();
     let Some(parent) = parent(conn, id)? else {
-        let (why, early) = missing_parent_reason(conn, id)?;
+        let (why, early) = missing_parent_reason(conn, author, id)?;
         return Ok(Some((why.into(), early)));
     };
     if !can_read(conn, author, id, &parent)? {
@@ -134,7 +137,7 @@ pub fn close_denied(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<O
     }
     let id = o.entity().unwrap_or_default();
     let Some(parent) = parent(conn, id)? else {
-        let (why, early) = missing_parent_reason(conn, id)?;
+        let (why, early) = missing_parent_reason(conn, author, id)?;
         return Ok(Some((why.into(), early)));
     };
     if parent.author != author {
@@ -159,7 +162,7 @@ pub fn nudge_denied(conn: &Connection, author: &str, o: &Op, now: i64) -> anyhow
     let later = |code: &str, why: &str, wait: i64| Ok(Some(AckResult::later(o.id.clone(), code, why.into(), wait)));
     let id = o.entity().unwrap_or_default();
     let Some(parent) = parent(conn, id)? else {
-        return match missing_parent_reason(conn, id)? {
+        return match missing_parent_reason(conn, author, id)? {
             (why, true) => later("unknown_parent", why, 30_000),
             (why, false) => refuse(why),
         };

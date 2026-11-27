@@ -72,6 +72,14 @@
     "summary": "Before Slice 1b enforces G0 shape validation on stored visibility/channel rows, visible_message_sql checks `m.account_id = viewer` first for the author only; all non-authors still fail closed."
   },
   {
+    "id": "d463_erased_target_op_sync",
+    "suite": "differential",
+    "area": "sync_and_export",
+    "tracking": "D-463",
+    "rule": "an op naming a purged message syncs to accounts that could read its kept structure",
+    "summary": "Purge r6 keeps a purged message's channel, author, receive time and visibility mode (D-463), and visibility::op_visible_to syncs an op that names it (a delete, a reaction) to accounts that could read it; the reference's `receives` still treats an erased target as invisible."
+  },
+  {
     "id": "purged_tombstone_retained_for_author",
     "suite": "differential",
     "area": "sync_and_export",

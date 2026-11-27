@@ -155,6 +155,8 @@ pub enum Transport {
 
 const TRANSPORTS: [&str; 3] = ["fcm", "webpush", "ntfy"];
 const OUTCOMES: [&str; 3] = ["ok", "gone", "failed"];
+/// Why an op was held for a later retry (the `code` of its `later` ack, D-076/D-167).
+const HELD_REASONS: [&str; 6] = ["suspended", "slow_mode", "blob_pending", "unknown_parent", "rate_limited", "other"];
 
 pub struct Metrics {
     pub lock_wait: [Hist; 7],
@@ -186,9 +188,11 @@ pub struct Metrics {
     pub notify_lag: Hist,
     pub push_seconds: [Hist; 3],
     pub push_total: [[AtomicU64; 3]; 3],
+    pub push_timeouts: [AtomicU64; 3],
     pub ops_accepted: AtomicU64,
     pub ops_duplicate: AtomicU64,
     pub ops_rejected: AtomicU64,
+    pub ops_held: [AtomicU64; 6],
     pub ingest_batch_seconds: Hist,
     pub blob_bytes: AtomicU64,
     pub blob_seconds: Hist,
@@ -223,9 +227,11 @@ static METRICS: Metrics = Metrics {
     notify_lag: Hist::time(),
     push_seconds: [const { Hist::time() }; 3],
     push_total: [const { [const { AtomicU64::new(0) }; 3] }; 3],
+    push_timeouts: [const { AtomicU64::new(0) }; 3],
     ops_accepted: AtomicU64::new(0),
     ops_duplicate: AtomicU64::new(0),
     ops_rejected: AtomicU64::new(0),
+    ops_held: [const { AtomicU64::new(0) }; 6],
     ingest_batch_seconds: Hist::time(),
     blob_bytes: AtomicU64::new(0),
     blob_seconds: Hist::time(),
@@ -244,7 +250,22 @@ impl Metrics {
         self.push_total[t as usize][outcome.min(2)].fetch_add(1, Relaxed);
     }
 
+    /// A push the endpoint never answered. It is also counted as a failed push: a timeout is the
+    /// failure an unreachable endpoint already gets, and this counter is the one thing that tells
+    /// the two apart.
+    pub fn push_timeout(&self, t: Transport) {
+        self.push_timeouts[t as usize].fetch_add(1, Relaxed);
+    }
+
     /// A socket's writer saw `depth` frames waiting behind the one it just took.
+    /// An op held for a later retry rather than stored or refused (a suspended account, slow mode,
+    /// an unproven file, an unseen poll, a rate limit): counted by why, and summed as
+    /// `chorus_ops_total{result="held"}`.
+    pub fn hold(&self, reason: &str) {
+        let i = HELD_REASONS.iter().position(|r| *r == reason).unwrap_or(HELD_REASONS.len() - 1);
+        self.ops_held[i].fetch_add(1, Relaxed);
+    }
+
     pub fn queue_seen(&self, depth: usize) {
         self.queue_depth.observe(depth as u64);
         self.queue_depth_high.fetch_max(depth as u64, Relaxed);
@@ -263,6 +284,10 @@ pub struct Live {
     pub db_bytes: u64,
     pub wal_bytes: u64,
     pub op_count: i64,
+    /// The data and backups volumes (D-167): free space and the alarm for each. `None` where the
+    /// platform can't say.
+    pub disk: crate::disk::Report,
+    /// Free space on the data volume alone.
     pub disk_free: Option<u64>,
     /// Catch-up spool permits held right now (server-wide; paged.rs).
     pub spool_permits: usize,
@@ -449,11 +474,31 @@ pub fn render(live: &Live) -> String {
             );
         }
     }
+    header(
+        &mut o,
+        "chorus_push_timeouts_total",
+        "Pushes that got no answer before their timeout, by transport (also counted as failed).",
+        "counter",
+    );
+    for (i, t) in TRANSPORTS.iter().enumerate() {
+        let _ = writeln!(o, "chorus_push_timeouts_total{{transport=\"{t}\"}} {}", m.push_timeouts[i].load(Relaxed));
+    }
 
     header(&mut o, "chorus_ops_total", "Ops offered to ingest, by result.", "counter");
     let _ = writeln!(o, "chorus_ops_total{{result=\"accepted\"}} {}", m.ops_accepted.load(Relaxed));
     let _ = writeln!(o, "chorus_ops_total{{result=\"duplicate\"}} {}", m.ops_duplicate.load(Relaxed));
     let _ = writeln!(o, "chorus_ops_total{{result=\"rejected\"}} {}", m.ops_rejected.load(Relaxed));
+    let _ =
+        writeln!(o, "chorus_ops_total{{result=\"held\"}} {}", m.ops_held.iter().map(|a| a.load(Relaxed)).sum::<u64>());
+    header(
+        &mut o,
+        "chorus_ops_held_total",
+        "Ops held for a later retry rather than stored or refused, by why (also chorus_ops_total{result=\"held\"}).",
+        "counter",
+    );
+    for (i, reason) in HELD_REASONS.iter().enumerate() {
+        let _ = writeln!(o, "chorus_ops_held_total{{reason=\"{reason}\"}} {}", m.ops_held[i].load(Relaxed));
+    }
     header(
         &mut o,
         "chorus_ingest_batch_seconds",
@@ -466,7 +511,7 @@ pub fn render(live: &Live) -> String {
     header(
         &mut o,
         "chorus_blob_download_seconds",
-        "A blob download, from the request to the body being built.",
+        "A blob download, from the request to the last chunk sent (or the client leaving).",
         "histogram",
     );
     m.blob_seconds.write(&mut o, "chorus_blob_download_seconds", "");
@@ -485,10 +530,84 @@ pub fn render(live: &Live) -> String {
         );
     }
     gauge(&mut o, "chorus_ops", "Applied ops in the log.", live.op_count);
-    if let Some(free) = live.disk_free {
-        gauge(&mut o, "chorus_disk_free_bytes", "Free space where the data directory lives.", free);
-    }
+    // D-167. A series is absent where the platform can't say, so a scrape shows "unknown" rather
+    // than a false 0. `chorus_disk_alarm` is 1 below the threshold, 0 at or above it.
+    gauge(
+        &mut o,
+        "chorus_disk_alarm_configured_bytes",
+        "Free space below which the disk alarm is on (0: off).",
+        live.disk.threshold_bytes,
+    );
+    disk_lines(&mut o, &live.disk);
     o
+}
+
+/// The two volumes' series (D-167). One `# HELP`/`# TYPE` per metric, before the loop: a second copy
+/// is invalid exposition and a scrape drops the whole family (D1 review, finding 6).
+fn disk_lines(o: &mut String, disk: &crate::disk::Report) {
+    let volumes = disk.volumes();
+    if volumes.iter().any(|(_, v)| v.free_bytes.is_some()) {
+        let _ = writeln!(
+            o,
+            "# HELP chorus_disk_free_bytes Free space where a volume's directory lives.\n\
+             # TYPE chorus_disk_free_bytes gauge"
+        );
+    }
+    if volumes.iter().any(|(_, v)| v.alarm.is_some()) {
+        let _ = writeln!(
+            o,
+            "# HELP chorus_disk_alarm 1 when a volume is below the disk alarm threshold.\n\
+             # TYPE chorus_disk_alarm gauge"
+        );
+    }
+    for (name, volume) in volumes {
+        if let Some(free) = volume.free_bytes {
+            let _ = writeln!(o, "chorus_disk_free_bytes{{volume=\"{name}\"}} {free}");
+        }
+        if let Some(on) = volume.alarm {
+            let _ = writeln!(o, "chorus_disk_alarm{{volume=\"{name}\"}} {}", u8::from(on));
+        }
+    }
+}
+
+#[cfg(test)]
+mod disk_tests {
+    use super::*;
+
+    /// D1's second review (finding 6): the HELP/TYPE lines were written inside the per-volume loop,
+    /// so a scrape saw each of them twice - invalid exposition. One pair, whatever the volume count.
+    #[test]
+    fn the_disk_help_lines_are_written_once() {
+        let disk = crate::disk::Report {
+            threshold_bytes: 5,
+            data: crate::disk::Volume { free_bytes: Some(100), alarm: Some(false) },
+            backups: crate::disk::Volume { free_bytes: Some(20), alarm: Some(true) },
+        };
+        let mut out = String::new();
+        disk_lines(&mut out, &disk);
+        for line in [
+            "# HELP chorus_disk_free_bytes",
+            "# TYPE chorus_disk_free_bytes",
+            "# HELP chorus_disk_alarm ",
+            "# TYPE chorus_disk_alarm ",
+        ] {
+            assert_eq!(out.matches(line).count(), 1, "{line} appears once: {out}");
+        }
+        assert!(out.contains("chorus_disk_free_bytes{volume=\"data\"} 100"), "{out}");
+        assert!(out.contains("chorus_disk_free_bytes{volume=\"backups\"} 20"), "{out}");
+        assert!(out.contains("chorus_disk_alarm{volume=\"data\"} 0"), "{out}");
+        assert!(out.contains("chorus_disk_alarm{volume=\"backups\"} 1"), "{out}");
+
+        // an unknown value is a missing series, and then no HELP/TYPE either
+        let unknown = crate::disk::Report {
+            threshold_bytes: 0,
+            data: crate::disk::Volume { free_bytes: None, alarm: None },
+            backups: crate::disk::Volume { free_bytes: None, alarm: None },
+        };
+        let mut out = String::new();
+        disk_lines(&mut out, &unknown);
+        assert!(out.is_empty(), "{out}");
+    }
 }
 
 /// Parse an exposition into `name{labels} → value` (tests and the load harness).

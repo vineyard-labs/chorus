@@ -66,6 +66,7 @@ listen = "127.0.0.1:5250"
 # metrics = true                          # GET /api/v1/metrics for an admin session (§7); off by default
 # worker_threads = 1                      # optional; default: one async worker per available CPU
 # db_readers = 2                          # read-only WAL pool, 1..16; 2 MiB page cache per reader
+# disk_alarm_gb = 5                       # disk alarm floor for the data and backups volumes (OPS §7); 0 = off
 # sync_queue_bytes = 131072               # bound on one device's queued outgoing data (§7, SYNC.md §6.6); 0 = off
 # sync_queue_ops = 512                    # … and on its queued ops; past either it is closed with slow_consumer
 # sync_cooldown_ms = 5000                 # a device closed as slow_consumer waits this long (doubling, max 60 s)
@@ -78,6 +79,8 @@ ntfy_url = "https://ntfy.vayne.garden"      # UnifiedPush distributor
 # ntfy_token = "…"                           # if ntfy has auth enabled
 # fcm_service_account = "/etc/chorus/fcm-service-account.json"   # Firebase service account (D-096);
 #   root:chorus 0640. With it, /server lists "fcm" and phones without a push app register FCM tokens.
+# concurrency = 4                            # pushes sent at once, one per device (SCALING §2); 1..=64
+# timeout_seconds = 10                       # a push with no answer by then is a failed push; 1..=300
 
 [backup]
 dir = "C:/Users/pcuser/selfhost/chorus/backups"
@@ -89,6 +92,8 @@ keep_monthly = 12
 [limits]
 max_blob_mb = 100
 snapshot_threshold = 20000
+# blob_quota_mb = 1024                     # stored files per account (D-167); 0 = no limit,
+#                                          # override one account with `chorus-server account quota`
 
 [security]
 tailscale_whois = false                      # D-034 optional second factor
@@ -108,7 +113,14 @@ Every option also has a default in code; the file may be empty.
 ```
 chorus-server serve                     # what the service runs
 chorus-server invite --kind system|person [--expires 7d]   # prints URL + QR in terminal
-chorus-server backup [--to path]        # online backup (SQLite backup API) + blob manifest
+chorus-server invite --kind device --account <account>     # new device link; refused while the account is
+                                                           # suspended (its devices still sign in and read)
+chorus-server account suspend <account> [--reason "why"]   # D-167: read and export only, nothing deleted
+chorus-server account resume <account>                     # write again (both are idempotent)
+chorus-server account quota <account> <MiB>|none           # stored-file quota; `none` = config default,
+                                                           # 0 = no limit for this account
+chorus-server account show <account>                       # suspension, quota, bytes and files used, the log
+chorus-server backup [--to path]        # online backup (VACUUM INTO: no free pages, D-457) + blob manifest
 chorus-server restore --from <snapshot> --into <new dir>   # verifies, bumps epoch (SYNC.md §7.3)
 chorus-server rebuild [--in-place]      # rebuild all projections from the op log, server stopped: built in a
                                         # fresh file (no journal), checked, swapped in (R19); --in-place: the old way
@@ -120,11 +132,37 @@ chorus-server import-account --from <bundle.zip> [--handle NEW] [--check]   # on
                                         # times and files kept; any clash or damage refuses it all;
                                         # prints a one-time device invite. --check: report only
 chorus-server check                     # integrity_check, digests, orphan blobs, config
-chorus-server purge --message <id> | --op <id> | --account <id> [--yes]   # the only true erase (D-053): asks to
-                                        # confirm, rebuilds projections, deletes files nothing uses,
-                                        # logs to data/purge.log; devices and old backups keep copies
+chorus-server purge --message <id> | --op <id> | --account <id> [--yes] [--online]
+                                        # the only true erase (D-053): asks to confirm; erases every
+                                        # store data_locations.rs declares and rebuilds projections in
+                                        # one transaction (D-457), then finishes the files, the audit
+                                        # line and the scrub - recorded in the same commit, so a run
+                                        # that dies there is finished by the next purge or start
+                                        # (D-462). Drops the authors' export bundles (D-458). Logs to
+                                        # data/purge.log.
+                                        # Refuses while the server is running unless --online: writes
+                                        # stop for the whole purge, about a minute per GB of database
+                                        # (device pushes retry, web actions fail), so prefer a quiet
+                                        # time or stop the service. Needs free RAM and disk about the
+                                        # size of the database (a VACUUM copies it, on disk, into the
+                                        # data directory). Refuses a database that needs migrating:
+                                        # start the server once first.
                                         # --account removes a non-admin account (e.g. a test
-                                        # account) with everything it wrote; admins are refused
+                                        # account) with everything it wrote; admins are refused.
+                                        # Every purge's file phase takes data/.upload-purge.lock,
+                                        # which the server creates (0664, owned by the service), and
+                                        # the CLI refuses while a server holds data/.server.lock
+                                        # unless --online. Run every
+                                        # CLI subcommand on a service host as `sudo -u chorus
+                                        # chorus-server ...` so files it creates stay the service's.
+                                        # What stays: devices that synced keep their copy; backup and
+                                        # pre-migration snapshots taken before the purge keep a copy
+                                        # until rotation removes them (the command lists how many);
+                                        # quotes and forwards of a purged message are other people's
+                                        # own messages (D-460); the webhook retry queue and socket
+                                        # buffers hold a copy for up to about 14 h; and a follower's
+                                        # front history about a purged member/state/front op goes
+                                        # (D-461).
 chorus-server seed --to <new dir>       # test data for the SPEC §9 budgets
 chorus-server reconcile-status          # after a restore: is the restore window open, which devices are back
 chorus-server reconcile-close           # close it once they all are (it closes by itself 7 days after)
@@ -135,12 +173,22 @@ chorus-server migrate                   # run pending schema migrations (also au
 ## 5. Backups (D-043)
 
 - Nightly at `backup.time`: a snapshot directory `backups/chorus-<stamp>-<rand>/` with
-  `chorus.db` (SQLite online backup) and `manifest.json` (database sha256, blob list); blobs are
-  immutable and copied once into `backups/blobs/` (D-064). `chorus-server restore --from <snapshot>
-  --into <new dir>` verifies checksums, integrity and a projection rebuild, then bumps the epoch.
-- Rotation per `keep_*`.
-- Before every migration: automatic backup, refuse to migrate if it fails.
-- `GET /admin/health` and Settings → Data show "Last backup: 04:00 today · 212 MB".
+  `chorus.db` (`VACUUM INTO`: rows and none of the source's free pages or WAL, D-457) and
+  `manifest.json` (database sha256, blob list); blobs are immutable and copied once into
+  `backups/blobs/` (D-064). A purge that commits while a snapshot is being taken bumps
+  `purge_generation`; the copy carries the value it was taken at, so the backup notices it is
+  stale and takes the snapshot once more instead of publishing one that keeps what the purge
+  erased. `chorus-server restore --from <snapshot> --into <new dir>` verifies checksums, integrity
+  and a projection rebuild, then bumps the epoch.
+- Rotation per `keep_*`. **Pre-migration snapshots** (`pre-migrate-<ms>.db`, taken before every
+  migration) are kept two-deep once a nightly snapshot on the current schema exists: they are a
+  rollback aid, not an archive. A purge never writes them, so a snapshot taken before it keeps a
+  copy of its target until rotation removes it; the purge command says how many predate it.
+- Before every migration: automatic backup, refuse to migrate if it fails. A database migrated by
+  another build (its `last_migration` name is not one of this binary's) is refused rather than
+  silently skipped.
+- `GET /admin/health` and Settings → Data show "Last backup: 04:00 today · 212 MB", and the purge
+  state (`purge.scrub_pending`, what work remains, the last failure).
 - Phone replica: the owner's Android holds the full account scope; after a restore, it
   reconciles anything newer than the backup (SYNC.md §7.3). While the restore window is open, an
   admin's *Your data* page shows "Restore in progress — N of M devices back" with a Close button
@@ -170,7 +218,8 @@ chorus-server migrate                   # run pending schema migrations (also au
 
 - Structured logs (JSON lines) in `logs/`, rolled daily, 14 days.
 - `GET /admin/health`: DB/WAL size, op count (maintained on every insert, not counted per request),
-  connected devices, pending notifications, ntfy reachability, last backup, last error.
+  connected devices, pending notifications, suspended accounts, ntfy reachability, last backup,
+  last error, and the disk alarm (§7 below).
 - Optional Prometheus `GET /api/v1/metrics` (Advanced; `[server] metrics = true`, off by default and
   then a 404). Same guard as `/admin/health`: an admin device's session token as the bearer, so
   Caddy can stay public and no ordinary account or anonymous caller reads it. Aggregates only (API.md §8
@@ -196,6 +245,12 @@ chorus-server migrate                   # run pending schema migrations (also au
   describe attempted work, not durable-log cardinality. The existing filtered/plain digest timers
   now measure reference computations only. Look for hits and near-zero refolds during a warm
   full-replica storm; cold fills and changed window cutoffs still refold.
+- Held ops: `chorus_ops_held_total{reason="suspended"|"slow_mode"|"blob_pending"|"unknown_parent"|
+  "rate_limited"|"other"}` counts the ops the server answered `later` (a retry the device will make)
+  rather than storing or refusing, and `chorus_ops_total{result="held"}` is their sum. They used to
+  be counted as `result="rejected"`, which made a suspended or slow-mode device look like it was
+  being refused; look for a held count that stays high with the same reason (a device retrying
+  forever). A refused op is still `result="rejected"`.
 
 - A catch-up opens one read snapshot per segment (at most 64 pages and 2 MiB) and drops it before
   the lane is given back, so no snapshot outlives a segment; `chorus_snapshot_oldest_seconds` is its
@@ -208,6 +263,45 @@ chorus-server migrate                   # run pending schema migrations (also au
   `chorus_catchup_spool_permits_in_use` is how many of those server-wide permits are held now (by a
   spooled segment, or by a catch-up about to stage one).
 
+- **Uploads in progress** (D-167, finding 5). An unfinished upload holds the bytes it declared
+  against its account's quota, so it is visible in `reserved` rather than `usage`. One account may
+  have at most 16 open at once (`MAX_OPEN_UPLOADS` in `blobs.rs`; a 17th answers `429
+  too_many_uploads`, which clients retry once one finishes or is dropped, so a runaway client cannot
+  fill the shard directories). Expiry counts from the last chunk received - a continuation renews
+  the clock - and the sweep drops uploads untouched for a week (`UPLOAD_TTL_MS`), removing the row
+  and its `.part`. If a `.part` cannot be removed (another process holds it), the row stays, with
+  its reservation, so the next sweep retries; the failure is logged once per file, not every sweep.
+  A quota cut does not delete what is already uploaded or parked: an upload whose bytes are whole
+  waits in `verified`/`renamed` (and is not counted against `reserved` or the 16 slots) until the
+  quota allows its grant, or until it expires a week after the last chunk. Lowering `blob_quota_mb`
+  therefore stops new uploads and defers finished ones, and raising it lets them finish on the next
+  sweep or start.
+  The indexes those queries seek with are in `0029_operator_powers.sql`
+  (`blob(uploaded_by, is_complete)`, `blob(is_complete, stored_at)`) and `0031_blob_upload_sweep_index.sql`
+  (`blob_upload(stored_at, hash, account_id)`, the expiry sweep's keyset order). A chunk takes the writer twice
+  - to check who may write and claim the range, and to settle the finished file - and **never**
+  across the bytes, the `fsync` or the hash, so a 100 MB upload cannot hold up pushes, sends or
+  sign-ins; one request per account's upload of a blob hash is allowed between those two moments,
+  and a second gets the retryable `409 upload_offset_conflict`. In-progress uploads are per account
+  (`blob_upload`; the part is `<hash>.<account>.part`), so two accounts may send the same bytes at
+  once; the first finished upload becomes the shared file and a later one becomes a proof of it.
+
+- **Disk alarm** (D-167). `[server] disk_alarm_gb` (default 5; gibibytes; 0 turns it off) is the  free-space floor for two volumes: the one holding `data_dir` (database, blobs, export work) and
+  the one holding the backups directory. `/metrics` carries `chorus_disk_free_bytes{volume="data"|
+  "backups"}`, `chorus_disk_alarm{volume=…}` (1 below the floor, 0 at or above) and
+  `chorus_disk_alarm_configured_bytes`; `/admin/health` carries the same under
+  `disk.{threshold_bytes, volumes.{data,backups}.{free_bytes,alarm}}`, and `chorus-server check`
+  prints it and exits non-zero while an alarm is on, so a nightly `check` notices a filling disk.
+  `last_backup` is on the same page: watch its age too. Nothing here can fail a request or hold an
+  async worker — the syscall runs on the blocking pool the handlers already use, and an unknown
+  answer is a missing series, never a false alarm.
+  **To add the Windows side:** there is no safe call in the crates this workspace pins
+  (`GetDiskFreeSpaceExW` is in `windows-sys`, which is `unsafe`, and the workspace forbids
+  `unsafe_code`), so on Windows both volumes read `null`/absent — the PC install is the stopped
+  fallback and the live server is Linux. The safe crate to add is `sysinfo` (`default-features =
+  false, features = ["disk"]`), pinned to the then-current minor, used only in
+  `crates/chorus-server/src/disk.rs`; it would also give `chorus_process_resident_bytes` on Windows,
+  which is Linux-only today for the same reason.
 - Socket queues are bounded per device (`[server] sync_queue_bytes`, default 128 KiB, and
   `sync_queue_ops`, default 512; SYNC.md §6.6). `chorus_socket_queue_bytes` and
   `chorus_socket_queue_ops` are the totals across open sockets now;
@@ -246,7 +340,14 @@ chorus-server migrate                   # run pending schema migrations (also au
   `CARGO_PROFILE_DEV_DEBUG=line-tables-only`, `CARGO_PROFILE_TEST_DEBUG=line-tables-only` and
   `CARGO_INCREMENTAL=0` to limit disk use.
 
-### Load mode (G1; D-164)
+- A fresh checkout needs the generated core inputs before `scripts/verify.py`'s web and Android
+  stages: `npm ci` in `web/` and `pwsh scripts/build-web-core.ps1` (the wasm package the web bundle
+  imports from `web/src/lib/core/pkg`), and `pwsh scripts/build-android-core.ps1` (cargo-ndk native
+  libs plus the UniFFI Kotlin bindings the Android app compiles against; needs `cargo-ndk`, the two
+  Android Rust targets and an NDK - the script finds `ANDROID_NDK_HOME`, `NDK_HOME`, or the SDK's
+  `ndk`). Both write into gitignored directories, so a clean checkout has neither; without them the
+  stages fail on a missing package rather than on a real regression. `--changed` skips both stages
+  unless the change can affect them (D-118).
 
 G2's full mode repeats b/d across eight empty-replica connections of the newly enrolled heavy
 device (`CHORUS_LOAD_REST_TRIALS`, small mode defaults to one). REST uses eight concurrent samplers
@@ -421,6 +522,18 @@ updates). What differs from the PC:
 - **Layout**: `/opt/chorus/{app,data,backups}` (data and backups owned by the `chorus` user),
   `/etc/chorus/chorus.toml`, unit `chorus.service` (sandboxed: only data and backups writable),
   Caddy site `/etc/caddy/sites/chorus.caddy`, imported from the main Caddyfile.
+- **File descriptors** (D-167): the unit sets `LimitNOFILE=8192`. 1 500 connected devices are
+  1 500 sync sockets (Caddy proxies each one, so the server sees one connection per device);
+  double that for a reconnecting device holding its new socket while the old one closes (3 000);
+  the writer plus the reader pool at its maximum of 16, each SQLite connection with its database,
+  `-wal` and `-shm` (51); one open file per blob download or upload in flight, budgeted at 512;
+  and about 100 for export jobs, backups, temp files, listeners and the journal. That is roughly
+  3 700, so 8 192 leaves 2x headroom and is still low enough that a descriptor leak reaches the
+  limit (and `Too many open files` in the journal) rather than consuming kernel memory quietly.
+  Raise it if the instance outgrows about 3 000 devices. **Caddy has its own descriptor limit**
+  for the same sockets — check `systemctl show caddy -p LimitNOFILE`; the packaged unit wants
+  `1048576`, and Caddy's default from systemd is whatever `DefaultLimitNOFILE` says, which on
+  older systems is 1024. `deploy/linux/test/check.sh` asserts the server's limit after an install.
 - **Updates**: rerun `install.sh` from a newer bundle; it swaps `app/` and restarts. No binary
   watcher (`CHORUS_RESTART_ON_CHANGE` is a Windows deploy trick). The server stops cleanly on SIGTERM.
 - **Moving data**: `install.sh --import [--replace-data]` goes through `chorus-server restore`

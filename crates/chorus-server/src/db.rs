@@ -9,6 +9,11 @@ mod pool;
 pub use pool::{Db, Guard};
 
 /// Forward-only migrations, applied in order. Never edit one that has shipped; add a new one.
+///
+/// The list is COUNT-tracked: `schema_version` is how many entries this database has run, so an
+/// entry may only ever be APPENDED (round 6, Opus 6). D1's provisional five are named from `0034`
+/// on, after the integration branch's `0031_notifier_scale` and `0033_scale_indexes`: at merge they
+/// are appended after those two and renumbered from its highest number, never interleaved by number.
 pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0001_init", include_str!("../migrations/0001_init.sql")),
     ("0002_push_keys", include_str!("../migrations/0002_push_keys.sql")),
@@ -40,6 +45,11 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0028_lww_winner_keys", include_str!("../migrations/0028_lww_winner_keys.sql")),
     ("0031_notifier_scale", include_str!("../migrations/0031_notifier_scale.sql")),
     ("0033_scale_indexes", include_str!("../migrations/0033_scale_indexes.sql")),
+    ("0034_operator_powers", include_str!("../migrations/0034_operator_powers.sql")),
+    ("0035_upload_per_account", include_str!("../migrations/0035_upload_per_account.sql")),
+    ("0036_blob_upload_sweep_index", include_str!("../migrations/0036_blob_upload_sweep_index.sql")),
+    ("0037_blob_promotion", include_str!("../migrations/0037_blob_promotion.sql")),
+    ("0038_blob_cleanup", include_str!("../migrations/0038_blob_cleanup.sql")),
 ];
 
 pub fn open(path: &Path) -> anyhow::Result<Connection> {
@@ -92,6 +102,30 @@ pub fn pending_migrations(conn: &Connection) -> anyhow::Result<usize> {
 /// database already holds data (OPS.md §5).
 pub fn migrate(conn: &mut Connection) -> anyhow::Result<usize> {
     let from = schema_version(conn)?;
+    // The version is a count, so a database written by a NEWER build would silently skip whatever
+    // this binary does not know (and keeps its data in a state this code cannot read). Refuse it
+    // instead of running the wrong entries against it (round 6, Opus 6).
+    anyhow::ensure!(
+        from <= MIGRATIONS.len(),
+        "this database was written by a newer build (schema version {from}, this binary knows {}): refusing to touch it",
+        MIGRATIONS.len()
+    );
+    // The version is a count, so a database built by ANOTHER line (D1's provisional migrations, a
+    // lane's renumbered ones) has the right number and the wrong entries: this binary would silently
+    // skip exactly the migrations the other line has not got (D1 round 7 finding 7). The last name
+    // it applied says which line it came from; a different one (this build may know it at another
+    // index) is refused loudly.
+    if from > 0
+        && let Some(recorded) = meta(conn, "last_migration")?
+        && !recorded.is_empty()
+        && MIGRATIONS[from - 1].0 != recorded
+    {
+        anyhow::bail!(
+            "this database was migrated by a different build (its last migration is {recorded}, not the \
+             one this binary would have applied at that version): refusing to touch it - start it on the \
+             build that wrote it, or restore a backup taken by this one"
+        );
+    }
     for (i, (name, sql)) in MIGRATIONS.iter().enumerate().skip(from) {
         let tx = conn.transaction()?;
         tx.execute_batch(sql).with_context(|| format!("migration {name}"))?;
@@ -106,10 +140,34 @@ pub fn migrate(conn: &mut Connection) -> anyhow::Result<usize> {
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![(i + 1).to_string()],
         )?;
+        tx.execute(
+            "INSERT INTO server_meta(key, value) VALUES ('last_migration', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![name],
+        )?;
         tx.commit()?;
         tracing::info!(migration = name, "applied");
     }
     Ok(MIGRATIONS.len() - from)
+}
+
+/// Apply migrations up to and including `name`, recording the schema version as `migrate` does
+/// (tests that must start from a pre-upgrade schema).
+#[cfg(test)]
+pub(crate) fn migrate_to(conn: &mut Connection, name: &str) -> anyhow::Result<()> {
+    let upto =
+        MIGRATIONS.iter().position(|(n, _)| *n == name).ok_or_else(|| anyhow::anyhow!("no migration named {name}"))?;
+    for (i, (_, sql)) in MIGRATIONS.iter().enumerate().take(upto + 1) {
+        let tx = conn.transaction()?;
+        tx.execute_batch(sql)?;
+        tx.execute(
+            "INSERT INTO server_meta(key, value) VALUES ('schema_version', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![(i + 1).to_string()],
+        )?;
+        tx.commit()?;
+    }
+    Ok(())
 }
 
 pub fn meta(conn: &Connection, key: &str) -> anyhow::Result<Option<String>> {
@@ -124,17 +182,16 @@ pub fn set_meta(conn: &Connection, key: &str, value: &str) -> anyhow::Result<()>
     Ok(())
 }
 
-/// Consistent online copy (used for backups and pre-migration safety).
+/// Consistent online copy (backups, pre-migration safety, the restore verifier): the one way a
+/// copy of the database is made. `VACUUM INTO` writes the rows of one read snapshot into a fresh,
+/// compact file, so no free page, freed cell or WAL frame of the source reaches it (D-457): a
+/// row deleted or purged before the copy is not in it, whatever its pages still hold.
 pub fn backup_to(conn: &Connection, dest: &Path) -> anyhow::Result<()> {
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir)?;
     }
     anyhow::ensure!(!dest.exists(), "backup destination already exists: {}", dest.display());
-    let mut target = Connection::open(dest)?;
-    let backup = rusqlite::backup::Backup::new(conn, &mut target)?;
-    let result = backup.run_to_completion(100, std::time::Duration::from_millis(25), None);
-    drop(backup);
-    drop(target);
+    let result = conn.execute("VACUUM main INTO ?1", [dest.to_string_lossy().as_ref()]);
     if let Err(error) = result {
         let _ = std::fs::remove_file(dest);
         return Err(error.into());
@@ -160,6 +217,104 @@ mod tests {
     }
 
     #[test]
+    fn a_database_from_a_newer_build_is_refused() {
+        let mut c = open_memory().unwrap();
+        migrate(&mut c).unwrap();
+        set_meta(&c, "schema_version", &(MIGRATIONS.len() + 1).to_string()).unwrap();
+        let error = migrate(&mut c).unwrap_err().to_string();
+        assert!(error.contains("newer build"), "{error}");
+        assert_eq!(schema_version(&c).unwrap(), MIGRATIONS.len() + 1, "and nothing was run against it");
+    }
+
+    /// Round 6 (Opus 6): a database built by round 5's binary has run the same 33 entries (its D1
+    /// migrations were 0029/0030/0031/0032/0034). Renumbering them to follow the integration branch
+    /// must leave such a database untouched - every object present, every upload still recoverable -
+    /// and must apply nothing to it, because the runner counts entries rather than reading names.
+    #[test]
+    fn a_round_five_database_migrates_and_keeps_its_uploads() {
+        let mut c = open_memory().unwrap();
+        migrate(&mut c).unwrap();
+        assert_eq!(schema_version(&c).unwrap(), MIGRATIONS.len());
+        c.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('a','person','a',0)", []).unwrap();
+        c.execute(
+            "INSERT INTO blob_upload(hash,account_id,size,mime,received,stored_at,state)
+             VALUES ('x', 'a', 10, 'image/png', 10, 5, 'verified')",
+            [],
+        )
+        .unwrap();
+        c.execute("INSERT INTO blob_promotion(hash,account_id,size,mime,at) VALUES ('x','a',10,'image/png',5)", [])
+            .unwrap();
+
+        assert_eq!(migrate(&mut c).unwrap(), 0, "a round-5 database has nothing pending");
+        let state: String = c
+            .query_row("SELECT state FROM blob_upload WHERE hash = 'x' AND account_id = 'a'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(state, "verified", "its durable upload state is still there");
+        let objects: Vec<String> = c
+            .prepare("SELECT name FROM sqlite_master WHERE type IN ('table','index') AND name IN ('blob_upload','blob_promotion','blob_cleanup','blob_upload_sweep')")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(objects.len(), 4, "every D1 object is present: {objects:?}");
+    }
+
+    /// The runner counts entries, so a number may only be appended: an interleaved or duplicated
+    /// provisional number would make an older database skip a migration it never ran.
+    #[test]
+    fn migration_numbers_strictly_increase() {
+        let mut last = None;
+        for (name, _) in MIGRATIONS {
+            let number: u32 = name[..4].parse().unwrap_or_else(|_| panic!("migration {name} has no number"));
+            if let Some(previous) = last {
+                assert!(number > previous, "migration {name} does not follow {previous:04}");
+            }
+            last = Some(number);
+        }
+    }
+
+    /// D1 round 7 (finding 7): the version is a count, so a database built by another migration
+    /// line has the same number and different entries. A last-migration name this binary does not
+    /// know is refused; a database whose recorded name is one of ours (a backup one migration
+    /// behind, or a rewound test database) still migrates.
+    #[test]
+    fn a_database_from_another_migration_line_is_refused() {
+        let mut c = open_memory().unwrap();
+        migrate(&mut c).unwrap();
+        let len = MIGRATIONS.len();
+        // D1's own name for the migration its line ended with
+        set_meta(&c, "last_migration", "0034_blob_upload_sweep_index").unwrap();
+        set_meta(&c, "schema_version", &(len - 1).to_string()).unwrap();
+        let error = migrate(&mut c).unwrap_err().to_string();
+        assert!(error.contains("different build"), "{error}");
+        assert_eq!(schema_version(&c).unwrap(), len - 1, "and nothing was run against it");
+
+        // a database of ours, one migration behind, migrates as before
+        set_meta(&c, "last_migration", MIGRATIONS[len - 2].0).unwrap();
+        assert_eq!(migrate(&mut c).unwrap(), 1);
+        assert_eq!(schema_version(&c).unwrap(), len);
+        assert_eq!(meta(&c, "last_migration").unwrap().as_deref(), Some(MIGRATIONS[len - 1].0));
+    }
+
+    /// D1 round 8 (finding 8): the recorded name must be the entry at `schema_version - 1`, not
+    /// merely one this binary knows. A round-6 database reported 33 entries with the 0038 name, and
+    /// the old `any(...)` check accepted it while silently skipping two migrations.
+    #[test]
+    fn a_database_whose_recorded_name_is_not_its_version_is_refused() {
+        let mut c = open_memory().unwrap();
+        migrate(&mut c).unwrap();
+        let len = MIGRATIONS.len();
+        assert!(len >= 2, "the test needs at least two migrations");
+        // a name this binary knows, one entry later than the version it reports
+        set_meta(&c, "last_migration", MIGRATIONS[len - 1].0).unwrap();
+        set_meta(&c, "schema_version", &(len - 2).to_string()).unwrap();
+        let error = migrate(&mut c).unwrap_err().to_string();
+        assert!(error.contains("different build"), "{error}");
+        assert_eq!(schema_version(&c).unwrap(), len - 2, "nothing was run against it");
+    }
+
+    #[test]
     fn backup_copies_data() {
         let dir = std::env::temp_dir().join(format!("chorus-db-test-{}", std::process::id()));
         let mut c = open(&dir.join("a.db")).unwrap();
@@ -169,6 +324,24 @@ mod tests {
         let b = open(&dir.join("b.db")).unwrap();
         assert_eq!(meta(&b, "instance_id").unwrap().as_deref(), Some("x"));
         drop((c, b));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A deleted row's bytes stay in the source's free space; the copy is made of rows, so it
+    /// has none of them (D-457).
+    #[test]
+    fn a_copy_carries_no_free_pages() {
+        let dir = std::env::temp_dir().join(format!("chorus-db-free-{:016x}", rand::random::<u64>()));
+        let mut c = open(&dir.join("a.db")).unwrap();
+        migrate(&mut c).unwrap();
+        set_meta(&c, "junk", &"zqxfree ".repeat(600)).unwrap();
+        c.execute("DELETE FROM server_meta WHERE key = 'junk'", []).unwrap();
+        c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
+        let has = |p: &Path| std::fs::read(p).unwrap().windows(7).any(|w| w == b"zqxfree");
+        assert!(has(&dir.join("a.db")), "the source keeps the deleted bytes");
+        backup_to(&c, &dir.join("b.db")).unwrap();
+        assert!(!has(&dir.join("b.db")), "the copy has them too");
+        drop(c);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

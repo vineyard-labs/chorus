@@ -113,6 +113,10 @@ const RULES: &[Rule] = &[
                 file: "crates/chorus-server/src/space_fronts.rs",
                 reason: "`space_fronts` shared-space member filter until Slice 4 `access/`",
             },
+            AllowEntry {
+                file: "crates/chorus-server/src/data_locations.rs",
+                reason: "purge r6: `purge_author_space` seeds the author's own + present-member spaces (D-443 r4 f5)",
+            },
         ],
     },
     Rule {
@@ -275,8 +279,8 @@ const RULES: &[Rule] = &[
                 reason: "`project::space_access` membership grant/revoke until Slice 1b `access/scope.rs`",
             },
             AllowEntry {
-                file: "crates/chorus-server/src/purge.rs",
-                reason: "`purge::drop_account_rows` hard purge cleanup",
+                file: "crates/chorus-server/src/data_locations.rs",
+                reason: "purge r6 `Table` purge table `scope_access` erase rule (D-443 r4 f5), not a grant path",
             },
         ],
     },
@@ -316,7 +320,10 @@ const RULES: &[Rule] = &[
                 file: "crates/chorus-server/src/project.rs",
                 reason: "`space_access` grant/delete until Slice 1b `access/scope.rs`",
             },
-            AllowEntry { file: "crates/chorus-server/src/purge.rs", reason: "`drop_account_rows` hard purge delete" },
+            AllowEntry {
+                file: "crates/chorus-server/src/data_locations.rs",
+                reason: "purge r6 `Table` purge table `scope_access` erase rule (D-443 r4 f5), not a read path",
+            },
             AllowEntry {
                 file: "crates/chorus-server/src/receipts.rs",
                 reason: "read receipt candidate reader lookup until Slice 1b `access/`",

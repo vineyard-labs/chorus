@@ -3,12 +3,46 @@
 import { apiBase } from './device';
 import { apiFetch, RateLimitedError } from '../http';
 import { keepBlob } from './blobs';
-import { pendingBlobs, queueBlob, uploadedBlob, type BlobUpload, type DeviceRecord } from './persist';
+import {
+  blockBlob,
+  pendingBlobs,
+  queueBlob,
+  retryBlob,
+  uploadedBlob,
+  type BlobUpload,
+  type DeviceRecord,
+} from './persist';
 
 const CHUNK = 4 * 1024 * 1024;
 let running = false;
 let retry: ReturnType<typeof setTimeout> | null = null;
 let latestDevice: DeviceRecord | null = null;
+
+/** A refusal the uploader must not retry by itself: the server answered `retry: false` (a quota, a
+ * suspension, a file too large). {@link flushUploads} sets the upload aside, keeps its bytes and
+ * goes on with the others; Sync issues shows it with Retry. */
+export class UploadRefused extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'UploadRefused';
+  }
+}
+
+/** Why the server refused, when retrying cannot help: its `error.retry` is false. A 409 is another
+ * tab advancing the same upload (the offset is re-read next time), a 408 or a 429 is worth waiting
+ * for — those and 5xx come back as `null` and are retried as before. */
+async function refused(response: Response): Promise<UploadRefused | null> {
+  if (response.status === 409 || response.status === 408 || response.status === 429) return null;
+  const body = (await response.json().catch(() => null)) as
+    | { error?: { code?: string; message?: string; retry?: boolean } }
+    | null;
+  const error = body?.error;
+  if (!error || error.retry !== false) return null;
+  return new UploadRefused(error.code ?? `http_${response.status}`, error.message ?? `Blob PUT: ${response.status}`);
+}
 
 export async function hashBlob(blob: Blob): Promise<string> {
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()));
@@ -41,12 +75,29 @@ async function send(upload: BlobUpload, dev: DeviceRecord): Promise<void> {
   const url = `${apiBase()}/blobs/${upload.hash}`;
   const auth = { authorization: `Bearer ${dev.session}` };
   const head = await apiFetch(url, { method: 'HEAD', headers: auth });
-  // 403: the server has it from another account (e.g. re-sent after a restore, SYNC.md §7.3);
-  // an error here would stall this upload and every one queued after it
-  if (head.status === 200 || head.status === 403) return;
-  if (head.status !== 404 && head.status !== 206) throw new Error(`Blob HEAD: ${head.status}`);
-  let offset = head.status === 206 ? Number(head.headers.get('upload-offset')) : 0;
+  // 200: stored and readable - the caller uploaded it or holds it, including a re-send after a
+  // restore (SYNC.md §7.3). A 403 is not an answer this endpoint gives any more; treating it as
+  // done dropped a file the server had refused.
+  if (head.status === 200) return;
+  // A HEAD carries no body, so a refusal's reason cannot be read from it: a 507 is the quota (the
+  // server has already dropped the refused upload), so set the file aside instead of stalling the
+  // queue for ten seconds and sending a chunk that can only be refused again.
+  if (head.status === 507) throw new UploadRefused('quota', 'over quota');
+  if (head.status !== 404 && head.status !== 206) {
+    const why = await refused(head);
+    if (why) throw why;
+    throw new Error(`Blob HEAD: ${head.status}`);
+  }
+  const resume = head.status === 206 ? head.headers.get('upload-offset') : '0';
+  if (resume === null) throw new Error('Blob HEAD: no upload offset');
+  let offset = Number(resume);
   if (!Number.isSafeInteger(offset) || offset < 0 || offset > upload.blob.size) throw new Error('Invalid upload offset');
+  // An offset at the end of the file is not proof the upload finished: the server's row reaches the
+  // size when the last chunk is claimed, before it is written, hashed and promoted, and a crash
+  // between those leaves the file unfinished while HEAD answers the size. Beginning again from zero
+  // is always allowed (the server truncates the part and verifies it this time); treating the 206 as
+  // done dropped the file from the queue with nothing stored.
+  if (head.status === 206 && offset === upload.blob.size) offset = 0;
   while (offset < upload.blob.size) {
     const end = Math.min(offset + CHUNK, upload.blob.size);
     const response = await apiFetch(url, {
@@ -58,7 +109,11 @@ async function send(upload: BlobUpload, dev: DeviceRecord): Promise<void> {
       // Another tab may have advanced this upload. Re-read its offset on the next attempt.
       throw new Error('Blob upload offset changed');
     }
-    if (response.status !== 202 && response.status !== 201 && response.status !== 200) throw new Error(`Blob PUT: ${response.status}`);
+    if (response.status !== 202 && response.status !== 201 && response.status !== 200) {
+      const why = await refused(response);
+      if (why) throw why;
+      throw new Error(`Blob PUT: ${response.status}`);
+    }
     offset = end;
   }
 }
@@ -70,8 +125,18 @@ export async function flushUploads(dev: DeviceRecord | null): Promise<void> {
   running = true;
   try {
     for (const upload of await pendingBlobs()) {
-      if (upload.account_id !== dev.account_id) continue;
-      await send(upload, dev);
+      if (upload.account_id !== dev.account_id || upload.blocked) continue;
+      try {
+        await send(upload, dev);
+      } catch (error) {
+        if (error instanceof UploadRefused) {
+          // nothing waiting will help: set it aside with the reason, keep the bytes, and let the
+          // files behind it go (Sync issues offers Retry once the quota or the suspension changes)
+          await blockBlob(upload.hash, error.code, error.message, Date.now());
+          continue;
+        }
+        throw error;
+      }
       // keep this browser's copy for offline viewing before the queued one goes
       await keepBlob(upload.hash, upload.blob, upload.mime);
       await uploadedBlob(upload.hash);
@@ -84,4 +149,10 @@ export async function flushUploads(dev: DeviceRecord | null): Promise<void> {
   } finally {
     running = false;
   }
+}
+
+/** Try a refused upload again (the person's Retry in Sync issues) and flush the queue. */
+export async function retryUpload(hash: string, dev: DeviceRecord | null): Promise<void> {
+  await retryBlob(hash);
+  await flushUploads(dev);
 }

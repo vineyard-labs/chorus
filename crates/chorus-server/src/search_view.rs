@@ -67,7 +67,7 @@ impl<'a> CurrentView<'a> {
             self.channels.insert(id.to_string(), false);
             return Ok(false);
         }
-        let hist_sql = format!("SELECT {} FROM message m WHERE m.id = ?1", crate::visibility::history_sql("?2", "m"));
+        let hist_sql = format!("SELECT {}", crate::visibility::message_history_sql("?2", "?1"));
         // Evaluate top-down (root -> leaf) iteratively so every hop memoizes into `self.channels`
         // with zero call-stack recursion.
         let mut ok = true;
@@ -111,7 +111,9 @@ impl<'a> CurrentView<'a> {
                 // still enforce token ownership, parent channel cutoff, audience, and join history.
                 let parent_owner = parent.account_id.as_deref().unwrap_or_default();
                 let parent_ch = parent.channel_id.as_deref().unwrap_or_default();
+                let purged_bare = parent.purged && parent.visibility.is_none();
                 if (!self.p.is_device() && parent_owner != self.p.account_id)
+                    || purged_bare
                     || self.cutoff(parent_ch)?.is_some_and(|t| parent.occurred_at <= t)
                     || !self.audience(parent_owner, parent.visibility.as_deref())
                     || !self

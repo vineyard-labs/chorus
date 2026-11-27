@@ -159,6 +159,7 @@ enum ChainError<'a> {
     Damaged,
     ErasedAncestor {
         resolved_root: Option<(&'a ChannelRecord, &'a SpaceRecord)>,
+        hops: Vec<&'a ChannelRecord>,
         ancestors: Vec<&'a crate::access::reference::MessageRecord>,
         erased: Vec<(&'a ErasedRecord, Option<String>)>,
     },
@@ -569,6 +570,21 @@ fn g3_chain<'a>(
     };
     let walk = match walk_chain_raw(w, ch) {
         Ok(walk) => walk,
+        // An erased ancestor (`ACCESS.md` §2.3 G3, D-463) keeps the thread's structure: G3 passes
+        // to G6 when the chain's recorded root is reached and the purged message passes the aside,
+        // token and history parts of the item rule on its kept fields. Writes are refused by
+        // `g6_state_write`; a chain whose erased hop lost its channel stays broken.
+        Err(ChainError::ErasedAncestor { resolved_root: Some((root, space)), hops, ancestors, erased })
+            if erased.iter().all(|(er, _)| erased_ancestor_ok(w, s, space, root, er)) =>
+        {
+            trace.push(TraceStep {
+                gate: Gate::G3Chain,
+                passed: true,
+                rule: "g3_chain_erased_ancestor".into(),
+                detail: format!("{} hops to root {} through {} erased ancestor(s)", hops.len(), root.id, erased.len()),
+            });
+            return Ok(Some(ChainWalk { space, root, hops, ancestors }));
+        }
         Err(ChainError::Unknown | ChainError::Damaged | ChainError::ErasedAncestor { .. }) => {
             trace.push(TraceStep {
                 gate: Gate::G3Chain,
@@ -601,6 +617,21 @@ fn g3_chain<'a>(
     Ok(Some(walk))
 }
 
+/// The chain a leaf item is judged against (`g4_item`, D-463): the live walk, or a walk through an
+/// erased ancestor this subject could read (`erased_ancestor_ok`). Anything else is `None`, which
+/// the item rule treats as hidden.
+fn admitted_chain<'a>(w: &'a World, s: &Subject, ch: &'a ChannelRecord) -> Option<ChainWalk<'a>> {
+    match walk_chain_raw(w, ch) {
+        Ok(walk) => Some(walk),
+        Err(ChainError::ErasedAncestor { resolved_root: Some((root, space)), hops, ancestors, erased })
+            if erased.iter().all(|(er, _)| erased_ancestor_ok(w, s, space, root, er)) =>
+        {
+            Some(ChainWalk { space, root, hops, ancestors })
+        }
+        Err(_) => None,
+    }
+}
+
 fn walk_chain_raw<'a>(w: &'a World, start: &'a ChannelRecord) -> Result<ChainWalk<'a>, ChainError<'a>> {
     let expected_space_id = start.space_id.as_deref().filter(|s| !s.is_empty()).ok_or(ChainError::Damaged)?;
     let space = w.spaces.get(expected_space_id).ok_or(ChainError::Unknown)?;
@@ -621,6 +652,7 @@ fn walk_chain_raw<'a>(w: &'a World, start: &'a ChannelRecord) -> Result<ChainWal
             }
             return Err(ChainError::ErasedAncestor {
                 resolved_root: Some((cur, space)),
+                hops,
                 ancestors,
                 erased: erased_ancestors,
             });
@@ -647,7 +679,7 @@ fn walk_chain_raw<'a>(w: &'a World, start: &'a ChannelRecord) -> Result<ChainWal
                 cur = ch_obj;
                 continue;
             }
-            return Err(ChainError::ErasedAncestor { resolved_root: None, ancestors, erased: erased_ancestors });
+            return Err(ChainError::ErasedAncestor { resolved_root: None, hops, ancestors, erased: erased_ancestors });
         } else {
             return Err(ChainError::Unknown);
         }
@@ -780,16 +812,13 @@ fn g4_item(
             !matches!(a, Action::Fetch | Action::Find | Action::Notify) || !sp.deleted || sp.owner == s.account
         }
         ResolvedTarget::Channel(_) => true,
-        ResolvedTarget::Message(msg, ch) | ResolvedTarget::Poll(msg, ch) => {
-            let walk = walk_chain_raw(w, ch);
-            match walk {
-                Ok(walk) => {
-                    item_ok(w, s, a, walk.space, walk.root, msg, ItemRole::Leaf)
-                        && (a != Action::Find || find_audience_ok(w, &s.account, msg, now))
-                }
-                Err(_) => false,
+        ResolvedTarget::Message(msg, ch) | ResolvedTarget::Poll(msg, ch) => match admitted_chain(w, s, ch) {
+            Some(walk) => {
+                item_ok(w, s, a, walk.space, walk.root, msg, ItemRole::Leaf)
+                    && (a != Action::Find || find_audience_ok(w, &s.account, msg, now))
             }
-        }
+            None => false,
+        },
         ResolvedTarget::ReadMark(msg, _) => msg.account_id.as_deref() == Some(s.account.as_str()),
         ResolvedTarget::Unknown | ResolvedTarget::Erased | ResolvedTarget::Damaged => false,
     };
@@ -1144,7 +1173,7 @@ fn g2_to_g4_write_targets(
                 ResolvedTarget::Message(msg, ch) => Some((Some(*msg), *ch)),
                 _ => None,
             }
-            && let Err(ChainError::ErasedAncestor { resolved_root: Some((root, space)), ancestors, erased }) =
+            && let Err(ChainError::ErasedAncestor { resolved_root: Some((root, space)), ancestors, erased, .. }) =
                 walk_chain_raw(w, ch)
         {
             if !erased.is_empty()
@@ -2494,7 +2523,37 @@ pub(crate) fn can_space_perm(w: &World, account: &str, sp: &SpaceRecord, perm: &
     perms::can(&levels, perm)
 }
 
-pub(crate) fn message_is_public(vis: Option<&Value>) -> bool {
+/// The item rule for an **erased** ancestor (`ACCESS.md` §2.3 G3, D-463), on the fields a purge
+/// keeps: its author, receive time and `{"mode": ...}`-only visibility. An account that could read
+/// the purged message keeps the thread's structure for reading; everything else fails closed. A
+/// legacy bare `{"purged":true}` tombstone has no visibility and is never public.
+fn erased_ancestor_ok(w: &World, s: &Subject, space: &SpaceRecord, root: &ChannelRecord, er: &ErasedRecord) -> bool {
+    let acct = s.account.as_str();
+    let is_author = er.account_id.as_deref() == Some(acct);
+    // 1. Aside rule on the kept visibility
+    let public = er.visibility.as_ref().and_then(|v| v.get("mode")).and_then(Value::as_str) == Some("all");
+    if !is_author && !public {
+        return false;
+    }
+    // 2. Token own-only
+    if matches!(s.principal, Principal::Token { own_only: true, .. }) && !is_author {
+        return false;
+    }
+    // 3. History window on the kept receive time
+    if !is_author {
+        let Some(floor) = history_floor(w, acct, space, root) else {
+            return false;
+        };
+        if let Some(min_at) = floor
+            && er.received_at.unwrap_or(0) < min_at
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn message_is_public(vis: Option<&Value>) -> bool {
     match vis {
         None | Some(Value::Null) => true,
         Some(v) => v.get("mode").and_then(Value::as_str) == Some("all"),
