@@ -687,3 +687,30 @@ fn enrolment_writes_the_account_handle_into_the_log_once() {
         .unwrap();
     assert_eq!(serde_json::from_str::<Value>(&payload).unwrap(), json!({"handle": "stars"}));
 }
+
+#[test]
+fn preserved_restore_fills_missing_device_and_received_at() {
+    let (c, a, b) = setup();
+    let shared = format!("space:{}", new_id(1, [9; 10]));
+    for acct in [&a, &b] {
+        ingest::grant(&c, acct, &shared).unwrap();
+    }
+    db::set_meta(&c, "restore_open", "1").unwrap();
+    let mut o = op(
+        9,
+        "message.send",
+        &shared,
+        json!({"channel_id": "c", "authors": [], "text": "legacy", "entities": [{"type": "bold", "offset": 0, "length": 6}]}),
+        NOW - 1000,
+    );
+    o.account_id = Some(b.clone());
+    o.occurred_at = Some(NOW - 999);
+    // device_id and received_at intentionally omitted (None)
+    let (ack, accepted) = ingest::accept(&c, &session(&a, 0), o, NOW, true).unwrap();
+    assert!(ack.error.is_none(), "expected preserved op without device_id to succeed: {ack:?}");
+    let accepted = accepted.expect("op accepted");
+    assert_eq!(accepted.op.account_id.as_deref(), Some(b.as_str()));
+    assert_eq!(accepted.op.occurred_at, Some(NOW - 999));
+    assert_eq!(accepted.op.device_id.as_deref(), Some("dev"));
+    assert_eq!(accepted.op.received_at, Some(NOW));
+}

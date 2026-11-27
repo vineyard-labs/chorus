@@ -281,6 +281,13 @@ fn accept_op(
         o.account_id = Some(s.account_id.clone());
         o.device_id = Some(s.device_id.clone());
         o.received_at = Some(now);
+    } else {
+        if o.device_id.is_none() {
+            o.device_id = Some(s.device_id.clone());
+        }
+        if o.received_at.is_none() {
+            o.received_at = Some(now);
+        }
     }
     // Storing and projecting run in a savepoint: an op the projection can't apply (a payload of a
     // shape `op::validate` let through) is refused on its own. Failing here would roll back the
