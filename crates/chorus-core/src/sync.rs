@@ -330,14 +330,17 @@ pub trait ClientStore {
     /// Pending ops excluding `skip`: new local ops in creation order (`restore == false`) or
     /// ops being restored to the server after a restore (`restore == true`).
     fn pending(&self, skip: &BTreeSet<String>, limit: usize, restore: bool) -> Vec<Op>;
-    /// The `(table, entity)` each pending op of this device brings into being, with its op id, in
+    /// The `(table, entity)` each unsent op of this device brings into being, with its op id, in
     /// creation order: what the send-ordering rule needs to see without depending on the order of
-    /// the outbox (`ClientEngine::pump`). The default asks [`ClientStore::pending`]; a store that
-    /// can walk its outbox without copying the ops overrides it.
+    /// the outbox (`ClientEngine::pump`). Unsent includes the copies a restore puts back into the
+    /// outbox (SYNC §7.3): a restoring create is on its way exactly like a new one, so a dependent
+    /// that names it must wait for it too. The default asks [`ClientStore::pending`] for both; a
+    /// store that can walk its outbox without copying the ops over overrides it.
     fn pending_creates(&self) -> Vec<(String, Dep)> {
         self.pending(&BTreeSet::new(), usize::MAX, false)
-            .iter()
-            .filter_map(|o| created_entity(o).map(|dep| (o.id.clone(), dep)))
+            .into_iter()
+            .chain(self.pending(&BTreeSet::new(), usize::MAX, true))
+            .filter_map(|o| created_entity(&o).map(|dep| (o.id.clone(), dep)))
             .collect()
     }
     /// Put every confirmed op of a scope back into the outbox, flagged restore, keeping its
@@ -667,11 +670,12 @@ impl ClientEngine {
         let now = self.now;
         self.held.retain(|_, until| *until > now);
         // What cannot be named yet, wherever it sits in the outbox: the `(table, entity)` pairs
-        // the ops this device has not had accepted yet bring into being. `hard` is those in flight
-        // or held (they are still pending in the store, but the walk skips their ids, so they must
-        // be read from here); `soft` is every pending create, including the ones behind the
-        // candidate — the rule must not depend on the outbox being in creation order, because a
-        // merge after a restart or another tab's list can put a dependent first.
+        // the ops this device has not had accepted yet bring into being — new ones and the copies
+        // a restore puts back (SYNC §7.3). `hard` is those in flight or held (they are still
+        // pending in the store, but the walk skips their ids, so they must be read from here);
+        // `soft` is every pending create, including the ones behind the candidate — the rule must
+        // not depend on the outbox being in creation order, because a merge after a restart or
+        // another tab's list can put a dependent first.
         let creates = store.pending_creates();
         let unsent: BTreeSet<&str> = self
             .in_flight
@@ -971,7 +975,9 @@ impl ClientEngine {
                         }
                         (_, _, Some(AckError { retry_after_ms: Some(ms), .. })) => {
                             // while it waits, ops that name what it creates wait for it too: it
-                            // stays pending, so `pump` reads what it creates from the store
+                            // stays pending, so `pump` reads what it creates from the store —
+                            // including a restore copy still on its way (SYNC §7.3), which the
+                            // store reports through the same `pending_creates`
                             self.held.insert(r.id.clone(), self.now.saturating_add(ms));
                         }
                         _ => {} // retryable: stays pending
@@ -1202,8 +1208,12 @@ impl ClientStore for MemStore {
         }
     }
     fn pending_creates(&self) -> Vec<(String, Dep)> {
-        // no op copies: this runs once per pump
-        self.pending_ops(false).filter_map(|o| created_entity(o).map(|dep| (o.id.clone(), dep))).collect()
+        // no op copies: this runs once per pump. Both walks are needed: the restore copies go first
+        // in their own batches but stay unsent until acked, so a new dependent must see them too.
+        self.pending_ops(false)
+            .chain(self.pending_ops(true))
+            .filter_map(|o| created_entity(o).map(|dep| (o.id.clone(), dep)))
+            .collect()
     }
 
     fn pending(&self, skip: &BTreeSet<String>, limit: usize, restore: bool) -> Vec<Op> {
@@ -2183,6 +2193,56 @@ mod tests {
         engine.on_frame(&mut store, held(&first[0].0, std::slice::from_ref(&create.id), 30_000));
         store.add_local(send.clone());
         assert!(engine.pump(&store).is_empty(), "the channel is not there yet: the send waits");
+    }
+
+    /// A copy being restored to a restored server (SYNC §7.3) is a creating op too: until the
+    /// server accepts it, an op that names its entity waits. D1 kept the created entity of every
+    /// pushed op, restore batches included, and `held_creates` kept it while held; the merge onto
+    /// the typed choke point moved that answer onto `pending_creates`, which walks only the new
+    /// outbox, so a reaction, reply or thread on a held restore copy went out at once and was
+    /// refused for good (`forbidden`, no retry).
+    #[test]
+    fn a_held_restore_copy_holds_a_new_op_that_names_it() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let mut m = local(1, scope, "message.send", "m1", serde_json::json!({"channel_id": "c1", "text": "hi"}));
+        m.seq = Some(1);
+        store.put_remote(m.clone());
+        store.demote_for_restore(scope);
+        let first = batches(&engine.pump(&store));
+        assert_eq!(pushed_of(&first), vec![m.id.clone()], "the restore copy goes first");
+        engine.on_frame(&mut store, held(&first[0].0, std::slice::from_ref(&m.id), 30_000));
+        let react = local(2, scope, "reaction.add", "r1", serde_json::json!({"target_id": "m1", "emoji": "x"}));
+        store.add_local(react.clone());
+        assert!(engine.pump(&store).is_empty(), "the reaction waits for its message's restore copy");
+        assert_eq!(
+            store.parent_state(&react.id),
+            ParentState::Pending,
+            "parent_state agrees with the pump: the copy is still on its way"
+        );
+        let out = engine.on_frame(&mut store, accepted(&first[0].0, std::slice::from_ref(&m.id), 2));
+        assert_eq!(pushed(&out), vec![react.id.clone()], "then the reaction goes out");
+    }
+
+    /// The same rule while the restore batch is in flight: a new op that names a restoring copy
+    /// waits for the ack, not just for a hold.
+    #[test]
+    fn a_restore_copy_in_flight_holds_a_new_op_that_names_it() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let mut m = local(1, scope, "message.send", "m1", serde_json::json!({"channel_id": "c1", "text": "hi"}));
+        m.seq = Some(1);
+        store.put_remote(m.clone());
+        store.demote_for_restore(scope);
+        let first = batches(&engine.pump(&store));
+        assert_eq!(pushed_of(&first), vec![m.id.clone()]);
+        let react = local(2, scope, "reaction.add", "r1", serde_json::json!({"target_id": "m1", "emoji": "x"}));
+        store.add_local(react.clone());
+        assert!(engine.pump(&store).is_empty(), "the reaction waits for the restore copy's ack");
+        let out = engine.on_frame(&mut store, accepted(&first[0].0, std::slice::from_ref(&m.id), 2));
+        assert_eq!(pushed(&out), vec![react.id.clone()], "then the reaction goes out");
     }
 
     /// Losing sight of ops (a channel's `view` taken away, SYNC.md §4.2): the mismatch starts a
