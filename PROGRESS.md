@@ -25,7 +25,7 @@ History: this file and `docs/NOTES.md` were compacted on 2026-11-05. The full lo
 - **In progress:** ACCESS-1b
 - **Owner:** Claude Opus 5.5, 2026-11-28
 - **Next concrete step:** stage A step 1: access/chain.rs (ancestry moved whole)
-- **Notes:** Wave 8 built 2026-11-14/15: D-137, D-138 (D-159), D-133 (D-160), D-132 (D-162), custom emoji and the tablet panes on Android. Known follow-ups: a REST page from before a join is slow with history denied (a floor in messages::list would fix it); opaque member ids still reach other accounts with member names off (D-160); Android draws animated custom emoji as their first frame; chorus_core::emoji::valid_name is not in the FFI (Android has a regex copy). Before a gate or deploy from the main checkout: dot-source F:/DunBuild/chorus-env.ps1 first. Plan: docs/handoff/ui21-plan.md.
+- **Notes:** ACCESS-1b stage A done (608a9ecf..61985d32, gate passed); benches noisy, re-measure in a quiet window; next: stage B per docs/handoff/access-1b-plan.md
 
 ### SEC1: what is done and what is left
 

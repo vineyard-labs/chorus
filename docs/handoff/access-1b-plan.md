@@ -102,5 +102,12 @@ baseline + 5 %** measured the same way, not on the absolute budgets alone.
 - [x] Stage A steps 1-8: `608a9ecf` chain, `be7e1cf2` rights, `9e03e1ee` item, `592c4ee4` read + subject +
   state (steps 4 and 5 in one commit), `cbf200c7` migration 0040, `a0c377cc` caller matrix + definitions
   scan, `af593412` ACCESS-0 nits.
-- [ ] Stage A gate and after-benches, report `F:\DunBuild\revisit-scratch\access-1b-a-report.md`.
+- [x] Stage A gate at `61985d32`: `✓ verify passed`, exit 0, 1561 s (`--android`, web stage ran: 699 tests).
+- [~] Stage A after-benches (`F:\DunBuild\revisit-scratch\access-1b-bench-after.log`, `-after2.log`), machine **not quiet**
+  (another worktree's cargo, two Gradle JVMs): ingest 2 148 ops/s (baseline 2 072), load seed 40.6 s (39.7),
+  reconnect p95 3 339 ms (3 656), cold p95 9 470 ms (11 262); rebuild 80.9 s (65.3) with the whole delta in
+  I/O steps (`clear` 1.6 to 10.8 s, `commit` 35 to 41 s; replay 16.2 to 15.2 s, `(channel roots)` 0.3 ms);
+  fan-out d32 means +9 % on a path stage A only renamed, and a second run swung 0.44 to 0.66 ms/op. Not
+  certifiable against +5 % on this machine: **re-measure both in a quiet window before stage D**.
+  Report: `F:\DunBuild\revisit-scratch\access-1b-a-report.md`.
 - [ ] **Next: stage B** (`access::{identity, notify, export, redact, scope, blob}`, `CurrentView`), then stage C.
