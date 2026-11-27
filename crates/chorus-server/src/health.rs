@@ -80,30 +80,35 @@ pub fn snapshot_db(
 }
 
 /// The file part of `/admin/health`. It needs no database at all, so it can run with no guard held.
-/// Async because the manifest scan runs on a blocking thread: this runs on the async worker.
+/// Every syscall (`metadata`, the `/proc` read, `statvfs`) runs inside one blocking task: on a
+/// network share any of them can block for a while, and they must never stall an async worker that
+/// serves every other request (`disk.rs`).
 pub async fn snapshot_disk(cfg: &Config) -> anyhow::Result<Value> {
-    let db_path = cfg.db_path();
-    let db_bytes = fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
-    let wal_bytes = fs::metadata(db_path.with_extension("db-wal")).map(|m| m.len()).unwrap_or(0);
-    // Manifest reads are file work: off the async worker, which serves every other request.
     let for_scan = cfg.clone();
-    let last_backup = tokio::task::spawn_blocking(move || latest_backup(&for_scan)).await??;
-    Ok(json!({
-        "db_bytes": db_bytes,
-        "wal_bytes": wal_bytes,
-        "last_backup": last_backup,
-        "ntfy_configured": cfg.push.ntfy_url.is_some(),
-        "process_rss_bytes": crate::metrics::resident_bytes(),
-        "disk_free_bytes": crate::disk::free_space(&cfg.server.data_dir),
-        "disk": disk_json(cfg),
-    }))
+    tokio::task::spawn_blocking(move || {
+        let db_path = for_scan.db_path();
+        let db_bytes = fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+        let wal_bytes = fs::metadata(db_path.with_extension("db-wal")).map(|m| m.len()).unwrap_or(0);
+        let last_backup = latest_backup(&for_scan)?;
+        // one `report` for both the number and the volumes: `statvfs` runs once per volume
+        let report = crate::disk::report(&for_scan);
+        Ok(json!({
+            "db_bytes": db_bytes,
+            "wal_bytes": wal_bytes,
+            "last_backup": last_backup,
+            "ntfy_configured": for_scan.push.ntfy_url.is_some(),
+            "process_rss_bytes": crate::metrics::resident_bytes(),
+            "disk_free_bytes": report.data.free_bytes,
+            "disk": disk_json(&report),
+        }))
+    })
+    .await?
 }
 
 /// Free space and the alarm for the data and backups volumes (D-167). `free_bytes` is null where
 /// the platform can't say (Windows: see `crate::disk`); `alarm` is null there too, never a false
 /// alarm.
-fn disk_json(cfg: &Config) -> Value {
-    let report = crate::disk::report(cfg);
+fn disk_json(report: &crate::disk::Report) -> Value {
     let volume = |v: crate::disk::Volume| json!({"free_bytes": v.free_bytes, "alarm": v.alarm});
     json!({
         "threshold_bytes": report.threshold_bytes,
@@ -162,5 +167,7 @@ mod tests {
         let disk = snapshot_disk(&cfg).await.unwrap();
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
         assert_eq!(disk["last_backup"], json!({"at": 1000, "size_bytes": 7}));
+        // the flat number and the data volume come from the same `statvfs`
+        assert_eq!(disk["disk_free_bytes"], disk["disk"]["volumes"]["data"]["free_bytes"]);
     }
 }

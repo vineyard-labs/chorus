@@ -911,8 +911,8 @@ async fn admin_health(
             }
         })
         .await?;
-    // The disk part (sizes, last backup, free space) runs with no database guard held. Its manifest
-    // scan moves itself onto a blocking thread (`health::snapshot_disk`), never the async worker.
+    // The disk part (sizes, last backup, free space) runs with no database guard held, entirely on
+    // the blocking pool (`health::snapshot_disk`): none of its syscalls may touch the async worker.
     for (key, value) in crate::health::snapshot_disk(&s.cfg).await?.as_object().cloned().unwrap_or_default() {
         health[key] = value;
     }
