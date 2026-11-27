@@ -3453,6 +3453,18 @@ once the pages were warm; the budget is gated on the steady state.) `deep_thread
 0.411 / 0.277 ms/op at depth 32 / 0; `identity_cost`: load 1.73, cold 3.19, warm 1.55 ms, 400 answers
 7.74 ms (19 µs each), `may_speak` 18.9 µs.
 
+**r3 re-check (2026-11-27).** The chained revision ids (r3 M1) add one primary-key read per bumping
+op on the write path and no work on the read path; the same release benches, three runs in one quiet
+window: `Dm` 0.100–0.112, `DmKept` 0.298–0.306, `SharedExcludingHere` 0.408–0.471, quiet
+0.270–0.303, off-chain `SharedExcluding` 0.419–0.472 (§13 recipient, d32 fan-out), 8 hits/op and **0
+cold loads** on the cache shapes; the small-world (tight-world) shapes the same bench prints were
+`SharedExcludingHere` 0.407–0.492, quiet 0.266–0.286, `SharedExcluding` 0.394–0.457 ms/op, all inside
+the 0.5 ms/op gate. `deep_thread_chain_32_budgets` 0.486 / 0.270 ms/op at depth 32 / 0; `identity_cost`
+load 1.68, cold 3.22, warm 1.47 ms, 400 answers 7.53 ms (19 µs each), `may_speak` 18.3 µs. (The
+machine is shared with other agents' builds this round: an earlier attempt while three `cargo`
+processes ran read 0.52–0.93 ms/op on shapes whose code path r3 does not touch; the numbers above
+are from a window with none running, and the gate is on the steady state.)
+
 
 
 ## What D3 leaves for ACCESS.md (2026-11-23, D3 r10)
