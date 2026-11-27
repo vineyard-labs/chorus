@@ -117,6 +117,12 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   leave the tests `UP-TO-DATE`. App-module tests calling the real core need the plain JNA jar and
   `jna.library.path`.
 - A web message-search timing test (16 ms) can fail under Gradle load; rerun before chasing it.
+- `blobs::tests::a_page_of_uploads_in_flight_does_not_reset_the_sweep` can fail only in a full gate
+  run ("the sweep moved past the page in flight": 0, expected 1) and passes alone in 0.05 s (seen
+  2026-11-27, `ACCESS-core-deps` r4). The sweep page cursor `EXPIRY_CURSOR` is process-global and
+  `app::jobs` calls `expire_uploads` on its timer from tests that run a server: a short page from
+  another database sets the cursor back to `None` between this test's two calls, which then re-reads
+  the in-flight page. The test's `sweep_lock()` only serializes the tests that take it, not the job.
 - `F:\DunBuild\chorus-gate.ps1` takes the machine-wide lock (`F:\DunBuild\revisit-scratch\gate.lock`)
   **itself** (create-new, 5 s retries, then a 25-minute stale timeout). Do not pre-create that file to
   "reserve" a slot: the script treats an existing lock as another lane's and waits out the whole
