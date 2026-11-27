@@ -219,6 +219,17 @@ fn take(cfg: &Config, root: &Path) -> anyhow::Result<Option<PathBuf>> {
     }
 }
 
+/// `space`'s authoritative columns: every column a rebuild reproduces exactly.
+///
+/// `chats_seq` and `chats_op_id` are excluded: they are the identity cache's invalidation counters
+/// (`docs/ACCESS.md` §4.3), bumped by the live projector in the op's own transaction and reset to
+/// `(0, '')` by a rebuild. One list, so `verify_rebuild` and the ingest fuzz snapshot cannot drift
+/// apart (Neon, ACCESS-0 r2 finding 4), and a unit test compares it with `PRAGMA table_info(space)`
+/// so a new `space` column cannot quietly go uncompared (Opus, ACCESS-0 r3 finding N3).
+pub const SPACE_AUTHORITATIVE_COLS: &str =
+    "id, kind, owner_account_id, name, icon, color, description, settings, roles,
+            created_at, deleted_at, clocks, roles_hlc, roles_op";
+
 fn verify_rebuild(database: &Path) -> anyhow::Result<()> {
     let verify = database.with_extension("verify.db");
     let result = (|| -> anyhow::Result<()> {
@@ -236,6 +247,10 @@ fn verify_rebuild(database: &Path) -> anyhow::Result<()> {
                 // A lazy cache may be empty after rebuild; restore clears it after validating
                 // the authoritative projections rather than requiring identical cache warmth.
                 "scope_digest" => continue,
+                // ACCESS-0: invalidation counters, not an answer: a rebuild starts them at their
+                // defaults (0/''), so only the authoritative columns are compared.
+                "identity_cache" => continue,
+                "space" => SPACE_AUTHORITATIVE_COLS,
                 "front_review" => "id, account_id, switch_a, switch_b, resolution, resolved_at",
                 "read_state" => "channel_id, account_id, reader_member_id, last_read_message_id, last_read_message_at",
                 _ => "*",
@@ -301,6 +316,9 @@ pub fn restore(from: &Path, into: &Path) -> anyhow::Result<()> {
         verify_rebuild(&database)?;
         let epoch = db::meta(&conn, "epoch")?.and_then(|s| s.parse::<u64>().ok()).unwrap_or(1) + 1;
         db::set_meta(&conn, "epoch", &epoch.to_string())?;
+        // ACCESS-0 (D-448): a restored copy starts a fresh identity cache generation, so no
+        // in-process entry warmed against the source database can answer for it.
+        db::rotate_generation(&conn)?;
         crate::reconcile::start(&conn, crate::now_ms())?;
         drop(conn);
         ensure!(!into.exists(), "restore destination appeared during verification");
@@ -482,6 +500,23 @@ pub fn start_nightly(cfg: Config) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ACCESS-0 (Opus r3 finding N3): `SPACE_AUTHORITATIVE_COLS` is the column list `verify_rebuild`
+    /// and the ingest fuzz snapshot compare, so a `space` column that is not in it would silently go
+    /// uncompared. The list is checked against the schema: every `space` column except the two
+    /// identity-cache counters must be there, and nothing else may be.
+    #[test]
+    fn the_authoritative_space_columns_are_exactly_the_schemas() {
+        let mut c = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut c).unwrap();
+        let listed: Vec<String> = SPACE_AUTHORITATIVE_COLS.split(',').map(|col| col.trim().to_string()).collect();
+        let mut st = c.prepare("PRAGMA table_info(space)").unwrap();
+        let mut want: Vec<String> =
+            st.query_map([], |r| r.get::<_, String>(1)).unwrap().collect::<Result<_, _>>().unwrap();
+        // the invalidation counters are the one legitimate difference (D-448)
+        want.retain(|col| col != "chats_seq" && col != "chats_op_id");
+        assert_eq!(listed, want, "SPACE_AUTHORITATIVE_COLS must list every authoritative space column");
+    }
 
     /// M4 (round 2): pre-migration snapshots are a rollback aid for the newest upgrades, not an
     /// archive: once a nightly snapshot on the current schema exists the oldest of them rotate away

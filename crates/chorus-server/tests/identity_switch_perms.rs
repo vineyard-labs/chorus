@@ -73,6 +73,13 @@ fn denied(w: &World, viewer: &str, space: &str, channel: &str, member: &str) -> 
     perms::write_denied(&w.c, viewer, &op).unwrap()
 }
 
+/// A hand-written table edit stands in for an op the projector would have bumped the space's chats
+/// revision for (ACCESS-0). Without it the `Chats` cache would answer from before the edit: only ops
+/// bump.
+fn plant(w: &World) {
+    w.c.execute("UPDATE space SET chats_seq = chats_seq + 1, chats_op_id = chats_op_id || 'x'", []).unwrap();
+}
+
 #[test]
 fn malformed_member_ids_refuses_every_speaker() {
     let mut w = World::new();
@@ -233,25 +240,30 @@ fn a_shared_write_without_an_exclusion_skips_the_resolve() {
             assert_eq!(denied_loads(&w, &a, &shared, channel, member), (None, 0), "no exclusion: no resolve");
         }
     }
-    // a DM's private chat always has a rule to read
+    // a DM's private chat always has a rule to read: it resolves once, then the identity cache
+    // answers it without loading again (ACCESS-0)
     let (dm_space, _general) = dm(&mut w, &a, &b);
     let chat = w.private_channel(&a, &dm_space, "Kept", &[kai.as_str()]);
-    assert_eq!(denied_loads(&w, &a, &dm_space, &chat, &kai), (None, 1), "a DM resolves");
-    assert_eq!(denied_loads(&w, &a, &dm_space, &chat, &june).1, 1, "a DM resolves");
+    assert_eq!(denied_loads(&w, &a, &dm_space, &chat, &kai), (None, 1), "a DM resolves once");
+    let (why, loads) = denied_loads(&w, &a, &dm_space, &chat, &june);
+    assert_eq!(loads, 0, "and the cache answers the next");
+    assert_eq!(why.as_deref(), Some(KEPT_FULL), "the kept set still refuses June");
     // an exclusion on a channel that is not on this chain leaves the shortcut in place (r10 4b):
     // writing in `room` still costs no resolve ...
     w.pref(&a, &format!("chat_exclude:{other}"), json!([kai]));
     assert_eq!(denied_loads(&w, &a, &shared, &room, &kai), (None, 0), "an exclusion elsewhere: no resolve");
-    // ... while an exclusion on THIS channel resolves once and refuses the excluded author
+    // ... while an exclusion on THIS channel resolves once (its own pref changed the config) and
+    // refuses the excluded author
     let (why, loads) = denied_loads(&w, &a, &shared, &other, &kai);
     assert!(why.is_some() && loads == 1, "the excluded author is refused after one resolve: {why:?} {loads}");
-    // and a thread whose root channel carries the exclusion is on the chain too
+    // and a thread whose root channel carries the exclusion is on the chain too: the config did not
+    // change, so the cache has the answer and still refuses
     let first = w.say(&a, &shared, &other, &[june.as_str()], "start");
     let thread = w.channel(&a, &shared, "thread", "under the exclusion", json!({"parent_message_id": first}));
     let (why, loads) = denied_loads(&w, &a, &shared, &thread, &kai);
     assert!(
-        why.is_some() && loads == 1,
-        "an exclusion on the thread's root channel resolves and refuses: {why:?} {loads}"
+        why.is_some() && loads == 0,
+        "an exclusion on the thread's root channel refuses from the cache: {why:?} {loads}"
     );
     // a cleared exclusion is still a row: the conservative reading keeps resolving
     w.pref(&a, &format!("chat_exclude:{other}"), json!(null));
@@ -307,6 +319,7 @@ fn empty_authors_cannot_write_into_a_closed_or_kept_dm_chat() {
     assert!(send(&w, &a, &chat).is_some(), "a kept DM requires a member author");
     assert!(perms::write_denied(&w.c, &a, &edit).unwrap().is_none(), "body-only edit in a live kept DM");
     w.c.execute("UPDATE channel SET member_ids = '{}' WHERE id = ?1", [&chat]).unwrap();
+    plant(&w);
     assert!(send(&w, &b, &chat).is_some(), "a malformed DM refuses an empty author list");
     w.op(&a, "channel.archive", &format!("space:{space}"), &chat, json!({}));
     assert!(send(&w, &b, &chat).is_some(), "an archived DM refuses an empty author list");
@@ -411,6 +424,10 @@ fn closed_nested_chats_refuse_each_access_consumer() {
                 w.c.execute("UPDATE channel SET parent_message_id = ?2 WHERE id = ?1", [&thread, &message]).unwrap();
             }
             _ => unreachable!(),
+        }
+        // the hand-written edits above stand in for ops, which are what bump the chats revision
+        if matches!(damage, "malformed" | "cycle" | "missing parent" | "other space") {
+            plant(&w);
         }
 
         let at = w.at();

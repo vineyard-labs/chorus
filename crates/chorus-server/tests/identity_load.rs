@@ -159,5 +159,50 @@ fn every_statement_is_a_lookup_or_a_bounded_read() {
             assert!(!step.starts_with("SCAN op"), "{name} scans op: {step}");
             assert!(!step.contains("SCAN message"), "{name} scans message: {step}");
         }
+        // ACCESS-0 (Neon #6): a front-only read must use the partial `op_front_scope_seq` index,
+        // which SQLite matches only when the statement itself says `kind GLOB 'front.*'`;
+        // `kind IN (...)` alone falls back to `op_scope_seq` and reads every op of the account.
+        if matches!(name, "front bounds" | "front times") {
+            assert!(
+                plan.iter().any(|step| step.contains("USING INDEX op_front_scope_seq")),
+                "{name} does not use op_front_scope_seq: {plan:?}"
+            );
+        }
     }
+}
+
+/// ACCESS-0 (Opus r3 finding L1, D-443): "which front ops bound presence" is one definition. The
+/// cold one-pass bounds and the memoized time list must answer with the same predicate, or the
+/// cache's bypass and interval drift from the cold resolve as soon as a front kind is added to one
+/// list, and the source may spell it out only once (the `front_ops_where!` macro).
+#[test]
+fn the_front_op_predicate_is_written_once() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/identity_load.rs");
+    let src = std::fs::read_to_string(&path).expect("read identity_load.rs");
+    let lexed = common::source_scan::lex(&src);
+    let spelled: Vec<String> = lexed
+        .strings
+        .iter()
+        .map(|&(s, e)| lexed.chars[s..e].iter().collect::<String>())
+        .filter(|text| text.contains("GLOB 'front.*'"))
+        .collect();
+    assert_eq!(spelled.len(), 1, "the front-op predicate is spelled {} times: {spelled:?}", spelled.len());
+
+    let statements = identity_load::statements();
+    let sql = |name: &str| {
+        statements.iter().find(|(n, _)| *n == name).unwrap_or_else(|| panic!("{name} is in statements()")).1.clone()
+    };
+    let predicate = |name: &str| {
+        sql(name)
+            .split("WHERE scope = ?1 AND ")
+            .nth(1)
+            .unwrap_or_else(|| panic!("{name} carries the shared predicate"))
+            .to_string()
+    };
+    assert_eq!(
+        predicate("front bounds"),
+        predicate("front times"),
+        "the cold bounds and the cached times are one definition"
+    );
+    assert_eq!(predicate("front bounds"), spelled[0], "and it is the one in the source");
 }

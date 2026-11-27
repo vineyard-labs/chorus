@@ -660,7 +660,11 @@ pub const TABLES: &[Table] = &[
         content: &[],
         plain: &[
             ("key", "a setting's name"),
-            ("value", "server settings and counters: instance id, epoch, schema version, VAPID key, last error"),
+            (
+                "value",
+                "server settings and counters: instance id, epoch, schema version, VAPID key, last \
+                 error, and the identity cache's generation token (ACCESS-0, D-448)",
+            ),
         ],
         erase: Erase::Rules(&[]),
         unreached: &[],

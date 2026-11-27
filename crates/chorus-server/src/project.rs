@@ -26,6 +26,10 @@ pub fn after_insert(conn: &Connection, o: &Op) -> anyhow::Result<()> {
     }
     project_insert(conn, o)?;
     if !rebuilding {
+        // ACCESS-0 (D-448): bump the identity cache's invalidation counters for this op, in its own
+        // transaction, right after its rows land. A rebuild replays the counters from the log
+        // instead (they are derived, and the generation token changes at its end).
+        crate::identity_load::after_project(conn, o)?;
         crate::digests::after_project(conn, o)?;
     }
     Ok(())
@@ -1719,6 +1723,8 @@ pub(crate) const RETAINED: &[&str] = &["post_revision"];
 
 pub(crate) const DERIVED: &[&str] = &[
     "scope_digest",
+    // ACCESS-0 (D-448): the projector's invalidation counters, rebuilt empty (a cache may be cold).
+    "identity_cache",
     "system",
     "member",
     "member_group",
@@ -1992,14 +1998,7 @@ pub fn rebuild_swap_timed(
             let t = std::time::Instant::now();
             let check: String = out.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
             ensure!(check == "ok", "the rebuilt database fails its check: {check}");
-            for (name, want) in &copied {
-                // a complete reconstruction legitimately replaces retained rows
-                if RETAINED.contains(&name.as_str()) {
-                    continue;
-                }
-                let got: i64 = out.query_row(&format!("SELECT count(*) FROM \"{name}\""), [], |r| r.get(0))?;
-                ensure!(got == *want, "{name} lost rows in the rebuild ({got} of {want})");
-            }
+            ensure_copied_rows_kept(&out, &copied)?;
             time("(check)", t.elapsed());
             // the server runs it in WAL mode; switching is instant on a file nobody else has open
             out.execute_batch("PRAGMA locking_mode = NORMAL")?;
@@ -2044,6 +2043,28 @@ pub fn rebuild_swap_timed(
     std::fs::remove_file(&aside)?;
     time("(swap)", t.elapsed());
     Ok(n)
+}
+
+/// The copy check a swapped rebuild runs before it swaps: every table it copied keeps all its rows.
+///
+/// `server_meta` is copied as it is, but the fresh file's migrate and the rebuild add rows of their
+/// own (the D-448 identity-cache generation token, at least), so it may gain rows — and must never
+/// lose one: `epoch`, `purge_generation`, `instance_id` and the rest are server state a rebuild has
+/// no right to drop (Neon, ACCESS-0 r2 finding 5; Opus, r3 finding L2).
+fn ensure_copied_rows_kept(out: &Connection, copied: &[(String, i64)]) -> anyhow::Result<()> {
+    for (name, want) in copied {
+        // a complete reconstruction legitimately replaces retained rows
+        if RETAINED.contains(&name.as_str()) {
+            continue;
+        }
+        let got: i64 = out.query_row(&format!("SELECT count(*) FROM \"{name}\""), [], |r| r.get(0))?;
+        if name == "server_meta" {
+            anyhow::ensure!(got >= *want, "{name} lost rows in the rebuild ({got} of {want})");
+        } else {
+            anyhow::ensure!(got == *want, "{name} lost rows in the rebuild ({got} of {want})");
+        }
+    }
+    Ok(())
 }
 
 /// [`rebuild`], reporting how long each op's projection took (by kind; `tests/perf.rs`).
@@ -2321,6 +2342,39 @@ fn rebuild_on(
     )?;
     tx.execute(POST_FTS_FILL, [])?;
     time("(search index)", t.elapsed());
+    let t = std::time::Instant::now();
+    // ACCESS-0 (D-448): a rebuild starts every identity cache over. The generation token makes every
+    // in-process entry from before the rebuild unreachable (a random token, never a counter, so two
+    // databases cannot share one); the chats revision resets with the spaces it belongs to, even if a
+    // fast path repopulated `space` without `after_insert` (the replay skips the projector's bumps).
+    crate::db::rotate_generation(tx)?;
+    tx.execute("UPDATE space SET chats_seq = 0, chats_op_id = ''", [])?;
+    time("(identity cache)", t.elapsed());
     let _ = columns; // kept for diagnostics
     Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ACCESS-0 (Opus r3 finding L2): `rebuild_swap` skips `server_meta` entirely because the fresh
+    /// file's migrate legitimately *adds* the D-448 generation token. Skipping it also hid a real
+    /// loss of `epoch`, `purge_generation`, `instance_id` and the rest, so the check now asks for
+    /// `got >= want` for that table: a lost row still fails the swap.
+    #[test]
+    fn a_lost_server_meta_row_fails_the_swap() {
+        let mut c = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut c).unwrap();
+        let rows: i64 = c.query_row("SELECT count(*) FROM server_meta", [], |r| r.get(0)).unwrap();
+        assert!(rows > 1, "the migrated database has server_meta rows");
+
+        // what the copy counted in the source, and what the fresh file holds after the rebuild
+        let copied = vec![("server_meta".to_string(), rows)];
+        ensure_copied_rows_kept(&c, &copied).expect("all of the source's rows are there, and the token may be added");
+
+        let lost = vec![("server_meta".to_string(), rows + 1)];
+        let error = ensure_copied_rows_kept(&c, &lost).expect_err("a lost server_meta row must fail the swap");
+        assert!(error.to_string().contains("server_meta lost rows in the rebuild"), "{error}");
+    }
 }

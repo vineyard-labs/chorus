@@ -501,6 +501,30 @@ pub fn account_chats() -> String {
     )
 }
 
+/// [`account_chats`] for one space (`?2`, the account in `?1`): the same columns and the same
+/// parent-channel hop, one space instead of all of them.
+///
+/// Stage 4 answers "may this account read or speak here" for one channel and its thread parent
+/// chain, and a `Root` walk stays inside one space, so a policy answer reads exactly these rows.
+/// `identity_load`'s `Chats` cache is keyed on the space's `(chats_seq, chats_op_id)`, which the
+/// projector bumps on a `channel.*` op or a late parent message (`tests/fanout_agreement.rs` proves
+/// the scoped answer equals the whole-world one).
+pub fn account_chats_in_space() -> String {
+    format!(
+        "SELECT c.id, c.kind, s.kind, c.member_ids,
+        CASE WHEN c.kind = 'thread' THEN
+          (SELECT pc.id FROM channel pc
+            WHERE pc.id = {parent} AND pc.space_id = c.space_id)
+        END,
+        c.archived_at IS NOT NULL, c.deleted_at IS NOT NULL
+        FROM channel c JOIN space s ON s.id = c.space_id
+        WHERE c.space_id = ?2 AND s.deleted_at IS NULL
+          AND EXISTS (SELECT 1 FROM scope_access sa WHERE sa.account_id = ?1 AND sa.scope = 'space:' || s.id)
+        ORDER BY c.id",
+        parent = crate::visibility::message_channel_sql("c.parent_message_id"),
+    )
+}
+
 /// Display metadata fallback `(name, icon, color, avatar_blob)` for a thread's immediate parent channel.
 pub type ParentMeta = (Option<String>, Option<String>, Option<String>, Option<String>);
 

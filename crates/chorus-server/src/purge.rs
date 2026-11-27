@@ -316,6 +316,9 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
         // a nightly backup that overlapped this purge can tell its copy predates it (M1)
         let generation: i64 = crate::db::meta(&tx, "purge_generation")?.and_then(|v| v.parse().ok()).unwrap_or(0) + 1;
         crate::db::set_meta(&tx, "purge_generation", &generation.to_string())?;
+        // ACCESS-0 (D-448): the rebuild below rotates it too; naming it here keeps every purge path
+        // (a rebuild, an interrupted run finished later) starting a fresh identity cache generation.
+        crate::db::rotate_generation(&tx)?;
         let authors = data_locations::authors(&tx)?;
         // every step after the commit, recorded here so nothing of the target can outlive a crash
         // or a failure in them (D-462). Files are `blob_cleanup`'s, as D1's sweep retries those.

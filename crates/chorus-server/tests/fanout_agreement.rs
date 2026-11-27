@@ -16,6 +16,7 @@ mod common;
 use std::collections::BTreeSet;
 
 use chorus_core::hlc::Hlc;
+use chorus_core::identity::access;
 use chorus_core::op::Op;
 use chorus_core::sync::Digest;
 use chorus_core::time::{ClockSample, TimeSource};
@@ -43,6 +44,13 @@ impl Rng {
 
 /// `message.send` through the real ingest path; `None` when the server refuses it.
 fn try_say(w: &mut World, who: &str, space: &str, channel: &str, author: &str, extra: Value) -> Option<Op> {
+    say(w, who, space, channel, author, extra).map(|(o, _, _)| o)
+}
+
+/// [`try_say`], with what its own fan-out (inside `ingest::accept`) paid: cold loads and identity
+/// cache hits. The budget path is the ingest call, so this is what a fan-out costs.
+fn say(w: &mut World, who: &str, space: &str, channel: &str, author: &str, extra: Value) -> Option<(Op, u64, u64)> {
+    use chorus_server::identity_load;
     let at = w.at();
     let mut payload = extra;
     payload["channel_id"] = json!(channel);
@@ -76,11 +84,15 @@ fn try_say(w: &mut World, who: &str, space: &str, channel: &str, author: &str, e
         device_id: "phone".into(),
         sample: ClockSample { server_time: at, mono: None, boot_id: None, offset_ms: 0 },
     };
+    let loads = identity_load::loads_on_this_thread();
+    identity_load::reset_cache_stats();
     let (r, new) = ingest::accept(&w.c, &s, o, at, false).unwrap();
+    let loads = identity_load::loads_on_this_thread() - loads;
+    let stats = identity_load::cache_stats();
     if r.error.is_some() {
         return None;
     }
-    new.map(|n| n.op)
+    new.map(|n| (n.op, loads, stats.hits))
 }
 
 fn try_thread(w: &mut World, who: &str, space: &str, parent: &str) -> Option<String> {
@@ -451,48 +463,66 @@ fn on_op_resolves_at_most_once_per_recipient() {
     w.pref(&others[0], &format!("chat_exclude:{elsewhere}"), json!([members[1]]));
     let o = try_say(&mut w, &alice, &space, &room, &members[0], json!({})).unwrap();
     assert_eq!(fanout_cost(&w, &o), (0, 3), "one account with an exclusion elsewhere: no resolve");
+    // one account with an exclusion on this chain: that recipient's first judgement pays one
+    // resolve, and the same op judged again answers from the identity cache
     w.pref(&others[0], &format!("chat_exclude:{room}"), json!([members[1]]));
-    let o = try_say(&mut w, &alice, &space, &room, &members[0], json!({})).unwrap();
-    assert_eq!(fanout_cost(&w, &o), (1, 3), "one account with an exclusion on this chain: one resolve");
+    let (o, loads, consulted) = say(&mut w, &alice, &space, &room, &members[0], json!({})).unwrap();
+    assert_eq!((loads, consulted), (1, 0), "one account with an exclusion on this chain: one resolve");
+    assert_eq!(fanout_cost(&w, &o), (0, 3), "the same op judged again costs no resolve");
     // a recipient that is not notified needs no policy (review finding 4a)
     w.pref(&others[0], &format!("notify_channel:{room}"), json!("mentions"));
-    let o = try_say(&mut w, &alice, &space, &room, &members[0], json!({})).unwrap();
-    assert_eq!(fanout_cost(&w, &o), (0, 2), "the excluding account, not notified: no resolve");
+    let (o, loads, consulted) = say(&mut w, &alice, &space, &room, &members[0], json!({})).unwrap();
+    assert_eq!((loads, consulted), (0, 0), "the excluding account, not notified: no policy");
+    assert_eq!(fanout_cost(&w, &o), (0, 2), "and none when judged again");
 
-    // a DM: its one recipient resolves once, not twice
+    // a DM: 4c answers its one recipient outright
     let dm = w.space(&alice, "dm", "dm");
     w.join(&alice, &dm, &others[1]);
     let general = w.channel(&alice, &dm, "text", "dm", json!({}));
-    let o = try_say(&mut w, &alice, &dm, &general, &members[0], json!({})).unwrap();
-    assert_eq!(fanout_cost(&w, &o), (1, 1), "a DM recipient resolves once");
+    let (o, loads, consulted) = say(&mut w, &alice, &dm, &general, &members[0], json!({})).unwrap();
+    assert_eq!((loads, consulted), (0, 0), "a DM with no listed member of ours: 4c, no resolve");
+    assert_eq!(fanout_cost(&w, &o), (0, 1), "and it still notifies the one recipient");
+    // a kept chat's recipient resolves once, then hits the cache
     let kept = w.private_channel(&others[1], &dm, "kept", &[&members[2]]);
     w.pref(&others[1], &format!("notify_member:{}", members[2]), json!({"dms": "always"}));
-    let o = try_say(&mut w, &alice, &dm, &kept, &members[0], json!({})).unwrap();
-    assert_eq!(fanout_cost(&w, &o), (1, 1), "a kept chat's recipient resolves once");
+    let (o, loads, consulted) = say(&mut w, &alice, &dm, &kept, &members[0], json!({})).unwrap();
+    assert_eq!((loads, consulted), (1, 0), "a kept chat's recipient resolves once");
+    assert_eq!(fanout_cost(&w, &o), (0, 1), "and the cache answers the next judgement");
 }
 
 /// Every account's chat policy in every channel through `identity_load::chat_policy` (with its
-/// no-resolve shortcut) and through the full resolve; they must be equal. Counts which way each
-/// answer went: `(answered without a resolve, resolved, answered without a resolve for an account
-/// that has `chat_exclude:` rows, none of them on the chain)`.
-fn compare_policies(b: &Built, seed: u64, stage: &str, counts: &mut (usize, usize, usize)) {
+/// shortcuts and the identity cache) and through the full resolve; they must be equal. Counts which
+/// way each answer went: `(answered from the walk without consulting the identity cache, answered
+/// by resolving, answered without the cache for an account that has `chat_exclude:` rows none of
+/// them on the chain)`, and how many of the shortcut answers were a DM's 4c (`space.kind = 'dm'`).
+fn compare_policies(b: &Built, seed: u64, stage: &str, counts: &mut (usize, usize, usize, usize)) {
     use chorus_server::identity_load;
     let at = common::identity::NOW + 1_000_000_000;
     let mut st = b.w.c.prepare("SELECT id FROM channel ORDER BY id").unwrap();
     let channels: Vec<String> = st.query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
     for a in &b.accounts {
         for ch in &channels {
-            let before = identity_load::loads_on_this_thread();
+            identity_load::reset_cache_stats();
+            let loads = identity_load::loads_on_this_thread();
             let fast = identity_load::chat_policy(&b.w.c, a, at, ch).unwrap();
-            let loads = identity_load::loads_on_this_thread() - before;
+            let cold = identity_load::loads_on_this_thread() - loads;
+            let s = identity_load::cache_stats();
+            let consulted = s.hits + s.misses + s.warm_front_hits + s.bypasses > 0;
             let full = identity_load::resolved(&b.w.c, a, at, ch).unwrap();
-            assert_eq!(fast, full, "seed {seed}, {stage}: {a} in {ch} ({loads} loads)");
-            if loads == 0 {
+            assert_eq!(fast, full, "seed {seed}, {stage}: {a} in {ch} ({cold} loads, {s:?})");
+            if !consulted {
                 counts.0 += 1;
                 counts.2 += usize::from(
                     b.w.count(
                         "SELECT count(*) FROM pref WHERE account_id = ?1 AND key LIKE 'chat_exclude:%'",
                         &[a as &dyn rusqlite::ToSql],
+                    ) > 0,
+                );
+                counts.3 += usize::from(
+                    b.w.count(
+                        "SELECT count(*) FROM channel c JOIN space s ON s.id = c.space_id
+                          WHERE c.id = ?1 AND s.kind = 'dm'",
+                        &[ch as &dyn rusqlite::ToSql],
                     ) > 0,
                 );
             } else {
@@ -512,7 +542,7 @@ fn compare_policies(b: &Built, seed: u64, stage: &str, counts: &mut (usize, usiz
 /// malformed list, a lost scope, a deleted space.
 #[test]
 fn the_chat_policy_shortcut_equals_the_full_resolve() {
-    let mut counts = (0usize, 0usize, 0usize);
+    let mut counts = (0usize, 0usize, 0usize, 0usize);
     for seed in 1..=24u64 {
         let mut b = build(seed);
         let mut rng = Rng(seed.wrapping_mul(0x2545_f491_4f6c_dd1d) | 1);
@@ -575,13 +605,16 @@ fn the_chat_policy_shortcut_equals_the_full_resolve() {
         }
 
         // break the chains, one way at a time (straight in the tables: a projection may hold
-        // states the ops of today would refuse)
+        // states the ops of today would refuse; each edit stands in for an op, so the space's
+        // chats revision is bumped as the projector would have)
         let pick = |rng: &mut Rng| all[rng.below(all.len() as u64) as usize].clone();
         let ch = pick(&mut rng);
         b.w.c.execute("UPDATE channel SET archived_at = 1 WHERE id = ?1", [&ch]).unwrap();
+        plant(&b.w);
         compare_policies(&b, seed, "a channel archived", &mut counts);
         let ch = pick(&mut rng);
         b.w.c.execute("UPDATE channel SET member_ids = '5' WHERE id = ?1", [&ch]).unwrap();
+        plant(&b.w);
         compare_policies(&b, seed, "a malformed list", &mut counts);
         let parent: Option<String> =
             b.w.c
@@ -594,10 +627,12 @@ fn the_chat_policy_shortcut_equals_the_full_resolve() {
                 .flatten();
         if let Some(parent) = parent {
             b.w.c.execute("DELETE FROM message WHERE id = ?1", [&parent]).unwrap();
+            plant(&b.w);
             compare_policies(&b, seed, "a parent message erased", &mut counts);
         }
         let ch = pick(&mut rng);
         b.w.c.execute("UPDATE channel SET deleted_at = 1 WHERE id = ?1", [&ch]).unwrap();
+        plant(&b.w);
         compare_policies(&b, seed, "a channel deleted", &mut counts);
         let a = b.accounts[1 + rng.below(b.accounts.len() as u64 - 1) as usize].clone();
         b.w.c.execute("DELETE FROM scope_access WHERE account_id = ?1 AND scope = ?2", [&a, &b.scopes[0]]).unwrap();
@@ -611,6 +646,141 @@ fn the_chat_policy_shortcut_equals_the_full_resolve() {
     assert!(counts.1 > 1_000, "only {} answers resolved", counts.1);
     // the D3 merge's narrowing (only exclusions on the chain count) is taken, many times
     assert!(counts.2 > 500, "only {} shortcut answers for accounts with exclusions elsewhere", counts.2);
+    // and 4c answers a DM without one of our members listed on its chain
+    assert!(counts.3 > 100, "only {} shortcut answers for a DM (4c)", counts.3);
+}
+
+/// How the answer is expected to be produced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Taken {
+    /// 4b/4c: answered from the walk, without consulting the identity cache at all. `loads` is the
+    /// number of cold loads that answer is allowed to have paid (0 for a shortcut).
+    Shortcut(u64),
+    /// The cache path: exactly one consultation of the identity cache (a hit, a warm front
+    /// re-resolve, a miss or a bypass).
+    Cached,
+}
+
+/// One `chat_policy` answer beside the full resolve's, and what producing it cost. The identity
+/// cache makes `loads` alone a poor witness (a hit loads nothing), so the cache's own counters say
+/// which path answered.
+fn policy_beside_resolve(w: &mut World, who: &str, channel: &str, want: Taken, why: &str) -> access::ChatPolicy {
+    use chorus_server::identity_load;
+    let at = w.at();
+    let loads = identity_load::loads_on_this_thread();
+    identity_load::reset_cache_stats();
+    let fast = identity_load::chat_policy(&w.c, who, at, channel).unwrap();
+    let paid = identity_load::loads_on_this_thread() - loads;
+    let stats = identity_load::cache_stats();
+    let cache = stats.hits + stats.misses + stats.warm_front_hits + stats.bypasses;
+    let full = identity_load::resolved(&w.c, who, at, channel).unwrap();
+    assert_eq!(fast, full, "{why}: the shortcut changed the answer");
+    match want {
+        Taken::Shortcut(expected_loads) => {
+            assert_eq!(cache, 0, "{why}: 4b/4c must not consult the identity cache (stats {stats:?})");
+            assert_eq!(paid, expected_loads, "{why}: 4b/4c must not load");
+        }
+        Taken::Cached => assert_eq!(cache, 1, "{why}: the cache path must answer exactly once (stats {stats:?})"),
+    }
+    fast
+}
+
+/// A hand-written table edit stands in for an op the projector would have bumped a revision for
+/// (ACCESS-0). Without it a `Chats` cache entry would answer from before the edit: only ops bump.
+fn plant(w: &World) {
+    w.c.execute("UPDATE space SET chats_seq = chats_seq + 1, chats_op_id = chats_op_id || 'x'", []).unwrap();
+}
+
+/// ACCESS.md §4.3 4c (slice 0), part of `the_chat_policy_shortcut_equals_the_full_resolve`'s
+/// contract: a DM whose every hop is well formed and lists none of the account's members is the
+/// same open/closed line the shared shortcut draws; every way of breaking that must fall back to
+/// the resolve and still agree with it.
+#[test]
+fn the_dm_shortcut_is_exact() {
+    use chorus_core::identity::access::Kept;
+    use serde_json::json;
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let bob = w.account("person", "bob");
+    let am = w.member(&alice, "A");
+    let bm = w.member(&bob, "B");
+    let gone = w.member(&alice, "Away");
+    w.delete(&alice, &gone);
+    let (dm, general) = common::identity::dm(&mut w, &alice, &bob);
+    let kept = w.private_channel(&alice, &dm, "kept", &[am.as_str()]);
+    let kept_gone = w.private_channel(&alice, &dm, "kept-gone", &[gone.as_str()]);
+
+    // an ordinary DM: open, and answered without a load or a cache, for both sides
+    for who in [&alice, &bob] {
+        let answer = policy_beside_resolve(&mut w, who, &general, Taken::Shortcut(0), "an open DM");
+        assert_eq!(answer.kept, Kept::Open, "an open DM keeps everyone");
+    }
+    // a D-098 list naming one of ours keeps the speaker limit: bob cannot shortcut either, because
+    // the list names *alice's* member, not his
+    let mine = policy_beside_resolve(&mut w, &alice, &kept, Taken::Cached, "a list naming our member");
+    assert!(matches!(mine.kept, Kept::Members(_)), "the D-098 limit applies: {:?}", mine.kept);
+    policy_beside_resolve(&mut w, &bob, &kept, Taken::Shortcut(0), "a list naming another account's member");
+    // a deleted (and an archived) member of ours counts exactly like a live one
+    policy_beside_resolve(&mut w, &alice, &kept_gone, Taken::Cached, "a list naming our deleted member");
+    w.archive(&alice, &am);
+    policy_beside_resolve(&mut w, &alice, &kept, Taken::Cached, "a list naming our archived member");
+    w.op(&alice, "member.unarchive", &format!("account:{alice}"), &am, json!({}));
+    w.op(&alice, "member.restore", &format!("account:{alice}"), &gone, json!({}));
+
+    // a malformed list never shortcuts (UI11b: it is never an unrestricted list)
+    for (raw, why) in [("null", "JSON null"), (r#""x""#, "a string"), (r#"["a", 5]"#, "a non-string item")] {
+        w.c.execute("UPDATE channel SET member_ids = ?1 WHERE id = ?2", rusqlite::params![raw, general]).unwrap();
+        plant(&w);
+        policy_beside_resolve(&mut w, &bob, &general, Taken::Cached, why);
+        w.c.execute("UPDATE channel SET member_ids = NULL WHERE id = ?1", [&general]).unwrap();
+        plant(&w);
+    }
+
+    // an exclusion off the chain does not turn 4c off (the D3 merge's narrowing); one on the chain
+    // does (D-264 hard DM exclusions)
+    w.pref(&bob, &format!("chat_exclude:{general}"), json!([bm]));
+    policy_beside_resolve(&mut w, &bob, &kept, Taken::Shortcut(0), "a chat_exclude off the chain");
+    w.pref(&bob, &format!("chat_exclude:{kept}"), json!([bm]));
+    policy_beside_resolve(&mut w, &bob, &kept, Taken::Cached, "a chat_exclude on the chain");
+
+    // an internal space never shortcuts, and `space.kind = NULL` is internal, never a DM
+    let home = common::identity::internal(&mut w, &alice);
+    let own = w.private_channel(&alice, &home, "own", &[am.as_str()]);
+    let plain = w.channel(&alice, &home, "text", "notes", json!({}));
+    for ch in [&own, &plain] {
+        policy_beside_resolve(&mut w, &alice, ch, Taken::Cached, "an internal space");
+    }
+    w.c.execute("UPDATE space SET kind = NULL WHERE id = ?1", [&home]).unwrap();
+    plant(&w);
+    for ch in [&own, &plain] {
+        policy_beside_resolve(&mut w, &alice, ch, Taken::Cached, "a NULL space kind (internal)");
+    }
+}
+
+/// ACCESS.md §6.6 R3-11, named: an exclusion on a DM's own chain keeps it away from 4c, and the
+/// resolve it falls back to is the same answer the shortcut-eligible side gets everywhere else.
+#[test]
+fn reg_r3_4c_dm_with_exclusion_not_shortcut() {
+    use chorus_core::identity::access::Kept;
+    use serde_json::json;
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let bob = w.account("person", "bob");
+    let bm = w.member(&bob, "B");
+    let (_dm, general) = common::identity::dm(&mut w, &alice, &bob);
+    // no member of bob's is listed, so the only thing that can keep 4c off is the exclusion
+    let answer = policy_beside_resolve(&mut w, &bob, &general, Taken::Shortcut(0), "a DM with no exclusion");
+    assert_eq!(answer.kept, Kept::Open, "no exclusion, no limit");
+    w.pref(&bob, &format!("chat_exclude:{general}"), json!([bm]));
+    let answer = policy_beside_resolve(&mut w, &bob, &general, Taken::Cached, "a DM with an exclusion on its chain");
+    assert_eq!(answer.kept, Kept::Open, "the exclusion narrows speakers, not the kept set");
+    assert!(
+        matches!(answer.speakers, chorus_core::identity::access::Speakers::Except(_)),
+        "the excluded member is the whole speaker rule: {:?}",
+        answer.speakers
+    );
+    assert!(!answer.speakers.allows(Some(&bm)), "the excluded member cannot speak");
+    assert!(answer.speakers.allows(Some(&alice)), "and everyone else can");
 }
 
 /// `activity::judge_every_recipient_on_this_thread` is a thread-local test switch with no production
@@ -636,11 +806,16 @@ impl Drop for JudgeEveryRecipient {
 /// (`Kept::Members` needs a DM space). Over the generated worlds, with about half the accounts
 /// quiet (no ring preference, so only a mention reaches them) and most accounts excluding one of
 /// their members on the shared space's root channels (so on its ops' chains, where an exclusion
-/// costs a resolve), every op queues exactly what it queued when every recipient was judged, and
-/// skipping saves resolves.
+/// costs a policy), every op queues exactly what it queued when every recipient was judged, and
+/// skipping saves the work. The work is counted by the identity cache's consultations, not by cold
+/// loads: since ACCESS-0 a repeated judgement is a cache hit, which costs no load either.
 #[test]
 fn judging_only_notified_recipients_queues_the_same() {
-    use chorus_server::identity_load::loads_on_this_thread;
+    use chorus_server::identity_load;
+    let consultations = || {
+        let s = identity_load::cache_stats();
+        s.hits + s.misses + s.warm_front_hits + s.bypasses
+    };
     let rows = |w: &World, o: &Op| -> BTreeSet<(String, String, String)> {
         let mut st =
             w.c.prepare("SELECT recipient_account_id, kind, payload FROM notification WHERE source_op_id = ?1")
@@ -673,24 +848,24 @@ fn judging_only_notified_recipients_queues_the_same() {
             let run = |every: bool| {
                 b.w.c.execute("DELETE FROM notification WHERE source_op_id = ?1", [&o.id]).unwrap();
                 let _judge = JudgeEveryRecipient::new(every);
-                let before = loads_on_this_thread();
+                identity_load::reset_cache_stats();
                 activity::on_op(&b.w.c, o, o.time()).unwrap();
-                (rows(&b.w, o), loads_on_this_thread() - before)
+                (rows(&b.w, o), consultations())
             };
-            let (every, every_loads) = run(true);
-            let (notified, notified_loads) = run(false);
+            let (every, every_work) = run(true);
+            let (notified, notified_work) = run(false);
             assert_eq!(
                 notified, every,
                 "seed {seed}: op {} queued differently when quiet recipients were skipped",
                 o.id
             );
-            assert!(notified_loads <= every_loads, "seed {seed}: op {} resolved more", o.id);
+            assert!(notified_work <= every_work, "seed {seed}: op {} did more work", o.id);
             compared += 1;
             queued += notified.len();
-            saved += every_loads - notified_loads;
+            saved += every_work - notified_work;
         }
     }
     assert!(compared > 300, "only {compared} ops compared");
     assert!(queued > 300, "only {queued} notifications queued");
-    assert!(saved > 100, "skipping quiet recipients saved only {saved} resolves");
+    assert!(saved > 100, "skipping quiet recipients saved only {saved} policies");
 }

@@ -721,20 +721,30 @@ G7 goes through one function, `identity::policy(conn, account, channel, now)` (s
      `(presence_seq, presence_op_id)` in the op's tx. `identity_cache` is in `project::DERIVED` and
      `data_locations` (via `projections()`) and **skipped** in `backup::verify_rebuild` (`backup.rs`,
      like `scope_digest`); **`Db::read()` (`PRAGMA query_only = ON`) never writes `identity_cache.config`**
-     (LRU fills on reads; DB `config` is `NULL` in Slice 0 or writer-only).
+     (LRU fills on reads; DB `config` is `NULL` in Slice 0 or writer-only). The token is written in the
+     final migration's own transaction, and a database that has no token at all (migrated by an older
+     build, or with that write lost) has no usable cache key: `chat_policy` then bypasses all four LRUs
+     and answers from the cold resolve, never from a collapsed `("", 0, "", 0, "")` entry.
    - **Rollback-safe cache key and tx-snapshot fills.** Do **not** forbid fills inside `SAVEPOINT
      accept_op` or `Db::read()` (`BEGIN DEFERRED`). The LRU keys on `(generation, account_id, config_seq,
      config_op_id, presence_seq, presence_op_id)` and stores `(Config, Presence, Resolution)` with
-     `[valid_from, valid_until)`: a rolled-back op at `(N+1, op_id=X)` never collides with the next real
-     op `(N+1, op_id=Y != X)`, while production `message.send` fan-out inside `accept_op` safely warms
-     recipients' already-committed entries at once. Keep an optional `no_cache_fill` guard **only** for
-     synthetic test dry-run `SAVEPOINT`s (§6.1 A.3) to avoid LRU churn.
+     `[valid_from, valid_until)`. Each `*_op_id` is a **chained revision id**, `rev = H(prev_rev ‖
+     op_id)` (`chained_rev` in `identity_load.rs`), not the op id: the key names the counter's whole
+     history, so a fill can only ever be reused by the same history. That is the stronger guarantee
+     Opus r3 M1 asked for: `op.seq` is a SQLite rowid without AUTOINCREMENT, so a rolled-back seq is
+     handed out again and the same `(seq, op_id)` can come back after a *different* committed prefix
+     (a `SAVEPOINT` rollback, a whole-batch rollback, and a retry that reuses the rowid); with
+     chaining that is a different revision id and a miss, while production `message.send` fan-out
+     inside `accept_op` safely warms recipients' entries. Keep an optional `no_cache_fill` guard
+     **only** for synthetic test dry-run `SAVEPOINT`s (§6.1 A.3) to avoid LRU churn.
    - **Timed and presence bounds (`[valid_from, valid_until)`).** Reconciled with IDENTITY §1.7 (cache
      **current**, non-historical presence only): `valid_from = max(latest_front_boundary_le_at,
      prev_timed_boundary)` and `valid_until = min(next_future_front_boundary_gt_at, next_timed_boundary)`
      (from `since_at`/`until_at`, `TimeRules`). Configured accounts: `latest_front_boundary_le_at` is
-     `max(coalesce(occurred_at, device_at))` over applied `front.*` ops `<= at` (Slice 0 adds missing
-     `'front.unretract'` to `FRONT_LATER` in `identity_load.rs:459`), and historical calls (`front_ops_later
+     `max(coalesce(occurred_at, device_at))` over applied `front.*` ops `<= at` (slice 0 added the
+     missing `'front.unretract'` to the one front-op predicate, `front_ops_where!` in
+     `identity_load.rs`, shared by the cold bounds and the cached times — L1), and historical calls
+     (`front_ops_later
      == true`) **bypass cache without reading or filling** (`+∞` presence bound when `false`). Legacy
      accounts (`front_interval`): `max({start_at <= at} ∪ {end_at <= at})` and `min({start_at > at} ∪
      {end_at > at})`.
@@ -743,6 +753,10 @@ G7 goes through one function, `identity::policy(conn, account, channel, now)` (s
      DEFAULT '')` on `space` and read them in `SPACE_FOR_POLICY` at zero extra queries; update in the op's
      tx on `channel.*` and late parent fills (`message.send`/`forward` resolving a thread's
      `parent_message_id`); key the `Chats` LRU on `(generation, space_id, chats_seq, chats_op_id)`.
+     The key carries no account because the rows are account-independent **only after** the
+     readability gate: `chats_for` takes a `ReadableSpace` proof that only `identity_load::policy`
+     constructs, after `SPACE_FOR_POLICY` said "readable", so a caller that skips the gate does not
+     compile (Opus r3 N1).
      `rebuild` clears `DERIVED` (resetting `space.(chats_seq, chats_op_id)` to `(0, '')` where single-op
      fast paths skip `after_insert`) and rotates `generation`; `backup::verify_rebuild` (`backup.rs`, like
      `front_review` and `read_state`) compares `space`'s authoritative columns excluding `chats_seq, chats_op_id`.
@@ -753,7 +767,10 @@ G7 goes through one function, `identity::policy(conn, account, channel, now)` (s
      compositions, remaps, `front.lock`, `system.set` time rules) bump `(config_seq, config_op_id)`
      (cold resolve, **measured** 3.7–3.8 ms on §13 world; the op/pref classifier incl. `chat_exclude:` lives
      in `identity_load.rs` and is called by `project.rs` so `chat_policy_choke_point.rs` stays green). Ordinary messages touch nothing unless
-     late-parent fill bumps `space.(chats_seq, chats_op_id)`. Every `op::CATALOGUE` kind is classified
+     late-parent fill bumps `space.(chats_seq, chats_op_id)`. `space.create`/`space.set` bump the same
+     chats revision as `channel.*`: both are LWW upserts of the space's own row, so a later one can
+     change `space.kind` — and with it every chat's `SpaceKind` and the D-098/D-264 branch — without
+     touching a channel row (Neon r2 finding 3). Every `op::CATALOGUE` kind is classified
      with an exhaustiveness test (§5.1); `identity_cache_equals_cold_resolve_after_every_op` proves
      invalidation after every op kind, `purge::run`, `rebuild`, rolled-back `SAVEPOINT`,
      `at1 < front_time < at2` in both orders (configured & legacy), and hits **inside `ingest::accept`**
@@ -1049,7 +1066,8 @@ points; each row is replaced in 1b by the module function as its reader moves:
 In 1a the read matrix asks these per (account, object), unbatched, so it runs the **full** matrix
 every **3rd** step and **touched objects** every step (§6.2). In 1a the test's synthetic clock must
 stay **before** the wall clock (`crate::now_ms()`), because `perms.rs` (`:626`, `:734`) and
-`activity.rs` (`:485`) pass `crate::now_ms()` to `identity_load`'s `FRONT_LATER` check; slice 1b
+`activity.rs` (`:485`) pass `crate::now_ms()` to `identity_load`'s front-boundary check
+(`front_boundaries`/`bounds_in`, a front op after `at`); slice 1b
 threads `now` through `identity::policy`.
 
 **Seeds and shrinking.** The test builds its own `ProptestConfig`: `cases` from `ACCESS_CASES`
@@ -1282,7 +1300,7 @@ From the round-3 re-review (Opus):
 Each slice ships alone and leaves the server no worse; each maps to a row in `PROGRESS.md`.
 
 - **Merged baseline (`d3b8aec3..d859c6f6`)**: D3 (`t3/identity-core-resolver`) has 4a (`on_op` skips unnotified outside DMs), 4b (`excluded_on_chain`), `CurrentView::kept_chat_visible`, and `tests/chat_policy_choke_point.rs`; access D3 findings live here (D-451) and merging drops Q47 (D-452).
-- **Slice 0 — `identity_cache` + 4c (`ACCESS-0`, closes I-D3d; IDENTITY §1.7, §3.3; migration `0039`+ reserved from `NUMBERS.md`).** Per-account `identity_cache` (`config_seq`, `config_op_id`, `presence_seq`, `presence_op_id`, `version`, `config`) + random 128-bit `server_meta.generation` (rotated on rebuild, purge, restore, migration), tx-snapshot LRU fills allowed in `accept_op` & `Db::read()` (`no_cache_fill` guard only for synthetic test dry runs; `Db::read()` never writes DB `config`), presence + config `[valid_from, valid_until)` bounds (historical configured calls bypass cache; `'front.unretract'` in `FRONT_LATER`), `space.(chats_seq, chats_op_id)` read in `SPACE_FOR_POLICY` (bumped on `channel.*`/late-parent), `project::DERIVED` + `data_locations` (skipped in `backup::verify_rebuild`), exact 4c DM shortcut (all `member` rows, strict `"dm"`, JSON `"null"` malformed, `excluded_on_chain`), `identity_cache_equals_cold_resolve_after_every_op`, `fanout_identity_cache_gap` (§13 recipient: on/off-chain exclusions + `Dm` + `DmKept`, asserting hits inside `ingest::accept`). Gates any deploy containing D3.
+- **Slice 0 — `identity_cache` + 4c (`ACCESS-0`, closes I-D3d; IDENTITY §1.7, §3.3; migration `0039`+ reserved from `NUMBERS.md`).** Per-account `identity_cache` (`config_seq`, `config_op_id`, `presence_seq`, `presence_op_id`, `version`, `config`) + random 128-bit `server_meta.generation` (rotated on rebuild, purge, restore, migration), tx-snapshot LRU fills allowed in `accept_op` & `Db::read()` (`no_cache_fill` guard only for synthetic test dry runs; `Db::read()` never writes DB `config`), presence + config `[valid_from, valid_until)` bounds (historical configured calls bypass cache; `'front.unretract'` in the one `front_ops_where!` predicate), `space.(chats_seq, chats_op_id)` read in `SPACE_FOR_POLICY` (bumped on `channel.*`, `space.create`/`space.set` and late-parent fills), `project::DERIVED` + `data_locations` (skipped in `backup::verify_rebuild`), exact 4c DM shortcut (all `member` rows, strict `"dm"`, JSON `"null"` malformed, `excluded_on_chain`), `identity_cache_equals_cold_resolve_after_every_op`, `fanout_identity_cache_gap` (§13 recipient: on/off-chain exclusions + `Dm` + `DmKept`, asserting hits inside `ingest::accept`). Gates any deploy containing D3.
 - **With purge (`ecf5a573`, D-457 amended + D-463):** already keeps `chorus_core::op::TOMBSTONE_KEYS` (`channel_id`, `reply_to`, `visibility` mode only with `{"mode":"all"}` for omitted public visibility, `thread_id`, `parent_message_id`, `space_id`; re-exported by `data_locations`); 1b reads purged parent `channel_id` from the op row.
 - **Slice 1a (`ACCESS-1a`) — reference + tests on merged tree:** `chorus-core/src/access/` (reference, `World::from_log`, `effects`), `access_differential.rs` via D3's public entry points (§6.1; synthetic then wall clock; full matrix every 3rd step, A.4 rotated every 4 steps, A.5 subset + ring-all/test wants), `access_damaged.rs`, named cases, `known_drift.json`, `tests/access_choke_point.rs` (extending `ancestry_invariants` + `chat_policy_choke_point`). First commit sets `ACCESS_CASES` (§6.2). Leaks fixed at once. No migration.
 - **Pre-1b core dependency fix (`ACCESS-core-deps`, closes I-D3c client half):** `ClientStore::parent_state` (`sync.rs`) evaluates the `Rejected > Pending > Unknown > Confirmed` lattice over `deps(op)` (a typed `(table, entity)` union: non-creating `op.entity()`/`op::message_subject`, `parent_message_id`, `reply_to`, `forward_of_id`, `channel_id`, `attachments`, `repost_of`/`quote.post_id`, own-account member targets and post-reaction `member_id`, excluding a creating op's own new entity), and `ClientEngine::pump` holds a dependent behind the op that creates what it names — in flight, held or still pending, keyed by `(table, entity)` and one round trip per level — plus server `app/sync.rs` transitive same-batch `held` propagation over those same `deps` when holding a creating dependent (`reg_id3c_reply_to_own_uploading_message`, `reg_id3c_thread_and_reply_on_slow_mode_message`, `reg_id3c_transitive_hold_3op`, `reg_id3c_multi_dep_confirmed_plus_pending_or_unknown`, each with a raw single-batch half). **Must land before slice 1b's ingest commit.**
@@ -1373,7 +1391,7 @@ those the round-2 re-review reopened, which the next table answers: Neon 3 and 4
 | Finding | Change & verification |
 | --- | --- |
 | 1 rollback-safe `identity_cache` key & production fills | `(config_seq, config_op_id, presence_seq, presence_op_id)` + random 128-bit `server_meta.generation` in LRU key; fills allowed inside `accept_op` and `Db::read()`; `no_cache_fill` guard for §6.1 A.3 synthetic dry runs only; hits inside `ingest::accept` asserted (§4.3, §6.1 A.3, §6.6, §7, D-448) |
-| 2 presence time bounds in `[valid_from, valid_until)` | Reconciled with IDENTITY §1.7: current presence only; `valid_from`/`valid_until` bounded by both presence boundaries (`FRONT_LATER` incl. `'front.unretract'` / `front_interval`) and timed rules; historical configured calls bypass cache; `at1 < front_time < at2` in both orders tested for configured & legacy (§4.3, §6.6, D-448) |
+| 2 presence time bounds in `[valid_from, valid_until)` | Reconciled with IDENTITY §1.7: current presence only; `valid_from`/`valid_until` bounded by both presence boundaries (the one `front_ops_where!` predicate incl. `'front.unretract'`, / `front_interval`) and timed rules; historical configured calls bypass cache; `at1 < front_time < at2` in both orders tested for configured & legacy (§4.3, §6.6, D-448) |
 | 3 `ACCESS-core-deps` `deps(op)`, lattice, typed `pump` | `deps(op)` keeps non-creating `op.entity()`/`message_subject`, `parent_message_id`, `reply_to`, `forward_of_id`, `channel_id`, `attachments`, `repost_of`/`quote.post_id` and member targets (`creating.id != op.id`), keyed `(table, entity)`; `Rejected > Pending > Unknown > Confirmed` lattice; `pump` never rides a dependent with the op that creates what it names (in flight, held or pending), cycle-safe after a full scan; server same-batch `held` over the same deps; `reg_id3c_transitive_hold_3op` + `reg_id3c_multi_dep_confirmed_plus_pending_or_unknown` (§2.3, §3.1, §6.6, §7, `PROGRESS.md`, D-446) |
 | 4 Slice 0 buildability gaps | `space.(chats_seq, chats_op_id)` read in `SPACE_FOR_POLICY`; `backup::verify_rebuild` skips `identity_cache` and `space.(chats_seq, chats_op_id)`; `Db::read()` never writes DB `config`; random 128-bit `generation` isolates test DBs; `state.*` & `chat_exclude:`/`chat.hide_private`/`identity.*`/`member_subsystem:` explicit in §4.3 & Appendix A; migration `0039`+ from `NUMBERS.md`; `IDENTITY.md` §1.2/§3.3 reconciled (§4.3, §4.7, §7, Appendix A, `IDENTITY.md`, D-448) |
 | 5 precision (4c, `DmKept`, D-463, `f98d016b` 4a order) | 4c checks all `member` rows (incl. archived/deleted), strict `"dm"`, JSON `"null"` malformed; `DmKept` (`member_ids = [mem1]`) added in `fanout_identity_cache_gap`; D-463 tombstones write `{"mode":"all"}` when public `visibility` omitted & `TOMBSTONE_KEYS` in `chorus-core`; `f98d016b` 4a accurately described as cheap wants skipping quiet recipients before `identity::policy` (§1.3, §2.8, §2.15, §4.3, §4.6, §4.7, §6.6, §7, D-448, D-449, D-451) |
