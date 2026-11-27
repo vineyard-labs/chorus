@@ -23,7 +23,7 @@ use chorus_core::hlc::Hlc;
 use chorus_core::op::Op;
 use chorus_core::time::{ClockSample, TimeSource};
 use chorus_server::api_data::Principal;
-use chorus_server::{app, digests, identity_load, ingest, messages, perms, polls, receipts, search_view, spaces};
+use chorus_server::{app, digests, ingest, messages, perms, polls, receipts, search_view, spaces};
 use common::identity::World;
 use common::source_scan::{block_end, collect_rs_files, is_ident, keyword_at, lex, skip_ws, test_module_ranges};
 use serde_json::{Value, json};
@@ -848,12 +848,16 @@ fn per_site_ancestry_matrix() {
 
         // 8. identity_load: chat_policy (its no-resolve shortcut here) equals the full resolve
         let at = w.at();
-        let pol = identity_load::chat_policy(&w.c, &bob, at, &leaf_ch).unwrap();
-        assert_eq!(pol.kept != perms::Kept::Closed, expect_open_policy, "{case}: identity_load::chat_policy");
+        let pol = chorus_server::access::identity::policy(&w.c, &bob, &leaf_ch, at).unwrap();
+        assert_eq!(
+            pol.kept != perms::Kept::Closed,
+            expect_open_policy,
+            "{case}: chorus_server::access::identity::chat_policy"
+        );
         assert_eq!(
             pol,
-            identity_load::resolved(&w.c, &bob, at, &leaf_ch).unwrap(),
-            "{case}: identity_load::chat_policy's shortcut against the full resolve"
+            chorus_server::access::identity::resolved(&w.c, &bob, at, &leaf_ch).unwrap(),
+            "{case}: chorus_server::access::identity::chat_policy's shortcut against the full resolve"
         );
 
         // 9. access::state::of + ingest write for Bob

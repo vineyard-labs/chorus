@@ -29,7 +29,7 @@ pub fn after_insert(conn: &Connection, o: &Op) -> anyhow::Result<()> {
         // ACCESS-0 (D-448): bump the identity cache's invalidation counters for this op, in its own
         // transaction, right after its rows land. A rebuild replays the counters from the log
         // instead (they are derived, and the generation token changes at its end).
-        crate::identity_load::after_project(conn, o)?;
+        crate::access::identity::after_project(conn, o)?;
         crate::digests::after_project(conn, o)?;
     }
     Ok(())

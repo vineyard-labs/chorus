@@ -26,7 +26,6 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
 pub use chorus_core::identity::access::Kept;
-use chorus_core::identity::access::Speakers;
 use chorus_core::op::Op;
 
 use crate::access::chain::message_channel;
@@ -405,7 +404,8 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     // private chats (D-098) are a DM's only (D-155), but an exclusion is hard in any chat outside
     // our own space (D-264): `private_chat` still leaves `member_ids` alone outside a DM.
     if !matches!(kind.as_deref(), None | Some("internal"))
-        && let Some(why) = private_chat(conn, author, o, space, kind.as_deref())?
+        && let Some(why) =
+            crate::access::identity::speaker_denial(conn, author, o, space, kind.as_deref(), crate::now_ms())?
     {
         return Ok(Some(WriteDenial::forbidden(why)));
     }
@@ -676,162 +676,6 @@ fn special_denied(
     Ok(None)
 }
 
-/// D-098's notification rule, including closed chats and hard exclusions. Read-only.
-pub fn kept_answer(conn: &Connection, account: &str, channel: &str) -> anyhow::Result<Kept> {
-    Ok(crate::identity_load::chat_policy(conn, account, crate::now_ms(), channel)?.kept)
-}
-
-/// A chat with a member who is a subsystem (D-092) includes everyone inside them, recursively
-/// (owner, 2026-11-02): the `member_subsystem:<id>` account pref names their subsystem group, and
-/// its present, active members are inside. One with someone inside never reaches the subsystem.
-pub(crate) fn with_parts(conn: &Connection, account: &str, mut ids: Vec<String>) -> rusqlite::Result<Vec<String>> {
-    if ids.is_empty() {
-        return Ok(ids);
-    }
-    let mut inside = conn.prepare_cached(
-        "SELECT gm.member_id FROM pref p
-         JOIN member_group g ON g.id = json_extract(p.value, '$') AND g.account_id = ?1
-              AND g.kind = 'subsystem' AND g.deleted_at IS NULL
-         JOIN group_membership gm ON gm.group_id = g.id AND gm.is_present
-         JOIN member m ON m.id = gm.member_id AND m.account_id = ?1 AND m.archived_at IS NULL AND m.deleted_at IS NULL
-         WHERE p.account_id = ?1 AND p.device_id = '' AND p.key = 'member_subsystem:' || ?2
-         ORDER BY gm.member_id",
-    )?;
-    let mut i = 0;
-    while i < ids.len() {
-        let found: Vec<String> =
-            inside.query_map(params![account, ids[i]], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        for id in found {
-            if !ids.contains(&id) {
-                ids.push(id);
-            }
-        }
-        i += 1;
-    }
-    Ok(ids)
-}
-
-fn member_account(conn: &Connection, member: &str) -> rusqlite::Result<Option<String>> {
-    conn.prepare_cached("SELECT account_id FROM member WHERE id = ?1")?
-        .query_row([member], |r| r.get(0))
-        .optional()
-        .map(Option::flatten)
-}
-
-fn string_list(v: Option<&Value>) -> Vec<String> {
-    v.and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect()
-}
-
-/// D-098, private chats in a DM space (D-155): an account whose members a chat is kept
-/// to (`member_ids`) speaks there only as them; `member_ids` names only members of the space's
-/// accounts; and only an account changes which of its own members are listed, so the other side
-/// can't open someone's private chat to the rest of their system. `Some(reason)`: refused.
-fn private_chat(
-    conn: &Connection,
-    author: &str,
-    o: &Op,
-    space: &str,
-    kind: Option<&str>,
-) -> anyhow::Result<Option<String>> {
-    let p = &o.payload;
-    let k = o.kind.as_str();
-    if matches!(k, "channel.create" | "channel.set") {
-        // D-155: `member_ids` has no effect outside a DM space, so this half runs only there.
-        if kind != Some("dm") {
-            return Ok(None);
-        }
-        let Some(listed) = p.get("member_ids") else { return Ok(None) };
-        let listed = string_list(Some(listed));
-        for id in &listed {
-            // a member not projected yet is left alone, like any early reference
-            if let Some(account) = member_account(conn, id)?
-                && !is_member(conn, &account, space)?
-            {
-                return Ok(Some("a private chat can only name members of the accounts in it".into()));
-            }
-        }
-        if let Some(channel) = o.entity() {
-            let before: Option<Option<String>> = conn
-                .prepare_cached("SELECT member_ids FROM channel WHERE id = ?1")?
-                .query_row([channel], |r| r.get(0))
-                .optional()?;
-            // Create is a field-level LWW upsert too. A fresh op id targeting an existing
-            // channel must preserve the peer's entries exactly as a set would. A first create
-            // may still name either side, and an omitted list does not write this field.
-            let Some(before) = before else { return Ok(None) };
-            let before = string_list(before.and_then(|s| serde_json::from_str::<Value>(&s).ok()).as_ref());
-            let others = |ids: &[String]| -> rusqlite::Result<std::collections::BTreeSet<String>> {
-                let mut out = std::collections::BTreeSet::new();
-                for id in ids {
-                    if member_account(conn, id)?.as_deref() != Some(author) {
-                        out.insert(id.clone());
-                    }
-                }
-                Ok(out)
-            };
-            if others(&before)? != others(&listed)? {
-                return Ok(Some("only an account changes which of its members a private chat is kept to".into()));
-            }
-        }
-        return Ok(None);
-    }
-    let Some(channel) = chat_target(conn, o)? else { return Ok(None) };
-    let dm = kind == Some("dm");
-    // D-155/D-264: a shared chat has no speaker rule but an exclusion's. `chat_policy` answers a
-    // shared chat for an author without exclusions from the walk alone (D3 r10: this was the
-    // write path's own shortcut; it is now the one copy, shared with fan-out and delivery).
-    let policy = crate::identity_load::chat_policy(conn, author, crate::now_ms(), &channel)?;
-    if matches!(policy.speakers, Speakers::Closed) {
-        // A truly unprojected channel is an early reference. An existing channel whose policy
-        // is closed (including a broken thread or a deleted space) refuses every write here.
-        // Outside a DM, `read_only` answered every chat that is not available first (D-271);
-        // what is left is a chain `read_only` could not read, which is closed too.
-        let exists: bool = conn
-            .prepare_cached("SELECT EXISTS (SELECT 1 FROM channel WHERE id = ?1)")?
-            .query_row([&channel], |r| r.get(0))?;
-        return Ok(exists.then(|| refusal(dm)));
-    }
-    let units = attribution(conn, o)?;
-    let allowed = if units.is_empty() {
-        policy.speakers.allows(None)
-    } else {
-        units.iter().all(|unit| match unit.as_slice() {
-            [] => policy.speakers.allows(None),
-            speakers => speakers.iter().all(|speaker| policy.speakers.allows(Some(speaker))),
-        })
-    };
-    Ok((!allowed).then(|| refusal(dm)))
-}
-
-/// Who the record `o` projects speaks as, read from the pure core fold (`chorus_core::model::fold_message`)
-/// for messages and from `member_id` for reactions (D3 r5 Astra 2, Opus M2, D3 r7 Group C):
-///
-/// - For `message.send`, `message.forward`, and `message.edit`: folds all existing applied ops
-///   for the message entity together with `o` through `chorus_core::model::project`, respecting
-///   per-field LWW clocks (so an offline edit whose `authors` lose LWW while `text` wins is judged
-///   against the surviving stored speakers) and implicit segment regeneration (an edit updating
-///   `authors` when no explicit `segments` field exists regenerates the implicit segment from the
-///   new `authors`). Empty author strings are filtered out so `""` counts as unattributed (D-272).
-/// - For `reaction.add` / `reaction.remove`: `payload.member_id`.
-fn attribution(conn: &Connection, o: &Op) -> anyhow::Result<Vec<Vec<String>>> {
-    let p = &o.payload;
-    Ok(match o.kind.as_str() {
-        "message.send" | "message.forward" | "message.edit" => {
-            let id = crate::access::subject::of(o).unwrap_or_default();
-            let existing = if id.is_empty() { Vec::new() } else { crate::oplog::for_entity(conn, id)? };
-            chorus_core::model::fold_message(existing.iter(), o, id).attribution
-        }
-        "reaction.add" | "reaction.remove" => vec![str_of(p, "member_id").map(str::to_string).into_iter().collect()],
-        _ => Vec::new(),
-    })
-}
-
 /// Early channel-reach denial (`view`, plus `send` on `message.send`/`forward`) checked BEFORE
 /// `visibility::related_write_allowed` so callers lacking permission in the target chat cannot
 /// probe `reply_to`/`forward_of_id` or aside existence/ownership inside hidden channels.
@@ -900,18 +744,6 @@ pub(crate) fn pre_related_channel_denial(conn: &Connection, author: &str, o: &Op
         return Ok(Some("you don't have the send permission in this channel".into()));
     }
     Ok(None)
-}
-
-/// The refusal text. In a DM it is D-098's (§5.7 reuses it for an exclusion there): the chat is
-/// kept to some of the author's members, or cannot be read at all. Outside a DM the only speaker
-/// rule is D-264's exclusion, and a shared room is not a private chat, so D-098's sentence would be
-/// false there (D3 r3 finding 6).
-fn refusal(dm: bool) -> String {
-    if dm {
-        "this private chat is kept to some of your members: only they can speak here".into()
-    } else {
-        "this chat is closed to some of your members: they can't speak here".into()
-    }
 }
 
 /// What `o` refers to in a space other than `space` ("channel" or "message"), if anything.

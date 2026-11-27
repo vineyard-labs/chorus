@@ -247,7 +247,7 @@ const RULES: &[Rule] = &[
                 reason: "digest invalidation check for threads targeting a message",
             },
             AllowEntry {
-                file: "crates/chorus-server/src/identity_load.rs",
+                file: "crates/chorus-server/src/access/identity.rs",
                 reason: "ACCESS-0: `BUMP_CHATS_BY_PARENT` finds a waiting thread's parent through `channel(parent_message_id)` for the `Chats` revision, not a visibility walk",
             },
             AllowEntry {
@@ -299,8 +299,8 @@ const RULES: &[Rule] = &[
         ],
         allow: &[
             AllowEntry {
-                file: "crates/chorus-server/src/identity_load.rs",
-                reason: "single server identity loader / `chat_policy` / `chat_policy_after` wrapper until `access/identity.rs`",
+                file: "crates/chorus-server/src/access/identity.rs",
+                reason: "`access::identity`: the one loader and chat policy (`policy`, `policy_walked`, `kept`, `speaker_denial`, ACCESS.md §4.3)",
             },
             AllowEntry {
                 file: "crates/chorus-server/src/activity.rs",
@@ -313,10 +313,6 @@ const RULES: &[Rule] = &[
             AllowEntry {
                 file: "crates/chorus-server/src/db.rs",
                 reason: "ACCESS-0: the migration catalogue names `0039_identity_cache` and `rotate_generation` owns `server_meta.generation`",
-            },
-            AllowEntry {
-                file: "crates/chorus-server/src/perms.rs",
-                reason: "write gate speaker policy consuming `Speakers::*` until Slice 1b",
             },
             AllowEntry {
                 file: "crates/chorus-server/src/project.rs",
@@ -379,8 +375,8 @@ const RULES: &[Rule] = &[
                 reason: "ancestry reader scope check until Slice 1b `access/`",
             },
             AllowEntry {
-                file: "crates/chorus-server/src/identity_load.rs",
-                reason: "loader space scope enumeration until `access/identity.rs`",
+                file: "crates/chorus-server/src/access/identity.rs",
+                reason: "`access::identity`: the loader reads the chats of the spaces in the account's scopes",
             },
             AllowEntry {
                 file: "crates/chorus-server/src/ingest.rs",
@@ -754,7 +750,7 @@ fn choke_point_catches_planted_bypasses_and_ignores_tests_and_comments() {
                 fn fixture() {
                     let _ = "SELECT 1 FROM channel_permission";
                     let _ = "INSERT INTO scope_access VALUES (?1, ?2)";
-                    let _ = crate::identity_load::server_chat_policy;
+                    let _ = crate::access::identity::server_chat_policy;
                 }
             }
             "#,

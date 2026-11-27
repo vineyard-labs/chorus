@@ -1,14 +1,14 @@
 //! D-443 choke-point guard for "may this account read / speak in this chat" (D3 r10 review finding 2).
 //!
-//! `identity_load::chat_policy` / `chat_policy_after` are THE answer for writes, fan-out and delivery:
+//! `chorus_server::access::identity::chat_policy` / `chat_policy_after` are THE answer for writes, fan-out and delivery:
 //! they hold the shared-space shortcut and the full resolve behind it. No other file under
-//! `crates/chorus-server/src/` may answer the question its own way. Outside `identity_load.rs` (the
+//! `crates/chorus-server/src/` may answer the question its own way. Outside `access/identity.rs` (the
 //! whole allow-list) the source scan finds none of:
 //! - core's policy entry points: `server_chat_policy`, `may_speak`, `chat_at`, and `access::chat`,
 //!   `access::exclusions` and `identity::resolve` (by path, by `use` list, by alias, or through a
 //!   glob import); a module renamed by `use … as` or `{self as …}` is itself the violation, since
 //!   the scan cannot follow the new name;
-//! - the loader and the reference path: `identity_load::load`, `identity_load::resolved`;
+//! - the loader and the reference path: `chorus_server::access::identity::load`, `chorus_server::access::identity::resolved`;
 //! - the shortcut's own pieces (and round nine's): `excluded_on_chain`, `EXCLUDED_CHANNELS`,
 //!   `has_exclusions`, `HAS_EXCLUSIONS`, `resolve_policy`;
 //! - any string literal containing `chat_exclude` (reading the exclusion prefs).
@@ -23,7 +23,7 @@ use std::path::Path;
 use common::source_scan::{collect_rs_files, is_ident, keyword_at, lex, skip_ws, starts_with_at, test_module_ranges};
 
 /// The one module allowed to answer the chat-policy question.
-const ALLOWED: &str = "identity_load.rs";
+const ALLOWED: &str = "access/identity.rs";
 
 /// Identifiers that only the chat-policy module may name.
 const BANNED_IDENTS: &[&str] = &[
@@ -42,7 +42,8 @@ const BANNED_IDENTS: &[&str] = &[
 /// `resolve`, and the loader.
 const BANNED_PATHS: &[(&str, &[&str])] = &[
     ("access", &["chat", "chat_at", "may_speak", "server_chat_policy", "exclusions", "*"]),
-    ("identity", &["resolve", "*"]),
+    // core's `identity::resolve`, and (slice 1b) the server's `access::identity` loader and reference path
+    ("identity", &["resolve", "load", "resolved", "has_exclusions", "excluded_on_chain", "resolve_policy", "*"]),
     ("identity_load", &["load", "resolved", "has_exclusions", "excluded_on_chain", "resolve_policy", "*"]),
 ];
 
@@ -170,7 +171,7 @@ fn chat_policy_is_answered_only_by_identity_load() {
     assert!(found, "crates/chorus-server/src/{ALLOWED} must exist as the one chat-policy module");
     assert!(
         violations.is_empty(),
-        "the chat-policy question is answered outside identity_load (D-443):\n{}",
+        "the chat-policy question is answered outside access::identity (D-443):\n{}",
         violations.join("\n")
     );
 }
@@ -180,19 +181,19 @@ fn chat_policy_is_answered_only_by_identity_load() {
 const PLANTED_R9_PERMS: &str = r##"
     let Some(channel) = chat_target(conn, o)? else { return Ok(None) };
     let dm = kind == Some("dm");
-    if !dm && !crate::identity_load::has_exclusions(conn, author)? {
+    if !dm && !crate::access::identity::has_exclusions(conn, author)? {
         // D-155/D-264: an available shared chat without exclusions has no speaker rule.
-        let available = crate::identity_load::shared_write_target_available(conn, author, space, &channel)?;
+        let available = crate::access::identity::shared_write_target_available(conn, author, space, &channel)?;
         return Ok((!available).then(|| GONE.to_string()));
     }
-    let policy = crate::identity_load::chat_policy(conn, author, crate::now_ms(), &channel)?;
+    let policy = crate::access::identity::policy(conn, author, &channel, crate::now_ms())?;
 "##;
 
 #[test]
 fn guard_catches_round_nines_perms_shortcut() {
     let found = scan_source("perms.rs", PLANTED_R9_PERMS);
     assert!(found.iter().any(|v| v.contains("`has_exclusions`")), "{found:?}");
-    assert!(found.iter().any(|v| v.contains("`identity_load::has_exclusions`")), "{found:?}");
+    assert!(found.iter().any(|v| v.contains("`identity::has_exclusions`")), "{found:?}");
     // the same text inside the choke point is the rule itself
     assert!(scan_source(ALLOWED, PLANTED_R9_PERMS).is_empty());
 }
@@ -206,9 +207,9 @@ fn guard_catches_core_calls_loads_aliases_and_exclusion_reads() {
         ("core chat by alias", "use chorus_core::identity::access::{chat as answer};\nfn f() { answer(); }"),
         ("core glob import", "use chorus_core::identity::access::*;\n"),
         ("may_speak", "fn f() { if speakers.may_speak(m) {} }"),
-        ("loader by path", "fn f() { let l = crate::identity_load::load(conn, a, at)?; }"),
-        ("loader by alias", "use crate::identity_load::{chat_policy, load as fresh};\n"),
-        ("reference resolve", "fn f() { identity_load::resolved(conn, a, at, ch)?; }"),
+        ("loader by path", "fn f() { let l = crate::access::identity::load(conn, a, at)?; }"),
+        ("loader by alias", "use crate::access::identity::{chat_policy, load as fresh};\n"),
+        ("reference resolve", "fn f() { chorus_server::access::identity::resolved(conn, a, at, ch)?; }"),
         ("core exclusions by path", "fn f() { let e = chorus_core::identity::access::exclusions(&c, m); }"),
         ("core resolve by path", "fn f() { let u = chorus_core::identity::resolve(&c, &m); }"),
         ("module alias by use", "use chorus_core::identity::access as acc;\nfn f() { acc::chat(); }"),
@@ -249,13 +250,13 @@ use chorus_core::identity::access::{ChatPolicy, Kept};
 pub use chorus_core::identity::access::Speakers;
 // a comment may name server_chat_policy, may_speak and 'chat_exclude:' freely
 fn f() {
-    let a = crate::identity_load::chat_policy(conn, account, now, channel)?;
-    let b = crate::identity_load::chat_policy_after(conn, account, now, channel, &walk)?;
-    let n = crate::identity_load::loads_on_this_thread();
+    let a = crate::access::identity::policy(conn, account, channel, now)?;
+    let b = crate::access::identity::policy_walked(conn, account, channel, &walk, now)?;
+    let n = crate::access::identity::loads_on_this_thread();
 }
 #[cfg(test)]
 mod tests {
-    fn t() { let _ = crate::identity_load::load(conn, "a", 0); let _ = "chat_exclude:x"; }
+    fn t() { let _ = crate::access::identity::load(conn, "a", 0); let _ = "chat_exclude:x"; }
 }
 "#;
     assert_eq!(scan_source("perms.rs", fine), Vec::<String>::new());

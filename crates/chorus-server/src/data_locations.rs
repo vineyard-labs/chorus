@@ -1576,7 +1576,7 @@ mod tests {
     /// Live-message readers that may read one message's channel by id. Each proves the row readable
     /// in the same statement (`readable()`, a `poll`/`poll_nudge` still live, `deleted_at IS NULL`,
     /// `shared_message_sql`) and none of them answers the ancestry question for another write.
-    /// `perms::message_channel` and `identity_load.rs` are deliberately absent: a raw `message`
+    /// `access/identity.rs` is deliberately absent: a raw `message`
     /// channel lookup there is always a violation (D-443, round 6 finding 4).
     const LIVE_MESSAGE_READERS: [(&str, &str); 10] = [
         ("activity.rs", "poll_nudge"),
@@ -1899,7 +1899,7 @@ mod tests {
                     .to_string(),
             ),
             (
-                "identity_load.rs".to_string(),
+                "identity.rs".to_string(),
                 "fn channels() {\n    let sql = \"SELECT account_id, visibility, channel_id FROM message WHERE id = ?1\";\n}"
                     .to_string(),
             ),
@@ -1943,7 +1943,7 @@ mod tests {
         assert_eq!(problems.iter().filter(|p| p.contains("perms.rs")).count(), 3, "{problems:?}");
         assert_eq!(problems.iter().filter(|p| p.contains("app/http.rs")).count(), 1, "{problems:?}");
         assert_eq!(problems.iter().filter(|p| p.contains("activity.rs")).count(), 1, "{problems:?}");
-        assert!(problems.iter().any(|p| p.contains("identity_load.rs")), "{problems:?}");
+        assert!(problems.iter().any(|p| p.contains("identity.rs")), "{problems:?}");
         assert!(problems.iter().any(|p| p.contains("elsewhere.rs")), "{problems:?}");
     }
 }

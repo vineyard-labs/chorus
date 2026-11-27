@@ -22,7 +22,7 @@ use serde_json::json;
 const KEPT: &str = "this private chat is kept to some of your members";
 
 fn kept(w: &World, account: &str, channel: &str) -> Vec<String> {
-    match perms::kept_answer(&w.c, account, channel).unwrap() {
+    match chorus_server::access::identity::kept(&w.c, account, channel, chorus_server::now_ms()).unwrap() {
         perms::Kept::Open => Vec::new(),
         perms::Kept::Members(members) => members.as_slice().to_vec(),
         perms::Kept::Closed => panic!("expected a live chat"),
@@ -325,7 +325,10 @@ fn malformed_stored_membership_refuses_speakers() {
     let (space, general) = dm(&mut w, &a, &b);
     let kai = w.member(&a, "Kai");
     w.c.execute("UPDATE channel SET member_ids = ?2 WHERE id = ?1", rusqlite::params![general, r#"{"a": 1}"#]).unwrap();
-    assert_eq!(perms::kept_answer(&w.c, &a, &general).unwrap(), perms::Kept::Closed);
+    assert_eq!(
+        chorus_server::access::identity::kept(&w.c, &a, &general, chorus_server::now_ms()).unwrap(),
+        perms::Kept::Closed
+    );
     let why = refused_speaker(&mut w, &a, &space, &general, &kai);
     assert!(why.contains(KEPT), "UI11b: {why}");
 }

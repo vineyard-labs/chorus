@@ -458,7 +458,7 @@ fn kept_chat_rule(
     if !(internal_private || (space_kind == "dm" && !own.is_empty())) {
         return Ok(true);
     }
-    let included = crate::perms::with_parts(conn, account, own)?;
+    let included = crate::access::identity::with_parts(conn, account, own)?;
     Ok(included.iter().any(|m| front.contains(m)))
 }
 

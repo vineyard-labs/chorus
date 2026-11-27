@@ -11,8 +11,7 @@ use chorus_core::op::Op;
 use chorus_core::sync::Digest;
 use chorus_core::time::{ClockSample, TimeSource};
 use chorus_server::{
-    api_data::Principal, digests, identity_load, ingest, messages, oplog, perms, push, receipts, reconcile,
-    search_view, visibility,
+    api_data::Principal, digests, ingest, messages, oplog, perms, push, receipts, reconcile, search_view, visibility,
 };
 use common::identity::{NOW, World};
 use serde_json::{Value, json};
@@ -1803,7 +1802,7 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
         let at = w.at();
         for ch in [&t1, &t2] {
             for acct in [&a, &b] {
-                let pol = identity_load::chat_policy(&w.c, acct, at, ch).unwrap();
+                let pol = chorus_server::access::identity::policy(&w.c, acct, ch, at).unwrap();
                 assert_ne!(pol.kept, perms::Kept::Closed, "is_dm={is_dm}: kept stays open on soft-deleted parent");
                 assert_ne!(
                     pol.speakers,
@@ -1813,8 +1812,8 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
             }
             if !is_dm {
                 assert_eq!(
-                    identity_load::chat_policy(&w.c, &b, at, ch).unwrap(),
-                    identity_load::resolved(&w.c, &b, at, ch).unwrap(),
+                    chorus_server::access::identity::policy(&w.c, &b, ch, at).unwrap(),
+                    chorus_server::access::identity::resolved(&w.c, &b, at, ch).unwrap(),
                     "the shortcut must treat a soft-deleted parent as the full resolve does (open)"
                 );
             }
@@ -1915,7 +1914,7 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
         let at2 = w.at();
         for ch in [&t1, &t2] {
             for acct in [&a, &b] {
-                let pol = identity_load::chat_policy(&w.c, acct, at2, ch).unwrap();
+                let pol = chorus_server::access::identity::policy(&w.c, acct, ch, at2).unwrap();
                 assert_eq!(pol.kept, perms::Kept::Closed, "is_dm={is_dm}: kept closed on erased parent");
                 assert_eq!(
                     pol.speakers,
@@ -1925,8 +1924,8 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
             }
             if !is_dm {
                 assert_eq!(
-                    identity_load::chat_policy(&w.c, &b, at2, ch).unwrap(),
-                    identity_load::resolved(&w.c, &b, at2, ch).unwrap(),
+                    chorus_server::access::identity::policy(&w.c, &b, ch, at2).unwrap(),
+                    chorus_server::access::identity::resolved(&w.c, &b, at2, ch).unwrap(),
                     "the shortcut must treat an erased parent as the full resolve does (closed)"
                 );
             }

@@ -56,7 +56,7 @@ use chorus_core::op::Op;
 use chorus_core::time::TimeSource;
 use chorus_server::api_data::Principal;
 use chorus_server::search_view::CurrentView;
-use chorus_server::{fronts, identity_load, messages, perms};
+use chorus_server::{fronts, messages, perms};
 use common::identity::{World, dm, internal};
 use serde_json::{Value, json};
 
@@ -150,7 +150,7 @@ fn channel_space(w: &World, channel: &str) -> String {
 
 /// Every comparison at `now`: kept, visible, may_speak. Returns the disagreements.
 fn differences_now(w: &World, viewer: &str, now: i64) -> Vec<Diff> {
-    let loaded = identity_load::load(&w.c, viewer, now).unwrap();
+    let loaded = chorus_server::access::identity::load(&w.c, viewer, now).unwrap();
     let moment = Moment { at: now, presence: &loaded.presence, reader: None };
     let counted = identity::resolve(&loaded.config, &moment).counted.value().clone();
     let principal = Principal::owner(viewer);
@@ -162,7 +162,7 @@ fn differences_now(w: &World, viewer: &str, now: i64) -> Vec<Diff> {
         let gone = chat.archived || chat.deleted;
         // D-098's kept set exists in `dm` spaces only (D-155); elsewhere today has no such answer.
         if chat.space == SpaceKind::Dm {
-            let today = perms::kept_answer(&w.c, viewer, channel).unwrap();
+            let today = chorus_server::access::identity::kept(&w.c, viewer, channel, chorus_server::now_ms()).unwrap();
             let ids = match &today {
                 perms::Kept::Members(members) => members.as_slice(),
                 perms::Kept::Open => &[],
@@ -238,7 +238,7 @@ fn differences_now(w: &World, viewer: &str, now: i64) -> Vec<Diff> {
 /// for an unconfigured account, the live `front_interval` rows `api_data::current_front` returns —
 /// the source `activity::fronting`/`fronting_at` fall back to).
 fn differences_purposes(w: &World, viewer: &str, at: i64, world_now: i64) -> Vec<Diff> {
-    let loaded = identity_load::load(&w.c, viewer, at).unwrap();
+    let loaded = chorus_server::access::identity::load(&w.c, viewer, at).unwrap();
     let moment = Moment { at, presence: &loaded.presence, reader: None };
     let counted = identity::resolve(&loaded.config, &moment).counted.value().clone();
     let mut diffs = Vec::new();
@@ -333,7 +333,7 @@ fn today_speaker(w: &World, viewer: &str, channel: &str, at: i64) -> Option<Stri
 }
 
 fn differences_speaker(w: &World, viewer: &str, channel: &str, now: i64) -> Vec<Diff> {
-    let loaded = identity_load::load(&w.c, viewer, now).unwrap();
+    let loaded = chorus_server::access::identity::load(&w.c, viewer, now).unwrap();
     let moment = Moment { at: now, presence: &loaded.presence, reader: None };
     let counted = identity::resolve(&loaded.config, &moment).counted.value().clone();
     let front = fronts::channel_front(&w.c, viewer, channel).unwrap();
@@ -412,7 +412,9 @@ fn d098_and_d110_recursion_through_a_subsystem_agree() {
     assert_only_known(&w, &a, &diffs);
     assert!(diffs.is_empty(), "D-110 through two levels must agree today: {diffs:?}");
     // The pool itself, both sides, so a pass cannot hide an empty comparison.
-    let perms::Kept::Members(kept) = perms::kept_answer(&w.c, &a, &chat).unwrap() else {
+    let perms::Kept::Members(kept) =
+        chorus_server::access::identity::kept(&w.c, &a, &chat, chorus_server::now_ms()).unwrap()
+    else {
         panic!("expected a kept chat")
     };
     assert_eq!(kept.as_slice(), [garden, moss, fern]);
@@ -468,7 +470,9 @@ fn inactive_parts_agree() {
 
     let diffs = differences_now(&w, &a, now);
     assert!(diffs.is_empty(), "{diffs:?}");
-    let perms::Kept::Members(kept) = perms::kept_answer(&w.c, &a, &chat).unwrap() else {
+    let perms::Kept::Members(kept) =
+        chorus_server::access::identity::kept(&w.c, &a, &chat, chorus_server::now_ms()).unwrap()
+    else {
         panic!("expected a kept chat")
     };
     assert_eq!(kept.as_slice(), [garden, live]);
@@ -499,7 +503,10 @@ fn malformed_membership_is_the_known_difference() {
     let diffs = differences_now(&w, &a, now);
     // DIFFERENCE 1, closed by the switch: `kept_answer` and `private_chat` now answer from stage 4, so
     // the malformed chat is kept to nobody (UI11b) and every speaker is refused.
-    assert_eq!(perms::kept_answer(&w.c, &a, &general).unwrap(), perms::Kept::Closed);
+    assert_eq!(
+        chorus_server::access::identity::kept(&w.c, &a, &general, chorus_server::now_ms()).unwrap(),
+        perms::Kept::Closed
+    );
     let op = send_op(&space, &general, &kai, now);
     let why = perms::write_denied(&w.c, &a, &op).unwrap();
     assert_eq!(why.as_deref(), Some(KEPT), "UI11b: the switched site refuses the listed speaker");
@@ -508,7 +515,7 @@ fn malformed_membership_is_the_known_difference() {
     assert_eq!(why.as_deref(), Some(KEPT), "UI11b/Astra 1: an unlisted speaker is refused too");
     assert!(diffs.is_empty(), "the switch closed the difference: {diffs:?}");
     assert_only_known(&w, &a, &diffs);
-    let loaded = identity_load::load(&w.c, &a, now).unwrap();
+    let loaded = chorus_server::access::identity::load(&w.c, &a, now).unwrap();
     let moment = Moment { at: now, presence: &loaded.presence, reader: None };
     let counted = identity::resolve(&loaded.config, &moment).counted.value().clone();
     let mine = access::chat(&loaded.config, &counted, &loaded.chats, &general, None);
@@ -541,7 +548,10 @@ fn an_archived_or_deleted_channel_is_the_known_difference() {
         let diffs = differences_now(&w, &a, now);
         // DIFFERENCE 2, closed by the switch: an archived or deleted chat is kept to nobody and
         // refuses its speakers, as the resolver says.
-        assert_eq!(perms::kept_answer(&w.c, &a, &chat).unwrap(), perms::Kept::Closed);
+        assert_eq!(
+            chorus_server::access::identity::kept(&w.c, &a, &chat, chorus_server::now_ms()).unwrap(),
+            perms::Kept::Closed
+        );
         // D-271: read-only for everyone, with the reason
         let reason = if archived { "This channel was archived" } else { "This channel was deleted" };
         let op = send_op(&space, &chat, &kai, now);
@@ -552,7 +562,7 @@ fn an_archived_or_deleted_channel_is_the_known_difference() {
         assert_eq!(why.as_deref(), Some(reason), "archived={archived}: Astra 1, an unlisted speaker is refused too");
         assert!(diffs.is_empty(), "archived={archived}: the switch closed the difference: {diffs:?}");
         // The resolver: the chat is hidden, so nothing speaks into it.
-        let loaded = identity_load::load(&w.c, &a, now).unwrap();
+        let loaded = chorus_server::access::identity::load(&w.c, &a, now).unwrap();
         let moment = Moment { at: now, presence: &loaded.presence, reader: None };
         let counted = identity::resolve(&loaded.config, &moment).counted.value().clone();
         let mine = access::chat(&loaded.config, &counted, &loaded.chats, &chat, None);
@@ -723,7 +733,7 @@ fn never_by_read_as_for_a_dm_chat() {
 
     let diffs = differences_now(&w, &a, now);
     assert!(diffs.is_empty(), "{diffs:?}");
-    let loaded = identity_load::load(&w.c, &a, now).unwrap();
+    let loaded = chorus_server::access::identity::load(&w.c, &a, now).unwrap();
     let moment = Moment { at: now, presence: &loaded.presence, reader: Some(&kai) };
     let counted = identity::resolve(&loaded.config, &moment).counted.value().clone();
     assert!(!access::chat(&loaded.config, &counted, &loaded.chats, &chat, Some(&kai)).visible);

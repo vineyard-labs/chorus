@@ -379,7 +379,7 @@ pub fn on_op(conn: &Connection, o: &Op, now: i64) -> anyhow::Result<()> {
     // queue reuse it, and each recipient's policy is worked out once (D3 r9, r10)
     let mut chains = crate::access::read::Chains::default();
     let others = recipients_with(conn, o, &mut chains)?;
-    let mut policies = Policies::default();
+    let mut policies = Policies { now, of: BTreeMap::new() };
     if others.is_empty() {
         return queue(conn, o, why, &meta, &mut chains, policies, now);
     }
@@ -467,10 +467,12 @@ pub fn judge_every_recipient_on_this_thread(on: bool) {
     JUDGE_EVERY_RECIPIENT.with(|c| c.set(on));
 }
 
-/// The chat policy of each account one fan-out judges, worked out once
-/// (`identity_load::chat_policy_after` over the op's one walk) and reused by [`queue`] (D3 r10).
-#[derive(Default)]
-struct Policies(BTreeMap<String, ChatPolicy>);
+/// The chat policy of each account one fan-out judges at its `now`, worked out once
+/// (`access::identity::policy_walked` over the op's one walk) and reused by [`queue`] (D3 r10).
+struct Policies {
+    now: i64,
+    of: BTreeMap<String, ChatPolicy>,
+}
 
 impl Policies {
     fn of(
@@ -480,12 +482,12 @@ impl Policies {
         account: &str,
         channel: &str,
     ) -> anyhow::Result<&ChatPolicy> {
-        if !self.0.contains_key(account) {
+        if !self.of.contains_key(account) {
             let walk = chains.walk(conn, channel)?;
-            let policy = crate::identity_load::chat_policy_after(conn, account, crate::now_ms(), channel, &walk)?;
-            self.0.insert(account.to_string(), policy);
+            let policy = crate::access::identity::policy_walked(conn, account, channel, &walk, self.now)?;
+            self.of.insert(account.to_string(), policy);
         }
-        Ok(&self.0[account])
+        Ok(&self.of[account])
     }
 }
 
@@ -520,7 +522,7 @@ fn poll_nudge(conn: &Connection, o: &Op, author: &str, now: i64) -> anyhow::Resu
     // or one an exclusion hides while the excluded member is here, and in a private chat only the
     // members it is kept to are named.
     let kept = match &message {
-        Some(_) => match crate::perms::kept_answer(conn, author, channel)? {
+        Some(_) => match crate::access::identity::kept(conn, author, channel, now)? {
             Kept::Closed => return Ok(()),
             Kept::Open => None,
             Kept::Members(members) => Some(members),
@@ -1225,7 +1227,7 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Vec<push::Outb
         // `Kept::Members`, and refresh/cancel kept-chat `title` and `reply_as`.
         if let Some(channel) = p.get("channel_id").and_then(Value::as_str).filter(|c| !c.is_empty()).map(str::to_string)
         {
-            let policy = crate::identity_load::chat_policy(conn, &recipient, now, &channel)?;
+            let policy = crate::access::identity::policy(conn, &recipient, &channel, now)?;
             match policy.kept {
                 Kept::Closed => {
                     conn.execute("UPDATE notification SET cancelled_at = ?2 WHERE id = ?1", params![id, now])?;

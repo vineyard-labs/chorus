@@ -50,7 +50,6 @@ fn try_say(w: &mut World, who: &str, space: &str, channel: &str, author: &str, e
 /// [`try_say`], with what its own fan-out (inside `ingest::accept`) paid: cold loads and identity
 /// cache hits. The budget path is the ingest call, so this is what a fan-out costs.
 fn say(w: &mut World, who: &str, space: &str, channel: &str, author: &str, extra: Value) -> Option<(Op, u64, u64)> {
-    use chorus_server::identity_load;
     let at = w.at();
     let mut payload = extra;
     payload["channel_id"] = json!(channel);
@@ -84,11 +83,11 @@ fn say(w: &mut World, who: &str, space: &str, channel: &str, author: &str, extra
         device_id: "phone".into(),
         sample: ClockSample { server_time: at, mono: None, boot_id: None, offset_ms: 0 },
     };
-    let loads = identity_load::loads_on_this_thread();
-    identity_load::reset_cache_stats();
+    let loads = chorus_server::access::identity::loads_on_this_thread();
+    chorus_server::access::identity::reset_cache_stats();
     let (r, new) = ingest::accept(&w.c, &s, o, at, false).unwrap();
-    let loads = identity_load::loads_on_this_thread() - loads;
-    let stats = identity_load::cache_stats();
+    let loads = chorus_server::access::identity::loads_on_this_thread() - loads;
+    let stats = chorus_server::access::identity::cache_stats();
     if r.error.is_some() {
         return None;
     }
@@ -421,18 +420,18 @@ fn fanout_recipients_equal_sync_recipients_over_generated_worlds() {
     assert_eq!(kept_threads, 60, "every world has a thread under its kept chat");
 }
 
-/// How many cold identity resolves (`identity_load::load`) one `activity::on_op` pays, and how
+/// How many cold identity resolves (`chorus_server::access::identity::load`) one `activity::on_op` pays, and how
 /// many notifications it queued.
 fn fanout_cost(w: &World, o: &Op) -> (u64, usize) {
     let queued = |w: &World| w.count("SELECT count(*) FROM notification", &[]) as usize;
-    let (before, n) = (chorus_server::identity_load::loads_on_this_thread(), queued(w));
+    let (before, n) = (chorus_server::access::identity::loads_on_this_thread(), queued(w));
     activity::on_op(&w.c, o, o.time()).unwrap();
-    (chorus_server::identity_load::loads_on_this_thread() - before, queued(w) - n)
+    (chorus_server::access::identity::loads_on_this_thread() - before, queued(w) - n)
 }
 
 /// D3 r10 (r9 Opus 1): a fan-out pays at most one cold resolve per recipient, and none at all for
 /// one in a shared space without a `chat_exclude:` row on the chain (the chain walk and one `pref`
-/// read answer it exactly, `identity_load::chat_policy_after`), nor for one it does not notify. Every recipient rings, so the queue runs
+/// read answer it exactly, `chorus_server::access::identity::chat_policy_after`), nor for one it does not notify. Every recipient rings, so the queue runs
 /// for each of them: before, `queue` resolved each one a second time.
 #[test]
 fn on_op_resolves_at_most_once_per_recipient() {
@@ -490,25 +489,24 @@ fn on_op_resolves_at_most_once_per_recipient() {
     assert_eq!(fanout_cost(&w, &o), (0, 1), "and the cache answers the next judgement");
 }
 
-/// Every account's chat policy in every channel through `identity_load::chat_policy` (with its
+/// Every account's chat policy in every channel through `chorus_server::access::identity::chat_policy` (with its
 /// shortcuts and the identity cache) and through the full resolve; they must be equal. Counts which
 /// way each answer went: `(answered from the walk without consulting the identity cache, answered
 /// by resolving, answered without the cache for an account that has `chat_exclude:` rows none of
 /// them on the chain)`, and how many of the shortcut answers were a DM's 4c (`space.kind = 'dm'`).
 fn compare_policies(b: &Built, seed: u64, stage: &str, counts: &mut (usize, usize, usize, usize)) {
-    use chorus_server::identity_load;
     let at = common::identity::NOW + 1_000_000_000;
     let mut st = b.w.c.prepare("SELECT id FROM channel ORDER BY id").unwrap();
     let channels: Vec<String> = st.query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
     for a in &b.accounts {
         for ch in &channels {
-            identity_load::reset_cache_stats();
-            let loads = identity_load::loads_on_this_thread();
-            let fast = identity_load::chat_policy(&b.w.c, a, at, ch).unwrap();
-            let cold = identity_load::loads_on_this_thread() - loads;
-            let s = identity_load::cache_stats();
+            chorus_server::access::identity::reset_cache_stats();
+            let loads = chorus_server::access::identity::loads_on_this_thread();
+            let fast = chorus_server::access::identity::policy(&b.w.c, a, ch, at).unwrap();
+            let cold = chorus_server::access::identity::loads_on_this_thread() - loads;
+            let s = chorus_server::access::identity::cache_stats();
             let consulted = s.hits + s.misses + s.warm_front_hits + s.bypasses > 0;
-            let full = identity_load::resolved(&b.w.c, a, at, ch).unwrap();
+            let full = chorus_server::access::identity::resolved(&b.w.c, a, at, ch).unwrap();
             assert_eq!(fast, full, "seed {seed}, {stage}: {a} in {ch} ({cold} loads, {s:?})");
             if !consulted {
                 counts.0 += 1;
@@ -532,7 +530,7 @@ fn compare_policies(b: &Built, seed: u64, stage: &str, counts: &mut (usize, usiz
     }
 }
 
-/// D3 r10 (r9 Opus 1): `identity_load::chat_policy`'s shortcut (a shared space, an account
+/// D3 r10 (r9 Opus 1): `chorus_server::access::identity::chat_policy`'s shortcut (a shared space, an account
 /// without a `chat_exclude:` row on the chain: no load, no resolve) gives exactly the full stage 4 answer, for
 /// every account and channel of the generated worlds (shared chains up to and past the cap, asides,
 /// late joiners, a DM with a kept chat and a thread), then again with fronting members,
@@ -665,15 +663,14 @@ enum Taken {
 /// cache makes `loads` alone a poor witness (a hit loads nothing), so the cache's own counters say
 /// which path answered.
 fn policy_beside_resolve(w: &mut World, who: &str, channel: &str, want: Taken, why: &str) -> access::ChatPolicy {
-    use chorus_server::identity_load;
     let at = w.at();
-    let loads = identity_load::loads_on_this_thread();
-    identity_load::reset_cache_stats();
-    let fast = identity_load::chat_policy(&w.c, who, at, channel).unwrap();
-    let paid = identity_load::loads_on_this_thread() - loads;
-    let stats = identity_load::cache_stats();
+    let loads = chorus_server::access::identity::loads_on_this_thread();
+    chorus_server::access::identity::reset_cache_stats();
+    let fast = chorus_server::access::identity::policy(&w.c, who, channel, at).unwrap();
+    let paid = chorus_server::access::identity::loads_on_this_thread() - loads;
+    let stats = chorus_server::access::identity::cache_stats();
     let cache = stats.hits + stats.misses + stats.warm_front_hits + stats.bypasses;
-    let full = identity_load::resolved(&w.c, who, at, channel).unwrap();
+    let full = chorus_server::access::identity::resolved(&w.c, who, at, channel).unwrap();
     assert_eq!(fast, full, "{why}: the shortcut changed the answer");
     match want {
         Taken::Shortcut(expected_loads) => {
@@ -811,9 +808,8 @@ impl Drop for JudgeEveryRecipient {
 /// loads: since ACCESS-0 a repeated judgement is a cache hit, which costs no load either.
 #[test]
 fn judging_only_notified_recipients_queues_the_same() {
-    use chorus_server::identity_load;
     let consultations = || {
-        let s = identity_load::cache_stats();
+        let s = chorus_server::access::identity::cache_stats();
         s.hits + s.misses + s.warm_front_hits + s.bypasses
     };
     let rows = |w: &World, o: &Op| -> BTreeSet<(String, String, String)> {
@@ -848,7 +844,7 @@ fn judging_only_notified_recipients_queues_the_same() {
             let run = |every: bool| {
                 b.w.c.execute("DELETE FROM notification WHERE source_op_id = ?1", [&o.id]).unwrap();
                 let _judge = JudgeEveryRecipient::new(every);
-                identity_load::reset_cache_stats();
+                chorus_server::access::identity::reset_cache_stats();
                 activity::on_op(&b.w.c, o, o.time()).unwrap();
                 (rows(&b.w, o), consultations())
             };

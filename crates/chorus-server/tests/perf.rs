@@ -350,7 +350,7 @@ fn history_rule_budget() {
     }
 }
 
-/// Which chat policy path a fan-out world's recipients take (`identity_load::chat_policy_after`).
+/// Which chat policy path a fan-out world's recipients take (`chorus_server::access::identity::chat_policy_after`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Shape {
     /// A shared space, nobody with a `chat_exclude:` pref: every policy is answered from the walk.
@@ -521,7 +521,7 @@ const INGEST_MS_PER_OP: f64 = 1000.0 / 2000.0;
 /// control so the cost depth adds is visible apart from the per-recipient work.
 ///
 /// This is the shared-space case: no recipient has a `chat_exclude:` pref, so every chat policy is
-/// answered from the op's one walk without a resolve (`identity_load::chat_policy_after`, D3 r10).
+/// answered from the op's one walk without a resolve (`chorus_server::access::identity::chat_policy_after`, D3 r10).
 /// A DM and recipients with exclusions still pay one cold resolve each: that is
 /// [`fanout_identity_cache_gap`], the named `identity_cache` gap.
 ///
@@ -810,7 +810,6 @@ fn identity_world(shape: Shape) -> common::identity::World {
 /// also contains the op's own work — in this 32-level chain that is 0.6-0.7 ms/op with no identity
 /// data at all (`tests/identity_cache.rs`'s measurement), so it is reported, not gated.
 fn ingest_ms_per_op(w: &mut common::identity::World) -> (f64, f64, f64, f64, u64) {
-    use chorus_server::identity_load;
     let space = w.memo["space"].clone();
     let channel = w.memo["channel"].clone();
     let author = w.memo["author"].clone();
@@ -843,22 +842,22 @@ fn ingest_ms_per_op(w: &mut common::identity::World) -> (f64, f64, f64, f64, u64
         accept(w, 10_000 + n);
     }
     let before = queued(w);
-    let loads = identity_load::loads_on_this_thread();
-    identity_load::reset_cache_stats();
+    let loads = chorus_server::access::identity::loads_on_this_thread();
+    chorus_server::access::identity::reset_cache_stats();
     let t = Instant::now();
     let mut ops = Vec::with_capacity(200);
     for n in 0..200 {
         ops.push(accept(w, 100_000 + n));
     }
     let ingest = t.elapsed().as_secs_f64() * 1000.0 / 200.0;
-    let stats = identity_load::cache_stats();
-    let cold = identity_load::loads_on_this_thread() - loads;
+    let stats = chorus_server::access::identity::cache_stats();
+    let cold = chorus_server::access::identity::loads_on_this_thread() - loads;
     let rings = (queued(w) - before) as f64 / 200.0;
     // the fan-out alone; the accepted ops queued their notifications already, so clear those
     for o in &ops {
         w.c.execute("DELETE FROM notification WHERE source_op_id = ?1", [&o.id]).unwrap();
     }
-    identity_load::reset_cache_stats();
+    chorus_server::access::identity::reset_cache_stats();
     let t = Instant::now();
     for o in &ops {
         chorus_server::activity::on_op(&w.c, o, o.time()).unwrap();
