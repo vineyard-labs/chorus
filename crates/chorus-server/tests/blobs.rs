@@ -83,7 +83,10 @@ async fn resume_case(bytes: Vec<u8>, chunks: Vec<usize>) -> Result<(), TestCaseE
             let head = client.head(&url).bearer_auth("alice-token").send().await.unwrap();
             prop_assert_eq!(head.status().as_u16(), 206);
             prop_assert_eq!(head.headers()["upload-offset"].to_str().unwrap(), end.to_string());
-            // A duplicate or stale chunk must not advance the cursor or alter the bytes.
+            // A duplicate or stale chunk must not advance the cursor or alter the bytes. A chunk
+            // that starts at zero is not stale: it is a restart from the beginning, which is always
+            // allowed so an upload whose part file already holds everything can continue after a
+            // crash (D-167 finding 3) - it re-writes the same bytes and claims the same offset.
             let stale = client
                 .put(&url)
                 .bearer_auth("alice-token")
@@ -92,7 +95,7 @@ async fn resume_case(bytes: Vec<u8>, chunks: Vec<usize>) -> Result<(), TestCaseE
                 .send()
                 .await
                 .unwrap();
-            prop_assert_eq!(stale.status().as_u16(), 409);
+            prop_assert_eq!(stale.status().as_u16(), if offset == 0 { 202 } else { 409 });
             let head = client.head(&url).bearer_auth("alice-token").send().await.unwrap();
             prop_assert_eq!(head.headers()["upload-offset"].to_str().unwrap(), end.to_string());
         }
@@ -162,7 +165,9 @@ async fn resume_range_and_stranger_denied() {
     let bob_put = |range: &str, body: &'static [u8]| {
         client.put(&url).bearer_auth("bob-token").header("content-range", range).body(body)
     };
-    assert_eq!(bob_put("bytes 6-12/13", b" chorus").send().await.unwrap().status(), 403, "not bob's upload");
+    // Alice's upload is her own: Bob has none at offset 6, so this is a conflict, not a 403 that
+    // would tell him someone else is uploading these bytes (D1 review, finding 3)
+    assert_eq!(bob_put("bytes 6-12/13", b" chorus").send().await.unwrap().status(), 409, "not bob's upload");
     let r = put("bytes 6-12/13", b" chorus").send().await.unwrap();
     assert_eq!(r.status(), 201);
     // Someone else's file answers like a new upload, so a PUT says nothing about what the server
@@ -356,7 +361,7 @@ async fn mismatch_discards_only_partial_and_limit_is_enforced() {
         .unwrap();
     assert_eq!(r.status(), 400);
     assert_eq!(client.head(&url).bearer_auth("alice-token").send().await.unwrap().status(), 404);
-    assert!(!s.data.join("blobs").join(&good[..2]).join(&good[2..4]).join(format!("{good}.part")).exists());
+    assert!(!s.data.join("blobs").join(&good[..2]).join(&good[2..4]).join(format!("{good}.alice.part")).exists());
     let r = client
         .put(&url)
         .bearer_auth("alice-token")

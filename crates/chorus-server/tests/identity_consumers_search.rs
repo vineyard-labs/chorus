@@ -18,6 +18,7 @@ mod common;
 use chorus_server::api_data::Principal;
 use chorus_server::search::{self, MessageQuery};
 use chorus_server::search_view::{CurrentView, message_sql};
+use chorus_server::{config, messages, purge};
 use common::identity::{World, dm};
 use rusqlite::params;
 use serde_json::{Value, json};
@@ -582,4 +583,50 @@ fn reads_of_a_hidden_kept_chat_answer_nothing() {
     );
     c.w.legacy_switch(&c.a, json!([entry("front", &c.kai)]));
     assert!(chorus_server::receipts::reads(&c.w.c, &p, &c.chat).unwrap().is_some(), "fronting Kai answers again");
+}
+
+/// Finding 2 (round 4, D-098/D-443): a thread keeps its root chat's kept-to rule after the parent
+/// message is purged. The parent's tombstone carries `channel_id`, so the walk still reaches
+/// `#kept`; a front that names none of the kept members must not see the thread or its replies in
+/// REST, the channel list or search.
+#[test]
+fn a_thread_in_a_kept_dm_chat_stays_hidden_from_non_listed_fronters_after_its_parent_is_purged() {
+    let mut w = World::new();
+    let a = w.account("system", "a");
+    let b = w.account("person", "b");
+    let (space, _general) = dm(&mut w, &a, &b);
+    let kai = w.member(&a, "Kai");
+    let kai2 = w.member(&a, "Kai2");
+    let kept = w.private_channel(&a, &space, "Kept", &[&kai]);
+    let parent = w.say(&a, &space, &kept, &[&kai], "violet parent");
+    let thread = w.channel(&a, &space, "thread", "t", json!({"parent_message_id": parent}));
+    let reply = w.say(&a, &space, &thread, &[&kai], "violet reply");
+
+    let dir = std::env::temp_dir().join(format!("chorus-kept-purge-{}", w.id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut cfg = config::Config::default();
+    cfg.server.data_dir = dir.clone();
+
+    let hidden = |w: &World| {
+        let p = Principal::owner(&a);
+        assert!(messages::one(&w.c, &p, &reply).unwrap().is_none(), "REST served the reply");
+        let listed = messages::channels(&w.c, &p, &space).unwrap().unwrap();
+        assert!(
+            !listed["items"].as_array().unwrap().iter().any(|c| c["id"] == json!(thread)),
+            "the channel list named the thread: {listed}"
+        );
+        assert!(!with_view(w, &a, |v| v.channel_visible(&thread)).unwrap(), "search saw the thread");
+        assert!(!with_view(w, &a, |v| v.message(&reply)).unwrap(), "search saw the reply");
+    };
+
+    w.legacy_switch(&a, json!([entry("front", &kai2)]));
+    hidden(&w);
+    purge::run(&cfg, &mut w.c, &purge::Target::Message(parent.clone()), "test").unwrap();
+    hidden(&w);
+
+    // the listed member fronting still reaches the thread and its reply
+    w.legacy_switch(&a, json!([entry("front", &kai)]));
+    assert!(messages::one(&w.c, &Principal::owner(&a), &reply).unwrap().is_some(), "Kai lost the thread");
+    assert!(with_view(&w, &a, |v| v.message(&reply)).unwrap(), "search hid it from Kai");
+    let _ = std::fs::remove_dir_all(&dir);
 }

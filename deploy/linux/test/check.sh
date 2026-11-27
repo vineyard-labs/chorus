@@ -11,6 +11,9 @@ echo "--- invite page"
 curl -sk -o /dev/null -w '%{http_code}\n' https://localhost/i/doesnotexist
 echo "--- service"
 systemctl show chorus -p ActiveState -p SubState -p User -p MainPID
+echo "--- file descriptors (D-167: 8192 for 1500 devices, the reader pool and blobs)"
+systemctl show chorus -p LimitNOFILE
+[ "$(systemctl show chorus -p LimitNOFILE --value)" = 8192 ] || { echo "LimitNOFILE is not 8192" >&2; exit 1; }
 systemd-analyze security chorus 2>/dev/null | tail -1
 echo "--- files"
 ls -la /opt/chorus /opt/chorus/data | head -20

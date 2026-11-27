@@ -93,7 +93,7 @@ pub fn vote_denied(conn: &Connection, author: &str, o: &Op, now: i64) -> anyhow:
     }
     let id = o.entity().unwrap_or_default();
     let Some(parent) = parent(conn, id)? else {
-        if crate::perms::target_erased(conn, id)? {
+        if crate::visibility::poll_target_erased_for(conn, author, id)? {
             return Ok(Some(("that poll was erased".into(), false)));
         }
         return Ok(Some(("that poll isn't here yet".into(), true)));
@@ -117,7 +117,7 @@ pub fn close_denied(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<O
     }
     let id = o.entity().unwrap_or_default();
     let Some(parent) = parent(conn, id)? else {
-        if crate::perms::target_erased(conn, id)? {
+        if crate::visibility::poll_target_erased_for(conn, author, id)? {
             return Ok(Some(("that poll was erased".into(), false)));
         }
         return Ok(Some(("that poll isn't here yet".into(), true)));
@@ -144,7 +144,7 @@ pub fn nudge_denied(conn: &Connection, author: &str, o: &Op, now: i64) -> anyhow
     let later = |code: &str, why: &str, wait: i64| Ok(Some(AckResult::later(o.id.clone(), code, why.into(), wait)));
     let id = o.entity().unwrap_or_default();
     let Some(parent) = parent(conn, id)? else {
-        if crate::perms::target_erased(conn, id)? {
+        if crate::visibility::poll_target_erased_for(conn, author, id)? {
             return refuse("that poll was erased");
         }
         return later("unknown_parent", "that poll isn't here yet", 30_000);

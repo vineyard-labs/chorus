@@ -145,7 +145,7 @@ fn a_named_front_with_configured_layers_loads_as_stage_2_reads_it() {
 #[test]
 fn every_statement_is_a_lookup_or_a_bounded_read() {
     let w = World::new();
-    for (name, sql) in identity_load::STATEMENTS {
+    for (name, sql) in identity_load::statements() {
         let mut st = w.c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
         let count = st.parameter_count();
         let bound: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Text("acct".into()); count];

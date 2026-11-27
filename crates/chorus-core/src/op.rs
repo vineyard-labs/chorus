@@ -78,7 +78,25 @@ impl Op {
 /// dependent op waits for, and the one whose own id must never read as a dependency of itself
 /// (ACCESS §3.1, D-443 one answer to "does this op make an entity").
 pub fn creates(op: &Op) -> bool {
-    spec(&op.kind).is_some_and(|s| matches!(s.action, Action::Create | Action::Append))
+    creates_kind(&op.kind)
+}
+
+/// [`creates`] for a kind from [`CATALOGUE`], for callers that classify a kind rather than an op
+/// (e.g. the purge sweep filtering the catalogue). The one place the `Create | Append` rule lives.
+pub fn creates_kind(kind: &str) -> bool {
+    spec(kind).is_some_and(|s| matches!(s.action, Action::Create | Action::Append))
+}
+
+/// Whether `op` may bring its entity into being for **client send ordering** (SYNC §6.5, D-443):
+/// a create or append ([`creates`]), or a `set` on a table whose only writes are upserts
+/// ([`set_upserts`]) — a draft, a bucket, a front: the first `set` is what makes the row, so a
+/// dependent op naming it must wait like it waits for a create.
+///
+/// One helper, so the send rule and `creates` can never disagree about what a dependent must wait
+/// for. The server's same-batch hold uses [`creates`] alone (D1/D-443): a `set` on an existing row
+/// — a channel rename held for its avatar — must never hold its siblings back.
+pub fn creates_for_send(op: &Op) -> bool {
+    creates(op) || spec(&op.kind).is_some_and(|s| s.action == Action::Set && set_upserts(s.table))
 }
 
 fn nonempty_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
@@ -516,9 +534,20 @@ pub enum Known {
     Opaque,
 }
 
-/// A payload the server admin erased (`{"purged": true}` and nothing else; DATA_MODEL.md §2).
+/// The structural payload fields a purged op's tombstone KEEPS (D-457, D-463): where the content
+/// was and who could see it, never what it said. A projection rebuild keeps the channel and thread
+/// structure that depends on them, and the aside check can still evaluate an erased ancestor. One
+/// list, shared with the server's data registry (`data_locations::TOMBSTONE_KEYS`), so core and
+/// server agree on what a tombstone is (D-443).
+pub const TOMBSTONE_KEYS: &[&str] =
+    &["channel_id", "reply_to", "visibility", "thread_id", "parent_message_id", "space_id"];
+
+/// A payload the server admin erased (DATA_MODEL.md §2): any JSON object carrying the marker is a
+/// tombstone, whatever structural fields [`TOMBSTONE_KEYS`] it also keeps. This is the one core-side
+/// answer, and the server's `data_locations::is_purged_sql` asks the same question in SQL (D-443);
+/// an exact payload comparison would stop recognising a tombstone once the structure came back.
 pub fn is_purged(payload: &serde_json::Value) -> bool {
-    payload.as_object().is_some_and(|m| m.len() == 1 && m.get("purged") == Some(&serde_json::Value::Bool(true)))
+    payload.as_object().is_some_and(|m| m.get("purged") == Some(&serde_json::Value::Bool(true)))
 }
 
 /// Structural validation every op passes before permission checks.
@@ -593,6 +622,13 @@ pub fn validate(op: &Op) -> Result<Known, OpError> {
 /// received now: clients run it when creating an op, the server at ingest. Projection runs only
 /// [`validate`], so an op stored before a rule existed keeps projecting as it always did.
 pub fn validate_new(op: &Op) -> Result<Known, OpError> {
+    // Only the server admin's purge writes a tombstone (D-053, [`TOMBSTONE_KEYS`]). A device that could
+    // push one would keep any structural fields it liked (a channel, a thread parent) while dropping
+    // the content and the value rules - a forged "erased" op nobody may ever read. Replay, restore
+    // and import never come through here: they run [`validate`], which still accepts one.
+    if is_purged(&op.payload) {
+        return Err(OpError::BadPayload("a purge tombstone is written by the server, not sent by a device".into()));
+    }
     let known = validate(op)?;
     if matches!(known, Known::Yes(_)) {
         payload_shape(op)?;
@@ -1057,6 +1093,33 @@ mod tests {
 
     fn acct() -> String {
         format!("account:{}", new_id(1, [3; 10]))
+    }
+
+    /// Finding 1 (D-443): a tombstone that keeps the structural fields is still a tombstone in core,
+    /// so replay, restore, rebuild, `front_history` and client sync all drop it. A device may not
+    /// forge one, while replay ([`validate`]) still accepts one.
+    #[test]
+    fn a_structured_tombstone_is_purged_but_never_ingested() {
+        let structured = json!({"purged": true, "channel_id": "c", "reply_to": "r",
+                                "visibility": {"mode": "all"}, "thread_id": "t",
+                                "parent_message_id": "p", "space_id": "s"});
+        assert!(is_purged(&structured), "a tombstone with structural fields is still purged");
+        let mut o = op("message.send", &format!("space:{}", new_id(1, [6; 10])), structured.clone());
+        assert!(matches!(validate(&o), Ok(Known::Opaque)), "replay and restore accept the tombstone");
+        assert!(validate_new(&o).is_err(), "a device cannot push a tombstone with structural fields");
+        // a bare tombstone, and the marker alone, are the same answer
+        assert!(is_purged(&json!({"purged": true})));
+        assert!(matches!(validate(&op("post.create", &acct(), json!({"purged": true}))), Ok(Known::Opaque)));
+        // and nothing else is
+        assert!(!is_purged(&json!({"purged": false})));
+        assert!(!is_purged(&json!({"text": "hi"})));
+        assert!(!is_purged(&serde_json::Value::Null));
+        // every structural field a tombstone may keep is listed once
+        for key in ["channel_id", "reply_to", "visibility", "thread_id", "parent_message_id", "space_id"] {
+            assert!(TOMBSTONE_KEYS.contains(&key), "{key} is not a structural tombstone field");
+        }
+        o.payload = json!({"text": "hello"});
+        assert!(validate_new(&o).is_ok());
     }
 
     #[test]

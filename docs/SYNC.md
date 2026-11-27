@@ -283,7 +283,8 @@ Reviews are computed by the server (it knows `seq`) and sync down as rows.
 // S→C
 {"t":"welcome","server_time":1790000000123,"epoch":"…","account_id":"…","offset_ms":-340,
  "scopes":["account:…","space:…"],"snapshot":["space:new…"],"core_min":"1.0.0",
- "reconcile":false}
+ "reconcile":false,
+ "read_only":"suspended"}   // optional: absent when the account may write; "upgrade_required" wins
 
 // C→S: outbox, in creation order, ≤ 500 ops or 1 MB per batch
 {"t":"push","batch":"b-17","ops":[{…op envelope…}]}          // "restore":true for reconcile pushes
@@ -466,13 +467,60 @@ retryable errors stay pending and go again with the next pump, as before.
 
 **A dependent of a held op (same batch).** The server judges a batch's ops in order. When it
 answers an op `later` without storing it (`slow_mode`, `blob_pending`, `unknown_parent`), a later
-op in the **same** batch that names that op's entity — its own entity id or member id, or any string
-in its payload, equal to that entity id — is answered `later` too, with the same code and wait, and
-nothing is stored for either. So a message and a reaction (or pin, thread, vote as that member) sent
-together into a slow-mode channel are both held, not the parent held and the child refused for good
-("no such message" is not retryable, so a client would have dropped it). Both go again with their
-own ids, which ingest accepts idempotently. New clients will not batch a dependent with its parent;
-installed ones still do.
+op in the **same** batch that names that op's entity — a typed `(table, entity)` from
+`chorus_core::sync::deps`, matched in the same table (`"poll"` matching a `"message"` or `"post"`) —
+is answered `later` too, with the same code and wait, and nothing is stored for either. So a message
+and a reaction (or pin, thread, vote as that member) sent together into a slow-mode channel are both
+held, not the parent held and the child refused for good ("no such message" is not retryable, so a
+client would have dropped it). Both go again with their own ids, which ingest accepts idempotently.
+New clients will not batch a dependent with its parent; installed ones still do, and the table makes
+the hold exact: a thread that shares its parent message's UUID is not held by a hold on the message.
+**A parent that has not arrived (D-167 finding 6).** An op is never sent before the op that
+creates what it names: it waits while any op of this device it has not had accepted yet creates
+that entity — one in flight or held, or still pending anywhere in the outbox, ahead of it or
+**behind** it. The rule does not depend on the outbox being in creation order: a resume that
+merges another tab's list (`reload_meta`), a tab adopting another's ops (`adopt_local`) or two
+tabs writing in the same millisecond can leave a dependent first, and the engine holds it
+(`ClientEngine::pump`, `fill_batch`). The entities created by pending ops come from
+`ClientStore::pending_creates`, recomputed once per `pump`: a pass over the outbox ids (a 10 000-op
+outbox costs one pass per pump, and `pending` walks past the remembered blocked ids, so at most
+`MAX_IN_FLIGHT` passes, not one per op). Both sides of the comparison are `(table, entity)` pairs
+(`crate::sync::Dep`), so a thread sharing its parent message's UUID never collides or falsely
+blocks. An op is never blocked by the entity it creates itself,
+and `waiting()` reports how many ops the last pump found waiting, for the UI's "N waiting to
+sync". A true cycle — two pending ops each naming what the other creates — cannot resolve by
+waiting: the earliest in creation order goes and the server decides (a well-formed client does not
+make one). That check runs only after the walk has read the *whole* outbox - a scan cut short by
+the bound may stop before the creator a dependent names, which is a chain, not a cycle - and it
+re-reads the outbox against the in-flight set rather than only the ops the call examined (a pump
+skips what an earlier one remembered, and one of those may name an op that has since gone in
+flight: that is waiting, not cycling). A scan cut short at either point leaves the outbox alone.
+
+The server refuses such an op for good (`forbidden`, `retry: false`: it cannot tell "not there
+yet" from "never there"), and a refused op is never sent again, so this is what keeps a dependent
+offline write — a reaction to a message held through a suspension, a send into a channel made
+offline, an op by a member made offline — from being lost when a held parent is answered after it.
+Waiting for the same batch matters because the server answers a batch op by op and can hold the
+parent (`slow_mode`, `blob_pending`) without storing it, then judge the dependent against a log
+that lacks it. The cost is one round trip per level of dependency among unsent ops; independent
+ops are not delayed, and a head of blocked ops does not hold up the batch (`fill_batch` walks past
+them, bounded by `PUMP_SCAN`). "Creates what it names" is exact: a create, an append (a message, a
+post, an attachment), or a `set` on a table whose only writes are upserts — an edit, a reaction, a
+read mark or a `set` on an existing entity never blocks anything.
+
+The clocks are part of the answer (SYNC 3.1): `absorb` observes the HLCs of the ops a tab takes
+over, and `restore` advances past the newest op it restored even when no `hlc_last` was saved, so
+an op this device makes is always newer than everything it already holds — two tabs in the same
+millisecond included. The outbox's own HLC sort (`relist_unsent`) is display order; nothing about
+safety relies on it.
+
+**Suspended accounts (D-167).** While an account is suspended the server refuses every op it pushes
+with `{"code":"suspended","retry":true,"retry_after_ms":30000}`: the held-op path above keeps the op
+on the device (never `reject`, so nothing is lost) and sends it again half a minute later, without a
+push/ack spin. Pulls, catch-up and digests are unaffected, so the device still reads everything it
+may read, and an account resumed later gets its queued writes accepted on the next try. REST writes
+answer `403 suspended`, uploads `403 suspended`, and a new sign-in `403 suspended`; exporting stays
+possible (D-167: read and export, no writes).
 
 **A dependent across batches (`unknown_parent`).** When the parent is not in the same batch, the
 device decides from what it knows of the op that creates the entity (`ClientStore::parent_state`):
@@ -502,11 +550,17 @@ user action
   inverse per op.
 - **Duplicates**: incoming op whose id is already local → set its `seq`, no re-apply.
 - **Repair** (`caught` digest ≠ local): the engine re-pulls the scope from 0, remembering which
-  ids the re-pull delivers; at the next `caught` for that scope it **sweeps** — confirmed ops of
-  the scope that weren't delivered are dropped (`ClientStore::evict`; pending and restoring ops
-  stay) and reported in `Changes.removed` so storage deletes them too. The repair ends there even
-  if the digests still differ; the next catch-up tries again, so a divergence can never become a
-  pull loop. This is how a device forgets a channel it lost `view` on (§4.2). A scope that goes
+  ids arrive while it is repairing; at the next `caught` for that scope it **sweeps** — confirmed
+  ops of the scope that weren't delivered are dropped (`ClientStore::evict`; pending and restoring
+  ops stay) and reported in `Changes.removed` so storage deletes them too. The digest is then
+  compared again, and one that still differs starts another repair: what a sweep is judged against
+  can hold more than the pull delivered, because the server stops live fan-out for a scope only
+  once it has processed the pull — an op fanned out in between is recorded as arrived while the
+  pull's snapshot (taken after a permission change hid it) does not contain it. Repairs are bounded
+  per connection (`REPAIR_ATTEMPTS`, three), so a divergence a full pull cannot settle stops
+  pulling and is left to the next catch-up: a device agrees with the server, or knows it does not
+  and retries later, but never a pull loop. This is how a device forgets a channel it lost `view`
+  on (§4.2). A scope that goes
   away (`scope.remove`, or missing from `welcome`) is forgotten (`ClientStore::forget`): its
   confirmed ops *and* the copies it was restoring to a restored server go; only the device's own
   unsent ops stay, to be refused with a reason. An ack for a batch whose scope went away while
