@@ -376,7 +376,21 @@ fn in_op_space(conn: &Connection, author: &str, scope: &str) -> rusqlite::Result
 /// destination channel (`channel_visible`), live message (`deleted_at IS NULL`), and ancestry.
 /// Unknown ids pass pre-1b only for owners/present space members (ACCESS.md §2.3, §6.3);
 /// non-members (guests) are denied immediately just like hidden references.
-fn referenced_message_accessible(conn: &Connection, author: &str, scope: &str, id: &str) -> rusqlite::Result<bool> {
+///
+/// A restore replay (`replay`, ACCESS.md §2.2) keeps the rule the op was first judged by: the
+/// aside, history and ancestry check of `message_accessible` alone. A target soft-deleted or purged
+/// since, or a channel the author has lost `view` on since, must not refuse a reply the server
+/// already accepted, or the restore would lose it (review r2 finding 1).
+fn referenced_message_accessible(
+    conn: &Connection,
+    author: &str,
+    scope: &str,
+    id: &str,
+    replay: bool,
+) -> rusqlite::Result<bool> {
+    if replay {
+        return message_accessible(conn, author, id);
+    }
     let row: Option<(Option<String>, Option<i64>)> = conn
         .prepare_cached("SELECT channel_id, deleted_at FROM message WHERE id = ?1")?
         .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -411,6 +425,12 @@ fn referenced_message_accessible(conn: &Connection, author: &str, scope: &str, i
 /// A participant cannot mutate a private aside or private post owned by another account, even with
 /// a guessed id. Normal public-message authorization remains in the existing scope rules.
 pub fn related_write_allowed(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<bool> {
+    related_write_allowed_in(conn, author, o, false)
+}
+
+/// [`related_write_allowed`] in either of `judge_write`'s modes (ACCESS.md §2.2): `replay` is a
+/// preserved op inside an open restore window, judged by the references rule it was accepted under.
+pub fn related_write_allowed_in(conn: &Connection, author: &str, o: &Op, replay: bool) -> anyhow::Result<bool> {
     if o.kind == "post.create" {
         for post_id in [
             o.payload.get("reply_to").and_then(Value::as_str),
@@ -476,7 +496,7 @@ pub fn related_write_allowed(conn: &Connection, author: &str, o: &Op) -> anyhow:
         }
         for key in ["reply_to_id", "reply_to", "forward_of_id"] {
             if let Some(mid) = o.payload.get(key).and_then(Value::as_str)
-                && !referenced_message_accessible(conn, author, &o.scope, mid)?
+                && !referenced_message_accessible(conn, author, &o.scope, mid, replay)?
             {
                 return Ok(false);
             }

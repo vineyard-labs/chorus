@@ -1338,6 +1338,86 @@ fn reg_h_holds_and_restore_window() {
     assert!(ack_open.error.is_none(), "expected open restore window to admit preserved op: {ack_open:?}");
 }
 
+/// Review r2 finding 1 (`ACCESS.md` §2.2, AGENTS.md "never lose user data"): a restore replays a
+/// reply exactly as it was accepted. A reply whose target was later soft-deleted, purged by another
+/// account, or whose channel the replier has since lost `view` on, was judged when first written;
+/// refusing it on replay would lose the replier's words. The reference's replay mode agrees.
+#[test]
+fn restore_replay_keeps_reply_to_deleted_purged_or_unviewable_target() {
+    for case in ["soft_deleted", "purged", "lost_view"] {
+        let mut w = FixtureWorld::new(&format!("r2f1-{case}"));
+        let a = w.alpha.clone();
+        let b = w.bravo.clone();
+        let sc = w.sc_shared.clone();
+        let ch = w.ch_open.clone();
+        let m_a1 = w.m_a1.clone();
+        let m_b = w.m_b.clone();
+        let target = w.next_id(780);
+        w.must_op(
+            &a,
+            "message.send",
+            &sc,
+            Some(&target),
+            json!({"channel_id": ch, "authors": [m_a1], "text": "the original", "entities": [], "attachments": []}),
+        );
+        // Bravo's reply, written while the target was live and visible (its first acceptance is in
+        // the backup's future: the restore below carries it back preserved).
+        let written_at = w.now + 50;
+        let reply_id = w.next_id(781);
+        let mut reply = make_op(
+            w.next_id(782),
+            "message.send",
+            &sc,
+            Some(&reply_id),
+            written_at,
+            7,
+            1,
+            json!({"channel_id": ch, "authors": [m_b], "text": "my reply", "entities": [], "attachments": [], "reply_to": target}),
+        );
+        reply.account_id = Some(b.clone());
+        reply.device_id = Some(w.dev_bravo.clone());
+        reply.occurred_at = Some(written_at);
+        reply.received_at = Some(written_at + 1);
+
+        match case {
+            "soft_deleted" => {
+                w.must_op(&a, "message.delete", &sc, Some(&target), json!({}));
+            }
+            "purged" => {
+                let cfg = w.env.state.cfg.clone();
+                let mut conn = w.env.state.db.write(chorus_server::metrics::Class::Other);
+                purge::run(&cfg, &mut conn, &purge::Target::Message(target.clone()), &a).unwrap();
+            }
+            _ => {
+                w.must_op(
+                    &a,
+                    "channel.set_permission",
+                    &sc,
+                    Some(&ch),
+                    json!({"target_type": "account", "target_id": b, "allow": [], "deny": ["view"]}),
+                );
+            }
+        }
+
+        let now = w.now + 200;
+        w.reflog.restore_windows.push((now, now + reconcile::WINDOW_MS));
+        if case != "purged" {
+            let r = judge_write(&w.world(), &Subject::owner(&b, false), &reply, Mode::Replay, now + 1);
+            assert!(r.is_allowed(), "{case}: the reference's replay mode keeps the reply: {r:#?}");
+        }
+        db_op(&w.env, |conn| reconcile::start(conn, now).unwrap());
+        let ack = db_op(&w.env, |conn| {
+            let s = make_session(&b, &w.dev_bravo, now + 1, 0);
+            ingest::accept(conn, &s, reply.clone(), now + 1, true).unwrap().0
+        });
+        assert!(ack.error.is_none(), "{case}: a restore must replay Bravo's own reply as accepted before: {ack:?}");
+        let kept: bool = db_op(&w.env, |conn| {
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM op WHERE id = ?1)", [&reply.id], |r| r.get(0)).unwrap()
+        });
+        assert!(kept, "{case}: the replayed reply must be in the op log");
+    }
+}
+
 #[test]
 fn reg_r3_scope_token_and_subject_invariants() {
     let w = FixtureWorld::new("reg-r3");

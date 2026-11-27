@@ -180,7 +180,7 @@ fn accept_op(
     if !preserved && let Some(why) = crate::perms::pre_related_channel_denial(conn, &author, &o)? {
         return Ok((AckResult::err(o.id, "forbidden", why, false), None));
     }
-    if !crate::visibility::related_write_allowed(conn, &author, &o)? {
+    if !crate::visibility::related_write_allowed_in(conn, &author, &o, preserved)? {
         let has_msg_ref = matches!(o.kind.as_str(), "message.send" | "message.forward")
             && ["reply_to_id", "reply_to", "forward_of_id"]
                 .iter()
