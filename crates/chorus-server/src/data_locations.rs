@@ -908,6 +908,13 @@ pub const FILES: &[Location] = &[
         backup: InBackup::No("it is the backup"),
     },
     Location {
+        name: "backup directory marker",
+        path: Some(backups),
+        shape: Shape::Named(".chorus-backups"),
+        erase: FileErase::NoContent("one fixed line: marks a directory Chorus took over for backups"),
+        backup: InBackup::No("made again by the next backup"),
+    },
+    Location {
         name: "unfinished backup snapshots",
         path: Some(backups),
         shape: Shape::Named(".unfinished-chorus-"),

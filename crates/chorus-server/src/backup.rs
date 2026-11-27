@@ -337,9 +337,25 @@ fn remove_named(root: &Path, snapshot: &Path, prefix: &str) -> anyhow::Result<()
     Ok(())
 }
 
+/// The file that marks a directory as a Chorus backup directory, written when Chorus takes one over
+/// (Astra R2-8). It holds no content.
+pub(crate) const MARKER: &str = ".chorus-backups";
+
+/// An entry only Chorus makes in a backup directory: the marker, the pool, a snapshot (finished or
+/// not) or a pre-migration copy. A directory holding only these is an older build's backup
+/// directory, which Chorus made.
+fn is_chorus_entry(name: &str, path: &Path) -> bool {
+    name == MARKER
+        || (name == BLOB_POOL && is_plain_dir(path))
+        || ((name.starts_with("chorus-") || name.starts_with(&format!("{UNFINISHED}chorus-"))) && is_plain_dir(path))
+        || (name.starts_with("pre-migrate-") && name.ends_with(".db"))
+}
+
 /// Snapshots and the blob pool hold plaintext (D-424: other OS users are in scope). A backup
-/// directory this creates is owner-only; an existing one (an older build's, or a `--to` the operator
-/// named) is made so too, since it holds only Chorus-made entries. The shared pool is created
+/// directory this creates is owner-only. An existing one is taken over - made owner-only, which on
+/// Windows rewrites its ACL and what is inside - only when it is Chorus's: marked, empty, or holding
+/// nothing but entries Chorus makes (an older build's). Anything else (a shared folder named with
+/// `--to`) is refused with its permissions untouched (Astra R2-8). The shared pool is created
 /// owner-only, or made so when an older build left it readable, and each snapshot directory is
 /// created owner-only. So neither the database nor a blob is readable by another account, even under
 /// a readable `--to` parent.
@@ -354,6 +370,27 @@ pub(crate) fn prepare_private_root(root: &Path) -> anyhow::Result<()> {
             fs::create_dir_all(parent).context("creating the backup directory's parent")?;
         }
         create(root, "backup directory")?;
+    }
+    ensure!(is_plain_dir(root), "the backup directory is not a directory");
+    if !root.join(MARKER).symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+        let unreadable = |_| anyhow::anyhow!("the backup directory could not be read");
+        for entry in fs::read_dir(root).map_err(unreadable)? {
+            let entry = entry.map_err(unreadable)?;
+            let name = entry.file_name();
+            ensure!(
+                name.to_str().is_some_and(|name| is_chorus_entry(name, &entry.path())),
+                "the backup directory already holds files Chorus did not make, so Chorus will not take it \
+                 over (its permissions were not changed); choose an empty or new directory"
+            );
+        }
+        match crate::private_fs::create_private_file(&root.join(MARKER)) {
+            Ok(mut marker) => marker
+                .write_all(b"Chorus backups: snapshots, their blob pool and pre-migration copies.\n")
+                .and_then(|()| marker.sync_all())
+                .map_err(|_| anyhow::anyhow!("marking the backup directory failed"))?,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => anyhow::bail!("marking the backup directory failed"),
+        }
     }
     crate::private_fs::ensure_private_dir(root)
         .map_err(|_| anyhow::anyhow!("the backup directory could not be made owner-only"))?;
@@ -1342,6 +1379,58 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, contents).unwrap();
         (cfg, hash)
+    }
+
+    /// Astra R2-8: `backup --to` an existing shared directory that holds something Chorus did not
+    /// make is refused, and neither the directory's permissions/ACL nor its contents change. An
+    /// empty one, or an older build's (only Chorus entries), is taken over and marked.
+    #[test]
+    fn a_shared_destination_with_unrelated_files_keeps_its_permissions() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-shared-src-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (cfg, _) = data_with_one_attachment(&src.0);
+        #[cfg(windows)]
+        let shared = crate::private_fs::windows::tests::shared_parent();
+        #[cfg(not(windows))]
+        let shared = {
+            let dir = crate::private_fs::Tree(target.join(format!("backup-shared-to-{:016x}", rand::random::<u64>())));
+            fs::create_dir(&dir.0).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o755)).unwrap();
+            dir
+        };
+        fs::write(shared.0.join("project-notes.txt"), b"sentinel").unwrap();
+        let error = format!("{:#}", create(&cfg, Some(&shared.0)).unwrap_err());
+        assert!(error.contains("did not make"), "{error}");
+        assert_eq!(fs::read(shared.0.join("project-notes.txt")).unwrap(), b"sentinel");
+        let names: Vec<_> = fs::read_dir(&shared.0).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(names.len(), 1, "nothing was added: {names:?}");
+        #[cfg(windows)]
+        {
+            use crate::private_fs::windows::tests::readable_by_authenticated_users as readable;
+            assert!(readable(&shared.0), "the shared folder's ACL is unchanged");
+            assert!(readable(&shared.0.join("project-notes.txt")), "and so is its file's");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(fs::symlink_metadata(&shared.0).unwrap().mode() & 0o777, 0o755);
+        }
+
+        // an empty directory is taken over and marked
+        let empty = crate::private_fs::Tree(target.join(format!("backup-empty-to-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&empty.0).unwrap();
+        create(&cfg, Some(&empty.0)).unwrap();
+        assert!(empty.0.join(MARKER).is_file());
+        // an older build's directory (snapshots, pool, pre-migration copies, no marker) too
+        fs::remove_file(empty.0.join(MARKER)).unwrap();
+        fs::write(empty.0.join("pre-migrate-0000000000001.db"), b"old").unwrap();
+        create(&cfg, Some(&empty.0)).unwrap();
+        assert!(empty.0.join(MARKER).is_file());
+        // and once marked, it stays Chorus's whatever else appears in it
+        fs::write(empty.0.join("README.txt"), b"x").unwrap();
+        create(&cfg, Some(&empty.0)).unwrap();
     }
 
     #[test]

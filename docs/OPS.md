@@ -218,6 +218,11 @@ chorus-server migrate                   # run pending schema migrations (also au
   `local nightly backup failed`, and rotation does not run, so the last good snapshot stays. (An
   installation that outgrows the bound gets that alarm every night: raise the bound in the writer
   and the reader together.)
+- Chorus takes over a backup directory (`backup.dir`, or `backup --to <dir>`) only when it is new,
+  empty, already marked with `.chorus-backups`, or holds nothing but what Chorus makes there (an
+  older build's snapshots, pool and pre-migration copies); it then writes the marker and makes the
+  directory owner-only. A directory holding anything else (a shared project folder) is refused
+  with its permissions and ACL untouched: name an empty or new directory instead.
 - Snapshot directories, the shared `backups/blobs/` pool and the pre-migration copies are
   owner-only (0700/0600, or a protected owner-only ACL on Windows; an older pool is tightened on
   the next backup), and a snapshot is reported only once its directory entries are synced.
