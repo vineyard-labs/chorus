@@ -25,7 +25,9 @@ pub const MAX_IN_FLIGHT: usize = 4;
 /// enough for the local send budget (CLIENTS.md §4.3: 50 ms). A step is an id lookup in the store's
 /// pending list plus, for a candidate, a small payload scan; asking again costs one more pass of
 /// that list, and one `pump` sends at most [`MAX_IN_FLIGHT`] batches, so a call is a small constant
-/// number of passes over the outbox — linear in its size, never quadratic.
+/// number of passes over the outbox — linear in its size, never quadratic. The bound holds while a
+/// batch is in flight (its ack resumes the walk); with nothing in flight a pump walks on past it,
+/// since no event would resume it (SYNC §6.5, "the pump always resumes").
 pub const PUMP_SCAN: usize = BATCH_OPS * 4;
 /// How many repairs one scope may start on one connection (the first check plus two more): a
 /// repair that ends with the digests still differing tries again, so an op a repair could not
@@ -630,31 +632,37 @@ impl Creators {
         taken: &BTreeSet<String>,
         store: &dyn ClientStore,
     ) -> Option<bool> {
+        let holders = self.holders(dep, me, restore, store);
+        if holders.is_empty() {
+            return None;
+        }
+        // a new op waiting on a restore copy waits on the other queue: never a cycle
+        Some(holders.iter().any(|(id, copy)| (*copy && !restore) || taken.contains(id)))
+    }
+
+    /// The unaccepted ops other than `me` that create `dep` and that an op of this queue waits for,
+    /// each with whether it is a restore copy: the restore copies (checked against the store, and
+    /// dropped from the index once gone) and, for a new op, the new outbox's creators.
+    fn holders(&mut self, dep: &Dep, me: &str, restore: bool, store: &dyn ClientStore) -> Vec<(String, bool)> {
         let tables: &[&'static str] =
             if dep.table == "poll" { &["poll", "message", "post"] } else { std::slice::from_ref(&dep.table) };
-        let mut found: Option<bool> = None;
+        let mut out = Vec::new();
         for &table in tables {
             let key = Dep { table, id: dep.id.clone() };
             if let Some((_, index)) = self.restore.as_mut()
                 && let Some(ids) = index.get_mut(&key)
             {
                 ids.retain(|id| store.unaccepted(id));
+                out.extend(ids.iter().filter(|c| *c != me).map(|c| (c.clone(), true)));
                 if ids.is_empty() {
                     index.remove(&key);
-                } else if ids.iter().any(|c| c != me) {
-                    let out_of_hand = !restore || ids.iter().any(|c| c != me && taken.contains(c));
-                    found = Some(found.unwrap_or(false) || out_of_hand);
                 }
             }
-            if !restore
-                && let Some(ids) = self.new.get(&key)
-                && ids.iter().any(|c| c != me)
-            {
-                let out_of_hand = ids.iter().any(|c| c != me && taken.contains(c));
-                found = Some(found.unwrap_or(false) || out_of_hand);
+            if !restore && let Some(ids) = self.new.get(&key) {
+                out.extend(ids.iter().filter(|c| *c != me).map(|c| (c.clone(), false)));
             }
         }
-        found
+        out
     }
 
     /// The first entity `op` names that an unaccepted op still has to create, if any — one whose
@@ -864,8 +872,14 @@ impl ClientEngine {
                 let taken: BTreeSet<String> = crate::sort::set(
                     self.in_flight.values().flatten().map(|(id, _)| id.clone()).chain(self.held.keys().cloned()),
                 );
-                let ops = self.fill_batch(store, &taken, &mut creators, restore);
+                let (ops, cut_short) = self.fill_batch(store, &taken, &mut creators, restore);
                 if ops.is_empty() {
+                    // A walk cut short by PUMP_SCAN with nothing in flight has no ack to resume it
+                    // and the host has no timer for it (Astra r6 #3): carry on now. Each call skips
+                    // what the last remembered as blocked, so this reads every op at most once.
+                    if cut_short && self.in_flight.is_empty() {
+                        continue;
+                    }
                     break;
                 }
                 self.next_batch += 1;
@@ -896,13 +910,16 @@ impl ClientEngine {
     /// behind them. `pending` still walks the outbox to find the ids after the skip set, so one page
     /// request is a pass over it: at most `MAX_IN_FLIGHT` pages per pump, linear in the outbox (a
     /// 10 000-op outbox with 3 000 blocked is four passes of 10 000 id lookups, not quadratic).
+    ///
+    /// Returns the batch and whether the walk was cut short by [`PUMP_SCAN`] before the end of the
+    /// queue: the pump then resumes it at once when nothing is in flight (no ack would come to).
     fn fill_batch(
         &mut self,
         store: &dyn ClientStore,
         taken: &BTreeSet<String>,
         creators: &mut Creators,
         restore: bool,
-    ) -> Vec<Op> {
+    ) -> (Vec<Op>, bool) {
         let mut skip = taken.clone();
         skip.extend(self.blocked_pending.keys().cloned());
         let mut chosen: Vec<Op> = Vec::new();
@@ -941,57 +958,90 @@ impl ClientEngine {
             }
         }
         // A cycle among pending ops (each names what another creates) cannot resolve by waiting:
-        // send the earliest in creation order and let the server decide (a well-formed client never
-        // makes one). Only once the walk has seen the whole outbox, though: a scan cut short by
-        // PUMP_SCAN may have stopped before the creator of what it saw, and sending a dependent
-        // ahead of its parent is refused for good (D1 review, finding 2).
-        //
-        // The second pass re-reads the outbox against the current `hard` set: the walk's snapshot
-        // grows as this pump chooses batches, so an op it recorded as soft-blocked may also name an
-        // op that has gone in flight since (one of those is waiting, not cycling). The pass must
-        // reach the end too; one cut short proves nothing and leaves the outbox as it is.
-        if chosen.is_empty() && !hard_seen && exhausted_all {
-            let mut earliest: Option<Op> = None;
-            let mut hard_waiting = false;
-            let mut seen = 0usize;
-            let mut skip = taken.clone();
-            let mut all = false;
-            while !hard_waiting && seen < PUMP_SCAN {
-                let page = store.pending(&skip, BATCH_OPS, restore);
-                let n = page.len();
-                seen += n;
-                if n == 0 {
-                    all = true;
-                    break;
-                }
-                let short = n < BATCH_OPS;
-                for op in page {
-                    let out_of_hand = creators.blocker(&op, restore, taken, store).is_some_and(|(_, w)| w);
-                    skip.insert(op.id.clone());
-                    if out_of_hand {
-                        hard_waiting = true;
-                        break;
-                    }
-                    if earliest.is_none() {
-                        earliest = Some(op);
-                    }
-                }
-                if short {
-                    all = true;
-                    break;
-                }
-            }
-            if all
-                && !hard_waiting
-                && let Some(op) = earliest
-            {
-                self.blocked_pending.remove(&op.id);
-                chosen.push(op);
-            }
+        // send one of it and let the server decide (a well-formed client never makes one). Only
+        // once the walk has seen the whole queue, though: a scan cut short by PUMP_SCAN may have
+        // stopped before the creator of what it saw, and sending a dependent ahead of its parent is
+        // refused for good (D1 review, finding 2).
+        if chosen.is_empty()
+            && !hard_seen
+            && exhausted_all
+            && let Some(op) = self.break_cycle(store, taken, creators, restore)
+        {
+            self.blocked_pending.remove(&op.id);
+            chosen.push(op);
         }
         #[cfg(test)]
         self.scanned.set(self.scanned.get() + scanned);
-        chosen
+        (chosen, !exhausted_all)
+    }
+
+    /// The op to send when every unsent op of the queue waits only on unsent ops of the same queue
+    /// (O1(b), SYNC §6.5): a member of a true cycle, the earliest of it in queue order — never a
+    /// dependent of the cycle (a reaction naming it would be refused for good).
+    ///
+    /// It re-reads the whole queue against the current state — the walk's view is a snapshot that
+    /// grows as this pump chooses batches, and an op remembered as blocked by an earlier pump may
+    /// name one that has gone in flight since (that is waiting, not cycling) — and it must reach the
+    /// end: a check cut short proves nothing, and nothing in flight would bring another pump (Astra
+    /// r6 #3). From the first op it follows "waits for" links (op → an unsent creator of what it
+    /// names) until one repeats: every op has such a link, so the walk enters a cycle. This path
+    /// runs only when the queue is stuck with nothing on its way.
+    fn break_cycle(
+        &mut self,
+        store: &dyn ClientStore,
+        taken: &BTreeSet<String>,
+        creators: &mut Creators,
+        restore: bool,
+    ) -> Option<Op> {
+        let mut ops: BTreeMap<String, (usize, Op)> = BTreeMap::new();
+        let mut first: Option<String> = None;
+        let mut next: BTreeMap<String, String> = BTreeMap::new();
+        let mut skip = taken.clone();
+        loop {
+            let page = store.pending(&skip, BATCH_OPS, restore);
+            let n = page.len();
+            for op in page {
+                skip.insert(op.id.clone());
+                match creators.blocker(&op, restore, taken, store) {
+                    // something it waits on is on its way: waiting, not cycling
+                    Some((_, true)) => return None,
+                    // nothing holds it any more (its blocker went since): it may go
+                    None => return Some(op),
+                    Some((dep, false)) => {
+                        let holder = creators.holders(&dep, &op.id, restore, store).into_iter().next()?.0;
+                        next.insert(op.id.clone(), holder);
+                    }
+                }
+                first.get_or_insert_with(|| op.id.clone());
+                let at = ops.len();
+                ops.insert(op.id.clone(), (at, op));
+            }
+            if n < BATCH_OPS {
+                break;
+            }
+        }
+        // follow the links from the first op until one repeats: that op is on a cycle
+        let mut at = first?;
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        while seen.insert(at.clone()) {
+            at = next.get(&at)?.clone();
+            if !ops.contains_key(&at) {
+                return None; // a creator this queue does not list: leave the queue as it is
+            }
+        }
+        // `at` is on the cycle: walk it once and take its earliest member
+        let mut member = at.clone();
+        let mut best = at.clone();
+        loop {
+            member = next.get(&member)?.clone();
+            if member == at {
+                break;
+            }
+            if ops[&member].0 < ops[&best].0 {
+                best = member.clone();
+            }
+        }
+        ops.remove(&best).map(|(_, op)| op)
     }
 
     /// "Sync everything now" (CLIENTS.md §4.3): ask for every scope from where this device is.
@@ -2156,13 +2206,16 @@ mod tests {
         let independent = local(90_000, "account:a", "pref.set", "a", serde_json::json!({"key": "k", "value": 1}));
         store.add_local(independent.clone());
 
-        // the first pump scans PUMP_SCAN candidates (all blocked) and finds nothing
-        assert!(engine.pump(&store).is_empty(), "the head is blocked");
-        assert_eq!(engine.waiting(), 2_000, "what it found waiting is remembered");
-        // the second skips those without spending the budget and reaches the independent op
+        // the first walk reads PUMP_SCAN candidates (all blocked) and remembers them; with nothing
+        // in flight no ack would bring another pump, so the same pump goes on past them (Astra r6
+        // #3) and reaches the independent op
+        let before = engine.scanned.get();
         let out = engine.pump(&store);
         assert_eq!(pushed(&out), vec![independent.id.clone()], "the outbox behind the head goes");
-        assert_eq!(engine.waiting(), 3_000, "the rest of the head is remembered too");
+        assert_eq!(engine.waiting(), 3_000, "the whole head is remembered");
+        // the next pump skips them without spending the budget
+        assert!(engine.pump(&store).is_empty());
+        assert_eq!(engine.scanned.get() - before, 3_001, "each op was read once, not once per pump");
 
         // the hold ends: the parent, then all 3 000 dependents, in creation order
         engine.now += 31_000;
@@ -2188,11 +2241,91 @@ mod tests {
         assert_eq!(engine.waiting(), 0);
     }
 
+    /// A welcome over an outbox whose head is more blocked ops than one scan reads, with nothing in
+    /// flight or held. A welcome to a connected device, as the engine is fed it: no second pump
+    /// from the test, no user action.
+    fn welcome_over(store: &mut MemStore) -> (ClientEngine, Vec<Frame>) {
+        let mut engine = ClientEngine::new("d");
+        let scopes = vec!["space:s".to_string(), "account:a".to_string()];
+        store.set_scopes(&scopes);
+        let out = engine.on_frame(
+            store,
+            Frame::Welcome {
+                server_time: 0,
+                epoch: "e1".into(),
+                account_id: "a".into(),
+                offset_ms: 0,
+                scopes,
+                max_seq: BTreeMap::new(),
+                reconcile: false,
+                core_min: String::new(),
+                read_only: None,
+            },
+        );
+        (engine, out)
+    }
+
+    /// Astra r6 finding 3 (liveness): a scan cut short by [`PUMP_SCAN`] with nothing chosen and
+    /// nothing in flight has no ack coming and no hold timer, so a pump that returned there left the
+    /// creator unsent until some unrelated write or a reconnect. The welcome alone must send it.
+    #[test]
+    fn a_welcome_sends_a_creator_behind_a_long_blocked_head() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        for n in 0..3_000u32 {
+            store.add_local(local(
+                10 + n as i64,
+                scope,
+                "reaction.add",
+                &format!("r{n}"),
+                serde_json::json!({"message_id": "m1", "emoji": "wave"}),
+            ));
+        }
+        let parent = local(90_000, scope, "message.send", "m1", serde_json::json!({"channel_id": "c1", "text": "hi"}));
+        store.add_local(parent.clone());
+        let (engine, out) = welcome_over(&mut store);
+        assert_eq!(pushed(&out), vec![parent.id.clone()], "the welcome sends the creator");
+        assert_eq!(engine.waiting(), 3_000, "the reactions wait for its ack");
+    }
+
+    /// The same liveness for a true cycle behind a long head: the cycle check must read the whole
+    /// queue (a check cut short sent nothing and scheduled nothing), and what it sends must be a
+    /// member of the cycle — the earliest op of the queue is a reaction that names the cycle, which
+    /// the server would refuse for good.
+    #[test]
+    fn a_cycle_behind_a_long_head_sends_a_member_of_the_cycle() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        for n in 0..2_500u32 {
+            store.add_local(local(
+                10 + n as i64,
+                scope,
+                "reaction.add",
+                &format!("r{n}"),
+                serde_json::json!({"message_id": "m1", "emoji": "wave"}),
+            ));
+        }
+        // a thread whose parent is a message posted inside that thread: each names the other
+        let thread = local(
+            90_000,
+            scope,
+            "channel.create",
+            "t1",
+            serde_json::json!({"space_id": "s", "kind": "thread", "parent_message_id": "m1"}),
+        );
+        let msg = local(90_001, scope, "message.send", "m1", serde_json::json!({"channel_id": "t1", "text": "hi"}));
+        store.add_local(thread.clone());
+        store.add_local(msg.clone());
+        let (_, out) = welcome_over(&mut store);
+        assert_eq!(pushed(&out), vec![thread.id.clone()], "the earliest member of the cycle goes");
+    }
+
     /// Sol-3: the remembered blocked ops must survive the next pump for ops that are not themselves
     /// creators. Three thousand reactions ahead of their pending message are a chain too: the first
-    /// pump remembers them and sends nothing, and the second skips them without spending the scan
-    /// budget and sends the message. Pruning by "the blocked op's id is a creator id" dropped every
-    /// reaction on the next pump, which then re-scanned the same head for ever.
+    /// walk remembers what it read and the next one skips them without spending the scan budget and
+    /// sends the message (the same pump, since nothing is in flight: Astra r6 #3). Pruning by "the
+    /// blocked op's id is a creator id" dropped every reaction on the next walk, which then
+    /// re-scanned the same head for ever.
     #[test]
     fn noncreating_dependents_cannot_hide_their_pending_creator() {
         let scope = "space:s";
@@ -2210,16 +2343,15 @@ mod tests {
         let parent = local(90_000, scope, "message.send", "m1", serde_json::json!({"channel_id": "c1", "text": "hi"}));
         store.add_local(parent.clone());
 
-        assert!(engine.pump(&store).is_empty(), "the walk stopped among the reactions: nothing may go");
-        assert_eq!(engine.waiting(), 2_000, "what it examined is remembered");
         let out = engine.pump(&store);
         assert_eq!(pushed(&out), vec![parent.id.clone()], "the message goes; the reactions still wait on it");
+        assert_eq!(engine.waiting(), 3_000, "every reaction is remembered");
     }
 
     /// A scan cut short by [`PUMP_SCAN`] has not seen the whole outbox, so what it skipped cannot be
-    /// called a cycle: 3 000 dependents ahead of the creator they name are a chain, and the first
-    /// pump must send nothing rather than push a dependent ahead of its parent (a refusal for good).
-    /// The second pump skips the remembered ones and reaches the creator.
+    /// called a cycle: 3 000 dependents ahead of the creator they name are a chain, and the walk
+    /// must never push a dependent ahead of its parent (a refusal for good). The next walk skips the
+    /// remembered ones and reaches the creator — in the same pump, since nothing is in flight.
     #[test]
     fn a_scan_cut_short_by_the_bound_is_not_a_cycle() {
         let scope = "space:s";
@@ -2238,10 +2370,9 @@ mod tests {
         let parent = local(90_000, scope, "channel.create", "c1", serde_json::json!({"space_id": "s", "name": "c"}));
         store.add_local(parent.clone());
 
-        assert!(engine.pump(&store).is_empty(), "the scan stopped before the creator: nothing may go");
-        assert_eq!(engine.waiting(), 2_000, "what it examined is remembered");
         let out = engine.pump(&store);
         assert_eq!(pushed(&out), vec![parent.id.clone()], "the creator goes; no dependent ahead of it");
+        assert_eq!(engine.waiting(), 3_000);
     }
 
     /// A true cycle (two pending ops each naming what the other creates) cannot resolve by waiting:

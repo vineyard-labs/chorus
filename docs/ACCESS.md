@@ -602,8 +602,12 @@ code and text. Shared with server only: data types, `op` (validation, `message_s
     waiting"), and `hard` grows with each chosen batch, so a dependent always waits one round trip per
     level (`a_dependent_never_rides_in_the_same_batch_as_what_it_names`, P-3). A walk cut short by
     `PUMP_SCAN` is never taken for a cycle: only a full scan with no `hard` blocker sends the earliest
-    op of a synthetic cycle, so the pump cannot deadlock and the outbox order cannot decide a chain
-    (`a_scan_cut_short_by_the_bound_is_not_a_cycle`, `a_cycle_of_two_pending_ops_does_not_deadlock`).
+    member of a synthetic cycle (following "waits for" links, never a dependent of it), so the pump
+    cannot deadlock and the outbox order cannot decide a chain
+    (`a_scan_cut_short_by_the_bound_is_not_a_cycle`, `a_cycle_of_two_pending_ops_does_not_deadlock`,
+    `a_cycle_behind_a_long_head_sends_a_member_of_the_cycle`). A walk cut short with nothing in
+    flight is resumed in the same pump, so the pump never goes idle with no event to wake it
+    (`a_welcome_sends_a_creator_behind_a_long_blocked_head`).
     Creating entities are classified only by `op::creates` (+ `op::set_upserts` for upsert-only tables,
     through `op::creates_for_send`), never by a payload walk, and the `(table, entity)` pair they make
     is built in exactly one place, `sync::created_dep` (`sync::stored_dep` is its `op::creates`-only

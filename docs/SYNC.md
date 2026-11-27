@@ -512,12 +512,24 @@ answer to "which `(table, entity)` does this op create" (D-443), so the send rul
 blocks. An op is never blocked by the entity it creates itself,
 and `waiting()` reports how many ops the last pump found waiting, for the UI's "N waiting to
 sync". A true cycle — two pending ops each naming what the other creates — cannot resolve by
-waiting: the earliest in creation order goes and the server decides (a well-formed client does not
-make one). That check runs only after the walk has read the *whole* outbox - a scan cut short by
-the bound may stop before the creator a dependent names, which is a chain, not a cycle - and it
-re-reads the outbox against the in-flight set rather than only the ops the call examined (a pump
-skips what an earlier one remembered, and one of those may name an op that has since gone in
-flight: that is waiting, not cycling). A scan cut short at either point leaves the outbox alone.
+waiting: one of it goes and the server decides (a well-formed client does not make one). That
+check runs only after the walk has read the *whole* queue - a scan cut short by the bound may stop
+before the creator a dependent names, which is a chain, not a cycle - and it re-reads the queue
+against the in-flight set rather than only the ops the call examined (a pump skips what an earlier
+one remembered, and one of those may name an op that has since gone in flight: that is waiting, not
+cycling). It follows "waits for" links from the first op until one repeats and sends the earliest
+member of that cycle — never an op that only names the cycle, such as a reaction ahead of it,
+which would be refused for good (`a_cycle_behind_a_long_head_sends_a_member_of_the_cycle`).
+
+**The pump always resumes.** After every pump while connected, either a batch is in flight (its
+ack pumps again), or every op of both queues has been read in that pump or is remembered as
+waiting on a creator that is still unaccepted — in flight, held (the host's held timer calls
+`tick`), or blocked in turn on one of those, or on a cycle the rule above breaks. So a walk cut
+short by `PUMP_SCAN` with nothing in flight does not stop there: no ack would come and the host
+has no timer for it, so the same pump carries on past what it remembered (each op is read at most
+once). A welcome alone sends a creator behind thousands of blocked dependents
+(`a_welcome_sends_a_creator_behind_a_long_blocked_head`); with a batch in flight the bound holds
+and the next ack resumes the walk.
 
 The server refuses such an op for good (`forbidden`, `retry: false`: it cannot tell "not there
 yet" from "never there"), and a refused op is never sent again, so this is what keeps a dependent
@@ -527,7 +539,7 @@ Waiting for the same batch matters because the server answers a batch op by op a
 parent (`slow_mode`, `blob_pending`) without storing it, then judge the dependent against a log
 that lacks it. The cost is one round trip per level of dependency among unsent ops; independent
 ops are not delayed, and a head of blocked ops does not hold up the batch (`fill_batch` walks past
-them, bounded by `PUMP_SCAN`). "Creates what it names" is exact: a create, an append (a message, a
+them, bounded by `PUMP_SCAN` while a batch is in flight). "Creates what it names" is exact: a create, an append (a message, a
 post, an attachment), or a `set` on a table whose only writes are upserts. An edit, a reaction, a
 read mark or a `set` on an existing row of a table that has create ops never blocks anything. On an
 upsert-only table every `set` counts as creating, because the client cannot tell the first one from
