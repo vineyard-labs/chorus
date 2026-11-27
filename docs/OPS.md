@@ -322,7 +322,11 @@ nightly job skips it quietly. `region` defaults to `us-east-1`, `path_style` to 
 to 8 MiB. `part_bytes` is validated when the config is loaded: at least 5 MiB (a real provider's
 minimum for every part but the last) and a multiple of 64 KiB (what keeps a part a whole number of
 chunks). (`check_days` is gone with the server-side check, D-425; a config that still has it is
-refused at load, so delete the line.)
+refused at load, so delete the line.) The prefix and bucket end up in every object key, every receipt and the
+`offsite receipts` output, so a routing value that carries an age private key (`AGE-SECRET-KEY-1…`,
+any case), one of the active credentials, or (in the prefix or bucket) an access key id or a long
+run of mixed letters and digits is refused at load and again before any request, with a fixed
+message that does not repeat it.
 
 **What runs, and when.** After the nightly local snapshot has finished, is on disk and is closed
 (once a day; a late start catches up), the snapshot is written as a `ustar` tar, encrypted with

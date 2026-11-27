@@ -1469,6 +1469,32 @@ async fn an_upload_storage_does_not_hold_at_the_sent_size_is_not_recorded() {
     assert_eq!(o.stand.keys().len(), 2, "both attempts are in the bucket; neither got a receipt");
 }
 
+/// Astra R2-4: a prefix carrying the owner's private age identity, or the active session token, is
+/// refused before anything is signed or sent: a fixed error, no request, no receipt.
+#[tokio::test]
+async fn a_secret_pasted_into_the_prefix_never_reaches_storage_or_a_receipt() {
+    let mut o = owner("secret-prefix").await;
+    let identity = std::fs::read_to_string(&o.identity).unwrap();
+    let identity = identity.lines().find(|l| l.starts_with("AGE-SECRET-KEY-")).unwrap().to_string();
+    let token = "SyntheticSessionTok3n";
+    write_credentials(TestPath::new(&o.cfg.offsite.credentials_file), &format!("{ACCESS_KEY}\n{SECRET}\n{token}\n"));
+    for prefix in [identity.clone(), identity.to_ascii_lowercase(), format!("chorus/{token}")] {
+        o.cfg.offsite.prefix = prefix.clone();
+        let error = format!("{:#}", offsite::upload(&o.cfg, &o.snapshot).await.unwrap_err());
+        assert_eq!(error, chorus_server::config::ROUTING_SECRET, "{prefix}");
+        offsite::run_nightly(&o.cfg, &o.snapshot).await;
+    }
+    assert_eq!(o.stand.requests(), 0, "nothing reached storage");
+    assert!(recorded(&o.cfg).is_empty(), "no receipt");
+    let conn = rusqlite::Connection::open(o.cfg.db_path()).unwrap();
+    let meta: Vec<String> =
+        conn.prepare("SELECT value FROM server_meta").unwrap().query_map([], |r| r.get(0)).unwrap().flatten().collect();
+    for value in meta {
+        assert!(!value.to_ascii_lowercase().contains(&identity.to_ascii_lowercase()[16..]), "{value}");
+        assert!(!value.contains(token), "{value}");
+    }
+}
+
 /// One op the seeded server holds, to purge.
 fn an_op(cfg: &Config) -> String {
     rusqlite::Connection::open(cfg.db_path())

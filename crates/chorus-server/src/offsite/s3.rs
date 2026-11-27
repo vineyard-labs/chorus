@@ -112,6 +112,12 @@ impl S3 {
         if offsite.bucket.trim().is_empty() {
             return Err(S3Error::Config("offsite.bucket is empty".into()));
         }
+        // Astra R2-4: every request, object key, receipt and listing goes through a client made
+        // here, so a routing value carrying a private key or one of these credentials stops before
+        // anything is signed, sent or recorded.
+        if offsite.routing_carries_secret(&credentials.values()) {
+            return Err(S3Error::Config(crate::config::ROUTING_SECRET.into()));
+        }
         Ok(S3 {
             http: build_client(Some(CONTROL_TIMEOUT), READ_TIMEOUT)?,
             http_download: build_client(None, READ_TIMEOUT)?,

@@ -147,7 +147,36 @@ impl Default for Offsite {
     }
 }
 
+/// The one refusal for a routing value that looks like a secret: fixed text, never the value.
+pub const ROUTING_SECRET: &str = "offsite.prefix, offsite.bucket or offsite.endpoint looks like a secret (an age \
+                                  private key or a credential); nothing is sent to storage with it";
+
+/// Does one piece of a prefix or bucket look like a generated secret: an AWS access key id, or a
+/// long run of letters and digits mixed (an API key, a token, a hash)? Endpoints are not judged by
+/// shape: a provider account id in a hostname is not a secret.
+fn secret_shaped(token: &str) -> bool {
+    let key_id = token.len() == 20
+        && (token.starts_with("AKIA") || token.starts_with("ASIA"))
+        && token.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+    let long_random = token.len() >= 32
+        && token.bytes().any(|b| b.is_ascii_digit())
+        && token.bytes().any(|b| b.is_ascii_alphabetic());
+    key_id || long_random
+}
+
 impl Offsite {
+    /// Do the routing values (prefix, bucket, endpoint) carry something secret: an age identity
+    /// (`AGE-SECRET-KEY-1…`, any case), one of `credentials` (the active access key, secret and
+    /// session token, when the caller has them), or, in the prefix or bucket, a secret-shaped piece?
+    /// The one answer config validation and the storage client both ask (Astra R2-4).
+    pub fn routing_carries_secret(&self, credentials: &[&str]) -> bool {
+        [(&self.prefix, true), (&self.bucket, true), (&self.endpoint, false)].iter().any(|(field, by_shape)| {
+            field.to_ascii_lowercase().contains("age-secret-key-")
+                || credentials.iter().any(|secret| secret.len() >= 8 && field.contains(secret))
+                || (*by_shape && field.split(|c: char| !c.is_ascii_alphanumeric()).any(secret_shaped))
+        })
+    }
+
     /// Offsite backups run only when all three of endpoint, bucket and recipient are set.
     pub fn configured(&self) -> bool {
         !self.endpoint.trim().is_empty() && !self.bucket.trim().is_empty() && !self.recipient.trim().is_empty()
@@ -174,6 +203,9 @@ impl Offsite {
         // at the start reads as a flag; `.`/`..`/empty segments are normalized by the HTTP client
         // but not by the signature (SignatureDoesNotMatch), or escape the bucket in a path-style
         // URL. An empty prefix (or only slashes) is valid: the objects sit at the bucket root.
+        // Astra R2-4: the prefix and bucket go to storage in every key, into receipts and the CLI
+        // output; a pasted private key or credential must never get there. Fixed text, no echo.
+        anyhow::ensure!(!self.routing_carries_secret(&[]), "{ROUTING_SECRET}");
         let trimmed = self.prefix.trim_matches('/');
         if !trimmed.is_empty() {
             anyhow::ensure!(!trimmed.starts_with('-'), "offsite.prefix must not start with '-'");
@@ -515,6 +547,44 @@ mod runtime_tests {
         for bad in ["a b", "x;rm -rf /", "$(id)", "quote'", "back\\slash", "tab\there", "tilde~"] {
             offsite.prefix = bad.into();
             assert!(offsite.validate().is_err(), "{bad}");
+        }
+    }
+
+    /// Astra R2-4: a private age identity (any case), an access key id, a long token or one of the
+    /// active credentials in a routing value is refused with fixed text that does not echo it.
+    #[test]
+    fn a_secret_in_a_routing_value_is_refused_without_echoing_it() {
+        let (identity, _) = crate::offsite::crypto::keygen();
+        let identity = identity.to_string();
+        let mut offsite = Offsite::default();
+        for bad in [
+            identity.clone(),
+            identity.to_ascii_lowercase(),
+            format!("backups/{}", identity.to_ascii_lowercase()),
+            "AKIAABCDEFGHIJKLMNOP".to_string(),
+            "chorus/9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08".to_string(),
+        ] {
+            offsite.prefix = bad.clone();
+            let error = offsite.validate().unwrap_err().to_string();
+            assert_eq!(error, ROUTING_SECRET);
+            assert!(!error.contains(&bad[bad.len() - 12..]), "{error}");
+            offsite.prefix = "chorus".into();
+            offsite.bucket = bad.clone();
+            assert!(offsite.validate().is_err(), "a bucket is a routing value too");
+            offsite.bucket = String::new();
+        }
+        offsite.endpoint = format!("https://s3.example.net/{}", identity.to_ascii_lowercase());
+        assert!(offsite.validate().is_err(), "and so is an endpoint");
+        // a provider account id in a hostname is not a secret by its shape alone
+        offsite.endpoint = "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com".into();
+        assert!(offsite.validate().is_ok());
+        // an active credential anywhere in a routing value
+        offsite.prefix = "backups/SyntheticToken1".into();
+        assert!(offsite.validate().is_ok(), "not secret-shaped by itself");
+        assert!(offsite.routing_carries_secret(&["SyntheticToken1"]));
+        for good in ["chorus", "backups/chorus-2", "a/b.c_d-e", ""] {
+            offsite.prefix = good.into();
+            assert!(!offsite.routing_carries_secret(&["SyntheticToken1"]), "{good}");
         }
     }
 

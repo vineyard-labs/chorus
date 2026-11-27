@@ -47,6 +47,14 @@ impl Credentials {
         self.session_token.as_deref()
     }
 
+    /// The values that must never leave in a routing field (the access key id too: it names the
+    /// account), for [`crate::config::Offsite::routing_carries_secret`].
+    pub(crate) fn values(&self) -> Vec<&str> {
+        let mut values = vec![self.access_key.as_str(), self.secret_key.as_str()];
+        values.extend(self.session_token.as_deref());
+        values
+    }
+
     /// Whether this value would expose the secret if it appeared in a string (used by tests that
     /// assert errors do not contain it).
     pub fn leaks(&self, text: &str) -> bool {
