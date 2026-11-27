@@ -491,7 +491,11 @@ tabs writing in the same millisecond can leave a dependent first, and the engine
 (`ClientEngine::pump`, `fill_batch`). The entities created by pending ops come from
 `ClientStore::pending_creates`, recomputed once per `pump`: a pass over the outbox ids (a 10 000-op
 outbox costs one pass per pump, and `pending` walks past the remembered blocked ids, so at most
-`MAX_IN_FLIGHT` passes, not one per op). The classifier is `chorus_core::sync::created_dep`, the one
+`MAX_IN_FLIGHT` passes, not one per op). A restoring copy is classified once, when its batch is
+pushed, and its pair is kept while the copy is in flight or held (`ClientEngine`'s record), so a
+40 000-op restore is not re-classified on every pump of its drain
+(`a_large_restore_is_classified_once_not_once_per_pump`). The classifier is
+`chorus_core::sync::created_dep`, the one
 answer to "which `(table, entity)` does this op create" (D-443), so the send rule and
 `parent_state` cannot disagree about an upsert-only parent. Both sides of the comparison are
 `(table, entity)` pairs

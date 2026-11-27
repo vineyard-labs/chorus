@@ -607,9 +607,11 @@ code and text. Shared with server only: data types, `op` (validation, `message_s
     Creating entities are classified only by `op::creates` (+ `op::set_upserts` for upsert-only tables,
     through `op::creates_for_send`), never by a payload walk, and the `(table, entity)` pair they make
     is built in exactly one place, `sync::created_dep` (`sync::stored_dep` is its `op::creates`-only
-    wrapper), so the pump and `parent_state` agree: `pending_creates` walks the new and the restoring
-    outbox, and a refused upsert-only parent reads `Rejected` at once
-    (`an_upsert_only_parent_holds_and_reads_rejected_like_a_create`,
+    wrapper), so the pump and `parent_state` agree: `pending_creates` walks the new outbox, the pump
+    keeps the pair of every restore copy it pushed (in flight or held) in `restore_creates`, so a
+    large restore is classified once per batch instead of once per op per pump
+    (`a_large_restore_is_classified_once_not_once_per_pump`), and a refused upsert-only parent reads
+    `Rejected` at once (`an_upsert_only_parent_holds_and_reads_rejected_like_a_create`,
     `a_held_restore_copy_holds_a_new_op_that_names_it`). Keying by `(table, entity)` means a thread
     sharing its parent message's UUID never collides. Rejected/dismissed ops leave `in_flight`/`held`
     (`rejected` lets dependents push and fail via `parent_state`), so `pump` never waits forever.

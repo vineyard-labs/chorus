@@ -335,7 +335,9 @@ pub trait ClientStore {
     /// the outbox (`ClientEngine::pump`). Unsent includes the copies a restore puts back into the
     /// outbox (SYNC §7.3): a restoring create is on its way exactly like a new one, so a dependent
     /// that names it must wait for it too. The default asks [`ClientStore::pending`] for both; a
-    /// store that can walk its outbox without copying the ops over overrides it.
+    /// store that can walk its outbox without copying the ops over overrides it, and may then leave
+    /// the restore copies out (they are classified once, when their batch is pushed, and the pump
+    /// keeps the ones in flight or held — see `ClientEngine::restore_creates`).
     fn pending_creates(&self) -> Vec<(String, Dep)> {
         self.pending(&BTreeSet::new(), usize::MAX, false)
             .into_iter()
@@ -597,9 +599,19 @@ pub struct ClientEngine {
     /// budget, so a head of blocked ops cannot starve the outbox behind them; an entry goes when
     /// its blocker is no longer unconfirmed. Bounded by the outbox (one entry per waiting op).
     blocked_pending: BTreeMap<String, Dep>,
+    /// What the restore copies this engine pushed create, by op id, while they are in flight or
+    /// held (SYNC §7.3). The store no longer walks its whole restore set on every pump, so this is
+    /// where a new op's wait for a restoring create comes from; an entry goes as soon as its copy
+    /// is neither in flight nor held. Bounded by `MAX_IN_FLIGHT * BATCH_OPS` plus the held copies,
+    /// never by the size of the restore.
+    restore_creates: BTreeMap<String, Dep>,
     /// Candidate ops the last `pump` examined (tests: the walk's cost, see [`PUMP_SCAN`]).
     #[cfg(test)]
     pub scanned: std::cell::Cell<usize>,
+    /// Pending creates the last `pump` classified, store walk plus recorded restore copies (tests:
+    /// this must not grow with the restoring set, see `a_large_restore_is_classified_once`).
+    #[cfg(test)]
+    pub creates_seen: std::cell::Cell<usize>,
     /// First device time (`now`) an op received `unknown_parent`, to bound hold duration.
     unknown_parent_since: BTreeMap<String, i64>,
     /// Number of `unknown_parent` acks received per op id, to bound retry count.
@@ -623,8 +635,11 @@ impl ClientEngine {
             window: None,
             held: BTreeMap::new(),
             blocked_pending: BTreeMap::new(),
+            restore_creates: BTreeMap::new(),
             #[cfg(test)]
             scanned: std::cell::Cell::new(0),
+            #[cfg(test)]
+            creates_seen: std::cell::Cell::new(0),
             unknown_parent_since: BTreeMap::new(),
             unknown_parent_retries: BTreeMap::new(),
             now: 0,
@@ -686,17 +701,22 @@ impl ClientEngine {
         // `soft` is every pending create, including the ones behind the candidate — the rule must
         // not depend on the outbox being in creation order, because a merge after a restart or
         // another tab's list can put a dependent first.
+        let unsent: BTreeSet<String> =
+            self.in_flight.values().flatten().map(|(id, _)| id.clone()).chain(self.held.keys().cloned()).collect();
+        // A restoring copy's pair was worked out once, when its batch was pushed: that is what
+        // lets the store's walk skip the whole restore set instead of re-classifying it on every
+        // pump of a large restore (LOW 2). An entry goes when its copy is no longer in flight or
+        // held (acked, refused, forgotten).
+        self.restore_creates.retain(|id, _| unsent.contains(id));
         let creates = store.pending_creates();
-        let unsent: BTreeSet<&str> = self
-            .in_flight
-            .values()
-            .flatten()
-            .map(|(id, _)| id.as_str())
-            .chain(self.held.keys().map(String::as_str))
-            .collect();
-        let mut hard: BTreeSet<Dep> =
-            crate::sort::set(creates.iter().filter(|(id, _)| unsent.contains(id.as_str())).map(|(_, dep)| dep.clone()));
-        let soft: BTreeSet<Dep> = crate::sort::set(creates.iter().map(|(_, dep)| dep.clone()));
+        #[cfg(test)]
+        self.creates_seen.set(creates.len() + self.restore_creates.len());
+        let restore_creates = self.restore_creates.values().cloned();
+        let mut hard: BTreeSet<Dep> = crate::sort::set(
+            creates.iter().filter(|(id, _)| unsent.contains(id)).map(|(_, dep)| dep.clone()).chain(restore_creates),
+        );
+        let soft: BTreeSet<Dep> =
+            crate::sort::set(creates.iter().map(|(_, dep)| dep.clone()).chain(self.restore_creates.values().cloned()));
         // An entry stays while the dependency it waits on is still unaccepted. The op it belongs
         // to need not create anything itself: a reaction or a read mark waiting on a pending
         // message is exactly the case this map exists for, and requiring the blocked op's own id
@@ -715,7 +735,15 @@ impl ClientEngine {
                     break;
                 }
                 // chosen now: what it creates is as unreachable as an in-flight op's for the rest of
-                // this pump, so the dependent behind it waits for the next ack (P-3)
+                // this pump, so the dependent behind it waits for the next ack (P-3). A restore copy
+                // keeps its pair recorded until its batch is answered.
+                if restore {
+                    for o in &ops {
+                        if let Some(dep) = created_dep(o) {
+                            self.restore_creates.insert(o.id.clone(), dep);
+                        }
+                    }
+                }
                 hard.extend(ops.iter().filter_map(created_dep));
                 self.next_batch += 1;
                 let batch = format!("b{}", self.next_batch);
@@ -985,9 +1013,9 @@ impl ClientEngine {
                         }
                         (_, _, Some(AckError { retry_after_ms: Some(ms), .. })) => {
                             // while it waits, ops that name what it creates wait for it too: it
-                            // stays pending, so `pump` reads what it creates from the store —
-                            // including a restore copy still on its way (SYNC §7.3), which the
-                            // store reports through the same `pending_creates`
+                            // stays pending, so `pump` reads what it creates from the store — and
+                            // for a restore copy still on its way (SYNC §7.3), from the batch
+                            // record `restore_creates`, which keeps an entry while it is held
                             self.held.insert(r.id.clone(), self.now.saturating_add(ms));
                         }
                         _ => {} // retryable: stays pending
@@ -1218,12 +1246,11 @@ impl ClientStore for MemStore {
         }
     }
     fn pending_creates(&self) -> Vec<(String, Dep)> {
-        // no op copies: this runs once per pump. Both walks are needed: the restore copies go first
-        // in their own batches but stay unsent until acked, so a new dependent must see them too.
-        self.pending_ops(false)
-            .chain(self.pending_ops(true))
-            .filter_map(|o| created_dep(o).map(|dep| (o.id.clone(), dep)))
-            .collect()
+        // no op copies: this runs once per pump. New ops only: the restore copies are classified
+        // once, when their batch is pushed (`ClientEngine::restore_creates`), so a 40 000-op restore
+        // is not re-classified on every pump of its drain. (The trait default walks both, for a
+        // store that cannot tell the engine what it pushed.)
+        self.pending_ops(false).filter_map(|o| created_dep(o).map(|dep| (o.id.clone(), dep))).collect()
     }
 
     fn pending(&self, skip: &BTreeSet<String>, limit: usize, restore: bool) -> Vec<Op> {
@@ -2210,9 +2237,10 @@ mod tests {
     /// A copy being restored to a restored server (SYNC §7.3) is a creating op too: until the
     /// server accepts it, an op that names its entity waits. D1 kept the created entity of every
     /// pushed op, restore batches included, and `held_creates` kept it while held; the merge onto
-    /// the typed choke point moved that answer onto `pending_creates`, which walks only the new
-    /// outbox, so a reaction, reply or thread on a held restore copy went out at once and was
-    /// refused for good (`forbidden`, no retry).
+    /// the typed choke point briefly moved that answer onto `pending_creates`, which walks only the
+    /// new outbox, so a reaction, reply or thread on a held restore copy went out at once and was
+    /// refused for good (`forbidden`, no retry). The pump now keeps the pair of every restore copy
+    /// it pushed (`restore_creates`) for as long as the copy is in flight or held.
     #[test]
     fn a_held_restore_copy_holds_a_new_op_that_names_it() {
         let scope = "space:s";
@@ -2255,6 +2283,54 @@ mod tests {
         assert!(engine.pump(&store).is_empty(), "the reaction waits for the restore copy's ack");
         let out = engine.on_frame(&mut store, accepted(&first[0].0, std::slice::from_ref(&m.id), 2));
         assert_eq!(pushed(&out), vec![react.id.clone()], "then the reaction goes out");
+    }
+
+    /// A server restored from a backup demotes every confirmed op of every scope (`Welcome`
+    /// `reconcile`), and the copies drain 500 at a time. What each one creates must be worked out
+    /// once, when its batch is pushed, not once per copy on every pump: 40 000 restoring ops over
+    /// about 20 pumps is otherwise 800 000 classifications (LOW 2). `creates_seen` is the cost of
+    /// one pump — the store's pending creates it has to read plus the restore copies it recorded —
+    /// and it must stay bounded by the ops in flight, whatever the restore's size.
+    #[test]
+    fn a_large_restore_is_classified_once_not_once_per_pump() {
+        let scope = "space:s";
+        let restoring: i64 = 40_000;
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        for n in 1..=restoring {
+            let mut m = local(
+                n,
+                scope,
+                "message.send",
+                &format!("m{n}"),
+                serde_json::json!({"channel_id": "c1", "text": "hi"}),
+            );
+            m.seq = Some(n);
+            store.put_remote(m);
+        }
+        store.demote_for_restore(scope);
+        let bound = BATCH_OPS * MAX_IN_FLIGHT;
+        let cost = |engine: &ClientEngine, pump: usize| {
+            assert!(
+                engine.creates_seen.get() <= bound,
+                "pump {pump} classified {} pending creates for a {restoring}-op restore, over the {bound} in flight",
+                engine.creates_seen.get()
+            );
+        };
+        let mut pump = 1;
+        let mut queue = batches(&engine.pump(&store));
+        cost(&engine, pump);
+        assert_eq!(queue.len(), MAX_IN_FLIGHT, "the first pump fills the pipeline with restore batches");
+        while let Some((batch, ids)) = queue.pop() {
+            let out = engine.on_frame(&mut store, accepted(&batch, &ids, 1));
+            pump += 1;
+            cost(&engine, pump);
+            queue.extend(batches(&out));
+        }
+        assert!(
+            store.pending(&BTreeSet::new(), usize::MAX, true).is_empty(),
+            "every restoring copy went back through the outbox"
+        );
     }
 
     /// One answer to "which `(table, entity)` does this op create" (D-443) for the send rule and
