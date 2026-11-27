@@ -43,8 +43,8 @@ impl W {
                 [id, &h.to_string()],
             )
             .unwrap();
-            ingest::grant(&c, id, &format!("account:{id}")).unwrap();
-            ingest::grant(&c, id, &space).unwrap();
+            chorus_server::access::scope::grant(&c, id, &format!("account:{id}")).unwrap();
+            chorus_server::access::scope::grant(&c, id, &space).unwrap();
         }
         let mut w =
             W { c, a: a.clone(), b: b.clone(), space: space.clone(), n: 0, last_op: String::new(), written: None };
@@ -226,7 +226,7 @@ fn own_internal_chat_follows_each_members_rule() {
     let acct = format!("account:{a}");
     let home_id = new_id(1, [4; 10]);
     let home = format!("space:{home_id}");
-    ingest::grant(&w.c, &a, &home).unwrap();
+    chorus_server::access::scope::grant(&w.c, &a, &home).unwrap();
     w.push(&a, "space.create", &home, &home_id, json!({"kind": "internal", "name": "Home"}));
     let kai = new_id(NOW as u64, [40; 10]);
     let june = new_id(NOW as u64, [41; 10]);
@@ -534,7 +534,7 @@ fn every_kind_of_mention_reaches_whom_it_names() {
     // A's internal space: `@front` is who was fronting when the message was written
     let home_id = new_id(1, [4; 10]);
     let home = format!("space:{home_id}");
-    ingest::grant(&w.c, &a, &home).unwrap();
+    chorus_server::access::scope::grant(&w.c, &a, &home).unwrap();
     w.push(&a, "space.create", &home, &home_id, json!({"kind": "internal", "name": "Home"}));
     let (general, news) = (new_id(NOW as u64, [31; 10]), new_id(NOW as u64, [32; 10]));
     for (c, name) in [(&general, "general"), (&news, "news")] {
@@ -599,7 +599,7 @@ fn channel_front_purposes_drive_front_mentions_and_fronting_alerts() {
     }
     let home_id = new_id(1, [4; 10]);
     let home = format!("space:{home_id}");
-    ingest::grant(&w.c, &a, &home).unwrap();
+    chorus_server::access::scope::grant(&w.c, &a, &home).unwrap();
     w.push(&a, "space.create", &home, &home_id, json!({"kind": "internal", "name": "Home"}));
     let (general, news) = (new_id(NOW as u64, [31; 10]), new_id(NOW as u64, [32; 10]));
     for (c, name) in [(&general, "general"), (&news, "news")] {
@@ -1065,7 +1065,7 @@ fn forwards_notify_like_messages() {
     // in the system's own space, under each member's rule like a message
     let home_id = new_id(1, [4; 10]);
     let home = format!("space:{home_id}");
-    ingest::grant(&w.c, &a, &home).unwrap();
+    chorus_server::access::scope::grant(&w.c, &a, &home).unwrap();
     w.push(&a, "space.create", &home, &home_id, json!({"kind": "internal", "name": "Home"}));
     let rin = new_id(NOW as u64, [42; 10]);
     w.push(&a, "member.create", &format!("account:{a}"), &rin, json!({"name": "Rin"}));

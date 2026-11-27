@@ -214,10 +214,10 @@ fn world() -> World {
             "INSERT INTO account(id, kind, handle, display_name, is_admin, created_at) VALUES (?1,'system',?2,?3,?4,0)",
             params![id, handle, name, admin],
         );
-        ingest::grant(&c, id, &format!("account:{id}")).unwrap();
-        ingest::grant(&c, id, &format!("space:{SHARED}")).unwrap();
+        chorus_server::access::scope::grant(&c, id, &format!("account:{id}")).unwrap();
+        chorus_server::access::scope::grant(&c, id, &format!("space:{SHARED}")).unwrap();
     }
-    ingest::grant(&c, A, &format!("space:{HOME_A}")).unwrap();
+    chorus_server::access::scope::grant(&c, A, &format!("space:{HOME_A}")).unwrap();
     let mut w = World {
         root,
         cfg,
@@ -1937,8 +1937,8 @@ fn account_row(w: &World, id: &str, handle: &str) {
         "INSERT INTO account(id, kind, handle, display_name, is_admin, created_at) VALUES (?1,'system',?2,?2,0,0)",
         params![id, handle],
     );
-    ingest::grant(&w.c, id, &format!("account:{id}")).unwrap();
-    ingest::grant(&w.c, id, &format!("space:{SHARED}")).unwrap();
+    chorus_server::access::scope::grant(&w.c, id, &format!("account:{id}")).unwrap();
+    chorus_server::access::scope::grant(&w.c, id, &format!("space:{SHARED}")).unwrap();
 }
 
 /// Finding 2: a thread's permissions are its parent message's channel's. Erasing the parent used to

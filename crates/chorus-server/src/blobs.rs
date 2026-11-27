@@ -3625,8 +3625,8 @@ mod tests {
         let space = "0192f8c2-0000-7000-8000-0000000000d1";
         let channel = "0192f8c2-0000-7000-8000-0000000000c1";
         let message = "0192f8c2-0000-7000-8000-000000000101";
-        crate::ingest::grant(&conn, SYS, &acct).unwrap();
-        crate::ingest::grant(&conn, SYS, &format!("space:{space}")).unwrap();
+        crate::access::scope::grant(&conn, SYS, &acct).unwrap();
+        crate::access::scope::grant(&conn, SYS, &format!("space:{space}")).unwrap();
         let op = |kind: &str, scope: &str, id: &str, payload: serde_json::Value| {
             crate::ingest::server_op(&conn, SYS, kind, scope, Some(id), payload, now).unwrap();
         };
@@ -3748,7 +3748,7 @@ mod tests {
                 rusqlite::params![who, handle],
             )
             .unwrap();
-            crate::ingest::grant(&conn, who, &format!("account:{who}")).unwrap();
+            crate::access::scope::grant(&conn, who, &format!("account:{who}")).unwrap();
         }
         // B uploaded it; its op that names the file is still in its outbox
         conn.execute(
@@ -3767,7 +3767,7 @@ mod tests {
         let channel = "0192f8c2-0000-7000-8000-0000000000c2";
         let message = "0192f8c2-0000-7000-8000-000000000102";
         let photo = "0192f8c2-0000-7000-8000-000000000202";
-        crate::ingest::grant(&conn, A, &format!("space:{space}")).unwrap();
+        crate::access::scope::grant(&conn, A, &format!("space:{space}")).unwrap();
         let op = |kind: &str, scope: &str, id: &str, payload: serde_json::Value| {
             crate::ingest::server_op(&conn, A, kind, scope, Some(id), payload, now).unwrap();
         };
@@ -3891,7 +3891,7 @@ mod tests {
                 rusqlite::params![who, handle],
             )
             .unwrap();
-            crate::ingest::grant(&conn, who, &format!("account:{who}")).unwrap();
+            crate::access::scope::grant(&conn, who, &format!("account:{who}")).unwrap();
         }
         let (uploader, holder) = if b_holds { (a, b) } else { (b, a) };
         conn.execute(
@@ -3908,7 +3908,7 @@ mod tests {
         let space = "0192f8c2-0000-7000-8000-0000000000d4";
         let channel = "0192f8c2-0000-7000-8000-0000000000c4";
         let photo = "0192f8c2-0000-7000-8000-000000000203";
-        crate::ingest::grant(&conn, a, &format!("space:{space}")).unwrap();
+        crate::access::scope::grant(&conn, a, &format!("space:{space}")).unwrap();
         let op = |kind: &str, scope: &str, id: &str, payload: serde_json::Value| {
             crate::ingest::server_op(&conn, a, kind, scope, Some(id), payload, now).unwrap();
         };

@@ -87,7 +87,7 @@ impl FixtureWorld {
             let c = seed_account(conn, &charlie, "system", "charlie", false, t0);
             let d = seed_account(conn, &delta, "person", "delta", false, t0);
             for id in [&alpha, &bravo, &charlie, &delta] {
-                ingest::grant(conn, id, &format!("account:{id}")).unwrap();
+                chorus_server::access::scope::grant(conn, id, &format!("account:{id}")).unwrap();
             }
             (a.0, a.1, b.0, b.1, c.0, c.1, d.0, d.1)
         });
@@ -188,9 +188,9 @@ impl FixtureWorld {
         let sp = w.sp_shared.clone();
         let sc = w.sc_shared.clone();
         db_op(&w.env, |conn| {
-            ingest::grant(conn, &a, &sc).unwrap();
-            ingest::grant(conn, &b, &sc).unwrap();
-            ingest::grant(conn, &c, &sc).unwrap();
+            chorus_server::access::scope::grant(conn, &a, &sc).unwrap();
+            chorus_server::access::scope::grant(conn, &b, &sc).unwrap();
+            chorus_server::access::scope::grant(conn, &c, &sc).unwrap();
         });
         w.must_op(&a, "space.create", &sc, Some(&sp), json!({"kind": "shared", "name": "Club"}));
         w.must_op(&a, "space.join", &sc, Some(&sp), json!({"account_id": a}));
@@ -1234,7 +1234,7 @@ fn reg_q_history_floors_q48_q49_q54() {
         Some(&mid_msg),
         json!({"channel_id": ch, "authors": [m_a1], "text": "between leaves", "entities": [], "attachments": []}),
     );
-    db_op(&w.env, |conn| ingest::grant(conn, &b, &sc).unwrap());
+    db_op(&w.env, |conn| chorus_server::access::scope::grant(conn, &b, &sc).unwrap());
     w.must_op(&a, "space.join", &sc, Some(&sp), json!({"account_id": b}));
 
     let world = w.world();
@@ -1729,7 +1729,7 @@ fn reg_q51_and_o3_foreign_space_hidden_target() {
 
     // O3 case 2: Bravo's own projected space `sp2` trying to create channel with `space_id: sp`
     // or thread pointing to hidden `sec_msg` in `sp`
-    db_op(&w.env, |conn| ingest::grant(conn, &b, &other_sc).unwrap());
+    db_op(&w.env, |conn| chorus_server::access::scope::grant(conn, &b, &other_sc).unwrap());
     w.must_op(&b, "space.create", &other_sc, Some(&other_sp), json!({"kind": "shared", "name": "B2"}));
     w.must_op(&b, "space.join", &other_sc, Some(&other_sp), json!({"account_id": b}));
     for (i, payload) in [

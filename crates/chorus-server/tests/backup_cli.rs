@@ -148,8 +148,8 @@ fn restore_accepts_time_dependent_and_pre_0004_projections() {
         let sys = "0192f8c2-0000-7000-8000-0000000000a1";
         let (acct, home) = (format!("account:{sys}"), "space:0192f8c2-0000-7000-8000-0000000000d1".to_string());
         conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'system','sys',0)", [sys]).unwrap();
-        chorus_server::ingest::grant(&conn, sys, &acct).unwrap();
-        chorus_server::ingest::grant(&conn, sys, &home).unwrap();
+        chorus_server::access::scope::grant(&conn, sys, &acct).unwrap();
+        chorus_server::access::scope::grant(&conn, sys, &home).unwrap();
         let t = chorus_server::now_ms() - 3 * 86_400_000;
         let kai = "0192f8c2-0000-7000-8000-00000000000a";
         chorus_server::ingest::server_op(

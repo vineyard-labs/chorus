@@ -20,5 +20,6 @@ pub mod identity;
 pub mod item;
 pub mod read;
 pub mod rights;
+pub mod scope;
 pub mod state;
 pub mod subject;

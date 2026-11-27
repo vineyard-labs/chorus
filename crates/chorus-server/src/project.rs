@@ -16,7 +16,7 @@ use chorus_core::text::{self, Entity};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as Sql};
 use serde_json::Value;
 
-use crate::{ingest, oplog};
+use crate::oplog;
 
 /// Re-project everything `o` touches. Runs inside the ingest transaction.
 pub fn after_insert(conn: &Connection, o: &Op) -> anyhow::Result<()> {
@@ -61,7 +61,7 @@ fn project_insert(conn: &Connection, o: &Op) -> anyhow::Result<()> {
         crate::fronts::after_op(conn, o)?;
     }
     // A channel can arrive after an account override named it (an offline device's order): the
-    // override granted nothing while the channel was unknown (`refresh_guest` needs the row), so
+    // override granted nothing while the channel was unknown (`access::scope::refresh` needs the row), so
     // ask each account it names again now.
     if o.kind == "channel.create" {
         refresh_channel_guests(conn, o.entity().unwrap_or(""))?;
@@ -882,7 +882,7 @@ fn element_set(conn: &Connection, table: &str, o: &Op) -> anyhow::Result<()> {
 }
 
 /// After a channel is created, every account-target override on it is asked whether it now makes
-/// that account a guest: `perms::refresh_guest` joins `channel_permission` to `channel`, so an
+/// that account a guest: `access::scope::refresh` joins `channel_permission` to `channel`, so an
 /// override that arrived while the channel was unknown could grant nothing, and nothing else asked
 /// again.
 fn refresh_channel_guests(conn: &Connection, channel: &str) -> anyhow::Result<()> {
@@ -894,7 +894,7 @@ fn refresh_channel_guests(conn: &Connection, channel: &str) -> anyhow::Result<()
         .query_map([channel], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     for account in accounts {
-        crate::perms::refresh_guest(conn, &account, &space)?;
+        crate::access::scope::refresh(conn, &account, &space)?;
     }
     Ok(())
 }
@@ -930,11 +930,11 @@ fn space_access(conn: &Connection, o: &Op, account: &str, present: bool) -> anyh
             _ => false,
         };
     if present && manages {
-        ingest::grant(conn, account, &o.scope)?;
+        crate::access::scope::grant(conn, account, &o.scope)?;
     } else if !present && ((manages && account != author) || self_leave) {
-        exec(conn, "DELETE FROM scope_access WHERE account_id = ?1 AND scope = ?2", params![account, o.scope])?;
+        crate::access::scope::revoke(conn, account, &o.scope)?;
         // still a guest of one of its channels?
-        crate::perms::refresh_guest(conn, account, space)?;
+        crate::access::scope::refresh(conn, account, space)?;
     }
     Ok(())
 }
@@ -1442,7 +1442,7 @@ fn special(conn: &Connection, o: &Op) -> anyhow::Result<()> {
                     .optional()?
                     .flatten()
                 {
-                    crate::perms::refresh_guest(conn, &p("target_id"), &space)?;
+                    crate::access::scope::refresh(conn, &p("target_id"), &space)?;
                 }
             }
             Ok(())

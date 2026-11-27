@@ -62,11 +62,6 @@ pub fn scopes_of(conn: &Connection, account: &str) -> anyhow::Result<Vec<String>
     Ok(v)
 }
 
-pub fn grant(conn: &Connection, account: &str, scope: &str) -> anyhow::Result<()> {
-    conn.execute("INSERT OR IGNORE INTO scope_access(account_id, scope) VALUES (?1, ?2)", params![account, scope])?;
-    Ok(())
-}
-
 /// Whether restore pushes keep their original authorship (reconcile.rs).
 pub fn restore_open(conn: &Connection, now: i64) -> anyhow::Result<bool> {
     crate::reconcile::open(conn, now)

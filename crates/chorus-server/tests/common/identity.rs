@@ -147,7 +147,7 @@ impl World {
                 [id.as_str(), kind, handle],
             )
             .unwrap();
-        ingest::grant(&self.c, &id, &format!("account:{id}")).unwrap();
+        chorus_server::access::scope::grant(&self.c, &id, &format!("account:{id}")).unwrap();
         id
     }
 
@@ -226,7 +226,7 @@ impl World {
     pub fn space(&mut self, owner: &str, kind: &str, name: &str) -> String {
         let id = self.id();
         let scope = format!("space:{id}");
-        ingest::grant(&self.c, owner, &scope).unwrap();
+        chorus_server::access::scope::grant(&self.c, owner, &scope).unwrap();
         self.op(owner, "space.create", &scope, &id, json!({"kind": kind, "name": name}));
         self.op(owner, "space.join", &scope, &id, json!({"account_id": owner}));
         id
@@ -235,7 +235,7 @@ impl World {
     /// Bring another account into a space (the server grants it the scope, as `space.join` does).
     pub fn join(&mut self, writer: &str, space: &str, account: &str) {
         let scope = format!("space:{space}");
-        ingest::grant(&self.c, account, &scope).unwrap();
+        chorus_server::access::scope::grant(&self.c, account, &scope).unwrap();
         self.op(writer, "space.join", &scope, space, json!({"account_id": account}));
     }
 

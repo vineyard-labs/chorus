@@ -21,7 +21,7 @@ fn setup() -> (Connection, String, String) {
             rusqlite::params![id, admin],
         )
         .unwrap();
-        ingest::grant(&c, id, &format!("account:{id}")).unwrap();
+        chorus_server::access::scope::grant(&c, id, &format!("account:{id}")).unwrap();
     }
     (c, a, b)
 }
@@ -182,7 +182,7 @@ fn trash_restore_is_limited_to_creator_or_deleter() {
     c.execute("INSERT INTO account(id, kind, created_at) VALUES (?1, 'system', 0)", [&third]).unwrap();
     let shared = format!("space:{}", new_id(1, [9; 10]));
     for account in [&a, &b, &third] {
-        ingest::grant(&c, account, &shared).unwrap();
+        chorus_server::access::scope::grant(&c, account, &shared).unwrap();
     }
     let created =
         op(20, "message.send", &shared, json!({"channel_id":"c","authors":[],"text":"hi","entities":[]}), NOW);
@@ -216,7 +216,7 @@ fn server_scope_is_admin_only() {
 fn restore_flag_cannot_bypass_new_write_validation_outside_the_window() {
     let (c, a, _) = setup();
     let shared = format!("space:{}", new_id(1, [9; 10]));
-    ingest::grant(&c, &a, &shared).unwrap();
+    chorus_server::access::scope::grant(&c, &a, &shared).unwrap();
     let mut old = op(
         81,
         "message.send",
@@ -255,10 +255,10 @@ fn restore_flag_cannot_bypass_new_write_validation_outside_the_window() {
 #[test]
 fn restore_window_preserves_stamps_only_while_open() {
     let (c, a, b) = setup();
-    ingest::grant(&c, &a, "space:shared").ok();
+    chorus_server::access::scope::grant(&c, &a, "space:shared").ok();
     let shared = format!("space:{}", new_id(1, [9; 10]));
     for acct in [&a, &b] {
-        ingest::grant(&c, acct, &shared).unwrap();
+        chorus_server::access::scope::grant(&c, acct, &shared).unwrap();
     }
     // an op B wrote in an earlier epoch, re-pushed by A's device
     let mut o = op(
@@ -328,9 +328,9 @@ fn ops_stay_in_their_own_space() {
     let (sx, sy) = (format!("space:{x}"), format!("space:{y}"));
     let (cx, cy, my) = (new_id(2, [32; 10]), new_id(2, [33; 10]), new_id(2, [34; 10]));
     // a owns X; b owns Y and lets a in (spaces.rs grants the scope before the ops)
-    ingest::grant(&c, &a, &sx).unwrap();
-    ingest::grant(&c, &b, &sy).unwrap();
-    ingest::grant(&c, &a, &sy).unwrap();
+    chorus_server::access::scope::grant(&c, &a, &sx).unwrap();
+    chorus_server::access::scope::grant(&c, &b, &sy).unwrap();
+    chorus_server::access::scope::grant(&c, &a, &sy).unwrap();
     ingest::server_op(&c, &a, "space.create", &sx, Some(&x), json!({"kind": "shared", "name": "X"}), NOW).unwrap();
     ingest::server_op(&c, &a, "space.join", &sx, Some(&x), json!({"account_id": a}), NOW).unwrap();
     ingest::server_op(&c, &b, "space.create", &sy, Some(&y), json!({"kind": "shared", "name": "Y"}), NOW).unwrap();
@@ -398,8 +398,8 @@ fn nobody_speaks_as_another_accounts_member() {
     let sy = format!("space:{y}");
     let (cy, my) = (new_id(2, [41; 10]), new_id(2, [42; 10]));
     let (ka, kb) = (new_id(2, [43; 10]), new_id(2, [44; 10]));
-    ingest::grant(&c, &b, &sy).unwrap();
-    ingest::grant(&c, &a, &sy).unwrap();
+    chorus_server::access::scope::grant(&c, &b, &sy).unwrap();
+    chorus_server::access::scope::grant(&c, &a, &sy).unwrap();
     ingest::server_op(&c, &a, "member.create", &format!("account:{a}"), Some(&ka), json!({"name": "Kai"}), NOW)
         .unwrap();
     ingest::server_op(&c, &b, "member.create", &format!("account:{b}"), Some(&kb), json!({"name": "Bee"}), NOW)
@@ -481,7 +481,7 @@ fn a_dependent_op_sent_before_its_parent_is_refused_until_the_parent_arrives() {
     let sy = format!("space:{y}");
     let (cy, later_cy) = (new_id(2, [61; 10]), new_id(2, [62; 10]));
     for who in [&a, &b] {
-        ingest::grant(&c, who, &sy).unwrap();
+        chorus_server::access::scope::grant(&c, who, &sy).unwrap();
     }
     // b owns the space, a is an ordinary member (its ops go through the permission rules)
     ingest::server_op(&c, &b, "space.create", &sy, Some(&y), json!({"kind": "shared", "name": "Y"}), NOW).unwrap();
@@ -583,8 +583,8 @@ fn only_the_author_edits_a_message() {
     let y = new_id(2, [50; 10]);
     let sy = format!("space:{y}");
     let (cy, mb, ma) = (new_id(2, [51; 10]), new_id(2, [52; 10]), new_id(2, [53; 10]));
-    ingest::grant(&c, &a, &sy).unwrap();
-    ingest::grant(&c, &b, &sy).unwrap();
+    chorus_server::access::scope::grant(&c, &a, &sy).unwrap();
+    chorus_server::access::scope::grant(&c, &b, &sy).unwrap();
     // a owns the space; b is a member and writes a message
     ingest::server_op(&c, &a, "space.create", &sy, Some(&y), json!({"kind": "shared", "name": "Y"}), NOW).unwrap();
     ingest::server_op(&c, &a, "space.join", &sy, Some(&y), json!({"account_id": a}), NOW).unwrap();
@@ -635,8 +635,8 @@ fn attachments_and_messages_stay_their_creators() {
     let y = new_id(2, [60; 10]);
     let sy = format!("space:{y}");
     let (cy, mb, att) = (new_id(2, [61; 10]), new_id(2, [62; 10]), new_id(2, [63; 10]));
-    ingest::grant(&c, &a, &sy).unwrap();
-    ingest::grant(&c, &b, &sy).unwrap();
+    chorus_server::access::scope::grant(&c, &a, &sy).unwrap();
+    chorus_server::access::scope::grant(&c, &b, &sy).unwrap();
     ingest::server_op(&c, &a, "space.create", &sy, Some(&y), json!({"kind": "shared", "name": "Y"}), NOW).unwrap();
     ingest::server_op(&c, &a, "space.join", &sy, Some(&y), json!({"account_id": a}), NOW).unwrap();
     ingest::server_op(&c, &a, "space.join", &sy, Some(&y), json!({"account_id": b}), NOW).unwrap();
@@ -691,7 +691,7 @@ fn slow_mode_counts_on_arrival_and_spares_managers() {
     let sx = format!("space:{x}");
     let ch = new_id(2, [41; 10]);
     for who in [&a, &b] {
-        ingest::grant(&c, who, &sx).unwrap();
+        chorus_server::access::scope::grant(&c, who, &sx).unwrap();
     }
     ingest::server_op(&c, &a, "space.create", &sx, Some(&x), json!({"kind": "shared", "name": "X"}), NOW).unwrap();
     for who in [&a, &b] {
@@ -806,7 +806,7 @@ fn preserved_restore_fills_missing_device_and_received_at() {
     let (c, a, b) = setup();
     let shared = format!("space:{}", new_id(1, [9; 10]));
     for acct in [&a, &b] {
-        ingest::grant(&c, acct, &shared).unwrap();
+        chorus_server::access::scope::grant(&c, acct, &shared).unwrap();
     }
     db::set_meta(&c, "restore_open", "1").unwrap();
     let mut o = op(

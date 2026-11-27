@@ -33,7 +33,7 @@ impl World {
                 params![id, handle],
             )
             .unwrap();
-            ingest::grant(&c, id, &format!("account:{id}")).unwrap();
+            chorus_server::access::scope::grant(&c, id, &format!("account:{id}")).unwrap();
         }
         World { c, alice, mallory, bob, n: Cell::new(10) }
     }
@@ -298,7 +298,7 @@ impl World {
     /// A space owned by `owner`, writable by them.
     fn space(&self, owner: &str) -> String {
         let id = self.id();
-        ingest::grant(&self.c, owner, &format!("space:{id}")).unwrap();
+        chorus_server::access::scope::grant(&self.c, owner, &format!("space:{id}")).unwrap();
         let err =
             self.push_in(owner, &format!("space:{id}"), "space.create", &id, json!({"kind": "shared", "name": "S"}));
         assert_eq!(err, None, "setup: space");
@@ -452,7 +452,7 @@ fn a19_an_edit_or_send_cannot_inject_managed_columns_or_move_a_message() {
     let w = World::new();
     let space = w.space(&w.alice);
     let scope = format!("space:{space}");
-    ingest::grant(&w.c, &w.mallory, &scope).unwrap();
+    chorus_server::access::scope::grant(&w.c, &w.mallory, &scope).unwrap();
     assert_eq!(w.push_in(&w.alice, &scope, "space.join", &space, json!({"account_id": w.mallory})), None);
     let (ch1, ch2) = (w.id(), w.id());
     for ch in [&ch1, &ch2] {
@@ -538,7 +538,7 @@ fn a21_private_asides_and_threads_refuse_foreign_reactions_threads_and_forwards(
     let w = World::new();
     let space = w.space(&w.alice);
     let scope = format!("space:{space}");
-    ingest::grant(&w.c, &w.mallory, &scope).unwrap();
+    chorus_server::access::scope::grant(&w.c, &w.mallory, &scope).unwrap();
     assert_eq!(w.push_in(&w.alice, &scope, "space.join", &space, json!({"account_id": w.mallory})), None);
     let ch = w.id();
     assert_eq!(
@@ -710,7 +710,7 @@ fn a25_a_stranger_who_opts_in_still_gets_no_read_receipts_from_a_space_they_are_
     w.c.execute("INSERT INTO space(id,kind,owner_account_id,created_at) VALUES ('sp','shared',?1,0)", [&w.alice])
         .unwrap();
     w.c.execute("INSERT INTO channel(id,space_id,kind,created_at) VALUES ('ch','sp','text',0)", []).unwrap();
-    ingest::grant(&w.c, &w.alice, "space:sp").unwrap();
+    chorus_server::access::scope::grant(&w.c, &w.alice, "space:sp").unwrap();
     for who in [&w.alice, &w.mallory] {
         let id = w.id();
         assert_eq!(w.push(who, "pref.set", &id, json!({"device": "", "key": "share_reads", "value": true})), None);
@@ -801,7 +801,7 @@ fn a27_a_member_without_invite_brings_no_one_in_and_permissions_gate_sends() {
     assert_eq!(w.push_in(&w.mallory, &scope, "space.set_sharing", &space, json!({"member_names": false})), None);
     let elsewhere = w.space(&w.alice);
     let theirs = format!("space:{elsewhere}");
-    ingest::grant(&w.c, &w.mallory, &theirs).unwrap();
+    chorus_server::access::scope::grant(&w.c, &w.mallory, &theirs).unwrap();
     assert!(w.refused(w.push_in(&w.mallory, &theirs, "space.set_sharing", &elsewhere, json!({"fronts": true}))));
 }
 
@@ -1073,7 +1073,7 @@ fn a31_another_account_cannot_take_tick_see_or_be_given_our_handover() {
     let w = World::new();
     let home = w.id();
     let scope = format!("space:{home}");
-    ingest::grant(&w.c, &w.alice, &scope).unwrap();
+    chorus_server::access::scope::grant(&w.c, &w.alice, &scope).unwrap();
     for (kind, entity, p) in [
         ("space.create", home.clone(), json!({"kind": "internal", "name": "Home"})),
         ("space.join", home.clone(), json!({"account_id": w.alice})),

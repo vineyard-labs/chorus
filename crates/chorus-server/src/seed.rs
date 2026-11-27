@@ -96,8 +96,8 @@ pub fn run(cfg: &Config, counts: Counts) -> anyhow::Result<Seeded> {
     )?;
     let account_scope = format!("account:{account}");
     let space_scope = format!("space:{space}");
-    ingest::grant(&conn, &account, &account_scope)?;
-    ingest::grant(&conn, &account, &space_scope)?;
+    crate::access::scope::grant(&conn, &account, &account_scope)?;
+    crate::access::scope::grant(&conn, &account, &space_scope)?;
     let session = ingest::Session {
         account_id: account.clone(),
         device_id: device,

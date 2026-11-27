@@ -237,7 +237,7 @@ fn named_front_histories_export_as_csv_and_sqlite_tables() {
     use serde_json::json;
     let conn = seed();
     let scope = format!("account:{ALICE}");
-    ingest::grant(&conn, ALICE, &scope).unwrap();
+    chorus_server::access::scope::grant(&conn, ALICE, &scope).unwrap();
     let header = |name: &str| String::from_utf8(exports::csv(&conn, ALICE, name).unwrap().unwrap()).unwrap();
     assert_eq!(header("named_switches").lines().count(), 1, "unconfigured: header only");
 
@@ -313,7 +313,7 @@ fn seed_named_fronts(conn: &Connection) -> (String, String) {
     use chorus_server::ingest;
     use serde_json::json;
     let scope = format!("account:{ALICE}");
-    ingest::grant(conn, ALICE, &scope).unwrap();
+    chorus_server::access::scope::grant(conn, ALICE, &scope).unwrap();
     let t0 = 1_790_000_000_000;
     let kai = chorus_core::id::new_id(5, [5; 10]);
     let work = chorus_core::id::new_id(6, [6; 10]);

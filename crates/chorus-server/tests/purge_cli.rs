@@ -31,8 +31,8 @@ fn purge_erases_a_message_its_edits_attachment_and_file() {
         db::migrate(&mut c).unwrap();
         c.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'system','sys',0)", [SYS]).unwrap();
         let (acct, space) = (format!("account:{SYS}"), format!("space:{SPACE}"));
-        ingest::grant(&c, SYS, &acct).unwrap();
-        ingest::grant(&c, SYS, &space).unwrap();
+        chorus_server::access::scope::grant(&c, SYS, &acct).unwrap();
+        chorus_server::access::scope::grant(&c, SYS, &space).unwrap();
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(&file, body).unwrap();
         c.execute(
@@ -157,7 +157,7 @@ fn purge_removes_a_test_account_and_refuses_an_admin() {
                 params![id, handle, admin],
             )
             .unwrap();
-            ingest::grant(&c, id, &format!("account:{id}")).unwrap();
+            chorus_server::access::scope::grant(&c, id, &format!("account:{id}")).unwrap();
         }
         c.execute(
             "INSERT INTO device(id,account_id,short_id,name,platform,public_key,created_at) VALUES ('dev-test',?1,'dt','Phone','android','k',0)",
@@ -180,7 +180,7 @@ fn purge_removes_a_test_account_and_refuses_an_admin() {
         };
         for (who, home, text) in [(ADMIN, HOME, "the owner's note"), (TEST, TEST_HOME, "a tester's note")] {
             let space = format!("space:{home}");
-            ingest::grant(&c, who, &space).unwrap();
+            chorus_server::access::scope::grant(&c, who, &space).unwrap();
             op(who, "space.create", &space, home, json!({"kind": "internal", "name": "Home"}));
             let chan = if who == ADMIN {
                 "0192f8c2-0000-7000-8000-0000000000c1"
@@ -266,7 +266,7 @@ fn purge_refuses_a_database_that_needs_migrating() {
         db::migrate(&mut c).unwrap();
         c.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'system','sys',0)", [SYS]).unwrap();
         let acct = format!("account:{SYS}");
-        ingest::grant(&c, SYS, &acct).unwrap();
+        chorus_server::access::scope::grant(&c, SYS, &acct).unwrap();
         ingest::server_op(
             &c,
             SYS,

@@ -186,8 +186,8 @@ fn ingest_and_rebuild_budgets() {
     let acct = new_id(1, [9; 10]);
     let space = new_id(1, [8; 10]);
     c.execute("INSERT INTO account(id, kind, handle, created_at) VALUES (?1, 'system', 'perf', 0)", [&acct]).unwrap();
-    ingest::grant(&c, &acct, &format!("account:{acct}")).unwrap();
-    ingest::grant(&c, &acct, &format!("space:{space}")).unwrap();
+    chorus_server::access::scope::grant(&c, &acct, &format!("account:{acct}")).unwrap();
+    chorus_server::access::scope::grant(&c, &acct, &format!("space:{space}")).unwrap();
     let ops = history(total, &acct, &space);
     let s = ingest::Session {
         account_id: acct.clone(),

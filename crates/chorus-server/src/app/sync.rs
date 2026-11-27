@@ -1758,7 +1758,7 @@ mod tests {
                 // As auth does at enrolment: an account holds its own `account:` scope, so an
                 // `account:` op has a scope to be delivered in.
                 for a in accounts {
-                    ingest::grant(&conn, &id(*a), &format!("account:{}", id(*a))).unwrap();
+                    crate::access::scope::grant(&conn, &id(*a), &format!("account:{}", id(*a))).unwrap();
                 }
                 for (account, device) in devices {
                     // two devices of each account, all holding the same scopes as their account
@@ -1814,7 +1814,7 @@ mod tests {
         /// it is visible to the fan-out on the next scope-changing op.
         fn grant(&self, account: u8, at: &str) {
             let conn = self.s.db.write(Class::Other);
-            ingest::grant(&conn, &id(account), at).unwrap();
+            crate::access::scope::grant(&conn, &id(account), at).unwrap();
         }
 
         /// One device's per-device delivery state. Neither field touches the scope index; both
@@ -2261,7 +2261,7 @@ mod tests {
             let conn = s.db.write(Class::Ingest);
             apply(&conn, 1, 10, "space.create", &id(10), json!({"name": "Club", "kind": "shared"}));
             apply(&conn, 1, 10, "channel.create", &id(20), json!({"space_id": id(10), "kind": "text", "name": "chat"}));
-            ingest::grant(&conn, &id(1), &scope(10)).unwrap();
+            crate::access::scope::grant(&conn, &id(1), &scope(10)).unwrap();
             // A long scope, inserted without projection: the build only has to read and filter it
             // (a message whose row is not projected yet is visible to the space's members), which
             // keeps the pagination long enough for the sign-out to land inside it.
@@ -2580,7 +2580,7 @@ mod tests {
         {
             let conn = s.db.write(Class::Ingest);
             let now = now_ms();
-            ingest::grant(&conn, &account, &scope(10)).unwrap();
+            crate::access::scope::grant(&conn, &account, &scope(10)).unwrap();
             ingest::server_op(
                 &conn,
                 &account,
@@ -2964,7 +2964,7 @@ mod tests {
         {
             apply(&conn, 1, 10, "space.create", &id(10), json!({"name": "Club", "kind": "shared"}));
             apply(&conn, 1, 10, "channel.create", &id(20), json!({"space_id": id(10), "kind": "text", "name": "chat"}));
-            ingest::grant(&conn, &id(1), &scope(10)).unwrap();
+            crate::access::scope::grant(&conn, &id(1), &scope(10)).unwrap();
             // A page is capped at 256 KiB: ~1 KiB messages make the first segment spill and leave
             // a second page for another segment.
             conn.execute_batch("SAVEPOINT big_scope").unwrap();

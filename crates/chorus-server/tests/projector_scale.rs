@@ -46,7 +46,7 @@ impl World {
         c.execute("INSERT INTO account(id, kind, handle, created_at) VALUES (?1, 'person', 'kai', 0)", [&account])
             .unwrap();
         let scope = format!("account:{account}");
-        ingest::grant(&c, &account, &scope).unwrap();
+        chorus_server::access::scope::grant(&c, &account, &scope).unwrap();
         let pm = new_id(1, [2; 10]);
         let post = new_id(1, [3; 10]);
         ingest::server_op(

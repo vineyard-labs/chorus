@@ -653,7 +653,7 @@ impl WorldHarness {
         // Grant account scopes
         db_op(&self.env, |conn| {
             for id in [&a_id, &b_id, &c_id, &d_id] {
-                ingest::grant(conn, id, &format!("account:{id}")).unwrap();
+                chorus_server::access::scope::grant(conn, id, &format!("account:{id}")).unwrap();
             }
             for (id, name) in [(&b_id, "bravo"), (&d_id, "delta")] {
                 chorus_server::auth::ensure_self_member(conn, id, name, BASE_TIME_MS).unwrap();
@@ -707,7 +707,7 @@ impl WorldHarness {
         // Internal space for Alpha
         let sp_int = self.next_id(30);
         let sc_int = format!("space:{sp_int}");
-        db_op(&self.env, |c| ingest::grant(c, &a_id, &sc_int).unwrap());
+        db_op(&self.env, |c| chorus_server::access::scope::grant(c, &a_id, &sc_int).unwrap());
         self.apply_seed_op(0, "space.create", &sc_int, Some(&sp_int), json!({"kind": "internal", "name": "Internal"}));
         let ch_int = self.next_id(31);
         self.apply_seed_op(
@@ -733,10 +733,10 @@ impl WorldHarness {
         let sp_shared = self.next_id(30);
         let sc_shared = format!("space:{sp_shared}");
         db_op(&self.env, |c| {
-            ingest::grant(c, &a_id, &sc_shared).unwrap();
-            ingest::grant(c, &b_id, &sc_shared).unwrap();
+            chorus_server::access::scope::grant(c, &a_id, &sc_shared).unwrap();
+            chorus_server::access::scope::grant(c, &b_id, &sc_shared).unwrap();
             if init.has_guest_c {
-                ingest::grant(c, &c_id, &sc_shared).unwrap();
+                chorus_server::access::scope::grant(c, &c_id, &sc_shared).unwrap();
             }
         });
         self.apply_seed_op(0, "space.create", &sc_shared, Some(&sp_shared), json!({"kind": "shared", "name": "Club"}));
@@ -782,8 +782,8 @@ impl WorldHarness {
         let sp_dm = self.next_id(30);
         let sc_dm = format!("space:{sp_dm}");
         db_op(&self.env, |c| {
-            ingest::grant(c, &a_id, &sc_dm).unwrap();
-            ingest::grant(c, &b_id, &sc_dm).unwrap();
+            chorus_server::access::scope::grant(c, &a_id, &sc_dm).unwrap();
+            chorus_server::access::scope::grant(c, &b_id, &sc_dm).unwrap();
         });
         self.apply_seed_op(0, "space.create", &sc_dm, Some(&sp_dm), json!({"kind": "dm", "name": "DM"}));
         self.apply_seed_op(0, "space.join", &sc_dm, Some(&sp_dm), json!({"account_id": a_id}));

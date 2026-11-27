@@ -14,7 +14,7 @@
 //!   message's channel's, up through every thread above it ([`root_sql`]).
 //! - **Guests.** An account override that allows `view` works for an account that isn't in the
 //!   space at all: that is how one internal channel is shared with a partner. The server grants
-//!   such a guest the space's scope ([`refresh_guest`]) and the sync rule
+//!   such a guest the space's scope (`access::scope::refresh`) and the sync rule
 //!   (`crate::access::read::op_visible_to`) lets through only the channels it may view, plus the space's
 //!   name. Guests have no role, so only account overrides apply to them.
 //! - An unknown channel grants nothing (ops that name it wait until it arrives).
@@ -817,32 +817,6 @@ fn foreign_space(conn: &Connection, o: &Op, space: &str) -> anyhow::Result<Optio
     Ok(home.is_some_and(|h| h != space).then_some(what))
 }
 
-/// Keep a guest's scope in step with its overrides: an account that isn't in the space has the
-/// space's scope exactly while some channel of it has an account override allowing it `view`
-/// (and not denying it). Members and the owner are left alone (`project::space_access`).
-pub fn refresh_guest(conn: &Connection, account: &str, space: &str) -> rusqlite::Result<()> {
-    if is_member(conn, account, space)? {
-        return Ok(());
-    }
-    let guest: bool = conn
-        .prepare_cached(
-            "SELECT EXISTS (SELECT 1 FROM channel_permission cp JOIN channel c ON c.id = cp.channel_id
-               WHERE c.space_id = ?2 AND c.special IS NULL AND coalesce(c.kind,'') <> 'thread'
-                 AND c.deleted_at IS NULL
-                 AND cp.target_type = 'account' AND cp.target_id = ?1
-                 AND EXISTS (SELECT 1 FROM json_each(cp.allow) WHERE value = 'view')
-                 AND NOT EXISTS (SELECT 1 FROM json_each(cp.deny) WHERE value = 'view'))",
-        )?
-        .query_row(params![account, space], |r| r.get(0))?;
-    let scope = format!("space:{space}");
-    if guest {
-        conn.execute("INSERT OR IGNORE INTO scope_access(account_id, scope) VALUES (?1, ?2)", params![account, scope])?;
-    } else {
-        conn.execute("DELETE FROM scope_access WHERE account_id = ?1 AND scope = ?2", params![account, scope])?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -980,7 +954,7 @@ mod tests {
         .unwrap();
         assert_eq!(perms_of(&c, "guest", "ch"), ["view", "react"], "the space's overrides never reach a guest");
         assert!(!is_member(&c, "guest", "s").unwrap());
-        refresh_guest(&c, "guest", "s").unwrap();
+        crate::access::scope::refresh(&c, "guest", "s").unwrap();
         let has = |c: &Connection| -> bool {
             c.query_row(
                 "SELECT EXISTS(SELECT 1 FROM scope_access WHERE account_id='guest' AND scope='space:s')",
@@ -991,7 +965,7 @@ mod tests {
         };
         assert!(has(&c), "an account allowed to view a channel gets the space's scope");
         set(&c, "account", "guest", &["view"], &["view"]);
-        refresh_guest(&c, "guest", "s").unwrap();
+        crate::access::scope::refresh(&c, "guest", "s").unwrap();
         assert!(!has(&c), "and loses it with the last such override");
 
         let dm = space("dm", &[("a", "member"), ("b", "member")]);

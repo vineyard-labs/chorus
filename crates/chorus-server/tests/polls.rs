@@ -35,8 +35,8 @@ impl W {
                 [id, &h.to_string()],
             )
             .unwrap();
-            ingest::grant(&c, id, &format!("account:{id}")).unwrap();
-            ingest::grant(&c, id, &space).unwrap();
+            chorus_server::access::scope::grant(&c, id, &format!("account:{id}")).unwrap();
+            chorus_server::access::scope::grant(&c, id, &space).unwrap();
         }
         let mut w = W { c, a: a.clone(), b: b.clone(), space: space.clone(), n: 0 };
         let id = space.strip_prefix("space:").unwrap().to_string();

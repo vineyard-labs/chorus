@@ -40,9 +40,9 @@ impl W {
                 [id.as_str(), kind, h],
             )
             .unwrap();
-            ingest::grant(&c, id, &format!("account:{id}")).unwrap();
+            chorus_server::access::scope::grant(&c, id, &format!("account:{id}")).unwrap();
         }
-        ingest::grant(&c, &lanterns, &format!("space:{dm}")).unwrap();
+        chorus_server::access::scope::grant(&c, &lanterns, &format!("space:{dm}")).unwrap();
         let mut w = W {
             c,
             lanterns: lanterns.clone(),
@@ -429,7 +429,7 @@ fn early_channel_fields_and_matching_creates_still_converge_without_moving_scope
     );
     let other_space = w.id();
     let other_scope = format!("space:{other_space}");
-    ingest::grant(&w.c, &l, &other_scope).unwrap();
+    chorus_server::access::scope::grant(&w.c, &l, &other_scope).unwrap();
     w.ok(&l, "space.create", &other_scope, &other_space, json!({"kind": "internal"}));
     // Even an internal space's owner cannot reuse an existing DM id to move its channel.
     w.refused(

@@ -14,7 +14,7 @@
 //!   message's channel's, up through every thread above it ([`root_sql`]).
 //! - **Guests.** An account override that allows `view` works for an account that isn't in the
 //!   space at all: that is how one internal channel is shared with a partner. The server grants
-//!   such a guest the space's scope (`perms::refresh_guest`) and the sync rule
+//!   such a guest the space's scope (`access::scope::refresh`) and the sync rule
 //!   (`access::read::op_visible_to`) lets through only the channels it may view, plus the space's
 //!   name. Guests have no role, so only account overrides apply to them.
 //! - An unknown channel grants nothing (ops that name it wait until it arrives).

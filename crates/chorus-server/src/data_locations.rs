@@ -508,8 +508,7 @@ pub const TABLES: &[Table] = &[
         plain: &[("account_id", ACCOUNT_ID), ("scope", "a scope name")],
         erase: Erase::Rules(&[Rule {
             targets: ACCOUNT,
-            sql: "DELETE FROM scope_access WHERE account_id = ?1 OR scope = 'account:' || ?1
-                    OR scope IN (SELECT 'space:' || id FROM space WHERE owner_account_id = ?1)",
+            sql: crate::access::scope::ERASE_ACCOUNT_SQL,
         }]),
         unreached: &[],
         export: None,

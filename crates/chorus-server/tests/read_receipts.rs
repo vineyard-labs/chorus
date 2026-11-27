@@ -40,8 +40,8 @@ impl W {
                 [id, &h.to_string()],
             )
             .unwrap();
-            ingest::grant(&c, id, &format!("account:{id}")).unwrap();
-            ingest::grant(&c, id, &space).unwrap();
+            chorus_server::access::scope::grant(&c, id, &format!("account:{id}")).unwrap();
+            chorus_server::access::scope::grant(&c, id, &space).unwrap();
         }
         let (kai, june) = (new_id(1, [4; 10]), new_id(1, [5; 10]));
         let mut w =

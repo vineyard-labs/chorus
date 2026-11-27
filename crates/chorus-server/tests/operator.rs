@@ -99,7 +99,7 @@ impl Server {
                 params![auth::hash(token), format!("{id}-device"), now, now + 86_400_000],
             )
             .unwrap();
-            ingest::grant(&conn, id, &format!("account:{id}")).unwrap();
+            chorus_server::access::scope::grant(&conn, id, &format!("account:{id}")).unwrap();
         }
         let state = app::Shared::new(conn, cfg).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1599,7 +1599,7 @@ async fn a_suspended_account_reads_and_exports_but_writes_nothing() {
         .unwrap();
         conn.execute("INSERT INTO member(id,account_id,name,created_at) VALUES ('alice-member','alice','Alice',0)", [])
             .unwrap();
-        ingest::grant(&conn, ALICE, &format!("space:{space}")).unwrap();
+        chorus_server::access::scope::grant(&conn, ALICE, &format!("space:{space}")).unwrap();
         drop(conn);
     }
     let sent = alice(reqwest::Method::POST, &format!("/channels/{channel}/messages"))
@@ -2151,7 +2151,7 @@ fn a_suspension_changes_nothing_a_follower_can_see() {
     conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'system','stars',0)", [&sys]).unwrap();
     conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'person','alex',0)", [&friend]).unwrap();
     for a in [&sys, &friend] {
-        ingest::grant(&conn, a, &format!("account:{a}")).unwrap();
+        chorus_server::access::scope::grant(&conn, a, &format!("account:{a}")).unwrap();
     }
     let now: i64 = 1_790_000_000_000;
     let mut n = 0u8;
@@ -2235,7 +2235,7 @@ async fn acting_on_a_suspended_account_looks_exactly_like_acting_on_a_quiet_one(
             let conn = s.conn();
             conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'person','alicez',0)", [&target])
                 .unwrap();
-            chorus_server::ingest::grant(&conn, &target, &format!("account:{target}")).unwrap();
+            chorus_server::access::scope::grant(&conn, &target, &format!("account:{target}")).unwrap();
             if suspended {
                 accounts::suspend(&conn, &target, "test", chorus_server::now_ms()).unwrap();
             }

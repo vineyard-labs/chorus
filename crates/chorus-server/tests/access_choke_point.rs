@@ -112,8 +112,8 @@ const RULES: &[Rule] = &[
                 reason: "the one channel/space permission evaluator (`can_sql`, `can_space_sql`, ACCESS.md §4.1)",
             },
             AllowEntry {
-                file: "crates/chorus-server/src/perms.rs",
-                reason: "`special_denied` and `refresh_guest` until slice 1b stages B (`access::scope`) and C (`access::write`)",
+                file: "crates/chorus-server/src/access/scope.rs",
+                reason: "`scope::refresh`: a guest holds a space while a channel override lets it `view`",
             },
             AllowEntry {
                 file: "crates/chorus-server/src/project.rs",
@@ -343,24 +343,10 @@ const RULES: &[Rule] = &[
     Rule {
         name: "scope_access writes",
         patterns: &[MatchKind::ScopeAccessWrite],
-        allow: &[
-            AllowEntry {
-                file: "crates/chorus-server/src/ingest.rs",
-                reason: "`ingest::grant` on account/space enrollment until Slice 1b `access/scope.rs`",
-            },
-            AllowEntry {
-                file: "crates/chorus-server/src/perms.rs",
-                reason: "`perms::refresh_guest` guest `scope_access` maintenance until Slice 1b `access/scope.rs`",
-            },
-            AllowEntry {
-                file: "crates/chorus-server/src/project.rs",
-                reason: "`project::space_access` membership grant/revoke until Slice 1b `access/scope.rs`",
-            },
-            AllowEntry {
-                file: "crates/chorus-server/src/data_locations.rs",
-                reason: "purge r6 `Table` purge table `scope_access` erase rule (D-443 r4 f5), not a grant path",
-            },
-        ],
+        allow: &[AllowEntry {
+            file: "crates/chorus-server/src/access/scope.rs",
+            reason: "`access::scope`, the one writer: `grant`, `revoke`, `refresh` and the purge's `ERASE_ACCOUNT_SQL` (§4.1)",
+        }],
     },
     Rule {
         name: "scope_access SQL reads",
@@ -387,16 +373,12 @@ const RULES: &[Rule] = &[
                 reason: "message/channel REST reach check until Slice 1b `access/`",
             },
             AllowEntry {
-                file: "crates/chorus-server/src/perms.rs",
-                reason: "`refresh_guest` grant/delete until Slice 1b `access/scope.rs`",
-            },
-            AllowEntry {
                 file: "crates/chorus-server/src/polls.rs",
                 reason: "poll vote readability scope check until Slice 1b `access/`",
             },
             AllowEntry {
-                file: "crates/chorus-server/src/project.rs",
-                reason: "`space_access` grant/delete until Slice 1b `access/scope.rs`",
+                file: "crates/chorus-server/src/access/scope.rs",
+                reason: "the one `scope_access` writer (`grant`, `revoke`, `refresh`)",
             },
             AllowEntry {
                 file: "crates/chorus-server/src/data_locations.rs",

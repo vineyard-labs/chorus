@@ -347,7 +347,7 @@ fn relationship_writes_link_visible_singlets_but_refuse_hidden_targets_and_forei
     use chorus_server::ingest;
     let conn = seed();
     for account in [ALICE, BOB] {
-        ingest::grant(&conn, account, &format!("account:{account}")).unwrap();
+        chorus_server::access::scope::grant(&conn, account, &format!("account:{account}")).unwrap();
     }
     conn.execute("UPDATE account SET kind='person' WHERE id=?1", [BOB]).unwrap();
     conn.execute("INSERT INTO member(id,account_id,name,is_self,visibility,created_at) VALUES ('bob',?1,'Bob',1,'{\"mode\":\"server\"}',0)", [BOB]).unwrap();

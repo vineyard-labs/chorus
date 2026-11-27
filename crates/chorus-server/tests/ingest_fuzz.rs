@@ -117,10 +117,10 @@ fn world() -> World {
             rusqlite::params![id, admin],
         )
         .unwrap();
-        ingest::grant(&conn, id, &format!("account:{id}")).unwrap();
+        chorus_server::access::scope::grant(&conn, id, &format!("account:{id}")).unwrap();
     }
     let space = new_id(1, [3; 10]);
-    ingest::grant(&conn, &account, &format!("space:{space}")).unwrap();
+    chorus_server::access::scope::grant(&conn, &account, &format!("space:{space}")).unwrap();
     let mut pool: Vec<String> = (0..12u8).map(|i| new_id(NOW as u64, [i + 10; 10])).collect();
     pool.extend([account.clone(), other.clone(), space.clone()]);
     World { conn, account, other, space, pool }

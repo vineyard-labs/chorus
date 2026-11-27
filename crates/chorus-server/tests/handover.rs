@@ -40,7 +40,7 @@ impl World {
                 params![id, handle],
             )
             .unwrap();
-            ingest::grant(&c, id, &format!("account:{id}")).unwrap();
+            chorus_server::access::scope::grant(&c, id, &format!("account:{id}")).unwrap();
         }
         World { c, alice, bob, n: Cell::new(10) }
     }
@@ -97,7 +97,7 @@ impl World {
     fn home(&self, owner: &str) -> Home {
         let space = self.id();
         let scope = format!("space:{space}");
-        ingest::grant(&self.c, owner, &scope).unwrap();
+        chorus_server::access::scope::grant(&self.c, owner, &scope).unwrap();
         self.server(owner, &scope, "space.create", &space, json!({"kind": "internal", "name": "Home"}));
         self.server(owner, &scope, "space.join", &space, json!({"account_id": owner}));
         let (handover, notes) = (self.id(), self.id());
@@ -149,7 +149,7 @@ fn special_channels_only_in_an_internal_space_and_one_live_of_each() {
     assert!(again.is_some_and(|e| e.contains("already has")), "a second live Handover");
     let shared = w.id();
     let shared_scope = format!("space:{shared}");
-    ingest::grant(&w.c, &w.alice, &shared_scope).unwrap();
+    chorus_server::access::scope::grant(&w.c, &w.alice, &shared_scope).unwrap();
     w.server(&w.alice, &shared_scope, "space.create", &shared, json!({"kind": "shared", "name": "Garden"}));
     let out = w.push(
         &w.alice,
@@ -367,7 +367,7 @@ fn the_start_up_backfill_is_idempotent_and_leaves_named_channels_and_deleted_one
     // an older system: its own space, an ordinary channel a person named "Handover", no specials
     let space = w.id();
     let scope = format!("space:{space}");
-    ingest::grant(&w.c, &w.alice, &scope).unwrap();
+    chorus_server::access::scope::grant(&w.c, &w.alice, &scope).unwrap();
     w.server(&w.alice, &scope, "space.create", &space, json!({"kind": "internal", "name": "Home"}));
     w.server(&w.alice, &scope, "space.join", &space, json!({"account_id": w.alice}));
     let named = w.id();
@@ -381,7 +381,7 @@ fn the_start_up_backfill_is_idempotent_and_leaves_named_channels_and_deleted_one
     // an older person with no space at all, and a system that has none (Bob) gets none
     let kit = new_id(1, [9; 10]);
     w.c.execute("INSERT INTO account(id, kind, handle, created_at) VALUES (?1, 'person', 'kit', 0)", [&kit]).unwrap();
-    ingest::grant(&w.c, &kit, &format!("account:{kit}")).unwrap();
+    chorus_server::access::scope::grant(&w.c, &kit, &format!("account:{kit}")).unwrap();
     assert_eq!(handover::backfill(&w.c, NOW).unwrap(), 3);
     assert_eq!(handover::backfill(&w.c, NOW).unwrap(), 0, "a second start made more");
     let mine = specials(&w.c, &w.alice);

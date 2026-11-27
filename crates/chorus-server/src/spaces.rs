@@ -132,7 +132,7 @@ pub fn create(
         return Ok((id, Vec::new()));
     }
     let space = chorus_core::id::new_id(now as u64, rand::random());
-    ingest::grant(conn, me, &format!("space:{space}"))?;
+    crate::access::scope::grant(conn, me, &format!("space:{space}"))?;
     let mut ops = vec![
         op(conn, me, "space.create", &space, &space, json!({"kind": kind, "name": name}), now)?,
         op(conn, me, "space.join", &space, &space, json!({"account_id": me}), now)?,

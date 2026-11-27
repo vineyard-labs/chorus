@@ -184,7 +184,7 @@ mod tests {
             crate::db::migrate(&mut conn).unwrap();
             for account in ["own", "other", "denied"] {
                 conn.execute("INSERT INTO account(id,kind,created_at) VALUES (?1,'system',0)", [account]).unwrap();
-                crate::ingest::grant(&conn, account, "space:space").unwrap();
+                crate::access::scope::grant(&conn, account, "space:space").unwrap();
                 conn.execute(
                     "INSERT INTO space_member(space_id,account_id,joined_hlc) VALUES ('space',?1,'a')",
                     [account],

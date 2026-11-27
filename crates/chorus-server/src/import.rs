@@ -358,7 +358,7 @@ pub fn import_account(
         "INSERT INTO account (id, kind, handle, created_at) VALUES (?1, ?2, ?3, ?4)",
         params![b.account, b.kind, handle, created_at],
     )?;
-    ingest::grant(&tx, &b.account, &format!("account:{}", b.account))?;
+    crate::access::scope::grant(&tx, &b.account, &format!("account:{}", b.account))?;
     for (hash, (size, mime)) in &b.files {
         tx.execute(
             "INSERT OR IGNORE INTO blob (hash, size, mime, stored_at, uploaded_by, received, is_complete)

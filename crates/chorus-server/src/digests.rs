@@ -342,7 +342,7 @@ pub(crate) fn rechecking(o: &Op) -> bool {
 pub(crate) fn scope_changing(o: &Op) -> bool {
     // A channel create can complete an account override that named the channel before it existed
     // (an offline device's order): the override granted nothing while the channel was unknown
-    // (`perms::refresh_guest` joins `channel_permission` to `channel`), so a connected guest's
+    // (`access::scope::refresh` joins `channel_permission` to `channel`), so a connected guest's
     // scope list has to be recomputed once the channel arrives.
     o.scope.starts_with("space:")
         && (o.kind.starts_with("space.") || matches!(o.kind.as_str(), "channel.set_permission" | "channel.create"))

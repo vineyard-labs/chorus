@@ -70,7 +70,7 @@ impl Demo<'_> {
         let space = id(serial);
         let scope = format!("space:{space}");
         // Exactly the initial scope grant used by the normal space-creation route.
-        ingest::grant(self.conn, &id(1), &scope)?;
+        crate::access::scope::grant(self.conn, &id(1), &scope)?;
         self.push(0, "space.create", &scope, &space, json!({"kind":kind,"name":name}), at)?;
         for who in std::iter::once(&0).chain(invitees) {
             self.push(0, "space.join", &scope, &space, json!({"account_id":id(1 + *who as u64)}), at)?;
@@ -163,7 +163,7 @@ pub fn run(cfg: &Config) -> anyhow::Result<Seeded> {
              VALUES (?1,?2,?3,'Demo generator (not a login key)','cli','demo',?4)",
             params![id(11 + who as u64), account, format!("{who:08x}"), created],
         )?;
-        ingest::grant(&tx, &account, &format!("account:{account}"))?;
+        crate::access::scope::grant(&tx, &account, &format!("account:{account}"))?;
     }
     let mut d = Demo { conn: &tx, now, serial: 0 };
     for (who, (handle, name)) in ACCOUNTS.iter().enumerate() {
