@@ -101,7 +101,7 @@ pub(crate) fn live_channel_sql(channel: &str) -> String {
 /// Whether `account` can currently view `channel` (live channel, live space, `scope_access`, root
 /// `view` permission, and full bounded thread ancestry visibility). Shared by REST read receipts,
 /// live read-receipt relays (`receipts::eligible_space`), and live typing (`app::typing::channel`).
-pub(crate) fn channel_visible(conn: &Connection, account: &str, channel: &str) -> rusqlite::Result<bool> {
+pub fn channel_visible(conn: &Connection, account: &str, channel: &str) -> rusqlite::Result<bool> {
     let sql = format!(
         "SELECT EXISTS(SELECT 1 FROM channel c JOIN space s ON s.id = c.space_id
           JOIN scope_access sa ON sa.account_id = ?2 AND sa.scope = 'space:' || s.id
@@ -521,7 +521,7 @@ pub(crate) fn message_sql() -> String {
 /// every read in this module. Notifications use it to drop items whose message is gone (D-149)
 /// and, in a DM space, one whose chat is kept to members none of whom front (D-098): the item
 /// quotes the message and names the chat, so it has to follow the same rule as `list`/`one`.
-pub(crate) fn readable_by(conn: &Connection, account: &str, id: &str) -> Result<bool, DataError> {
+pub fn readable_by(conn: &Connection, account: &str, id: &str) -> Result<bool, DataError> {
     let sql = format!(
         "SELECT c.id, s.kind FROM message m JOIN channel c ON c.id=m.channel_id
          JOIN space s ON s.id=c.space_id WHERE m.id=?1 AND {}",
@@ -576,7 +576,7 @@ pub(crate) fn readable_channel_space(
 /// thread ancestry), then the channel's space and that space's kind (`None` for an internal space).
 /// Hidden ancestors (private asides, pre-join history, broken or over-deep chains) never leak a
 /// live frame. Formerly the checks of `receipts::eligible_space` and `app::typing::channel`.
-pub(crate) fn live_channel(conn: &Connection, account: &str, channel: &str) -> Option<(String, Option<String>)> {
+pub fn live_channel(conn: &Connection, account: &str, channel: &str) -> Option<(String, Option<String>)> {
     if !channel_visible(conn, account, channel).unwrap_or(false) {
         return None;
     }

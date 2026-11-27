@@ -47,6 +47,9 @@ enum MatchKind {
     CodePath(&'static str),
     /// Code line contains both whole words `a` and `b` in non-test executable Rust code.
     CodeLineBoth(&'static str, &'static str),
+    /// A non-test function definition `fn <name>` (any visibility): who *answers* a question, not
+    /// who asks it (slice 1b: a read answered outside `access/` fails).
+    FnDef(&'static str),
 }
 
 struct Rule {
@@ -56,6 +59,50 @@ struct Rule {
 }
 
 const RULES: &[Rule] = &[
+    // Slice 1b stage A (ACCESS.md §4.1, §6.5): the read side's answers are defined in `access/` only.
+    // A caller may name them (`access::read::op_visible_to`), never define a second one.
+    Rule {
+        name: "read-side access answers defined outside access/",
+        patterns: &[
+            MatchKind::FnDef("op_recipients"),
+            MatchKind::FnDef("op_visible_to"),
+            MatchKind::FnDef("visible_page"),
+            MatchKind::FnDef("visible_digest"),
+            MatchKind::FnDef("visible_digest_in"),
+            MatchKind::FnDef("digest_between"),
+            MatchKind::FnDef("filtered_digest"),
+            MatchKind::FnDef("chain_admits"),
+            MatchKind::FnDef("channel_visible"),
+            MatchKind::FnDef("live_channel"),
+            MatchKind::FnDef("readable_by"),
+            MatchKind::FnDef("visible_channel_sql"),
+            MatchKind::FnDef("visible_channel_expr_sql"),
+            MatchKind::FnDef("shared_message_sql"),
+            MatchKind::FnDef("message_visible_sql"),
+            MatchKind::FnDef("history_sql"),
+            MatchKind::FnDef("history_cutoff"),
+            MatchKind::FnDef("can_sql"),
+            MatchKind::FnDef("can_space_sql"),
+            MatchKind::FnDef("is_member"),
+            MatchKind::FnDef("message_sql"),
+        ],
+        allow: &[
+            AllowEntry { file: "crates/chorus-server/src/access/read.rs", reason: "the read answers (§4.1 `read`)" },
+            AllowEntry { file: "crates/chorus-server/src/access/item.rs", reason: "the item rule (§4.1 `item`)" },
+            AllowEntry {
+                file: "crates/chorus-server/src/access/chain.rs",
+                reason: "the chain's two forms (§4.1 `chain`)",
+            },
+            AllowEntry {
+                file: "crates/chorus-server/src/access/rights.rs",
+                reason: "the permission evaluator (§4.1 `rights`)",
+            },
+            AllowEntry {
+                file: "crates/chorus-server/src/search_view.rs",
+                reason: "`search_view::message_sql`, the front-aware `find` query, until slice 1b stage B (`access::identity`)",
+            },
+        ],
+    },
     Rule {
         name: "channel_permission / space_permission SQL access or projection",
         patterns: &[MatchKind::StringWord("channel_permission"), MatchKind::StringWord("space_permission")],
@@ -556,6 +603,14 @@ fn matches_kind(src: &ParsedSource<'_>, kind: MatchKind) -> bool {
         MatchKind::CodeLineBoth(a, b) => {
             src.prod_text.lines().any(|line| contains_word_ci(line, a, false) && contains_word_ci(line, b, false))
         }
+        MatchKind::FnDef(name) => keyword_at(&src.prod_chars, "fn").into_iter().any(|at| {
+            let mut k = at + 2;
+            while src.prod_chars.get(k).is_some_and(|c| c.is_whitespace()) {
+                k += 1;
+            }
+            let end = (k..src.prod_chars.len()).find(|&j| !is_ident(src.prod_chars[j])).unwrap_or(src.prod_chars.len());
+            k < end && src.prod_chars[k..end].iter().collect::<String>() == name
+        }),
     }
 }
 
@@ -670,6 +725,11 @@ fn choke_point_catches_planted_bypasses_and_ignores_tests_and_comments() {
         ),
         ("crates/chorus-server/src/api_rogue_subj.rs", "fn q(o: &Op) { let _ = chorus_core::op::message_subject(o); }"),
         ("crates/chorus-server/src/api_rogue_aud.rs", "fn q() -> &'static str { \"SELECT 1 FROM bucket_assignment\" }"),
+        // a second read answer defined outside `access/` (slice 1b stage A)
+        (
+            "crates/chorus-server/src/api_rogue_read.rs",
+            "pub(crate) fn op_visible_to(c: &C, a: &str, o: &Op) -> bool { true }",
+        ),
         // A fourth copy of "member of the space" inside files the wider `space_member` rule allows.
         (
             "crates/chorus-server/src/spaces.rs",
@@ -712,6 +772,7 @@ fn choke_point_catches_planted_bypasses_and_ignores_tests_and_comments() {
         "api_rogue_scope.rs",
         "api_rogue_subj.rs",
         "api_rogue_aud.rs",
+        "api_rogue_read.rs",
         "membership predicate (owner OR present member): only `access::rights::is_member`] pattern leaked outside allow-list in `crates/chorus-server/src/spaces.rs`",
         "membership predicate (owner OR present member): only `access::rights::is_member`] pattern leaked outside allow-list in `crates/chorus-server/src/visibility.rs`",
     ] {
