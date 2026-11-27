@@ -181,6 +181,7 @@ fn access_fixtures_pass() {
         "g3_g4_chain_and_item.json",
         "g5_g6_g7_g8_writes_and_holds.json",
         "notify_export_gone_blob.json",
+        "erased_target_texts.json",
     ];
     for name in required {
         assert!(files.iter().any(|p| p.file_name().and_then(|n| n.to_str()) == Some(name)), "missing {name}");
@@ -1748,6 +1749,127 @@ fn build_notify_export_gone_blob_fixture() -> AccessFixture {
     fix
 }
 
+/// `ACCESS.md` §2.3's erased rows, pinned for every client that will load these fixtures (review r2
+/// finding 9): only the account that wrote an erased target is told it was erased ("that message
+/// was erased", or "that poll was erased" for the poll kinds); another account gets the never-seen
+/// answer, which is a hold for a member of the op's space (and for anyone on the `account:`-scoped
+/// poll kinds) and "no such message" for anyone else.
+fn build_erased_target_texts_fixture() -> AccessFixture {
+    let mut b = Builder::new();
+    let alice = b.acct(1, 1, "system", "alice", false);
+    let bob = b.acct(2, 2, "system", "bob", false);
+    let carol = b.acct(3, 3, "system", "carol", false);
+    let sp = uid(10, 10);
+    let sc = format!("space:{sp}");
+    let ch = uid(11, 11);
+    let (m_a, m_b) = (uid(15, 15), uid(16, 16));
+    let (msg_a, poll_a, msg_b) = (uid(20, 20), uid(21, 21), uid(22, 22));
+
+    b.push(T0 + 1, &alice, &sc, "space.create", Some(&sp), json!({"kind": "shared", "name": "Town"}));
+    b.push(T0 + 2, &alice, &sc, "space.join", Some(&sp), json!({"account_id": alice}));
+    b.push(T0 + 3, &alice, &sc, "space.join", Some(&sp), json!({"account_id": bob}));
+    b.push(T0 + 4, &alice, &sc, "channel.create", Some(&ch), json!({"space_id": sp, "kind": "text", "name": "open"}));
+    b.push(T0 + 5, &alice, &format!("account:{alice}"), "member.create", Some(&m_a), json!({"name": "Kai"}));
+    b.push(T0 + 6, &bob, &format!("account:{bob}"), "member.create", Some(&m_b), json!({"name": "Sol"}));
+    // carol is a guest of #open, not a member of the space
+    b.push(
+        T0 + 6,
+        &alice,
+        &sc,
+        "channel.set_permission",
+        Some(&ch),
+        json!({"target_type": "account", "target_id": carol, "allow": ["view", "pin"], "deny": []}),
+    );
+    // three purged messages: each keeps only its structure (D-463)
+    for (at, author, id) in [(T0 + 7, &alice, &msg_a), (T0 + 8, &alice, &poll_a), (T0 + 9, &bob, &msg_b)] {
+        b.push(
+            at,
+            author,
+            &sc,
+            "message.send",
+            Some(id),
+            json!({"purged": true, "channel_id": ch, "visibility": {"mode": "all"}}),
+        );
+    }
+    let s_alice = Subject::owner(&alice, false);
+    let s_bob = Subject::owner(&bob, false);
+    let s_carol = Subject::owner(&carol, false);
+    let now = T0 + 30;
+    let edit = |tag: u64, who: &str, id: &str| {
+        candidate_op(tag, now, now as u64, 1, who, &sc, "message.edit", Some(id), json!({"text": "x", "entities": []}))
+    };
+    let pin_op = |tag: u64, who: &str, id: &str| {
+        candidate_op(tag, now, now as u64, 1, who, &sc, "message.pin", Some(id), json!({}))
+    };
+    let vote = |tag: u64, who: &str, member: &str, id: &str| {
+        let scope = format!("account:{who}");
+        candidate_op(
+            tag,
+            now,
+            now as u64,
+            1,
+            who,
+            &scope,
+            "poll.vote",
+            Some(id),
+            json!({"member_id": member, "choices": ["a"]}),
+        )
+    };
+    let close = |tag: u64, who: &str, id: &str| {
+        candidate_op(tag, now, now as u64, 1, who, &sc, "message.poll_close", Some(id), json!({"channel_id": ch}))
+    };
+    let q = |subject: &Subject, op: Op| Query::JudgeWrite { subject: subject.clone(), op, mode: Mode::Live, now };
+    let fix = pin(
+        b.world_spec(),
+        "§2.3 erased rows: own erased message/poll told erased; another account's takes the never-seen answer",
+        vec![
+            q(&s_alice, edit(300, &alice, &msg_a)),
+            q(&s_bob, edit(301, &bob, &msg_a)),
+            q(&s_bob, pin_op(302, &bob, &msg_b)),
+            q(&s_alice, pin_op(303, &alice, &msg_b)),
+            q(&s_carol, pin_op(304, &carol, &msg_b)),
+            q(&s_alice, vote(305, &alice, &m_a, &poll_a)),
+            q(&s_bob, vote(306, &bob, &m_b, &poll_a)),
+            q(&s_alice, close(307, &alice, &poll_a)),
+            q(&s_bob, close(308, &bob, &poll_a)),
+        ],
+    );
+    let sig = |a: &QueryAnswer| match a {
+        QueryAnswer::Decision { decision: Decision::Deny { code, text, .. }, .. } => {
+            (code.clone(), text.clone(), false)
+        }
+        QueryAnswer::Decision { decision: Decision::Pending { code, text, .. }, .. } => {
+            (code.clone(), text.clone(), true)
+        }
+        other => panic!("expected a refusal or a hold, got {other:?}"),
+    };
+    let erased_msg = ("forbidden".to_string(), "that message was erased".to_string(), false);
+    let erased_poll = ("forbidden".to_string(), "that poll was erased".to_string(), false);
+    let held_msg = ("unknown_parent".to_string(), "that message isn't here yet".to_string(), true);
+    let held_poll = ("unknown_parent".to_string(), "that poll isn't here yet".to_string(), true);
+    let never_seen = ("forbidden".to_string(), "no such message".to_string(), false);
+    let expected = [
+        &erased_msg,  // own erased message
+        &held_msg,    // another account's, by a member
+        &erased_msg,  // own erased message (bob's)
+        &held_msg,    // another account's, by the space's owner
+        &never_seen,  // another account's, by a channel guest (not a member)
+        &erased_poll, // own erased poll, vote
+        &held_poll,   // another account's poll, vote (account-scoped)
+        &erased_poll, // own erased poll, close
+        &held_msg,    // another account's poll, close (space-scoped)
+    ];
+    for (idx, (answer, want)) in fix.answers.iter().zip(expected).enumerate() {
+        assert_eq!(&sig(answer), want, "erased-target query #{idx}");
+    }
+    fix
+}
+
+#[test]
+fn erased_target_texts_are_pinned() {
+    build_erased_target_texts_fixture();
+}
+
 #[test]
 #[ignore = "bless canonical fixtures/access/*.json from chorus_core::access::reference"]
 fn bless_access_fixtures() {
@@ -1760,6 +1882,7 @@ fn bless_access_fixtures() {
         ("g3_g4_chain_and_item.json", build_g3_g4_fixture()),
         ("g5_g6_g7_g8_writes_and_holds.json", build_g5_to_g8_fixture()),
         ("notify_export_gone_blob.json", build_notify_export_gone_blob_fixture()),
+        ("erased_target_texts.json", build_erased_target_texts_fixture()),
     ];
     for (name, fix) in fixtures {
         let mut json = serde_json::to_string_pretty(&fix).expect("serialize fixture");

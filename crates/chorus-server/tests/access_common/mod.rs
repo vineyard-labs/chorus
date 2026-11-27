@@ -50,6 +50,15 @@ impl DriftTracker {
         let entries: Vec<DriftEntry> = serde_json::from_str(&text)?;
         let mut by_id = BTreeMap::new();
         for e in &entries {
+            // every listed difference names the decision that accepts it (`ACCESS.md` §6.3; review
+            // r2 finding 9), never a slice: a "D-" and three digits
+            let t = e.tracking.as_bytes();
+            anyhow::ensure!(
+                t.len() == 5 && t.starts_with(b"D-") && t[2..].iter().all(u8::is_ascii_digit),
+                "drift `{}` must name its decision id (D-xxx) in `tracking`, not `{}`",
+                e.id,
+                e.tracking
+            );
             anyhow::ensure!(
                 by_id.insert(e.id.clone(), e.clone()).is_none(),
                 "duplicate drift id `{}` in {}",

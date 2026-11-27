@@ -40,6 +40,18 @@ const ACCESS_SEED: u64 = 0x000A_CCE5_51A0_5EED;
 const DEFAULT_GATE_CASES: u32 = 40;
 const DEFAULT_DEBUG_CASES: u32 = 12;
 
+/// `ACCESS_SEED` from the environment (decimal, or hex with `0x`; `scripts/access-nightly.py`
+/// passes a date seed), else the fixed default. `None` when unset.
+fn seed_override() -> Option<u64> {
+    let raw = std::env::var("ACCESS_SEED").ok()?;
+    let raw = raw.trim().replace('_', "");
+    let parsed = match raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        Some(hex) => u64::from_str_radix(hex, 16),
+        None => raw.parse::<u64>(),
+    };
+    Some(parsed.unwrap_or_else(|_| panic!("ACCESS_SEED must be a decimal or 0x-hex u64, got {raw:?}")))
+}
+
 fn configured_cases() -> u32 {
     if let Ok(raw) = std::env::var("ACCESS_CASES")
         && let Ok(n) = raw.trim().parse::<u32>()
@@ -3037,12 +3049,14 @@ fn access_differential_catches_planted_leaks() {
 #[test]
 fn access_differential_matches_reference() {
     let cases = configured_cases();
+    let seed = seed_override().unwrap_or(ACCESS_SEED);
+    eprintln!("access_differential: ACCESS_SEED={seed} (0x{seed:X}) ACCESS_CASES={cases}");
     // ACCESS.md §6.1: fixed seed, bounded shrinking (verdict is fixed before shrinking starts), and
     // failure persistence into the regression file holding the pre-shrink seed.
     let cfg = PropConfig {
         cases,
         rng_algorithm: RngAlgorithm::ChaCha,
-        rng_seed: RngSeed::Fixed(ACCESS_SEED),
+        rng_seed: RngSeed::Fixed(seed),
         max_shrink_iters: 100,
         max_shrink_time: 60_000,
         failure_persistence: Some(Box::new(FileFailurePersistence::WithSource("proptest-regressions"))),
@@ -3059,14 +3073,18 @@ fn access_differential_matches_reference() {
     let total_steps = steps.load(Ordering::Relaxed).max(1);
     let us_per_step = elapsed.as_secs_f64() * 1_000_000.0 / (total_steps as f64);
     eprintln!(
-        "access_differential: seed={ACCESS_SEED} cases={cases} steps={total_steps} elapsed_ms={} us_per_step={us_per_step:.1} hits={:?}",
+        "access_differential: seed={seed} cases={cases} steps={total_steps} elapsed_ms={} us_per_step={us_per_step:.1} hits={:?}",
         elapsed.as_millis(),
         drift().snapshot_hits()
     );
     if let Err(e) = res {
-        panic!("access_differential failed: {e}");
+        panic!("access_differential failed (ACCESS_SEED={seed}): {e}");
     }
-    if let Err(msg) = drift().assert_no_stale("differential") {
+    // The stale-entry check is the default seed's contract (the gate and `--quick` runs); another
+    // seed (the nightly's) samples other worlds and need not meet every listed difference.
+    if seed_override().is_none()
+        && let Err(msg) = drift().assert_no_stale("differential")
+    {
         panic!("{msg}");
     }
 }
