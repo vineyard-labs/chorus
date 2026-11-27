@@ -328,15 +328,10 @@ pub fn chat(cfg: &Config, c: &Counted, chats: &Chats, channel: &str, reader: Opt
 
 /// One descent into a thread chain: the channels already visited (cycle safety) and how many thread
 /// levels have been entered so far (D-442's cap).
+#[derive(Default)]
 struct Descent {
     seen: BTreeSet<String>,
     levels: usize,
-}
-
-impl Default for Descent {
-    fn default() -> Self {
-        Descent { seen: BTreeSet::new(), levels: 0 }
-    }
 }
 
 fn chat_at(
