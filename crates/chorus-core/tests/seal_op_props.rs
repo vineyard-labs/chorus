@@ -462,7 +462,34 @@ fn created_for(kind: &str) -> Option<Value> {
     }
 }
 
+/// Replace a generated file key (the record's, or a card's own) with `b64(F)` for 32 bytes, so the
+/// round trip exercises sealing rather than the writer's §3.6 refusal of an unusable key.
+fn normalize_file_keys(kind: &str, payload: &Value) -> Value {
+    let good = json!(enc::b64(&[0x77; 32]));
+    let mut out = payload.clone();
+    if let Some(map) = out.as_object_mut() {
+        for key in ["file_key", "avatar_key", "banner_key"] {
+            if map.get(key).is_some_and(|v| !v.is_null()) {
+                map.insert(key.to_string(), good.clone());
+            }
+        }
+    }
+    if kind == "card.set" {
+        if let Some(card) = out.get_mut("card").and_then(Value::as_object_mut) {
+            if card.get("avatar_key").is_some_and(|v| !v.is_null()) {
+                card.insert("avatar_key".to_string(), good);
+            }
+        }
+    }
+    out
+}
+
 fn round_trip(kind: &str, payload: &Value) {
+    // a file key is b64(F) for 32 bytes (§3.6), which the writer now refuses otherwise; the
+    // generator puts arbitrary JSON at every sealed path, so the file-key paths it chose get a
+    // genuine key and the round trip is about sealing, not about that refusal (Astra A3)
+    let normalized = normalize_file_keys(kind, payload);
+    let payload = &normalized;
     let parts = OpParts {
         kind,
         scope: Some("space:s1"),

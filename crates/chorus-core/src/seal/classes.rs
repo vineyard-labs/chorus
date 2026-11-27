@@ -871,6 +871,29 @@ impl Classified {
     }
 }
 
+/// A count of `classify` calls, for the regression that pins one classification per planned or
+/// opened op (laneB E1 Astra A1). Test builds only; per thread, as the tests run in parallel.
+#[cfg(test)]
+pub(crate) mod tests_counter {
+    use std::cell::Cell;
+
+    thread_local! {
+        static CLASSIFY_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn note() {
+        CLASSIFY_CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(crate) fn reset() {
+        CLASSIFY_CALLS.with(|c| c.set(0));
+    }
+
+    pub(crate) fn get() -> usize {
+        CLASSIFY_CALLS.with(Cell::get)
+    }
+}
+
 /// Whether `pattern` names `path`: dotted segments, `*` for one array element.
 fn matches_pattern(pattern: &str, concrete: &str) -> bool {
     let (mut p, mut c) = (pattern.split('.'), concrete.split('.'));
@@ -1055,6 +1078,8 @@ fn child_shape(kind: &str, path: &str) -> Option<Shape> {
 /// error naming it: the tables and the completeness test keep that from happening for a kind this
 /// core knows.
 pub fn classify(kind: &str, payload: &Value) -> Result<Classified, String> {
+    #[cfg(test)]
+    tests_counter::note();
     if op::spec(kind).is_none() && !SEALED_AHEAD.iter().any(|(k, _, _)| *k == kind) {
         return Err(format!("{kind} is not in the catalogue"));
     }
@@ -1366,6 +1391,16 @@ pub struct OpParts<'a> {
 /// payload (that is how a member state's `value` is told from a preference's).
 pub fn coordinates(op: OpParts<'_>, path: &str) -> Result<OwnedCoordinates, String> {
     let classified = classify(op.kind, op.payload)?;
+    coordinates_classified(op, &classified, path)
+}
+
+/// [`coordinates`] for an op that is already classified: one classification per op, never one per
+/// sealed field (laneB E1 Astra A1). The path must be one this classification recorded.
+pub fn coordinates_classified(
+    op: OpParts<'_>,
+    classified: &Classified,
+    path: &str,
+) -> Result<OwnedCoordinates, String> {
     if !classified.sealed.iter().any(|(p, _)| p == path) {
         return Err(format!("{}: {path} is not a sealed path of this op", op.kind));
     }
@@ -1516,37 +1551,68 @@ fn element_index<'a>(path: &'a str, array: &str) -> Option<&'a str> {
     index.parse::<usize>().ok().map(|_| index)
 }
 
-/// The plain values a sealed value binds, in §3.3's order, as `(name, canonical JSON text)` pairs
-/// for [`ad::ad`]. `created` is the op that created the item for an edit: during E1 only
-/// `message.edit`, `post.edit` and `attachment.set` bind anything, and §3.3 says an edit's
-/// envelopes bind the item's values — including its `account`, which is the creating op's, even
-/// when another account makes the edit. Pass `None` when the op binds its own payload.
-pub fn bound_values_opt(
+/// The table whose values a sealed path of `kind` binds (§3.3).
+fn bound_table(kind: &str) -> Result<&'static str, String> {
+    match kind {
+        "card.set" => Ok("card"),
+        other => op::spec(other).map(|s| s.table).ok_or_else(|| format!("{other} is not in the catalogue")),
+    }
+}
+
+/// The plain values every sealed path of this op shares, in §3.3's order, and the table they come
+/// from: a message's account, `channel_id`, `authors` and `attachments` are the same for every
+/// field, so a reader computes and serialises them once per op rather than once per field (laneB E1
+/// Astra A1, A2).
+pub fn bound_common(
     kind: &str,
     account_id: Option<&str>,
     payload: &Value,
-    path: &str,
     created: Option<Created<'_>>,
-) -> Result<Vec<(String, String)>, String> {
+) -> Result<(&'static str, Vec<(String, String)>), String> {
     let source = binding_payload(kind, payload, created.as_ref())?;
-    let table = match kind {
-        "card.set" => "card",
-        other => op::spec(other).map(|s| s.table).ok_or_else(|| format!("{other} is not in the catalogue"))?,
-    };
-    let mut bound = Vec::new();
+    let table = bound_table(kind)?;
+    let mut common = Vec::new();
     if matches!(table, "message" | "post" | "attachment") {
         // The item binds its creator's account, including when another account edits it.
         let creator = match (edits_an_item(kind), created) {
             (true, Some(created)) => Some(created.account_id),
             _ => account_id,
         };
-        bound.push(("account".into(), bound_account(creator)?));
+        common.push(("account".into(), bound_account(creator)?));
     }
     match table {
         "message" => {
             for key in ["channel_id", "authors", "attachments"] {
-                bound.push((key.into(), bound_text(source, key)?));
+                common.push((key.into(), bound_text(source, key)?));
             }
+        }
+        "post" => {
+            for key in ["authors", "attachments"] {
+                common.push((key.into(), bound_text(source, key)?));
+            }
+        }
+        "attachment" => {
+            for key in ["blob_hash", "thumb_blob_hash", "size"] {
+                common.push((key.into(), bound_text(source, key)?));
+            }
+        }
+        _ => {}
+    }
+    Ok((table, common))
+}
+
+/// The plain values `path` adds to [`bound_common`]'s, in §3.3's order.
+pub fn bound_extra(
+    kind: &str,
+    payload: &Value,
+    path: &str,
+    created: Option<Created<'_>>,
+) -> Result<Vec<(String, String)>, String> {
+    let source = binding_payload(kind, payload, created.as_ref())?;
+    let table = bound_table(kind)?;
+    let mut bound = Vec::new();
+    match table {
+        "message" => {
             if path == "quote.text" || path == "quote.entities" {
                 bound.push(("quote.message_id".into(), bound_text(&source["quote"], "message_id")?));
             } else if path.starts_with("quote.items.") {
@@ -1569,16 +1635,6 @@ pub fn bound_values_opt(
                 }
             }
         }
-        "post" => {
-            for key in ["authors", "attachments"] {
-                bound.push((key.into(), bound_text(source, key)?));
-            }
-        }
-        "attachment" => {
-            for key in ["blob_hash", "thumb_blob_hash", "size"] {
-                bound.push((key.into(), bound_text(source, key)?));
-            }
-        }
         // §3.3 binds the blob only for the key field that came with it: a name set in an op without
         // the avatar must not bind it, or a later avatar change (or the projected row's unchanged
         // hash) would make the name unopenable
@@ -1595,6 +1651,23 @@ pub fn bound_values_opt(
         "card" => bound.push(("avatar_blob".into(), bound_text(source, "avatar_blob")?)),
         _ => {}
     }
+    Ok(bound)
+}
+
+/// The plain values a sealed value binds, in §3.3's order, as `(name, canonical JSON text)` pairs
+/// for [`ad::ad`]. `created` is the op that created the item for an edit: during E1 only
+/// `message.edit`, `post.edit` and `attachment.set` bind anything, and §3.3 says an edit's
+/// envelopes bind the item's values — including its `account`, which is the creating op's, even
+/// when another account makes the edit. Pass `None` when the op binds its own payload.
+pub fn bound_values_opt(
+    kind: &str,
+    account_id: Option<&str>,
+    payload: &Value,
+    path: &str,
+    created: Option<Created<'_>>,
+) -> Result<Vec<(String, String)>, String> {
+    let (_, mut bound) = bound_common(kind, account_id, payload, created)?;
+    bound.extend(bound_extra(kind, payload, path, created)?);
     Ok(bound)
 }
 

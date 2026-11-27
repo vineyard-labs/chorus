@@ -60,6 +60,30 @@ fn file_key_problem(path: &str, value: &Value) -> bool {
     false
 }
 
+/// The most associated-data bytes one op's plan may build. A message's every sealed field binds
+/// its `attachments` list, so N fields over an M-byte list are N × M bytes of AD; a hostile record
+/// with many fields and a long list would make a reader allocate far more than its own size before
+/// any tag is checked. The plan is refused `bad_input` past this cap, which is checked from lengths
+/// before any AD is built (laneB E1 Astra A2).
+pub const MAX_PLAN_AD_BYTES: usize = 8 * 1024 * 1024;
+
+const AD_FRAME: &[u8] = b"chorus-seal/1\0";
+
+/// The exact byte length of [`ad::ad`] for these coordinates and bound values, or `None` when it
+/// cannot be represented (the same inputs then fail in `ad::ad`).
+fn ad_len(coordinates: &OwnedCoordinates, bound: &[(String, String)]) -> Option<usize> {
+    let mut total = AD_FRAME.len();
+    for text in [coordinates.scope.as_str(), coordinates.table, coordinates.row.as_str(), coordinates.path.as_str()] {
+        total = total.checked_add(2)?.checked_add(text.len())?;
+    }
+    total = total.checked_add(2)?; // u16be(m)
+    for (name, value) in bound {
+        total = total.checked_add(2)?.checked_add(name.len())?;
+        total = total.checked_add(2)?.checked_add(value.len())?;
+    }
+    Some(total)
+}
+
 /// One value to seal: where it lives, what its envelope binds, its associated data and its
 /// plaintext (the value's canonical JSON text, §3.4).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,19 +155,39 @@ pub fn plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Result<Ve
     if let Some(path) = plain_envelopes(&classified, op.payload).first() {
         return Err(format!("{}: {path}: bad_envelope (a plain value shaped like an envelope)", op.kind));
     }
+    // the op as a caller re-plans it after sealing (every sealed path that holds a value holds an
+    // envelope) is a path-stability check in the tests, not a plaintext to judge; a payload with
+    // any plaintext left is judged as one
+    let presented = present(op.kind, &classified, op.payload)?;
+    let already_sealed = !presented.is_empty() && presented.iter().all(|p| envelope::looks_sealed(p.value));
     let mut slots = Vec::with_capacity(classified.sealed.len());
-    for sealed in present(op.kind, &classified, op.payload)? {
+    // the bound values every path shares are serialised once, not once per field (A1, A2)
+    let (_, common) = classes::bound_common(op.kind, op.account_id, op.payload, created)?;
+    let mut ad_bytes = 0usize;
+    for sealed in presented {
         let path = sealed.path;
         let position = 1 + classified.segments(&path).map_or(0, <[_]>::len);
         if position + ENVELOPE_DEPTH > OP_DEPTH {
             return Err(format!("{}: {path}: bad_input (no room for its envelope within {OP_DEPTH})", op.kind));
         }
-        let coordinates = classes::coordinates(op, &path)?;
-        let bound = classes::bound_values_opt(op.kind, op.account_id, op.payload, &path, created)?;
+        let coordinates = classes::coordinates_classified(op, &classified, &path)?;
+        let mut bound = common.clone();
+        bound.extend(classes::bound_extra(op.kind, op.payload, &path, created)?);
+        // A2: the expansion is measured from lengths before the AD exists, so a wide record is
+        // refused before anything proportional to field count × list size is allocated
+        let len = ad_len(&coordinates, &bound).ok_or_else(|| format!("{}: {path}: bad_input", op.kind))?;
+        ad_bytes = ad_bytes.checked_add(len).ok_or_else(|| format!("{}: bad_input", op.kind))?;
+        if ad_bytes > MAX_PLAN_AD_BYTES {
+            return Err(format!(
+                "{}: {path}: bad_input (the op's sealed fields bind more than {MAX_PLAN_AD_BYTES} bytes of associated data)",
+                op.kind
+            ));
+        }
         let ad = ad::ad(&coordinates.borrow(), &bound).map_err(|e| e.code().to_string())?;
         // §3.6: a file key (or a card's avatar key) is `b64(F)` for 32 bytes; a writer that holds
-        // another string cannot seal a key any reader would use, so it is refused before encryption
-        if file_key_problem(&path, sealed.value) {
+        // another string cannot seal a key any reader would use, so it is refused before encryption.
+        // A payload that is already sealed is left to the path comparison below.
+        if !already_sealed && file_key_problem(&path, sealed.value) {
             return Err(format!("{}: {path}: bad_input (a file key is the base64url of 32 bytes)", op.kind));
         }
         // §3.4: a fraction, an integer outside ±(2^53 - 1) or nesting past the limit has no text
@@ -165,9 +209,6 @@ pub fn finish(kind: &str, payload: &Value, sealed: &[(String, Value)]) -> Result
     let want = present(kind, &classified, payload)?;
     let mut seen: Vec<&str> = Vec::with_capacity(sealed.len());
     for (path, envelope) in sealed {
-        if seen.contains(&path.as_str()) {
-            return Err(format!("{kind}: {path} is sealed twice"));
-        }
         seen.push(path);
         let env = envelope::Envelope::from_value(envelope).map_err(|e| format!("{kind}: {path}: {}", e.code()))?;
         if let Some(present) = want.iter().find(|p| p.path == *path) {
@@ -176,7 +217,11 @@ pub fn finish(kind: &str, payload: &Value, sealed: &[(String, Value)]) -> Result
             }
         }
     }
+    // one sorted pass names a duplicate, rather than comparing every name with every other (A1)
     seen.sort_unstable();
+    if let Some(pair) = seen.windows(2).find(|pair| pair[0] == pair[1]) {
+        return Err(format!("{kind}: {} is sealed twice", pair[0]));
+    }
     let mut expected: Vec<&str> = want.iter().map(|p| p.path.as_str()).collect();
     expected.sort_unstable();
     if seen != expected {
@@ -242,6 +287,10 @@ pub fn open_plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Open
     };
     let mut slots = Vec::with_capacity(presented.len());
     let mut failures: Vec<(String, &'static str)> = Vec::new();
+    // A1: one classification for the whole op, and one set of shared bound values; A2: the AD
+    // expansion is measured before it is built and refused past the cap as one bad_input
+    let common = classes::bound_common(op.kind, op.account_id, op.payload, created);
+    let mut ad_bytes = 0usize;
     for sealed in presented {
         let path = sealed.path;
         let value = sealed.value;
@@ -260,20 +309,37 @@ pub fn open_plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Open
             failures.push((path, code));
             continue;
         }
-        let coordinates = match classes::coordinates(op, &path) {
+        let coordinates = match classes::coordinates_classified(op, &classified, &path) {
             Ok(coordinates) => coordinates,
             Err(_) => {
                 failures.push((path, "bad_input"));
                 continue;
             }
         };
-        let bound = match classes::bound_values_opt(op.kind, op.account_id, op.payload, &path, created) {
-            Ok(bound) => bound,
+        let mut bound = match &common {
+            Ok((_, bound)) => bound.clone(),
             Err(_) => {
                 failures.push((path, "bad_input"));
                 continue;
             }
         };
+        match classes::bound_extra(op.kind, op.payload, &path, created) {
+            Ok(extra) => bound.extend(extra),
+            Err(_) => {
+                failures.push((path, "bad_input"));
+                continue;
+            }
+        }
+        let Some(len) = ad_len(&coordinates, &bound) else {
+            return OpenPlan { slots: Vec::new(), failures: vec![(String::new(), "bad_input")] };
+        };
+        let Some(total) = ad_bytes.checked_add(len) else {
+            return OpenPlan { slots: Vec::new(), failures: vec![(String::new(), "bad_input")] };
+        };
+        ad_bytes = total;
+        if ad_bytes > MAX_PLAN_AD_BYTES {
+            return OpenPlan { slots: Vec::new(), failures: vec![(String::new(), "bad_input")] };
+        }
         let ad = match ad::ad(&coordinates.borrow(), &bound) {
             Ok(ad) => ad,
             Err(e) => {
@@ -329,12 +395,12 @@ pub fn open_finish(kind: &str, payload: &Value, opened: &[(String, Value)]) -> R
     }
     let mut seen: Vec<&str> = Vec::with_capacity(opened.len());
     for (path, _) in opened {
-        if seen.contains(&path.as_str()) {
-            return Err(format!("{kind}: {path} is opened twice"));
-        }
         seen.push(path);
     }
     seen.sort_unstable();
+    if let Some(pair) = seen.windows(2).find(|pair| pair[0] == pair[1]) {
+        return Err(format!("{kind}: {} is opened twice", pair[0]));
+    }
     let mut expected: Vec<&str> = want.iter().map(|p| p.path.as_str()).collect();
     expected.sort_unstable();
     if seen != expected {
@@ -553,6 +619,68 @@ mod tests {
 
     fn resolve_all(_rule: KeyRule, _field: Option<&'static str>, _kids: &[[u8; 16]]) -> Vec<[u8; 32]> {
         vec![KEY]
+    }
+
+    /// A message with `n` quote items: 2n + 2 sealed fields, each sharing the same bound values.
+    fn quote_message(n: usize, attachments: Vec<Value>) -> Value {
+        let items: Vec<Value> = (0..n)
+            .map(|i| {
+                json!({"message_id": format!("q{i}"), "authors": ["m1"], "occurred_at": "1",
+                       "text": "x", "entities": []})
+            })
+            .collect();
+        json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],"attachments":attachments,
+               "quote":{"message_id":"q0","items":items}})
+    }
+
+    #[test]
+    fn opening_classifies_the_payload_once_however_many_fields_it_has() {
+        // A1: opening used to reclassify the whole payload for every sealed field, so N quote items
+        // cost N complete classifications before the first tag was checked.
+        let mut counts = Vec::new();
+        for n in [2usize, 4, 8] {
+            let payload = quote_message(n, Vec::new());
+            classes::tests_counter::reset();
+            let planned = open_plan(parts("message.send", "space:s1", Some("m1"), &payload), None);
+            assert_eq!(planned.failures.len(), 2 * n + 2, "{:?}", planned.failures);
+            counts.push(classes::tests_counter::get());
+        }
+        assert_eq!(counts, vec![1, 1, 1], "one classification per op, not one per field");
+        // planning one record classifies it once too
+        let payload = quote_message(8, Vec::new());
+        classes::tests_counter::reset();
+        assert!(plan(parts("message.send", "space:s1", Some("m1"), &payload), None).is_ok());
+        assert_eq!(classes::tests_counter::get(), 1);
+    }
+
+    #[test]
+    fn a_record_whose_associated_data_expands_past_the_cap_is_refused_before_it_is_built() {
+        // A2: every field of a message binds the whole attachment list. 200 fields over a list of
+        // 5 000 ids would build tens of megabytes of AD, so the plan is refused as one bad_input
+        // from lengths alone; the same record with a short list plans normally.
+        let long: Vec<Value> = (0..5_000).map(|i| json!(format!("att_{i:05}"))).collect();
+        let hostile = quote_message(200, long);
+        // a sealed record: every sealed path holds an envelope, as a hostile sender's would
+        let classified = classes::classify("message.send", &hostile).unwrap();
+        let envelope = json!({"$s":1,"c":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                              "k":super::super::enc::b64(&[0x33;16]),"n":"AAAAAAAAAAAAAAAA"});
+        let mut sealed = hostile.clone();
+        for (path, _) in &classified.sealed {
+            let segments = classified.segments(path).unwrap();
+            assert!(set(&mut sealed, segments, envelope.clone()));
+        }
+        classes::tests_counter::reset();
+        let planned = open_plan(parts("message.send", "space:s1", Some("m1"), &sealed), None);
+        assert!(planned.slots.is_empty(), "no slot is built past the cap");
+        assert_eq!(planned.failures, vec![(String::new(), "bad_input")]);
+        assert_eq!(classes::tests_counter::get(), 1);
+        let err = plan(parts("message.send", "space:s1", Some("m1"), &hostile), None).unwrap_err();
+        assert!(err.contains("associated data"), "{err}");
+
+        let small = quote_message(2, (0..3).map(|i| json!(format!("att_{i}"))).collect());
+        assert!(plan(parts("message.send", "space:s1", Some("m1"), &small), None).is_ok());
+        let planned = open_plan(parts("message.send", "space:s1", Some("m1"), &small), None);
+        assert!(planned.failures.iter().all(|(_, code)| *code == "must_seal"), "{:?}", planned.failures);
     }
 
     #[test]
