@@ -567,6 +567,16 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
         Ok((!can(conn, author, channel, perm)?)
             .then(|| format!("you don't have the {perm} permission in this channel")))
     };
+    // ACCESS.md §2.3: a hold-eligible op on a message the server has not seen yet is held for a
+    // present member of the op's space (it may still arrive) and refused as never seen for anyone
+    // else (review r2 finding 7). The owner returned above.
+    let unarrived = || {
+        if role.is_some() {
+            WriteDenial::later("unknown_parent", "that message isn't here yet", 30_000)
+        } else {
+            WriteDenial::forbidden("no such message")
+        }
+    };
     let p = &o.payload;
     let k = o.kind.as_str();
     let msg = match k {
@@ -606,6 +616,9 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
         }
         "message.pin" | "message.unpin" => {
             let channel = message_target(o).map(|m| message_channel(conn, m)).transpose()?.flatten().map(|(c, _)| c);
+            if channel.is_none() {
+                return Ok(Some(unarrived()));
+            }
             need(channel.as_deref(), "pin")?
         }
         _ if k.starts_with("message.") => {
@@ -613,7 +626,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
             match message_channel(conn, id)? {
                 Some((channel, owner)) if owner.as_deref() == Some(author) => need(Some(&channel), "view")?,
                 Some((channel, _)) => need(Some(&channel), "manage")?,
-                None => Some("no such message".into()),
+                None => return Ok(Some(unarrived())),
             }
         }
         _ if k.starts_with("reaction.") => {

@@ -470,7 +470,10 @@ fn nobody_speaks_as_another_accounts_member() {
 /// what it names: `ClientEngine::pump` does not send an op naming the entity of an in-flight or
 /// held op of the same device (`chorus-core/src/sync.rs`, D-167 finding 6), which is what stops a
 /// reaction to a message held through a suspension from being refused. A dependent op sent early
-/// is still refused, and accepted by the same id once the parent is here.
+/// is still refused, and accepted by the same id once the parent is here. ACCESS.md §2.3 later
+/// made the hold-eligible kinds from a present member a bounded hold instead (`unknown_parent`, the
+/// device's retry cap ends it): an own edit (D3 r7 Group C) and a moderation op (delete, restore,
+/// pin; review r2 finding 7).
 #[test]
 fn a_dependent_op_sent_before_its_parent_is_refused_until_the_parent_arrives() {
     let (c, a, b) = setup();
@@ -505,7 +508,14 @@ fn a_dependent_op_sent_before_its_parent_is_refused_until_the_parent_arrives() {
         Some(unknown_message.clone()),
         json!({"target_type": "message", "target_id": unknown_message, "emoji": "👍", "member_id": a}),
     );
-    refused(92, "message.pin", Some(unknown_message.clone()), json!({}));
+    {
+        let mut o = op(92, "message.pin", &sy, json!({}), NOW);
+        o.entity_id = Some(unknown_message.clone());
+        let (r, new) = ingest::accept(&c, &s, o, NOW, false).unwrap();
+        let e = r.error.expect("an early pin is held");
+        assert!(e.retry && e.code == "unknown_parent", "a member's early pin waits for its message: {e:?}");
+        assert!(new.is_none());
+    }
     // an own edit that arrives before its send is held until the send lands (D3 r7 Group C): the
     // client keeps it behind its send, and the same id is accepted once the parent is here
     {

@@ -12,7 +12,7 @@ use access_common::{
     make_session, seed_account, with_savepoint,
 };
 use chorus_core::access::reference::{
-    AccountRecord, Action, BlobFact, ErasedKind, Mode, Object, PurgeFact, Subject, World, can, judge_write,
+    AccountRecord, Action, BlobFact, Decision, ErasedKind, Mode, Object, PurgeFact, Subject, World, can, judge_write,
     notify_payload,
 };
 use chorus_core::op::Op;
@@ -1415,6 +1415,43 @@ fn restore_replay_keeps_reply_to_deleted_purged_or_unviewable_target() {
             conn.query_row("SELECT EXISTS(SELECT 1 FROM op WHERE id = ?1)", [&reply.id], |r| r.get(0)).unwrap()
         });
         assert!(kept, "{case}: the replayed reply must be in the op log");
+    }
+}
+
+/// Review r2 finding 7 (`ACCESS.md` §2.3): a hold-eligible moderation op (`message.delete`,
+/// `restore`, `pin`, `unpin`) naming a message the server has not seen yet is held for a present
+/// member of the op's space, and refused as "no such message" for anyone else, exactly as the
+/// reference answers (code, text and retry).
+#[test]
+fn reg_r2f7_member_early_moderation_is_held() {
+    let mut w = FixtureWorld::new("r2f7");
+    let sc = w.sc_shared.clone();
+    let world = w.world();
+    for (who, dev, held) in
+        [(w.bravo.clone(), w.dev_bravo.clone(), true), (w.charlie.clone(), w.dev_charlie.clone(), false)]
+    {
+        for kind in ["message.delete", "message.restore", "message.pin", "message.unpin"] {
+            let unknown = w.next_id(790);
+            let op = make_op(w.next_id(791), kind, &sc, Some(&unknown), w.now + 5, 3, 1, json!({}));
+            let reference = judge_write(&world, &Subject::owner(&who, false), &op, Mode::Live, w.now + 5);
+            let ack = db_op(&w.env, |conn| {
+                let s = make_session(&who, &dev, w.now + 5, 0);
+                with_savepoint(conn, "r2f7", || ingest::accept(conn, &s, op.clone(), w.now + 5, false).unwrap().0)
+            });
+            let err = ack.error.unwrap_or_else(|| panic!("{kind} by {who} on an unknown id was accepted"));
+            let expected = if held {
+                ("unknown_parent", "that message isn't here yet", true)
+            } else {
+                ("forbidden", "no such message", false)
+            };
+            assert_eq!((err.code.as_str(), err.message.as_str(), err.retry), expected, "{kind} (member: {held})");
+            let (code, text, retry) = match &reference.decision {
+                Decision::Pending { code, text, .. } => (code.as_str(), text.as_str(), true),
+                Decision::Deny { code, text, .. } => (code.as_str(), text.as_str(), false),
+                Decision::Allow => ("ok", "", false),
+            };
+            assert_eq!((code, text, retry), expected, "reference for {kind} (member: {held})");
+        }
     }
 }
 

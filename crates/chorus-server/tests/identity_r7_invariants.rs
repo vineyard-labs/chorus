@@ -2121,13 +2121,15 @@ fn non_owner_cannot_delete_or_restore_unseen_or_purged_message() {
     let _ = std::fs::remove_dir_all(&dir);
 
     let unseen = w.id();
-    for target in [&doomed, &unseen] {
+    // Never accepted. Another account's erased message is never seen (refused); an id the server
+    // has not seen yet is held for a present member, as ACCESS.md §2.3 says (review r2 finding 7).
+    for (target, code) in [(&doomed, "forbidden"), (&unseen, "unknown_parent")] {
         for kind in ["message.delete", "message.restore"] {
             let t = w.at();
             let op = make_op(w.id(), kind, &scope, Some(target), t, 45, json!({}));
             let (ack, accepted) = ingest::accept(&w.c, &session(&bob, t), op, t, false).unwrap();
             assert!(accepted.is_none(), "non-owner {kind} on {target} must be rejected: {ack:?}");
-            assert_eq!(ack.error.as_ref().map(|e| e.code.as_str()), Some("forbidden"));
+            assert_eq!(ack.error.as_ref().map(|e| e.code.as_str()), Some(code), "{kind} on {target}: {ack:?}");
         }
     }
 }
