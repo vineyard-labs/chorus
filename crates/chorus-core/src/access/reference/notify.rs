@@ -240,7 +240,8 @@ pub fn export_set(w: &World, account: &str) -> ExportSet {
         return set;
     }
     for o in &w.ops {
-        if super::is_purged_op(o) {
+        // Purged tombstones and server-derived poll totals (D-086) never enter account exports.
+        if super::is_purged_op(o) || matches!(o.kind.as_str(), "message.poll_tally" | "post.poll_tally") {
             continue;
         }
         if o.account_id.as_deref() == Some(account) {

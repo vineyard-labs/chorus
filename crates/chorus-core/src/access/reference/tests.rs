@@ -1137,3 +1137,35 @@ fn guest_receives_space_name_not_owner_leave_while_own_leave_returns() {
     let w2 = b2.world();
     assert!(receives(&w2, &guest, &own_leave, 12), "own space.leave returns to the leaving author");
 }
+
+#[test]
+fn export_set_excludes_server_poll_tally_ops_d086() {
+    let mut b = WorldBuilder::new();
+    let owner = b.add_account(1, "system", false);
+    let sp = id(2, 1);
+    let ch = id(3, 1);
+    let sc = format!("space:{sp}");
+    let poll_msg = id(4, 1);
+    b.push(3, &owner, &sc, "space.create", Some(&sp), json!({"kind": "shared", "name": "Club"}));
+    b.push(4, &owner, &sc, "space.join", Some(&sp), json!({"account_id": owner}));
+    b.push(5, &owner, &sc, "channel.create", Some(&ch), json!({"space_id": sp, "kind": "text", "name": "open"}));
+    b.push(
+        6,
+        &owner,
+        &sc,
+        "message.send",
+        Some(&poll_msg),
+        json!({"channel_id": ch, "text": "p", "entities": [], "poll": {"question": "q", "options": [{"id": "a", "text": "A"}, {"id": "b", "text": "B"}], "multiple": false}}),
+    );
+    let tally = b.push(
+        7,
+        &owner,
+        &sc,
+        "message.poll_tally",
+        Some(&poll_msg),
+        json!({"channel_id": ch, "counts": {"a": 1}, "voters": 1}),
+    );
+    let exp = export_set(&b.world(), &owner);
+    assert!(!exp.ops.contains(&tally.id), "D-086: server poll_tally ops must not enter export_set");
+    assert!(exp.messages.contains(&poll_msg), "poll parent message remains exported");
+}
