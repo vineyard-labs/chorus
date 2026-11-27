@@ -4689,13 +4689,15 @@ async fn a_permission_change_between_segments_never_sends_what_it_hides() {
     let guest = enrol(&s, auth::InviteKind::Person, None, 185, "noor").await;
     let guest_account = guest["account_id"].as_str().unwrap().to_string();
     let join_op = phone.create("space.join", &scope, &space_id, json!({"account_id": guest_account})).await;
-    // Settle the join with its own ack: a quiet gap can miss it under load, and its unread ack
-    // would otherwise satisfy the permission change's wait (Neon r3 #3).
-    let joined = acks(next_ack(&mut phone).await);
-    assert!(
-        joined.iter().any(|r| r.id == join_op && r.seq.is_some() && r.error.is_none()),
-        "the join is accepted: {joined:?}"
-    );
+    // Settle the join with the ack that names it (a quiet gap can miss it under load, and its
+    // unread ack would otherwise satisfy the permission change's wait) — Neon r3 #3.
+    let joined = loop {
+        let ack = acks(next_ack(&mut phone).await);
+        if ack.iter().any(|r| r.id == join_op) {
+            break ack;
+        }
+    };
+    assert!(joined.iter().all(|r| r.seq.is_some() && r.error.is_none()), "the join is accepted: {joined:?}");
     let newcomer_e = enrol(&s, auth::InviteKind::Device, Some(&guest_account), 184, "").await;
     let mut newcomer = Device::new(&newcomer_e, 184);
     newcomer.connect(&s).await;
