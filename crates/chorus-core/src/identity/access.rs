@@ -280,14 +280,22 @@ pub fn exclusions(cfg: &Config, c: &Counted, chats: &Chats, channel: &str) -> Ve
     let mut seen = BTreeSet::new();
     seen.insert(channel.to_string());
     let mut next = channel;
+    // D-442: never past the cap. A depth-32 chain needs 32 parent hops to reach its root channel
+    // (whose `chat_exclude:` row it reads, §5.7); a row one hop further up is never read, and the
+    // caller answers `too_deep` for such a chain anyway, so exclusions past the cap widen nothing.
+    let mut hops = 0usize;
     while let Some(chat) = chats.get(next) {
         let Some(parent) = chat.thread_parent_channel.as_ref().filter(|_| chat.kind == ChannelKind::Thread) else {
             break;
         };
+        if hops >= MAX_THREAD_DEPTH {
+            break;
+        }
         if !seen.insert(parent.clone()) {
             break;
         }
         chain.push(parent.clone());
+        hops += 1;
         next = parent;
     }
     let mut out: Vec<String> = Vec::new();
