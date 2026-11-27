@@ -3444,6 +3444,15 @@ Two things this bench is **not** measuring, so the next reader does not misread 
 `identity_cost` (release, same runs): load 1.93 ms (56% of cold), cold resolve 3.44 ms, warm
 presence-only resolve 1.42 ms, 400 channel answers 7.37 ms (18 µs each), `may_speak` 18.8 µs.
 
+**r2 re-check (2026-11-27).** After the nine review fixes, the same benches on a quiet machine, three
+runs of `fanout_identity_cache_gap`: `Dm` 0.108–0.116, `DmKept` 0.302–0.334, `SharedExcludingHere`
+0.414–0.425, quiet 0.267–0.273, off-chain 0.396–0.412 (§13 recipient, d32 fan-out), and 8 hits/op
+with 0 cold loads on the cache shapes — inside the table above, so nothing shifted materially. (The
+very first sample of a fresh binary read 0.504 for `SharedExcludingHere` and dropped to 0.414–0.425
+once the pages were warm; the budget is gated on the steady state.) `deep_thread_chain_32_budgets`
+0.411 / 0.277 ms/op at depth 32 / 0; `identity_cost`: load 1.73, cold 3.19, warm 1.55 ms, 400 answers
+7.74 ms (19 µs each), `may_speak` 18.9 µs.
+
 
 
 ## What D3 leaves for ACCESS.md (2026-11-23, D3 r10)
