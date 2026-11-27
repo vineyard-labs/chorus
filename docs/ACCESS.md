@@ -735,7 +735,10 @@ G7 goes through one function, `identity::policy(conn, account, channel, now)` (s
      compositions, remaps, `front.lock`, `system.set` time rules) bump `(config_seq, config_op_id)`
      (cold resolve, **measured** 3.7–3.8 ms on §13 world; the op/pref classifier incl. `chat_exclude:` lives
      in `identity_load.rs` and is called by `project.rs` so `chat_policy_choke_point.rs` stays green). Ordinary messages touch nothing unless
-     late-parent fill bumps `space.(chats_seq, chats_op_id)`. Every `op::CATALOGUE` kind is classified
+     late-parent fill bumps `space.(chats_seq, chats_op_id)`. `space.create`/`space.set` bump the same
+     chats revision as `channel.*`: both are LWW upserts of the space's own row, so a later one can
+     change `space.kind` — and with it every chat's `SpaceKind` and the D-098/D-264 branch — without
+     touching a channel row (Neon r2 finding 3). Every `op::CATALOGUE` kind is classified
      with an exhaustiveness test (§5.1); `identity_cache_equals_cold_resolve_after_every_op` proves
      invalidation after every op kind, `purge::run`, `rebuild`, rolled-back `SAVEPOINT`,
      `at1 < front_time < at2` in both orders (configured & legacy), and hits **inside `ingest::accept`**

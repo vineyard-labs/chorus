@@ -411,6 +411,43 @@ fn identity_cache_equals_cold_resolve_after_every_op() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// ACCESS-0 (Neon r2 finding 3): `space.create` is an LWW upsert (`Action::Create`), so a second one
+/// for an existing space with a higher clock changes `space.kind` while `project::write`'s
+/// `ON CONFLICT(id) DO UPDATE` preserves the row's `(chats_seq, chats_op_id)`. `Chats` stores the
+/// space kind into every chat and stage 4 answers from it, so the op must bump the space's chats
+/// revision exactly as a `channel.*` op does — otherwise a DM's D-098 limit (`Kept::Members`,
+/// `Speakers::Members`) is answered from the stale `internal` reading (`Kept::Open`).
+#[test]
+fn space_create_updating_kind_invalidates_chats_and_answers() {
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let am1 = w.member(&alice, "A1");
+    let _am2 = w.member(&alice, "A2");
+    let home = internal(&mut w, &alice);
+    let ch = w.private_channel(&alice, &home, "kept", &[am1.as_str()]);
+
+    let (as_internal, _) = answer_at(&w, &alice, &ch, LIVE, "as internal");
+    assert_eq!(
+        as_internal,
+        access::ChatPolicy { kept: access::Kept::Open, speakers: access::Speakers::Open },
+        "an internal space has no D-098 speaker limit"
+    );
+
+    // a second, higher-clock space.create for the same id: only its kind changes
+    w.op(&alice, "space.create", &format!("space:{home}"), &home, json!({"kind": "dm", "name": "Home"}));
+
+    let (as_dm, paid) = answer_at(&w, &alice, &ch, LIVE, "after the kind change");
+    assert_ne!(as_dm, as_internal, "the space's kind change must change the answer ({paid:?})");
+    match &as_dm.kept {
+        access::Kept::Members(ids) => assert_eq!(ids.as_slice(), [am1.clone()], "{as_dm:?}"),
+        other => panic!("a DM's D-098 list must limit the kept set, got {other:?} ({paid:?})"),
+    }
+    match &as_dm.speakers {
+        access::Speakers::Members(ids) => assert_eq!(ids.as_slice(), [am1.clone()], "{as_dm:?}"),
+        other => panic!("a DM's D-098 list must limit the speakers, got {other:?} ({paid:?})"),
+    }
+}
+
 /// D-448: two databases never share a generation token, so two in-memory worlds (and a rolled-back
 /// test) can never answer from each other's entries. The token is random, not a counter.
 #[test]

@@ -765,6 +765,9 @@ pub enum Touch {
     Config,
     /// A `channel.*` op: stage 4's own lists in that channel's space (`space.chats_seq`).
     Chats,
+    /// A `space.create`/`space.set`: the space's own row, which stage 4 reads (its kind decides the
+    /// D-098/D-264 branch and rides into every `Chat`) — the same revision as [`Touch::Chats`].
+    SpaceChats,
     /// A message that may complete a waiting thread: [`Touch::Chats`] only when it is the parent of
     /// a thread channel (the projector resolves it against `channel(parent_message_id)`).
     ChatsIfParent,
@@ -778,7 +781,7 @@ pub enum Touch {
 /// `identity.fronting_layers`, `identity.limit`, `member_subsystem:*`); `chat_hidden:`,
 /// `notify_member:` and the rest reach nothing stages 1–3 read.
 fn classified(kind: &str) -> Option<Touch> {
-    use Touch::{Chats, ChatsIfParent, Config, Nothing, Presence};
+    use Touch::{Chats, ChatsIfParent, Config, Nothing, Presence, SpaceChats};
     Some(match kind {
         // a front op refolds presence only; `Config` carries none of it today
         "front.switch"
@@ -825,6 +828,8 @@ fn classified(kind: &str) -> Option<Touch> {
         | "channel.delete"
         | "channel.restore"
         | "channel.set_permission" => Chats,
+        // a space's own row: its kind decides the D-098/D-264 branch of every chat in it
+        "space.create" | "space.set" => SpaceChats,
         // a late parent message fills a waiting thread's parent channel
         "message.send" | "message.forward" => ChatsIfParent,
 
@@ -834,8 +839,6 @@ fn classified(kind: &str) -> Option<Touch> {
         | "field.set_def"
         | "field.delete_def"
         | "field.set_value"
-        | "space.create"
-        | "space.set"
         | "space.delete"
         | "space.restore"
         | "space.join"
@@ -947,6 +950,13 @@ pub fn after_project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
         Touch::Chats => match o.entity() {
             Some(channel) => {
                 conn.prepare_cached(BUMP_CHATS_BY_CHANNEL)?.execute(params![seq, o.id, channel])?;
+                Ok(())
+            }
+            None => Ok(()),
+        },
+        Touch::SpaceChats => match o.entity() {
+            Some(space) => {
+                conn.prepare_cached(BUMP_CHATS_BY_SPACE)?.execute(params![seq, o.id, space])?;
                 Ok(())
             }
             None => Ok(()),
@@ -1355,6 +1365,11 @@ const BUMP_PRESENCE: &str = "INSERT INTO identity_cache(account_id, presence_seq
 const BUMP_CHATS_BY_CHANNEL: &str =
     "UPDATE space SET chats_seq = ?1, chats_op_id = ?2 WHERE id IN (SELECT space_id FROM channel WHERE id = ?3)";
 
+/// A `space.create`/`space.set` op's own row (the entity): the same revision, because the space's
+/// kind is part of what stage 4 reads, and a later create is an LWW upsert that leaves this pair
+/// alone (Neon, ACCESS-0 r2 finding 3).
+const BUMP_CHATS_BY_SPACE: &str = "UPDATE space SET chats_seq = ?1, chats_op_id = ?2 WHERE id = ?3";
+
 /// A message that is a waiting thread's parent: the same bump, found through `channel`'s
 /// `parent_message_id` index (0033), so an ordinary message changes no row.
 const BUMP_CHATS_BY_PARENT: &str = "UPDATE space SET chats_seq = ?1, chats_op_id = ?2
@@ -1382,6 +1397,7 @@ pub fn statements() -> Vec<(&'static str, String)> {
         ("bump config", BUMP_CONFIG.to_string()),
         ("bump presence", BUMP_PRESENCE.to_string()),
         ("bump chats by channel", BUMP_CHATS_BY_CHANNEL.to_string()),
+        ("bump chats by space", BUMP_CHATS_BY_SPACE.to_string()),
         ("bump chats by parent", BUMP_CHATS_BY_PARENT.to_string()),
     ]
 }
@@ -1511,6 +1527,12 @@ mod tests {
         // a config op outside an account scope (it never validates) still writes nothing
         after_project(&c, &op("member.set", "space:s", "m1", json!({}), 9)).unwrap();
         assert_eq!(cache(&c), (5, "op-5".into(), 2, "op-2".into()));
+        // a space's own row is stage 4's too: a second create is an LWW upsert that can change the
+        // space's kind (and with it every chat's D-098/D-264 branch) without touching a channel
+        after_project(&c, &op("space.create", "space:s", "s", json!({"kind": "dm"}), 10)).unwrap();
+        assert_eq!(chats(&c), (10, "op-10".into()));
+        after_project(&c, &op("space.set", "space:s", "s", json!({"name": "Renamed"}), 11)).unwrap();
+        assert_eq!(chats(&c), (11, "op-11".into()));
 
         let config: Option<String> =
             c.query_row("SELECT config FROM identity_cache WHERE account_id = 'a'", [], |r| r.get(0)).unwrap();
