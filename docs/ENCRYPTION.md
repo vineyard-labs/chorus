@@ -851,7 +851,7 @@ checks use plain fields only; MACs and signatures are checked by devices (§4.11
 
 | Kind (scope) | Payload | Row key | Server checks |
 | --- | --- | --- | --- |
-| `key.root` (account) | `{epoch, kid, p, exchange_public, exchange_private, sign_public, sign_private, reason, at, prev, chain, self, mac, wraps, roster, revoked, recovery}`; `wraps` = a wrap list (§4.9) of `[to, c]`, the new root wrapped to each name of its roster (§4.2: the previous root's roster and the additions under it the writing device verified, less what is revoked; at setup the writing device and the code key; at a reset N and its new code key); later recipients get a `key.wrap`; `roster` = a JSON array of pairs `[to, kid]`, one per `wraps` entry, with the same `to` in the same order, `kid` the 22-character id of the key that entry's wrap is addressed to: kid(seal key) for `device:<id>`, kid(public) for `recovery:<rid>`, kid(`TK`) for `token:<id>`; `revoked` = the names this change retires (`device:<id>`, `token:<id>`, `recovery:<rid>`), sorted by ASCII text with none twice, empty at setup; `recovery` = the `key.recovery` payloads made with this root (§4.2), each whole with its own `mac` and with `epoch` equal to this record's, sorted by `rid`'s ASCII text, empty when none; `p` = kid(`Pₑ`), so the server can tell the account's current private key (§8.2); the public halves are SPKI; the private halves PKCS#8 wrapped under `Ringₑ`; `reason` ∈ `setup`, `signout`, `token`, `recovery`, `reset`; `at` = the writing device's HLC for the record (26 characters, equal to the op's own HLC when written); `prev` = `RKₑ₋₁` wrapped under `RKₑ`; `self` = signature by `Gₑ` (§4.9, `root-self`); `chain` = signature by `Gₑ₋₁` (`root`); `mac` under `Kmacₑ` (`root`: the root fields, then `roster`, then `revoked`); `prev` and `chain` null only at epoch 1 or `reset` | epoch | `epoch` = latest + 1, else `conflict` (first wins); `p` 22 characters, projected as (account, epoch) → private kid; both SPKIs parse as P-256; `at` a valid HLC; `self` present with `self.e` = `epoch`; `prev` and `chain` both null if and only if `epoch` = 1 or `reason` = `reset`, otherwise both set with `chain.e` = `epoch` − 1; `mac` 43 characters; `wraps` has its own checks, not `key.wrap`'s: sorted by `to` with no `to` twice; each `c` 167 characters for `device:` and `recovery:`, 80 for `token:`; each `device:<id>` an active device of the account with a registered seal key; each `token:<id>` a live content token of the account; each `recovery:<rid>` the rid of an existing `key.recovery` of the account or of an entry of this record's `recovery`; no `to` that `revoked` names; nothing requires the root's own kid to be applied already; `roster` has exactly the `to` of `wraps`, in the same order, each `kid` 22 characters, a device's equal to kid of its registered seal key and a recovery key's to kid of its record's `public`; `revoked` sorted with none twice, each name a device, content token or recovery rid of the account; each `recovery` entry passes `key.recovery`'s checks except that its `epoch` must equal this record's (not an applied root), has a rid no record has used, is named in `wraps`, and is projected as that account's `key.recovery`; sizes; drops the account's unused link invites. |
+| `key.root` (account) | `{epoch, kid, p, exchange_public, exchange_private, sign_public, sign_private, reason, at, prev, chain, self, mac, wraps, roster, revoked, recovery}`; `wraps` = a wrap list (§4.9) of `[to, c]`, the new root wrapped to each name of its roster (§4.2: the previous root's roster and the additions under it the writing device verified, less what is revoked; at setup the writing device and the code key; at a reset N and its new code key); later recipients get a `key.wrap`; `roster` = a JSON array of pairs `[to, kid]`, one per `wraps` entry, with the same `to` in the same order, `kid` the 22-character id of the key that entry's wrap is addressed to: kid(seal key) for `device:<id>`, kid(public) for `recovery:<rid>`, kid(`TK`) for `token:<id>`; `revoked` = the names this change retires (`device:<id>`, `token:<id>`, `recovery:<rid>`), sorted by ASCII text with none twice, empty at setup; `recovery` = the `key.recovery` payloads made with this root (§4.2), each whole with its own `mac` and with `epoch` equal to this record's, sorted by `rid`'s ASCII text, empty when none; `p` = kid(`Pₑ`), so the server can tell the account's current private key (§8.2); the public halves are SPKI; the private halves PKCS#8 wrapped under `Ringₑ`; `reason` ∈ `setup`, `signout`, `token`, `recovery`, `reset`; `at` = the writing device's HLC for the record (26 characters, equal to the op's own HLC when written); `prev` = `RKₑ₋₁` wrapped under `RKₑ`; `self` = signature by `Gₑ` (§4.9, `root-self`); `chain` = signature by `Gₑ₋₁` (`root`); `mac` under `Kmacₑ` (`root`: the root fields, then `roster`, then `revoked`, then the `mac` of the root below, empty at epoch 1 or a reset); `prev` and `chain` null only at epoch 1 or `reset` | epoch | `epoch` = latest + 1, else `conflict` (first wins); `p` 22 characters, projected as (account, epoch) → private kid; both SPKIs parse as P-256; `at` a valid HLC; `self` present with `self.e` = `epoch`; `prev` and `chain` both null if and only if `epoch` = 1 or `reason` = `reset`, otherwise both set with `chain.e` = `epoch` − 1; `mac` 43 characters; `wraps` has its own checks, not `key.wrap`'s: sorted by `to` with no `to` twice; each `c` 167 characters for `device:` and `recovery:`, 80 for `token:`; each `device:<id>` an active device of the account with a registered seal key; each `token:<id>` a live content token of the account; each `recovery:<rid>` the rid of an existing `key.recovery` of the account or of an entry of this record's `recovery`; no `to` that `revoked` names; nothing requires the root's own kid to be applied already; `roster` has exactly the `to` of `wraps`, in the same order, each `kid` 22 characters, a device's equal to kid of its registered seal key and a recovery key's to kid of its record's `public`; `revoked` sorted with none twice, each name a device, content token or recovery rid of the account; each `recovery` entry passes `key.recovery`'s checks except that its `epoch` must equal this record's (not an applied root), has a rid no record has used, is named in `wraps`, and is projected as that account's `key.recovery`; sizes; drops the account's unused link invites. |
 | `key.wrap` (account) | `{kid, to, c, proof?}`; `to` = `device:<id>`, `recovery:<rid>` or `token:<id>`; `proof` (§4.9) only on a wrap to a device approved by its code (§5.1 step 7) | `kid\|to` | `kid` is one of the account's applied roots; the device is the account's, active and has a `key.device` record (the server can't check its MAC; devices do); the recovery or token exists; `c` is 167 (ECIES) or 80 (symmetric) characters; `proof`, if present, 43 characters and `to` a device. |
 | `key.device` (account) | `{device_id, epoch, seal_public, link?, mac}`; `mac` under `Kmac` of `epoch` (§4.9, `device`); `link` (§4.9, `chorus-linked/1`) only on the record a device that redeemed a Link writes for itself, not covered by `mac` | device | Active device of the account; `seal_public` equals its registered `seal_key`; `epoch` is an applied root; `mac` 43 characters; `link`, if present, 43 characters and the author is the device itself. |
 | `key.recovery` (account) | `{rid, kind: code \| shares, public, private, threshold?, holders?, epoch, mac}`; `private` = the PKCS#8 private half wrapped under `Krec` or `Kf`; `mac` under `Kmac` of `epoch` (`recovery`); its own record only when made apart from a root, else carried in that `key.root`'s `recovery` (§4.2) | kind | P-256 public; `private` well formed; shares: 2 ≤ threshold ≤ holders ≤ 10, each holder an account (§5.8); `epoch` an applied root; `mac` 43 characters. |
@@ -1028,7 +1028,7 @@ mac = b64(HMAC-SHA256(Kmacₑ, "chorus-mac/1" 0x00 lp(purpose) lp(account id) �
 
 | Purpose | Carried in | Fields |
 | --- | --- | --- |
-| `root` | `key.root.mac` | the root fields (below), then roster (below), then ls(revoked, sorted) |
+| `root` | `key.root.mac` | the root fields (below), then roster (below), then ls(revoked) in the record's order, then lp(below), the `mac` of the root below as its 43-character text, empty at epoch 1 or a reset |
 | `device` | `key.device.mac` | lp(device_id) lp(SPKI(seal key)) |
 | `recovery` | `key.recovery.mac` | lp(rid) lp(kind) lp(SPKI(public)) lp(private) u8(threshold, 0 if none) ls(holders, sorted) |
 | `token` | `key.token.mac` | lp(token_id) lp(root) lp(ring) u8(revoked: 1 or 0) |
@@ -1141,13 +1141,36 @@ fp = SHA-512("chorus-fingerprint/1" 0x00 lp(account id) lp(SPKI(G)))[0..60]
 for the pinned signing key `G`; shown as 12 groups of 5 digits, group i = u40be(fp[5i..5i+5]) mod
 100 000, zero-padded.
 
-**The recovery code.** 16 random bytes `s`, check = SHA-256(`"chorus-recovery/1"` ‖ s)[0..4]
-(the label followed directly by `s`, with no `0x00`: intended, since `s` is always 16 bytes and the
-check only catches typos; E1's code and vectors use exactly this),
-Crockford base32 of the 20 bytes: 32 characters shown as `XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`
-(and a QR on the printable page). Decoding ignores case, spaces and hyphens and reads I/L as 1
-and O as 0; a wrong check says "That code has a typo" before anything is tried. (Crockford's
-alphabet is `0123456789ABCDEFGHJKMNPQRSTVWXYZ`; bits are taken most significant first.)
+**The recovery code (D-342).** Draw the same 16 random bytes `s` (128 bits of entropy). Encode using
+the BIP-39 English 2048-word list, pinned to the list in
+https://github.com/bitcoin/bips/blob/master/bip-0039/english.txt and [BIP-39’s mnemonic encoding
+specification](https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki). Pin the list’s UTF-8
+LF bytes (including the final LF) to SHA-256
+`2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda`. Use only its mnemonic encoding,
+never BIP-39’s mnemonic-to-seed PBKDF2: `Krec` still derives from `s` as above. Append the first
+four bits of SHA-256(s), read the 132 bits most significant first as twelve 11-bit indices, and
+display twelve words.
+
+- *The canonical string* is the twelve words, lowercase as in the list, joined by single spaces
+  (U+0020), with nothing before the first or after the last (no trailing newline); it is ASCII,
+  so its UTF-8 bytes are its characters. The screen and the printable page show it (the page may
+  number the words or break the line between them, as layout; what is copied is the string), and
+  the QR's payload is exactly those bytes (byte mode).
+- *Decoding* an input: (1) remove ASCII whitespace (U+0009, U+000A, U+000C, U+000D, U+0020) at
+  both ends; (2) split on runs of ASCII whitespace; (3) map A–Z to a–z and change nothing else:
+  no Unicode case folding, no NFKD or other normalization; (4) require exactly twelve tokens,
+  each a word of the list, compared as bytes; (5) rebuild the 132 bits and check the four
+  checksum bits; only then is `s` used. Any other code point, a no-break space (U+00A0), U+0085,
+  U+FEFF, an ideographic space or a full-width letter included, is part of a token, so that
+  token is not a word of the list. A wrong token or checksum is a typo ("Check the words") and
+  nothing is derived. The four-bit check detects 15/16 random errors, rather than the former
+  32-bit check.
+
+This replaces the former four-byte labelled checksum and Crockford text encoding, not `s`,
+`Krec`, recovery-secret bytes, MAC/signature statements, or wrap bytes. The list loads only with
+the lazy setup/recovery screen. §5.1 and §5.7 use this encoding. Fixtures replace text/checksum
+vectors, including all-zero `s` → eleven “abandon” words and “about”, round trips, unknown words
+and checksum failure; underlying secret/derivation vectors stay unchanged.
 
 **Shamir.** GF(2⁸) with the polynomial 0x11b, byte by byte over the 32 bytes of `Kf`, x = 1…n.
 The passed-in randomness is 32·(t − 1) bytes for threshold t: coefficient k (1 ≤ k < t) of byte j
@@ -2376,8 +2399,9 @@ Each with the default this design uses until the owner says otherwise.
    not cheap (a key family per shared channel, with its own rotations), so the default stays.
 6. **Content tokens hold the root** (§6.9). Alternative: narrower keys per scope, at the cost of
    separate rotation.
-7. **The recovery key** is 32 base32 characters. Alternative: a word list (about 6 KB gz more in
-   the lazy setup screen).
+7. **The recovery key** is twelve BIP-39 English words with a four-bit checksum (D-342); the
+   secret itself is still `s` and `Krec` is unchanged. Alternative: the former 32-character
+   Crockford text with a four-byte checksum, which the review tested.
 8. **Another account's sign-out rotates our keys** that account holds (§4.3, §4.4). Alternative:
    rotate only on removals; cheaper, but a stolen, signed-out phone plus a leaked backup could
    read what we write afterwards.
