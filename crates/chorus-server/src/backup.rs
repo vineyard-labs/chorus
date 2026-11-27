@@ -224,7 +224,8 @@ fn take(cfg: &Config, root: &Path) -> anyhow::Result<Option<PathBuf>> {
 /// `chats_seq` and `chats_op_id` are excluded: they are the identity cache's invalidation counters
 /// (`docs/ACCESS.md` §4.3), bumped by the live projector in the op's own transaction and reset to
 /// `(0, '')` by a rebuild. One list, so `verify_rebuild` and the ingest fuzz snapshot cannot drift
-/// apart (Neon, ACCESS-0 r2 finding 4).
+/// apart (Neon, ACCESS-0 r2 finding 4), and a unit test compares it with `PRAGMA table_info(space)`
+/// so a new `space` column cannot quietly go uncompared (Opus, ACCESS-0 r3 finding N3).
 pub const SPACE_AUTHORITATIVE_COLS: &str =
     "id, kind, owner_account_id, name, icon, color, description, settings, roles,
             created_at, deleted_at, clocks, roles_hlc, roles_op";
@@ -499,6 +500,23 @@ pub fn start_nightly(cfg: Config) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ACCESS-0 (Opus r3 finding N3): `SPACE_AUTHORITATIVE_COLS` is the column list `verify_rebuild`
+    /// and the ingest fuzz snapshot compare, so a `space` column that is not in it would silently go
+    /// uncompared. The list is checked against the schema: every `space` column except the two
+    /// identity-cache counters must be there, and nothing else may be.
+    #[test]
+    fn the_authoritative_space_columns_are_exactly_the_schemas() {
+        let mut c = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut c).unwrap();
+        let listed: Vec<String> = SPACE_AUTHORITATIVE_COLS.split(',').map(|col| col.trim().to_string()).collect();
+        let mut st = c.prepare("PRAGMA table_info(space)").unwrap();
+        let mut want: Vec<String> =
+            st.query_map([], |r| r.get::<_, String>(1)).unwrap().collect::<Result<_, _>>().unwrap();
+        // the invalidation counters are the one legitimate difference (D-448)
+        want.retain(|col| col != "chats_seq" && col != "chats_op_id");
+        assert_eq!(listed, want, "SPACE_AUTHORITATIVE_COLS must list every authoritative space column");
+    }
 
     /// M4 (round 2): pre-migration snapshots are a rollback aid for the newest upgrades, not an
     /// archive: once a nightly snapshot on the current schema exists the oldest of them rotate away
