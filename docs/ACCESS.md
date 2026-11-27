@@ -611,8 +611,9 @@ code and text. Shared with server only: data types, `op` (validation, `message_s
   `ancestry`; `chat_at` answers `Answer::unknown(Reason::Default { rule: "too_deep" })` past 32
   thread levels and `exclusions` reads at most 32 parents, cycle check first as the walk does, so a
   device holding a deeper chain matches the server's refusal instead of offering a composer.
-  `fixtures/identity/access/depth.json` pins depths 32 and 33 (the 5,000-level chain is a Rust
-  test). Everything else is written again.
+  `fixtures/identity/access/depth.json` pins depths 32 and 33, including a `chat_exclude:` row on
+  the root channel read across the 32 hops (the 5,000-level chain and the `exclusions` hop count are
+  Rust tests). Everything else is written again.
 
 ### 3.2 How the World is built
 
