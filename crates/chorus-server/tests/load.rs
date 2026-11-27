@@ -570,19 +570,34 @@ impl ClientStore for Lite {
     fn parent_state(&self, id: &str) -> ParentState {
         // Lite keeps only the ids of confirmed ops, so it can tell a rejected or pending parent
         // from one it never had, not a confirmed one
-        let Some(entity) = self.pending.get(id).and_then(|o| o.entity()) else { return ParentState::Unknown };
+        let Some(op) = self.pending.get(id) else { return ParentState::Unknown };
+        let op_deps = chorus_core::sync::deps(op);
         let mut state = ParentState::Unknown;
-        for o in self.pending.values().filter(|o| {
-            o.id != id
-                && o.entity() == Some(entity)
-                && chorus_core::op::spec(&o.kind).is_some_and(|s| {
-                    matches!(s.action, chorus_core::op::Action::Create | chorus_core::op::Action::Append)
-                })
-        }) {
-            if self.rejected.contains_key(&o.id) {
+        for dep in &op_deps {
+            let mut dep_rejected = false;
+            let mut dep_pending = false;
+            for o in self.pending.values() {
+                if o.id == id {
+                    continue;
+                }
+                // the one answer to "which `(table, entity)` does this op create" (D-443), shared
+                // with `MemStore::table_dep_state`, so an upsert-only parent reads `Pending` here too
+                let Some(created) = chorus_core::sync::created_dep(o) else { continue };
+                if created.id != dep.id || !dep.matches_table(created.table) {
+                    continue;
+                }
+                if self.rejected.contains_key(&o.id) {
+                    dep_rejected = true;
+                } else {
+                    dep_pending = true;
+                }
+            }
+            if dep_rejected && !dep_pending {
                 return ParentState::Rejected;
             }
-            state = ParentState::Pending;
+            if dep_pending {
+                state = ParentState::Pending;
+            }
         }
         state
     }

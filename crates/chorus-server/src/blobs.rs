@@ -3963,10 +3963,24 @@ mod tests {
             "the purge's file phase must wait for an upload's lock"
         );
         // the rebuild is inside the transaction and the file phase comes after the commit: while
-        // the purge waits for the lock, the message is already gone from the projections
+        // the purge waits for the lock, the message is already gone from the projections. The commit
+        // happens on the purge thread, so wait for it rather than sampling once: a loaded machine
+        // (the full gate runs every crate's tests at once) can take well over the 300 ms above to
+        // get there, which is a flake, not a broken ordering (gate 2026-11-27).
         let seen = crate::db::open(&cfg.db_path()).unwrap();
-        let rows: i64 = seen.query_row("SELECT count(*) FROM message WHERE id = ?1", [MESSAGE], |r| r.get(0)).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut rows: i64 = 1;
+        while rows != 0 && std::time::Instant::now() < deadline {
+            rows = seen.query_row("SELECT count(*) FROM message WHERE id = ?1", [MESSAGE], |r| r.get(0)).unwrap();
+            if rows != 0 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
         assert_eq!(rows, 0, "the purge had not committed and rebuilt before it waited for the lock");
+        // and it is still waiting: the upload lock is held until `drop(upload)` below, so a purge
+        // that skipped the lock would have finished by now (the 300 ms above cannot tell "waiting"
+        // from "slow", this can)
+        assert!(finished.try_recv().is_err(), "the purge still waits for the lock after its commit");
         drop(seen);
         drop(upload);
         let ids = finished

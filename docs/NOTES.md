@@ -117,6 +117,12 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   leave the tests `UP-TO-DATE`. App-module tests calling the real core need the plain JNA jar and
   `jna.library.path`.
 - A web message-search timing test (16 ms) can fail under Gradle load; rerun before chasing it.
+- `blobs::tests::a_page_of_uploads_in_flight_does_not_reset_the_sweep` can fail only in a full gate
+  run ("the sweep moved past the page in flight": 0, expected 1) and passes alone in 0.05 s (seen
+  2026-11-27, `ACCESS-core-deps` r4). The sweep page cursor `EXPIRY_CURSOR` is process-global and
+  `app::jobs` calls `expire_uploads` on its timer from tests that run a server: a short page from
+  another database sets the cursor back to `None` between this test's two calls, which then re-reads
+  the in-flight page. The test's `sweep_lock()` only serializes the tests that take it, not the job.
 - `F:\DunBuild\chorus-gate.ps1` takes the machine-wide lock (`F:\DunBuild\revisit-scratch\gate.lock`)
   **itself** (create-new, 5 s retries, then a 25-minute stale timeout). Do not pre-create that file to
   "reserve" a slot: the script treats an existing lock as another lane's and waits out the whole
@@ -2386,6 +2392,11 @@ which otherwise waits out a hung test from another lane.
   with the app's device id must reconnect the app afterwards.
 - Typing (D-087) is WebSocket-only and bypasses the core Frame decoder (server `app/typing.rs`,
   web `sync/typing.ts`, Android `data/Typing.kt`).
+- The client engine never rides a dependent with the op that creates what it names (D-167 P-3,
+  D-443), so an e2e test that wants to prove the **server's** same-batch `held` propagation must
+  push the batch by hand (`Device::push_raw`, built from `Device::op` so the ops never enter the
+  outbox). A test that instead queues the chain and expects one ack with `[parent, dependent]`
+  will see one batch per level and is testing the client, not the server.
 
 ## Web
 
@@ -2511,6 +2522,10 @@ which otherwise waits out a hung test from another lane.
 ## 2026-11-08: an Android deploy can run the PC out of commit
 
 `deploy-linux.ps1 -Android` crashed the Gradle daemon ("insufficient memory", `hs_err_pid*.log` and `replay_pid*.log` left in `android/`; delete them) with about 4.5 GB of Windows commit free, though RAM was not full. It fails before anything is uploaded, and a retry passed. Lots of browser tabs and other apps are what eat the commit.
+
+## 2026-11-25: a fresh worktree needs its core bindings before the gate's `--android`
+
+`scripts/build-android-core.ps1 -Debug` writes the UniFFI Kotlin bindings (`android/core-bridge/src/main/kotlin/uniffi/`) and the native libs (`android/core-bridge/src/main/jniLibs/`); both are gitignored, so a fresh worktree has neither and the gate's Android stage fails every `core-bridge` test with `Unresolved reference 'uniffi'`. Worse, that run leaves the app module's incremental state poisoned: after generating the bindings, `:app:compileDebugKotlin` then dies with `BackendException: Backend Internal error: Exception during IR lowering ... OutOfMemoryError` though the same sources compile cleanly afterwards. Delete `$env:CHORUS_GRADLE_BUILD_DIR\app` and rerun. Generate the bindings once per worktree, before the first gate.
 
 ## G3b step 1: blocking database work (2026-11-16)
 

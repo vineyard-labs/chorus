@@ -74,6 +74,31 @@ impl Op {
     }
 }
 
+/// Whether `op` creates the entity it names (`Create` | `Append`, DATA_MODEL §3): the op a
+/// dependent op waits for, and the one whose own id must never read as a dependency of itself
+/// (ACCESS §3.1, D-443 one answer to "does this op make an entity").
+pub fn creates(op: &Op) -> bool {
+    creates_kind(&op.kind)
+}
+
+/// [`creates`] for a kind from [`CATALOGUE`], for callers that classify a kind rather than an op
+/// (e.g. the purge sweep filtering the catalogue). The one place the `Create | Append` rule lives.
+pub fn creates_kind(kind: &str) -> bool {
+    spec(kind).is_some_and(|s| matches!(s.action, Action::Create | Action::Append))
+}
+
+/// Whether `op` may bring its entity into being for **client send ordering** (SYNC §6.5, D-443):
+/// a create or append ([`creates`]), or a `set` on a table whose only writes are upserts
+/// ([`set_upserts`]) — a draft, a bucket, a front: the first `set` is what makes the row, so a
+/// dependent op naming it must wait like it waits for a create.
+///
+/// One helper, so the send rule and `creates` can never disagree about what a dependent must wait
+/// for. The server's same-batch hold uses [`creates`] alone (D1/D-443): a `set` on an existing row
+/// — a channel rename held for its avatar — must never hold its siblings back.
+pub fn creates_for_send(op: &Op) -> bool {
+    creates(op) || spec(&op.kind).is_some_and(|s| s.action == Action::Set && set_upserts(s.table))
+}
+
 fn nonempty_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
 }

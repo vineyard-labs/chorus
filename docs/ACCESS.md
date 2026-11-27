@@ -239,8 +239,10 @@ name (`create_only_collision_on_hidden_id`, `create_only_channel_on_hidden_id`, 
 An honest device acting on its own uploading (`blob_pending`) or slow-mode-held op — a reaction, new
 thread, `reply_to`/`forward_of_id`, or send into a held thread (`I-D3c`) — hits `Pending(unknown_parent)`
 (or `Deny(forbidden)` for the unaccepted thread). Core's `ClientStore::parent_state` (`Rejected > Pending
-> Unknown > Confirmed` over `deps(op)`) and `ClientEngine::pump` (transitive closure of `in_flight ∪ held`
-over local unconfirmed creating ops) and the server's transitive same-batch `held` propagation (`app/sync.rs:1376-1382`) (`ACCESS-core-deps`, §3.1, §7) must land before slice 1b's ingest
+> Unknown > Confirmed` over `deps(op)`) and `ClientEngine::pump` (typed `(table, entity)` send ordering:
+a dependent waits for the op that creates what it names, in flight, held or still pending — restore
+copies included) and the server's transitive same-batch `held` propagation (`app/sync.rs:1386-1420`,
+over `sync::deps` + `sync::stored_dep`) (`ACCESS-core-deps`, §3.1, §7) must land before slice 1b's ingest
 commit so honest flows wait uncapped instead of hitting *Sync issues*'s 5-retry cap (D3 `64734a03`).
 Remaining capped holds are forged ops plus an owner's early `reaction.add` (r7 Hydrogen 5). Outside this
 rule: `blob_pending` (G0) and causal holds for an op whose own entity the projector does not know.
@@ -592,20 +594,36 @@ code and text. Shared with server only: data types, `op` (validation, `message_s
     — `Rejected` if any dep has a rejected creating op (`o.id != op.id`) or is in `dismissed_parents`;
     else `Pending` if any dep has a local unconfirmed/restoring creating op; else `Unknown` if any
     dep is `Unknown` or `deps` is empty; `Confirmed` **only** when `deps` is non-empty and all are `Confirmed`.
-  - **Transitive `pump` / `ClientStore::pending(&skip, ...)` closure:** close `skip` (seeded with
-    `self.in_flight ∪ self.held`, covering `MAX_IN_FLIGHT = 4` pipelined batches and held parents)
-    **transitively** over local unconfirmed non-rejected creating ops (`Action::Create | Action::Append`,
-    `creating.id != op.id`), cycle-safe via a `visited` set. Rejected/dismissed ops leave `in_flight`/`held`
-    (`rejected` lets dependents push and fail via `parent_state`), `held` expires at `until`, and
-    `visited` bounds synthetic cycles, so `pump` never deadlocks. Cases: `reg_id3c_reply_to_own_uploading_message`,
-    `reg_id3c_thread_and_reply_on_slow_mode_message`, `reg_id3c_transitive_hold_3op`,
-    `reg_id3c_multi_dep_confirmed_plus_pending_or_unknown`.
-  - **Server same-batch transitive `held` (`crates/chorus-server/src/app/sync.rs:1376-1382`):** when a
-    single `Frame::Push` batch holds a dependent op `o` matching an earlier held entity and `o` creates an
-    entity (`Action::Create | Action::Append`, `let Some(entity) = o.entity_id`), also push
-    `(entity, code, wait)` into `held` (if absent) before `continue;`, so offline reconnect batches
-    `[M1, T1, M3]` and >30 s upload retries hold `M3` instead of rejecting it with `Deny(forbidden)`.
-    `reg_id3c_transitive_hold_3op` covers both single-batch offline push and online retry while `M1` is still held.
+  - **Typed send ordering in `pump` (`(table, entity)` pairs, D-443):** a dependent never rides with —
+    or overtakes — the op that creates what it names. `hard` is the set of `(table, entity)` pairs
+    created by ops in flight or held; `soft` every pending op's. `fill_batch` walks the outbox, skips
+    an op whose `deps(op)` names a pending pair (its own created pair excluded), remembers it in
+    `blocked_pending` (a head of blocked ops cannot starve the outbox, and `waiting()` can show "N
+    waiting"), and `hard` grows with each chosen batch, so a dependent always waits one round trip per
+    level (`a_dependent_never_rides_in_the_same_batch_as_what_it_names`, P-3). A walk cut short by
+    `PUMP_SCAN` is never taken for a cycle: only a full scan with no `hard` blocker sends the earliest
+    op of a synthetic cycle, so the pump cannot deadlock and the outbox order cannot decide a chain
+    (`a_scan_cut_short_by_the_bound_is_not_a_cycle`, `a_cycle_of_two_pending_ops_does_not_deadlock`).
+    Creating entities are classified only by `op::creates` (+ `op::set_upserts` for upsert-only tables,
+    through `op::creates_for_send`), never by a payload walk, and the `(table, entity)` pair they make
+    is built in exactly one place, `sync::created_dep` (`sync::stored_dep` is its `op::creates`-only
+    wrapper), so the pump and `parent_state` agree: `pending_creates` walks the new outbox, the pump
+    keeps the pair of every restore copy it pushed (in flight or held) in `restore_creates`, so a
+    large restore is classified once per batch instead of once per op per pump
+    (`a_large_restore_is_classified_once_not_once_per_pump`), and a refused upsert-only parent reads
+    `Rejected` at once (`an_upsert_only_parent_holds_and_reads_rejected_like_a_create`,
+    `a_held_restore_copy_holds_a_new_op_that_names_it`). Keying by `(table, entity)` means a thread
+    sharing its parent message's UUID never collides. Rejected/dismissed ops leave `in_flight`/`held`
+    (`rejected` lets dependents push and fail via `parent_state`), so `pump` never waits forever.
+    Cases: `reg_id3c_reply_to_own_uploading_message`, `reg_id3c_thread_and_reply_on_slow_mode_message`,
+    `reg_id3c_transitive_hold_3op`, `reg_id3c_multi_dep_confirmed_plus_pending_or_unknown`.
+  - **Server same-batch transitive `held` (`crates/chorus-server/src/app/sync.rs:1386-1420`):** when a
+    single `Frame::Push` batch holds a dependent op `o` whose `chorus_core::sync::deps` match an
+    earlier held `(table, entity)` and `o` creates an entity (`sync::stored_dep` = `op::creates` +
+    `sync::created_dep`), also push `(table, entity, code, wait)` into `held` (if absent) before
+    `continue;`, so offline reconnect batches `[M1, T1, M3]` and >30 s upload retries hold `M3`
+    instead of rejecting it with `Deny(forbidden)`. `reg_id3c_transitive_hold_3op` and the raw-batch
+    half of the cases above cover both single-batch offline push and online retry while `M1` is held.
 - **`ACCESS-core-cap`** (closes I-D3f; before slice 3 exports to clients): `identity::access::chat_at`
   and `exclusions` enforce D-442's 32-level cap. Everything else is written again.
 
@@ -1267,7 +1285,7 @@ Each slice ships alone and leaves the server no worse; each maps to a row in `PR
 - **Slice 0 — `identity_cache` + 4c (`ACCESS-0`, closes I-D3d; IDENTITY §1.7, §3.3; migration `0039`+ reserved from `NUMBERS.md`).** Per-account `identity_cache` (`config_seq`, `config_op_id`, `presence_seq`, `presence_op_id`, `version`, `config`) + random 128-bit `server_meta.generation` (rotated on rebuild, purge, restore, migration), tx-snapshot LRU fills allowed in `accept_op` & `Db::read()` (`no_cache_fill` guard only for synthetic test dry runs; `Db::read()` never writes DB `config`), presence + config `[valid_from, valid_until)` bounds (historical configured calls bypass cache; `'front.unretract'` in `FRONT_LATER`), `space.(chats_seq, chats_op_id)` read in `SPACE_FOR_POLICY` (bumped on `channel.*`/late-parent), `project::DERIVED` + `data_locations` (skipped in `backup::verify_rebuild`), exact 4c DM shortcut (all `member` rows, strict `"dm"`, JSON `"null"` malformed, `excluded_on_chain`), `identity_cache_equals_cold_resolve_after_every_op`, `fanout_identity_cache_gap` (§13 recipient: on/off-chain exclusions + `Dm` + `DmKept`, asserting hits inside `ingest::accept`). Gates any deploy containing D3.
 - **With purge (`ecf5a573`, D-457 amended + D-463):** already keeps `chorus_core::op::TOMBSTONE_KEYS` (`channel_id`, `reply_to`, `visibility` mode only with `{"mode":"all"}` for omitted public visibility, `thread_id`, `parent_message_id`, `space_id`; re-exported by `data_locations`); 1b reads purged parent `channel_id` from the op row.
 - **Slice 1a (`ACCESS-1a`) — reference + tests on merged tree:** `chorus-core/src/access/` (reference, `World::from_log`, `effects`), `access_differential.rs` via D3's public entry points (§6.1; synthetic then wall clock; full matrix every 3rd step, A.4 rotated every 4 steps, A.5 subset + ring-all/test wants), `access_damaged.rs`, named cases, `known_drift.json`, `tests/access_choke_point.rs` (extending `ancestry_invariants` + `chat_policy_choke_point`). First commit sets `ACCESS_CASES` (§6.2). Leaks fixed at once. No migration.
-- **Pre-1b core dependency fix (`ACCESS-core-deps`, closes I-D3c client half):** `ClientStore::parent_state` (`sync.rs`) evaluates the `Rejected > Pending > Unknown > Confirmed` lattice over `deps(op)` (non-creating `op.entity()` and `op::message_subject`, `parent_message_id`, `reply_to`, `forward_of_id`, `channel_id`, excluding `creating.id == op.id`), and `ClientEngine::pump` / `ClientStore::pending` closes `in_flight ∪ held` transitively over local unconfirmed non-rejected creating ops, plus server `app/sync.rs` transitive same-batch `held` propagation when holding a creating dependent (`reg_id3c_reply_to_own_uploading_message`, `reg_id3c_thread_and_reply_on_slow_mode_message`, `reg_id3c_transitive_hold_3op`, `reg_id3c_multi_dep_confirmed_plus_pending_or_unknown`). **Must land before slice 1b's ingest commit.**
+- **Pre-1b core dependency fix (`ACCESS-core-deps`, closes I-D3c client half):** `ClientStore::parent_state` (`sync.rs`) evaluates the `Rejected > Pending > Unknown > Confirmed` lattice over `deps(op)` (a typed `(table, entity)` union: non-creating `op.entity()`/`op::message_subject`, `parent_message_id`, `reply_to`, `forward_of_id`, `channel_id`, `attachments`, `repost_of`/`quote.post_id`, own-account member targets and post-reaction `member_id`, excluding a creating op's own new entity), and `ClientEngine::pump` holds a dependent behind the op that creates what it names — in flight, held or still pending, keyed by `(table, entity)` and one round trip per level — plus server `app/sync.rs` transitive same-batch `held` propagation over those same `deps` when holding a creating dependent (`reg_id3c_reply_to_own_uploading_message`, `reg_id3c_thread_and_reply_on_slow_mode_message`, `reg_id3c_transitive_hold_3op`, `reg_id3c_multi_dep_confirmed_plus_pending_or_unknown`, each with a raw single-batch half). **Must land before slice 1b's ingest commit.**
 - **Slice 1b (`ACCESS-1b`) — one access module.** Move checks into `crates/chorus-server/src/access/` (§4.1), reads first and ingest (`write::judge`) last (after `ACCESS-core-deps`), threading `now` through `identity::policy`; `channel.root_channel_id` + `depth` migration with whole-subtree late fill (late thread `channel.create` and purged parent `channel_id` from op row); `access_callers.rs`; strict micro-benches and load gate (`1b ≤ 1a baseline + 5%`, §4.7).
 - **Slice 1c (`ACCESS-1c`) — owner's product changes, one commit each.** D-453 (Q48/Q51: hide own, export keeps own, `access_notice` log + `access` frame) and D-454 (Q49/Q54) (Q49: `let_in_at`, guest-scoped `history` on channel account overrides, earliest applicable floor when guest joins).
 - **Slice 2 (`ACCESS-2`):** §5.2 then §5.3 only if an `access::*` timer blames access for a failing gate or >5% load regression.
@@ -1356,7 +1374,7 @@ those the round-2 re-review reopened, which the next table answers: Neon 3 and 4
 | --- | --- |
 | 1 rollback-safe `identity_cache` key & production fills | `(config_seq, config_op_id, presence_seq, presence_op_id)` + random 128-bit `server_meta.generation` in LRU key; fills allowed inside `accept_op` and `Db::read()`; `no_cache_fill` guard for §6.1 A.3 synthetic dry runs only; hits inside `ingest::accept` asserted (§4.3, §6.1 A.3, §6.6, §7, D-448) |
 | 2 presence time bounds in `[valid_from, valid_until)` | Reconciled with IDENTITY §1.7: current presence only; `valid_from`/`valid_until` bounded by both presence boundaries (`FRONT_LATER` incl. `'front.unretract'` / `front_interval`) and timed rules; historical configured calls bypass cache; `at1 < front_time < at2` in both orders tested for configured & legacy (§4.3, §6.6, D-448) |
-| 3 `ACCESS-core-deps` `deps(op)`, lattice, transitive `pump` | `deps(op)` keeps non-creating `op.entity()` and `message_subject`, `parent_message_id`, `reply_to`, `forward_of_id`, `channel_id` (`creating.id != op.id`); `Rejected > Pending > Unknown > Confirmed` lattice; transitive cycle-safe closure of `in_flight ∪ held` in `pump`/`pending`; `reg_id3c_transitive_hold_3op` + `reg_id3c_multi_dep_confirmed_plus_pending_or_unknown` (§2.3, §3.1, §6.6, §7, `PROGRESS.md`, D-446) |
+| 3 `ACCESS-core-deps` `deps(op)`, lattice, typed `pump` | `deps(op)` keeps non-creating `op.entity()`/`message_subject`, `parent_message_id`, `reply_to`, `forward_of_id`, `channel_id`, `attachments`, `repost_of`/`quote.post_id` and member targets (`creating.id != op.id`), keyed `(table, entity)`; `Rejected > Pending > Unknown > Confirmed` lattice; `pump` never rides a dependent with the op that creates what it names (in flight, held or pending), cycle-safe after a full scan; server same-batch `held` over the same deps; `reg_id3c_transitive_hold_3op` + `reg_id3c_multi_dep_confirmed_plus_pending_or_unknown` (§2.3, §3.1, §6.6, §7, `PROGRESS.md`, D-446) |
 | 4 Slice 0 buildability gaps | `space.(chats_seq, chats_op_id)` read in `SPACE_FOR_POLICY`; `backup::verify_rebuild` skips `identity_cache` and `space.(chats_seq, chats_op_id)`; `Db::read()` never writes DB `config`; random 128-bit `generation` isolates test DBs; `state.*` & `chat_exclude:`/`chat.hide_private`/`identity.*`/`member_subsystem:` explicit in §4.3 & Appendix A; migration `0039`+ from `NUMBERS.md`; `IDENTITY.md` §1.2/§3.3 reconciled (§4.3, §4.7, §7, Appendix A, `IDENTITY.md`, D-448) |
 | 5 precision (4c, `DmKept`, D-463, `f98d016b` 4a order) | 4c checks all `member` rows (incl. archived/deleted), strict `"dm"`, JSON `"null"` malformed; `DmKept` (`member_ids = [mem1]`) added in `fanout_identity_cache_gap`; D-463 tombstones write `{"mode":"all"}` when public `visibility` omitted & `TOMBSTONE_KEYS` in `chorus-core`; `f98d016b` 4a accurately described as cheap wants skipping quiet recipients before `identity::policy` (§1.3, §2.8, §2.15, §4.3, §4.6, §4.7, §6.6, §7, D-448, D-449, D-451) |
 

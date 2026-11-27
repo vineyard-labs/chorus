@@ -10,7 +10,7 @@ use chorus_core::hlc::HlcClock;
 use chorus_core::id::new_id;
 use chorus_core::model;
 use chorus_core::op::Op;
-use chorus_core::sync::{ClientEngine, ClientStore, ClockReading, Frame, MemStore};
+use chorus_core::sync::{ClientEngine, ClientStore, ClockReading, Frame, MemStore, ParentState};
 use chorus_core::time::TimeSource;
 use chorus_server::{accounts, app, auth, config::Config, db};
 use futures_util::{SinkExt, StreamExt};
@@ -165,8 +165,17 @@ impl Device {
 
     /// A local op kept unsent: two of them sent by [`Device::flush`] travel in one batch.
     fn queue(&mut self, kind: &str, scope: &str, entity: &str, payload: Value) -> String {
+        let o = self.op(kind, scope, entity, payload);
+        let id = o.id.clone();
+        self.store.add_local(o);
+        id
+    }
+
+    /// An op built exactly as [`Device::queue`] builds one, but not put in the outbox: for a batch
+    /// pushed by hand, the way an installed client that does not separate dependents sends one.
+    fn op(&mut self, kind: &str, scope: &str, entity: &str, payload: Value) -> Op {
         let now = chorus_server::now_ms();
-        let o = Op {
+        Op {
             id: new_id(now as u64, rand::random()),
             kind: kind.into(),
             v: 1,
@@ -186,10 +195,25 @@ impl Device {
             device_id: None,
             occurred_at: None,
             received_at: None,
-        };
-        let id = o.id.clone();
-        self.store.add_local(o);
-        id
+        }
+    }
+
+    /// Push `ops` as one batch by hand and return its results: the server's same-batch hold for a
+    /// client that sends a dependent with the op that creates what it names. This build's engine
+    /// never does (P-3), so what is under test here is the server, not the send ordering. The ack
+    /// is matched by its batch, not taken as the next one on the socket: an earlier batch's ack can
+    /// still be unread (`settle_chain`, a slow ack under gate load), and then the results would be
+    /// another batch's (the trap `5c4df394` fixed for `space.join`). A skipped ack was already fed
+    /// to `engine.on_frame` by `next_ack`.
+    async fn push_raw(&mut self, ops: Vec<Op>) -> Vec<chorus_core::sync::AckResult> {
+        const BATCH: &str = "installed-client";
+        self.send(vec![Frame::Push { batch: BATCH.into(), ops, restore: false }]).await;
+        loop {
+            let frame = next_ack(self).await;
+            if matches!(&frame, Frame::Ack { batch, .. } if batch == BATCH) {
+                return acks(frame);
+            }
+        }
     }
 
     /// Send whatever [`Device::pump`] would: the outbox, including an offline backlog.
@@ -2956,6 +2980,519 @@ async fn a_dependent_of_a_held_op_is_held_in_the_same_batch() {
     }
 }
 
+/// A blob another account stored: naming it from this account is held `blob_pending` until this
+/// account uploads the same bytes itself (deterministic, no real wait).
+async fn stranger_blob(s: &Server, seed: u8, handle: &str, blob: &'static [u8]) -> String {
+    let stranger = enrol(s, auth::InviteKind::Person, None, seed, handle).await;
+    let hash = format!("{:x}", Sha256::digest(blob));
+    assert!(upload(s, stranger["session"].as_str().unwrap(), &hash, blob).await, "the stranger stores the bytes");
+    hash
+}
+
+async fn upload(s: &Server, token: &str, hash: &str, blob: &'static [u8]) -> bool {
+    reqwest::Client::new()
+        .put(format!("http://{}/api/v1/blobs/{hash}", s.base))
+        .bearer_auth(token)
+        .header("content-range", format!("bytes 0-{}/{}", blob.len() - 1, blob.len()))
+        .body(blob.to_vec())
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_success()
+}
+
+/// The system's own internal space: its scope string and the id of its first channel (`#general`).
+fn internal_space(device: &Device) -> (String, String) {
+    let scope = device.scope("space:");
+    let channel = device
+        .store
+        .confirmed()
+        .find(|o| o.kind == "channel.create")
+        .and_then(|o| o.entity_id.clone())
+        .expect("the internal space's #general");
+    (scope, channel)
+}
+
+fn acks(ack: Frame) -> Vec<chorus_core::sync::AckResult> {
+    match ack {
+        Frame::Ack { results, .. } => results,
+        other => panic!("expected an ack, got {other:?}"),
+    }
+}
+
+/// Pump once, then take acks until every id in `ids` has a sequence: this build's engine sends a
+/// dependent only on the ack of the op that creates what it names (P-3), so a chain of three takes
+/// three round trips, not one batch.
+async fn settle_chain(device: &mut Device, ids: &[&String]) -> Vec<chorus_core::sync::AckResult> {
+    device.flush().await;
+    let mut answered: Vec<chorus_core::sync::AckResult> = Vec::new();
+    while !ids.iter().all(|id| answered.iter().any(|r| &r.id == *id && r.seq.is_some())) {
+        for r in acks(next_ack(device).await) {
+            answered.push(r);
+        }
+    }
+    answered
+}
+
+/// `reg_id3c_reply_to_own_uploading_message` (ACCESS §3.1, §7; R3-2): an honest device replying to
+/// its own message whose upload has not landed yet. This build's engine sends the attachment alone
+/// and holds the message and the reply behind it (`engine.waiting()`), never refused and never
+/// batched with the op they name; a client that pushes all three in one batch (installed clients
+/// do) gets the dependents held by the server the same way. Once the bytes are uploaded the chain
+/// is accepted in order.
+#[tokio::test(flavor = "multi_thread")]
+async fn reg_id3c_reply_to_own_uploading_message() {
+    let s = start().await;
+    let owner = enrol(&s, auth::InviteKind::System, None, 231, "uploads").await;
+    let mut phone = Device::new(&owner, 231);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    let (space, channel) = internal_space(&phone);
+    let blob: &'static [u8] = b"a file another account uploaded, and this one replied to";
+    let hash = stranger_blob(&s, 232, "stranger1", blob).await;
+
+    let attachment = new_id(1, [201; 10]);
+    let message = new_id(2, [202; 10]);
+    phone.disconnect();
+    let file = phone.queue("attachment.create", &space, &attachment, json!({"blob_hash": hash, "name": "x.png"}));
+    let send = phone.queue(
+        "message.send",
+        &space,
+        &message,
+        json!({"channel_id": channel, "text": "with a file", "attachments": [attachment]}),
+    );
+    let reply = phone.queue(
+        "message.send",
+        &space,
+        &new_id(3, [203; 10]),
+        json!({"channel_id": channel, "text": "about it", "reply_to": message}),
+    );
+    phone.connect(&s).await;
+    let first = acks(next_ack(&mut phone).await);
+    assert_eq!(first.len(), 1, "the attachment alone: a dependent never rides with what it names");
+    assert_eq!(first[0].id, file);
+    let held_error = first[0].error.as_ref().unwrap_or_else(|| panic!("held, not accepted: {:?}", first[0]));
+    assert!(held_error.retry, "{held_error:?}");
+    assert_eq!(held_error.code, "blob_pending", "the hold of the op it depends on: {held_error:?}");
+    assert!(first[0].seq.is_none(), "nothing is stored while the upload is missing");
+    assert_eq!(phone.engine.waiting(), 2, "the message and the reply wait their turn, not in Sync issues");
+    assert!(phone.store.rejected.is_empty(), "a hold is not a Sync issue");
+    assert_eq!(
+        phone.store.parent_state(&reply),
+        ParentState::Pending,
+        "its own message is still on this device's way, so the reply waits uncapped"
+    );
+
+    // An installed client that pushes the three in one batch: the server holds the dependents with
+    // the same code instead of judging them against a log whose parent it has not stored.
+    let raw_attachment = new_id(11, [204; 10]);
+    let raw_message = new_id(12, [205; 10]);
+    let raw_reply = new_id(13, [206; 10]);
+    let ops = vec![
+        phone.op("attachment.create", &space, &raw_attachment, json!({"blob_hash": hash, "name": "y.png"})),
+        phone.op(
+            "message.send",
+            &space,
+            &raw_message,
+            json!({"channel_id": channel, "text": "with a file", "attachments": [raw_attachment]}),
+        ),
+        phone.op(
+            "message.send",
+            &space,
+            &raw_reply,
+            json!({"channel_id": channel, "text": "about it", "reply_to": raw_message}),
+        ),
+    ];
+    let pushed = phone.push_raw(ops).await;
+    assert_eq!(pushed.len(), 3);
+    for result in &pushed {
+        let error = result.error.as_ref().unwrap_or_else(|| panic!("held, not accepted: {result:?}"));
+        assert!(error.retry, "{error:?}");
+        assert_eq!(error.code, "blob_pending", "the hold of the op it depends on: {error:?}");
+        assert!(result.seq.is_none(), "nothing is stored while the upload is missing");
+    }
+
+    assert!(upload(&s, &phone.token, &hash, blob).await, "the device proves it holds the file");
+    phone.engine.now = chorus_server::now_ms() + 31_000;
+    let stored = settle_chain(&mut phone, &[&file, &send, &reply]).await;
+    for id in [&file, &send, &reply] {
+        let result = stored.iter().find(|r| &r.id == id).expect("sent again");
+        assert!(result.seq.is_some(), "{id} is stored once the upload lands: {result:?}");
+    }
+    phone.drain(Q).await;
+    assert!(phone.store.rejected.is_empty(), "{:?}", phone.store.rejected);
+}
+
+/// `reg_id3c_thread_and_reply_on_slow_mode_message` (ACCESS §3.1, §7; R3-2): a member's message is
+/// held by slow mode (D-076), and the thread started on it plus the reply inside that thread are
+/// held the same way in the same batch instead of being refused for naming a channel the log does
+/// not have yet. Once the wait is over the whole chain lands in order.
+#[tokio::test(flavor = "multi_thread")]
+async fn reg_id3c_thread_and_reply_on_slow_mode_message() {
+    let s = start().await;
+    let sys = enrol(&s, auth::InviteKind::System, None, 241, "stars").await;
+    let friend = enrol(&s, auth::InviteKind::Person, None, 242, "alex").await;
+    let mut phone = Device::new(&sys, 241);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    let mut laptop = Device::new(&friend, 242);
+    laptop.connect(&s).await;
+    laptop.drain(Q).await;
+    let alex = friend["account_id"].as_str().unwrap().to_string();
+    // A person may be brought into a shared space only once the two accounts follow each other.
+    let http = reqwest::Client::new();
+    let follow: Value = http
+        .post(format!("http://{}/api/v1/follows", s.base))
+        .bearer_auth(friend["session"].as_str().unwrap())
+        .json(&json!({"target": "stars"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    phone.drain(Q).await;
+    let account_scope = format!("account:{}", sys["account_id"].as_str().unwrap());
+    phone.create("follow.accept", &account_scope, follow["id"].as_str().unwrap(), json!({})).await;
+    phone.drain(Q).await;
+    let club: Value = http
+        .post(format!("http://{}/api/v1/spaces", s.base))
+        .bearer_auth(sys["session"].as_str().unwrap())
+        .json(&json!({"kind": "shared", "name": "Club", "accounts": [alex]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let club_id = club["id"].as_str().unwrap_or_else(|| panic!("space created: {club}")).to_string();
+    phone.drain(Q).await;
+    laptop.drain(Q).await;
+    let club_scope = format!("space:{club_id}");
+    let general = model::project(laptop.store.confirmed()).rows["channel"]
+        .iter()
+        .find(|(_, r)| {
+            r.fields["space_id"] == club_id && r.fields.get("name").and_then(Value::as_str) == Some("general")
+        })
+        .map(|(id, _)| id.clone())
+        .expect("the friend sees #general");
+    // The owner sets slow mode: the member's next message is held, not refused.
+    phone.create("channel.set", &club_scope, &general, json!({"settings": {"slow_mode_s": 1}})).await;
+    phone.drain(Q).await;
+    laptop.drain(Q).await;
+
+    // Slow mode counts the account's last message in the channel, so the member says one thing
+    // first; the next batch is then held until the second is over.
+    let first = new_id(1, [210; 10]);
+    laptop.create("message.send", &club_scope, &first, json!({"channel_id": general, "text": "hello"})).await;
+    laptop.drain(Q).await;
+    assert!(
+        laptop.store.confirmed().any(|o| o.entity_id.as_deref() == Some(first.as_str())),
+        "the first message is accepted"
+    );
+
+    let message = new_id(2, [211; 10]);
+    let thread = new_id(3, [212; 10]);
+    laptop.disconnect();
+    let send = laptop.queue("message.send", &club_scope, &message, json!({"channel_id": general, "text": "second"}));
+    let start = laptop.queue(
+        "channel.create",
+        &club_scope,
+        &thread,
+        json!({"space_id": club_id, "kind": "thread", "name": "about it", "parent_message_id": message}),
+    );
+    let reply = laptop.queue(
+        "message.send",
+        &club_scope,
+        &new_id(4, [213; 10]),
+        json!({"channel_id": thread, "text": "in the thread", "reply_to": message}),
+    );
+    laptop.connect(&s).await;
+    let first = acks(next_ack(&mut laptop).await);
+    assert_eq!(first.len(), 1, "the message alone: a dependent never rides with what it names");
+    assert_eq!(first[0].id, send);
+    let held_error = first[0].error.as_ref().unwrap_or_else(|| panic!("held, not accepted: {:?}", first[0]));
+    assert!(held_error.retry, "{held_error:?}");
+    assert_eq!(held_error.code, "slow_mode", "{held_error:?}");
+    assert!(first[0].seq.is_none());
+    assert_eq!(laptop.engine.waiting(), 2, "the thread and the reply wait behind the message, not refused");
+    assert!(laptop.store.rejected.is_empty(), "the thread and its reply wait, not fail");
+    assert_eq!(
+        laptop.store.parent_state(&reply),
+        ParentState::Pending,
+        "the message and the thread are its own, still on their way"
+    );
+
+    // The same three ops as one batch, the way an installed client sends them, are covered below
+    // once this chain is settled: the server holds the thread and the reply with the message's own
+    // code instead of refusing them.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    laptop.engine.now = chorus_server::now_ms() + 31_000;
+    let stored = settle_chain(&mut laptop, &[&send, &start, &reply]).await;
+    for id in [&send, &start, &reply] {
+        let result = stored.iter().find(|r| &r.id == id).expect("sent again");
+        assert!(result.seq.is_some(), "{id} is stored once the wait is over: {result:?}");
+    }
+    laptop.drain(Q).await;
+    assert!(laptop.store.rejected.is_empty(), "{:?}", laptop.store.rejected);
+
+    // The same batch, built by hand: the server's own hold for a client that sends the dependents
+    // with the message. A long slow mode makes the hold deterministic (the account's last stored
+    // message in #general is `send` now).
+    phone.create("channel.set", &club_scope, &general, json!({"settings": {"slow_mode_s": 600}})).await;
+    phone.drain(Q).await;
+    let raw_message = new_id(11, [214; 10]);
+    let raw_thread = new_id(12, [215; 10]);
+    let raw_reply = new_id(13, [216; 10]);
+    let ops = vec![
+        laptop.op("message.send", &club_scope, &raw_message, json!({"channel_id": general, "text": "third"})),
+        laptop.op(
+            "channel.create",
+            &club_scope,
+            &raw_thread,
+            json!({"space_id": club_id, "kind": "thread", "name": "raw", "parent_message_id": raw_message}),
+        ),
+        laptop.op(
+            "message.send",
+            &club_scope,
+            &raw_reply,
+            json!({"channel_id": raw_thread, "text": "inside", "reply_to": raw_message}),
+        ),
+    ];
+    let pushed = laptop.push_raw(ops).await;
+    assert_eq!(pushed.len(), 3);
+    for result in &pushed {
+        let error = result.error.as_ref().unwrap_or_else(|| panic!("held, not refused: {result:?}"));
+        assert!(error.retry, "{error:?}");
+        assert_eq!(error.code, "slow_mode", "{error:?}");
+        assert!(result.seq.is_none());
+    }
+    laptop.drain(Q).await;
+}
+
+/// `reg_id3c_transitive_hold_3op` (ACCESS §3.1, §7; R3-2): one offline batch `[attachment, M1, T1,
+/// M3]` whose `M1` upload is missing. `M3` writes into the thread `T1` the same batch holds; without
+/// the transitive propagation the server judges it against a log with no such channel and drops it
+/// into *Sync issues* for good. Covers the single-batch offline push and the >30 s retry while `M1`
+/// is still uploading.
+#[tokio::test(flavor = "multi_thread")]
+async fn reg_id3c_transitive_hold_3op() {
+    let s = start().await;
+    let owner = enrol(&s, auth::InviteKind::System, None, 251, "chain").await;
+    let mut phone = Device::new(&owner, 251);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    let (space, channel) = internal_space(&phone);
+    let space_id = space.strip_prefix("space:").unwrap().to_string();
+    let blob: &'static [u8] = b"three ops deep, all waiting on one upload";
+    let hash = stranger_blob(&s, 252, "stranger3", blob).await;
+
+    let attachment = new_id(1, [221; 10]);
+    let message = new_id(2, [222; 10]);
+    let thread = new_id(3, [223; 10]);
+    let inner = new_id(4, [224; 10]);
+    phone.disconnect();
+    let file = phone.queue("attachment.create", &space, &attachment, json!({"blob_hash": hash, "name": "a.png"}));
+    let send = phone.queue(
+        "message.send",
+        &space,
+        &message,
+        json!({"channel_id": channel, "text": "the parent", "attachments": [attachment]}),
+    );
+    let start = phone.queue(
+        "channel.create",
+        &space,
+        &thread,
+        json!({"space_id": space_id, "kind": "thread", "name": "about it", "parent_message_id": message}),
+    );
+    let reply = phone.queue("message.send", &space, &inner, json!({"channel_id": thread, "text": "in the thread"}));
+    phone.connect(&s).await;
+    let first = acks(next_ack(&mut phone).await);
+    assert_eq!(first.len(), 1, "the attachment alone: a dependent never rides with what it names");
+    assert_eq!(first[0].id, file);
+    let error = first[0].error.as_ref().unwrap_or_else(|| panic!("held, not refused: {:?}", first[0]));
+    assert_eq!(error.code, "blob_pending", "{error:?}");
+    assert!(error.retry && first[0].seq.is_none(), "{:?}", first[0]);
+    assert_eq!(phone.engine.waiting(), 3, "the message, the thread and M3 wait their turn");
+    assert!(phone.store.rejected.is_empty(), "M3 is not dropped for naming an unlanded thread");
+
+    // The retry after the hold, with the upload still missing: the attachment is held again and the
+    // chain behind it still waits.
+    phone.engine.now = chorus_server::now_ms() + 31_000;
+    phone.flush().await;
+    let again = acks(next_ack(&mut phone).await);
+    assert_eq!(again.len(), 1, "the attachment alone again");
+    let error = again[0].error.as_ref().unwrap_or_else(|| panic!("held, not refused: {:?}", again[0]));
+    assert_eq!(error.code, "blob_pending", "{error:?}");
+    assert!(error.retry && again[0].seq.is_none(), "{:?}", again[0]);
+    assert!(phone.store.rejected.is_empty(), "{:?}", phone.store.rejected);
+
+    // The same four ops in one batch, the way an installed client pushes them: the server holds the
+    // dependents transitively (M3 names the thread T1 the same batch held) instead of dropping M3.
+    let raw_file = new_id(11, [225; 10]);
+    let raw_message = new_id(12, [226; 10]);
+    let raw_thread = new_id(13, [227; 10]);
+    let raw_inner = new_id(14, [228; 10]);
+    let ops = vec![
+        phone.op("attachment.create", &space, &raw_file, json!({"blob_hash": hash, "name": "b.png"})),
+        phone.op(
+            "message.send",
+            &space,
+            &raw_message,
+            json!({"channel_id": channel, "text": "the parent", "attachments": [raw_file]}),
+        ),
+        phone.op(
+            "channel.create",
+            &space,
+            &raw_thread,
+            json!({"space_id": space_id, "kind": "thread", "name": "about it", "parent_message_id": raw_message}),
+        ),
+        phone.op("message.send", &space, &raw_inner, json!({"channel_id": raw_thread, "text": "in the thread"})),
+    ];
+    let pushed = phone.push_raw(ops).await;
+    assert_eq!(pushed.len(), 4);
+    for result in &pushed {
+        let error = result.error.as_ref().unwrap_or_else(|| panic!("held, not refused: {result:?}"));
+        assert_eq!(error.code, "blob_pending", "{error:?}");
+        assert!(error.retry && result.seq.is_none(), "{result:?}");
+    }
+
+    // Now the bytes land: attachment, message, thread and the message inside it all accepted.
+    assert!(upload(&s, &phone.token, &hash, blob).await);
+    phone.engine.now = chorus_server::now_ms() + 62_000;
+    let stored = settle_chain(&mut phone, &[&file, &send, &start, &reply]).await;
+    for id in [&file, &send, &start, &reply] {
+        let result = stored.iter().find(|r| &r.id == id).expect("sent again");
+        assert!(result.seq.is_some(), "{id} is stored after the upload: {result:?}");
+    }
+    phone.drain(Q).await;
+    let channel_of: String = s
+        .state
+        .db
+        .lock()
+        .unwrap()
+        .query_row("SELECT channel_id FROM message WHERE id=?1", [&inner], |r| r.get(0))
+        .unwrap();
+    assert_eq!(channel_of, thread, "M3 landed in the thread the same batch held");
+}
+
+/// `reg_id3c_multi_dep_confirmed_plus_pending_or_unknown` (ACCESS §3.1, §7; R3-2): an op with
+/// several dependencies takes the strictest state. One confirmed parent plus one still uploading
+/// reads `Pending` (never `Confirmed`, which would send it to *Sync issues* at once); a dependency
+/// this device has never had reads `Unknown`, whose hold is bounded by the retry cap.
+#[tokio::test(flavor = "multi_thread")]
+async fn reg_id3c_multi_dep_confirmed_plus_pending_or_unknown() {
+    let s = start().await;
+    let owner = enrol(&s, auth::InviteKind::System, None, 201, "lattice").await;
+    let account = owner["account_id"].as_str().unwrap().to_string();
+    let mut phone = Device::new(&owner, 261);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    let (space, channel) = internal_space(&phone);
+    let account_scope = format!("account:{account}");
+
+    // A confirmed parent (on the server and in this device's store).
+    let known = new_id(1, [231; 10]);
+    phone.create("message.send", &space, &known, json!({"channel_id": channel, "text": "the known one"})).await;
+    phone.drain(Q).await;
+    // ... plus one still uploading: the forward names both.
+    let blob: &'static [u8] = b"a forward waiting on one of two parents";
+    let hash = stranger_blob(&s, 202, "stranger4", blob).await;
+    let attachment = new_id(2, [232; 10]);
+    let uploading = new_id(3, [233; 10]);
+    phone.disconnect();
+    let file = phone.queue("attachment.create", &space, &attachment, json!({"blob_hash": hash, "name": "b.png"}));
+    let parent = phone.queue(
+        "message.send",
+        &space,
+        &uploading,
+        json!({"channel_id": channel, "text": "the pending one", "attachments": [attachment]}),
+    );
+    let forward = phone.queue(
+        "message.forward",
+        &space,
+        &new_id(4, [234; 10]),
+        json!({"channel_id": channel, "forward_of_id": uploading, "reply_to": known}),
+    );
+    phone.connect(&s).await;
+    let first = acks(next_ack(&mut phone).await);
+    assert_eq!(first.len(), 1, "the attachment alone: a dependent never rides with what it names");
+    assert_eq!(first[0].id, file);
+    let error = first[0].error.as_ref().unwrap_or_else(|| panic!("held, not accepted: {:?}", first[0]));
+    assert_eq!(error.code, "blob_pending", "{error:?}");
+    assert!(error.retry && first[0].seq.is_none(), "{:?}", first[0]);
+    assert_eq!(phone.engine.waiting(), 2, "the message and the forward wait their turn, not in Sync issues");
+    assert_eq!(
+        phone.store.parent_state(&forward),
+        ParentState::Pending,
+        "its confirmed parent must not hide the one still uploading"
+    );
+
+    // The same three in one push, the way an installed client sends them: the server holds the
+    // dependents on the message's own upload.
+    let raw_file = new_id(11, [237; 10]);
+    let raw_parent = new_id(12, [238; 10]);
+    let raw_forward = new_id(13, [239; 10]);
+    let ops = vec![
+        phone.op("attachment.create", &space, &raw_file, json!({"blob_hash": hash, "name": "c.png"})),
+        phone.op(
+            "message.send",
+            &space,
+            &raw_parent,
+            json!({"channel_id": channel, "text": "the pending one", "attachments": [raw_file]}),
+        ),
+        phone.op(
+            "message.forward",
+            &space,
+            &raw_forward,
+            json!({"channel_id": channel, "forward_of_id": raw_parent, "reply_to": known}),
+        ),
+    ];
+    let pushed = phone.push_raw(ops).await;
+    assert_eq!(pushed.len(), 3);
+    for result in &pushed {
+        let error = result.error.as_ref().unwrap_or_else(|| panic!("held, not accepted: {result:?}"));
+        assert_eq!(error.code, "blob_pending", "{error:?}");
+        assert!(error.retry && result.seq.is_none());
+    }
+
+    assert!(upload(&s, &phone.token, &hash, blob).await);
+    phone.engine.now = chorus_server::now_ms() + 31_000;
+    let stored = settle_chain(&mut phone, &[&file, &parent, &forward]).await;
+    for id in [&file, &parent, &forward] {
+        let result = stored.iter().find(|r| &r.id == id).expect("sent again");
+        assert!(result.seq.is_some(), "{id} is stored: {result:?}");
+    }
+    phone.drain(Q).await;
+
+    // An op whose only dependency this device has never had reads `Unknown`: held, then the
+    // retry cap (not a rejection on the first answer) puts it in Sync issues.
+    let member = new_id(5, [235; 10]);
+    phone.create("member.create", &account_scope, &member, json!({"name": "Voter"})).await;
+    phone.drain(Q).await;
+    let unseen = new_id(6, [236; 10]);
+    let vote = phone.queue("poll.vote", &account_scope, &unseen, json!({"member_id": member, "choices": ["a"]}));
+    assert_eq!(phone.store.parent_state(&vote), ParentState::Unknown);
+    for attempt in 1..=5 {
+        phone.flush().await;
+        let results = acks(next_ack(&mut phone).await);
+        let result = results.iter().find(|r| r.id == vote).expect("one result");
+        let error = result.error.as_ref().expect("still held, not accepted");
+        assert_eq!(error.code, "unknown_parent", "attempt {attempt}: {error:?}");
+        assert!(error.retry, "attempt {attempt}: {error:?}");
+        if attempt < 5 {
+            assert!(!phone.store.rejected.contains_key(&vote), "attempt {attempt} is inside the cap");
+        }
+        phone.engine.now += 31_000;
+    }
+    assert!(
+        phone.store.rejected.contains_key(&vote),
+        "after the cap an unknown parent is a Sync issue, not an endless hold"
+    );
+    phone.drain(Q).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn typing_uses_only_the_socket_and_disconnect_cleans_it_up() {
     let s = start().await;
@@ -4161,8 +4698,16 @@ async fn a_permission_change_between_segments_never_sends_what_it_hides() {
     // revocation has to hit someone for whom the override decides.
     let guest = enrol(&s, auth::InviteKind::Person, None, 185, "noor").await;
     let guest_account = guest["account_id"].as_str().unwrap().to_string();
-    phone.create("space.join", &scope, &space_id, json!({"account_id": guest_account})).await;
-    phone.drain(Q).await;
+    let join_op = phone.create("space.join", &scope, &space_id, json!({"account_id": guest_account})).await;
+    // Settle the join with the ack that names it (a quiet gap can miss it under load, and its
+    // unread ack would otherwise satisfy the permission change's wait) — Neon r3 #3.
+    let joined = loop {
+        let ack = acks(next_ack(&mut phone).await);
+        if ack.iter().any(|r| r.id == join_op) {
+            break ack;
+        }
+    };
+    assert!(joined.iter().all(|r| r.seq.is_some() && r.error.is_none()), "the join is accepted: {joined:?}");
     let newcomer_e = enrol(&s, auth::InviteKind::Device, Some(&guest_account), 184, "").await;
     let mut newcomer = Device::new(&newcomer_e, 184);
     newcomer.connect(&s).await;
@@ -4183,7 +4728,7 @@ async fn a_permission_change_between_segments_never_sends_what_it_hides() {
             if ops_frames == 2 {
                 // The catch-up is running and has published pages: deny this account `view` on
                 // channel A, mid-catch-up.
-                phone
+                let perm_op = phone
                     .create(
                         "channel.set_permission",
                         &scope,
@@ -4191,7 +4736,15 @@ async fn a_permission_change_between_segments_never_sends_what_it_hides() {
                         json!({"target_type":"account","target_id":guest_account,"allow":[],"deny":["view"]}),
                     )
                     .await;
-                phone.drain(Q).await;
+                // The change must be committed before the catch-up can finish, so take the ack that
+                // names this change (not any ack) instead of a 250 ms quiet gap (Neon r2 #4, r3 #3).
+                let acked = loop {
+                    let ack = acks(next_ack(&mut phone).await);
+                    if ack.iter().any(|r| r.id == perm_op) {
+                        break ack;
+                    }
+                };
+                assert!(acked.iter().all(|r| r.seq.is_some() && r.error.is_none()), "{acked:?}");
                 changed = true;
             } else if changed && newcomer.engine.repairing().iter().any(|sc| sc == &scope) {
                 // The digest mismatch has started a repair that re-pulls the scope from zero. Those
@@ -4397,4 +4950,647 @@ async fn a_get_whose_session_is_due_for_its_refresh_still_answers_and_moves_the_
         c.query_row("SELECT max(expires_at) FROM session", [], |r| r.get(0)).unwrap()
     };
     assert!(after > before, "the refresh moved the session's expiry forward ({before} -> {after})");
+}
+
+/// Group 3: while online (no `disconnect()`), an `attachment.create` held on `blob_pending` keeps
+/// a queued `message.send` home locally with `ParentState::Pending` until the blob uploads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reg_id3c_online_attachment_send_waits_for_attachment_create() {
+    let s = start().await;
+    let a = enrol(&s, auth::InviteKind::System, None, 101, "online_att").await;
+    let acct = a["account_id"].as_str().unwrap().to_string();
+    let acct_scope = format!("account:{acct}");
+    let mut phone = Device::new(&a, 101);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+
+    let (space, chan) = internal_space(&phone);
+    let kai = new_id(10, [101; 10]);
+    phone.create("member.create", &acct_scope, &kai, json!({"name": "Kai"})).await;
+    phone.drain(Q).await;
+
+    let blob = b"online-pending-attachment-bytes";
+    let hash = stranger_blob(&s, 102, "stranger_att", blob).await;
+    let att_id = new_id(10, [103; 10]);
+    let att_op = phone.queue(
+        "attachment.create",
+        &space,
+        &att_id,
+        json!({"blob_hash": hash, "filename": "pending.png", "mime": "image/png", "size": blob.len()}),
+    );
+    phone.flush().await;
+    let ack = acks(next_ack(&mut phone).await);
+    assert_eq!(ack.len(), 1);
+    assert_eq!(ack[0].id, att_op);
+    assert_eq!(ack[0].error.as_ref().map(|e| (e.code.as_str(), e.retry)), Some(("blob_pending", true)));
+
+    // Still online (no disconnect): queueing message.send must wait locally and never touch the server.
+    let send_id = new_id(10, [104; 10]);
+    let send_op = phone.queue(
+        "message.send",
+        &space,
+        &send_id,
+        json!({"channel_id": chan, "authors": [kai], "text": "waits for online upload", "entities": [], "attachments": [att_id]}),
+    );
+    assert!(phone.engine.pump(&phone.store).is_empty(), "online send must wait while attachment is held");
+    assert_eq!(phone.store.parent_state(&send_op), ParentState::Pending);
+    let early_server_count: i64 = s
+        .state
+        .db
+        .lock()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM op WHERE id = ?1", [&send_op], |r| r.get(0))
+        .unwrap();
+    assert_eq!(early_server_count, 0, "server must not see send before attachment unblocks");
+
+    assert!(upload(&s, &phone.token, &hash, blob).await);
+    phone.engine.now += 60_000;
+    phone.flush().await;
+    let released = acks(next_ack(&mut phone).await);
+    assert!(released.iter().all(|r| r.seq.is_some() && r.error.is_none()), "{released:?}");
+    phone.drain(Q).await;
+    assert!(phone.store.rejected.is_empty(), "{:?}", phone.store.rejected);
+    assert!(phone.store.confirmed().any(|o| o.id == att_op));
+    assert!(phone.store.confirmed().any(|o| o.id == send_op));
+}
+
+/// Group 3: non-creating ops targeting held (`blob_pending` and `slow_mode`) or in-flight
+/// creating parents wait cleanly over the real WebSocket server without hitting `unknown_parent`,
+/// and release once their parents land.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_creating_dependents_wait_for_held_or_in_flight_creating_parents() {
+    let s = start().await;
+    let a = enrol(&s, auth::InviteKind::System, None, 105, "non_create_deps").await;
+    let f = enrol(&s, auth::InviteKind::Person, None, 106, "non_create_friend").await;
+    let acct = a["account_id"].as_str().unwrap().to_string();
+    let acct_scope = format!("account:{acct}");
+    let friend_acct = f["account_id"].as_str().unwrap().to_string();
+    let mut phone = Device::new(&a, 105);
+    let mut friend = Device::new(&f, 106);
+    phone.connect(&s).await;
+    friend.connect(&s).await;
+    phone.drain(Q).await;
+    friend.drain(Q).await;
+
+    let (space, _general) = internal_space(&phone);
+    let space_id = space.strip_prefix("space:").unwrap().to_string();
+    let kai = new_id(11, [105; 10]);
+    phone.create("member.create", &acct_scope, &kai, json!({"name": "Kai"})).await;
+    let ch_fast = new_id(11, [106; 10]);
+    phone
+        .create("channel.create", &space, &ch_fast, json!({"space_id": space_id, "kind": "text", "name": "fast"}))
+        .await;
+    phone.drain(Q).await;
+
+    // 1. Hold att1 on blob_pending; queue creating poll message m1 (citing att1), transitive thread t1,
+    //    and non-creating dependents targeting att1, m1, and t1. All stay home until blob uploads.
+    let blob = b"att-dep-bytes";
+    let hash = stranger_blob(&s, 109, "stranger_att2", blob).await;
+    let att_id = new_id(11, [109; 10]);
+    let att_op = phone.queue(
+        "attachment.create",
+        &space,
+        &att_id,
+        json!({"blob_hash": hash, "filename": "img.png", "mime": "image/png", "size": blob.len()}),
+    );
+    phone.flush().await;
+    let ack_att = acks(next_ack(&mut phone).await);
+    assert_eq!(ack_att[0].error.as_ref().map(|e| e.code.as_str()), Some("blob_pending"));
+
+    let m1_id = new_id(11, [108; 10]);
+    let m1_op = phone.queue(
+        "message.send",
+        &space,
+        &m1_id,
+        json!({
+            "channel_id": ch_fast,
+            "authors": [kai],
+            "text": "held poll",
+            "entities": [],
+            "attachments": [att_id],
+            "poll": {"question": "Tea?", "options": [{"id": "a", "text": "Green"}, {"id": "b", "text": "Mint"}]}
+        }),
+    );
+    let t1_id = new_id(11, [110; 10]);
+    let t1_op = phone.queue(
+        "channel.create",
+        &space,
+        &t1_id,
+        json!({"space_id": space_id, "kind": "thread", "name": "thread", "parent_message_id": m1_id}),
+    );
+    let ch_set = phone.queue("channel.set", &space, &t1_id, json!({"name": "renamed"}));
+    let ch_perm = phone.queue(
+        "channel.set_permission",
+        &space,
+        &t1_id,
+        json!({"target_type": "role", "target_id": "everyone", "allow": ["attach"]}),
+    );
+    let react = phone.queue(
+        "reaction.add",
+        &space,
+        &new_id(11, [111; 10]),
+        json!({"target_type": "message", "target_id": m1_id, "emoji": "👍"}),
+    );
+    let pin = phone.queue("message.pin", &space, &m1_id, json!({"message_id": m1_id}));
+    let edit = phone.queue("message.edit", &space, &m1_id, json!({"text": "held poll edited", "entities": []}));
+    let vote = phone.queue("poll.vote", &acct_scope, &m1_id, json!({"member_id": kai, "choices": ["a"]}));
+    let att_set = phone.queue("attachment.set", &space, &att_id, json!({"alt_text": "Tea mug"}));
+
+    assert!(
+        phone.engine.pump(&phone.store).is_empty(),
+        "every non-creating dependent must wait while att1/m1/t1 are held"
+    );
+    for op_id in [&m1_op, &t1_op, &ch_set, &ch_perm, &react, &pin, &edit, &vote, &att_set] {
+        let count: i64 = s
+            .state
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM op WHERE id = ?1", [op_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0, "dependent {op_id} must not be pushed early");
+    }
+
+    // 2. Also verify a server slow_mode hold on a non-owner member holds dependents cleanly too.
+    let http = reqwest::Client::new();
+    let follow_resp = http
+        .post(format!("http://{}/api/v1/follows", s.base))
+        .bearer_auth(&friend.token)
+        .json(&json!({"target": "non_create_deps"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(follow_resp.status(), 201);
+    let follow_id = follow_resp.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_string();
+    phone.drain(Q).await;
+    phone.create("follow.accept", &acct_scope, &follow_id, json!({})).await;
+    phone.drain(Q).await;
+    let resp = http
+        .post(format!("http://{}/api/v1/spaces", s.base))
+        .bearer_auth(&phone.token)
+        .json(&json!({"kind": "shared", "name": "Club", "accounts": [friend_acct]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+    let club = resp.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_string();
+    let club_scope = format!("space:{club}");
+    let club_ch = new_id(11, [113; 10]);
+    phone
+        .create(
+            "channel.create",
+            &club_scope,
+            &club_ch,
+            json!({"space_id": club, "kind": "text", "name": "slow", "settings": {"slow_mode_s": 2}}),
+        )
+        .await;
+    phone.drain(Q).await;
+    friend.drain(Q).await;
+
+    let fm0 = new_id(11, [114; 10]);
+    friend
+        .create("message.send", &club_scope, &fm0, json!({"channel_id": club_ch, "text": "prime", "entities": []}))
+        .await;
+    friend.drain(Q).await;
+    let fm1_id = new_id(11, [115; 10]);
+    let fm1_op = friend.queue(
+        "message.send",
+        &club_scope,
+        &fm1_id,
+        json!({"channel_id": club_ch, "text": "slow", "entities": []}),
+    );
+    friend.flush().await;
+    let ack_fm1 = acks(next_ack(&mut friend).await);
+    assert_eq!(ack_fm1[0].error.as_ref().map(|e| e.code.as_str()), Some("slow_mode"));
+    let pin_fm1 = friend.queue("message.pin", &club_scope, &fm1_id, json!({"message_id": fm1_id}));
+    assert!(friend.engine.pump(&friend.store).is_empty(), "pin_fm1 must wait while fm1 is slow_mode held");
+
+    // 3. Also verify an in-flight parent in ch_fast holds pin_m2 until next_ack completes m2.
+    let m2_id = new_id(11, [112; 10]);
+    let m2_op = phone.queue(
+        "message.send",
+        &space,
+        &m2_id,
+        json!({"channel_id": ch_fast, "authors": [kai], "text": "in flight", "entities": []}),
+    );
+    phone.flush().await; // m2_op is now in engine.in_flight
+    let pin_m2 = phone.queue("message.pin", &space, &m2_id, json!({"message_id": m2_id}));
+    assert!(phone.engine.pump(&phone.store).is_empty(), "pin_m2 must wait while m2 is in flight");
+    let ack_m2 = acks(next_ack(&mut phone).await);
+    assert_eq!(ack_m2[0].id, m2_op);
+    assert!(ack_m2[0].seq.is_some());
+    // The ack above released `pin_m2` (its parent is confirmed now): take its own ack, not a
+    // 250 ms quiet gap that a loaded host can miss (Neon r2 #4).
+    let ack_pin_m2 = acks(next_ack(&mut phone).await);
+    assert_eq!(ack_pin_m2[0].id, pin_m2);
+    assert!(ack_pin_m2[0].seq.is_some(), "{:?}", ack_pin_m2[0]);
+    phone.drain(Q).await;
+
+    // 4. Unblock att1 and let slow_mode_s=2 expire; flush & confirm everything.
+    assert!(upload(&s, &phone.token, &hash, blob).await);
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    phone.engine.now += 60_000;
+    friend.engine.now += 60_000;
+    phone.flush().await;
+    friend.flush().await;
+    let released = acks(next_ack(&mut phone).await);
+    assert!(released.iter().all(|r| r.seq.is_some() && r.error.is_none()), "{released:?}");
+    let released_friend = acks(next_ack(&mut friend).await);
+    assert!(released_friend.iter().all(|r| r.seq.is_some() && r.error.is_none()), "{released_friend:?}");
+    phone.drain(Q).await;
+    friend.drain(Q).await;
+    assert!(phone.store.rejected.is_empty(), "{:?}", phone.store.rejected);
+    assert!(friend.store.rejected.is_empty(), "{:?}", friend.store.rejected);
+    for op_id in [&att_op, &m1_op, &t1_op, &ch_set, &ch_perm, &react, &pin, &edit, &vote, &att_set, &m2_op, &pin_m2] {
+        assert!(phone.store.confirmed().any(|o| o.id == *op_id), "op {op_id} should confirm");
+    }
+    for op_id in [&fm1_op, &pin_fm1] {
+        assert!(friend.store.confirmed().any(|o| o.id == *op_id), "friend op {op_id} should confirm");
+    }
+}
+
+/// Group 3 / Neon r2 #1 (ACCESS §3.1, D-443): a `post.react` and a `relationship.set` naming a
+/// member whose `member.create` is held `blob_pending` are children of that create — in one
+/// offline batch and in separate online batches — so they wait instead of being refused for good
+/// (`forbidden`, `retry: false`) for naming a member the log does not have yet, and both confirm
+/// once the avatar blob is uploaded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_react_and_relationship_wait_for_held_member_create() {
+    let s = start().await;
+    let a = enrol(&s, auth::InviteKind::System, None, 130, "post_react_deps").await;
+    let acct = a["account_id"].as_str().unwrap().to_string();
+    let acct_scope = format!("account:{acct}");
+    let mut phone = Device::new(&a, 130);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+
+    let kai = new_id(13, [130; 10]);
+    let kai_op = phone.queue("member.create", &acct_scope, &kai, json!({"name": "Kai"}));
+    let rt = new_id(13, [131; 10]);
+    let rt_op = phone.queue("reltype.set", &acct_scope, &rt, json!({"name": "friend"}));
+    let post_id = new_id(13, [132; 10]);
+    let post_op = phone.queue("post.create", &acct_scope, &post_id, json!({"text": "a post to react to"}));
+    // One batch, one ack, and every setup op settled: nothing else may still be pending when the
+    // first phase's `parent_state` is read (Neon r3 #1).
+    phone.flush().await;
+    let settled = acks(next_ack(&mut phone).await);
+    assert_eq!(settled.len(), 3, "{settled:?}");
+    assert!(settled.iter().all(|r| r.seq.is_some() && r.error.is_none()), "{settled:?}");
+    for id in [&kai_op, &rt_op, &post_op] {
+        assert!(phone.store.confirmed().any(|o| o.id == *id), "setup op {id} must be confirmed");
+    }
+
+    // 1. Offline single batch: [member.create(M, unproven avatar), post.react, relationship.set].
+    let blob1: &'static [u8] = b"post-react-relationship member avatar one";
+    let hash1 = stranger_blob(&s, 133, "stranger_react_one", blob1).await;
+    let m1 = new_id(13, [134; 10]);
+    phone.disconnect();
+    let m1_op = phone.queue("member.create", &acct_scope, &m1, json!({"name": "Mira", "avatar_blob": hash1}));
+    let react = phone.queue(
+        "post.react",
+        &acct_scope,
+        &post_id,
+        json!({"target_type": "post", "target_id": post_id, "emoji": "💜", "member_id": m1}),
+    );
+    let rel1 = new_id(13, [135; 10]);
+    let rel_op = phone.queue(
+        "relationship.set",
+        &acct_scope,
+        &rel1,
+        json!({"from_member_id": kai, "to_kind": "member", "to_id": m1, "type_id": rt}),
+    );
+    assert_eq!(phone.store.parent_state(&react), ParentState::Pending, "post.react waits for its member");
+    assert_eq!(phone.store.parent_state(&rel_op), ParentState::Pending, "relationship waits for its member");
+
+    phone.connect(&s).await;
+    let first = acks(next_ack(&mut phone).await);
+    assert_eq!(first.len(), 1, "the member alone: dependents never ride with what they name");
+    assert_eq!(first[0].id, m1_op);
+    let error = first[0].error.as_ref().unwrap_or_else(|| panic!("held, not refused: {:?}", first[0]));
+    assert_eq!(error.code, "blob_pending", "{error:?}");
+    assert!(error.retry && first[0].seq.is_none(), "{:?}", first[0]);
+    assert_eq!(phone.engine.waiting(), 2, "the reaction and the relationship wait for their member");
+    assert!(phone.store.rejected.is_empty(), "{:?}", phone.store.rejected);
+
+    // The same three in one push, the way an installed client sends them: the server holds the
+    // reaction and the relationship with the member's own code, never refusing them.
+    let raw_member = new_id(13, [139; 10]);
+    let raw_rel = new_id(13, [141; 10]);
+    let ops = vec![
+        phone.op("member.create", &acct_scope, &raw_member, json!({"name": "Rae", "avatar_blob": hash1})),
+        phone.op(
+            "post.react",
+            &acct_scope,
+            &post_id,
+            json!({"target_type": "post", "target_id": post_id, "emoji": "🤍", "member_id": raw_member}),
+        ),
+        phone.op(
+            "relationship.set",
+            &acct_scope,
+            &raw_rel,
+            json!({"from_member_id": kai, "to_kind": "member", "to_id": raw_member, "type_id": rt}),
+        ),
+    ];
+    let pushed = phone.push_raw(ops).await;
+    assert_eq!(pushed.len(), 3);
+    for result in &pushed {
+        let error = result.error.as_ref().unwrap_or_else(|| panic!("held, not refused: {result:?}"));
+        assert_eq!(error.code, "blob_pending", "{error:?}");
+        assert!(error.retry && result.seq.is_none(), "{result:?}");
+    }
+
+    assert!(upload(&s, &phone.token, &hash1, blob1).await);
+    phone.engine.now += 60_000;
+    let released = settle_chain(&mut phone, &[&m1_op, &react, &rel_op]).await;
+    for id in [&m1_op, &react, &rel_op] {
+        let result = released.iter().find(|r| &r.id == id).expect("sent again");
+        assert!(result.seq.is_some() && result.error.is_none(), "{id}: {result:?}");
+        assert!(phone.store.confirmed().any(|o| o.id == *id), "offline batch op {id} should confirm");
+    }
+
+    // 2. Online, separate batches: the held member's dependents stay home and never touch the server.
+    let blob2: &'static [u8] = b"post-react-relationship member avatar two";
+    let hash2 = stranger_blob(&s, 136, "stranger_react_two", blob2).await;
+    let m2 = new_id(13, [137; 10]);
+    let m2_op = phone.queue("member.create", &acct_scope, &m2, json!({"name": "Nia", "avatar_blob": hash2}));
+    phone.flush().await;
+    let ack_m2 = acks(next_ack(&mut phone).await);
+    assert_eq!(ack_m2[0].error.as_ref().map(|e| e.code.as_str()), Some("blob_pending"));
+
+    let react2 = phone.queue(
+        "post.react",
+        &acct_scope,
+        &post_id,
+        json!({"target_type": "post", "target_id": post_id, "emoji": "💚", "member_id": m2}),
+    );
+    let rel2 = new_id(13, [138; 10]);
+    let rel2_op = phone.queue(
+        "relationship.set",
+        &acct_scope,
+        &rel2,
+        json!({"from_member_id": kai, "to_kind": "member", "to_id": m2, "type_id": rt}),
+    );
+    assert!(
+        phone.engine.pump(&phone.store).is_empty(),
+        "online post.react and relationship.set must stay home while member.create(m2) is held"
+    );
+    assert_eq!(phone.store.parent_state(&react2), ParentState::Pending);
+    assert_eq!(phone.store.parent_state(&rel2_op), ParentState::Pending);
+    for op_id in [&react2, &rel2_op] {
+        let early: i64 = s
+            .state
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM op WHERE id = ?1", [op_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(early, 0, "the server must not judge {op_id} before its member exists");
+    }
+
+    assert!(upload(&s, &phone.token, &hash2, blob2).await);
+    phone.engine.now += 60_000;
+    let released2 = settle_chain(&mut phone, &[&m2_op, &react2, &rel2_op]).await;
+    for id in [&m2_op, &react2, &rel2_op] {
+        let result = released2.iter().find(|r| &r.id == id).expect("sent again");
+        assert!(result.seq.is_some() && result.error.is_none(), "{id}: {result:?}");
+        assert!(phone.store.confirmed().any(|o| o.id == *id), "online op {id} should confirm");
+    }
+    assert!(phone.store.rejected.is_empty(), "{:?}", phone.store.rejected);
+}
+
+/// Group 3: a non-creating op failing with a retryable hold (2nd `poll.nudge` hitting
+/// `nudge_cooldown`) must NEVER cause other ops on that same existing poll in the same batch
+/// (such as `poll.vote`, a reply `message.send`, or a thread `channel.create`) to be held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_creating_hold_does_not_hold_other_ops_on_existing_entity() {
+    let s = start().await;
+    let a = enrol(&s, auth::InviteKind::System, None, 115, "nudge_batch").await;
+    let acct = a["account_id"].as_str().unwrap().to_string();
+    let acct_scope = format!("account:{acct}");
+    let mut phone = Device::new(&a, 115);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+
+    let (space, general) = internal_space(&phone);
+    let space_id = space.strip_prefix("space:").unwrap().to_string();
+    let kai = new_id(12, [115; 10]);
+    let lee = new_id(12, [116; 10]);
+    phone.create("member.create", &acct_scope, &kai, json!({"name": "Kai"})).await;
+    phone.create("member.create", &acct_scope, &lee, json!({"name": "Lee"})).await;
+
+    let poll_id = new_id(12, [117; 10]);
+    phone
+        .create(
+            "message.send",
+            &space,
+            &poll_id,
+            json!({
+                "channel_id": general,
+                "authors": [kai],
+                "text": "Dinner?",
+                "entities": [],
+                "poll": {"question": "Dinner?", "options": [{"id": "a", "text": "Soup"}, {"id": "b", "text": "Rice"}]}
+            }),
+        )
+        .await;
+    phone.create("poll.nudge", &acct_scope, &poll_id, json!({"member_ids": [kai], "by_member_id": lee})).await;
+    phone.drain(Q).await;
+
+    // Offline single batch: [2nd poll.nudge (hits cooldown), poll.vote, reply message.send, thread channel.create].
+    phone.disconnect();
+    let nudge2 = phone.queue("poll.nudge", &acct_scope, &poll_id, json!({"member_ids": [kai], "by_member_id": lee}));
+    let vote = phone.queue("poll.vote", &acct_scope, &poll_id, json!({"member_id": kai, "choices": ["a"]}));
+    let reply_id = new_id(12, [118; 10]);
+    let reply = phone.queue(
+        "message.send",
+        &space,
+        &reply_id,
+        json!({"channel_id": general, "authors": [kai], "text": "Soup please", "entities": [], "reply_to": poll_id}),
+    );
+    let thread_id = new_id(12, [119; 10]);
+    let thread = phone.queue(
+        "channel.create",
+        &space,
+        &thread_id,
+        json!({"space_id": space_id, "kind": "thread", "name": "menu", "parent_message_id": poll_id}),
+    );
+
+    phone.connect(&s).await;
+    let results = acks(next_ack(&mut phone).await);
+    let by_id: std::collections::HashMap<&str, &chorus_core::sync::AckResult> =
+        results.iter().map(|r| (r.id.as_str(), r)).collect();
+
+    assert_eq!(
+        by_id[nudge2.as_str()].error.as_ref().map(|e| (e.code.as_str(), e.retry)),
+        Some(("nudge_cooldown", true))
+    );
+    for ok_id in [&vote, &reply, &thread] {
+        let res = by_id[ok_id.as_str()];
+        assert!(res.seq.is_some() && res.error.is_none(), "{ok_id} must accept in the same batch: {res:?}");
+    }
+}
+
+/// Group 3: a thread `channel.create` whose `entity_id` matches a confirmed message `M1`
+/// (same-UUID thread, e.g. thread sharing `parent_message_id`) never falsely holds or poisons edits
+/// or pins on `M1` when the thread is either batch-held or permanently rejected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn thread_sharing_parent_message_id_ws_held_and_rejected_cases() {
+    let s = start().await;
+    let a = enrol(&s, auth::InviteKind::System, None, 120, "same_uuid_ws").await;
+    let acct = a["account_id"].as_str().unwrap().to_string();
+    let acct_scope = format!("account:{acct}");
+    let mut phone = Device::new(&a, 120);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+
+    let (space, general) = internal_space(&phone);
+    let space_id = space.strip_prefix("space:").unwrap().to_string();
+    let kai = new_id(13, [120; 10]);
+    phone.create("member.create", &acct_scope, &kai, json!({"name": "Kai"})).await;
+
+    let shared_id = new_id(13, [121; 10]);
+    phone
+        .create(
+            "message.send",
+            &space,
+            &shared_id,
+            json!({"channel_id": general, "authors": [kai], "text": "root msg", "entities": []}),
+        )
+        .await;
+    // Settle both before Phase 1: their acks were not read, and an unconfirmed `M1` would leave
+    // the clean edit waiting on it instead of proving the same-UUID thread does not hold it.
+    phone.drain(Q).await;
+    assert!(
+        phone.store.confirmed().any(|o| o.entity_id.as_deref() == Some(shared_id.as_str())),
+        "M1 is confirmed before the offline batch"
+    );
+    // 1. Offline batch: att_held (blob_pending) -> m_held (held) -> thread t1 with entity_id=shared_id
+    //    (batch-held on channel) -> ch_set on shared_id (held) -> message.edit on confirmed M1 with
+    //    entity_id=shared_id (ACCEPTED!).
+    let blob = b"same-uuid-held-blob";
+    let hash = stranger_blob(&s, 122, "stranger_same_uuid", blob).await;
+    phone.disconnect();
+    let att_held_id = new_id(13, [122; 10]);
+    let att_held_op = phone.queue(
+        "attachment.create",
+        &space,
+        &att_held_id,
+        json!({"blob_hash": hash, "filename": "hold.png", "mime": "image/png", "size": blob.len()}),
+    );
+    let m_held_id = new_id(13, [124; 10]);
+    let m_held_op = phone.queue(
+        "message.send",
+        &space,
+        &m_held_id,
+        json!({"channel_id": general, "authors": [kai], "text": "att held msg", "entities": [], "attachments": [att_held_id]}),
+    );
+    let t1_op = phone.queue(
+        "channel.create",
+        &space,
+        &shared_id,
+        json!({"space_id": space_id, "kind": "thread", "name": "same-uuid", "parent_message_id": m_held_id}),
+    );
+    let ch_set = phone.queue("channel.set", &space, &shared_id, json!({"name": "renamed-thread"}));
+    let m1_edit =
+        phone.queue("message.edit", &space, &shared_id, json!({"text": "root msg edited cleanly", "entities": []}));
+
+    phone.connect(&s).await;
+    // This build's engine sends the attachment and the clean edit (neither names an unlanded op)
+    // and holds the rest behind their creators; take its batch as it comes.
+    let first = acks(next_ack(&mut phone).await);
+    let by_id: std::collections::HashMap<&str, &chorus_core::sync::AckResult> =
+        first.iter().map(|r| (r.id.as_str(), r)).collect();
+    assert!(by_id.contains_key(att_held_op.as_str()), "the attachment goes at once: {first:?}");
+    assert_eq!(by_id[att_held_op.as_str()].error.as_ref().map(|e| e.code.as_str()), Some("blob_pending"));
+    let edit_res = by_id[m1_edit.as_str()];
+    assert!(edit_res.seq.is_some() && edit_res.error.is_none(), "M1 edit must not be held by T1: {edit_res:?}");
+    assert_eq!(phone.engine.waiting(), 3, "the message, the thread and the channel.set wait behind them");
+    assert_eq!(phone.store.parent_state(&ch_set), ParentState::Pending);
+    for id in [&m_held_op, &t1_op] {
+        assert!(!phone.store.confirmed().any(|o| o.id == *id), "held behind the attachment: {id}");
+    }
+
+    // The same five ops in one push, the way an installed client sends them: the server holds the
+    // message, the same-UUID thread and the channel.set, and still accepts the M1 edit — the thread
+    // and the message share an id but not a table (D-443).
+    let raw_att = new_id(13, [127; 10]);
+    let raw_m_held = new_id(13, [128; 10]);
+    let ops = vec![
+        phone.op(
+            "attachment.create",
+            &space,
+            &raw_att,
+            json!({"blob_hash": hash, "filename": "hold2.png", "mime": "image/png", "size": blob.len()}),
+        ),
+        phone.op(
+            "message.send",
+            &space,
+            &raw_m_held,
+            json!({"channel_id": general, "authors": [kai], "text": "att held again", "entities": [], "attachments": [raw_att]}),
+        ),
+        phone.op(
+            "channel.create",
+            &space,
+            &shared_id,
+            json!({"space_id": space_id, "kind": "thread", "name": "same-uuid again", "parent_message_id": raw_m_held}),
+        ),
+        phone.op("channel.set", &space, &shared_id, json!({"name": "renamed again"})),
+        phone.op("message.edit", &space, &shared_id, json!({"text": "root msg edited in batch", "entities": []})),
+    ];
+    let pushed = phone.push_raw(ops).await;
+    assert_eq!(pushed.len(), 5, "{pushed:?}");
+    let held_codes: Vec<Option<&str>> = pushed.iter().map(|r| r.error.as_ref().map(|e| e.code.as_str())).collect();
+    assert_eq!(
+        held_codes,
+        vec![Some("blob_pending"); 4].into_iter().chain([None]).collect::<Vec<_>>(),
+        "the attachment, its message, the same-UUID thread and the channel.set are held: {pushed:?}"
+    );
+    assert!(
+        pushed[4].seq.is_some(),
+        "the M1 edit in the same batch must not be held by the same-UUID thread: {:?}",
+        pushed[4]
+    );
+
+    // 2. Rejected thread t2 sharing shared_id_2 with confirmed M2 does not poison M2 or pin on M2.
+    let shared_id_2 = new_id(13, [125; 10]);
+    phone
+        .create(
+            "message.send",
+            &space,
+            &shared_id_2,
+            json!({"channel_id": general, "authors": [kai], "text": "m2", "entities": []}),
+        )
+        .await;
+    phone.drain(Q).await;
+
+    let bogus_space = new_id(13, [126; 10]);
+    let t2_op = phone.queue(
+        "channel.create",
+        &space,
+        &shared_id_2,
+        json!({"space_id": bogus_space, "kind": "thread", "name": "bad", "parent_message_id": shared_id_2}),
+    );
+    phone.flush().await;
+    let t2_ack = acks(next_ack(&mut phone).await);
+    assert!(t2_ack[0].error.as_ref().is_some_and(|e| !e.retry), "t2 must fail permanently: {:?}", t2_ack[0]);
+    assert!(phone.store.rejected.contains_key(&t2_op));
+
+    let ch_after_reject = phone.queue("channel.set", &space, &shared_id_2, json!({"name": "never"}));
+    assert_eq!(phone.store.parent_state(&ch_after_reject), ParentState::Rejected);
+
+    let pin_m2 = phone.create("message.pin", &space, &shared_id_2, json!({"message_id": shared_id_2})).await;
+    // The pin's ack may arrive after the earlier `ch_after_reject` ack (both were pushed near each
+    // other): take real acks, never a 250 ms quiet gap (Neon r2 #4).
+    let mut pin_confirmed = false;
+    for _ in 0..2 {
+        let ack = acks(next_ack(&mut phone).await);
+        pin_confirmed |= ack.iter().any(|r| r.id == pin_m2 && r.seq.is_some() && r.error.is_none());
+        if pin_confirmed {
+            break;
+        }
+    }
+    assert!(pin_confirmed, "the M2 pin must be accepted after T2's rejection");
+    phone.drain(Q).await;
+    assert_eq!(phone.store.parent_state(&pin_m2), ParentState::Confirmed);
+    assert!(phone.store.confirmed().any(|o| o.id == pin_m2), "M2 pin must confirm after T2 rejection");
 }

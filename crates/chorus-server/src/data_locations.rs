@@ -1016,11 +1016,8 @@ pub fn select(conn: &Connection, ids: &[String], account: Option<&str>) -> anyho
     // takes its own notification, not the message's. The kinds are the catalogue's creates and
     // appends - `message.send`, `message.forward`, every `*.create`, `post.attachment` - so a new
     // kind cannot be forgotten here (D-443; round 2 L2).
-    let created: Vec<&str> = chorus_core::op::CATALOGUE
-        .iter()
-        .filter(|k| matches!(k.action, chorus_core::op::Action::Create | chorus_core::op::Action::Append))
-        .map(|k| k.kind)
-        .collect();
+    let created: Vec<&str> =
+        chorus_core::op::CATALOGUE.iter().filter(|k| chorus_core::op::creates_kind(k.kind)).map(|k| k.kind).collect();
     let marks = vec!["?"; created.len()].join(",");
     conn.execute(
         &format!(
