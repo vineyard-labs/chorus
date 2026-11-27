@@ -240,16 +240,19 @@ fn a_restore_that_fails_while_applying_reports_no_schema_text_or_destination() {
     assert!(!destination.exists(), "a failed restore publishes nothing");
 }
 
-/// A snapshot that carries schema text of its own may verify, then fail while it is checked: the
-/// restore must fail and print nothing the snapshot supplied (Astra R8-12).
+/// A snapshot that carries schema text of its own must fail the restore and print nothing the
+/// snapshot supplied (Astra R8-12).
 ///
 /// `CREATE TABLE … COLLATE <unknown>` is refused at DDL time, so the shape planted here is the one
-/// an interrupted or hostile snapshot can leave: a schema row with no b-tree. `integrity_check`
-/// walks the staged copy before the rebuild's `VACUUM INTO` and refuses it with a fixed category, so
-/// this pins the end-to-end promise (no snapshot text on stderr, nothing published) for whichever
-/// check catches it first.
+/// an interrupted or hostile snapshot can leave: a schema row with no b-tree. That row is refused
+/// in `stage`, by `db::open` or `integrity_check`, before the rebuild's own copy runs — so this
+/// test proves the end-to-end promise (no snapshot text on stderr, nothing published) for whichever
+/// check catches it first, not `verify_rebuild`'s redaction on its own. The rebuild copy's fixed
+/// categories are pinned by `backup::tests::a_failed_rebuild_copy_reports_one_fixed_category`; a
+/// shape whose text SQLite would quote cannot get past the earlier open and integrity checks, so
+/// this test cannot be made to reach the rebuild copy.
 #[test]
-fn a_restore_whose_verify_copy_fails_reports_no_schema_text() {
+fn a_restore_of_a_snapshot_with_a_broken_schema_row_reports_no_schema_text() {
     let fixture = Fixture::new();
     let backup = fixture.run(&["backup"]);
     assert!(backup.status.success(), "{}", String::from_utf8_lossy(&backup.stderr));
