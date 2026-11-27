@@ -15,7 +15,7 @@ import { b64, clearBytes, fromUtf8, unb64, unb64Len } from './bytes';
 import { inputs, wellFormed, wellFormedDeep } from './boundary';
 import type { Inputs } from './boundary';
 import type { Bytes } from './bytes';
-import { canonicalBytes } from './json';
+import { canonicalBytes, compareText } from './json';
 import { jsonArrayCopy, jsonElements } from './elements';
 import { parseOpenedJson, serdeJson, SERDE_DEPTH } from './opened-json';
 import { aesOpen, aesSeal, key32, nonce12, unwrapWith, wrapWith } from './crypto';
@@ -345,14 +345,19 @@ async function sealMultiOwned(
   try {
     // the content key is one use, encrypt: it is not an audience key and can wrap nothing
     const content = await contentKey(secret, 'encrypt');
+    // §4.9: the list is written sorted by kid text, and the nonces supplied are assigned to the
+    // entries in that sorted order — sort the keys first, then pair them with the nonce sequence as
+    // given, so the assignment does not depend on the order the caller listed the keys in.
+    const sorted = [...audiences].sort((a, b) => compareText(a.key.kid, b.key.kid));
+    const nonces = audiences.map((a) => a.wrapNonce);
     const wraps: [string, string][] = [];
-    for (const { key, wrapNonce } of audiences) {
+    for (let i = 0; i < sorted.length; i++) {
+      const { key } = sorted[i];
       // §3.5: the envelope AD is also the context of each audience's wrap.
-      const wrap = await wrapWith(key.wrap, wrapNonce, secret, 'env', `key:${key.kid}`, ad);
+      const wrap = await wrapWith(key.wrap, nonces[i], secret, 'env', `key:${key.kid}`, ad);
       wraps.push([key.kid, b64(wrap)]);
     }
     const ct = await aesSeal(content, nonce, padded, ad);
-    wraps.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
     return { $s: 1, c: b64(ct), n: b64(nonce), w: wraps };
   } finally {
     padded.fill(0);

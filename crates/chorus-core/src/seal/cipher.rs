@@ -49,20 +49,24 @@ pub fn seal_w(
     if audiences.is_empty() {
         return Err(Error::BadInput("a w envelope needs at least one audience".into()));
     }
-    let mut wraps = Vec::with_capacity(audiences.len());
-    for a in audiences {
-        let kid = kid_secret_bytes(a.key);
-        if wraps.iter().any(|(k, _)| *k == kid) {
-            return Err(Error::BadInput("an audience key listed twice".into()));
-        }
-        let to = key_to(a.key);
-        let w = wrap(a.key, a.wrap_nonce, d, WrapFor { what: ENV_WHAT, to: &to, context: ad })?;
+    // §4.9: the list is written sorted by kid text, and the nonces passed in are assigned to the
+    // entries in that sorted order. Sort the keys first, then pair them with the supplied nonce
+    // sequence, so the assignment does not depend on the order the caller listed the keys in.
+    let mut entries: Vec<(&[u8; KEY_LEN], [u8; KID_LEN])> =
+        audiences.iter().map(|a| (a.key, kid_secret_bytes(a.key))).collect();
+    entries.sort_by_cached_key(|(_, kid)| b64(kid));
+    if entries.windows(2).any(|pair| pair[0].1 == pair[1].1) {
+        return Err(Error::BadInput("an audience key listed twice".into()));
+    }
+    let nonces: Vec<&[u8; NONCE_LEN]> = audiences.iter().map(|a| a.wrap_nonce).collect();
+    let mut wraps = Vec::with_capacity(entries.len());
+    for (index, (key, kid)) in entries.into_iter().enumerate() {
+        let to = key_to(key);
+        let w = wrap(key, nonces[index], d, WrapFor { what: ENV_WHAT, to: &to, context: ad })?;
         let mut arr = [0u8; KEY_WRAP_LEN];
         arr.copy_from_slice(&w);
         wraps.push((kid, arr));
     }
-    // the list is written sorted by kid text (§3.1); readers refuse any other order
-    wraps.sort_by_cached_key(|(kid, _)| b64(kid));
     let padded = pad(plain)?;
     let ct = aes_seal(&hkdf(d, Label::Seal), nonce, ad, &padded);
     Ok(Envelope { nonce: *nonce, ct, sealer: Sealer::Wraps(wraps) })
@@ -200,6 +204,32 @@ mod tests {
         assert_eq!(open(&corrupt, held_in(&[[7; 32]]), b"ad").unwrap_err(), Error::NoKey);
         let dup = [aud[0], aud[0]];
         assert!(seal_w(&[9; 32], &[3; 12], &dup, b"ad", b"1").is_err());
+    }
+
+    #[test]
+    fn multi_audience_nonces_are_assigned_in_sorted_key_order() {
+        // §4.9: "Randomness passed in for the wraps (nonces) is assigned to the entries in that
+        // sorted order." Four keys are supplied in descending kid order with four distinct nonces;
+        // the sorted entries take the nonce sequence as supplied, so entry i gets nonce i whatever
+        // key it belongs to.
+        let u = [6u8; 32];
+        let v = [8u8; 32];
+        let mut keys = vec![&S, &T, &u, &v];
+        keys.sort_by_key(|k| b64(&kid_secret_bytes(*k)));
+        let descending: Vec<&[u8; 32]> = keys.iter().rev().copied().collect();
+        let nonces: Vec<[u8; 12]> = (1..=4u8).map(|n| [n; 12]).collect();
+        let aud: Vec<Audience<'_>> = descending
+            .iter()
+            .zip(&nonces)
+            .map(|(key, wrap_nonce)| Audience { key, wrap_nonce })
+            .collect();
+        let env = seal_w(&[9; 32], &[3; 12], &aud, b"ad", b"[]").unwrap();
+        let Sealer::Wraps(ws) = &env.sealer else { panic!("a w envelope") };
+        let got: Vec<(String, [u8; 12])> =
+            ws.iter().map(|(kid, w)| (b64(kid), <[u8; 12]>::try_from(&w[..12]).unwrap())).collect();
+        let expected: Vec<(String, [u8; 12])> =
+            keys.iter().zip(&nonces).map(|(k, n)| (b64(&kid_secret_bytes(*k)), *n)).collect();
+        assert_eq!(got, expected);
     }
 
     #[test]

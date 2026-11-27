@@ -8,6 +8,7 @@
 
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { Inputs } from './boundary';
+import { unb64 } from './bytes';
 import { open, parseEnvelope, seal, sealMulti } from './envelope';
 import { eciesUnwrapRaw, eciesWrapWithKey, generateExchangeKey } from './device';
 import { importExchangePublic } from './crypto';
@@ -106,6 +107,27 @@ describe('sealMulti seals to the recipients and content it was called with (F2-A
     a = await importSecret(new Uint8Array(32).fill(0x11));
     b = await importSecret(new Uint8Array(32).fill(0x22));
     c = await importSecret(new Uint8Array(32).fill(0x33));
+  });
+
+  it('assigns the supplied wrap nonces to the sorted key order (§4.9)', async () => {
+    // four audiences are supplied with distinct nonces in an order that is not the kid order; the
+    // sorted entries take the nonce sequence as supplied, so wrap i carries nonce i
+    const keys = [a, b, c].sort((x, y) => (x.kid < y.kid ? -1 : x.kid > y.kid ? 1 : 0));
+    const supplied = [...keys].reverse();
+    const nonces = [0xb1, 0xb2, 0xb3].map(wrapNonce);
+    const envelope = await sealMulti({
+      content: content(),
+      nonce: nonce(),
+      ad,
+      value: 'sorted',
+      audiences: supplied.map((key, i) => ({ key, wrapNonce: nonces[i] })),
+    });
+    expect(envelope.w.map(([kid]) => kid)).toEqual(keys.map((key) => key.kid));
+    envelope.w.forEach(([, wrap], i) => {
+      const bytes = unb64(wrap);
+      expect(Array.from(bytes.slice(0, 12))).toEqual(Array.from(nonces[i]));
+    });
+    expect(await open({ envelope, keys: [a, b, c], ad })).toBe('sorted');
   });
 
   it('keeps the audience list it was given when the caller empties it while the seal is pending', async () => {
