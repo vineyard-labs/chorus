@@ -796,7 +796,9 @@ fn chats_for(
 fn identity_row(conn: &Connection, account: &str) -> anyhow::Result<(String, i64, String, i64, String)> {
     Ok(conn
         .prepare_cached(IDENTITY_ROW)?
-        .query_row(params![account], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+        .query_row(params![account, crate::db::GENERATION_KEY], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
         .optional()?
         .unwrap_or_else(|| (String::new(), 0, String::new(), 0, String::new())))
 }
@@ -1454,11 +1456,12 @@ static CHANNELS: std::sync::LazyLock<String> = std::sync::LazyLock::new(crate::a
 static CHATS_IN_SPACE: std::sync::LazyLock<String> = std::sync::LazyLock::new(crate::ancestry::account_chats_in_space);
 
 /// The account's invalidation counters and the database's generation token, one statement (the
-/// generation is a single `server_meta` row; the counters a primary-key lookup).
+/// generation is a single `server_meta` row; the counters a primary-key lookup). `?2` is
+/// [`crate::db::GENERATION_KEY`], so the key is named once for the whole server.
 const IDENTITY_ROW: &str = "SELECT m.value, coalesce(c.config_seq, 0), coalesce(c.config_op_id, ''),
         coalesce(c.presence_seq, 0), coalesce(c.presence_op_id, '')
         FROM server_meta m LEFT JOIN identity_cache c ON c.account_id = ?1
-        WHERE m.key = 'generation'";
+        WHERE m.key = ?2";
 
 /// Whether a DM hop's stored list (`?2`, the JSON text when it is an array of strings) names any of
 /// `?1`'s members. Every `member` row counts, archived and deleted included, exactly as
@@ -1479,28 +1482,42 @@ const LEGACY_FRONT_BOUNDS: &str = "SELECT max(CASE WHEN start_at <= ?2 THEN star
         min(CASE WHEN end_at IS NOT NULL AND end_at > ?2 THEN end_at END)
         FROM front_interval WHERE account_id = ?1";
 
-/// A configured account's front boundaries (§1.7), in ONE pass over its front ops: the latest front
-/// op at or before `?2`, and the earliest one after it. The partial `op_front_scope_seq` index
-/// (migration 0010) covers `(scope, seq)` for front ops only, and SQLite matches it only when the
-/// statement itself says `kind GLOB 'front.*'`; the `IN` list alone falls back to `op_scope_seq`
-/// and reads every op of the account (Neon, ACCESS-0 r2 finding 6). Every front kind is here —
-/// `'front.unretract'` was missing from the old "is anything later" probe, so an unretract after
-/// `at` left the system unrefolded.
-const FRONT_BOUNDS: &str = "SELECT max(CASE WHEN coalesce(occurred_at, device_at) <= ?2
-                                          THEN coalesce(occurred_at, device_at) END),
-        min(CASE WHEN coalesce(occurred_at, device_at) > ?2 THEN coalesce(occurred_at, device_at) END)
-        FROM op WHERE scope = ?1 AND status = 'applied'
+/// Which front ops bound presence: every applied front op of the account. One definition (D-443):
+/// the cold one-pass bounds [`FRONT_BOUNDS`] and the memoized time list [`FRONT_TIMES`] both build
+/// their `WHERE` from it, so the cache's bypass and interval cannot drift from the cold resolve when
+/// a kind is added to one list (Opus, ACCESS-0 r3 finding L1).
+///
+/// The partial `op_front_scope_seq` index (migration 0010) covers `(scope, seq)` for front ops only,
+/// and SQLite matches it only when the statement itself says `kind GLOB 'front.*'`; the `IN` list
+/// alone falls back to `op_scope_seq` and reads every op of the account (Neon, ACCESS-0 r2 finding
+/// 6). Every front kind is here — `'front.unretract'` was missing from the old "is anything later"
+/// probe, so an unretract after `at` left the system unrefolded.
+macro_rules! front_ops_where {
+    () => {
+        "status = 'applied'
           AND kind GLOB 'front.*'
           AND kind IN ('front.define','front.layer','front.change','front.switch','front.add',
-                       'front.remove','front.update','front.retract','front.unretract','front.amend')";
+                       'front.remove','front.update','front.retract','front.unretract','front.amend')"
+    };
+}
+
+/// The predicate above, as the string the source scan and the tests can compare.
+const FRONT_OPS_WHERE: &str = front_ops_where!();
+
+/// A configured account's front boundaries (§1.7), in ONE pass over its front ops: the latest front
+/// op at or before `?2`, and the earliest one after it.
+const FRONT_BOUNDS: &str = concat!(
+    "SELECT max(CASE WHEN coalesce(occurred_at, device_at) <= ?2
+                     THEN coalesce(occurred_at, device_at) END),
+        min(CASE WHEN coalesce(occurred_at, device_at) > ?2 THEN coalesce(occurred_at, device_at) END)
+        FROM op WHERE scope = ?1 AND ",
+    front_ops_where!()
+);
 
 /// Every applied front op's time for one account (`?1` is its scope): the boundaries
 /// [`front_boundaries`] memoizes, one list per presence revision.
-const FRONT_TIMES: &str = "SELECT coalesce(occurred_at, device_at) FROM op
-        WHERE scope = ?1 AND status = 'applied'
-          AND kind GLOB 'front.*'
-          AND kind IN ('front.define','front.layer','front.change','front.switch','front.add',
-                       'front.remove','front.update','front.retract','front.unretract','front.amend')";
+const FRONT_TIMES: &str =
+    concat!("SELECT coalesce(occurred_at, device_at) FROM op WHERE scope = ?1 AND ", front_ops_where!());
 
 /// A legacy account's `front_interval` edges: the other half of [`front_boundaries`]'s list (§1.7).
 const LEGACY_EDGES: &str = "SELECT start_at FROM front_interval WHERE account_id = ?1
