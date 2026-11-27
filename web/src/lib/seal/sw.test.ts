@@ -146,6 +146,27 @@ describe('buildAd: the bound values of §3.3', () => {
     expect(Array.from(withQuotes.slice(-12))).toEqual([0, 1, 0x71, 0, 7, 0x22, 0x61, 0x5c, 0x22, 0x5c, 0x5c, 0x22]);
   });
 
+  it('trims a bound value’s wire text in one pass, however long a whitespace run is (F2)', () => {
+    // the old unanchored trailing-run trim retried the end-of-string assertion from every space of
+    // a hostile run (minutes at this size), so this case is a hang without a linear trim. No
+    // wall-clock assertion: finishing inside vitest's own timeout is the bound.
+    const run = ' '.repeat(200_000);
+    // the run makes the value itself past lp's 65 535 bytes, so the answer is too_long — the point is
+    // that the answer arrives at all, and at once
+    expect(codeOf(() => buildAd({ ...base, boundJson: [['n', `"a${run}b"`]] }))).toBe('too_long');
+    // whitespace around a token, where the trim is the whole cost: trimmed to null, it builds
+    expect(Array.from(buildAd({ ...base, boundJson: [['n', `${run}null${run}`]] }))).toEqual(
+      Array.from(buildAd({ ...base, bound: [['n', null]] })),
+    );
+    // a run inside a value that still fits: the spaces are kept, and the text is the parsed value's
+    const fits = ' '.repeat(60_000);
+    expect(Array.from(buildAd({ ...base, boundJson: [['n', `"a${fits}b"`]] }))).toEqual(
+      Array.from(buildAd({ ...base, bound: [['n', `a${fits}b`]] })),
+    );
+    // and a list, where the run sits inside its first element's text
+    expect(codeOf(() => buildAd({ ...base, boundJson: [['n', `["a${run}b"]`]] }))).toBe('too_long');
+  });
+
   it('refuses 65 536 bound values before building anything, and takes 65 535', () => {
     const many = Array.from({ length: 0xffff }, () => ['n', null] as [string, null]);
     expect(buildAd({ ...base, bound: many }).length).toBeGreaterThan(0xffff);

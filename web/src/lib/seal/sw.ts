@@ -187,6 +187,11 @@ export interface SwAdInput {
   boundJson?: [string, string][] | null;
 }
 
+/** JSON's own whitespace: space, tab, LF, CR. */
+function isJsonSpace(code: number): boolean {
+  return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d;
+}
+
 /**
  * A bound value's canonical JSON text from its own wire text, judged as `boundText` judges the
  * parsed value: `null`, a string, an integer in ±(2^53 − 1) or a list of strings. The token itself
@@ -194,7 +199,15 @@ export interface SwAdInput {
  */
 function boundTextOf(jsonText: string): string {
   if (typeof jsonText !== 'string' || LONE_SURROGATE.test(jsonText)) throw new SwError('bad_input');
-  const text = jsonText.replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, '');
+  // whitespace at either end trimmed by index, in one pass: a regex's unanchored trailing run
+  // retries the end-of-string assertion from every space of a hostile run, which is quadratic
+  // (laneB E1 fix-r2 F2, the same fix as B8's in ./recovery-code). Core trims nothing, so the
+  // caller hands the exact token; this only makes wire text with padding around it read the same.
+  let start = 0;
+  let end = jsonText.length;
+  while (start < end && isJsonSpace(jsonText.charCodeAt(start))) start++;
+  while (end > start && isJsonSpace(jsonText.charCodeAt(end - 1))) end--;
+  const text = start === 0 && end === jsonText.length ? jsonText : jsonText.slice(start, end);
   if (text === 'null') return 'null';
   if (text.startsWith('"')) {
     let value: unknown;
