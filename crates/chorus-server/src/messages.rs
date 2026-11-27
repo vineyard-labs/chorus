@@ -13,9 +13,10 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::access::item::{PUBLIC_MESSAGE_SQL, history_sql};
 use crate::api_data::{DataError, Principal};
 use crate::ingest;
-use crate::visibility::{PUBLIC_MESSAGE_SQL, history_sql, visible_channel_expr_sql, visible_message_sql};
+use crate::visibility::{visible_channel_expr_sql, visible_message_sql};
 
 /// `authors` keeps their order (D-007, D-082: the first is the primary speaker): the message's
 /// authors by `position`, then authors found only in segments, in segment then position order;

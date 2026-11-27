@@ -68,7 +68,7 @@ impl<'a> CurrentView<'a> {
             self.channels.insert(id.to_string(), false);
             return Ok(false);
         }
-        let hist_sql = format!("SELECT {}", crate::visibility::message_history_sql("?2", "?1"));
+        let hist_sql = format!("SELECT {}", crate::access::item::message_history_sql("?2", "?1"));
         // Evaluate top-down (root -> leaf) iteratively so every hop memoizes into `self.channels`
         // with zero call-stack recursion.
         let mut ok = true;
@@ -178,7 +178,7 @@ impl<'a> CurrentView<'a> {
             return Ok(false);
         }
         // history from before the account joined (D-133)
-        let sql = format!("SELECT {} FROM message m WHERE m.id = ?1", crate::visibility::history_sql("?2", "m"));
+        let sql = format!("SELECT {} FROM message m WHERE m.id = ?1", crate::access::item::history_sql("?2", "m"));
         Ok(self.conn.prepare_cached(&sql)?.query_row(params![id, self.p.account_id], |r| r.get::<_, bool>(0))?)
     }
     fn cutoff(&mut self, channel: &str) -> Result<Option<i64>, DataError> {
@@ -397,7 +397,7 @@ impl<'a> CurrentView<'a> {
              WHERE m.channel_id=?1 AND (m.occurred_at,m.id){op}(?2,?3) AND m.deleted_at IS NULL
                AND (?4=0 OR m.account_id=?5) AND (?6 IS NULL OR m.occurred_at>?6) AND {history}
              ORDER BY m.occurred_at {direction},m.id {direction}",
-            history = crate::visibility::history_sql("?5", "m"),
+            history = crate::access::item::history_sql("?5", "m"),
         );
         let mut st = self.conn.prepare_cached(&sql)?;
         let mut rows = st.query(params![
@@ -475,6 +475,6 @@ pub fn message_sql(account: &str, channels: &str, front: &str, cutoffs: &str, to
             m.account_id={account} AND json_type(m.visibility,'$.member_ids')='array'
             AND EXISTS(SELECT 1 FROM json_each(m.visibility,'$.member_ids') a WHERE a.type='text' AND a.value IN (SELECT value FROM json_each({front}))) END
           ELSE 0 END END"#,
-        history = crate::visibility::history_sql(account, "m"),
+        history = crate::access::item::history_sql(account, "m"),
     )
 }

@@ -16,4 +16,5 @@
 //! export, redact and scope next, `write::judge` last.
 
 pub mod chain;
+pub mod item;
 pub mod rights;

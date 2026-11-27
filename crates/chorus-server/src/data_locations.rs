@@ -1835,10 +1835,10 @@ mod tests {
         let sqls = [
             crate::access::chain::message_channel_sql("?1"),
             crate::access::chain::message_account_sql("?1"),
-            crate::visibility::message_public_sql("?1"),
+            crate::access::item::message_public_sql("?1"),
             crate::access::chain::message_known_sql("?1"),
             crate::access::chain::message_erased_sql("?1"),
-            crate::visibility::message_history_sql("?2", "?1"),
+            crate::access::item::message_history_sql("?2", "?1"),
         ];
         for sql in &sqls {
             let padded = format!(" {} ", sql);

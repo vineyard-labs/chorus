@@ -92,8 +92,8 @@ const RULES: &[Rule] = &[
                 reason: "the membership and role joins of the one permission evaluator, `is_member`, `role`",
             },
             AllowEntry {
-                file: "crates/chorus-server/src/visibility.rs",
-                reason: "Slice 1a join-history floor SQL until Slice 1b `access/item.rs`",
+                file: "crates/chorus-server/src/access/item.rs",
+                reason: "the item rule's join-history floor (D-133, ACCESS.md §2.7 item 3)",
             },
             AllowEntry {
                 file: "crates/chorus-server/src/project.rs",
@@ -162,8 +162,12 @@ const RULES: &[Rule] = &[
         ],
         allow: &[
             AllowEntry {
+                file: "crates/chorus-server/src/access/item.rs",
+                reason: "the item rule itself: `PUBLIC_MESSAGE_SQL`, `history_sql`, the history floor (ACCESS.md §2.7)",
+            },
+            AllowEntry {
                 file: "crates/chorus-server/src/access/chain.rs",
-                reason: "Slice 1a bounded chain visibility & ancestor history cutoff until Slice 1b `access/chain.rs`",
+                reason: "the bounded chain CTE applies the item rule at every ancestor (G3, ACCESS.md §2.8)",
             },
             AllowEntry {
                 file: "crates/chorus-server/src/visibility.rs",

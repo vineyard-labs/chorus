@@ -539,7 +539,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
             if p.get("poll").is_some_and(|v| !v.is_null()) {
                 wanted.push("poll");
             }
-            if !crate::visibility::is_public(p.get("visibility")) {
+            if !crate::access::item::is_public(p.get("visibility")) {
                 wanted.push("aside");
             }
             let mut refused = None;

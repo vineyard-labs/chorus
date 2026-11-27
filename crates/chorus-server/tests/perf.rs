@@ -290,7 +290,7 @@ fn remove_db(path: &std::path::Path) {
     }
 }
 
-/// D-133's history rule joins every visibility check (`visibility::history_sql`): a late joiner's
+/// D-133's history rule joins every visibility check (`chorus_server::access::item::history_sql`): a late joiner's
 /// catch-up digest over a busy shared space must stay inside the reconnect budget (SPEC §9: a
 /// week offline fully synced ≤ 10 s), and a page of messages from before joining must stay quick.
 /// `CHORUS_PERF_MSGS` sets the number of messages (default 100 000).

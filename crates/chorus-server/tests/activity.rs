@@ -787,7 +787,7 @@ fn chat_and_sender_icons_follow_space_channel_and_dm_rules() {
     assert_eq!(items[0]["chat"]["direct"], false);
 }
 
-/// A thread is as private as its parent (`visibility::PUBLIC_MESSAGE_SQL`): what the Stars say in a
+/// A thread is as private as its parent (`chorus_server::access::item::PUBLIC_MESSAGE_SQL`): what the Stars say in a
 /// thread under their own system-only aside never reaches Alex's account, as sync never sends it.
 #[test]
 fn a_thread_under_a_private_aside_notifies_nobody_else() {

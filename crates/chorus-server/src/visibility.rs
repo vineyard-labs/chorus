@@ -8,45 +8,12 @@ use chorus_core::sync::Digest;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde_json::Value;
 
-use crate::access::chain::{
-    message_account_sql, message_channel_sql, message_erased, message_known_sql, message_meta_sql,
+use crate::access::chain::{message_account_sql, message_channel_sql, message_erased, message_known_sql};
+use crate::access::item::{
+    PUBLIC_MESSAGE_SQL, history_cutoff_sql, history_hidden_sql, history_sql, is_public, message_history_sql,
+    message_own_or_public_sql, message_public_sql,
 };
 use crate::oplog;
-
-/// Whether a message (an SQL expression) is public: a row's own visibility (NULL is the legacy
-/// default public value, any mode other than `all` is private), or a tombstone's mode `all`. A
-/// legacy bare `{"purged":true}` tombstone says nothing about who could see it, so it is private,
-/// and a damaged row whose `visibility` is not JSON fails closed the same way (`ACCESS-1a`).
-pub fn message_public_sql(id: &str) -> String {
-    let vis = message_meta_sql(id, "visibility");
-    format!(
-        "coalesce(((EXISTS (SELECT 1 FROM message vm_mp WHERE vm_mp.id = {id}) AND {vis} IS NULL)
-          OR (json_valid({vis}) AND json_extract({vis}, '$.mode') = 'all')), 0)"
-    )
-}
-
-/// SQL boolean: may `account` (an SQL expression, e.g. `?2`) read the message `id` by the history
-/// rule (D-133) - its own, one received after the account's current join, or the `history`
-/// permission? The channel and the receive time come from the row or the tombstone, so a purged
-/// public parent from before the account joined still hides its thread.
-pub fn message_history_sql(account: &str, id: &str) -> String {
-    history_of_sql(account, &message_channel_sql(id), &message_meta_sql(id, "received_at"), &message_account_sql(id))
-}
-
-/// SQL boolean: the message `id` is the account's own or public (the write-side test of
-/// [`message_accessible`]); a legacy tombstone has no visibility and is not public.
-pub fn message_own_or_public_sql(account: &str, id: &str) -> String {
-    format!("coalesce(({} = {account} OR {}), 0)", message_account_sql(id), message_public_sql(id))
-}
-
-/// A message's own visibility is public (`NULL` is the legacy/default public value).
-/// Ancestor visibility is enforced recursively by [`visible_channel_expr_sql`].
-pub const PUBLIC_MESSAGE_SQL: &str =
-    "(m.visibility IS NULL OR (json_valid(m.visibility) AND json_extract(m.visibility, '$.mode') = 'all'))";
-
-pub fn is_public(value: Option<&Value>) -> bool {
-    value.is_none_or(|v| v.is_null() || v.get("mode").and_then(Value::as_str) == Some("all"))
-}
 
 /// A message every account that may view its channel may see (not a private aside), for the
 /// account in the SQL expression `account` (e.g. `?2`): public itself, join history (D-133) on
@@ -68,52 +35,6 @@ fn sync_visible_message_sql(account: &str, id: &str) -> String {
         message_public_sql(id),
         message_history_sql(account, id),
         sync_visible_channel_expr_sql(account, &message_channel_sql(id), None),
-    )
-}
-
-/// SQL: the `received_at` floor for join-history filtering (D-133) in `space` for `account`.
-/// Returns `i64::MIN` when `account` has `history` or is not a present member (guest),
-/// `space_member.joined_at` when a present member without `history`, or `NULL` (fail closed)
-/// when a present member has an unknown join time.
-fn history_cutoff_sql(account: &str, space: &str) -> String {
-    format!(
-        "CASE WHEN {} THEN -9223372036854775808
-              WHEN EXISTS (SELECT 1 FROM space_member hsm
-                            WHERE hsm.space_id = {space} AND hsm.account_id = {account} AND hsm.is_present)
-                THEN (SELECT hsm.joined_at FROM space_member hsm
-                       WHERE hsm.space_id = {space} AND hsm.account_id = {account} AND hsm.is_present)
-              ELSE -9223372036854775808
-         END",
-        crate::access::rights::can_space_sql(account, space, "history"),
-    )
-}
-
-/// History before joining (D-133): may `account` (SQL) read a message by the `history` rule,
-/// given its channel, receive time and account (SQL expressions)? Its own, any message for an
-/// account that isn't a present member (a guest's channel override already decides), one the
-/// server received at or after the account's current join (`space_member.joined_at`; unknown =
-/// never, failing closed), or the `history` permission. Projected channels with NULL `space_id`
-/// fail closed; unprojected early channels pass.
-fn history_of_sql(account: &str, channel: &str, received_at: &str, owner: &str) -> String {
-    let space = crate::access::chain::channel_space_sql(channel);
-    format!(
-        "coalesce(({owner} = {account}
-          OR (NOT EXISTS (SELECT 1 FROM channel hcn WHERE hcn.id = {channel} AND hcn.space_id IS NULL)
-              AND (coalesce({received_at}, 0) >= coalesce((SELECT coalesce(hsm.joined_at, 9223372036854775807)
-                     FROM space_member hsm WHERE hsm.space_id = {space} AND hsm.account_id = {account} AND hsm.is_present), -1)
-                   OR {}))), 0)",
-        crate::access::rights::can_space_sql(account, &space, "history")
-    )
-}
-
-/// History before joining (D-133): may `account` (SQL) read the message row `m` (an alias) by the
-/// `history` rule?
-pub fn history_sql(account: &str, m: &str) -> String {
-    history_of_sql(
-        account,
-        &format!("{m}.channel_id"),
-        &format!("coalesce({m}.received_at, 0)"),
-        &format!("{m}.account_id"),
     )
 }
 
@@ -202,14 +123,6 @@ pub(crate) fn channel_visible(conn: &Connection, account: &str, channel: &str) -
     conn.prepare_cached(&sql)?.query_row(params![channel, account], |r| r.get(0))
 }
 
-/// The join-history floor (D-133) for `account` in `space`, as [`history_cutoff_sql`] computes it:
-/// `i64::MIN` with `history` or for a guest, the join time for a present member without it, and
-/// `None` (fail closed) for a present member whose join time is unknown.
-pub(crate) fn history_cutoff(conn: &Connection, account: &str, space: &str) -> rusqlite::Result<Option<i64>> {
-    conn.prepare_cached(&format!("SELECT {}", history_cutoff_sql("?1", "?2")))?
-        .query_row(params![account, space], |r| r.get(0))
-}
-
 /// Thread-ancestry walks shared by every account ONE op is judged for (D-443, D3 r9): each channel
 /// is walked once through [`crate::access::chain::walk`] and the outcome reused for every recipient of
 /// a fan-out, by the sync rule and the chat policy alike. Never keep one across ops: the walks
@@ -232,18 +145,6 @@ impl Chains {
         self.walks.insert(channel.to_string(), walk.clone());
         Ok(walk)
     }
-}
-
-/// The ids among `ids` of messages `account` may not read by the history rule alone. Both known
-/// kinds count: a projected row and a purged tombstone (which still knows its channel and receive
-/// time, D-463); an unknown id is an early reference and passes.
-fn history_hidden_sql() -> String {
-    format!(
-        "SELECT x.id FROM (SELECT value AS id FROM json_each(json_array({{ids}}))) x
-          WHERE {} AND NOT {}",
-        message_known_sql("x.id"),
-        message_history_sql("?1", "x.id")
-    )
 }
 
 fn visible_attachment_sql(account: &str) -> String {
@@ -269,11 +170,11 @@ fn post_readable(conn: &Connection, author: &str, id: &str) -> rusqlite::Result<
 /// `forbidden` / D-271 `chat_read_only`.
 fn channel_accessible(conn: &Connection, author: &str, channel_id: &str) -> rusqlite::Result<bool> {
     let outcome = crate::access::chain::walk(conn, channel_id)?;
-    let hist_sql = format!("SELECT {}", crate::visibility::message_history_sql("?2", "?1"));
+    let hist_sql = format!("SELECT {}", crate::access::item::message_history_sql("?2", "?1"));
     for step in outcome.hops() {
         let Some(parent) = step.via_parent.as_ref() else { continue };
         if parent.account_id.as_deref() != Some(author) {
-            if !crate::access::chain::stored_public(parent.visibility.as_deref(), parent.purged) {
+            if !crate::access::item::stored_public(parent.visibility.as_deref(), parent.purged) {
                 return Ok(false);
             }
             if !conn.prepare_cached(&hist_sql)?.query_row(params![&parent.id, author], |r| r.get::<_, bool>(0))? {

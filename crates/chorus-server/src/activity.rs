@@ -357,7 +357,7 @@ pub fn on_op(conn: &Connection, o: &Op, now: i64) -> anyhow::Result<()> {
         return handover_waits(conn, o, author, now);
     }
     let p = &o.payload;
-    if !crate::visibility::is_public(p.get("visibility")) {
+    if !crate::access::item::is_public(p.get("visibility")) {
         return Ok(());
     }
     let channel_id = p.get("channel_id").and_then(Value::as_str).unwrap_or_default();

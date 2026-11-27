@@ -387,29 +387,18 @@ pub fn chain_admits(conn: &Connection, account: &str, outcome: &WalkOutcome) -> 
         if parent.account_id.as_deref() == Some(account) {
             continue;
         }
-        if !stored_public(parent.visibility.as_deref(), parent.purged) {
+        if !crate::access::item::stored_public(parent.visibility.as_deref(), parent.purged) {
             return Ok(false);
         }
         let floor = match cutoff {
             Some(floor) => floor,
-            None => *cutoff.insert(crate::visibility::history_cutoff(conn, account, space_id)?),
+            None => *cutoff.insert(crate::access::item::history_cutoff(conn, account, space_id)?),
         };
         if !floor.is_some_and(|c| parent.received_at.unwrap_or(0) >= c) {
             return Ok(false);
         }
     }
     Ok(true)
-}
-
-/// A stored `message.visibility` that is public, read exactly as [`visible_channel_sql`] reads it:
-/// SQL `NULL`, or JSON whose `mode` is `"all"`. A purged tombstone's `NULL` means the legacy bare
-/// `{"purged":true}`, which says nothing about who saw the message, so it is not public.
-pub(crate) fn stored_public(visibility: Option<&str>, purged: bool) -> bool {
-    match visibility {
-        None => !purged,
-        Some(s) => serde_json::from_str::<serde_json::Value>(s)
-            .is_ok_and(|v| v.get("mode").and_then(serde_json::Value::as_str) == Some("all")),
-    }
 }
 
 /// Why creating a thread under `parent_message_id` is refused (D-271, D-442).
