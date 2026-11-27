@@ -48,8 +48,15 @@ const BANNED_PATHS: &[(&str, &[&str])] = &[
 
 /// Modules that may not be renamed by a `use … as`: `use chorus_core::identity::access as acc;` (or
 /// `use …::{self as acc}`) puts the choke point behind a token the scan cannot follow, so naming
-/// the module in an alias is itself the violation (D3 merge review 2).
-const UNRENAMEABLE: &[&str] = &["access", "identity", "identity_load"];
+/// the module in an alias is itself the violation (D3 merge review 2). `identity_load` is not here:
+/// the loader's name is distinctive, and [`loader_violations`] already flags every bare use of
+/// it, alias or not.
+const UNRENAMEABLE: &[&str] = &["access", "identity"];
+
+/// Cannot be used as a variable/function name, so `identity_load` is a token no other identifier
+/// contains. Every occurrence outside `identity_load.rs` must be the start of a `::` path; the one
+/// exception is the module declaration in `lib.rs`.
+const LOADER: &str = "identity_load";
 
 /// The items named right after `module::` at `at` (one item, or each item of a `{…}` list; `*` for
 /// a glob). `at` points just past the `::`.
@@ -220,6 +227,92 @@ fn in_use_statement(code: &[char], at: usize) -> bool {
     starts_with_at(code, start, "use") && code.get(start + 3).is_some_and(|c| c.is_whitespace())
 }
 
+/// Is the loader's name at `at` the module declaration (`pub mod identity_load;`) in `lib.rs`? That
+/// declaration is the one occurrence the token rule allows.
+fn is_module_declaration(code: &[char], at: usize) -> bool {
+    let mut end = at;
+    while end > 0 && code[end - 1].is_whitespace() {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0 && is_ident(code[start - 1]) {
+        start -= 1;
+    }
+    let word: String = code[start..end].iter().collect();
+    let after = skip_ws(code, at + LOADER.chars().count());
+    word == "mod" && code.get(after) == Some(&';')
+}
+
+/// Does the `::{…}` group opening at `open` name `self` or `*`? `identity_load::{self as il}` and
+/// `identity_load::*` both hand the module to a token the scan cannot follow; a group that only
+/// lists items does not.
+fn group_names_self_or_star(code: &[char], open: usize) -> bool {
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < code.len() {
+        match code[i] {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            '*' => return true,
+            c if is_ident(c) => {
+                let start = i;
+                let mut k = i;
+                while k < code.len() && is_ident(code[k]) {
+                    k += 1;
+                }
+                let word: String = code[start..k].iter().collect();
+                if word == "self" {
+                    return true;
+                }
+                i = k;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// The loader's name, wherever it appears. The scan cannot follow a token through a macro or a
+/// `#[path]` remount, so the rule is the token itself: outside `identity_load.rs`, every occurrence
+/// must start a `::` path (the declaration in `lib.rs` is the one exception), and a `::{…}` group
+/// under it may not name `self` or `*`. This catches `import!(identity_load)`, `crate::$m` with the
+/// name as an argument, and a second copy of the module; none of them look like an alias.
+fn loader_violations(
+    rel: &str,
+    code: &[char],
+    in_test: &impl Fn(usize) -> bool,
+    line_of: &impl Fn(usize) -> usize,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for at in keyword_at(code, LOADER).into_iter().filter(|p| !in_test(*p)) {
+        if rel == "lib.rs" && is_module_declaration(code, at) {
+            continue;
+        }
+        let after = skip_ws(code, at + LOADER.chars().count());
+        if !starts_with_at(code, after, "::") {
+            out.push(format!(
+                "{rel}:{}: `{LOADER}` is not the start of a `::` path (a rename, a paste, or a copy of the module) outside {ALLOWED}",
+                line_of(at)
+            ));
+            continue;
+        }
+        if code.get(after + 2) == Some(&'{') && group_names_self_or_star(code, after + 2) {
+            out.push(format!(
+                "{rel}:{}: `{LOADER}::{{…}}` names `self` or `*` (a renamed or globbed module) outside {ALLOWED}",
+                line_of(at)
+            ));
+        }
+    }
+    out
+}
+
 /// Every place `rel` (a path under `src/`) answers the chat-policy question outside the choke point.
 fn scan_source(rel: &str, full: &str) -> Vec<String> {
     if rel == ALLOWED {
@@ -233,10 +326,16 @@ fn scan_source(rel: &str, full: &str) -> Vec<String> {
     let mut out = Vec::new();
 
     for &(s, e) in lexed.strings.iter().filter(|(s, _)| !in_test(*s)) {
-        if lexed.chars[s..e].iter().collect::<String>().contains("chat_exclude") {
+        let text: String = lexed.chars[s..e].iter().collect();
+        if text.contains("chat_exclude") {
             out.push(format!("{rel}:{}: a string reads the chat_exclude prefs outside {ALLOWED}", line_of(s)));
         }
+        // `#[path = "identity_load.rs"] mod il;`: a second, unscanned copy of the module
+        if text.contains(LOADER) {
+            out.push(format!("{rel}:{}: a string names `{LOADER}` outside {ALLOWED}", line_of(s)));
+        }
     }
+    out.extend(loader_violations(rel, code, &in_test, &line_of));
     for name in BANNED_IDENTS {
         for at in keyword_at(code, name).into_iter().filter(|p| !in_test(*p)) {
             out.push(format!("{rel}:{}: `{name}` outside {ALLOWED}", line_of(at)));
@@ -362,6 +461,25 @@ fn guard_catches_core_calls_loads_aliases_and_exclusion_reads() {
             "exclusion prefs in SQL",
             "const Q: &str = \"SELECT 1 FROM pref WHERE account_id=?1 AND key LIKE 'chat_exclude:%'\";",
         ),
+        // --- the loader's own name, wherever it appears (round 4) ---
+        (
+            "macro pastes the loader name into a use",
+            "macro_rules! import { ($m:ident) => { use crate::$m as il; }; }\nimport!(identity_load);\nfn f() { il::load(conn, a, 0); }",
+        ),
+        (
+            "macro pastes the loader name into a call",
+            "macro_rules! via { ($m:ident) => { crate::$m::load(conn, a, 0) }; }\nfn f() { via!(identity_load); }",
+        ),
+        ("the loader name pasted by stringify", "const NAME: &str = stringify!(identity_load);"),
+        (
+            "#[path] mounts a second copy of the module",
+            "#[allow(dead_code)] #[path = \"identity_load.rs\"] mod il;\nfn f() { il::load(conn, a, 0); }",
+        ),
+        ("a raw string names the loader", "const S: &str = r\"identity_load\";"),
+        ("a byte string names the loader", "const S: &[u8] = b\"identity_load\";"),
+        ("the loader module itself re-exported", "use crate::identity_load;\n"),
+        ("loader alias via a self group", "use crate::identity_load::{self as il};\nfn f() { il::load(conn, a, 0); }"),
+        ("loader glob", "use crate::identity_load::*;\n"),
     ];
     for (what, text) in cases {
         assert!(!scan_source("activity.rs", text).is_empty(), "{what} must be caught: {text}");
