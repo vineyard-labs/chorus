@@ -21,6 +21,16 @@ use super::cipher;
 use super::classes::{self, KeyRule, OpParts, OwnedCoordinates, Segment};
 use super::{ad, envelope, pad};
 
+/// Why an envelope cannot stand for a value of `rule` (§3.5): a card is never a `w` envelope; each
+/// is sealed under its card key. Readers, the keyless check and the writer's finish all use this
+/// one rule, so a multi-audience card is refused wherever it is met (laneB E1 Astra A4).
+fn envelope_form_problem(rule: KeyRule, env: &envelope::Envelope) -> Option<&'static str> {
+    match (rule, &env.sealer) {
+        (KeyRule::Card, envelope::Sealer::Wraps(_)) => Some("bad_envelope"),
+        _ => None,
+    }
+}
+
 /// Whether `path` names a sealed file key (§3.6): the record's `file_key`, `avatar_key` or
 /// `banner_key`, each carried as the JSON string `b64(F)` for 32 bytes of `F`.
 fn is_file_key_path(path: &str) -> bool {
@@ -159,7 +169,12 @@ pub fn finish(kind: &str, payload: &Value, sealed: &[(String, Value)]) -> Result
             return Err(format!("{kind}: {path} is sealed twice"));
         }
         seen.push(path);
-        envelope::Envelope::from_value(envelope).map_err(|e| format!("{kind}: {path}: {}", e.code()))?;
+        let env = envelope::Envelope::from_value(envelope).map_err(|e| format!("{kind}: {path}: {}", e.code()))?;
+        if let Some(present) = want.iter().find(|p| p.path == *path) {
+            if let Some(code) = envelope_form_problem(present.rule, &env) {
+                return Err(format!("{kind}: {path}: {code}"));
+            }
+        }
     }
     seen.sort_unstable();
     let mut expected: Vec<&str> = want.iter().map(|p| p.path.as_str()).collect();
@@ -241,6 +256,10 @@ pub fn open_plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Open
                 continue;
             }
         };
+        if let Some(code) = envelope_form_problem(sealed.rule, &parsed) {
+            failures.push((path, code));
+            continue;
+        }
         let coordinates = match classes::coordinates(op, &path) {
             Ok(coordinates) => coordinates,
             Err(_) => {
@@ -299,7 +318,11 @@ pub fn open_finish(kind: &str, payload: &Value, opened: &[(String, Value)]) -> R
         if !envelope::looks_sealed(sealed.value) {
             return Err(format!("{kind}: {}: must_seal", sealed.path));
         }
-        envelope::Envelope::from_value(sealed.value).map_err(|e| format!("{kind}: {}: {}", sealed.path, e.code()))?;
+        let env = envelope::Envelope::from_value(sealed.value)
+            .map_err(|e| format!("{kind}: {}: {}", sealed.path, e.code()))?;
+        if let Some(code) = envelope_form_problem(sealed.rule, &env) {
+            return Err(format!("{kind}: {}: {code}", sealed.path));
+        }
     }
     if let Some(path) = plain_envelopes(&classified, payload).first() {
         return Err(format!("{kind}: {path}: bad_envelope (a plain value shaped like an envelope)"));
@@ -393,12 +416,16 @@ fn check_classified(kind: &str, classified: &classes::Classified, payload: &Valu
         }
         match envelope::Envelope::from_value(sealed.value) {
             Err(e) => failures.push((path, e.code())),
-            // §3.4: the server refuses a ciphertext that is not a padded size, so an honest writer
-            // who forgot to pad is caught
-            Ok(env) if !pad::is_padded_len((env.ct.len() - envelope::TAG_LEN) as u64) => {
-                failures.push((path, "bad_size"))
+            Ok(env) => {
+                if let Some(code) = envelope_form_problem(sealed.rule, &env) {
+                    // §3.5: cards are never `w` envelopes
+                    failures.push((path, code));
+                } else if !pad::is_padded_len((env.ct.len() - envelope::TAG_LEN) as u64) {
+                    // §3.4: the server refuses a ciphertext that is not a padded size, so an
+                    // honest writer who forgot to pad is caught
+                    failures.push((path, "bad_size"));
+                }
             }
-            Ok(_) => {}
         }
     }
     for path in plain_envelopes(classified, payload) {
@@ -526,6 +553,26 @@ mod tests {
 
     fn resolve_all(_rule: KeyRule, _field: Option<&'static str>, _kids: &[[u8; 16]]) -> Vec<[u8; 32]> {
         vec![KEY]
+    }
+
+    #[test]
+    fn a_card_is_never_a_multi_audience_envelope() {
+        let kid = super::super::enc::b64(&[0x33; 16]);
+        let ct = super::super::enc::b64(&[0u8; 48]);
+        let nonce = super::super::enc::b64(&[0u8; 12]);
+        let wrap = super::super::enc::b64(&[0u8; 60]);
+        let k = json!({"$s":1,"c":ct.clone(),"k":kid.clone(),"n":nonce.clone()});
+        let w = json!({"$s":1,"c":ct,"n":nonce,"w":[[kid, wrap]]});
+        let payload = json!({"of_type":"member","of_id":"m1","card":k});
+        assert!(check("card.set", &payload).is_empty(), "{:?}", check("card.set", &payload));
+        let wrapped = json!({"of_type":"member","of_id":"m1","card":w.clone()});
+        assert_eq!(check("card.set", &wrapped), vec![("card".to_string(), "bad_envelope")]);
+        let planned = open_plan(parts("card.set", "account:acc", Some("c1"), &wrapped), None);
+        assert_eq!(planned.failures, vec![("card".to_string(), "bad_envelope")]);
+        // the writer's finish refuses it too
+        let plain = json!({"of_type":"member","of_id":"m1","card":{"name":"Kai"}});
+        let err = finish("card.set", &plain, &[("card".to_string(), w)]).unwrap_err();
+        assert!(err.contains("bad_envelope"), "{err}");
     }
 
     #[test]
