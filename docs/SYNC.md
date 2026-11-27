@@ -519,8 +519,14 @@ parent (`slow_mode`, `blob_pending`) without storing it, then judge the dependen
 that lacks it. The cost is one round trip per level of dependency among unsent ops; independent
 ops are not delayed, and a head of blocked ops does not hold up the batch (`fill_batch` walks past
 them, bounded by `PUMP_SCAN`). "Creates what it names" is exact: a create, an append (a message, a
-post, an attachment), or a `set` on a table whose only writes are upserts — an edit, a reaction, a
-read mark or a `set` on an existing entity never blocks anything.
+post, an attachment), or a `set` on a table whose only writes are upserts. An edit, a reaction, a
+read mark or a `set` on an existing row of a table that has create ops never blocks anything. On an
+upsert-only table every `set` counts as creating, because the client cannot tell the first one from
+a later rename: a `bucket.set` that only renames an existing bucket still holds a `bucket.assign`
+behind it for one round trip, and it counts as the row's creator in `parent_state` and in a
+dismissal (a refused or dismissed rename marks its dependents `Rejected`, like a refused send).
+Neither can change an answer: a confirmed `set` in the store wins in `table_dep_state`, and
+`parent_state` is read only on an `unknown_parent` ack.
 
 The clocks are part of the answer (SYNC 3.1): `absorb` observes the HLCs of the ops a tab takes
 over, and `restore` advances past the newest op it restored even when no `hlc_last` was saved, so

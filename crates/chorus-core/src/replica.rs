@@ -394,7 +394,8 @@ impl Replica {
             && let Some(dep) = crate::sync::created_dep(&op)
         {
             // the one answer to "which entity did this op create" (D-443), so a refused or dismissed
-            // upsert-only parent (`list.set`) marks its dependents `Rejected` like a refused send
+            // upsert-only parent (`list.set`, or a rename of an existing row: a `set` counts as
+            // creating there) marks its dependents `Rejected` like a refused send
             self.store.dismissed_parents.insert((dep.table.to_string(), dep.id));
         }
         self.store.local_order.retain(|x| x != id);
