@@ -26,7 +26,7 @@
 //! | `Config.prefs.fronting_layers` | `pref` key `identity.fronting_layers`, device `''`: the layer ids (D-260); absent means Fronting and Co-conscious |
 //! | `Config.prefs.chat_exclude` | `pref` keys `chat_exclude:<channel>` (§5.7; I1 never applies them) |
 //! | `Config.lineage`, `.layer_follow`, `.locks`, `.held` | none today: empty (I2/I3/I6) |
-//! | `Moment.presence` | a configured account: `front_system_cache` through `fronts::current`, refolded up to `at` from the account's front ops when any came later; a legacy account: `front_interval` rows live at `at`, as `System::legacy` |
+//! | `Moment.presence` | a configured account: `front_system_cache` through `fronts::current_readonly`, refolded up to `at` from the account's front ops when any came later; a legacy account: `front_interval` rows live at `at`, as `System::legacy` |
 //! | `Chats` | `channel` of the spaces in the account's `scope_access`: `kind`, `space.kind`, `member_ids` exactly as stored, `parent_message_id` resolved to the parent message's channel, `archived_at`, `deleted_at` |
 //!
 //! # The pref's op id
@@ -435,7 +435,7 @@ fn answer(
         BYPASSES.with(|c| c.set(c.get() + 1));
         return resolve_policy(conn, account, at, channel);
     }
-    let current = crate::fronts::current(conn, account)?;
+    let current = crate::fronts::current_readonly(conn, account)?;
     // a front change keeps `Config` and the edges: reuse a cached config of this exact revision
     let warm = CACHES.with(|c| {
         c.borrow()
@@ -1195,7 +1195,7 @@ fn chat(
 /// Stage 2's input: a configured account's current front system (refolded for a past time, as
 /// `fronts::purpose_members` does), or a legacy account's `front_interval` rows as `System::legacy`.
 fn presence(conn: &Connection, account: &str, at: i64) -> anyhow::Result<Current> {
-    let current = crate::fronts::current(conn, account)?;
+    let current = crate::fronts::current_readonly(conn, account)?;
     // `next_front != i64::MAX` is exactly "a front op is later than `at`": the system is refolded
     presence_with_current(conn, account, at, current)
 }

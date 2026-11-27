@@ -23,6 +23,7 @@ use chorus_core::{identity::access, op};
 use chorus_server::identity_load::{self, CacheStats};
 use chorus_server::{config, db, ingest, project, purge};
 use common::identity::{World, dm, internal};
+use rusqlite::Connection;
 use serde_json::json;
 
 /// A time after every front op this test writes, so a question at it is the live one (`World`'s own
@@ -446,6 +447,89 @@ fn space_create_updating_kind_invalidates_chats_and_answers() {
         access::Speakers::Members(ids) => assert_eq!(ids.as_slice(), [am1.clone()], "{as_dm:?}"),
         other => panic!("a DM's D-098 list must limit the speakers, got {other:?} ({paid:?})"),
     }
+}
+
+/// Neon r2 finding 1: `identity_load`'s contract is read-only (`docs/ACCESS.md` §4.3, D-448: Slice 1b
+/// runs every read surface on a `Db::read()` handle, `PRAGMA query_only = ON`), so neither
+/// `chat_policy` nor `load` may reach `fronts::current`'s repair, which DELETEs and INSERTs the named
+/// front tables. Two states exercise the repair path: a missing `front_system_cache` row for an
+/// account whose front ops are intact, and an account whose only named-front op was purged (its
+/// payload is opaque, so `any_named` is false and no cache row can ever be built, yet
+/// `has_named_ops` stays true forever).
+#[test]
+fn chat_policy_and_load_never_write_under_query_only() {
+    let mut w = World::new();
+    let alice = w.account("system", "alice");
+    let bob = w.account("person", "bob");
+    let am = w.member(&alice, "A");
+    let acct = format!("account:{alice}");
+    let (dm_space, _general) = dm(&mut w, &alice, &bob);
+    // a D-098 chat: its list names one of alice's members, so 4c never shortcuts it
+    let kept = w.private_channel(&alice, &dm_space, "kept", &[am.as_str()]);
+    // one named-front op, and nothing else named: after a purge `any_named` is false and no cache
+    // row can ever be built again, while `has_named_ops` stays true
+    let define = w.op(&alice, "front.define", &acct, &alice.clone(), json!({"name": "Body"}));
+
+    let expected = identity_load::resolved(&w.c, &alice, LIVE, &kept).unwrap();
+
+    // (a) a stale/missing cache row: the repair would rebuild it from the log
+    w.c.execute("DELETE FROM front_system_cache WHERE account_id = ?1", [&alice]).unwrap();
+    assert_reads_without_writing(&w.c, &alice, &kept, &expected, "missing front_system_cache");
+
+    // (b) the only named-front op purged: `has_named_ops` is still true, `any_named` is false, so a
+    // repair clears the account on every call and can never cache a row again
+    let dir = common::http_test_dir("identity-cache-query-only");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut cfg = config::Config::default();
+    cfg.server.data_dir = dir.clone();
+    if let Err(error) = purge::run(&cfg, &mut w.c, &purge::Target::Op(define.id.clone()), "ACCESS-0 r2 test") {
+        panic!("purge: {error:#}");
+    }
+    let purged: i64 =
+        w.c.query_row("SELECT count(*) FROM front_system_cache WHERE account_id = ?1", [&alice], |r| r.get(0)).unwrap();
+    assert_eq!(purged, 0, "a purged named front leaves no cache row");
+    let named: i64 = w
+        .c
+        .query_row(
+            "SELECT count(*) FROM op WHERE id = ?1 AND kind = 'front.define' AND status = 'applied'",
+            [&define.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(named, 1, "the op keeps its kind and status, so `has_named_ops` stays true");
+    let expected = identity_load::resolved(&w.c, &alice, LIVE, &kept).unwrap();
+    assert_reads_without_writing(&w.c, &alice, &kept, &expected, "purged front.define");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Both read surfaces on a connection that refuses writes, compared with the cold resolve.
+fn assert_reads_without_writing(
+    conn: &Connection,
+    account: &str,
+    channel: &str,
+    expected: &access::ChatPolicy,
+    stage: &str,
+) {
+    conn.execute_batch("PRAGMA query_only = ON").unwrap();
+    let fast = identity_load::chat_policy(conn, account, LIVE, channel);
+    let loaded = identity_load::load(conn, account, LIVE);
+    let loaded = match loaded {
+        Ok(loaded) => {
+            let moment = chorus_core::identity::Moment { at: LIVE, presence: &loaded.presence, reader: None };
+            let resolution = chorus_core::identity::resolve(&loaded.config, &moment);
+            access::server_chat_policy(&loaded.config, resolution.counted.value(), &loaded.chats, channel)
+        }
+        Err(error) => {
+            conn.execute_batch("PRAGMA query_only = OFF").unwrap();
+            panic!("{stage}: load wrote on a read handle: {error:#}");
+        }
+    };
+    conn.execute_batch("PRAGMA query_only = OFF").unwrap();
+    match fast {
+        Ok(fast) => assert_eq!(&fast, expected, "{stage}: chat_policy agrees with the cold resolve"),
+        Err(error) => panic!("{stage}: chat_policy wrote on a read handle: {error:#}"),
+    }
+    assert_eq!(&loaded, expected, "{stage}: load agrees with the cold resolve");
 }
 
 /// D-448: two databases never share a generation token, so two in-memory worlds (and a rolled-back
