@@ -1530,6 +1530,23 @@ mod tests {
         );
     }
 
+    /// H1 (round 3): a snapshot archives a database location as `snapshot/chorus.db`, the one name
+    /// `backup::database_member` answers (D-443 (a)). A second `InBackup::Database` location would
+    /// pack two members under that one archive name, and every offsite restore would then refuse the
+    /// set with "a tar entry is a duplicate". Fail here, with the reason, when the location is added.
+    #[test]
+    fn exactly_one_database_location_is_backed_up() {
+        let databases: Vec<&str> =
+            FILES.iter().filter(|loc| matches!(loc.backup, InBackup::Database)).map(|loc| loc.name).collect();
+        assert_eq!(
+            databases.len(),
+            1,
+            "a snapshot archives every database location as `snapshot/chorus.db` (backup::database_member), \
+             so a second one would give two members the same archive name and break every offsite restore; \
+             give each database location its own archive name there, then relax this test: {databases:?}"
+        );
+    }
+
     /// L1 (round 2): every table the rebuild keeps (`project::RETAINED`) is a registry entry, so a
     /// second retained table cannot exist as a projection that no rule would ever erase.
     #[test]
