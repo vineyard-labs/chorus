@@ -2412,9 +2412,7 @@ Each with the default this design uses until the owner says otherwise.
    not cheap (a key family per shared channel, with its own rotations), so the default stays.
 6. **Content tokens hold the root** (§6.9). Alternative: narrower keys per scope, at the cost of
    separate rotation.
-7. **The recovery key** is twelve BIP-39 English words with a four-bit checksum (D-342); the
-   secret itself is still `s` and `Krec` is unchanged. Alternative: the former 32-character
-   Crockford text with a four-byte checksum, which the review tested.
+7. **The recovery key** uses twelve BIP-39 English words (§4.9, D-342).
 8. **Another account's sign-out rotates our keys** that account holds (§4.3, §4.4). Alternative:
    rotate only on removals; cheaper, but a stolen, signed-out phone plus a leaked backup could
    read what we write afterwards.

@@ -14,7 +14,6 @@ import { checkKeyShape, Inputs, utf8Length, wellFormed, wellFormedDeep } from '.
 import type { KeyShape } from './boundary';
 import { clearBytes } from './bytes';
 import { jsonArrayCopy, jsonElements } from './elements';
-import { indexByKid } from './handles';
 import { isReadKey } from './keyring-read';
 import { LONE_SURROGATE, parseOpenedJson, serdeJson, SERDE_DEPTH } from './opened-json';
 
@@ -242,6 +241,26 @@ function boundTextOf(jsonText: string): string {
     return String(n);
   }
   throw new SwError('bad_input');
+}
+
+/**
+ * Held keys grouped by kid, each key's `kid` read once, same-kid candidates kept in the order they
+ * were given. A wrap list is read against this index, so W named wraps cost W lookups rather than
+ * W × H comparisons before any tag is checked (laneB E1 Astra B1).
+ *
+ * Local to the worker on purpose: `./handles` is the page's handle registry and imports `./errors`
+ * and the keyring's reader, none of which the worker needs, and this four-line index keeps what the
+ * worker ships unchanged (laneB E1 fix-r2 F7). `handles.ts` has the same index for the page.
+ */
+function indexByKid<T extends { readonly kid: string }>(keys: readonly T[]): Map<string, T[]> {
+  const byKid = new Map<string, T[]>();
+  for (const key of keys) {
+    const kid = key.kid;
+    const same = byKid.get(kid);
+    if (same) same.push(key);
+    else byKid.set(kid, [key]);
+  }
+  return byKid;
 }
 
 /** `AD = "chorus-seal/1" 0x00 lp(scope) lp(table) lp(row) lp(path) u16be(m) ‖ (lp(name) lp(value))×m`. */
