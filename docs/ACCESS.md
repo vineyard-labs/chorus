@@ -624,8 +624,14 @@ code and text. Shared with server only: data types, `op` (validation, `message_s
     `continue;`, so offline reconnect batches `[M1, T1, M3]` and >30 s upload retries hold `M3`
     instead of rejecting it with `Deny(forbidden)`. `reg_id3c_transitive_hold_3op` and the raw-batch
     half of the cases above cover both single-batch offline push and online retry while `M1` is held.
-- **`ACCESS-core-cap`** (closes I-D3f; before slice 3 exports to clients): `identity::access::chat_at`
-  and `exclusions` enforce D-442's 32-level cap. Everything else is written again.
+- **`ACCESS-core-cap`** (closes I-D3f; before slice 3 exports to clients — done 2026-11-27):
+  `MAX_THREAD_DEPTH` (32) is defined once in `identity::access` and re-exported by the server's
+  `ancestry`; `chat_at` answers `Answer::unknown(Reason::Default { rule: "too_deep" })` past 32
+  thread levels and `exclusions` reads at most 32 parents, cycle check first as the walk does, so a
+  device holding a deeper chain matches the server's refusal instead of offering a composer.
+  `fixtures/identity/access/depth.json` pins depths 32 and 33, including a `chat_exclude:` row on
+  the root channel read across the 32 hops (the 5,000-level chain and the `exclusions` hop count are
+  Rust tests). Everything else is written again.
 
 ### 3.2 How the World is built
 

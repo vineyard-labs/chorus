@@ -3522,3 +3522,10 @@ deliberately left these for it; each has a PROGRESS.md row under track I (I-D3a 
   closed), sharing `kept_chat_rule` with (d).
   `tests/fanout_agreement.rs` pins (a) against (b), whole and windowed. ACCESS.md slice 1 merges
   them into one.
+
+- **The depth cap's order and hop count (ACCESS-core-cap).** `ancestry::walk` checks a cycle before
+  the D-442 depth check, so a chain that revisits a channel at depth 32 is `Cycle` while one that
+  only revisits past 32 is `TooDeep`; stage 4's `chat_at` must keep that order (the `seen` check is
+  first, the `too_deep` guard after the channel lookup) or a 32-level cycle would start answering
+  `too_deep`. A depth-32 chain also needs **32** parent hops in `exclusions`, not 31: §5.7 reads the
+  root channel's own `chat_exclude:` row too, so the cap counts parent hops from the queried thread.

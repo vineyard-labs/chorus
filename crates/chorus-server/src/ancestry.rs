@@ -26,10 +26,11 @@ use std::sync::{Mutex, OnceLock};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-/// Maximum thread nesting levels below a root channel (D-442, Q46).
+/// Maximum thread nesting levels below a root channel (D-442, Q46), defined once in
+/// [`chorus_core::identity::access`] so the device resolver and this walk count the same levels.
 /// Root channel = depth 0; threads at depths 1..=32 are valid; depth 33 is refused at creation
 /// and fails closed if pre-existing.
-pub const MAX_THREAD_DEPTH: usize = 32;
+pub use chorus_core::identity::access::MAX_THREAD_DEPTH;
 
 /// Ack error code when `channel.create` would exceed [`MAX_THREAD_DEPTH`] (D-442).
 pub const TOO_DEEP_CODE: &str = "thread_too_deep";

@@ -17,6 +17,12 @@ use serde::{Deserialize, Serialize};
 use super::expand::{Counted, Entry, Pool, Walk, reach};
 use super::{Config, Effect, Reason};
 
+/// D-442: threads nest at most this many levels under a root channel (root = depth 0, threads at
+/// depths 1..=32). The server refuses `channel.create` past it and fails closed on a pre-existing
+/// chain past it, so the device-side resolver below must answer the same way: this is the ONE
+/// definition (`crates/chorus-server/src/ancestry.rs` re-exports it rather than restating 32).
+pub const MAX_THREAD_DEPTH: usize = 32;
+
 /// §1.2: channels live in `space:` scopes, so they are passed beside `Config` (§1.7).
 pub type Chats = BTreeMap<String, Chat>;
 
@@ -251,6 +257,12 @@ impl Answer {
         }
         NonEmptyMembers::from_ids(self.excluded).map_or(Speakers::Open, Speakers::Except)
     }
+
+    /// D-442: the chain was deeper than the server allows, so this is the closed answer every
+    /// level above it must pass through unchanged.
+    fn is_too_deep(&self) -> bool {
+        self.access.why.iter().any(|r| matches!(r, Reason::Default { rule: "too_deep" }))
+    }
 }
 
 /// §5.7: `chat_exclude:<channel>` for this channel and, for a thread, its parent channel's, the
@@ -268,14 +280,22 @@ pub fn exclusions(cfg: &Config, c: &Counted, chats: &Chats, channel: &str) -> Ve
     let mut seen = BTreeSet::new();
     seen.insert(channel.to_string());
     let mut next = channel;
+    // D-442: never past the cap. A depth-32 chain needs 32 parent hops to reach its root channel
+    // (whose `chat_exclude:` row it reads, §5.7); a row one hop further up is never read, and the
+    // caller answers `too_deep` for such a chain anyway, so exclusions past the cap widen nothing.
+    let mut hops = 0usize;
     while let Some(chat) = chats.get(next) {
         let Some(parent) = chat.thread_parent_channel.as_ref().filter(|_| chat.kind == ChannelKind::Thread) else {
             break;
         };
+        if hops >= MAX_THREAD_DEPTH {
+            break;
+        }
         if !seen.insert(parent.clone()) {
             break;
         }
         chain.push(parent.clone());
+        hops += 1;
         next = parent;
     }
     let mut out: Vec<String> = Vec::new();
@@ -303,8 +323,15 @@ pub fn exclusions(cfg: &Config, c: &Counted, chats: &Chats, channel: &str) -> Ve
 
 /// §1.3 stage 4: what one account sees in one channel. `reader` is "Read as" (devices only).
 pub fn chat(cfg: &Config, c: &Counted, chats: &Chats, channel: &str, reader: Option<&str>) -> ChatAccess {
-    let mut seen = BTreeSet::new();
-    chat_at(cfg, c, chats, channel, reader, &mut seen, Membership::Strict).access
+    chat_at(cfg, c, chats, channel, reader, &mut Descent::default(), Membership::Strict).access
+}
+
+/// One descent into a thread chain: the channels already visited (cycle safety) and how many thread
+/// levels have been entered so far (D-442's cap).
+#[derive(Default)]
+struct Descent {
+    seen: BTreeSet<String>,
+    levels: usize,
 }
 
 fn chat_at(
@@ -313,10 +340,10 @@ fn chat_at(
     chats: &Chats,
     channel: &str,
     reader: Option<&str>,
-    seen: &mut BTreeSet<String>,
+    walk: &mut Descent,
     membership: Membership,
 ) -> Answer {
-    if !seen.insert(channel.to_string()) {
+    if !walk.seen.insert(channel.to_string()) {
         // A thread whose parent chain returns to it: never visible, never a loop.
         return Answer::unknown(vec![Reason::ClosedCycle { members: vec![channel.to_string()] }]);
     }
@@ -325,6 +352,14 @@ fn chat_at(
         // its query did not find.
         return Answer::unknown(Vec::new());
     };
+    // D-442: threads nest at most [`MAX_THREAD_DEPTH`] levels under a root channel. A thread at
+    // depth 1..=32 is answered as its root allows; the 33rd level fails closed, exactly where the
+    // server's walk stops (`WalkOutcome::TooDeep`, which `chain_admits` refuses) and refuses
+    // `channel.create`. The cycle check above comes first, as the server's does, so a cycle that
+    // completes within the cap is still `ClosedCycle`.
+    if chat.kind == ChannelKind::Thread && walk.levels >= MAX_THREAD_DEPTH {
+        return Answer::unknown(vec![Reason::Default { rule: "too_deep" }]);
+    }
     if chat.archived || chat.deleted {
         // `search_view::CurrentView::channel` requires `deleted_at IS NULL AND archived_at IS NULL`
         // on the channel before anything else; nothing is kept, spoken or shown.
@@ -340,7 +375,14 @@ fn chat_at(
         let Some(parent) = &chat.thread_parent_channel else {
             return Answer::unknown(vec![Reason::Default { rule: "thread_parent" }]);
         };
-        let mut answer = chat_at(cfg, c, chats, parent, reader, seen, membership);
+        walk.levels += 1;
+        let mut answer = chat_at(cfg, c, chats, parent, reader, walk, membership);
+        walk.levels -= 1;
+        // Past the cap the parent's answer is THE answer: every level above would only repeat
+        // `thread_parent`, and `exclusions` past the cap must widen nothing (D-442).
+        if answer.is_too_deep() {
+            return answer;
+        }
         answer.malformed |= chat.listed.is_err();
         answer.access.why.insert(0, Reason::Default { rule: "thread_parent" });
         // §5.7: a thread's exclusions are its parent's together with its own, hard exactly where
@@ -516,8 +558,8 @@ fn apply_exclusions(answer: &mut Answer, channel: &str, here: &BTreeSet<&str>, i
 /// chain. Notification suppression uses recorded presence; a speaker exclusion applies even
 /// while the excluded member is away.
 pub fn server_chat_policy(cfg: &Config, c: &Counted, chats: &Chats, channel: &str) -> ChatPolicy {
-    let mut seen = BTreeSet::new();
-    let mut answer = chat_at(cfg, c, chats, channel, None, &mut seen, Membership::Server);
+    let mut walk = Descent::default();
+    let mut answer = chat_at(cfg, c, chats, channel, None, &mut walk, Membership::Server);
     let hidden_by_exclusion =
         answer.space != SpaceKind::Internal && c.here.iter().any(|entry| answer.excluded.contains(&entry.member));
     let kept = if !answer.determined || answer.access.closed_for_us || hidden_by_exclusion {
@@ -529,7 +571,7 @@ pub fn server_chat_policy(cfg: &Config, c: &Counted, chats: &Chats, channel: &st
     };
     // Preserve the narrower speaking answer for nested shared threads with a malformed list
     // and an applicable exclusion. A valid shared room or direct thread uses D-155.
-    let malformed_nested_shared_thread = seen.len() > 2
+    let malformed_nested_shared_thread = walk.seen.len() > 2
         && answer.malformed
         && Membership::Server.ignores_malformed(answer.space)
         && !answer.excluded.is_empty();
@@ -539,7 +581,9 @@ pub fn server_chat_policy(cfg: &Config, c: &Counted, chats: &Chats, channel: &st
 
 /// §1.3 stage 4: whether a member can speak under the strict, cross-language chat rules.
 pub fn may_speak(cfg: &Config, c: &Counted, chats: &Chats, channel: &str, member: &str) -> bool {
-    chat_at(cfg, c, chats, channel, None, &mut BTreeSet::new(), Membership::Strict).into_speakers().allows(Some(member))
+    chat_at(cfg, c, chats, channel, None, &mut Descent::default(), Membership::Strict)
+        .into_speakers()
+        .allows(Some(member))
 }
 
 /// §1.3 stage 4 / D-102, D-103: the members whose messages sit on our side when `speakers` speak.

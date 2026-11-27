@@ -1,0 +1,1486 @@
+{
+  "description": "D-442 as stage 4 sees it: a thread chain at 32 levels is answered as its root channel allows (visible, open, the composer offered); one level deeper fails closed with `too_deep` (not visible, no composer), the same depth the server's walk refuses. A `chat_exclude:` row on the root channel reaches the depth-32 answer and is hard there, as §5.7 has it.",
+  "cases": [
+    {
+      "name": "a chain at exactly 32 levels is answered as its root allows",
+      "why": "D-442 caps nesting at 32 levels (root = 0); a thread at depth 32 is still read, one thread_parent hop per level, and the shared-space root leaves it open",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "moss": {
+            "id": "moss"
+          }
+        }
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {}
+      },
+      "chats": {
+        "r": {
+          "id": "r",
+          "kind": "text",
+          "space": "shared"
+        },
+        "t1": {
+          "id": "t1",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t2"
+        },
+        "t2": {
+          "id": "t2",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t3"
+        },
+        "t3": {
+          "id": "t3",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t4"
+        },
+        "t4": {
+          "id": "t4",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t5"
+        },
+        "t5": {
+          "id": "t5",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t6"
+        },
+        "t6": {
+          "id": "t6",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t7"
+        },
+        "t7": {
+          "id": "t7",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t8"
+        },
+        "t8": {
+          "id": "t8",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t9"
+        },
+        "t9": {
+          "id": "t9",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t10"
+        },
+        "t10": {
+          "id": "t10",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t11"
+        },
+        "t11": {
+          "id": "t11",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t12"
+        },
+        "t12": {
+          "id": "t12",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t13"
+        },
+        "t13": {
+          "id": "t13",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t14"
+        },
+        "t14": {
+          "id": "t14",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t15"
+        },
+        "t15": {
+          "id": "t15",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t16"
+        },
+        "t16": {
+          "id": "t16",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t17"
+        },
+        "t17": {
+          "id": "t17",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t18"
+        },
+        "t18": {
+          "id": "t18",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t19"
+        },
+        "t19": {
+          "id": "t19",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t20"
+        },
+        "t20": {
+          "id": "t20",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t21"
+        },
+        "t21": {
+          "id": "t21",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t22"
+        },
+        "t22": {
+          "id": "t22",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t23"
+        },
+        "t23": {
+          "id": "t23",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t24"
+        },
+        "t24": {
+          "id": "t24",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t25"
+        },
+        "t25": {
+          "id": "t25",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t26"
+        },
+        "t26": {
+          "id": "t26",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t27"
+        },
+        "t27": {
+          "id": "t27",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t28"
+        },
+        "t28": {
+          "id": "t28",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t29"
+        },
+        "t29": {
+          "id": "t29",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t30"
+        },
+        "t30": {
+          "id": "t30",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t31"
+        },
+        "t31": {
+          "id": "t31",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t32"
+        },
+        "t32": {
+          "id": "t32",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "r"
+        }
+      },
+      "expect": {
+        "counted": {
+          "here": [],
+          "shown": [],
+          "present": {
+            "acct": {
+              "access": [],
+              "authorship": [],
+              "chat_alerts": [],
+              "mentions": [],
+              "reading": []
+            }
+          }
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "t1",
+            "expect": {
+              "visible": true,
+              "kept": [],
+              "speakers": [],
+              "closed_for_us": false,
+              "why": [
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "shared_space"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "may_speak",
+            "channel": "t1",
+            "member": "moss",
+            "expect": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "a chain one level past the cap answers too_deep",
+      "why": "D-442: depth 33 is refused at creation and fails closed if pre-existing, as the server's walk does; stage 4 must not offer a composer the write path would refuse",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "moss": {
+            "id": "moss"
+          }
+        }
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {}
+      },
+      "chats": {
+        "r": {
+          "id": "r",
+          "kind": "text",
+          "space": "shared"
+        },
+        "t1": {
+          "id": "t1",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t2"
+        },
+        "t2": {
+          "id": "t2",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t3"
+        },
+        "t3": {
+          "id": "t3",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t4"
+        },
+        "t4": {
+          "id": "t4",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t5"
+        },
+        "t5": {
+          "id": "t5",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t6"
+        },
+        "t6": {
+          "id": "t6",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t7"
+        },
+        "t7": {
+          "id": "t7",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t8"
+        },
+        "t8": {
+          "id": "t8",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t9"
+        },
+        "t9": {
+          "id": "t9",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t10"
+        },
+        "t10": {
+          "id": "t10",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t11"
+        },
+        "t11": {
+          "id": "t11",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t12"
+        },
+        "t12": {
+          "id": "t12",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t13"
+        },
+        "t13": {
+          "id": "t13",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t14"
+        },
+        "t14": {
+          "id": "t14",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t15"
+        },
+        "t15": {
+          "id": "t15",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t16"
+        },
+        "t16": {
+          "id": "t16",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t17"
+        },
+        "t17": {
+          "id": "t17",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t18"
+        },
+        "t18": {
+          "id": "t18",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t19"
+        },
+        "t19": {
+          "id": "t19",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t20"
+        },
+        "t20": {
+          "id": "t20",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t21"
+        },
+        "t21": {
+          "id": "t21",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t22"
+        },
+        "t22": {
+          "id": "t22",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t23"
+        },
+        "t23": {
+          "id": "t23",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t24"
+        },
+        "t24": {
+          "id": "t24",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t25"
+        },
+        "t25": {
+          "id": "t25",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t26"
+        },
+        "t26": {
+          "id": "t26",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t27"
+        },
+        "t27": {
+          "id": "t27",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t28"
+        },
+        "t28": {
+          "id": "t28",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t29"
+        },
+        "t29": {
+          "id": "t29",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t30"
+        },
+        "t30": {
+          "id": "t30",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t31"
+        },
+        "t31": {
+          "id": "t31",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t32"
+        },
+        "t32": {
+          "id": "t32",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t33"
+        },
+        "t33": {
+          "id": "t33",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "r"
+        }
+      },
+      "expect": {
+        "counted": {
+          "here": [],
+          "shown": [],
+          "present": {
+            "acct": {
+              "access": [],
+              "authorship": [],
+              "chat_alerts": [],
+              "mentions": [],
+              "reading": []
+            }
+          }
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "t1",
+            "expect": {
+              "visible": false,
+              "kept": [],
+              "speakers": [],
+              "closed_for_us": false,
+              "why": [
+                {
+                  "default": {
+                    "rule": "too_deep"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "may_speak",
+            "channel": "t1",
+            "member": "moss",
+            "expect": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "a chain at 32 levels reads the root channel's chat_exclude",
+      "why": "D-442/5.7: the chain from depth 32 reaches its root in 32 thread hops, so the root's chat_exclude is read and hides the chat while the excluded member is here; a port that reads only the queried channel's row (or stops short of the root) finds no exclusion and shows the chat. The answer carries one `excluded` reason per level the accumulated set is applied at, the queried channel's first and the root's last",
+      "config": {
+        "account_id": "acct",
+        "members": {
+          "moss": {
+            "id": "moss"
+          }
+        },
+        "prefs": {
+          "chat_exclude": {
+            "r": [
+              "moss"
+            ]
+          }
+        }
+      },
+      "at": 100,
+      "presence": {
+        "layers": {},
+        "fronts": {
+          "acct": {
+            "id": "acct",
+            "name": "Body",
+            "own": [
+              {
+                "subject_type": "member",
+                "subject_id": "moss",
+                "layer_id": "front"
+              }
+            ],
+            "authorship_layers": null,
+            "notification_layers": null
+          }
+        }
+      },
+      "chats": {
+        "r": {
+          "id": "r",
+          "kind": "text",
+          "space": "shared"
+        },
+        "t1": {
+          "id": "t1",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t2"
+        },
+        "t2": {
+          "id": "t2",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t3"
+        },
+        "t3": {
+          "id": "t3",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t4"
+        },
+        "t4": {
+          "id": "t4",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t5"
+        },
+        "t5": {
+          "id": "t5",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t6"
+        },
+        "t6": {
+          "id": "t6",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t7"
+        },
+        "t7": {
+          "id": "t7",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t8"
+        },
+        "t8": {
+          "id": "t8",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t9"
+        },
+        "t9": {
+          "id": "t9",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t10"
+        },
+        "t10": {
+          "id": "t10",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t11"
+        },
+        "t11": {
+          "id": "t11",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t12"
+        },
+        "t12": {
+          "id": "t12",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t13"
+        },
+        "t13": {
+          "id": "t13",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t14"
+        },
+        "t14": {
+          "id": "t14",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t15"
+        },
+        "t15": {
+          "id": "t15",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t16"
+        },
+        "t16": {
+          "id": "t16",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t17"
+        },
+        "t17": {
+          "id": "t17",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t18"
+        },
+        "t18": {
+          "id": "t18",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t19"
+        },
+        "t19": {
+          "id": "t19",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t20"
+        },
+        "t20": {
+          "id": "t20",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t21"
+        },
+        "t21": {
+          "id": "t21",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t22"
+        },
+        "t22": {
+          "id": "t22",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t23"
+        },
+        "t23": {
+          "id": "t23",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t24"
+        },
+        "t24": {
+          "id": "t24",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t25"
+        },
+        "t25": {
+          "id": "t25",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t26"
+        },
+        "t26": {
+          "id": "t26",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t27"
+        },
+        "t27": {
+          "id": "t27",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t28"
+        },
+        "t28": {
+          "id": "t28",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t29"
+        },
+        "t29": {
+          "id": "t29",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t30"
+        },
+        "t30": {
+          "id": "t30",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t31"
+        },
+        "t31": {
+          "id": "t31",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "t32"
+        },
+        "t32": {
+          "id": "t32",
+          "kind": "thread",
+          "space": "shared",
+          "thread_parent_channel": "r"
+        }
+      },
+      "expect": {
+        "counted": {
+          "here": [
+            {
+              "member": "moss",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "fronting": [
+            {
+              "member": "moss",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "shown": [
+            {
+              "member": "moss",
+              "layers": [
+                "front"
+              ],
+              "why": [
+                {
+                  "here": {
+                    "front": "acct",
+                    "layers": [
+                      "front"
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "present": {
+            "acct": {
+              "access": [
+                {
+                  "member": "moss",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "authorship": [
+                {
+                  "member": "moss",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "chat_alerts": [
+                {
+                  "member": "moss",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "mentions": [
+                {
+                  "member": "moss",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ],
+              "reading": [
+                {
+                  "member": "moss",
+                  "layers": [
+                    "front"
+                  ],
+                  "why": [
+                    {
+                      "here": {
+                        "front": "acct",
+                        "layers": [
+                          "front"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "authorship_layers_unset": [
+            "acct"
+          ]
+        },
+        "queries": [
+          {
+            "call": "chat",
+            "channel": "t1",
+            "expect": {
+              "visible": false,
+              "kept": [],
+              "speakers": [],
+              "closed_for_us": false,
+              "why": [
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "excluded": {
+                    "chat": "t1",
+                    "member": "moss",
+                    "via": null
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "excluded": {
+                    "chat": "t2",
+                    "member": "moss",
+                    "via": null
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "excluded": {
+                    "chat": "t3",
+                    "member": "moss",
+                    "via": null
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "excluded": {
+                    "chat": "t4",
+                    "member": "moss",
+                    "via": null
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "excluded": {
+                    "chat": "t5",
+                    "member": "moss",
+                    "via": null
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "excluded": {
+                    "chat": "t6",
+                    "member": "moss",
+                    "via": null
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "excluded": {
+                    "chat": "t7",
+                    "member": "moss",
+                    "via": null
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "excluded": {
+                    "chat": "t8",
+                    "member": "moss",
+                    "via": null
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "excluded": {
+                    "chat": "t9",
+                    "member": "moss",
+                    "via": null
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "excluded": {
+                    "chat": "t10",
+                    "member": "moss",
+                    "via": null
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "excluded": {
+                    "chat": "t11",
+                    "member": "moss",
+                    "via": null
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "excluded": {
+                    "chat": "t12",
+                    "member": "moss",
+                    "via": null
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "excluded": {
+                    "chat": "t13",
+                    "member": "moss",
+                    "via": null
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "excluded": {
+                    "chat": "t14",
+                    "member": "moss",
+                    "via": null
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "excluded": {
+                    "chat": "t15",
+                    "member": "moss",
+                    "via": null
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "excluded": {
+                    "chat": "t16",
+                    "member": "moss",
+                    "via": null
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "excluded": {
+                    "chat": "t17",
+                    "member": "moss",
+                    "via": null
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "excluded": {
+                    "chat": "t18",
+                    "member": "moss",
+                    "via": null
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "excluded": {
+                    "chat": "t19",
+                    "member": "moss",
+                    "via": null
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "excluded": {
+                    "chat": "t20",
+                    "member": "moss",
+                    "via": null
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "excluded": {
+                    "chat": "t21",
+                    "member": "moss",
+                    "via": null
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "excluded": {
+                    "chat": "t22",
+                    "member": "moss",
+                    "via": null
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "excluded": {
+                    "chat": "t23",
+                    "member": "moss",
+                    "via": null
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "excluded": {
+                    "chat": "t24",
+                    "member": "moss",
+                    "via": null
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "excluded": {
+                    "chat": "t25",
+                    "member": "moss",
+                    "via": null
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "excluded": {
+                    "chat": "t26",
+                    "member": "moss",
+                    "via": null
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "excluded": {
+                    "chat": "t27",
+                    "member": "moss",
+                    "via": null
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "excluded": {
+                    "chat": "t28",
+                    "member": "moss",
+                    "via": null
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "excluded": {
+                    "chat": "t29",
+                    "member": "moss",
+                    "via": null
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "excluded": {
+                    "chat": "t30",
+                    "member": "moss",
+                    "via": null
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "excluded": {
+                    "chat": "t31",
+                    "member": "moss",
+                    "via": null
+                  }
+                },
+                {
+                  "default": {
+                    "rule": "thread_parent"
+                  }
+                },
+                {
+                  "excluded": {
+                    "chat": "t32",
+                    "member": "moss",
+                    "via": null
+                  }
+                },
+                {
+                  "excluded": {
+                    "chat": "r",
+                    "member": "moss",
+                    "via": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "call": "may_speak",
+            "channel": "t1",
+            "member": "moss",
+            "expect": false
+          }
+        ]
+      }
+    }
+  ]
+}

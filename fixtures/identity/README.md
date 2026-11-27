@@ -70,7 +70,8 @@ An edge is `{from, to, relation, reltype, kind, transitive}`; `transitive` is th
 flag, because §5.3 step 5 lets a path use at most one edge whose flag is false.
 
 `default` rules stage 4 uses: `hide_private`, `hide_private_off`, `not_limited`, `shared_space`,
-`thread_parent`, `malformed`, `archived_channel`, `deleted_channel`.
+`thread_parent`, `malformed`, `archived_channel`, `deleted_channel`, `too_deep` (a thread chain
+deeper than D-442's 32 levels; `access/depth.json`).
 
 Edge lists are sorted by `(to, from, relation)`; `side` and `closed` are sorted. `kept` and
 `speakers` are in `kept_to`'s order: the listed members as listed, then everyone inside them,
