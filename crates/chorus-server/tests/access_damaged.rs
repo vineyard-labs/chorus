@@ -1455,6 +1455,89 @@ fn reg_r2f7_member_early_moderation_is_held() {
     }
 }
 
+/// Review r2 finding 8 (`ACCESS.md` §2.3): `read.*` naming another account's erased message gets
+/// the same answer as an id the server never saw, never the view-permission text (which the
+/// viewer does have); only the message's author is told it was erased. Server and reference
+/// agree on code, text and retry.
+#[test]
+fn reg_r2f8_read_mark_on_another_accounts_erased_message_answers_as_unknown() {
+    let mut w = FixtureWorld::new("r2f8");
+    let a = w.alpha.clone();
+    let b = w.bravo.clone();
+    let sc = w.sc_shared.clone();
+    let ch = w.ch_open.clone();
+    let m_a1 = w.m_a1.clone();
+    let doomed = w.next_id(795);
+    let send = w.must_op(
+        &a,
+        "message.send",
+        &sc,
+        Some(&doomed),
+        json!({"channel_id": ch, "authors": [m_a1], "text": "to be erased", "entities": [], "attachments": []}),
+    );
+    {
+        let cfg = w.env.state.cfg.clone();
+        let mut conn = w.env.state.db.write(chorus_server::metrics::Class::Other);
+        let ids = purge::ops_for(&conn, &purge::Target::Message(doomed.clone())).unwrap();
+        purge::run(&cfg, &mut conn, &purge::Target::Message(doomed.clone()), &a).unwrap();
+        for oid in &ids {
+            if let Some(op_mut) = w.reflog.ops.iter_mut().find(|o| &o.id == oid) {
+                op_mut.payload = json!({"purged": true, "channel_id": ch, "visibility": {"mode": "all"}});
+            }
+        }
+    }
+    w.reflog.purged.insert(
+        doomed.clone(),
+        PurgeFact {
+            kind: ErasedKind::Message,
+            account_id: Some(a.clone()),
+            received_at: w.reflog.op_meta.get(&send.id).map(|m| m.received_at),
+            channel_id: Some(ch.clone()),
+            visibility: Some(json!({"mode": "all"})),
+        },
+    );
+    let unknown = w.next_id(796);
+    let world = w.world();
+    let (dev_a, dev_b) = (w.dev_alpha.clone(), w.dev_bravo.clone());
+    let mut answer = |who: &str, dev: &str, mid: &str| {
+        let op = make_op(
+            w.next_id(797),
+            "read.mark",
+            &sc,
+            Some(mid),
+            w.now + 5,
+            4,
+            1,
+            json!({"channel_id": ch, "message_id": mid, "reader_member_id": ""}),
+        );
+        let reference = judge_write(&world, &Subject::owner(who, false), &op, Mode::Live, w.now + 5);
+        let ack = db_op(&w.env, |conn| {
+            let s = make_session(who, dev, w.now + 5, 0);
+            with_savepoint(conn, "r2f8", || ingest::accept(conn, &s, op.clone(), w.now + 5, false).unwrap().0)
+        });
+        let server = ack.error.map(|e| (e.code, e.message, e.retry)).unwrap_or(("ok".into(), String::new(), false));
+        let reference = match reference.decision {
+            Decision::Pending { code, text, .. } => (code, text, true),
+            Decision::Deny { code, text, .. } => (code, text, false),
+            Decision::Allow => ("ok".into(), String::new(), false),
+        };
+        assert_eq!(server, reference, "server vs reference: read.mark by {who} on {mid}");
+        server
+    };
+    let erased_other = answer(&b, &dev_b, &doomed);
+    let never_seen = answer(&b, &dev_b, &unknown);
+    assert_eq!(erased_other, never_seen, "another account's erased message must answer as an unknown id");
+    // §2.3: `read.*` is not hold-eligible, so its never-seen answer is the view-first text.
+    assert_eq!(never_seen, ("forbidden".into(), "you don't have the view permission in this channel".into(), false));
+    let owner_never_seen = answer(&a, &dev_a, &unknown);
+    assert_eq!(owner_never_seen, never_seen, "the space's owner gets the same never-seen answer");
+    assert_eq!(
+        answer(&a, &dev_a, &doomed),
+        ("forbidden".into(), "that message was erased".into(), false),
+        "the author is told"
+    );
+}
+
 #[test]
 fn reg_r3_scope_token_and_subject_invariants() {
     let w = FixtureWorld::new("reg-r3");

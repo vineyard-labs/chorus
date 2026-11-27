@@ -419,19 +419,20 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
         {
             return Ok(Some(WriteDenial::forbidden("you don't have the view permission in this channel")));
         }
-        if let Some(id) = message_target(o)
-            && let Some((msg_ch, sender)) = message_channel(conn, id)?
-        {
+        // `read.*` is not hold-eligible, so `ACCESS.md` §2.3's never-seen answer for it is the
+        // view-first text, for everyone (the owner too): an id the server never saw and another
+        // account's erased message answer exactly alike (review r2 finding 8); only the erased
+        // message's own author is told it was erased.
+        const NEVER_SEEN: &str = "you don't have the view permission in this channel";
+        if let Some(id) = message_target(o) {
+            let Some((msg_ch, _)) = message_channel(conn, id)? else {
+                return Ok(Some(WriteDenial::forbidden(NEVER_SEEN)));
+            };
             if owner != author && !can(conn, author, &msg_ch, "view")? {
-                return Ok(Some(WriteDenial::forbidden("you don't have the view permission in this channel")));
+                return Ok(Some(WriteDenial::forbidden(NEVER_SEEN)));
             }
-            if crate::visibility::message_erased(conn, id)? {
-                let text = if sender.as_deref() == Some(author) {
-                    "that message was erased"
-                } else {
-                    "you don't have the view permission in this channel"
-                };
-                return Ok(Some(WriteDenial::forbidden(text)));
+            if let Some(told) = crate::visibility::erased_target_told(conn, author, id)? {
+                return Ok(Some(WriteDenial::forbidden(if told { "that message was erased" } else { NEVER_SEEN })));
             }
         }
     }
