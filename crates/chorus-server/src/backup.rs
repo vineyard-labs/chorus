@@ -359,7 +359,15 @@ fn is_chorus_entry(name: &str, path: &Path) -> bool {
 /// owner-only, or made so when an older build left it readable, and each snapshot directory is
 /// created owner-only. So neither the database nor a blob is readable by another account, even under
 /// a readable `--to` parent.
-pub(crate) fn prepare_private_root(root: &Path) -> anyhow::Result<()> {
+pub(crate) fn private_root(root: &Path) -> anyhow::Result<crate::private_fs::PinnedDir> {
+    // Nothing is created or tightened under an ancestor another account could replace, and the root
+    // stays pinned while the snapshot or the pre-migration copy is written (Astra R2-9).
+    crate::private_fs::refuse_untrusted_ancestors(root)?;
+    prepare_private_root(root)?;
+    crate::private_fs::pin_trusted_dir(root)
+}
+
+fn prepare_private_root(root: &Path) -> anyhow::Result<()> {
     let create = |dir: &Path, what: &str| match crate::private_fs::create_private_dir(dir) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
@@ -534,8 +542,8 @@ fn create_with(
     sync_file: impl Fn(&File) -> std::io::Result<()>,
 ) -> anyhow::Result<PathBuf> {
     ensure!(cfg.db_path().is_file(), "the server database does not exist");
-    let root = to.map(Path::to_path_buf).unwrap_or_else(|| cfg.backup_dir());
-    prepare_private_root(&root)?;
+    let pinned = private_root(&to.map(Path::to_path_buf).unwrap_or_else(|| cfg.backup_dir()))?;
+    let root = pinned.path().to_path_buf();
     sweep_unfinished(&root);
     for attempt in 0..2 {
         if let Some(snapshot) = take(cfg, &root, &sync_file)? {
@@ -1031,9 +1039,8 @@ pub fn restore(from: &Path, into: &Path) -> anyhow::Result<()> {
 /// directory), and publish nothing: the staged copy is removed again. The owner's monthly offsite
 /// check uses this, so a check that passes is a restore that would.
 pub fn check_restorable(from: &Path, work: &Path) -> anyhow::Result<()> {
-    let work = work.canonicalize().context("the work directory does not exist")?;
-    crate::private_fs::refuse_unsafe_parent(&work)?;
-    stage(from, &work, |_| Ok(())).map(drop)
+    let work = crate::private_fs::pin_trusted_dir(work)?;
+    stage(from, work.path(), |_| Ok(())).map(drop)
 }
 
 fn restore_with_hook(
@@ -1050,8 +1057,8 @@ fn restore_with_hook(
     ensure!(into.symlink_metadata().is_err(), "restore destination already exists");
     let parent = into.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
-    let parent = parent.canonicalize()?;
-    crate::private_fs::refuse_unsafe_parent(&parent)?;
+    let pinned = crate::private_fs::pin_trusted_dir(parent)?;
+    let parent = pinned.path().to_path_buf();
     let target = parent.join(into.file_name().context("restore destination has no name")?);
     ensure!(target.symlink_metadata().is_err(), "restore destination already exists");
 
@@ -1384,6 +1391,43 @@ mod tests {
     /// Astra R2-8: `backup --to` an existing shared directory that holds something Chorus did not
     /// make is refused, and neither the directory's permissions/ACL nor its contents change. An
     /// empty one, or an older build's (only Chorus entries), is taken over and marked.
+    /// Astra R2-9: a backup under an ancestor another account can replace (writable by others, not
+    /// sticky) is refused before anything is created or changed there (Unix: the restore's own
+    /// check).
+    #[cfg(unix)]
+    #[test]
+    fn a_backup_under_a_replaceable_ancestor_is_refused_before_it_writes() {
+        use std::os::unix::fs::PermissionsExt;
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-ancestor-src-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (cfg, _) = data_with_one_attachment(&src.0);
+        let open = crate::private_fs::Tree(target.join(format!("backup-ancestor-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&open.0).unwrap();
+        fs::set_permissions(&open.0, fs::Permissions::from_mode(0o777)).unwrap();
+        let root = open.0.join("deeper").join("backups");
+        let error = format!("{:#}", create(&cfg, Some(&root)).unwrap_err());
+        assert!(error.contains("trusted parent"), "{error}");
+        assert!(fs::read_dir(&open.0).unwrap().next().is_none(), "nothing was created under it");
+        // the pre-migration copy takes the same path
+        assert!(private_root(&root).is_err());
+    }
+
+    /// Astra R2-9 (Windows): while the backup root is pinned, neither it nor an ancestor can be
+    /// renamed away, so the paths the backup reopens keep naming the tree it checked.
+    #[cfg(windows)]
+    #[test]
+    fn a_pinned_backup_root_and_its_ancestors_cannot_be_renamed() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let outer = crate::private_fs::Tree(target.join(format!("backup-pin-{:016x}", rand::random::<u64>())));
+        let root = outer.0.join("backups");
+        let pinned = private_root(&root).unwrap();
+        assert!(fs::rename(&root, outer.0.join("moved")).is_err());
+        assert!(fs::rename(&outer.0, outer.0.with_extension("moved")).is_err());
+        drop(pinned);
+        fs::rename(&root, outer.0.join("moved")).unwrap();
+    }
+
     #[test]
     fn a_shared_destination_with_unrelated_files_keeps_its_permissions() {
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
@@ -1543,7 +1587,7 @@ mod tests {
         let root = crate::private_fs::Tree(target.join(format!("backup-restore-sync-{:016x}", rand::random::<u64>())));
         fs::create_dir(&root.0).unwrap();
         let (_cfg, snapshot) = snapshot_with_one_attachment(&root.0);
-        let parent = root.0.canonicalize().unwrap();
+        let parent = crate::private_fs::pin_trusted_dir(&root.0).unwrap().path().to_path_buf();
 
         let into = root.0.join("restored");
         let synced = RefCell::new(Vec::new());

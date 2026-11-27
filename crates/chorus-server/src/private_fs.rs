@@ -262,6 +262,65 @@ pub(crate) fn refuse_unsafe_parent(_parent: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A directory that path-based IO goes on under, protected for as long as this value lives: the
+/// protections the restore takes, in one place for the restore, the owner's check and offsite
+/// fetch, the backup and the pre-migration copy (Astra R2-9). On Unix every ancestor must belong to
+/// this user or root and not be writable by others (sticky ancestors aside), so no other account can
+/// replace one; on Windows the directory and each ancestor are held open without delete sharing (no
+/// rename can swap them) and the directory's own ACL must not let another account replace children.
+pub(crate) struct PinnedDir {
+    path: PathBuf,
+    #[cfg(windows)]
+    _handles: (File, Vec<File>),
+}
+
+impl PinnedDir {
+    /// The directory, canonical (without a Windows `\\?\` prefix when it is a plain drive path):
+    /// the name every path under it is built from, so no alias in the configured name is followed.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// Pin `dir` (an existing directory) and its ancestors; see [`PinnedDir`].
+pub(crate) fn pin_trusted_dir(dir: &Path) -> anyhow::Result<PinnedDir> {
+    let path = plain_canonical(dir).context("the directory does not exist")?;
+    #[cfg(windows)]
+    let handles = windows::pin_restore_parent(&path)
+        .map_err(|_| anyhow::anyhow!("the restore destination must have a trusted parent directory"))?;
+    refuse_unsafe_parent(&path)?;
+    Ok(PinnedDir {
+        path,
+        #[cfg(windows)]
+        _handles: handles,
+    })
+}
+
+/// Before a directory is created under `path`: refuse when the nearest existing ancestor (or any
+/// above it) could be replaced by another account (Unix), so nothing is created or changed there.
+/// On Windows there is nothing to check before the directory exists; [`pin_trusted_dir`] pins it.
+pub(crate) fn refuse_untrusted_ancestors(path: &Path) -> anyhow::Result<()> {
+    let absolute = std::path::absolute(path).context("the directory has no absolute name")?;
+    let existing = absolute.ancestors().find(|a| a.symlink_metadata().is_ok()).context("no ancestor exists")?;
+    refuse_unsafe_parent(&plain_canonical(existing)?)
+}
+
+/// `canonicalize`, minus Windows' `\\?\` for a plain drive path (`\\?\C:\x` is `C:\x`).
+fn plain_canonical(path: &Path) -> std::io::Result<PathBuf> {
+    let canonical = path.canonicalize()?;
+    #[cfg(windows)]
+    {
+        let text = canonical.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\")
+            && rest.as_bytes().get(1) == Some(&b':')
+            && !text.contains('\u{FFFD}')
+        {
+            return Ok(PathBuf::from(rest));
+        }
+    }
+    Ok(canonical)
+}
+
 fn open_entry(path: &Path) -> std::io::Result<File> {
     #[cfg(unix)]
     {

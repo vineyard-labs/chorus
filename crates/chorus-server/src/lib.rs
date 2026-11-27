@@ -100,9 +100,9 @@ pub fn open_and_migrate(cfg: &config::Config) -> anyhow::Result<Connection> {
         let root = cfg.backup_dir();
         // The copy is the whole database in plaintext: it, and the root it lands in, are owner-only
         // (D-424; H2 closed the pre-migration copy's default permissions).
-        backup::prepare_private_root(&root)?;
+        let root = backup::private_root(&root)?;
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis();
-        let dest = root.join(format!("pre-migrate-{stamp}.db"));
+        let dest = root.path().join(format!("pre-migrate-{stamp}.db"));
         db::backup_to(&conn, &dest)?;
         tracing::info!(backup = %dest.display(), "backed up before migrating");
     }

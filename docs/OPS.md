@@ -223,6 +223,10 @@ chorus-server migrate                   # run pending schema migrations (also au
   older build's snapshots, pool and pre-migration copies); it then writes the marker and makes the
   directory owner-only. A directory holding anything else (a shared project folder) is refused
   with its permissions and ACL untouched: name an empty or new directory instead.
+  The backup and the pre-migration copy take the restore's protections on that directory: on Unix
+  a backup directory under an ancestor another account could replace (writable by others and not
+  sticky) is refused before anything is created; on Windows the directory and its ancestors are
+  held open against renames while the snapshot or the copy is written.
 - Snapshot directories, the shared `backups/blobs/` pool and the pre-migration copies are
   owner-only (0700/0600, or a protected owner-only ACL on Windows; an older pool is tightened on
   the next backup), and a snapshot is reported only once its directory entries are synced.

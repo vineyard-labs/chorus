@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use crate::config::Config;
 use crate::offsite::s3::{S3, hex};
 use crate::offsite::{Receipt, crypto, set, upload::credentials};
-use crate::private_fs::{Scratch, create_private_file, refuse_unsafe_parent};
+use crate::private_fs::{Scratch, create_private_file};
 
 /// How a whole-object read is kept honest without a total deadline: after each `window`, at least
 /// `min_bytes` must have arrived. Production allows 32 KiB per minute, far more permissive than a
@@ -121,7 +121,8 @@ async fn run(
     let offsite = &cfg.offsite;
     ensure!(offsite.configured(), "offsite backups are not configured");
     let identity = crypto::identity(&std::fs::read_to_string(identity_file).context("reading the identity file")?)?;
-    refuse_unsafe_parent(parent)?;
+    let pinned = crate::private_fs::pin_trusted_dir(parent)?;
+    let parent = pinned.path();
     let client = S3::new(offsite, credentials(offsite).await?)?;
     // what an interrupted check or restore left here (Astra R2-7)
     for prefix in [crate::private_fs::OFFSITE_SCRATCH, crate::private_fs::RESTORE_SCRATCH] {
