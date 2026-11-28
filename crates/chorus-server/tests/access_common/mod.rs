@@ -49,8 +49,6 @@ const PERMITTED: &[(&str, &str, &str)] = &[
     ("D-454", "product_change", "A guest sees a channel from when they were let in"),
     // §6.3 "Intended answer changes": reply/forward on an unarrived or hidden message, slice 1b
     ("D-446", "changed_answer", "naming an unarrived or hidden message takes §2.3"),
-    // §6.3 over-denial: search's front source for a `members` audience, until IDENTITY Row 4
-    ("D-188", "over_denial", "current-front search"),
     // §6.3 over-denial: the gate order G0 before G1 arrives with slice 1b's `write::judge`
     (
         "D-446",

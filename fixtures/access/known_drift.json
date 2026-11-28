@@ -43,14 +43,5 @@
     "kind": "changed_answer",
     "rule": "pre-1b visibility::referenced_message_accessible passes unknown reply_to/forward_of_id instead of Pending(unknown_parent, 30s) (ACCESS.md §6.3)",
     "summary": "Before Slice 1b holds cross-message references naming an unarrived parent with Pending(unknown_parent, 30s) alongside ACCESS-core-deps, pre-1b visibility.rs lets unknown reply_to/forward_of_id pass ingest for offline-first ordering."
-  },
-  {
-    "id": "pre1b_current_front_search_over_denial",
-    "suite": "differential",
-    "area": "search",
-    "tracking": "D-188",
-    "kind": "over_denial",
-    "rule": "CurrentView reads a members audience against api_data::current_front, not the resolved front (IDENTITY §5.8 Row 4)",
-    "summary": "Over-denial only: search hides a members-audience message the account may fetch and the reference finds; removed when Row 4 moves search_view::CurrentView onto identity::access (slice 1b). A result search returns that the reference hides is a leak and is never listed."
   }
 ]
