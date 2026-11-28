@@ -72,7 +72,6 @@ const RULES: &[Rule] = &[
             MatchKind::FnDef("digest_between"),
             MatchKind::FnDef("filtered_digest"),
             MatchKind::FnDef("chain_admits"),
-            MatchKind::FnDef("channel_visible"),
             MatchKind::FnDef("live_channel"),
             MatchKind::FnDef("readable_by"),
             MatchKind::FnDef("visible_channel_sql"),
@@ -84,7 +83,6 @@ const RULES: &[Rule] = &[
             MatchKind::FnDef("can_sql"),
             MatchKind::FnDef("can_space_sql"),
             MatchKind::FnDef("is_member"),
-            MatchKind::FnDef("message_sql"),
         ],
         allow: &[
             AllowEntry { file: "crates/chorus-server/src/access/read.rs", reason: "the read answers (§4.1 `read`)" },
@@ -97,9 +95,29 @@ const RULES: &[Rule] = &[
                 file: "crates/chorus-server/src/access/rights.rs",
                 reason: "the permission evaluator (§4.1 `rights`)",
             },
+        ],
+    },
+    // Each exception names one definition (Astra stage-A review, finding 6): a file excepted for one
+    // name must not define any other read answer, so the deferred search pieces get rules of their own.
+    Rule {
+        name: "message_sql defined outside access/ (one deferred exception: search's front-aware `find` query)",
+        patterns: &[MatchKind::FnDef("message_sql")],
+        allow: &[
+            AllowEntry { file: "crates/chorus-server/src/access/read.rs", reason: "the REST message read rule" },
             AllowEntry {
                 file: "crates/chorus-server/src/search_view.rs",
-                reason: "`search_view::message_sql`, the front-aware `find` query, until slice 1b stage B (`access::identity`)",
+                reason: "`search_view::message_sql`, the front-aware `find` query, until slice 1b stage B moves `CurrentView`",
+            },
+        ],
+    },
+    Rule {
+        name: "channel_visible defined outside access/ (one deferred exception: `CurrentView::channel_visible`)",
+        patterns: &[MatchKind::FnDef("channel_visible")],
+        allow: &[
+            AllowEntry { file: "crates/chorus-server/src/access/read.rs", reason: "the `live` channel read rule" },
+            AllowEntry {
+                file: "crates/chorus-server/src/search_view.rs",
+                reason: "`CurrentView::channel_visible` (`find`), until slice 1b stage B moves `CurrentView`",
             },
         ],
     },
@@ -708,6 +726,11 @@ fn choke_point_catches_planted_bypasses_and_ignores_tests_and_comments() {
             "crates/chorus-server/src/api_rogue_read.rs",
             "pub(crate) fn op_visible_to(c: &C, a: &str, o: &Op) -> bool { true }",
         ),
+        // ... and inside a file excepted for one other definition only (Astra A-6)
+        (
+            "crates/chorus-server/src/search_view.rs",
+            "pub fn message_sql() -> String { String::new() }\npub fn op_visible_to(c: &C, a: &str, o: &Op) -> bool { true }",
+        ),
         // A fourth copy of "member of the space" inside files the wider `space_member` rule allows.
         (
             "crates/chorus-server/src/spaces.rs",
@@ -751,6 +774,7 @@ fn choke_point_catches_planted_bypasses_and_ignores_tests_and_comments() {
         "api_rogue_subj.rs",
         "api_rogue_aud.rs",
         "api_rogue_read.rs",
+        "read-side access answers defined outside access/] pattern leaked outside allow-list in `crates/chorus-server/src/search_view.rs`",
         "membership predicate (owner OR present member): only `access::rights::is_member`] pattern leaked outside allow-list in `crates/chorus-server/src/spaces.rs`",
         "membership predicate (owner OR present member): only `access::rights::is_member`] pattern leaked outside allow-list in `crates/chorus-server/src/visibility.rs`",
     ] {
