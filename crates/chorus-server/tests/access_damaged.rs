@@ -746,6 +746,11 @@ fn damaged_db_fails_closed_without_panic_and_preserves_healthy_siblings() {
                     ref_healthy,
                     "healthy sibling missing in messages::list for {viewer}"
                 );
+                // 1a review r4 high 6: the page asks G0's row shape like `messages::one`, so a row
+                // whose stored audience is unparseable or unknown is absent for its author too
+                for mid in [&msg_bad_json_vis, &msg_unknown_mode_vis] {
+                    assert!(!ids.contains(mid), "{viewer} read damaged-visibility message {mid} in the page");
+                }
             }
         }
     });
@@ -1738,6 +1743,10 @@ fn reg_r3f6_damaged_null_author_row_answers_as_unknown_everywhere() {
     let mut w = FixtureWorld::new("r3f6");
     let ch = w.ch_open.clone();
     let (plain, with_poll, unknown) = (w.next_id(830), w.next_id(831), w.next_id(832));
+    // Review r4 (Astra) high 6: a valid poll under a channel with NULL `space_id` (a damaged parent)
+    // must answer like an unknown poll (held), never a decode error.
+    let orphan_poll = w.next_id(836);
+    let orphan_ch = w.next_id(837);
     let t = w.now;
     db_op(&w.env, |conn| {
         for (mid, poll) in
@@ -1750,6 +1759,23 @@ fn reg_r3f6_damaged_null_author_row_answers_as_unknown_everywhere() {
             )
             .unwrap();
         }
+        conn.execute(
+            "INSERT INTO channel(id, space_id, kind, name, created_at) VALUES (?1, NULL, 'text', 'orphan', ?2)",
+            params![orphan_ch, t],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message(id, channel_id, account_id, device_id, occurred_at, kind, text, poll)
+             VALUES (?1, ?2, ?3, 'd', ?4, 'text', 'orphan poll', ?5)",
+            params![
+                orphan_poll,
+                orphan_ch,
+                w.alpha,
+                t,
+                r#"{"options":[{"id":"a","text":"Soup"},{"id":"b","text":"Rice"}]}"#
+            ],
+        )
+        .unwrap();
     });
     let world = w.world();
     let now = w.now + 5;
@@ -1762,14 +1788,14 @@ fn reg_r3f6_damaged_null_author_row_answers_as_unknown_everywhere() {
     ];
     for (who, mem) in &viewers {
         let p = ServerPrincipal::owner(who);
-        for mid in [&plain, &with_poll] {
+        for mid in [&plain, &with_poll, &orphan_poll] {
             assert!(
                 db_op(&w.env, |conn| messages::one(conn, &p, mid).unwrap().is_none()),
                 "REST hides {mid} from {who}"
             );
         }
         let scope = format!("account:{who}");
-        for mid in [&plain, &with_poll, &unknown] {
+        for mid in [&plain, &with_poll, &unknown, &orphan_poll] {
             let vote = make_op(
                 w.next_id(833),
                 "poll.vote",

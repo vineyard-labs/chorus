@@ -22,10 +22,13 @@ struct Parent {
 }
 
 fn parent(conn: &Connection, id: &str) -> anyhow::Result<Option<Parent>> {
+    // A damaged parent channel (no space, or a row G0 refuses) is no poll at all: the answer is the
+    // unknown-poll hold, never a decode error on the NULL `space_id` (1a review r4 high 6).
     let message: Option<(String, String, String, String)> = conn
         .prepare_cached(&format!(
             "SELECT m.poll, m.account_id, m.channel_id, c.space_id FROM message m JOIN channel c ON c.id = m.channel_id
-             WHERE m.id = ?1 AND m.poll IS NOT NULL AND {}",
+             WHERE m.id = ?1 AND m.poll IS NOT NULL AND c.space_id IS NOT NULL AND c.space_id <> ''
+               AND {}",
             crate::visibility::message_row_shape_sql("m")
         ))?
         .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))

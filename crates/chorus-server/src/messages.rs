@@ -170,12 +170,15 @@ pub struct Page {
 }
 
 /// Row-level visibility inside a channel already verified by [`channel_space`] (Hydrogen 6):
-/// avoids re-walking thread ancestry CTEs for every scanned message row in `page()`.
+/// avoids re-walking thread ancestry CTEs for every scanned message row in `page()`. G0's row shape
+/// applies before the author shortcut, exactly as in [`one`] (1a review r4 high 6: a page must not
+/// return a row the single-message endpoint hides).
 fn readable_in_verified_channel() -> String {
     format!(
-        "m.deleted_at IS NULL AND m.account_id IS NOT NULL
+        "m.deleted_at IS NULL AND {shape}
          AND (m.account_id=?2 OR ({PUBLIC_MESSAGE_SQL} AND {} AND ?3 = 0))",
-        history_sql("?2", "m")
+        history_sql("?2", "m"),
+        shape = crate::visibility::message_row_shape_sql("m"),
     )
 }
 
