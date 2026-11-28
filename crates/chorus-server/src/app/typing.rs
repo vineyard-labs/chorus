@@ -129,7 +129,7 @@ fn relay(
     let Some((space, kind)) = channel(conn, account, ch) else { return };
     let external = active.audience == Audience::All && kind != "internal" && shared(conn, account);
     // D-133: an account that withholds its member names in the space types as the system only
-    let anonymous = crate::spaces::names_hidden(conn, account, &space).unwrap_or(true);
+    let anonymous = crate::access::redact::names_hidden(conn, account, &space).unwrap_or(true);
     for (id, p) in peers {
         if id == device
             || !p.scopes.contains(&format!("space:{space}"))

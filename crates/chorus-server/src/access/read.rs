@@ -589,3 +589,21 @@ pub fn live_channel(conn: &Connection, account: &str, channel: &str) -> Option<(
     .optional()
     .ok()?
 }
+
+/// The spaces an account (`?1`) may know exist (`exist(space)`, ACCESS.md §2.6): it holds the
+/// space's scope, and owns it, is in it, or is a guest of one of its channels. Rows are
+/// `(id, kind, name, owner_account_id)`. A guest learns the name only ([`space_members_visible`]).
+pub const SPACE_SQL: &str = "SELECT s.id, s.kind, s.name, s.owner_account_id
+         FROM space s JOIN scope_access sa ON sa.account_id = ?1 AND sa.scope = 'space:' || s.id
+         WHERE s.deleted_at IS NULL AND (s.owner_account_id = ?1 OR EXISTS (
+             SELECT 1 FROM space_member m WHERE m.space_id = s.id AND m.account_id = ?1)
+           OR EXISTS (SELECT 1 FROM channel_permission cp JOIN channel c ON c.id = cp.channel_id
+                      WHERE c.space_id = s.id AND cp.target_type = 'account' AND cp.target_id = ?1))
+         ORDER BY s.kind = 'internal' AND s.owner_account_id = ?1 DESC, s.kind, s.created_at";
+
+/// May `account` see who is in `space` (its member list, author cards' accounts)? Its owner or a
+/// present member; never a guest of one of its channels (ACCESS.md §4.2: the guest leak of D3's
+/// `spaces::accounts_in`).
+pub fn space_members_visible(conn: &Connection, account: &str, space: &str) -> rusqlite::Result<bool> {
+    crate::access::rights::is_member(conn, account, space)
+}

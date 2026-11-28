@@ -301,12 +301,12 @@ impl<'a> CurrentView<'a> {
         let Some(mut m) = crate::messages::one_in_view(self.conn, self.p, id)? else { return Ok(None) };
         let cards: Vec<Value> = if reference {
             let space = m["space_id"].as_str().unwrap_or_default();
-            let whole = crate::spaces::authors_reference(self.conn, &self.p.account_id, space)
+            let whole = crate::access::redact::authors_reference(self.conn, &self.p.account_id, space)
                 .map_err(|_| DataError::Bad("author cards unavailable".into()))?;
             whole["members"].as_array().cloned().unwrap_or_default()
         } else {
             // one message's authors, and only that message's rows (D9; spaces::message_author_cards)
-            crate::spaces::message_author_cards(self.conn, &self.p.account_id, id)
+            crate::access::redact::message_author_cards(self.conn, &self.p.account_id, id)
                 .map_err(|_| DataError::Bad("author cards unavailable".into()))?
         };
         m["author_cards"] = json!(

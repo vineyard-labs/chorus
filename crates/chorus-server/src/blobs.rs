@@ -1442,7 +1442,7 @@ fn can_read(conn: &rusqlite::Connection, account: &str, hash: &str, uploader: &s
     if account == uploader || holds(conn, hash, account)? {
         return Ok(true);
     }
-    if crate::spaces::author_avatar_visible(conn, account, hash).map_err(internal)? {
+    if crate::access::redact::author_avatar_visible(conn, account, hash).map_err(internal)? {
         return Ok(true);
     }
     if crate::profiles::blob_visible(conn, account, hash).map_err(internal)? {

@@ -622,9 +622,9 @@ fn damaged_db_fails_closed_without_panic_and_preserves_healthy_siblings() {
         for viewer in [&w.alpha, &w.bravo, &w.charlie, &w.delta] {
             let p = ServerPrincipal::owner(viewer);
             let _ = spaces::list(conn, viewer).unwrap();
-            let _ = spaces::authors(conn, viewer, &sp_bad_roles);
-            let _ = spaces::authors(conn, viewer, &sp_bad_perm);
-            let _ = spaces::authors(conn, viewer, &sp_soft_del);
+            let _ = chorus_server::access::redact::authors(conn, viewer, &sp_bad_roles);
+            let _ = chorus_server::access::redact::authors(conn, viewer, &sp_bad_perm);
+            let _ = chorus_server::access::redact::authors(conn, viewer, &sp_soft_del);
             for cid in &damaged_channels {
                 let page = messages::list(
                     conn,
@@ -1071,8 +1071,8 @@ fn reg_r7_subsystem_exclusions_and_member_names() {
     );
     let _ = m_a1;
     db_op(&w.env, |conn| {
-        assert!(spaces::names_hidden(conn, &a, &sp).unwrap());
-        assert!(!spaces::names_hidden(conn, &b, &sp).unwrap());
+        assert!(chorus_server::access::redact::names_hidden(conn, &a, &sp).unwrap());
+        assert!(!chorus_server::access::redact::names_hidden(conn, &b, &sp).unwrap());
     });
 }
 

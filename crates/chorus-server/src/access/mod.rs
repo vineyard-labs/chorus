@@ -21,6 +21,7 @@ pub mod identity;
 pub mod item;
 pub mod notify;
 pub mod read;
+pub mod redact;
 pub mod rights;
 pub mod scope;
 pub mod state;

@@ -23,7 +23,7 @@ use chorus_core::hlc::Hlc;
 use chorus_core::op::Op;
 use chorus_core::time::{ClockSample, TimeSource};
 use chorus_server::api_data::Principal;
-use chorus_server::{app, digests, ingest, messages, perms, polls, receipts, search_view, spaces};
+use chorus_server::{app, digests, ingest, messages, perms, polls, receipts, search_view};
 use common::identity::World;
 use common::source_scan::{block_end, collect_rs_files, is_ident, keyword_at, lex, skip_ws, test_module_ranges};
 use serde_json::{Value, json};
@@ -897,7 +897,7 @@ fn per_site_ancestry_matrix() {
 
         // 11. spaces::authors (check Kai visibility when only leaf_msg exists under hidden/broken ancestor; skip cases where Alice also wrote visible M0 in root)
         if matches!(case, "private_aside_ancestor" | "prejoin_history_ancestor") {
-            let authors = spaces::authors(&w.c, &bob, &space).unwrap();
+            let authors = chorus_server::access::redact::authors(&w.c, &bob, &space).unwrap();
             let has_kai = authors["members"].as_array().unwrap().iter().any(|m| m["id"] == kai);
             assert!(!has_kai, "{case}: spaces::authors must not expose Kai through hidden ancestor thread");
         }

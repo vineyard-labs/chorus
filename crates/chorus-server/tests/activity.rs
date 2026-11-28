@@ -6,7 +6,7 @@ use chorus_core::hlc::Hlc;
 use chorus_core::id::new_id;
 use chorus_core::op::Op;
 use chorus_core::time::{ClockSample, TimeSource};
-use chorus_server::{api_data, db, ingest, messages, notifier, posts, search, spaces};
+use chorus_server::{api_data, db, ingest, messages, notifier, posts, search};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
@@ -864,7 +864,7 @@ fn shared_chat_author_cards_carry_pronouns_only_under_the_profile_rule() {
     w.push(&a, "member.create", &format!("account:{a}"), &kai, json!({"name": "Kai", "pronouns": "they/them"}));
     w.push(&a, "message.send", &space, &new_id(NOW as u64, [50; 10]), msg("hello", &[&kai], json!([])));
     let card = |w: &W| -> Value {
-        let all = spaces::authors(&w.c, &b, &space_id).unwrap();
+        let all = chorus_server::access::redact::authors(&w.c, &b, &space_id).unwrap();
         all["members"].as_array().unwrap().iter().find(|m| m["id"] == kai.as_str()).cloned().unwrap()
     };
     // a private profile (the default): the card is there, its pronouns aren't
@@ -1168,7 +1168,7 @@ fn only_a_dm_has_private_chats() {
             json!({"space_id": space_id, "kind": "member_dm", "name": "Kai", "member_ids": [kai, rin]}),
         );
         // titled before anyone writes, in a DM only
-        let cards = spaces::authors(&w.c, &b, &space_id).unwrap();
+        let cards = chorus_server::access::redact::authors(&w.c, &b, &space_id).unwrap();
         let carded = cards["members"].as_array().unwrap().iter().any(|m| m["id"] == kai.as_str());
         assert_eq!(carded, dm, "{kind}: kept-to members' cards");
 

@@ -168,8 +168,8 @@ impl Scene {
     fn assert_equivalent(&self) {
         for viewer in self.viewers() {
             for space in [&self.s1, &self.s2, &self.dm] {
-                let old = spaces::authors_reference(&self.w.c, &viewer, space);
-                let new = spaces::authors(&self.w.c, &viewer, space);
+                let old = chorus_server::access::redact::authors_reference(&self.w.c, &viewer, space);
+                let new = chorus_server::access::redact::authors(&self.w.c, &viewer, space);
                 match (&old, &new) {
                     (Err(_), Err(_)) => {}
                     (Ok(old), Ok(new)) => assert_eq!(old, new, "authors of {space} for {viewer}"),
@@ -362,7 +362,10 @@ fn generated_worlds_answer_exactly_as_the_old_queries() {
         let all_viewers: Vec<String> = viewers.iter().cloned().chain(owners.iter().cloned()).collect();
         for v in &all_viewers {
             for space in &spaces {
-                match (spaces::authors_reference(&w.c, v, space), spaces::authors(&w.c, v, space)) {
+                match (
+                    chorus_server::access::redact::authors_reference(&w.c, v, space),
+                    chorus_server::access::redact::authors(&w.c, v, space),
+                ) {
                     (Err(_), Err(_)) => {}
                     (Ok(o), Ok(n)) => assert_eq!(o, n, "world {world}: authors of {space} for {v}"),
                     _ => panic!("world {world}: one author query failed, the other did not"),
@@ -376,8 +379,8 @@ fn generated_worlds_answer_exactly_as_the_old_queries() {
             }
             for hash in hashes.iter().chain(["no-such-avatar".to_string()].iter()) {
                 assert_eq!(
-                    spaces::author_avatar_visible_reference(&w.c, v, hash).unwrap(),
-                    spaces::author_avatar_visible(&w.c, v, hash).unwrap(),
+                    chorus_server::access::redact::author_avatar_visible_reference(&w.c, v, hash).unwrap(),
+                    chorus_server::access::redact::author_avatar_visible(&w.c, v, hash).unwrap(),
                     "world {world}: avatar {hash} for {v}"
                 );
             }
@@ -428,7 +431,7 @@ fn one_message_card_costs_the_message_not_the_history() {
         let mut best = f64::MAX;
         for _ in 0..3 {
             let t = Instant::now();
-            let all = spaces::authors_reference(&big.w.c, &big.b, &big.s1).unwrap();
+            let all = chorus_server::access::redact::authors_reference(&big.w.c, &big.b, &big.s1).unwrap();
             assert!(!all["members"].as_array().unwrap().is_empty());
             best = best.min(t.elapsed().as_secs_f64() * 1000.0);
         }
@@ -468,7 +471,10 @@ fn a_dm_space_cannot_withhold_its_member_names() {
     let m1 = w.say(&a, &dm_space, &general, &[&kai], "hello");
     let m2 = w.say(&b, &dm_space, &kept, &[&rob], "kept");
     for viewer in [&a, &b, &z] {
-        match (spaces::authors_reference(&w.c, viewer, &dm_space), spaces::authors(&w.c, viewer, &dm_space)) {
+        match (
+            chorus_server::access::redact::authors_reference(&w.c, viewer, &dm_space),
+            chorus_server::access::redact::authors(&w.c, viewer, &dm_space),
+        ) {
             (Err(_), Err(_)) => {}
             (Ok(old), Ok(new)) => assert_eq!(old, new, "DM authors for {viewer}"),
             _ => panic!("one DM author query failed and the other did not"),
@@ -519,21 +525,21 @@ fn dm_thread_under_aside_hides_member_card_and_avatar() {
         v["members"].as_array().unwrap().iter().filter_map(|m| m["id"].as_str().map(str::to_string)).collect()
     };
     // the reference already walks the ancestry: nothing under the aside is reachable for robin
-    let reference = spaces::authors_reference(&w.c, &b, &dm_space).unwrap();
+    let reference = chorus_server::access::redact::authors_reference(&w.c, &b, &dm_space).unwrap();
     assert!(!listed(&reference).contains(&secret), "the reference must hide the aside's member");
-    assert!(!spaces::author_avatar_visible_reference(&w.c, &b, "secret-av").unwrap());
+    assert!(!chorus_server::access::redact::author_avatar_visible_reference(&w.c, &b, "secret-av").unwrap());
     // ... and the production queries must answer exactly the same
-    let prod = spaces::authors(&w.c, &b, &dm_space).unwrap();
+    let prod = chorus_server::access::redact::authors(&w.c, &b, &dm_space).unwrap();
     assert!(!listed(&prod).contains(&secret), "a DM thread under a private aside leaked its member card");
     assert!(!listed(&prod).contains(&kai), "a DM thread under a private aside leaked its author's card");
     assert_eq!(prod, reference, "the production author cards must equal the reference");
     assert!(
-        !spaces::author_avatar_visible(&w.c, &b, "secret-av").unwrap(),
+        !chorus_server::access::redact::author_avatar_visible(&w.c, &b, "secret-av").unwrap(),
         "the avatar gate served the blob of a member only a hidden-aside chat names"
     );
     assert_eq!(
-        spaces::author_avatar_visible(&w.c, &b, "secret-av").unwrap(),
-        spaces::author_avatar_visible_reference(&w.c, &b, "secret-av").unwrap(),
+        chorus_server::access::redact::author_avatar_visible(&w.c, &b, "secret-av").unwrap(),
+        chorus_server::access::redact::author_avatar_visible_reference(&w.c, &b, "secret-av").unwrap(),
         "the avatar gate must equal the reference"
     );
 }
@@ -566,8 +572,8 @@ fn the_avatar_gate_answers_exactly_as_the_old_source() {
     for viewer in s.viewers().iter().chain([&s.z, &s.sol]) {
         for hash in hashes.iter().chain(["no-such-avatar".to_string()].iter()) {
             assert_eq!(
-                spaces::author_avatar_visible_reference(&s.w.c, viewer, hash).unwrap(),
-                spaces::author_avatar_visible(&s.w.c, viewer, hash).unwrap(),
+                chorus_server::access::redact::author_avatar_visible_reference(&s.w.c, viewer, hash).unwrap(),
+                chorus_server::access::redact::author_avatar_visible(&s.w.c, viewer, hash).unwrap(),
                 "avatar {hash} for {viewer}"
             );
         }
@@ -604,23 +610,23 @@ fn a_shared_avatar_is_visible_only_through_a_card_the_reader_can_see() {
     w.say(&a, &space, &kept, &[&hidden], "from the hidden member");
     deny_view(&mut w, &kept);
     // Kai's card is readable, so the shared blob opens
-    assert!(spaces::author_avatar_visible_reference(&w.c, &b, "shared-avatar").unwrap());
-    assert!(spaces::author_avatar_visible(&w.c, &b, "shared-avatar").unwrap());
+    assert!(chorus_server::access::redact::author_avatar_visible_reference(&w.c, &b, "shared-avatar").unwrap());
+    assert!(chorus_server::access::redact::author_avatar_visible(&w.c, &b, "shared-avatar").unwrap());
     // now only the withheld member carries its own blob: the gate must close
     let other = w.member_with(&a, json!({"name": "Other", "avatar_blob": "only-hidden"}));
     let kept2 = w.private_channel(&a, &space, "Kept2", &[&kai]);
     w.say(&a, &space, &kept2, &[&other], "only in a kept chat");
     deny_view(&mut w, &kept2);
     assert!(
-        !spaces::author_avatar_visible_reference(&w.c, &b, "only-hidden").unwrap(),
+        !chorus_server::access::redact::author_avatar_visible_reference(&w.c, &b, "only-hidden").unwrap(),
         "the reference must not open a blob only a card robin cannot see carries"
     );
     assert!(
-        !spaces::author_avatar_visible(&w.c, &b, "only-hidden").unwrap(),
+        !chorus_server::access::redact::author_avatar_visible(&w.c, &b, "only-hidden").unwrap(),
         "the gate must close for a blob only a card robin cannot see carries"
     );
     // and the owner sees its own members (the avatar rule excludes only *other* accounts)
-    assert!(!spaces::author_avatar_visible(&w.c, &a, "shared-avatar").unwrap());
+    assert!(!chorus_server::access::redact::author_avatar_visible(&w.c, &a, "shared-avatar").unwrap());
 }
 
 /// The gate costs the member carrying the avatar, not the history behind them.
@@ -635,7 +641,7 @@ fn the_avatar_gate_costs_the_member_not_the_history() {
         let mut best = f64::MAX;
         for _ in 0..runs {
             let t = Instant::now();
-            assert!(spaces::author_avatar_visible(&s.w.c, &s.b, "probe-avatar").unwrap());
+            assert!(chorus_server::access::redact::author_avatar_visible(&s.w.c, &s.b, "probe-avatar").unwrap());
             best = best.min(t.elapsed().as_secs_f64() * 1000.0);
         }
         best
@@ -693,9 +699,9 @@ fn guest_cannot_see_space_member_list_via_accounts_in() {
         listed["items"].as_array().unwrap().iter().find(|s| s["id"] == space).expect("guest sees space entry");
     assert_eq!(guest_space["guest"], true);
     assert_eq!(guest_space["accounts"], json!([]), "guest must not learn full space member roster via spaces::list");
-    let auth_prod = spaces::authors(&w.c, &guest, &space).unwrap();
+    let auth_prod = chorus_server::access::redact::authors(&w.c, &guest, &space).unwrap();
     assert_eq!(auth_prod["accounts"], json!([]), "guest must not learn space member roster via spaces::authors");
-    let auth_ref = spaces::authors_reference(&w.c, &guest, &space).unwrap();
+    let auth_ref = chorus_server::access::redact::authors_reference(&w.c, &guest, &space).unwrap();
     assert_eq!(auth_ref["accounts"], json!([]), "authors_reference must match authors");
 
     // Control: full space member `bob` still sees present member accounts in the space.

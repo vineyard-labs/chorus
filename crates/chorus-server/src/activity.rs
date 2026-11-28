@@ -960,7 +960,7 @@ fn queue(
     // D-133: an author account withholding its member names in this shared space is shown to
     // other accounts as the system only: its name and avatar, never a member's
     let hidden = match (meta.space_kind.as_deref(), meta.space_id.as_deref(), o.account_id.as_deref()) {
-        (Some("shared"), Some(space), Some(author)) if crate::spaces::names_hidden(conn, author, space)? => {
+        (Some("shared"), Some(space), Some(author)) if crate::access::redact::names_hidden(conn, author, space)? => {
             let row: Option<(Option<String>, Option<String>, Option<String>)> = conn
                 .query_row("SELECT display_name, handle, avatar_blob FROM account WHERE id = ?1", [author], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?))

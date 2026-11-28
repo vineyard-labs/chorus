@@ -1892,7 +1892,9 @@ async fn spaces_authors(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     s.db_task_lazy_write(crate::metrics::current_class(), move |s, writer| {
-        session_repair(s, &headers, writer, |conn, me| Ok(Json(crate::spaces::authors(conn, &me.account_id, &id)?)))
+        session_repair(s, &headers, writer, |conn, me| {
+            Ok(Json(crate::access::redact::authors(conn, &me.account_id, &id)?))
+        })
     })
     .await
 }

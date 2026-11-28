@@ -167,42 +167,8 @@ pub fn list(conn: &Connection, p: &Principal, channel: &str, q: &Page) -> Result
         page(conn, p, channel, q.before.map(|b| (b, "")), None, limit)?
     };
     let mut items = items;
-    link_replies(conn, p, &mut items)?;
+    crate::access::redact::link_replies(conn, p, &mut items)?;
     Ok(Some(json!({"items": items})))
-}
-
-/// Replies elsewhere (SPEC §5.3): a reply names its original (`reply_to`) and, for the reference
-/// card linking back, the original's channel (`reply_to_channel_id`) — only for a reader who can
-/// read the original. Anyone else sees a plain message: not even that the original exists.
-fn link_replies(conn: &Connection, p: &Principal, items: &mut [Value]) -> Result<(), DataError> {
-    let sql = format!(
-        "SELECT m.channel_id FROM message m JOIN channel c ON c.id=m.channel_id WHERE m.id=?1 AND {}",
-        message_sql()
-    );
-    let mut st = conn.prepare_cached(&sql)?;
-    // One view for the page: the reader's front is computed once and a distinct original channel is
-    // asked once. A visible original must also pass the D-098 kept-chat rule, as `one` has since
-    // 9c1366a4 and `CurrentView::card` always did.
-    let mut view = crate::search_view::CurrentView::new(conn, p)?;
-    for item in items {
-        let Some(original) = item["reply_to"].as_str().map(str::to_string) else { continue };
-        let channel: Option<String> =
-            st.query_row(params![original, p.account_id, !p.is_device()], |r| r.get(0)).optional()?;
-        let channel = match channel {
-            Some(c) if view.kept_chat_visible(&c)? => Some(c),
-            _ => None,
-        };
-        match channel {
-            Some(c) => item["reply_to_channel_id"] = json!(c),
-            None => {
-                item["reply_to"] = Value::Null;
-                if let Some(o) = item.as_object_mut() {
-                    o.remove("reply_to_channel_id");
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 /// One message the caller can read.
@@ -232,7 +198,7 @@ fn one_impl(conn: &Connection, p: &Principal, id: &str, check_channel: bool) -> 
         }
     }
     let mut items = [item];
-    link_replies(conn, p, &mut items)?;
+    crate::access::redact::link_replies(conn, p, &mut items)?;
     let [item] = items;
     Ok(Some(item))
 }

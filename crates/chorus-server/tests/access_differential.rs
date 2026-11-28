@@ -2402,7 +2402,7 @@ ref={ref_ans:#?}",
                             }
                         }
                     }
-                    if let Ok(authors_val) = spaces::authors(c, acct, &self.sp_shared) {
+                    if let Ok(authors_val) = chorus_server::access::redact::authors(c, acct, &self.sp_shared) {
                         let is_member = w
                             .spaces
                             .get(&self.sp_shared)
@@ -2636,7 +2636,7 @@ ref={ref_ans:#?}",
             for a in &self.accounts {
                 let p = ServerPrincipal::owner(&a.id);
                 out.push(spaces::list(c, &a.id).unwrap());
-                out.push(spaces::authors(c, &a.id, &self.sp_shared).unwrap_or(Value::Null));
+                out.push(chorus_server::access::redact::authors(c, &a.id, &self.sp_shared).unwrap_or(Value::Null));
                 out.push(messages::channels(c, &p, &self.sp_shared).unwrap().unwrap_or(Value::Null));
                 for (cid, _) in &self.channels {
                     out.push(

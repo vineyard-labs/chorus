@@ -7,7 +7,7 @@ use chorus_core::hlc::Hlc;
 use chorus_core::id::new_id;
 use chorus_core::op::Op;
 use chorus_core::time::{ClockSample, TimeSource};
-use chorus_server::{db, ingest, notifier, spaces};
+use chorus_server::{db, ingest, notifier};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
@@ -232,7 +232,7 @@ fn the_other_side_can_name_the_member_before_they_write() {
     let _june = w.member(&l, "June");
     let robin_self = w.member(&r, "Robin");
     let names = |w: &W, who: &str| -> Vec<String> {
-        let mut v: Vec<String> = spaces::authors(&w.c, who, &dm).unwrap()["members"]
+        let mut v: Vec<String> = chorus_server::access::redact::authors(&w.c, who, &dm).unwrap()["members"]
             .as_array()
             .unwrap()
             .iter()

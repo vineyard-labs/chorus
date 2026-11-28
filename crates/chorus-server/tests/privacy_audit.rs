@@ -945,7 +945,7 @@ fn a28_history_from_before_joining_stays_unreadable_by_every_path() {
 fn a29_member_names_withheld_in_a_space_reach_no_other_account() {
     // D-133: with "member names on each message" off, other accounts in the space get no name,
     // avatar or card for our members: not in author cards, search, files, notifications or typing
-    use chorus_server::{api_data::Principal, search, spaces};
+    use chorus_server::{api_data::Principal, search};
     let w = World::new();
     let (space, scope, ch) = shared_with_mallory(&w);
     let avatar = "cd".repeat(32);
@@ -963,7 +963,7 @@ fn a29_member_names_withheld_in_a_space_reach_no_other_account() {
     assert_eq!(w.push_in(&w.mallory, &scope, "message.send", &theirs, m), None);
     let ours = w.id();
     let send = json!({"channel_id": ch, "authors": [kai], "text": "violet answer", "entities": [], "reply_to": theirs});
-    let cards = |who: &str| spaces::authors(&w.c, who, &space).unwrap()["members"].to_string();
+    let cards = |who: &str| chorus_server::access::redact::authors(&w.c, who, &space).unwrap()["members"].to_string();
     // on (the default): Mallory sees Kairos
     assert_eq!(w.push_in(&w.alice, &scope, "message.send", &ours, send), None);
     assert!(cards(&w.mallory).contains("Kairos"), "setup: names show by default");
@@ -973,7 +973,10 @@ fn a29_member_names_withheld_in_a_space_reach_no_other_account() {
     assert!(w.push_in(&w.mallory, &scope, "space.set_sharing", &space, bad).is_some(), "a malformed setting went in");
     assert_eq!(w.push_in(&w.alice, &scope, "space.set_sharing", &space, off), None);
     assert!(!cards(&w.mallory).contains("Kairos"), "an author card named a withheld member");
-    assert!(!spaces::author_avatar_visible(&w.c, &w.mallory, &avatar).unwrap(), "the member's avatar stayed readable");
+    assert!(
+        !chorus_server::access::redact::author_avatar_visible(&w.c, &w.mallory, &avatar).unwrap(),
+        "the member's avatar stayed readable"
+    );
     let p = Principal::owner(&w.mallory);
     let q = search::MessageQuery { q: "violet".into(), limit: Some(50), ..Default::default() };
     let hits = search::messages(&w.c, &p, &q).unwrap().to_string();
