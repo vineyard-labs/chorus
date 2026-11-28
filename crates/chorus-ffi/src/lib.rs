@@ -330,6 +330,12 @@ impl CoreReplica {
         self.lock().pending_count()
     }
 
+    /// Nothing left before a background socket may close: no catch-up, check or repair due and no
+    /// restore copy pending (D-467). The worker also waits for only held ops in the outbox.
+    pub fn settled(&self) -> bool {
+        self.lock().settled()
+    }
+
     pub fn rejected(&self) -> String {
         self.lock().rejected()
     }

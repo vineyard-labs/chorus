@@ -3138,6 +3138,47 @@ mod tests {
         assert_eq!(store.digest(scope), visible);
     }
 
+    /// Astra r7 finding 5 (D-467 rule 3): a background socket may close only when the engine is
+    /// settled. Every welcome check agrees while the last restore copy H is in flight; H is acked
+    /// by id though the account no longer sees it. The ack closes the restore window, whose check,
+    /// the repair it starts and that repair's sweep must all be answered before `settled` — the
+    /// app used to count a scope caught up at its first `caught` and close on the ack's frame. A
+    /// held restore copy keeps it unsettled too (the app's "only held ops left" must not count it).
+    #[test]
+    fn the_background_socket_waits_for_the_check_the_last_restore_ack_asks_for() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let mut h = local(1, scope, "message.send", "h", serde_json::json!({"channel_id": "c1", "text": "hi"}));
+        h.seq = Some(1);
+        store.put_remote(h.clone());
+        store.demote_for_restore(scope);
+        let first = batches(&engine.pump(&store));
+        assert_eq!(pushed_of(&first), vec![h.id.clone()]);
+        // the account sees nothing in either scope; every welcome check answers while H is in flight
+        for s in ["account:a", scope] {
+            engine.on_frame(&mut store, Frame::Caught { scope: s.into(), to: 0, digest: Digest::default() });
+        }
+        assert!(!engine.settled(&store), "H is still on its way");
+        // H held once: still a restore copy, still not settled
+        engine.on_frame(&mut store, held(&first[0].0, std::slice::from_ref(&h.id), 30_000));
+        assert!(!engine.settled(&store), "a held restore copy keeps the socket");
+        engine.now = 31_000;
+        let again = batches(&engine.pump(&store));
+        // H acked by id: the window closes and its check goes out
+        let out = engine.on_frame(&mut store, accepted(&again[0].0, std::slice::from_ref(&h.id), 1));
+        assert_eq!(out.iter().filter(|f| matches!(f, Frame::Pull { .. })).count(), 2, "a check per scope: {out:?}");
+        assert!(!engine.settled(&store), "the checks are still due");
+        engine.on_frame(&mut store, Frame::Caught { scope: "account:a".into(), to: 0, digest: Digest::default() });
+        assert!(!engine.settled(&store), "the space's check is still due");
+        let out = engine.on_frame(&mut store, Frame::Caught { scope: scope.into(), to: 1, digest: Digest::default() });
+        assert!(out.iter().any(|f| matches!(f, Frame::Pull { after: 0, .. })), "the repair: {out:?}");
+        assert!(!engine.settled(&store), "the repair is still due");
+        engine.on_frame(&mut store, Frame::Caught { scope: scope.into(), to: 1, digest: Digest::default() });
+        assert!(!store.ops.contains_key(&h.id), "the repair swept H");
+        assert!(engine.settled(&store), "settled once H is swept");
+    }
+
     /// Astra r6 finding 2, as D-467 answers it. Two independent messages of one space are restored:
     /// H the server still has, in a channel the account can no longer see, and U it lost. Under a
     /// suspension the server acks H by id (before any access check) and holds U on every retry.

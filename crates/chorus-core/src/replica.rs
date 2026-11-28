@@ -349,6 +349,12 @@ impl Replica {
         self.store.outbox_len()
     }
 
+    /// Whether a background socket may close (D-467 rule 3): see [`ClientEngine::settled`]. The
+    /// host also waits for the new outbox to hold only held ops ([`Replica::pending_count`]).
+    pub fn settled(&self) -> bool {
+        self.engine.settled(&self.store)
+    }
+
     /// Create a local op (validated here, so the UI can report errors immediately), and the
     /// frames to send if connected.
     pub fn create(&mut self, n: NewOp, d: &DeviceNow, random: [u8; 10]) -> Result<(Op, Vec<Frame>), OpError> {

@@ -132,9 +132,8 @@ class Chorus private constructor(private val ctx: Context) {
     // before init: the store thread may start transitions while the constructor runs
     private val retry = Runnable { transition(SyncLink.Event.RetryDue) }
     private val rebuildPending = AtomicBoolean(false)
+    /** Core is settled and only held messages are left (D-467): what a background lease waits for. */
     private val syncReady = MutableStateFlow(false)
-    private val expectedScopes = mutableSetOf<String>() // store thread only
-    private val caughtScopes = mutableSetOf<String>() // store thread only
     private var foreground = false // main thread only
     private var workLeases = 0 // main thread only
 
@@ -418,9 +417,11 @@ class Chorus private constructor(private val ctx: Context) {
         val held = _heldMessages.value[messageId] ?: return@withContext false
         val r = replica ?: return@withContext false
         if (!r.cancelHeld(held.opId)) return@withContext false
+        // the cancel may free what waited behind it, or close a restore window: pump now
+        val frames = JSONArray(r.tick(System.currentTimeMillis()))
         changed(r)
-        setSyncReady(null, caughtScopes.containsAll(expectedScopes) &&
-            HeldMessages.caughtUp(r.pendingCount(), _heldMessages.value.size))
+        if (_status.value != Status.StorageError) sendAll(frames)
+        setSyncReady(null, HeldMessages.caughtUp(r.settled(), r.pendingCount(), _heldMessages.value.size))
         true
     }
 
@@ -804,7 +805,6 @@ class Chorus private constructor(private val ctx: Context) {
             main.post { transition(SyncLink.Event.Dropped(n)) }
             return
         }
-        scope.launch { expectedScopes.clear(); caughtScopes.clear() }
         val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 UploadWork.enqueue(ctx) // files queued while offline go up now
@@ -841,11 +841,6 @@ class Chorus private constructor(private val ctx: Context) {
                         clearTyping()
                         typingOffset = frame.getLong("server_time") - System.currentTimeMillis()
                         refreshTypingNames()
-                        expectedScopes.clear()
-                        caughtScopes.clear()
-                        frame.optJSONArray("scopes")?.let { scopes ->
-                            for (i in 0 until scopes.length()) expectedScopes.add(scopes.getString(i))
-                        }
                         scheduleFileFill()
                         if (frame.optBoolean("reconcile")) {
                             val hashes = JSONArray(r.restoringBlobs())
@@ -858,23 +853,12 @@ class Chorus private constructor(private val ctx: Context) {
                             }
                         }
                     }
-                    if (kind == "scope") {
-                        refreshTypingNames()
-                        frame.optJSONArray("remove")?.let { a -> for (i in 0 until a.length()) { expectedScopes.remove(a.getString(i)); caughtScopes.remove(a.getString(i)) } }
-                        frame.optJSONArray("add")?.let { a -> for (i in 0 until a.length()) { expectedScopes.add(a.getString(i)); caughtScopes.remove(a.getString(i)) } }
-                    }
+                    if (kind == "scope") refreshTypingNames()
                     for (i in 0 until out.length()) webSocket.send(out.get(i).toString())
-                    if (kind == "caught") {
-                        val scopeName = frame.optString("scope")
-                        val repairing = (0 until out.length()).any { i ->
-                            val reply = out.getJSONObject(i)
-                            reply.optString("t") == "pull" && reply.optString("scope") == scopeName
-                        }
-                        if (!repairing) caughtScopes.add(scopeName)
-                        recheckWatch?.invoke(scopeName)
-                    }
-                    setSyncReady(n, caughtScopes.containsAll(expectedScopes) &&
-                        HeldMessages.caughtUp(r.pendingCount(), _heldMessages.value.size))
+                    if (kind == "caught") recheckWatch?.invoke(frame.optString("scope"))
+                    // core counts what it still waits for (catch-up, checks, repairs, restore copies):
+                    // a check the last restore ack asks for keeps the lease until its answer (D-467)
+                    setSyncReady(n, HeldMessages.caughtUp(r.settled(), r.pendingCount(), _heldMessages.value.size))
                 }
             }
 

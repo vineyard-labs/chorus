@@ -693,6 +693,11 @@ impl JsonReplica {
         self.0.pending_count() as u64
     }
 
+    /// Nothing left before a background socket may close (D-467; `Replica::settled`).
+    pub fn settled(&self) -> bool {
+        self.0.settled()
+    }
+
     pub fn rejected(&self) -> String {
         js(&self.0.store.rejected)
     }
