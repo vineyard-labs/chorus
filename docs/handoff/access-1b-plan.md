@@ -110,4 +110,44 @@ baseline + 5 %** measured the same way, not on the absolute budgets alone.
   fan-out d32 means +9 % on a path stage A only renamed, and a second run swung 0.44 to 0.66 ms/op. Not
   certifiable against +5 % on this machine: **re-measure both in a quiet window before stage D**.
   Report: `F:\DunBuild\revisit-scratch\access-1b-a-report.md`.
-- [ ] **Next: stage B** (`access::{identity, notify, export, redact, scope, blob}`, `CurrentView`), then stage C.
+- [~] **Stage B — PAUSED 2026-11-28 by the orchestrator** (tip `bbd07fb9`, no gate run for stage B yet).
+  Done, each with its targeted tests green (`access_differential` green, no drift added):
+  - `a9e68bf2` **identity**: `identity_load.rs` moved whole to `access/identity.rs`; one entry
+    `identity::policy(conn, account, channel, now)` (+ `policy_walked(.., walk, now)` for fan-out);
+    `perms::{kept_answer → identity::kept(.., now), private_chat → identity::speaker_denial(.., now),
+    attribution, with_parts}` moved in; `activity` threads the op's `now` (`Policies` carries it). The
+    write side still passes `crate::now_ms()` to `speaker_denial` until stage C threads `now` through
+    `write::judge`. `chat_policy_choke_point` allows only `access/identity.rs` and bans
+    `identity::{load, resolved, has_exclusions, excluded_on_chain, resolve_policy}` outside it.
+  - `4d096564` **scope**: `access/scope.rs` (`grant` = old `ingest::grant`, `revoke`, `refresh` = old
+    `perms::refresh_guest`, `ERASE_ACCOUNT_SQL` for the purge registry); `access_choke_point`'s
+    `scope_access` write rule allows only `access/scope.rs`.
+  - `2c71ed23` **notify**: `access/notify.rs` (`recipients(_with)`, `Policies`, `may(conn, recipient,
+    kind, p, now) -> Delivery`, `payload(conn, &mut p, &policy)`); `activity::process_due` asks them.
+  - `55d38f75` **export**: `access/export.rs` (`AUTHORED_OPS`, `op_ids`, `op_totals`, `blobs`); also
+    fixed `data_locations`' live-message reader list for `notify.rs::source_readable` (missed in
+    `2c71ed23`, caught by the lib test).
+  Half-done:
+  - `bbd07fb9` **wip redact**: `access/redact.rs` holds `spaces::{names_hidden, message_author_cards,
+    authors(_reference), author_avatar_visible(_reference), accounts_in_for, card_of, finish_cards,
+    public/space_author_source}` and `messages::link_replies`; `read::SPACE_SQL` and
+    `read::space_members_visible` serve `spaces::list` (a guest gets the name, never the member
+    list). It **compiles**; nothing else was run on it.
+  **Exact next step:** run `cargo test --no-fail-fast -p chorus-server --lib --test access_choke_point
+  --test authors_scale --test privacy_audit --test identity_consumers_profiles --test private_chats
+  --test activity --test access_damaged --test access_differential --test ancestry_invariants`; fix the
+  `access_choke_point` allow-lists the move leaves stale or leaking (expect `spaces.rs` entries for
+  `space_member`/`scope_access`/`channel_permission` to move to `access/redact.rs`/`access/read.rs`)
+  and `data_locations`' `LIVE_MESSAGE_READERS` (`messages.rs::link_replies` → `redact.rs`,
+  `spaces.rs::message_author_cards` → `redact.rs`); then commit `refactor(server): access::redact …`
+  (not amending the wip).
+  Still to do in stage B, in this order: **blob** (`blobs::can_read`'s chat branch → `access/blob.rs`,
+  §4.1 "1b, 4"); **CurrentView** (`search_view.rs`: `channel_visible`/`message` → `read`,
+  `audience`/`cutoff` → `item`, `card` → `redact`; `search_view::message_sql` leaves the
+  definitions-rule exception); **handover** (`activity::handovers_after_front`'s access parts →
+  `notify`, if any); **caller matrix** (`tests/access_callers.rs`: a row per notify, export, redact,
+  scope and space surface; `COVERED_ELSEWHERE` shrinks); then ACCESS.md §6.5 table names
+  `access/identity.rs` for the identity patterns; one gate to
+  `F:\DunBuild\revisit-scratch\access-1b-b-gate.log` (holder `access-1b-b`), no benches; report
+  `F:\DunBuild\revisit-scratch\access-1b-b-report.md`.
+- [ ] Stage C (`write::judge`, finding-6 parity) after stage B.

@@ -25,7 +25,7 @@ History: this file and `docs/NOTES.md` were compacted on 2026-11-05. The full lo
 - **In progress:** ACCESS-1b
 - **Owner:** Claude Opus 5.5, 2026-11-28
 - **Next concrete step:** stage A step 1: access/chain.rs (ancestry moved whole)
-- **Notes:** ACCESS-1b stage A done (608a9ecf..61985d32, gate passed); benches noisy, re-measure in a quiet window; next: stage B per docs/handoff/access-1b-plan.md
+- **Notes:** ACCESS-1b stage B paused at bbd07fb9 (identity, scope, notify, export done; redact wip); exact next step in docs/handoff/access-1b-plan.md Status
 
 ### SEC1: what is done and what is left
 
