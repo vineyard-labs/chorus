@@ -22,10 +22,7 @@ fn hashed_uses(source: &str) -> Vec<String> {
         // a doc comment explaining the rule may name what it forbids
         let code = line.split("//").next().unwrap_or_default();
         for name in FORBIDDEN {
-            if code
-                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                .any(|word| word == *name)
-            {
+            if code.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|word| word == *name) {
                 found.push(format!("{}: {name}", number + 1));
             }
         }
