@@ -603,8 +603,8 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     // D-271 / D-273: an archived or deleted chat, a deleted space or an erased (purged) thread
     // parent is read-only for everyone who can see the chat, with its own code (`chat_read_only`)
     // and reason. A soft-deleted (restorable) parent leaves the thread open.
-    if let Some(why) = read_only(conn, o)? {
-        return Ok(Some(WriteDenial::read_only(why)));
+    if let Some(denial) = read_only(conn, o)? {
+        return Ok(Some(denial));
     }
     // private chats (D-098) are a DM's only (D-155), but an exclusion is hard in any chat outside
     // our own space (D-264): `private_chat` still leaves `member_ids` alone outside a DM.
@@ -1172,7 +1172,12 @@ const GONE: &str = "This thread's chat can't be found";
 /// the space or loops is closed too, with its own text. An unprojected target is an early reference
 /// and is left alone, as is a target in another space (`foreign_space` refuses that). Each hop is
 /// a primary-key lookup.
-pub fn read_only(conn: &Connection, o: &Op) -> anyhow::Result<Option<String>> {
+/// A thread's parent whose row is absent (the thread arrived first) is **not** a deleted parent:
+/// only a hop that resolved through a purge tombstone proves erasure (`has_purged_parent`) and
+/// keeps "was deleted". An absent parent is the hidden-or-unknown case (ACCESS.md 2.3), the
+/// permission text, so a space's owner never learns from the wording that the parent had existed
+/// (review r4 high 1, second half).
+pub fn read_only(conn: &Connection, o: &Op) -> anyhow::Result<Option<WriteDenial>> {
     let Some(space) = o.scope.strip_prefix("space:") else { return Ok(None) };
     let row: Option<(Option<String>, bool)> = conn
         .prepare_cached("SELECT kind, deleted_at IS NOT NULL FROM space WHERE id = ?1")?
@@ -1194,24 +1199,28 @@ pub fn read_only(conn: &Connection, o: &Op) -> anyhow::Result<Option<String>> {
         return Ok(None);
     }
     if space_deleted {
-        return Ok(Some(SPACE_DELETED.into()));
+        return Ok(Some(WriteDenial::read_only(SPACE_DELETED)));
     }
     for step in outcome.hops() {
         if step.channel.deleted {
-            return Ok(Some(DELETED.into()));
+            return Ok(Some(WriteDenial::read_only(DELETED)));
         }
         if check_archived && step.channel.archived {
-            return Ok(Some(ARCHIVED.into()));
+            return Ok(Some(WriteDenial::read_only(ARCHIVED)));
         }
     }
     // D-271/D-463: a purged parent keeps its thread's structure for reading, never for writing.
     if outcome.has_purged_parent() {
-        return Ok(Some(PARENT_ERASED.into()));
+        return Ok(Some(WriteDenial::read_only(PARENT_ERASED)));
     }
     match outcome {
         crate::ancestry::WalkOutcome::Root { space_id, .. } if space_id == space => Ok(None),
-        crate::ancestry::WalkOutcome::MissingParentMessage { .. } => Ok(Some(PARENT_ERASED.into())),
-        _ => Ok(Some(GONE.into())),
+        // An absent parent row is the never-seen answer, not the deleted one (review r4 high 1):
+        // only `has_purged_parent` above proves erasure.
+        crate::ancestry::WalkOutcome::MissingParentMessage { .. } => Ok(Some(WriteDenial::forbidden(
+            format!("you don't have the {} permission in this channel", perm_label(o)),
+        ))),
+        _ => Ok(Some(WriteDenial::read_only(GONE))),
     }
 }
 

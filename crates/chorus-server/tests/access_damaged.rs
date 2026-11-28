@@ -2163,3 +2163,94 @@ fn reg_r4f1_read_mark_on_a_foreign_spaces_public_message_answers_as_unknown() {
         assert_eq!(never_seen, view_text, "{kind}: the never-seen answer is the view-first text");
     }
 }
+
+/// Review r4 (Astra) high 1, second half (`ACCESS.md` 2.3, 2.6): a live send into a thread whose
+/// parent message the log has never seen (the thread arrived first, in a restore replay) answers
+/// exactly as one into a thread under another account's aside: the permission text. It never says
+/// "that message was deleted", which told a space's owner that the parent had existed.
+#[test]
+fn reg_r4f1_thread_with_an_unarrived_parent_answers_as_unknown() {
+    let mut w = FixtureWorld::new("r4f1t");
+    let a = w.alpha.clone();
+    let b = w.bravo.clone();
+    let sc = w.sc_shared.clone();
+    let sp = w.sp_shared.clone();
+    let ch = w.ch_open.clone();
+    let m_b = w.m_b.clone();
+    // a thread under another account's private aside: sending into it takes the permission text
+    let aside = w.next_id(830);
+    w.must_op(
+        &b,
+        "message.send",
+        &sc,
+        Some(&aside),
+        json!({"channel_id": ch, "authors": [m_b], "text": "aside", "entities": [], "attachments": [],
+               "visibility": {"mode": "system_only"}}),
+    );
+    let hidden_thread = w.next_id(831);
+    w.must_op(
+        &b,
+        "channel.create",
+        &sc,
+        Some(&hidden_thread),
+        json!({"space_id": sp, "kind": "thread", "name": "aside thread", "parent_message_id": aside}),
+    );
+    // a thread that arrived ahead of its parent, the way already-accepted history does (a restore
+    // replay); its parent never arrives, so the walk stops at an absent message row.
+    let late_thread = w.next_id(832);
+    let missing_parent = w.next_id(833);
+    let written_at = w.now + 50;
+    let mut create = make_op(
+        w.next_id(834),
+        "channel.create",
+        &sc,
+        Some(&late_thread),
+        written_at,
+        5,
+        1,
+        json!({"space_id": sp, "kind": "thread", "name": "late thread", "parent_message_id": missing_parent}),
+    );
+    create.account_id = Some(a.clone());
+    create.device_id = Some(w.dev_alpha.clone());
+    create.occurred_at = Some(written_at);
+    create.received_at = Some(written_at + 1);
+    let now = w.now + 200;
+    w.reflog.restore_windows.push((now, now + reconcile::WINDOW_MS));
+    db_op(&w.env, |conn| reconcile::start(conn, now).unwrap());
+    let (ack, accepted) = db_op(&w.env, |conn| {
+        let s = make_session(&a, &w.dev_alpha, now + 1, 0);
+        ingest::accept(conn, &s, create.clone(), now + 1, true).unwrap()
+    });
+    assert!(ack.error.is_none(), "a restore must replay the early thread: {ack:?}");
+    assert_eq!(accepted.as_ref().map(|x| x.op.kind.as_str()), Some("channel.create"));
+    if let Some(x) = accepted {
+        w.reflog.push_accepted(&x.op);
+        for d in &x.derived {
+            w.reflog.push_accepted(d);
+        }
+    }
+    let world = w.world();
+    let now = w.now + 300;
+    let mut send_into = |channel: &str| {
+        let op = make_op(
+            w.next_id(835),
+            "message.send",
+            &sc,
+            Some(&w.next_id(836)),
+            now,
+            6,
+            1,
+            json!({"channel_id": channel, "authors": [w.m_a1.clone()], "text": "hi", "entities": [],
+                   "attachments": []}),
+        );
+        server_and_reference(&w, &world, &a, &op, now)
+    };
+    let unarrived = send_into(&late_thread);
+    let hidden = send_into(&hidden_thread);
+    assert_eq!(
+        hidden,
+        ("forbidden".into(), "you don't have the send permission in this channel".into(), false),
+        "a send into a thread under a hidden parent takes the permission text"
+    );
+    assert_eq!(unarrived, hidden, "an unarrived parent must not report that the parent was deleted");
+}
