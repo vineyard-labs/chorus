@@ -103,6 +103,14 @@ pub fn message_own_or_public_sql(account: &str, id: &str) -> String {
     format!("coalesce(({} = {account} OR {}), 0)", message_account_sql(id), message_public_sql(id))
 }
 
+/// G0 for a stored message row `m` (an SQL alias): the row is well formed (D-446: a damaged row
+/// fails closed, the same as one never seen). Every reader that decides whether a message row
+/// exists asks this first (REST, poll lookup; review r3 high 6), so a damaged row gets one answer
+/// on every path.
+pub fn message_row_shape_sql(m: &str) -> String {
+    format!("({m}.account_id IS NOT NULL)")
+}
+
 /// A message's own visibility is public (`NULL` is the legacy/default public value).
 /// Ancestor visibility is enforced recursively by [`visible_channel_expr_sql`].
 pub const PUBLIC_MESSAGE_SQL: &str =

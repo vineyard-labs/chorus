@@ -662,9 +662,12 @@ fn damaged_db_fails_closed_without_panic_and_preserves_healthy_siblings() {
             }
             for mid in &damaged_messages {
                 let one = messages::one(conn, &p, mid).unwrap();
+                // Scenario 21 (NULL account_id) is damaged (D-446 G0): hidden from every viewer
+                // (review r3 high 6), the same answer the poll path gives it
+                assert!(!(*mid == &msg_null_acct && one.is_some()), "{viewer} read the NULL-author row");
                 if one.is_some() {
-                    if *mid == &msg_null_acct || *mid == &msg_in_bad_perm_ch {
-                        // Scenario 21 (NULL account_id) or malformed perm JSON must never leak to outsiders
+                    if *mid == &msg_in_bad_perm_ch {
+                        // malformed perm JSON must never leak to outsiders
                         assert_ne!(viewer, &w.delta, "outsider Delta read `{mid}`!");
                         continue;
                     }
@@ -1664,7 +1667,16 @@ fn reg_r3f2_poll_author_without_view_cannot_vote_or_nudge() {
     let now = w.now + 5;
     let sc_b = format!("account:{b}");
     let refused = ("forbidden".to_string(), "you don't have the view permission in this channel".to_string(), false);
-    let vote = make_op(w.next_id(811), "poll.vote", &sc_b, Some(&poll), now, 4, 1, json!({"member_id": m_b, "choices": ["a"]}));
+    let vote = make_op(
+        w.next_id(811),
+        "poll.vote",
+        &sc_b,
+        Some(&poll),
+        now,
+        4,
+        1,
+        json!({"member_id": m_b, "choices": ["a"]}),
+    );
     assert_eq!(server_and_reference(&w, &world, &b, &vote, now), refused, "vote after losing view");
     let nudge = make_op(
         w.next_id(812),
@@ -1721,6 +1733,74 @@ fn reg_r3f3_owner_thread_on_unknown_parent_is_held_like_a_hidden_one() {
     let never_seen = thread_on(&unknown);
     assert_eq!(hidden, never_seen, "the owner's thread: a hidden parent answers as an unknown one");
     assert_eq!(never_seen, ("unknown_parent".into(), "the thread's message isn't here yet".into(), true));
+}
+
+/// Review r3 (Astra) high 6, D-446 G0: a stored message with a NULL `account_id` is damaged, and
+/// every path answers it as unknown: REST hides it, and `poll.vote`/`poll.nudge` take the
+/// unknown-poll hold for every viewer, with or without a poll definition on the row, exactly as for
+/// an id never seen (before: "no such poll" for a readable non-poll row, a database error for one
+/// with a poll).
+#[test]
+fn reg_r3f6_damaged_null_author_row_answers_as_unknown_everywhere() {
+    let mut w = FixtureWorld::new("r3f6");
+    let ch = w.ch_open.clone();
+    let (plain, with_poll, unknown) = (w.next_id(830), w.next_id(831), w.next_id(832));
+    let t = w.now;
+    db_op(&w.env, |conn| {
+        for (mid, poll) in
+            [(&plain, None), (&with_poll, Some(r#"{"options":[{"id":"a","text":"Soup"},{"id":"b","text":"Rice"}]}"#))]
+        {
+            conn.execute(
+                "INSERT INTO message(id, channel_id, account_id, device_id, occurred_at, kind, text, poll)
+                 VALUES (?1, ?2, NULL, 'd', ?3, 'text', 'null-author', ?4)",
+                params![mid, ch, t, poll],
+            )
+            .unwrap();
+        }
+    });
+    let world = w.world();
+    let now = w.now + 5;
+    let held = ("unknown_parent".to_string(), "that poll isn't here yet".to_string(), true);
+    let viewers = [
+        (w.alpha.clone(), w.m_a1.clone()),
+        (w.bravo.clone(), w.m_b.clone()),
+        (w.charlie.clone(), w.m_c.clone()),
+        (w.delta.clone(), w.m_d.clone()),
+    ];
+    for (who, mem) in &viewers {
+        let p = ServerPrincipal::owner(who);
+        for mid in [&plain, &with_poll] {
+            assert!(
+                db_op(&w.env, |conn| messages::one(conn, &p, mid).unwrap().is_none()),
+                "REST hides {mid} from {who}"
+            );
+        }
+        let scope = format!("account:{who}");
+        for mid in [&plain, &with_poll, &unknown] {
+            let vote = make_op(
+                w.next_id(833),
+                "poll.vote",
+                &scope,
+                Some(mid),
+                now,
+                4,
+                1,
+                json!({"member_id": mem, "choices": ["a"]}),
+            );
+            assert_eq!(server_and_reference(&w, &world, who, &vote, now), held, "vote on {mid} by {who}");
+            let nudge = make_op(
+                w.next_id(834),
+                "poll.nudge",
+                &scope,
+                Some(mid),
+                now,
+                4,
+                2,
+                json!({"member_ids": [mem], "by_member_id": mem}),
+            );
+            assert_eq!(server_and_reference(&w, &world, who, &nudge, now), held, "nudge on {mid} by {who}");
+        }
+    }
 }
 
 #[test]

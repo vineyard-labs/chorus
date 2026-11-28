@@ -33,10 +33,11 @@ const COLS: &str = "m.id, m.channel_id, c.space_id, m.account_id, m.occurred_at,
 /// `?2` = the account, `?3` = 1 for an API token (own messages and own-only ancestors, requiring `view`).
 fn readable() -> String {
     format!(
-        "m.deleted_at IS NULL AND c.deleted_at IS NULL AND m.account_id IS NOT NULL
+        "m.deleted_at IS NULL AND c.deleted_at IS NULL AND {shape}
          AND EXISTS (SELECT 1 FROM scope_access sa WHERE sa.account_id=?2 AND sa.scope='space:'||c.space_id)
          AND ((?3 = 0 AND ((m.account_id=?2 AND {live_ch}) OR {vis_msg}))
               OR (?3 <> 0 AND m.account_id=?2 AND {tok_chan}))",
+        shape = crate::visibility::message_row_shape_sql("m"),
         live_ch = crate::visibility::live_channel_sql("m.channel_id"),
         vis_msg = visible_message_sql("?2"),
         tok_chan = visible_channel_expr_sql("?2", "m.channel_id", Some("?3")),
