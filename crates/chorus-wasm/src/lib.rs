@@ -464,8 +464,13 @@ pub fn seal_file_plan(len: f64, prefix_b64: &str) -> Result<String, JsError> {
 
 /// A file length as `api::seal_file_plan`'s `u32`, or `bad_size`: §3.6's largest plan is 4 GiB
 /// padded, so `u32::MAX` is a length that plans and 2³² is one core refuses.
+///
+/// A JS number is judged as the byte count it claims to be before anything narrows it, by the same
+/// rules the page's wrapper applies: finite, positive (`is_sign_negative` catches `-0`, which
+/// `len < 0.0` does not), an integer, and no larger than the `u32` a plan takes (laneB E1 fix-r3
+/// R8). A cast after those checks cannot produce another number.
 fn file_len(len: f64) -> Result<u32, JsError> {
-    if !len.is_finite() || len.fract() != 0.0 || len < 0.0 || len > f64::from(u32::MAX) {
+    if !len.is_finite() || len.fract() != 0.0 || len.is_sign_negative() || len > f64::from(u32::MAX) {
         return Err(JsError::new("bad_size"));
     }
     Ok(len as u32)

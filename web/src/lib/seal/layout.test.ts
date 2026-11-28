@@ -66,6 +66,19 @@ it('judges a file length as the byte count it is before wasm narrows it (Astra A
   // the endpoint still plans: the largest length that pads to exactly the 4 GiB cap
   const plan = JSON.parse(wasm.sealFilePlan(2 ** 32 - 1, prefix)) as { padded_len: number };
   expect(plan.padded_len).toBe(2 ** 32);
+  // R8: negative zero passes a `len < 0.0` test and casts to 0, where the page's wrapper refuses it
+  // with bad_size. Both public surfaces answer the same code now, and positive zero still plans.
+  let negativeZero = '';
+  try {
+    wasm.sealFilePlan(-0, prefix);
+  } catch (e) {
+    negativeZero = (e as Error).message;
+  }
+  expect(negativeZero).toBe('bad_size');
+  expect(await codeOf(() => sealFilePlan(-0, prefix))).toBe('bad_size');
+  expect(JSON.parse(wasm.sealFilePlan(0, prefix)) as { padded_len: number }).toEqual(
+    await sealFilePlan(0, prefix),
+  );
 });
 
 it('refuses numeric layout arguments that wasm would silently truncate', async () => {
