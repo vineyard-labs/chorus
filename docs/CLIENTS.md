@@ -202,6 +202,11 @@ android/
   and store threads alike: status, the current socket (numbered), backoff and a renewal in flight
   can't disagree, a frame or close from a socket that is no longer current changes nothing, and
   "caught up" is reported only while the socket that delivered the frame is still the live one.
+- "Caught up" is core's `Replica::settled()` (nothing of the engine's own due: catch-up, check,
+  repair, a check waiting for a restore window, a restore copy, held ones included) with a new
+  outbox holding only held ops. A background sync work keeps its socket until then, so it never
+  closes before the check the last restore ack asks for, the repair that check starts, or its
+  sweep (D-467; SYNC §6.5).
 - **Signed out (D-148, D-152, D-153).** When the socket answers `unauthenticated`, `Chorus` renews
   the session. The device is signed out for good when the server answers `signed_out` (403 from
   `/auth/session`, with `at` and `wipe_at`), a bare `forbidden` (an older server, or a device it no
@@ -369,10 +374,18 @@ in a toast.
   - **Other tabs** stay fully usable. They save only the ops they make, send them over the
     `chorus-sync` `BroadcastChannel` (the leader `adoptLocal`s and sends them), take in what the
     leader saved (`absorb`), and show its status.
-  - **When the syncing tab closes,** the next one gets the lock and takes over. It reads the
-    saved ops (`absorbSaved`: the saved copy wins over its own) and metadata (`reloadMeta`) again
-    first, so an op the old leader made and never sent still goes out, and one the person
-    cancelled or dismissed there (a tombstone in the saved outbox) does not (SYNC §6.5).
+  - **A tab asks for the lock before it reads the saved outbox** (D-467): one that gets it read
+    the disk while no other tab could change it and syncs as a fresh start.
+  - **When the syncing tab closes,** the next one gets the lock and takes over, unless the saved
+    metadata or its own memory lists a restore copy (`takeoverRefused`). It reads the saved ops
+    (`absorb`) and metadata (`reloadMeta`) again first, and only then counts as the syncing tab
+    (connects, saves metadata), so an op the old leader made and never sent still goes out, and
+    one the person cancelled or dismissed there (a tombstone in the saved outbox) does not
+    (SYNC §6.5).
+  - **A restore is not handed over** (D-467): with a restore copy listed, the tab neither
+    connects nor saves metadata, lets the lock go, and its connection strip says *"Chorus is
+    finishing a restore in another tab of this browser: use that one, or reload this tab if you
+    closed it."* A reload is a fresh start.
   - **No Web Locks** (a plain-http address): every tab syncs, as before.
   - **The safety net under all of this is in core:** when a replica opens, any unconfirmed op
     that the saved metadata doesn't list goes back in the outbox (`relist_unsent`). Two writers

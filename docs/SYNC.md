@@ -559,16 +559,17 @@ an op this device makes is always newer than everything it already holds — two
 millisecond included. The outbox's own HLC sort (`relist_unsent`) is display order; nothing about
 safety relies on it.
 
-A tab taking over syncing treats **what is saved** as the truth over the copies in its memory, and
-reads it rather than inferring it. First it reads every saved op (`absorb_saved`): the saved copy
-replaces its own, a confirmed one included, so a restore copy the last tab demoted (pending, its
-server stamps kept) is pending here because the disk says so. The one stale copy a disk can hold, a
-copy with no server stamp saved late by another tab, never replaces a stamped one; a broadcast
-between live tabs (`absorb`) never moves a confirmed copy back to pending at all. Then it loads the
-saved metadata (`reload_meta`), whose restoring list never *makes* a copy pending: an id on it whose
-op the disk does not hold pending is not sent. Without the first step a takeover in the middle of a
-reconcile left the demoted ops in neither queue and a new op naming one went out against a server
-without it (`takeover_replays_demoted_parent_before_fresh_reaction`).
+**A restore is never handed between tabs (D-467).** A tab asks for the sync lock *before* it reads
+the saved outbox; a tab that got it read only what was on disk while no other tab could change it,
+and syncs as a fresh start. A tab that did not get it follows. When the lock comes to it later (the
+syncing tab closed), it takes over only if neither the saved metadata nor its own memory lists a
+restore copy (`Replica::takeover_refused`): then it reads the saved ops as a broadcast (`absorb`: a
+confirmed copy never goes back to pending) and the saved metadata (`reload_meta`: cursors, scopes,
+outbox, tombstones), and connects only after both are in. Otherwise the takeover is **refused**: the
+tab neither connects nor writes the shared metadata, lets the lock go, and its connection strip says
+*"Chorus is finishing a restore in another tab of this browser: use that one, or reload this tab if
+you closed it."* A reload is a fresh start. A takeover therefore never meets a demoted copy, which
+is what rounds 4 to 7 kept reconciling (`a_takeover_never_meets_a_restore_copy`).
 
 **What the person gave up stays given up, in every tab.** Cancelling a held op (D-076) or
 dismissing a refused one takes it out of both queues and leaves a tombstone in the saved outbox
@@ -577,7 +578,8 @@ dismissing a refused one takes it out of both queues and leaves a tombstone in t
 walks, the creator index, the outbox count, `relist_unsent`, `adopt_local` and the takeover ask it.
 A tab that missed the removal when the syncing tab closed drops its copy at takeover instead of
 sending it again (`takeover_does_not_replay_what_was_given_up`: a cancelled or dismissed restore
-copy, metadata from an older build that still lists it, and a cancelled new op).
+copy, metadata from an older build that still lists it, and a cancelled new op; the restore cases
+are refusals since D-467 and still send nothing).
 
 **Suspended accounts (D-167).** While an account is suspended the server refuses every op it pushes
 with `{"code":"suspended","retry":true,"retry_after_ms":30000}`: the held-op path above keeps the op
@@ -615,36 +617,42 @@ user action
   inverse per op.
 - **Duplicates**: incoming op whose id is already local → set its `seq`, no re-apply.
 - **Repair** (`caught` digest ≠ local): the engine re-pulls the scope from 0, remembering which
-  ids arrive while it is repairing; at the next `caught` for that scope it **sweeps** — confirmed
-  ops of the scope that weren't delivered are dropped (`ClientStore::evict`; pending and restoring
-  ops stay) and reported in `Changes.removed` so storage deletes them too. The digest is then
-  compared again, and one that still differs starts another repair: what a sweep is judged against
-  can hold more than the pull delivered, because the server stops live fan-out for a scope only
-  once it has processed the pull — an op fanned out in between is recorded as arrived while the
-  pull's snapshot (taken after a permission change hid it) does not contain it. Repairs are bounded
-  per connection (`REPAIR_ATTEMPTS`, three in a row without the digests agreeing; a check that
-  agrees starts the count again), so a divergence a full pull cannot settle stops
-  pulling and is left to the next catch-up: a device agrees with the server, or knows it does not
-  and retries later, but never a pull loop. This is how a device forgets a channel it lost `view`
-  on (§4.2). A scope that goes
-  away (`scope.remove`, or missing from `welcome`) is forgotten (`ClientStore::forget`): its
-  confirmed ops *and* the copies it was restoring to a restored server go; only the device's own
-  unsent ops stay, to be refused with a reason. An ack for a batch whose scope went away while
-  it was in flight forgets that scope again: the server acks an op it already has by id before
-  asking about access, which would otherwise confirm it on a device that no longer reads the
-  scope (found by the simulator, §9.2). **No check waits on an op.** A `caught` is settled —
-  sweep and compare — when it arrives, whatever restore copy (§7.3) of the scope is still held or
-  in flight. The server acks a copy it has by id before asking about access, so a copy confirmed
-  after that check may be one the account no longer sees: an ack that confirms a restore copy
-  opens the scope's check again. Any `caught` of the scope that comes after the ack compares with
-  the copy confirmed here, so the engine asks for one (a pull from the cursor) only when none is
-  due — the welcome's catch-up, a repair or an earlier check — and never has two out per scope.
-  The repair the comparison starts sweeps the copy; an ack of an op the store no longer holds
-  does nothing, so a duplicate ack cannot bring it back. A held copy therefore pins nothing: the
-  round 6 design deferred the whole check until every copy was answered, and one copy held through
-  a suspension kept revoked history on screen indefinitely
-  (`a_held_restore_does_not_keep_revoked_history_visible`,
-  `an_accepted_restore_copy_opens_its_scopes_check_again`).
+  ids arrive while it is repairing. It **sweeps** — drops the confirmed ops of the scope that were
+  not delivered (`ClientStore::evict`; pending and restoring ops stay) and reports them in
+  `Changes.removed` so storage deletes them too — only at a `caught` whose digest equals what the
+  repair was sent (`ClientStore::digest_kept`). A `caught` carries no request id, and one can arrive
+  from a cursor check sent earlier or unasked from live fan-out (a permission change) before the
+  repair's own answer; sweeping at that one dropped visible history the repair had not sent yet. By
+  landing on the server's digest the sweep can never remove what the server says the device should
+  hold, whichever `caught` it is. A `caught` whose digest the device already equals ends the repair
+  with nothing to sweep. Any other `caught` leaves it waiting, and when no pull of the engine's own
+  is still out for the scope, the repair starts again: what the sweep is judged against can hold
+  more than the snapshot, because the server stops live fan-out for a scope only once it has
+  processed the pull, so an op fanned out in between is recorded as arrived while the pull's
+  snapshot (taken after a permission change hid it) does not contain it. The engine never has a
+  cursor check of its own out beside a repair of the same scope ("Sync everything now" skips a
+  scope with a pull out). Repairs are bounded per connection (`REPAIR_ATTEMPTS`, three in a row
+  without the digests agreeing; a check that agrees starts the count again), so a divergence a full
+  pull cannot settle stops pulling and is left to the next catch-up: a device agrees with the
+  server, or knows it does not and retries later, but never a pull loop
+  (`an_early_caught_never_sweeps_what_the_repair_has_not_sent`). This is how a device forgets a
+  channel it lost `view` on (§4.2). A scope that goes away (`scope.remove`, or missing from
+  `welcome`) is forgotten (`ClientStore::forget`): its confirmed ops *and* the copies it was
+  restoring to a restored server go; only the device's own unsent ops stay, to be refused with a
+  reason. An ack for a batch whose scope went away while it was in flight forgets that scope
+  again: the server acks an op it already has by id before asking about access, which would
+  otherwise confirm it on a device that no longer reads the scope (found by the simulator, §9.2).
+- **Nothing is swept while a restore is pending (D-467).** While a restore copy (§7.3) is pending
+  — held ones included — a `caught` moves the cursor and nothing else: no comparison, repair,
+  sweep or window trim. The scope is remembered. When the last copy is answered (accepted, refused,
+  given up, or gone with its scope), each remembered scope gets one check, a pull from its cursor,
+  and the window trim runs once; the engine looks on every frame and every tick. The server acks a
+  copy it has by id before asking about access, so a copy confirmed during the window may be one the
+  account no longer sees: that check finds it and its repair sweeps it. Until then it stays on the
+  device: a copy held through a suspension keeps the window, and what the account lost meanwhile,
+  until it is answered (the cost D-467 accepts). A scope the server says the account left is still
+  forgotten at once: that is the server's statement, not a check's inference
+  (`nothing_is_swept_while_a_restore_is_pending`).
 - **Backoff**: reconnect immediately on network change (Android `ConnectivityManager` callback,
   web `online` event) and on a push tickle; otherwise exponential 1 s → 5 min with ±30 % jitter.
 - **Liveness and sign-out (web, D-148)**: the connection is one state machine,
@@ -677,7 +685,12 @@ user action
   (`web/src/lib/sync/relink.test.ts`). Any other enrolment erases the copy first, once the
   person has confirmed it. Nothing else erases it.
 - **Android background**: WorkManager unique work `sync` with `NetworkType.CONNECTED`, expedited
-  when the outbox is non-empty; the widget's switch op enqueues it.
+  when the outbox is non-empty; the widget's switch op enqueues it. Its socket lease ends only when
+  `Replica::settled()` — live, no catch-up, check or repair of the engine's own due, no check
+  waiting for a restore window, no restore copy pending (held ones included) — and the new outbox
+  holds only held ops (D-467). The app does not count scopes itself: a check an ack or a closing
+  window asks for keeps the lease until its `caught`, and so does the repair and sweep it starts
+  (`the_background_socket_waits_for_the_check_the_last_restore_ack_asks_for`).
 - **Windowed web replica** (R23, D-075): a browser tab not set to "keep everything" (CLIENTS
   §4.3) keeps only the message-family ops (`message.*`, `reaction.*`, `attachment.*`, `read.*`)
   the server received in the last 90 days; channels, spaces, permissions and the account scope
@@ -735,6 +748,9 @@ user action
    author still passes the ownership checks (scope, payload references, speaker, private asides;
    D-123); only the checks that depend on current state are skipped.
 4. Device pulls each scope from zero; ops it already holds are replaced by the server's copies.
+   Until its last restore copy is answered it compares, repairs and sweeps nothing (§6.5,
+   D-467); then each scope gets one check from its cursor. A web tab does not take a restore over
+   from another (§6.5).
 5. Files: the restored server's blobs are as old as its backup, so a file uploaded since (for an
    op the device restores, or one still in its outbox) is gone. After a `welcome` with
    `reconcile: true` the device asks core which blobs those ops name (`restoring_blobs()`:
