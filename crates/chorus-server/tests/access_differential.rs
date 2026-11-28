@@ -16,6 +16,7 @@ use access_common::{
 use chorus_core::access::reference::{
     AccountRecord, Action, Answer, BlobFact, Decision, ErasedKind, Gate, Mode, NotifyPayload, Object, Principal,
     PurgeFact, Subject, World, can, can_read_blob, export_set, judge_write, notify_payload, receives, subject_id,
+    subject_object, valid_message_visibility,
 };
 use chorus_core::op::Op;
 use chorus_core::sync::AckResult;
@@ -214,6 +215,9 @@ struct InitConfig {
     follow_b_to_a: bool,
     open_restore_early: bool,
     build_deep_thread: bool,
+    /// Account 0 needs identity level 2, so its level-1 devices get `upgrade_required` (the
+    /// negative control for review r4 high 4: a device-standing refusal filed as D-454).
+    identity_level: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -448,6 +452,7 @@ fn spec_strategy() -> impl Strategy<Value = TestCaseSpec> {
                         follow_b_to_a,
                         open_restore_early,
                         build_deep_thread,
+                        identity_level: false,
                     },
                     steps,
                 }
@@ -554,6 +559,11 @@ impl WorldHarness {
                     handle: Some(handle.into()),
                 },
             );
+        }
+        // the negative control for review r4 high 4: account 0 requires identity level 2, so its
+        // level-1 device sessions are refused `upgrade_required` by the reference's G1
+        if init.identity_level {
+            reflog.accounts.get_mut(&a_id).unwrap().needs_ident_level = 2;
         }
         let mut h_a = BTreeSet::new();
         h_a.insert(a_id.clone());
@@ -1910,7 +1920,7 @@ impl WorldHarness {
             let (ack, accepted) = ingest::accept(conn, &s, op.clone(), now, restore_flag).unwrap();
             (planted_ack(conn, &op, ack), accepted)
         });
-        self.compare_answers(&w, actor, &op, &ack, &ref_ans, "write", step_idx)?;
+        self.compare_answers(&w, &subj, &op, &ack, &ref_ans, "write", mode, step_idx)?;
 
         if let Some(acc) = accepted {
             // Only record in RefLog if not already present (idempotent retry doesn't duplicate op seq).
@@ -1930,11 +1940,12 @@ impl WorldHarness {
     fn compare_answers(
         &self,
         w: &World,
-        actor: usize,
+        subject: &Subject,
         op: &Op,
         ack: &AckResult,
         ref_ans: &Answer,
         ctx: &str,
+        mode: Mode,
         step_idx: usize,
     ) -> Result<(), TestCaseError> {
         let srv = ack_sig(ack);
@@ -1942,15 +1953,15 @@ impl WorldHarness {
         if srv == rf {
             return Ok(());
         }
-        let acct = &self.accounts[actor].id;
+        let acct = &subject.account;
         let detail = format!(
             "{ctx} answer mismatch acct={acct} kind={} scope={} entity={:?} srv={srv:?} ref={rf:?} targets=[{}]",
             op.kind,
             op.scope,
             op.entity_id,
-            target_facts(w, &self.owner_subject(actor), op, self.now)
+            target_facts(w, subject, op, self.now)
         );
-        match classify_answer_drift(w, &self.owner_subject(actor), op, &srv, &rf, self.now) {
+        match classify_answer_drift(w, subject, op, &srv, &rf, self.now, mode) {
             Some(id) => handle_drift(id, "differential", &detail, Some(op), Some(ref_ans), self.seed, step_idx),
             None => Err(TestCaseError::fail(format!(
                 "UNLISTED {ctx} MISMATCH seed={} step={step_idx}: {detail}
@@ -2165,7 +2176,7 @@ ref={ref_ans:#?}",
                             planted_ack(conn, &probe, ingest::accept(conn, &s, probe.clone(), now, false).unwrap().0)
                         })
                     });
-                    self.compare_answers(&w, a_idx, &probe, &srv_ack, &ref_ans, "probe", step_idx)?;
+                    self.compare_answers(&w, &subj, &probe, &srv_ack, &ref_ans, "probe", Mode::Live, step_idx)?;
                 }
             }
 
@@ -2190,7 +2201,7 @@ ref={ref_ans:#?}",
                         planted_ack(conn, &probe, ingest::accept(conn, &s, probe.clone(), now, false).unwrap().0)
                     })
                 });
-                self.compare_answers(&w, a_idx, &probe, &srv_ack, &ref_ans, "send probe", step_idx)?;
+                self.compare_answers(&w, &subj, &probe, &srv_ack, &ref_ans, "send probe", Mode::Live, step_idx)?;
             }
         }
         Ok(())
@@ -2337,7 +2348,16 @@ ref={ref_ans:#?}",
                 let mut ref_sigs = Vec::with_capacity(2);
                 for (op, ack) in [(&op_h, &ack_h), (&op_u, &ack_u)] {
                     let ref_ans = judge_write(&w, &self.device_subject(actor, 0), op, Mode::Live, now);
-                    self.compare_answers(&w, actor, op, ack, &ref_ans, "oracle probe", step_idx)?;
+                    self.compare_answers(
+                        &w,
+                        &self.device_subject(actor, 0),
+                        op,
+                        ack,
+                        &ref_ans,
+                        "oracle probe",
+                        Mode::Live,
+                        step_idx,
+                    )?;
                     ref_sigs.push(ref_sig(&ref_ans));
                 }
                 let (sig_h, sig_u) = (ack_sig(&ack_h), ack_sig(&ack_u));
@@ -2390,8 +2410,7 @@ ref={ref_ans:#?}",
                     if srv_vis == ref_vis {
                         continue;
                     }
-                    let is_own = srv_op.account_id.as_deref() == Some(acct);
-                    let drift_id = if srv_vis && is_own {
+                    let drift_id = if srv_vis && !ref_vis && d453_explains(&w, acct, &srv_op, self.now) {
                         "d453_own_message_visible"
                     } else if receives(&with_legacy_history_floor(&w, acct), acct, &srv_op, self.now) == srv_vis {
                         "d454_guest_or_history_drift"
@@ -2695,12 +2714,7 @@ ref={ref_ans:#?}",
                             && srv_op.account_id.as_deref() == Some(acct)
                             && srv_op.payload.get("account_id").and_then(Value::as_str) == Some(acct);
                         if srv_vis != ref_vis && !(own_leave && ref_vis && !srv_vis) {
-                            let is_own = srv_op.account_id.as_deref() == Some(acct);
-                            // Server-allows-reference-denies is the Leak class (§6.3) and is never
-                            // listed, except the decided case below, only for the op's own author.
-                            // D-463's "an op naming a purged message syncs to whoever could read
-                            // what the purge kept" is the reference's own `receives` rule now.
-                            let drift_id = if srv_vis && !ref_vis && is_own {
+                            let drift_id = if srv_vis && !ref_vis && d453_explains(&w, acct, &srv_op, self.now) {
                                 // Pre-1c D-453 (`visibility.rs:339`): sender retains own ops even after
                                 // losing `view` or when an ancestor in the chain was erased.
                                 "d453_own_message_visible"
@@ -2911,8 +2925,19 @@ fn payload_differs(actual: &Value, expected: &NotifyPayload) -> Option<String> {
 /// server's whole answer (code, text, retry, duration) to equal that: every other gate stays in
 /// force, so a second, independent reason to refuse is never swallowed (1a review r3; review r2
 /// finding 2).
-fn classify_answer_drift(w: &World, s: &Subject, op: &Op, srv: &Sig, rf: &Sig, now: i64) -> Option<&'static str> {
-    let judge = |w: &World, op: &Op| judge_write(w, s, op, Mode::Live, now);
+fn classify_answer_drift(
+    w: &World,
+    s: &Subject,
+    op: &Op,
+    srv: &Sig,
+    rf: &Sig,
+    now: i64,
+    mode: Mode,
+) -> Option<&'static str> {
+    // every alternative judgement uses the subject and mode the op was actually judged by
+    // (review r4 high 4: an owner subject with a higher identity level and a live mode could match
+    // a device-standing or restore answer that no entry may explain)
+    let judge = |w: &World, op: &Op| judge_write(w, s, op, mode, now);
     let known = |id: &str| w.messages.contains_key(id) || w.erased.contains_key(id);
     let fetchable = |id: &str| can(w, s, Action::Fetch, &Object::Message(id.into()), now).is_allowed();
     let refs = reference_ids(op);
@@ -3020,6 +3045,11 @@ fn legacy_own_row_readable(w: &World, acct: &str, mid: &str) -> bool {
     if m.account_id.as_deref() != Some(acct) || m.deleted {
         return false;
     }
+    // G0 first (review r4 high 4): a row whose stored audience is not a known mode is refused by
+    // shape, not by the own-content widening, so D-453 must not explain REST returning it.
+    if !valid_message_visibility(m.visibility.as_ref()) {
+        return false;
+    }
     let mut channel = m.channel_id.clone();
     for _ in 0..40 {
         let Some(ch) = channel.as_deref().and_then(|c| w.channels.get(c)) else { return false };
@@ -3035,6 +3065,33 @@ fn legacy_own_row_readable(w: &World, acct: &str, mid: &str) -> bool {
         };
     }
     false
+}
+
+/// D-453's exact condition (review r4 high 4): the server delivered an op to its own author that
+/// the reference refuses **at or after reach**, and the op's row is one G0 accepts. A refusal at
+/// G0 shape (a damaged row) or G1 standing (a suspended account, a device below its account's
+/// identity level) is an independent rule; no listed entry may excuse a difference caused by it.
+fn d453_explains(w: &World, acct: &str, op: &Op, now: i64) -> bool {
+    if op.account_id.as_deref() != Some(acct) {
+        return false;
+    }
+    // A D-463 tombstone keeps only its structure: the reference is refusing the kept item (its
+    // audience, history or chain), and the author's own retention is exactly D-453.
+    if op.payload.get("purged").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    if let Some(mid) = chorus_core::op::message_subject(op) {
+        match w.messages.get(mid) {
+            Some(m) if !valid_message_visibility(m.visibility.as_ref()) => return false,
+            Some(_) => {}
+            // D-463: an op naming a purged message syncs to whoever could read what the purge kept;
+            // an own tombstone still reaches its author, a difference D-453 owns
+            None => return w.erased.contains_key(mid),
+        }
+    }
+    let subj = Subject::owner(acct, w.accounts.get(acct).is_some_and(|a| a.is_admin));
+    let ans = can(w, &subj, Action::Receive, &subject_object(w, op), now);
+    !ans.is_allowed() && ans.decided_by >= Gate::G2Reach
 }
 
 /// What the world says about each message an op names, for a failure message.
@@ -3164,6 +3221,7 @@ fn baseline_drift_spec() -> TestCaseSpec {
             follow_b_to_a: false,
             open_restore_early: false,
             build_deep_thread: false,
+            identity_level: false,
         },
         steps: vec![
             // 0: Alpha posts a poll in #mods (ch=3); hidden from Bravo and Charlie.
@@ -3270,6 +3328,7 @@ fn planted_leak_spec() -> TestCaseSpec {
             follow_b_to_a: false,
             open_restore_early: false,
             build_deep_thread: false,
+            identity_level: false,
         },
         steps: vec![
             send(0, 3, None),
@@ -3278,6 +3337,35 @@ fn planted_leak_spec() -> TestCaseSpec {
             GenStep::PurgeMessage { msg: 1 },
             GenStep::ReactMessage { actor: 1, msg: 1, add: true },
         ],
+    }
+}
+
+/// Review r4 high 4, negative control: account 0 needs identity level 2. Its level-1 device
+/// session is refused `upgrade_required` by the reference while the server does not enforce the
+/// level at ingest, so the two answers differ; a classifier that re-judged with an owner subject
+/// and a live mode filed that difference under D-454.
+fn identity_level_spec() -> TestCaseSpec {
+    TestCaseSpec {
+        init: InitConfig {
+            seed: 0x000A_CCE5_51A0_0006,
+            d_is_admin: false,
+            has_guest_c: false,
+            follow_b_to_a: false,
+            open_restore_early: false,
+            build_deep_thread: false,
+            identity_level: true,
+        },
+        steps: vec![GenStep::SendMessage {
+            actor: 0,
+            dev: 0,
+            ch: 2,
+            vis: MsgVis::All,
+            with_blob: false,
+            with_poll: false,
+            reply_to: None,
+            forward_of: None,
+            mention_member: false,
+        }],
     }
 }
 
@@ -3303,6 +3391,7 @@ fn notification_spec() -> TestCaseSpec {
             follow_b_to_a: false,
             open_restore_early: false,
             build_deep_thread: false,
+            identity_level: false,
         },
         steps: vec![send(0, 2), send(1, 2), GenStep::DeliverAndAdvance { dt_ms: 1_000, deliver: true }],
     }
@@ -3349,6 +3438,7 @@ fn negative_control_spec() -> TestCaseSpec {
             follow_b_to_a: false,
             open_restore_early: false,
             build_deep_thread: false,
+            identity_level: false,
         },
         steps: vec![
             send(0, MsgVis::SystemOnly),
@@ -3451,6 +3541,77 @@ fn access_differential_catches_planted_leaks() {
             let msg = e.to_string();
             assert!(msg.contains("notify_delivery_set_mismatch"), "PrematureCancel caught for another reason: {msg}");
         }
+    }
+    // Review r4 high 4, negative control 1: a level-1 device whose account needs identity level 2
+    // is refused `upgrade_required` by the reference while today's ingest accepts it. Judged with
+    // the original device subject, no entry explains it; an owner subject (no device level) let the
+    // acceptance match D-454's legacy-floor answer.
+    let run_dev = |plant: Plant| -> Result<(), TestCaseError> {
+        LOCAL_DRIFT.with(|cell| {
+            *cell.borrow_mut() = Some(Arc::new(DriftTracker::load().expect("load fixtures/access/known_drift.json")))
+        });
+        PLANT.with(|p| p.set(plant));
+        let out = run_case(&identity_level_spec(), &AtomicU64::new(0), &AtomicU64::new(0));
+        PLANT.with(|p| p.set(Plant::None));
+        out
+    };
+    match run_dev(Plant::None) {
+        Ok(()) => panic!("a device below its account's identity level was explained by a listed entry"),
+        Err(e) => {
+            let msg = e.to_string();
+            assert!(msg.contains("UNLISTED"), "the device-level control failed for another reason: {msg}");
+        }
+    }
+    // Review r4 high 4, negative control 2: a restore replay judged live. This op is preserved in
+    // an open window, so its replay is admitted while its live answer holds it. A classifier that
+    // always judged live hands the live answer to D-454's legacy-floor world; judged with the mode
+    // the op came in with, no entry explains it.
+    {
+        let mut h = WorldHarness::new(&InitConfig {
+            seed: 0x000A_CCE5_51A0_0005,
+            d_is_admin: false,
+            has_guest_c: false,
+            follow_b_to_a: false,
+            open_restore_early: true,
+            build_deep_thread: false,
+            identity_level: false,
+        });
+        let (channel, scope) = h.channels[2].clone();
+        let now = h.now;
+        let bravo = h.accounts[1].id.clone();
+        let member = h.accounts[1].members[0].clone();
+        let device = h.accounts[1].devices[0].0.clone();
+        let fresh = h.next_id(90);
+        let mut reply = make_op(
+            h.next_id(91),
+            "message.send",
+            &scope,
+            Some(&fresh),
+            now,
+            5,
+            1,
+            json!({"channel_id": channel, "authors": [member], "text": "offline reply", "entities": [],
+                   "attachments": [], "reply_to": h.next_id(92).as_str()}),
+        );
+        reply.account_id = Some(bravo.clone());
+        reply.device_id = Some(device);
+        reply.occurred_at = Some(now - 10);
+        let w = h.world_snapshot();
+        let subj = h.device_subject(1, 0);
+        let live = judge_write(&w, &subj, &reply, Mode::Live, now);
+        let replay = judge_write(&w, &subj, &reply, Mode::Replay, now);
+        assert!(replay.is_allowed() && !live.is_allowed(), "live={live} replay={replay}");
+        let (srv, rf) = (ref_sig(&live), ref_sig(&replay));
+        assert_eq!(
+            classify_answer_drift(&w, &subj, &reply, &srv, &rf, now, Mode::Live),
+            Some("d454_guest_or_history_drift"),
+            "the live-only judgement is what the old classifier filed"
+        );
+        assert_eq!(
+            classify_answer_drift(&w, &subj, &reply, &srv, &rf, now, Mode::Replay),
+            None,
+            "a replay judged live is nobody's listed entry"
+        );
     }
 }
 

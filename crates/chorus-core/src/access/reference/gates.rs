@@ -17,7 +17,7 @@ use crate::access::reference::journal::{member_profile_open, member_profile_part
 use crate::access::reference::{
     Action, Answer, ChannelRecord, ErasedRecord, Gate, HOLD_RETRY_MS, MAX_THREAD_DEPTH, Mode, Object, Principal,
     READ_ONLY_CODE, SERVER_DEVICE, SpaceRecord, Subject, TOO_DEEP_CODE, TOO_DEEP_MESSAGE, TraceStep, World,
-    classify_channel, classify_message, subject_id,
+    classify_channel, classify_message, subject_id, valid_message_visibility,
 };
 use crate::emoji;
 use crate::front::SubjectType;
@@ -252,13 +252,6 @@ fn channel_row_healthy(w: &World, ch: &ChannelRecord) -> bool {
 
 fn valid_json_roles(v: &Value) -> bool {
     v.is_null() || v.is_array()
-}
-
-fn valid_message_visibility(vis: Option<&Value>) -> bool {
-    match vis {
-        None | Some(Value::Null) => true,
-        Some(v) => matches!(v.get("mode").and_then(Value::as_str), Some("all" | "system_only" | "members")),
-    }
 }
 
 /// **G0 Write Shape** (D-119, D-123, D-446): `op::validate_new`/`validate`, `subject_mismatch`,

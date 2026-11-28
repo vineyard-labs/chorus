@@ -18,6 +18,17 @@ use crate::op::{self, Op};
 use crate::perms::PERMISSIONS;
 use crate::poll::{self, Poll};
 
+/// G0 shape for a message's stored audience (`ACCESS.md` 2.4, D-446): unset (the legacy public
+/// default) or one of the three modes the model writes. A row with any other value is damaged and
+/// fails closed like one never seen, so no reader may differ on it for another reason (own
+/// content, history) and no drift entry may excuse that difference (1a review r4 high 4).
+pub fn valid_message_visibility(vis: Option<&Value>) -> bool {
+    match vis {
+        None | Some(Value::Null) => true,
+        Some(v) => matches!(v.get("mode").and_then(Value::as_str), Some("all" | "system_only" | "members")),
+    }
+}
+
 /// Extra facts outside the accepted op log (`docs/ACCESS.md` §3.2).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Facts {
@@ -493,6 +504,14 @@ impl World {
             .and_then(|m| m.get("member_names"))
             .and_then(Value::as_bool)
             == Some(false)
+    }
+
+    /// G0 shape for a message's stored audience (`ACCESS.md` 2.4, D-446): unset (the legacy public
+    /// default) or one of the three modes the model writes. A row with any other value is damaged and
+    /// fails closed like one never seen, so no reader may differ on it for another reason (own
+    /// content, history) and no drift entry may excuse that difference (1a review r4 high 4).
+    pub fn message_visibility_valid(&self, mid: &str) -> bool {
+        self.messages.get(mid).is_some_and(|m| valid_message_visibility(m.visibility.as_ref()))
     }
 
     /// Shown display name for an account ("@handle" or display_name or "Someone").
