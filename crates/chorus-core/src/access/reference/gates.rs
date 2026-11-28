@@ -568,22 +568,19 @@ fn g3_chain<'a>(
         | ResolvedTarget::ReadMark(_, ch) => *ch,
         ResolvedTarget::Unknown | ResolvedTarget::Erased | ResolvedTarget::Damaged => return Err(true),
     };
+    let mut through_erased = None;
     let walk = match walk_chain_raw(w, ch) {
         Ok(walk) => walk,
         // An erased ancestor (`ACCESS.md` §2.3 G3, D-463) keeps the thread's structure: G3 passes
         // to G6 when the chain's recorded root is reached and the purged message passes the aside,
         // token and history parts of the item rule on its kept fields. Writes are refused by
-        // `g6_state_write`; a chain whose erased hop lost its channel stays broken.
+        // `g6_state_write`; a chain whose erased hop lost its channel stays broken. The live
+        // ancestors on that chain still take the item rule below (§2.7; 1a review r3).
         Err(ChainError::ErasedAncestor { resolved_root: Some((root, space)), hops, ancestors, erased })
             if erased.iter().all(|(er, _)| erased_ancestor_ok(w, s, space, root, er)) =>
         {
-            trace.push(TraceStep {
-                gate: Gate::G3Chain,
-                passed: true,
-                rule: "g3_chain_erased_ancestor".into(),
-                detail: format!("{} hops to root {} through {} erased ancestor(s)", hops.len(), root.id, erased.len()),
-            });
-            return Ok(Some(ChainWalk { space, root, hops, ancestors }));
+            through_erased = Some(erased.len());
+            ChainWalk { space, root, hops, ancestors }
         }
         Err(ChainError::Unknown | ChainError::Damaged | ChainError::ErasedAncestor { .. }) => {
             trace.push(TraceStep {
@@ -608,11 +605,19 @@ fn g3_chain<'a>(
             return Err(true);
         }
     }
-    trace.push(TraceStep {
-        gate: Gate::G3Chain,
-        passed: true,
-        rule: "g3_chain".into(),
-        detail: format!("{} hops to root {}", walk.hops.len(), walk.root.id),
+    trace.push(match through_erased {
+        Some(n) => TraceStep {
+            gate: Gate::G3Chain,
+            passed: true,
+            rule: "g3_chain_erased_ancestor".into(),
+            detail: format!("{} hops to root {} through {n} erased ancestor(s)", walk.hops.len(), walk.root.id),
+        },
+        None => TraceStep {
+            gate: Gate::G3Chain,
+            passed: true,
+            rule: "g3_chain".into(),
+            detail: format!("{} hops to root {}", walk.hops.len(), walk.root.id),
+        },
     });
     Ok(Some(walk))
 }

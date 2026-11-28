@@ -1278,6 +1278,63 @@ fn chats_for_follows_an_erased_parent_through_its_tombstone_d463() {
     assert_eq!(w.chats_for(&owner).get(&th).and_then(|c| c.thread_parent_channel.clone()), Some(ch));
 }
 
+/// §2.7 (1a review r3, found by the exact read classifiers): G3 applies the item rule to every live
+/// ancestor even when another ancestor on the chain is erased. A clear-chat cutoff on the root
+/// hides the thread below a cleared parent from `find`, through an erased middle hop too.
+#[test]
+fn g3_judges_live_ancestors_on_a_chain_with_an_erased_hop() {
+    let mut b = WorldBuilder::new();
+    let owner = b.add_account(1, "system", false);
+    let (sp, root, t1, t2) = (id(2, 1), id(3, 1), id(3, 2), id(3, 3));
+    let (m0, m1, leaf) = (id(4, 1), id(4, 2), id(4, 3));
+    let sc = format!("space:{sp}");
+    b.push(3, &owner, &sc, "space.create", Some(&sp), json!({"kind": "shared", "name": "Club"}));
+    b.push(4, &owner, &sc, "space.join", Some(&sp), json!({"account_id": owner}));
+    b.push(5, &owner, &sc, "channel.create", Some(&root), json!({"space_id": sp, "kind": "text", "name": "open"}));
+    b.push(6, &owner, &sc, "message.send", Some(&m0), json!({"channel_id": root, "text": "m0", "entities": []}));
+    b.push(
+        7,
+        &owner,
+        &sc,
+        "channel.create",
+        Some(&t1),
+        json!({"space_id": sp, "kind": "thread", "name": "t1", "parent_message_id": m0}),
+    );
+    b.push(
+        8,
+        &owner,
+        &sc,
+        "message.send",
+        Some(&m1),
+        json!({"purged": true, "channel_id": t1, "visibility": {"mode": "all"}}),
+    );
+    b.push(
+        9,
+        &owner,
+        &sc,
+        "channel.create",
+        Some(&t2),
+        json!({"space_id": sp, "kind": "thread", "name": "t2", "parent_message_id": m1}),
+    );
+    b.push(10, &owner, &sc, "message.send", Some(&leaf), json!({"channel_id": t2, "text": "leaf", "entities": []}));
+    let subj = Subject::owner(&owner, false);
+    let obj = Object::Message(leaf.clone());
+    assert!(b.world().erased.contains_key(&m1));
+    assert!(can(&b.world(), &subj, Action::Find, &obj, 20).is_allowed(), "control: found before the clear");
+    let acct = format!("account:{owner}");
+    b.push(
+        11,
+        &owner,
+        &acct,
+        "pref.set",
+        Some(&owner),
+        json!({"device": "", "key": format!("chat_hidden:{root}"), "value": 7}),
+    );
+    let w = b.world();
+    assert_eq!(w.clear_cutoff(&owner, &root), Some(7));
+    assert!(!can(&w, &subj, Action::Find, &obj, 20).is_allowed(), "the cleared root parent hides the thread below it");
+}
+
 #[test]
 fn read_marks_never_leave_authoring_account_and_return_to_reader() {
     let mut b = WorldBuilder::new();
