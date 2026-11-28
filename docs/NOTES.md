@@ -3523,3 +3523,20 @@ hashes a workspace member's package id relative to the workspace root. When anot
 its own `chorus-core` with a newer mtime, this worktree's build reuses it: here that showed up as
 "cannot find `access` in `chorus_core`". Touching `crates/chorus-core/src/lib.rs` forces the local
 copy to rebuild; do it before a gate in a worktree that shares the target directory.
+
+## ACCESS-1a review round 3 (2026-11-28)
+
+- **Drift is matched by re-judging, never by heuristics.** Each `known_drift.json` entry is accepted
+  only when the reference, re-run with just that entry's legacy rule put back (today's history floor,
+  an unarrived/hidden reference passing or refused as today, today's gate order, today's own-row
+  read), gives the server's exact answer. The loader also checks the cited decision's row and the
+  §6.3 class it permits. Two reference bugs surfaced this way: `chats_for` lost a thread's parent
+  chat behind an erased parent, and G3 skipped the item rule for live ancestors on a chain with an
+  erased hop (D-463, §2.7).
+- **Search and stage 4.** `search_view::CurrentView` asks `identity_load::ChatReader` only for a chat
+  with a `chat_exclude:` row on its chain (one pref read per view, at most one load and resolve).
+  Resolving every DM/internal chat took `search.rs`'s 50k first-screen test to 157-186 ms against
+  its 150 ms budget.
+- **Budget.** With the wider A.3/A.4 probes, the notification sets and tier B's full matrices, the
+  default 40 cases take ~82 s in `--profile gate` and the 12 debug cases ~45-49 s on the shared
+  machine (round 2: 54 s / 30 s). The count stays 40 (Astra: meets §6.2's floor).
