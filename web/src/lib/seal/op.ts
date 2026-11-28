@@ -60,10 +60,11 @@ export interface OpenOpInput {
 export type OpenOpResult =
   /**
    * Success: `op` is the record with every sealed path filled — the opened value, or `null` where
-   * the device could not open it. `locked` names the paths left null because no key this device
-   * holds opens them, `newer` those whose envelope is a later version this build cannot read; each
-   * list is absent when empty. Neither null means the field was absent or cleared: read the two
-   * lists before treating a null as "not set" (ENCRYPTION.md §8.3, §3.1).
+   * the device could not open it. `locked` names the paths left null because their envelope names
+   * no key id this device holds, `newer` those whose envelope is a later version this build cannot
+   * read; each list is absent when empty. A held key whose tag does not verify is not locked: the
+   * record fails as `open_failed` instead (D-305). Neither null means the field was absent or
+   * cleared: read the two lists before treating a null as "not set" (ENCRYPTION.md §8.3, §3.1).
    */
   | { ok: true; op: unknown; locked?: string[]; newer?: string[] }
   /** Nothing is delivered: `[path, code]` for every refusal, sorted by path. */
@@ -235,17 +236,18 @@ export async function openOpPlanned(
  * plaintext (`bad_input`), a tag that does not verify — and when there is one, nothing is delivered
  * (`{ok: false}`).
  *
- * A missing key is not a hard failure: a path whose envelope no held key opens is `locked`, and one
- * whose envelope is a later version is `newer`. Both outcomes are kept apart, and a field of either
- * is left `null` beside the values that opened (§3.1, §8.3). A key map or resolver answer that is
- * not a list of issued keys rejects the call instead (`bad_input` / `bad_key`), as the record map is
- * checked up front.
+ * A missing key is not a hard failure: a path whose envelope names no key id this device holds is
+ * `locked` (a held key that matches one it names but does not verify it fails the record as
+ * `open_failed`, D-305), and one whose envelope is a later version is `newer`. Both outcomes are
+ * kept apart, and a field of either is left `null` beside the values that opened (§3.1, §8.3). A
+ * key map or resolver answer that is not a list of issued keys rejects the call instead
+ * (`bad_input` / `bad_key`), as the record map is checked up front.
  *
  * Success is `{ok: true, op, locked?, newer?}`: every sealed path is filled, with the opened value
- * or `null`, and the two optional lists name the paths that stayed null — `locked` (no key this
- * device holds opens it yet) and `newer` (the envelope is a later version). A null there is not an
- * absent or cleared field: consult the lists before projecting absence. A value that fails to open,
- * or opens to a value it cannot be (§3.6), fails the record as a whole instead of shrinking the
+ * or `null`, and the two optional lists name the paths that stayed null — `locked` (their envelope
+ * names no key id this device holds) and `newer` (the envelope is a later version). A null there is
+ * not an absent or cleared field: consult the lists before projecting absence. A value that fails to
+ * open, or opens to a value it cannot be (§3.6), fails the record as a whole instead of shrinking the
  * lists.
  */
 export async function openOp(input: OpenOpInput): Promise<OpenOpResult> {
