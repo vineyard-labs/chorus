@@ -2372,3 +2372,49 @@ a 128-deep answer sits one container deeper in its file.
 - **A stale slot or refill list costs one pass (F4).** `finish`/`open_finish` compare their sorted
   list with the payload's with `same_paths`, not with a `contains` scan per path, and answer one
   `slots do not match the sealed paths` error; the API discarded the missing/extra detail anyway.
+
+### 2026-11-28: fix round 5 - one read of a record, for the writer and the reader
+
+- **The writer reads a record exactly as its reader does, once (`seal::op` `Held` + `review`).** Every
+  present sealed path is read as plaintext, a readable v1 envelope (its rule's form and a padded
+  ciphertext), a later version, or something that looks sealed and is not readable. `plan` and
+  `finish` require the writer's acceptance of it — no slot for an envelope, a refusal for a card that
+  carries a wrap list, a refusal for anything the reader would refuse — and the AD budget is measured
+  over every field that will carry an envelope, including the already-sealed ones. Rounds 2-4 each
+  fixed one path (a file-key slot, a retry, a partly sealed message) that the writer produced and its
+  own reader refused; the state read is what stops the next one.
+- **A field of a later version refuses the retry; it is not content.** Round 4's note said a newer
+  value is content on the write side. Round 5's review showed the consequence: `{"$s":2}` was sealed
+  as an object, so opening the v1 envelope delivered the object and the marker was gone (§3.1 says
+  the marker wins "whatever else the envelope holds"). The writer now refuses the record, which also
+  keeps the property "plan accepted ⇒ `check` passes" true; the generator in `seal_op_props` found
+  the other branch immediately when the field was preserved instead.
+- **`finish` re-reads its own output, but cannot re-measure the AD.** `finish(kind, payload, slots)`
+  has no op coordinates, account or creating op, so it checks the states of the finished payload
+  (envelope form, padded size, nothing left plaintext) and leaves the budget to `plan`. That is sound
+  because finishing replaces values only at sealed paths and §3.3 binds no sealed value: the bound
+  data, and its measured length, are the ones plan accepted. A caller that finishes without planning
+  can still hand over a record over the cap; do not grow `finish` a second budget, give it the op
+  parts if that ever matters.
+- **A padded-size check belongs to the reader's state.** `Held` refuses a ciphertext whose
+  `c - 16` is no Padmé size as `bad_size`, so `open_plan` answers it before the cipher would fail
+  `bad_padding`, and `check` still says `bad_size` (§8.2). The keyless tests in `open_tests` build
+  their envelopes through `pad::padded_len` for the same reason.
+- **Blessing fixtures rewrites all of them.** `CHORUS_FIXTURES_BLESS=1` re-serialises every case
+  through `serde_json`'s sorted map, so 173 existing files picked up key-order diffs that had nothing
+  to do with the change. Bless only what you added (or restore the rest with
+  `git checkout-index -f -- <paths>`), and read the new `expect` before committing it.
+- **The gate lock can look like a hung test run.** `chorus-env-revisit-b.ps1` waits up to 12 minutes
+  while `F:\DunBuild\revisit-scratch\gate.lock` is fresh, and a gate process that dies mid-build
+  leaves the lock behind. Before debugging a `cargo`/`vitest` command that "hangs", check that file
+  and whether its pid is still alive.
+- **The worker's local AD builder takes one form.** `buildAdFromValues` now refuses a non-null
+  `boundJson` as `buildAd` refuses `bound`: both forms present used to mean one was silently
+  dropped, and a token table alone meant an AD with no bindings.
+- **A bound token takes its range from `bound_text`.** Only the spelling (no fraction, exponent,
+  leading zero, negative zero) is the wire's; the parsed value goes through the one bound-value judge,
+  so the canonical range has one answer for both forms.
+- **The sources guard looks for judgement, not a read.** A file-key member read is a rule copy only
+  where the value's length (or a comparison with 32) is judged; a forwarded read is not, and a
+  destructured alias or an assignment from the read is followed to its check. Keep every pattern
+  bounded: one unbounded `{...}` window still ran over every production source and took minutes.
