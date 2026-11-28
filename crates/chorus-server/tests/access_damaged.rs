@@ -671,21 +671,17 @@ fn damaged_db_fails_closed_without_panic_and_preserves_healthy_siblings() {
                         assert_ne!(viewer, &w.delta, "outsider Delta read `{mid}`!");
                         continue;
                     }
-                    if viewer == &w.alpha
-                        && (*mid == &msg_bad_json_vis
-                            || *mid == &msg_unknown_mode_vis
-                            || *mid == &msg_empty_members_vis
-                            || *mid == &msg_nonarr_members_vis
-                            || *mid == &msg_null_ch
-                            || *mid == &msg_empty_ch
-                            || *mid == &msg_missing_ch)
-                    {
-                        check_or_record_drift(
-                            "damaged_author_own_row_drift",
-                            &format!("author reads own damaged visibility/channel message {mid}"),
-                        );
+                    // a `members` aside with a malformed list keeps G0's shape (its mode is known,
+                    // as the reference's `valid_message_visibility` reads it): its author reads it,
+                    // as its own aside. Unparseable or unknown-mode visibility fails closed for the
+                    // author too (D-446; 1a review r3: no author shortcut before G0).
+                    if viewer == &w.alpha && (*mid == &msg_empty_members_vis || *mid == &msg_nonarr_members_vis) {
                         continue;
                     }
+                    assert!(
+                        !(*mid == &msg_bad_json_vis || *mid == &msg_unknown_mode_vis),
+                        "{viewer} read damaged-visibility message {mid}"
+                    );
                     check_or_record_drift(
                         "damaged_message_read_drift",
                         &format!("damaged message {mid} readable by {viewer}"),

@@ -104,11 +104,15 @@ pub fn message_own_or_public_sql(account: &str, id: &str) -> String {
 }
 
 /// G0 for a stored message row `m` (an SQL alias): the row is well formed (D-446: a damaged row
-/// fails closed, the same as one never seen). Every reader that decides whether a message row
-/// exists asks this first (REST, poll lookup; review r3 high 6), so a damaged row gets one answer
-/// on every path.
+/// fails closed, the same as one never seen): it has an author, and its visibility is unset or a
+/// known mode (the reference's `valid_message_visibility`). Every reader that decides whether a
+/// message row exists asks this first (REST, poll lookup; review r3 high 6), so a damaged row gets
+/// one answer on every path, its author's included (no own-row shortcut before G0).
 pub fn message_row_shape_sql(m: &str) -> String {
-    format!("({m}.account_id IS NOT NULL)")
+    format!(
+        "({m}.account_id IS NOT NULL AND ({m}.visibility IS NULL OR (json_valid({m}.visibility)
+            AND json_extract({m}.visibility, '$.mode') IN ('all', 'system_only', 'members'))))"
+    )
 }
 
 /// A message's own visibility is public (`NULL` is the legacy/default public value).
