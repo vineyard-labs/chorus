@@ -220,7 +220,7 @@ pub(crate) fn private_root(root: &Path) -> anyhow::Result<crate::private_fs::Pin
     let existing = absolute.ancestors().find(|a| a.symlink_metadata().is_ok()).context("no ancestor exists")?;
     let anchor = crate::private_fs::pin_trusted_dir(existing)?;
     let mut canonical = anchor.path().to_path_buf();
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     BEFORE_PREPARE.with(|hook| {
         if let Some(armed) = hook.borrow().as_ref() {
             armed();
@@ -239,7 +239,7 @@ pub(crate) fn private_root(root: &Path) -> anyhow::Result<crate::private_fs::Pin
     crate::private_fs::pin_trusted_dir(&canonical)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 thread_local! {
     /// Tests only: run between pinning the backup root's nearest existing ancestor and creating the
     /// components below it, to stand in for a swap of an intermediate alias exactly there.
@@ -249,7 +249,7 @@ thread_local! {
 
 /// Arm (or disarm with `None`) what [`private_root`] runs after it pins the existing ancestor and
 /// before it creates anything (Astra R6-5's determinism).
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn before_prepare(f: Option<Box<dyn Fn()>>) {
     BEFORE_PREPARE.with(|hook| *hook.borrow_mut() = f);
 }
@@ -1163,7 +1163,9 @@ fn has_snapshot_for(root: &Path, date: &str) -> anyhow::Result<bool> {
 /// Keep the newest snapshot for each day, Monday-based week and month up to each configured count.
 /// Rotation deletes only in a directory this code marked, and only published snapshot names
 /// (Astra R6-4), through the root's pinned identity rather than the configured spelling again
-/// (Astra R6-5).
+/// (Astra R6-5). Before anything is deleted, the newest snapshot must pass the restore's own
+/// database checks: a snapshot a restore would refuse never displaces the last restorable copy
+/// (Astra R6-3).
 pub fn rotate(cfg: &Config) -> anyhow::Result<()> {
     let configured = cfg.backup_dir();
     if !is_chorus_backup_dir(&configured) {
@@ -1177,6 +1179,8 @@ fn rotate_in(root: &Path, cfg: &Config) -> anyhow::Result<()> {
     let mut days = HashSet::new();
     let mut weeks = HashSet::new();
     let mut months = HashSet::new();
+    let mut kept: Vec<PathBuf> = Vec::new();
+    let mut doomed: Vec<PathBuf> = Vec::new();
     for path in snapshots(root)? {
         let name = path.file_name().unwrap().to_string_lossy();
         let date = name.get(7..15).unwrap_or("");
@@ -1190,11 +1194,67 @@ fn rotate_in(root: &Path, cfg: &Config) -> anyhow::Result<()> {
             days.insert(date.to_string());
             weeks.insert(week);
             months.insert(month.to_string());
+            kept.push(path);
         } else {
-            safe_remove_snapshot(root, &path)?;
+            doomed.push(path);
         }
     }
+    if doomed.is_empty() {
+        return Ok(());
+    }
+    // The kept copies replace every one older than them. At least one of them must be a copy a
+    // restore would accept: the live projection can disagree with the op log while SQLite and the
+    // manifest are healthy, and rotating the good copy out would leave no recovery point
+    // (Astra R6-3). The newest keeper is checked first; a failing one is never taken as proof that
+    // the older copies may go.
+    let mut restorable = false;
+    if let Some(work) = verification_dir(root) {
+        for keeper in &kept {
+            restorable = database_is_restorable(keeper, &work);
+            if restorable {
+                break;
+            }
+        }
+        let _ = fs::remove_dir_all(&work);
+    }
+    if !restorable {
+        tracing::warn!("no retained snapshot passes the restore's checks; rotation kept every copy");
+        return Ok(());
+    }
+    for path in doomed {
+        safe_remove_snapshot(root, &path)?;
+    }
     Ok(())
+}
+
+/// A disposable directory inside `root` for rotation's checks (owner-only, removed afterwards).
+fn verification_dir(root: &Path) -> Option<PathBuf> {
+    let dir = root.join(format!(".verify-{:016x}", rand::random::<u64>()));
+    crate::private_fs::create_private_dir(&dir).ok()?;
+    Some(dir)
+}
+
+/// Would a restore accept this snapshot's database? The restore's own database checks - the bounded
+/// manifest, the inventory against the copy, SQLite's integrity, the copy migrated to this version
+/// and its projections rebuilt from the op log and compared - run on a disposable copy in `work`,
+/// never on the snapshot. Attachment bytes are not re-read here: the question is whether the
+/// snapshot is a recovery point at all, and rotation only pays for it when it is about to delete
+/// something older (Astra R6-3).
+fn database_is_restorable(snapshot: &Path, work: &Path) -> bool {
+    (|| -> anyhow::Result<()> {
+        Snapshot::open(snapshot)?.check_inventory()?;
+        // the snapshot holds a completed copy (VACUUM INTO wrote it whole): copying the file cannot
+        // leave or read a WAL sidecar, and the check never touches the snapshot itself
+        let copy = work.join("verify.db");
+        fs::copy(snapshot.join(DATABASE_NAME), &copy)?;
+        let mut conn = db::open(&copy)?;
+        let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        ensure!(integrity == "ok", "SQLite integrity check failed");
+        db::migrate(&mut conn)?;
+        drop(conn);
+        verify_rebuild(&copy)
+    })()
+    .is_ok()
 }
 
 /// Run one local nightly backup check/snapshot/rotation step with redacted logging and health state.
@@ -2071,28 +2131,83 @@ mod tests {
         assert!(Snapshot::open(&older).is_ok(), "and still opens");
     }
 
+    /// Astra R6-3: a snapshot a restore would refuse - a live projection that disagrees with the op
+    /// log, while SQLite and the manifest are healthy - may be published, but it never displaces the
+    /// last restorable copy: rotation runs the restore's own database checks on the newest copy
+    /// before it deletes anything older.
+    #[test]
+    fn rotation_keeps_the_last_restorable_copy_over_a_snapshot_a_restore_would_refuse() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-unrestorable-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (mut cfg, _) = data_with_one_attachment(&src.0);
+        cfg.backup.keep_daily = 1;
+        cfg.backup.keep_weekly = 0;
+        cfg.backup.keep_monthly = 0;
+        let root = cfg.backup_dir();
+        let good = create(&cfg, None).unwrap();
+        let older = root.join("chorus-20200101-040000-0000beef");
+        fs::rename(&good, &older).unwrap();
+
+        // the live projection disagrees with the op log; the writer publishes the copy (SQLite and
+        // the manifest are healthy), and a restore refuses it
+        {
+            let conn = db::open(&cfg.db_path()).unwrap();
+            conn.execute(
+                "INSERT INTO pref(account_id,device_id,key,value,hlc) VALUES ('alice','','stray','true','1-0-0')",
+                [],
+            )
+            .unwrap();
+        }
+        let newer = create(&cfg, None).unwrap();
+        assert!(Snapshot::open(&newer).is_ok(), "the writer published it");
+        let work = src.0.join("work");
+        fs::create_dir(&work).unwrap();
+        let refused = check_restorable(&newer, &work).unwrap_err();
+        assert!(format!("{refused:#}").contains("projection mismatch"), "{refused:#}");
+        check_restorable(&older, &work).unwrap();
+
+        rotate(&cfg).unwrap();
+        assert!(older.join(MANIFEST_NAME).is_file(), "the last restorable copy survives");
+        assert!(newer.join(MANIFEST_NAME).is_file(), "the refusing copy is kept too, not reported as good");
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// A real snapshot copied under another name, so rotation's checks (it verifies the newest
+    /// copy before deleting older ones) have genuine databases to look at.
+    fn copy_snapshot(from: &Path, to: &Path) {
+        fs::create_dir(to).unwrap();
+        for entry in fs::read_dir(from).unwrap().flatten() {
+            let target = to.join(entry.file_name());
+            if entry.path().is_dir() {
+                copy_snapshot(&entry.path(), &target);
+            } else {
+                fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
     #[test]
     fn rotation_keeps_configured_daily_count_and_never_touches_blob_pool() {
-        // unit tests get no CARGO_TARGET_TMPDIR; the owner's C: is nearly full, so prefer the target dir
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let root = target.join(format!("backup-rotation-test-{:016x}", rand::random::<u64>()));
-        fs::create_dir_all(root.join("blobs")).unwrap();
+        let src = crate::private_fs::Tree(target.join(format!("backup-rotation-src-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (mut cfg, _) = data_with_one_attachment(&src.0);
+        cfg.backup.keep_daily = 2;
+        cfg.backup.keep_weekly = 0;
+        cfg.backup.keep_monthly = 0;
+        let root = cfg.backup_dir();
+        let good = create(&cfg, None).unwrap();
         fs::write(root.join("blobs/keep"), b"immutable").unwrap();
-        fs::write(root.join(MARKER), b"Chorus backups\n").unwrap();
         // a directory whose name only starts like a snapshot is not one, even with a manifest
         let stranger = root.join("chorus-notes");
         fs::create_dir(&stranger).unwrap();
         fs::write(stranger.join("manifest.json"), b"{}").unwrap();
         for day in 1..=4 {
-            let snapshot = root.join(format!("chorus-202601{day:02}-040000-00000001"));
-            fs::create_dir(&snapshot).unwrap();
-            fs::write(snapshot.join("manifest.json"), b"{}").unwrap();
+            copy_snapshot(&good, &root.join(format!("chorus-202601{day:02}-040000-00000001")));
         }
-        let mut cfg = Config::default();
-        cfg.backup.dir = Some(root.clone());
-        cfg.backup.keep_daily = 2;
-        cfg.backup.keep_weekly = 0;
-        cfg.backup.keep_monthly = 0;
+        safe_remove_snapshot(&root, &good).unwrap();
         rotate(&cfg).unwrap();
         assert!(!root.join("chorus-20260101-040000-00000001").exists());
         assert!(!root.join("chorus-20260102-040000-00000001").exists());
@@ -2100,7 +2215,8 @@ mod tests {
         assert!(root.join("chorus-20260104-040000-00000001").exists());
         assert!(stranger.join("manifest.json").is_file(), "a stranger's chorus-notes/ is never listed or deleted");
         assert_eq!(fs::read(root.join("blobs/keep")).unwrap(), b"immutable");
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
     }
 
     /// A directory alias: a symlink on Unix, a junction on Windows (which needs no privilege).

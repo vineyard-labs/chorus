@@ -117,21 +117,29 @@ fn backup_and_restore_commands_verify_blobs_and_refuse_overwrite() {
     );
 
     // A valid checksum and healthy SQLite file still fail if materialized state cannot be
-    // recreated from the append-only op log.
+    // recreated from the append-only op log. The stray row is in the live fixture before the copy
+    // is taken, so this is a snapshot the writer itself published: retention, not the writer, is
+    // what has to protect the last restorable copy (Astra R6-3).
     fs::write(&saved_blob, b"immutable backup blob").unwrap();
-    let snapshot_db = snapshot.join("chorus.db");
-    let edited = Connection::open(&snapshot_db).unwrap();
-    edited
-        .execute("INSERT INTO pref(account_id,device_id,key,value,hlc) VALUES ('alice','','stray','true','1-0-0')", [])
+    {
+        let live = Connection::open(fixture.root.join("data/chorus.db")).unwrap();
+        live.execute(
+            "INSERT INTO pref(account_id,device_id,key,value,hlc) VALUES ('alice','','stray','true','1-0-0')",
+            [],
+        )
         .unwrap();
-    drop(edited);
-    let mut manifest: serde_json::Value =
-        serde_json::from_slice(&fs::read(snapshot.join("manifest.json")).unwrap()).unwrap();
-    manifest["database_sha256"] = format!("{:x}", Sha256::digest(fs::read(&snapshot_db).unwrap())).into();
-    fs::write(snapshot.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+    }
+    let inconsistent_backup = fixture.run(&["backup"]);
+    assert!(inconsistent_backup.status.success(), "{}", String::from_utf8_lossy(&inconsistent_backup.stderr));
+    let inconsistent_snapshot = PathBuf::from(String::from_utf8(inconsistent_backup.stdout).unwrap().trim());
     let inconsistent = fixture.root.join("inconsistent");
-    let bad_projection =
-        fixture.run(&["restore", "--from", &snapshot.to_string_lossy(), "--into", &inconsistent.to_string_lossy()]);
+    let bad_projection = fixture.run(&[
+        "restore",
+        "--from",
+        &inconsistent_snapshot.to_string_lossy(),
+        "--into",
+        &inconsistent.to_string_lossy(),
+    ]);
     assert!(!bad_projection.status.success());
     assert!(String::from_utf8_lossy(&bad_projection.stderr).contains("projection mismatch"));
     assert!(!inconsistent.exists());
