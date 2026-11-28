@@ -129,7 +129,8 @@ fn backup_and_restore_commands_verify_blobs_and_refuse_overwrite() {
         )
         .unwrap();
     }
-    let inconsistent_backup = fixture.run(&["backup"]);
+    let second_root = fixture.root.join("second-backups");
+    let inconsistent_backup = fixture.run(&["backup", "--to", &second_root.to_string_lossy()]);
     assert!(inconsistent_backup.status.success(), "{}", String::from_utf8_lossy(&inconsistent_backup.stderr));
     let inconsistent_snapshot = PathBuf::from(String::from_utf8(inconsistent_backup.stdout).unwrap().trim());
     let inconsistent = fixture.root.join("inconsistent");
@@ -141,7 +142,8 @@ fn backup_and_restore_commands_verify_blobs_and_refuse_overwrite() {
         &inconsistent.to_string_lossy(),
     ]);
     assert!(!bad_projection.status.success());
-    assert!(String::from_utf8_lossy(&bad_projection.stderr).contains("projection mismatch"));
+    let said = String::from_utf8_lossy(&bad_projection.stderr).into_owned();
+    assert!(said.contains("projection mismatch"), "{said}");
     assert!(!inconsistent.exists());
 }
 

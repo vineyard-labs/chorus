@@ -100,10 +100,15 @@ pub fn open_and_migrate(cfg: &config::Config) -> anyhow::Result<Connection> {
         // (D-424; H2 closed the pre-migration copy's default permissions).
         let root = backup::private_root(&root)?;
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis();
+        // Written under a staging name and only given the final one once the copy is whole: an
+        // interrupted upgrade never leaves a half-written `pre-migrate-…` that rotation counts
+        // (Astra R6-11).
+        let staged = root.path().join(format!("{}{stamp}.db", backup::UNFINISHED_PRE_MIGRATION));
         let dest = root.path().join(format!("pre-migrate-{stamp}.db"));
         // A fixed event and a fixed category: the configured backup path never reaches the log,
         // and SQLite's text (which can quote the schema) never reaches stderr (Astra R2-14).
-        db::backup_to(&conn, &dest).map_err(backup::redacted("the backup before migrating failed"))?;
+        db::backup_to(&conn, &staged).map_err(backup::redacted("the backup before migrating failed"))?;
+        std::fs::rename(&staged, &dest).map_err(backup::redacted("the backup before migrating failed"))?;
         tracing::info!("backed up the database before migrating (a pre-migrate copy in the backup directory)");
     }
     db::migrate(&mut conn)?;
@@ -196,6 +201,13 @@ mod tests {
             .collect();
         assert_eq!(copies.len(), 1, "one pre-migration copy: {copies:?}");
         assert!(copies[0].is_file());
+        assert!(
+            std::fs::read_dir(&backups)
+                .unwrap()
+                .flatten()
+                .all(|entry| !entry.file_name().to_string_lossy().starts_with(backup::UNFINISHED_PRE_MIGRATION)),
+            "the copy is only published under its final name once it is whole (Astra R6-11)"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;

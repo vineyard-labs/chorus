@@ -567,6 +567,10 @@ fn create_with(
 /// never see it: only a finished, checked and synced snapshot is renamed to `chorus-…` (Astra R2-3).
 pub(crate) const UNFINISHED: &str = ".unfinished-";
 
+/// What the pre-migration copy is written under before it is renamed to `pre-migrate-<ms>.db`
+/// (Astra R6-11).
+pub(crate) const UNFINISHED_PRE_MIGRATION: &str = ".unfinished-pre-migrate-";
+
 /// How old an unfinished snapshot must be before a later backup removes it: a run that is still
 /// going (the CLI's `backup` beside the nightly one) is never swept from under itself.
 const UNFINISHED_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
@@ -1220,24 +1224,44 @@ fn day_number(date: &str) -> Option<i64> {
     Some(era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468)
 }
 
+/// Is this directory a snapshot the current writer published? One eligibility check for scheduling,
+/// retention and reporting (Astra R6-11): the published name, a plain directory, the restore's
+/// bounded manifest reader accepting it, and the database a snapshot takes. A directory an older
+/// build left half-written under a final-looking name is not one.
+pub(crate) fn snapshot_is_eligible(path: &Path) -> bool {
+    is_plain_dir(path)
+        && path.file_name().is_some_and(|name| is_snapshot_name(&name.to_string_lossy()))
+        && read_bounded_manifest(path).is_ok()
+        && (!takes(InBackup::Database) || path.join(DATABASE_NAME).is_file())
+}
+
 /// The snapshot directories in `root`, newest first (their names start with the local stamp). Only
-/// a published name (and a plain directory holding a manifest) is one: a stranger's `chorus-notes/`
-/// is never listed, counted or rotated (Astra R6-4).
+/// an eligible snapshot is listed, counted or rotated (Astra R6-4, R6-11).
 pub fn snapshots(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
     if !root.exists() {
         return Ok(Vec::new());
     }
-    let mut found: Vec<PathBuf> = fs::read_dir(root)?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| {
-            is_plain_dir(p)
-                && p.file_name().is_some_and(|n| is_snapshot_name(&n.to_string_lossy()))
-                && p.join("manifest.json").is_file()
-        })
-        .collect();
+    let mut found: Vec<PathBuf> =
+        fs::read_dir(root)?.filter_map(Result::ok).map(|e| e.path()).filter(|p| snapshot_is_eligible(p)).collect();
     found.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
     Ok(found)
+}
+
+/// The names under `root` that look like a published snapshot but are not eligible ones: what an
+/// older build's interrupted write left under its final name. Only logged: nothing is deleted on
+/// the strength of a name (Astra R6-11).
+fn ineligible_snapshot_dirs(root: &Path) -> Vec<String> {
+    fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            let path = entry.path();
+            let named = entry.file_name().to_string_lossy().into_owned();
+            is_plain_dir(&path) && is_snapshot_name(&named) && !snapshot_is_eligible(&path)
+        })
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect()
 }
 
 /// Is there a finished snapshot of `date` (`YYYYMMDD`) in `root`? What the nightly schedule asks:
@@ -1358,6 +1382,15 @@ pub async fn run_local_nightly_step(cfg: &Config) -> Option<PathBuf> {
     let task_cfg = cfg.clone();
     let result = tokio::task::spawn_blocking(move || {
         let (stamp, time) = local_stamp()?;
+        // what an older build's interrupted write left under a final name is neither today's backup
+        // nor a retention candidate; it is only named in the log (Astra R6-11)
+        let unusable = ineligible_snapshot_dirs(&task_cfg.backup_dir()).len();
+        if unusable > 0 {
+            tracing::warn!(
+                count = unusable,
+                "ignored snapshot directories that are not complete backups (an older build's interrupted write)"
+            );
+        }
         if time >= task_cfg.backup.time && !has_snapshot_for(&task_cfg.backup_dir(), &stamp[..8])? {
             let snapshot = create(&task_cfg, None)?;
             rotate(&task_cfg)?;
@@ -1413,6 +1446,27 @@ pub fn rotate_pre_migration(cfg: &Config) -> anyhow::Result<usize> {
 }
 
 fn rotate_pre_migration_in(root: &Path) -> anyhow::Result<usize> {
+    let Ok(entries) = fs::read_dir(root) else { return Ok(0) };
+    // A copy an interrupted write left under its staging name is not a rollback copy: it is removed
+    // once it is old enough, so an upgrade that died half-way cannot fill the directory (Astra
+    // R6-11). Only the one name this code stages under is.
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let staged = name
+            .strip_prefix(UNFINISHED)
+            .and_then(|rest| rest.strip_prefix("pre-migrate-"))
+            .and_then(|rest| rest.strip_suffix(".db"))
+            .is_some_and(|stamp| !stamp.is_empty() && stamp.bytes().all(|b| b.is_ascii_digit()));
+        let old = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|age| age >= UNFINISHED_AFTER);
+        if staged && old && entry.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
     let Ok(entries) = fs::read_dir(root) else { return Ok(0) };
     let mut found: Vec<PathBuf> = entries
         .flatten()
@@ -2076,6 +2130,9 @@ mod tests {
         // names Chorus never writes, even though they look close, are not rotated
         fs::write(root.join("pre-migrate-notes.db"), b"theirs").unwrap();
         fs::write(root.join("pre-migrate-1x.db"), b"theirs").unwrap();
+        // a copy an interrupted upgrade was still writing is not a rollback copy
+        let staged = root.join(format!("{UNFINISHED_PRE_MIGRATION}9999999999999.db"));
+        fs::write(&staged, b"half a copy").unwrap();
         // the newest two stay
         fs::write(root.join("pre-migrate-0000000000005.db"), b"old").unwrap();
         fs::write(root.join("chorus-20260101-040000-00000001.tmp"), b"not a snapshot").unwrap();
@@ -2095,6 +2152,7 @@ mod tests {
             "a name close to a pre-migration copy's is not one, and is never deleted"
         );
         assert!(root.join("chorus-20260101-040000-00000001.tmp").exists(), "and nothing else is touched");
+        assert!(staged.is_file(), "a copy an interrupted upgrade was writing is not counted or deleted");
         let (nightly, pre) = snapshots_before_purge(&cfg);
         assert!(nightly.is_empty() && pre.len() == 2, "a purge is told what predates it");
         fs::remove_dir_all(root).unwrap();
@@ -2135,6 +2193,40 @@ mod tests {
         assert!(!published.join(crate::private_fs::SCRATCH_MARKER).exists(), "no marker in a published snapshot");
         sweep_unfinished_older(&root, Duration::ZERO);
         assert!(published.join(MANIFEST_NAME).is_file(), "a published snapshot is never swept");
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// Astra R6-11: a directory an older build left under a final-looking name with a half-written
+    /// manifest is not today's backup, takes no retention slot ahead of a good copy, and is never
+    /// deleted on the strength of its name.
+    #[test]
+    fn a_half_written_legacy_snapshot_is_ignored_by_scheduling_rotation_and_reporting() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-legacy-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (mut cfg, _) = data_with_one_attachment(&src.0);
+        cfg.backup.keep_daily = 1;
+        cfg.backup.keep_weekly = 0;
+        cfg.backup.keep_monthly = 0;
+        let root = cfg.backup_dir();
+        let good = create(&cfg, None).unwrap();
+        let older = root.join("chorus-20200101-040000-0000beef");
+        fs::rename(&good, &older).unwrap();
+
+        // what the previous writer's interruption leaves: its final name, an empty manifest
+        let (stamp, _) = local_stamp().unwrap();
+        let legacy = root.join(format!("chorus-{stamp}-0000000a"));
+        fs::create_dir(&legacy).unwrap();
+        fs::write(legacy.join(MANIFEST_NAME), b"").unwrap();
+        fs::write(legacy.join(DATABASE_NAME), b"half a database").unwrap();
+
+        assert_eq!(snapshots(&root).unwrap(), vec![older.clone()], "the half-written one is not listed");
+        assert!(!has_snapshot_for(&root, &stamp[..8]).unwrap(), "today is not counted as done");
+        rotate(&cfg).unwrap();
+        assert!(legacy.is_dir(), "a name alone never deletes anything");
+        assert!(older.join(MANIFEST_NAME).is_file(), "and it took no retention slot ahead of the good copy");
+        assert_eq!(ineligible_snapshot_dirs(&root).len(), 1, "it is reported, not deleted");
+        fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&src.0).unwrap();
     }
 
@@ -2214,12 +2306,14 @@ mod tests {
             test_limits.set(limits);
             let error = format!("{:#}", create(&cfg, None).unwrap_err());
             assert!(error.contains("would not restore"), "{error}");
-            assert_eq!(snapshots(&root).unwrap(), vec![older.clone()], "{limits:?}");
+            // the older copy is still on disk (under these smaller bounds even the reader would
+            // refuse its manifest, so it is not "listed" - Astra R6-11 - but nothing deleted it)
+            assert!(older.join(MANIFEST_NAME).is_file(), "{limits:?}");
         }
         // and the nightly step reports the failure and does not rotate
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         assert!(runtime.block_on(run_local_nightly_step(&cfg)).is_none());
-        assert_eq!(snapshots(&root).unwrap(), vec![older.clone()], "the good snapshot survived rotation");
+        assert!(older.join(MANIFEST_NAME).is_file(), "the good snapshot survived rotation");
         let conn = db::open(&cfg.db_path()).unwrap();
         assert!(db::meta(&conn, "last_error").unwrap().is_some_and(|e| e.contains("local nightly backup failed")));
         drop(conn);
