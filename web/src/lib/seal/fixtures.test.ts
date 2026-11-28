@@ -17,6 +17,7 @@ import { loadCore } from '../core';
 import { b64, unb64, utf8 } from './bytes';
 import { isSealCode, SealError } from './errors';
 import * as seal from './index';
+import { sealOpOpenFinishJson } from './layout';
 import { decodeRecoveryCode, recoveryCode } from './recovery-code';
 import * as raw from './raw';
 import { SwError, swFixtureApi } from './sw';
@@ -176,6 +177,12 @@ const table: Record<string, Entry> = {
     impl: 'wasm',
     run: (f) =>
       seal.sealOpFinish(JSON.parse(String(f.args[0])), JSON.parse(String(f.args[1])) as { path: string; envelope: unknown }[]),
+  },
+  // §8.3's refill half, on its own: a whole op's JSON text and the opened-or-null values, as the
+  // page's opener hands them back. A field of a later version takes exactly null (R7).
+  seal_op_open_finish: {
+    impl: 'wasm',
+    run: (f) => sealOpOpenFinishJson(f.args[0] as string, f.args[1] as string),
   },
   seal_op_check: { impl: 'wasm', run: (f) => seal.sealOpCheck(JSON.parse(String(f.args[0]))) },
   // §8.3's whole-op opener: core's keyless plan and finish, WebCrypto's cipher for each slot

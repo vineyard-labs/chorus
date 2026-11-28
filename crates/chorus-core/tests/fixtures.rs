@@ -163,6 +163,8 @@ fn call(f: &str, a: &[Value]) -> Result<String, String> {
         "seal_op_plan" => api::seal_op_plan(&s(a, 0), &s(a, 1)),
         "seal_op_finish" => api::seal_op_finish(&s(a, 0), &s(a, 1)),
         #[cfg(feature = "seal")]
+        "seal_op_open_finish" => api::seal_op_open_finish(&s(a, 0), &s(a, 1)),
+        #[cfg(feature = "seal")]
         "seal_op_open" => api::seal_op_open(&s(a, 0), &s(a, 1), &s(a, 2)),
         "seal_op_check" => api::seal_op_check(&s(a, 0)),
         "seal_classify" => api::seal_classify(&s(a, 0)),

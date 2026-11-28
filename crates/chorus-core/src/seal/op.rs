@@ -86,15 +86,10 @@ fn over_payload_cap(payload: &Value) -> bool {
 
 const AD_FRAME: &[u8] = b"chorus-seal/1\0";
 
-/// The exact byte length of [`ad::ad`] for these coordinates and bound values, or `None` when it
-/// cannot be represented (the same inputs then fail in `ad::ad`).
-fn ad_len(coordinates: &OwnedCoordinates, bound: &[(String, String)]) -> Option<usize> {
-    ad_len_of(coordinates, &[bound])
-}
-
-/// [`ad_len`] for bound values laid end to end as separate slices — the shared ones and the field's
-/// own — measured by reference rather than joined: a field the budget refuses costs nothing
-/// proportional to the shared list (laneB E1 fix-r3 R4).
+/// The exact byte length of [`ad::ad`] for these coordinates and bound values laid end to end as
+/// separate slices — the shared ones and the field's own — without joining them, or `None` when it
+/// cannot be represented (the same inputs then fail in `ad::ad`). Measuring by reference is what
+/// keeps a refused field from costing anything proportional to the shared list (R4).
 fn ad_len_of(coordinates: &OwnedCoordinates, parts: &[&[(String, String)]]) -> Option<usize> {
     let mut total = AD_FRAME.len();
     for text in [coordinates.scope.as_str(), coordinates.table, coordinates.row.as_str(), coordinates.path.as_str()] {
@@ -479,15 +474,20 @@ pub fn open_finish(kind: &str, payload: &Value, opened: &[(String, Value)]) -> R
     let index = IdIndex::new(payload);
     let want = present(kind, &classified, payload, &index).map_err(|_| format!("{kind}: bad_input"))?;
     // every sealed path present must still be an envelope: an opened value belongs where one was
+    // a later version this build cannot read is not an error, but it is refilled as null only (R7)
+    let mut newer: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for sealed in &want {
         if !envelope::looks_sealed(sealed.value) {
             return Err(format!("{kind}: {}: must_seal", sealed.path));
         }
         let env = match envelope::Envelope::from_value(sealed.value) {
             Ok(env) => env,
-            // §3.1: a later `$s` does not fail the record; the value may be refilled as null beside
-            // the values this build could read (A10)
-            Err(Error::NewerVersion(_)) => continue,
+            // §3.1: a later `$s` does not fail the record; the value is refilled as null beside the
+            // values this build could read (A10), and nothing else may stand in for it (R7)
+            Err(Error::NewerVersion(_)) => {
+                newer.insert(sealed.path.as_str());
+                continue;
+            }
             Err(e) => return Err(format!("{kind}: {}: {}", sealed.path, e.code())),
         };
         if let Some(code) = envelope_form_problem(sealed.rule, &env) {
@@ -517,6 +517,11 @@ pub fn open_finish(kind: &str, payload: &Value, opened: &[(String, Value)]) -> R
     // index is built over the value that is written (F3)
     let out_index = IdIndex::new(&out);
     for (path, value) in opened {
+        // R7: a field whose envelope is a later version has no content this build can vouch for, so
+        // its refill is exactly null; anything else is the caller's error, not an opened value
+        if !value.is_null() && newer.contains(path.as_str()) {
+            return Err(format!("{kind}: {path}: bad_input (a field of a newer version is refilled as null)"));
+        }
         // §3.6: the refill is a reader boundary too — a caller cannot hand back a file key that
         // decodes to another length, or a card whose avatar key does (Astra A3). A `null` is not
         // judged: it is the refill of a locked or newer field (§8.3, §3.1), the only legitimate
@@ -1892,6 +1897,30 @@ mod open_tests {
 
     fn sealed_message() -> Value {
         message(envelope(KID, [1; 12], 32), envelope(KID, [2; 12], 32))
+    }
+
+    #[test]
+    fn a_newer_field_is_refilled_as_null_and_never_with_content() {
+        // R7: a field whose envelope is a later version is "needs a newer Chorus", and the keyless
+        // refill is a public entry point (`seal_op_open_finish`). A caller handing back a cached
+        // plaintext for it would produce an op that looks opened, so the refill must be null.
+        let payload = json!({"display_name": envelope(KID, [1; 12], 32), "name": json!({"$s": 2}),
+            "visibility": {"mode": "friends"}});
+        let nulls = vec![("display_name".to_string(), json!("Kai")), ("name".to_string(), Value::Null)];
+        let finished = open_finish("member.set", &payload, &nulls).unwrap();
+        assert_eq!(finished["name"], Value::Null);
+        assert_eq!(finished["display_name"], json!("Kai"));
+        // the same list with content where the record said newer is the caller's error
+        let filled = vec![("display_name".to_string(), json!("Kai")), ("name".to_string(), json!("cached Kai"))];
+        let err = open_finish("member.set", &payload, &filled).unwrap_err();
+        assert!(err.contains("name") && err.contains("bad_input"), "{err}");
+        // and through the reader that produces the refill: the later field arrives as null
+        let opened = open(parts("member.set", &payload), None, |_: KeyRule, _: Option<&'static str>, _: &[[u8; 16]]| {
+            vec![[0x11; 32]]
+        })
+        .unwrap();
+        assert_eq!(opened.newer, vec!["name".to_string()]);
+        assert_eq!(opened.op["name"], Value::Null);
     }
 
     #[test]
