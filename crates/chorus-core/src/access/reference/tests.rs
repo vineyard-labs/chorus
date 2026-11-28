@@ -798,6 +798,7 @@ fn replay_mode_and_blobs_and_notify_payload() {
             kind: ErasedKind::Message,
             account_id: Some(owner.clone()),
             received_at: Some(5),
+            occurred_at: Some(5),
             channel_id: None,
             visibility: None,
         },
@@ -1333,6 +1334,65 @@ fn g3_judges_live_ancestors_on_a_chain_with_an_erased_hop() {
     let w = b.world();
     assert_eq!(w.clear_cutoff(&owner, &root), Some(7));
     assert!(!can(&w, &subj, Action::Find, &obj, 20).is_allowed(), "the cleared root parent hides the thread below it");
+}
+
+#[test]
+fn find_hides_a_descendant_of_an_erased_parent_cleared_at_or_after_it() {
+    let mut b = WorldBuilder::new();
+    let owner = b.add_account(1, "system", false);
+    let (sp, root, t1, t2) = (id(2, 2), id(3, 11), id(3, 12), id(3, 13));
+    let (m0, m1, leaf) = (id(4, 11), id(4, 12), id(4, 13));
+    let sc = format!("space:{sp}");
+    b.push(3, &owner, &sc, "space.create", Some(&sp), json!({"kind": "shared", "name": "Club"}));
+    b.push(4, &owner, &sc, "space.join", Some(&sp), json!({"account_id": owner}));
+    b.push(5, &owner, &sc, "channel.create", Some(&root), json!({"space_id": sp, "kind": "text", "name": "open"}));
+    b.push(6, &owner, &sc, "message.send", Some(&m0), json!({"channel_id": root, "text": "m0", "entities": []}));
+    b.push(
+        7,
+        &owner,
+        &sc,
+        "channel.create",
+        Some(&t1),
+        json!({"space_id": sp, "kind": "thread", "name": "t1", "parent_message_id": m0}),
+    );
+    b.push(
+        8,
+        &owner,
+        &sc,
+        "message.send",
+        Some(&m1),
+        json!({"purged": true, "channel_id": t1, "visibility": {"mode": "all"}}),
+    );
+    b.push(
+        9,
+        &owner,
+        &sc,
+        "channel.create",
+        Some(&t2),
+        json!({"space_id": sp, "kind": "thread", "name": "t2", "parent_message_id": m1}),
+    );
+    b.push(10, &owner, &sc, "message.send", Some(&leaf), json!({"channel_id": t2, "text": "leaf", "entities": []}));
+    let subj = Subject::owner(&owner, false);
+    let obj = Object::Message(leaf.clone());
+    let world = b.world();
+    let erased_at = world.erased.get(&m1).and_then(|e| e.occurred_at).expect("the tombstone keeps when it was written");
+    assert!(can(&world, &subj, Action::Find, &obj, 20).is_allowed(), "control: found before the clear");
+    // 1a review r4 medium: the cutoff applies to the erased hop itself, as the server's search does
+    let acct = format!("account:{owner}");
+    b.push(
+        11,
+        &owner,
+        &acct,
+        "pref.set",
+        Some(&owner),
+        json!({"device": "", "key": format!("chat_hidden:{t1}"), "value": erased_at}),
+    );
+    let w = b.world();
+    assert_eq!(w.clear_cutoff(&owner, &t1), Some(erased_at));
+    assert!(
+        !can(&w, &subj, Action::Find, &obj, 20).is_allowed(),
+        "a clear at the erased parent's own time hides the thread below it"
+    );
 }
 
 #[test]

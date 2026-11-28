@@ -69,6 +69,9 @@ pub struct PurgeFact {
     pub kind: ErasedKind,
     pub account_id: Option<String>,
     pub received_at: Option<i64>,
+    /// The purged message's occurrence time, for the find cutoff on its hop (review r4 medium).
+    #[serde(default)]
+    pub occurred_at: Option<i64>,
     pub channel_id: Option<String>,
     pub visibility: Option<Value>,
 }
@@ -106,6 +109,10 @@ pub struct ErasedRecord {
     pub kind: ErasedKind,
     pub account_id: Option<String>,
     pub received_at: Option<i64>,
+    /// When it was written (occurred_at) — search's clear-chat cutoff compares against this, the
+    /// same way the server's search_view does for a purged parent (1a review r4 medium).
+    #[serde(default)]
+    pub occurred_at: Option<i64>,
     pub channel_id: Option<String>,
     pub visibility: Option<Value>,
 }
@@ -548,6 +555,7 @@ impl World {
                         kind,
                         account_id: o.account_id.clone(),
                         received_at: Some(op_received_at(o, facts)),
+                        occurred_at: Some(o.occurred_at.unwrap_or_else(|| o.time())),
                         channel_id: o.payload.get("channel_id").and_then(Value::as_str).map(str::to_string),
                         visibility: o.payload.get("visibility").cloned(),
                     });
@@ -578,6 +586,7 @@ impl World {
                 kind: pf.kind,
                 account_id: pf.account_id.clone(),
                 received_at: pf.received_at,
+                occurred_at: pf.occurred_at,
                 channel_id: pf.channel_id.clone(),
                 visibility: pf.visibility.clone(),
             });

@@ -1265,6 +1265,7 @@ impl WorldHarness {
                                     kind: ek,
                                     account_id: orig_acct,
                                     received_at: meta.map(|m| m.received_at),
+                                    occurred_at: op_mut.occurred_at.or(Some(op_mut.time())),
                                     channel_id: ch,
                                     visibility: vis,
                                 });
