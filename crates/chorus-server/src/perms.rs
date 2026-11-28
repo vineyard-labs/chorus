@@ -275,13 +275,14 @@ pub(crate) fn perm_label(o: &Op) -> &'static str {
 /// The refusal text for a write [`crate::visibility::related_write_refusal`] stopped, from the op's
 /// kind and which target failed only (`ACCESS.md` §2.3; review r3 high 1): `read.*` (never
 /// hold-eligible) and a write into a channel whose chain the author may not see take the
-/// permission text a never-seen target gets; a hidden `reply_to`/`forward_of_id` is "no such
-/// message"; anything else the author may not see stays "that item is private".
+/// permission text a never-seen target gets, and so does a hidden `reply_to`/`forward_of_id` of the
+/// author's own (§2.3's own-target row); another account's is "no such message"; anything else
+/// the author may not see stays "that item is private".
 pub(crate) fn related_refusal_text(o: &Op, refusal: crate::visibility::RelatedRefusal) -> String {
-    use crate::visibility::RelatedRefusal::{Channel, Item, Reference};
+    use crate::visibility::RelatedRefusal::{Channel, Item, OwnReference, Reference};
     match refusal {
         _ if o.kind.starts_with("read.") => "you don't have the view permission in this channel".into(),
-        Channel => format!("you don't have the {} permission in this channel", perm_label(o)),
+        Channel | OwnReference => format!("you don't have the {} permission in this channel", perm_label(o)),
         Reference => "no such message".into(),
         Item => "that item is private".into(),
     }

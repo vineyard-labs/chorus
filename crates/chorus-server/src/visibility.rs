@@ -467,6 +467,9 @@ pub enum RelatedRefusal {
     Channel,
     /// A message the op refers to (`reply_to`, `forward_of_id`) the author may not see.
     Reference,
+    /// The same, but the message is the author's own: §2.3's own-target row (the permission text
+    /// at once, D-453), which reveals nothing (1a review r3).
+    OwnReference,
     /// The item the op acts on (a message, post or thread parent) the author may not see.
     Item,
 }
@@ -478,7 +481,7 @@ pub fn related_write_refusal(
     o: &Op,
     replay: bool,
 ) -> anyhow::Result<Option<RelatedRefusal>> {
-    use RelatedRefusal::{Channel, Item, Reference};
+    use RelatedRefusal::{Channel, Item, OwnReference, Reference};
     let item = |ok: bool| if ok { None } else { Some(Item) };
     if o.kind == "post.create" {
         for post_id in [
@@ -549,7 +552,10 @@ pub fn related_write_refusal(
             if let Some(mid) = o.payload.get(key).and_then(Value::as_str)
                 && !referenced_message_accessible(conn, author, &o.scope, mid, replay)?
             {
-                return Ok(Some(Reference));
+                let own: bool = conn
+                    .prepare_cached(&format!("SELECT coalesce({} = ?2, 0)", message_account_sql("?1")))?
+                    .query_row(params![mid, author], |r| r.get(0))?;
+                return Ok(Some(if own { OwnReference } else { Reference }));
             }
         }
         return Ok(None);

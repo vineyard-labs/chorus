@@ -1796,6 +1796,48 @@ fn reg_r3f6_damaged_null_author_row_answers_as_unknown_everywhere() {
     }
 }
 
+/// Review r3 high 7 (found by the wider A.3 probes), `ACCESS.md` §2.3's own-target row: a reply or
+/// forward naming the author's own message that it can no longer see (here soft-deleted) is
+/// refused at once with the permission text, as for every other own target; never "no such
+/// message", which is the answer about other accounts' targets.
+#[test]
+fn reg_r3f7_reply_or_forward_to_own_hidden_message_takes_the_permission_text() {
+    let mut w = FixtureWorld::new("r3f7");
+    let a = w.alpha.clone();
+    let sc = w.sc_shared.clone();
+    let ch = w.ch_open.clone();
+    let m_a1 = w.m_a1.clone();
+    let own = w.next_id(840);
+    w.must_op(
+        &a,
+        "message.send",
+        &sc,
+        Some(&own),
+        json!({"channel_id": ch, "authors": [m_a1], "text": "mine", "entities": [], "attachments": []}),
+    );
+    w.must_op(&a, "message.delete", &sc, Some(&own), json!({}));
+    let world = w.world();
+    let now = w.now + 5;
+    for (kind, key) in [("message.send", "reply_to"), ("message.forward", "forward_of_id")] {
+        let (op_id, fresh) = (w.next_id(841), w.next_id(842));
+        let op = make_op(
+            op_id,
+            kind,
+            &sc,
+            Some(&fresh),
+            now,
+            4,
+            1,
+            json!({"channel_id": ch, "authors": [m_a1], "text": "re", "entities": [], "attachments": [], key: own}),
+        );
+        assert_eq!(
+            server_and_reference(&w, &world, &a, &op, now),
+            ("forbidden".to_string(), "you don't have the send permission in this channel".to_string(), false),
+            "{kind} naming the author's own soft-deleted message"
+        );
+    }
+}
+
 #[test]
 fn reg_r3_scope_token_and_subject_invariants() {
     let w = FixtureWorld::new("reg-r3");
