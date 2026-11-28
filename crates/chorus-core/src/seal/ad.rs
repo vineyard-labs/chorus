@@ -199,7 +199,7 @@ mod tests {
             json!(int),
             json!(-int),
             json!(int as u64 + 1),
-            json!(-(int as i64) - 1),
+            json!(-int - 1),
             json!(["a", "b"]),
             json!([]),
             json!(true),
