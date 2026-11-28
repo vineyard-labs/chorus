@@ -4,7 +4,7 @@
 // padded plaintext that `pad` could not have produced, and the byte order of wrap key ids.
 
 import 'fake-indexeddb/auto';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import type { Bytes } from './bytes';
 import { aesSeal } from './crypto';
 import { openKeyring } from './keyring';
@@ -338,6 +338,39 @@ describe('openK opens only under the key the envelope names (B5)', () => {
     // the page's reader agrees
     await expect(openPage({ envelope: relabelled, keys: [b], ad })).rejects.toMatchObject({ code: 'no_key' });
   });
+});
+
+it('counts the worker’s own wrap lookups: one per named wrap (R10)', async () => {
+  // R10: a wrap list of 64 ids against 8 held keys, through the worker's `openW`, counting the map
+  // lookups the read makes. Restoring the per-wrap scan of the held list answers a different number
+  // (none here: the scan uses no map), so this fails where an assertion on the result would not.
+  const keys: SwHeldKey[] = [];
+  for (let i = 0; i < 8; i += 1) keys.push(await workerKey(await importSecret(new Uint8Array(32).fill(0x31 + i))));
+  const kids = new Set(keys.map((key) => key.kid));
+  for (let i = 0; kids.size < 64; i += 1) kids.add(b64url(new Uint8Array(16).fill(0x60 + i)));
+  const named = [...kids].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const envelope = {
+    $s: 1,
+    c: b64url(new Uint8Array(48).fill(0x33)),
+    n: b64url(new Uint8Array(12).fill(0x44)),
+    // every wrap is 60 bytes of filler: a held key is named, so the answer is "it did not open"
+    w: named.map((kid) => [kid, b64url(new Uint8Array(60).fill(0x55))]),
+  };
+  const get = vi.spyOn(Map.prototype, 'get');
+  let answer: unknown;
+  let lookups: unknown[][] = [];
+  try {
+    answer = await openW(envelope, keys, new Uint8Array(0)).catch((e: unknown) => e);
+    // read the calls before `mockRestore`, which resets them
+    lookups = get.mock.calls.filter(([key]) => typeof key === 'string' && kids.has(key));
+  } finally {
+    get.mockRestore();
+  }
+  expect((answer as SwError).code).toBe('open_failed');
+  // one lookup per named wrap, plus at most one more per held key further in; a per-wrap scan of the
+  // held list is named × held (512 here)
+  expect(lookups.length).toBeGreaterThanOrEqual(named.length);
+  expect(lookups.length).toBeLessThanOrEqual(named.length + keys.length);
 });
 
 it('opens multiple audiences using the original key list and AD (F2 sweep)', async () => {

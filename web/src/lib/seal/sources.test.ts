@@ -449,8 +449,7 @@ describe('one answer to "is this a real CryptoKey" (laneB F7, Opus nit 2)', () =
 const CRYPTO_KEY_SLOTS =
   /\bCryptoKey\.prototype\b|(?:\.|\?\.)(?:extractable|usages|algorithm)\b|\.type\s*[!=]==?\s*['"`](?:private|public|secret)['"`]|['"`](?:private|public|secret)['"`]\s*[!=]==?\s*[a-zA-Z0-9_$.?]+\.type\b|\b[a-zA-Z0-9_$]*[Kk]ey\??\.type\b/;
 
-describe("one answer to \"is this a real CryptoKey's shape\" (D-443)", () => {
-  it('catches direct CryptoKey slot reads and ignores unrelated .type reads', () => {
+describe("one answer to \"is this a real CryptoKey's shape\" (D-443)", () => {  it('catches direct CryptoKey slot reads and ignores unrelated .type reads', () => {
     for (const source of [
       'if (key.extractable) throw err;',
       'if (value?.usages.includes("sign")) {}',
@@ -480,5 +479,58 @@ describe("one answer to \"is this a real CryptoKey's shape\" (D-443)", () => {
       .filter((f) => !allowed.has(resolve(f.path)) && CRYPTO_KEY_SLOTS.test(stripCodeComments(f.source)))
       .map((f) => f.path);
     expect(offenders).toEqual([]);
+  });
+});
+
+/**
+ * A second copy of §3.6's sealed file-key rule: page code that names one of the sealed file-key
+ * paths (`file_key`, `avatar_key`, `banner_key`) in order to judge the value at it. Core answers
+ * "may this value stand at this path" (`api::seal_op_value_problem`, reached through
+ * `layout.sealOpValueProblemJson`), so the page never needs those names — and naming one is how an
+ * equivalent rule gets written again (laneB E1 fix-r2 F6, fix-r3 R10, D-443).
+ */
+const FILE_KEY_PATH = /['"`](?:file_key|avatar_key|banner_key)['"`]/g;
+
+/** The quoted sealed file-key paths a source names in its code (comments are not code). */
+function fileKeyRuleCopies(source: string): string[] {
+  return [...stripCodeComments(source).matchAll(FILE_KEY_PATH)].map((match) => match[0]);
+}
+
+describe('one answer to "may this value stand at this sealed path" (D-443, R10)', () => {
+  it('catches a copied file-key rule and leaves path-free code alone', () => {
+    for (const source of [
+      "if (path === 'file_key' && value.length !== 43) throw bad;",
+      'const KEY_PATHS = ["avatar_key", "banner_key"];',
+      'if (node.path === `file_key`) {}',
+      'const wrong = path !== "banner_key" && value.length !== 43;',
+    ]) {
+      expect(fileKeyRuleCopies(source), source).not.toEqual([]);
+    }
+    for (const source of [
+      'interface FileSealInput { file_key: string; }',
+      'const key = unb64(file_key); key32(key);',
+      '// a sealed file_key is b64(F) for 32 bytes, and core judges it',
+      'const problem = await sealOpValueProblemJson(slot.path, value);',
+      'const ok = path === otherPath;',
+    ]) {
+      expect(fileKeyRuleCopies(source), source).toEqual([]);
+    }
+  });
+
+  it('no production file under web/src names a sealed file-key path', () => {
+    const files = productionSources();
+    expect(files.length).toBeGreaterThan(10);
+    const offenders = files
+      .filter((f) => fileKeyRuleCopies(f.source).length > 0)
+      .map((f) => `${f.path}: ${fileKeyRuleCopies(f.source).join(', ')}`);
+    expect(offenders).toEqual([]);
+  });
+
+  it('asks core instead, from the one place that judges a value', () => {
+    const layout = readFileSync(dir + 'layout.ts', 'utf8');
+    expect(layout).toMatch(/export async function sealOpValueProblemJson/);
+    // the page's whole-op opener is the only caller, and it asks core rather than re-deriving
+    const op = readFileSync(dir + 'op.ts', 'utf8');
+    expect(op).toMatch(/sealOpValueProblemJson\(/);
   });
 });

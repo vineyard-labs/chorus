@@ -8,7 +8,7 @@
 
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { Inputs } from './boundary';
-import { unb64 } from './bytes';
+import { b64, unb64 } from './bytes';
 import { open, parseEnvelope, seal, sealMulti } from './envelope';
 import { indexByKid } from './handles';
 import type { HeldParts } from './handles';
@@ -111,6 +111,40 @@ describe('a wrap list is read against a held-key index built once (laneB E1 Astr
     // 64 named wraps, 56 of them misses: no further read of the held list
     for (let i = 0; i < 64; i += 1) expect(index.get(`kid${i % 16}`)).toEqual(i % 16 < 8 ? [held[i % 16]] : undefined);
     expect(reads).toBe(held.length);
+  });
+
+  it('counts the lookups the page’s own opener makes: one per wrap, whatever it holds (R10)', async () => {
+    // R10: the helper test above stays green if `openWrapped` stops using the index. This drives
+    // `open` itself, with a wrap list of 64 ids and 8 held keys, and counts the map lookups the
+    // read makes: one per wrap. The old nested scan answers a different number (none).
+    const held = await Promise.all(
+      Array.from({ length: 8 }, (_, i) => importSecret(new Uint8Array(32).fill(0x11 + i))),
+    );
+    const kids = new Set(held.map((key) => key.kid));
+    for (let i = 0; kids.size < 64; i += 1) kids.add(b64(new Uint8Array(16).fill(0x60 + i)));
+    const named = [...kids].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const envelope = {
+      $s: 1,
+      c: b64(new Uint8Array(48).fill(0x33)),
+      n: b64(new Uint8Array(12).fill(0x44)),
+      // every wrap is 60 bytes of filler: a held key is named, so the answer is "it did not open"
+      w: named.map((kid) => [kid, b64(new Uint8Array(60).fill(0x55))]),
+    };
+    const get = vi.spyOn(Map.prototype, 'get');
+    let answer: unknown;
+    let lookups: unknown[][] = [];
+    try {
+      answer = await open({ envelope, keys: held, ad: new Uint8Array(0) }).catch((e: unknown) => e);
+      // read the calls before `mockRestore`, which resets them
+      lookups = get.mock.calls.filter(([key]) => typeof key === 'string' && kids.has(key));
+    } finally {
+      get.mockRestore();
+    }
+    expect(codeOf(answer)).toBe('open_failed');
+    // one lookup per named wrap, plus at most one more per held key further in; a per-wrap scan of
+    // the held list is named × held (512 here), and a reverted caller makes none of these at all
+    expect(lookups.length).toBeGreaterThanOrEqual(named.length);
+    expect(lookups.length).toBeLessThanOrEqual(named.length + held.length);
   });
 });
 
@@ -455,3 +489,4 @@ describe('a lone surrogate anywhere in an envelope is bad_input, as core refuses
     expect(performance.now() - started).toBeLessThan(100);
   });
 });
+

@@ -877,6 +877,27 @@ mod tests {
                "quote":{"message_id":"q0","items":items}})
     }
 
+    /// A well-formed `k` envelope, as a sender's record carries one at a sealed path: only the
+    /// reader's per-field work matters here, not what it opens.
+    fn any_envelope() -> Value {
+        json!({"$s":1,"c":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+               "k":super::super::enc::b64(&[0x33;16]),"n":"AAAAAAAAAAAAAAAA"})
+    }
+
+    /// `payload` with a well-formed envelope at every sealed path of a message: the shape a reader
+    /// meets once the sender has sealed the op, so `open_plan` resolves each field's coordinates and
+    /// bound values instead of stopping at `must_seal` (R10).
+    fn sealed_everywhere(payload: &Value) -> Value {
+        let classified = classes::classify("message.send", payload).expect("a known kind");
+        let mut sealed = payload.clone();
+        for (path, _) in &classified.sealed {
+            let segments = classified.segments(path).expect("a classified path");
+            let index = IdIndex::new(&sealed);
+            assert!(set(&mut sealed, segments, any_envelope(), &index));
+        }
+        sealed
+    }
+
     #[test]
     fn opening_classifies_the_payload_once_however_many_fields_it_has() {
         // A1: opening used to reclassify the whole payload for every sealed field, so N quote items
@@ -890,6 +911,18 @@ mod tests {
             counts.push(classes::tests_counter::get());
         }
         assert_eq!(counts, vec![1, 1, 1], "one classification per op, not one per field");
+        // R10: with valid envelopes at every sealed path the reader resolves each field's
+        // coordinates and bound values, so a reader that classified the payload per field instead of
+        // once is a count this fails; the plaintext case above never reaches those calls.
+        let mut sealed_counts = Vec::new();
+        for n in [2usize, 4, 8] {
+            let sealed = sealed_everywhere(&quote_message(n, Vec::new()));
+            classes::tests_counter::reset();
+            let planned = open_plan(parts("message.send", "space:s1", Some("m1"), &sealed), None);
+            assert_eq!(planned.slots.len(), 2 * n + 2, "{:?}", planned.failures);
+            sealed_counts.push(classes::tests_counter::get());
+        }
+        assert_eq!(sealed_counts, vec![1, 1, 1], "one classification through the read path too");
         // planning one record classifies it once too
         let payload = quote_message(8, Vec::new());
         classes::tests_counter::reset();
@@ -977,15 +1010,7 @@ mod tests {
             "attachments":long,"quote":{"message_id":"q0","items":items}});
         // a sealed record: every sealed path holds a well-formed envelope, so the reader reaches the
         // bound values of each field instead of stopping at `must_seal`
-        let classified = classes::classify("message.send", &payload).unwrap();
-        let envelope = json!({"$s":1,"c":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-                              "k":super::super::enc::b64(&[0x33;16]),"n":"AAAAAAAAAAAAAAAA"});
-        let mut sealed = payload.clone();
-        for (path, _) in &classified.sealed {
-            let segments = classified.segments(path).unwrap();
-            let index = IdIndex::new(&sealed);
-            assert!(set(&mut sealed, segments, envelope.clone(), &index));
-        }
+        let sealed = sealed_everywhere(&payload);
         // one copy of the shared binding, as an accepting field's slot holds it: §3.3's order puts
         // the shared values first, so the leading run that is not a quote value is the whole list
         let accepting = quote_message(20, long.clone());
