@@ -110,6 +110,47 @@ baseline + 5 %** measured the same way, not on the absolute budgets alone.
   fan-out d32 means +9 % on a path stage A only renamed, and a second run swung 0.44 to 0.66 ms/op. Not
   certifiable against +5 % on this machine: **re-measure both in a quiet window before stage D**.
   Report: `F:\DunBuild\revisit-scratch\access-1b-a-report.md`.
+- [~] **Astra's stage-A review (`F:\DunBuild\revisit-scratch\reviews\access-1b-a-astra.md`, 8 findings) —
+  PAUSED again 2026-11-28** (tip after this commit; no gate). Fixed forward on `bb105805`, test first,
+  one commit each:
+  - [x] A-1 `a73b3b16`: the root hook runs in `project::after_insert` for every stored op, so a
+    waited-on parent that arrives as a purged tombstone places its subtree
+    (`late_parent_tombstone_places_waiting_subtree`).
+  - [x] A-3 `2357b82b`: every waiting space is settled (`a_late_parent_places_its_waiter_whatever_space_waits_first`).
+  - [x] A-2 `8ed0dc34`: `chain::structure_of` snapshots a channel's `(space, kind, parent)` / a message's
+    `channel_id` before projection; a stored row whose links moved refills all roots
+    (`a_replayed_structural_replacement_re_places_the_subtree`).
+  - [x] A-7 `ae36fe54`: only a channel op that creates the row places it (moves go through A-2); a late
+    fill cascades breadth first from what was just placed (`waiting_under`: `message(channel_id)` for
+    rows, the new partial index `op_purged_send_channel` in 0040 for purged parents);
+    `settle_roots` and `channel_unplaced` are gone; `chain::placement_probes_on_this_thread` pins it
+    (`only_structural_ops_place_and_a_fill_advances_from_what_it_places`). The paired idle-machine
+    bench with a threaded out-of-order fixture is **not done** (benches wait for stage D).
+  - [x] A-8 `7759fc72`: validation refuses `root_channel_id`/`depth` as fields; a rebuild repairs
+    seeded wrong values (`the_derived_columns_are_no_payload_field_and_a_rebuild_repairs_a_wrong_one`).
+  - [x] A-4 `f4fe075c`: `read::device_message_sql` is the one device read rule; `polls::readable` calls
+    it (`access_callers::a_poll_vote_reads_a_message_exactly_as_rest_does`).
+  - [~] A-6 half, `a8d0e94d` (wip): the definitions scan's search exceptions are one rule per name
+    (`message_sql`, `channel_visible`), with a planted `op_visible_to` inside `search_view.rs` that must
+    be caught. Compiles; **not yet run green** (`cargo test -p chorus-server --test access_choke_point`).
+    Still to do for A-6: `data_locations::named_sources` names files by their path under `src/`
+    (not the bare file name). The map closure there occurs **twice** in `data_locations.rs` (only the
+    one in `named_sources` changes); then update `PARENT_CHANNEL_MODULES` (`access/chain.rs`),
+    `LIVE_MESSAGE_READERS` (`access/notify.rs`, `access/read.rs`, and after redact `access/redact.rs`),
+    the `find(name == "chain.rs")` in the alias test and the planted fixture names `chain.rs` /
+    `identity.rs` → `access/…`; add a test that `named_sources` contains `access/chain.rs` and no bare
+    `chain.rs` (red before the change).
+  - [ ] A-5 (the caller matrix drives production surfaces): not started. Plan: drive `messages::list`
+    and assert the returned ids (no hidden aside in a readable channel's page); typing through
+    `app::typing`'s relay (`receive` at `src/app/typing.rs:82`; test it in the module's own test
+    harness, or expose a `#[doc(hidden)] pub` relay-target function the handler calls); the notifier
+    through `process_due` with a queued notification; sync through the `sync_e2e`/`paged` harness; key
+    coverage to (file, function) call sites of `access::read::*` (parse calls inside each `fn`, grouped
+    `use` imports included), and prove with a test-only mutation that dropping one caller's check fails
+    its row.
+  **Exact next step:** run `access_choke_point` (A-6 half), finish A-6 as above, then A-5, then resume
+  stage B below. Known red at this tip: the lib test `data_locations::tests::the_parent_channel_lookup_is_answered_in_one_place`
+  and `access_choke_point` allow-lists, both from the stage-B redact WIP (`bbd07fb9`), fixed in its step.
 - [~] **Stage B — PAUSED 2026-11-28 by the orchestrator** (tip `bbd07fb9`, no gate run for stage B yet).
   Done, each with its targeted tests green (`access_differential` green, no drift added):
   - `a9e68bf2` **identity**: `identity_load.rs` moved whole to `access/identity.rs`; one entry
