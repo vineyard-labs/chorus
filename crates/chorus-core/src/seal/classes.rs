@@ -883,26 +883,38 @@ impl Classified {
     }
 }
 
-/// A count of `classify` calls, for the regression that pins one classification per planned or
-/// opened op (laneB E1 Astra A1). Test builds only; per thread, as the tests run in parallel.
+/// A count of `classify` calls and of the duplicate-id comparisons an `Id`-named array's
+/// classification makes, for the regressions that pin one classification per planned or opened op
+/// (laneB E1 Astra A1) and a classifier linear in the payload (laneB E1 fix-r3 R5). Test builds
+/// only; per thread, as the tests run in parallel.
 #[cfg(test)]
 pub(crate) mod tests_counter {
     use std::cell::Cell;
 
     thread_local! {
         static CLASSIFY_CALLS: Cell<usize> = const { Cell::new(0) };
+        static ID_COMPARISONS: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(crate) fn note() {
         CLASSIFY_CALLS.with(|c| c.set(c.get() + 1));
     }
 
+    pub(crate) fn note_id_comparison() {
+        ID_COMPARISONS.with(|c| c.set(c.get() + 1));
+    }
+
     pub(crate) fn reset() {
         CLASSIFY_CALLS.with(|c| c.set(0));
+        ID_COMPARISONS.with(|c| c.set(0));
     }
 
     pub(crate) fn get() -> usize {
         CLASSIFY_CALLS.with(Cell::get)
+    }
+
+    pub(crate) fn id_comparisons() -> usize {
+        ID_COMPARISONS.with(Cell::get)
     }
 }
 
@@ -1178,13 +1190,53 @@ fn id_path_segment(id: &str) -> String {
     out
 }
 
+/// Count one id comparison of the duplicate check; nothing in a production build.
+#[inline]
+fn note_id_comparison() {
+    #[cfg(test)]
+    tests_counter::note_id_comparison();
+}
+
+/// An element's id as the duplicate check compares it: a transparent wrapper in a production
+/// build, and in test builds one that counts every comparison the sorted set makes (laneB E1
+/// fix-r3 R5), so the scale regression measures the classifier's own work. Ordering is the text's
+/// ordering, so the set answers exactly as a scan of a list for duplicates does.
+struct ElementId<'a>(&'a str);
+
+impl PartialEq for ElementId<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        note_id_comparison();
+        self.0 == other.0
+    }
+}
+
+impl Eq for ElementId<'_> {}
+
+impl PartialOrd for ElementId<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ElementId<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        note_id_comparison();
+        self.0.cmp(other.0)
+    }
+}
+
 /// Descend into an array. An element of an id-addressed array must carry a distinct, non-empty `id`:
 /// without one the element has no name at all, and with a duplicate two values answer to the same
 /// name (§2.1). An index-addressed array's elements are named by where they sit, and their `id` (if
 /// they have one) is just another field.
+///
+/// The ids are kept in a sorted set, so naming `n` elements costs O(n log n) comparisons rather
+/// than the N(N−1)/2 a scan over every earlier id cost: a poll's options can hold many distinct
+/// short ids in a payload well under the reader's cap, and the classifier pays that cost before any
+/// option text is authenticated (laneB E1 fix-r3 R5).
 fn walk_array(kind: &str, path: &Path, items: &[Value], prefs: PrefClass, out: &mut Classified) -> Result<(), String> {
     let by_id = id_addressed(kind, path.text());
-    let mut ids: Vec<&str> = Vec::with_capacity(items.len());
+    let mut ids: std::collections::BTreeSet<ElementId> = std::collections::BTreeSet::new();
     for (index, child) in items.iter().enumerate() {
         let (key, segment) = if by_id {
             let id = child
@@ -1192,10 +1244,9 @@ fn walk_array(kind: &str, path: &Path, items: &[Value], prefs: PrefClass, out: &
                 .and_then(Value::as_str)
                 .filter(|id| !id.is_empty())
                 .ok_or_else(|| format!("{kind}: the elements of {} need a non-empty id", path.text()))?;
-            if ids.contains(&id) {
+            if !ids.insert(ElementId(id)) {
                 return Err(format!("{kind}: {} has two elements with the id {id:?}", path.text()));
             }
-            ids.push(id);
             (id_path_segment(id), Segment::Id(id.to_string()))
         } else {
             (index.to_string(), Segment::Index(index))

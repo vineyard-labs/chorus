@@ -866,6 +866,24 @@ mod tests {
             assert!(tests_counter::id_visits() <= 4 * n + 10, "{n} options: {} visits", tests_counter::id_visits());
         }
         assert!(visits[2] <= 2 * visits[1] && visits[1] <= 2 * visits[0], "linear, not squared: {visits:?}");
+        // R5: the classifier's duplicate-id check is work on the same path, not only the resolution
+        // after it. Scanning every earlier id is N(N−1)/2 comparisons; the sorted set the classifier
+        // now keeps is about N log N, and the count is every comparison it makes.
+        let mut compares = Vec::new();
+        for n in [8usize, 16, 32, 64] {
+            let payload = poll_message(n);
+            classes::tests_counter::reset();
+            assert!(plan(parts("message.send", "space:s1", Some("m1"), &payload), None).is_ok());
+            let count = classes::tests_counter::id_comparisons();
+            // every element is named at least once, and the set names it in O(log n) comparisons
+            assert!(count + 1 >= n, "{n} options: {count} id comparisons is too few to have named them");
+            assert!(count <= 12 * n, "{n} options: {count} id comparisons");
+            compares.push(count);
+        }
+        // doubling the array at most triples the work; a quadratic scan would quadruple it
+        for pair in compares.windows(2) {
+            assert!(pair[1] <= 3 * pair[0], "not n log n: {compares:?}");
+        }
     }
 
     /// A message with `n` poll options, each with a sealed `text`: `n` sealed paths through one
