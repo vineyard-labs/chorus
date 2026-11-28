@@ -362,8 +362,9 @@ fn channel_accessible(conn: &Connection, author: &str, channel_id: &str) -> rusq
 
 /// A message (row or purged tombstone) and its entire thread ancestry the author may act on; an
 /// unknown id passes. Routes through the visibility SQL choke point so purged asides, legacy bare
-/// tombstones, and pre-join purged messages fail closed identically to live rows.
-fn message_accessible(conn: &Connection, author: &str, id: &str) -> rusqlite::Result<bool> {
+/// tombstones, and pre-join purged messages fail closed identically to live rows. **No root
+/// `view`**: callers that answer for a read target add it ([`crate::perms::read_target_reachable`]).
+pub(crate) fn message_accessible(conn: &Connection, author: &str, id: &str) -> rusqlite::Result<bool> {
     let sql = format!(
         "SELECT {}, {}, {}, {}",
         message_known_sql("?1"),

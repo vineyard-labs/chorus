@@ -2110,3 +2110,56 @@ fn access_damaged_no_stale_known_drift() {
         panic!("{msg}");
     }
 }
+
+/// Review r4 (Astra) high 1, `ACCESS.md` 2.3/2.6: a `read.mark`/`read.set` naming a public message
+/// in another space the reader cannot enter answers exactly as an id the server never saw. The
+/// reader's own writable channel and the op's scope stay fixed, so only the target differs: "that
+/// message is in another space" would tell it the message exists there.
+#[test]
+fn reg_r4f1_read_mark_on_a_foreign_spaces_public_message_answers_as_unknown() {
+    let mut w = FixtureWorld::new("r4f1");
+    let b = w.bravo.clone();
+    let d = w.delta.clone();
+    let sc = w.sc_shared.clone();
+    let ch = w.ch_open.clone();
+    // a second shared space, owned by Delta, that Bravo never joins
+    let sp2 = w.next_id(820);
+    let sc2 = format!("space:{sp2}");
+    db_op(&w.env, |conn| ingest::grant(conn, &d, &sc2).unwrap());
+    w.must_op(&d, "space.create", &sc2, Some(&sp2), json!({"kind": "shared", "name": "Elsewhere"}));
+    w.must_op(&d, "space.join", &sc2, Some(&sp2), json!({"account_id": d}));
+    let ch2 = w.next_id(821);
+    w.must_op(&d, "channel.create", &sc2, Some(&ch2), json!({"space_id": sp2, "kind": "text", "name": "open"}));
+    let m_elsewhere = w.next_id(822);
+    let m_d = w.m_d.clone();
+    w.must_op(
+        &d,
+        "message.send",
+        &sc2,
+        Some(&m_elsewhere),
+        json!({"channel_id": ch2, "authors": [m_d], "text": "elsewhere", "entities": [], "attachments": []}),
+    );
+    let unknown = w.next_id(823);
+    let world = w.world();
+    let now = w.now + 5;
+    let view_text = ("forbidden".to_string(), "you don't have the view permission in this channel".to_string(), false);
+    for kind in ["read.mark", "read.set"] {
+        let mut answer = |mid: &str| {
+            let op = make_op(
+                w.next_id(824),
+                kind,
+                &sc,
+                Some(mid),
+                now,
+                4,
+                1,
+                json!({"channel_id": ch, "message_id": mid, "reader_member_id": ""}),
+            );
+            server_and_reference(&w, &world, &b, &op, now)
+        };
+        let foreign = answer(&m_elsewhere);
+        let never_seen = answer(&unknown);
+        assert_eq!(foreign, never_seen, "{kind}: a public message in a space it cannot enter must answer as an unknown id");
+        assert_eq!(never_seen, view_text, "{kind}: the never-seen answer is the view-first text");
+    }
+}

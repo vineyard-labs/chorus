@@ -356,6 +356,22 @@ fn channel_lacks_view(conn: &Connection, author: &str, space: &str, channel: &st
     if has_root { Ok(!can(conn, author, channel, "view")?) } else { Ok(!is_member(conn, author, space)?) }
 }
 
+/// Reach for a `read.*` target (`ACCESS.md` 2.6, 2.7): the message's own audience, join history
+/// and ancestry (`visibility::message_accessible`) **and** root `view` on its stored channel. The
+/// item check alone omits root `view`, so a public message in a space the author never joined
+/// passed it; `read.*` is not hold-eligible, so its hidden-or-unknown answer must be one text
+/// (`ACCESS.md` 2.3, review r4 high 1: one read-side rule for both).
+fn read_target_reachable(conn: &Connection, author: &str, id: &str) -> anyhow::Result<bool> {
+    if !crate::visibility::message_accessible(conn, author, id)? {
+        return Ok(false);
+    }
+    let Some(channel) = message_channel(conn, id)?.map(|(c, _)| c).filter(|c| !c.is_empty()) else {
+        return Ok(false);
+    };
+    let home = crate::ancestry::channel_space(conn, &channel)?.unwrap_or_default();
+    Ok(!channel_lacks_view(conn, author, &home, &channel)?)
+}
+
 fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
@@ -424,7 +440,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     // Whatever the op points at (a channel, a message, a thread's parent) must be in the op's own
     // space, whoever the author is: otherwise an op in one space could put a message, reaction,
     // pin or thread into another space's channel.
-    if let Some(elsewhere) = foreign_space(conn, o, space)? {
+    if let Some(elsewhere) = foreign_space(conn, author, o, space)? {
         return Ok(Some(WriteDenial::forbidden(format!("that {elsewhere} is in another space"))));
     }
     // D3 r7 Group E / D3 r8 Opus 5: check channel `view` BEFORE erasure, edit-author, repeat-send /
@@ -1211,9 +1227,10 @@ fn refusal(dm: bool) -> String {
     }
 }
 
-/// What `o` refers to in a space other than `space` ("channel" or "message"), if anything.
+/// What `o` refers to in a space other than `space` ("channel" or "message"), if anything, that
+/// `author` may reach: a `read.*` target it may not see is not named, so it answers as unknown.
 /// Things not projected yet are left alone (their op waits in the log like any early op).
-fn foreign_space(conn: &Connection, o: &Op, space: &str) -> anyhow::Result<Option<&'static str>> {
+fn foreign_space(conn: &Connection, author: &str, o: &Op, space: &str) -> anyhow::Result<Option<&'static str>> {
     let p = &o.payload;
     let k = o.kind.as_str();
     let channel_space = |id: &str| -> rusqlite::Result<Option<String>> { crate::ancestry::channel_space(conn, id) };
@@ -1257,12 +1274,26 @@ fn foreign_space(conn: &Connection, o: &Op, space: &str) -> anyhow::Result<Optio
     } else if k.starts_with("channel.") {
         ("channel", o.entity().map(channel_space).transpose()?.flatten())
     } else if k.starts_with("read.") {
+        // Reach before the space mismatch (review r4 high 1): a `read.*` target in another space
+        // the author may not see answers exactly as an id the log never saw (`ACCESS.md` 2.3's
+        // view-first text through the read-side rule). Only a target it can see is named as
+        // being elsewhere; otherwise "in another space" tells it that message or channel exists.
         if let Some(cid) = str_of(p, "channel_id")
-            && channel_space(cid)?.is_some_and(|h| h != space)
+            && let Some(home) = channel_space(cid)?
+            && home != space
         {
-            return Ok(Some("channel"));
+            return Ok(if channel_lacks_view(conn, author, &home, cid)? { None } else { Some("channel") });
         }
-        ("channel", message_target(o).map(message_space).transpose()?.flatten())
+        match message_target(o).map(message_space).transpose()?.flatten() {
+            Some(home) if home != space => {
+                return Ok(if read_target_reachable(conn, author, message_target(o).unwrap_or_default())? {
+                    Some("channel")
+                } else {
+                    None
+                });
+            }
+            _ => return Ok(None),
+        }
     } else if matches!(k, "message.send" | "message.forward") {
         ("channel", str_of(p, "channel_id").map(channel_space).transpose()?.flatten())
     } else if k.starts_with("message.")
