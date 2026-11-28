@@ -686,6 +686,8 @@ pub(crate) mod tests_counter {
         ID_VISITS.with(|c| c.set(c.get() + 1));
     }
 
+    // the readers are only read by the seal-gated tests: without the ciphers they would be dead code
+    #[cfg(feature = "seal")]
     pub(crate) fn id_visits() -> usize {
         ID_VISITS.with(Cell::get)
     }
@@ -696,6 +698,7 @@ pub(crate) mod tests_counter {
         PATH_COMPARES.with(|c| c.set(c.get() + 1));
     }
 
+    #[cfg(feature = "seal")]
     pub(crate) fn path_compares() -> usize {
         PATH_COMPARES.with(Cell::get)
     }
@@ -706,10 +709,12 @@ pub(crate) mod tests_counter {
         COPIED_BYTES.with(|c| c.set(c.get() + bytes));
     }
 
+    #[cfg(feature = "seal")]
     pub(crate) fn copied_bytes() -> usize {
         COPIED_BYTES.with(Cell::get)
     }
 
+    #[cfg(feature = "seal")]
     pub(crate) fn reset() {
         ID_VISITS.with(|c| c.set(0));
         COPIED_BYTES.with(|c| c.set(0));

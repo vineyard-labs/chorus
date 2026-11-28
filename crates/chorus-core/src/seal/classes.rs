@@ -904,15 +904,18 @@ pub(crate) mod tests_counter {
         ID_COMPARISONS.with(|c| c.set(c.get() + 1));
     }
 
+    #[cfg(feature = "seal")]
     pub(crate) fn reset() {
         CLASSIFY_CALLS.with(|c| c.set(0));
         ID_COMPARISONS.with(|c| c.set(0));
     }
 
+    #[cfg(feature = "seal")]
     pub(crate) fn get() -> usize {
         CLASSIFY_CALLS.with(Cell::get)
     }
 
+    #[cfg(feature = "seal")]
     pub(crate) fn id_comparisons() -> usize {
         ID_COMPARISONS.with(Cell::get)
     }
