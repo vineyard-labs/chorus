@@ -14,8 +14,8 @@ use access_common::{
     http_blob_head, make_op, make_session, seed_account, with_savepoint,
 };
 use chorus_core::access::reference::{
-    AccountRecord, Action, Answer, BlobFact, Decision, ErasedKind, Mode, Object, Principal, PurgeFact, Subject, World,
-    can, can_read_blob, export_set, judge_write, notify_payload, receives, subject_id,
+    AccountRecord, Action, Answer, BlobFact, Decision, ErasedKind, Gate, Mode, NotifyPayload, Object, Principal,
+    PurgeFact, Subject, World, can, can_read_blob, export_set, judge_write, notify_payload, receives, subject_id,
 };
 use chorus_core::op::Op;
 use chorus_core::sync::AckResult;
@@ -116,6 +116,13 @@ enum Plant {
     SyncErasedToAll,
     /// §2.3's `unknown_parent` hold comes back after 1 s instead of 30 s (review r3 medium 3).
     ShortHold,
+    /// Negative control (review r3 high 4): REST shows another account's private aside from
+    /// before the reader joined. The history floor hides it too, but its audience alone does, so
+    /// D-454 must not explain it.
+    PreJoinAsideShown,
+    /// Negative control (review r3 high 4): search finds a public message from before the
+    /// reader's clear-chat cutoff. No current-front difference may explain it.
+    ClearedSearchShown,
 }
 
 std::thread_local! {
@@ -482,6 +489,11 @@ struct WorldHarness {
     seed: u64,
     last_op_id: Option<String>,
     checked_notifs: BTreeSet<String>,
+    /// Root channels every account rings for (`notify_channel:<id>` = `all`, as in
+    /// `fanout_agreement`), so the queue shows the whole fan-out (ACCESS.md §6.1 A.5 ii).
+    rung: BTreeSet<String>,
+    /// Accounts whose wants a step changed (`notify_member:`): left out of the equality checks.
+    wants_touched: BTreeSet<String>,
 }
 
 type BuiltOp = (usize, usize, Op, bool, Option<MsgMeta>, Option<(String, String)>);
@@ -509,11 +521,12 @@ impl WorldHarness {
         let blob_c_unheld = env.write_blob_bytes(&devs_c[0].1, blob_c_bytes, None);
 
         let mut reflog = RefLog::default();
-        for (id, kind, is_admin) in [
-            (&a_id, "system", true),
-            (&b_id, "person", false),
-            (&c_id, "system", false),
-            (&d_id, "person", init.d_is_admin),
+        // the handles `seed_account` stored: notification titles name accounts by them (A.5 ii)
+        for (id, kind, is_admin, handle) in [
+            (&a_id, "system", true, "alpha"),
+            (&b_id, "person", false, "bravo"),
+            (&c_id, "system", false, "charlie"),
+            (&d_id, "person", init.d_is_admin, "delta"),
         ] {
             reflog.accounts.insert(
                 id.clone(),
@@ -526,7 +539,7 @@ impl WorldHarness {
                     needs_ident_level: 0,
                     avatar_blob: None,
                     display_name: None,
-                    handle: None,
+                    handle: Some(handle.into()),
                 },
             );
         }
@@ -603,6 +616,8 @@ impl WorldHarness {
             seed: init.seed,
             last_op_id: None,
             checked_notifs: BTreeSet::new(),
+            rung: BTreeSet::new(),
+            wants_touched: BTreeSet::new(),
         };
         w.bootstrap(init);
         w
@@ -915,6 +930,23 @@ impl WorldHarness {
             json!({"device": "", "key": "share_typing", "value": true}),
         );
 
+        // A.5 (ii): every account's wants are forced to ring for every root channel there is now
+        let roots: Vec<String> = self.channels.iter().map(|(c, _)| c.clone()).collect();
+        for idx in 0..self.accounts.len() {
+            let id = self.accounts[idx].id.clone();
+            let scope = format!("account:{id}");
+            for ch in &roots {
+                self.apply_seed_op(
+                    idx,
+                    "pref.set",
+                    &scope,
+                    Some(&id),
+                    json!({"device": "", "key": format!("notify_channel:{ch}"), "value": "all"}),
+                );
+            }
+        }
+        self.rung = roots.into_iter().collect();
+
         if init.open_restore_early {
             db_op(&self.env, |c| reconcile::start(c, self.now).unwrap());
             self.restore_opened_at = Some(self.now);
@@ -967,6 +999,19 @@ impl WorldHarness {
                 if *deliver {
                     let now = self.now;
                     let w = self.world_snapshot();
+                    let due_before: Vec<(String, String, String)> = db_op(&self.env, |conn| {
+                        let mut st = conn
+                            .prepare(
+                                "SELECT id, recipient_account_id, source_op_id FROM notification
+                                 WHERE cancelled_at IS NULL AND delivered_at IS NULL AND due_at <= ?1
+                                   AND source_op_id IS NOT NULL",
+                            )
+                            .unwrap();
+                        st.query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                            .unwrap()
+                            .collect::<Result<Vec<_>, _>>()
+                            .unwrap()
+                    });
                     let delivered_rows = db_op(&self.env, |conn| {
                         chorus_server::activity::process_due(conn, now).unwrap();
                         let mut st = conn
@@ -1019,23 +1064,53 @@ impl WorldHarness {
                         }
                         if let Some(expected_payload) = notify_payload(&w, &recipient, src_op, now)
                             && let Ok(actual_v) = serde_json::from_str::<Value>(&payload_str)
-                            && let Ok(exp_v) = serde_json::to_value(&expected_payload)
+                            && let Some(why) = payload_differs(&actual_v, &expected_payload)
                         {
-                            // Compare access-bearing payload fields (`text`, kept `reply_as`).
-                            if actual_v.get("text") != exp_v.get("text")
-                                || (actual_v.get("reply_as").is_some()
-                                    && actual_v.get("reply_as") != exp_v.get("reply_as"))
-                            {
-                                handle_drift(
-                                    "notify_payload_mismatch",
-                                    "differential",
-                                    &format!("payload mismatch for {recipient}: server={actual_v} vs ref={exp_v}"),
-                                    Some(src_op),
-                                    None,
-                                    self.seed,
-                                    step_idx,
-                                )?;
-                            }
+                            handle_drift(
+                                "notify_payload_mismatch",
+                                "differential",
+                                &format!(
+                                    "delivered payload for {recipient}: {why}: server={actual_v} ref={expected_payload:?}"
+                                ),
+                                Some(src_op),
+                                None,
+                                self.seed,
+                                step_idx,
+                            )?;
+                        }
+                    }
+                    // A.5 (ii) at this `Deliver`'s own clock: every due row of a forced recipient is
+                    // delivered exactly when the reference would notify it now, else cancelled or
+                    // kept back; never the other way round.
+                    let after: BTreeMap<String, (Option<i64>, Option<i64>)> = db_op(&self.env, |conn| {
+                        let mut st = conn
+                            .prepare("SELECT id, delivered_at, cancelled_at FROM notification WHERE due_at <= ?1")
+                            .unwrap();
+                        st.query_map([now], |r| Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?))))
+                            .unwrap()
+                            .collect::<Result<_, _>>()
+                            .unwrap()
+                    });
+                    for (nid, recipient, src_id) in due_before {
+                        let Some(src_op) = self.reflog.ops.iter().find(|o| o.id == src_id) else { continue };
+                        if !self.forced_for(&recipient, src_op) {
+                            continue;
+                        }
+                        let expected = notify_payload(&w, &recipient, src_op, now).is_some();
+                        let delivered = after.get(&nid).is_some_and(|(d, _)| d.is_some());
+                        if delivered != expected {
+                            handle_drift(
+                                "notify_delivery_set_mismatch",
+                                "differential",
+                                &format!(
+                                    "row {nid} for {recipient} src={src_id} kind={}: delivered={delivered} reference notifies={expected} at {now}",
+                                    src_op.kind
+                                ),
+                                Some(src_op),
+                                None,
+                                self.seed,
+                                step_idx,
+                            )?;
                         }
                     }
                 }
@@ -1257,7 +1332,7 @@ impl WorldHarness {
         self.check_erased_target_receives(step_idx)?;
 
         // Tier A.5 Universal notification sanity on active queued/delivered rows
-        self.check_notifications(step_idx)?;
+        self.check_notifications(step_idx, matches!(step, GenStep::SendMessage { .. }))?;
 
         // Periodically exercise rotating reader families including HTTP blobs, search, spaces, receipts, typing, digest
         self.check_reader_families(step_idx)?;
@@ -1523,6 +1598,9 @@ impl WorldHarness {
                 let acct_scope = format!("account:{acct_id}");
                 let (ch_id, _) = self.channels[(*ch as usize) % self.channels.len()].clone();
                 let mem = self.accounts[a].members[0].clone();
+                if kind % 5 == 2 {
+                    self.wants_touched.insert(acct_id.clone());
+                }
                 let (key, val) = match kind % 5 {
                     0 => (
                         format!("chat_exclude:{ch_id}"),
@@ -1919,10 +1997,12 @@ ref={ref_ans:#?}",
                     let ref_find = can(&w, &owner_subj, Action::Find, &obj, self.now);
                     let ref_tok_fetch = can(&w, &tok_subj, Action::Fetch, &obj, self.now);
 
-                    let srv_one = messages::one(conn, &owner_p, mid).unwrap().is_some();
+                    let srv_one = messages::one(conn, &owner_p, mid).unwrap().is_some()
+                        || (plant() == Plant::PreJoinAsideShown && planted_pre_join_aside(&w, acct, mid));
                     let srv_tok_one = messages::one(conn, &tok_p, mid).unwrap().is_some();
                     let mut cv = CurrentView::new(conn, &owner_p).unwrap();
-                    let srv_cv = cv.message(mid).unwrap();
+                    let srv_cv = cv.message(mid).unwrap()
+                        || (plant() == Plant::ClearedSearchShown && planted_cleared(&w, acct, mid));
 
                     if srv_one != ref_fetch.is_allowed() {
                         handle_drift(
@@ -1988,25 +2068,59 @@ ref={ref_ans:#?}",
         let now = self.now;
         let mut counter = 0u64;
 
-        for a_idx in [1usize, 2, 3] {
+        // every standing, the space's owner included (1a review r3 high 7)
+        for a_idx in 0..self.accounts.len() {
             let subj = self.device_subject(a_idx, 0);
             let acct = self.accounts[a_idx].id.clone();
             let dev = self.accounts[a_idx].devices[0].0.clone();
 
             for mid in &probe_msgs {
                 let Some(meta) = self.messages.iter().find(|m| &m.id == mid) else { continue };
-                for kind in ["message.edit", "message.delete", "reaction.add"] {
+                // every write naming a message (1a review r3 high 7): its own actions, a read mark,
+                // and a reply, a forward and a thread referring to it
+                for kind in [
+                    "message.edit",
+                    "message.delete",
+                    "message.restore",
+                    "message.pin",
+                    "reaction.add",
+                    "read.mark",
+                    "reply",
+                    "forward",
+                    "thread",
+                ] {
                     counter += 1;
                     let op_id = det_id(120, (step_idx as u64) * 10_000 + counter);
-                    let payload = match kind {
-                        "message.edit" => json!({"text": "probe", "entities": []}),
-                        "message.delete" => json!({}),
-                        _ => {
-                            json!({"target_type": "message", "target_id": mid, "emoji": "👍", "member_id": self.accounts[a_idx].members[0]})
-                        }
+                    let fresh = det_id(123, (step_idx as u64) * 10_000 + counter);
+                    let member = self.accounts[a_idx].members[0].clone();
+                    let sends = |key: &str| {
+                        let mut p = json!({"channel_id": meta.channel_id, "authors": [member], "text": "probe", "entities": [], "attachments": []});
+                        p[key] = json!(mid);
+                        p
                     };
-                    let entity = if kind == "reaction.add" { None } else { Some(mid.as_str()) };
-                    let probe = make_op(op_id, kind, &meta.scope, entity, now, (counter % 60_000) as u16, 77, payload);
+                    let (op_kind, entity, payload) = match kind {
+                        "message.edit" => (kind, Some(mid.as_str()), json!({"text": "probe", "entities": []})),
+                        "message.delete" | "message.restore" | "message.pin" => (kind, Some(mid.as_str()), json!({})),
+                        "read.mark" => (
+                            kind,
+                            Some(mid.as_str()),
+                            json!({"channel_id": meta.channel_id, "message_id": mid, "reader_member_id": ""}),
+                        ),
+                        "reply" => ("message.send", Some(fresh.as_str()), sends("reply_to")),
+                        "forward" => ("message.forward", Some(fresh.as_str()), sends("forward_of_id")),
+                        "thread" => (
+                            "channel.create",
+                            Some(fresh.as_str()),
+                            json!({"space_id": meta.scope.strip_prefix("space:").unwrap_or_default(), "kind": "thread", "name": "probe", "parent_message_id": mid}),
+                        ),
+                        _ => (
+                            kind,
+                            None,
+                            json!({"target_type": "message", "target_id": mid, "emoji": "👍", "member_id": member}),
+                        ),
+                    };
+                    let probe =
+                        make_op(op_id, op_kind, &meta.scope, entity, now, (counter % 60_000) as u16, 77, payload);
                     let ref_ans = judge_write(&w, &subj, &probe, Mode::Live, now);
                     let srv_ack = db_op(&self.env, |conn| {
                         with_savepoint(conn, "probe_sp", || {
@@ -2053,7 +2167,7 @@ ref={ref_ans:#?}",
     /// a reply/forward naming an unarrived message (D-446), checked exactly. The three accepted
     /// oracles (create-only collisions, first scope) never arise: every created id here is fresh.
     fn check_hidden_unknown_oracle(&mut self, step_idx: usize) -> Result<(), TestCaseError> {
-        const KINDS: [&str; 15] = [
+        const KINDS: [&str; 17] = [
             "message.edit",
             "message.delete",
             "message.restore",
@@ -2069,6 +2183,8 @@ ref={ref_ans:#?}",
             "forward",
             "poll.vote",
             "poll.nudge",
+            "read.mark",
+            "read.set",
         ];
         let w = self.world_snapshot();
         let now = self.now;
@@ -2136,11 +2252,21 @@ ref={ref_ans:#?}",
                             json!({"space_id": space_of_hm, "kind": "thread", "name": "oracle", "parent_message_id": target}),
                         ),
                         "reply" | "forward" => {
-                            let key = if kind == "reply" { "reply_to" } else { "forward_of_id" };
+                            let (key, op_kind) = if kind == "reply" {
+                                ("reply_to", "message.send")
+                            } else {
+                                ("forward_of_id", "message.forward")
+                            };
                             let mut p = json!({"channel_id": open_ch, "authors": [mem], "text": "oracle", "entities": [], "attachments": []});
                             p[key] = json!(target);
-                            ("message.send", shared_scope.clone(), Some(fresh), p)
+                            (op_kind, shared_scope.clone(), Some(fresh), p)
                         }
+                        "read.mark" | "read.set" => (
+                            kind,
+                            hm.scope.clone(),
+                            Some(target.to_string()),
+                            json!({"channel_id": hm.channel_id, "message_id": target, "reader_member_id": ""}),
+                        ),
                         "poll.vote" => (
                             kind,
                             format!("account:{acct}"),
@@ -2169,59 +2295,29 @@ ref={ref_ans:#?}",
                     });
                     (h, u)
                 });
-                // each of the pair is also an A.3 probe: the server's answer equals the reference's
+                // each of the pair is also an A.3 probe: the server's answer equals the reference's,
+                // or a listed entry's exact condition explains the difference (`compare_answers`)
+                let mut ref_sigs = Vec::with_capacity(2);
                 for (op, ack) in [(&op_h, &ack_h), (&op_u, &ack_u)] {
                     let ref_ans = judge_write(&w, &self.device_subject(actor, 0), op, Mode::Live, now);
                     self.compare_answers(&w, actor, op, ack, &ref_ans, "oracle probe", step_idx)?;
+                    ref_sigs.push(ref_sig(&ref_ans));
                 }
                 let (sig_h, sig_u) = (ack_sig(&ack_h), ack_sig(&ack_u));
                 if sig_h == sig_u {
                     continue;
                 }
-                let in_op_space = w
-                    .spaces
-                    .get(self.sp_shared.as_str())
-                    .is_some_and(|sp| sp.owner == acct || sp.members.get(&acct).is_some_and(|m| m.is_present));
+                // The server split the pair, and each half already equals the reference's answer or
+                // is explained by an entry checked on its exact condition (1a review r3: no
+                // pair-level exception of its own). The split is then those entries' alone, provided
+                // the reference itself answers hidden and unknown alike, as §2.3 says it must.
+                if ref_sigs[0] == ref_sigs[1] {
+                    continue;
+                }
                 let detail = format!(
-                    "hidden != unknown acct={acct} kind={kind} hidden={} ({}): hidden={sig_h:?} unknown={sig_u:?}",
-                    hm.id, hm.scope
+                    "hidden != unknown acct={acct} kind={kind} hidden={} ({}): hidden={sig_h:?} unknown={sig_u:?} reference hidden={:?} unknown={:?}",
+                    hm.id, hm.scope, ref_sigs[0], ref_sigs[1]
                 );
-                // D-446 / §6.3: pre-1b an unarrived reply/forward target passes for an owner or
-                // present member (until `ACCESS-core-deps`), so the unknown op goes on to the later
-                // gates (accepted, or refused by one of them, never held), while a hidden one is
-                // refused with the never-seen text.
-                if matches!(kind, "reply" | "forward")
-                    && in_op_space
-                    && sig_u.0 != "unknown_parent"
-                    && sig_h == no_such_message()
-                    && !w.messages.contains_key(&unknown)
-                    && !w.erased.contains_key(&unknown)
-                {
-                    handle_drift(
-                        "pre1b_reply_or_forward_unknown_parent",
-                        "differential",
-                        &detail,
-                        Some(&op_h),
-                        None,
-                        self.seed,
-                        step_idx,
-                    )?;
-                    continue;
-                }
-                // D-454 (product change, listed until 1c): the server still shows this account a
-                // message from before its let-in or join, so the "hidden" target is not hidden there.
-                if history_floor_hides(&w, &acct, &hm.id) {
-                    handle_drift(
-                        "d454_guest_or_history_drift",
-                        "differential",
-                        &detail,
-                        Some(&op_h),
-                        None,
-                        self.seed,
-                        step_idx,
-                    )?;
-                    continue;
-                }
                 return Err(TestCaseError::fail(format!(
                     "ORACLE LEAK seed={} step={step_idx}: {detail}\nhidden op={op_h:?}",
                     self.seed
@@ -2258,7 +2354,13 @@ ref={ref_ans:#?}",
                         continue;
                     }
                     let is_own = srv_op.account_id.as_deref() == Some(acct);
-                    let drift_id = if srv_vis && is_own { "d453_own_message_visible" } else { "op_visible_to_drift" };
+                    let drift_id = if srv_vis && is_own {
+                        "d453_own_message_visible"
+                    } else if receives(&with_legacy_history_floor(&w, acct), acct, &srv_op, self.now) == srv_vis {
+                        "d454_guest_or_history_drift"
+                    } else {
+                        "op_visible_to_drift"
+                    };
                     handle_drift(
                         drift_id,
                         "differential",
@@ -2277,8 +2379,76 @@ ref={ref_ans:#?}",
         })
     }
 
-    fn check_notifications(&mut self, step_idx: usize) -> Result<(), TestCaseError> {
+    /// Whether `recipient`'s notifications for `src` are compared as a set (A.5 ii): a message in a
+    /// root channel every account rings for, someone else's, and wants no step changed.
+    fn forced_for(&self, recipient: &str, src: &Op) -> bool {
+        matches!(src.kind.as_str(), "message.send" | "message.forward")
+            && src.account_id.as_deref() != Some(recipient)
+            && !self.wants_touched.contains(recipient)
+            && src.payload.get("channel_id").and_then(Value::as_str).is_some_and(|c| self.rung.contains(c))
+    }
+
+    /// A.5 (ii) at enqueue: for a message accepted live at this step, the recipients queued equal,
+    /// in both directions, the forced recipients the reference would notify now, with the
+    /// access-bearing payload fields (title, text, `reply_as`) equal (1a review r3 high 5).
+    fn check_enqueue_sets(&mut self, w: &World, step_idx: usize) -> Result<(), TestCaseError> {
+        let now = self.now;
+        let fresh: Vec<Op> = self
+            .reflog
+            .ops
+            .iter()
+            .filter(|o| matches!(o.kind.as_str(), "message.send" | "message.forward"))
+            .filter(|o| self.reflog.op_meta.get(&o.id).is_some_and(|m| m.received_at == now))
+            .cloned()
+            .collect();
+        for op in fresh {
+            let rows: Vec<(String, String)> = db_op(&self.env, |conn| {
+                let mut st = conn
+                    .prepare(
+                        "SELECT recipient_account_id, payload FROM notification
+                         WHERE source_op_id = ?1 AND cancelled_at IS NULL",
+                    )
+                    .unwrap();
+                st.query_map([&op.id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap()
+            });
+            for a in self.accounts.iter().map(|a| a.id.clone()).collect::<Vec<_>>() {
+                if !self.forced_for(&a, &op) {
+                    continue;
+                }
+                let expected = notify_payload(w, &a, &op, now);
+                let queued: Vec<&String> = rows.iter().filter(|(r, _)| *r == a).map(|(_, p)| p).collect();
+                let why = match (&expected, queued.is_empty()) {
+                    (Some(_), true) => Some("the reference notifies it, nothing was queued".to_string()),
+                    (None, false) => Some("queued where the reference does not notify".to_string()),
+                    (Some(exp), false) => queued
+                        .iter()
+                        .filter_map(|p| serde_json::from_str::<Value>(p).ok())
+                        .find_map(|v| payload_differs(&v, exp).map(|d| format!("{d}: server={v}"))),
+                    (None, true) => None,
+                };
+                if let Some(why) = why {
+                    handle_drift(
+                        "notify_enqueue_set_mismatch",
+                        "differential",
+                        &format!("message {} for {a} at {now}: {why}; ref={expected:?}", op.id),
+                        Some(&op),
+                        None,
+                        self.seed,
+                        step_idx,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_notifications(&mut self, step_idx: usize, live_send: bool) -> Result<(), TestCaseError> {
         let w = self.world_snapshot();
+        // a restore replay or a hostile op does not ring (and the reference's payload does not
+        // know replays): the set equality judges the live sends of `SendMessage` steps
+        if live_send {
+            self.check_enqueue_sets(&w, step_idx)?;
+        }
         let rows = db_op(&self.env, |conn| {
             let mut st = conn
                 .prepare(
@@ -2304,7 +2474,9 @@ ref={ref_ans:#?}",
             }
             let Some(oid) = src else { continue };
             let Some(op) = self.reflog.ops.iter().find(|o| o.id == oid) else { continue };
-            let eval_at = due_at.max(self.now);
+            // §6.1 A.5: the queue is judged at enqueue time, this step's clock, not at its due time
+            let _ = due_at;
+            let eval_at = self.now;
             let is_admin = w.accounts.get(&recipient).is_some_and(|a| a.is_admin);
             let notify_denied = op.entity_id.as_deref().is_some_and(|mid| {
                 matches!(op.kind.as_str(), "message.send" | "message.forward")
@@ -2467,7 +2639,8 @@ ref={ref_ans:#?}",
             4 => {
                 // visibility::op_visible_to + scope_access vs reference receives() for sample ops
                 db_op(&self.env, |c| -> Result<(), TestCaseError> {
-                    for op in self.reflog.ops.iter().rev().take(6) {
+                    // every op in the log, not a sample (1a review r3 high 7)
+                    for op in self.reflog.ops.iter() {
                         let Ok(Some(srv_op)) = oplog::by_id(c, &op.id) else { continue };
                         let ref_vis = receives(&w, acct, &srv_op, self.now);
                         let srv_vis = server_receives(c, &w, acct, &srv_op);
@@ -2481,6 +2654,10 @@ ref={ref_ans:#?}",
                                 // Pre-1c D-453 (`visibility.rs:339`): sender retains own ops even after
                                 // losing `view` or when an ancestor in the chain was erased.
                                 "d453_own_message_visible"
+                            } else if receives(&with_legacy_history_floor(&w, acct), acct, &srv_op, self.now) == srv_vis
+                            {
+                                // D-454: the same op judged with today's history floor (exact)
+                                "d454_guest_or_history_drift"
                             } else {
                                 "op_visible_to_drift"
                             };
@@ -2594,7 +2771,20 @@ ref={ref_ans:#?}",
             Ok(())
         })?;
 
-        // 2. Snapshot all reader families -> project::rebuild -> assert exact equality
+        // 2. The full read and write matrices, and every reader family for every account, each
+        //    compared with the reference (1a review r3 high 7: a consistently wrong reader
+        //    survives a before/after rebuild snapshot)
+        self.check_read_matrix(&BTreeSet::new(), &BTreeSet::new(), true, 999_999)?;
+        let all_chs: BTreeSet<String> = self.channels.iter().map(|(c, _)| c.clone()).collect();
+        let all_msgs: BTreeSet<String> = self.messages.iter().map(|m| m.id.clone()).collect();
+        self.check_write_probes(&all_chs, &all_msgs, 999_999)?;
+        // `step_idx % 7` picks the family and `% accounts` the account: 7 x accounts indices
+        // (coprime) visit every pair once
+        for idx in 0..7 * self.accounts.len() {
+            self.check_reader_families(999_999 - 999_999 % (7 * self.accounts.len()) + idx)?;
+        }
+
+        // 3. Snapshot all reader families -> project::rebuild -> assert exact equality
         let before = self.snapshot_all_readers();
         {
             let mut conn = self.env.state.db.write(chorus_server::metrics::Class::Other);
@@ -2639,52 +2829,153 @@ ref={ref_ans:#?}",
     }
 }
 
+/// The access-bearing fields of a notification payload that differ from the reference's: its
+/// title (which names the chat and the members), its text, and `reply_as`, present or absent alike
+/// (1a review r3 high 5: an absent expected `reply_as` must be absent).
+fn payload_differs(actual: &Value, expected: &NotifyPayload) -> Option<String> {
+    if actual.get("title").and_then(Value::as_str) != Some(expected.title.as_str()) {
+        return Some("title".into());
+    }
+    if actual.get("text").and_then(Value::as_str) != Some(expected.text.as_str()) {
+        return Some("text".into());
+    }
+    if actual.get("reply_as").and_then(Value::as_str) != expected.reply_as.as_deref() {
+        return Some("reply_as".into());
+    }
+    None
+}
+
 /// The registered, decision-backed differences between the server's answer and `judge_write`'s
-/// (`ACCESS.md` §6.3), each matched on its exact condition: the op's kind, both full answers and the
-/// world facts the entry is about. Anything else is unlisted and fails, so no entry can swallow a
-/// leak (review r2 finding 2).
+/// (`ACCESS.md` §6.3). Each entry is matched by re-judging the op with **only** the legacy rule its
+/// decision describes put back (the history floor today's server applies, an unarrived or hidden
+/// reference passing or refused as today, the gate order of today's ingest) and requiring the
+/// server's whole answer (code, text, retry, duration) to equal that: every other gate stays in
+/// force, so a second, independent reason to refuse is never swallowed (1a review r3; review r2
+/// finding 2).
 fn classify_answer_drift(w: &World, s: &Subject, op: &Op, srv: &Sig, rf: &Sig, now: i64) -> Option<&'static str> {
+    let judge = |w: &World, op: &Op| judge_write(w, s, op, Mode::Live, now);
     let known = |id: &str| w.messages.contains_key(id) || w.erased.contains_key(id);
     let fetchable = |id: &str| can(w, s, Action::Fetch, &Object::Message(id.into()), now).is_allowed();
     let refs = reference_ids(op);
     let sends = matches!(op.kind.as_str(), "message.send" | "message.forward") && !refs.is_empty();
     let held = |sig: &Sig| is_hold(sig, "that message isn't here yet");
-    // D-454 (Q49/Q54, product change listed until slice 1c, §6.3): pre-1c a channel guest still
-    // sees messages from before it was let in, and a member those before its join, so a write
-    // naming one is judged on the target where the reference gives §2.3's never-seen answer. Only
-    // when the reference's own floor inputs hide every such target from this account.
-    let never_seen = |sig: &Sig| held(sig) || *sig == no_such_message();
-    let mut named: Vec<&str> = refs.clone();
-    named.extend(chorus_core::op::message_subject(op));
-    named.extend(op.payload.get("parent_message_id").and_then(Value::as_str));
-    let floor_hidden: Vec<&str> =
-        named.iter().copied().filter(|t| history_floor_hides(w, &s.account, t) && !fetchable(t)).collect();
-    if (never_seen(rf) || (rf.0 == "unknown_parent" && rf.2)) && !floor_hidden.is_empty() {
+    // D-454 (Q49/Q54, product change until slice 1c): today's server applies the member's join
+    // floor alone and no guest let-in floor. The same op in the same world with that floor.
+    if ref_sig(&judge(&with_legacy_history_floor(w, &s.account), op)) == *srv {
         return Some("d454_guest_or_history_drift");
     }
-    // D-446 changed answers (§6.3): pre-1b a reply/forward naming an unarrived message passes for
-    // an owner or present member, until `ACCESS-core-deps` lets honest clients wait on a hold: the
-    // server then judges the later gates, so it answers what they say (accept, or their refusal).
-    // Only when every target it names is either unknown to the log or one the sender may fetch.
-    if sends
-        && srv.0 != "unknown_parent"
-        && held(rf)
-        && refs.iter().any(|r| !known(r))
-        && refs.iter().all(|r| !known(r) || fetchable(r))
-    {
-        return Some("pre1b_reply_or_forward_unknown_parent");
+    // D-446 changed answers (§6.3): until `ACCESS-core-deps`, a reference to a message that has
+    // not arrived passes for the op space's owner or a present member, as if it were not there.
+    if sends && held(rf) && in_op_space(w, op, &s.account) {
+        let unknown: Vec<&str> = refs.iter().copied().filter(|r| !known(r)).collect();
+        if !unknown.is_empty() && ref_sig(&judge(w, &without_refs(op, &unknown))) == *srv {
+            return Some("pre1b_reply_or_forward_unknown_parent");
+        }
     }
-    // D-446 changed answers (§6.3): pre-1b a reply/forward naming a message the sender may not see
-    // is refused with the never-seen text where §2.3 holds it for a member of the op's space.
-    if sends && *srv == no_such_message() && held(rf) && refs.iter().any(|r| known(r) && !fetchable(r)) {
-        return Some("pre1b_reply_or_forward_hidden_denied_not_held");
+    // D-446 changed answers (§6.3): a reference the sender may not see is refused "no such
+    // message" by today's related-write rule (G5) where §2.3 holds it: only when nothing before
+    // G5 refuses the op without its references.
+    if sends && *srv == no_such_message() && held(rf) {
+        let hidden: Vec<&str> = refs.iter().copied().filter(|r| known(r) && !fetchable(r)).collect();
+        if !hidden.is_empty() {
+            let alt = judge(w, &without_refs(op, &refs));
+            if alt.is_allowed() || alt.decided_by >= Gate::G5Ownership {
+                return Some("pre1b_reply_or_forward_hidden_denied_not_held");
+            }
+        }
     }
-    // D-446 gate order (G0 before G1): pre-1b ingest refuses an unwritable scope before it holds an
-    // unproven blob. Both refuse; only the hold differs.
-    if srv.0 == "forbidden" && !srv.2 && rf.0 == "blob_pending" && rf.2 {
-        return Some("pre1b_scope_before_unproven_blob");
+    // D-446 gate order (G0 before G1): today's ingest refuses an unwritable scope before it holds
+    // an unproven blob. Without the blob the reference must refuse the scope with the same words.
+    if rf.0 == "blob_pending" && rf.2 {
+        let unwritable = ("forbidden".to_string(), format!("{} not writable", op.scope), false, None);
+        if *srv == unwritable && ref_sig(&judge(w, &without_blobs(op))) == unwritable {
+            return Some("pre1b_scope_before_unproven_blob");
+        }
     }
     None
+}
+
+/// The op's space's owner or a present member of it (`perms::is_member` in the reference's world).
+fn in_op_space(w: &World, op: &Op, acct: &str) -> bool {
+    op.scope
+        .strip_prefix("space:")
+        .and_then(|sp| w.spaces.get(sp))
+        .is_some_and(|sp| sp.owner == acct || sp.members.get(acct).is_some_and(|m| m.is_present))
+}
+
+/// `op` without the `reply_to`/`forward_of_id` fields naming any of `ids`.
+fn without_refs(op: &Op, ids: &[&str]) -> Op {
+    let mut out = op.clone();
+    if let Some(p) = out.payload.as_object_mut() {
+        p.retain(|k, v| {
+            !(matches!(k.as_str(), "reply_to" | "reply_to_id" | "forward_of_id")
+                && v.as_str().is_some_and(|id| ids.contains(&id)))
+        });
+    }
+    out
+}
+
+/// `op` without the file fields G0's `blob_pending` reads.
+fn without_blobs(op: &Op) -> Op {
+    let mut out = op.clone();
+    if let Some(p) = out.payload.as_object_mut() {
+        for key in ["blob_hash", "thumb_blob_hash", "avatar_blob", "banner_blob"] {
+            p.remove(key);
+        }
+    }
+    out
+}
+
+/// `w` with the history floor today's server applies to `acct` in place of D-454's (Q49/Q54): a
+/// present member's floor is its join alone (a guest grant of its adds no earlier floor), and a
+/// guest of a channel sees its whole history (no let-in floor yet). Nothing else changes.
+fn with_legacy_history_floor(w: &World, acct: &str) -> World {
+    let mut legacy = w.clone();
+    let joined: BTreeMap<String, i64> = legacy
+        .spaces
+        .iter()
+        .filter_map(|(id, sp)| {
+            sp.members.get(acct).filter(|m| m.is_present).and_then(|m| m.joined_at).map(|j| (id.clone(), j))
+        })
+        .collect();
+    for ch in legacy.channels.values_mut() {
+        let join = ch.space_id.as_deref().and_then(|sp| joined.get(sp)).copied();
+        if let Some(g) = ch.guest_grants.get_mut(acct) {
+            match join {
+                Some(j) => {
+                    g.history = false;
+                    g.let_in_at = Some(j);
+                }
+                None => g.history = true,
+            }
+        }
+    }
+    legacy
+}
+
+/// D-453's legacy rule as today's server reads it (`messages::readable`'s own-row branch): the
+/// author reads its own message while the message is live and its channel chain and space are
+/// live, whatever its `view`.
+fn legacy_own_row_readable(w: &World, acct: &str, mid: &str) -> bool {
+    let Some(m) = w.messages.get(mid) else { return false };
+    if m.account_id.as_deref() != Some(acct) || m.deleted {
+        return false;
+    }
+    let mut channel = m.channel_id.clone();
+    for _ in 0..40 {
+        let Some(ch) = channel.as_deref().and_then(|c| w.channels.get(c)) else { return false };
+        if ch.deleted || ch.space_id.as_deref().and_then(|sp| w.spaces.get(sp)).is_none_or(|sp| sp.deleted) {
+            return false;
+        }
+        let Some(parent) = ch.parent_message_id.as_deref().filter(|_| ch.kind.as_deref() == Some("thread")) else {
+            return true;
+        };
+        channel = match w.messages.get(parent) {
+            Some(pm) => pm.channel_id.clone(),
+            None => w.erased.get(parent).and_then(|e| e.channel_id.clone()),
+        };
+    }
+    false
 }
 
 /// What the world says about each message an op names, for a failure message.
@@ -2728,13 +3019,6 @@ fn server_receives(c: &rusqlite::Connection, w: &World, acct: &str, op: &Op) -> 
     visibility::op_visible_to(c, acct, op).unwrap()
 }
 
-/// D-453 (Q48/Q51): the author still reads their own message after `view` was revoked, until 1c
-/// access notices replace author-wide self-read. Not a leak: the author's own export keeps their
-/// words (`ACCESS.md` §0).
-fn is_own_message(w: &World, acct: &str, mid: &str) -> bool {
-    w.messages.get(mid).and_then(|m| m.account_id.as_deref()) == Some(acct)
-}
-
 /// D-454 (Q49/Q54): the earliest applicable history floor (guest let-in, or member join) hides
 /// this message from `acct`. Only such differences may be drift; anything else is a leak.
 fn history_floor_hides(w: &World, acct: &str, mid: &str) -> bool {
@@ -2755,30 +3039,46 @@ fn history_floor_hides(w: &World, acct: &str, mid: &str) -> bool {
 }
 
 /// Attribute a read-matrix difference to a documented pre-1c product change, or leave it
-/// unclassified so the build fails (`ACCESS.md` §6.3: a leak is never listed, it is fixed).
+/// unclassified so the build fails (`ACCESS.md` §6.3: a leak is never listed, it is fixed). Each
+/// entry re-asks the reference with only its legacy rule put back and requires the server's answer
+/// to equal that (1a review r3): a private aside from before the reader joined is still hidden by
+/// its audience, so it is never D-454's.
 fn classify_read_drift(
     w: &World,
     acct: &str,
     mid: &str,
     srv_ok: bool,
     ref_ok: bool,
-    _is_find: bool,
-    _now: i64,
+    is_find: bool,
+    now: i64,
 ) -> &'static str {
-    if srv_ok && !ref_ok {
-        if is_own_message(w, acct, mid) {
-            return "d453_own_message_visible";
-        }
-        if history_floor_hides(w, acct, mid) {
-            return "d454_guest_or_history_drift";
-        }
+    if srv_ok == ref_ok {
         return "unclassified_read_drift";
     }
-    if !srv_ok && ref_ok {
-        if history_floor_hides(w, acct, mid) {
-            return "d454_guest_or_history_drift";
-        }
-        return "unclassified_read_drift";
+    // D-453 (Q48, until slice 1c): today's REST reads let an author read its own live message
+    // whatever its `view`; search never had that shortcut.
+    if srv_ok && !is_find && legacy_own_row_readable(w, acct, mid) {
+        return "d453_own_message_visible";
+    }
+    let subj = Subject::owner(acct, w.accounts.get(acct).is_some_and(|a| a.is_admin));
+    // D-188 (IDENTITY §5.8, over-denial until Row 4 moves `CurrentView` onto stage 4): search reads
+    // a `members` audience against `api_data::current_front` where the reference reads the resolved
+    // front. Only the server hiding, only in search, only a `members` audience, and only a message
+    // the account may fetch (so the audience's front source is the one difference left).
+    if !srv_ok
+        && is_find
+        && w.messages.get(mid).is_some_and(|m| {
+            m.visibility.as_ref().and_then(|v| v.get("mode")).and_then(Value::as_str) == Some("members")
+        })
+        && can(w, &subj, Action::Fetch, &Object::Message(mid.to_string()), now).is_allowed()
+    {
+        return "pre1b_current_front_search_over_denial";
+    }
+    let action = if is_find { Action::Find } else { Action::Fetch };
+    if can(&with_legacy_history_floor(w, acct), &subj, action, &Object::Message(mid.to_string()), now).is_allowed()
+        == srv_ok
+    {
+        return "d454_guest_or_history_drift";
     }
     "unclassified_read_drift"
 }
@@ -2935,6 +3235,60 @@ fn planted_leak_spec() -> TestCaseSpec {
     }
 }
 
+/// Another account's private aside (not `mode: all`) from before `acct` joined or was let in.
+fn planted_pre_join_aside(w: &World, acct: &str, mid: &str) -> bool {
+    w.messages.get(mid).is_some_and(|m| {
+        m.account_id.as_deref() != Some(acct)
+            && m.visibility
+                .as_ref()
+                .and_then(|v| v.get("mode"))
+                .and_then(Value::as_str)
+                .is_some_and(|mode| mode != "all")
+            && history_floor_hides(w, acct, mid)
+    })
+}
+
+/// A live message at or before `acct`'s clear-chat cutoff in its channel.
+fn planted_cleared(w: &World, acct: &str, mid: &str) -> bool {
+    w.messages.get(mid).is_some_and(|m| {
+        !m.deleted && m.channel_id.as_deref().and_then(|c| w.clear_cutoff(acct, c)).is_some_and(|t| m.occurred_at <= t)
+    })
+}
+
+/// Review r3 high 4: a world with a private aside posted before an account joins, and a chat its
+/// owner cleared after a public message, for the two negative controls.
+fn negative_control_spec() -> TestCaseSpec {
+    let send = |actor: u8, vis: MsgVis| GenStep::SendMessage {
+        actor,
+        dev: 0,
+        ch: 2,
+        vis,
+        with_blob: false,
+        with_poll: false,
+        reply_to: None,
+        forward_of: None,
+        mention_member: false,
+    };
+    TestCaseSpec {
+        init: InitConfig {
+            seed: 0x000A_CCE5_51A0_0003,
+            d_is_admin: false,
+            has_guest_c: true,
+            follow_b_to_a: false,
+            open_restore_early: false,
+            build_deep_thread: false,
+        },
+        steps: vec![
+            send(0, MsgVis::SystemOnly),
+            send(1, MsgVis::All),
+            GenStep::SetPrefOrExclusion { actor: 0, kind: 1, ch: 2, sp: 0, on: true },
+            GenStep::MembershipChurn { actor: 0, target: 3, join: true },
+            send(1, MsgVis::All),
+            send(0, MsgVis::All),
+        ],
+    }
+}
+
 /// Review r2 finding 2: the checks catch each leak the review names. Each plant rewrites the real
 /// server's answers the way a regressed server would (`planted_ack`, `server_receives`); the same
 /// case passes with no plant, and fails with each one, at the check meant to catch it.
@@ -2975,6 +3329,33 @@ fn access_differential_catches_planted_leaks() {
             Err(e) => {
                 let msg = e.to_string();
                 assert!(msg.contains(signature), "planted leak {plant:?} failed for another reason: {msg}");
+            }
+        }
+    }
+    // Review r3 high 4, negative controls: a planted private pre-join aside on REST and a planted
+    // cleared result in search are differences no entry may explain. Before the exact
+    // classifiers, the first was filed under D-454 and the second under the current-front entry.
+    let run_nc = |plant: Plant| -> Result<(), TestCaseError> {
+        LOCAL_DRIFT.with(|cell| {
+            *cell.borrow_mut() = Some(Arc::new(DriftTracker::load().expect("load fixtures/access/known_drift.json")))
+        });
+        PLANT.with(|p| p.set(plant));
+        let out = run_case(&negative_control_spec(), &AtomicU64::new(0), &AtomicU64::new(0));
+        PLANT.with(|p| p.set(Plant::None));
+        out
+    };
+    if let Err(e) = run_nc(Plant::None) {
+        panic!("the negative-control case must pass with no plant: {e}");
+    }
+    for plant in [Plant::PreJoinAsideShown, Plant::ClearedSearchShown] {
+        match run_nc(plant) {
+            Ok(()) => panic!("negative control {plant:?} was explained by a listed entry"),
+            Err(e) => {
+                let msg = e.to_string();
+                assert!(
+                    msg.contains("unclassified_read_drift"),
+                    "negative control {plant:?} failed for another reason: {msg}"
+                );
             }
         }
     }
