@@ -1245,6 +1245,39 @@ fn export_set_keeps_the_authors_structural_tombstones_d463() {
     assert!(!export_set(&w, &other).ops.contains(&tomb.id), "nobody else's export has it");
 }
 
+/// D-463 (1a review r3): a thread whose parent message was erased keeps its parent channel through
+/// the structural tombstone for stage 4 as for the chain (G3), so `chats_for` still names it and
+/// G7 does not close the thread for want of a parent, as the server's loader reads it too.
+#[test]
+fn chats_for_follows_an_erased_parent_through_its_tombstone_d463() {
+    let mut b = WorldBuilder::new();
+    let owner = b.add_account(1, "system", false);
+    let (sp, ch, th, parent) = (id(2, 1), id(3, 1), id(3, 2), id(4, 1));
+    let sc = format!("space:{sp}");
+    b.push(3, &owner, &sc, "space.create", Some(&sp), json!({"kind": "shared", "name": "Club"}));
+    b.push(4, &owner, &sc, "space.join", Some(&sp), json!({"account_id": owner}));
+    b.push(5, &owner, &sc, "channel.create", Some(&ch), json!({"space_id": sp, "kind": "text", "name": "open"}));
+    b.push(
+        6,
+        &owner,
+        &sc,
+        "message.send",
+        Some(&parent),
+        json!({"purged": true, "channel_id": ch, "visibility": {"mode": "all"}}),
+    );
+    b.push(
+        7,
+        &owner,
+        &sc,
+        "channel.create",
+        Some(&th),
+        json!({"space_id": sp, "kind": "thread", "name": "t", "parent_message_id": parent}),
+    );
+    let w = b.world();
+    assert!(w.erased.contains_key(&parent));
+    assert_eq!(w.chats_for(&owner).get(&th).and_then(|c| c.thread_parent_channel.clone()), Some(ch));
+}
+
 #[test]
 fn read_marks_never_leave_authoring_account_and_return_to_reader() {
     let mut b = WorldBuilder::new();

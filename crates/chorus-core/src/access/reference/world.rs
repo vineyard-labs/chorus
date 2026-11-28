@@ -433,8 +433,14 @@ impl World {
         for (id, ch) in &self.channels {
             let space_kind = ch.space_id.as_deref().and_then(|sid| self.spaces.get(sid));
             let space_deleted = space_kind.is_some_and(|s| s.deleted);
-            let parent_ch =
-                ch.parent_message_id.as_deref().and_then(|pm| self.messages.get(pm)).and_then(|m| m.channel_id.clone());
+            // D-463: an erased parent keeps its channel in the structural tombstone, so the thread
+            // keeps its parent chat for stage 4 as it does for the chain (1a review r3)
+            let parent_ch = ch.parent_message_id.as_deref().and_then(|pm| {
+                self.messages
+                    .get(pm)
+                    .and_then(|m| m.channel_id.clone())
+                    .or_else(|| self.erased.get(pm).and_then(|e| e.channel_id.clone()))
+            });
             let listed = parse_listed_member_ids(ch.member_ids.as_ref());
             let kind = match ch.kind.as_deref() {
                 Some("thread") => ChannelKind::Thread,
