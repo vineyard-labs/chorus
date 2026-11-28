@@ -123,6 +123,10 @@ enum Plant {
     /// Negative control (review r3 high 4): search finds a public message from before the
     /// reader's clear-chat cutoff. No current-front difference may explain it.
     ClearedSearchShown,
+    /// Negative control (review r4 high 5): a queued message notification is cancelled between
+    /// enqueue and delivery. It must be caught: the row is tracked from enqueue, so dropping out
+    /// of the pending set no longer excuses it.
+    PrematureCancel,
 }
 
 std::thread_local! {
@@ -494,6 +498,14 @@ struct WorldHarness {
     rung: BTreeSet<String>,
     /// Accounts whose wants a step changed (`notify_member:`): left out of the equality checks.
     wants_touched: BTreeSet<String>,
+    /// A.5 (ii): the rows whose delivery is compared as a set, recorded when they are queued with
+    /// their recipient's wants forced (`forced_for`). Keying on the row, not on the recipient's
+    /// state at delivery time, keeps a row cancelled after enqueue in the comparison (review r4
+    /// high 5: a premature cancellation used to drop out of it).
+    tracked_notifs: BTreeMap<String, (String, String)>, // row id -> (recipient, source op id)
+    /// A.5 (ii): tracked rows already judged at a `Deliver` (delivered or cancelled), so a later
+    /// clock never re-judges a historical delivery against the world as it became.
+    decided_notifs: BTreeSet<String>,
 }
 
 type BuiltOp = (usize, usize, Op, bool, Option<MsgMeta>, Option<(String, String)>);
@@ -616,6 +628,8 @@ impl WorldHarness {
             seed: init.seed,
             last_op_id: None,
             checked_notifs: BTreeSet::new(),
+            tracked_notifs: BTreeMap::new(),
+            decided_notifs: BTreeSet::new(),
             rung: BTreeSet::new(),
             wants_touched: BTreeSet::new(),
         };
@@ -701,7 +715,14 @@ impl WorldHarness {
         let m_a1 = self.next_id(20);
         let m_a2 = self.next_id(20);
         let m_a3 = self.next_id(20);
-        self.apply_seed_op(0, "member.create", &a_scope, Some(&m_a1), json!({"name": "AlphaOne"}));
+        // a real member avatar, so A.5's sender card is compared, not vacuous (review r4 high 5)
+        self.apply_seed_op(
+            0,
+            "member.create",
+            &a_scope,
+            Some(&m_a1),
+            json!({"name": "AlphaOne", "avatar_blob": "a".repeat(64)}),
+        );
         self.apply_seed_op(0, "member.create", &a_scope, Some(&m_a2), json!({"name": "AlphaSub"}));
         self.apply_seed_op(0, "member.create", &a_scope, Some(&m_a3), json!({"name": "AlphaHidden"}));
 
@@ -993,25 +1014,30 @@ impl WorldHarness {
         let mut touched_msgs: BTreeSet<String> = BTreeSet::new();
         let mut touched_chs: BTreeSet<String> = BTreeSet::new();
 
+        // Negative control (review r4 high 5): a server that drops a queued notification between
+        // two steps. Before the tracked rows, a `Deliver` only looked at rows still pending, so
+        // the lost ping disappeared from the comparison.
+        if plant() == Plant::PrematureCancel && !self.tracked_notifs.is_empty() {
+            let ids: Vec<String> = self.tracked_notifs.keys().cloned().collect();
+            let now = self.now;
+            db_op(&self.env, |conn| {
+                for id in ids {
+                    conn.execute(
+                        "UPDATE notification SET cancelled_at = ?2
+                         WHERE id = ?1 AND delivered_at IS NULL AND cancelled_at IS NULL",
+                        rusqlite::params![id, now],
+                    )
+                    .unwrap();
+                }
+            });
+        }
+
         match step {
             GenStep::DeliverAndAdvance { dt_ms, deliver } => {
                 self.now += *dt_ms;
                 if *deliver {
                     let now = self.now;
                     let w = self.world_snapshot();
-                    let due_before: Vec<(String, String, String)> = db_op(&self.env, |conn| {
-                        let mut st = conn
-                            .prepare(
-                                "SELECT id, recipient_account_id, source_op_id FROM notification
-                                 WHERE cancelled_at IS NULL AND delivered_at IS NULL AND due_at <= ?1
-                                   AND source_op_id IS NOT NULL",
-                            )
-                            .unwrap();
-                        st.query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                            .unwrap()
-                            .collect::<Result<Vec<_>, _>>()
-                            .unwrap()
-                    });
                     let delivered_rows = db_op(&self.env, |conn| {
                         chorus_server::activity::process_due(conn, now).unwrap();
                         let mut st = conn
@@ -1079,10 +1105,13 @@ impl WorldHarness {
                             )?;
                         }
                     }
-                    // A.5 (ii) at this `Deliver`'s own clock: every due row of a forced recipient is
-                    // delivered exactly when the reference would notify it now, else cancelled or
-                    // kept back; never the other way round.
-                    let after: BTreeMap<String, (Option<i64>, Option<i64>)> = db_op(&self.env, |conn| {
+                    // A.5 (ii) at this `Deliver`'s own clock: every tracked row (queued while its
+                    // recipient's wants were forced) that is due by now is delivered exactly when
+                    // the reference would notify that recipient now, else cancelled; never the
+                    // other way round. Each row is judged once, at the first `Deliver` that can
+                    // judge it, so one cancelled between two `Deliver`s is judged too (review r4
+                    // high 5: only rows still pending at a `Deliver` used to be compared).
+                    let state_now: BTreeMap<String, (Option<i64>, Option<i64>)> = db_op(&self.env, |conn| {
                         let mut st = conn
                             .prepare("SELECT id, delivered_at, cancelled_at FROM notification WHERE due_at <= ?1")
                             .unwrap();
@@ -1091,13 +1120,15 @@ impl WorldHarness {
                             .collect::<Result<_, _>>()
                             .unwrap()
                     });
-                    for (nid, recipient, src_id) in due_before {
-                        let Some(src_op) = self.reflog.ops.iter().find(|o| o.id == src_id) else { continue };
-                        if !self.forced_for(&recipient, src_op) {
+                    for (nid, (recipient, src_id)) in self.tracked_notifs.clone() {
+                        if self.decided_notifs.contains(&nid) {
                             continue;
                         }
+                        let Some((delivered_at, _)) = state_now.get(&nid) else { continue };
+                        let Some(src_op) = self.reflog.ops.iter().find(|o| o.id == src_id) else { continue };
+                        self.decided_notifs.insert(nid.clone());
                         let expected = notify_payload(&w, &recipient, src_op, now).is_some();
-                        let delivered = after.get(&nid).is_some_and(|(d, _)| d.is_some());
+                        let delivered = delivered_at.is_some();
                         if delivered != expected {
                             handle_drift(
                                 "notify_delivery_set_mismatch",
@@ -2475,11 +2506,17 @@ ref={ref_ans:#?}",
             .unwrap()
         });
         for (nid, recipient, src, due_at) in rows {
-            if !self.checked_notifs.insert(nid) {
+            if !self.checked_notifs.insert(nid.clone()) {
                 continue;
             }
             let Some(oid) = src else { continue };
             let Some(op) = self.reflog.ops.iter().find(|o| o.id == oid) else { continue };
+            // A.5 (ii): a row queued while its recipient's wants were forced is tracked until it
+            // is delivered or cancelled, so a later wants change cannot drop it from the set
+            // comparison (review r4 high 5)
+            if self.forced_for(&recipient, op) {
+                self.tracked_notifs.insert(nid.clone(), (recipient.clone(), oid.clone()));
+            }
             // §6.1 A.5: the queue is judged at enqueue time, this step's clock, not at its due time
             let _ = due_at;
             let eval_at = self.now;
@@ -2843,14 +2880,23 @@ ref={ref_ans:#?}",
 }
 
 /// The access-bearing fields of a notification payload that differ from the reference's: its
-/// title (which names the chat and the members), its text, and `reply_as`, present or absent alike
-/// (1a review r3 high 5: an absent expected `reply_as` must be absent).
+/// title (which names the chat and the members), its text, its sender (the name and the avatar,
+/// which D-133 redacts together) and `reply_as`, present or absent alike (1a review r3 high 5,
+/// review r4 high 5: a private name or avatar in the nested sender alone used to pass).
 fn payload_differs(actual: &Value, expected: &NotifyPayload) -> Option<String> {
     if actual.get("title").and_then(Value::as_str) != Some(expected.title.as_str()) {
         return Some("title".into());
     }
     if actual.get("text").and_then(Value::as_str) != Some(expected.text.as_str()) {
         return Some("text".into());
+    }
+    if actual.get("sender").and_then(|s| s.get("name")).and_then(Value::as_str) != Some(expected.sender_name.as_str()) {
+        return Some("sender name".into());
+    }
+    if actual.get("sender").and_then(|s| s.get("avatar_blob")).and_then(Value::as_str)
+        != expected.sender_avatar.as_deref()
+    {
+        return Some("sender avatar".into());
     }
     if actual.get("reply_as").and_then(Value::as_str) != expected.reply_as.as_deref() {
         return Some("reply_as".into());
@@ -3235,6 +3281,32 @@ fn planted_leak_spec() -> TestCaseSpec {
     }
 }
 
+/// Review r4 high 5: a world with messages queued while every account's wants are forced, then a
+/// delivery, so a ping cancelled between the two can be planted and must be caught.
+fn notification_spec() -> TestCaseSpec {
+    let send = |actor: u8, ch: u8| GenStep::SendMessage {
+        actor,
+        dev: 0,
+        ch,
+        vis: MsgVis::All,
+        with_blob: false,
+        with_poll: false,
+        reply_to: None,
+        forward_of: None,
+        mention_member: true,
+    };
+    TestCaseSpec {
+        init: InitConfig {
+            seed: 0x000A_CCE5_51A0_0004,
+            d_is_admin: false,
+            has_guest_c: false,
+            follow_b_to_a: false,
+            open_restore_early: false,
+            build_deep_thread: false,
+        },
+        steps: vec![send(0, 2), send(1, 2), GenStep::DeliverAndAdvance { dt_ms: 1_000, deliver: true }],
+    }
+}
 /// Another account's private aside (not `mode: all`) from before `acct` joined or was let in.
 fn planted_pre_join_aside(w: &World, acct: &str, mid: &str) -> bool {
     w.messages.get(mid).is_some_and(|m| {
@@ -3357,6 +3429,27 @@ fn access_differential_catches_planted_leaks() {
                     "negative control {plant:?} failed for another reason: {msg}"
                 );
             }
+        }
+    }
+    // Review r4 high 5: a queued ping cancelled before its delivery, planted between two steps,
+    // must be caught by the row tracking (a `Deliver` used to see only rows still pending).
+    let run_notif = |plant: Plant| -> Result<(), TestCaseError> {
+        LOCAL_DRIFT.with(|cell| {
+            *cell.borrow_mut() = Some(Arc::new(DriftTracker::load().expect("load fixtures/access/known_drift.json")))
+        });
+        PLANT.with(|p| p.set(plant));
+        let out = run_case(&notification_spec(), &AtomicU64::new(0), &AtomicU64::new(0));
+        PLANT.with(|p| p.set(Plant::None));
+        out
+    };
+    if let Err(e) = run_notif(Plant::None) {
+        panic!("the notification case must pass with no plant: {e}");
+    }
+    match run_notif(Plant::PrematureCancel) {
+        Ok(()) => panic!("negative control PrematureCancel was not caught"),
+        Err(e) => {
+            let msg = e.to_string();
+            assert!(msg.contains("notify_delivery_set_mismatch"), "PrematureCancel caught for another reason: {msg}");
         }
     }
 }

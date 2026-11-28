@@ -18,6 +18,11 @@ pub struct NotifyPayload {
     pub title: String,
     pub text: String,
     pub sender_name: String,
+    /// The sender's avatar as this recipient may see it: the author account's own when the author
+    /// withholds its member names in a shared space (D-133), else the first author member's. A
+    /// member's avatar must never ride out under the system's name (1a review r4 high 5).
+    #[serde(default)]
+    pub sender_avatar: Option<String>,
     pub named_members: Vec<String>,
     pub reply_as: Option<String>,
 }
@@ -71,6 +76,11 @@ pub fn notify_payload(w: &World, recipient: &str, source: &Op, now: i64) -> Opti
         let names: Vec<String> =
             author_ids.iter().map(|id| w.member_shown_name(id).unwrap_or_else(|| "Someone".into())).collect();
         if names.is_empty() { "Someone".into() } else { names.join(" & ") }
+    };
+    let sender_avatar = if hidden_names {
+        source.account_id.as_deref().and_then(|a| w.accounts.get(a)).and_then(|a| a.avatar_blob.clone())
+    } else {
+        author_ids.first().and_then(|id| w.members.get(*id)).and_then(|m| m.avatar_blob.clone())
     };
 
     let raw_text = source.payload.get("text").and_then(Value::as_str).unwrap_or("");
@@ -128,6 +138,7 @@ pub fn notify_payload(w: &World, recipient: &str, source: &Op, now: i64) -> Opti
         title,
         text,
         sender_name: who,
+        sender_avatar,
         named_members: author_ids.into_iter().map(str::to_string).collect(),
         reply_as,
     })
@@ -180,12 +191,16 @@ fn poll_nudge_payload(w: &World, subj: &Subject, recipient: &str, source: &Op, n
     };
     let by = source.payload.get("by_member_id").and_then(Value::as_str);
     let who = by.and_then(|m| w.member_shown_name(m)).unwrap_or_else(|| "Someone".into());
+    // the nudger is the recipient's own account (`source.account_id == recipient` above), so no
+    // member's card is hidden from them; the card is the nudging member's
+    let sender_avatar = by.and_then(|m| w.members.get(m)).and_then(|m| m.avatar_blob.clone());
     let text = w.messages.get(pid).map(|m| m.text.clone()).unwrap_or_default().chars().take(120).collect();
     Some(NotifyPayload {
         kind: "poll_nudge".into(),
         title: format!("{who} nudged {whom}"),
         text,
         sender_name: who,
+        sender_avatar,
         named_members: named_ids,
         reply_as: None,
     })
