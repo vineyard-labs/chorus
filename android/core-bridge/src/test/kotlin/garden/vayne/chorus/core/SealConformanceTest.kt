@@ -40,6 +40,7 @@ import uniffi.chorus_ffi.sealMacVerify
 import uniffi.chorus_ffi.sealOpCheck
 import uniffi.chorus_ffi.sealOpFinish
 import uniffi.chorus_ffi.sealOpOpen
+import uniffi.chorus_ffi.sealOpOpenFinish
 import uniffi.chorus_ffi.sealOpPlan
 import uniffi.chorus_ffi.sealOpen
 import uniffi.chorus_ffi.sealPad
@@ -165,6 +166,7 @@ class SealConformanceTest {
         // every `ops_` vector runs here, the member vectors among them
         "seal_op_plan" to { a -> sealOpPlan(a.text(0), a.text(1)) },
         "seal_op_finish" to { a -> sealOpFinish(a.text(0), a.text(1)) },
+        "seal_op_open_finish" to { a -> sealOpOpenFinish(a.text(0), a.text(1)) },
         "seal_op_open" to { a -> sealOpOpen(a.text(0), a.text(1), a.text(2)) },
         "seal_op_check" to { a -> sealOpCheck(a.text(0)) },
     )

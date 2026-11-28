@@ -360,8 +360,15 @@ pub fn seal_op_finish(op_json: String, slots_json: String) -> Result<String, Cor
     wrap(api::seal_op_finish(&op_json, &slots_json))
 }
 
-/// Every sealed value of an op opened with the caller's keys (§8.3): `{ok: true, op}` or
-/// `{ok: false, failures}`; `keys_json` maps a rule (or `audience:<field>`) to base64url keys.
+/// The op with each opened value put back at its path (§8.3's refill): `[{path, value}]` in, the op
+/// out. Every sealed path must appear; a locked or newer field is `null` (a newer one only).
+#[uniffi::export]
+pub fn seal_op_open_finish(op_json: String, slots_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_op_open_finish(&op_json, &slots_json))
+}
+
+/// Every sealed value of an op opened with the caller's keys (§8.3): `{ok: true, op, locked?, newer?}`
+/// or `{ok: false, failures}`; `keys_json` maps a rule (or `audience:<field>`) to base64url keys.
 #[uniffi::export]
 pub fn seal_op_open(op_json: String, created_json: String, keys_json: String) -> Result<String, CoreError> {
     wrap(api::seal_op_open(&op_json, &created_json, &keys_json))
