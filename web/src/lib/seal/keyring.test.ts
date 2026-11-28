@@ -255,6 +255,18 @@ describe('the keyring store', () => {
     expect(await keyring.getPin('a4')).toBeUndefined();
   });
 
+  it('refuses a stored pin whose account is not the one asked for (R2)', async () => {
+    // a row is keyed by the account it belongs to, and the statement inside it names that account.
+    // A legacy or damaged row for one account holding another's otherwise valid statement must not
+    // read as this account's pin (laneB E1 fix-r3 R2).
+    const backend = memoryBackend();
+    const keyring = await openKeyring(backend);
+    backend.rawPin('a2', pinOf('b2'));
+    await expect(keyring.getPin('a2')).rejects.toMatchObject({ name: 'SealError', code: 'bad_input' });
+    // the statement is still the pin of the account it names, when read under that account
+    await expect(keyring.getPin('b2')).resolves.toBeUndefined();
+  });
+
   it('eraseAll leaves nothing (D-152)', async () => {
     const keyring = await openKeyring(memoryBackend());
     const a = await importSecret(secretA);

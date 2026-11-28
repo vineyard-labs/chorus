@@ -177,6 +177,38 @@ describe('the IndexedDB keyring', () => {
     expect(await (await openKeyring()).getPin('other')).toBeUndefined();
   });
 
+  it('keys a pin by its account, and never reads a row as a miss (R2)', async () => {
+    const keyring = await openKeyring();
+    await openKeysDb();
+    const raw = await openDB(KEYRING_DB, KEYRING_VERSION);
+    try {
+      // IndexedDB answers `undefined` both for no row and for a row another writer left as
+      // `undefined`, so a store lookup cannot tell them apart; presence has to be read.
+      await raw.put('pins', undefined, 'empty');
+      // and one account's row can hold another account's otherwise valid public statement
+      await raw.put('pins', pinOf('b2'), 'a2');
+    } finally {
+      raw.close();
+    }
+    // an explicit undefined row is unreadable, not "first use"
+    await expect((await openKeyring()).getPin('empty')).rejects.toMatchObject({
+      name: 'SealError',
+      code: 'bad_input',
+    });
+    // a statement for another account is not this account's pin
+    await expect((await openKeyring()).getPin('a2')).rejects.toMatchObject({
+      name: 'SealError',
+      code: 'bad_input',
+    });
+    // the same at the backend layer, which projects through the same check
+    await expect(indexedDbBackend().getPin('a2')).rejects.toMatchObject({ name: 'SealError', code: 'bad_input' });
+    await expect(indexedDbBackend().getPin('empty')).rejects.toMatchObject({ name: 'SealError', code: 'bad_input' });
+    // a genuine miss and a row of the right account still answer as before
+    expect(await keyring.getPin('nobody')).toBeUndefined();
+    await keyring.putPin('c3', pinOf('c3'));
+    expect(await keyring.getPin('c3')).toEqual(pinOf('c3'));
+  });
+
   it('skips a record another writer left behind', async () => {
     const a = await importSecret(secretA);
     await (await openKeyring()).putKey({ kid: a.kid, key: a, role: 'root' });

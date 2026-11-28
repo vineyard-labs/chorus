@@ -95,8 +95,13 @@ const PIN_FIELDS = [
  * boundary, unlisted members (a `kmac` beside the record that was checked, a secret a caller left in
  * the object) never read and never stored. A missing member, a non-string or an epoch outside §4.8's
  * range is `bad_input` (laneB E1 Astra B6).
+ *
+ * With `account`, the statement must also be *that* account's: a row is keyed by the account it
+ * belongs to, and a legacy or damaged row holding another account's otherwise valid statement must
+ * not read as this account's pin (laneB E1 fix-r3 R2). Both write layers pass the account they store
+ * under, and both read layers the account they asked for.
  */
-export function projectPin(value: unknown): Pin {
+export function projectPin(value: unknown, account?: string): Pin {
   const i = inputs();
   try {
     const o = i.record(value, PIN_FIELDS);
@@ -104,7 +109,7 @@ export function projectPin(value: unknown): Pin {
     if (typeof epoch !== 'number' || !Number.isInteger(epoch) || epoch < 1 || epoch > 0xffff_ffff) {
       throw new SealError('bad_input');
     }
-    return Object.freeze({
+    const statement = Object.freeze({
       account: i.text(o.account),
       epoch,
       kid: i.text(o.kid),
@@ -114,6 +119,8 @@ export function projectPin(value: unknown): Pin {
       reason: i.text(o.reason),
       at: i.text(o.at),
     });
+    if (account !== undefined && statement.account !== account) throw new SealError('bad_input');
+    return statement;
   } finally {
     i.clear();
   }
@@ -403,19 +410,24 @@ export function indexedDbBackend(): KeyringBackend {
     },
     async putPin(account, pin) {
       // only the public statement is stored: the projection reads the listed members once, before
-      // the first await, and never reads a secret beside them (laneB E1 Astra B6)
-      const statement = projectPin(pin);
-      if (statement.account !== account) throw new SealError('bad_input');
+      // the first await, never reads a secret beside them, and checks it is this account's (laneB
+      // E1 Astra B6, fix-r3 R2)
+      const statement = projectPin(pin, account);
       await (await openKeysDb()).put('pins', statement, account);
     },
     async getPin(account) {
-      const stored: unknown = await (await openKeysDb()).get('pins', account);
-      if (stored === undefined) return undefined;
-      // a record that does not project is an unreadable pin, never a miss (§4.7, F5): a miss is the
-      // only answer that means first use, and returning it here would silently re-pin whatever the
-      // server shows now instead of reporting that this account's keys changed
+      // §4.7, F5, R2: IndexedDB answers `undefined` for a missing row *and* for a row another
+      // writer stored as `undefined`, so presence is read with a cursor in one transaction rather
+      // than from a value; a row that is there but does not project, or names another account, is
+      // an unreadable pin, never a miss. A miss is the only answer that means first use, and
+      // returning it for a damaged row would silently re-pin whatever the server shows now.
+      const db = await openKeysDb();
+      // one readonly transaction, one cursor at the account's key: `idb` hands the cursor back as a
+      // promise, and a `null` cursor is the only proof that the row is absent
+      const cursor = await db.transaction('pins', 'readonly').objectStore('pins').openCursor(IDBKeyRange.only(account));
+      if (cursor === null) return undefined;
       try {
-        return projectPin(stored);
+        return projectPin(cursor.value, account);
       } catch {
         throw new SealError('bad_input');
       }
@@ -478,18 +490,19 @@ export async function openKeyring(backend: KeyringBackend = indexedDbBackend()):
     },
     async putPin(account, pin) {
       if (typeof account !== 'string' || account.length === 0) throw new SealError('bad_input');
-      // projected once here as well, so a backend is never handed more than the public statement
-      const statement = projectPin(pin);
-      if (statement.account !== account) throw new SealError('bad_input');
+      // projected once here as well, so a backend is never handed more than this account's public
+      // statement (laneB E1 fix-r3 R2)
+      const statement = projectPin(pin, account);
       await backend.putPin(account, statement);
     },
     async getPin(account) {
       if (typeof account !== 'string' || account.length === 0) return undefined;
       const stored = await backend.getPin(account);
       if (stored === undefined) return undefined;
-      // unreadable is an error, never "no pin" (§4.7, laneB E1 fix-r2 F5)
+      // unreadable is an error, never "no pin", and a statement for another account is not this
+      // account's (§4.7, laneB E1 fix-r2 F5, fix-r3 R2)
       try {
-        return projectPin(stored);
+        return projectPin(stored, account);
       } catch {
         throw new SealError('bad_input');
       }
