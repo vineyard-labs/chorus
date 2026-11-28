@@ -2343,3 +2343,32 @@ overwritten duplicate members included, and refuses the 129th container: core (`
 `envelope_{seal,open}_depth_{limit,over}` (128 and 129) and `envelope_open_duplicate_depth_*` (128
 and 129 source containers). The Rust fixture runner reads vector files without serde's limit, since
 a 128-deep answer sits one container deeper in its file.
+
+### 2026-11-28: fix round 4 - what "already sealed" means to a writer
+
+- **Plan and finish share one rule for what still needs sealing (F1).** A value at a sealed path that
+  parses as a well-formed envelope of a version this build reads is already sealed: `plan` gives it
+  no slot, so a retry plans the empty list, and `finish` accepts the empty list and gives the op back
+  unchanged. Before this, plan exempted such a value from the §3.6 file-key rule but still returned
+  the envelope's canonical JSON as a slot's plaintext, so a caller that sealed it produced an
+  envelope inside an envelope that every reader refuses at a file-key path. A value whose `$s` is a
+  version this build cannot read is **content** on the write side: a caller's own JSON may be any
+  object, so the writer seals what it is given and leaves "needs a newer Chorus" to the reader
+  (`open_plan`'s `newer` list). Do not widen `needs_sealing` to newer versions: every payload value
+  then becomes unsealed by shape, and `check` reports `newer_version` for an op plan accepted (the
+  props generator found exactly that).
+- **A bound number's spelling only survives in text (F2).** `ad::bound_token` (Rust) and
+  `boundTextOf` (worker) judge a bound value from the wire's own token, so `12e0`, `12.0`, `-0` and
+  `9007199254740992` are refused before anything normalises them. `api::seal_ad` takes `boundJson`
+  (tokens) beside `bound` (parsed values), never both; the page's split `sealOpOpenPlan` takes the
+  op's text only; the worker's `buildAd` reads tokens only and `buildAdFromValues` is the separate
+  local builder. Vectors `ad_bound_tokens` (same AD bytes as `ad_attachment_file_key`) and
+  `ad_bound_token_{exponent,fraction,negative_zero,big_int}`.
+- **Default features must build every core test target (F3).** `cargo test -p chorus-core` with no
+  flags is the check the gate runs for the default feature set; a seal-only test file without
+  `#![cfg(feature = "seal")]` (or a feature-gated fixture dispatch arm for a keyless API) fails the
+  whole run to compile. The keyless refill (`seal_op_open_finish`) exists without the feature and its
+  vectors run there.
+- **A stale slot or refill list costs one pass (F4).** `finish`/`open_finish` compare their sorted
+  list with the payload's with `same_paths`, not with a `contains` scan per path, and answer one
+  `slots do not match the sealed paths` error; the API discarded the missing/extra detail anyway.
