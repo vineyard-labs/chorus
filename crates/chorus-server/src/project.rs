@@ -26,11 +26,28 @@ pub fn after_insert(conn: &Connection, o: &Op) -> anyhow::Result<()> {
     }
     project_insert(conn, o)?;
     if !rebuilding {
+        record_roots(conn, o)?;
         // ACCESS-0 (D-448): bump the identity cache's invalidation counters for this op, in its own
         // transaction, right after its rows land. A rebuild replays the counters from the log
         // instead (they are derived, and the generation token changes at its end).
         crate::access::identity::after_project(conn, o)?;
         crate::digests::after_project(conn, o)?;
+    }
+    Ok(())
+}
+
+/// ACCESS-1b (ACCESS.md §4.6): the recorded root, after the op's rows land. A channel op re-places
+/// its channel, a message some thread waits on places that thread's whole subtree. It runs for
+/// every stored op, projected or not: a restore replay can deliver a waited-on parent as a purged
+/// tombstone, which projects no row but which the walk (and so a rebuild) follows to its channel
+/// (Astra stage-A review, finding 1). A rebuild records every root once at its end instead
+/// (`access::chain::fill_roots`).
+fn record_roots(conn: &Connection, o: &Op) -> anyhow::Result<()> {
+    let Some(id) = o.entity() else { return Ok(()) };
+    if o.kind.starts_with("channel.") {
+        crate::access::chain::place_channel(conn, id)?;
+    } else if matches!(o.kind.as_str(), "message.send" | "message.forward") {
+        crate::access::chain::place_waiting_on(conn, id)?;
     }
     Ok(())
 }
@@ -65,18 +82,6 @@ fn project_insert(conn: &Connection, o: &Op) -> anyhow::Result<()> {
     // ask each account it names again now.
     if o.kind == "channel.create" {
         refresh_channel_guests(conn, o.entity().unwrap_or(""))?;
-    }
-    // ACCESS-1b (ACCESS.md §4.6): the recorded root. A channel op re-places its channel (whatever
-    // the row now holds), a message some thread waits on places that thread's whole subtree. A
-    // rebuild records every root once at its end instead (`access::chain::fill_roots`).
-    if !REBUILDING.with(|r| r.get())
-        && let Some(id) = o.entity()
-    {
-        if o.kind.starts_with("channel.") {
-            crate::access::chain::place_channel(conn, id)?;
-        } else if matches!(o.kind.as_str(), "message.send" | "message.forward") {
-            crate::access::chain::place_waiting_on(conn, id)?;
-        }
     }
     Ok(())
 }

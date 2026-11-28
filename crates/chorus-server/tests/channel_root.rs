@@ -303,3 +303,34 @@ fn the_root_indexes_are_used() {
     let p = plan("SELECT space_id FROM channel WHERE parent_message_id = 'm' AND root_channel_id IS NULL");
     assert!(p.contains("channel_parent_message"), "{p}");
 }
+
+/// Live roots, the walk and a rebuild all agree (the backup verifier's `EXCEPT` compares live and
+/// rebuilt `channel` rows, so a live-only root fails a restore check).
+fn assert_live_walk_rebuild_agree(c: &mut Connection, what: &str) {
+    assert_equals_walk(c, what);
+    let live = recorded(c);
+    project::rebuild(c).unwrap();
+    assert_eq!(recorded(c), live, "{what}: the rebuild records other roots than the live projector");
+}
+
+/// Astra stage-A review, finding 1: a waiting thread's parent that arrives as a purged tombstone
+/// (a restore replay of a send already erased) is never projected as a row, yet the walk follows it
+/// to its channel; the live projector must place the waiting subtree too.
+#[test]
+fn late_parent_tombstone_places_waiting_subtree() {
+    let s = space_scope(10);
+    let (root, m0) = (id(20), id(40));
+    let mut ops = world();
+    let at = ops.iter().position(|o| o.entity_id.as_deref() == Some(m0.as_str())).unwrap();
+    let mut late = ops.remove(at);
+    late.payload = json!({"purged": true, "channel_id": root, "visibility": {"mode": "all"}});
+    assert_eq!(late.scope, s);
+    let mut c = fresh();
+    for o in &ops {
+        apply(&c, o);
+    }
+    assert_eq!(chain::recorded_root(&c, &id(32)).unwrap(), None, "waiting for m0");
+    apply(&c, &late);
+    assert_eq!(chain::recorded_root(&c, &id(32)).unwrap(), Some((root, 3)), "the tombstone woke the subtree");
+    assert_live_walk_rebuild_agree(&mut c, "late purged parent");
+}
