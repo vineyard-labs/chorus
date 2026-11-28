@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 pub struct CurrentView<'a> {
     conn: &'a Connection,
     p: &'a Principal,
+    chat_reader: crate::identity_load::ChatReader,
     front: HashSet<String>,
     channels: HashMap<String, bool>,
     /// The D-098 verdict per channel, cached for this request (the front cannot change inside one).
@@ -30,6 +31,7 @@ impl<'a> CurrentView<'a> {
         Ok(Self {
             conn,
             p,
+            chat_reader: crate::identity_load::ChatReader::new(&p.account_id, crate::now_ms()),
             front,
             channels: HashMap::new(),
             kept: HashMap::new(),
@@ -67,11 +69,10 @@ impl<'a> CurrentView<'a> {
             self.channels.insert(id.to_string(), false);
             return Ok(false);
         }
-        // an exclusion on the chain (D-188, D-264) is stage 4's to judge, as the reference's G7
-        // does for `find` (1a review r3); it only ever narrows what the rules below allow
-        if crate::identity_load::chat_visible_where_excluded(self.conn, &self.p.account_id, crate::now_ms(), id)?
-            == Some(false)
-        {
+        // stage 4 (`identity::access::chat`) judges every chat a shortcut cannot answer, as the
+        // reference's G7 does for `find` (D-188, D-264; 1a review r3); it only ever narrows what
+        // the rules below allow
+        if self.chat_reader.visible(self.conn, id, &hops)? == Some(false) {
             self.channels.insert(id.to_string(), false);
             return Ok(false);
         }

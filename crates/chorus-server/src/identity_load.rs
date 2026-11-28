@@ -152,27 +152,56 @@ fn policy(
     resolve_policy(conn, account, at, channel)
 }
 
-/// Stage 4's read answer (`identity::access::chat`'s `visible`, what the reference's G7 asks for
-/// `find`) for `account` in `channel` at `at`, where it can differ from the D-098 rule
-/// `search_view::CurrentView` applies itself: when one of the chain's hops carries a
-/// `chat_exclude:` row of the account (D-188, D-264). `None` when none does, so the caller's own
-/// rule stands; a chain that does not reach its root is never visible. Search asks it so an
-/// excluded member's chat is not found (1a review r3: an excluded result was a leak, not drift).
-pub fn chat_visible_where_excluded(
-    conn: &Connection,
-    account: &str,
+/// Stage 4's read answer for one account (`identity::access::chat`'s `visible`, what the
+/// reference's G7 asks for `find`; D-188 enforces it in current-front search), resolved at most
+/// once per reader and asked per chat. Search keeps its own D-098 rule and asks this on top, so it
+/// only ever narrows (1a review r3: search returned results stage 4 hides, a leak).
+pub struct ChatReader {
+    account: String,
     at: i64,
-    channel: &str,
-) -> anyhow::Result<Option<bool>> {
-    let walk = crate::ancestry::walk(conn, channel)?;
-    let crate::ancestry::WalkOutcome::Root { hops, .. } = &walk else { return Ok(Some(false)) };
-    if !excluded_on_chain(conn, account, hops)? {
-        return Ok(None);
+    /// The account's `chat_exclude:` channels, read once (one range read of `pref`).
+    excluded: Option<std::collections::HashSet<String>>,
+    resolved: Option<(Loaded, chorus_core::identity::Resolution)>,
+}
+
+impl ChatReader {
+    pub fn new(account: &str, at: i64) -> Self {
+        Self { account: account.to_string(), at, excluded: None, resolved: None }
     }
-    let loaded = load(conn, account, at)?;
-    let moment = chorus_core::identity::Moment { at, presence: &loaded.presence, reader: None };
-    let resolution = chorus_core::identity::resolve(&loaded.config, &moment);
-    Ok(Some(access::chat(&loaded.config, resolution.counted.value(), &loaded.chats, channel, None).visible))
+
+    /// Stage 4 for `channel`, whose `Root` walk the caller already has (`hops`). `None` when no
+    /// `chat_exclude:` row of the account lies on the chain: then stage 4 reads nothing an
+    /// exclusion changes, and the caller's own rules (liveness, and D-098's kept chats from the
+    /// recorded front in `search_view`) stand. Otherwise `Some(visible)`, after at most one load
+    /// and resolve per reader, so search pays the resolve only for an excluded chat (SPEC §9).
+    pub fn visible(
+        &mut self,
+        conn: &Connection,
+        channel: &str,
+        hops: &[crate::ancestry::ChainStep],
+    ) -> anyhow::Result<Option<bool>> {
+        if self.excluded.is_none() {
+            let mut st = conn.prepare_cached(EXCLUDED_CHANNELS)?;
+            let set = st.query_map(params![self.account], |r| r.get::<_, String>(0))?.collect::<Result<_, _>>()?;
+            self.excluded = Some(set);
+        }
+        let excluded = self.excluded.as_ref().expect("read above");
+        if !hops.iter().any(|h| excluded.contains(&h.channel.id)) {
+            return Ok(None);
+        }
+        self.resolved_visible(conn, channel).map(Some)
+    }
+
+    fn resolved_visible(&mut self, conn: &Connection, channel: &str) -> anyhow::Result<bool> {
+        if self.resolved.is_none() {
+            let loaded = load(conn, &self.account, self.at)?;
+            let moment = chorus_core::identity::Moment { at: self.at, presence: &loaded.presence, reader: None };
+            let resolution = chorus_core::identity::resolve(&loaded.config, &moment);
+            self.resolved = Some((loaded, resolution));
+        }
+        let (loaded, resolution) = self.resolved.as_ref().expect("resolved above");
+        Ok(access::chat(&loaded.config, resolution.counted.value(), &loaded.chats, channel, None).visible)
+    }
 }
 
 /// Stage 4 through a cold load and resolve.
