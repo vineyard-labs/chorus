@@ -14,7 +14,7 @@ import type { Bytes } from './bytes';
 import { aesSeal } from './crypto';
 import { SealError } from './errors';
 import { importSecret, kidOf, openOp, seal, sealOpOpenPlan, sealOpPlan } from './index';
-import type { SealCreatedOp, SealKey } from './index';
+import type { SealKey } from './index';
 import { pad } from './pad';
 
 const dir = fileURLToPath(new URL('../../../../fixtures/crypto/', import.meta.url));
@@ -62,17 +62,45 @@ describe('openOp: the page opens a whole op (§8.3)', () => {
     return importSecret(new Uint8Array(32).fill(0x33));
   }
 
+  it('takes only the wire text, so a parsed transport record cannot enter (R6)', async () => {
+    const fixture = fx('ops_open_message');
+    const key = await spaceKey();
+    // a record that arrived as parsed JSON is not an op this boundary accepts: it cannot say how
+    // its numbers were written, and a writer would re-serialise them as integers
+    await expect(openOp({ op: JSON.parse(String(fixture.args[0])) as never, keys: { space: [key] } })).rejects.toMatchObject(
+      { name: 'SealError', code: 'bad_input' },
+    );
+    // the shared exponent vector, parsed: `JSON.parse` turns `12e0` into 12, so the object API would
+    // authenticate a bound value §3.4 refuses. The text is the only form that keeps the token.
+    const exponent = String(fx('ops_open_attachment').args[0]).replace('"size":12', '"size":12e0');
+    const parsed = JSON.parse(exponent) as { payload: { size: unknown } };
+    expect(parsed.payload.size).toBe(12);
+    await expect(
+      openOp({ op: parsed as never, keys: { attached: [await attachedKey()] } }),
+    ).rejects.toMatchObject({ name: 'SealError', code: 'bad_input' });
+    // the creating op is wire text too: an edit's bound values come from it
+    await expect(
+      openOp({
+        op: String(fixture.args[0]),
+        created: { account_id: 'acc_vayne', payload: {} } as never,
+        keys: { space: [key] },
+      }),
+    ).rejects.toMatchObject({ name: 'SealError', code: 'bad_input' });
+    // and the text of the same record still opens
+    await expect(openOp({ op: String(fixture.args[0]), keys: { space: [key] } })).resolves.toMatchObject({ ok: true });
+  });
+
   it('opens a message through a key map, as the vector says', async () => {
     const fixture = fx('ops_open_message');
-    const op = JSON.parse(String(fixture.args[0])) as unknown;
+    const op = String(fixture.args[0]);
     const result = await openOp({ op, keys: { space: [await spaceKey()] } });
     expect(result).toEqual({ ok: true, op: (fixture.expect as { op: unknown }).op });
   });
 
   it('opens an edit with the creating op its envelopes bind (§3.3)', async () => {
     const fixture = fx('ops_open_message_edit');
-    const op = JSON.parse(String(fixture.args[0])) as unknown;
-    const created = JSON.parse(String(fixture.args[1])) as SealCreatedOp;
+    const op = String(fixture.args[0]);
+    const created = String(fixture.args[1]);
     const result = await openOp({ op, created, keys: { space: [await spaceKey()] } });
     expect(result).toEqual({ ok: true, op: (fixture.expect as { op: unknown }).op });
   });
@@ -82,7 +110,7 @@ describe('openOp: the page opens a whole op (§8.3)', () => {
     const key = await spaceKey();
     const seen: { rule: string; field: string | null; kids: readonly string[] }[] = [];
     const result = await openOp({
-      op: JSON.parse(String(fixture.args[0])),
+      op: String(fixture.args[0]),
       keys: async (rule, field, kids) => {
         seen.push({ rule, field, kids });
         return [key];
@@ -112,7 +140,7 @@ describe('openOp: the page opens a whole op (§8.3)', () => {
       // segments: left plain at a sealed path (§2.1)
       segments: [],
     };
-    const result = await openOp({ op: { ...op, payload }, keys: { space: [key] } });
+    const result = await openOp({ op: JSON.stringify({ ...op, payload }), keys: { space: [key] } });
     // `entities` is locked, not a record failure (A10); `segments` (a plain value at a sealed
     // path) and `text` (a ciphertext that is not JSON) are corruption, so the record still fails
     expect(result).toEqual({
@@ -138,7 +166,7 @@ describe('openOp: the page opens a whole op (§8.3)', () => {
         'quote.text': 'secret',
       },
     };
-    expect(await openOp({ op, keys: { space: [await spaceKey()] } })).toEqual({
+    expect(await openOp({ op: JSON.stringify(op), keys: { space: [await spaceKey()] } })).toEqual({
       ok: false,
       failures: [['', 'bad_input']],
     });
@@ -156,12 +184,12 @@ describe('openOp: the page opens a whole op (§8.3)', () => {
       account_id: 'acc',
       payload: { channel_id: 'ch1', authors: ['m1'], text, entities: [] },
     });
-    expect(await openOp({ op: op('x'.repeat(300_000)), keys: { space: [key] } })).toEqual({
+    expect(await openOp({ op: JSON.stringify(op('x'.repeat(300_000))), keys: { space: [key] } })).toEqual({
       ok: false,
       failures: [['', 'bad_input']],
     });
     // a payload under the cap is still read, and reports its plain sealed paths
-    const under = await openOp({ op: op('x'.repeat(200_000)), keys: { space: [key] } });
+    const under = await openOp({ op: JSON.stringify(op('x'.repeat(200_000))), keys: { space: [key] } });
     expect(under).toEqual({
       ok: false,
       failures: [
@@ -173,7 +201,7 @@ describe('openOp: the page opens a whole op (§8.3)', () => {
 
   it('refuses a forged or re-tagged handle with bad_key, before opening anything', async () => {
     const key = await spaceKey();
-    const op = JSON.parse(String(fx('ops_open_message').args[0])) as unknown;
+    const op = String(fx('ops_open_message').args[0]);
     for (const forged of [{ ...key }, { ...key, seal: key.wrap }, { kid: key.kid }]) {
       await expect(openOp({ op, keys: { space: [forged as SealKey] } })).rejects.toMatchObject({
         name: 'SealError',
@@ -184,7 +212,7 @@ describe('openOp: the page opens a whole op (§8.3)', () => {
 
   it('rejects a resolver answer that is no key list, as a record map is refused', async () => {
     const key = await spaceKey();
-    const op = JSON.parse(String(fx('ops_open_message').args[0])) as unknown;
+    const op = String(fx('ops_open_message').args[0]);
     const holey: SealKey[] = [];
     holey[1] = key;
     const accessor = [key];
@@ -213,7 +241,7 @@ describe('openOp: the page opens a whole op (§8.3)', () => {
     // let a trap pick the code. The answer must be this boundary's `bad_input` in all three cases
     // (laneB E1d, Neon 1).
     const key = await spaceKey();
-    const op = JSON.parse(String(fx('ops_open_message').args[0])) as unknown;
+    const op = String(fx('ops_open_message').args[0]);
     const allTraps = new Proxy([key], {
       get: () => {
         throw new Error('get trap');
@@ -249,7 +277,7 @@ describe('openOp: the page opens a whole op (§8.3)', () => {
     // the answer's promise-ness is judged by its internal slot, so a genuine rejected Promise is the
     // caller's error and not the boundary's `bad_input` — including one from another realm, where
     // `instanceof Promise` is false (laneB E1d, Neon 1)
-    const op = JSON.parse(String(fx('ops_open_message').args[0])) as unknown;
+    const op = String(fx('ops_open_message').args[0]);
     await expect(
       openOp({
         op,
@@ -305,7 +333,7 @@ describe('openOp: the page opens a whole op (§8.3)', () => {
         ],
       },
     };
-    const result = await openOp({ op: { ...op, payload }, keys: { space: [key] } });
+    const result = await openOp({ op: JSON.stringify({ ...op, payload }), keys: { space: [key] } });
     // '😀' is 0xd83d 0xde00 in UTF-16 and 0xf0 0x9f 0x98 0x80 in UTF-8: JS's `<` reverses these.
     // The 😀 value's key is not held, so it is locked, not a failure; the plain ！ value is
     // corruption and fails the record, so only that path is reported here (A10)
@@ -336,7 +364,7 @@ describe('openOp: the page opens a whole op (§8.3)', () => {
       // the one value `JSON.stringify` cannot carry unchanged
       text: { $s: 1, c: b64(await aesSeal(key.seal, nonce, pad(utf8('-0')), adOf('text'))), k: key.kid, n: b64(nonce) },
     };
-    const result = await openOp({ op: { ...op, payload }, keys: { space: [key] } });
+    const result = await openOp({ op: JSON.stringify({ ...op, payload }), keys: { space: [key] } });
     expect(result.ok, result.ok ? '' : JSON.stringify(result.failures)).toBe(true);
     const opened = (result as { op: { payload: { text: unknown } } }).op.payload.text;
     expect(Object.is(opened, -0)).toBe(true);
@@ -344,10 +372,11 @@ describe('openOp: the page opens a whole op (§8.3)', () => {
 
   it('reads the op once: a change after the call does not change the answer', async () => {
     const fixture = fx('ops_open_message');
-    const op = JSON.parse(String(fixture.args[0])) as { payload: Record<string, unknown> };
+    const parsed = JSON.parse(String(fixture.args[0])) as { payload: Record<string, unknown> };
+    const op = String(fixture.args[0]);
     const pending = openOp({ op, keys: { space: [await spaceKey()] } });
-    op.payload.text = 'changed while opening';
-    op.payload.channel_id = 'ch2';
+    parsed.payload.text = 'changed while opening';
+    parsed.payload.channel_id = 'ch2';
     expect(await pending).toEqual({ ok: true, op: (fixture.expect as { op: unknown }).op });
   });
 });

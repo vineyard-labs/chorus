@@ -23,7 +23,7 @@ import { heldKey } from './handles';
 import { compareText } from './json';
 import type { SealKey } from './keys';
 import { sealOpOpenFinishJson, sealOpOpenPlanJson, sealOpValueProblemJson } from './layout';
-import type { SealCreatedOp, SealOpOpenPlan, SealOpOpenSlot } from './layout';
+import type { SealOpOpenPlan, SealOpOpenSlot } from './layout';
 
 /**
  * The keys a slot's rule names, resolved by the caller: `rule` is `"space"`, `"private"`, …,
@@ -38,14 +38,18 @@ export type KeyResolver = (
 
 export interface OpenOpInput {
   /**
-   * The op to open: `{kind, scope?, …, payload}` (snapshotted and written as JSON), or the wire's
-   * own JSON text as written, which keeps number tokens a parsed value loses (`12e0` for `12`); a
-   * forbidden bound number is then refused by core exactly as the native reader refuses it
-   * (laneB E1 Astra B5).
+   * The op to open, as **the wire's own JSON text**: the record exactly as received, which keeps
+   * number tokens a parsed value loses (`12e0` for `12`), so a forbidden bound number is refused by
+   * core exactly as the native reader refuses it (laneB E1 Astra B5).
+   *
+   * Text only. A parsed object cannot say how its numbers were written, and `JSON.stringify` +
+   * `JSON.parse` would authenticate a `12e0` as the integer `12` — the acceptance hole B5 closed at
+   * the raw reader. A locally built value therefore goes through `JSON.stringify` *at the caller*
+   * before it crosses this boundary, which is what a writer does anyway (laneB E1 fix-r3 R6).
    */
-  op: unknown;
-  /** The creating op `{account_id, payload}` an edit binds, as an object or its JSON text. */
-  created?: SealCreatedOp | string | null;
+  op: string;
+  /** The creating op `{account_id, payload}` an edit binds, as its wire JSON text. */
+  created?: string | null;
   /**
    * The keys to open with: a record by rule (`{"space": [key]}`, or `"audience:<field>"` with the
    * bare rule as the fallback, as `api::seal_op_open` takes it), or a resolver called per slot.
@@ -228,15 +232,10 @@ export async function openOp(input: OpenOpInput): Promise<OpenOpResult> {
   const i = inputs();
   try {
     const o = i.record(input, ['op', 'created', 'keys']);
-    // the wire's text, when the caller has it, goes to core as written: `JSON.parse` + a writer
-    // cannot recover that a bound number was `12e0`, which §3.4 refuses (B5)
-    const opJson = typeof o.op === 'string' ? i.text(o.op) : i.opText(o.op);
-    const createdJson =
-      o.created === undefined || o.created === null
-        ? ''
-        : typeof o.created === 'string'
-          ? i.text(o.created)
-          : i.opText(o.created);
+    // the wire's text, as written: `JSON.parse` + a writer cannot recover that a bound number was
+    // `12e0`, which §3.4 refuses (B5), so a parsed object is not an op this boundary accepts (R6)
+    const opJson = i.text(o.op);
+    const createdJson = o.created === undefined || o.created === null ? '' : i.text(o.created);
     const keys = snapshotKeys(i, o.keys);
     const plan: SealOpOpenPlan = await sealOpOpenPlanJson(opJson, createdJson);
     return await openOpPlanned(i, opJson, plan, keys);
