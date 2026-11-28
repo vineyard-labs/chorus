@@ -14,8 +14,8 @@ use access_common::{
     http_blob_head, make_op, make_session, seed_account, with_savepoint,
 };
 use chorus_core::access::reference::{
-    AccountRecord, Action, Answer, BlobFact, Decision, ErasedKind, Gate, Mode, Object, Principal, PurgeFact, Subject,
-    World, can, can_read_blob, export_set, judge_write, notify_payload, receives, subject_id,
+    AccountRecord, Action, Answer, BlobFact, Decision, ErasedKind, Gate, Mode, NotifyPayload, Object, Principal,
+    PurgeFact, Subject, World, can, can_read_blob, export_set, judge_write, notify_payload, receives, subject_id,
 };
 use chorus_core::op::Op;
 use chorus_core::sync::AckResult;
@@ -489,6 +489,11 @@ struct WorldHarness {
     seed: u64,
     last_op_id: Option<String>,
     checked_notifs: BTreeSet<String>,
+    /// Root channels every account rings for (`notify_channel:<id>` = `all`, as in
+    /// `fanout_agreement`), so the queue shows the whole fan-out (ACCESS.md §6.1 A.5 ii).
+    rung: BTreeSet<String>,
+    /// Accounts whose wants a step changed (`notify_member:`): left out of the equality checks.
+    wants_touched: BTreeSet<String>,
 }
 
 type BuiltOp = (usize, usize, Op, bool, Option<MsgMeta>, Option<(String, String)>);
@@ -516,11 +521,12 @@ impl WorldHarness {
         let blob_c_unheld = env.write_blob_bytes(&devs_c[0].1, blob_c_bytes, None);
 
         let mut reflog = RefLog::default();
-        for (id, kind, is_admin) in [
-            (&a_id, "system", true),
-            (&b_id, "person", false),
-            (&c_id, "system", false),
-            (&d_id, "person", init.d_is_admin),
+        // the handles `seed_account` stored: notification titles name accounts by them (A.5 ii)
+        for (id, kind, is_admin, handle) in [
+            (&a_id, "system", true, "alpha"),
+            (&b_id, "person", false, "bravo"),
+            (&c_id, "system", false, "charlie"),
+            (&d_id, "person", init.d_is_admin, "delta"),
         ] {
             reflog.accounts.insert(
                 id.clone(),
@@ -533,7 +539,7 @@ impl WorldHarness {
                     needs_ident_level: 0,
                     avatar_blob: None,
                     display_name: None,
-                    handle: None,
+                    handle: Some(handle.into()),
                 },
             );
         }
@@ -610,6 +616,8 @@ impl WorldHarness {
             seed: init.seed,
             last_op_id: None,
             checked_notifs: BTreeSet::new(),
+            rung: BTreeSet::new(),
+            wants_touched: BTreeSet::new(),
         };
         w.bootstrap(init);
         w
@@ -922,6 +930,23 @@ impl WorldHarness {
             json!({"device": "", "key": "share_typing", "value": true}),
         );
 
+        // A.5 (ii): every account's wants are forced to ring for every root channel there is now
+        let roots: Vec<String> = self.channels.iter().map(|(c, _)| c.clone()).collect();
+        for idx in 0..self.accounts.len() {
+            let id = self.accounts[idx].id.clone();
+            let scope = format!("account:{id}");
+            for ch in &roots {
+                self.apply_seed_op(
+                    idx,
+                    "pref.set",
+                    &scope,
+                    Some(&id),
+                    json!({"device": "", "key": format!("notify_channel:{ch}"), "value": "all"}),
+                );
+            }
+        }
+        self.rung = roots.into_iter().collect();
+
         if init.open_restore_early {
             db_op(&self.env, |c| reconcile::start(c, self.now).unwrap());
             self.restore_opened_at = Some(self.now);
@@ -974,6 +999,19 @@ impl WorldHarness {
                 if *deliver {
                     let now = self.now;
                     let w = self.world_snapshot();
+                    let due_before: Vec<(String, String, String)> = db_op(&self.env, |conn| {
+                        let mut st = conn
+                            .prepare(
+                                "SELECT id, recipient_account_id, source_op_id FROM notification
+                                 WHERE cancelled_at IS NULL AND delivered_at IS NULL AND due_at <= ?1
+                                   AND source_op_id IS NOT NULL",
+                            )
+                            .unwrap();
+                        st.query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                            .unwrap()
+                            .collect::<Result<Vec<_>, _>>()
+                            .unwrap()
+                    });
                     let delivered_rows = db_op(&self.env, |conn| {
                         chorus_server::activity::process_due(conn, now).unwrap();
                         let mut st = conn
@@ -1026,23 +1064,53 @@ impl WorldHarness {
                         }
                         if let Some(expected_payload) = notify_payload(&w, &recipient, src_op, now)
                             && let Ok(actual_v) = serde_json::from_str::<Value>(&payload_str)
-                            && let Ok(exp_v) = serde_json::to_value(&expected_payload)
+                            && let Some(why) = payload_differs(&actual_v, &expected_payload)
                         {
-                            // Compare access-bearing payload fields (`text`, kept `reply_as`).
-                            if actual_v.get("text") != exp_v.get("text")
-                                || (actual_v.get("reply_as").is_some()
-                                    && actual_v.get("reply_as") != exp_v.get("reply_as"))
-                            {
-                                handle_drift(
-                                    "notify_payload_mismatch",
-                                    "differential",
-                                    &format!("payload mismatch for {recipient}: server={actual_v} vs ref={exp_v}"),
-                                    Some(src_op),
-                                    None,
-                                    self.seed,
-                                    step_idx,
-                                )?;
-                            }
+                            handle_drift(
+                                "notify_payload_mismatch",
+                                "differential",
+                                &format!(
+                                    "delivered payload for {recipient}: {why}: server={actual_v} ref={expected_payload:?}"
+                                ),
+                                Some(src_op),
+                                None,
+                                self.seed,
+                                step_idx,
+                            )?;
+                        }
+                    }
+                    // A.5 (ii) at this `Deliver`'s own clock: every due row of a forced recipient is
+                    // delivered exactly when the reference would notify it now, else cancelled or
+                    // kept back; never the other way round.
+                    let after: BTreeMap<String, (Option<i64>, Option<i64>)> = db_op(&self.env, |conn| {
+                        let mut st = conn
+                            .prepare("SELECT id, delivered_at, cancelled_at FROM notification WHERE due_at <= ?1")
+                            .unwrap();
+                        st.query_map([now], |r| Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?))))
+                            .unwrap()
+                            .collect::<Result<_, _>>()
+                            .unwrap()
+                    });
+                    for (nid, recipient, src_id) in due_before {
+                        let Some(src_op) = self.reflog.ops.iter().find(|o| o.id == src_id) else { continue };
+                        if !self.forced_for(&recipient, src_op) {
+                            continue;
+                        }
+                        let expected = notify_payload(&w, &recipient, src_op, now).is_some();
+                        let delivered = after.get(&nid).is_some_and(|(d, _)| d.is_some());
+                        if delivered != expected {
+                            handle_drift(
+                                "notify_delivery_set_mismatch",
+                                "differential",
+                                &format!(
+                                    "row {nid} for {recipient} src={src_id} kind={}: delivered={delivered} reference notifies={expected} at {now}",
+                                    src_op.kind
+                                ),
+                                Some(src_op),
+                                None,
+                                self.seed,
+                                step_idx,
+                            )?;
                         }
                     }
                 }
@@ -1264,7 +1332,7 @@ impl WorldHarness {
         self.check_erased_target_receives(step_idx)?;
 
         // Tier A.5 Universal notification sanity on active queued/delivered rows
-        self.check_notifications(step_idx)?;
+        self.check_notifications(step_idx, matches!(step, GenStep::SendMessage { .. }))?;
 
         // Periodically exercise rotating reader families including HTTP blobs, search, spaces, receipts, typing, digest
         self.check_reader_families(step_idx)?;
@@ -1530,6 +1598,9 @@ impl WorldHarness {
                 let acct_scope = format!("account:{acct_id}");
                 let (ch_id, _) = self.channels[(*ch as usize) % self.channels.len()].clone();
                 let mem = self.accounts[a].members[0].clone();
+                if kind % 5 == 2 {
+                    self.wants_touched.insert(acct_id.clone());
+                }
                 let (key, val) = match kind % 5 {
                     0 => (
                         format!("chat_exclude:{ch_id}"),
@@ -2268,8 +2339,76 @@ ref={ref_ans:#?}",
         })
     }
 
-    fn check_notifications(&mut self, step_idx: usize) -> Result<(), TestCaseError> {
+    /// Whether `recipient`'s notifications for `src` are compared as a set (A.5 ii): a message in a
+    /// root channel every account rings for, someone else's, and wants no step changed.
+    fn forced_for(&self, recipient: &str, src: &Op) -> bool {
+        matches!(src.kind.as_str(), "message.send" | "message.forward")
+            && src.account_id.as_deref() != Some(recipient)
+            && !self.wants_touched.contains(recipient)
+            && src.payload.get("channel_id").and_then(Value::as_str).is_some_and(|c| self.rung.contains(c))
+    }
+
+    /// A.5 (ii) at enqueue: for a message accepted live at this step, the recipients queued equal,
+    /// in both directions, the forced recipients the reference would notify now, with the
+    /// access-bearing payload fields (title, text, `reply_as`) equal (1a review r3 high 5).
+    fn check_enqueue_sets(&mut self, w: &World, step_idx: usize) -> Result<(), TestCaseError> {
+        let now = self.now;
+        let fresh: Vec<Op> = self
+            .reflog
+            .ops
+            .iter()
+            .filter(|o| matches!(o.kind.as_str(), "message.send" | "message.forward"))
+            .filter(|o| self.reflog.op_meta.get(&o.id).is_some_and(|m| m.received_at == now))
+            .cloned()
+            .collect();
+        for op in fresh {
+            let rows: Vec<(String, String)> = db_op(&self.env, |conn| {
+                let mut st = conn
+                    .prepare(
+                        "SELECT recipient_account_id, payload FROM notification
+                         WHERE source_op_id = ?1 AND cancelled_at IS NULL",
+                    )
+                    .unwrap();
+                st.query_map([&op.id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap()
+            });
+            for a in self.accounts.iter().map(|a| a.id.clone()).collect::<Vec<_>>() {
+                if !self.forced_for(&a, &op) {
+                    continue;
+                }
+                let expected = notify_payload(w, &a, &op, now);
+                let queued: Vec<&String> = rows.iter().filter(|(r, _)| *r == a).map(|(_, p)| p).collect();
+                let why = match (&expected, queued.is_empty()) {
+                    (Some(_), true) => Some("the reference notifies it, nothing was queued".to_string()),
+                    (None, false) => Some("queued where the reference does not notify".to_string()),
+                    (Some(exp), false) => queued
+                        .iter()
+                        .filter_map(|p| serde_json::from_str::<Value>(p).ok())
+                        .find_map(|v| payload_differs(&v, exp).map(|d| format!("{d}: server={v}"))),
+                    (None, true) => None,
+                };
+                if let Some(why) = why {
+                    handle_drift(
+                        "notify_enqueue_set_mismatch",
+                        "differential",
+                        &format!("message {} for {a} at {now}: {why}; ref={expected:?}", op.id),
+                        Some(&op),
+                        None,
+                        self.seed,
+                        step_idx,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_notifications(&mut self, step_idx: usize, live_send: bool) -> Result<(), TestCaseError> {
         let w = self.world_snapshot();
+        // a restore replay or a hostile op does not ring (and the reference's payload does not
+        // know replays): the set equality judges the live sends of `SendMessage` steps
+        if live_send {
+            self.check_enqueue_sets(&w, step_idx)?;
+        }
         let rows = db_op(&self.env, |conn| {
             let mut st = conn
                 .prepare(
@@ -2295,7 +2434,9 @@ ref={ref_ans:#?}",
             }
             let Some(oid) = src else { continue };
             let Some(op) = self.reflog.ops.iter().find(|o| o.id == oid) else { continue };
-            let eval_at = due_at.max(self.now);
+            // §6.1 A.5: the queue is judged at enqueue time, this step's clock, not at its due time
+            let _ = due_at;
+            let eval_at = self.now;
             let is_admin = w.accounts.get(&recipient).is_some_and(|a| a.is_admin);
             let notify_denied = op.entity_id.as_deref().is_some_and(|mid| {
                 matches!(op.kind.as_str(), "message.send" | "message.forward")
@@ -2632,6 +2773,22 @@ ref={ref_ans:#?}",
         });
         out
     }
+}
+
+/// The access-bearing fields of a notification payload that differ from the reference's: its
+/// title (which names the chat and the members), its text, and `reply_as`, present or absent alike
+/// (1a review r3 high 5: an absent expected `reply_as` must be absent).
+fn payload_differs(actual: &Value, expected: &NotifyPayload) -> Option<String> {
+    if actual.get("title").and_then(Value::as_str) != Some(expected.title.as_str()) {
+        return Some("title".into());
+    }
+    if actual.get("text").and_then(Value::as_str) != Some(expected.text.as_str()) {
+        return Some("text".into());
+    }
+    if actual.get("reply_as").and_then(Value::as_str) != expected.reply_as.as_deref() {
+        return Some("reply_as".into());
+    }
+    None
 }
 
 /// The registered, decision-backed differences between the server's answer and `judge_write`'s
