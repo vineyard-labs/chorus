@@ -439,11 +439,16 @@ the operator, not a member with the operator's help (§1.1).
 message binds the whole `attachments` list, so N fields over an M-byte list are N × M bytes of AD
 from one op of a few hundred kilobytes. A plan that would build more than 8 MiB is refused
 `bad_input` with no slots, by the writer and by every reader (the reader's `bad_input` has an
-empty path, §8.3), and the expansion is measured from lengths before any AD is allocated, in
-checked integer arithmetic, so a 32-bit build refuses rather than wrapping. No honest record comes
-near it: §8.3's 256 KiB payload cap allows roughly 1 300 quote-item fields over a 128 KiB
-`attachments` list, about 170 MiB, so a reader must apply this cap rather than assume the payload
-alone bounds it.
+empty path, §8.3). Each field's expansion is measured from its lengths before that field's AD is
+built, in checked integer arithmetic, so the budget bounds the AD built so far — a field is
+allocated only while it still fits — and a 32-bit build refuses rather than wrapping.
+
+The per-value limit is a different one: one `lp` field holds at most 65 535 bytes (§4.9), so no
+single bound value is ever the whole cost; the aggregate across the op's fields is what 8 MiB
+bounds. No honest record comes near it: §8.3's 256 KiB payload cap allows roughly 1 300 quote
+items — about 2 600 sealed fields — over a 40 KiB canonical `attachments` list, some 100 MiB, and
+210 such fields already pass 8 MiB (8.2 MiB), so a reader must apply this cap rather than assume
+the payload alone bounds it.
 
 ### 3.4 Padding
 
