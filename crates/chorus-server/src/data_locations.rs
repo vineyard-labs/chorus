@@ -925,6 +925,13 @@ pub const FILES: &[Location] = &[
         backup: InBackup::No("made again by the next backup"),
     },
     Location {
+        name: "backup pool lock",
+        path: Some(backups),
+        shape: Shape::Named(".chorus-pool"),
+        erase: FileErase::NoContent("an empty lock file: tells a backup run and the pool's reclaim apart"),
+        backup: InBackup::No("made again when needed"),
+    },
+    Location {
         name: "unfinished backup snapshots",
         path: Some(backups),
         shape: Shape::Named(".unfinished-chorus-"),
@@ -937,7 +944,9 @@ pub const FILES: &[Location] = &[
         name: "backup file pool",
         path: Some(backups),
         shape: Shape::Named("blobs"),
-        erase: FileErase::OutOfReach(BEFORE),
+        erase: FileErase::OutOfReach(
+            "the attachments the retained snapshots name, shared by all of them: one leaves when the last snapshot naming it rotates out (rotation reclaims the pool), and a purge removes a purged attachment's copy as it removes the live file (Astra R6-7); a snapshot that still names it keeps its copy",
+        ),
         backup: InBackup::No("it is the backup"),
     },
     Location {

@@ -141,6 +141,9 @@ pub(crate) fn drop_unused_blob(
                 "purge: an unused blob file cannot be removed yet; the expiry sweep retries it"
             ),
         }
+        // the backup pool is a second copy of the live bytes (D-443): it goes too unless a retained
+        // snapshot names it (then it leaves when that snapshot rotates out) - Astra R6-7
+        crate::backup::drop_purged_pool_blob(cfg, hash);
     }
     Ok(true)
 }

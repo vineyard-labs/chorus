@@ -104,6 +104,79 @@ fn try_lock_exclusive(_file: &File) -> bool {
     true
 }
 
+/// The file that coordinates a backup directory's shared blob pool: held shared by a run that copies
+/// into it and exclusively by the reclaimer, which removes a pool file only when no run can be about
+/// to use it (Astra R6-7).
+pub(crate) const POOL_LOCK: &str = ".chorus-pool";
+
+/// A claim on a backup directory's pool. Several backups may run at once (shared); the reclaim of
+/// unreferenced pool files runs only when none does (exclusive), so it never removes a file a run is
+/// copying or has just published.
+pub(crate) struct PoolLock(#[allow(dead_code)] File);
+
+impl PoolLock {
+    /// Join the runs copying into the pool; fails only when the pool cannot be locked at all.
+    pub(crate) fn share(root: &Path) -> std::io::Result<Self> {
+        let file = open_pool_lock(root, true, true)?;
+        #[cfg(unix)]
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::LockShared).map_err(std::io::Error::from)?;
+        Ok(Self(file))
+    }
+
+    /// The reclaimer's claim: `None` while any run holds the pool, which is not a failure (the next
+    /// rotation asks again).
+    pub(crate) fn try_exclusive(root: &Path) -> std::io::Result<Option<Self>> {
+        #[cfg(windows)]
+        {
+            // the exclusive share mode is taken by the open itself, and a run holding it makes this
+            // one fail; any failure here means "someone may be using the pool", never an error
+            return Ok(open_pool_lock(root, true, false).ok().map(Self));
+        }
+        #[cfg(not(windows))]
+        {
+            let file = open_pool_lock(root, true, true)?;
+            #[cfg(unix)]
+            {
+                use rustix::fs::{FlockOperation, flock};
+                return Ok(
+                    matches!(flock(&file, FlockOperation::NonBlockingLockExclusive), Ok(())).then_some(Self(file))
+                );
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                Ok(Some(Self(file)))
+            }
+        }
+    }
+}
+
+/// Open the pool's lock file without following a link, in a directory Chorus marked. On Windows
+/// `shared` is the claim itself: a shared open (all sharing allowed) coexists with other runs, an
+/// exclusive one takes no sharing at all.
+fn open_pool_lock(root: &Path, create: bool, shared: bool) -> std::io::Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true);
+    if create {
+        options.create(true).truncate(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = shared;
+        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+        options.mode(0o600);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let share = if shared { 0x0000_0007 } else { 0 };
+        options.share_mode(share).custom_flags(0x0020_0000);
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = shared;
+    options.open(root.join(POOL_LOCK))
+}
+
 /// The ordinary restore (and the check) stages into `chorus-restore-<16 hex>/` in the destination's
 /// parent or the work directory (`data_locations::FILES`, "recovery scratch").
 pub(crate) const RESTORE_SCRATCH: &str = "chorus-restore-";

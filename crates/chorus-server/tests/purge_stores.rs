@@ -1766,6 +1766,28 @@ fn a_purge_cannot_commit_between_the_checks_and_the_publication_of_a_backup() {
     assert_eq!(backup::generation(&w.c).unwrap(), 0);
 }
 
+/// Astra R6-7 (D-443): the backup pool is a second copy of the bytes a purge erases. A pool entry
+/// no retained snapshot names leaves with the purge, as the live file does; one a retained
+/// snapshot names stays with that snapshot until it rotates out.
+#[test]
+fn a_purge_removes_the_attachment_from_the_backup_pool() {
+    let mut w = world();
+    let body: &[u8] = b"zqxmblob the attached bytes";
+    let hash = format!("{:x}", Sha256::digest(body));
+    let pool = w.scratch().join("purge-pool");
+    let mut cfg = w.cfg.clone();
+    cfg.backup.dir = Some(pool.clone());
+    // a snapshot holding the attachment, then rotated away: only the pool copy is left
+    let snapshot = backup::create(&cfg, Some(&pool)).unwrap();
+    fs::remove_dir_all(&snapshot).unwrap();
+    let pooled = pool.join("blobs").join(&hash[..2]).join(&hash[2..4]).join(&hash);
+    assert!(pooled.is_file(), "the fixture has the attachment in the backup pool");
+
+    purge::run(&cfg, &mut w.c, &purge::Target::Message(M.into()), "test").unwrap();
+    assert!(!pooled.exists(), "the purged attachment stayed in the backup pool");
+    assert!(files_with(&w.data(), "zqxmblob").is_empty(), "and the live copy is gone too");
+}
+
 /// Finding 11 (round 3): `create` used to copy every blob of a stale copy into the shared pool
 /// before noticing the purge, and nothing ever cleaned an unreferenced pool file up. The overlap is
 /// checked right after `VACUUM INTO` now, so no blob of a purged copy is copied at all.

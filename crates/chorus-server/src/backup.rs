@@ -295,8 +295,92 @@ fn prepare_private_root(root: &Path) -> anyhow::Result<()> {
     crate::private_fs::ensure_private_dir(&pool).map_err(redacted("the backup blob pool could not be made owner-only"))
 }
 
-/// The complete files the copied database names, into the shared pool under `root`. A pool entry
-/// that is already there with the right bytes is reused; one with the right name and the wrong bytes
+/// A purge removed a blob from live storage: its copy in the backup pool goes too, unless a retained
+/// snapshot names it (then that snapshot keeps its own copy, and the pool file leaves when the last
+/// snapshot naming it rotates out). Holding the pool exclusively means a running backup is never
+/// raced; a busy pool is left to the next rotation's reclaim (Astra R6-7, D-443).
+pub(crate) fn drop_purged_pool_blob(cfg: &Config, hash: &str) {
+    (|| -> anyhow::Result<()> {
+        let configured = cfg.backup_dir();
+        if !is_chorus_backup_dir(&configured) || !crate::blobs::valid_hash(hash) {
+            return Ok(());
+        }
+        let pinned = crate::private_fs::pin_trusted_dir(&configured)?;
+        let Some(_claim) = crate::private_fs::PoolLock::try_exclusive(pinned.path())? else { return Ok(()) };
+        if retained_hashes(pinned.path())?.contains(hash) {
+            return Ok(());
+        }
+        let path = blob_path(&pinned.path().join(BLOB_POOL), hash)?;
+        match fs::remove_file(&path) {
+            Ok(()) => tracing::info!("purge: removed the attachment's copy from the backup pool"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(error = %error, "purge: the backup pool's copy cannot be removed yet")
+            }
+        }
+        Ok(())
+    })()
+    .ok();
+}
+
+/// Every hash the retained snapshots' manifests name: what a pool file has to stay for.
+fn retained_hashes(root: &Path) -> anyhow::Result<HashSet<String>> {
+    let mut retained = HashSet::new();
+    for snapshot in snapshots(root)? {
+        let snapshot = Snapshot::open(&snapshot)?;
+        retained.extend(snapshot.manifest().blobs.iter().map(|blob| blob.hash.clone()));
+    }
+    Ok(retained)
+}
+
+/// Reclaim a marked backup directory's pool: remove a file no retained snapshot names, and the
+/// `part-`/`bad-` files a run leaves beside one. Only a plain file named as the pool names them is
+/// touched, and only while no backup holds the pool (Astra R6-7).
+fn reclaim_pool_in(root: &Path) -> anyhow::Result<usize> {
+    let Some(_claim) = crate::private_fs::PoolLock::try_exclusive(root)? else { return Ok(0) };
+    // A manifest this code cannot read means the retained set is unknown: keep everything rather
+    // than guess and delete a file a snapshot still needs.
+    let retained = retained_hashes(root)?;
+    let pool = root.join(BLOB_POOL);
+    let mut removed = 0;
+    // the pool's own layout: `blobs/<2 hex>/<2 hex>/<file>`
+    for first in fs::read_dir(&pool).into_iter().flatten().flatten() {
+        if !is_plain_dir(&first.path()) {
+            continue;
+        }
+        for second in fs::read_dir(first.path()).into_iter().flatten().flatten() {
+            if !is_plain_dir(&second.path()) {
+                continue;
+            }
+            for entry in fs::read_dir(second.path()).into_iter().flatten().flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let path = entry.path();
+                let plain = path.symlink_metadata().is_ok_and(|meta| meta.file_type().is_file());
+                if !plain {
+                    continue;
+                }
+                let keeps = crate::blobs::valid_hash(&name) && retained.contains(&name);
+                let temporary = name.contains(".part-") || name.contains(".bad-");
+                if !keeps && (temporary || crate::blobs::valid_hash(&name)) && fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+    }
+    Ok(removed)
+}
+
+/// Reclaim orphaned pool files for the configured backup directory (called after rotation).
+pub fn reclaim_pool(cfg: &Config) -> anyhow::Result<usize> {
+    let configured = cfg.backup_dir();
+    if !is_chorus_backup_dir(&configured) {
+        return Ok(0);
+    }
+    let pinned = crate::private_fs::pin_trusted_dir(&configured)?;
+    reclaim_pool_in(pinned.path())
+}
+
+/// The complete files the copied database names, into the shared pool under `root`. A pool entry/// that is already there with the right bytes is reused; one with the right name and the wrong bytes
 /// is set aside for inspection and copied again, so a power loss cannot wedge every later backup
 /// (M1). A new copy is written, hashed and synced in one pass, and only then given its name.
 fn copy_blobs(
@@ -461,6 +545,9 @@ fn create_with(
     ensure!(cfg.db_path().is_file(), "the server database does not exist");
     let pinned = private_root(&to.map(Path::to_path_buf).unwrap_or_else(|| cfg.backup_dir()))?;
     let root = pinned.path().to_path_buf();
+    // a run copying into the shared pool is visible to the reclaimer, which then leaves it alone
+    // (Astra R6-7)
+    let _pool_claim = crate::private_fs::PoolLock::share(&root).map_err(redacted("the backup pool is busy"))?;
     sweep_unfinished(&root);
     for attempt in 0..2 {
         if let Some(snapshot) = take(cfg, &root, &sync_file)? {
@@ -1223,6 +1310,15 @@ fn rotate_in(root: &Path, cfg: &Config) -> anyhow::Result<()> {
     }
     for path in doomed {
         safe_remove_snapshot(root, &path)?;
+    }
+    // The last snapshot naming a blob is gone: its plaintext leaves the shared pool with it
+    // (Astra R6-7). A busy pool is reclaimed by a later rotation.
+    match reclaim_pool_in(root) {
+        Ok(0) => {}
+        Ok(removed) => tracing::info!(removed, "reclaimed attachments no retained snapshot names from the backup pool"),
+        Err(error) => {
+            tracing::warn!(error = %error, "the backup pool could not be reclaimed; a later rotation tries again")
+        }
     }
     Ok(())
 }
@@ -2129,6 +2225,60 @@ mod tests {
         drop(conn);
         drop(test_limits);
         assert!(Snapshot::open(&older).is_ok(), "and still opens");
+    }
+
+    /// Astra R6-7: the shared pool holds no plaintext for ever. A pool file no retained snapshot
+    /// names is reclaimed after rotation, together with the `part-`/`bad-` files a run leaves beside
+    /// one; the file a retained snapshot names stays, and so does anything this code did not name.
+    #[test]
+    fn a_pool_file_leaves_with_the_last_snapshot_naming_it() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-pool-reclaim-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (mut cfg, hash) = data_with_one_attachment(&src.0);
+        cfg.backup.keep_daily = 1;
+        cfg.backup.keep_weekly = 0;
+        cfg.backup.keep_monthly = 0;
+        let root = cfg.backup_dir();
+        let first = create(&cfg, None).unwrap();
+        let older = root.join("chorus-20200101-040000-0000beef");
+        fs::rename(&first, &older).unwrap();
+        let first = older;
+        let blob = blob_path(&root.join(BLOB_POOL), &hash).unwrap();
+        assert!(blob.is_file());
+        let part = blob.parent().unwrap().join(format!("{hash}.part-0000beef"));
+        fs::write(&part, b"half a copy").unwrap();
+        let bad = blob.parent().unwrap().join(format!("{hash}.bad-0000beef"));
+        fs::write(&bad, b"wrong bytes").unwrap();
+        let foreign = root.join(BLOB_POOL).join("zz").join("notes.txt");
+        fs::create_dir_all(foreign.parent().unwrap()).unwrap();
+        fs::write(&foreign, b"not a pool entry").unwrap();
+
+        // the retained snapshot still names the attachment: only the run's leftovers go
+        assert_eq!(reclaim_pool(&cfg).unwrap(), 2, "the part and aside files");
+        assert!(blob.is_file(), "a retained snapshot's attachment stays");
+        assert!(foreign.is_file(), "a file this code did not name is never removed");
+
+        // the attachment is not in the next snapshot's database; rotation drops the one that named
+        // it, and with it the pool's only reference
+        let mut clean = Config::default();
+        clean.server.data_dir = src.0.join("clean");
+        clean.backup.dir = Some(root.clone());
+        clean.backup.keep_daily = 1;
+        clean.backup.keep_weekly = 0;
+        clean.backup.keep_monthly = 0;
+        {
+            let mut conn = db::open(&clean.db_path()).unwrap();
+            db::migrate(&mut conn).unwrap();
+        }
+        let newer = create(&clean, None).unwrap();
+        assert!(newer.is_dir());
+        rotate(&clean).unwrap();
+        assert!(!first.exists(), "the older snapshot rotated out");
+        assert!(!blob.exists(), "its attachment left the shared pool with it");
+        assert!(foreign.is_file());
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
     }
 
     /// Astra R6-3: a snapshot a restore would refuse - a live projection that disagrees with the op
