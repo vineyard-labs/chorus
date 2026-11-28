@@ -16,7 +16,9 @@ use std::collections::BTreeSet;
 
 use chorus_core::api;
 use chorus_core::op::{self, CATALOGUE};
-use chorus_core::seal::classes::{Created, KeyRule, OpParts, SERVER_READ_PREF_KEYS, SERVER_READ_PREF_PREFIXES};
+use chorus_core::seal::classes::{
+    Created, KeyRule, OpParts, SERVER_READ_PREF_KEYS, SERVER_READ_PREF_PREFIXES, Segment,
+};
 use chorus_core::seal::op::{check, finish, open, open_plan, plan};
 use chorus_core::seal::{ad, cipher, enc, envelope, pad};
 use proptest::prelude::*;
@@ -1143,4 +1145,162 @@ fn the_json_finish_refills_the_opener_s_paths_and_nothing_else() {
         |depth: usize| json!([{"path": "entities", "value": nested_value(depth)}, {"path": "text", "value": "x"}]);
     assert!(api::seal_op_open_finish(&op.to_string(), &deep(limit).to_string()).is_ok());
     assert_eq!(api::seal_op_open_finish(&op.to_string(), &deep(limit + 1).to_string()), Err("bad_input".to_string()));
+}
+
+// ---- the writer cannot produce a record its own reader refuses (laneB E1 fix-r5) ----
+
+/// A deterministic splitmix64: the brief asks for a fixed seed, so a failing case reproduces from
+/// the seed alone rather than from proptest's shrinking.
+struct Seed(u64);
+
+impl Seed {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+
+    /// One value of §3.4's JSON domain: no fraction, exponent or negative zero, so the refusal it
+    /// meets is never the writer's number rule.
+    fn value(&mut self) -> Value {
+        match self.below(10) {
+            0 => Value::Null,
+            1 => Value::Bool(self.below(2) == 0),
+            2 => json!(self.below(10) as i64),
+            3 => json!(""),
+            4 => json!("x"),
+            5 => json!("a 🌌 b"),
+            6 => json!([]),
+            7 => Value::Array((0..self.below(3)).map(|i| json!(format!("e{i}"))).collect()),
+            8 => json!({"text": self.below(3), "value": []}),
+            _ => Value::Array((0..self.below(3)).map(|_| json!(self.below(5))).collect()),
+        }
+    }
+}
+
+/// Put `value` at the typed segments `classify` recorded for a path, as `op::set` does: a key finds
+/// a member, an id the array element carrying it, an index a position. The payload was built from
+/// the same paths, so a step that does not resolve is the test's error.
+fn put(root: &mut Value, segments: &[Segment], value: Value) {
+    let Some((last, rest)) = segments.split_last() else { return };
+    let mut cur = root;
+    for segment in rest {
+        cur = match (cur, segment) {
+            (Value::Object(map), Segment::Key(key)) => map.get_mut(key).expect("a member the payload holds"),
+            (Value::Array(items), Segment::Index(index)) => items.get_mut(*index).expect("an element"),
+            (Value::Array(items), Segment::Id(id)) => items
+                .iter_mut()
+                .find(|item| item.get("id").and_then(Value::as_str) == Some(id.as_str()))
+                .expect("an id"),
+            _ => panic!("a path segment does not resolve"),
+        };
+    }
+    let slot = match (cur, last) {
+        (Value::Object(map), Segment::Key(key)) => map.get_mut(key).expect("a member the payload holds"),
+        (Value::Array(items), Segment::Index(index)) => items.get_mut(*index).expect("an element"),
+        (Value::Array(items), Segment::Id(id)) => {
+            items.iter_mut().find(|item| item.get("id").and_then(Value::as_str) == Some(id.as_str())).expect("an id")
+        }
+        _ => panic!("a path segment does not resolve"),
+    };
+    *slot = value;
+}
+
+/// One generated record retried the way a device retries: some of its sealed fields already hold an
+/// envelope (a partly sealed record), and on a second copy one field is of a later version. Every
+/// writer success — the fresh plan, the retry's plan, the finished record — opens with the reader;
+/// a writer refusal is no record at all, and a later-version field is refused rather than written
+/// over (laneB E1 fix-r5's structural rule).
+fn retry_opens(kind: &str, plain: &Value, seed: &mut Seed) {
+    let created = created_for(kind);
+    let creator = created.as_ref().map(|c| Created { account_id: "acc_creator", payload: c });
+    // a record this build cannot plan is nothing to retry: the property is about writer successes
+    let Ok(slots) = plan(parts_of(kind, plain), creator) else { return };
+    let classified = chorus_core::seal::classes::classify(kind, plain).expect("a classified record");
+    let envelope_of = |slot: &chorus_core::seal::op::Slot| {
+        cipher::seal_k(&key(slot.rule), &[0x5a; 12], &slot.ad, &slot.canonical).expect("a test key seals").to_value()
+    };
+
+    // a retry over a partly sealed record: the fields still in plaintext are exactly what plan
+    // names, and finishing that plan opens back to the whole record
+    let mut partly = plain.clone();
+    let mut already: Vec<&str> = Vec::new();
+    for slot in &slots {
+        if seed.below(2) == 1 {
+            continue;
+        }
+        put(&mut partly, classified.segments(&slot.path).expect("a concrete path"), envelope_of(slot));
+        already.push(&slot.path);
+    }
+    let retry = plan(parts_of(kind, &partly), creator).unwrap_or_else(|e| panic!("{kind}: retry plan: {e}\n{partly}"));
+    let want: Vec<&str> = slots.iter().map(|s| s.path.as_str()).filter(|p| !already.contains(p)).collect();
+    assert_eq!(retry.iter().map(|s| s.path.as_str()).collect::<Vec<_>>(), want, "{kind}: the retry's slots");
+    for slot in &retry {
+        let planned = slots.iter().find(|s| s.path == slot.path).expect("a planned path");
+        assert_eq!(slot.ad, planned.ad, "{kind}: {} AD", slot.path);
+        assert_eq!(slot.canonical, planned.canonical, "{kind}: {} plaintext", slot.path);
+    }
+    let sealed = finish(kind, &partly, &seal_all(&retry)).unwrap_or_else(|e| panic!("{kind}: finish: {e}"));
+    assert!(check(kind, &sealed).is_empty(), "{kind}: check: {:?}", check(kind, &sealed));
+    let opened_plan = open_plan(parts_of(kind, &sealed), creator);
+    assert!(opened_plan.failures.is_empty(), "{kind}: open_plan: {:?}", opened_plan.failures);
+    assert!(opened_plan.newer.is_empty(), "{kind}: newer: {:?}", opened_plan.newer);
+    let resolve = |rule: KeyRule, _field: Option<&'static str>, _kids: &[[u8; 16]]| vec![key(rule)];
+    let opened = open(parts_of(kind, &sealed), creator, resolve).unwrap_or_else(|f| panic!("{kind}: open: {f:?}"));
+    assert_eq!(&opened.op, plain, "{kind}: a writer success did not open with the reader");
+    // a retry of the finished record names nothing and gives it back unchanged
+    let again = plan(parts_of(kind, &sealed), creator).unwrap_or_else(|e| panic!("{kind}: sealed retry: {e}"));
+    assert!(
+        again.is_empty(),
+        "{kind}: the sealed record planned {:?}",
+        again.iter().map(|s| &s.path).collect::<Vec<_>>()
+    );
+    assert_eq!(finish(kind, &sealed, &[]).unwrap_or_else(|e| panic!("{kind}: finishing it again: {e}")), sealed);
+
+    // a field of a later version: the writer refuses the whole record instead of writing over the
+    // marker, and the reader still reports it as newer (§3.1)
+    if let Some(slot) = slots.first() {
+        let later = |payload: &Value| {
+            let mut out = payload.clone();
+            put(&mut out, classified.segments(&slot.path).expect("a concrete path"), json!({"$s": 2}));
+            out
+        };
+        let one = later(plain);
+        assert!(plan(parts_of(kind, &one), creator).is_err(), "{kind}: a later version at {} was planned", slot.path);
+        assert_eq!(
+            open_plan(parts_of(kind, &one), creator).newer,
+            vec![(slot.path.clone(), 2)],
+            "{kind}: the newer list"
+        );
+        if slots.len() > 1 {
+            let mixed = later(&sealed);
+            assert!(
+                plan(parts_of(kind, &mixed), creator).is_err(),
+                "{kind}: a later version planned in a sealed record"
+            );
+            assert!(finish(kind, &mixed, &[]).is_err(), "{kind}: a later version finished in a sealed record");
+        }
+    }
+}
+
+/// Every writer success opens with the reader, over the class-table generator: a fresh seal, a
+/// retry over a partly sealed record, a retry over a fully sealed one, and a record with a field of
+/// a later version, which the writer refuses without altering it (laneB E1 fix-r5).
+#[test]
+fn every_writer_success_opens_with_the_reader() {
+    let mut seed = Seed(0x5EED_0000_0000_0001);
+    for _ in 0..4 {
+        let picks: Vec<bool> = (0..40).map(|_| seed.below(3) == 0).collect();
+        let vals: Vec<Value> = (0..40).map(|_| seed.value()).collect();
+        for spec in CATALOGUE {
+            let plain = normalize_file_keys(spec.kind, &payload_for(spec.kind, &picks, &vals));
+            retry_opens(spec.kind, &plain, &mut seed);
+        }
+    }
 }

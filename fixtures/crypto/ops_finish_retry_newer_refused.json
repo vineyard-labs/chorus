@@ -1,0 +1,12 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"kind\":\"message.send\",\"payload\":{\"attachments\":[],\"authors\":[\"mem_kai\"],\"channel_id\":\"chg_general\",\"entities\":[],\"text\":{\"$s\":2}},\"scope\":\"space:spc_lanterns\"}",
+    "[{\"path\":\"entities\",\"envelope\":{\"$s\":1,\"c\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"k\":\"MzMzMzMzMzMzMzMzMzMzMw\",\"n\":\"AAAAAAAAAAAAAAAA\"}}]"
+  ],
+  "description": "The same record finished with the slot list plan gives its plaintext field: a later-version field refuses the finish instead of being written over (3.1; laneB E1 fix-r5 finding 3).",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_op_finish"
+}

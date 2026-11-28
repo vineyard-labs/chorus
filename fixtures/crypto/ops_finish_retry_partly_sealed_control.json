@@ -1,0 +1,90 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"kind\":\"message.send\",\"payload\":{\"attachments\":[\"att_1\"],\"authors\":[\"mem_kai\"],\"channel_id\":\"chg_general\",\"entities\":{\"$s\":1,\"c\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"k\":\"MzMzMzMzMzMzMzMzMzMzMw\",\"n\":\"AAAAAAAAAAAAAAAA\"},\"quote\":{\"entities\":{\"$s\":1,\"c\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"k\":\"MzMzMzMzMzMzMzMzMzMzMw\",\"n\":\"AAAAAAAAAAAAAAAA\"},\"items\":[{\"authors\":[\"mem_kai\"],\"entities\":{\"$s\":1,\"c\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"k\":\"MzMzMzMzMzMzMzMzMzMzMw\",\"n\":\"AAAAAAAAAAAAAAAA\"},\"message_id\":\"msg_0\",\"occurred_at\":1,\"text\":{\"$s\":1,\"c\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"k\":\"MzMzMzMzMzMzMzMzMzMzMw\",\"n\":\"AAAAAAAAAAAAAAAA\"}},{\"authors\":[\"mem_kai\"],\"entities\":{\"$s\":1,\"c\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"k\":\"MzMzMzMzMzMzMzMzMzMzMw\",\"n\":\"AAAAAAAAAAAAAAAA\"},\"message_id\":\"msg_1\",\"occurred_at\":2,\"text\":{\"$s\":1,\"c\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"k\":\"MzMzMzMzMzMzMzMzMzMzMw\",\"n\":\"AAAAAAAAAAAAAAAA\"}}],\"message_id\":\"msg_2\",\"text\":{\"$s\":1,\"c\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"k\":\"MzMzMzMzMzMzMzMzMzMzMw\",\"n\":\"AAAAAAAAAAAAAAAA\"}},\"text\":\"Morning, all.\"},\"scope\":\"space:spc_lanterns\"}",
+    "[{\"path\":\"text\",\"envelope\":{\"$s\":1,\"c\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"k\":\"MzMzMzMzMzMzMzMzMzMzMw\",\"n\":\"AAAAAAAAAAAAAAAA\"}}]"
+  ],
+  "description": "Finishing that retry puts the one new envelope back and leaves the other sealed fields as they stand (3.3; laneB E1 fix-r5 finding 2).",
+  "expect": {
+    "account_id": "acc_vayne",
+    "entity_id": "msg_1",
+    "kind": "message.send",
+    "payload": {
+      "attachments": [
+        "att_1"
+      ],
+      "authors": [
+        "mem_kai"
+      ],
+      "channel_id": "chg_general",
+      "entities": {
+        "$s": 1,
+        "c": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "k": "MzMzMzMzMzMzMzMzMzMzMw",
+        "n": "AAAAAAAAAAAAAAAA"
+      },
+      "quote": {
+        "entities": {
+          "$s": 1,
+          "c": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "k": "MzMzMzMzMzMzMzMzMzMzMw",
+          "n": "AAAAAAAAAAAAAAAA"
+        },
+        "items": [
+          {
+            "authors": [
+              "mem_kai"
+            ],
+            "entities": {
+              "$s": 1,
+              "c": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+              "k": "MzMzMzMzMzMzMzMzMzMzMw",
+              "n": "AAAAAAAAAAAAAAAA"
+            },
+            "message_id": "msg_0",
+            "occurred_at": 1,
+            "text": {
+              "$s": 1,
+              "c": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+              "k": "MzMzMzMzMzMzMzMzMzMzMw",
+              "n": "AAAAAAAAAAAAAAAA"
+            }
+          },
+          {
+            "authors": [
+              "mem_kai"
+            ],
+            "entities": {
+              "$s": 1,
+              "c": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+              "k": "MzMzMzMzMzMzMzMzMzMzMw",
+              "n": "AAAAAAAAAAAAAAAA"
+            },
+            "message_id": "msg_1",
+            "occurred_at": 2,
+            "text": {
+              "$s": 1,
+              "c": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+              "k": "MzMzMzMzMzMzMzMzMzMzMw",
+              "n": "AAAAAAAAAAAAAAAA"
+            }
+          }
+        ],
+        "message_id": "msg_2",
+        "text": {
+          "$s": 1,
+          "c": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "k": "MzMzMzMzMzMzMzMzMzMzMw",
+          "n": "AAAAAAAAAAAAAAAA"
+        }
+      },
+      "text": {
+        "$s": 1,
+        "c": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "k": "MzMzMzMzMzMzMzMzMzMzMw",
+        "n": "AAAAAAAAAAAAAAAA"
+      }
+    },
+    "scope": "space:spc_lanterns"
+  },
+  "fn": "seal_op_finish"
+}

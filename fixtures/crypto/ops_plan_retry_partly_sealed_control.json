@@ -1,0 +1,45 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"kind\":\"message.send\",\"payload\":{\"attachments\":[\"att_1\"],\"authors\":[\"mem_kai\"],\"channel_id\":\"chg_general\",\"entities\":{\"$s\":1,\"c\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"k\":\"MzMzMzMzMzMzMzMzMzMzMw\",\"n\":\"AAAAAAAAAAAAAAAA\"},\"quote\":{\"entities\":{\"$s\":1,\"c\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"k\":\"MzMzMzMzMzMzMzMzMzMzMw\",\"n\":\"AAAAAAAAAAAAAAAA\"},\"items\":[{\"authors\":[\"mem_kai\"],\"entities\":{\"$s\":1,\"c\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"k\":\"MzMzMzMzMzMzMzMzMzMzMw\",\"n\":\"AAAAAAAAAAAAAAAA\"},\"message_id\":\"msg_0\",\"occurred_at\":1,\"text\":{\"$s\":1,\"c\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"k\":\"MzMzMzMzMzMzMzMzMzMzMw\",\"n\":\"AAAAAAAAAAAAAAAA\"}},{\"authors\":[\"mem_kai\"],\"entities\":{\"$s\":1,\"c\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"k\":\"MzMzMzMzMzMzMzMzMzMzMw\",\"n\":\"AAAAAAAAAAAAAAAA\"},\"message_id\":\"msg_1\",\"occurred_at\":2,\"text\":{\"$s\":1,\"c\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"k\":\"MzMzMzMzMzMzMzMzMzMzMw\",\"n\":\"AAAAAAAAAAAAAAAA\"}}],\"message_id\":\"msg_2\",\"text\":{\"$s\":1,\"c\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"k\":\"MzMzMzMzMzMzMzMzMzMzMw\",\"n\":\"AAAAAAAAAAAAAAAA\"}},\"text\":\"Morning, all.\"},\"scope\":\"space:spc_lanterns\"}",
+    ""
+  ],
+  "description": "A retry over a partly sealed record under the AD cap: the fields already holding a well-formed envelope get no slot, and the plaintext text is the one left to seal (3.3; laneB E1 fix-r5 finding 2).",
+  "expect": [
+    {
+      "ad": "Y2hvcnVzLXNlYWwvMQAAEnNwYWNlOnNwY19sYW50ZXJucwAHbWVzc2FnZQAFbXNnXzEABHRleHQABAAHYWNjb3VudAALImFjY192YXluZSIACmNoYW5uZWxfaWQADSJjaGdfZ2VuZXJhbCIAB2F1dGhvcnMAC1sibWVtX2thaSJdAAthdHRhY2htZW50cwAJWyJhdHRfMSJd",
+      "bound": [
+        [
+          "account",
+          "acc_vayne"
+        ],
+        [
+          "channel_id",
+          "chg_general"
+        ],
+        [
+          "authors",
+          [
+            "mem_kai"
+          ]
+        ],
+        [
+          "attachments",
+          [
+            "att_1"
+          ]
+        ]
+      ],
+      "canonical": "Ik1vcm5pbmcsIGFsbC4i",
+      "coordinates": {
+        "path": "text",
+        "row": "msg_1",
+        "scope": "space:spc_lanterns",
+        "table": "message"
+      },
+      "field": null,
+      "path": "text",
+      "rule": "space"
+    }
+  ],
+  "fn": "seal_op_plan"
+}

@@ -72,6 +72,15 @@ implementation can rebuild the same public keys and signatures; core signs deter
 | `seal_op_open_finish` | op (JSON text), `[{path, value}]` | The op with each opened value put back at its path: exactly the plan's paths, each once, a locked or newer field as `null` (a newer field takes exactly `null`, never content); a list that does not match, a sealed path that is not an envelope or a plain value shaped like one is `bad_input` |
 | `seal_op_check` | op (JSON text) | `{ok, failures: [[path, code], .]}`: the server's keyless view (8.2) — `must_seal`, `bad_envelope`, `bad_size`, `newer_version` |
 
+The `ops_*retry_*` files are the writer's retry rule (laneB E1 fix-r5): one read of the record as
+its reader reads it, so `plan` and `finish` never return one the reader refuses. A field of a later
+version refuses the record rather than being written over or sealed as content
+(`ops_plan_retry_newer_refused`, `ops_finish_retry_newer_refused`); a card carrying a wrap list is
+refused on the retry path too (`ops_plan_retry_card_wraps_refused`,
+`ops_finish_retry_card_wraps_refused`); and a partly sealed record names only its plaintext fields,
+while its AD budget counts the fields already sealed as well
+(`ops_plan_retry_partly_sealed_control`, `ops_finish_retry_partly_sealed_control`).
+
 Stage 1's records (§4.1, §4.2, §4.8, §4.9) take one object holding the record's fields. The root
 object is `{account, epoch, kid, p, exchange_spki, sign_spki, reason, at}`; a MAC entry point adds
 `kmac` (32 bytes) and the record's own lists, and a check adds `tag` or `sig`.
