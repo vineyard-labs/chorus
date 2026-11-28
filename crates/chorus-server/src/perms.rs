@@ -1217,9 +1217,9 @@ pub fn read_only(conn: &Connection, o: &Op) -> anyhow::Result<Option<WriteDenial
         crate::ancestry::WalkOutcome::Root { space_id, .. } if space_id == space => Ok(None),
         // An absent parent row is the never-seen answer, not the deleted one (review r4 high 1):
         // only `has_purged_parent` above proves erasure.
-        crate::ancestry::WalkOutcome::MissingParentMessage { .. } => Ok(Some(WriteDenial::forbidden(
-            format!("you don't have the {} permission in this channel", perm_label(o)),
-        ))),
+        crate::ancestry::WalkOutcome::MissingParentMessage { .. } => {
+            Ok(Some(WriteDenial::forbidden(format!("you don't have the {} permission in this channel", perm_label(o)))))
+        }
         _ => Ok(Some(WriteDenial::read_only(GONE))),
     }
 }

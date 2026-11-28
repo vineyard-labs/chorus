@@ -2159,7 +2159,10 @@ fn reg_r4f1_read_mark_on_a_foreign_spaces_public_message_answers_as_unknown() {
         };
         let foreign = answer(&m_elsewhere);
         let never_seen = answer(&unknown);
-        assert_eq!(foreign, never_seen, "{kind}: a public message in a space it cannot enter must answer as an unknown id");
+        assert_eq!(
+            foreign, never_seen,
+            "{kind}: a public message in a space it cannot enter must answer as an unknown id"
+        );
         assert_eq!(never_seen, view_text, "{kind}: the never-seen answer is the view-first text");
     }
 }
