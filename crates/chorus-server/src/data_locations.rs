@@ -1004,6 +1004,33 @@ pub const FILES: &[Location] = &[
         backup: InBackup::No("a copy of a backup being imported"),
     },
     Location {
+        name: "installer packing stage",
+        path: None,
+        shape: Shape::Tree,
+        erase: FileErase::OutOfReach(
+            "`scripts/pack-linux.ps1 -WithData` writes a plaintext snapshot to the bundle's import/ while packing, on the packing machine; the script removes it once the bundle exists (a failed run leaves it for the operator)",
+        ),
+        backup: InBackup::No("it is a backup"),
+    },
+    Location {
+        name: "installer bundle",
+        path: None,
+        shape: Shape::Tree,
+        erase: FileErase::OutOfReach(
+            "the chorus-linux-<version>.tar.gz the operator carries to the server holds the same plaintext snapshot with -WithData; the operator keeps it and deletes it themselves, outside any automatic deletion",
+        ),
+        backup: InBackup::No("it is a backup"),
+    },
+    Location {
+        name: "installer import input",
+        path: None,
+        shape: Shape::Named("import"),
+        erase: FileErase::OutOfReach(
+            "`deploy/linux/install.sh --import` reads the snapshot from import/ beside the unpacked bundle; it copies it into import-work/in (owner-only) and never deletes this operator-held copy: delete the unpacked bundle after a successful import",
+        ),
+        backup: InBackup::No("it is a backup"),
+    },
+    Location {
         name: "in-memory copies (webhook retries, socket queues)",
         path: None,
         shape: Shape::Tree,
@@ -1588,6 +1615,35 @@ mod tests {
         cfg.server.data_dir = PathBuf::from("/opt/chorus/data");
         let leftover = PathBuf::from("/opt/chorus/import-work/in/chorus-20261101-040000-00000001/chorus.db");
         assert!(import.covers(&cfg, &leftover));
+
+        // Astra R6-14: the plaintext copies the installer path makes elsewhere are declared too:
+        // the packing stage the script removes, the bundle the operator carries, and the extracted
+        // import/ the script reads and never deletes.
+        let find =
+            |name: &str| FILES.iter().find(|loc| loc.name == name).unwrap_or_else(|| panic!("{name} is registered"));
+        let packing = find("installer packing stage");
+        let FileErase::OutOfReach(packing_reason) = packing.erase else { panic!("no purge reaches a packing machine") };
+        assert!(packing_reason.contains("pack-linux.ps1") && packing_reason.contains("import/"), "{packing_reason}");
+        let bundle = find("installer bundle");
+        let FileErase::OutOfReach(bundle_reason) = bundle.erase else { panic!("no purge reaches a carried bundle") };
+        assert!(bundle_reason.contains("operator") && bundle_reason.contains("-WithData"), "{bundle_reason}");
+        let input = find("installer import input");
+        assert!(matches!(input.shape, Shape::Named("import")));
+        let FileErase::OutOfReach(input_reason) = input.erase else { panic!("no purge reaches an operator's bundle") };
+        assert!(input_reason.contains("import-work/in"), "{input_reason}");
+        assert!(
+            install.contains("$HERE/import"),
+            "the registry names the directory install.sh reads the snapshot from"
+        );
+        assert!(
+            install.contains("Delete the unpacked bundle") || install.contains("delete the unpacked bundle"),
+            "install.sh tells the operator about the plaintext copy it leaves"
+        );
+        let pack = include_str!("../../../scripts/pack-linux.ps1");
+        assert!(
+            pack.contains("Remove-Item -Recurse -Force (Join-Path $stage 'import')"),
+            "pack-linux.ps1 removes its plaintext staging copy once the bundle exists"
+        );
     }
 
     /// H1 (round 3): a snapshot archives a database location as `snapshot/chorus.db`, the one name
