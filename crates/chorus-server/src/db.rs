@@ -54,9 +54,11 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
 
 pub fn open(path: &Path) -> anyhow::Result<Connection> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        std::fs::create_dir_all(dir).context("the database's directory could not be created")?;
     }
-    let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+    // A fixed category, with SQLite's own text dropped: it can name the configured pathname, which
+    // is not for stderr or a log (Astra R6-16).
+    let conn = Connection::open(path).map_err(|_| anyhow::anyhow!("the database could not be opened"))?;
     pragmas(&conn)?;
     Ok(conn)
 }
@@ -120,9 +122,10 @@ pub fn migrate(conn: &mut Connection) -> anyhow::Result<usize> {
         && !recorded.is_empty()
         && MIGRATIONS[from - 1].0 != recorded
     {
+        // The stored name is database-supplied text: never printed (Astra R6-16). The category
+        // keeps the actionable explanation.
         anyhow::bail!(
-            "this database was migrated by a different build (its last migration is {recorded}, not the \
-             one this binary would have applied at that version): refusing to touch it - start it on the \
+            "this database was migrated by a different build: refusing to touch it - start it on the \
              build that wrote it, or restore a backup taken by this one"
         );
     }
@@ -216,6 +219,40 @@ pub fn backup_to(conn: &Connection, dest: &Path) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Astra R6-16: migration and open diagnostics never echo database-supplied text or the
+    /// configured database pathname. A value stored by another build and a path that cannot be
+    /// opened both come back as fixed categories, with the actionable explanation kept.
+    #[test]
+    fn database_diagnostics_never_echo_supplied_text_or_the_configured_path() {
+        let target =
+            std::env::var_os("CARGO_TARGET_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = target.join(format!("db-redact-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let marker = "synthetic-database-marker";
+
+        // a name another build stored as its last migration
+        let db = root.join("marked.db");
+        let conn = open(&db).unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TABLE server_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO server_meta (key, value) VALUES ('schema_version', '1');"
+        ))
+        .unwrap();
+        set_meta(&conn, "last_migration", &format!("{marker}_migration")).unwrap();
+        drop(conn);
+        let mut conn = open(&db).unwrap();
+        let error = format!("{:#}", migrate(&mut conn).unwrap_err());
+        assert!(error.contains("different build") && error.contains("restore a backup"), "{error}");
+        assert!(!error.contains(marker), "the stored migration text was echoed: {error}");
+
+        // a configured path that cannot be opened
+        let marked_path = root.join(marker);
+        std::fs::create_dir(&marked_path).unwrap();
+        let error = format!("{:#}", open(&marked_path).unwrap_err());
+        assert!(error.contains("could not be opened"), "{error}");
+        assert!(!error.contains(marker), "the configured path was echoed: {error}");
+    }
 
     /// A bare relative destination has an empty parent, which is not a directory to create: the copy
     /// must land beside the process, the same way `backup::create` and the restore treat the empty
