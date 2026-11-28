@@ -933,7 +933,11 @@ pub fn seal_op_open_finish(op_json: &str, slots_json: &str) -> Result<String, St
 ///
 /// `keys_json` is the simplest resolver a vector can express: `{"<rule>": ["<b64 key>", …]}`, and
 /// for an audience rule `{"audience:<field>": [...]}` (a bare `audience` is the fallback). The
-/// answer is `{"ok": true, "op": …}` or `{"ok": false, "failures": [[path, code], …]}`.
+/// answer is `{"ok": true, "op": …, "locked"?: [path], "newer"?: [path]}` or
+/// `{"ok": false, "failures": [[path, code], …]}`. On success every sealed path holds the opened
+/// value or `null`, and the two optional lists name the paths left null — no held key (`locked`) and
+/// a later version (`newer`) — so a consumer reads them before treating a null as absent (§8.3,
+/// §3.1). Any failure delivers nothing (§8.3).
 #[cfg(feature = "seal")]
 pub fn seal_op_open(op_json: &str, created_json: &str, keys_json: &str) -> Result<String, String> {
     use std::collections::BTreeMap;

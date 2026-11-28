@@ -58,7 +58,15 @@ export interface OpenOpInput {
 }
 
 export type OpenOpResult =
+  /**
+   * Success: `op` is the record with every sealed path filled — the opened value, or `null` where
+   * the device could not open it. `locked` names the paths left null because no key this device
+   * holds opens them, `newer` those whose envelope is a later version this build cannot read; each
+   * list is absent when empty. Neither null means the field was absent or cleared: read the two
+   * lists before treating a null as "not set" (ENCRYPTION.md §8.3, §3.1).
+   */
   | { ok: true; op: unknown; locked?: string[]; newer?: string[] }
+  /** Nothing is delivered: `[path, code]` for every refusal, sorted by path. */
   | { ok: false; failures: [string, string][] };
 
 /**
@@ -224,9 +232,16 @@ export async function openOpPlanned(
  * associated data and its envelope; each envelope is opened with the keys its rule resolves to, and
  * the opened values are put back through `open_finish`. Every failure is reported as `[path, code]`
  * and sorted, so a structural refusal (`must_seal`), a missing key (`no_key`) and a corrupt
- * plaintext (`bad_input`) arrive together. Nothing is returned unless every value opens. A key map
- * or resolver answer that is not a list of issued keys rejects the call instead (`bad_input` /
- * `bad_key`), as the record map is checked up front.
+ * plaintext (`bad_input`) arrive together, and when there is any, nothing is delivered
+ * (`{ok: false}`). A key map or resolver answer that is not a list of issued keys rejects the call
+ * instead (`bad_input` / `bad_key`), as the record map is checked up front.
+ *
+ * Success is `{ok: true, op, locked?, newer?}`: every sealed path is filled, with the opened value
+ * or `null`, and the two optional lists name the paths that stayed null — `locked` (no key this
+ * device holds opens it yet) and `newer` (the envelope is a later version). A null there is not an
+ * absent or cleared field: consult the lists before projecting absence. A value that fails to open,
+ * or opens to a value it cannot be (§3.6), fails the record as a whole instead of shrinking the
+ * lists.
  */
 export async function openOp(input: OpenOpInput): Promise<OpenOpResult> {
   const i = inputs();

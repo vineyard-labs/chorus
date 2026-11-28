@@ -195,8 +195,11 @@ const table: Record<string, Entry> = {
 /**
  * Nothing is pending on the web: `seal_op_open` (ENCRYPTION.md §8.3) runs through the page's own
  * opener (`./op`), which core's keyless `seal_op_open_plan`/`seal_op_open_finish` feed and WebCrypto
- * opens. Every vector in `fixtures/crypto/` therefore executes here; the count below fails if one
- * ever gains no implementation, so a silently skipped file is a failure too (laneB E1d).
+ * opens, and those two halves are entry points of their own (`sealOpOpenFinishJson` is what the
+ * page's refill calls). A success carries the opened values, a `null` at every path the device could
+ * not open, and the `locked`/`newer` lists naming them. Every vector in `fixtures/crypto/` therefore
+ * executes here; the count below fails if one ever gains no implementation, so a silently skipped
+ * file is a failure too (laneB E1d).
  */
 
 const swTable: Record<string, (fixture: Fixture) => Promise<unknown> | unknown> = {
