@@ -600,6 +600,14 @@ impl JsonReplica {
         Ok(())
     }
 
+    /// Taking over syncing: the saved ops (JSON array), read from disk before `reload_meta`; the
+    /// saved copy wins over this tab's (SYNC §6.5).
+    pub fn absorb_saved(&mut self, ops_json: &str) -> Result<(), String> {
+        let ops = parse_ops(ops_json)?;
+        self.0.absorb_saved(ops);
+        Ok(())
+    }
+
     /// Take over syncing from what the last syncing tab saved (`meta_json`, `hlc_last`: empty
     /// strings when nothing was).
     pub fn reload_meta(&mut self, meta_json: &str, hlc_last: &str, now: i64) -> Result<(), String> {

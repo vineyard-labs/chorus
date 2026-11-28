@@ -1312,6 +1312,11 @@ pub struct MemStore {
     /// reload of the saved outbox, a copy loaded or taken over), so the engine re-indexes them.
     #[serde(skip)]
     pub(crate) restore_version: u64,
+    /// Tombstones: ops the person gave up (a held op cancelled, D-076; a refused one dismissed from
+    /// *Sync issues*). Saved with the outbox so that no tab can send one again from a copy it still
+    /// holds in memory ([`MemStore::wants`]); one goes when a server copy of its op arrives.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub dropped: BTreeSet<String>,
 }
 
 fn de_dismissed_parents<'de, D: serde::Deserializer<'de>>(
@@ -1483,14 +1488,19 @@ impl MemStore {
         self.restoring.contains(id)
     }
 
+    /// The one answer to "is this op still wanted on its way to the server" (r7 O0): no server
+    /// `seq`, not refused, not given up ([`MemStore::dropped`]). Every path that can put an op on
+    /// the wire asks it — both queue walks, [`ClientStore::unaccepted`], the outbox count, and the
+    /// replica's `relist_unsent`, `adopt_local` and takeover — so a copy one tab still holds cannot
+    /// bring back what the person cancelled or dismissed in another.
+    pub fn wants(&self, o: &Op) -> bool {
+        o.seq.is_none() && !self.rejected.contains_key(&o.id) && !self.dropped.contains(&o.id)
+    }
+
     fn pending_ops(&self, restore: bool) -> impl Iterator<Item = &Op> {
         let restoring = restore.then(|| self.restoring.iter()).into_iter().flatten();
         let new = (!restore).then(|| self.local_order.iter().filter(|id| !self.is_restoring(id))).into_iter().flatten();
-        restoring
-            .chain(new)
-            .filter(|id| !self.rejected.contains_key(*id))
-            .filter_map(|id| self.ops.get(id))
-            .filter(|o| o.seq.is_none())
+        restoring.chain(new).filter_map(|id| self.ops.get(id)).filter(|o| self.wants(o))
     }
 }
 
@@ -1517,7 +1527,7 @@ impl ClientStore for MemStore {
         self.meta_dirty = true;
     }
     fn put_remote(&mut self, op: Op) {
-        if self.rejected.remove(&op.id).is_some() | self.restoring.remove(&op.id) {
+        if self.rejected.remove(&op.id).is_some() | self.restoring.remove(&op.id) | self.dropped.remove(&op.id) {
             self.meta_dirty = true;
         }
         self.dirty.insert(op.id.clone());
@@ -1552,7 +1562,7 @@ impl ClientStore for MemStore {
         self.restore_version
     }
     fn unaccepted(&self, id: &str) -> bool {
-        self.ops.get(id).is_some_and(|o| o.seq.is_none()) && !self.rejected.contains_key(id)
+        self.ops.get(id).is_some_and(|o| self.wants(o))
     }
     fn restoring_in(&self, scope: &str) -> bool {
         self.pending_ops(true).any(|o| o.scope == scope)

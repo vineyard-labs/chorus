@@ -332,7 +332,9 @@ export class SyncClient {
       for (;;) {
         const ops = await loadOps(after, OPS_PER_READ);
         if (!ops.length) break;
-        this.replica.absorb(JSON.stringify(ops), '[]');
+        // what is on disk wins over this tab's copies (SYNC §6.5): a restore copy the last tab
+        // demoted is pending here because the disk says so; what it gave up is tombstoned in meta
+        this.replica.absorbSaved(JSON.stringify(ops));
         after = ops[ops.length - 1].id;
         if (ops.length < OPS_PER_READ) break;
         await yieldToUi();

@@ -253,6 +253,13 @@ impl WebReplica {
         self.0.absorb(ops_json, removed_json).map_err(|m| JsError::new(&m))
     }
 
+    /// Taking over syncing: the saved ops (a JSON array), read from disk before `reloadMeta`; the
+    /// saved copy wins over this tab's (SYNC §6.5).
+    #[wasm_bindgen(js_name = absorbSaved)]
+    pub fn absorb_saved(&mut self, ops_json: &str) -> Result<(), JsError> {
+        self.0.absorb_saved(ops_json).map_err(|m| JsError::new(&m))
+    }
+
     /// This tab takes over syncing from what the last syncing tab saved.
     #[wasm_bindgen(js_name = reloadMeta)]
     pub fn reload_meta(&mut self, meta_json: &str, hlc_last: &str, now: f64) -> Result<(), JsError> {

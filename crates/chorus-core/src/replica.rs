@@ -138,7 +138,7 @@ impl Replica {
             .store
             .ops
             .values()
-            .filter(|o| o.seq.is_none() && !listed.contains(&o.id) && !self.store.rejected.contains_key(&o.id))
+            .filter(|o| !listed.contains(&o.id) && self.store.wants(o))
             .map(|o| (o.hlc, o.id.clone()))
             .collect();
         if unsent.is_empty() {
@@ -169,7 +169,7 @@ impl Replica {
     /// as if made here, and out to the server when it's connected. Ones it has already are skipped.
     pub fn adopt_local(&mut self, ops: Vec<Op>, now: i64) -> Vec<Frame> {
         for o in ops {
-            if o.seq.is_some() || self.store.ops.contains_key(&o.id) {
+            if !self.store.wants(&o) || self.store.ops.contains_key(&o.id) {
                 continue;
             }
             self.clock.observe(o.hlc, now.max(0) as u64);
@@ -183,20 +183,15 @@ impl Replica {
     /// catches up, and ops it evicted leave (SYNC §6.1). Nothing here is saved again.
     pub fn absorb(&mut self, ops: Vec<Op>, removed: Vec<String>) {
         for o in ops {
+            // a broadcast never moves a confirmed copy back to pending: only the takeover's read of
+            // the disk may ([`Replica::absorb_saved`])
             if let Some(mine) = self.store.ops.get(&o.id)
-                && (*mine == o || (mine.seq.is_some() && o.seq.is_none()))
+                && mine.seq.is_some()
+                && o.seq.is_none()
             {
-                continue; // the same copy, or a confirmed one going back to pending
+                continue;
             }
-            // the clock must be above anything this tab can see, or an op it makes next can sort
-            // before the one it just absorbed (SYNC §6.1)
-            self.clock.observe(o.hlc, o.hlc.pt);
-            self.store.touched.insert(o.id.clone());
-            if self.store.restoring.contains(&o.id) {
-                // a restore copy this tab did not hold yet: the engine indexes it again
-                self.store.restore_version += 1;
-            }
-            self.store.ops.insert(o.id.clone(), o);
+            self.take_copy(o);
         }
         for id in removed {
             if self.store.ops.remove(&id).is_some() {
@@ -207,9 +202,49 @@ impl Replica {
         self.store.local_order.retain(|id| ops.get(id).is_some_and(|o| o.seq.is_none()));
     }
 
+    /// This tab takes over syncing (SYNC §6.5, r7 O6): the ops as the last syncing tab saved them,
+    /// read from disk a slice at a time, before [`Replica::reload_meta`]. What is on disk is the
+    /// truth over this tab's copies — it was saved before anything was broadcast — so the saved copy
+    /// wins, a confirmed one included: a restore copy the last tab demoted (pending, its server
+    /// stamps kept) is pending here because the disk says so, not because a list says so. The one
+    /// stale copy a disk can hold is a copy without a server stamp that another tab saved after this
+    /// op was confirmed (a pre-ack copy saved late): it never replaces a stamped one.
+    pub fn absorb_saved(&mut self, ops: Vec<Op>) {
+        for o in ops {
+            if let Some(mine) = self.store.ops.get(&o.id)
+                && mine.seq.is_some()
+                && o.received_at.is_none()
+            {
+                continue;
+            }
+            self.take_copy(o);
+        }
+        let ops = &self.store.ops;
+        self.store.local_order.retain(|id| ops.get(id).is_some_and(|o| o.seq.is_none()));
+    }
+
+    /// Hold `o` as this tab's copy (from another tab, or from disk).
+    fn take_copy(&mut self, o: Op) {
+        if self.store.ops.get(&o.id) == Some(&o) {
+            return;
+        }
+        // the clock must be above anything this tab can see, or an op it makes next can sort
+        // before the one it just absorbed (SYNC §6.1)
+        self.clock.observe(o.hlc, o.hlc.pt);
+        self.store.touched.insert(o.id.clone());
+        if self.store.restoring.contains(&o.id) {
+            // a restore copy this tab did not hold yet: the engine indexes it again
+            self.store.restore_version += 1;
+        }
+        self.store.ops.insert(o.id.clone(), o);
+    }
+
     /// This tab takes over syncing: the metadata as the last syncing tab saved it (cursors,
-    /// scopes, outbox), plus anything of this tab's own that isn't listed there; the clock goes
-    /// past the saved one.
+    /// scopes, outbox, tombstones), plus anything of this tab's own that isn't listed there; the
+    /// clock goes past the saved one. Read the saved ops first ([`Replica::absorb_saved`]): the
+    /// saved restoring list never *makes* a copy pending — an id on it whose op the disk does not
+    /// hold pending is simply not sent (metadata from an older build can list an op the person
+    /// cancelled, Astra r6 #1).
     pub fn reload_meta(&mut self, meta: Option<MemStore>, hlc_last: Option<crate::hlc::Hlc>, now: i64) {
         if let Some(m) = meta {
             let mine = std::mem::take(&mut self.store.local_order);
@@ -220,18 +255,15 @@ impl Replica {
             self.store.rejected = m.rejected;
             self.store.restoring = m.restoring;
             self.store.restore_version += 1;
-            // The saved restoring list is the truth (Astra r6 #2): the syncing tab demoted these
-            // ops for a restored server and saved them pending, but `absorb` kept this tab's older
-            // confirmed copies over those pending ones (a stale broadcast must not undo a
-            // confirmation). Left confirmed they are in neither queue and never restored, and
-            // with the new epoch saved no welcome reconciles again — so clear their old `seq` here.
-            // A copy the server already has is acked again with its stamp; nothing is sent twice.
-            for id in self.store.restoring.iter() {
-                if let Some(o) = self.store.ops.get_mut(id)
-                    && o.seq.is_some()
-                {
-                    o.seq = None;
+            // What the person gave up in the last syncing tab: this tab may still hold a copy (it
+            // missed the removal when that tab closed). It goes here as it went there (r7 O0).
+            self.store.dropped.extend(m.dropped);
+            let dropped: Vec<String> = self.store.dropped.iter().cloned().collect();
+            for id in dropped {
+                self.store.restoring.remove(&id);
+                if self.store.ops.remove(&id).is_some() {
                     self.store.touched.insert(id.clone());
+                    self.store.removed.insert(id);
                 }
             }
             self.store.dismissed_parents.extend(m.dismissed_parents);
@@ -420,7 +452,11 @@ impl Replica {
             // creating there) marks its dependents `Rejected` like a refused send
             self.store.dismissed_parents.insert((dep.table.to_string(), dep.id));
         }
+        // given up for good, in every tab (r7 O0): out of both queues, and a tombstone saved with
+        // the outbox, so a tab that missed this removal cannot send its copy after taking over
         self.store.local_order.retain(|x| x != id);
+        self.store.restoring.remove(id);
+        self.store.dropped.insert(id.into());
         self.store.dirty.remove(id);
         self.store.touched.insert(id.into());
         self.store.removed.insert(id.into());
@@ -563,6 +599,7 @@ impl MemStore {
             removed: Default::default(),
             dismissed_parents: self.dismissed_parents.clone(),
             restore_version: 0,
+            dropped: self.dropped.clone(),
         }
     }
 }
@@ -1231,7 +1268,7 @@ mod tests {
         assert_eq!(saved_meta.restoring.iter().collect::<Vec<_>>(), vec![&m.id]);
 
         // the leader's tab closes; the follower reads what it saved and takes over
-        follower.absorb(saved.ops.clone(), saved.removed.clone());
+        follower.absorb_saved(saved.ops.clone());
         follower.reload_meta(Some(saved_meta), Some(saved.hlc_last), 5001);
         follower.connect(clock, "tok");
         let out = follower.on_frame(welcome("e2", false), 5001);
@@ -1276,6 +1313,140 @@ mod tests {
             })
             .collect();
         assert_eq!(sent, vec![react.id.clone()], "then the reaction");
+    }
+
+    /// How the person gave up an op in [`takeover_does_not_replay_what_was_given_up`].
+    #[derive(Clone, Copy, Debug)]
+    enum GiveUp {
+        /// a held restore copy, cancelled (D-076)
+        Cancel,
+        /// a refused restore copy, dismissed from *Sync issues*
+        Dismiss,
+        /// cancelled by a build that left the id on the saved restoring list, without a tombstone
+        Legacy,
+        /// a held new op made in the other tab, cancelled
+        CancelNew,
+    }
+
+    /// Astra r6 finding 1: a tab taking over must not send what the person gave up in the tab that
+    /// synced before it. Two tabs hold M; the leader restores it, the person cancels (or dismisses)
+    /// it there, the leader saves the removal and closes before the follower hears of it. The
+    /// follower takes over from what is on disk (no M) and the saved outbox, and the next welcome
+    /// sends nothing: no M, flagged or not. Also with metadata saved by a build that left M's id on
+    /// the restoring list, and for a new op the follower made and the leader cancelled.
+    #[test]
+    fn takeover_does_not_replay_what_was_given_up() {
+        let failed: Vec<GiveUp> = [GiveUp::Cancel, GiveUp::Dismiss, GiveUp::Legacy, GiveUp::CancelNew]
+            .into_iter()
+            .filter(|how| std::panic::catch_unwind(|| takeover_after_giving_up(*how)).is_err())
+            .collect();
+        assert!(failed.is_empty(), "replayed after a takeover: {failed:?}");
+    }
+
+    fn takeover_after_giving_up(how: GiveUp) {
+        let space = format!("space:{}", crate::id::new_id(1, [8; 10]));
+        let channel = crate::id::new_id(1, [2; 10]);
+        let scopes = vec![space.clone()];
+        let welcome = |epoch: &str, reconcile: bool| Frame::Welcome {
+            server_time: 5000,
+            epoch: epoch.into(),
+            account_id: "a".into(),
+            offset_ms: 0,
+            scopes: scopes.clone(),
+            max_seq: Default::default(),
+            reconcile,
+            core_min: String::new(),
+            read_only: None,
+        };
+        let clock = ClockReading { wall: 5000, mono: None, boot_id: None };
+        let send = |n: u8| NewOp {
+            kind: "message.send".into(),
+            scope: space.clone(),
+            entity_id: Some(crate::id::new_id(1, [n; 10])),
+            payload: json!({"channel_id": channel, "text": "hi", "authors": []}),
+            member_id: None,
+            user_time: None,
+        };
+        let pushed = |frames: &[Frame]| -> Vec<String> {
+            frames
+                .iter()
+                .flat_map(|f| match f {
+                    Frame::Push { ops, .. } => ops.iter().map(|o| o.id.clone()).collect(),
+                    _ => vec![],
+                })
+                .collect()
+        };
+        let mut leader = Replica::new("dev", 1);
+        let mut follower = Replica::new("dev", 1);
+        let given_up = if let GiveUp::CancelNew = how {
+            for r in [&mut leader, &mut follower] {
+                r.store.set_epoch("e1");
+                r.store.set_scopes(&scopes);
+            }
+            leader.take_changes();
+            leader.connect(clock.clone(), "tok");
+            leader.on_frame(welcome("e1", false), 5000);
+            // the follower writes F and hands it over; the server holds it; the person cancels
+            let (f, _) = follower.create(send(5), &now(5000), [5; 10]).unwrap();
+            let handed = follower.take_changes();
+            let out = leader.adopt_local(handed.ops, 5000);
+            let Some(Frame::Push { batch, .. }) = out.into_iter().next() else { panic!("F goes out") };
+            let later = crate::sync::AckResult::later(f.id.clone(), "slow_mode", "wait".into(), 30_000);
+            leader.on_frame(Frame::Ack { batch, results: vec![later] }, 5001);
+            assert!(leader.cancel_held(&f.id));
+            f.id
+        } else {
+            // both tabs hold M confirmed under the old epoch
+            let (mut m, _) = leader.create(send(3), &now(1000), [4; 10]).unwrap();
+            m.seq = Some(7);
+            m.account_id = Some("a".into());
+            m.device_id = Some("dev".into());
+            m.received_at = Some(1000);
+            m.occurred_at = Some(1000);
+            for r in [&mut leader, &mut follower] {
+                r.store.put_remote(m.clone());
+                r.store.compact();
+                r.store.set_epoch("e1");
+                r.store.set_scopes(&scopes);
+            }
+            leader.take_changes();
+            follower.take_changes();
+            // the leader reconciles with a restored server and pushes M's restore copy
+            leader.connect(clock.clone(), "tok");
+            let out = leader.on_frame(welcome("e2", true), 5000);
+            let Some(Frame::Push { batch, restore: true, .. }) = out.into_iter().next() else {
+                panic!("M's restore copy goes out")
+            };
+            // the follower hears of the demotion (and keeps its confirmed copy, as a broadcast must)
+            let demoted = leader.take_changes();
+            follower.absorb(demoted.ops.clone(), demoted.removed.clone());
+            let result = match how {
+                GiveUp::Dismiss => crate::sync::AckResult::err(m.id.clone(), "forbidden", "no".into(), false),
+                _ => crate::sync::AckResult::later(m.id.clone(), "suspended", "wait".into(), 30_000),
+            };
+            leader.on_frame(Frame::Ack { batch, results: vec![result] }, 5001);
+            match how {
+                GiveUp::Dismiss => assert!(leader.dismiss_issue(&m.id)),
+                _ => assert!(leader.cancel_held(&m.id)),
+            }
+            m.id
+        };
+        // the leader saves the removal and closes before the follower hears of it
+        let saved = leader.take_changes();
+        assert!(saved.removed.contains(&given_up), "{how:?}: deleted from the device");
+        let mut meta = saved.meta.clone().expect("the outbox is saved");
+        if let GiveUp::Legacy = how {
+            meta.restoring.push(given_up.clone());
+            meta.dropped.clear();
+        }
+        // the disk holds no copy of it: the takeover's read of the saved ops has none to give
+        follower.absorb_saved(Vec::new());
+        follower.reload_meta(Some(meta), Some(saved.hlc_last), 5002);
+        assert_eq!(follower.pending_count(), 0, "{how:?}: nothing is on its way");
+        follower.connect(clock, "tok");
+        let out = follower.on_frame(welcome("e2", false), 5003);
+        assert!(!pushed(&out).contains(&given_up), "{how:?}: the next welcome sends what was given up: {out:?}");
+        assert!(pushed(&follower.tick(60_000)).is_empty(), "{how:?}: nor does a later tick");
     }
 
     #[test]

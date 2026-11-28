@@ -370,8 +370,9 @@ in a toast.
     `chorus-sync` `BroadcastChannel` (the leader `adoptLocal`s and sends them), take in what the
     leader saved (`absorb`), and show its status.
   - **When the syncing tab closes,** the next one gets the lock and takes over. It reads the
-    saved ops and metadata again (`reloadMeta`) first, so an op the old leader made and never
-    sent still goes out.
+    saved ops (`absorbSaved`: the saved copy wins over its own) and metadata (`reloadMeta`) again
+    first, so an op the old leader made and never sent still goes out, and one the person
+    cancelled or dismissed there (a tombstone in the saved outbox) does not (SYNC §6.5).
   - **No Web Locks** (a plain-http address): every tab syncs, as before.
   - **The safety net under all of this is in core:** when a replica opens, any unconfirmed op
     that the saved metadata doesn't list goes back in the outbox (`relist_unsent`). Two writers
