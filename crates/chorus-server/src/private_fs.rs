@@ -407,15 +407,6 @@ pub(crate) fn pin_trusted_dir(dir: &Path) -> anyhow::Result<PinnedDir> {
     })
 }
 
-/// Before a directory is created under `path`: refuse when the nearest existing ancestor (or any
-/// above it) could be replaced by another account (Unix), so nothing is created or changed there.
-/// On Windows there is nothing to check before the directory exists; [`pin_trusted_dir`] pins it.
-pub(crate) fn refuse_untrusted_ancestors(path: &Path) -> anyhow::Result<()> {
-    let absolute = std::path::absolute(path).context("the directory has no absolute name")?;
-    let existing = absolute.ancestors().find(|a| a.symlink_metadata().is_ok()).context("no ancestor exists")?;
-    refuse_unsafe_parent(&plain_canonical(existing)?)
-}
-
 /// `canonicalize`, minus Windows' `\\?\` for a plain drive path (`\\?\C:\x` is `C:\x`).
 fn plain_canonical(path: &Path) -> std::io::Result<PathBuf> {
     let canonical = path.canonicalize()?;

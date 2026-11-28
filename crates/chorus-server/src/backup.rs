@@ -212,11 +212,46 @@ pub(crate) fn is_chorus_backup_dir(root: &Path) -> bool {
 /// and each snapshot directory is created owner-only. So neither the database nor a blob is readable
 /// by another account, even under a readable `--to` parent.
 pub(crate) fn private_root(root: &Path) -> anyhow::Result<crate::private_fs::PinnedDir> {
-    // Nothing is created or tightened under an ancestor another account could replace, and the root
-    // stays pinned while the snapshot or the pre-migration copy is written (Astra R2-9).
-    crate::private_fs::refuse_untrusted_ancestors(root)?;
-    prepare_private_root(root)?;
-    crate::private_fs::pin_trusted_dir(root)
+    // Pin the nearest existing ancestor first, and create every component below it from that
+    // identity's canonical path. A change to an intermediate alias in the configured spelling
+    // between the check and the change (a symlink swapped for another) can then neither redirect
+    // the marker or the pool nor chmod a directory Chorus did not mean (Astra R6-5).
+    let absolute = std::path::absolute(root).context("the backup directory has no absolute name")?;
+    let existing = absolute.ancestors().find(|a| a.symlink_metadata().is_ok()).context("no ancestor exists")?;
+    let anchor = crate::private_fs::pin_trusted_dir(existing)?;
+    let mut canonical = anchor.path().to_path_buf();
+    #[cfg(test)]
+    BEFORE_PREPARE.with(|hook| {
+        if let Some(armed) = hook.borrow().as_ref() {
+            armed();
+        }
+    });
+    let rest = absolute.strip_prefix(existing).unwrap_or_else(|_| Path::new(""));
+    for part in rest.components() {
+        canonical.push(part);
+        match crate::private_fs::create_private_dir(&canonical) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => anyhow::bail!("creating the backup directory failed"),
+        }
+    }
+    prepare_private_root(&canonical)?;
+    crate::private_fs::pin_trusted_dir(&canonical)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: run between pinning the backup root's nearest existing ancestor and creating the
+    /// components below it, to stand in for a swap of an intermediate alias exactly there.
+    static BEFORE_PREPARE: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Arm (or disarm with `None`) what [`private_root`] runs after it pins the existing ancestor and
+/// before it creates anything (Astra R6-5's determinism).
+#[cfg(test)]
+fn before_prepare(f: Option<Box<dyn Fn()>>) {
+    BEFORE_PREPARE.with(|hook| *hook.borrow_mut() = f);
 }
 
 fn prepare_private_root(root: &Path) -> anyhow::Result<()> {
@@ -1088,16 +1123,22 @@ fn has_snapshot_for(root: &Path, date: &str) -> anyhow::Result<bool> {
 
 /// Keep the newest snapshot for each day, Monday-based week and month up to each configured count.
 /// Rotation deletes only in a directory this code marked, and only published snapshot names
-/// (Astra R6-4).
+/// (Astra R6-4), through the root's pinned identity rather than the configured spelling again
+/// (Astra R6-5).
 pub fn rotate(cfg: &Config) -> anyhow::Result<()> {
-    let root = cfg.backup_dir();
-    if !is_chorus_backup_dir(&root) {
+    let configured = cfg.backup_dir();
+    if !is_chorus_backup_dir(&configured) {
         return Ok(());
     }
+    let pinned = crate::private_fs::pin_trusted_dir(&configured)?;
+    rotate_in(pinned.path(), cfg)
+}
+
+fn rotate_in(root: &Path, cfg: &Config) -> anyhow::Result<()> {
     let mut days = HashSet::new();
     let mut weeks = HashSet::new();
     let mut months = HashSet::new();
-    for path in snapshots(&root)? {
+    for path in snapshots(root)? {
         let name = path.file_name().unwrap().to_string_lossy();
         let date = name.get(7..15).unwrap_or("");
         let Some(day) = day_number(date) else { continue };
@@ -1111,7 +1152,7 @@ pub fn rotate(cfg: &Config) -> anyhow::Result<()> {
             weeks.insert(week);
             months.insert(month.to_string());
         } else {
-            safe_remove_snapshot(&root, &path)?;
+            safe_remove_snapshot(root, &path)?;
         }
     }
     Ok(())
@@ -1168,11 +1209,16 @@ pub const KEEP_PRE_MIGRATION: usize = 2;
 /// snapshot has been taken on the current schema: from that point the old databases are a rollback
 /// aid for one or two upgrades, not an archive that keeps everything purged for ever (M4).
 pub fn rotate_pre_migration(cfg: &Config) -> anyhow::Result<usize> {
-    let root = cfg.backup_dir();
-    if !is_chorus_backup_dir(&root) {
+    let configured = cfg.backup_dir();
+    if !is_chorus_backup_dir(&configured) {
         return Ok(0);
     }
-    let Ok(entries) = fs::read_dir(&root) else { return Ok(0) };
+    let pinned = crate::private_fs::pin_trusted_dir(&configured)?;
+    rotate_pre_migration_in(pinned.path())
+}
+
+fn rotate_pre_migration_in(root: &Path) -> anyhow::Result<usize> {
+    let Ok(entries) = fs::read_dir(root) else { return Ok(0) };
     let mut found: Vec<PathBuf> = entries
         .flatten()
         .map(|e| e.path())
@@ -1330,6 +1376,46 @@ mod tests {
             Snapshot::open(&snapshot).unwrap().manifest().blobs.iter().map(|b| b.hash.clone()).collect();
         assert_eq!(listed, vec![complete.clone()], "create lists the complete attachment only");
         assert!(!blob_path(&cfg.backup_dir().join(BLOB_POOL), &partial).unwrap().exists(), "and copies only it");
+    }
+
+    /// Astra R6-5: the root is pinned at its nearest existing ancestor and every component below it
+    /// is created from that canonical identity. Swapping an intermediate alias in the configured
+    /// spelling between the check and the change moves nothing Chorus writes: no marker, no pool,
+    /// no permission change lands in the directory the alias now names.
+    #[cfg(unix)]
+    #[test]
+    fn a_swapped_intermediate_alias_does_not_redirect_the_backup_root() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let base = crate::private_fs::Tree(target.join(format!("backup-alias-pin-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&base.0).unwrap();
+        let first = base.0.join("first");
+        let second = base.0.join("second");
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        let alias = base.0.join("alias");
+        std::os::unix::fs::symlink(&first, &alias).unwrap();
+        let (cfg, _) = data_with_one_attachment(&base.0.join("data"));
+
+        let swap_from = alias.clone();
+        let swapped_to = second.clone();
+        before_prepare(Some(Box::new(move || {
+            std::fs::remove_file(&swap_from).unwrap();
+            std::os::unix::fs::symlink(&swapped_to, &swap_from).unwrap();
+        })));
+        let snapshot = create(&cfg, Some(&alias.join("backups")));
+        before_prepare(None);
+        let snapshot = snapshot.unwrap();
+        assert!(
+            snapshot.starts_with(&first) && snapshot.join(MANIFEST_NAME).is_file(),
+            "the snapshot was published under the identity pinned before the swap: {}",
+            snapshot.display()
+        );
+        assert!(first.join("backups").join(MARKER).is_file(), "the marker went with the pinned root");
+        assert!(
+            second.join("backups").join(MARKER).symlink_metadata().is_err(),
+            "the directory the alias was swapped to was never created or marked"
+        );
+        fs::remove_dir_all(&base.0).unwrap();
     }
 
     #[test]
