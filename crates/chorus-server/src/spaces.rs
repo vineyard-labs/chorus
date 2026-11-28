@@ -230,19 +230,24 @@ pub fn list(conn: &Connection, me: &str) -> Result<Value, SpaceError> {
         st.query_map([me], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?;
     let mut items = Vec::new();
     for (id, kind, name, owner) in rows {
-        // one answer to "is this account a member of the space" (D-443): `perms::is_member`
-        let guest = !crate::perms::is_member(conn, me, &id)?;
-        items.push(json!({"id": id, "kind": kind, "name": name, "owner_account_id": owner, "guest": guest,
-            "accounts": if guest { Vec::new() } else { accounts_in(conn, &id)? }}));
+        let roster = roster_for(conn, me, &id)?;
+        items.push(json!({"id": id, "kind": kind, "name": name, "owner_account_id": owner,
+            "guest": roster.is_none(), "accounts": roster.unwrap_or_default()}));
     }
     Ok(json!({"items": items}))
 }
 
-fn accounts_in_for(conn: &Connection, me: &str, space: &str) -> rusqlite::Result<Vec<Value>> {
+/// The one place the space's account roster is released (D-443; review r3 medium 2): to its owner
+/// or a present member (`perms::is_member`), never to a guest of one of its channels (`None`).
+fn roster_for(conn: &Connection, me: &str, space: &str) -> rusqlite::Result<Option<Vec<Value>>> {
     if !crate::perms::is_member(conn, me, space)? {
-        return Ok(Vec::new());
+        return Ok(None);
     }
-    accounts_in(conn, space)
+    accounts_in(conn, space).map(Some)
+}
+
+fn accounts_in_for(conn: &Connection, me: &str, space: &str) -> rusqlite::Result<Vec<Value>> {
+    Ok(roster_for(conn, me, space)?.unwrap_or_default())
 }
 
 fn accounts_in(conn: &Connection, space: &str) -> rusqlite::Result<Vec<Value>> {

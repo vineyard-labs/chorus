@@ -352,7 +352,7 @@ pub fn target_hold(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<Op
 fn channel_lacks_view(conn: &Connection, author: &str, space: &str, channel: &str) -> rusqlite::Result<bool> {
     let has_root: bool =
         conn.prepare_cached(&format!("SELECT {} IS NOT NULL", root_sql("?1")))?.query_row([channel], |r| r.get(0))?;
-    if has_root { Ok(!can(conn, author, channel, "view")?) } else { Ok(role(conn, author, space)?.is_none()) }
+    if has_root { Ok(!can(conn, author, channel, "view")?) } else { Ok(!is_member(conn, author, space)?) }
 }
 
 fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
@@ -499,8 +499,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
             // (an erased message keeps its D-463 tombstone, so `message_channel` is `Some` for it;
             // `None` is an id never seen, and `target_hold` answers those first in a projected space)
             None => {
-                let is_space_member = owner == author || role(conn, author, space)?.is_some();
-                return Ok(Some(if is_space_member {
+                return Ok(Some(if is_member(conn, author, space)? {
                     WriteDenial::later("unknown_parent", "that message isn't here yet", 30_000)
                 } else {
                     WriteDenial::forbidden("no such message")
@@ -569,8 +568,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
             .optional()?;
         let missing_text =
             |member: bool| if member { "the thread's message isn't here yet" } else { "no such message" };
-        let is_space_member =
-            || -> anyhow::Result<bool> { Ok(owner == author || role(conn, author, space)?.is_some()) };
+        let is_space_member = || is_member(conn, author, space);
         match deleted {
             Some(false) => {}
             Some(true) => return Ok(Some(WriteDenial::forbidden(missing_text(is_space_member()?)))),
@@ -606,7 +604,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     if o.kind == "space.set_sharing" {
         return Ok(if kind.as_deref() != Some("shared") {
             Some(WriteDenial::forbidden("only shared spaces have sharing settings"))
-        } else if owner != author && role(conn, author, space)?.is_none() {
+        } else if !is_member(conn, author, space)? {
             Some(WriteDenial::forbidden("only the space's members can do that"))
         } else {
             None
@@ -653,6 +651,9 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
         return Ok(None);
     }
     let role = role(conn, author, space)?;
+    // one answer to "is this account a member of the space" (D-443; review r3 medium 2): the
+    // role row only says which role a member has
+    let member = is_member(conn, author, space)?;
     // D-133: bringing someone else in takes `invite` (admins have it), in a shared space, and
     // only someone the inviter is connected to (as `POST /spaces/{id}/members` checks)
     if o.kind == "space.join"
@@ -669,7 +670,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
             None
         });
     }
-    let manager = role.as_deref() == Some("admin") || (kind.as_deref() == Some("dm") && role.is_some());
+    let manager = role.as_deref() == Some("admin") || (kind.as_deref() == Some("dm") && member);
     let need = |channel: Option<&str>, perm: &str| -> anyhow::Result<Option<String>> {
         let Some(channel) = channel else { return Ok(Some("no such channel".into())) };
         Ok((!can(conn, author, channel, perm)?)
@@ -679,7 +680,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     // present member of the op's space (it may still arrive) and refused as never seen for anyone
     // else (review r2 finding 7). The owner returned above.
     let unarrived = || {
-        if role.is_some() {
+        if member {
             WriteDenial::later("unknown_parent", "that message isn't here yet", 30_000)
         } else {
             WriteDenial::forbidden("no such message")
@@ -688,7 +689,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     let p = &o.payload;
     let k = o.kind.as_str();
     let msg = match k {
-        "space.leave" if str_of(p, "account_id") == Some(author) && role.is_some() => None,
+        "space.leave" if str_of(p, "account_id") == Some(author) && member => None,
         _ if k.starts_with("space.") => {
             (!manager || kind.as_deref() == Some("dm")).then(|| "only the space's owner or an admin can do that".into())
         }
@@ -757,7 +758,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
         }
         // files are only ever reachable through a message someone may view
         _ if k.starts_with("attachment.") => None,
-        _ => role.is_none().then(|| "only the space's members can do that".into()),
+        _ => (!member).then(|| "only the space's members can do that".into()),
     };
     Ok(msg.map(WriteDenial::forbidden))
 }

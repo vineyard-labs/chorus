@@ -1132,7 +1132,10 @@ shape, which an alias or a wrapper would get past:
 
 Patterns that are not access (a membership count in metrics, `space_member` in `spaces::add`)
 are listed by file and line in the allow-list with a reason, so the list is explicit, not a blanket
-exemption. The **caller matrix** (`tests/access_callers.rs`) has one row per surface in Appendix B
+exemption. A rule about one predicate (space membership, the guest roster) allows it only inside
+**named functions** (`FnAllow`: file + function + reason), never a whole file, so a second copy in
+the same file still fails (1a review r3); membership rebuilt in Rust from the role row
+(`role(..).is_some()`) is its own rule. The **caller matrix** (`tests/access_callers.rs`) has one row per surface in Appendix B
 with a closure that drives it; the scan also lists every HTTP route, socket frame handler and job
 loop, and fails if one has no row.
 
