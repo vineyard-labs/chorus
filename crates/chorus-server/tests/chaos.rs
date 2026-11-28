@@ -1409,7 +1409,8 @@ async fn one_seed(seed: u64, steps: usize) -> Stats {
     // a final re-check of every scope: nothing may need repairing any more
     let repairs: Vec<u64> = w.devs.iter().map(|d| d.engine.repairs).collect();
     for d in 0..w.devs.len() {
-        let frames = w.devs[d].engine.recheck(&w.devs[d].store);
+        let dev = &mut w.devs[d];
+        let frames = dev.engine.recheck(&dev.store);
         w.devs[d].send(frames).await;
     }
     w.quiesce().await;

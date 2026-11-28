@@ -287,7 +287,7 @@ impl WebReplica {
     }
 
     /// "Sync everything now": frames asking for every scope again (empty unless live).
-    pub fn recheck(&self) -> String {
+    pub fn recheck(&mut self) -> String {
         self.0.recheck()
     }
 

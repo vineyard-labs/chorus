@@ -259,7 +259,9 @@ impl Device {
 struct Counts {
     /// Far end of the socket asking for a scope from zero: one repair round trip each.
     pulls: usize,
-    /// Pulls from the cursor: a scope checked again after an ack confirmed a restore copy in it.
+    /// Pulls from the cursor: a scope checked again (a closing restore window, D-467). A check of a
+    /// scope whose cursor is 0 is a pull from zero too and counts in `pulls`: repairs are counted by
+    /// the engine (`ClientEngine::repairs`), not here.
     checks: usize,
     /// Scope catch-ups that ended with the server's digest.
     caught: usize,
@@ -4145,12 +4147,13 @@ async fn a_hidden_confirmed_op_is_evicted_by_the_digest_repair() {
     let repairs = laptop.engine.repairs;
     laptop.connect(&s).await;
     let counts = laptop.drain_counted(Q * 2).await;
-    // One repair for the catch-up's mismatch, and one more when a copy the account no longer sees
-    // is acked by id after that repair's `caught` (r7 O9: the check never waits for the copies).
+    // D-467: nothing is compared while the copies are pending; when the last is answered each scope
+    // gets one check, and the scope whose digest differs (a copy acked by id that the account no
+    // longer sees) one repair.
     let new_repairs = laptop.engine.repairs - repairs;
-    assert!((1..=2).contains(&new_repairs), "one or two repairs with the restore copies queued: {counts:?}");
-    assert_eq!(counts.pulls as u64, new_repairs, "every pull from zero is a repair: {counts:?}");
-    println!("repairs: {new_repairs}, checks after restore acks: {}", counts.checks);
+    assert_eq!(new_repairs, 1, "one repair, after the restore window closed: {counts:?}");
+    assert!(counts.pulls as u64 >= new_repairs, "the repair pulled from zero: {counts:?}");
+    println!("repairs: {new_repairs}, pulls from zero: {}, checks from a cursor: {}", counts.pulls, counts.checks);
     assert!(laptop.store.restoring.is_empty(), "every restore copy was re-sent and answered");
     // The sweep keeps what the account may still see, and never silently drops a copy the server
     // does not have: a copy it no longer shows goes only after the server acknowledged it.

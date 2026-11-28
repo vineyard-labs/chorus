@@ -426,7 +426,10 @@ impl Replica {
     /// [`Replica::held`] (or every second while any are held).
     pub fn tick(&mut self, now: i64) -> Vec<Frame> {
         self.engine.now = now;
-        self.engine.pump(&self.store)
+        let mut out = self.engine.pump(&self.store);
+        // a restore window that closed between frames (a held copy given up) is acted on here
+        out.extend(self.engine.after_restore(&mut self.store));
+        out
     }
 
     /// Ops waiting to be sent again (slow mode), with the device time they go out, soonest first.
@@ -476,7 +479,7 @@ impl Replica {
     }
 
     /// Frames asking for every scope again (see [`ClientEngine::recheck`]).
-    pub fn recheck(&self) -> Vec<Frame> {
+    pub fn recheck(&mut self) -> Vec<Frame> {
         self.engine.recheck(&self.store)
     }
 

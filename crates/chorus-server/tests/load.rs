@@ -562,6 +562,14 @@ impl ClientStore for Lite {
         }
         self.confirmed.insert(scope.into(), set);
     }
+    fn digest_kept(&self, scope: &str, keep: &std::collections::BTreeSet<String>) -> Digest {
+        let Some(have) = self.confirmed.get(scope) else { return Digest::default() };
+        let mut set = IdSet::default();
+        for id in keep.iter().filter(|id| have.ids.contains(&short_hash(id))) {
+            set.add(id);
+        }
+        set.digest
+    }
     fn forget(&mut self, scope: &str) {
         self.confirmed.remove(scope);
     }

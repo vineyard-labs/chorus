@@ -638,7 +638,7 @@ impl JsonReplica {
     }
 
     /// Frames to send to check every scope again (JSON array; empty unless live).
-    pub fn recheck(&self) -> String {
+    pub fn recheck(&mut self) -> String {
         js(&self.0.recheck())
     }
 

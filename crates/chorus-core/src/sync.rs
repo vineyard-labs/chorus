@@ -32,9 +32,9 @@ pub const PUMP_SCAN: usize = BATCH_OPS * 4;
 /// How many repairs in a row one scope may start on one connection without its digests agreeing
 /// (the first check plus two more): a repair that ends with the digests still differing tries
 /// again, so an op a repair could not settle (a live op recorded as delivered that its snapshot did
-/// not have) is swept by the next one; past this the scope is left to the next connect rather than
+/// not have) leaves the sweep waiting and the next one settles it; past this the scope is left to the next connect rather than
 /// pulling in a loop. A check that agrees starts the count again: a later mismatch is a new one (a
-/// restore copy acked after it, SYNC §6.5).
+/// restore copy checked when the restore window closed, SYNC §6.5).
 pub const REPAIR_ATTEMPTS: u8 = 3;
 /// Catch-up page size.
 pub const PAGE_OPS: usize = 1000;
@@ -382,6 +382,14 @@ pub trait ClientStore {
     /// Drop the scope's confirmed ops whose ids aren't in `keep` (the sweep that ends a repair).
     /// Pending and restoring ops stay.
     fn evict(&mut self, scope: &str, keep: &BTreeSet<String>);
+    /// The digest the scope would have after [`ClientStore::evict`] with `keep`: its confirmed
+    /// ops among `keep`. A repair sweeps only when this equals the server's digest (SYNC §6.5).
+    fn digest_kept(&self, scope: &str, keep: &BTreeSet<String>) -> Digest;
+    /// Whether a restore copy is still on its way (the restore window is open, D-467): the first
+    /// one the restore walk yields, not a count.
+    fn restore_pending(&self) -> bool {
+        !self.pending(&BTreeSet::new(), 1, true).is_empty()
+    }
     /// A scope the account no longer reads: drop its confirmed ops and the copies being restored
     /// to a restored server (the server would refuse them now, or ack ones it has, which would
     /// confirm them here again). The device's own unsent ops stay, to be refused with a reason.
@@ -731,15 +739,17 @@ pub struct ClientEngine {
     /// Repairs started per scope on this connection since its digests last agreed, against
     /// [`REPAIR_ATTEMPTS`].
     repair_attempts: HashMap<String, u8>,
-    /// Scopes whose `caught` is still to come on this connection: the welcome's catch-up (or the
-    /// reconcile's pulls), a repair, a scope added, or a check an ack asked for (r7 O9). Whatever
-    /// confirms a restore copy before that `caught` is compared by it; once none is due, an ack that
-    /// confirms one sends a check pull. The server acks a copy it already has by id before asking
-    /// about access, so a confirmed copy may be one the account can no longer see: the comparison
-    /// finds it and the repair sweeps it. Nothing waits for an outstanding op.
-    checking: BTreeSet<String>,
-    /// In-flight batches of restore copies (their acks may confirm what the account cannot see).
-    restore_batches: BTreeSet<String>,
+    /// How many `caught`s of the engine's own are still due per scope on this connection: the
+    /// welcome's catch-up (or the reconcile's pulls), a repair, a scope added, a check, "Sync
+    /// everything now". A `caught` carries no request id, so any `caught` of the scope answers the
+    /// oldest: one that comes after a request compares the digest the device then has, which is
+    /// what the request asked. Only a sweep needs to know more, and it lands on the digest instead
+    /// ([`ClientEngine::settle_caught`]).
+    pulls_out: BTreeMap<String, u32>,
+    /// Scopes whose `caught` came while a restore copy was pending (D-467): nothing was compared,
+    /// repaired or swept. When the restore window closes each gets one check from its cursor
+    /// ([`ClientEngine::after_restore`]).
+    deferred: BTreeSet<String>,
     /// Keep only message-family ops written since this time (SYNC §6.5), `None`: everything.
     /// Takes effect at the next connect.
     pub window: Option<i64>,
@@ -785,8 +795,8 @@ impl ClientEngine {
             read_only: None,
             repairing: HashMap::new(),
             repair_attempts: HashMap::new(),
-            checking: BTreeSet::new(),
-            restore_batches: BTreeSet::new(),
+            pulls_out: BTreeMap::new(),
+            deferred: BTreeSet::new(),
             window: None,
             held: BTreeMap::new(),
             blocked_pending: BTreeMap::new(),
@@ -806,11 +816,13 @@ impl ClientEngine {
     pub fn on_connect(&mut self, store: &mut dyn ClientStore, clock: ClockReading, token: &str) -> Frame {
         self.state = ClientState::AwaitWelcome;
         self.in_flight.clear();
-        self.restore_batches.clear();
         // the restore copies are indexed again on every connection (SYNC §6.5)
         self.creators.restore = None;
-        // what the window left behind goes before the digests are taken
-        if let Some(w) = self.window {
+        // what the window left behind goes before the digests are taken, unless a restore copy is
+        // pending: nothing local is deleted then (D-467), and the trim runs when the window closes
+        if let Some(w) = self.window
+            && !store.restore_pending()
+        {
             store.trim(w);
         }
         let scopes = store.scopes();
@@ -832,7 +844,7 @@ impl ClientEngine {
     pub fn on_disconnect(&mut self) {
         self.state = ClientState::Disconnected;
         self.in_flight.clear(); // unacked ops are simply re-sent next time
-        self.restore_batches.clear();
+        self.pulls_out.clear();
     }
 
     /// Push pending ops if there's room in the pipeline.
@@ -897,9 +909,6 @@ impl ClientEngine {
                 self.next_batch += 1;
                 let batch = format!("b{}", self.next_batch);
                 self.in_flight.insert(batch.clone(), ops.iter().map(|o| (o.id.clone(), o.scope.clone())).collect());
-                if restore {
-                    self.restore_batches.insert(batch.clone());
-                }
                 out.push(Frame::Push { batch, ops, restore });
             }
         }
@@ -1061,11 +1070,72 @@ impl ClientEngine {
 
     /// "Sync everything now" (CLIENTS.md §4.3): ask for every scope from where this device is.
     /// Each answer ends with the server's digest, so a scope that diverged is repaired.
-    pub fn recheck(&self, store: &dyn ClientStore) -> Vec<Frame> {
+    /// A scope with a pull of the engine's own still out is left to that pull's answer: a cursor
+    /// check never goes out beside a repair of the same scope (SYNC §6.5).
+    pub fn recheck(&mut self, store: &dyn ClientStore) -> Vec<Frame> {
         if self.state != ClientState::Live {
             return Vec::new();
         }
-        store.scopes().into_iter().map(|scope| Frame::Pull { after: store.cursor(&scope), scope }).collect()
+        let mut out = Vec::new();
+        for scope in store.scopes() {
+            if self.pulls_out.contains_key(&scope) || self.repairing.contains_key(&scope) {
+                continue;
+            }
+            self.asked(&scope);
+            out.push(Frame::Pull { after: store.cursor(&scope), scope });
+        }
+        out
+    }
+
+    /// Nothing this connection still has to do before its socket may close (D-467 rule 3): live, no
+    /// `caught` of the engine's own due, no repair, no check waiting for a restore window, and no
+    /// restore copy pending (held ones included). What a background socket waits for; the new
+    /// outbox is the host's to judge (held new ops do not keep it).
+    pub fn settled(&self, store: &dyn ClientStore) -> bool {
+        self.state == ClientState::Live
+            && self.pulls_out.is_empty()
+            && self.repairing.is_empty()
+            && self.deferred.is_empty()
+            && !store.restore_pending()
+    }
+
+    /// A `caught` of the engine's own is now due for `scope`.
+    fn asked(&mut self, scope: &str) {
+        *self.pulls_out.entry(scope.to_string()).or_insert(0) += 1;
+    }
+
+    /// A `caught` of `scope` came: it answers the oldest request of the engine's own, if any.
+    fn answered(&mut self, scope: &str) {
+        if let Some(n) = self.pulls_out.get_mut(scope) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.pulls_out.remove(scope);
+            }
+        }
+    }
+
+    /// The restore window has closed (D-467 rule 2): the last restore copy was accepted, refused,
+    /// given up or forgotten with its scope. Each scope whose `caught` came while it was open gets
+    /// one check from its cursor, unless a pull of its own is still out (its answer is that check),
+    /// and the window trim held back runs once. Called on every frame and every tick, so a window
+    /// that closes between frames is acted on at the next one.
+    pub fn after_restore(&mut self, store: &mut dyn ClientStore) -> Vec<Frame> {
+        let mut out = Vec::new();
+        if self.deferred.is_empty() || self.state != ClientState::Live || store.restore_pending() {
+            return out;
+        }
+        if let Some(w) = self.window {
+            store.trim(w);
+        }
+        let live: BTreeSet<String> = crate::sort::set(store.scopes());
+        for scope in std::mem::take(&mut self.deferred) {
+            if !live.contains(&scope) || self.pulls_out.contains_key(&scope) || self.repairing.contains_key(&scope) {
+                continue;
+            }
+            self.asked(&scope);
+            out.push(Frame::Pull { after: store.cursor(&scope), scope });
+        }
+        out
     }
 
     /// The last welcome's `read_only`: `Some("suspended")` or `Some("upgrade_required")` when the
@@ -1100,27 +1170,42 @@ impl ClientEngine {
         self.repairs += 1;
         store.reset_scope(scope);
         self.repairing.insert(scope.to_string(), BTreeSet::new());
-        self.checking.insert(scope.to_string());
+        self.asked(scope);
         out.push(Frame::Pull { scope: scope.to_string(), after: 0 });
     }
 
-    /// A scope's catch-up or re-pull ended with the server's digest: end a repair (what the re-pull
-    /// didn't deliver, the account no longer sees) and compare.
+    /// A `caught` of a scope with the server's digest: end a repair and compare.
+    ///
+    /// A repair sweeps (drops what its pull did not deliver: the account no longer sees it) only
+    /// when what it was sent equals this digest, so a sweep never removes an op the server says the
+    /// device should hold — whichever `caught` this is: the repair's own answer, a cursor check sent
+    /// earlier, or one the server sent unasked after a permission change (Astra r7 #4). If the
+    /// device already equals the digest the repair ends with nothing to sweep. Otherwise it waits;
+    /// once no pull of the engine's own is out for the scope, its answer has come and held more
+    /// than the snapshot — live ops can land in a repair's set: the server stops fan-out only once
+    /// it has processed the pull, so an op fanned out in between is recorded as delivered when the
+    /// pull's snapshot does not have it (a permission change hid it meanwhile) — so it starts again
+    /// (bounded).
     fn settle_caught(&mut self, store: &mut dyn ClientStore, scope: &str, digest: Digest, out: &mut Vec<Frame>) {
-        if let Some(seen) = self.repairing.remove(scope) {
-            store.evict(scope, &seen);
+        if let Some(seen) = self.repairing.get(scope) {
+            if store.digest_kept(scope, seen) == digest {
+                let seen = self.repairing.remove(scope).unwrap_or_default();
+                store.evict(scope, &seen);
+            } else if store.digest(scope) == digest {
+                self.repairing.remove(scope);
+            } else {
+                if !self.pulls_out.contains_key(scope) {
+                    self.repairing.remove(scope);
+                    self.start_repair(store, scope, out);
+                }
+                return;
+            }
         }
-        // Whether that ended a repair or this was a plain digest check, the device must not treat a
-        // scope as repaired while its digest still differs. Live ops can land in a repair's set:
-        // the server stops fan-out only once it has processed the pull, so an op fanned out in
-        // between is recorded as delivered when the pull's snapshot does not have it (a permission
-        // change hid it meanwhile). The sweep then keeps it and only the digest says so - so
-        // compare, and repair again (bounded).
         if store.digest(scope) != digest {
             self.start_repair(store, scope, out);
         } else {
             // the bound is on repairs that do not settle a mismatch, in a row: once the digests
-            // agree, a later mismatch (a restore copy acked after this check, O9) gets its own
+            // agree, a later mismatch (a restore copy checked when its window closed) gets its own
             self.repair_attempts.remove(scope);
         }
     }
@@ -1139,8 +1224,9 @@ impl ClientEngine {
                 }
                 self.repairing.clear();
                 self.repair_attempts.clear();
+                self.deferred.clear();
                 // the catch-up of every scope ends with a `caught` (on a reconcile, the pulls below)
-                self.checking = crate::sort::set(scopes.iter().cloned());
+                self.pulls_out = crate::sort::map(scopes.iter().map(|s| (s.clone(), 1)));
                 store.set_scopes(&scopes);
                 self.state = ClientState::Live;
                 if reconcile {
@@ -1163,19 +1249,7 @@ impl ClientEngine {
             }
             Frame::Ack { batch, results } => {
                 let flown = self.in_flight.remove(&batch).unwrap_or_default();
-                // scopes in which this ack confirms a restore copy: their check opens again (O9)
-                let restore_scopes: BTreeMap<&str, &str> = match self.restore_batches.remove(&batch) {
-                    true => crate::sort::map(flown.iter().map(|(id, scope)| (id.as_str(), scope.as_str()))),
-                    false => BTreeMap::new(),
-                };
-                let mut reopened: BTreeSet<String> = BTreeSet::new();
                 for r in results {
-                    if r.error.is_none()
-                        && r.seq.is_some()
-                        && let Some(scope) = restore_scopes.get(r.id.as_str())
-                    {
-                        reopened.insert((*scope).to_string());
-                    }
                     match (r.seq, r.occurred_at, r.error) {
                         (Some(seq), Some(at), None) => {
                             self.held.remove(&r.id);
@@ -1245,22 +1319,13 @@ impl ClientEngine {
                 for scope in gone {
                     store.forget(scope);
                 }
-                // one written long ago (offline) and only now confirmed: outside the window
-                if let Some(w) = self.window {
+                // one written long ago (offline) and only now confirmed: outside the window (not
+                // while a restore copy is pending: the trim waits for the window to close, D-467)
+                if let Some(w) = self.window
+                    && !store.restore_pending()
+                {
                     let ids: Vec<String> = flown.iter().map(|(id, _)| id.clone()).collect();
                     store.trim_ids(w, &ids);
-                }
-                // A restore copy just confirmed may be one the account can no longer see (the server
-                // acks a copy it has by id before asking about access): the scope's next `caught`
-                // compares with it confirmed here and repairs (O9). If none is due, ask for one: a
-                // pull from the cursor. A `caught` already due covers it — any `caught` that comes
-                // after this ack compares the digest this device now has — and a repair under way
-                // sweeps it, so there is never more than one check out per scope.
-                let live: BTreeSet<String> = crate::sort::set(store.scopes());
-                for scope in reopened {
-                    if live.contains(&scope) && self.checking.insert(scope.clone()) {
-                        out.push(Frame::Pull { after: store.cursor(&scope), scope });
-                    }
                 }
                 out.extend(self.pump(store));
             }
@@ -1280,23 +1345,28 @@ impl ClientEngine {
                 if to > store.cursor(&scope) {
                     store.set_cursor(&scope, to);
                 }
-                // Settled now, whatever is still held or in flight (O9): a restore copy confirmed
-                // after this opens the scope's check again (see the ack above).
-                self.checking.remove(&scope);
-                self.settle_caught(store, &scope, digest, &mut out);
+                self.answered(&scope);
+                // D-467: while a restore copy is pending nothing is compared, repaired or swept; the
+                // scope gets one check when the window closes (`after_restore`, below)
+                if store.restore_pending() {
+                    self.deferred.insert(scope);
+                } else {
+                    self.settle_caught(store, &scope, digest, &mut out);
+                }
             }
             Frame::Scope { add, remove } => {
                 let mut s: BTreeSet<String> = crate::sort::set(store.scopes());
                 for r in &remove {
                     s.remove(r);
-                    self.checking.remove(r);
+                    self.pulls_out.remove(r);
+                    self.deferred.remove(r);
                     self.repairing.remove(r);
                     self.repair_attempts.remove(r);
                     store.forget(r);
                 }
                 for a in &add {
                     s.insert(a.clone());
-                    self.checking.insert(a.clone());
+                    self.asked(a);
                     out.push(Frame::Pull { scope: a.clone(), after: store.cursor(a) });
                 }
                 store.set_scopes(&s.into_iter().collect::<Vec<_>>());
@@ -1304,6 +1374,7 @@ impl ClientEngine {
             Frame::Pong { .. } | Frame::Error { .. } => {}
             _ => {}
         }
+        out.extend(self.after_restore(store));
         out
     }
 }
@@ -1688,6 +1759,17 @@ impl ClientStore for MemStore {
     }
     fn digest(&self, scope: &str) -> Digest {
         Digest::of(self.ops.values().filter(|o| o.scope == scope && o.seq.is_some()).map(|o| o.id.as_str()))
+    }
+    fn digest_kept(&self, scope: &str, keep: &BTreeSet<String>) -> Digest {
+        Digest::of(
+            self.ops
+                .values()
+                .filter(|o| o.scope == scope && o.seq.is_some() && keep.contains(&o.id))
+                .map(|o| o.id.as_str()),
+        )
+    }
+    fn restore_pending(&self) -> bool {
+        self.pending_ops(true).next().is_some()
     }
     fn reset_scope(&mut self, scope: &str) {
         self.cursors.insert(scope.into(), 0);
@@ -2915,6 +2997,9 @@ mod tests {
         fn evict(&mut self, scope: &str, keep: &BTreeSet<String>) {
             self.0.evict(scope, keep)
         }
+        fn digest_kept(&self, scope: &str, keep: &BTreeSet<String>) -> Digest {
+            self.0.digest_kept(scope, keep)
+        }
         fn forget(&mut self, scope: &str) {
             self.0.forget(scope)
         }
@@ -2935,41 +3020,33 @@ mod tests {
         }
     }
 
-    /// A digest check is settled when its `caught` comes, whatever restore copy is still on its
-    /// way (r7 O9); an ack that then confirms a copy of the scope opens the check again — one pull,
-    /// not one per ack — and the repair it leads to sweeps a copy the account no longer sees.
+    /// D-467 rule 2: while a restore copy is pending — held ones included — a `caught` moves the
+    /// cursor and nothing else. H the server still has (acked by id) is in a channel the account can
+    /// no longer see; U is held. Nothing is compared, repaired or swept until U is answered; then
+    /// the scope gets one check from its cursor, and the repair it starts sweeps H.
     #[test]
-    fn an_accepted_restore_copy_opens_its_scopes_check_again() {
+    fn nothing_is_swept_while_a_restore_is_pending() {
         let scope = "space:s";
         let mut store = MemStore::default();
         let mut engine = live(&mut store);
-        let msg = |n: i64| {
-            let mut m = local(
-                n,
-                scope,
-                "message.send",
-                &format!("m{n}"),
-                serde_json::json!({"channel_id": "c1", "text": "hi"}),
-            );
-            m.seq = Some(n);
-            m
+        engine.on_frame(&mut store, Frame::Caught { scope: "account:a".into(), to: 0, digest: Digest::default() });
+        let msg = |n: i64, e: &str| {
+            let mut o = local(n, scope, "message.send", e, serde_json::json!({"channel_id": "c1", "text": "hi"}));
+            o.seq = Some(n);
+            o
         };
-        let (m, n) = (msg(1), msg(2));
-        store.put_remote(m.clone());
-        store.put_remote(n.clone());
+        let (h, u) = (msg(1, "h"), msg(2, "u"));
+        store.put_remote(h.clone());
+        store.put_remote(u.clone());
         store.demote_for_restore(scope);
         let first = batches(&engine.pump(&store));
-        assert_eq!(pushed_of(&first), vec![m.id.clone(), n.id.clone()]);
-        // the account sees nothing in the scope; nothing here is confirmed yet: settled, equal
-        let caught = || Frame::Caught { scope: scope.into(), to: 0, digest: Digest::default() };
-        assert!(engine.on_frame(&mut store, caught()).is_empty(), "settled at once, nothing differs");
-        // M is acked by id: the scope is checked again
+        assert_eq!(pushed_of(&first), vec![h.id.clone(), u.id.clone()]);
         let (batch, _) = first[0].clone();
-        let ack_m = Frame::Ack {
+        let ack = Frame::Ack {
             batch,
             results: vec![
                 AckResult {
-                    id: m.id.clone(),
+                    id: h.id.clone(),
                     seq: Some(7),
                     occurred_at: Some(7),
                     received_at: Some(7),
@@ -2977,35 +3054,98 @@ mod tests {
                     device_id: None,
                     error: None,
                 },
-                AckResult::later(n.id.clone(), "slow_mode", "wait".into(), 30_000),
+                AckResult::later(u.id.clone(), "suspended", "wait".into(), 30_000),
             ],
         };
-        let out = engine.on_frame(&mut store, ack_m);
-        assert_eq!(
-            out.iter().filter(|f| matches!(f, Frame::Pull { scope: s, .. } if s == scope)).count(),
-            1,
-            "one check pull: {out:?}"
+        let mut out = engine.on_frame(&mut store, ack);
+        // the server's digest: the account sees nothing stored yet (U is held)
+        out.extend(
+            engine.on_frame(&mut store, Frame::Caught { scope: scope.into(), to: 7, digest: Digest::default() }),
         );
-        // the check finds M, which the account cannot see; the repair sweeps it; N stays held
-        let out = engine.on_frame(&mut store, caught());
-        assert!(
-            out.iter().any(|f| matches!(f, Frame::Pull { scope: s, after: 0 } if s == scope)),
-            "the check repairs the scope: {out:?}"
-        );
-        engine.on_frame(&mut store, caught());
-        assert!(!store.ops.contains_key(&m.id), "the re-pull did not deliver it: swept");
-        assert!(store.unaccepted(&n.id), "the held copy stays on its way");
-        assert_eq!(store.digest(scope), Digest::default());
+        assert!(!out.iter().any(|f| matches!(f, Frame::Pull { .. })), "no check or repair while U is pending: {out:?}");
+        assert!(store.ops.contains_key(&h.id) && store.removed.is_empty(), "nothing is deleted while U is pending");
+        // U is held again, then accepted: the window closes and the scope is checked once
+        engine.now = 31_000;
+        let again = batches(&engine.pump(&store));
+        assert_eq!(pushed_of(&again), vec![u.id.clone()]);
+        let out = engine.on_frame(&mut store, accepted(&again[0].0, std::slice::from_ref(&u.id), 8));
+        let checks: Vec<&Frame> = out.iter().filter(|f| matches!(f, Frame::Pull { .. })).collect();
+        assert_eq!(checks.len(), 1, "one check when the window closes: {out:?}");
+        assert!(matches!(checks[0], Frame::Pull { scope: s, after: 7 } if s == scope), "from the cursor: {out:?}");
+        // the check finds H; the repair delivers U only and sweeps H
+        let visible = Digest::of([u.id.as_str()]);
+        let out = engine.on_frame(&mut store, Frame::Caught { scope: scope.into(), to: 8, digest: visible });
+        assert!(out.iter().any(|f| matches!(f, Frame::Pull { after: 0, .. })), "the check repairs: {out:?}");
+        let mut u_copy = u.clone();
+        u_copy.seq = Some(8);
+        engine.on_frame(&mut store, Frame::Ops { scope: scope.into(), ops: vec![u_copy], to: 8 });
+        engine.on_frame(&mut store, Frame::Caught { scope: scope.into(), to: 8, digest: visible });
+        assert!(!store.ops.contains_key(&h.id), "swept once the window closed");
+        assert!(store.ops.contains_key(&u.id));
     }
 
-    /// Astra r6 finding 2: one held restore copy must not keep revoked history visible. Two
-    /// independent messages of one space are restored: H the server still has, in a channel the
-    /// account can no longer see, and U it lost. Under a suspension the server acks H by id (before
-    /// any access check) and holds U on every retry. The scope's digest excludes H, so H must leave
-    /// the device while U is still held — whether the catch-up's `caught` lands before H's ack or
-    /// after it — and a duplicate ack of H later must not bring it back.
+    /// Astra r7 finding 4: a `caught` that is not the repair's own answer must not end it. V is
+    /// visible and already behind the cursor; H, a restore copy the account can no longer see, is
+    /// acked by id and the scope gets a check from its cursor. Before that check's answer, an
+    /// unasked `caught` (live fan-out after a permission change) reports a mismatch and starts a
+    /// full repair; then the check's `caught` arrives without V (V is behind the cursor). V must
+    /// never be removed, and H is swept once the repair's own answer is in.
     #[test]
-    fn a_held_restore_does_not_keep_revoked_history_visible() {
+    fn an_early_caught_never_sweeps_what_the_repair_has_not_sent() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        engine.on_frame(&mut store, Frame::Caught { scope: "account:a".into(), to: 0, digest: Digest::default() });
+        let msg = |n: i64, e: &str| {
+            let mut o = local(n, scope, "message.send", e, serde_json::json!({"channel_id": "c1", "text": "hi"}));
+            o.seq = Some(n);
+            o
+        };
+        let (h, v) = (msg(1, "h"), msg(5, "v"));
+        store.put_remote(h.clone());
+        store.demote_for_restore(scope);
+        store.put_remote(v.clone());
+        store.set_cursor(scope, 5);
+        let visible = Digest::of([v.id.as_str()]);
+        // the welcome's catch-up answers while H is on its way
+        let mut out = engine.on_frame(&mut store, Frame::Caught { scope: scope.into(), to: 5, digest: visible });
+        out.extend(engine.pump(&store));
+        let first = batches(&out);
+        assert_eq!(pushed_of(&first), vec![h.id.clone()]);
+        let out = engine.on_frame(&mut store, accepted(&first[0].0, std::slice::from_ref(&h.id), 6));
+        assert!(
+            out.iter().any(|f| matches!(f, Frame::Pull { scope: s, after } if s == scope && *after > 0)),
+            "H's ack leads to a check from the cursor: {out:?}"
+        );
+        store.removed.clear();
+        // an unasked digest first: it differs (H is confirmed here), so a repair starts
+        let out = engine.on_frame(&mut store, Frame::Caught { scope: scope.into(), to: 6, digest: visible });
+        assert!(out.iter().any(|f| matches!(f, Frame::Pull { after: 0, .. })), "a repair starts: {out:?}");
+        // the check's own answer: nothing new, V is behind the cursor
+        let mut out = engine.on_frame(&mut store, Frame::Caught { scope: scope.into(), to: 6, digest: visible });
+        assert!(!store.removed.contains(&v.id), "the check's caught swept V before the repair sent it");
+        assert!(store.ops.contains_key(&v.id));
+        // the repair's answers (one, or two if the engine asked again) deliver V and end it
+        let mut repairs = 1 + out.iter().filter(|f| matches!(f, Frame::Pull { after: 0, .. })).count();
+        while repairs > 0 {
+            repairs -= 1;
+            engine.on_frame(&mut store, Frame::Ops { scope: scope.into(), ops: vec![v.clone()], to: 6 });
+            out = engine.on_frame(&mut store, Frame::Caught { scope: scope.into(), to: 6, digest: visible });
+            repairs += out.iter().filter(|f| matches!(f, Frame::Pull { after: 0, .. })).count();
+        }
+        assert!(!store.removed.contains(&v.id) && store.ops.contains_key(&v.id), "V was never removed");
+        assert!(!store.ops.contains_key(&h.id), "H is swept by the repair's own answer");
+        assert_eq!(store.digest(scope), visible);
+    }
+
+    /// Astra r6 finding 2, as D-467 answers it. Two independent messages of one space are restored:
+    /// H the server still has, in a channel the account can no longer see, and U it lost. Under a
+    /// suspension the server acks H by id (before any access check) and holds U on every retry.
+    /// While U is pending nothing local is deleted — H stays, whether the catch-up's `caught` lands
+    /// before H's ack or after it. Once U is answered (here: refused for good) the scope is checked
+    /// and H is swept, and a duplicate ack of H later must not bring it back.
+    #[test]
+    fn a_held_restore_keeps_history_until_it_is_answered() {
         let scope = "space:s";
         // the server: H acked by id, anything else held 30 s; every pull ends with the digest of
         // what the account sees in the scope, which is nothing
@@ -3066,15 +3206,27 @@ mod tests {
             serve(&mut engine, &mut store, out, &h.id);
             let at = format!("caught {}", if caught_first { "before H's ack" } else { "after H's ack" });
             assert!(engine.held.contains_key(&u.id) && store.unaccepted(&u.id), "{at}: U is still held");
-            assert!(!store.ops.contains_key(&h.id), "{at}: H left the device while U is held");
-            // U is held again and again; H stays gone, and a duplicate ack of H does not bring it back
+            assert!(store.ops.contains_key(&h.id) && store.removed.is_empty(), "{at}: nothing deleted while U is held");
+            // U is held again and again; H stays while it is
             for round in 1..=3 {
                 engine.now = round * 31_000;
                 let again = engine.pump(&store);
                 assert_eq!(pushed(&again), vec![u.id.clone()], "{at}: U goes again");
                 serve(&mut engine, &mut store, again, &h.id);
-                assert!(!store.ops.contains_key(&h.id), "{at}: H stays gone (round {round})");
+                assert!(store.ops.contains_key(&h.id), "{at}: H stays while U is held (round {round})");
             }
+            // U is refused for good: the window closes, the check finds H and the repair sweeps it
+            engine.now = 4 * 31_000;
+            let last = batches(&engine.pump(&store));
+            assert_eq!(pushed_of(&last), vec![u.id.clone()], "{at}: U goes a last time");
+            let refused = Frame::Ack {
+                batch: last[0].0.clone(),
+                results: vec![AckResult::err(u.id.clone(), "forbidden", "no".into(), false)],
+            };
+            let out = engine.on_frame(&mut store, refused);
+            assert!(out.iter().any(|f| matches!(f, Frame::Pull { .. })), "{at}: the window closed: {out:?}");
+            serve(&mut engine, &mut store, out, &h.id);
+            assert!(!store.ops.contains_key(&h.id), "{at}: H is swept once U is answered");
             let first_batch = "b1";
             engine.on_frame(&mut store, accepted(first_batch, std::slice::from_ref(&h.id), 1));
             assert!(!store.ops.contains_key(&h.id), "{at}: a duplicate ack does not bring H back");
@@ -3493,6 +3645,10 @@ mod tests {
             read_only: None,
         };
         engine.on_frame(&mut store, welcome);
+        assert!(engine.recheck(&store).is_empty(), "not beside the catch-up the welcome promised");
+        for s in &scopes {
+            engine.on_frame(&mut store, Frame::Caught { scope: s.clone(), to: 0, digest: Digest::default() });
+        }
         store.set_cursor("space:s", 7);
         let frames = engine.recheck(&store);
         assert_eq!(
@@ -3503,6 +3659,7 @@ mod tests {
             ]
         );
         assert!(engine.repairing().is_empty());
+        assert!(engine.recheck(&store).is_empty(), "one pull of its own at a time per scope");
     }
 
     #[test]
