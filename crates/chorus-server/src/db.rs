@@ -234,10 +234,10 @@ mod tests {
         // a name another build stored as its last migration
         let db = root.join("marked.db");
         let conn = open(&db).unwrap();
-        conn.execute_batch(&format!(
+        conn.execute_batch(
             "CREATE TABLE server_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             INSERT INTO server_meta (key, value) VALUES ('schema_version', '1');"
-        ))
+             INSERT INTO server_meta (key, value) VALUES ('schema_version', '1');",
+        )
         .unwrap();
         set_meta(&conn, "last_migration", &format!("{marker}_migration")).unwrap();
         drop(conn);

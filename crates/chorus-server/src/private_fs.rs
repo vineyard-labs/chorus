@@ -130,7 +130,7 @@ impl PoolLock {
         {
             // the exclusive share mode is taken by the open itself, and a run holding it makes this
             // one fail; any failure here means "someone may be using the pool", never an error
-            return Ok(open_pool_lock(root, true, false).ok().map(Self));
+            Ok(open_pool_lock(root, true, false).ok().map(Self))
         }
         #[cfg(not(windows))]
         {
@@ -138,9 +138,7 @@ impl PoolLock {
             #[cfg(unix)]
             {
                 use rustix::fs::{FlockOperation, flock};
-                return Ok(
-                    matches!(flock(&file, FlockOperation::NonBlockingLockExclusive), Ok(())).then_some(Self(file))
-                );
+                Ok(matches!(flock(&file, FlockOperation::NonBlockingLockExclusive), Ok(())).then_some(Self(file)))
             }
             #[cfg(not(any(unix, windows)))]
             {
