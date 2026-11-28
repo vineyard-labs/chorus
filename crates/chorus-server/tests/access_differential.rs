@@ -114,6 +114,8 @@ enum Plant {
     ErasedTextForAll,
     /// `op_visible_to` syncs every op naming an erased message to everyone in its scope.
     SyncErasedToAll,
+    /// §2.3's `unknown_parent` hold comes back after 1 s instead of 30 s (review r3 medium 3).
+    ShortHold,
 }
 
 std::thread_local! {
@@ -155,28 +157,42 @@ fn planted_ack(conn: &rusqlite::Connection, op: &Op, mut ack: AckResult) -> AckR
                 err.retry_after_ms = None;
             }
         }
+        Plant::ShortHold if err.code == "unknown_parent" && err.retry_after_ms == Some(30_000) => {
+            err.retry_after_ms = Some(1_000);
+        }
         _ => {}
     }
     ack
 }
 
-/// An answer as `(code, text, retry)`; an accepted op is `("ok", "", false)`. Tier A.1, A.3 and A.4
-/// compare all three (`ACCESS.md` §6.1), not only allow/deny.
-type Sig = (String, String, bool);
+/// An answer as `(code, text, retry, retry_after_ms)`; an accepted op is `("ok", "", false, None)`.
+/// Tier A.1, A.3 and A.4 compare all four (`ACCESS.md` §6.1), not only allow/deny: a hold that
+/// comes back after 1 s is not §2.3's 30 s one (review r3 medium 3).
+type Sig = (String, String, bool, Option<i64>);
 
 fn ack_sig(ack: &AckResult) -> Sig {
     match &ack.error {
-        None => ("ok".into(), String::new(), false),
-        Some(e) => (e.code.clone(), e.message.clone(), e.retry),
+        None => ("ok".into(), String::new(), false, None),
+        Some(e) => (e.code.clone(), e.message.clone(), e.retry, e.retry_after_ms.filter(|_| e.retry)),
     }
 }
 
 fn ref_sig(ans: &Answer) -> Sig {
     match &ans.decision {
-        Decision::Allow => ("ok".into(), String::new(), false),
-        Decision::Deny { code, text, .. } => (code.clone(), text.clone(), false),
-        Decision::Pending { code, text, .. } => (code.clone(), text.clone(), true),
+        Decision::Allow => ("ok".into(), String::new(), false, None),
+        Decision::Deny { code, text, .. } => (code.clone(), text.clone(), false, None),
+        Decision::Pending { code, text, retry_after_ms } => (code.clone(), text.clone(), true, Some(*retry_after_ms)),
     }
+}
+
+/// `ACCESS.md` §2.3's hold for a target, with its exact text and its 30 s.
+fn is_hold(sig: &Sig, text: &str) -> bool {
+    sig.0 == "unknown_parent" && sig.1 == text && sig.2 && sig.3 == Some(30_000)
+}
+
+/// §2.3's permanent never-seen refusal for anyone outside the op's space.
+fn no_such_message() -> Sig {
+    ("forbidden".to_string(), "no such message".to_string(), false, None)
 }
 
 #[derive(Clone, Debug)]
@@ -2177,7 +2193,7 @@ ref={ref_ans:#?}",
                 if matches!(kind, "reply" | "forward")
                     && in_op_space
                     && sig_u.0 != "unknown_parent"
-                    && sig_h == ("forbidden".to_string(), "no such message".to_string(), false)
+                    && sig_h == no_such_message()
                     && !w.messages.contains_key(&unknown)
                     && !w.erased.contains_key(&unknown)
                 {
@@ -2654,12 +2670,12 @@ fn classify_answer_drift(w: &World, s: &Subject, op: &Op, srv: &Sig, rf: &Sig, n
     let fetchable = |id: &str| can(w, s, Action::Fetch, &Object::Message(id.into()), now).is_allowed();
     let refs = reference_ids(op);
     let sends = matches!(op.kind.as_str(), "message.send" | "message.forward") && !refs.is_empty();
-    let held = |sig: &Sig| sig.0 == "unknown_parent" && sig.1 == "that message isn't here yet" && sig.2;
+    let held = |sig: &Sig| is_hold(sig, "that message isn't here yet");
     // D-454 (Q49/Q54, product change listed until slice 1c, §6.3): pre-1c a channel guest still
     // sees messages from before it was let in, and a member those before its join, so a write
     // naming one is judged on the target where the reference gives §2.3's never-seen answer. Only
     // when the reference's own floor inputs hide every such target from this account.
-    let never_seen = |sig: &Sig| held(sig) || *sig == ("forbidden".to_string(), "no such message".to_string(), false);
+    let never_seen = |sig: &Sig| held(sig) || *sig == no_such_message();
     let mut named: Vec<&str> = refs.clone();
     named.extend(chorus_core::op::message_subject(op));
     named.extend(op.payload.get("parent_message_id").and_then(Value::as_str));
@@ -2682,11 +2698,7 @@ fn classify_answer_drift(w: &World, s: &Subject, op: &Op, srv: &Sig, rf: &Sig, n
     }
     // D-446 changed answers (§6.3): pre-1b a reply/forward naming a message the sender may not see
     // is refused with the never-seen text where §2.3 holds it for a member of the op's space.
-    if sends
-        && *srv == ("forbidden".to_string(), "no such message".to_string(), false)
-        && held(rf)
-        && refs.iter().any(|r| known(r) && !fetchable(r))
-    {
+    if sends && *srv == no_such_message() && held(rf) && refs.iter().any(|r| known(r) && !fetchable(r)) {
         return Some("pre1b_reply_or_forward_hidden_denied_not_held");
     }
     // D-446 gate order (G0 before G1): pre-1b ingest refuses an unwritable scope before it holds an
@@ -3000,6 +3012,8 @@ fn access_differential_catches_planted_leaks() {
         (Plant::ErasedTextForAll, "that message was erased"),
         // an op naming an erased message syncs to an account that could not read it: no D-463 entry
         (Plant::SyncErasedToAll, "op_visible_to_drift"),
+        // a hold that comes back after 1 s instead of §2.3's 30 s: the duration is compared
+        (Plant::ShortHold, "Some(1000)"),
     ] {
         match run(plant) {
             Ok(()) => panic!("planted leak {plant:?} was not caught"),
