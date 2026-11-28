@@ -745,7 +745,11 @@ user action
 This is how "phone as full replica" (D-043) restores data written after the last backup. A CLI
 `chorus-server reconcile-status` (and, for admins, `GET /admin/health` → `restore_window` and the
 web app's *Your data* page) shows which devices have reconciled since the restore: a device
-is back when it says `hello` with the new epoch and an empty outbox (`reconcile.rs`). An admin
+is back when it says `hello` with the new epoch and an empty outbox (`reconcile.rs`). The hello's
+`outbox` counts both queues, new ops and the restore copies not yet accepted
+(`ClientStore::outbox_len`, also the replica's pending count): a device that saved the new epoch
+and reconnects with copies still unanswered is not back
+(`a_device_with_restore_copies_pending_is_not_back`). An admin
 closes the window with `reconcile-close` or `POST /admin/reconcile/close`.
 
 ## 8. Attachments and blobs

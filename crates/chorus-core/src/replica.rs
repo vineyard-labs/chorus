@@ -341,10 +341,11 @@ impl Replica {
         self.engine.state
     }
 
-    /// Locally accepted ops still awaiting a server stamp. Rejected ops need user attention,
+    /// Ops of this device still on their way, new ones and restore copies alike
+    /// ([`ClientStore::outbox_len`], the count the hello reports). Rejected ops need user attention,
     /// so they do not keep a bounded background sync worker alive indefinitely.
     pub fn pending_count(&self) -> usize {
-        self.store.ops.values().filter(|o| o.seq.is_none() && !self.store.rejected.contains_key(&o.id)).count()
+        self.store.outbox_len()
     }
 
     /// Create a local op (validated here, so the UI can report errors immediately), and the

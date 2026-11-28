@@ -361,6 +361,13 @@ pub trait ClientStore {
     fn restore_version(&self) -> u64 {
         0
     }
+    /// How many ops of this device are still on their way, in **both** queues: new ops and restore
+    /// copies (r7 O10). The one count of "what is left": the hello's `outbox` (a device is back
+    /// after a restore only when it is zero, SYNC §7.3) and the replica's pending count use it.
+    fn outbox_len(&self) -> usize {
+        let none = BTreeSet::new();
+        self.pending(&none, usize::MAX, false).len() + self.pending(&none, usize::MAX, true).len()
+    }
     /// Whether `id` is an op of this device still on its way: in the outbox (new or restoring), not
     /// accepted, not refused, not dropped. What a recorded creator is checked against before it may
     /// hold anything (an acked, refused, forgotten, pulled or cancelled one never does).
@@ -817,7 +824,7 @@ impl ClientEngine {
             clock,
             core: env!("CARGO_PKG_VERSION").into(),
             app: String::new(),
-            outbox: store.pending(&BTreeSet::new(), usize::MAX, false).len(),
+            outbox: store.outbox_len(),
             window: self.window,
         }
     }
@@ -1590,6 +1597,9 @@ impl ClientStore for MemStore {
     }
     fn unaccepted(&self, id: &str) -> bool {
         self.ops.get(id).is_some_and(|o| self.wants(o))
+    }
+    fn outbox_len(&self) -> usize {
+        self.pending_ops(false).count() + self.pending_ops(true).count()
     }
 
     fn pending(&self, skip: &BTreeSet<String>, limit: usize, restore: bool) -> Vec<Op> {

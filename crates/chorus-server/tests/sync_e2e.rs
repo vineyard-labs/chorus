@@ -3932,6 +3932,61 @@ fn held_in(device: &Device, scope: &str) -> Vec<String> {
     ids
 }
 
+/// Astra r6 finding 3: "outbox empty" — what tells the operator a device is back after a restore
+/// (SYNC §7.3, `reconcile-status`) — counts the restore copies too. A device with the new epoch
+/// saved and its restore copies not yet accepted, and no new writes, reconnects: its hello must
+/// not say the outbox is empty, and the server must not mark it back until the copies are answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_with_restore_copies_pending_is_not_back() {
+    let s = start().await;
+    let sys = enrol(&s, auth::InviteKind::System, None, 161, "lark").await;
+    let device_id = sys["device_id"].as_str().unwrap().to_string();
+    let mut phone = Device::new(&sys, 161);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    let acct = phone.scope("account:");
+    phone.create("member.create", &acct, &new_id(1, [162; 10]), json!({"name": "Wren"})).await;
+    phone.create("member.create", &acct, &new_id(1, [163; 10]), json!({"name": "Ash"})).await;
+    phone.drain(Q).await;
+    assert!(phone.store.confirmed().filter(|o| o.scope == acct).count() >= 2);
+    let back = |s: &Server| -> Option<String> {
+        let conn = s.state.db.lock().unwrap();
+        db::meta(&conn, &format!("reconciled:{device_id}")).unwrap()
+    };
+    {
+        let conn = s.state.db.lock().unwrap();
+        chorus_server::reconcile::start(&conn, chorus_server::now_ms()).unwrap();
+    }
+    // the device has been through a reconcile welcome: its ops are restore copies, none answered
+    phone.disconnect();
+    phone.store.demote_for_restore(&acct);
+    assert!(phone.store.pending(&Default::default(), usize::MAX, false).is_empty(), "no new writes");
+    let copies = phone.store.restoring.len();
+    assert!(copies >= 2, "restore copies wait to be accepted");
+
+    // it says hello and goes before the welcome is processed (no push leaves)
+    let clock = ClockReading { wall: chorus_server::now_ms(), mono: None, boot_id: None };
+    let Frame::Hello { outbox, .. } = phone.engine.on_connect(&mut phone.store, clock, &phone.token) else {
+        panic!("a hello")
+    };
+    phone.engine.on_disconnect();
+    assert_eq!(outbox, copies, "the hello counts the restore copies");
+    phone.connect(&s).await;
+    tokio::time::sleep(Q).await;
+    phone.disconnect();
+    assert_eq!(back(&s), None, "not back while its restore copies are unanswered");
+
+    // the copies are pushed and answered; the next hello is empty and the device is back
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    assert!(phone.store.restoring.is_empty(), "every restore copy was answered");
+    assert_eq!(back(&s), None, "the hello of this connection still counted them");
+    phone.disconnect();
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    assert!(back(&s).is_some(), "back once a hello says nothing is left");
+}
+
 /// G3b step 1 (D-164: no behaviour a client can see changes): a reconnecting device that already
 /// holds confirmed ops its account may no longer see — one through a view denial, the rest through
 /// the history rule after a rejoin — is cleaned up by the existing digest repair of the paged
