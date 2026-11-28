@@ -83,6 +83,13 @@ fi
 case "$DOMAIN" in *[!a-zA-Z0-9.-]*|.*|*.) fail "that doesn't look like a domain name: $DOMAIN" ;; esac
 
 TMP="$(mktemp -d)"
+# One install at a time: runs share $OPT/import-work, and a second run must never delete the first
+# one's live plaintext copy (Astra R6-1). util-linux's flock is on every Debian install; without it
+# the run goes on as before.
+if command -v flock > /dev/null; then
+  exec 9> /run/chorus-install.lock
+  flock -n 9 || fail "another install.sh is running on this machine (it holds /run/chorus-install.lock)"
+fi
 # The import's work tree holds a plaintext copy of the database (data_locations: "installer import
 # staging"): removed on every exit, and a leftover from a run that was killed is removed now.
 IMPORT_WORK="$OPT/import-work"

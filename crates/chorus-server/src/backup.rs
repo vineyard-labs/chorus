@@ -395,15 +395,25 @@ pub(crate) const UNFINISHED: &str = ".unfinished-";
 const UNFINISHED_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Remove what interrupted runs left: `.unfinished-chorus-…` plain directories directly inside
-/// `root` older than [`UNFINISHED_AFTER`]. Best effort: a failure here never stops a backup.
+/// `root`, older than [`UNFINISHED_AFTER`], carrying the scratch marker and not held by a live run
+/// (Astra R6-1). Best effort: a failure here never stops a backup, and a directory Chorus cannot
+/// prove it made is never removed.
 fn sweep_unfinished(root: &Path) {
+    sweep_unfinished_older(root, UNFINISHED_AFTER);
+}
+
+fn sweep_unfinished_older(root: &Path, older_than: Duration) {
+    let prefix = format!("{UNFINISHED}chorus-");
     for path in fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path()) {
         let old = fs::symlink_metadata(&path)
             .and_then(|meta| meta.modified())
             .ok()
             .and_then(|at| at.elapsed().ok())
-            .is_some_and(|age| age >= UNFINISHED_AFTER);
-        if old && remove_named(root, &path, &format!("{UNFINISHED}chorus-")).is_ok() {
+            .is_some_and(|age| age >= older_than);
+        if old
+            && crate::private_fs::RunLock::abandoned(&path.join(crate::private_fs::SCRATCH_MARKER))
+            && remove_named(root, &path, &prefix).is_ok()
+        {
             tracing::info!("removed a backup snapshot an interrupted run left unfinished");
         }
     }
@@ -422,6 +432,13 @@ fn take(
     let published = root.join(&name);
     let snapshot = root.join(format!("{UNFINISHED}{name}"));
     crate::private_fs::create_private_dir(&snapshot).context("creating the snapshot directory")?;
+    // mark the attempt as this code's own and hold it while it is written: a run that dies leaves a
+    // marked directory a later sweep may remove, and one that is still going is never swept
+    // (Astra R6-1)
+    let mut lock = Some(
+        crate::private_fs::RunLock::hold(&snapshot.join(crate::private_fs::SCRATCH_MARKER))
+            .context("marking the snapshot directory")?,
+    );
     let result = (|| -> anyhow::Result<bool> {
         // what a backup takes is what data_locations says it takes, in its order (the database
         // first: the files to copy are the ones its copy names)
@@ -487,16 +504,20 @@ fn take(
     match result {
         Ok(true) => {}
         Ok(false) => {
+            release_snapshot_marker(&mut lock, &snapshot);
             remove_named(root, &snapshot, UNFINISHED)?;
             return Ok(None);
         }
         Err(error) => {
+            release_snapshot_marker(&mut lock, &snapshot);
             remove_named(root, &snapshot, UNFINISHED)?;
             return Err(error);
         }
     }
     // Publish with one rename, then make the backup directory's entry durable before the snapshot
-    // is reported. A publication that cannot be made durable is taken back.
+    // is reported. A publication that cannot be made durable is taken back. The attempt's marker
+    // goes first: what is published is a finished snapshot and carries no scratch marker.
+    release_snapshot_marker(&mut lock, &snapshot);
     if published.symlink_metadata().is_ok() || fs::rename(&snapshot, &published).is_err() {
         remove_named(root, &snapshot, UNFINISHED)?;
         anyhow::bail!("the snapshot could not be published");
@@ -506,6 +527,14 @@ fn take(
         anyhow::bail!("the snapshot could not be made durable");
     }
     Ok(Some(published))
+}
+
+/// Drop the attempt's claim and its marker before the directory is renamed away or removed: the
+/// marker is inside the directory, and Windows cannot move or remove a directory containing a file
+/// this process still holds open.
+fn release_snapshot_marker(lock: &mut Option<crate::private_fs::RunLock>, snapshot: &Path) {
+    *lock = None;
+    let _ = fs::remove_file(snapshot.join(crate::private_fs::SCRATCH_MARKER));
 }
 
 /// Move a finished `part-` file to its pool name. A failed move removes the part: neither a stale
@@ -1700,6 +1729,43 @@ mod tests {
         let (nightly, pre) = snapshots_before_purge(&cfg);
         assert!(nightly.is_empty() && pre.len() == 2, "a purge is told what predates it");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Astra R6-1 (the blocker's sibling): sweeping an interrupted attempt removes only one this
+    /// code marked and no run still holds. An unmarked look-alike — an owner's directory, anything —
+    /// and a run that is still going are kept, and a published snapshot carries no marker.
+    #[test]
+    fn only_a_marked_and_unheld_unfinished_attempt_is_swept() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-sweep-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (cfg, _) = data_with_one_attachment(&src.0);
+        let root = cfg.backup_dir();
+        fs::create_dir_all(&root).unwrap();
+        let abandoned = root.join(format!("{UNFINISHED}chorus-20200101-040000-0000aaaa"));
+        fs::create_dir(&abandoned).unwrap();
+        fs::write(abandoned.join("chorus.db"), b"plaintext of a killed run").unwrap();
+        drop(crate::private_fs::RunLock::hold(&abandoned.join(crate::private_fs::SCRATCH_MARKER)).unwrap());
+        let unmarked = root.join(format!("{UNFINISHED}chorus-20200101-040000-0000bbbb"));
+        fs::create_dir(&unmarked).unwrap();
+        fs::write(unmarked.join("notes.txt"), b"the owner's file").unwrap();
+        let live = root.join(format!("{UNFINISHED}chorus-20200101-040000-0000cccc"));
+        fs::create_dir(&live).unwrap();
+        let held = crate::private_fs::RunLock::hold(&live.join(crate::private_fs::SCRATCH_MARKER)).unwrap();
+        fs::write(live.join("chorus.db"), b"a run still writing").unwrap();
+
+        sweep_unfinished_older(&root, Duration::ZERO);
+        assert!(!abandoned.exists(), "the marked attempt of a killed run is swept");
+        assert_eq!(fs::read(unmarked.join("notes.txt")).unwrap(), b"the owner's file", "an unmarked one is kept");
+        assert_eq!(fs::read(live.join("chorus.db")).unwrap(), b"a run still writing", "a live run's is kept");
+        drop(held);
+
+        // what is published is a finished snapshot: no marker, and sweeping leaves it alone
+        let published = create(&cfg, None).unwrap();
+        assert!(!published.join(crate::private_fs::SCRATCH_MARKER).exists(), "no marker in a published snapshot");
+        sweep_unfinished_older(&root, Duration::ZERO);
+        assert!(published.join(MANIFEST_NAME).is_file(), "a published snapshot is never swept");
+        fs::remove_dir_all(&src.0).unwrap();
     }
 
     /// Astra R2-3: a run interrupted while it writes the manifest leaves nothing that scheduling,

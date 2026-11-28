@@ -16,11 +16,99 @@ pub(crate) mod windows;
 /// The staged tree's name inside a scratch directory.
 const STAGING: &str = "tree";
 
+/// The file that marks a directory as one this code created for a run (Astra R6-1). Sweeping only
+/// ever removes a directory that carries it *and* that no live run still holds; a name is never
+/// enough. A restore publishes `tree/` alone, so a published destination never carries it.
+pub(crate) const SCRATCH_MARKER: &str = ".chorus-running";
+
+/// An exclusive claim on the directory Chorus made for a run: the marker file, held open (and
+/// locked) while the run can still write there. Another process can tell a run that is still going
+/// from one whose process died, so an old scratch is never swept from under a live owner, and a
+/// directory holding a marker nobody holds is what an interrupted run leaves (Astra R6-1).
+pub(crate) struct RunLock(#[allow(dead_code)] File);
+
+impl RunLock {
+    /// Create the marker (when a crashed run left none) and hold it; fails when another run holds
+    /// it and the runner cannot tell it apart — which is the safe answer.
+    pub(crate) fn hold(path: &Path) -> std::io::Result<Self> {
+        let file = open_lock_file(path, true)?;
+        lock_exclusive(&file)?;
+        Ok(Self(file))
+    }
+
+    /// Is `path` a marker file that no live run holds? False when it does not exist, is not a
+    /// plain file, or cannot be opened — a directory only this code marked and nobody holds is the
+    /// one an interrupted run left.
+    pub(crate) fn abandoned(path: &Path) -> bool {
+        let Ok(meta) = std::fs::symlink_metadata(path) else { return false };
+        if !meta.file_type().is_file() {
+            return false;
+        }
+        let Ok(file) = open_lock_file(path, false) else { return false };
+        try_lock_exclusive(&file)
+    }
+}
+
+/// Open the marker without following a link (or a reparse point), creating it when `create`.
+fn open_lock_file(path: &Path, create: bool) -> std::io::Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true);
+    if create {
+        options.create(true).truncate(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+        options.mode(0o600);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // no sharing for the life of the handle: another process's marker probe fails while the run
+        // lives and succeeds once it is gone; a reparse-point marker is never followed
+        options.share_mode(0).custom_flags(0x0020_0000);
+    }
+    options.open(path)
+}
+
+#[cfg(unix)]
+fn lock_exclusive(file: &File) -> std::io::Result<()> {
+    rustix::fs::flock(file, rustix::fs::FlockOperation::LockExclusive).map_err(std::io::Error::from)
+}
+
+#[cfg(unix)]
+fn try_lock_exclusive(file: &File) -> bool {
+    matches!(rustix::fs::flock(file, rustix::fs::FlockOperation::NonBlockingLockExclusive), Ok(()))
+}
+
+#[cfg(windows)]
+fn lock_exclusive(_file: &File) -> std::io::Result<()> {
+    // the exclusive share mode taken by `open_lock_file` is the lock
+    Ok(())
+}
+
+#[cfg(windows)]
+fn try_lock_exclusive(_file: &File) -> bool {
+    // only reached when this handle could be opened with no sharing at all: nobody holds it
+    true
+}
+
+#[cfg(not(any(unix, windows)))]
+fn lock_exclusive(_file: &File) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn try_lock_exclusive(_file: &File) -> bool {
+    true
+}
+
 /// The ordinary restore (and the check) stages into `chorus-restore-<16 hex>/` in the destination's
 /// parent or the work directory (`data_locations::FILES`, "recovery scratch").
 pub(crate) const RESTORE_SCRATCH: &str = "chorus-restore-";
 /// A scratch an interrupted run left is removed by a later run in the same directory once it is this
-/// old: never one a run still going is using (Astra R2-7).
+/// old: never one a run still going is using (Astra R2-7, R6-1).
 pub(crate) const ABANDONED_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
 /// A fresh scratch name: `prefix` and 16 random hex digits.
@@ -28,10 +116,11 @@ pub(crate) fn scratch_name(prefix: &str) -> std::ffi::OsString {
     std::ffi::OsString::from(format!("{prefix}{:016x}", rand::random::<u64>()))
 }
 
-/// Remove what interrupted runs left in `parent`: plain directories named exactly `prefix` and 16
-/// lowercase hex digits (what [`scratch_name`] makes), last modified at least `older_than` ago. A
-/// run that is killed cannot clean up after itself, so the next one in the same directory does
-/// (Astra R2-7). Best effort; returns how many were removed.
+/// Remove what interrupted runs left in `parent`: plain directories (never a link or reparse point)
+/// named exactly `prefix` and 16 lowercase hex digits (what [`scratch_name`] makes), last modified
+/// at least `older_than` ago, carrying [`SCRATCH_MARKER`] and **not** held by a live run. A run that
+/// is killed cannot clean up after itself, so the next one in the same directory does (Astra R2-7,
+/// R6-1). Best effort; returns how many were removed.
 pub(crate) fn sweep_abandoned(parent: &Path, prefix: &str, older_than: std::time::Duration) -> usize {
     let mut removed = 0;
     for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
@@ -42,8 +131,13 @@ pub(crate) fn sweep_abandoned(parent: &Path, prefix: &str, older_than: std::time
         }
         let path = entry.path();
         let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        // a symlink or a Windows reparse point is not a directory this code made, and `remove_dir_all`
+        // on one is not a removal of what its name shows
+        if !meta.file_type().is_dir() || EntryId::at(&path).is_none() {
+            continue;
+        }
         let old = meta.modified().ok().and_then(|at| at.elapsed().ok()).is_some_and(|age| age >= older_than);
-        if meta.file_type().is_dir() && old && std::fs::remove_dir_all(&path).is_ok() {
+        if old && RunLock::abandoned(&path.join(SCRATCH_MARKER)) && std::fs::remove_dir_all(&path).is_ok() {
             removed += 1;
         }
     }
@@ -110,6 +204,9 @@ pub(crate) struct Scratch {
     _ancestors: Vec<File>,
     tree: Option<File>,
     entries: Vec<StagedEntry>,
+    /// The run's claim on the marker inside the scratch: held until cleanup, so another run's sweep
+    /// can tell this one is still going (Astra R6-1).
+    lock: Option<RunLock>,
 }
 
 impl Scratch {
@@ -124,6 +221,9 @@ impl Scratch {
         #[cfg(not(unix))]
         create_private_dir(&path)?;
         let dir = open_child_dir(&parent_dir, &path)?;
+        // mark it as this code's own before anything else happens in it, so even a run that dies
+        // immediately leaves something a later sweep may recognise and remove (Astra R6-1)
+        let lock = RunLock::hold(&path.join(SCRATCH_MARKER))?;
         Ok(Self {
             path,
             parent: parent.to_path_buf(),
@@ -133,11 +233,21 @@ impl Scratch {
             _ancestors: ancestors,
             tree: None,
             entries: Vec::new(),
+            lock: Some(lock),
         })
     }
 
     pub(crate) fn unchanged(&self) -> bool {
         matches_handle(&self.parent, &self.parent_dir) && matches_handle(&self.path, &self.dir)
+    }
+
+    /// Give up the run's claim and remove its marker, so the directory can be renamed or removed
+    /// (Windows will not let another process do either while this one holds the marker). Tests use
+    /// it to model a stronger attacker than the one the claim protects against.
+    #[cfg(test)]
+    fn release(&mut self) {
+        self.lock = None;
+        let _ = std::fs::remove_file(self.path.join(SCRATCH_MARKER));
     }
 
     pub(crate) fn create_tree(&mut self) -> anyhow::Result<PathBuf> {
@@ -195,9 +305,13 @@ impl Scratch {
     }
 
     fn cleanup(&mut self) {
+        // The claim goes before anything is removed: on Windows the marker cannot be deleted while
+        // this process holds it, and a sweep racing this cleanup can only do what cleanup does.
+        self.lock = None;
         if !self.unchanged() {
             return;
         }
+        let _ = std::fs::remove_file(self.path.join(SCRATCH_MARKER));
         let tree_path = self.path.join(STAGING);
         let tree_unchanged = self.tree.as_ref().is_some_and(|tree| matches_handle(&tree_path, tree));
         // Parents are recorded before their descendants. If a directory was swapped, skip
@@ -513,17 +627,21 @@ mod tests {
 
     use super::*;
 
-    /// Astra R2-7: a scratch an interrupted run left is removed by the next run in that directory
-    /// once it is old enough; a fresh one, a look-alike name, a file, a leftover `chorus-offsite-`
-    /// directory from an older build's offsite check (D-466) and anything else are kept.
+    /// Astra R2-7 / R6-1: a scratch an interrupted *Chorus* run left is removed by the next run in
+    /// that directory once it is old enough. Nothing else is, however its name reads: a completed
+    /// restore whose name looks like scratch (its database and anything added there), an old one, a
+    /// look-alike name, a file, a symlink to a directory, a fresh scratch and one a live run still
+    /// holds are all kept. Only the marker this code writes at acquisition makes a directory
+    /// Chorus's own (the blocker: a restore into a matching name was deleted by name and age).
     #[test]
-    fn an_abandoned_recovery_scratch_is_swept_and_nothing_else() {
+    fn only_a_marked_and_unheld_scratch_is_swept() {
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
         let parent = Tree(target.join(format!("sweep-{:016x}", rand::random::<u64>())));
         std::fs::create_dir(&parent.0).unwrap();
         let abandoned = parent.0.join(format!("{RESTORE_SCRATCH}0123456789abcdef"));
         std::fs::create_dir_all(abandoned.join("tree").join("snapshot")).unwrap();
         std::fs::write(abandoned.join("tree").join("snapshot").join("chorus.db"), b"plaintext").unwrap();
+        std::fs::write(abandoned.join(SCRATCH_MARKER), b"").unwrap(); // what a killed run left
         let keep = [
             format!("{RESTORE_SCRATCH}ABCDEF0123456789"),
             format!("{RESTORE_SCRATCH}0123"),
@@ -533,15 +651,66 @@ mod tests {
         for name in &keep {
             std::fs::create_dir(parent.0.join(name)).unwrap();
         }
+        // a restore published into a directory whose name happens to match the scratch grammar:
+        // an ordinary data directory, unmarked, with the database and files added afterwards
+        let restored = parent.0.join(format!("{RESTORE_SCRATCH}00112233aabbccdd"));
+        std::fs::create_dir_all(restored.join("snapshot")).unwrap();
+        std::fs::write(restored.join("snapshot").join("chorus.db"), b"the restored database").unwrap();
+        std::fs::write(restored.join("notes.txt"), b"added after the restore").unwrap();
+        let restored_before = restored.clone();
         std::fs::write(parent.0.join(format!("{RESTORE_SCRATCH}fedcba9876543210")), b"a file").unwrap();
+        // a plain directory with the marker but held by a run that is still going
+        let live = parent.0.join(format!("{RESTORE_SCRATCH}5555666677778888"));
+        std::fs::create_dir(&live).unwrap();
+        let held = RunLock::hold(&live.join(SCRATCH_MARKER)).unwrap();
+        // a symlink to a real, marked directory: never followed, never removed through
+        let real = parent.0.join("real-scratch-target");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join(SCRATCH_MARKER), b"").unwrap();
+        std::fs::write(real.join("kept.txt"), b"kept").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, parent.0.join(format!("{RESTORE_SCRATCH}9999888877776666"))).unwrap();
+
         assert_eq!(sweep_abandoned(&parent.0, RESTORE_SCRATCH, ABANDONED_AFTER), 0, "too fresh to be abandoned");
         assert!(abandoned.exists());
         assert_eq!(sweep_abandoned(&parent.0, RESTORE_SCRATCH, std::time::Duration::ZERO), 1);
-        assert!(!abandoned.exists());
+        assert!(!abandoned.exists(), "the marked, unheld scratch of a killed run is swept");
+        assert_eq!(
+            std::fs::read(restored_before.join("snapshot").join("chorus.db")).unwrap(),
+            b"the restored database",
+            "a completed restore is never touched, whatever its name"
+        );
+        assert_eq!(std::fs::read(restored_before.join("notes.txt")).unwrap(), b"added after the restore");
+        assert!(live.is_dir(), "a scratch a live run holds is never swept");
+        assert_eq!(std::fs::read(real.join("kept.txt")).unwrap(), b"kept", "a symlink is never followed");
         for name in &keep {
             assert!(parent.0.join(name).is_dir(), "{name}");
         }
         assert!(parent.0.join(format!("{RESTORE_SCRATCH}fedcba9876543210")).is_file());
+        drop(held);
+    }
+
+    /// The marker a restore scratch carries must never reach what it publishes: the published tree
+    /// is the staging tree alone, and the scratch directory (marker and all) is gone afterwards.
+    #[test]
+    fn a_published_restore_carries_no_scratch_marker() {
+        let root = temp("pub-marker");
+        let mut scratch = Scratch::acquire(&root, &std::ffi::OsString::from("chorus-restore-0badf00d")).unwrap();
+        let tree = scratch.create_tree().unwrap();
+        let kept = tree.join("chorus.db");
+        let mut file = File::create_new(&kept).unwrap();
+        file.write_all(b"db").unwrap();
+        scratch.record_entry(&kept, Some(&file)).unwrap();
+        drop(file);
+        let into = root.join("chorus-restore-00112233445566aa");
+        scratch.publish(&into).unwrap();
+        drop(scratch);
+        assert!(into.join("chorus.db").is_file());
+        assert!(!into.join(SCRATCH_MARKER).exists(), "the published restore holds no marker");
+        // and a later sweep leaves the published restore alone
+        assert_eq!(sweep_abandoned(&root, RESTORE_SCRATCH, std::time::Duration::ZERO), 0);
+        assert!(into.join("chorus.db").is_file());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// A directory for these tests: the target dir when there is one (the owner's C: is nearly
@@ -570,6 +739,7 @@ mod tests {
         drop(file);
         // Windows can block moving a directory while one of its descendants is open.
         drop(scratch.tree.take());
+        scratch.release();
         // Someone with write access to the parent renames our scratch away and takes the name.
         let ours = root.join("ours-aside");
         std::fs::rename(&scratch.path, &ours).unwrap();
