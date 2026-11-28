@@ -555,17 +555,38 @@ fn thread_reverse_link_survives_arrival_order_and_rebuild() {
     )
     .unwrap();
     // The thread can arrive before its parent message. Reusing the parent's UUID makes a
-    // concurrent Start thread action converge on one channel across devices.
-    ingest::server_op(
-        &c,
-        &account,
-        "channel.create",
-        &scope,
-        Some(&parent),
-        json!({"space_id":space_id,"kind":"thread","name":"Thread","parent_message_id":parent}),
-        T + 2,
-    )
-    .unwrap();
+    // concurrent Start thread action converge on one channel across devices. Live, a thread on a
+    // parent the server has not seen is held (ACCESS.md §2.3), so this one reaches the log ahead
+    // of its parent the way already-accepted history does: in a restore replay.
+    chorus_server::reconcile::start(&c, T + 2).unwrap();
+    let early = Op {
+        id: new_id(1, [215; 10]),
+        kind: "channel.create".into(),
+        v: 1,
+        scope: scope.clone(),
+        entity_id: Some(parent.clone()),
+        hlc: Hlc::new((T + 2) as u64, 0, 1),
+        device_at: T + 2,
+        tz_offset_min: 0,
+        mono: None,
+        boot_id: None,
+        time_source: TimeSource::Auto,
+        seen_seq: 0,
+        member_id: None,
+        payload: json!({"space_id":space_id,"kind":"thread","name":"Thread","parent_message_id":parent}),
+        seq: None,
+        account_id: Some(account.clone()),
+        device_id: None,
+        occurred_at: Some(T + 2),
+        received_at: None,
+    };
+    let s = ingest::Session {
+        account_id: account.clone(),
+        device_id: "phone".into(),
+        sample: ClockSample { server_time: T + 2, mono: None, boot_id: None, offset_ms: 0 },
+    };
+    let (ack, stored) = ingest::accept(&c, &s, early, T + 2, true).unwrap();
+    assert!(stored.is_some(), "a restore replays the early thread: {ack:?}");
     ingest::server_op(
         &c,
         &account,

@@ -2192,24 +2192,6 @@ ref={ref_ans:#?}",
                     )?;
                     continue;
                 }
-                // D-446 / §2.3: pre-1b the space's owner still starts a thread on a message that has
-                // not arrived (until `ACCESS-core-deps`), while a parent it may not see is held.
-                if kind == "channel.create"
-                    && space_owner(&w, &op_u).as_deref() == Some(acct.as_str())
-                    && sig_u.0 != "unknown_parent"
-                    && sig_h == ("unknown_parent".to_string(), "the thread's message isn't here yet".to_string(), true)
-                {
-                    handle_drift(
-                        "pre1b_owner_thread_unknown_parent",
-                        "differential",
-                        &detail,
-                        Some(&op_h),
-                        None,
-                        self.seed,
-                        step_idx,
-                    )?;
-                    continue;
-                }
                 // D-454 (product change, listed until 1c): the server still shows this account a
                 // message from before its let-in or join, so the "hidden" target is not hidden there.
                 if history_floor_hides(&w, &acct, &hm.id) {
@@ -2707,18 +2689,6 @@ fn classify_answer_drift(w: &World, s: &Subject, op: &Op, srv: &Sig, rf: &Sig, n
     {
         return Some("pre1b_reply_or_forward_hidden_denied_not_held");
     }
-    // D-446 / §2.3 (an honest device's new thread on its own held message needs `ACCESS-core-deps`):
-    // pre-1b the space's owner may still start a thread on a message that has not arrived; the
-    // server then judges the later gates. Only for an id unknown to the log, by the space's owner.
-    let thread_held = |sig: &Sig| sig.0 == "unknown_parent" && sig.1 == "the thread's message isn't here yet" && sig.2;
-    if op.kind == "channel.create"
-        && op.payload.get("parent_message_id").and_then(Value::as_str).is_some_and(|p| !known(p))
-        && srv.0 != "unknown_parent"
-        && thread_held(rf)
-        && space_owner(w, op).as_deref() == Some(s.account.as_str())
-    {
-        return Some("pre1b_owner_thread_unknown_parent");
-    }
     // D-446 gate order (G0 before G1): pre-1b ingest refuses an unwritable scope before it holds an
     // unproven blob. Both refuse; only the hold differs.
     if srv.0 == "forbidden" && !srv.2 && rf.0 == "blob_pending" && rf.2 {
@@ -2754,11 +2724,6 @@ fn target_facts(w: &World, s: &Subject, op: &Op, now: i64) -> String {
         })
         .collect::<Vec<_>>()
         .join("; ")
-}
-
-/// The owner of the op's `space:` scope, if the world knows the space.
-fn space_owner(w: &World, op: &Op) -> Option<String> {
-    w.spaces.get(op.scope.strip_prefix("space:")?).map(|sp| sp.owner.clone())
 }
 
 /// The server's sync answer for `acct` and `op` (scope access, then `op_visible_to`), as the

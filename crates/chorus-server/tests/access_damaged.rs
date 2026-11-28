@@ -1679,6 +1679,50 @@ fn reg_r3f2_poll_author_without_view_cannot_vote_or_nudge() {
     assert_eq!(server_and_reference(&w, &world, &b, &nudge, now), refused, "nudge after losing view");
 }
 
+/// Review r3 (Astra) high 3, `ACCESS.md` §2.3: the space owner's new thread on another account's
+/// private aside and on a parent the server never saw get one answer, the members' hold. There is
+/// no owner exception: §6.3 stages only `reply_to`/`forward_of_id` for slice 1b.
+#[test]
+fn reg_r3f3_owner_thread_on_unknown_parent_is_held_like_a_hidden_one() {
+    let mut w = FixtureWorld::new("r3f3");
+    let a = w.alpha.clone();
+    let b = w.bravo.clone();
+    let sc = w.sc_shared.clone();
+    let sp = w.sp_shared.clone();
+    let ch = w.ch_open.clone();
+    let m_b = w.m_b.clone();
+    let aside = w.next_id(820);
+    w.must_op(
+        &b,
+        "message.send",
+        &sc,
+        Some(&aside),
+        json!({"channel_id": ch, "authors": [m_b], "text": "aside", "entities": [], "attachments": [],
+               "visibility": {"mode": "system_only"}}),
+    );
+    let unknown = w.next_id(821);
+    let world = w.world();
+    let now = w.now + 5;
+    let mut thread_on = |parent: &str| {
+        let (op_id, thread) = (w.next_id(822), w.next_id(823));
+        let op = make_op(
+            op_id,
+            "channel.create",
+            &sc,
+            Some(&thread),
+            now,
+            4,
+            1,
+            json!({"space_id": sp, "kind": "thread", "name": "t", "parent_message_id": parent}),
+        );
+        server_and_reference(&w, &world, &a, &op, now)
+    };
+    let hidden = thread_on(&aside);
+    let never_seen = thread_on(&unknown);
+    assert_eq!(hidden, never_seen, "the owner's thread: a hidden parent answers as an unknown one");
+    assert_eq!(never_seen, ("unknown_parent".into(), "the thread's message isn't here yet".into(), true));
+}
+
 #[test]
 fn reg_r3_scope_token_and_subject_invariants() {
     let w = FixtureWorld::new("reg-r3");

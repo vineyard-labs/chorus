@@ -299,11 +299,11 @@ pub(crate) fn related_refusal_text(o: &Op, refusal: crate::visibility::RelatedRe
 /// or the space is not projected yet); the remaining rules decide.
 pub fn target_hold(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<Option<WriteDenial>> {
     let Some(space) = o.scope.strip_prefix("space:") else { return Ok(None) };
-    let space_owner: Option<String> = conn
-        .prepare_cached("SELECT owner_account_id FROM space WHERE id = ?1")?
-        .query_row([space], |r| r.get(0))
-        .optional()?;
-    let Some(space_owner) = space_owner else { return Ok(None) };
+    let projected: bool =
+        conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM space WHERE id = ?1)")?.query_row([space], |r| r.get(0))?;
+    if !projected {
+        return Ok(None);
+    }
     let (target, fetch) = match o.kind.as_str() {
         "message.edit" | "message.delete" | "message.restore" | "message.pin" | "message.unpin"
         | "message.poll_close" | "handover.ack" | "checklist.set" => (message_target(o), false),
@@ -329,15 +329,9 @@ pub fn target_hold(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<Op
     if let Some(told) = crate::visibility::erased_target_told(conn, author, id)? {
         return Ok(Some(if told { WriteDenial::forbidden(erased_target_text(o, true)) } else { never_seen()? }));
     }
-    let Some((channel, sender)) = message_channel(conn, id)? else {
-        // §2.3 / §6.3: until `ACCESS-core-deps` lets a device wait on its own held (uploading,
-        // slow-mode) message, the space owner's new thread on a message that has not arrived yet
-        // passes, as before this slice (`thread_reverse_link_survives_arrival_order_and_rebuild`).
-        if o.kind == "channel.create" && space_owner == author {
-            return Ok(None);
-        }
-        return Ok(Some(never_seen()?));
-    };
+    // §2.3: an id never seen takes the same answer for everyone of a standing, the space's owner
+    // included (review r3 high 3: §6.3 stages only `reply_to`/`forward_of_id` for slice 1b).
+    let Some((channel, sender)) = message_channel(conn, id)? else { return Ok(Some(never_seen()?)) };
     // A broken chain (a parent row gone without its D-463 tombstone, a cycle, a foreign hop) is a
     // damaged input: its answers stay with the later rules until slice 1b (ACCESS.md §6.3).
     if !matches!(crate::ancestry::walk(conn, &channel)?, crate::ancestry::WalkOutcome::Root { .. }) {

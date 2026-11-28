@@ -3488,8 +3488,9 @@ direction alone, so the leaks the test exists for went green (review r2 finding 
   outsider, stranger x 15 kinds (`message.edit/delete/restore/pin/unpin/poll_close`, reactions,
   `handover.ack`, `checklist.set`, a thread's parent, `reply_to`, `forward_of_id`, `poll.vote`,
   `poll.nudge`); the two ops differ only in the target id. Each is also checked against the
-  reference. Listed exceptions: §6.3's pre-1b unknown-reply pass, the owner's thread on an unarrived
-  parent (both D-446, waiting on `ACCESS-core-deps`) and D-454's history floor.
+  reference. Listed exceptions: §6.3's pre-1b unknown-reply pass (D-446, waiting on
+  `ACCESS-core-deps`) and D-454's history floor. (Round 2 also listed the owner's thread on an
+  unarrived parent; round 3 closed it: §6.3 stages no such exception, and members were already held.)
 - **Receive for erased ids is checked every step** (`check_erased_target_receives`), and two
   never-seen ids join the read matrix every step. D-463's "an op naming a purged message syncs to
   whoever could read what the purge kept" is the reference's own `receives` rule now, not a drift

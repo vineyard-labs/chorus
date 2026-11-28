@@ -40,14 +40,6 @@
     "summary": "Before Slice 1b holds cross-message references naming an unarrived parent with Pending(unknown_parent, 30s) alongside ACCESS-core-deps, pre-1b visibility.rs lets unknown reply_to/forward_of_id pass ingest for offline-first ordering."
   },
   {
-    "id": "pre1b_owner_thread_unknown_parent",
-    "suite": "differential",
-    "area": "write_hold",
-    "tracking": "D-446",
-    "rule": "pre-1b perms::target_hold lets the space owner's channel.create name a parent_message_id the log has never seen, instead of Pending(unknown_parent, 30s) (ACCESS.md §2.3, honest-device paragraph)",
-    "summary": "Until ACCESS-core-deps lets a device wait on its own uploading or slow-mode-held message, the space owner's new thread on a message that has not arrived passes as before slice 1a; a member's is held and a parent the owner may not see takes the never-seen answer."
-  },
-  {
     "id": "pre1b_current_front_search_drift",
     "suite": "both",
     "area": "search",
