@@ -295,7 +295,7 @@ export function buildAd(input: SwAdInput): Bytes {
 /**
  * [`buildAd`] for values this device holds: `[name, value]` judged directly. Separate on purpose:
  * a remote record's AD must be built from the wire's text (`buildAd`), and a local builder that took
- * parsed numbers would be the normalisation hole §3.4/`.3` closed (fix-r4 F2).
+ * parsed numbers would be the normalisation hole B5 closed at the reader (fix-r4 F2).
  */
 export function buildAdFromValues(input: SwAdValuesInput): Bytes {
   if (input === null || typeof input !== 'object') throw new SwError('bad_input');
