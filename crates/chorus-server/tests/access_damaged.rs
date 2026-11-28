@@ -2018,6 +2018,27 @@ fn reg_q51_and_o3_foreign_space_hidden_target() {
     }
 }
 
+/// Review r3 (Astra) medium 1: a drift entry's decision number is checked against that decision's
+/// row in `docs/DECISIONS.md` and the class it permits, not only its format. Every listed entry
+/// passes; an entry borrowing a real decision for a class it does not permit, a decision that
+/// permits no listed difference, an unknown decision or the leak class is refused.
+#[test]
+fn known_drift_entries_are_checked_against_their_decisions() {
+    let decisions = access_common::decisions_text().unwrap();
+    let text = std::fs::read_to_string(access_common::drift_path()).unwrap();
+    let entries: Vec<access_common::DriftEntry> = serde_json::from_str(&text).unwrap();
+    for e in &entries {
+        access_common::check_drift_entry(e, &decisions).unwrap_or_else(|err| panic!("{err}"));
+    }
+    let base = entries.iter().find(|e| e.tracking == "D-453").expect("the D-453 entry").clone();
+    for (tracking, kind) in
+        [("D-453", "changed_answer"), ("D-188", "product_change"), ("D-999", "product_change"), ("D-453", "leak")]
+    {
+        let forged = access_common::DriftEntry { tracking: tracking.into(), kind: kind.into(), ..base.clone() };
+        assert!(access_common::check_drift_entry(&forged, &decisions).is_err(), "{tracking} / {kind} must be refused");
+    }
+}
+
 #[test]
 fn access_damaged_no_stale_known_drift() {
     struct Reset;
