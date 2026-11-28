@@ -221,7 +221,7 @@ fn a_purged_parent_keeps_its_threads_placed_across_rebuilds_and_late_arrivals() 
 }
 
 #[test]
-fn the_depth_cap_and_forged_columns_fail_closed() {
+fn the_depth_cap_fails_closed() {
     let c = fresh();
     let s = space_scope(10);
     let s_id = id(10);
@@ -262,13 +262,42 @@ fn the_depth_cap_and_forged_columns_fail_closed() {
     assert_eq!(chain::recorded_root(&c, &threads[31]).unwrap(), Some((root.clone(), 32)));
     assert_eq!(chain::recorded_root(&c, &threads[32]).unwrap(), None, "depth 33 is past the cap");
     assert_equals_walk(&c, "a 33-deep chain");
-    // a payload naming the columns never places a channel: the projector re-places it from structure
-    apply(
-        &c,
-        &op(n, "channel.set", &s, &threads[32], json!({"fields": {"root_channel_id": root, "depth": 1, "name": "x"}})),
-    );
-    assert_eq!(chain::recorded_root(&c, &threads[32]).unwrap(), None, "a forged root is overwritten");
-    assert_equals_walk(&c, "after a forged channel.set");
+    let _ = n;
+    assert_equals_walk(&c, "a 33-deep chain, finally");
+}
+
+/// Astra stage-A review, finding 8: the derived columns are not payload fields. Core validation
+/// refuses an op naming them at the top level (the projector writes a payload key only when it is a
+/// field of the entity), so no op can place a channel; and a recorded value that is wrong anyway (a
+/// damaged row) is repaired by a rebuild, which records every root from structure.
+#[test]
+fn the_derived_columns_are_no_payload_field_and_a_rebuild_repairs_a_wrong_one() {
+    let s = space_scope(10);
+    let sp = id(10);
+    let (root, t) = (id(20), id(30));
+    for (kind, payload) in [
+        ("channel.create", json!({"space_id": sp, "kind": "thread", "name": "t", "root_channel_id": root, "depth": 1})),
+        ("channel.create", json!({"space_id": sp, "kind": "text", "name": "t", "depth": 0})),
+        ("channel.set", json!({"root_channel_id": root})),
+        ("channel.set", json!({"depth": 3})),
+    ] {
+        let o = op(1, kind, &s, &t, payload.clone());
+        match chorus_core::op::validate(&o) {
+            Err(chorus_core::op::OpError::FieldNotAllowed(..)) => {}
+            other => panic!("{kind} {payload} was not refused as a field: {other:?}"),
+        }
+    }
+    let mut c = fresh();
+    for o in &world() {
+        apply(&c, o);
+    }
+    let right = recorded(&c);
+    c.execute("UPDATE channel SET root_channel_id = ?1, depth = 7 WHERE id = ?2", [id(21), id(32)]).unwrap();
+    c.execute("UPDATE channel SET root_channel_id = ?1, depth = 0 WHERE id = ?2", [id(20), id(33)]).unwrap();
+    assert_ne!(recorded(&c), right, "seeded wrong values");
+    project::rebuild(&mut c).unwrap();
+    assert_eq!(recorded(&c), right, "a rebuild records every root from structure");
+    assert_equals_walk(&c, "after repairing seeded values");
 }
 
 #[test]
