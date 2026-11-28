@@ -1,0 +1,9 @@
+{
+  "args": [
+    "{\"account_id\":null,\"entity_id\":\"msg_1\",\"kind\":\"message.delete\",\"payload\":{\"message_id\":\"msg_1\"},\"scope\":\"space:spc_lanterns\"}",
+    ""
+  ],
+  "description": "A local op with no sealed field plans as the empty slot list: message.delete carries only its documented message_id, which is plain (2.2), and a local op has no stamped account before ingest. Nothing is sealed, so nothing is bound and no account is needed (laneB E1 fix-r3 R1). The missing-account refusal still holds for an op whose sealed fields bind one (ops_plan_no_account_refused).",
+  "expect": [],
+  "fn": "seal_op_plan"
+}

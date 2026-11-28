@@ -183,7 +183,14 @@ pub fn plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Result<Ve
     // envelope) is a path-stability check in the tests, not a plaintext to judge; a payload with
     // any plaintext left is judged as one
     let presented = present(op.kind, &classified, op.payload, &index)?;
-    let already_sealed = !presented.is_empty() && presented.iter().all(|p| envelope::looks_sealed(p.value));
+    // nothing to seal is nothing to bind, and a local op has no account until ingest stamps it
+    // (`replica.rs`): an op whose sealed table names no path — a `message.delete`, whose only field
+    // is its plain `message_id` — is planned as the empty slot list, not refused for an account it
+    // never uses (laneB E1 fix-r3 R1). An op that does have sealed fields still needs it, below.
+    if presented.is_empty() {
+        return Ok(Vec::new());
+    }
+    let already_sealed = presented.iter().all(|p| envelope::looks_sealed(p.value));
     let mut slots = Vec::with_capacity(classified.sealed.len());
     // the bound values every path shares are serialised once, not once per field (A1, A2)
     let (_, common) = classes::bound_common(op.kind, op.account_id, op.payload, created)?;
@@ -1309,6 +1316,56 @@ mod tests {
         let slots = plan(parts("message.send", "space:s1", Some("msg1"), &nulls), None).unwrap();
         let paths: Vec<&str> = slots.iter().map(|s| s.path.as_str()).collect();
         assert_eq!(paths, vec!["entities", "text"]);
+    }
+
+    /// laneB E1 fix-r3 R1: an op with no sealed field has nothing to seal, so it is planned as the
+    /// empty slot list — even before ingest stamps its account. `message.delete` carries only its
+    /// documented `message_id` (`classes.rs`'s plain table), so a device could not submit an
+    /// ordinary delete through the sealing writer at all. The missing-account refusal still holds
+    /// the moment there is a sealed field to bind it with.
+    #[test]
+    fn a_local_op_with_nothing_to_seal_plans_as_an_empty_list() {
+        let payload = json!({"message_id":"msg_1"});
+        let local = OpParts {
+            kind: "message.delete",
+            scope: Some("space:s1"),
+            entity_id: Some("msg_1"),
+            account_id: None,
+            event_id: Some("op_1"),
+            payload: &payload,
+        };
+        assert_eq!(plan(local, None).unwrap(), Vec::new());
+        // the same op after ingest stamped the account is still the empty plan
+        let stamped = OpParts { account_id: Some("acc"), ..local };
+        assert_eq!(plan(stamped, None).unwrap(), Vec::new());
+        // the shared fixture is that same op on the wire
+        let wire: Value = serde_json::from_str(include_str!(
+            "../../../../fixtures/crypto/ops_plan_local_delete_empty.json"
+        ))
+        .unwrap();
+        let op_json = wire["args"][0].as_str().unwrap();
+        let o: Value = serde_json::from_str(op_json).unwrap();
+        let payload = o["payload"].clone();
+        let parts = OpParts {
+            kind: "message.delete",
+            scope: o["scope"].as_str(),
+            entity_id: o["entity_id"].as_str(),
+            account_id: o["account_id"].as_str(),
+            event_id: None,
+            payload: &payload,
+        };
+        assert_eq!(plan(parts, None).unwrap(), Vec::new());
+        // an op that does have a sealed field still needs the account it binds
+        let payload = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[]});
+        let unsent = OpParts {
+            kind: "message.send",
+            scope: Some("space:s1"),
+            entity_id: Some("m1"),
+            account_id: None,
+            event_id: Some("op_1"),
+            payload: &payload,
+        };
+        assert!(plan(unsent, None).unwrap_err().contains("account"));
     }
 
     /// Astra b3-1: an op that binds its account can never be sealed without one. A local op carries
