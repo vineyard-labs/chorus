@@ -3524,6 +3524,41 @@ its own `chorus-core` with a newer mtime, this worktree's build reuses it: here 
 "cannot find `access` in `chorus_core`". Touching `crates/chorus-core/src/lib.rs` forces the local
 copy to rebuild; do it before a gate in a worktree that shares the target directory.
 
+## ACCESS-1a review round 4 (2026-11-29)
+
+- **One reach question for `read.` targets.** `read.` is not hold-eligible, so 2.3's hidden-or-unknown
+  answer is the view-first text; but `foreign_space` named "another space" before any reach check, so
+  a public message in a space the reader never joined was distinguishable from an unknown id. Read
+  targets now ask one reach rule (audience, history, ancestry and root `view`) before the space
+  mismatch.
+- **The deletion reason needs proof.** `read_only` mapped a thread's absent parent row to "The
+  message this thread belongs to was deleted", which told a space's owner the parent had existed. A
+  raw row delete keeps no D-463 tombstone, so it is the never-arrived case and takes 2.3's permission
+  text; only a hop that resolved through a purge tombstone keeps `chat_read_only`.
+- **Notification payloads are decided at delivery.** `queue` copied the author's member names and
+  the first member's avatar; `process_due` now rebuilds title, sender and chat from the same
+  `shown_sender` rule at the delivery clock, so a withdrawn or restored share is honoured. The
+  reference's `NotifyPayload` gained `sender_avatar`, and A.5's set comparison tracks each row from
+  enqueue to delivery or cancellation rather than only rows still pending at a `Deliver`.
+- **Classifiers in the op's own terms.** Every alternative judgement now takes the subject and mode
+  the op was actually judged by (an owner subject at a Live mode could match a device-standing or
+  restore answer), and D-453's entry requires the decision's exact condition (own op, a row G0
+  accepts, refused at or after reach). Negative controls: a world whose account needs identity level
+  2, and a preserved replay whose live answer is nobody's entry.
+- **A managed field is not a reference.** `reply_to_id` is the SQL column the projector derives from
+  `reply_to`; ingest's reference checks read it too, so an otherwise ordinary send carrying only that
+  ignored field was refused for a hidden target and held for an unarrived one. `op::REFERENCE_KEYS`
+  is now the one list (reference, `perms`, `visibility`, the harness).
+- **The page is compared, not just rebuilt.** Reader family 2 compares `messages::channels` and
+  `messages::list` with the reference's sets both ways (100-row page bound), family 1 requires the
+  spaces the account holds a scope for, and two plants prove an extra private item and a missing
+  visible one are caught. The space list's completeness is bounded by the account's own scope rows:
+  the server's `refresh_guest` counts no thread or special channel while the reference's reach does.
+- **Search's cutoff on an erased hop.** The tombstone now keeps its occurrence time (`ErasedRecord`,
+  `PurgeFact`), so clearing the channel that held an erased public parent at or after it hides the
+  descendant in the reference too, as the server's `search_view` already did.
+- **One exclusion decision.** The fan-out shortcut and search's `ChatReader` both ask
+  `identity_load::exclusion_on_chain` (search keeps its per-request set cache).
 ## ACCESS-1a review round 3 (2026-11-28)
 
 - **Drift is matched by re-judging, never by heuristics.** Each `known_drift.json` entry is accepted

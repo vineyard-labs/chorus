@@ -1055,6 +1055,32 @@ stay **before** the wall clock (`crate::now_ms()`), because `perms.rs` (`:626`, 
 `activity.rs` (`:485`) pass `crate::now_ms()` to `identity_load`'s `FRONT_LATER` check; slice 1b
 threads `now` through `identity::policy`.
 
+**Round 4 (1a review r4, Astra).** What the harness now also compares, and its one new bound:
+
+- **Listings both ways.** Reader family 2 compares `messages::channels` and `messages::list` with the
+  reference's sets, not only the entries the server returned: a message or channel the account may
+  `fetch` must be listed (within the page's 100-row bound), and nothing else may be; family 1
+  requires every live space the account holds a `scope_access` row for and may `exist` in to be
+  listed. Two plants (`PageShowsPrivate`, `PageOmitsVisible`) prove the page checks catch an extra
+  private item and a missing visible one. The space list's completeness is bounded by the account's
+  own scope rows because the server's guest rule (`refresh_guest`) counts no thread or special
+  channel while the reference's reach does; that difference is not this slice's and the extras-only
+  half still holds. The scope list itself stays extras-only for the same reason.
+- **Sender cards.** `notify_payload` now carries `sender_avatar`, and A.5 compares the sender's name
+  and avatar as well as title, text and `reply_as`; A.5's set comparison keys on the row (queued
+  with wants forced), not on the recipient's state at delivery, so a ping cancelled between enqueue
+  and delivery is judged too (`Plant::PrematureCancel`).
+- **Classifiers in the op's own terms.** `compare_answers` passes the subject and mode the op was
+  judged by into every alternative judgement, so a level-1 device (negative control:
+  `InitConfig.identity_level`) and a restore replay are not explained by an owner-subject or
+  live-mode answer; D-453's entry is the decision's exact condition (own op, a row G0 accepts,
+  refused at or after reach).
+- **The page and the poll path.** Tier C's cut `space_id` channel shape and the malformed-visibility
+  rows are asserted on the page as well as on `messages::one` and the poll lookup.
+- `read.*` into a space the reader cannot enter answers as an unknown id through the read-side reach
+  rule, and a thread whose parent row is absent (no D-463 tombstone) takes 2.3's permission text,
+  never the deletion reason.
+
 **Seeds and shrinking.** The test builds its own `ProptestConfig`: `cases` from `ACCESS_CASES`
 (default 18), `rng_seed: RngSeed::Fixed(ACCESS_SEED)` (nightly passes a date seed and prints it),
 and `failure_persistence` pointing at the regression file (which stores the **pre-shrink** seed,
@@ -1280,6 +1306,22 @@ From the round-3 re-review (Opus):
 | R3-10 wall clock in `identity::policy` | `reg_r3_policy_uses_passed_now` |
 | R3-11 guest-scoped `history` override; 4c + exclusion | `reg_r3_member_keeps_space_history_against_channel_override`, `reg_r3_4c_dm_with_exclusion_not_shortcut` |
 | R3 Nit 3 hidden channel id oracle | `create_only_channel_on_hidden_id` (excluded by name in A.4, §2.3) |
+
+From the round-4 re-review (Astra):
+
+| Finding | Killed by | Case |
+| --- | --- | --- |
+| r4-1 read marks reveal a message in another space | read-side reach rule before the space mismatch | `reg_r4f1_read_mark_on_a_foreign_spaces_public_message_answers_as_unknown` |
+| r4-1 a thread's absent parent told as deleted | deletion reason only with a purge tombstone | `reg_r4f1_thread_with_an_unarrived_parent_answers_as_unknown` |
+| r4-5 a withdrawn member name and avatar delivered | payload decided at delivery (`shown_sender`) | `withdrawn_member_names_are_redacted_at_delivery_not_at_enqueue` (+ A.5 sender/avatar comparison) |
+| r4-4 a device-standing or restore failure filed as D-454 | the op's own subject and mode in every classifier | `InitConfig.identity_level` and the replay negative controls |
+| r4-4 D-453 accepted any extra own sync | the decision's exact condition (`d453_explains`) | the same controls, D-453 entry |
+| r4-6 the page showed a row `one` hides | one G0 row-shape predicate | the damaged suite's page assertions |
+| r4-6 a NULL `space_id` parent decoded on the poll path | damaged parents filtered before decoding | `reg_r3f6_damaged_null_author_row_answers_as_unknown_everywhere` (orphan-channel poll) |
+| r4 an ignored `reply_to_id` changed the answer | one reference-key list (`op::REFERENCE_KEYS`) | `reg_r4f7_an_ignored_reply_field_does_not_change_the_access_answer` |
+| r4-7 an empty or leaking page compared equal | both-ways listing comparison | reader family 2, `PageShowsPrivate` / `PageOmitsVisible` |
+| r4 medium find missed the cutoff on an erased hop | occurrence time on the tombstone | core `find_hides_a_descendant_of_an_erased_parent_cleared_at_or_after_it` |
+| r4 medium two exclusion decisions in one module | `exclusion_on_chain` for fan-out and search | `one_exclusion_answer_serves_the_fanout_and_search` |
 
 ---
 
