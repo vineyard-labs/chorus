@@ -1376,11 +1376,67 @@ fn de_dismissed_parents<'de, D: serde::Deserializer<'de>>(
 
 #[cfg(test)]
 thread_local! {
-    /// Restoring-list entries compared by membership questions on this thread (tests: the cost of
-    /// "is this op being restored", Astra r6 #4). An index lookup counts the depth of a binary
-    /// search over the entries, `log2(n) + 1`; the list walk it replaced counted every entry.
+    /// Probes of restoring-queue ids on this thread (tests: the cost of "is this op being restored",
+    /// Astra r6 #4 and #10). Counted where the work happens, not estimated: every comparison of two
+    /// [`restore_id::Key`]s and every read of one's text is one probe, so a list walk swapped in for
+    /// the index costs one probe per entry it passes and the cost test fails.
     pub(crate) static RESTORE_COMPARES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
+
+/// The ids of [`RestoreQueue`], in a module of their own so that nothing — not even the queue —
+/// can look at an id's text without being counted in tests ([`RESTORE_COMPARES`]).
+mod restore_id {
+    use std::borrow::Cow;
+    use std::cmp::Ordering;
+
+    /// A restoring-queue id. Comparing two, or reading one's text, is a probe.
+    #[derive(Clone, Debug)]
+    pub struct Key<'a>(Cow<'a, str>);
+
+    #[inline]
+    fn probe() {
+        #[cfg(test)]
+        super::RESTORE_COMPARES.with(|c| c.set(c.get() + 1));
+    }
+
+    impl Key<'static> {
+        pub fn owned(id: String) -> Self {
+            Key(Cow::Owned(id))
+        }
+    }
+
+    impl<'a> Key<'a> {
+        /// A key to look `id` up with, without copying it.
+        pub fn of(id: &'a str) -> Self {
+            Key(Cow::Borrowed(id))
+        }
+        pub fn id(&self) -> &str {
+            probe();
+            &self.0
+        }
+    }
+
+    impl PartialEq for Key<'_> {
+        fn eq(&self, other: &Self) -> bool {
+            probe();
+            self.0 == other.0
+        }
+    }
+    impl Eq for Key<'_> {}
+    impl PartialOrd for Key<'_> {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for Key<'_> {
+        fn cmp(&self, other: &Self) -> Ordering {
+            probe();
+            self.0.cmp(&other.0)
+        }
+    }
+}
+
+use restore_id::Key;
 
 /// The copies a restore put back into the outbox (SYNC §7.3), in the order they go, with an index:
 /// "is this op being restored" — asked for every new op on every pump, and on every ack, sweep and
@@ -1390,21 +1446,21 @@ thread_local! {
 /// until dead slots outnumber live ones, and every reader skips them.
 #[derive(Clone, Debug, Default)]
 pub struct RestoreQueue {
-    order: Vec<String>,
-    live: BTreeSet<String>,
+    order: Vec<Key<'static>>,
+    live: BTreeSet<Key<'static>>,
 }
 
 impl RestoreQueue {
     /// Whether `id` is in the queue.
     pub fn contains(&self, id: &str) -> bool {
-        #[cfg(test)]
-        RESTORE_COMPARES.with(|c| c.set(c.get() + u64::from(usize::BITS - self.live.len().leading_zeros())));
-        self.live.contains(id)
+        // a borrowed key: the set of `'static` keys is read as a set of shorter-lived ones
+        let live: &BTreeSet<Key<'_>> = &self.live;
+        live.contains(&Key::of(id))
     }
     /// The ids in the order they go.
-    pub fn iter(&self) -> impl Iterator<Item = &String> {
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
         let compact = self.order.len() == self.live.len();
-        self.order.iter().filter(move |id| compact || self.live.contains(*id))
+        self.order.iter().filter(move |k| compact || self.live.contains(*k)).map(|k| k.id())
     }
     pub fn len(&self) -> usize {
         self.live.len()
@@ -1414,35 +1470,38 @@ impl RestoreQueue {
     }
     /// The ids in order, as a list.
     pub fn to_vec(&self) -> Vec<String> {
-        self.iter().cloned().collect()
+        self.iter().map(str::to_string).collect()
     }
     /// Add `id` at the end (once).
     pub fn push(&mut self, id: String) {
-        if self.live.contains(&id) {
+        if self.contains(&id) {
             return;
         }
         // a dead slot of the same id would read twice once the id is live again
         self.compact();
-        self.live.insert(id.clone());
-        self.order.push(id);
+        self.live.insert(Key::owned(id.clone()));
+        self.order.push(Key::owned(id));
     }
     /// Take `id` out; whether it was there.
     pub fn remove(&mut self, id: &str) -> bool {
-        let was = self.live.remove(id);
-        if was && self.order.len() > 2 * self.live.len() + 64 {
+        if !self.contains(id) {
+            return false;
+        }
+        self.live.remove(&Key::owned(id.to_string()));
+        if self.order.len() > 2 * self.live.len() + 64 {
             self.compact();
         }
-        was
+        true
     }
     /// Keep only the ids `keep` accepts.
-    pub fn retain(&mut self, mut keep: impl FnMut(&String) -> bool) {
-        self.live.retain(|id| keep(id));
+    pub fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.live.retain(|k| keep(k.id()));
         self.compact();
     }
     fn compact(&mut self) {
         if self.order.len() != self.live.len() {
             let live = &self.live;
-            self.order.retain(|id| live.contains(id));
+            self.order.retain(|k| live.contains(k));
         }
     }
 }
@@ -1533,7 +1592,10 @@ impl MemStore {
 
     fn pending_ops(&self, restore: bool) -> impl Iterator<Item = &Op> {
         let restoring = restore.then(|| self.restoring.iter()).into_iter().flatten();
-        let new = (!restore).then(|| self.local_order.iter().filter(|id| !self.is_restoring(id))).into_iter().flatten();
+        let new = (!restore)
+            .then(|| self.local_order.iter().map(String::as_str).filter(|id| !self.is_restoring(id)))
+            .into_iter()
+            .flatten();
         restoring.chain(new).filter_map(|id| self.ops.get(id)).filter(|o| self.wants(o))
     }
 }
@@ -1661,8 +1723,12 @@ impl ClientStore for MemStore {
     }
     fn forget(&mut self, scope: &str) {
         self.evict(scope, &BTreeSet::new());
-        let restoring: BTreeSet<String> =
-            self.restoring.iter().filter(|id| self.ops.get(*id).is_some_and(|o| o.scope == scope)).cloned().collect();
+        let restoring: BTreeSet<String> = self
+            .restoring
+            .iter()
+            .filter(|id| self.ops.get(*id).is_some_and(|o| o.scope == scope))
+            .map(str::to_string)
+            .collect();
         if restoring.is_empty() {
             return;
         }
@@ -3019,9 +3085,12 @@ mod tests {
     /// Astra r6 finding 4: a mixed outbox — 10 000 fresh writes behind a 40 000-op restore. Every
     /// pump reads the new outbox (`pending_creates`), and each id there asks "is this a restore
     /// copy?"; answered by walking the restoring list that is 400 million id comparisons before the
-    /// first batch, and again on every ack of the drain. `RESTORE_COMPARES` counts the ids those
-    /// questions compare: a pump must stay within a few dozen per op (an index lookup), not one per
-    /// restoring copy.
+    /// first batch, and again on every ack of the drain. `RESTORE_COMPARES` counts the probes the
+    /// queue actually makes — every comparison of two of its keys and every read of one's text
+    /// (Astra r6 #10: the round 6 count was an estimate charged before the lookup, so a list walk
+    /// swapped in left it unchanged). A pump must stay within a few dozen per op (an index lookup),
+    /// not one per restoring copy: with `live.iter().any(..)` in place of the index the first pump
+    /// counts 400 045 000 and fails.
     #[test]
     fn a_mixed_outbox_costs_no_quadratic_restore_lookups() {
         let scope = "space:s";

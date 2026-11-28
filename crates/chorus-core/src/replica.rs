@@ -133,12 +133,13 @@ impl Replica {
     /// metadata last didn't know another tab's new ops (SYNC §6.1): without this a message
     /// written there and never sent was lost (R29).
     fn relist_unsent(&mut self) {
-        let listed = crate::sort::set(self.store.local_order.iter().chain(self.store.restoring.iter()));
+        let listed =
+            crate::sort::set(self.store.local_order.iter().map(String::as_str).chain(self.store.restoring.iter()));
         let mut unsent: Vec<(crate::hlc::Hlc, String)> = self
             .store
             .ops
             .values()
-            .filter(|o| !listed.contains(&o.id) && self.store.wants(o))
+            .filter(|o| !listed.contains(o.id.as_str()) && self.store.wants(o))
             .map(|o| (o.hlc, o.id.clone()))
             .collect();
         if unsent.is_empty() {
@@ -1266,7 +1267,7 @@ mod tests {
         );
         let saved = leader.take_changes();
         let saved_meta = saved.meta.clone().expect("the new epoch and restoring list are saved");
-        assert_eq!(saved_meta.restoring.iter().collect::<Vec<_>>(), vec![&m.id]);
+        assert_eq!(saved_meta.restoring.iter().collect::<Vec<_>>(), vec![m.id.as_str()]);
 
         // the leader's tab closes; the follower reads what it saved and takes over
         follower.absorb_saved(saved.ops.clone());
