@@ -185,12 +185,17 @@ chorus-server migrate                   # run pending schema migrations (also au
   `purge_generation`; the copy carries the value it was taken at, so the backup notices it is
   stale and takes the snapshot once more instead of publishing one that keeps what the purge
   erased. `chorus-server restore --from <snapshot> --into <new dir>` verifies checksums, integrity
-  and a projection rebuild, then bumps the epoch.
+  and a projection rebuild, then bumps the epoch. It never unpacks into the directory it was run
+  from: `--into` is a new, named destination whose parent must exist and be trusted, and if the
+  staging directory cannot be created there the command stops with nothing written.
 - A snapshot is built under `backups/.unfinished-chorus-<stamp>-<rand>/` and renamed to
   `chorus-<stamp>-<rand>/` with one rename only once it is complete, current and synced. What an
   interrupted run leaves under the unfinished name is never listed, never counts as tonight's
-  backup and never takes a place in rotation; the next backup removes it once it is a day old, and
-  the purge command counts it among the copies that predate a purge.
+  backup and never takes a place in rotation; the next backup removes it once it is a day old (only
+  a directory it marked as its own, and only when no run still holds it), and the purge command
+  counts it among the copies that predate a purge. A directory an older build left under a final
+  name with a half-written manifest is not a snapshot either: it counts for nothing and the nightly
+  step only logs how many there are - nothing is deleted on the strength of a name.
 - Before the rename, the snapshot must pass the restore's own reader: a manifest within its bounds
   (64 MiB, 500,000 attachments) that lists exactly the attachments the copied database marks
   complete. A snapshot the restore would refuse is not kept, the night records
@@ -198,10 +203,10 @@ chorus-server migrate                   # run pending schema migrations (also au
   installation that outgrows the bound gets that alarm every night: raise the bound in the writer
   and the reader together.)
 - Chorus takes over a backup directory (`backup.dir`, or `backup --to <dir>`) only when it is new,
-  empty, already marked with `.chorus-backups`, or holds nothing but what Chorus makes there (an
-  older build's snapshots, pool and pre-migration copies); it then writes the marker and makes the
-  directory owner-only. A directory holding anything else (a shared project folder) is refused
-  with its permissions and ACL untouched: name an empty or new directory instead.
+  empty, or already marked with `.chorus-backups`; it then writes the marker and makes the
+  directory owner-only. A directory holding anything else, even only entries named the way Chorus
+  names its own (a `blobs/` folder, a few `pre-migrate-*.db`), is refused with its permissions and
+  ACL untouched: name an empty or new directory instead.
   The backup and the pre-migration copy take the restore's protections on that directory: on Unix
   a backup directory under an ancestor another account could replace (writable by others and not
   sticky) is refused before anything is created; on Windows the directory and its ancestors are
@@ -214,13 +219,23 @@ chorus-server migrate                   # run pending schema migrations (also au
   parent. The restore stages owner-only too and reports success only after the published tree and
   its parent directory are synced.
 - Rotation per `keep_*`. Only plain directories count as snapshots: a symlink or junction named
-  like one is ignored, never followed. **Pre-migration snapshots** (`pre-migrate-<ms>.db`, taken
-  before every migration) are kept two-deep once a nightly snapshot on the current schema exists:
-  they are a rollback aid, not an archive. A purge never writes them, so a snapshot taken before it
-  keeps a copy of its target until rotation removes it; the purge command says how many predate it.
+  like one is ignored, never followed. Before it deletes anything, rotation runs the restore's own
+  database checks on the newest retained copy (manifest bounds and inventory, SQLite integrity, the
+  copy migrated, projections rebuilt from the op log and compared); a copy a restore would refuse
+  never displaces the last restorable one, and with no restorable copy in rotation, every copy
+  stays. After a snapshot rotates out, the backup pool reclaims attachments no retained snapshot
+  names (and a purge removes a purged attachment's pool copy): the pool holds no plaintext for good.
+  **Pre-migration snapshots** (`pre-migrate-<ms>.db`, taken before every migration) are kept
+  two-deep once a nightly snapshot on the current schema exists: they are a rollback aid, not an
+  archive. They are written under `.unfinished-pre-migrate-<ms>.db` and renamed only once whole; an
+  interrupted one is removed a day later, never counted. A purge never writes them, so a snapshot
+  taken before it keeps a copy of its target until rotation removes it; the purge command says how
+  many predate it.
 - Before every migration: automatic backup, refuse to migrate if it fails. A database migrated by
   another build (its `last_migration` name is not one of this binary's) is refused rather than
-  silently skipped.
+  silently skipped; the error says "a different build" and never the stored name, and a database
+  that cannot be opened never names the configured path (fixed categories - the path is not for a
+  log or a service's stderr).
 - `GET /admin/health` and Settings → Data show "Last backup: 04:00 today · 212 MB", and the purge
   state (`purge.scrub_pending`, what work remains, the last failure).
 - Phone replica: the owner's Android holds the full account scope; after a restore, it
@@ -582,6 +597,11 @@ updates). What differs from the PC:
 - **Moving data**: `install.sh --import [--replace-data]` goes through `chorus-server restore`
   (checksums, integrity, projection rebuild, epoch bump), so devices re-send anything newer.
   Keep the same domain and move its DNS record; devices remember the address.
+  `pack-linux.ps1 -WithData` leaves three plaintext copies of the database: the staging directory
+  beside the bundle (removed by the script once the bundle exists), the tar.gz itself, and
+  `import/` beside the unpacked bundle on the server. Keep the bundle where only you can read it,
+  delete it after the import, and delete the unpacked bundle's `import/` too: install.sh names it
+  but never deletes an operator's own file.
 - **Moving one account** (a home PC ↔ a VPS, or between friends' servers): export it in the
   app (Your data → Export, the full bundle), stop the target server, run
   `chorus-server import-account --from chorus-<handle>-<date>.zip` there (`--check` first to see
