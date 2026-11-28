@@ -2034,40 +2034,39 @@ fn forward_of_id_requires_channel_view() {
     let deleted_msg = w.say(&alice, &shared, &open, &[&kai], "deleted later");
     w.op(&alice, "message.delete", &scope, &deleted_msg, json!({"message_id": deleted_msg}));
 
+    let field = "forward_of_id";
     for (label, target) in [
         ("secret_channel", &secret_msg),
         ("internal_space", &internal_msg),
         ("system_aside", &aside_msg),
         ("soft_deleted", &deleted_msg),
     ] {
-        for field in ["forward_of_id"] {
-            let t = w.at();
-            let op = make_op(
-                w.id(),
-                "message.send",
-                &scope,
-                Some(&w.id()),
-                t,
-                40,
-                json!({
-                    "channel_id": open,
-                    "authors": [pat],
-                    "text": format!("probe {field}"),
-                    "entities": [],
-                    field: target
-                }),
-            );
-            assert!(
-                !visibility::related_write_allowed(&w.c, &bob, &op).unwrap(),
-                "{label} {field}: related_write_allowed must refuse hidden/cross-space/deleted target"
-            );
-            let (ack, accepted) = ingest::accept(&w.c, &session(&bob, t), op, t, false).unwrap();
-            assert!(accepted.is_none(), "{label} {field}: ingest must reject: {ack:?}");
-        }
+        let t = w.at();
+        let op = make_op(
+            w.id(),
+            "message.send",
+            &scope,
+            Some(&w.id()),
+            t,
+            40,
+            json!({
+                "channel_id": open,
+                "authors": [pat],
+                "text": format!("probe {field}"),
+                "entities": [],
+                field: target
+            }),
+        );
+        assert!(
+            !visibility::related_write_allowed(&w.c, &bob, &op).unwrap(),
+            "{label} {field}: related_write_allowed must refuse hidden/cross-space/deleted target"
+        );
+        let (ack, accepted) = ingest::accept(&w.c, &session(&bob, t), op, t, false).unwrap();
+        assert!(accepted.is_none(), "{label} {field}: ingest must reject: {ack:?}");
     }
 
     // Control: referencing a readable public message in #open stays allowed.
-    for field in ["forward_of_id"] {
+    {
         let t = w.at();
         let op = make_op(
             w.id(),

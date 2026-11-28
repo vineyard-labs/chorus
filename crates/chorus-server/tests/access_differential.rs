@@ -128,6 +128,10 @@ enum Plant {
     /// enqueue and delivery. It must be caught: the row is tracked from enqueue, so dropping out
     /// of the pending set no longer excuses it.
     PrematureCancel,
+    /// Negative control (review r4 high 7): the channel page shows a message the reference denies.
+    PageShowsPrivate,
+    /// Negative control (review r4 high 7): the channel page omits a message the reference allows.
+    PageOmitsVisible,
 }
 
 std::thread_local! {
@@ -2603,6 +2607,42 @@ ref={ref_ans:#?}",
                 // spaces::list + spaces::authors vs reference Space/Member visibility
                 db_op(&self.env, |c| -> Result<(), TestCaseError> {
                     let list = spaces::list(c, acct).unwrap();
+                    let listed: BTreeSet<String> = list["items"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|sp| sp.get("id").and_then(Value::as_str).map(str::to_string))
+                        .collect();
+                    // both ways (review r4 high 7): a space the reference lets it know and the
+                    // account holds a scope for (the server's own guest rule, `refresh_guest`, can
+                    // be narrower than the reference's) is listed
+                    let scoped: BTreeSet<String> = c
+                        .prepare("SELECT scope FROM scope_access WHERE account_id = ?1")
+                        .unwrap()
+                        .query_map([acct], |r| r.get::<_, String>(0))
+                        .unwrap()
+                        .filter_map(|s| s.ok().and_then(|s| s.strip_prefix("space:").map(str::to_string)))
+                        .collect();
+                    for sid in w.spaces.keys() {
+                        // a soft-deleted space is not listed (the server lists live spaces); the
+                        // reference still lets the account *exist* in it, which is `receives`, not
+                        // the listing's question
+                        if scoped.contains(sid)
+                            && w.spaces.get(sid).is_some_and(|sp| !sp.deleted)
+                            && can(&w, &subj, Action::Exist, &Object::Space(sid.clone()), self.now).is_allowed()
+                            && !listed.contains(sid)
+                        {
+                            handle_drift(
+                                "read_page_drift",
+                                "differential",
+                                &format!("spaces::list omitted {sid}, which {acct} may exist in"),
+                                None,
+                                None,
+                                self.seed,
+                                step_idx,
+                            )?;
+                        }
+                    }
                     if let Some(arr) = list.get("items").and_then(Value::as_array) {
                         for sp_val in arr {
                             let sid = sp_val.get("id").and_then(Value::as_str).unwrap_or("");
@@ -2644,9 +2684,12 @@ ref={ref_ans:#?}",
                 })?;
             }
             2 => {
-                // messages::channels vs reference Space/Channel visibility
+                // messages::channels and messages::list vs the reference's sets, both ways: every
+                // listed item must be one the reference lets it fetch, and every item the
+                // reference lets it fetch (within the page's bound) must be listed (review r4
+                // high 7: a page that always omits everything used to rebuild-compare equal).
                 db_op(&self.env, |c| -> Result<(), TestCaseError> {
-                    for sp in [&self.sp_shared, &self.sp_dm] {
+                    for sp in [&self.sp_internal, &self.sp_shared, &self.sp_dm] {
                         let ref_sp = can(&w, &subj, Action::Exist, &Object::Space(sp.clone()), self.now).is_allowed();
                         let srv_chs = messages::channels(c, &p, sp).unwrap();
                         if srv_chs.is_some() != ref_sp {
@@ -2659,13 +2702,121 @@ ref={ref_ans:#?}",
                         if let Some(val) = srv_chs
                             && let Some(chs) = val.get("items").and_then(Value::as_array)
                         {
-                            for ch in chs {
-                                let cid = ch.get("id").and_then(Value::as_str).unwrap_or("");
-                                if !can(&w, &subj, Action::Fetch, &Object::Channel(cid.into()), self.now).is_allowed() {
+                            let listed: BTreeSet<String> = chs
+                                .iter()
+                                .filter_map(|ch| ch.get("id").and_then(Value::as_str).map(str::to_string))
+                                .collect();
+                            for cid in &listed {
+                                if !can(&w, &subj, Action::Fetch, &Object::Channel(cid.clone()), self.now).is_allowed()
+                                {
                                     return Err(TestCaseError::fail(format!(
                                         "LEAK messages::channels exposed channel {cid} to {acct} seed={}",
                                         self.seed
                                     )));
+                                }
+                            }
+                            // and the other way round: a channel of the space it may fetch is listed
+                            for (cid, ch) in &w.channels {
+                                if ch.space_id.as_deref() != Some(sp.as_str()) || ch.deleted {
+                                    continue;
+                                }
+                                if can(&w, &subj, Action::Fetch, &Object::Channel(cid.clone()), self.now).is_allowed()
+                                    && !listed.contains(cid)
+                                {
+                                    handle_drift(
+                                        "read_page_drift",
+                                        "differential",
+                                        &format!(
+                                            "messages::channels omitted channel {cid} of {sp}, which {acct} may fetch"
+                                        ),
+                                        None,
+                                        None,
+                                        self.seed,
+                                        step_idx,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                    for (cid, ch) in &w.channels {
+                        if ch.deleted {
+                            continue;
+                        }
+                        let page = messages::list(
+                            c,
+                            &p,
+                            cid,
+                            &messages::Page { before: None, after: None, around: None, limit: Some(100) },
+                        )
+                        .unwrap();
+                        let expected: BTreeSet<String> = w
+                            .messages
+                            .iter()
+                            .filter(|(_, m)| m.channel_id.as_deref() == Some(cid.as_str()))
+                            .filter(|(mid, _)| {
+                                can(&w, &subj, Action::Fetch, &Object::Message((*mid).clone()), self.now).is_allowed()
+                            })
+                            .map(|(mid, _)| mid.clone())
+                            .collect();
+                        let mut seen: BTreeSet<String> = match &page {
+                            Some(v) => v["items"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
+                                .collect(),
+                            None => BTreeSet::new(),
+                        };
+                        // the two negative controls (review r4 high 7)
+                        match plant() {
+                            Plant::PageShowsPrivate => {
+                                if let Some(hidden) = w.messages.iter().find_map(|(mid, m)| {
+                                    (m.channel_id.as_deref() == Some(cid.as_str())
+                                        && !can(&w, &subj, Action::Fetch, &Object::Message(mid.clone()), self.now)
+                                            .is_allowed())
+                                    .then(|| mid.clone())
+                                }) {
+                                    seen.insert(hidden);
+                                }
+                            }
+                            Plant::PageOmitsVisible => {
+                                if let Some(visible) = expected.iter().next() {
+                                    seen.remove(visible);
+                                }
+                            }
+                            _ => {}
+                        }
+                        for mid in &seen {
+                            if !expected.contains(mid) {
+                                handle_drift(
+                                    classify_read_drift(&w, acct, mid, true, false, false, self.now),
+                                    "differential",
+                                    &format!(
+                                        "messages::list returned {mid} of {cid} to {acct}, which it may not fetch"
+                                    ),
+                                    None,
+                                    None,
+                                    self.seed,
+                                    step_idx,
+                                )?;
+                            }
+                        }
+                        // the page bound is 100 rows; a channel with more fetchable rows than that
+                        // is checked for leaks only
+                        if expected.len() < 100 {
+                            for mid in &expected {
+                                if !seen.contains(mid) {
+                                    handle_drift(
+                                        classify_read_drift(&w, acct, mid, false, true, false, self.now),
+                                        "differential",
+                                        &format!(
+                                            "messages::list omitted {mid} of {cid} from {acct}, which may fetch it"
+                                        ),
+                                        None,
+                                        None,
+                                        self.seed,
+                                        step_idx,
+                                    )?;
                                 }
                             }
                         }
@@ -3369,6 +3520,37 @@ fn identity_level_spec() -> TestCaseSpec {
     }
 }
 
+/// Review r4 high 7: a public message and another account's aside in one channel, then enough
+/// cheap steps that reader family 2 (channels and the message page) runs for Bravo, who may fetch
+/// the public one and not the aside: the two page plants then have something to inject and omit.
+fn page_spec() -> TestCaseSpec {
+    let send = |vis: MsgVis| GenStep::SendMessage {
+        actor: 0,
+        dev: 0,
+        ch: 2,
+        vis,
+        with_blob: false,
+        with_poll: false,
+        reply_to: None,
+        forward_of: None,
+        mention_member: false,
+    };
+    let mut steps = vec![send(MsgVis::All), send(MsgVis::SystemOnly)];
+    steps.extend((0..7).map(|_| GenStep::DeliverAndAdvance { dt_ms: 1_000, deliver: false }));
+    TestCaseSpec {
+        init: InitConfig {
+            seed: 0x000A_CCE5_51A0_0007,
+            d_is_admin: false,
+            has_guest_c: true,
+            follow_b_to_a: false,
+            open_restore_early: false,
+            build_deep_thread: false,
+            identity_level: false,
+        },
+        steps,
+    }
+}
+
 /// Review r4 high 5: a world with messages queued while every account's wants are forced, then a
 /// delivery, so a ping cancelled between the two can be planted and must be caught.
 fn notification_spec() -> TestCaseSpec {
@@ -3542,8 +3724,33 @@ fn access_differential_catches_planted_leaks() {
             assert!(msg.contains("notify_delivery_set_mismatch"), "PrematureCancel caught for another reason: {msg}");
         }
     }
-    // Review r4 high 4, negative control 1: a level-1 device whose account needs identity level 2
-    // is refused `upgrade_required` by the reference while today's ingest accepts it. Judged with
+    // Review r4 high 7: the channel page is compared both ways. A page that shows a private
+    // message, or omits a visible one, must be caught: before, the page was only compared against
+    // itself across a rebuild, so an always-empty or consistently-leaking page passed.
+    let run_page = |plant: Plant| -> Result<(), TestCaseError> {
+        LOCAL_DRIFT.with(|cell| {
+            *cell.borrow_mut() = Some(Arc::new(DriftTracker::load().expect("load fixtures/access/known_drift.json")))
+        });
+        PLANT.with(|p| p.set(plant));
+        let out = run_case(&page_spec(), &AtomicU64::new(0), &AtomicU64::new(0));
+        PLANT.with(|p| p.set(Plant::None));
+        out
+    };
+    if let Err(e) = run_page(Plant::None) {
+        panic!("the page case must pass with no plant: {e}");
+    }
+    for (plant, signature) in
+        [(Plant::PageShowsPrivate, "messages::list returned"), (Plant::PageOmitsVisible, "messages::list omitted")]
+    {
+        match run_page(plant) {
+            Ok(()) => panic!("page plant {plant:?} was not caught"),
+            Err(e) => {
+                let msg = e.to_string();
+                assert!(msg.contains(signature), "page plant {plant:?} failed for another reason: {msg}");
+            }
+        }
+    }
+    // Review r4 high 4, negative control 1: a level-1 device whose account needs identity level 2    // is refused `upgrade_required` by the reference while today's ingest accepts it. Judged with
     // the original device subject, no entry explains it; an owner subject (no device level) let the
     // acceptance match D-454's legacy-floor answer.
     let run_dev = |plant: Plant| -> Result<(), TestCaseError> {
