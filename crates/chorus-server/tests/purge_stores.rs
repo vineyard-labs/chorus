@@ -1731,6 +1731,41 @@ fn a_scrub_restores_temp_store_even_when_the_previous_directory_is_gone() {
     assert_eq!(after, before, "the scrub left temp_store = FILE on the connection");
 }
 
+/// Astra R6-6 (round 6 finding 6): the final generation comparison and the publication are one
+/// step. A purge trying to commit between them cannot: the backup holds a write reservation on the
+/// live database from the comparison through the rename, so the snapshot that is published is never
+/// one that predates a purge that already committed, and the purge waits instead of slipping in.
+#[test]
+fn a_purge_cannot_commit_between_the_checks_and_the_publication_of_a_backup() {
+    let w = world();
+    let live = w.cfg.db_path();
+    let attempted = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let seen = attempted.clone();
+    let hook_live = live.clone();
+    backup::before_publish(Some(Box::new(move |_path: &Path| {
+        // exactly the gap: the snapshot is checked and not yet renamed
+        let c = Connection::open(&hook_live).unwrap();
+        c.busy_timeout(std::time::Duration::from_millis(100)).unwrap();
+        let outcome = c
+            .execute_batch(
+                "BEGIN IMMEDIATE; UPDATE server_meta SET value = '2' WHERE key = 'purge_generation'; COMMIT;",
+            )
+            .map_err(|error| error.to_string());
+        *seen.lock().unwrap() = Some(match outcome {
+            Ok(()) => "committed".into(),
+            Err(error) => error,
+        });
+    })));
+    let snapshot = backup::create(&w.cfg, None);
+    backup::before_publish(None);
+    let snapshot = snapshot.expect("the snapshot is taken and published");
+    let outcome = attempted.lock().unwrap().clone().unwrap_or_default();
+    assert!(outcome.contains("locked") || outcome.contains("busy"), "a purge committed in the gap: {outcome}");
+    assert!(snapshot.join("manifest.json").is_file(), "the snapshot was published");
+    // the live generation did not move: the attempted purge rolled back entirely
+    assert_eq!(backup::generation(&w.c).unwrap(), 0);
+}
+
 /// Finding 11 (round 3): `create` used to copy every blob of a stale copy into the shared pool
 /// before noticing the purge, and nothing ever cleaned an unreferenced pool file up. The overlap is
 /// checked right after `VACUUM INTO` now, so no blob of a purged copy is copied at all.

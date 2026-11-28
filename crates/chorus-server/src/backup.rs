@@ -379,7 +379,7 @@ fn snapshot_blobs(database: &Connection) -> rusqlite::Result<rusqlite::Statement
 /// so a copy holding a lower value was taken before that purge committed (D-461's sibling rule for
 /// backups: M1, round 2). A database error propagates rather than reading as `0`, which would make a
 /// stale copy look current (round 3 finding 11).
-pub(crate) fn generation(conn: &Connection) -> anyhow::Result<i64> {
+pub fn generation(conn: &Connection) -> anyhow::Result<i64> {
     Ok(db::meta(conn, "purge_generation")?.and_then(|v| v.parse().ok()).unwrap_or(0))
 }
 
@@ -388,6 +388,14 @@ pub(crate) fn generation(conn: &Connection) -> anyhow::Result<i64> {
 pub fn copy_is_current(copy: &Path, live: &Connection) -> anyhow::Result<bool> {
     let copied = Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     Ok(generation(&copied)? == generation(live)?)
+}
+
+/// The purge generation a published snapshot's database holds, for the purge CLI: a snapshot whose
+/// value is below the generation this purge committed predates it and keeps a copy (Astra R6-6).
+/// `None` when the copy cannot be read, which is never counted as a copy of the purge.
+pub fn snapshot_generation(snapshot: &Path) -> Option<i64> {
+    let database = open_immutable_readonly(&snapshot.join(DATABASE_NAME)).ok()?;
+    generation(&database).ok()
 }
 
 /// What [`take`] runs after the database copy and before any blob (tests only): a stand-in for a
@@ -414,6 +422,24 @@ thread_local! {
 #[doc(hidden)]
 pub fn after_db_copy(f: Option<AfterDbCopy>) {
     AFTER_DB_COPY.with(|c| *c.borrow_mut() = f);
+}
+
+/// What [`take`] runs immediately before the publication rename (tests only): a stand-in for a
+/// purge that tries to commit exactly between the final comparison and the rename.
+type BeforePublish = Box<dyn Fn(&Path)>;
+
+thread_local! {
+    /// Tests only: what to run after the final generation comparison, while the write reservation
+    /// is held, and before the rename that publishes the snapshot. Unarmed it does nothing.
+    static BEFORE_PUBLISH: std::cell::RefCell<Option<BeforePublish>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Arm (or disarm with `None`) what [`take`] runs immediately before it publishes the snapshot
+/// (Astra R6-6's determinism).
+#[doc(hidden)]
+pub fn before_publish(f: Option<BeforePublish>) {
+    BEFORE_PUBLISH.with(|c| *c.borrow_mut() = f);
 }
 
 /// Create one self-describing snapshot directory inside `to` (or configured `backup.dir`).
@@ -485,7 +511,10 @@ fn sweep_unfinished_older(root: &Path, older_than: Duration) {
 
 /// Take one snapshot: build it under an unfinished name, check that it is current, make it
 /// durable, and only then publish it under its `chorus-…` name with one rename. `None` when a purge
-/// committed while it was taken (nothing is published).
+/// committed while it was taken (nothing is published). The final comparison against the live
+/// database and the publication are one step: a write reservation on the live database is held
+/// across both, so a purge that would commit between them waits for the snapshot instead of letting
+/// a stale copy be published (Astra R6-6).
 fn take(
     cfg: &Config,
     root: &Path,
@@ -503,7 +532,7 @@ fn take(
         crate::private_fs::RunLock::hold(&snapshot.join(crate::private_fs::SCRATCH_MARKER))
             .context("marking the snapshot directory")?,
     );
-    let result = (|| -> anyhow::Result<bool> {
+    let result = (|| -> anyhow::Result<Option<PathBuf>> {
         // what a backup takes is what data_locations says it takes, in its order (the database
         // first: the files to copy are the ones its copy names)
         let database = snapshot.join(DATABASE_NAME);
@@ -525,7 +554,7 @@ fn take(
                     // stale: discard it before copying a single blob into the shared pool, which
                     // nothing would ever clean up (round 3 finding 11).
                     if !copy_is_current(&database, &source)? {
-                        return Ok(false);
+                        return Ok(None);
                     }
                     database_sha256 = digest(&database)?.0;
                 }
@@ -551,46 +580,56 @@ fn take(
         Snapshot::open(&snapshot)
             .and_then(|mut written| written.check_inventory())
             .map_err(|error| anyhow::anyhow!("the snapshot would not restore, so it was not kept: {error}"))?;
-        // a purge committed while the blobs were copied: the snapshot predates it and kept what it
-        // erased, so it is never published (M1)
-        if !copy_is_current(&database, &db::open(&cfg.db_path())?)? {
-            return Ok(false);
-        }
-        // The new blobs' entries and the snapshot's own are on disk before it is published.
+        // The expensive syncs come first, then one short write reservation covers the final
+        // comparison and the rename: a purge cannot commit in the gap between them (Astra R6-6).
         let pool = root.join(BLOB_POOL);
         let mut dirs: Vec<PathBuf> = new_dirs.into_iter().collect();
         dirs.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
         for dir in dirs.iter().map(PathBuf::as_path).chain([pool.as_path(), snapshot.as_path()]) {
             crate::private_fs::sync_dir(dir).map_err(redacted("the snapshot could not be made durable"))?;
         }
-        Ok(true)
+        let mut live = db::open(&cfg.db_path()).map_err(redacted("the server database could not be opened"))?;
+        let reservation = live
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(redacted("the server database is busy"))?;
+        // a purge committed before this reservation (or while the blobs were copied): the snapshot
+        // predates it and kept what it erased, so it is never published (M1)
+        if !copy_is_current(&database, &reservation)? {
+            return Ok(None);
+        }
+        BEFORE_PUBLISH.with(|c| {
+            if let Some(f) = c.borrow().as_ref() {
+                f(&cfg.db_path());
+            }
+        });
+        // Publish with one rename, then make the backup directory's entry durable before the
+        // snapshot is reported, all before the reservation goes: the purge waits for the snapshot
+        // rather than the other way round. The attempt's marker goes first: what is published is a
+        // finished snapshot and carries no scratch marker.
+        release_snapshot_marker(&mut lock, &snapshot);
+        if published.symlink_metadata().is_ok() || fs::rename(&snapshot, &published).is_err() {
+            anyhow::bail!("the snapshot could not be published");
+        }
+        if crate::private_fs::sync_dir(root).is_err() {
+            safe_remove_snapshot(root, &published)?;
+            anyhow::bail!("the snapshot could not be made durable");
+        }
+        drop(reservation);
+        Ok(Some(published.clone()))
     })();
     match result {
-        Ok(true) => {}
-        Ok(false) => {
+        Ok(Some(snapshot)) => Ok(Some(snapshot)),
+        Ok(None) => {
             release_snapshot_marker(&mut lock, &snapshot);
-            remove_named(root, &snapshot, UNFINISHED)?;
-            return Ok(None);
+            let _ = remove_named(root, &snapshot, UNFINISHED);
+            Ok(None)
         }
         Err(error) => {
             release_snapshot_marker(&mut lock, &snapshot);
-            remove_named(root, &snapshot, UNFINISHED)?;
-            return Err(error);
+            let _ = remove_named(root, &snapshot, UNFINISHED);
+            Err(error)
         }
     }
-    // Publish with one rename, then make the backup directory's entry durable before the snapshot
-    // is reported. A publication that cannot be made durable is taken back. The attempt's marker
-    // goes first: what is published is a finished snapshot and carries no scratch marker.
-    release_snapshot_marker(&mut lock, &snapshot);
-    if published.symlink_metadata().is_ok() || fs::rename(&snapshot, &published).is_err() {
-        remove_named(root, &snapshot, UNFINISHED)?;
-        anyhow::bail!("the snapshot could not be published");
-    }
-    if crate::private_fs::sync_dir(root).is_err() {
-        safe_remove_snapshot(root, &published)?;
-        anyhow::bail!("the snapshot could not be made durable");
-    }
-    Ok(Some(published))
 }
 
 /// Drop the attempt's claim and its marker before the directory is renamed away or removed: the
@@ -1097,7 +1136,7 @@ fn day_number(date: &str) -> Option<i64> {
 /// The snapshot directories in `root`, newest first (their names start with the local stamp). Only
 /// a published name (and a plain directory holding a manifest) is one: a stranger's `chorus-notes/`
 /// is never listed, counted or rotated (Astra R6-4).
-pub(crate) fn snapshots(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
+pub fn snapshots(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
     if !root.exists() {
         return Ok(Vec::new());
     }

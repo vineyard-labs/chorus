@@ -480,6 +480,7 @@ fn main() -> anyhow::Result<()> {
             println!("Devices that already synced them keep their copies. Projections are rebuilt.");
             // what a purge cannot reach, said plainly (M4, M5, D-460)
             let (nightly, pre) = backup::snapshots_before_purge(&cfg);
+            let listed: std::collections::HashSet<std::path::PathBuf> = nightly.iter().cloned().collect();
             if !nightly.is_empty() || !pre.is_empty() {
                 println!(
                     "{} backup snapshot(s) and {} pre-migration snapshot(s) predate this purge and keep a copy \
@@ -520,6 +521,22 @@ fn main() -> anyhow::Result<()> {
                 }
             }
             let done = purge::run(&cfg, &mut conn, &target, &asked)?;
+            // A snapshot published while this purge was pending - after the listing above, before
+            // the commit - also keeps a copy of it: name it, so the operator knows every copy that
+            // predates the commit (Astra R6-6).
+            let cutoff = backup::generation(&conn).unwrap_or(0);
+            let late: Vec<_> = backup::snapshots(&cfg.backup_dir())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|path| !listed.contains(path) && backup::snapshot_generation(path).is_some_and(|g| g < cutoff))
+                .collect();
+            if !late.is_empty() {
+                println!(
+                    "{} backup snapshot(s) were published while this purge was pending and keep a copy of it until \
+                     rotation removes them (see docs/OPS.md 5).",
+                    late.len()
+                );
+            }
             println!("purged {} op(s); logged to {}", done.len(), cfg.server.data_dir.join("purge.log").display());
         }
         Cmd::Invite { kind, account, days, uses } => {
