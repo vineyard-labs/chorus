@@ -182,7 +182,7 @@ pub const TABLES: &[Table] = &[
         ],
         erase: Erase::OpLog,
         unreached: &[],
-        export: Some(crate::exports::AUTHORED_OPS),
+        export: Some(crate::access::export::AUTHORED_OPS),
     },
     Table {
         name: "post_revision",
@@ -1580,7 +1580,7 @@ mod tests {
     const LIVE_MESSAGE_READERS: [(&str, &str); 10] = [
         ("activity.rs", "poll_nudge"),
         // a notification's delivery check: is this one message readable by the recipient?
-        ("activity.rs", "source_accessible_for_delivery"),
+        ("notify.rs", "source_readable"),
         ("messages.rs", "link_replies"),
         ("read.rs", "readable_by"),
         ("messages.rs", "one_impl"),
