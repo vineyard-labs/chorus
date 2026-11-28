@@ -443,6 +443,31 @@ pub fn related_write_allowed(conn: &Connection, author: &str, o: &Op) -> anyhow:
 /// [`related_write_allowed`] in either of `judge_write`'s modes (ACCESS.md §2.2): `replay` is a
 /// preserved op inside an open restore window, judged by the references rule it was accepted under.
 pub fn related_write_allowed_in(conn: &Connection, author: &str, o: &Op, replay: bool) -> anyhow::Result<bool> {
+    Ok(related_write_refusal(conn, author, o, replay)?.is_none())
+}
+
+/// Which of a write's targets [`related_write_allowed_in`] refused, so the caller formats
+/// `ACCESS.md` §2.3's answer for the op's kind from what failed, never from the target's own
+/// kind (an aside, a hidden ancestor and a never-seen id must read alike; review r3 high 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelatedRefusal {
+    /// The channel the op writes into, or a channel on its chain, is hidden from the author.
+    Channel,
+    /// A message the op refers to (`reply_to`, `forward_of_id`) the author may not see.
+    Reference,
+    /// The item the op acts on (a message, post or thread parent) the author may not see.
+    Item,
+}
+
+/// [`related_write_allowed_in`]'s refusal, if any: `None` when every target passes.
+pub fn related_write_refusal(
+    conn: &Connection,
+    author: &str,
+    o: &Op,
+    replay: bool,
+) -> anyhow::Result<Option<RelatedRefusal>> {
+    use RelatedRefusal::{Channel, Item, Reference};
+    let item = |ok: bool| if ok { None } else { Some(Item) };
     if o.kind == "post.create" {
         for post_id in [
             o.payload.get("reply_to").and_then(Value::as_str),
@@ -453,50 +478,52 @@ pub fn related_write_allowed_in(conn: &Connection, author: &str, o: &Op, replay:
         .flatten()
         {
             if !post_readable(conn, author, post_id)? {
-                return Ok(false);
+                return Ok(Some(Item));
             }
         }
-        return Ok(true);
+        return Ok(None);
     }
     if o.kind == "highlight.add" {
         if let Some(post_id) = o.payload.get("post_id").and_then(Value::as_str) {
-            return Ok(post_readable(conn, author, post_id)?);
+            return Ok(item(post_readable(conn, author, post_id)?));
         }
-        return Ok(true);
+        return Ok(None);
     }
     if matches!(o.kind.as_str(), "post.react" | "post.unreact")
         || (matches!(o.kind.as_str(), "reaction.add" | "reaction.remove")
             && o.payload.get("target_type").and_then(Value::as_str) == Some("post"))
     {
-        let Some(target) = o.payload.get("target_id").and_then(Value::as_str) else { return Ok(false) };
-        let Some(member) = o.payload.get("member_id").and_then(Value::as_str) else { return Ok(false) };
+        let Some(target) = o.payload.get("target_id").and_then(Value::as_str) else { return Ok(Some(Item)) };
+        let Some(member) = o.payload.get("member_id").and_then(Value::as_str) else { return Ok(Some(Item)) };
         let owned: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM member WHERE id=?1 AND account_id=?2 AND deleted_at IS NULL)",
             params![member, author],
             |r| r.get(0),
         )?;
         if !owned {
-            return Ok(false);
+            return Ok(Some(Item));
         }
-        return Ok(post_readable(conn, author, target)?);
+        return Ok(item(post_readable(conn, author, target)?));
     }
     if o.kind == "channel.create" {
         if let Some(parent) = o.payload.get("parent_message_id").and_then(Value::as_str) {
-            return Ok(message_accessible(conn, author, parent)?);
+            return Ok(item(message_accessible(conn, author, parent)?));
         }
-        return Ok(true);
+        return Ok(None);
     }
     if o.kind.starts_with("channel.") {
-        if let Some(cid) = o.entity() {
-            return Ok(channel_accessible(conn, author, cid)?);
+        if let Some(cid) = o.entity()
+            && !channel_accessible(conn, author, cid)?
+        {
+            return Ok(Some(Channel));
         }
-        return Ok(true);
+        return Ok(None);
     }
     if matches!(o.kind.as_str(), "message.send" | "message.forward") {
         if let Some(cid) = o.payload.get("channel_id").and_then(Value::as_str)
             && !channel_accessible(conn, author, cid)?
         {
-            return Ok(false);
+            return Ok(Some(Channel));
         }
         // the message this op (re)sends: an unknown id is a fresh send (left to the channel and
         // message rules), while another account's live or erased message fails here the same way
@@ -504,16 +531,16 @@ pub fn related_write_allowed_in(conn: &Connection, author: &str, o: &Op, replay:
         if let Some(mid) = o.entity()
             && !message_accessible(conn, author, mid)?
         {
-            return Ok(false);
+            return Ok(Some(Item));
         }
         for key in ["reply_to_id", "reply_to", "forward_of_id"] {
             if let Some(mid) = o.payload.get(key).and_then(Value::as_str)
                 && !referenced_message_accessible(conn, author, &o.scope, mid, replay)?
             {
-                return Ok(false);
+                return Ok(Some(Reference));
             }
         }
-        return Ok(true);
+        return Ok(None);
     }
     if o.kind.starts_with("message.")
         || o.kind.starts_with("reaction.")
@@ -524,13 +551,13 @@ pub fn related_write_allowed_in(conn: &Connection, author: &str, o: &Op, replay:
         if let Some(cid) = o.payload.get("channel_id").and_then(Value::as_str)
             && !channel_accessible(conn, author, cid)?
         {
-            return Ok(false);
+            return Ok(Some(Channel));
         }
         if let Some(id) = chorus_core::op::message_subject(o) {
-            return Ok(message_accessible(conn, author, id)?);
+            return Ok(item(message_accessible(conn, author, id)?));
         }
     }
-    Ok(true)
+    Ok(None)
 }
 
 /// `ACCESS.md` §2.3's erased rows, answered once for every write (D-443; review r2 finding 5):

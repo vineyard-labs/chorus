@@ -1538,6 +1538,100 @@ fn reg_r2f8_read_mark_on_another_accounts_erased_message_answers_as_unknown() {
     );
 }
 
+/// The server's and the reference's (code, text, retry) for `op` by `who` at `now`, asserted equal.
+fn server_and_reference(w: &FixtureWorld, world: &World, who: &str, op: &Op, now: i64) -> (String, String, bool) {
+    let reference = judge_write(world, &Subject::owner(who, false), op, Mode::Live, now);
+    let dev = w.dev_for(who).to_string();
+    let ack = db_op(&w.env, |conn| {
+        let s = make_session(who, &dev, now, 0);
+        with_savepoint(conn, "r3f1", || ingest::accept(conn, &s, op.clone(), now, false).unwrap().0)
+    });
+    let server = ack.error.map(|e| (e.code, e.message, e.retry)).unwrap_or(("ok".into(), String::new(), false));
+    let reference = match reference.decision {
+        Decision::Pending { code, text, .. } => (code, text, true),
+        Decision::Deny { code, text, .. } => (code, text, false),
+        Decision::Allow => ("ok".into(), String::new(), false),
+    };
+    assert_eq!(server, reference, "server vs reference: {} by {who}", op.kind);
+    server
+}
+
+/// Review r3 (Astra) high 1, `ACCESS.md` §2.3: `read.mark`/`read.set` naming another account's
+/// live private aside in a channel the reader can view, and an id the server never saw, get one
+/// answer (`read.*` is not hold-eligible: the view-first text). So does a send into a thread whose
+/// parent is another account's aside, which the sender may not see: the permission text, never
+/// "that item is private".
+#[test]
+fn reg_r3f1_read_mark_and_thread_send_on_hidden_answer_as_unknown() {
+    let mut w = FixtureWorld::new("r3f1");
+    let a = w.alpha.clone();
+    let b = w.bravo.clone();
+    let sc = w.sc_shared.clone();
+    let sp = w.sp_shared.clone();
+    let ch = w.ch_open.clone();
+    let m_a1 = w.m_a1.clone();
+    let aside = w.next_id(800);
+    w.must_op(
+        &a,
+        "message.send",
+        &sc,
+        Some(&aside),
+        json!({"channel_id": ch, "authors": [m_a1], "text": "aside", "entities": [], "attachments": [],
+               "visibility": {"mode": "system_only"}}),
+    );
+    let thread = w.next_id(801);
+    w.must_op(
+        &a,
+        "channel.create",
+        &sc,
+        Some(&thread),
+        json!({"space_id": sp, "kind": "thread", "name": "aside thread", "parent_message_id": aside}),
+    );
+    let unknown = w.next_id(802);
+    let world = w.world();
+    let now = w.now + 5;
+    let view_text = ("forbidden".to_string(), "you don't have the view permission in this channel".to_string(), false);
+    for kind in ["read.mark", "read.set"] {
+        let mut answer = |mid: &str| {
+            let op = make_op(
+                w.next_id(804),
+                kind,
+                &sc,
+                Some(mid),
+                now,
+                4,
+                1,
+                json!({"channel_id": ch, "message_id": mid, "reader_member_id": ""}),
+            );
+            server_and_reference(&w, &world, &b, &op, now)
+        };
+        let hidden = answer(&aside);
+        let never_seen = answer(&unknown);
+        assert_eq!(hidden, never_seen, "{kind}: a live private aside must answer as an unknown id");
+        assert_eq!(never_seen, view_text, "{kind}: the never-seen answer is the view-first text");
+    }
+    let mut send_into = |channel: &str| {
+        let (op_id, msg_id, m_b) = (w.next_id(805), w.next_id(806), w.m_b.clone());
+        let op = make_op(
+            op_id,
+            "message.send",
+            &sc,
+            Some(&msg_id),
+            now,
+            4,
+            1,
+            json!({"channel_id": channel, "authors": [m_b], "text": "hi", "entities": [], "attachments": []}),
+        );
+        server_and_reference(&w, &world, &b, &op, now)
+    };
+    let under_hidden = send_into(&thread);
+    assert_eq!(
+        under_hidden,
+        ("forbidden".into(), "you don't have the send permission in this channel".into(), false),
+        "a send into a thread under a hidden parent takes §2.3's permission text"
+    );
+}
+
 #[test]
 fn reg_r3_scope_token_and_subject_invariants() {
     let w = FixtureWorld::new("reg-r3");

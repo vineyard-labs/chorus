@@ -1331,7 +1331,9 @@ fn group_e_refusal_order_matrix() {
             "{state}: reaction on hidden #secret is never seen"
         );
 
-        // 2. Thread under Alice's private aside in `#open`: Bob MUST get `forbidden` ("private"), never `chat_read_only`
+        // 2. Thread under Alice's private aside in `#open`: Bob MUST get `forbidden`, never
+        // `chat_read_only`, with §2.3's text for a write into a chain he may not see (the one a
+        // never-seen ancestor gets; review r3 high 1), never "that item is private"
         let id3 = w.id();
         let (acode, amsg) = w.refusal(
             &bob,
@@ -1341,7 +1343,7 @@ fn group_e_refusal_order_matrix() {
             json!({"channel_id": aside_thread, "authors": [pat], "text": "probe", "entities": []}),
         );
         assert_eq!(acode, "forbidden", "{state}: aside thread must refuse forbidden before read_only: {amsg}");
-        assert!(amsg.contains("private"), "{state}: expected private refusal, got: {amsg}");
+        assert_eq!(amsg, "you don't have the send permission in this channel", "{state}: aside thread text");
 
         // 3. Bob editing Alice's message in closed `#open`: author check runs BEFORE read_only, agreeing across ingest & perms
         let (ecode, emsg) = w.refusal(
