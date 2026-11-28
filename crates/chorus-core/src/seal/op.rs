@@ -1940,13 +1940,16 @@ mod open_tests {
         let err = open_finish("member.set", &payload, &filled).unwrap_err();
         assert!(err.contains("name") && err.contains("bad_input"), "{err}");
         // and through the reader that produces the refill: the later field arrives as null
-        let opened =
-            open(parts("member.set", &payload), None, |_: KeyRule, _: Option<&'static str>, _: &[[u8; 16]]| {
-                vec![[0x11; 32]]
-            })
-            .unwrap();
-        assert_eq!(opened.newer, vec!["name".to_string()]);
-        assert_eq!(opened.op["name"], Value::Null);
+        #[cfg(feature = "seal")]
+        {
+            let opened =
+                open(parts("member.set", &payload), None, |_: KeyRule, _: Option<&'static str>, _: &[[u8; 16]]| {
+                    vec![[0x11; 32]]
+                })
+                .unwrap();
+            assert_eq!(opened.newer, vec!["name".to_string()]);
+            assert_eq!(opened.op["name"], Value::Null);
+        }
     }
 
     #[test]
