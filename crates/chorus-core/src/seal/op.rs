@@ -280,10 +280,10 @@ pub fn finish(kind: &str, payload: &Value, sealed: &[(String, Value)]) -> Result
     }
     let mut expected: Vec<&str> = want.iter().map(|p| p.path.as_str()).collect();
     expected.sort_unstable();
-    if seen != expected {
-        let missing: Vec<&str> = expected.iter().copied().filter(|p| !seen.contains(p)).collect();
-        let extra: Vec<&str> = seen.iter().copied().filter(|p| !expected.contains(p)).collect();
-        return Err(format!("{kind}: slots do not match the sealed paths (missing {missing:?}, extra {extra:?})"));
+    if !same_paths(&seen, &expected) {
+        // no per-path scan of the other list: a stale list missing one of many paths answers at
+        // once, and a same-length list costs one comparison per path (laneB E1 fix-r4 F4)
+        return Err(format!("{kind}: slots do not match the sealed paths"));
     }
     let mut out = payload.clone();
     // the clone's own id index, built before the first write (F3; see `open_finish`)
@@ -513,10 +513,9 @@ pub fn open_finish(kind: &str, payload: &Value, opened: &[(String, Value)]) -> R
     }
     let mut expected: Vec<&str> = want.iter().map(|p| p.path.as_str()).collect();
     expected.sort_unstable();
-    if seen != expected {
-        let missing: Vec<&str> = expected.iter().copied().filter(|p| !seen.contains(p)).collect();
-        let extra: Vec<&str> = seen.iter().copied().filter(|p| !expected.contains(p)).collect();
-        return Err(format!("{kind}: slots do not match the sealed paths (missing {missing:?}, extra {extra:?})"));
+    if !same_paths(&seen, &expected) {
+        // as `finish`: a length difference answers at once, a same-length one in one pass (F4)
+        return Err(format!("{kind}: slots do not match the sealed paths"));
     }
     let mut out = payload.clone();
     // the clone's own id index: a set replaces a leaf, which can give an array a new address, so the
@@ -659,6 +658,7 @@ pub(crate) mod tests_counter {
     thread_local! {
         static ID_VISITS: Cell<usize> = const { Cell::new(0) };
         static COPIED_BYTES: Cell<usize> = const { Cell::new(0) };
+        static PATH_COMPARES: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(crate) fn note_id_visit() {
@@ -667,6 +667,16 @@ pub(crate) mod tests_counter {
 
     pub(crate) fn id_visits() -> usize {
         ID_VISITS.with(Cell::get)
+    }
+
+    /// One comparison of two path names in a slot-list match: the bound the mismatch diagnostics
+    /// must stay inside (laneB E1 fix-r4 F4).
+    pub(crate) fn note_path_compare() {
+        PATH_COMPARES.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(crate) fn path_compares() -> usize {
+        PATH_COMPARES.with(Cell::get)
     }
 
     /// The bytes of a shared bound list a plan copied for one slot: a field the opener refuses must
@@ -682,6 +692,7 @@ pub(crate) mod tests_counter {
     pub(crate) fn reset() {
         ID_VISITS.with(|c| c.set(0));
         COPIED_BYTES.with(|c| c.set(0));
+        PATH_COMPARES.with(|c| c.set(0));
     }
 }
 
@@ -690,6 +701,27 @@ pub(crate) mod tests_counter {
 fn note_id_visit() {
     #[cfg(test)]
     tests_counter::note_id_visit();
+}
+
+/// Whether two sorted, duplicate-free path lists name exactly the same paths: a length difference
+/// answers at once, and otherwise one comparison per position. Neither list is scanned for each
+/// path, so a stale slot or refill list costs linear work (laneB E1 fix-r4 F4). Test builds count
+/// the comparisons (`tests_counter::path_compares`) so the regression can assert the bound.
+#[inline]
+fn same_paths(seen: &[&str], expected: &[&str]) -> bool {
+    if seen.len() != expected.len() {
+        return false;
+    }
+    // every position is compared, not only those before the first difference: the work follows the
+    // list's length (a fix that scans the other list per path would be quadratic), and a test build
+    // can count exactly one comparison per position (laneB E1 fix-r4 F4)
+    let mut same = true;
+    for (a, b) in seen.iter().zip(expected) {
+        #[cfg(test)]
+        tests_counter::note_path_compare();
+        same &= a == b;
+    }
+    same
 }
 
 /// A sealed path's rule, resolved by the payload.
@@ -1253,20 +1285,63 @@ mod tests {
         let slots = plan(parts("message.send", "space:s1", Some("msg1"), &payload), None).unwrap();
         let mut sealed = seal_all(&slots);
         assert!(finish("message.send", &payload, &sealed).is_ok());
-        // missing one
+        // missing one, and one that is not a sealed path (same length, so its cost is one pass)
         let short = vec![sealed[0].clone()];
         let err = finish("message.send", &payload, &short).unwrap_err();
-        assert!(err.contains("missing"), "{err}");
+        assert!(err.contains("do not match"), "{err}");
         // an envelope at a plain path
         sealed.push(("channel_id".into(), sealed[0].1.clone()));
         let err = finish("message.send", &payload, &sealed).unwrap_err();
-        assert!(err.contains("extra"), "{err}");
+        assert!(err.contains("do not match"), "{err}");
         // the same path twice
         let twice = vec![sealed[0].clone(), sealed[0].clone()];
         assert!(finish("message.send", &payload, &twice).unwrap_err().contains("twice"));
         // not an envelope
         let not = vec![(slots[0].path.clone(), json!("plain"))];
         assert!(finish("message.send", &payload, &not).is_err());
+    }
+
+    #[test]
+    fn a_mismatched_slot_list_is_refused_in_one_pass() {
+        // F4: a stale list that names one wrong path used to build its "missing"/"extra" answer by
+        // scanning the other list for every path — quadratic in the field count before any refusal.
+        // Both lists are sorted and duplicate-free here, so one comparison per position is enough;
+        // the old scan never calls the counter, so the lower bound fails on it.
+        let n = 200usize;
+        let payload = poll_message(n);
+        let slots = plan(parts("message.send", "space:s1", Some("m1"), &payload), None).unwrap();
+        assert_eq!(slots.len(), n + 3);
+        let sealed = seal_all(&slots);
+        assert!(finish("message.send", &payload, &sealed).is_ok());
+        // the same count of slots, one of them renamed: same length, so every position is compared
+        let mut renamed = sealed.clone();
+        renamed[0].0 = "not_a_sealed_path".into();
+        tests_counter::reset();
+        assert!(finish("message.send", &payload, &renamed).unwrap_err().contains("do not match"));
+        let compares = tests_counter::path_compares();
+        assert!(compares >= sealed.len(), "one comparison per position, not fewer: {compares}");
+        assert!(compares <= 2 * sealed.len(), "{compares} path comparisons for {} paths", sealed.len());
+        // a stale list missing one path answers at once: the lengths differ before any comparison
+        let mut short = sealed.clone();
+        short.pop();
+        tests_counter::reset();
+        assert!(finish("message.send", &payload, &short).unwrap_err().contains("do not match"));
+        assert_eq!(tests_counter::path_compares(), 0, "a length difference needs no comparison");
+        // the refill boundary is the same match over the reader's path list
+        let sealed_payload = sealed_everywhere(&payload);
+        let opened: Vec<(String, Value)> = open_plan(parts("message.send", "space:s1", Some("m1"), &sealed_payload), None)
+            .slots
+            .iter()
+            .map(|slot| (slot.path.clone(), Value::Null))
+            .collect();
+        assert!(open_finish("message.send", &sealed_payload, &opened).is_ok());
+        let mut stale = opened.clone();
+        stale[0].0 = "not_a_sealed_path".into();
+        tests_counter::reset();
+        assert!(open_finish("message.send", &sealed_payload, &stale).unwrap_err().contains("do not match"));
+        let compares = tests_counter::path_compares();
+        assert!(compares >= opened.len(), "{compares}");
+        assert!(compares <= 2 * opened.len(), "{compares} path comparisons for {} paths", opened.len());
     }
 
     #[test]
@@ -2056,11 +2131,11 @@ mod open_tests {
         assert!(open_finish("message.send", &payload, &full()).is_ok());
         // one missing
         let short = vec![("text".to_string(), json!("hi"))];
-        assert!(open_finish("message.send", &payload, &short).unwrap_err().contains("missing"), "{short:?}");
+        assert!(open_finish("message.send", &payload, &short).unwrap_err().contains("do not match"), "{short:?}");
         // one extra
         let mut extra = full();
         extra.push(("channel_id".to_string(), json!("ch1")));
-        assert!(open_finish("message.send", &payload, &extra).unwrap_err().contains("extra"));
+        assert!(open_finish("message.send", &payload, &extra).unwrap_err().contains("do not match"));
         // the same path twice
         let twice = vec![
             ("text".to_string(), json!("hi")),
