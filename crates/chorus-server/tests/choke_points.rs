@@ -10,11 +10,11 @@ use std::path::{Path, PathBuf};
 
 /// The snapshot inventory query (Astra R2-12): written exactly once in production.
 const SNAPSHOT_BLOBS_SQL: &str = "FROM blob WHERE is_complete = 1 ORDER BY hash";
-const ACQUIRE_ALLOWED: &[&str] = &["backup.rs", "private_fs.rs", "offsite/fetch.rs"];
+const ACQUIRE_ALLOWED: &[&str] = &["backup.rs", "private_fs.rs"];
 const PUBLISH_ALLOWED: &[&str] = &["backup.rs", "private_fs.rs"];
 const COPY_HASHED_ALLOWED: &[&str] = &["backup.rs"];
-const INVENTORY_ALLOWED: &[&str] = &["backup.rs", "offsite/set.rs"];
-const RESTORE_CALLERS: &[&str] = &["backup.rs", "main.rs", "offsite/fetch.rs"];
+const INVENTORY_ALLOWED: &[&str] = &["backup.rs"];
+const RESTORE_CALLERS: &[&str] = &["backup.rs", "main.rs"];
 
 // `data_locations.rs` is the D-443 registry itself: it names the backup pool directory as the
 // location it declares, which is where the one snapshot layout is read from, not a second copy of it.
@@ -365,27 +365,27 @@ fn the_only_restore_path_is_backup_restore_and_backup_check_restorable() {
 #[test]
 fn the_restore_scan_catches_a_planted_second_path() {
     let planted = vec![(
-        "offsite/other.rs".to_string(),
+        "other/verify.rs".to_string(),
         "async fn verify(snapshot: &Path) -> anyhow::Result<()> {\n    \
          let scratch = crate::private_fs::Scratch::acquire(parent, name)?;\n    \
          crate::backup::check_restorable(snapshot, &work)?;\n    Ok(())\n}\n"
             .to_string(),
     )];
     let violations = occurrences(&planted, "Scratch::acquire", ACQUIRE_ALLOWED);
-    assert_eq!(violations, vec!["offsite/other.rs:2: Scratch::acquire".to_string()]);
+    assert_eq!(violations, vec!["other/verify.rs:2: Scratch::acquire".to_string()]);
     let violations = occurrences(&planted, "crate::backup::check_restorable", RESTORE_CALLERS);
     assert_eq!(violations.len(), 1, "{violations:?}");
-    // A planted direct publication inside offsite/fetch.rs must be caught: only backup.rs and
+    // A planted direct publication inside other/fetch.rs must be caught: only backup.rs and
     // private_fs.rs may call `.publish(`.
-    let fetch_publish = vec![("offsite/fetch.rs".to_string(), "scratch.publish(&target)?;\n".to_string())];
+    let fetch_publish = vec![("other/fetch.rs".to_string(), "scratch.publish(&target)?;\n".to_string())];
     assert_eq!(
         occurrences(&fetch_publish, ".publish(", PUBLISH_ALLOWED),
-        vec!["offsite/fetch.rs:1: .publish(".to_string()]
+        vec!["other/fetch.rs:1: .publish(".to_string()]
     );
     // Both the implementation form (`check_inventory(&...`) and the method form
     // (`snapshot.check_inventory()`) planted outside their allow-list are caught.
     let inventory = vec![(
-        "offsite/other.rs".to_string(),
+        "other/verify.rs".to_string(),
         "check_inventory(&database, &mut blobs)?;\nsnapshot.check_inventory()?;\n".to_string(),
     )];
     assert_eq!(occurrences(&inventory, "check_inventory(", INVENTORY_ALLOWED).len(), 2);
@@ -418,12 +418,12 @@ fn the_choke_point_scan_reads_production_code_after_inline_cfg_test() {
         "// #[cfg(test)] comment must not disable scanning\n",
         "fn also_sneaky() { crate::backup::restore(c, d); }\n",
     );
-    let files = vec![("offsite/other.rs".to_string(), production_part(source))];
+    let files = vec![("other/verify.rs".to_string(), production_part(source))];
     assert_eq!(
         occurrences(&files, "backup::restore", RESTORE_CALLERS),
-        vec!["offsite/other.rs:3: backup::restore".to_string(), "offsite/other.rs:19: backup::restore".to_string(),]
+        vec!["other/verify.rs:3: backup::restore".to_string(), "other/verify.rs:19: backup::restore".to_string(),]
     );
-    assert_eq!(occurrences(&files, "\"blobs/", BLOBS_PREFIX_ALLOWED), vec!["offsite/other.rs:3: \"blobs/".to_string()]);
+    assert_eq!(occurrences(&files, "\"blobs/", BLOBS_PREFIX_ALLOWED), vec!["other/verify.rs:3: \"blobs/".to_string()]);
 }
 
 #[test]
@@ -437,24 +437,21 @@ fn the_choke_point_scan_reads_star_prefixed_lines_while_ignoring_block_comments(
         "    *slot = || { crate::backup::restore(a, b); };\n",
         "}\n",
     );
-    let files = vec![("offsite/other.rs".to_string(), production_part(source))];
+    let files = vec![("other/verify.rs".to_string(), production_part(source))];
     assert_eq!(
         occurrences(&files, "backup::restore", RESTORE_CALLERS),
-        vec!["offsite/other.rs:6: backup::restore".to_string()],
+        vec!["other/verify.rs:6: backup::restore".to_string()],
     );
     assert!(occurrences(&files, "\"blobs/", BLOBS_PREFIX_ALLOWED).is_empty());
 }
 
-/// H4 (D-443 (a)): one function in `backup` says what a snapshot contains. The packer, the archive
-/// reader, the download's blob count and the health size total must not carry the layout themselves.
+/// H4 (D-443 (a)): one module in `backup` says what a snapshot contains. The writer, the restore,
+/// the check, the download's blob count and the health size total must not carry the layout
+/// themselves. (The archive member names the parked offsite packer used are gone with D-466.)
 #[test]
 fn the_snapshot_layout_is_written_down_in_one_module() {
     let files = production_sources(&source_root());
     let mut violations = Vec::new();
-    // The snapshot's own member names.
-    for needle in ["snapshot/manifest.json", "snapshot/chorus.db"] {
-        violations.extend(occurrences(&files, needle, &["backup.rs"]));
-    }
     // The pool directory, and the file names. The export bundle has its own `manifest.json` and
     // `blobs/` directory (a different container), and `config` names the live database; neither is
     // a snapshot.
@@ -468,7 +465,7 @@ fn the_snapshot_layout_is_written_down_in_one_module() {
 /// Astra R2-12 (D-443): which attachments a snapshot holds is one SQL statement, written once in
 /// the whole production tree (`backup::snapshot_blobs`, which the writer and the inventory check
 /// share), and the shard layout of a blob name (`[..2]`/`[2..4]` of its hash) is spelled only by
-/// `blobs::sharded`: the archive's member names come from it on both sides.
+/// `blobs::sharded`.
 #[test]
 fn snapshot_eligibility_and_shard_names_are_answered_once() {
     let files = production_sources(&source_root());
@@ -499,12 +496,12 @@ fn the_eligibility_scan_catches_a_second_copy() {
 #[test]
 fn the_layout_scan_catches_a_planted_copy_of_the_layout() {
     let planted = vec![(
-        "offsite/other.rs".to_string(),
+        "other/verify.rs".to_string(),
         "let db = snapshot.join(\"chorus.db\");\nlet name = \"snapshot/chorus.db\";\nlet blob = \"blobs/ab/cd/ef\";\n"
             .to_string(),
     )];
     assert_eq!(occurrences(&planted, "\"chorus.db\"", DATABASE_ALLOWED).len(), 1);
     assert_eq!(occurrences(&planted, "snapshot/chorus.db", &["backup.rs"]).len(), 1);
     assert_eq!(occurrences(&planted, "\"blobs/", BLOBS_PREFIX_ALLOWED).len(), 1);
-    assert!(occurrences(&planted, "\"chorus.db\"", &["offsite/other.rs"]).is_empty());
+    assert!(occurrences(&planted, "\"chorus.db\"", &["other/verify.rs"]).is_empty());
 }

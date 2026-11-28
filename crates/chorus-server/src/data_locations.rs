@@ -662,10 +662,20 @@ pub const TABLES: &[Table] = &[
             ("key", "a setting's name"),
             (
                 "value",
-                "server settings and counters: instance id, epoch, schema version, VAPID key, last error, offsite receipts, last offsite failure and when an offsite object started being published (no content)",
+                "server settings and counters: instance id, epoch, schema version, VAPID key, last error (no \
+                 content); legacy keys from the parked offsite uploader (D-466) - `offsite_receipts`, \
+                 `offsite_last_failure_at`, `offsite_last_failure_kind` and `offsite_publishing_since` - keep \
+                 only object keys, sizes, digests and times, and a purge clears them",
             ),
         ],
-        erase: Erase::Rules(&[]),
+        // D-466: the offsite uploader is parked, but a database from a build that ran it may still
+        // keep its receipts and failure record (they name copies of what a purge erases). Any purge
+        // clears them, so an old receipt cannot outlive the content it describes.
+        erase: Erase::Rules(&[Rule {
+            targets: EVERY,
+            sql: "DELETE FROM server_meta WHERE key IN ('offsite_receipts', 'offsite_last_failure_at', \
+                  'offsite_last_failure_kind', 'offsite_publishing_since')",
+        }]),
         unreached: &[],
         export: None,
     },
@@ -940,15 +950,6 @@ pub const FILES: &[Location] = &[
         backup: InBackup::No("it is a backup"),
     },
     Location {
-        name: "offsite objects",
-        path: None,
-        shape: Shape::Tree,
-        erase: FileErase::OutOfReach(
-            "age-encrypted copies of local snapshots in the owner's bucket; only its lifecycle rule removes them (D-425)",
-        ),
-        backup: InBackup::No("it is a backup"),
-    },
-    Location {
         name: "catch-up spools",
         path: None,
         shape: Shape::Tree,
@@ -978,9 +979,9 @@ pub const FILES: &[Location] = &[
     Location {
         name: "recovery scratch",
         path: None,
-        shape: Shape::Named("chorus-offsite-"),
+        shape: Shape::Named("chorus-restore-"),
         erase: FileErase::OutOfReach(
-            "owner-only chorus-offsite-<id>/ (download and unpacked snapshot) and chorus-restore-<id>/ (the restore's staged copy) in the --work directory or beside a restore's destination, wherever the owner runs it; the run removes them, and the next check or restore in that directory removes one an interrupted run left once it is a day old (OPS §5)",
+            "owner-only chorus-restore-<id>/ (the restore's staged copy) in the destination's parent, wherever the owner runs it; the run removes it, and the next restore in that directory removes one an interrupted run left once it is a day old (OPS §5). Legacy, kept until the owner deletes it (D-466): a `chorus-offsite-<id>/` an older build's offsite check or restore left in its --work directory",
         ),
         backup: InBackup::No("a working copy of a backup"),
     },
@@ -1531,37 +1532,28 @@ mod tests {
         problems
     }
 
-    /// H1 (D-443 (b)): an offsite object is a full copy of the database and every listed file, kept
-    /// by the owner's bucket for as long as its lifecycle rule says. It is a place user data lives,
-    /// so it must be declared: what a purge cannot reach, and why a backup does not take it.
+    /// D-466: offsite uploads are parked, so a bucket copy is no longer a location this build
+    /// writes. What an older build could have left behind is still declared: the receipt and
+    /// failure keys in `server_meta` (legacy, kept until purge) are cleared by every purge, so a
+    /// receipt cannot outlive the content it describes.
     #[test]
-    fn the_offsite_object_is_registered_where_user_data_lives() {
-        let offsite = FILES
-            .iter()
-            .find(|loc| loc.name == "offsite objects")
-            .expect("an offsite object copies user content and must be declared in data_locations::FILES");
-        assert!(offsite.path.is_none(), "it lives in the owner's bucket, not in the data or backup directory");
-        assert!(matches!(offsite.shape, Shape::Tree), "objects under a prefix are one tree");
-        let FileErase::OutOfReach(reason) = offsite.erase else {
-            panic!("no purge on this machine can reach an offsite object; it says OutOfReach and why");
-        };
-        assert!(reason.contains("age"), "the reason says the copies are encrypted: {reason}");
-        assert!(reason.contains("lifecycle rule"), "and what does remove them (D-425): {reason}");
-        let InBackup::No(reason) = offsite.backup else {
-            panic!("a backup must not take a backup");
-        };
-        assert_eq!(reason, "it is a backup");
-
-        // The receipts it keeps are settings, not content: server_meta declares them and says so.
+    fn the_parked_offsite_uploads_leave_only_legacy_entries_that_a_purge_clears() {
+        assert!(
+            !FILES.iter().any(|loc| loc.name.contains("offsite")),
+            "this build uploads nothing offsite (D-466), so no bucket location is declared"
+        );
         let meta = TABLES.iter().find(|t| t.name == "server_meta").expect("server_meta is declared");
         assert!(meta.content.is_empty(), "a setting holds no message or post text");
-        assert!(
-            meta.plain.iter().any(|(_, what)| what.contains("offsite receipts")
-                && what.contains("offsite failure")
-                && what.contains("no content")),
-            "the offsite receipts and last failure are declared: {:?}",
-            meta.plain
-        );
+        let described = meta.plain.iter().find(|(col, _)| *col == "value").map(|(_, what)| *what).unwrap_or("");
+        for key in
+            ["offsite_receipts", "offsite_last_failure_at", "offsite_last_failure_kind", "offsite_publishing_since"]
+        {
+            assert!(described.contains(key), "the legacy offsite key {key} is declared: {described}");
+        }
+        assert!(described.contains("legacy") && described.contains("D-466"), "{described}");
+        for kind in EVERY {
+            assert!(applies(meta, *kind), "a {kind:?} purge clears the legacy offsite keys");
+        }
     }
 
     /// Astra R2-7: the recovery scratch and the installer's import staging hold a full plaintext
@@ -1571,9 +1563,11 @@ mod tests {
     fn recovery_and_import_staging_are_registered() {
         let scratch = FILES.iter().find(|loc| loc.name == "recovery scratch").expect("recovery scratch is registered");
         let FileErase::OutOfReach(reason) = scratch.erase else { panic!("a purge cannot reach a caller's directory") };
-        for prefix in [crate::private_fs::OFFSITE_SCRATCH, crate::private_fs::RESTORE_SCRATCH] {
-            assert!(reason.contains(prefix), "{prefix} is named: {reason}");
-        }
+        assert!(reason.contains(crate::private_fs::RESTORE_SCRATCH), "the restore's scratch is named: {reason}");
+        assert!(
+            reason.contains("chorus-offsite-") && reason.contains("D-466"),
+            "a leftover from the parked offsite check is still declared as legacy (D-466): {reason}"
+        );
         assert!(matches!(scratch.backup, InBackup::No(_)));
         let import =
             FILES.iter().find(|loc| loc.name == "installer import staging").expect("import staging is registered");
@@ -1589,8 +1583,9 @@ mod tests {
 
     /// H1 (round 3): a snapshot archives a database location as `snapshot/chorus.db`, the one name
     /// `backup::database_member` answers (D-443 (a)). A second `InBackup::Database` location would
-    /// pack two members under that one archive name, and every offsite restore would then refuse the
-    /// set with "a tar entry is a duplicate". Fail here, with the reason, when the location is added.
+    /// pack two members under that one archive name, and every reader of an archive would then
+    /// refuse the set with "a tar entry is a duplicate". Fail here, with the reason, when the
+    /// location is added.
     #[test]
     fn exactly_one_database_location_is_backed_up() {
         let databases: Vec<&str> =
@@ -1599,7 +1594,7 @@ mod tests {
             databases.len(),
             1,
             "a snapshot archives every database location as `snapshot/chorus.db` (backup::database_member), \
-             so a second one would give two members the same archive name and break every offsite restore; \
+             so a second one would give two members the same archive name and break every archive reader; \
              give each database location its own archive name there, then relax this test: {databases:?}"
         );
     }

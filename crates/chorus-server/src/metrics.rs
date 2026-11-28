@@ -289,10 +289,6 @@ pub struct Live {
     pub disk: crate::disk::Report,
     /// Free space on the data volume alone.
     pub disk_free: Option<u64>,
-    /// Offsite backups (D-165, D-425): the newest receipt's time and the last recorded failure, both
-    /// from the database the request already holds - the same source as `/admin/health` (L3).
-    pub offsite_last_success_ms: Option<i64>,
-    pub offsite_last_failure_ms: Option<i64>,
     /// Catch-up spool permits held right now (server-wide; paged.rs).
     pub spool_permits: usize,
     /// Catch-up pages spooled to unlinked files right now: files and bytes.
@@ -519,22 +515,6 @@ pub fn render(live: &Live) -> String {
         "histogram",
     );
     m.blob_seconds.write(&mut o, "chorus_blob_download_seconds", "");
-
-    // Offsite backups (D-165, D-425): when the last upload's receipt was recorded, and when the last
-    // failure was recorded (the database's own times, so a restart does not reset them). The monthly
-    // check is the owner's, where the private key is, so the server has no gauge for it.
-    gauge(
-        &mut o,
-        "chorus_offsite_last_success_timestamp",
-        "When the newest offsite receipt was recorded, seconds since the epoch (0 = never).",
-        live.offsite_last_success_ms.unwrap_or(0).max(0) / 1000,
-    );
-    gauge(
-        &mut o,
-        "chorus_offsite_last_failure_timestamp",
-        "When the last offsite failure was recorded, seconds since the epoch (0 = never).",
-        live.offsite_last_failure_ms.unwrap_or(0).max(0) / 1000,
-    );
 
     if let Some(rss) = resident_bytes() {
         gauge(&mut o, "chorus_process_resident_bytes", "Resident memory of the server process.", rss);

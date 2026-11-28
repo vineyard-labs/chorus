@@ -51,89 +51,38 @@ fn blob_path(root: &Path, hash: &str) -> anyhow::Result<PathBuf> {
 
 // ─── what a snapshot contains, in one place ─────────────────────────────────
 //
-// D-443 (a): the local writer and restore, the offsite packer and reader, the download's blob count
-// and the health size total must not each hard-code the layout. Everything below is that one answer:
+// D-443 (a): the local writer and restore, the download's blob count and the health size total
+// must not each hard-code the layout. Everything below is that one answer:
 // members are enumerated from the data-location registry (`data_locations::FILES`), and the count
 // that is not a blob is derived from it too.
 
-/// The archive directory a snapshot's own two files live under.
-pub(crate) const ARCHIVE_ROOT: &str = "snapshot";
-/// The blob pool: a sibling of the snapshot directory, and the archive directory blobs go under.
+/// The blob pool: a sibling of the snapshot directory.
 pub(crate) const BLOB_POOL: &str = "blobs";
 const MANIFEST_NAME: &str = "manifest.json";
 const DATABASE_NAME: &str = "chorus.db";
 
-/// The members that are not blobs: the manifest, plus one file per `InBackup::Database` location
-/// (the registry's answer, never a hard-coded count).
-pub(crate) fn fixed_members() -> usize {
-    1 + data_locations::FILES.iter().filter(|loc| matches!(loc.backup, InBackup::Database)).count()
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MemberKind {
-    Manifest,
-    Database,
-    Blob,
-}
-
-/// One file of a snapshot: where it is on disk, the name it takes in an archive, and what it must
-/// contain.
-pub(crate) struct Member {
-    pub(crate) kind: MemberKind,
-    /// The name inside a packed archive: `snapshot/manifest.json`, `snapshot/chorus.db` or
-    /// `blobs/<aa>/<bb>/<hash>`.
-    pub(crate) name: String,
-    pub(crate) path: PathBuf,
-    pub(crate) size: u64,
-    pub(crate) sha256: String,
-}
-
-/// A finished snapshot directory, opened with the restore's manifest bounds, and the pool beside it.
+/// A finished snapshot directory, opened with the restore's manifest bounds.
 pub(crate) struct Snapshot {
     directory: PathBuf,
-    pool: PathBuf,
     manifest: Manifest,
-    /// The exact byte length and SHA-256 of the `manifest.json` this snapshot was opened from.
-    manifest_bytes: u64,
-    manifest_sha256: String,
 }
 
 impl Snapshot {
     pub(crate) fn open(directory: &Path) -> anyhow::Result<Snapshot> {
         ensure!(directory.is_dir(), "the snapshot is not a directory");
-        let bounded = read_bounded_manifest(directory)?;
+        let manifest = read_bounded_manifest(directory)?;
         if takes(InBackup::Database) {
             ensure!(directory.join(DATABASE_NAME).is_file(), "the snapshot has no chorus.db");
         }
-        Ok(Snapshot {
-            directory: directory.to_path_buf(),
-            pool: directory.parent().unwrap_or_else(|| Path::new(".")).join(BLOB_POOL),
-            manifest: bounded.manifest,
-            manifest_bytes: bounded.bytes,
-            manifest_sha256: bounded.sha256,
-        })
-    }
-
-    pub(crate) fn directory(&self) -> &Path {
-        &self.directory
+        Ok(Snapshot { directory: directory.to_path_buf(), manifest })
     }
 
     pub(crate) fn manifest(&self) -> &Manifest {
         &self.manifest
     }
 
-    pub(crate) fn manifest_bytes(&self) -> u64 {
-        self.manifest_bytes
-    }
-
     pub(crate) fn database_path(&self) -> PathBuf {
         self.directory.join(DATABASE_NAME)
-    }
-
-    /// How many blobs the snapshot lists (what a restore publishes): the registry says whether a
-    /// snapshot has a file pool at all (`InBackup::Blobs`), so a registry without one publishes none.
-    pub(crate) fn blob_count(&self) -> usize {
-        if takes(InBackup::Blobs) { self.manifest.blobs.len() } else { 0 }
     }
 
     /// The bytes a restore writes: what the registry says a snapshot takes - the database plus every
@@ -158,22 +107,10 @@ impl Snapshot {
     }
 
     /// The manifest names exactly the blobs the database marks complete (L1): the restore's own
-    /// inventory check, used before a set is packed so a broken manifest cannot become a backup.
+    /// inventory check, used before a snapshot is published so a broken manifest cannot become a
+    /// backup.
     pub(crate) fn check_inventory(&mut self) -> anyhow::Result<()> {
         check_inventory(&self.database_path(), &mut self.manifest.blobs)
-    }
-
-    /// Every member, one at a time and in registry order (the manifest, then one member per
-    /// `InBackup` entry in `data_locations::FILES`), each stat'd and shape-checked at its own step: a
-    /// 100,000-blob set costs one member here, not a `Vec` of names and paths.
-    pub(crate) fn members(&self) -> Members<'_> {
-        self.members_of(data_locations::FILES)
-    }
-
-    /// [`Snapshot::members`] against another registry, which is how the H4 test proves the members
-    /// come from `data_locations::FILES` and not from a layout of this module's own.
-    pub(crate) fn members_of(&self, locations: &'static [data_locations::Location]) -> Members<'_> {
-        Members { snapshot: self, manifest: true, locations: locations.iter(), blobs: None }
     }
 }
 
@@ -184,110 +121,6 @@ fn takes(kind: InBackup) -> bool {
     data_locations::FILES.iter().any(|loc| {
         matches!((&loc.backup, &kind), (InBackup::Database, InBackup::Database) | (InBackup::Blobs, InBackup::Blobs))
     })
-}
-
-pub(crate) struct Members<'a> {
-    snapshot: &'a Snapshot,
-    /// The manifest member has not been yielded yet.
-    manifest: bool,
-    locations: std::slice::Iter<'static, data_locations::Location>,
-    /// The blob members of the `InBackup::Blobs` location the walk is inside.
-    blobs: Option<std::slice::Iter<'a, BlobEntry>>,
-}
-
-impl Iterator for Members<'_> {
-    type Item = anyhow::Result<Member>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.manifest {
-            self.manifest = false;
-            return Some(manifest_member(self.snapshot));
-        }
-        loop {
-            if let Some(blobs) = self.blobs.as_mut() {
-                if let Some(blob) = blobs.next() {
-                    return Some(blob_member(self.snapshot, blob));
-                }
-                self.blobs = None;
-            }
-            let location = self.locations.next()?;
-            match location.backup {
-                InBackup::Database => return Some(database_member(self.snapshot)),
-                InBackup::Blobs => self.blobs = Some(self.snapshot.manifest.blobs.iter()),
-                InBackup::No(_) => {}
-            }
-        }
-    }
-}
-
-fn stat_member(path: &Path) -> anyhow::Result<u64> {
-    Ok(std::fs::metadata(path).map_err(redacted("reading a snapshot file failed"))?.len())
-}
-
-fn manifest_member(snapshot: &Snapshot) -> anyhow::Result<Member> {
-    let path = snapshot.directory.join(MANIFEST_NAME);
-    let size = stat_member(&path)?;
-    ensure!(size == snapshot.manifest_bytes, "the snapshot manifest changed after it was opened");
-    Ok(Member {
-        kind: MemberKind::Manifest,
-        name: format!("{ARCHIVE_ROOT}/{MANIFEST_NAME}"),
-        path,
-        size,
-        sha256: snapshot.manifest_sha256.clone(),
-    })
-}
-
-fn database_member(snapshot: &Snapshot) -> anyhow::Result<Member> {
-    let path = snapshot.database_path();
-    let size = stat_member(&path)?;
-    Ok(Member {
-        kind: MemberKind::Database,
-        name: format!("{ARCHIVE_ROOT}/{DATABASE_NAME}"),
-        path,
-        size,
-        sha256: snapshot.manifest.database_sha256.clone(),
-    })
-}
-
-fn blob_member(snapshot: &Snapshot, blob: &BlobEntry) -> anyhow::Result<Member> {
-    let path = blob_path(&snapshot.pool, &blob.hash)?;
-    let size = std::fs::metadata(&path).map_err(redacted("the snapshot's manifest lists a missing blob"))?.len();
-    ensure!(size == blob.size, "a blob's size does not match the snapshot manifest");
-    Ok(Member { kind: MemberKind::Blob, name: blob_member_name(&blob.hash)?, path, size, sha256: blob.hash.clone() })
-}
-
-/// The archive name of one blob: the sharded pool path, always with `/` separators.
-fn blob_member_name(hash: &str) -> anyhow::Result<String> {
-    ensure!(crate::blobs::valid_hash(hash), "invalid blob hash in the snapshot manifest");
-    Ok(crate::blobs::sharded(Path::new(BLOB_POOL), hash).to_string_lossy().replace('\\', "/"))
-}
-
-/// Is `name` one of the two files the snapshot's own directory holds?
-fn own_member(name: &str, file: &str) -> bool {
-    name.strip_prefix(ARCHIVE_ROOT).and_then(|rest| rest.strip_prefix('/')) == Some(file)
-}
-
-pub(crate) fn is_manifest_member(name: &str) -> bool {
-    own_member(name, MANIFEST_NAME)
-}
-
-/// Is `name` a blob member's name: `blobs/<aa>/<bb>/<hash>`, the sharding of its own hash? The only
-/// member kind a reader cannot know before it reads the archive. Answered by the writer's own
-/// naming: the leaf must be a valid hash and the whole name exactly what [`blob_member_name`] makes
-/// of it, so packing and unpacking can never disagree about the layout (Astra R2-12).
-pub(crate) fn is_blob_member(name: &str) -> bool {
-    let leaf = name.rsplit('/').next().unwrap_or_default();
-    crate::blobs::valid_hash(leaf) && blob_member_name(leaf).is_ok_and(|canonical| canonical == name)
-}
-
-/// Is `name` a name a snapshot archive contains? Checked as a whole string before any path is built,
-/// so a member can never name a path outside the destination (Windows `..\x`, `C:\x`,
-/// `\\server\share`, or a slash path with `..`). The database and the blob pool are members only
-/// because the registry says a snapshot takes them (`InBackup`, D-443 (b)).
-pub(crate) fn is_member_name(name: &str) -> bool {
-    own_member(name, MANIFEST_NAME)
-        || (takes(InBackup::Database) && own_member(name, DATABASE_NAME))
-        || (takes(InBackup::Blobs) && is_blob_member(name))
 }
 
 fn local_stamp() -> anyhow::Result<(String, String)> {
@@ -421,7 +254,7 @@ fn copy_blobs(
         ensure!(actual_hash == entry.hash && actual_size == entry.size, "source blob mismatch");
         // A pool entry with the right name and the wrong bytes is what a power loss (or an older
         // build) leaves. Keep it aside for inspection and write the good copy: one bad entry must
-        // not fail every later backup, local and offsite (M1).
+        // not fail every later backup (M1).
         // Only a regular file with the right digest is reused. `exists()` follows symlinks, so a
         // link to a matching file would be copied by reference (and a dangling link skipped the
         // quarantine); `symlink_metadata` refuses both (M1).
@@ -473,7 +306,7 @@ pub(crate) fn redacted<E>(category: &'static str) -> impl FnOnce(E) -> anyhow::E
 
 /// Which attachments a snapshot holds: every blob its database marks complete, by hash. The one
 /// answer the writer (what it copies and lists) and every reader (the inventory check of the
-/// restore, the check and the offsite pack) ask, so they cannot disagree (Astra R2-12).
+/// restore, the check) ask, so they cannot disagree (Astra R2-12).
 fn snapshot_blobs(database: &Connection) -> rusqlite::Result<rusqlite::Statement<'_>> {
     database.prepare("SELECT hash, size FROM blob WHERE is_complete = 1 ORDER BY hash")
 }
@@ -484,13 +317,6 @@ fn snapshot_blobs(database: &Connection) -> rusqlite::Result<rusqlite::Statement
 /// stale copy look current (round 3 finding 11).
 pub(crate) fn generation(conn: &Connection) -> anyhow::Result<i64> {
     Ok(db::meta(conn, "purge_generation")?.and_then(|v| v.parse().ok()).unwrap_or(0))
-}
-
-/// The purge counter a snapshot's database copy was taken at (the offsite upload re-checks it
-/// against the live database before an object becomes visible, Astra R2-2).
-pub(crate) fn snapshot_generation(copy: &Path) -> anyhow::Result<i64> {
-    let copied = open_immutable_readonly(copy).map_err(redacted("the snapshot's database could not be read"))?;
-    generation(&copied)
 }
 
 /// Is `copy` (a database copy) as new as `live`? False when a purge committed while the copy was
@@ -638,8 +464,8 @@ fn take(
         file.sync_all()?;
         drop(file);
         // Complete means the restore's own reader accepts it: the bounded manifest (its byte and
-        // blob limits) and the inventory against the copied database. A snapshot every restore and
-        // offsite pack would refuse is never published, so it can never be reported as a backup or
+        // blob limits) and the inventory against the copied database. A snapshot every restore
+        // would refuse is never published, so it can never be reported as a backup or
         // rotate a good one away (Astra R2-1).
         Snapshot::open(&snapshot)
             .and_then(|mut written| written.check_inventory())
@@ -670,7 +496,7 @@ fn take(
         }
     }
     // Publish with one rename, then make the backup directory's entry durable before the snapshot
-    // is reported (and handed to offsite). A publication that cannot be made durable is taken back.
+    // is reported. A publication that cannot be made durable is taken back.
     if published.symlink_metadata().is_ok() || fs::rename(&snapshot, &published).is_err() {
         remove_named(root, &snapshot, UNFINISHED)?;
         anyhow::bail!("the snapshot could not be published");
@@ -718,12 +544,6 @@ thread_local! {
     static BLOB_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_INNER_MANIFEST_BLOBS) };
 }
 
-pub(crate) struct BoundedManifest {
-    pub(crate) manifest: Manifest,
-    pub(crate) bytes: u64,
-    pub(crate) sha256: String,
-}
-
 #[derive(Deserialize)]
 struct CheckedBlobs(#[serde(deserialize_with = "read_checked_blobs")] Vec<BlobEntry>);
 
@@ -751,34 +571,29 @@ fn read_checked_blobs<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Ve
     decoder.deserialize_seq(BlobVisitor)
 }
 
-struct HashingReader<R> {
+struct CountingReader<R> {
     inner: R,
-    hasher: Sha256,
     bytes: u64,
 }
 
-impl<R: Read> Read for HashingReader<R> {
+impl<R: Read> Read for CountingReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
-        if n > 0 {
-            self.hasher.update(&buf[..n]);
-            self.bytes += n as u64;
-        }
+        self.bytes += n as u64;
         Ok(n)
     }
 }
 
-fn read_bounded_manifest(snapshot: &Path) -> anyhow::Result<BoundedManifest> {
+fn read_bounded_manifest(snapshot: &Path) -> anyhow::Result<Manifest> {
     let file = File::open(snapshot.join("manifest.json")).context("the snapshot has no manifest.json")?;
     let oversize = "the snapshot manifest exceeds the byte limit";
     let (max_bytes, max_blobs) = manifest_limits(snapshot);
     ensure!(file.metadata()?.len() <= max_bytes, "{oversize}");
-    let mut reader =
-        HashingReader { inner: std::io::BufReader::new(file).take(max_bytes + 1), hasher: Sha256::new(), bytes: 0 };
+    let mut reader = CountingReader { inner: std::io::BufReader::new(file).take(max_bytes + 1), bytes: 0 };
     BLOB_LIMIT.set(max_blobs);
     let parsed: Result<Manifest<CheckedBlobs>, _> = serde_json::from_reader(&mut reader);
     BLOB_LIMIT.set(MAX_INNER_MANIFEST_BLOBS);
-    // Drain any remaining bytes up to the cap so the byte count and digest cover the whole file.
+    // Drain any remaining bytes up to the cap so the byte count covers the whole file.
     let mut sink = [0u8; 8 * 1024];
     while reader.bytes <= max_bytes {
         if reader.read(&mut sink)? == 0 {
@@ -788,16 +603,11 @@ fn read_bounded_manifest(snapshot: &Path) -> anyhow::Result<BoundedManifest> {
     ensure!(reader.bytes <= max_bytes, "{oversize}");
     let manifest = parsed.map_err(redacted("the snapshot manifest is not the expected JSON"))?;
     ensure!(manifest.format == 1, "unsupported snapshot manifest format");
-    let sha256 = format!("{:x}", reader.hasher.finalize());
-    Ok(BoundedManifest {
-        manifest: Manifest {
-            format: manifest.format,
-            created_at_ms: manifest.created_at_ms,
-            database_sha256: manifest.database_sha256,
-            blobs: manifest.blobs.0,
-        },
-        bytes: reader.bytes,
-        sha256,
+    Ok(Manifest {
+        format: manifest.format,
+        created_at_ms: manifest.created_at_ms,
+        database_sha256: manifest.database_sha256,
+        blobs: manifest.blobs.0,
     })
 }
 
@@ -1030,15 +840,14 @@ fn compare_rebuild(verify: &Path, database: &Path) -> anyhow::Result<()> {
 }
 
 /// Restore into a new directory. A failed verification leaves `into` untouched. Uses owner-only
-/// staging permissions, ownership-aware cleanup, and exclusive native publication (matching
-/// `offsite restore`).
+/// staging permissions, ownership-aware cleanup, and exclusive native publication.
 pub fn restore(from: &Path, into: &Path) -> anyhow::Result<()> {
     restore_with_hook(from, into, || {}, crate::private_fs::sync_dir)
 }
 
 /// Run every check [`restore`] runs, on a private staged copy made inside `work` (an existing
-/// directory), and publish nothing: the staged copy is removed again. The owner's monthly offsite
-/// check uses this, so a check that passes is a restore that would.
+/// directory), and publish nothing: the staged copy is removed again. A check that passes is a
+/// restore that would.
 pub fn check_restorable(from: &Path, work: &Path) -> anyhow::Result<()> {
     let work = crate::private_fs::pin_trusted_dir(work)?;
     stage(from, work.path(), |_| Ok(())).map(drop)
@@ -1091,7 +900,7 @@ fn stage(
         .context("creating private restore staging directory")?;
     let staging = scratch.create_tree()?;
     let result = (|| -> anyhow::Result<()> {
-        let manifest = read_bounded_manifest(from)?.manifest;
+        let manifest = read_bounded_manifest(from)?;
         let database = staging.join(DATABASE_NAME);
         // back what the backup took (data_locations), each to its place in the new data
         // directory: the database first (the blobs to copy are the ones its copy names)
@@ -1345,12 +1154,7 @@ pub fn start_nightly(cfg: Config) -> anyhow::Result<()> {
     ensure!(valid_time(&cfg.backup.time), "backup.time must be HH:MM");
     tokio::spawn(async move {
         loop {
-            if let Some(snapshot) = run_local_nightly_step(&cfg).await {
-                // D-165, D-425: after the local snapshot is finished and closed, encrypt and upload
-                // it offsite as one object and record its receipt. The monthly check is the
-                // owner's (`offsite check`, where the private key is).
-                crate::offsite::run_nightly(&cfg, &snapshot).await;
-            }
+            run_local_nightly_step(&cfg).await;
             tokio::time::sleep(Duration::from_secs(60)).await;
         }
     });
@@ -1456,29 +1260,6 @@ mod tests {
             Snapshot::open(&snapshot).unwrap().manifest().blobs.iter().map(|b| b.hash.clone()).collect();
         assert_eq!(listed, vec![complete.clone()], "create lists the complete attachment only");
         assert!(!blob_path(&cfg.backup_dir().join(BLOB_POOL), &partial).unwrap().exists(), "and copies only it");
-
-        let set = crate::offsite::set::Set::open(&snapshot).unwrap();
-        let mut tar = Vec::new();
-        crate::offsite::set::write_tar(&set, &mut tar).unwrap();
-        let unpacked = src.0.join("unpacked");
-        let names = crate::offsite::set::read_tar(&tar[..], &unpacked).unwrap();
-        let blobs: Vec<&String> = names.iter().filter(|name| is_blob_member(name)).collect();
-        assert_eq!(blobs, vec![&blob_member_name(&complete).unwrap()], "pack and unpack agree");
-        check_restorable(&unpacked.join(ARCHIVE_ROOT), &src.0).unwrap();
-
-        // the reader accepts exactly the writer's names
-        let name = blob_member_name(&complete).unwrap();
-        assert!(is_blob_member(&name));
-        for bad in [
-            name.replace('/', "\\"),
-            name.to_ascii_uppercase(),
-            format!("{BLOB_POOL}/{}/{}/{complete}", &complete[..2], &complete[..2]),
-            format!("{BLOB_POOL}/{complete}"),
-            format!("x/{name}"),
-            format!("{name}/"),
-        ] {
-            assert!(!is_blob_member(&bad), "{bad}");
-        }
     }
 
     #[test]
@@ -1598,7 +1379,7 @@ mod tests {
         fs::create_dir(&root.0).unwrap();
         let (_cfg, snapshot) = snapshot_with_one_attachment(&root.0);
         let original = fs::read(snapshot.join("manifest.json")).unwrap();
-        let mut manifest = read_bounded_manifest(&snapshot).unwrap().manifest;
+        let mut manifest = read_bounded_manifest(&snapshot).unwrap();
         assert_eq!(manifest.blobs.len(), 1);
         // The recovered manifest lost its one complete entry between `backup` and `restore`.
         manifest.blobs.clear();
@@ -1624,7 +1405,7 @@ mod tests {
         check_restorable(&snapshot, &work).unwrap();
         assert_eq!(fs::read_dir(&work).unwrap().count(), 0, "a passing check leaves nothing in the work directory");
 
-        let mut manifest = read_bounded_manifest(&snapshot).unwrap().manifest;
+        let mut manifest = read_bounded_manifest(&snapshot).unwrap();
         manifest.blobs.clear();
         fs::write(snapshot.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
         assert!(check_restorable(&snapshot, &work).is_err(), "the check refuses what the restore refuses");
@@ -1683,87 +1464,9 @@ mod tests {
         assert!(failing_before.symlink_metadata().is_err(), "a tree that is not durable is never published");
     }
 
-    #[test]
-    fn the_snapshot_members_are_the_one_layout_and_accept_only_themselves() {
-        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let root = crate::private_fs::Tree(target.join(format!("backup-members-{:016x}", rand::random::<u64>())));
-        fs::create_dir(&root.0).unwrap();
-        let (_cfg, snapshot) = snapshot_with_one_attachment(&root.0);
-        let snapshot = Snapshot::open(&snapshot).unwrap();
-        let names: Vec<String> = snapshot.members().map(|member| member.unwrap().name).collect();
-        assert_eq!(names.len(), fixed_members() + 1, "{names:?}");
-        assert_eq!(names[0], format!("{ARCHIVE_ROOT}/{MANIFEST_NAME}"));
-        assert_eq!(names[1], format!("{ARCHIVE_ROOT}/{DATABASE_NAME}"));
-        let blob = names.last().unwrap();
-        assert!(is_blob_member(blob), "{blob}");
-        assert!(is_manifest_member(&names[0]) && !is_manifest_member(&names[1]));
-        for name in &names {
-            assert!(is_member_name(name), "the writer's own name is accepted: {name}");
-        }
-        for name in ["snapshot/other.json", "blobs/ab/cd/deadbeef", "notes.txt"] {
-            assert!(!is_member_name(name), "{name}");
-        }
-        assert!(!is_blob_member(&format!("blobs/ab/ab/{}", "A".repeat(64))), "a hash is lowercase");
-        // The size a restore would write, and the blob count, come from the same manifest.
-        assert_eq!(snapshot.blob_count(), 1);
-        assert_eq!(
-            snapshot.content_bytes().unwrap(),
-            fs::metadata(snapshot.database_path()).unwrap().len() + b"attachment".len() as u64
-        );
-    }
-
-    /// H4 (D-443 (a)): one function says what a snapshot contains, and it reads the registry
-    /// (`data_locations::FILES`, `InBackup`) rather than a list of its own, so the packer, the
-    /// archive reader, the download's blob count and the health size total all follow the first
-    /// `InBackup` location somebody adds instead of silently leaving it out of every upload.
-    #[test]
-    fn the_snapshot_members_are_driven_by_the_registry() {
-        /// A registry shaped like the next `InBackup` addition, not the one that ships: two
-        /// databases and no file pool. Nothing in `backup` may know the members it takes.
-        static TWO_DATABASES: &[data_locations::Location] = &[
-            data_locations::Location {
-                name: "first database",
-                path: None,
-                shape: data_locations::Shape::Tree,
-                erase: data_locations::FileErase::OutOfReach("a test"),
-                backup: InBackup::Database,
-            },
-            data_locations::Location {
-                name: "second database",
-                path: None,
-                shape: data_locations::Shape::Tree,
-                erase: data_locations::FileErase::OutOfReach("a test"),
-                backup: InBackup::Database,
-            },
-        ];
-        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let root = crate::private_fs::Tree(target.join(format!("backup-registry-{:016x}", rand::random::<u64>())));
-        fs::create_dir(&root.0).unwrap();
-        let (_cfg, path) = snapshot_with_one_attachment(&root.0);
-        let snapshot = Snapshot::open(&path).unwrap();
-
-        let names = |locations: &'static [data_locations::Location]| -> Vec<String> {
-            snapshot.members_of(locations).map(|member| member.unwrap().name).collect()
-        };
-        // What ships: the manifest, the registry's database, and the registry's file pool.
-        let shipped = names(data_locations::FILES);
-        assert_eq!(shipped.len(), fixed_members() + snapshot.blob_count(), "{shipped:?}");
-        assert_eq!(shipped[0], format!("{ARCHIVE_ROOT}/{MANIFEST_NAME}"));
-        assert_eq!(shipped[1], format!("{ARCHIVE_ROOT}/{DATABASE_NAME}"));
-        assert!(is_blob_member(&shipped[2]), "{shipped:?}");
-
-        // Two database locations are two members, and no file pool is no blob member: the
-        // enumeration counts the registry, not a hard-coded layout.
-        let two = names(TWO_DATABASES);
-        assert_eq!(two.len(), 1 + TWO_DATABASES.len(), "a manifest and one member per database location: {two:?}");
-        assert_eq!(two[0], shipped[0]);
-        assert!(two[1..].iter().all(|name| name == &format!("{ARCHIVE_ROOT}/{DATABASE_NAME}")), "{two:?}");
-        assert!(!two.iter().any(|name| is_blob_member(name)), "no file pool, no blob member: {two:?}");
-    }
-
     /// M1 (R8-9): a pool entry whose name is right and whose bytes are wrong is what a power loss
     /// leaves behind. It must be replaced (kept aside for inspection), not a permanent failure that
-    /// wedges every later backup, local and offsite.
+    /// wedges every later backup.
     #[test]
     fn a_pool_entry_with_the_wrong_bytes_is_replaced_not_refused_for_ever() {
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
@@ -2231,7 +1934,7 @@ mod tests {
 
     /// A copy that fails inside `verify_rebuild` reports one fixed category: neither SQLite's own
     /// text (which can quote what the snapshot's schema supplies) nor the staging path joins the
-    /// chain that `restore` and `offsite check` print (Astra R8-12).
+    /// chain that `restore` prints (Astra R8-12).
     #[test]
     fn a_failed_rebuild_copy_reports_one_fixed_category() {
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);

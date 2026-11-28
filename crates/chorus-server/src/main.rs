@@ -57,11 +57,6 @@ enum Cmd {
         #[arg(long)]
         into: PathBuf,
     },
-    /// Offsite encrypted backups (D-165, D-425): the owner's key, receipts, check and restore.
-    Offsite {
-        #[command(subcommand)]
-        cmd: OffsiteCmd,
-    },
     /// Export one account's op log, CSV tables or filtered SQLite copy.
     Export {
         #[arg(long)]
@@ -186,73 +181,6 @@ enum ExportKind {
     Full,
     Csv,
     Sqlite,
-}
-
-/// Offsite backups (D-165, D-425). `keygen`, `check` and `restore` run where the owner is, never
-/// on the server: the private key must never reach the machine that holds the database. `receipts`
-/// runs on the server and prints what `check` and `restore` need.
-#[derive(Subcommand)]
-enum OffsiteCmd {
-    /// Make an age identity and print its public half. Run once, on your own PC.
-    Keygen {
-        /// Where to write the private key (never overwritten; keep it somewhere backed up).
-        #[arg(long)]
-        out: PathBuf,
-    },
-    /// Print the receipts this server recorded, newest first: one `--object … --bytes … --sha256 …`
-    /// line per upload, to paste into `offsite check` or `offsite restore`.
-    Receipts,
-    /// The monthly check: download the receipt's object, verify it against the receipt, decrypt it
-    /// and run every check `restore` runs. Nothing is published.
-    Check {
-        /// The private key file `offsite keygen` made.
-        #[arg(long)]
-        identity: PathBuf,
-        /// An existing directory with room for the backup twice; nothing is left in it.
-        #[arg(long)]
-        work: PathBuf,
-        #[command(flatten)]
-        receipt: ReceiptArgs,
-    },
-    /// Download the receipt's object, verify it against the receipt, decrypt it and restore it with
-    /// `restore`'s checks into a new data directory.
-    Restore {
-        /// The private key file `offsite keygen` made.
-        #[arg(long)]
-        identity: PathBuf,
-        /// The new data directory; it must not exist.
-        #[arg(long)]
-        into: PathBuf,
-        #[command(flatten)]
-        receipt: ReceiptArgs,
-    },
-    /// List the offsite backups storage holds.
-    List,
-}
-
-/// One upload receipt, as `offsite receipts` prints it.
-#[derive(clap::Args)]
-struct ReceiptArgs {
-    /// The object key.
-    #[arg(long)]
-    object: String,
-    /// The ciphertext's size in bytes.
-    #[arg(long)]
-    bytes: u64,
-    /// The ciphertext's SHA-256 (64 lowercase hex digits).
-    #[arg(long)]
-    sha256: String,
-}
-
-impl ReceiptArgs {
-    fn receipt(self) -> chorus_server::offsite::Receipt {
-        chorus_server::offsite::Receipt {
-            object: self.object,
-            bytes: self.bytes,
-            sha256: self.sha256,
-            uploaded_at_ms: 0,
-        }
-    }
 }
 
 fn main() -> anyhow::Result<()> {
@@ -410,67 +338,6 @@ fn main() -> anyhow::Result<()> {
             backup::restore(&from, &into)?;
             println!("restored to {}", into.display());
         }
-        Cmd::Offsite { cmd } => match cmd {
-            OffsiteCmd::Keygen { out } => {
-                let recipient = chorus_server::offsite::keygen(&out)?;
-                println!("private key written to {}", out.display());
-                println!("keep it somewhere safe and backed up: without it, no offsite backup can be read");
-                println!("offsite.recipient = \"{recipient}\"");
-            }
-            OffsiteCmd::List => {
-                anyhow::ensure!(cfg.offsite.configured(), "offsite backups are not configured");
-                cfg.server.runtime()?.block_on(async {
-                    let client = chorus_server::offsite::s3::S3::new(
-                        &cfg.offsite,
-                        chorus_server::offsite::s3::S3::credentials(&cfg.offsite)?,
-                    )?;
-                    // Print each page as it arrives: a large bucket is never held in memory first.
-                    client
-                        .for_each_page(cfg.offsite.prefix.trim_matches('/'), |page| {
-                            for object in page.iter().filter(|object| object.key.ends_with(".age")) {
-                                println!(
-                                    "{}\t{} bytes",
-                                    chorus_server::offsite::format_listed_key(&object.key),
-                                    object.size
-                                );
-                            }
-                            Ok(())
-                        })
-                        .await
-                })?;
-            }
-            OffsiteCmd::Receipts => {
-                anyhow::ensure!(cfg.db_path().is_file(), "the server database does not exist");
-                let conn =
-                    rusqlite::Connection::open_with_flags(cfg.db_path(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-                for receipt in chorus_server::offsite::receipts(&conn)? {
-                    println!("{}", chorus_server::offsite::format_listed_key(&receipt.flags()));
-                }
-            }
-            OffsiteCmd::Check { identity, work, receipt } => {
-                let receipt = receipt.receipt();
-                let verdict =
-                    cfg.server.runtime()?.block_on(chorus_server::offsite::check(&cfg, &identity, &receipt, &work))?;
-                println!("{}", verdict.paragraph());
-                for line in &verdict.lines {
-                    println!("  {line}");
-                }
-                anyhow::ensure!(verdict.ok, "the check did not verify");
-            }
-            OffsiteCmd::Restore { identity, into, receipt } => {
-                let receipt = receipt.receipt();
-                let verdict = cfg
-                    .server
-                    .runtime()?
-                    .block_on(chorus_server::offsite::restore(&cfg, &identity, &receipt, &into))?;
-                println!("{}", verdict.paragraph());
-                for line in &verdict.lines {
-                    println!("  {line}");
-                }
-                anyhow::ensure!(verdict.ok, "the restore did not verify");
-                println!("restored to {}", into.display());
-            }
-        },
         Cmd::Export { account, kind, to } => {
             let conn = db::open(&cfg.db_path())?;
             let exists: bool =
@@ -619,13 +486,6 @@ fn main() -> anyhow::Result<()> {
                      of it until rotation removes them (see docs/OPS.md §5).",
                     nightly.len(),
                     pre.len()
-                );
-            }
-            // the registry's remote copies (`offsite objects`): out of this machine's reach (D-425)
-            if cfg.offsite.configured() {
-                println!(
-                    "Offsite backup objects uploaded before this purge keep a copy of it. Once the purge has \
-                     finished, delete the bucket's objects older than it by hand (see docs/OPS.md §5)."
                 );
             }
             // A running server holds the database: every write of it fails for the whole purge

@@ -3436,6 +3436,10 @@ deliberately left these for it; each has a PROGRESS.md row under track I (I-D3a 
 
 ## D7: offsite backups and the S3 stand-in (2026-11-17)
 
+*Parked in full by D-466 (2026-11-28): this branch makes local backups only, and the offsite
+uploader and these notes live on `t3/offsite-parked` until after track E. The notes below are kept
+for when it returns.*
+
 *Superseded in part by D-425 (2026-11-22): there is no sidecar manifest, no server-side monthly
 check and no `offsite-state.json` any more; see "D7 simplified" below. The provider notes, the tar
 and the memory notes still hold.*

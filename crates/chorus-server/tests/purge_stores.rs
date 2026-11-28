@@ -208,6 +208,13 @@ fn world() -> World {
     cfg.server.data_dir = data.clone();
     let mut c = db::open(&cfg.db_path()).unwrap();
     db::migrate(&mut c).unwrap();
+    // D-466: keys a build that uploaded offsite backups could have left behind. Every purge kind
+    // clears them (they describe copies of what a purge erases), so the matrix below proves that
+    // rule runs; they carry no marker of their own.
+    for key in ["offsite_receipts", "offsite_last_failure_at", "offsite_last_failure_kind", "offsite_publishing_since"]
+    {
+        db::set_meta(&c, key, "legacy").unwrap();
+    }
     for (id, handle, name, admin) in [(A, "zqxahandle", "zqxaname", false), (B, "zqxbhandle", "zqxbname", true)] {
         exec(
             &c,
@@ -956,7 +963,7 @@ fn a_scrub_that_cannot_run_does_not_stop_the_server() {
     assert!(waited >= std::time::Duration::from_secs(1), "the scrub did try (and waited)");
     let state = purge::state(&w.c).unwrap();
     assert_eq!(state["scrub_pending"], true, "the scrub stays pending for the next attempt");
-    let health = chorus_server::health::snapshot_db(&w.c, 0, &w.cfg.offsite).unwrap();
+    let health = chorus_server::health::snapshot_db(&w.c, 0).unwrap();
     assert_eq!(health["purge"]["scrub_pending"], true, "/admin/health shows it: {health}");
     // and once the lock is free, the same call finishes it
     purge::finish_if_pending(&w.cfg, &w.c);

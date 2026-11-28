@@ -4,14 +4,21 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+/// The one warning an older `[offsite]` section gets (D-466): the uploads are parked and the
+/// section configures nothing. Fixed text: it never repeats a value from the file.
+pub const PARKED_OFFSITE: &str = "the [offsite] section is ignored: offsite backups are parked (D-466) and this build makes \
+                                 local backups only; copy the backup directory off the machine yourself until then (OPS §5)";
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub server: Server,
     pub push: Push,
     pub backup: Backup,
-    /// Offsite encrypted backups (D-165, docs/OPS.md): empty by default, which turns them off.
-    pub offsite: Offsite,
+    /// Offsite backups are parked (D-466): this field only recognises an older config's `[offsite]`
+    /// section so the server starts with a warning instead of refusing an unknown key. Nothing here
+    /// is read as a setting; see [`Config::load`].
+    pub offsite: Option<toml::Value>,
     pub limits: Limits,
     pub security: Security,
     /// The file this was read from (Chorus Home's settings page writes it back; D-071).
@@ -96,158 +103,6 @@ pub struct Backup {
     pub keep_daily: u32,
     pub keep_weekly: u32,
     pub keep_monthly: u32,
-}
-
-/// Offsite encrypted backups (D-165): the nightly snapshot set is aged to `recipient` and sent to
-/// S3-compatible storage. All fields empty means off. The credentials never live in this file:
-/// either the environment variables named here, or a file whose first line is the access key id and
-/// second the secret (an optional third line is a session token), readable by the service only.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Offsite {
-    /// The service endpoint, without the bucket: `https://s3.example`, `http://127.0.0.1:9000`.
-    pub endpoint: String,
-    pub bucket: String,
-    pub region: String,
-    /// The key prefix objects live under (`<prefix>/<server>/<date>-<backup id>-<attempt>.age`).
-    pub prefix: String,
-    /// Path-style URLs (`endpoint/bucket/key`), as MinIO and most self-hosted gateways prefer;
-    /// false for virtual-host style (`bucket.endpoint/key`).
-    pub path_style: bool,
-    /// The owner's `age` public key (`age1…`). The private half never reaches the server.
-    pub recipient: String,
-    /// A file with the credentials, one per line: access key id, secret, optional session token.
-    pub credentials_file: String,
-    /// Environment variables to read the credentials from instead (both must be set).
-    pub access_key_env: String,
-    pub secret_key_env: String,
-    pub session_token_env: String,
-    /// Multipart part size in bytes (5 MiB minimum on real providers; the last part may be smaller).
-    /// Config validation refuses a value below 5 MiB or not a multiple of 64 KiB; the uploader caps
-    /// the part it holds at `offsite::MAX_BUFFERED` (8 MiB), and the health answer reports that
-    /// effective size.
-    pub part_bytes: u64,
-}
-
-impl Default for Offsite {
-    fn default() -> Self {
-        Offsite {
-            endpoint: String::new(),
-            bucket: String::new(),
-            region: "us-east-1".into(),
-            prefix: "chorus".into(),
-            path_style: true,
-            recipient: String::new(),
-            credentials_file: String::new(),
-            access_key_env: "CHORUS_S3_ACCESS_KEY_ID".into(),
-            secret_key_env: "CHORUS_S3_SECRET_ACCESS_KEY".into(),
-            session_token_env: "CHORUS_S3_SESSION_TOKEN".into(),
-            part_bytes: 8 * 1024 * 1024,
-        }
-    }
-}
-
-/// D-464 (Astra R2-13): every request to storage carries a signed authorization and, with temporary
-/// credentials, the session token in its headers; age protects the backup body, not those. Plain
-/// `http://` is for a storage server on this machine (MinIO, the test stand-in): a loopback address
-/// or `localhost`. Every other endpoint must be `https://`.
-pub fn endpoint_transport_ok(url: &reqwest::Url) -> bool {
-    match url.scheme() {
-        "https" => true,
-        "http" => url.host_str().is_some_and(|host| {
-            let host = host.trim_start_matches('[').trim_end_matches(']');
-            host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
-        }),
-        _ => false,
-    }
-}
-
-/// The refusal for a plain-HTTP remote endpoint (D-464).
-pub const PLAIN_HTTP_REMOTE: &str = "offsite.endpoint must be https:// (plain http:// is allowed only for a storage server on this machine: a \
-     loopback address or localhost)";
-
-/// The one refusal for a routing value that looks like a secret: fixed text, never the value.
-pub const ROUTING_SECRET: &str = "offsite.prefix, offsite.bucket or offsite.endpoint looks like a secret (an age \
-                                  private key or a credential); nothing is sent to storage with it";
-
-/// Does one piece of a prefix or bucket look like a generated secret: an AWS access key id, or a
-/// long run of letters and digits mixed (an API key, a token, a hash)? Endpoints are not judged by
-/// shape: a provider account id in a hostname is not a secret.
-fn secret_shaped(token: &str) -> bool {
-    let key_id = token.len() == 20
-        && (token.starts_with("AKIA") || token.starts_with("ASIA"))
-        && token.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
-    let long_random = token.len() >= 32
-        && token.bytes().any(|b| b.is_ascii_digit())
-        && token.bytes().any(|b| b.is_ascii_alphabetic());
-    key_id || long_random
-}
-
-impl Offsite {
-    /// Do the routing values (prefix, bucket, endpoint) carry something secret: an age identity
-    /// (`AGE-SECRET-KEY-1…`, any case), one of `credentials` (the active access key, secret and
-    /// session token, when the caller has them), or, in the prefix or bucket, a secret-shaped piece?
-    /// The one answer config validation and the storage client both ask (Astra R2-4).
-    pub fn routing_carries_secret(&self, credentials: &[&str]) -> bool {
-        [(&self.prefix, true), (&self.bucket, true), (&self.endpoint, false)].iter().any(|(field, by_shape)| {
-            field.to_ascii_lowercase().contains("age-secret-key-")
-                || credentials.iter().any(|secret| secret.len() >= 8 && field.contains(secret))
-                || (*by_shape && field.split(|c: char| !c.is_ascii_alphanumeric()).any(secret_shaped))
-        })
-    }
-
-    /// Offsite backups run only when all three of endpoint, bucket and recipient are set.
-    pub fn configured(&self) -> bool {
-        !self.endpoint.trim().is_empty() && !self.bucket.trim().is_empty() && !self.recipient.trim().is_empty()
-    }
-
-    pub fn part_size(&self) -> usize {
-        self.part_bytes.clamp(64 * 1024, 512 * 1024 * 1024) as usize
-    }
-
-    /// A real S3 provider needs every part but the last to be at least 5 MiB, and the uploader's
-    /// memory bound is one part plus one 64 KiB chunk, so a part is a whole number of chunks. The
-    /// endpoint may not carry credentials or a query/fragment: this client signs the path it is
-    /// given, and the health answer must never echo a URL's secrets.
-    pub fn validate(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(self.part_bytes >= 5 * 1024 * 1024, "offsite.part_bytes must be at least 5 MiB");
-        anyhow::ensure!(self.part_bytes.is_multiple_of(64 * 1024), "offsite.part_bytes must be a multiple of 64 KiB");
-        // N1: `offsite receipts` prints `--object <key>` for the owner to paste into a shell, so the
-        // prefix (the only part of a key an operator writes) must not carry a space or a metacharacter.
-        anyhow::ensure!(
-            self.prefix.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/')),
-            "offsite.prefix may contain only letters, digits, '.', '_', '-' and '/'"
-        );
-        // N1 continued and D-459 (a): the key is signed as written and printed for pasting. A `-`
-        // at the start reads as a flag; `.`/`..`/empty segments are normalized by the HTTP client
-        // but not by the signature (SignatureDoesNotMatch), or escape the bucket in a path-style
-        // URL. An empty prefix (or only slashes) is valid: the objects sit at the bucket root.
-        // Astra R2-4: the prefix and bucket go to storage in every key, into receipts and the CLI
-        // output; a pasted private key or credential must never get there. Fixed text, no echo.
-        anyhow::ensure!(!self.routing_carries_secret(&[]), "{ROUTING_SECRET}");
-        let trimmed = self.prefix.trim_matches('/');
-        if !trimmed.is_empty() {
-            anyhow::ensure!(!trimmed.starts_with('-'), "offsite.prefix must not start with '-'");
-            anyhow::ensure!(
-                !trimmed.split('/').any(|segment| segment.is_empty() || segment == "." || segment == ".."),
-                "offsite.prefix must not contain empty, '.' or '..' segments"
-            );
-        }
-        if !self.endpoint.trim().is_empty() {
-            let url = reqwest::Url::parse(self.endpoint.trim())
-                .map_err(|_| anyhow::anyhow!("offsite.endpoint is not a valid URL"))?;
-            anyhow::ensure!(
-                url.username().is_empty() && url.password().is_none(),
-                "offsite.endpoint must not carry a username or password"
-            );
-            anyhow::ensure!(
-                url.query().is_none() && url.fragment().is_none(),
-                "offsite.endpoint must not carry a query or fragment"
-            );
-            anyhow::ensure!(endpoint_transport_ok(&url), "{PLAIN_HTTP_REMOTE}");
-        }
-        Ok(())
-    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -397,9 +252,25 @@ impl Config {
             }
             None => anyhow::anyhow!("invalid configuration TOML"),
         })?;
-        cfg.offsite.validate()?;
         cfg.source = Some(path.to_path_buf());
+        if cfg.has_parked_offsite_section() {
+            // D-466: offsite uploads are parked. An older config must still start, and its local
+            // backups must run exactly as before; say plainly that the section is doing nothing.
+            // The service units set RUST_LOG=info, so the trace reaches the log there; a CLI run
+            // with no filter would drop it, so say it on stderr in that case too.
+            if tracing::enabled!(tracing::Level::WARN) {
+                tracing::warn!("{PARKED_OFFSITE}");
+            } else {
+                eprintln!("warning: {PARKED_OFFSITE}");
+            }
+        }
         Ok(cfg)
+    }
+
+    /// Does this config still carry an `[offsite]` section an older build wrote? It is ignored
+    /// (D-466); the warning above is the only effect.
+    pub fn has_parked_offsite_section(&self) -> bool {
+        self.offsite.as_ref().is_some_and(|section| !section.as_table().is_some_and(toml::Table::is_empty))
     }
 
     /// Development profile (docs/OPS.md §8): port 5251, data in ./data-dev.
@@ -478,7 +349,7 @@ mod tests {
         std::fs::create_dir(&root.0).unwrap();
 
         let bad_type = root.0.join("bad-type.toml");
-        std::fs::write(&bad_type, format!("[offsite]\npart_bytes = \"{value_marker}\"\n")).unwrap();
+        std::fs::write(&bad_type, format!("[server]\ndb_readers = \"{value_marker}\"\n")).unwrap();
         let error = format!("{:#}", Config::load(Some(&bad_type)).unwrap_err());
         assert!(!error.contains(value_marker), "config parse error echoed raw value: {error}");
         assert!(!error.contains(path_marker), "config parse error echoed path: {error}");
@@ -538,114 +409,20 @@ mod runtime_tests {
         assert_eq!(server.runtime().unwrap().metrics().num_workers(), 1);
     }
 
+    /// D-466: offsite uploads are parked, but an older config that still has an `[offsite]` section
+    /// must load, be ignored and let the local backups run unchanged.
     #[test]
-    fn offsite_part_size_is_at_least_five_mib_and_a_whole_number_of_chunks() {
-        let mut offsite = Offsite::default();
-        assert!(offsite.validate().is_ok(), "the default 8 MiB is valid");
-        for (bytes, ok) in [
-            (5 * 1024 * 1024, true),
-            (8 * 1024 * 1024, true),
-            (9 * 1024 * 1024 + 64 * 1024, true),
-            (5 * 1024 * 1024 + 1, false),
-            (1024 * 1024, false),
-        ] {
-            offsite.part_bytes = bytes;
-            assert_eq!(offsite.validate().is_ok(), ok, "{bytes}");
-        }
-    }
-
-    /// N1: the receipts print `--object <key>` for the owner to paste, so the prefix cannot carry a
-    /// space or a shell metacharacter.
-    #[test]
-    fn an_offsite_prefix_must_be_safe_to_paste() {
-        let mut offsite = Offsite::default();
-        assert!(offsite.validate().is_ok(), "the default prefix is valid");
-        for good in ["", "chorus", "a/b.c_d-e", "backups/chorus-2"] {
-            offsite.prefix = good.into();
-            assert!(offsite.validate().is_ok(), "{good}");
-        }
-        for bad in ["a b", "x;rm -rf /", "$(id)", "quote'", "back\\slash", "tab\there", "tilde~"] {
-            offsite.prefix = bad.into();
-            assert!(offsite.validate().is_err(), "{bad}");
-        }
-    }
-
-    /// D-464 (Astra R2-13): a remote endpoint must be HTTPS; plain HTTP only on loopback.
-    #[test]
-    fn a_remote_plain_http_endpoint_is_refused() {
-        let mut offsite = Offsite::default();
-        for bad in
-            ["http://s3.example.net", "http://10.0.0.5:9000", "http://[::2]:9000", "http://127.0.0.1.example.net"]
-        {
-            offsite.endpoint = bad.into();
-            assert_eq!(offsite.validate().unwrap_err().to_string(), PLAIN_HTTP_REMOTE, "{bad}");
-        }
-        for good in [
-            "https://s3.example.net",
-            "http://127.0.0.1:9000",
-            "http://127.9.9.9:9000",
-            "http://localhost:9000",
-            "http://LOCALHOST",
-            "http://[::1]:9000",
-        ] {
-            offsite.endpoint = good.into();
-            assert!(offsite.validate().is_ok(), "{good}");
-        }
-    }
-
-    /// Astra R2-4: a private age identity (any case), an access key id, a long token or one of the
-    /// active credentials in a routing value is refused with fixed text that does not echo it.
-    #[test]
-    fn a_secret_in_a_routing_value_is_refused_without_echoing_it() {
-        let (identity, _) = crate::offsite::crypto::keygen();
-        let identity = identity.to_string();
-        let mut offsite = Offsite::default();
-        for bad in [
-            identity.clone(),
-            identity.to_ascii_lowercase(),
-            format!("backups/{}", identity.to_ascii_lowercase()),
-            "AKIAABCDEFGHIJKLMNOP".to_string(),
-            "chorus/9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08".to_string(),
-        ] {
-            offsite.prefix = bad.clone();
-            let error = offsite.validate().unwrap_err().to_string();
-            assert_eq!(error, ROUTING_SECRET);
-            assert!(!error.contains(&bad[bad.len() - 12..]), "{error}");
-            offsite.prefix = "chorus".into();
-            offsite.bucket = bad.clone();
-            assert!(offsite.validate().is_err(), "a bucket is a routing value too");
-            offsite.bucket = String::new();
-        }
-        offsite.endpoint = format!("https://s3.example.net/{}", identity.to_ascii_lowercase());
-        assert!(offsite.validate().is_err(), "and so is an endpoint");
-        // a provider account id in a hostname is not a secret by its shape alone
-        offsite.endpoint = "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com".into();
-        assert!(offsite.validate().is_ok());
-        // an active credential anywhere in a routing value
-        offsite.prefix = "backups/SyntheticToken1".into();
-        assert!(offsite.validate().is_ok(), "not secret-shaped by itself");
-        assert!(offsite.routing_carries_secret(&["SyntheticToken1"]));
-        for good in ["chorus", "backups/chorus-2", "a/b.c_d-e", ""] {
-            offsite.prefix = good.into();
-            assert!(!offsite.routing_carries_secret(&["SyntheticToken1"]), "{good}");
-        }
-    }
-
-    /// D-459 (a): a key is signed as written and printed for pasting, so the prefix cannot contain
-    /// segments the HTTP client normalizes (`SignatureDoesNotMatch`, or an escape from the bucket)
-    /// or begin with `-` (clap reads the printed `--object` value as a flag).
-    #[test]
-    fn offsite_prefix_rejects_dot_segments_empty_segments_and_leading_dash() {
-        let mut offsite = Offsite::default();
-        for bad in [".", "..", "a/../b", "./chorus", "a//b", "-chorus", "--help", "/-chorus"] {
-            offsite.prefix = bad.into();
-            assert!(offsite.validate().is_err(), "{bad}");
-        }
-        // An empty or slash-only prefix is still valid: the objects sit at the bucket root, and
-        // `object_key` omits the leading separator for it.
-        for good in ["", "/", "//", "chorus", "a/b.c_d-e", "/backups/chorus-2/"] {
-            offsite.prefix = good.into();
-            assert!(offsite.validate().is_ok(), "{good}");
-        }
+    fn a_parked_offsite_section_is_recognised_and_ignored() {
+        let section: Config =
+            toml::from_str("[offsite]\nendpoint = \"https://s3.example.net\"\npart_bytes = 8388608\nregion = 1")
+                .unwrap();
+        assert!(section.has_parked_offsite_section());
+        assert!(section.offsite.is_some());
+        let empty: Config = toml::from_str("[offsite]").unwrap();
+        assert!(!empty.has_parked_offsite_section(), "an empty section has nothing to warn about");
+        let none: Config = toml::from_str("").unwrap();
+        assert!(!none.has_parked_offsite_section());
+        assert!(!Config::default().has_parked_offsite_section());
+        assert!(PARKED_OFFSITE.contains("parked") && PARKED_OFFSITE.contains("ignored"), "{PARKED_OFFSITE}");
     }
 }

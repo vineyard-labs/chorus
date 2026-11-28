@@ -51,12 +51,6 @@ impl Fixture {
         Self { root, hash }
     }
 
-    /// Store `value` as the server's recorded offsite receipts.
-    fn store_receipts(&self, value: &str) {
-        let conn = db::open(&self.root.join("data").join("chorus.db")).unwrap();
-        db::set_meta(&conn, "offsite_receipts", value).unwrap();
-    }
-
     fn run(&self, args: &[&str]) -> std::process::Output {
         Command::new(env!("CARGO_BIN_EXE_chorus-server"))
             .arg("--config")
@@ -287,42 +281,6 @@ fn a_restore_of_a_snapshot_with_a_broken_schema_row_reports_no_schema_text() {
     let stderr = String::from_utf8_lossy(&restore.stderr);
     assert!(!stderr.contains(marker), "schema text reached stderr: {stderr}");
     assert!(!destination.exists(), "a failed restore publishes nothing");
-}
-
-/// Astra R2-5: `offsite receipts` prints only receipts of the one validated shape. A stored list
-/// holding a marker in a digest or a shell-unsafe object name prints no flags and no marker: the
-/// command fails with the fixed "damaged" category. A good list prints its flags.
-#[test]
-fn offsite_receipts_prints_no_flag_or_marker_from_a_damaged_record() {
-    let fixture = Fixture::new();
-    let good = format!(
-        "[{{\"object\":\"chorus/s/2026-11-22-a-1.age\",\"bytes\":5,\"sha256\":\"{}\",\"uploaded_at_ms\":7}}]",
-        "a".repeat(64)
-    );
-    fixture.store_receipts(&good);
-    let listed = fixture.run(&["offsite", "receipts"]);
-    assert!(listed.status.success(), "{}", String::from_utf8_lossy(&listed.stderr));
-    assert_eq!(
-        String::from_utf8_lossy(&listed.stdout).trim(),
-        format!("--object chorus/s/2026-11-22-a-1.age --bytes 5 --sha256 {}", "a".repeat(64))
-    );
-
-    let marker = "synthetic_receipt_marker_51";
-    for damaged in [
-        format!("[{{\"object\":\"chorus/s/x.age\",\"bytes\":5,\"sha256\":\"{marker}\",\"uploaded_at_ms\":7}}]"),
-        format!(
-            "[{{\"object\":\"chorus/$({marker})/x.age\",\"bytes\":5,\"sha256\":\"{}\",\"uploaded_at_ms\":7}}]",
-            "a".repeat(64)
-        ),
-    ] {
-        fixture.store_receipts(&damaged);
-        let listed = fixture.run(&["offsite", "receipts"]);
-        let (stdout, stderr) = (String::from_utf8_lossy(&listed.stdout), String::from_utf8_lossy(&listed.stderr));
-        assert!(!listed.status.success(), "{stdout}");
-        assert!(!stdout.contains("--object") && !stdout.contains(marker), "{stdout}");
-        assert!(!stderr.contains(marker), "{stderr}");
-        assert!(stderr.contains("damaged"), "{stderr}");
-    }
 }
 
 /// Astra R2-14: the backup before a migration logs a fixed event, never the configured backup

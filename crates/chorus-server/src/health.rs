@@ -43,14 +43,9 @@ pub fn restore_window(conn: &Connection, now: i64) -> anyhow::Result<Value> {
     Ok(json!({"open": true, "closes_at": closes_at, "devices": devices}))
 }
 
-/// The database part of `/admin/health`: the counts, the restore-window state and the offsite
-/// receipts (D-425), no file IO. A caller that must not hold a guard during the disk scan can take
-/// exactly this much.
-pub fn snapshot_db(
-    conn: &Connection,
-    connected_devices: usize,
-    offsite: &crate::config::Offsite,
-) -> anyhow::Result<Value> {
+/// The database part of `/admin/health`: the counts and the restore-window state, no file IO. A
+/// caller that must not hold a guard during the disk scan can take exactly this much.
+pub fn snapshot_db(conn: &Connection, connected_devices: usize) -> anyhow::Result<Value> {
     let op_count: i64 = crate::oplog::applied_count(conn)?;
     let pending_notifications: i64 = conn.query_row(
         // handovers waiting for the next switch (D-132) aren't a backlog
@@ -75,7 +70,6 @@ pub fn snapshot_db(
         "purge": crate::purge::state(conn)?,
         "last_error": last_error,
         "restore_window": restore_window(conn, crate::now_ms())?,
-        "offsite": crate::offsite::health(offsite, conn),
     }))
 }
 
@@ -118,7 +112,7 @@ fn disk_json(report: &crate::disk::Report) -> Value {
 
 /// Both parts, for a caller that does not care which is which.
 pub async fn snapshot(conn: &Connection, cfg: &Config, connected_devices: usize) -> anyhow::Result<Value> {
-    let mut value = snapshot_db(conn, connected_devices, &cfg.offsite)?;
+    let mut value = snapshot_db(conn, connected_devices)?;
     for (key, part) in snapshot_disk(cfg).await?.as_object().cloned().unwrap_or_default() {
         value[key] = part;
     }

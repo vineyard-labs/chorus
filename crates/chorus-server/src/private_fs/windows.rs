@@ -8,7 +8,9 @@ use windows_permissions::wrappers::{
     ConvertSecurityDescriptorToStringSecurityDescriptor, GetSecurityInfo, SetSecurityInfo,
 };
 use windows_permissions::{LocalBox, SecurityDescriptor, Sid};
-use winsafe::{HACCESSTOKEN, HFILE, SECURITY_ATTRIBUTES, TokenInfo, co, guard::CloseHandleGuard};
+#[cfg(test)]
+use winsafe::guard::CloseHandleGuard;
+use winsafe::{HACCESSTOKEN, HFILE, SECURITY_ATTRIBUTES, TokenInfo, co};
 
 fn os_error(error: co::ERROR) -> io::Error {
     io::Error::from_raw_os_error(error.raw() as i32)
@@ -183,6 +185,7 @@ pub(crate) fn create_private_file(path: &Path) -> io::Result<File> {
     }
 }
 
+#[cfg(test)]
 fn create_identity(path: &Path) -> io::Result<CloseHandleGuard<HFILE>> {
     with_private_acl(path, "", |path, attributes| {
         let (file, _) = HFILE::CreateFile(
@@ -200,6 +203,7 @@ fn create_identity(path: &Path) -> io::Result<CloseHandleGuard<HFILE>> {
     })
 }
 
+#[cfg(test)]
 pub(crate) fn write_identity(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let handle = create_identity(path)?;
     let mut remaining = bytes;

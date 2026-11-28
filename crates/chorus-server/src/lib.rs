@@ -35,15 +35,13 @@ pub mod ingest;
 pub mod messages;
 pub mod metrics;
 pub mod notifier;
-/// Offsite encrypted backups (D-165).
-pub mod offsite;
 pub mod oplog;
 pub mod perms;
 pub mod polls;
 pub mod post_alerts;
 pub mod post_history;
 pub mod posts;
-/// Owner-private files, directories and restore staging, shared by backups and offsite.
+/// Owner-private files, directories and restore staging, shared by backups and the restore's checks.
 mod private_fs;
 pub mod profiles;
 pub mod project;

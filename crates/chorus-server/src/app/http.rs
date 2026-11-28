@@ -903,7 +903,7 @@ async fn admin_health(
                 return Err(ApiError(StatusCode::FORBIDDEN, "forbidden", "admin account required".into()));
             }
             let connected = s.peers.lock().unwrap_or_else(|e| e.into_inner()).len();
-            match crate::health::snapshot_db(&conn, connected, &s.cfg.offsite) {
+            match crate::health::snapshot_db(&conn, connected) {
                 Ok(value) => Ok(Some(value)),
                 // closing the restore window is a write: run this again where writing is allowed
                 Err(_) if !writer => Ok(None),
@@ -951,7 +951,6 @@ async fn metrics_text(State(s): State<AppState>, headers: axum::http::HeaderMap)
             }
             let size = |p: std::path::PathBuf| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
             let db_path = s.cfg.db_path();
-            let (offsite_last_success_ms, offsite_last_failure_ms) = crate::offsite::recorded_times(&conn);
             Ok(Some(crate::metrics::Live {
                 peers,
                 queue_max: sockets.iter().map(|q| q.queued_ops()).max().unwrap_or(0),
@@ -966,8 +965,6 @@ async fn metrics_text(State(s): State<AppState>, headers: axum::http::HeaderMap)
                 op_count: crate::oplog::applied_count(&conn).map_err(ApiError::from)?,
                 disk: crate::disk::report(&s.cfg),
                 disk_free: crate::export_job::free_space(&s.cfg.server.data_dir),
-                offsite_last_success_ms,
-                offsite_last_failure_ms,
             }))
         })
         .await?;

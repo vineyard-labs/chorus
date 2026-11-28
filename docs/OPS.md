@@ -89,17 +89,8 @@ keep_daily = 14
 keep_weekly = 8
 keep_monthly = 12
 
-# Offsite encrypted backups (D-165; §5 has the setup): off unless endpoint, bucket and recipient
-# are all set. The secret never lives here: see credentials_file or the environment variables.
-# [offsite]
-# endpoint = "https://s3.example.net"
-# bucket = "chorus-backups"
-# region = "us-east-1"
-# prefix = "chorus"
-# path_style = true
-# recipient = "age1…"
-# credentials_file = "/etc/chorus/s3-credentials"
-# part_bytes = 8388608
+# An older [offsite] section is ignored with one warning and nothing else (D-466); offsite backups
+# are parked (§5). The local backups above are unaffected.
 
 [limits]
 max_blob_mb = 100
@@ -134,16 +125,6 @@ chorus-server account quota <account> <MiB>|none           # stored-file quota; 
 chorus-server account show <account>                       # suspension, quota, bytes and files used, the log
 chorus-server backup [--to path]        # online backup (VACUUM INTO: no free pages, D-457) + blob manifest
 chorus-server restore --from <snapshot> --into <new dir>   # verifies, bumps epoch (SYNC.md §7.3)
-chorus-server offsite keygen --out <file>                 # ON YOUR PC, never the server: make the age
-                                                          # identity; prints only the public half
-chorus-server offsite receipts                            # ON THE SERVER: one `--object … --bytes … --sha256 …`
-                                                          # line per upload, newest first (D-425)
-chorus-server offsite check --identity <file> --work <dir> <receipt flags>
-                                                          # ON YOUR PC, monthly: download, verify against the
-                                                          # receipt, decrypt, run restore's checks; publishes nothing
-chorus-server offsite restore --identity <file> --into <new data dir> <receipt flags>
-                                                          # ON YOUR PC: the same, then `restore` publishes it
-chorus-server offsite list                                # what storage holds
 chorus-server rebuild [--in-place]      # rebuild all projections from the op log, server stopped: built in a
                                         # fresh file (no journal), checked, swapped in (R19); --in-place: the old way
                                         # Both keep legacy post history the log can't rebuild, and refuse (changing
@@ -177,19 +158,17 @@ chorus-server purge --message <id> | --op <id> | --account <id> [--yes] [--onlin
                                         # unless --online. Run every
                                         # CLI subcommand on a service host as `sudo -u chorus
                                         # chorus-server ...` so files it creates stay the service's.
-                                        # What stays: devices, old backups and offsite objects keep
-                                        # copies - devices that synced keep their own, backup and
+                                        # What stays: devices and old backups keep copies -
+                                        # devices that synced keep their own, and backup and
                                         # pre-migration snapshots taken before the purge keep one
-                                        # until rotation removes them (the command lists how many),
-                                        # and every offsite object uploaded before the purge keeps
-                                        # one until the bucket's lifecycle rule expires it. A purge
-                                        # that must reach the offsite ones needs the bucket's objects
-                                        # older than the purge deleted by hand: the server never
-                                        # deletes from the bucket (D-425). Quotes and forwards of a
-                                        # purged message are other people's own messages (D-460);
-                                        # the webhook retry queue and socket buffers hold a copy for
-                                        # up to about 14 h; and a follower's front history about a
-                                        # purged member/state/front op goes (D-461).
+                                        # until rotation removes them (the command lists how many).
+                                        # Quotes and forwards of a purged message are other
+                                        # people's own messages (D-460); the webhook retry queue
+                                        # and socket buffers hold a copy for up to about 14 h; and
+                                        # a follower's front history about a purged member/state/
+                                        # front op goes (D-461). Offsite copies uploaded by an older
+                                        # build are out of this machine's reach; offsite is parked
+                                        # (D-466), so delete any from the bucket by hand.
 chorus-server seed --to <new dir>       # test data for the SPEC §9 budgets
 chorus-server reconcile-status          # after a restore: is the restore window open, which devices are back
 chorus-server reconcile-close           # close it once they all are (it closes by itself 7 days after)
@@ -251,257 +230,14 @@ chorus-server migrate                   # run pending schema migrations (also au
   device that matters is back.
 - Export on demand from any client (DATA_MODEL.md §7).
 
-### Offsite encrypted backups (D-165, D-425)
+### Offsite backups are parked (D-466)
 
-**Threat model (D-424).** In scope: a hostile or broken storage provider (any response, body,
-listing, redirect, size or timing), leaked or misconfigured credentials,
-corrupted/oversized/truncated/forged data, crashes and power loss at any step, operator mistakes
-(wrong or existing destination, re-running a command, odd but valid paths, malformed config), and
-other OS users on the same machine (file permissions). Out of scope: a hostile process running as
-the same OS user as the server or the operator (it can already read the data and keys directly).
-
-**The design in one paragraph (D-425).** An offsite backup is the ordinary local snapshot above,
-written as one tar (`snapshot/manifest.json`, `snapshot/chorus.db` and the blobs that manifest
-lists), encrypted with `age` to the owner's offline key and uploaded as **one object** per attempt:
-`<prefix>/<server id>/<UTC date>-<backup id>-<attempt>.age`. Nothing else goes to storage (no
-sidecar, no index). For each upload the server records a **receipt** (object key, ciphertext bytes,
-SHA-256) in its own database before it counts the night as a success. Checking or restoring takes
-a receipt: the object is downloaded into an owner-only scratch directory, never past the receipt's
-byte count, and its size and digest must equal the receipt before anything is decrypted. The
-decrypted snapshot then goes to the ordinary `chorus-server restore` path, which does all the
-verification and the publication (the check runs the same verification and publishes nothing).
-The server holds only the public half of the key, so the check and the restore run where the key
-is: on the owner's PC. The server **never deletes** anything offsite: retention is the bucket's
-lifecycle rule.
-
-**A purge does not reach the offsite copies.** A `chorus-server purge` rewrites the live database
-and empties the local copies it can, but devices that synced, backups taken before it and **every
-offsite object uploaded before it** keep a copy until their own rotation or the bucket's lifecycle
-rule removes them, and an `offsite restore` of an old object brings the purged text back (`offsite
-objects` in `data_locations::FILES`). A purge that must reach the offsite copies needs the bucket's
-objects older than the purge deleted by hand, once the purge has finished; the server never deletes
-from the bucket (D-425), and the purge command reminds you when offsite is configured. No object of
-a snapshot taken before a purge can appear after it: right before an upload completes its object,
-it checks in one transaction that no purge has committed since its snapshot was taken (otherwise it
-aborts the upload, records a failed night, and the next night uploads a newer snapshot) and records
-that it is publishing; a purge refuses while that record is fresh ("an offsite backup is being
-published right now"; run it again a few minutes later, nothing was changed). So every offsite copy
-of what a purge erased completed before the purge did, and "delete the objects older than the
-purge" covers all of them. Unfinished multipart parts of an abandoned upload are aborted, and the
-bucket's `AbortIncompleteMultipartUpload` rule removes any a crash left.
-
-**Owner setup, once.**
-
-1. On your own PC (never on the server): `chorus-server offsite keygen --out offsite.key`. It
-   writes the private key (owner-only, refuses to overwrite) and prints the public half. Keep the
-   file safe and backed up in two places; without it no offsite backup can be read, and nobody can
-   recover it. `offsite.recipient` goes in `chorus.toml`.
-2. Make a bucket, and credentials with only object read/write/list on that bucket where the
-   provider allows (no bucket deletion, no policy changes).
-3. Set the bucket's lifecycle rule for retention (e.g. expire objects after 90 or 365 days) **and**
-   an `AbortIncompleteMultipartUpload` rule after one day: the server never deletes, so the expiry
-   rule is the only retention there is, and the abort rule cleans up parts left by a crash or a
-   failed completion. Keep objects at least a month longer than you leave between checks.
-4. Put the credentials where the service can read them, not in `chorus.toml`: the environment
-   variables `CHORUS_S3_ACCESS_KEY_ID` and `CHORUS_S3_SECRET_ACCESS_KEY` (and
-   `CHORUS_S3_SESSION_TOKEN` for temporary credentials), or a file named by
-   `offsite.credentials_file`: the access key id on the first line, the secret on the second, an
-   optional session token on the third. On Linux the file must be owned by the service user and
-   readable by nobody else: `chown chorus:chorus` and `chmod 0600` (a `root`-owned 0600 file is
-   refused because the service, which runs as `chorus`, cannot read it; and a group- or
-   other-readable mode is refused by name, never read). On Windows restrict its ACL to the service
-   account. An environment variable that is set wins over the file. The owner's PC needs the same
-   `[offsite]` section and read access to the bucket for `check` and `restore`.
-
-```toml
-[offsite]
-endpoint = "https://s3.example.net"        # no bucket in it; https:// unless on this machine (D-464):
-                                           # MinIO here: http://127.0.0.1:9000
-bucket = "chorus-backups"
-region = "us-east-1"                       # what the bucket was made in (SigV4 signs it)
-prefix = "chorus"                          # objects: <prefix>/<server id>/<UTC date>-<backup id>-<attempt>.age
-path_style = true                          # true for MinIO and most self-hosted gateways;
-                                           # false for provider virtual-host style (bucket.endpoint)
-recipient = "age1…"                        # from `offsite keygen`, on your PC
-credentials_file = ""                      # or use the environment variables above
-part_bytes = 8388608                       # 8 MiB parts; at least 5 MiB and a multiple of 64 KiB
-```
-
-All three of `endpoint`, `bucket` and `recipient` must be set; otherwise offsite is off and the
-nightly job skips it quietly. `region` defaults to `us-east-1`, `path_style` to true, `part_bytes`
-to 8 MiB. `part_bytes` is validated when the config is loaded: at least 5 MiB (a real provider's
-minimum for every part but the last) and a multiple of 64 KiB (what keeps a part a whole number of
-chunks). Every request is signed and may carry a session token, so the endpoint must be `https://`
-unless it is a storage server on this machine (a loopback address or `localhost`, D-464): a remote
-`http://` endpoint is refused at load and before any request. (`check_days` is gone with the server-side check, D-425; a config that still has it is
-refused at load, so delete the line.) The prefix and bucket end up in every object key, every receipt and the
-`offsite receipts` output, so a routing value that carries an age private key (`AGE-SECRET-KEY-1…`,
-any case), one of the active credentials, or (in the prefix or bucket) an access key id or a long
-run of mixed letters and digits is refused at load and again before any request, with a fixed
-message that does not repeat it.
-
-**What runs, and when.** After the nightly local snapshot has finished, is on disk and is closed
-(once a day; a late start catches up), the snapshot is written as a `ustar` tar, encrypted with
-`age` to the recipient and uploaded in parts as one stream. Each file is hashed as it is packed and
-compared with the snapshot's own manifest, so a same-size change on disk after the snapshot was
-made aborts the upload instead of becoming a backup. Nothing holds the whole backup: the uploader
-keeps one part (8 MiB by default) plus at most one queued 64 KiB chunk, and no second copy is
-written to disk; the manifest is held in memory at about 120 bytes per blob (12 MB at 100,000
-blobs). Measured, with the default 8 MiB part, each memory test in a process of its own: the
-200 MB test reads 39.1 MiB (about 8 MiB of it the in-process stand-in's buffered request body); the
-100,000-blob test (about 51 MB of tar) reads about 50 MiB and allows 70 MiB. Control requests
-(list, start, part, complete, abort) time out after 120 s. When the upload completes, its receipt is
-written to `server_meta` in one synchronous transaction; only then does the night count as a
-success. A failure never touches the local snapshot: the error is logged without secrets, the
-failure time is recorded, and the next night tries again under a new key (a retry never replaces a
-completed object, so a receipt you already hold stays valid). A file of 8 GiB or more (a large
-database) is written with GNU tar's base-256 size, which GNU tar, bsdtar and Python's `tarfile`
-read. One object holds at most 10,000 parts of `part_bytes` (about 80 GiB at the 8 MiB default and
-cap): a snapshot that cannot fit fails before anything is sent and is recorded as a failed upload,
-the same alarm as any other, so the local and offsite backups never drift apart unnoticed.
-
-**What the night proves storage holds (D-459).** Two checks, both a listing of one exact key: no
-download, no key, no new state.
-
-- **Now (a):** right after the provider answers the completion, the server lists the object it just
-  completed and requires its size to equal the ciphertext bytes it sent, *before* it writes the
-  receipt. A provider that acknowledged a completion it did not store, or stored short, makes that
-  night fail with no receipt. When the receipt list shows a gap, that is the first thing to suspect.
-- **About 35 days old (b):** after a good night, the server lists the newest receipt at least about
-  35 days old and records a failure if the object is missing or shorter than the receipt says. This
-  is what catches a lifecycle rule set to a few days by mistake, or a leaked key that deleted the
-  older objects: last night's object is always still there, so every monthly check would pass.
-  `GET /admin/health` then says `"last_failure": "an older offsite copy is missing or short"`.
-  Nothing is repaired or deleted: check a newer receipt, then fix the bucket's rule or credentials
-  and keep a copy of the older objects you still need. A probe that could not get an answer at all
-  (a network error, a 5xx, a credentials problem, or a listing with a record that has no valid key
-or size) is not that alarm: it records
-  `"checking an older offsite copy failed"` instead, and the object is probed again the next night.
-
-**Reading the result.** `GET /admin/health` has an `offsite` object: whether it is configured, the
-public recipient, `last_success_at` (the newest receipt's time), `last_upload` (its bytes and
-SHA-256), `last_failure_at`, and `receipts_readable` (false when the stored receipts do not parse
-or any one is not the shape this server writes: then no receipt field is shown, `offsite receipts`
-fails with "the recorded offsite receipts are damaged" and prints no flags, and the next upload
-fails rather than overwrite them). `/metrics` (admin, `[server] metrics = true`)
-has `chorus_offsite_last_success_timestamp` and `chorus_offsite_last_failure_timestamp` (seconds
-since the epoch; 0 = never). Both are read from the database the same way, so a restart does not
-reset them. **Alert on the age of `last_success_at`, not on `last_failure_at`:** a failed attempt is
-recorded, but a crash or a deploy restart during an upload is not (the next start sees today's
-snapshot and skips the day), and it shows only as a success time that stops advancing. Neither
-carries a credential or a routing value (endpoint, bucket, prefix, object key). The server log has
-the reason for a failure.
-
-**Receipts.** On the server, `chorus-server --config /etc/chorus/chorus.toml offsite receipts` (as the `chorus` user)
-prints the recorded receipts, newest first, one line per upload, each exactly the flags the owner's
-commands take:
-
-```
---object chorus/<server id>/2026-11-22-1a2b3c4d-9f8e7d6c.age --bytes 52431872 --sha256 <64 hex>
-```
-
-The server keeps the last 400 (about a year). Receipts live in the database, so they are in every
-later local snapshot too. Keep a copy of a few recent lines off the server (with the key is fine:
-a receipt is not secret): if the server is lost, a receipt is what lets a restore prove the object
-it downloads is the one this server uploaded.
-
-**The owner's monthly check (a few minutes).** On your PC, with the key:
-
-```
-ssh root@ns2-up-net-nz sudo -u chorus /opt/chorus/app/chorus-server --config /etc/chorus/chorus.toml offsite receipts | head -1
-chorus-server --config chorus.toml offsite check --identity offsite.key --work D:\chorus-check <paste the line>
-```
-
-Then check one old receipt as well, because the newest object is the one a too-short lifecycle rule
-or a leaked key cannot have removed: the server's own nightly probe (D-459) does this, and your
-monthly pass should prove it downloads and restores too. Take the 35th newest receipt (about a month
-old) and paste it the same way; on Linux the receipts pipe is
-`... offsite receipts | sed -n 35p`. A missing object there means the bucket's expiry rule is too
-short; a failure after decryption means that older snapshot itself is broken, which is why the local
-snapshots are kept.
-
-`--work` is an existing directory with room for the backup twice; nothing is left in it. The check
-downloads the object (only while it keeps making progress: at least 32 KiB in any 60 s window, and
-no more than the receipt's bytes), compares its size and SHA-256 with the receipt, decrypts and
-unpacks it, and runs every check `chorus-server restore` runs (manifest, database digest, every
-blob's size and digest, the manifest against the database's complete blobs, `integrity_check`,
-migration to this build's schema, and a rebuild compared with the snapshot's projections), on a
-private staged copy it then removes. It prints `Verified: <object>` and the steps, or `FAILED` and
-why, and exits non-zero on failure.
-
-**A restore drill (do one after setup, then yearly).** Same receipt, into a new directory:
-
-```
-chorus-server --config chorus.toml offsite restore --identity offsite.key --into D:\chorus-drill\data <paste the line>
-```
-
-The result is a data directory exactly as `chorus-server restore` publishes it (epoch bumped,
-restore window open): point a scratch `chorus.toml`'s `data_dir` at it and `serve` on another port
-to look around, or `chorus-server --config <that> check`. Delete it afterwards. For a real
-recovery, restore into the new server's data directory path (it must not exist yet), copy
-`chorus.toml`, and start the service; devices reconcile as after any restore (SYNC.md §7.3).
-
-**What the restore guarantees.** A destination that exists, appears during the restore, or has a
-`..` component is refused before anything is downloaded; so is a receipt that is malformed. The
-download and the unpacked tree live in an owner-only `chorus-offsite-<id>/` scratch directory
-beside the destination (0700/0600, or a protected owner-only ACL on Windows), and the ordinary
-restore stages its own owner-only `chorus-restore-<id>/` there too and publishes with one exclusive
-move (Windows, Linux, macOS), syncing what it made first. Cleanup removes only entries the run can
-still identify as its own. A wrong key, a changed object, an unlisted extra file in the archive, a
-corrupt final `age` chunk, or any check the ordinary restore makes leaves the destination absent.
-Choose a trusted destination parent: on Unix a group- or other-writable parent is refused; Windows
-needs a volume with persistent ACLs. A run that is **interrupted** (Ctrl-C, a crash, power loss) is
-the one case cleanup cannot cover: it can leave a `chorus-offsite-<id>/` (and possibly a
-`chorus-restore-<id>/`) in the `--work` directory or beside the destination. They are owner-only
-and hold the plaintext snapshot; the next check or restore in the same directory removes any that
-is a day old (only directories named exactly like that), and you may delete them by hand sooner
-once no run is going. Do not keep the work folder in a synced one if you would rather not have it
-there at all. `deploy/linux/install.sh --import` works in `/opt/chorus/import-work/` (0700, the
-`chorus` user): it is removed when the import ends, however it ends, and a leftover from a killed
-run is removed at the installer's next start. Both are declared in `data_locations::FILES`
-("recovery scratch", "installer import staging").
-
-**Space needed.** The ciphertext and the unpacked tree are on the destination's volume together
-while decrypting (the ciphertext is then removed), and the unpacked tree and the restore's staged
-copy while restoring: allow about twice the backup.
-
-**Without Chorus.** The decrypted tar is the whole database and every attachment in plaintext, so
-work in a new owner-only directory from the start. On Linux or macOS:
-
-```
-umask 077
-mkdir -m 700 chorus-recovery && cd chorus-recovery
-age -d -i offsite.key -o set.tar <object>.age
-tar -xf set.tar
-```
-
-On Windows, make the directory inside your own profile (`%USERPROFILE%`, which other accounts
-cannot read) or restrict a new one first:
-`mkdir C:\chorus-recovery && icacls C:\chorus-recovery /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F"`.
-Every file in the tar is mode 0600; it has no directory entries, so the directories follow the
-umask. That gives `snapshot/` and `blobs/`; `chorus-server restore --from snapshot --into <new data
-dir>` (with the `blobs/` beside `snapshot/`) applies it with every check. That path cannot compare
-the object with a receipt, so compare `sha256sum <object>.age` with one yourself. Delete the whole
-`chorus-recovery` directory (with `set.tar`) when you are done.
-
-**When something fails.** A failed attempt shows in `last_failure_at` and the server log, and is
-retried the next night; one bad night heals itself. (A crash or restart during the upload records
-nothing: watch the age of `last_success_at`.) If uploads keep failing: check the credentials,
-the clock (SigV4 refuses more than 15 minutes of skew) and the bucket's reachability. If the
-monthly check fails: (1) "not the one the receipt names" means the object changed in the bucket:
-treat that copy as untrusted, keep the local snapshots, and check an older receipt; (2) a missing
-object usually means the lifecycle rule expired it: check a newer receipt and lengthen the rule;
-(3) a failure after decryption is a broken snapshot: run `chorus-server check` on the server and
-keep the local snapshots. The server never repairs or deletes an offsite object.
-
-**First real run, what to check.** The tests use a stand-in in the test process, never a real
-bucket. On the first real upload, check: the provider's URL style (`path_style`) and `region`; that
-the credentials may `ListObjectsV2` under the prefix as well as read/write; that the part size the
-provider allows is at least what `part_bytes` says (5 MiB minimum except the last part); that the
-server's clock is within 15 minutes of real time; that the lifecycle rule aborts incomplete
-multipart uploads after a day; and then do the restore drill above. Some gateways want
-`UNSIGNED-PAYLOAD` for streamed bodies; this client hashes each part instead, which needs no
-special permission.
+Offsite backups are parked (D-466); copy the local backup directory off the machine yourself until
+then. The uploader, receipts, the monthly check and the restore drill were reviewed on
+`t3/offsite-parked` and come back after track E. An older `chorus.toml` that still has an
+`[offsite]` section starts normally, logs one warning that it is ignored, and makes local backups
+exactly as before; the `chorus-server offsite` commands no longer exist. A `chorus-offsite-<id>/`
+scratch left by an older build's check is owner-only and safe to delete by hand.
 
 ## 6. Deploy / update
 

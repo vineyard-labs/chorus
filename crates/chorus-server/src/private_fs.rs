@@ -1,6 +1,6 @@
 //! Owner-private files and directories, and the private staging that the ordinary restore
-//! (`backup::restore`) publishes from and the offsite fetch decrypts into. Shared by the local
-//! backup path and offsite, so neither depends on the other.
+//! (`backup::restore`) publishes from and the restore's checks verify. Shared by the local backup
+//! path and the checks, so neither keeps its own copy of the protections.
 //!
 //! Threat model (D-424): other OS users on the same machine are in scope (modes and ACLs); a hostile
 //! process running as the same OS user is not (it can already read the data directly).
@@ -16,9 +16,6 @@ pub(crate) mod windows;
 /// The staged tree's name inside a scratch directory.
 const STAGING: &str = "tree";
 
-/// The owner's offsite check and restore download and unpack into `chorus-offsite-<16 hex>/` inside
-/// the `--work` directory or beside the destination (`data_locations::FILES`, "recovery scratch").
-pub(crate) const OFFSITE_SCRATCH: &str = "chorus-offsite-";
 /// The ordinary restore (and the check) stages into `chorus-restore-<16 hex>/` in the destination's
 /// parent or the work directory (`data_locations::FILES`, "recovery scratch").
 pub(crate) const RESTORE_SCRATCH: &str = "chorus-restore-";
@@ -263,8 +260,8 @@ pub(crate) fn refuse_unsafe_parent(_parent: &Path) -> anyhow::Result<()> {
 }
 
 /// A directory that path-based IO goes on under, protected for as long as this value lives: the
-/// protections the restore takes, in one place for the restore, the owner's check and offsite
-/// fetch, the backup and the pre-migration copy (Astra R2-9). On Unix every ancestor must belong to
+/// protections the restore takes, in one place for the restore, its checks, the backup and the
+/// pre-migration copy (Astra R2-9). On Unix every ancestor must belong to
 /// this user or root and not be writable by others (sticky ancestors aside), so no other account can
 /// replace one; on Windows the directory and each ancestor are held open without delete sharing (no
 /// rename can swap them) and the directory's own ACL must not let another account replace children.
@@ -498,8 +495,10 @@ fn finish_publication(outcome: std::io::Result<()>, target: &Path) -> anyhow::Re
 
 /// A guard that deletes a directory tree when dropped, pass or fail (for tests that make files). It
 /// only ever removes what it was given, and only when it looks like a directory.
+#[cfg(test)]
 pub struct Tree(pub PathBuf);
 
+#[cfg(test)]
 impl Drop for Tree {
     fn drop(&mut self) {
         if self.0.is_dir() {
@@ -515,33 +514,34 @@ mod tests {
     use super::*;
 
     /// Astra R2-7: a scratch an interrupted run left is removed by the next run in that directory
-    /// once it is old enough; a fresh one, a look-alike name, a file and anything else are kept.
+    /// once it is old enough; a fresh one, a look-alike name, a file, a leftover `chorus-offsite-`
+    /// directory from an older build's offsite check (D-466) and anything else are kept.
     #[test]
     fn an_abandoned_recovery_scratch_is_swept_and_nothing_else() {
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
         let parent = Tree(target.join(format!("sweep-{:016x}", rand::random::<u64>())));
         std::fs::create_dir(&parent.0).unwrap();
-        let abandoned = parent.0.join(format!("{OFFSITE_SCRATCH}0123456789abcdef"));
+        let abandoned = parent.0.join(format!("{RESTORE_SCRATCH}0123456789abcdef"));
         std::fs::create_dir_all(abandoned.join("tree").join("snapshot")).unwrap();
         std::fs::write(abandoned.join("tree").join("snapshot").join("chorus.db"), b"plaintext").unwrap();
         let keep = [
-            format!("{OFFSITE_SCRATCH}ABCDEF0123456789"),
-            format!("{OFFSITE_SCRATCH}0123"),
-            format!("{RESTORE_SCRATCH}0123456789abcdef"),
+            format!("{RESTORE_SCRATCH}ABCDEF0123456789"),
+            format!("{RESTORE_SCRATCH}0123"),
+            "chorus-offsite-0123456789abcdef".to_string(),
             "data".to_string(),
         ];
         for name in &keep {
             std::fs::create_dir(parent.0.join(name)).unwrap();
         }
-        std::fs::write(parent.0.join(format!("{OFFSITE_SCRATCH}fedcba9876543210")), b"a file").unwrap();
-        assert_eq!(sweep_abandoned(&parent.0, OFFSITE_SCRATCH, ABANDONED_AFTER), 0, "too fresh to be abandoned");
+        std::fs::write(parent.0.join(format!("{RESTORE_SCRATCH}fedcba9876543210")), b"a file").unwrap();
+        assert_eq!(sweep_abandoned(&parent.0, RESTORE_SCRATCH, ABANDONED_AFTER), 0, "too fresh to be abandoned");
         assert!(abandoned.exists());
-        assert_eq!(sweep_abandoned(&parent.0, OFFSITE_SCRATCH, std::time::Duration::ZERO), 1);
+        assert_eq!(sweep_abandoned(&parent.0, RESTORE_SCRATCH, std::time::Duration::ZERO), 1);
         assert!(!abandoned.exists());
         for name in &keep {
             assert!(parent.0.join(name).is_dir(), "{name}");
         }
-        assert!(parent.0.join(format!("{OFFSITE_SCRATCH}fedcba9876543210")).is_file());
+        assert!(parent.0.join(format!("{RESTORE_SCRATCH}fedcba9876543210")).is_file());
     }
 
     /// A directory for these tests: the target dir when there is one (the owner's C: is nearly
@@ -559,7 +559,7 @@ mod tests {
     #[test]
     fn a_replaced_scratch_directory_is_never_removed() {
         let root = temp("replaced");
-        let name = std::ffi::OsString::from("chorus-offsite-0badf00d");
+        let name = std::ffi::OsString::from("chorus-restore-0badf00d");
         let mut scratch = Scratch::acquire(&root, &name).unwrap();
         let tree = scratch.create_tree().unwrap();
         std::fs::write(tree.join("ours.txt"), b"ours").unwrap();
@@ -597,7 +597,7 @@ mod tests {
     #[test]
     fn a_substituted_staging_tree_is_never_published_or_removed() {
         let root = temp("substituted");
-        let name = std::ffi::OsString::from("chorus-offsite-0badf00d");
+        let name = std::ffi::OsString::from("chorus-restore-0badf00d");
         let mut scratch = Scratch::acquire(&root, &name).unwrap();
         let tree = scratch.create_tree().unwrap();
         std::fs::write(tree.join("ours.txt"), b"ours").unwrap();
@@ -696,7 +696,7 @@ mod tests {
     #[test]
     fn a_published_tree_leaves_no_scratch_behind() {
         let root = temp("published");
-        let name = std::ffi::OsString::from("chorus-offsite-0badf00d");
+        let name = std::ffi::OsString::from("chorus-restore-0badf00d");
         let mut scratch = Scratch::acquire(&root, &name).unwrap();
         let tree = scratch.create_tree().unwrap();
         let kept = tree.join("keep.txt");

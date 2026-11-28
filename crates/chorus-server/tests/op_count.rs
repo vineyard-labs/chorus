@@ -100,6 +100,6 @@ fn the_maintained_op_count_matches_the_real_count_through_ingest_purge_and_rebui
     assert_eq!(oplog::applied_count(&conn).unwrap(), 3);
 
     // And the route that answers `/admin/health` reads the same number.
-    let health = chorus_server::health::snapshot_db(&conn, 0, &cfg.offsite).unwrap();
+    let health = chorus_server::health::snapshot_db(&conn, 0).unwrap();
     assert_eq!(health["op_count"], serde_json::json!(3));
 }
