@@ -141,7 +141,7 @@ fn policy(
     // a space that is not projected has no chats to load: the full resolve finds none either
     let Some((kind, readable)) = space else { return Ok(CLOSED) };
     let shared = !matches!(kind.as_deref(), None | Some("internal" | "dm"));
-    if shared && !excluded_on_chain(conn, account, hops)? {
+    if shared && !exclusion_on_chain(conn, account, hops, &mut None)? {
         let open = readable && !hops.iter().any(|h| h.channel.archived || h.channel.deleted);
         return Ok(if open {
             access::ChatPolicy { kept: access::Kept::Open, speakers: access::Speakers::Open }
@@ -180,13 +180,7 @@ impl ChatReader {
         channel: &str,
         hops: &[crate::ancestry::ChainStep],
     ) -> anyhow::Result<Option<bool>> {
-        if self.excluded.is_none() {
-            let mut st = conn.prepare_cached(EXCLUDED_CHANNELS)?;
-            let set = st.query_map(params![self.account], |r| r.get::<_, String>(0))?.collect::<Result<_, _>>()?;
-            self.excluded = Some(set);
-        }
-        let excluded = self.excluded.as_ref().expect("read above");
-        if !hops.iter().any(|h| excluded.contains(&h.channel.id)) {
+        if !exclusion_on_chain(conn, &self.account, hops, &mut self.excluded)? {
             return Ok(None);
         }
         self.resolved_visible(conn, channel).map(Some)
@@ -233,16 +227,22 @@ pub fn loads_on_this_thread() -> u64 {
 /// (D3 merge, review finding 4b; before, any row of the account turned the shortcut off). One range
 /// read of `pref`'s primary key, over the exact keys the loader turns into
 /// `Config.prefs.chat_exclude` (an account has few), matched against the hops in memory.
-fn excluded_on_chain(conn: &Connection, account: &str, hops: &[crate::ancestry::ChainStep]) -> anyhow::Result<bool> {
-    let mut st = conn.prepare_cached(EXCLUDED_CHANNELS)?;
-    let mut rows = st.query(params![account])?;
-    while let Some(row) = rows.next()? {
-        let channel = row.get_ref(0)?.as_str()?;
-        if hops.iter().any(|h| h.channel.id == channel) {
-            return Ok(true);
-        }
+///
+/// **The one answer** to that question for both callers (1a review r4 medium): the fan-out shortcut
+/// (`policy`) and search's `ChatReader` ask this, so which ancestors count cannot drift between
+/// them. `cache` keeps search's per-request read (the same set is asked per chat); the fan-out
+/// passes a fresh `None`, as it asks once per op.
+fn exclusion_on_chain(
+    conn: &Connection,
+    account: &str,
+    hops: &[crate::ancestry::ChainStep],
+    cache: &mut Option<std::collections::HashSet<String>>,
+) -> anyhow::Result<bool> {
+    if cache.is_none() {
+        let mut st = conn.prepare_cached(EXCLUDED_CHANNELS)?;
+        *cache = Some(st.query_map(params![account], |r| r.get::<_, String>(0))?.collect::<Result<_, _>>()?);
     }
-    Ok(false)
+    Ok(cache.as_ref().is_some_and(|set| hops.iter().any(|h| set.contains(&h.channel.id))))
 }
 
 /// Build the resolver's inputs for `account` at `at` from today's tables. Read-only.
