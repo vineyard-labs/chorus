@@ -141,9 +141,14 @@ pub(crate) fn is_plain_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).map(|metadata| metadata.file_type().is_dir()).unwrap_or(false)
 }
 
-/// Remove one snapshot directory, named `chorus-…` directly inside `root`, without resolving it:
-/// canonicalizing an alias would delete the directory it points at.
+/// Remove one snapshot directory, named `chorus-<stamp>-<hex>` directly inside `root`, without
+/// resolving it: canonicalizing an alias would delete the directory it points at. Only a marked
+/// backup directory and a published name are ever deleted (Astra R6-4).
 fn safe_remove_snapshot(root: &Path, snapshot: &Path) -> anyhow::Result<()> {
+    ensure!(
+        is_chorus_backup_dir(root) && snapshot.file_name().is_some_and(|n| is_snapshot_name(&n.to_string_lossy())),
+        "refusing to remove a directory that is not a Chorus snapshot"
+    );
     remove_named(root, snapshot, "chorus-")
 }
 
@@ -163,24 +168,49 @@ fn remove_named(root: &Path, snapshot: &Path, prefix: &str) -> anyhow::Result<()
 /// (Astra R2-8). It holds no content.
 pub(crate) const MARKER: &str = ".chorus-backups";
 
-/// An entry only Chorus makes in a backup directory: the marker, the pool, a snapshot (finished or
-/// not) or a pre-migration copy. A directory holding only these is an older build's backup
-/// directory, which Chorus made.
-fn is_chorus_entry(name: &str, path: &Path) -> bool {
-    name == MARKER
-        || (name == BLOB_POOL && is_plain_dir(path))
-        || ((name.starts_with("chorus-") || name.starts_with(&format!("{UNFINISHED}chorus-"))) && is_plain_dir(path))
-        || (name.starts_with("pre-migrate-") && name.ends_with(".db"))
+/// What follows `chorus-` in a published snapshot's name: `YYYYMMDD-HHMMSS-` and 8 lowercase hex.
+/// Only a name of this shape is ever listed, rotated or deleted (Astra R6-4).
+pub(crate) fn is_stamp_suffix(rest: &str) -> bool {
+    let bytes = rest.as_bytes();
+    bytes.len() == 8 + 1 + 6 + 1 + 8
+        && bytes[..8].iter().all(u8::is_ascii_digit)
+        && bytes[8] == b'-'
+        && bytes[9..15].iter().all(u8::is_ascii_digit)
+        && bytes[15] == b'-'
+        && bytes[16..].iter().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+}
+
+/// A published snapshot: `chorus-<stamp>-<hex>`.
+pub(crate) fn is_snapshot_name(name: &str) -> bool {
+    name.strip_prefix("chorus-").is_some_and(is_stamp_suffix)
+}
+
+/// A snapshot being written: `.unfinished-chorus-<stamp>-<hex>`.
+fn is_unfinished_name(name: &str) -> bool {
+    name.strip_prefix(UNFINISHED).and_then(|rest| rest.strip_prefix("chorus-")).is_some_and(is_stamp_suffix)
+}
+
+/// A pre-migration copy: `pre-migrate-<unix ms>.db`, the one file this code writes there.
+fn is_pre_migration_name(name: &str) -> bool {
+    name.strip_prefix("pre-migrate-")
+        .and_then(|rest| rest.strip_suffix(".db"))
+        .is_some_and(|stamp| !stamp.is_empty() && stamp.len() <= 20 && stamp.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Is this a backup directory this code made and marked? Only a marked directory may have anything
+/// in it deleted (Astra R6-4).
+pub(crate) fn is_chorus_backup_dir(root: &Path) -> bool {
+    root.join(MARKER).symlink_metadata().is_ok_and(|meta| meta.is_file())
 }
 
 /// Snapshots and the blob pool hold plaintext (D-424: other OS users are in scope). A backup
 /// directory this creates is owner-only. An existing one is taken over - made owner-only, which on
-/// Windows rewrites its ACL and what is inside - only when it is Chorus's: marked, empty, or holding
-/// nothing but entries Chorus makes (an older build's). Anything else (a shared folder named with
-/// `--to`) is refused with its permissions untouched (Astra R2-8). The shared pool is created
-/// owner-only, or made so when an older build left it readable, and each snapshot directory is
-/// created owner-only. So neither the database nor a blob is readable by another account, even under
-/// a readable `--to` parent.
+/// Windows rewrites its ACL and what is inside - only when it is empty or Chorus marked it (Astra
+/// R6-4). Anything else (a shared folder named with `--to`, or a project that happens to hold only a
+/// `blobs/` directory or files with Chorus-like names) is refused with its permissions and contents
+/// untouched. The shared pool is created owner-only, or made so when an older build left it readable,
+/// and each snapshot directory is created owner-only. So neither the database nor a blob is readable
+/// by another account, even under a readable `--to` parent.
 pub(crate) fn private_root(root: &Path) -> anyhow::Result<crate::private_fs::PinnedDir> {
     // Nothing is created or tightened under an ancestor another account could replace, and the root
     // stays pinned while the snapshot or the pre-migration copy is written (Astra R2-9).
@@ -202,17 +232,16 @@ fn prepare_private_root(root: &Path) -> anyhow::Result<()> {
         create(root, "backup directory")?;
     }
     ensure!(is_plain_dir(root), "the backup directory is not a directory");
-    if !root.join(MARKER).symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+    if !is_chorus_backup_dir(root) {
+        // Adoption is only an empty directory or one Chorus already marked. A name that merely looks
+        // like something Chorus writes proves nothing about who made it: three files starting
+        // `pre-migrate-` or a lone `blobs/` are a stranger's directory, and it is left alone.
         let unreadable = |_| anyhow::anyhow!("the backup directory could not be read");
-        for entry in fs::read_dir(root).map_err(unreadable)? {
-            let entry = entry.map_err(unreadable)?;
-            let name = entry.file_name();
-            ensure!(
-                name.to_str().is_some_and(|name| is_chorus_entry(name, &entry.path())),
-                "the backup directory already holds files Chorus did not make, so Chorus will not take it \
-                 over (its permissions were not changed); choose an empty or new directory"
-            );
-        }
+        ensure!(
+            fs::read_dir(root).map_err(unreadable)?.next().is_none(),
+            "the backup directory already holds files Chorus did not make, so Chorus will not take it \
+             over (its permissions were not changed); choose an empty or new directory"
+        );
         match crate::private_fs::create_private_file(&root.join(MARKER)) {
             Ok(mut marker) => marker
                 .write_all(b"Chorus backups: snapshots, their blob pool and pre-migration copies.\n")
@@ -1030,7 +1059,9 @@ fn day_number(date: &str) -> Option<i64> {
     Some(era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468)
 }
 
-/// The snapshot directories in `root`, newest first (their names start with the local stamp).
+/// The snapshot directories in `root`, newest first (their names start with the local stamp). Only
+/// a published name (and a plain directory holding a manifest) is one: a stranger's `chorus-notes/`
+/// is never listed, counted or rotated (Astra R6-4).
 pub(crate) fn snapshots(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
     if !root.exists() {
         return Ok(Vec::new());
@@ -1040,7 +1071,7 @@ pub(crate) fn snapshots(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
         .map(|e| e.path())
         .filter(|p| {
             is_plain_dir(p)
-                && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("chorus-"))
+                && p.file_name().is_some_and(|n| is_snapshot_name(&n.to_string_lossy()))
                 && p.join("manifest.json").is_file()
         })
         .collect();
@@ -1056,8 +1087,13 @@ fn has_snapshot_for(root: &Path, date: &str) -> anyhow::Result<bool> {
 }
 
 /// Keep the newest snapshot for each day, Monday-based week and month up to each configured count.
+/// Rotation deletes only in a directory this code marked, and only published snapshot names
+/// (Astra R6-4).
 pub fn rotate(cfg: &Config) -> anyhow::Result<()> {
     let root = cfg.backup_dir();
+    if !is_chorus_backup_dir(&root) {
+        return Ok(());
+    }
     let mut days = HashSet::new();
     let mut weeks = HashSet::new();
     let mut months = HashSet::new();
@@ -1133,16 +1169,19 @@ pub const KEEP_PRE_MIGRATION: usize = 2;
 /// aid for one or two upgrades, not an archive that keeps everything purged for ever (M4).
 pub fn rotate_pre_migration(cfg: &Config) -> anyhow::Result<usize> {
     let root = cfg.backup_dir();
+    if !is_chorus_backup_dir(&root) {
+        return Ok(0);
+    }
     let Ok(entries) = fs::read_dir(&root) else { return Ok(0) };
     let mut found: Vec<PathBuf> = entries
         .flatten()
         .map(|e| e.path())
         .filter(|p| {
             p.is_file()
-                && p.file_name().is_some_and(|n| {
-                    let n = n.to_string_lossy();
-                    n.starts_with("pre-migrate-") && n.ends_with(".db")
-                })
+                && p.file_name().is_some_and(|n| is_pre_migration_name(&n.to_string_lossy()))
+                // a symlink with a pre-migration name is not one this code wrote
+                && crate::private_fs::EntryId::at(p).is_some()
+                && p.symlink_metadata().is_ok_and(|m| m.file_type().is_file())
         })
         .collect();
     // `pre-migrate-<unix ms>.db`: the name sorts by age
@@ -1166,10 +1205,12 @@ pub fn snapshots_before_purge(cfg: &Config) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut pre = Vec::new();
     for path in fs::read_dir(&root).into_iter().flatten().flatten().map(|e| e.path()) {
         let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
-        // an unfinished snapshot an interrupted run left holds a copy too, until it is swept
-        if path.is_dir() && (name.starts_with("chorus-") || name.starts_with(&format!("{UNFINISHED}chorus-"))) {
+        // an unfinished snapshot an interrupted run left holds a copy too, until it is swept. Only
+        // names this code writes are counted: a stranger's `chorus-notes/` is not a copy of anything
+        // (Astra R6-4)
+        if path.is_dir() && (is_snapshot_name(&name) || is_unfinished_name(&name)) {
             nightly.push(path);
-        } else if name.starts_with("pre-migrate-") && name.ends_with(".db") {
+        } else if is_pre_migration_name(&name) && path.is_file() {
             pre.push(path);
         }
     }
@@ -1330,11 +1371,44 @@ mod tests {
         fs::create_dir(&empty.0).unwrap();
         create(&cfg, Some(&empty.0)).unwrap();
         assert!(empty.0.join(MARKER).is_file());
-        // an older build's directory (snapshots, pool, pre-migration copies, no marker) too
-        fs::remove_file(empty.0.join(MARKER)).unwrap();
-        fs::write(empty.0.join("pre-migrate-0000000000001.db"), b"old").unwrap();
-        create(&cfg, Some(&empty.0)).unwrap();
-        assert!(empty.0.join(MARKER).is_file());
+        // an unmarked directory that happens to hold only entries with Chorus names is still
+        // refused: a name proves nothing about who made it (Astra R6-4)
+        for (name, is_dir) in [("blobs", true), ("chorus-project", true), ("pre-migrate-0000000000001.db", false)] {
+            let ambiguous =
+                crate::private_fs::Tree(target.join(format!("backup-ambiguous-to-{:016x}", rand::random::<u64>())));
+            fs::create_dir(&ambiguous.0).unwrap();
+            let inside = ambiguous.0.join(name);
+            if is_dir {
+                fs::create_dir(&inside).unwrap();
+                fs::write(inside.join("theirs.txt"), b"not Chorus's").unwrap();
+            } else {
+                fs::write(&inside, b"not Chorus's").unwrap();
+            }
+            let error = format!("{:#}", create(&cfg, Some(&ambiguous.0)).unwrap_err());
+            assert!(error.contains("did not make"), "{name}: {error}");
+            assert!(inside.exists(), "{name}: kept");
+            assert!(!ambiguous.0.join(MARKER).exists(), "{name}: an ambiguous directory is never marked");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                assert_eq!(
+                    fs::symlink_metadata(&ambiguous.0).unwrap().mode() & 0o777,
+                    0o755,
+                    "{name}: its permissions are untouched"
+                );
+            }
+        }
+        // three unrelated files that merely start and end like pre-migration copies are never
+        // rotated away from a root that is not Chorus's
+        let stranger = crate::private_fs::Tree(target.join(format!("backup-stranger-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&stranger.0).unwrap();
+        for stamp in 1..=3 {
+            fs::write(stranger.0.join(format!("pre-migrate-{stamp:04}.db")), b"theirs").unwrap();
+        }
+        let mut stranger_cfg = cfg.clone();
+        stranger_cfg.backup.dir = Some(stranger.0.clone());
+        assert_eq!(rotate_pre_migration(&stranger_cfg).unwrap(), 0);
+        assert_eq!(fs::read_dir(&stranger.0).unwrap().count(), 3, "an unmarked root loses nothing");
         // and once marked, it stays Chorus's whatever else appears in it
         fs::write(empty.0.join("README.txt"), b"x").unwrap();
         create(&cfg, Some(&empty.0)).unwrap();
@@ -1355,9 +1429,12 @@ mod tests {
             fs::create_dir(&dir.0).unwrap();
             dir
         };
-        // A blob pool an older build left readable under that parent.
+        // A blob pool an older build left readable under that parent. The root is Chorus's: marked,
+        // as every older build's dedicated backup directory was before it was tightened (Astra R6-4
+        // refuses an unmarked one, however Chorus-like what it holds).
         let pool = parent.0.join("blobs");
         fs::create_dir(&pool).unwrap();
+        fs::write(parent.0.join(MARKER), b"Chorus backups\n").unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1505,6 +1582,8 @@ mod tests {
         let pool = cfg.backup_dir().join("blobs");
         let blob = blob_path(&pool, &hash).unwrap();
         fs::create_dir_all(blob.parent().unwrap()).unwrap();
+        // the root is Chorus's (marked): an older build's pool is tightened, not refused
+        fs::write(cfg.backup_dir().join(MARKER), b"Chorus backups\n").unwrap();
         fs::write(&blob, b"short").unwrap();
 
         let snapshot = create(&cfg, None).unwrap();
@@ -1540,6 +1619,7 @@ mod tests {
         let pool = cfg.backup_dir().join("blobs");
         let blob = blob_path(&pool, &hash).unwrap();
         fs::create_dir_all(blob.parent().unwrap()).unwrap();
+        fs::write(cfg.backup_dir().join(MARKER), b"Chorus backups\n").unwrap();
         let live = blob_path(&cfg.blob_dir(), &hash).unwrap();
         if !make_file_alias(&live, &blob) {
             // Windows needs SeCreateSymbolicLinkPrivilege for this fixture; the WSL Unix run covers it.
@@ -1708,9 +1788,13 @@ mod tests {
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
         let root = target.join(format!("backup-premigrate-test-{:016x}", rand::random::<u64>()));
         fs::create_dir_all(&root).unwrap();
+        fs::write(root.join(MARKER), b"Chorus backups\n").unwrap();
         for stamp in 1..=4 {
             fs::write(root.join(format!("pre-migrate-{stamp:013}.db")), b"old").unwrap();
         }
+        // names Chorus never writes, even though they look close, are not rotated
+        fs::write(root.join("pre-migrate-notes.db"), b"theirs").unwrap();
+        fs::write(root.join("pre-migrate-1x.db"), b"theirs").unwrap();
         // the newest two stay
         fs::write(root.join("pre-migrate-0000000000005.db"), b"old").unwrap();
         fs::write(root.join("chorus-20260101-040000-00000001.tmp"), b"not a snapshot").unwrap();
@@ -1722,9 +1806,13 @@ mod tests {
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with("pre-migrate-"))
+            .filter(|n| is_pre_migration_name(n))
             .collect();
         assert_eq!(left.len(), 2, "{left:?}");
+        assert!(
+            root.join("pre-migrate-notes.db").exists() && root.join("pre-migrate-1x.db").exists(),
+            "a name close to a pre-migration copy's is not one, and is never deleted"
+        );
         assert!(root.join("chorus-20260101-040000-00000001.tmp").exists(), "and nothing else is touched");
         let (nightly, pre) = snapshots_before_purge(&cfg);
         assert!(nightly.is_empty() && pre.len() == 2, "a purge is told what predates it");
@@ -1742,6 +1830,7 @@ mod tests {
         let (cfg, _) = data_with_one_attachment(&src.0);
         let root = cfg.backup_dir();
         fs::create_dir_all(&root).unwrap();
+        fs::write(root.join(MARKER), b"Chorus backups\n").unwrap();
         let abandoned = root.join(format!("{UNFINISHED}chorus-20200101-040000-0000aaaa"));
         fs::create_dir(&abandoned).unwrap();
         fs::write(abandoned.join("chorus.db"), b"plaintext of a killed run").unwrap();
@@ -1864,6 +1953,11 @@ mod tests {
         let root = target.join(format!("backup-rotation-test-{:016x}", rand::random::<u64>()));
         fs::create_dir_all(root.join("blobs")).unwrap();
         fs::write(root.join("blobs/keep"), b"immutable").unwrap();
+        fs::write(root.join(MARKER), b"Chorus backups\n").unwrap();
+        // a directory whose name only starts like a snapshot is not one, even with a manifest
+        let stranger = root.join("chorus-notes");
+        fs::create_dir(&stranger).unwrap();
+        fs::write(stranger.join("manifest.json"), b"{}").unwrap();
         for day in 1..=4 {
             let snapshot = root.join(format!("chorus-202601{day:02}-040000-00000001"));
             fs::create_dir(&snapshot).unwrap();
@@ -1879,6 +1973,7 @@ mod tests {
         assert!(!root.join("chorus-20260102-040000-00000001").exists());
         assert!(root.join("chorus-20260103-040000-00000001").exists());
         assert!(root.join("chorus-20260104-040000-00000001").exists());
+        assert!(stranger.join("manifest.json").is_file(), "a stranger's chorus-notes/ is never listed or deleted");
         assert_eq!(fs::read(root.join("blobs/keep")).unwrap(), b"immutable");
         fs::remove_dir_all(root).unwrap();
     }
@@ -1936,6 +2031,7 @@ mod tests {
         let root =
             crate::private_fs::Tree(target.join(format!("backup-rotation-alias-{:016x}", rand::random::<u64>())));
         fs::create_dir(&root.0).unwrap();
+        fs::write(root.0.join(MARKER), b"Chorus backups\n").unwrap();
         let kept = root.0.join("chorus-20260104-040000-00000001");
         fs::create_dir(&kept).unwrap();
         fs::write(kept.join("manifest.json"), b"{}").unwrap();
