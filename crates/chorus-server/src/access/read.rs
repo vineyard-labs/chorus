@@ -507,14 +507,38 @@ pub fn backfill_for_public_send(conn: &Connection, o: &Op) -> anyhow::Result<Vec
 /// `?2` = the account, `?3` = 1 for an API token (own messages and own-only ancestors, requiring `view`).
 pub(crate) fn message_sql() -> String {
     format!(
-        "m.deleted_at IS NULL AND c.deleted_at IS NULL AND m.account_id IS NOT NULL
-         AND EXISTS (SELECT 1 FROM scope_access sa WHERE sa.account_id=?2 AND sa.scope='space:'||c.space_id)
-         AND ((?3 = 0 AND ((m.account_id=?2 AND {live_ch}) OR {vis_msg}))
-              OR (?3 <> 0 AND m.account_id=?2 AND {tok_chan}))",
-        live_ch = live_channel_sql("m.channel_id"),
-        vis_msg = shared_message_sql("?2"),
+        "{live} AND ((?3 = 0 AND {device}) OR (?3 <> 0 AND m.account_id=?2 AND {tok_chan}))",
+        live = live_message_sql("?2"),
+        device = device_readable_sql("?2"),
         tok_chan = visible_channel_expr_sql("?2", "m.channel_id", Some("?3")),
     )
+}
+
+/// The row half of every message read (`m` a message, `c` its channel, `account` an SQL
+/// expression): the message and its channel live, an author on record (a damaged authorless row is
+/// never readable), and the space's scope held by the reader.
+fn live_message_sql(account: &str) -> String {
+    format!(
+        "m.deleted_at IS NULL AND c.deleted_at IS NULL AND m.account_id IS NOT NULL
+         AND EXISTS (SELECT 1 FROM scope_access sa WHERE sa.account_id={account} AND sa.scope='space:'||c.space_id)"
+    )
+}
+
+/// What a device session (`account`, an SQL expression) may read of the message `m`: its own in a
+/// live channel, or a shared one ([`shared_message_sql`]).
+fn device_readable_sql(account: &str) -> String {
+    format!(
+        "((m.account_id={account} AND {live_ch}) OR {vis_msg})",
+        live_ch = live_channel_sql("m.channel_id"),
+        vis_msg = shared_message_sql(account),
+    )
+}
+
+/// SQL boolean: may a device session of `account` (an SQL expression) read the message `m` (in
+/// channel `c`) now? Exactly [`message_sql`]'s device rule, for callers with their own parameters
+/// (a poll's readability; Astra stage-A review, finding 4).
+pub(crate) fn device_message_sql(account: &str) -> String {
+    format!("({} AND {})", live_message_sql(account), device_readable_sql(account))
 }
 
 /// Whether `account` (a device session, not a token) may read message `id` here: the rule of

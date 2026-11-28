@@ -200,3 +200,56 @@ fn every_read_caller_has_a_row() {
     let stale: Vec<&&str> = known.keys().filter(|f| !f.starts_with("access/") && !callers.contains_key(**f)).collect();
     assert!(stale.is_empty(), "caller-matrix rows for files that no longer ask access::read: {stale:?}");
 }
+
+fn vote_on(w: &mut World, voter: &str, member: &str, target: &str) -> chorus_core::op::Op {
+    let at = w.at();
+    chorus_core::op::Op {
+        id: chorus_core::id::new_id(at as u64, [77; 10]),
+        kind: "poll.vote".into(),
+        v: 1,
+        scope: format!("account:{voter}"),
+        entity_id: Some(target.into()),
+        hlc: chorus_core::hlc::Hlc::new(at as u64, 0, 1),
+        device_at: at,
+        tz_offset_min: 0,
+        mono: None,
+        boot_id: None,
+        time_source: chorus_core::time::TimeSource::Auto,
+        seen_seq: 0,
+        member_id: None,
+        payload: json!({"member_id": member, "choices": ["y"]}),
+        seq: None,
+        account_id: Some(voter.into()),
+        device_id: Some("phone".into()),
+        occurred_at: Some(at),
+        received_at: Some(at),
+    }
+}
+
+/// Astra stage-A review, finding 4: a poll's readability is the REST read rule (`read::device_message_sql`),
+/// not a copy of it. A damaged message with no author is hidden from REST, so a vote naming it gets
+/// the same answer as a vote naming an id the server has never seen.
+#[test]
+fn a_poll_vote_reads_a_message_exactly_as_rest_does() {
+    let mut f = fixture();
+    let (alice, bob) = (f.viewers[0].clone(), f.viewers[1].clone());
+    let open = f.channels[0].1.clone();
+    let a_member: String =
+        f.w.c.query_row("SELECT id FROM member WHERE account_id = ?1", [&alice], |r| r.get(0)).unwrap();
+    let b_member: String =
+        f.w.c.query_row("SELECT id FROM member WHERE account_id = ?1", [&bob], |r| r.get(0)).unwrap();
+    let space = f.space.clone();
+    let damaged = f.w.say(&alice, &space, &open, &[&a_member], "no author");
+    f.w.c.execute("UPDATE message SET account_id = NULL WHERE id = ?1", [&damaged]).unwrap();
+    assert!(
+        messages::one(&f.w.c, &Principal::owner(&bob), &damaged).unwrap().is_none(),
+        "REST hides an authorless row"
+    );
+    let unknown = f.w.id();
+    let on_damaged = vote_on(&mut f.w, &bob, &b_member, &damaged);
+    let on_unknown = vote_on(&mut f.w, &bob, &b_member, &unknown);
+    let at = f.w.at();
+    let damaged_answer = chorus_server::polls::vote_denied(&f.w.c, &bob, &on_damaged, at).unwrap();
+    let unknown_answer = chorus_server::polls::vote_denied(&f.w.c, &bob, &on_unknown, at).unwrap();
+    assert_eq!(damaged_answer, unknown_answer, "a poll vote tells a hidden damaged row apart from an unknown id");
+}

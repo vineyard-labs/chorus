@@ -377,10 +377,6 @@ const RULES: &[Rule] = &[
                 reason: "message/channel REST reach check until Slice 1b `access/`",
             },
             AllowEntry {
-                file: "crates/chorus-server/src/polls.rs",
-                reason: "poll vote readability scope check until Slice 1b `access/`",
-            },
-            AllowEntry {
                 file: "crates/chorus-server/src/access/scope.rs",
                 reason: "the one `scope_access` writer (`grant`, `revoke`, `refresh`)",
             },

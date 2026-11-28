@@ -62,13 +62,10 @@ fn can_read(conn: &Connection, account: &str, id: &str, parent: &Parent) -> anyh
 /// Whether `account` may read message (`is_message`) or post `id` now, poll or not.
 fn readable(conn: &Connection, account: &str, id: &str, is_message: bool) -> anyhow::Result<bool> {
     let sql = if is_message {
+        // the REST read rule itself (`access::read`), never a copy of it (Astra A-4)
         format!(
-            "SELECT EXISTS(SELECT 1 FROM message m JOIN channel c ON c.id = m.channel_id
-               WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL
-                 AND EXISTS (SELECT 1 FROM scope_access sa WHERE sa.account_id = ?2 AND sa.scope = 'space:'||c.space_id)
-                 AND ((m.account_id = ?2 AND {}) OR {}))",
-            crate::access::read::live_channel_sql("m.channel_id"),
-            crate::access::read::shared_message_sql("?2")
+            "SELECT EXISTS(SELECT 1 FROM message m JOIN channel c ON c.id = m.channel_id WHERE m.id = ?1 AND {})",
+            crate::access::read::device_message_sql("?2")
         )
     } else {
         format!(
