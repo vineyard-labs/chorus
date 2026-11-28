@@ -61,6 +61,18 @@ fn file_key_problem(path: &str, value: &Value) -> bool {
     false
 }
 
+/// Whether a value present at a sealed path still needs sealing: `false` for a value that is
+/// already a well-formed envelope (§3.1) — one this build reads — and `true` otherwise. [`plan`]
+/// gives such a value no slot and [`finish`] does not demand one, so a writer can never be handed an
+/// envelope to seal again: the outer envelope would open to an object, which every reader answers
+/// `bad_input` for at a file-key path (laneB E1 fix-r4 F1). A value that merely *looks* sealed, or
+/// whose `$s` is a version this build cannot read, is plaintext here: the write side seals what a
+/// caller holds, and a newer-version value that is really an envelope is the reader's business
+/// (`open_plan`'s `newer` list), not the writer's to pass through.
+fn needs_sealing(value: &Value) -> bool {
+    envelope::Envelope::from_value(value).is_err()
+}
+
 /// The file-key rule of §3.6 as one stable answer for a consumer outside core: why `value` cannot
 /// stand at `path` (a file key or a card's own `avatar_key` that is not `b64(F)` for 32 bytes), or
 /// `None` when it can. `api::seal_op_value_problem` is its only caller: the page asks core rather
@@ -175,8 +187,13 @@ pub const OP_DEPTH: usize = envelope::MAX_DEPTH + OP_WRAPPER_DEPTH;
 /// list and one `[kid, wrap]` pair (a `k` envelope needs only the first).
 const ENVELOPE_DEPTH: usize = 3;
 
-/// What to seal in this op: a slot for every sealed path present (§3.3). `created` is the op that
-/// created the item for an edit, whose values its envelopes bind ([`classes::bound_values_opt`]).
+/// What to seal in this op: a slot for every sealed path present that still holds plaintext (§3.3).
+/// `created` is the op that created the item for an edit, whose values its envelopes bind
+/// ([`classes::bound_values_opt`]).
+///
+/// A value that is already an envelope (§3.1) is already sealed: it gets no slot, so planning a
+/// sealed op is the empty list (a retry does not seal twice) and `finish` leaves it as it stands.
+/// [`needs_sealing`] is that rule, one for both entry points.
 ///
 /// A sealed path must leave room for its envelope: the op the caller finishes is read again by
 /// `finish`, `check` and `open` within [`OP_DEPTH`], so a value whose position (the op object, the
@@ -191,28 +208,28 @@ pub fn plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Result<Ve
     if let Some(path) = plain_envelopes(&classified, op.payload, &index).first() {
         return Err(format!("{}: {path}: bad_envelope (a plain value shaped like an envelope)", op.kind));
     }
-    // the op as a caller re-plans it after sealing (every sealed path that holds a value holds an
-    // envelope) is a path-stability check in the tests, not a plaintext to judge; a payload with
-    // any plaintext left is judged as one
-    let presented = present(op.kind, &classified, op.payload, &index)?;
+    // only plaintext is planned: a value that is already an envelope has nothing to seal, so a
+    // caller re-planning a sealed op gets the empty list and cannot seal an envelope twice
+    // (laneB E1 fix-r4 F1)
+    let mut to_seal: Vec<Present> = Vec::with_capacity(classified.sealed.len());
+    for sealed in present(op.kind, &classified, op.payload, &index)? {
+        if needs_sealing(sealed.value) {
+            to_seal.push(sealed);
+        }
+    }
     // nothing to seal is nothing to bind, and a local op has no account until ingest stamps it
     // (`replica.rs`): an op whose sealed table names no path — a `message.delete`, whose only field
     // is its plain `message_id` — is planned as the empty slot list, not refused for an account it
-    // never uses (laneB E1 fix-r3 R1). An op that does have sealed fields still needs it, below.
-    if presented.is_empty() {
+    // never uses (laneB E1 fix-r3 R1). So is an op whose sealed paths all hold envelopes, which is
+    // what a retry plans. An op that does have plaintext to seal still needs the account, below.
+    if to_seal.is_empty() {
         return Ok(Vec::new());
     }
-    // a payload that is already sealed is judged for its paths only: each sealed value is an
-    // envelope, not a plaintext, so the file-key rule is not theirs to judge. "Already sealed" is a
-    // well-formed envelope, not merely an object with `$s`: an object with a broken version at a
-    // file-key path is plaintext that must be refused here, or the plan would seal a value the
-    // reader answers `bad_input` for (laneB E1 fix-r3, found by `seal_op_props`)
-    let already_sealed = presented.iter().all(|p| envelope::Envelope::from_value(p.value).is_ok());
     let mut slots = Vec::with_capacity(classified.sealed.len());
     // the bound values every path shares are serialised once, not once per field (A1, A2)
     let (_, common) = classes::bound_common(op.kind, op.account_id, op.payload, created)?;
     let mut ad_bytes = 0usize;
-    for sealed in presented {
+    for sealed in to_seal {
         let path = sealed.path;
         let position = 1 + classified.segments(&path).map_or(0, <[_]>::len);
         if position + ENVELOPE_DEPTH > OP_DEPTH {
@@ -237,8 +254,9 @@ pub fn plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Result<Ve
         let ad = ad::ad(&coordinates.borrow(), &bound).map_err(|e| e.code().to_string())?;
         // §3.6: a file key (or a card's avatar key) is `b64(F)` for 32 bytes; a writer that holds
         // another string cannot seal a key any reader would use, so it is refused before encryption.
-        // A payload that is already sealed is left to the path comparison below.
-        if !already_sealed && file_key_problem(&path, sealed.value) {
+        // This is the reader's own rule (`open` and `open_finish` call the same function on the
+        // opened value), so no slot leaves `plan` that the writer's own reader rejects (fix-r4 F1)
+        if file_key_problem(&path, sealed.value) {
             return Err(format!("{}: {path}: bad_input (a file key is the base64url of 32 bytes)", op.kind));
         }
         // §3.4: a fraction, an integer outside ±(2^53 - 1) or nesting past the limit has no text
@@ -254,11 +272,14 @@ pub fn plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Result<Ve
 
 /// Put each envelope at its path (a value in §3.1's form) and return the payload. Refuses a slot
 /// list that does not name exactly the paths [`plan`] returned for this payload: a sealed value
-/// can never be left plain by mistake, and no envelope can be put at a path that is not sealed.
+/// can never be left plain by mistake, and no envelope can be put at a path that is not sealed. A
+/// sealed path that already holds an envelope needs no slot ([`needs_sealing`]), so finishing a
+/// sealed op with the empty list gives it back unchanged.
 pub fn finish(kind: &str, payload: &Value, sealed: &[(String, Value)]) -> Result<Value, String> {
     let classified = classes::classify(kind, payload)?;
     let index = IdIndex::new(payload);
-    let want = present(kind, &classified, payload, &index)?;
+    let want: Vec<Present> =
+        present(kind, &classified, payload, &index)?.into_iter().filter(|p| needs_sealing(p.value)).collect();
     // each slot's rule, read once: the envelope-form check is then a lookup per slot, not a scan of
     // every sealed path (laneB E1 Astra A1, fix-r2 F7). Ordered, not hashed: core holds no
     // automatically seeded hash state (laneB E1 fix-r3 R9)
@@ -1329,11 +1350,12 @@ mod tests {
         assert_eq!(tests_counter::path_compares(), 0, "a length difference needs no comparison");
         // the refill boundary is the same match over the reader's path list
         let sealed_payload = sealed_everywhere(&payload);
-        let opened: Vec<(String, Value)> = open_plan(parts("message.send", "space:s1", Some("m1"), &sealed_payload), None)
-            .slots
-            .iter()
-            .map(|slot| (slot.path.clone(), Value::Null))
-            .collect();
+        let opened: Vec<(String, Value)> =
+            open_plan(parts("message.send", "space:s1", Some("m1"), &sealed_payload), None)
+                .slots
+                .iter()
+                .map(|slot| (slot.path.clone(), Value::Null))
+                .collect();
         assert!(open_finish("message.send", &sealed_payload, &opened).is_ok());
         let mut stale = opened.clone();
         stale[0].0 = "not_a_sealed_path".into();
@@ -1545,21 +1567,31 @@ mod tests {
         assert_eq!(paths, vec!["entities", "text"]);
     }
 
-    /// laneB E1 fix-r3 (found by `seal_op_props`): an object that merely *looks* sealed (an object
-    /// with `$s`) at a file-key path was treated as an already-sealed value and exempted from the
-    /// file-key rule, so the plan sealed an object that every reader answers `bad_input` for. Only a
-    /// well-formed envelope is already sealed; anything else there is plaintext and is refused.
+    /// laneB E1 fix-r3 (found by `seal_op_props`) and fix-r4: an object that merely *looks* sealed
+    /// (an object with `$s`) at a file-key path was treated as an already-sealed value and exempted
+    /// from the file-key rule, so the plan sealed an object that every reader answers `bad_input`
+    /// for. Only a well-formed envelope is already sealed, and it now gets no slot at all: `plan`
+    /// and `finish` read the same rule ([`needs_sealing`]), so no caller is ever handed an envelope
+    /// to seal again — which opens to an object and fails the reader's file-key check.
     #[test]
     fn a_file_key_that_only_looks_sealed_is_refused_not_sealed() {
         let payload = json!({"avatar_key":{"$s":null,"text":false},"avatar_blob":[],
             "color":[[]],"member_ids":{"value":0,"w":0}});
         let err = plan(parts("channel.create", "space:s1", Some("ch1"), &payload), None).unwrap_err();
         assert!(err.contains("avatar_key"), "{err}");
-        // a real envelope at that path is an already-sealed value and plans again, unchanged
+        // a real envelope at that path is an already-sealed value: nothing to seal, and finishing
+        // with the empty list gives the op back as it stands — a retry, not a second seal
         let sealed = json!({"avatar_key":any_envelope(),"avatar_blob":[],"color":[]});
-        let slots = plan(parts("channel.create", "space:s1", Some("ch1"), &sealed), None).unwrap();
+        assert_eq!(plan(parts("channel.create", "space:s1", Some("ch1"), &sealed), None).unwrap(), Vec::new());
+        assert_eq!(finish("channel.create", &sealed, &[]).unwrap(), sealed);
+        // the normal contract on the same case: the 32-byte key plans, seals, finishes and opens back
+        let plain = json!({"avatar_key":super::super::enc::b64(&[0x44; 32]),"avatar_blob":[],"color":[]});
+        let slots = plan(parts("channel.create", "space:s1", Some("ch1"), &plain), None).unwrap();
         assert_eq!(slots.len(), 1, "{slots:?}");
         assert_eq!(slots[0].path, "avatar_key");
+        let finished = finish("channel.create", &plain, &seal_all(&slots)).unwrap();
+        let opened = open(parts("channel.create", "space:s1", Some("ch1"), &finished), None, resolve_all).unwrap();
+        assert_eq!(opened.op, plain);
     }
 
     /// laneB E1 fix-r3 R1: an op with no sealed field has nothing to seal, so it is planned as the
@@ -2062,8 +2094,11 @@ mod open_tests {
         assert_eq!(text.field, None);
         assert_eq!(text.kids, vec![KID]);
         assert_eq!(text.envelope, envelope(KID, [1; 12], 32));
-        // the AD and bound values are the ones `plan` builds: one definition of §3.3's input
-        let want = plan(op, None).unwrap();
+        // the AD and bound values are the ones `plan` builds: one definition of §3.3's input. The
+        // writer plans the plaintext, and AD does not depend on the value (§3.3), so the plaintext
+        // op's plan is the same input the sealed one's opener names.
+        let plain = message(json!("hi"), json!([]));
+        let want = plan(parts("message.send", &plain), None).unwrap();
         let expected = want.iter().find(|s| s.path == "text").unwrap();
         assert_eq!(text.ad, expected.ad);
         assert_eq!(text.bound, expected.bound);
@@ -2174,8 +2209,11 @@ mod open_tests {
         let op = parts("message.edit", &edit);
         let planned = open_plan(op, Some(creator));
         assert_eq!(planned.slots.len(), 1, "{:?}", planned.slots);
-        // the slot's AD is the one `plan` binds with the creating op, not the edit's own account
-        let expected = plan(op, Some(creator)).unwrap();
+        // the slot's AD is the one `plan` binds with the creating op, not the edit's own account;
+        // the writer's plan is over the plaintext edit, since a sealed value gets no slot (F1)
+        let plain = json!({"message_id":"msg1","text":"hi","entities": Value::Null});
+        let expected = plan(parts("message.edit", &plain), Some(creator)).unwrap();
+        assert_eq!(expected.len(), 1, "{expected:?}");
         assert_eq!(planned.slots[0].ad, expected[0].ad);
         assert_eq!(planned.slots[0].bound, expected[0].bound);
     }

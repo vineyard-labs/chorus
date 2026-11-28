@@ -813,7 +813,9 @@ fn slot_json(slot: &crate::seal::op::Slot) -> Value {
 
 /// What to seal in one op: `[{"path","rule","field","coordinates","bound","ad","canonical"}]`,
 /// sorted by path, with `ad` and `canonical` as base64url bytes (§3.3, §3.4). `canonical` is the
-/// value's canonical JSON text unpadded: `cipher::seal_k`/`seal_w` pad it once.
+/// value's canonical JSON text unpadded: `cipher::seal_k`/`seal_w` pad it once. A sealed path that
+/// already holds a well-formed envelope is already sealed and gets no slot, so a sealed op plans as
+/// the empty list (`ops_plan_already_sealed_empty`); `seal_op_finish` reads the same rule.
 pub fn seal_op_plan(op_json: &str, created_json: &str) -> Result<String, String> {
     let (o, payload) = op_and_payload(op_json)?;
     let kind = class_kind(&o)?.to_string();

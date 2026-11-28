@@ -504,7 +504,9 @@ fn round_trip(kind: &str, payload: &Value) {
     let sealed = finish(kind, payload, &seal_all(&slots)).unwrap_or_else(|e| panic!("{kind}: finish: {e}"));
     let failures = check(kind, &sealed);
     assert!(failures.is_empty(), "{kind}: check: {failures:?}\n{sealed}");
-    // the sealed op classifies to the same paths (nothing dropped, nothing new)
+    // the sealed op has nothing left to seal: a retry plans as the empty list, and finishing it with
+    // that list gives the op back unchanged rather than sealing an envelope inside an envelope
+    // (laneB E1 fix-r4 F1)
     let again = plan(
         OpParts {
             kind,
@@ -517,9 +519,14 @@ fn round_trip(kind: &str, payload: &Value) {
         creator,
     )
     .unwrap_or_else(|e| panic!("{kind}: plan of the sealed op: {e}"));
+    assert!(
+        again.is_empty(),
+        "{kind}: the sealed op plans slots: {:?}",
+        again.iter().map(|s| &s.path).collect::<Vec<_>>()
+    );
+    let unchanged = finish(kind, &sealed, &[]).unwrap_or_else(|e| panic!("{kind}: finish of the sealed op: {e}"));
+    assert_eq!(unchanged, sealed, "{kind}: finishing the sealed op with no slots changed it");
     let paths: Vec<&str> = slots.iter().map(|s| s.path.as_str()).collect();
-    let sealed_paths: Vec<&str> = again.iter().map(|s| s.path.as_str()).collect();
-    assert_eq!(paths, sealed_paths, "{kind}: the sealed op's paths");
     // the keyless opener names the same paths with the same ADs, so the cipher loop it feeds opens
     // exactly what the plan sealed (E1d, D-443)
     let opener = open_plan(
