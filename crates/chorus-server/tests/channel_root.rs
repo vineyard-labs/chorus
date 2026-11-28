@@ -334,3 +334,50 @@ fn late_parent_tombstone_places_waiting_subtree() {
     assert_eq!(chain::recorded_root(&c, &id(32)).unwrap(), Some((root, 3)), "the tombstone woke the subtree");
     assert_live_walk_rebuild_agree(&mut c, "late purged parent");
 }
+
+/// Astra stage-A review, finding 3: threads in two spaces wait on one missing parent; when the
+/// parent arrives in the second space, its waiter there is placed whichever waiter came first (the
+/// other stays unplaced: its parent is in another space).
+#[test]
+fn a_late_parent_places_its_waiter_whatever_space_waits_first() {
+    for b_first in [false, true] {
+        let (sa, sb) = (space_scope(10), space_scope(11));
+        let (a, b) = (id(10), id(11));
+        let (ra, rb, ta, tb, m) = (id(20), id(21), id(30), id(31), id(40));
+        let thread = |n, sc: &str, sp: &str, ch: &str| {
+            op(
+                n,
+                "channel.create",
+                sc,
+                ch,
+                json!({"space_id": sp, "kind": "thread", "name": "t", "parent_message_id": m}),
+            )
+        };
+        let mut ops = vec![
+            op(0, "space.create", &sa, &a, json!({"kind": "internal", "name": "A"})),
+            op(1, "space.create", &sb, &b, json!({"kind": "internal", "name": "B"})),
+            op(2, "channel.create", &sa, &ra, json!({"space_id": a, "kind": "text", "name": "a"})),
+            op(3, "channel.create", &sb, &rb, json!({"space_id": b, "kind": "text", "name": "b"})),
+        ];
+        let (wa, wb) = (thread(4, &sa, &a, &ta), thread(5, &sb, &b, &tb));
+        if b_first {
+            ops.extend([wb, wa]);
+        } else {
+            ops.extend([wa, wb]);
+        }
+        ops.push(op(
+            6,
+            "message.send",
+            &sb,
+            &m,
+            json!({"channel_id": rb, "authors": [id(50)], "text": "x", "entities": []}),
+        ));
+        let mut c = fresh();
+        for o in &ops {
+            apply(&c, o);
+        }
+        assert_eq!(chain::recorded_root(&c, &tb).unwrap(), Some((rb.clone(), 1)), "b_first {b_first}");
+        assert_eq!(chain::recorded_root(&c, &ta).unwrap(), None, "b_first {b_first}: a parent in another space");
+        assert_live_walk_rebuild_agree(&mut c, &format!("two waiting spaces, b_first {b_first}"));
+    }
+}

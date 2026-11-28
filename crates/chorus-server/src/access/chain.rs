@@ -885,16 +885,18 @@ pub(crate) fn place_channel(conn: &Connection, channel_id: &str) -> rusqlite::Re
 
 /// A late `message.send`/`forward` (`message_id`): the threads waiting on it as their parent (the
 /// `channel(parent_message_id)` index, an empty probe for nearly every message) are placed now,
-/// with their whole subtree.
+/// with their whole subtree. Every space with a waiter is settled: threads in several spaces can
+/// name one parent, and only the one in the parent's own space can be placed (Astra stage-A review,
+/// finding 3: settling one arbitrary waiter's space could miss it).
 pub(crate) fn place_waiting_on(conn: &Connection, message_id: &str) -> rusqlite::Result<()> {
-    let space: Option<String> = conn
+    let spaces: Vec<String> = conn
         .prepare_cached(
-            "SELECT space_id FROM channel WHERE parent_message_id = ?1 AND root_channel_id IS NULL
-               AND coalesce(space_id, '') <> '' LIMIT 1",
+            "SELECT DISTINCT space_id FROM channel WHERE parent_message_id = ?1 AND root_channel_id IS NULL
+               AND coalesce(space_id, '') <> ''",
         )?
-        .query_row([message_id], |r| r.get(0))
-        .optional()?;
-    if let Some(space) = space {
+        .query_map([message_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for space in spaces {
         settle_roots(conn, &space)?;
     }
     Ok(())
