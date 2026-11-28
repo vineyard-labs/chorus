@@ -110,40 +110,77 @@ pub fn value_problem(path: &str, value: &Value) -> Option<&'static str> {
     file_key_problem(path, value).then_some("bad_input")
 }
 
-/// The most associated-data bytes one op's plan may build. A message's every sealed field binds
-/// its `attachments` list, so N fields over an M-byte list are N × M bytes of AD; a hostile record
-/// with many fields and a long list would make a reader allocate far more than its own size before
-/// any tag is checked. The plan is refused `bad_input` past this cap, which is checked from lengths
-/// before any AD is built (laneB E1 Astra A2, documented as D-465).
+/// The most associated-data bytes one op's sealed fields may bind together. A message's every
+/// sealed field binds its `attachments` list, so N fields over an M-byte list are N × M bytes of
+/// AD; a hostile record with many fields and a long list would make a reader allocate far more than
+/// its own size before any tag is checked. A record past it is refused `bad_input` with an empty
+/// path, measured from lengths before any AD is built (laneB E1 Astra A2, documented as D-465).
 pub const MAX_PLAN_AD_BYTES: usize = 8 * 1024 * 1024;
 
-/// Whether this payload is past the size the server accepts ([`crate::op::MAX_PAYLOAD_BYTES`], the
-/// same canonical JSON text `op::validate` measures). The open entry points refuse it as one
-/// `bad_input` before classify, resolve or build anything, so a reader's work follows the size of
-/// the records the server stores rather than a hostile op's (laneB E1 fix-r2 F3).
-fn over_payload_cap(payload: &Value) -> bool {
-    serde_json::to_vec(payload).map_or(true, |text| text.len() > crate::op::MAX_PAYLOAD_BYTES)
+/// One limit to apply to a record: its payload, or one field's §3.3 binding with the AD the
+/// record's earlier fields already bind.
+enum Limit<'m> {
+    /// The payload as the reader sees it, sealed fields included.
+    Payload(&'m Value),
+    /// One field's binding — its coordinates, the record's shared bound values and the field's own,
+    /// measured by reference — and the running AD total of the record.
+    Binding {
+        coordinates: &'m OwnedCoordinates,
+        shared: &'m [(String, String)],
+        extra: &'m [(String, String)],
+        total: &'m mut usize,
+    },
 }
 
-const AD_FRAME: &[u8] = b"chorus-seal/1\0";
+/// Why a limit refuses: the code a reader answers, whether it refuses the whole record (an empty
+/// path, §8.3) or one field, and the reason for a writer's error text.
+struct Exceeded {
+    code: &'static str,
+    record: bool,
+    reason: &'static str,
+}
 
-/// The exact byte length of [`ad::ad`] for these coordinates and bound values laid end to end as
-/// separate slices — the shared ones and the field's own — without joining them, or `None` when it
-/// cannot be represented (the same inputs then fail in `ad::ad`). Measuring by reference is what
-/// keeps a refused field from costing anything proportional to the shared list (R4).
-fn ad_len_of(coordinates: &OwnedCoordinates, parts: &[&[(String, String)]]) -> Option<usize> {
-    let mut total = AD_FRAME.len();
-    for text in [coordinates.scope.as_str(), coordinates.table, coordinates.row.as_str(), coordinates.path.as_str()] {
-        total = total.checked_add(2)?.checked_add(text.len())?;
-    }
-    total = total.checked_add(2)?; // u16be(m)
-    for part in parts {
-        for (name, value) in *part {
-            total = total.checked_add(2)?.checked_add(name.len())?;
-            total = total.checked_add(2)?.checked_add(value.len())?;
+/// Every limit a reader or the server applies to a record, and the only place one is applied
+/// (laneB E1 fix-r6, D-443): the 256 KiB payload the server accepts (the same
+/// [`crate::op::MAX_PAYLOAD_BYTES`] and the same canonical JSON text `op::validate` measures, §8.3),
+/// the 65 535 bytes one `lp` value holds and the 65 535 bound pairs one AD holds (§3.3, §4.9, asked
+/// of [`ad::ad_len`], the predicate `ad::ad` asks too), and the 8 MiB of AD one op's sealed fields
+/// bind together ([`MAX_PLAN_AD_BYTES`], D-465). [`accept`] calls it over the whole record as the
+/// reader sees it — already-sealed fields included — for the writer's input and output and for
+/// every reader, so no writer can return a record a reader refuses for its size. Checked
+/// arithmetic throughout: a 32-bit build refuses rather than wrapping.
+fn limits(limit: Limit<'_>) -> Result<(), Exceeded> {
+    match limit {
+        Limit::Payload(payload) => {
+            let size = serde_json::to_vec(payload).map_or(usize::MAX, |text| text.len());
+            if size > crate::op::MAX_PAYLOAD_BYTES {
+                return Err(Exceeded {
+                    code: "bad_input",
+                    record: true,
+                    reason: "the payload is past the 256 KiB the server accepts",
+                });
+            }
+            Ok(())
+        }
+        Limit::Binding { coordinates, shared, extra, total } => {
+            let len = ad::ad_len(&coordinates.borrow(), &[shared, extra]).map_err(|e| Exceeded {
+                code: e.code(),
+                record: false,
+                reason: "a coordinate or bound value is past one lp, or the AD past 65 535 bound pairs",
+            })?;
+            match total.checked_add(len) {
+                Some(sum) if sum <= MAX_PLAN_AD_BYTES => {
+                    *total = sum;
+                    Ok(())
+                }
+                _ => Err(Exceeded {
+                    code: "bad_input",
+                    record: true,
+                    reason: "the op's sealed fields bind more than the associated data cap",
+                }),
+            }
         }
     }
-    Some(total)
 }
 
 /// One slot's copy of the shared bound values, counted in test builds: the plan copies them for a
@@ -204,149 +241,205 @@ fn present<'a>(
     Ok(out)
 }
 
-/// §3.3's associated data for one field, measured but not built: the coordinates, the field's own
-/// bound values and the exact byte length `ad::ad` would produce for them.
+/// Which reader judges a record. Every reader reads the same states ([`held`]) and applies the
+/// same [`limits`]; this names how it answers each state, in [`accept`] and nowhere else:
+///
+/// | state | `Writer` | `Sent` | `Opener` | `Refill` | `Server` |
+/// | --- | --- | --- | --- | --- | --- |
+/// | plaintext | seal it | `must_seal` | `must_seal` | `must_seal` | `must_seal` |
+/// | readable envelope | keep it | keep it | open it | refill it | pass |
+/// | later version | `bad_input` | `bad_input` | listed `newer` | listed `newer` | `newer_version` |
+/// | anything else | its code | its code | its code | its code | its code |
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reader {
+    /// The writer's input ([`plan`], [`finish`]): plaintext is what it seals. A later version is
+    /// not this build's to rewrite, so the record is refused rather than sealed over (§3.1; laneB
+    /// E1 fix-r5 finding 3).
+    Writer,
+    /// A record as the writer hands it over ([`finish`]'s output, [`plan`]'s predicted output):
+    /// every sealed field holds an envelope this build reads.
+    Sent,
+    /// [`open_plan`] (§8.3): a later version is "needs a newer Chorus", kept apart so a readable
+    /// sibling still opens (§3.1, A10).
+    Opener,
+    /// [`open_finish`]'s input: the opener's answers, without keys or bindings.
+    Refill,
+    /// [`check`], the server's keyless view (§8.2): a later version is refused as a new write.
+    Server,
+}
+
+/// Whether [`accept`] measures §3.3's binding of each field: only a reader that has the op's
+/// coordinates and, for an edit, the creating op can.
+#[derive(Clone, Copy)]
+enum Bind<'c> {
+    Skip,
+    Measure(Option<classes::Created<'c>>),
+}
+
+/// One way a reader refuses a record or one of its fields: `(path, code)`, an empty path for the
+/// whole record (§8.3), and a reason for a writer's error text.
+struct Failure {
+    path: String,
+    code: &'static str,
+    reason: Option<String>,
+}
+
+impl Failure {
+    fn at(path: &str, code: &'static str, reason: Option<String>) -> Self {
+        Self { path: path.to_string(), code, reason }
+    }
+
+    /// As a writer's (or the refill's) error: `{kind}: {path}: {code} ({reason})`, the path left out
+    /// for a whole-record refusal as §8.3 answers it.
+    fn error(&self, kind: &str) -> String {
+        let reason = self.reason.as_ref().filter(|r| !r.is_empty()).map_or_else(String::new, |r| format!(" ({r})"));
+        if self.path.is_empty() {
+            format!("{kind}: {}{reason}", self.code)
+        } else {
+            format!("{kind}: {}: {}{reason}", self.path, self.code)
+        }
+    }
+}
+
+/// §3.3's associated data for one field, measured by [`limits`] but not built.
 struct Binding {
     coordinates: OwnedCoordinates,
     extra: Vec<(String, String)>,
-    len: usize,
 }
 
-/// Why §3.3 cannot bind one field: the code its reader answers (`bad_input`), and what was missing
-/// or refused, for the writer's error text.
-struct BindingProblem {
-    code: &'static str,
-    detail: String,
+/// What the reader goes on with at one sealed path: plaintext the writer seals, or an envelope it
+/// keeps, opens or refills.
+enum Accepted<'a> {
+    Seal(&'a Value),
+    Open(envelope::Envelope, &'a Value),
 }
 
-/// One present sealed path of one record, read once: what it holds ([`Held`]) and, for a field
-/// whose value will carry an envelope (plaintext the writer seals, or one already there), the
-/// binding §3.3 asks for.
-struct Field<'a> {
+/// One accepted field, with its binding when [`Bind::Measure`] asked for it.
+struct Judged<'a> {
     path: String,
     rule: KeyRule,
-    held: Held<'a>,
-    binding: Result<Binding, BindingProblem>,
+    value: Accepted<'a>,
+    binding: Option<Binding>,
 }
 
-/// One record's sealed paths as its reader reads them (§3.1–§3.3), from one classification:
-/// the writer's [`plan`] (including a retry over a partly or fully sealed record) and the reader's
-/// [`open_plan`] both read this, so neither can accept a record the other refuses (laneB E1
-/// fix-r5).
-struct Review<'a> {
-    fields: Vec<Field<'a>>,
-    /// §3.3's shared bound values, computed once, and only when a field binds them.
-    common: Result<Vec<(String, String)>, BindingProblem>,
-    /// Whether the fields that carry an envelope in the finished record together bind more than
-    /// [`MAX_PLAN_AD_BYTES`] (D-465). Measured over every such field — the ones still plaintext
-    /// and the ones already sealed — because the reader will bind all of them once the writer is
-    /// done (laneB E1 fix-r5 finding 2).
-    over_ad: bool,
+/// A reader's verdict on one record: the fields it goes on with, the ones it refuses (in classify
+/// order, then the plain paths shaped like envelopes), the later-version fields an opener lists
+/// apart, the record's classification and its shared bound values.
+struct Verdict<'a, 'c> {
+    classified: std::borrow::Cow<'c, classes::Classified>,
+    fields: Vec<Judged<'a>>,
+    failures: Vec<Failure>,
+    newer: Vec<(String, u64)>,
+    common: Vec<(String, String)>,
 }
 
-/// Read a record's sealed paths once, with §3.3's binding measured for each. `Err` is a path
-/// `classify` produced that the payload cannot resolve — never a skip.
-fn review<'a>(
+/// The reader's acceptance of one record (§3.1–§3.6, §8.2, §8.3), and the one place a record's
+/// states and limits become answers (laneB E1 fix-r6, D-443). Every writer exit ([`plan`] on its
+/// input and its predicted output, [`finish`] on its input and its output) and every reader
+/// ([`open_plan`], [`open_finish`], [`check`]) calls it, so a writer can return only what the
+/// reader accepts: the payload cap first, then one classification, then each present sealed path
+/// read once ([`held`]) with its binding measured against the record's [`limits`], then the plain
+/// paths shaped like envelopes. `Err` refuses the whole record (an empty path); `classified` reuses
+/// a classification the caller already has.
+fn accept<'a, 'c>(
+    reader: Reader,
     op: OpParts<'a>,
-    classified: &classes::Classified,
-    index: &IdIndex,
-    created: Option<classes::Created<'_>>,
-) -> Result<Review<'a>, String> {
-    let presented = present(op.kind, classified, op.payload, index)?;
+    bind: Bind<'_>,
+    classified: Option<&'c classes::Classified>,
+) -> Result<Verdict<'a, 'c>, Failure> {
+    let record = |code: &'static str, reason: String| Failure { path: String::new(), code, reason: Some(reason) };
+    // F3: the payload cap first, so a hostile op's size never reaches classify or a per-field scan
+    limits(Limit::Payload(op.payload)).map_err(|e| record(e.code, e.reason.to_string()))?;
+    let classified = match classified {
+        Some(classified) => std::borrow::Cow::Borrowed(classified),
+        None => std::borrow::Cow::Owned(classes::classify(op.kind, op.payload).map_err(|e| record("bad_input", e))?),
+    };
+    // one index of the payload's id-addressed arrays for the whole op (F3)
+    let index = IdIndex::new(op.payload);
+    let presented = present(op.kind, &classified, op.payload, &index).map_err(|e| record("bad_input", e))?;
     let mut fields = Vec::with_capacity(presented.len());
-    let mut common: Option<Result<Vec<(String, String)>, BindingProblem>> = None;
-    let mut ad_bytes = 0usize;
-    let mut over_ad = false;
+    let mut failures: Vec<Failure> = Vec::new();
+    let mut newer: Vec<(String, u64)> = Vec::new();
+    // §3.3's shared values once for the whole op, never once per field (A1)
+    let mut common: Option<Result<Vec<(String, String)>, String>> = None;
+    let mut ad_total = 0usize;
     for sealed in presented {
-        let held = held(sealed.rule, sealed.value);
-        // a later version and a value that is no envelope bind nothing: the reader answers those
-        // without building an AD, so they never count against the op's budget (§8.3)
-        let binds = matches!(held, Held::Plain(_) | Held::Envelope(..));
-        let binding = if binds && !over_ad {
-            // the shared values once for the whole op, never once per field (A1); the field's own
-            // bindings are validated first, and the shared list is measured by reference, so a
-            // refused field copies nothing proportional to the list (R4)
-            let shared = common.get_or_insert_with(|| {
-                classes::bound_common(op.kind, op.account_id, op.payload, created)
-                    .map(|(_, bound)| bound)
-                    .map_err(|detail| BindingProblem { code: "bad_input", detail })
-            });
-            let binding = (|| {
-                let problem = |detail: String| BindingProblem { code: "bad_input", detail };
-                let coordinates = classes::coordinates_classified(op, classified, &sealed.path).map_err(problem)?;
-                let extra = classes::bound_extra(op.kind, op.payload, &sealed.path, created).map_err(problem)?;
-                let shared = shared
-                    .as_ref()
-                    .map_err(|problem| BindingProblem { code: problem.code, detail: problem.detail.clone() })?;
-                let len = ad_len_of(&coordinates, &[shared, &extra]).ok_or_else(|| problem(String::new()))?;
-                Ok(Binding { coordinates, extra, len })
-            })();
-            // the running total stops at the first field past the cap, so a hostile record is
-            // refused from lengths alone before any later field is looked at (A2, D-465)
-            if let Ok(binding) = &binding {
-                match ad_bytes.checked_add(binding.len) {
-                    Some(total) if total <= MAX_PLAN_AD_BYTES => ad_bytes = total,
-                    _ => over_ad = true,
+        let path = sealed.path;
+        // the state, and the code this reader answers for a plaintext field (the writer seals it)
+        let (value, plain_code) = match held(sealed.rule, sealed.value) {
+            Held::Plain(value) if reader == Reader::Writer => (Accepted::Seal(value), None),
+            Held::Plain(value) => (Accepted::Seal(value), Some("must_seal")),
+            Held::Envelope(parsed, value) => (Accepted::Open(parsed, value), None),
+            // §3.1: a later `$s` is "needs a newer Chorus" for a reader, a new write the server
+            // refuses, and a record a writer of this build cannot rewrite
+            Held::Newer(version) => {
+                match reader {
+                    Reader::Opener | Reader::Refill => newer.push((path, version)),
+                    Reader::Server => failures.push(Failure { path, code: "newer_version", reason: None }),
+                    Reader::Writer | Reader::Sent => failures.push(Failure {
+                        path,
+                        code: "bad_input",
+                        reason: Some("the field's envelope is of a later version this build cannot rewrite".into()),
+                    }),
                 }
+                continue;
             }
-            binding
-        } else {
-            Err(BindingProblem { code: "bad_input", detail: String::new() })
+            Held::Bad(code) => {
+                failures.push(Failure { path, code, reason: None });
+                continue;
+            }
         };
-        fields.push(Field { path: sealed.path, rule: sealed.rule, held, binding });
-    }
-    Ok(Review { fields, common: common.unwrap_or_else(|| Ok(Vec::new())), over_ad })
-}
-
-/// The first way a record is not one this build's reader accepts (§3.1–§3.3, §8.3), as
-/// `(path, code, reason)`: a value that looks sealed but is not an envelope it reads, an envelope
-/// its rule forbids or whose ciphertext is no padded size, a binding §3.3 cannot build, or the op's
-/// AD past the cap (an empty path, as §8.3 answers that one). Plaintext is not a problem here:
-/// [`plan`] seals it, and a reader answers `must_seal` per field. The writer's plan and finish
-/// require `None` of their own input and output, so a record the reader would refuse is never
-/// returned as a writer's result (laneB E1 fix-r5).
-fn unreadable<'r>(review: &'r Review<'_>) -> Option<(String, &'static str, Option<&'r str>)> {
-    if review.over_ad {
-        return Some((
-            String::new(),
-            "bad_input",
-            Some("the op's sealed fields bind more than the associated data cap"),
-        ));
-    }
-    for field in &review.fields {
-        match &field.held {
-            Held::Bad(code) => return Some((field.path.clone(), code, None)),
-            // a later version is not this build's to rewrite: an op this build cannot fully read is
-            // one it refuses to re-seal, rather than one it alters or hands to `check` to refuse
-            // (§3.1; laneB E1 fix-r5 finding 3)
-            Held::Newer(_) => {
-                return Some((
-                    field.path.clone(),
-                    "bad_input",
-                    Some("the field's envelope is of a later version this build cannot rewrite"),
-                ));
-            }
-            // a plaintext field is the writer's own work, not a value the record's reader refuses
-            Held::Plain(_) => {}
-            Held::Envelope(..) => {
-                if let Err(problem) = &field.binding {
-                    let reason = (!problem.detail.is_empty()).then_some(problem.detail.as_str());
-                    return Some((field.path.clone(), problem.code, reason));
+        // §3.3's binding of a field that carries (or will carry) an envelope, measured against the
+        // record's limits over every such field — plaintext and already sealed alike — because the
+        // reader binds all of them once the writer is done (laneB E1 fix-r5 finding 2). The field's
+        // own values are validated first and the shared list measured by reference, so a refused
+        // field copies nothing proportional to the list (R4).
+        let binding: Result<Option<Binding>, Failure> = match bind {
+            Bind::Skip => Ok(None),
+            Bind::Measure(created) => 'measure: {
+                let coordinates = match classes::coordinates_classified(op, &classified, &path) {
+                    Ok(coordinates) => coordinates,
+                    Err(e) => break 'measure Err(Failure::at(&path, "bad_input", Some(e))),
+                };
+                let extra = match classes::bound_extra(op.kind, op.payload, &path, created) {
+                    Ok(extra) => extra,
+                    Err(e) => break 'measure Err(Failure::at(&path, "bad_input", Some(e))),
+                };
+                let shared = common.get_or_insert_with(|| {
+                    classes::bound_common(op.kind, op.account_id, op.payload, created).map(|(_, bound)| bound)
+                });
+                let shared = match shared {
+                    Ok(shared) => shared,
+                    Err(e) => break 'measure Err(Failure::at(&path, "bad_input", Some(e.clone()))),
+                };
+                let limit = Limit::Binding { coordinates: &coordinates, shared, extra: &extra, total: &mut ad_total };
+                match limits(limit) {
+                    Ok(()) => Ok(Some(Binding { coordinates, extra })),
+                    // the running total stops at the first field past the cap, so a hostile record is
+                    // refused from lengths alone before any later field is looked at (A2, D-465)
+                    Err(e) if e.record => return Err(record(e.code, e.reason.to_string())),
+                    Err(e) => Err(Failure::at(&path, e.code, Some(e.reason.to_string()))),
                 }
             }
+        };
+        match (plain_code, binding) {
+            // a reader answers plaintext by its state; its binding still counted above
+            (Some(code), _) => failures.push(Failure { path, code, reason: None }),
+            (None, Ok(binding)) => fields.push(Judged { path, rule: sealed.rule, value, binding }),
+            (None, Err(failure)) => failures.push(failure),
         }
     }
-    None
-}
-
-/// [`unreadable`] as the writer's error: `{kind}: {path}: {code}`, with the path omitted for the
-/// op-level AD refusal as §8.3 answers it, and the reason in brackets when there is one.
-fn unreadable_error(kind: &str, review: &Review<'_>) -> String {
-    let Some((path, code, reason)) = unreadable(review) else {
-        return format!("{kind}: the record is readable");
-    };
-    let reason = reason.map_or_else(String::new, |reason| format!(" ({reason})"));
-    if path.is_empty() { format!("{kind}: {code}{reason}") } else { format!("{kind}: {path}: {code}{reason}") }
+    // §3.1: a plain value must not look sealed; every reader refuses it, and a writer never seals
+    // around it (laneB F5, Astra 8)
+    for path in plain_envelopes(&classified, op.payload, &index) {
+        failures.push(Failure {
+            path,
+            code: "bad_envelope",
+            reason: Some("a plain value shaped like an envelope".into()),
+        });
+    }
+    let common = common.and_then(Result::ok).unwrap_or_default();
+    Ok(Verdict { classified, fields, failures, newer, common })
 }
 
 /// The containers the op entry points (`api::seal_op_*`) allow around a sealed value, on top of the
@@ -365,65 +458,57 @@ const ENVELOPE_DEPTH: usize = 3;
 /// `created` is the op that created the item for an edit, whose values its envelopes bind
 /// ([`classes::bound_values_opt`]).
 ///
-/// The record is read once, as its reader reads it ([`review`]): a value that is already a
+/// The record is judged by the reader's own acceptance ([`accept`]): a value that is already a
 /// well-formed envelope (§3.1) gets no slot, so planning a sealed op is the empty list (a retry
 /// does not seal twice) and `finish` leaves it as it stands; a field of a later version makes the
 /// record one this build cannot rewrite, so it is refused rather than sealed over or written as
 /// content; and anything else the reader would refuse is refused here instead of being sealed
-/// around ([`unreadable`]). The AD budget is measured over every field that will carry an
-/// envelope — the plaintext ones and those already sealed — so a plan can never hand a caller a
-/// record the reader refuses as too expensive (D-465, laneB E1 fix-r5 findings 1–3).
+/// around. Every limit is measured over every field that will carry an envelope — the plaintext
+/// ones and those already sealed — so a plan can never hand a caller a record the reader refuses
+/// (D-465, laneB E1 fix-r5, fix-r6).
 ///
 /// A sealed path must leave room for its envelope: the op the caller finishes is read again by
 /// `finish`, `check` and `open` within [`OP_DEPTH`], so a value whose position (the op object, the
 /// payload and every container on its path) plus a `w` envelope would pass that bound is refused
 /// here, before anything is sealed, rather than sealed into an op no reader accepts (b3-r3 A2).
 pub fn plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Result<Vec<Slot>, String> {
-    let classified = classes::classify(op.kind, op.payload)?;
-    // one index of the payload's id-addressed arrays for the whole op (F3)
-    let index = IdIndex::new(op.payload);
-    // a plain value shaped like an envelope is what `check` and `open` refuse (`bad_envelope`,
-    // §3.1): refused here, by the same test, before anything is sealed around it (laneB F5, Astra 8)
-    if let Some(path) = plain_envelopes(&classified, op.payload, &index).first() {
-        return Err(format!("{}: {path}: bad_envelope (a plain value shaped like an envelope)", op.kind));
-    }
-    let review = review(op, &classified, &index, created)?;
+    let kind = op.kind;
+    let verdict = accept(Reader::Writer, op, Bind::Measure(created), None).map_err(|f| f.error(kind))?;
     // the reader's own acceptance of this record: a value it cannot read is never sealed around
     // (laneB E1 Astra A4, fix-r5 findings 1 and 3)
-    if unreadable(&review).is_some() {
-        return Err(unreadable_error(op.kind, &review));
+    if let Some(failure) = verdict.failures.first() {
+        return Err(failure.error(kind));
     }
-    let Review { fields, common, .. } = review;
+    let Verdict { classified, fields, common, .. } = verdict;
     // only plaintext is planned: a value that is already an envelope has nothing to seal, so a
     // caller re-planning a sealed op gets the empty list and cannot seal an envelope twice (F1)
     let mut slots: Vec<Slot> = Vec::with_capacity(fields.len());
     for field in fields {
-        let Held::Plain(value) = field.held else { continue };
+        let Accepted::Seal(value) = field.value else { continue };
         let path = field.path;
-        // every field with an envelope has a binding: `unreadable` answered None above
-        let Binding { coordinates, extra, .. } =
-            field.binding.map_err(|problem| format!("{}: {path}: {} ({})", op.kind, problem.code, problem.detail))?;
+        // the writer's acceptance measured every field's binding, or refused the record above
+        let Some(Binding { coordinates, extra }) = field.binding else {
+            return Err(format!("{kind}: {path}: bad_input (no binding)"));
+        };
         let position = 1 + classified.segments(&path).map_or(0, <[_]>::len);
         if position + ENVELOPE_DEPTH > OP_DEPTH {
-            return Err(format!("{}: {path}: bad_input (no room for its envelope within {OP_DEPTH})", op.kind));
+            return Err(format!("{kind}: {path}: bad_input (no room for its envelope within {OP_DEPTH})"));
         }
         // §3.6: a file key (or a card's avatar key) is `b64(F)` for 32 bytes; a writer that holds
         // another string cannot seal a key any reader would use, so it is refused before encryption.
         // This is the reader's own rule (`open` and `open_finish` call the same function on the
         // opened value), so no slot leaves `plan` that the writer's own reader rejects (fix-r4 F1)
         if file_key_problem(&path, value) {
-            return Err(format!("{}: {path}: bad_input (a file key is the base64url of 32 bytes)", op.kind));
+            return Err(format!("{kind}: {path}: bad_input (a file key is the base64url of 32 bytes)"));
         }
         // §3.4: a fraction, an integer outside ±(2^53 - 1) or nesting past the limit has no text
         // every platform reproduces, so it can never be a sealed value: the same check the
         // single-value entry points use refuses it here, before anything is encrypted
         let canonical =
-            envelope::canonical_value(value).map_err(|e| format!("{}: {path}: {}", op.kind, e.code()))?.into_bytes();
-        let mut bound = copy_common(
-            common.as_ref().map_err(|problem| format!("{}: {path}: {} ({})", op.kind, problem.code, problem.detail))?,
-        );
+            envelope::canonical_value(value).map_err(|e| format!("{kind}: {path}: {}", e.code()))?.into_bytes();
+        let mut bound = copy_common(&common);
         bound.extend(extra);
-        let ad = ad::ad(&coordinates.borrow(), &bound).map_err(|e| format!("{}: {path}: {}", op.kind, e.code()))?;
+        let ad = ad::ad(&coordinates.borrow(), &bound).map_err(|e| format!("{kind}: {path}: {}", e.code()))?;
         slots.push(Slot { path, rule: field.rule, coordinates, bound, ad, canonical });
     }
     Ok(slots)
@@ -432,57 +517,39 @@ pub fn plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Result<Ve
 /// Put each envelope at its path (a value in §3.1's form) and return the payload. Refuses a slot
 /// list that does not name exactly the paths [`plan`] returned for this payload: a sealed value
 /// can never be left plain by mistake, and no envelope can be put at a path that is not sealed. A
-/// sealed path that already holds an envelope needs no slot ([`held`]), so finishing a sealed op
-/// with the empty list gives it back unchanged.
+/// sealed path that already holds an envelope needs no slot, so finishing a sealed op with the
+/// empty list gives it back unchanged.
 ///
-/// The finished payload is read once more as the reader reads it ([`held`]): a card carrying a
-/// wrap list, a value that looks sealed but is not an envelope, a ciphertext that is no padded
-/// size, or a path left plaintext is a writer error, never a returned op (laneB E1 fix-r5
-/// finding 1). The AD budget is [`plan`]'s: finishing replaces values only at sealed paths, and
-/// §3.3 binds no sealed value, so the whole record's bound data — and its measured length — is the
-/// one plan accepted.
+/// The finished payload is judged once more by the reader's acceptance ([`accept`]): a card
+/// carrying a wrap list, a value that looks sealed but is not an envelope, a ciphertext that is no
+/// padded size, a path left plaintext or a record past a limit is a writer error, never a returned
+/// op (laneB E1 fix-r5 finding 1, fix-r6).
 pub fn finish(kind: &str, payload: &Value, sealed: &[(String, Value)]) -> Result<Value, String> {
-    let classified = classes::classify(kind, payload)?;
-    let index = IdIndex::new(payload);
-    let presented = present(kind, &classified, payload, &index)?;
-    // the paths that still hold plaintext, and their rules, read once with the reader's own states
-    let mut want: Vec<&str> = Vec::with_capacity(presented.len());
-    let mut rules: std::collections::BTreeMap<&str, KeyRule> = std::collections::BTreeMap::new();
-    for field in &presented {
-        if matches!(held(field.rule, field.value), Held::Plain(_)) {
-            want.push(field.path.as_str());
-            rules.insert(field.path.as_str(), field.rule);
-        }
+    let input = OpParts { kind, scope: None, entity_id: None, account_id: None, event_id: None, payload };
+    let verdict = accept(Reader::Writer, input, Bind::Skip, None).map_err(|f| f.error(kind))?;
+    if let Some(failure) = verdict.failures.first() {
+        return Err(failure.error(kind));
     }
-    let mut seen: Vec<&str> = Vec::with_capacity(sealed.len());
-    for (path, envelope) in sealed {
-        seen.push(path);
-        // a slot is an envelope this build just sealed: a later version or a malformed value is
-        // the caller's error, not a value to put in place
-        let env = envelope::Envelope::from_value(envelope).map_err(|e| format!("{kind}: {path}: {}", e.code()))?;
-        if let Some(rule) = rules.get(path.as_str())
-            && let Some(code) = envelope_form_problem(*rule, &env)
-        {
-            return Err(format!("{kind}: {path}: {code}"));
-        }
-        // §3.4: the server refuses a ciphertext that is not a padded size, and the cipher could
-        // never unpad it — a slot that is not one is a caller bug, not an op to return
-        if !pad::is_padded_len((env.ct.len() - envelope::TAG_LEN) as u64) {
-            return Err(format!("{kind}: {path}: bad_size"));
-        }
-    }
+    // the paths that still hold plaintext, as the writer's acceptance read them
+    let mut want: Vec<&str> = verdict
+        .fields
+        .iter()
+        .filter(|field| matches!(field.value, Accepted::Seal(_)))
+        .map(|field| field.path.as_str())
+        .collect();
+    let mut seen: Vec<&str> = sealed.iter().map(|(path, _)| path.as_str()).collect();
     // one sorted pass names a duplicate, rather than comparing every name with every other (A1)
     seen.sort_unstable();
     if let Some(pair) = seen.windows(2).find(|pair| pair[0] == pair[1]) {
         return Err(format!("{kind}: {} is sealed twice", pair[0]));
     }
-    let mut expected: Vec<&str> = want.clone();
-    expected.sort_unstable();
-    if !same_paths(&seen, &expected) {
+    want.sort_unstable();
+    if !same_paths(&seen, &want) {
         // no per-path scan of the other list: a stale list missing one of many paths answers at
         // once, and a same-length list costs one comparison per path (laneB E1 fix-r4 F4)
         return Err(format!("{kind}: slots do not match the sealed paths"));
     }
+    let classified = &verdict.classified;
     let mut out = payload.clone();
     // the clone's own id index, built before the first write (F3; see `open_finish`)
     let out_index = IdIndex::new(&out);
@@ -494,37 +561,15 @@ pub fn finish(kind: &str, payload: &Value, sealed: &[(String, Value)]) -> Result
         }
     }
     // the reader's acceptance of the writer's own output: every sealed path holds an envelope it
-    // reads (or one of a later version, left as it stands), and no path is left plaintext
-    let out_index = IdIndex::new(&out);
-    if let Some((path, code)) = finish_held(kind, &classified, &out, &out_index)? {
-        return Err(if path.is_empty() { format!("{kind}: {code}") } else { format!("{kind}: {path}: {code}") });
-    }
-    Ok(out)
-}
-
-/// The reader's structural acceptance of a finished payload, without keys: every present sealed
-/// path holds an envelope this build reads at its rule and padded, or one of a later version, and
-/// none is left plaintext. `None` when the reader would accept it. The paths are the ones
-/// `classified` names, so the walk is the same [`present`] one the readers use.
-fn finish_held(
-    kind: &str,
-    classified: &classes::Classified,
-    payload: &Value,
-    index: &IdIndex,
-) -> Result<Option<(String, &'static str)>, String> {
-    for field in present(kind, classified, payload, index)? {
-        match held(field.rule, field.value) {
-            Held::Plain(_) => return Ok(Some((field.path, "must_seal"))),
-            Held::Bad(code) => return Ok(Some((field.path, code))),
-            // a field of a later version is not this build's to finish (see `unreadable`)
-            Held::Newer(_) => return Ok(Some((field.path, "bad_input"))),
-            Held::Envelope(..) => {}
+    // reads, none is left plaintext, and the record is within every limit
+    {
+        let output = OpParts { payload: &out, ..input };
+        let sent = accept(Reader::Sent, output, Bind::Skip, Some(classified)).map_err(|f| f.error(kind))?;
+        if let Some(failure) = sent.failures.first() {
+            return Err(failure.error(kind));
         }
     }
-    if let Some(path) = plain_envelopes(classified, payload, index).first() {
-        return Ok(Some((path.clone(), "bad_envelope")));
-    }
-    Ok(None)
+    Ok(out)
 }
 
 /// One sealed value to open: where it lives, the key its rule names, the associated data [`plan`]
@@ -577,67 +622,28 @@ pub struct Opened {
 /// [`plan`] builds and the envelope as it stands. A sealed path holding a plain value is
 /// `must_seal`; a malformed envelope is its parse code; a plain path holding something shaped like
 /// an envelope is `bad_envelope` (§3.1). A path that cannot be classified is `bad_input` for the
-/// whole op, as in [`open`], and so is one whose sealed fields together bind more AD than plan
-/// accepts (D-465, §8.3). The states and the bindings are [`review`]'s, the same read [`plan`]
-/// makes, so a plan's success is this reader's success (laneB E1 fix-r5).
+/// whole op, as in [`open`], and so is one past a record limit (the payload cap, or sealed fields
+/// that together bind more AD than plan accepts: D-465, §8.3). The verdict is [`accept`]'s, the
+/// same one [`plan`] asks, so a plan's success is this reader's success (laneB E1 fix-r5, fix-r6).
 pub fn open_plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> OpenPlan {
-    let refused = |()| OpenPlan { slots: Vec::new(), failures: vec![(String::new(), "bad_input")], newer: Vec::new() };
-    // F3: the payload cap first, so a hostile op's size never reaches classify or a per-field scan
-    if over_payload_cap(op.payload) {
-        return refused(());
-    }
-    let classified = match classes::classify(op.kind, op.payload) {
-        Ok(classified) => classified,
-        Err(_) => return refused(()),
-    };
-    let index = IdIndex::new(op.payload);
+    let refused = || OpenPlan { slots: Vec::new(), failures: vec![(String::new(), "bad_input")], newer: Vec::new() };
     // A1: one classification for the whole op, and one set of shared bound values; A2: the AD
     // expansion is measured before it is built and refused past the cap as one bad_input
-    let review = match review(op, &classified, &index, created) {
-        Ok(review) => review,
-        Err(_) => return refused(()),
+    let Ok(verdict) = accept(Reader::Opener, op, Bind::Measure(created), None) else {
+        return refused();
     };
-    if review.over_ad {
-        return refused(());
-    }
-    let Review { fields, common, .. } = review;
+    let Verdict { fields, failures, mut newer, common, .. } = verdict;
+    let mut failures: Vec<(String, &'static str)> = failures.into_iter().map(|f| (f.path, f.code)).collect();
     let mut slots = Vec::with_capacity(fields.len());
-    let mut failures: Vec<(String, &'static str)> = Vec::new();
-    let mut newer: Vec<(String, u64)> = Vec::new();
     for field in fields {
         let path = field.path;
-        let (parsed, value) = match field.held {
-            Held::Plain(_) => {
-                failures.push((path, "must_seal"));
-                continue;
-            }
-            // §3.1: a newer `$s` is "needs a newer Chorus", not a malformed envelope; it is kept
-            // apart from the failures so a readable sibling still opens (A10)
-            Held::Newer(version) => {
-                newer.push((path, version));
-                continue;
-            }
-            Held::Bad(code) => {
-                failures.push((path, code));
-                continue;
-            }
-            Held::Envelope(parsed, value) => (parsed, value),
-        };
-        // the binding was measured over the whole record already; a field it could not bind is one
-        // this reader answers `bad_input` for (as plan refuses the record)
-        let Ok(Binding { coordinates, extra, .. }) = field.binding else {
+        // an opener's verdict holds envelopes only, each with its measured binding
+        let (Accepted::Open(parsed, value), Some(Binding { coordinates, extra })) = (field.value, field.binding) else {
             failures.push((path, "bad_input"));
             continue;
         };
-        let common = match &common {
-            Ok(common) => common,
-            Err(_) => {
-                failures.push((path, "bad_input"));
-                continue;
-            }
-        };
-        // R4: the copy is made only once the budget has accepted this field
-        let mut bound = copy_common(common);
+        // R4: the copy is made only once the limits have accepted this field
+        let mut bound = copy_common(&common);
         bound.extend(extra);
         let ad = match ad::ad(&coordinates.borrow(), &bound) {
             Ok(ad) => ad,
@@ -663,10 +669,6 @@ pub fn open_plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Open
             parsed,
         });
     }
-    // §3.1: a plain value must not look sealed; the server refuses such an op as a new write
-    for path in plain_envelopes(&classified, op.payload, &index) {
-        failures.push((path, "bad_envelope"));
-    }
     crate::sort::by(&mut failures, |a, b| a.0.cmp(&b.0));
     crate::sort::by(&mut newer, |a, b| a.0.cmp(&b.0));
     OpenPlan { slots, failures, newer }
@@ -677,32 +679,15 @@ pub fn open_plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Open
 /// path whose value is no envelope, and a plain value shaped like an envelope (`bad_envelope`,
 /// §3.1). Nothing is changed unless the whole list matches.
 pub fn open_finish(kind: &str, payload: &Value, opened: &[(String, Value)]) -> Result<Value, String> {
-    // F3: the refill boundary applies the same payload cap, before classify or any lookup
-    if over_payload_cap(payload) {
-        return Err(format!("{kind}: bad_input (the payload is past {} bytes)", crate::op::MAX_PAYLOAD_BYTES));
+    let input = OpParts { kind, scope: None, entity_id: None, account_id: None, event_id: None, payload };
+    // F3: the refill boundary applies the same limits, before classify or any lookup; every sealed
+    // path present must still hold an envelope this build reads, since an opened value belongs where
+    // one was. A later version is not an error, but it is refilled as null only (R7)
+    let verdict = accept(Reader::Refill, input, Bind::Skip, None).map_err(|f| f.error(kind))?;
+    if let Some(failure) = verdict.failures.first() {
+        return Err(failure.error(kind));
     }
-    let classified = classes::classify(kind, payload).map_err(|_| format!("{kind}: bad_input"))?;
-    let index = IdIndex::new(payload);
-    let want = present(kind, &classified, payload, &index).map_err(|_| format!("{kind}: bad_input"))?;
-    // every sealed path present must still hold an envelope this build reads: an opened value
-    // belongs where one was. A later version this build cannot read is not an error, but it is
-    // refilled as null only (R7)
-    let mut newer: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-    for sealed in &want {
-        match held(sealed.rule, sealed.value) {
-            Held::Plain(_) => return Err(format!("{kind}: {}: must_seal", sealed.path)),
-            // §3.1: a later `$s` does not fail the record; the value is refilled as null beside the
-            // values this build could read (A10), and nothing else may stand in for it (R7)
-            Held::Newer(_) => {
-                newer.insert(sealed.path.as_str());
-            }
-            Held::Envelope(..) => {}
-            Held::Bad(code) => return Err(format!("{kind}: {}: {code}", sealed.path)),
-        }
-    }
-    if let Some(path) = plain_envelopes(&classified, payload, &index).first() {
-        return Err(format!("{kind}: {path}: bad_envelope (a plain value shaped like an envelope)"));
-    }
+    let newer: std::collections::BTreeSet<&str> = verdict.newer.iter().map(|(path, _)| path.as_str()).collect();
     let mut seen: Vec<&str> = Vec::with_capacity(opened.len());
     for (path, _) in opened {
         seen.push(path);
@@ -711,12 +696,14 @@ pub fn open_finish(kind: &str, payload: &Value, opened: &[(String, Value)]) -> R
     if let Some(pair) = seen.windows(2).find(|pair| pair[0] == pair[1]) {
         return Err(format!("{kind}: {} is opened twice", pair[0]));
     }
-    let mut expected: Vec<&str> = want.iter().map(|p| p.path.as_str()).collect();
+    let mut expected: Vec<&str> =
+        verdict.fields.iter().map(|field| field.path.as_str()).chain(newer.iter().copied()).collect();
     expected.sort_unstable();
     if !same_paths(&seen, &expected) {
         // as `finish`: a length difference answers at once, a same-length one in one pass (F4)
         return Err(format!("{kind}: slots do not match the sealed paths"));
     }
+    let classified = &verdict.classified;
     let mut out = payload.clone();
     // the clone's own id index: a set replaces a leaf, which can give an array a new address, so the
     // index is built over the value that is written (F3)
@@ -800,27 +787,17 @@ pub fn check(kind: &str, payload: &Value) -> Vec<(String, &'static str)> {
 }
 
 /// [`check`] for a payload that is already classified. A sealed path the payload cannot resolve is
-/// `bad_input`, never a silent pass. Each path's state is [`held`]'s — the same read the writer and
-/// the readers make — with the server's own answers: `must_seal` for a plaintext field,
+/// `bad_input`, never a silent pass. The verdict is [`accept`]'s — the same one the writer and the
+/// readers ask — with the server's own answers: `must_seal` for a plaintext field,
 /// `newer_version` for an envelope of a later version (§8.2 refuses it as a new write), and the
-/// parse, form or `bad_size` code otherwise.
+/// parse, form or `bad_size` code otherwise; a payload past the server's cap is one `bad_input`.
 fn check_classified(kind: &str, classified: &classes::Classified, payload: &Value) -> Vec<(String, &'static str)> {
-    let mut failures: Vec<(String, &'static str)> = Vec::new();
-    let index = IdIndex::new(payload);
-    for sealed in match present(kind, classified, payload, &index) {
-        Ok(p) => p,
-        Err(_) => return vec![(String::new(), "bad_input")],
-    } {
-        match held(sealed.rule, sealed.value) {
-            Held::Plain(_) => failures.push((sealed.path, "must_seal")),
-            Held::Envelope(..) => {}
-            Held::Newer(_) => failures.push((sealed.path, "newer_version")),
-            Held::Bad(code) => failures.push((sealed.path, code)),
-        }
-    }
-    for path in plain_envelopes(classified, payload, &index) {
-        failures.push((path, "bad_envelope"));
-    }
+    let op = OpParts { kind, scope: None, entity_id: None, account_id: None, event_id: None, payload };
+    let verdict = match accept(Reader::Server, op, Bind::Skip, Some(classified)) {
+        Ok(verdict) => verdict,
+        Err(failure) => return vec![(failure.path, failure.code)],
+    };
+    let mut failures: Vec<(String, &'static str)> = verdict.failures.into_iter().map(|f| (f.path, f.code)).collect();
     crate::sort::by(&mut failures, |a, b| a.0.cmp(&b.0));
     failures
 }
@@ -2485,5 +2462,136 @@ mod open_tests {
         assert_eq!(expected.len(), 1, "{expected:?}");
         assert_eq!(planned.slots[0].ad, expected[0].ad);
         assert_eq!(planned.slots[0].bound, expected[0].bound);
+    }
+
+    /// `n` attachment ids of nine characters (`"att_00000"` is 11 bytes of canonical text), the first
+    /// lengthened by `extra` characters: the canonical list is `12n + 1 + extra` bytes.
+    fn attachment_ids(n: usize, extra: usize) -> Vec<Value> {
+        (0..n)
+            .map(|i| {
+                let id = format!("att_{i:05}");
+                json!(if i == 0 { format!("{id}{}", "0".repeat(extra)) } else { id })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_sealed_field_whose_binding_breaks_the_lp_limit_is_refused_by_the_writer() {
+        // laneB E1 r5 review finding 2: the per-value `lp` limit was answered by `ad::ad` alone, so a
+        // retry whose already-sealed fields bind an over-long value planned and finished while every
+        // reader failed those fields `too_long`. 5 461 ids are 65 533 bytes of canonical list.
+        let sealed_with = |extra: usize| {
+            json!({"channel_id":"ch1","authors":["m1"],"attachments": attachment_ids(5_461, extra),
+                   "text": envelope(KID, [1; 12], 32), "entities": envelope(KID, [2; 12], 32)})
+        };
+        // at the limit: one lp of exactly 65 535 bytes binds, and writer and reader agree
+        let at_limit = sealed_with(2);
+        assert_eq!(serde_json::to_string(&at_limit["attachments"]).unwrap().len(), 65_535);
+        assert_eq!(plan(parts("message.send", &at_limit), None).unwrap(), Vec::new());
+        let read = open_plan(parts("message.send", &at_limit), None);
+        assert!(read.failures.is_empty() && read.slots.len() == 2, "{:?}", read.failures);
+        // one byte past it: the reader fails both fields `too_long`, so the writer must refuse
+        let past = sealed_with(3);
+        assert_eq!(serde_json::to_string(&past["attachments"]).unwrap().len(), 65_536);
+        let read = open_plan(parts("message.send", &past), None);
+        assert_eq!(read.failures, vec![("entities".to_string(), "too_long"), ("text".to_string(), "too_long")]);
+        let err = plan(parts("message.send", &past), None).unwrap_err();
+        assert!(err.contains("too_long"), "{err}");
+
+        // partly sealed: only the sealed quote item binds the long `authors`, and the plaintext
+        // fields the writer would seal bind only the short shared values
+        let authors: Vec<Value> = (0..7_000).map(|i| json!(format!("m_{i:05}"))).collect();
+        let partly = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],"attachments":[],
+            "quote":{"message_id":"q0","items":[{"message_id":"q0","authors":authors,"occurred_at":"1",
+                "text": envelope(KID, [3; 12], 32), "entities": envelope(KID, [4; 12], 32)}]}});
+        let read = open_plan(parts("message.send", &partly), None);
+        assert!(read.failures.contains(&("quote.items.0.text".to_string(), "too_long")), "{:?}", read.failures);
+        let err = plan(parts("message.send", &partly), None).unwrap_err();
+        assert!(err.contains("quote.items.0") && err.contains("too_long"), "{err}");
+    }
+
+    /// This file's production text: the test modules cut out, comments dropped, line endings
+    /// normalised, so a marker is code, never a word in a doc comment.
+    fn production_source(source: &str) -> String {
+        let source = source.replace("\r\n", "\n");
+        let cut = source.find("#[cfg(all(test, feature = \"seal\"))]\nmod tests {").expect("the test module");
+        let mut text = source[..cut].to_string();
+        if let Some(start) = text.find("pub(crate) mod tests_counter {") {
+            let end = start + item_len(&text[start..]);
+            text.replace_range(start..end, "");
+        }
+        text.lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .map(|line| line.split(" // ").next().unwrap_or(line))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The length of the item starting at `text`, through the brace that closes its first `{`.
+    fn item_len(text: &str) -> usize {
+        let open = text.find('{').expect("a body");
+        let mut depth = 0usize;
+        for (i, c) in text[open..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return open + i + 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("an unclosed item");
+    }
+
+    /// The span of `fn name` (signature and body) in `text`.
+    fn fn_span(text: &str, name: &str) -> std::ops::Range<usize> {
+        let start = [format!("fn {name}("), format!("fn {name}<")]
+            .iter()
+            .filter_map(|sig| text.find(sig.as_str()))
+            .min()
+            .unwrap_or_else(|| panic!("fn {name} is gone"));
+        start..start + item_len(&text[start..])
+    }
+
+    #[test]
+    fn acceptance_and_limits_are_one_function_each() {
+        // laneB E1 fix-r6 item 1 (D-443): rounds 2-5 each found a writer path returning a record
+        // its reader refuses, because the reader's acceptance was composed separately in each
+        // consumer and the record limits lived in three places. Every limit is `limits`'s, every
+        // state-to-answer decision is `accept`'s, and every consumer calls `accept`.
+        let text = production_source(include_str!("op.rs"));
+        let span = |name: &str| fn_span(&text, name);
+        let outside = |allowed: &[std::ops::Range<usize>], marker: &str| -> Vec<String> {
+            text.match_indices(marker)
+                .filter(|(at, _)| !allowed.iter().any(|r| r.contains(at)))
+                .map(|(at, _)| text[..at].lines().last().unwrap_or_default().to_string() + marker)
+                .filter(|line| !line.trim_start().starts_with("pub const MAX_PLAN_AD_BYTES"))
+                .collect()
+        };
+        let limits = span("limits");
+        for marker in
+            ["MAX_PAYLOAD_BYTES", "MAX_PLAN_AD_BYTES", "ad_len(", "u16::MAX", "65_535", "65535", "serde_json::to_vec("]
+        {
+            let stray = outside(std::slice::from_ref(&limits), marker);
+            assert!(stray.is_empty(), "the limit `{marker}` is applied outside `limits`: {stray:?}");
+        }
+        for marker in ["MAX_PAYLOAD_BYTES", "MAX_PLAN_AD_BYTES", "ad_len("] {
+            assert!(text[limits.clone()].contains(marker), "`limits` does not apply `{marker}`");
+        }
+        let allowed = [span("accept"), span("held"), limits, span("plain_envelopes"), span("envelope_form_problem")];
+        for marker in ["held(", "Held::", "limits(", "plain_envelopes(", "envelope_form_problem(", "is_padded_len("] {
+            let stray = outside(&allowed, marker);
+            assert!(stray.is_empty(), "an acceptance decision (`{marker}`) is made outside `accept`: {stray:?}");
+        }
+        for consumer in ["plan", "finish", "open_plan", "open_finish", "check_classified"] {
+            assert!(text[span(consumer)].contains("accept("), "`{consumer}` does not ask `accept`");
+        }
+        // the AD builder asks the same per-value predicate the limits ask
+        let ad_source = include_str!("ad.rs").replace("\r\n", "\n");
+        let ad_fn = fn_span(&ad_source, "ad");
+        assert!(ad_source[ad_fn].contains("ad_len("), "`ad::ad` builds without asking `ad_len`");
     }
 }

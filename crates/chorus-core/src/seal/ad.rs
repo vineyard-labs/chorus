@@ -80,9 +80,41 @@ fn kind(v: &Value) -> &'static str {
     }
 }
 
+/// The exact byte length of [`ad`] for `at` and the bound values laid end to end as separate
+/// slices (a record's shared values and one field's own), without joining or building anything; or
+/// [`Error::TooLong`] when `ad` would refuse them: a coordinate, a name or a value past the 65 535
+/// bytes one `lp` holds, or more than 65 535 pairs in all (§3.3, §4.9). This is the one answer to
+/// "does §3.3's AD exist for these inputs": [`ad`] asks it before building, and the record limits
+/// in `seal::op` ask it before measuring the op's AD total, so a writer and a reader can never
+/// disagree about a long bound value (laneB E1 fix-r5 finding 2, fix-r6). Checked arithmetic
+/// throughout, so a 32-bit build refuses rather than wrapping.
+pub fn ad_len<N: AsRef<str>, V: AsRef<str>>(at: &Coordinates<'_>, parts: &[&[(N, V)]]) -> Result<usize> {
+    fn lp(total: usize, text: &str) -> Result<usize> {
+        u16::try_from(text.len()).map_err(|_| Error::TooLong("an lp value"))?;
+        total.checked_add(2 + text.len()).ok_or(Error::TooLong("the associated data"))
+    }
+    let mut total = AD_LABEL.len() + 1;
+    for text in [at.scope, at.table, at.row, at.path] {
+        total = lp(total, text)?;
+    }
+    let mut pairs = 0usize;
+    total = total.checked_add(2).ok_or(Error::TooLong("the associated data"))?; // u16be(m)
+    for part in parts {
+        pairs = pairs.checked_add(part.len()).ok_or(Error::TooLong("the bound values"))?;
+        u16::try_from(pairs).map_err(|_| Error::TooLong("the bound values"))?;
+        for (name, value) in *part {
+            total = lp(total, name.as_ref())?;
+            total = lp(total, value.as_ref())?;
+        }
+    }
+    Ok(total)
+}
+
 /// The associated data for `at` with its bound values, each given as `(name, value)` where the
 /// value is already JSON text in core's canonical form (`"text"`, `12`, `["a","b"]`, `null`).
+/// Whether it can be built at all is [`ad_len`]'s answer, asked first.
 pub fn ad<N: AsRef<str>, V: AsRef<str>>(at: &Coordinates<'_>, bound: &[(N, V)]) -> Result<Vec<u8>> {
+    ad_len(at, &[bound])?;
     let m = u16::try_from(bound.len()).map_err(|_| Error::TooLong("the bound values"))?;
     let mut b = Buf::labelled(AD_LABEL);
     b.lp(at.scope)?.lp(at.table)?.lp(at.row)?.lp(at.path)?.u16(m);
@@ -136,6 +168,32 @@ mod tests {
         // a bound name with multi-byte UTF-8 is length-prefixed in bytes too
         let got = ad(&at, &[("名", r#""1""#)]).unwrap();
         assert_eq!(&got[got.len() - 10..], &[0, 3, 0xe5, 0x90, 0x8d, 0, 3, b'"', b'1', b'"']);
+    }
+
+    #[test]
+    fn ad_len_is_the_built_length_and_refuses_what_ad_refuses() {
+        // fix-r6: the length the record limits measure is exactly the AD's, and the inputs it
+        // refuses are exactly the ones `ad` refuses, at the 65 535-byte and 65 535-pair edges
+        let at = Coordinates { scope: "space:é", table: "message", row: "m1", path: "text" };
+        let shared = [("account".to_string(), "\"a\"".to_string())];
+        for len in [0usize, 1, 65_534, 65_535, 65_536] {
+            let value = "x".repeat(len);
+            let extra = [("n".to_string(), value.clone())];
+            let joined: Vec<(String, String)> = shared.iter().chain(extra.iter()).cloned().collect();
+            let measured = ad_len(&at, &[&shared[..], &extra[..]]);
+            match ad(&at, &joined) {
+                Ok(built) => assert_eq!(measured.unwrap(), built.len(), "{len}"),
+                Err(e) => assert_eq!(measured.unwrap_err().code(), e.code(), "{len}"),
+            }
+        }
+        let long_path = "p".repeat(65_536);
+        let far = Coordinates { path: &long_path, ..at.clone() };
+        let none: [(&str, &str); 0] = [];
+        assert_eq!(ad_len(&far, &[&none[..]]).unwrap_err().code(), "too_long");
+        // the pair count is the sum over the slices, so two halves cannot pass 65 535 together
+        let half: Vec<(&str, &str)> = vec![("n", "null"); 32_768];
+        assert!(ad_len(&at, &[&half[..], &half[..32_767]]).is_ok());
+        assert_eq!(ad_len(&at, &[&half[..], &half[..]]).unwrap_err().code(), "too_long");
     }
 
     #[test]
