@@ -11,7 +11,17 @@ import { openKeyring } from './keyring';
 import { readKey } from './keyring-read';
 import { importSecret, open as openPage, seal as sealValue, sealMulti } from './index';
 import type { SealKey } from './keys';
-import { buildAd, open, openK, openW, parseEnvelope, swFixtureApi, unwrap, SwError } from './sw';
+import {
+  buildAd,
+  buildAdFromValues,
+  open,
+  openK,
+  openW,
+  parseEnvelope,
+  swFixtureApi,
+  unwrap,
+  SwError,
+} from './sw';
 import type { SwHeldKey } from './sw';
 
 const utf8 = (s: string) => new TextEncoder().encode(s);
@@ -103,26 +113,38 @@ describe('buildAd: the bound values of §3.3', () => {
 
   it('takes null, a string, a safe integer and a flat list of strings', () => {
     for (const value of [null, 'a"\\\n', 0, -1, 9_007_199_254_740_991, ['a', 'b'], []]) {
-      expect(buildAd({ ...base, bound: [['n', value]] }).length).toBeGreaterThan(0);
+      expect(buildAdFromValues({ ...base, bound: [['n', value]] }).length).toBeGreaterThan(0);
+    }
+    // the wire's own tokens: the form a remote record's AD is built from
+    for (const token of ['null', '"a"', '0', '-1', '9007199254740991', '["a","b"]', '[]']) {
+      expect(buildAd({ ...base, boundJson: [['n', token]] }).length).toBeGreaterThan(0);
     }
   });
 
   it('refuses a float, an unsafe integer, a boolean, an object and a nested list', () => {
     for (const value of [1.5, 1e21, -0, true, { a: 1 }, [['a']], [1], new Date()]) {
-      expect(codeOf(() => buildAd({ ...base, bound: [['n', value]] }))).toBe('bad_input');
+      expect(codeOf(() => buildAdFromValues({ ...base, bound: [['n', value]] }))).toBe('bad_input');
+    }
+  });
+
+  it('refuses the parsed form on the wire builder: a remote AD is built from text only (F2)', () => {
+    // the round-3 hole: `boundJson ?? bound` let a caller that had already parsed the record supply
+    // the number 12 for a wire `12e0`, which the native reader refuses
+    for (const value of [12, null, 'a', ['a']]) {
+      expect(codeOf(() => buildAd({ ...base, bound: [['n', value]] } as never)), String(value)).toBe('bad_input');
     }
   });
 
   it('judges a bound value by its wire text, refusing a forbidden number token before normalising it (B5)', () => {
-    const numeric = buildAd({ ...base, bound: [['size', 12]] });
+    const numeric = buildAdFromValues({ ...base, bound: [['size', 12]] });
     expect(Array.from(buildAd({ ...base, boundJson: [['size', '12']] }))).toEqual(Array.from(numeric));
     // a JSON escape is the same value as its canonical text
     expect(Array.from(buildAd({ ...base, boundJson: [['e', '"\\u0041"']] }))).toEqual(
-      Array.from(buildAd({ ...base, bound: [['e', 'A']] })),
+      Array.from(buildAdFromValues({ ...base, bound: [['e', 'A']] })),
     );
     // whitespace around a token is accepted, as JSON text carries it
     expect(Array.from(buildAd({ ...base, boundJson: [['n', ' null ']] }))).toEqual(
-      Array.from(buildAd({ ...base, bound: [['n', null]] })),
+      Array.from(buildAdFromValues({ ...base, bound: [['n', null]] })),
     );
     // §3.4 excludes a fraction, an exponent, negative zero and a larger integer; `JSON.parse` would
     // turn each into a value this builder used to accept
@@ -132,17 +154,17 @@ describe('buildAd: the bound values of §3.3', () => {
   });
 
   it('refuses an unpaired surrogate in a value, a name or a coordinate', () => {
-    expect(codeOf(() => buildAd({ ...base, bound: [['n', '\uD800']] }))).toBe('bad_input');
-    expect(codeOf(() => buildAd({ ...base, bound: [['\uD800', 'x']] }))).toBe('bad_input');
+    expect(codeOf(() => buildAdFromValues({ ...base, bound: [['n', '\uD800']] }))).toBe('bad_input');
+    expect(codeOf(() => buildAdFromValues({ ...base, bound: [['\uD800', 'x']] }))).toBe('bad_input');
     expect(codeOf(() => buildAd({ ...base, row: 'm\uDFFF' }))).toBe('bad_input');
   });
 
   it('writes each bound value as serde_json would: escaped, with astral characters as UTF-8', () => {
     // lp("e") then lp("\"😀\""): the emoji is 4 UTF-8 bytes, not an escape
-    const withEmoji = buildAd({ ...base, bound: [['e', '\u{1F600}']] });
+    const withEmoji = buildAdFromValues({ ...base, bound: [['e', '\u{1F600}']] });
     expect(Array.from(withEmoji.slice(-11))).toEqual([0, 1, 0x65, 0, 6, 0x22, 0xf0, 0x9f, 0x98, 0x80, 0x22]);
     // lp("q") then lp("\"a\\\"\\\\\"") for the value a, quote, backslash: 7 bytes
-    const withQuotes = buildAd({ ...base, bound: [['q', 'a"\\']] });
+    const withQuotes = buildAdFromValues({ ...base, bound: [['q', 'a"\\']] });
     expect(Array.from(withQuotes.slice(-12))).toEqual([0, 1, 0x71, 0, 7, 0x22, 0x61, 0x5c, 0x22, 0x5c, 0x5c, 0x22]);
   });
 
@@ -156,12 +178,12 @@ describe('buildAd: the bound values of §3.3', () => {
     expect(codeOf(() => buildAd({ ...base, boundJson: [['n', `"a${run}b"`]] }))).toBe('too_long');
     // whitespace around a token, where the trim is the whole cost: trimmed to null, it builds
     expect(Array.from(buildAd({ ...base, boundJson: [['n', `${run}null${run}`]] }))).toEqual(
-      Array.from(buildAd({ ...base, bound: [['n', null]] })),
+      Array.from(buildAdFromValues({ ...base, bound: [['n', null]] })),
     );
     // a run inside a value that still fits: the spaces are kept, and the text is the parsed value's
     const fits = ' '.repeat(60_000);
     expect(Array.from(buildAd({ ...base, boundJson: [['n', `"a${fits}b"`]] }))).toEqual(
-      Array.from(buildAd({ ...base, bound: [['n', `a${fits}b`]] })),
+      Array.from(buildAdFromValues({ ...base, bound: [['n', `a${fits}b`]] })),
     );
     // and a list, where the run sits inside its first element's text
     expect(codeOf(() => buildAd({ ...base, boundJson: [['n', `["a${run}b"]`]] }))).toBe('too_long');
@@ -169,8 +191,12 @@ describe('buildAd: the bound values of §3.3', () => {
 
   it('refuses 65 536 bound values before building anything, and takes 65 535', () => {
     const many = Array.from({ length: 0xffff }, () => ['n', null] as [string, null]);
-    expect(buildAd({ ...base, bound: many }).length).toBeGreaterThan(0xffff);
-    expect(codeOf(() => buildAd({ ...base, bound: [...many, ['n', null]] }))).toBe('too_long');
+    expect(buildAdFromValues({ ...base, bound: many }).length).toBeGreaterThan(0xffff);
+    expect(codeOf(() => buildAdFromValues({ ...base, bound: [...many, ['n', null]] }))).toBe('too_long');
+    // the wire's tokens are counted the same way
+    const tokens = Array.from({ length: 0xffff }, () => ['n', 'null'] as [string, string]);
+    expect(buildAd({ ...base, boundJson: tokens }).length).toBeGreaterThan(0xffff);
+    expect(codeOf(() => buildAd({ ...base, boundJson: [...tokens, ['n', 'null']] }))).toBe('too_long');
   });
 });
 

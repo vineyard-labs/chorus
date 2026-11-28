@@ -6,7 +6,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { canonicalJson, MAX_DEPTH } from './json';
 import { SealError } from './errors';
-import { buildAd, SwError } from './sw';
+import { buildAdFromValues, SwError } from './sw';
 
 function codeOf(run: () => unknown): string {
   try {
@@ -76,7 +76,7 @@ describe('canonical JSON: a sparse array', () => {
     const bound = [['k', sparse]] as [string, unknown][];
     let code: string | null = null;
     try {
-      buildAd({ scope: 's', table: 't', row: 'r', path: 'p', bound });
+      buildAdFromValues({ scope: 's', table: 't', row: 'r', path: 'p', bound });
     } catch (e) {
       code = (e as SwError).code;
     }

@@ -152,6 +152,19 @@ describe('openOp: the page opens a whole op (§8.3)', () => {
     });
   });
 
+  it('the split plan takes the wire text: an exponent bound number is refused, not normalised (R6, F2)', async () => {
+    // the existing negative fixture, through the public split reader itself
+    const bad = fx('ops_open_attachment_exponent_size');
+    const plan = await sealOpOpenPlan(String(bad.args[0]), String(bad.args[1] ?? ''));
+    expect(plan.slots).toEqual([]);
+    expect(plan.failures).toEqual((bad.expect as { failures: [string, string][] }).failures);
+    // the positive control: the same op written with size 12 names its four slots and refuses nothing
+    const good = fx('ops_open_attachment');
+    const okPlan = await sealOpOpenPlan(String(good.args[0]), '');
+    expect(okPlan.failures).toEqual([]);
+    expect(okPlan.slots.map((s) => s.path)).toEqual(['alt_text', 'file_key', 'filename', 'mime']);
+  });
+
   it('refuses an op whose path aliases another with one bad_input and no slots', async () => {
     const op = {
       kind: 'message.send',
@@ -340,7 +353,7 @@ describe('openOp: the page opens a whole op (§8.3)', () => {
     expect(result).toEqual({ ok: false, failures: [['poll.options.！.text', 'must_seal']] });
     // core's own order for two structural failures, which the opener must not reverse either
     const bothPlain = { ...plain, poll: { ...plain.poll, options: [{ id: '！', text: 'a' }, { id: '😀', text: 'b' }] } };
-    const corePlan = await sealOpOpenPlan({ ...op, payload: bothPlain });
+    const corePlan = await sealOpOpenPlan(JSON.stringify({ ...op, payload: bothPlain }), '');
     const paths = corePlan.failures.map(([path]) => path);
     expect(paths.indexOf('poll.options.！.text')).toBeLessThan(paths.indexOf('poll.options.😀.text'));
   });

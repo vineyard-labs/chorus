@@ -1206,13 +1206,30 @@ pub fn seal_unpad(padded_b64: &str) -> Result<String, String> {
     Ok(js(&enc::b64(pad::unpad(&padded).map_err(code_err)?)))
 }
 
-/// Associated data (§3.3): `{"scope","table","row","path","bound":[[name, value], …]}`, each bound
-/// value taken as its canonical JSON text.
+/// Associated data (§3.3): `{"scope","table","row","path","bound":[[name, value], …]}` or
+/// `{"…","boundJson":[[name, token], …]}`, each bound value as its canonical JSON text.
+///
+/// `bound` takes a parsed value and `boundJson` the wire's own token text; one or the other, never
+/// both. A remote record's AD is built from `boundJson`: a parsed number cannot say it was written
+/// `12e0`, which §3.4 refuses, so the token is judged as written (laneB E1 Astra B5, fix-r4 F2).
 pub fn seal_ad(input_json: &str) -> Result<String, String> {
     let o = in_obj(input_json)?;
     let (scope, table, row, path) = (text(&o, "scope")?, text(&o, "table")?, text(&o, "row")?, text(&o, "path")?);
     let mut bound: Vec<(String, String)> = Vec::new();
-    if let Some(b) = o.get("bound").filter(|b| !b.is_null()) {
+    let values = o.get("bound").filter(|b| !b.is_null());
+    let tokens = o.get("boundJson").filter(|b| !b.is_null());
+    if values.is_some() && tokens.is_some() {
+        // two forms of one table: a caller that gives both has not said which spelling is the wire's
+        return Err(bad_input());
+    }
+    if let Some(tokens) = tokens {
+        for item in tokens.as_array().ok_or_else(bad_input)? {
+            let pair = item.as_array().filter(|p| p.len() == 2).ok_or_else(bad_input)?;
+            let name = pair[0].as_str().ok_or_else(bad_input)?;
+            let token = pair[1].as_str().ok_or_else(bad_input)?;
+            bound.push((name.to_string(), ad::bound_token(token).map_err(code_err)?));
+        }
+    } else if let Some(b) = values {
         for item in b.as_array().ok_or_else(bad_input)? {
             let pair = item.as_array().filter(|p| p.len() == 2).ok_or_else(bad_input)?;
             let name = pair[0].as_str().ok_or_else(bad_input)?;

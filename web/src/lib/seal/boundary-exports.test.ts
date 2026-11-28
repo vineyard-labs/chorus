@@ -413,8 +413,7 @@ spec(layout.sealOpPlan, jsonArgs('ops_plan_member', ['json', 'optJson']));
 spec(layout.sealOpFinish, jsonArgs('ops_finish_member', ['json', 'json']));
 spec(layout.sealOpCheck, jsonArgs('ops_check_attachment', ['json']));
 
-// the whole-op opener (§8.3, laneB E1d): core's keyless plan and finish, and the page's cipher loop
-/** One message with a single sealed path (`text`), so a finish call has one slot. */
+// the whole-op opener (§8.3, laneB E1d): core's keyless plan and finish, and the page's cipher loop/** One message with a single sealed path (`text`), so a finish call has one slot. */
 const openOneOp = (): Record<string, unknown> => ({
   account_id: 'acc',
   entity_id: 'm1',
@@ -427,7 +426,14 @@ const openOneOp = (): Record<string, unknown> => ({
 // form, so a parsed record is not an argument this boundary has
 const openVector = (): string => String(fx('ops_open_message')[0]);
 const openKeyMap = (): Record<string, page.SealKey[]> => ({ space: [vectorKey] });
-spec(layout.sealOpOpenPlan, jsonArgs('ops_plan_member', ['json', 'optJson']));
+// R6: the split reader takes the wire's text, not a parsed record (a parsed `12e0` is the integer 12)
+spec(layout.sealOpOpenPlan, {
+  args: () => [String(fx('ops_open_message')[0]), ''],
+  slots: [
+    { path: [0], kind: 'text' },
+    { path: [1], kind: 'text' },
+  ],
+});
 spec(layout.sealOpOpenPlanJson, {
   args: () => [String(fx('ops_open_message')[0]), ''],
   slots: [
@@ -718,7 +724,9 @@ spec(raw.fileOpen, objSpec('file_open_small'));
 
 // the service worker
 const swAd = (): Bytes => ad();
-spec(sw.buildAd, objSpec('ad_attachment_file_key', ['bound']));
+// a remote record's AD is built from the wire's own tokens, never a parsed value (fix-r4 F2)
+spec(sw.buildAd, objSpec('ad_bound_tokens', ['boundJson']));
+spec(sw.buildAdFromValues, objSpec('ad_attachment_file_key', ['bound']));
 spec(sw.parseEnvelope, { args: () => [structuredClone(wEnvelope)], slots: [{ path: [0], kind: 'envelope' }] });
 spec(sw.checkEnvelope, { args: () => [structuredClone(kEnvelope)], slots: [{ path: [0], kind: 'envelope' }] });
 for (const fn of [sw.parseEnvelopeText, sw.checkEnvelopeText, sw.swFixtureApi.checkEnvelopeText]) {
@@ -744,7 +752,7 @@ for (const [fn, env] of [[sw.openW, () => wEnvelope], [sw.open, () => kEnvelope]
     slots: [{ path: [0], kind: 'envelope' }, { path: [1], kind: 'swHeldList' }, { path: [2], kind: 'bytes' }],
   });
 }
-spec(sw.swFixtureApi.ad, objSpec('ad_attachment_file_key', ['bound']));
+spec(sw.swFixtureApi.ad, objSpec('ad_bound_tokens', ['boundJson']));
 spec(sw.swFixtureApi.checkEnvelope, { args: () => [structuredClone(kEnvelope)], slots: [{ path: [0], kind: 'envelope' }] });
 spec(sw.swFixtureApi.open, {
   args: () => {

@@ -108,11 +108,30 @@ function boundValue(value: unknown): BoundValue {
   throw new SealError('bad_input');
 }
 
-/** The AD input as plain data whose JSON text is exactly what was checked. */
+/**
+ * The AD input as plain data whose JSON text is exactly what was checked.
+ */
 function adInput(input: SealAdInput): SealAdInput {
   if (!input || typeof input !== 'object') throw new SealError('bad_input');
-  const { scope, table, row, path, bound } = input;
+  const { scope, table, row, path, bound, boundJson } = input;
   const out: SealAdInput = { scope: adText(scope), table: adText(table), row: adText(row), path: adText(path) };
+  const hasValues = bound !== undefined && bound !== null;
+  const hasTokens = boundJson !== undefined && boundJson !== null;
+  // one form of the table or the other: a caller that gives both has not said which spelling is the
+  // wire's, so the AD is `bad_input` rather than one of the two silently winning (fix-r4 F2)
+  if (hasValues && hasTokens) throw new SealError('bad_input');
+  if (hasTokens) {
+    if (!Array.isArray(boundJson)) throw new SealError('bad_input');
+    const pairs: [string, string][] = [];
+    for (let i = 0; i < boundJson.length; i++) {
+      const pair: unknown = boundJson[i];
+      if (!Array.isArray(pair) || pair.length !== 2) throw new SealError('bad_input');
+      // the token itself is text: core judges its spelling, so nothing here parses it
+      pairs.push([adText(pair[0]), adText(pair[1])]);
+    }
+    out.boundJson = pairs;
+    return out;
+  }
   if (bound === undefined || bound === null) return out;
   if (!Array.isArray(bound)) throw new SealError('bad_input');
   const pairs: [string, BoundValue][] = [];
@@ -133,8 +152,14 @@ export interface SealAdInput {
   table: string;
   row: string;
   path: string;
-  /** `[name, value]` in the table's order; absent or `null` binds nothing. */
+  /** `[name, value]` in the table's order, for values this device holds; absent or `null` binds nothing. */
   bound?: [string, BoundValue][] | null;
+  /**
+   * `[name, JSON token]` in the table's order, as the wire wrote it: what a remote record's AD is
+   * built from, because a parsed number cannot say it was written `12e0` (§3.4 refuses it), and core
+   * judges the token as written (laneB E1 Astra B5, fix-r4 F2). Never both this and `bound`.
+   */
+  boundJson?: [string, string][] | null;
 }
 
 /**
@@ -412,12 +437,14 @@ export async function sealOpOpenPlanJson(opJson: string, createdJson: string): P
 }
 
 /**
- * What to open in one op (§8.3), without a cipher. `created` is the creating op `{account_id,
- * payload}` an edit requires; absent or `null` when the op binds its own values.
+ * What to open in one op (§8.3), without a cipher, from **the wire's own JSON text**: the record as
+ * it arrived, which keeps number tokens a parsed value loses (`12e0` for `12`), so a bound number
+ * the native reader refuses is refused here too (laneB E1 Astra B5, fix-r4 F2). A parsed object
+ * cannot say how its numbers were written, so it is not an argument this boundary has; a locally
+ * built op goes through `JSON.stringify` at the caller, which is what a writer's op is before it is
+ * sent. `createdJson` is the creating op's text, empty when the op binds its own values.
  */
-export async function sealOpOpenPlan(op: unknown, created?: SealCreatedOp | null): Promise<SealOpOpenPlan> {
-  const opJson = opText(op);
-  const createdJson = createdText(created);
+export async function sealOpOpenPlan(opJson: string, createdJson: string): Promise<SealOpOpenPlan> {
   return sealOpOpenPlanJson(opJson, createdJson);
 }
 

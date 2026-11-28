@@ -37,6 +37,37 @@ pub fn bound_text(v: &Value) -> Result<String> {
     }
 }
 
+/// The canonical JSON text of one bound value given as the wire's own token (§3.3): `null`, a
+/// string, an integer in ±(2⁵³ − 1), or a list of strings. The token is judged as written, never
+/// parsed and normalised first, so `12e0`, `1.2e1`, `12.0`, `-0` and a larger integer are
+/// [`Error::BadInput`] instead of becoming the integer they would parse to (§3.4; laneB E1 Astra
+/// B5, fix-r4 F2). Whitespace around the token is trimmed, as the worker's reader trims it; a
+/// string or a list is taken as its canonical text, so a JSON escape is the same value.
+pub fn bound_token(token: &str) -> Result<String> {
+    let text = token.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r'));
+    if text == "null" {
+        return Ok("null".into());
+    }
+    if text.starts_with('"') || text.starts_with('[') {
+        let value: Value =
+            serde_json::from_str(text).map_err(|_| Error::BadInput("a bound token is not JSON".into()))?;
+        return bound_text(&value);
+    }
+    // an integer token, and only one: no fraction, exponent, leading zero or negative zero
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    let is_integer = !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && (digits.len() == 1 || !digits.starts_with('0'));
+    if !is_integer || text == "-0" {
+        return Err(Error::BadInput(format!("{text} is not a bound value")));
+    }
+    let number: i64 = text.parse().map_err(|_| Error::BadInput(format!("{text} is past ±(2^53 - 1)")))?;
+    if number.unsigned_abs() > (1u64 << 53) - 1 {
+        return Err(Error::BadInput(format!("{text} is past ±(2^53 - 1)")));
+    }
+    Ok(text.to_string())
+}
+
 fn kind(v: &Value) -> &'static str {
     match v {
         Value::Null => "null",
@@ -125,5 +156,27 @@ mod tests {
         }
         assert_eq!(bound_text(&serde_json::json!("x")).unwrap(), r#""x""#);
         assert_eq!(bound_text(&serde_json::json!(9007199254740991i64)).unwrap(), "9007199254740991");
+    }
+
+    #[test]
+    fn a_wire_token_is_judged_as_written() {
+        // the four kinds, and the same canonical text as the parsed value they spell
+        for tok in ["null", "12", "-1", "9007199254740991", r#""x""#, r#"["a","b"]"#, "[]", r#""\u0041""#] {
+            let parsed = if tok.is_empty() { None } else { serde_json::from_str(tok).ok() };
+            let want = match parsed {
+                Some(v) => bound_text(&v).unwrap(),
+                None => unreachable!(),
+            };
+            assert_eq!(bound_token(tok).unwrap(), want, "{tok}");
+        }
+        // whitespace around the token is not its spelling
+        assert_eq!(bound_token(" 12 ").unwrap(), "12");
+        assert_eq!(bound_token(" null\t").unwrap(), "null");
+        // a number token is the one place spelling matters: every other form is refused rather than
+        // normalised to the integer it would become (§3.4, Astra B5)
+        for bad in ["12e0", "1.2e1", "12.0", "-0", "1e0", "9007199254740992", "01", "00", "true", "{}", "[1]", r#""a"#]
+        {
+            assert_eq!(bound_token(bad).unwrap_err().code(), "bad_input", "{bad}");
+        }
     }
 }

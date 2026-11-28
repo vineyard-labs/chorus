@@ -177,13 +177,23 @@ export interface SwAdInput {
   table: string;
   row: string;
   path: string;
-  bound?: [string, unknown][] | null;
   /**
-   * The bound values as the wire wrote them: `[name, JSON text]`. A parsed value cannot say that a
-   * number was written `12e0` (§3.4 refuses it), so a worker reading wire text passes this instead
-   * of `bound` and gets core's judgement and canonical text (laneB E1 Astra B5).
+   * The bound values as the wire wrote them: `[name, JSON text]`, in the table's order. This is the
+   * only form `buildAd` reads: a parsed number cannot say that it was written `12e0`, which §3.4
+   * refuses, so the token is judged as it stands (laneB E1 Astra B5, fix-r4 F2). A caller that
+   * holds its own values uses `buildAdFromValues`, which is a separate builder.
    */
   boundJson?: [string, string][] | null;
+  /**
+   * Not read: the parsed form cannot see the wire's spelling. It is refused rather than ignored, so
+   * a caller that hands it parsed values gets an error instead of an AD missing its bindings.
+   */
+  bound?: unknown;
+}
+
+/** The AD input for values this device holds: `[name, value]`, judged by `boundText`. */
+export interface SwAdValuesInput extends Omit<SwAdInput, 'boundJson' | 'bound'> {
+  bound?: [string, unknown][] | null;
 }
 
 /** JSON's own whitespace: space, tab, LF, CR. */
@@ -269,20 +279,44 @@ export function buildAd(input: SwAdInput): Bytes {
   // a snapshot of plain JSON data: an accessor is refused, never called, and each member read once
   input = swInputs().jsonRecord(input) as unknown as SwAdInput;
   const coordinates = [input.scope, input.table, input.row, input.path].map(swText);
-  const bound = input.boundJson ?? input.bound ?? [];
+  // a remote record's AD is built from the wire's own tokens and nothing else: a parsed value cannot
+  // say how its number was written, so it is refused rather than silently dropped (fix-r4 F2)
+  if (input.bound !== undefined && input.bound !== null) throw new SwError('bad_input');
+  const bound = input.boundJson ?? [];
   if (!Array.isArray(bound)) throw new SwError('bad_input');
   const values = bound.map((pair) => {
     if (!Array.isArray(pair) || pair.length !== 2) throw new SwError('bad_input');
     const name = swText(pair[0] as string);
-    // the wire text judges its own token; the parsed form is kept for callers that have values
-    const value = input.boundJson ? boundTextOf(pair[1] as string) : boundText(pair[1]);
-    return [name, value] as const;
+    return [name, boundTextOf(pair[1] as string)] as const;
   });
+  return adOf(coordinates, values);
+}
+
+/**
+ * [`buildAd`] for values this device holds: `[name, value]` judged directly. Separate on purpose:
+ * a remote record's AD must be built from the wire's text (`buildAd`), and a local builder that took
+ * parsed numbers would be the normalisation hole §3.4/`.3` closed (fix-r4 F2).
+ */
+export function buildAdFromValues(input: SwAdValuesInput): Bytes {
+  if (input === null || typeof input !== 'object') throw new SwError('bad_input');
+  input = swInputs().jsonRecord(input) as unknown as SwAdValuesInput;
+  const coordinates = [input.scope, input.table, input.row, input.path].map(swText);
+  const bound = input.bound ?? [];
+  if (!Array.isArray(bound)) throw new SwError('bad_input');
+  const values = bound.map((pair) => {
+    if (!Array.isArray(pair) || pair.length !== 2) throw new SwError('bad_input');
+    return [swText(pair[0] as string), boundText(pair[1])] as const;
+  });
+  return adOf(coordinates, values);
+}
+
+/** The AD bytes for coordinates and `[name, canonical JSON text]` pairs, in order. */
+function adOf(coordinates: readonly string[], values: readonly (readonly [string, string])[]): Bytes {
   // Core parses the bound values before it encodes the count or any field's length.
-  if (bound.length > 0xffff) throw new SwError('too_long');
+  if (values.length > 0xffff) throw new SwError('too_long');
   const parts: Bytes[] = [utf8('chorus-seal/1'), new Uint8Array([0])];
   for (const text of coordinates) parts.push(lpText(text));
-  parts.push(new Uint8Array([(bound.length >> 8) & 0xff, bound.length & 0xff]));
+  parts.push(new Uint8Array([(values.length >> 8) & 0xff, values.length & 0xff]));
   for (const [name, value] of values) parts.push(lpText(name), lpText(value));
   return concat(parts);
 }
@@ -740,7 +774,20 @@ async function handleFromSecret(secret: Bytes): Promise<SwHeldKey> {
 
 // The functions the fixture run needs, with the module's base64url interface.
 export const swFixtureApi = {
-  ad: (input: SwAdInput): string => b64url(buildAd(input)),
+  // the vectors give parsed bound values (`bound`) for the tables, or the wire's tokens
+  // (`boundJson`) where the spelling is the point; each form has its own builder (fix-r4 F2). The
+  // input is read through the boundary first, like every other entry point, so a Proxy or a
+  // missing object is the module's own refusal and not a member read after the fact.
+  ad: (input: SwAdInput & SwAdValuesInput): string => {
+    const i = swInputs();
+    try {
+      const o = i.jsonRecord(input) as unknown as SwAdInput & SwAdValuesInput;
+      const tokens = o.boundJson;
+      return b64url(tokens === undefined || tokens === null ? buildAdFromValues(o) : buildAd(o));
+    } finally {
+      i.clear();
+    }
+  },
   checkEnvelope: (envelope: unknown) => checkEnvelope(envelope),
   checkEnvelopeText: (source: string) => checkEnvelopeText(source),
   open: async (envelope: unknown, keysB64: string[], adB64: string): Promise<unknown> => {
