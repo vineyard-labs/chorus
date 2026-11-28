@@ -162,7 +162,8 @@ fn call(f: &str, a: &[Value]) -> Result<String, String> {
         "seal_classes" => api::seal_classes(&s(a, 0)),
         "seal_op_plan" => api::seal_op_plan(&s(a, 0), &s(a, 1)),
         "seal_op_finish" => api::seal_op_finish(&s(a, 0), &s(a, 1)),
-        #[cfg(feature = "seal")]
+        // keyless, so it exists with or without the `seal` feature: the two refill vectors must run
+        // under the default features too, not only in the gate's feature-enabled pass (fix-r4 F3)
         "seal_op_open_finish" => api::seal_op_open_finish(&s(a, 0), &s(a, 1)),
         #[cfg(feature = "seal")]
         "seal_op_open" => api::seal_op_open(&s(a, 0), &s(a, 1), &s(a, 2)),

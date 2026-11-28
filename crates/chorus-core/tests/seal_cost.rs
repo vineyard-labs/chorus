@@ -14,6 +14,10 @@
 //! It also seals and opens a 5 MB and a 50 MB file (§3.6), and prints the plain and sealed byte
 //! totals the wire budget is estimated from.
 
+// the ciphers exist only with the `seal` feature, so this binary compiles to nothing without it:
+// `cargo test -p chorus-core` with the default features must build every test target (fix-r4 F3)
+#![cfg(feature = "seal")]
+
 use std::time::Instant;
 
 use chorus_core::seal::ad::{Coordinates, ad};
