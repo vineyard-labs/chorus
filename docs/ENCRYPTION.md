@@ -445,11 +445,10 @@ allocated only while it still fits — and a 32-bit build refuses rather than wr
 
 The per-value limit is a different one: one `lp` field holds at most 65 535 bytes (§4.9), so no
 single bound value is ever the whole cost; the aggregate across the op's fields is what 8 MiB
-bounds. No honest record comes near it. One minimum padded single-key envelope already spends 64
-ciphertext/tag, 22 key-id and 16 nonce characters (§3.1, §3.4) before its path, so a 256 KiB
-payload cannot hold anything like a thousand sealed fields; 210 fields over a 40 KiB canonical
-`attachments` list already pass 8 MiB (8.2 MiB), so a reader must apply this cap rather than assume
-the payload alone bounds it.
+bounds. No honest record comes near it: 210 fields over a 40 KiB canonical `attachments` list
+already pass 8 MiB (8.2 MiB), so a reader must apply this cap rather than assume the payload alone
+bounds it. A payload's size bounds neither the number of sealed fields it holds nor the AD they
+bind, so every reader applies this cap itself.
 
 ### 3.4 Padding
 
