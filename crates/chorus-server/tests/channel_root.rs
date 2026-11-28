@@ -381,3 +381,52 @@ fn a_late_parent_places_its_waiter_whatever_space_waits_first() {
         assert_live_walk_rebuild_agree(&mut c, &format!("two waiting spaces, b_first {b_first}"));
     }
 }
+
+/// Astra stage-A review, finding 2: a restore replay can store a second op for an entity the
+/// projector already placed, with a later clock that moves its structure: a parent message to
+/// another channel, or a thread to another parent. Every root below must follow, exactly as a
+/// rebuild (and the walk) finds it.
+#[test]
+fn a_replayed_structural_replacement_re_places_the_subtree() {
+    let s = space_scope(10);
+    let sp = id(10);
+    let (root_a, root_b, t1, t2) = (id(20), id(22), id(30), id(31));
+    let (m0, m1, mb) = (id(40), id(41), id(46));
+    let send = |n, ch: &str, m: &str| {
+        op(n, "message.send", &s, m, json!({"channel_id": ch, "authors": [id(50)], "text": "x", "entities": []}))
+    };
+    let thread = |n, ch: &str, parent: &str| {
+        op(
+            n,
+            "channel.create",
+            &s,
+            ch,
+            json!({"space_id": sp, "kind": "thread", "name": "t", "parent_message_id": parent}),
+        )
+    };
+    let base = vec![
+        op(0, "space.create", &s, &sp, json!({"kind": "internal", "name": "Home"})),
+        op(1, "channel.create", &s, &root_a, json!({"space_id": sp, "kind": "text", "name": "a"})),
+        op(2, "channel.create", &s, &root_b, json!({"space_id": sp, "kind": "text", "name": "b"})),
+        send(3, &root_a, &m0),
+        thread(4, &t1, &m0),
+        send(5, &t1, &m1),
+        thread(6, &t2, &m1),
+        send(7, &root_b, &mb),
+    ];
+    // (what moves, the replayed op)
+    for (what, replay) in [
+        ("the parent message moves to #b", send(8, &root_b, &m0)),
+        ("the thread moves under #b's message", thread(8, &t1, &mb)),
+    ] {
+        let mut c = fresh();
+        for o in &base {
+            apply(&c, o);
+        }
+        assert_eq!(chain::recorded_root(&c, &t2).unwrap(), Some((root_a.clone(), 2)), "{what}: before");
+        apply(&c, &replay);
+        assert_eq!(chain::recorded_root(&c, &t1).unwrap(), Some((root_b.clone(), 1)), "{what}: the thread");
+        assert_eq!(chain::recorded_root(&c, &t2).unwrap(), Some((root_b.clone(), 2)), "{what}: its child");
+        assert_live_walk_rebuild_agree(&mut c, what);
+    }
+}

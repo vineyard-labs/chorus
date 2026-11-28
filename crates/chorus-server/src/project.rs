@@ -21,12 +21,13 @@ use crate::oplog;
 /// Re-project everything `o` touches. Runs inside the ingest transaction.
 pub fn after_insert(conn: &Connection, o: &Op) -> anyhow::Result<()> {
     let rebuilding = REBUILDING.with(|r| r.get());
+    let structure = if rebuilding { None } else { crate::access::chain::structure_of(conn, o)? };
     if !rebuilding {
         crate::digests::before_project(conn, o)?;
     }
     project_insert(conn, o)?;
     if !rebuilding {
-        record_roots(conn, o)?;
+        record_roots(conn, o, structure)?;
         // ACCESS-0 (D-448): bump the identity cache's invalidation counters for this op, in its own
         // transaction, right after its rows land. A rebuild replays the counters from the log
         // instead (they are derived, and the generation token changes at its end).
@@ -42,8 +43,19 @@ pub fn after_insert(conn: &Connection, o: &Op) -> anyhow::Result<()> {
 /// tombstone, which projects no row but which the walk (and so a rebuild) follows to its channel
 /// (Astra stage-A review, finding 1). A rebuild records every root once at its end instead
 /// (`access::chain::fill_roots`).
-fn record_roots(conn: &Connection, o: &Op) -> anyhow::Result<()> {
+///
+/// A restore replay can also store a second op for an entity already placed that moves its
+/// structure (a later clock wins): a parent message to another channel, a thread under another
+/// parent. Then every root below it may change, so all of them are recorded again (Astra stage-A
+/// review, finding 2); that refill is the rare path, a fresh write never moves a structural link.
+fn record_roots(conn: &Connection, o: &Op, before: Option<crate::access::chain::Structure>) -> anyhow::Result<()> {
     let Some(id) = o.entity() else { return Ok(()) };
+    if let Some(before) = before
+        && crate::access::chain::structure_of(conn, o)?.is_some_and(|after| after != before)
+    {
+        crate::access::chain::fill_roots(conn)?;
+        return Ok(());
+    }
     if o.kind.starts_with("channel.") {
         crate::access::chain::place_channel(conn, id)?;
     } else if matches!(o.kind.as_str(), "message.send" | "message.forward") {

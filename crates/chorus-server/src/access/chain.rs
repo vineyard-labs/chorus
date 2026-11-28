@@ -925,6 +925,33 @@ fn settle_roots(conn: &Connection, space: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// The structural links of the entity an op stores, as projected now: a channel's
+/// `(space_id, kind, parent_message_id)`, a message's `channel_id` (row only; a purged tombstone never
+/// changes). `None` when the op is not a channel or message write, or its row does not exist yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Structure {
+    Channel(Option<String>, Option<String>, Option<String>),
+    Message(Option<String>),
+}
+
+/// [`Structure`] of `o`'s entity.
+pub(crate) fn structure_of(conn: &Connection, o: &chorus_core::op::Op) -> rusqlite::Result<Option<Structure>> {
+    let Some(id) = o.entity() else { return Ok(None) };
+    if o.kind.starts_with("channel.") {
+        return conn
+            .prepare_cached("SELECT space_id, kind, parent_message_id FROM channel WHERE id = ?1")?
+            .query_row([id], |r| Ok(Structure::Channel(r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional();
+    }
+    if matches!(o.kind.as_str(), "message.send" | "message.forward") {
+        return conn
+            .prepare_cached("SELECT channel_id FROM message WHERE id = ?1")?
+            .query_row([id], |r| Ok(Structure::Message(r.get(0)?)))
+            .optional();
+    }
+    Ok(None)
+}
+
 /// Record every channel's root from scratch (the 0040 migration and the end of a rebuild): roots
 /// first, then one thread level per statement, so the result is the same fixpoint the projector's
 /// incremental placement reaches in any arrival order.

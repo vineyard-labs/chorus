@@ -80,7 +80,7 @@ const PARENT_TOKENS: [&str; 4] = ["parent_message_id", "parent_channel", "parent
 
 /// The public functions and statements of `access/chain.rs` that read ONE hop of a thread chain (a
 /// parent link, or what sits one hop up). Calling one in a loop elsewhere walks the chain again.
-const ONE_HOP_READERS: [&str; 8] = [
+const ONE_HOP_READERS: [&str; 9] = [
     "thread_parent_meta",
     "thread_parent_id",
     "channel_structure",
@@ -89,13 +89,16 @@ const ONE_HOP_READERS: [&str; 8] = [
     "message_meta_sql",
     "message_channel_sql",
     "message_channel",
+    // the projector's before/after snapshot of one entity's structural links (Astra A-2)
+    "structure_of",
 ];
 
 /// The rest of `access/chain.rs`'s public items: whole-chain answers (a walk, or a bounded SQL walk)
 /// and plain values. Every public item there is in exactly one of the two lists
 /// (`every_public_ancestry_item_is_classified`), so a new one-hop reader can't slip past the loop
 /// rule unnamed.
-const WHOLE_CHAIN_OR_VALUE: [&str; 31] = [
+const WHOLE_CHAIN_OR_VALUE: [&str; 32] = [
+    "Structure",
     // the recorded root (migration 0040, ACCESS.md §4.6): placement from the parent's recorded root
     "place_channel",
     "place_waiting_on",
