@@ -38,13 +38,5 @@
     "tracking": "D-446",
     "rule": "pre-1b visibility::referenced_message_accessible passes unknown reply_to/forward_of_id instead of Pending(unknown_parent, 30s) (ACCESS.md §6.3)",
     "summary": "Before Slice 1b holds cross-message references naming an unarrived parent with Pending(unknown_parent, 30s) alongside ACCESS-core-deps, pre-1b visibility.rs lets unknown reply_to/forward_of_id pass ingest for offline-first ordering."
-  },
-  {
-    "id": "purged_tombstone_retained_for_author",
-    "suite": "differential",
-    "area": "sync_and_export",
-    "tracking": "D-463",
-    "rule": "Server retains author's purged {\"purged\":true} tombstone op in authored exports and own op_visible_to while reference export_set/Receive omits purged tombstones",
-    "summary": "Purged tombstone ops contain only {\"purged\":true} (no content) and stay in their author's oplog/export until reference/server agree on purged tombstone sync & export."
   }
 ]

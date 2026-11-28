@@ -2258,14 +2258,7 @@ ref={ref_ans:#?}",
                         continue;
                     }
                     let is_own = srv_op.account_id.as_deref() == Some(acct);
-                    let is_purged = srv_op.payload.get("purged").and_then(Value::as_bool) == Some(true);
-                    let drift_id = if srv_vis && is_own && is_purged {
-                        "purged_tombstone_retained_for_author"
-                    } else if srv_vis && is_own {
-                        "d453_own_message_visible"
-                    } else {
-                        "op_visible_to_drift"
-                    };
+                    let drift_id = if srv_vis && is_own { "d453_own_message_visible" } else { "op_visible_to_drift" };
                     handle_drift(
                         drift_id,
                         "differential",
@@ -2480,14 +2473,11 @@ ref={ref_ans:#?}",
                         let srv_vis = server_receives(c, &w, acct, &srv_op);
                         if srv_vis != ref_vis {
                             let is_own = srv_op.account_id.as_deref() == Some(acct);
-                            let is_purged = srv_op.payload.get("purged").and_then(Value::as_bool) == Some(true);
                             // Server-allows-reference-denies is the Leak class (§6.3) and is never
-                            // listed, except the two decided cases below, each only for the op's own
-                            // author. D-463's "an op naming a purged message syncs to whoever could
-                            // read what the purge kept" is the reference's own `receives` rule now.
-                            let drift_id = if srv_vis && !ref_vis && is_own && is_purged {
-                                "purged_tombstone_retained_for_author"
-                            } else if srv_vis && !ref_vis && is_own {
+                            // listed, except the decided case below, only for the op's own author.
+                            // D-463's "an op naming a purged message syncs to whoever could read
+                            // what the purge kept" is the reference's own `receives` rule now.
+                            let drift_id = if srv_vis && !ref_vis && is_own {
                                 // Pre-1c D-453 (`visibility.rs:339`): sender retains own ops even after
                                 // losing `view` or when an ancestor in the chain was erased.
                                 "d453_own_message_visible"
@@ -2590,20 +2580,8 @@ ref={ref_ans:#?}",
                             )));
                         }
                     }
-                    let only_own_purged_tombstones = missing.is_empty()
-                        && extra.iter().all(|eid| {
-                            self.reflog.ops.iter().any(|o| {
-                                &o.id == *eid
-                                    && o.account_id.as_deref() == Some(acct)
-                                    && o.payload.get("purged").and_then(Value::as_bool) == Some(true)
-                            })
-                        });
                     handle_drift(
-                        if only_own_purged_tombstones {
-                            "purged_tombstone_retained_for_author"
-                        } else {
-                            "export_set_drift"
-                        },
+                        "export_set_drift",
                         "differential",
                         &format!("export mismatch acct={acct} extra={extra:?} missing={missing:?}"),
                         None,

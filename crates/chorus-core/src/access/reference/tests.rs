@@ -1216,6 +1216,35 @@ fn export_set_excludes_server_poll_tally_ops_d086() {
     assert!(exp.messages.contains(&poll_msg), "poll parent message remains exported");
 }
 
+/// D-463 (1a review r3): a purge rewrites the author's ops to structural tombstones (structure,
+/// nothing said) and leaves them in the author's log, so the author's export keeps them, as the
+/// server's `exports::ops_jsonl` does; another account's export never has them.
+#[test]
+fn export_set_keeps_the_authors_structural_tombstones_d463() {
+    let mut b = WorldBuilder::new();
+    let owner = b.add_account(1, "system", false);
+    let other = b.add_account(2, "person", false);
+    let sp = id(2, 1);
+    let ch = id(3, 1);
+    let sc = format!("space:{sp}");
+    let gone = id(4, 1);
+    b.push(3, &owner, &sc, "space.create", Some(&sp), json!({"kind": "shared", "name": "Club"}));
+    b.push(4, &owner, &sc, "space.join", Some(&sp), json!({"account_id": owner}));
+    b.push(5, &owner, &sc, "channel.create", Some(&ch), json!({"space_id": sp, "kind": "text", "name": "open"}));
+    let tomb = b.push(
+        6,
+        &owner,
+        &sc,
+        "message.send",
+        Some(&gone),
+        json!({"purged": true, "channel_id": ch, "visibility": {"mode": "all"}}),
+    );
+    let w = b.world();
+    assert!(w.erased.contains_key(&gone));
+    assert!(export_set(&w, &owner).ops.contains(&tomb.id), "the author's export keeps its structural tombstone");
+    assert!(!export_set(&w, &other).ops.contains(&tomb.id), "nobody else's export has it");
+}
+
 #[test]
 fn read_marks_never_leave_authoring_account_and_return_to_reader() {
     let mut b = WorldBuilder::new();

@@ -240,8 +240,10 @@ pub fn export_set(w: &World, account: &str) -> ExportSet {
         return set;
     }
     for o in &w.ops {
-        // Purged tombstones and server-derived poll totals (D-086) never enter account exports.
-        if super::is_purged_op(o) || matches!(o.kind.as_str(), "message.poll_tally" | "post.poll_tally") {
+        // Server-derived poll totals (D-086) never enter account exports. A purged op stays in its
+        // author's log as a D-463 structural tombstone (structure, nothing said), so its author's
+        // export keeps it like any other own op (1a review r3).
+        if matches!(o.kind.as_str(), "message.poll_tally" | "post.poll_tally") {
             continue;
         }
         if o.account_id.as_deref() == Some(account) {
