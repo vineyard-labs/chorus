@@ -152,6 +152,29 @@ fn policy(
     resolve_policy(conn, account, at, channel)
 }
 
+/// Stage 4's read answer (`identity::access::chat`'s `visible`, what the reference's G7 asks for
+/// `find`) for `account` in `channel` at `at`, where it can differ from the D-098 rule
+/// `search_view::CurrentView` applies itself: when one of the chain's hops carries a
+/// `chat_exclude:` row of the account (D-188, D-264). `None` when none does, so the caller's own
+/// rule stands; a chain that does not reach its root is never visible. Search asks it so an
+/// excluded member's chat is not found (1a review r3: an excluded result was a leak, not drift).
+pub fn chat_visible_where_excluded(
+    conn: &Connection,
+    account: &str,
+    at: i64,
+    channel: &str,
+) -> anyhow::Result<Option<bool>> {
+    let walk = crate::ancestry::walk(conn, channel)?;
+    let crate::ancestry::WalkOutcome::Root { hops, .. } = &walk else { return Ok(Some(false)) };
+    if !excluded_on_chain(conn, account, hops)? {
+        return Ok(None);
+    }
+    let loaded = load(conn, account, at)?;
+    let moment = chorus_core::identity::Moment { at, presence: &loaded.presence, reader: None };
+    let resolution = chorus_core::identity::resolve(&loaded.config, &moment);
+    Ok(Some(access::chat(&loaded.config, resolution.counted.value(), &loaded.chats, channel, None).visible))
+}
+
 /// Stage 4 through a cold load and resolve.
 fn resolve_policy(conn: &Connection, account: &str, at: i64, channel: &str) -> anyhow::Result<access::ChatPolicy> {
     let loaded = load(conn, account, at)?;

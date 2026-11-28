@@ -2750,15 +2750,6 @@ fn server_receives(c: &rusqlite::Connection, w: &World, acct: &str, op: &Op) -> 
     visibility::op_visible_to(c, acct, op).unwrap()
 }
 
-/// Message visibility that every reader in the chat may fetch (`mode: all` or unset).
-fn visibility_is_public(vis: Option<&Value>) -> bool {
-    match vis {
-        None => true,
-        Some(v) if v.is_null() => true,
-        Some(v) => v.get("mode").and_then(Value::as_str) == Some("all"),
-    }
-}
-
 /// D-453 (Q48/Q51): the author still reads their own message after `view` was revoked, until 1c
 /// access notices replace author-wide self-read. Not a leak: the author's own export keeps their
 /// words (`ACCESS.md` §0).
@@ -2793,24 +2784,10 @@ fn classify_read_drift(
     mid: &str,
     srv_ok: bool,
     ref_ok: bool,
-    is_find: bool,
-    now: i64,
+    _is_find: bool,
+    _now: i64,
 ) -> &'static str {
     if srv_ok && !ref_ok {
-        // Only a live, public message the account can still Fetch may be blamed on
-        // `CurrentView`'s pre-Row-4 front source (`chat_exclude:` / audience / clear cutoff): the
-        // difference must be Find-specific. A hidden, deleted, or unfetchable message returned by
-        // search would be a real leak.
-        if is_find
-            && let Some(m) = w.messages.get(mid)
-            && visibility_is_public(m.visibility.as_ref())
-            && !m.deleted
-        {
-            let subj = Subject::owner(acct, w.accounts.get(acct).is_some_and(|a| a.is_admin));
-            if can(w, &subj, Action::Fetch, &Object::Message(mid.to_string()), now).is_allowed() {
-                return "pre1b_current_front_search_drift";
-            }
-        }
         if is_own_message(w, acct, mid) {
             return "d453_own_message_visible";
         }
@@ -2910,8 +2887,8 @@ fn baseline_drift_spec() -> TestCaseSpec {
             // 6 (full_scan): Alpha fronts `AlphaSub` (index 1), the member inside `InnerSub`.
             GenStep::FrontSwitch { actor: 0, member_sel: 1, clear: false },
             // 7: Alpha excludes all his own members from #open. Reference Find (G7 `chat().visible`,
-            //    which folds `chat_exclude:`) denies the chat; pre-Row-4 `CurrentView::message`
-            //    reads `api_data::current_front` and does not -> pre1b_current_front_search_drift.
+            //    which folds `chat_exclude:`) denies the chat, and so must search: since 1a review
+            //    r3 `CurrentView` asks stage 4 where an exclusion lies on the chain (no drift entry).
             GenStep::SetPrefOrExclusion { actor: 0, kind: 0, ch: 2, sp: 0, on: true },
             // 8: Bravo posts in #open, so the touched read matrix (and the step-9 full scan) asks
             //    Alpha's Find of a live, Fetchable message in the excluded chat.

@@ -67,6 +67,14 @@ impl<'a> CurrentView<'a> {
             self.channels.insert(id.to_string(), false);
             return Ok(false);
         }
+        // an exclusion on the chain (D-188, D-264) is stage 4's to judge, as the reference's G7
+        // does for `find` (1a review r3); it only ever narrows what the rules below allow
+        if crate::identity_load::chat_visible_where_excluded(self.conn, &self.p.account_id, crate::now_ms(), id)?
+            == Some(false)
+        {
+            self.channels.insert(id.to_string(), false);
+            return Ok(false);
+        }
         let hist_sql = format!("SELECT {}", crate::visibility::message_history_sql("?2", "?1"));
         // Evaluate top-down (root -> leaf) iteratively so every hop memoizes into `self.channels`
         // with zero call-stack recursion.

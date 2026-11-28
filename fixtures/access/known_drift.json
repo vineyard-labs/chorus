@@ -40,14 +40,6 @@
     "summary": "Before Slice 1b holds cross-message references naming an unarrived parent with Pending(unknown_parent, 30s) alongside ACCESS-core-deps, pre-1b visibility.rs lets unknown reply_to/forward_of_id pass ingest for offline-first ordering."
   },
   {
-    "id": "pre1b_current_front_search_drift",
-    "suite": "both",
-    "area": "search",
-    "tracking": "D-188",
-    "rule": "CurrentView pre-Row-4 uses current_front without chat_exclude or subsystem widening",
-    "summary": "Before identity Row 4/5 switches search_view::CurrentView onto identity::access::chat and audience, CurrentView reads api_data::current_front directly without chat_exclude or with_parts widening."
-  },
-  {
     "id": "damaged_author_own_row_drift",
     "suite": "damaged",
     "area": "damaged",

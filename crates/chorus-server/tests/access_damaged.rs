@@ -1056,13 +1056,10 @@ fn reg_r7_subsystem_exclusions_and_member_names() {
     assert!(
         !can(&world2, &Subject::owner(&a, true), Action::Find, &Object::Message(m_msg.clone()), w.now).is_allowed()
     );
+    // the excluded member's chat is not found (stage 4, as the reference's G7): a leak if it were
+    // (1a review r3), never drift
     let srv_find_after_excl = db_op(&w.env, |conn| CurrentView::new(conn, &ap).unwrap().message(&m_msg).unwrap());
-    if srv_find_after_excl {
-        check_or_record_drift(
-            "pre1b_current_front_search_drift",
-            "CurrentView::message pre-Row-4 ignores chat_exclude while reference Find returns false",
-        );
-    }
+    assert!(!srv_find_after_excl, "search found a message in a chat its only fronter is excluded from");
 
     // Clear cutoffs via `space.set_sharing`: member_names false
     w.must_op(
