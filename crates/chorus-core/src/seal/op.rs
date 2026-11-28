@@ -89,16 +89,33 @@ const AD_FRAME: &[u8] = b"chorus-seal/1\0";
 /// The exact byte length of [`ad::ad`] for these coordinates and bound values, or `None` when it
 /// cannot be represented (the same inputs then fail in `ad::ad`).
 fn ad_len(coordinates: &OwnedCoordinates, bound: &[(String, String)]) -> Option<usize> {
+    ad_len_of(coordinates, &[bound])
+}
+
+/// [`ad_len`] for bound values laid end to end as separate slices — the shared ones and the field's
+/// own — measured by reference rather than joined: a field the budget refuses costs nothing
+/// proportional to the shared list (laneB E1 fix-r3 R4).
+fn ad_len_of(coordinates: &OwnedCoordinates, parts: &[&[(String, String)]]) -> Option<usize> {
     let mut total = AD_FRAME.len();
     for text in [coordinates.scope.as_str(), coordinates.table, coordinates.row.as_str(), coordinates.path.as_str()] {
         total = total.checked_add(2)?.checked_add(text.len())?;
     }
     total = total.checked_add(2)?; // u16be(m)
-    for (name, value) in bound {
-        total = total.checked_add(2)?.checked_add(name.len())?;
-        total = total.checked_add(2)?.checked_add(value.len())?;
+    for part in parts {
+        for (name, value) in *part {
+            total = total.checked_add(2)?.checked_add(name.len())?;
+            total = total.checked_add(2)?.checked_add(value.len())?;
+        }
     }
     Some(total)
+}
+
+/// One slot's copy of the shared bound values, counted in test builds: the plan copies them for a
+/// field it will open, and never for one it is about to refuse (laneB E1 fix-r3 R4).
+fn copy_common(common: &[(String, String)]) -> Vec<(String, String)> {
+    #[cfg(test)]
+    tests_counter::note_copied_bytes(common.iter().map(|(name, value)| name.len() + value.len()).sum());
+    common.to_vec()
 }
 
 /// One value to seal: where it lives, what its envelope binds, its associated data and its
@@ -202,11 +219,12 @@ pub fn plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Result<Ve
             return Err(format!("{}: {path}: bad_input (no room for its envelope within {OP_DEPTH})", op.kind));
         }
         let coordinates = classes::coordinates_classified(op, &classified, &path)?;
-        let mut bound = common.clone();
-        bound.extend(classes::bound_extra(op.kind, op.payload, &path, created)?);
-        // A2: the expansion is measured from lengths before the AD exists, so a wide record is
-        // refused before anything proportional to field count × list size is allocated
-        let len = ad_len(&coordinates, &bound).ok_or_else(|| format!("{}: {path}: bad_input", op.kind))?;
+        // the field's own bound values are validated before anything proportional to the shared list
+        // is copied, and the shared list is measured by reference until the budget accepts the field
+        // (laneB E1 fix-r3 R4)
+        let extra = classes::bound_extra(op.kind, op.payload, &path, created)?;
+        let len =
+            ad_len_of(&coordinates, &[&common, &extra]).ok_or_else(|| format!("{}: {path}: bad_input", op.kind))?;
         ad_bytes = ad_bytes.checked_add(len).ok_or_else(|| format!("{}: bad_input", op.kind))?;
         if ad_bytes > MAX_PLAN_AD_BYTES {
             return Err(format!(
@@ -214,6 +232,8 @@ pub fn plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Result<Ve
                 op.kind
             ));
         }
+        let mut bound = copy_common(&common);
+        bound.extend(extra);
         let ad = ad::ad(&coordinates.borrow(), &bound).map_err(|e| e.code().to_string())?;
         // §3.6: a file key (or a card's avatar key) is `b64(F)` for 32 bytes; a writer that holds
         // another string cannot seal a key any reader would use, so it is refused before encryption.
@@ -384,21 +404,24 @@ pub fn open_plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Open
                 continue;
             }
         };
-        let mut bound = match &common {
-            Ok((_, bound)) => bound.clone(),
+        // R4: the field's own bindings are validated first, and the shared ones are measured by
+        // reference, so a field with a rejected bound value copies nothing proportional to the
+        // shared list. The copy is made only once the budget has accepted this field.
+        let extra = match classes::bound_extra(op.kind, op.payload, &path, created) {
+            Ok(extra) => extra,
             Err(_) => {
                 failures.push((path, "bad_input"));
                 continue;
             }
         };
-        match classes::bound_extra(op.kind, op.payload, &path, created) {
-            Ok(extra) => bound.extend(extra),
+        let common = match &common {
+            Ok((_, bound)) => bound,
             Err(_) => {
                 failures.push((path, "bad_input"));
                 continue;
             }
-        }
-        let Some(len) = ad_len(&coordinates, &bound) else {
+        };
+        let Some(len) = ad_len_of(&coordinates, &[common, &extra]) else {
             return OpenPlan { slots: Vec::new(), failures: vec![(String::new(), "bad_input")], newer: Vec::new() };
         };
         let Some(total) = ad_bytes.checked_add(len) else {
@@ -408,6 +431,8 @@ pub fn open_plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Open
         if ad_bytes > MAX_PLAN_AD_BYTES {
             return OpenPlan { slots: Vec::new(), failures: vec![(String::new(), "bad_input")], newer: Vec::new() };
         }
+        let mut bound = copy_common(common);
+        bound.extend(extra);
         let ad = match ad::ad(&coordinates.borrow(), &bound) {
             Ok(ad) => ad,
             Err(e) => {
@@ -622,6 +647,7 @@ pub(crate) mod tests_counter {
 
     thread_local! {
         static ID_VISITS: Cell<usize> = const { Cell::new(0) };
+        static COPIED_BYTES: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(crate) fn note_id_visit() {
@@ -632,8 +658,19 @@ pub(crate) mod tests_counter {
         ID_VISITS.with(Cell::get)
     }
 
+    /// The bytes of a shared bound list a plan copied for one slot: a field the opener refuses must
+    /// not pay for the list it never uses (laneB E1 fix-r3 R4).
+    pub(crate) fn note_copied_bytes(bytes: usize) {
+        COPIED_BYTES.with(|c| c.set(c.get() + bytes));
+    }
+
+    pub(crate) fn copied_bytes() -> usize {
+        COPIED_BYTES.with(Cell::get)
+    }
+
     pub(crate) fn reset() {
         ID_VISITS.with(|c| c.set(0));
+        COPIED_BYTES.with(|c| c.set(0));
     }
 }
 
@@ -913,6 +950,66 @@ mod tests {
             "text":"x".repeat(crate::op::MAX_PAYLOAD_BYTES - 500),"entities":[]});
         let planned = open_plan(parts("message.send", "space:s1", Some("m1"), &under), None);
         assert!(planned.failures.iter().all(|(_, code)| *code == "must_seal"), "{:?}", planned.failures);
+    }
+
+    #[test]
+    fn a_rejected_bound_value_copies_none_of_the_shared_binding() {
+        // R4: every field of a message binds the whole `attachments` list. A quote item whose
+        // `occurred_at` is not a bound value (a bool) is refused per field, and copying the shared
+        // list into each such field before the refusal is field-count × list-size work that no tag
+        // ever follows. The extra bindings are validated first and the shared list is measured by
+        // reference, so a refused field copies nothing.
+        let long: Vec<Value> = (0..5_000).map(|i| json!(format!("att_{i:05}"))).collect();
+        let items: Vec<Value> = (0..20)
+            .map(|i| {
+                json!({"message_id": format!("q{i}"), "authors": ["m1"], "occurred_at": true,
+                       "text": "x", "entities": []})
+            })
+            .collect();
+        let payload = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
+            "attachments":long,"quote":{"message_id":"q0","items":items}});
+        // a sealed record: every sealed path holds a well-formed envelope, so the reader reaches the
+        // bound values of each field instead of stopping at `must_seal`
+        let classified = classes::classify("message.send", &payload).unwrap();
+        let envelope = json!({"$s":1,"c":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                              "k":super::super::enc::b64(&[0x33;16]),"n":"AAAAAAAAAAAAAAAA"});
+        let mut sealed = payload.clone();
+        for (path, _) in &classified.sealed {
+            let segments = classified.segments(path).unwrap();
+            let index = IdIndex::new(&sealed);
+            assert!(set(&mut sealed, segments, envelope.clone(), &index));
+        }
+        // one copy of the shared binding, as an accepting field's slot holds it: §3.3's order puts
+        // the shared values first, so the leading run that is not a quote value is the whole list
+        let accepting = quote_message(20, long.clone());
+        let slots = plan(parts("message.send", "space:s1", Some("m1"), &accepting), None).unwrap();
+        let common_bytes: usize = slots[0]
+            .bound
+            .iter()
+            .take_while(|(name, _)| !name.starts_with("quote."))
+            .map(|(name, value)| name.len() + value.len())
+            .sum();
+        assert!(common_bytes > 50_000, "the shared list is long: {common_bytes}");
+        tests_counter::reset();
+        let planned = open_plan(parts("message.send", "space:s1", Some("m1"), &sealed), None);
+        assert_eq!(planned.slots.len(), 2, "{:?}", planned.slots);
+        assert_eq!(planned.failures.len(), 40, "{:?}", planned.failures);
+        assert!(planned.failures.iter().all(|(_, code)| *code == "bad_input"), "{:?}", planned.failures);
+        assert_eq!(
+            tests_counter::copied_bytes(),
+            2 * common_bytes,
+            "only the two fields that accept the binding copy it, not the 40 refused ones"
+        );
+        // the same through the public opener: still two copies, and the failures are the plan's
+        tests_counter::reset();
+        let failures = open(parts("message.send", "space:s1", Some("m1"), &sealed), None, resolve_all).unwrap_err();
+        assert_eq!(failures.len(), 40, "{failures:?}");
+        assert_eq!(tests_counter::copied_bytes(), 2 * common_bytes);
+        // a record whose quote values are all bound copies it for every field, so the counter is live
+        tests_counter::reset();
+        let slots = plan(parts("message.send", "space:s1", Some("m1"), &accepting), None).unwrap();
+        assert_eq!(slots.len(), 42);
+        assert_eq!(tests_counter::copied_bytes(), 42 * common_bytes);
     }
 
     #[test]
