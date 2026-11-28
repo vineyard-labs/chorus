@@ -838,6 +838,22 @@ pub(crate) fn message_channel(conn: &Connection, message: &str) -> rusqlite::Res
 
 // ─── the recorded root (migration 0040, `docs/ACCESS.md` §4.6) ─────────────────────────────────
 
+thread_local! {
+    static PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn probe() {
+    PROBES.with(|p| p.set(p.get() + 1));
+}
+
+/// How many placement statements the projector ran on this thread (tests pin that an op which
+/// cannot change a chain's structure runs none, and that a late fill visits only the channels it
+/// places; Astra stage-A review, finding 7). Nothing else reads it.
+#[doc(hidden)]
+pub fn placement_probes_on_this_thread() -> u64 {
+    PROBES.with(std::cell::Cell::get)
+}
+
 /// SQL: the `(root_channel_id, depth)` a channel row `t` (an alias) is placed at, from structural
 /// ids only (D-123, D-463): a root channel (not a `thread`, a non-empty space) is its own root at
 /// depth 0; a thread takes its parent message's channel's recorded root, one level deeper, when that
@@ -864,63 +880,90 @@ fn placement_sql(t: &str) -> String {
     )
 }
 
-/// Place one channel from its structure ([`placement_sql`]), overwriting whatever its row holds (a
-/// re-projected row, or a payload that named the columns), and settle the threads waiting below it
-/// when it is placed. The projector calls it after every `channel.*` op.
-pub(crate) fn place_channel(conn: &Connection, channel_id: &str) -> rusqlite::Result<()> {
+/// Place one channel from its structure ([`placement_sql`]); whether it is placed now.
+fn place_one(conn: &Connection, channel_id: &str) -> rusqlite::Result<bool> {
+    probe();
     conn.prepare_cached(&format!(
-        "UPDATE channel AS t SET (root_channel_id, depth) = (SELECT {}) WHERE t.id = ?1",
+        "UPDATE channel AS t SET (root_channel_id, depth) = (SELECT {}) WHERE t.id = ?1
+         RETURNING root_channel_id IS NOT NULL",
         placement_sql("t")
     ))?
-    .execute([channel_id])?;
-    let space: Option<String> = conn
-        .prepare_cached("SELECT space_id FROM channel WHERE id = ?1 AND root_channel_id IS NOT NULL")?
-        .query_row([channel_id], |r| r.get(0))
-        .optional()?;
-    if let Some(space) = space {
-        settle_roots(conn, &space)?;
-    }
-    Ok(())
+    .query_row([channel_id], |r| r.get(0))
+    .optional()
+    .map(|placed| placed == Some(true))
 }
 
-/// A late `message.send`/`forward` (`message_id`): the threads waiting on it as their parent (the
-/// `channel(parent_message_id)` index, an empty probe for nearly every message) are placed now,
-/// with their whole subtree. Every space with a waiter is settled: threads in several spaces can
-/// name one parent, and only the one in the parent's own space can be placed (Astra stage-A review,
-/// finding 3: settling one arbitrary waiter's space could miss it).
-pub(crate) fn place_waiting_on(conn: &Connection, message_id: &str) -> rusqlite::Result<()> {
-    let spaces: Vec<String> = conn
-        .prepare_cached(
-            "SELECT DISTINCT space_id FROM channel WHERE parent_message_id = ?1 AND root_channel_id IS NULL
-               AND coalesce(space_id, '') <> ''",
-        )?
-        .query_map([message_id], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    for space in spaces {
-        settle_roots(conn, &space)?;
-    }
-    Ok(())
+/// The unplaced threads whose parent message is in `channel` (ACCESS.md §4.6: the cascade starts
+/// from the changed parent): a projected parent through `message(channel_id)` and
+/// `channel(parent_message_id)`, a purged one through its tombstone's `channel_id`
+/// (`op_purged_send_channel`, a partial index over purged sends only).
+fn waiting_under(conn: &Connection, channel: &str) -> rusqlite::Result<Vec<String>> {
+    probe();
+    conn.prepare_cached(&format!(
+        "SELECT t.id FROM message m JOIN channel t ON t.parent_message_id = m.id
+          WHERE m.channel_id = ?1 AND t.root_channel_id IS NULL AND t.kind = 'thread'
+         UNION
+         SELECT t.id FROM op o JOIN channel t ON t.parent_message_id = o.entity_id
+          WHERE o.kind IN ('message.send', 'message.forward') AND {purged}
+            AND json_extract(o.payload, '$.channel_id') = ?1
+            AND t.root_channel_id IS NULL AND t.kind = 'thread'
+            AND NOT EXISTS (SELECT 1 FROM message mm WHERE mm.id = o.entity_id)",
+        purged = crate::data_locations::is_purged_sql("o"),
+    ))?
+    .query_map([channel], |r| r.get(0))?
+    .collect()
 }
 
-/// Late fill, the whole subtree (§4.6): place every unplaced thread of `space` whose parent's
-/// channel is placed, breadth first, until a round places nothing (at most `MAX_THREAD_DEPTH`
-/// rounds, one level each). Unplaced threads are rare (`channel(space_id, root_channel_id)`), so a
-/// round is one index probe when nothing waits.
-fn settle_roots(conn: &Connection, space: &str) -> rusqlite::Result<()> {
-    let mut st = conn.prepare_cached(&format!(
-        "UPDATE channel AS t SET (root_channel_id, depth) = (SELECT {})
-          WHERE t.space_id = ?1 AND t.root_channel_id IS NULL AND t.kind = 'thread'
-            AND (SELECT rp.root_channel_id FROM channel rp
-                  WHERE rp.id = {} AND rp.space_id = t.space_id AND rp.depth < {})
-                IS NOT NULL",
-        placement_sql("t"),
-        message_channel_sql("nullif(t.parent_message_id, '')"),
-        MAX_THREAD_DEPTH,
-    ))?;
+/// Late fill, the whole subtree (§4.6): from channels just placed, place the threads waiting under
+/// them, breadth first, advancing only from what each level placed (at most `MAX_THREAD_DEPTH`
+/// levels). A backlog of threads waiting for parents that never arrive is never visited.
+fn cascade(conn: &Connection, mut frontier: Vec<String>) -> rusqlite::Result<()> {
     for _ in 0..MAX_THREAD_DEPTH {
-        if st.execute([space])? == 0 {
+        let mut next = Vec::new();
+        for channel in &frontier {
+            for thread in waiting_under(conn, channel)? {
+                if place_one(conn, &thread)? {
+                    next.push(thread);
+                }
+            }
+        }
+        if next.is_empty() {
             break;
         }
+        frontier = next;
+    }
+    Ok(())
+}
+
+/// A channel the projector has just created: place it from its structure and, when it is placed,
+/// the threads already waiting below it. An op that does not create a channel or move its structure
+/// (a permission, a rename, an archive) never calls this (Astra stage-A review, finding 7).
+pub(crate) fn place_channel(conn: &Connection, channel_id: &str) -> rusqlite::Result<()> {
+    if place_one(conn, channel_id)? {
+        cascade(conn, vec![channel_id.to_string()])?;
+    }
+    Ok(())
+}
+
+/// A late `message.send`/`forward` (`message_id`), as a row or as a purged tombstone: every thread
+/// waiting on it as its parent (the `channel(parent_message_id)` index, an empty probe for nearly
+/// every message) is placed now if it can be, with its whole subtree. Each waiter is placed on its
+/// own: threads in several spaces can name one parent, and only the one in the parent's own space
+/// is placed (Astra stage-A review, finding 3).
+pub(crate) fn place_waiting_on(conn: &Connection, message_id: &str) -> rusqlite::Result<()> {
+    probe();
+    let waiting: Vec<String> = conn
+        .prepare_cached("SELECT id FROM channel WHERE parent_message_id = ?1 AND root_channel_id IS NULL")?
+        .query_map([message_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut placed = Vec::new();
+    for thread in waiting {
+        if place_one(conn, &thread)? {
+            placed.push(thread);
+        }
+    }
+    if !placed.is_empty() {
+        cascade(conn, placed)?;
     }
     Ok(())
 }

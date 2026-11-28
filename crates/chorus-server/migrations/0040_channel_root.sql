@@ -36,6 +36,10 @@ CREATE INDEX IF NOT EXISTS channel_special ON channel(space_id, special) WHERE s
 CREATE INDEX IF NOT EXISTS channel_parent_message ON channel(parent_message_id)
     WHERE parent_message_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS channel_space ON channel(space_id);
--- ACCESS.md §4.6: the threads under one root, and the (rare) threads still waiting for a late parent.
+-- ACCESS.md §4.6: the threads under one root; and, for the late fill, the channel a purged send's
+-- tombstone keeps (D-463), over purged sends only, so a channel placed late finds the threads waiting
+-- under its erased messages without scanning the log.
 CREATE INDEX IF NOT EXISTS channel_root ON channel(root_channel_id);
-CREATE INDEX IF NOT EXISTS channel_unplaced ON channel(space_id) WHERE root_channel_id IS NULL;
+CREATE INDEX IF NOT EXISTS op_purged_send_channel ON op(json_extract(payload, '$.channel_id'))
+    WHERE kind IN ('message.send', 'message.forward')
+      AND (json_valid(payload) AND coalesce(json_extract(payload, '$.purged'), 0) = 1);

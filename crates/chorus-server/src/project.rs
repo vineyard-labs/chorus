@@ -50,14 +50,17 @@ pub fn after_insert(conn: &Connection, o: &Op) -> anyhow::Result<()> {
 /// review, finding 2); that refill is the rare path, a fresh write never moves a structural link.
 fn record_roots(conn: &Connection, o: &Op, before: Option<crate::access::chain::Structure>) -> anyhow::Result<()> {
     let Some(id) = o.entity() else { return Ok(()) };
-    if let Some(before) = before
-        && crate::access::chain::structure_of(conn, o)?.is_some_and(|after| after != before)
+    if let Some(before) = &before
+        && crate::access::chain::structure_of(conn, o)?.is_some_and(|after| after != *before)
     {
         crate::access::chain::fill_roots(conn)?;
         return Ok(());
     }
     if o.kind.starts_with("channel.") {
-        crate::access::chain::place_channel(conn, id)?;
+        // a channel op that changes no structural link changes no root (Astra A-7)
+        if before.is_none() {
+            crate::access::chain::place_channel(conn, id)?;
+        }
     } else if matches!(o.kind.as_str(), "message.send" | "message.forward") {
         crate::access::chain::place_waiting_on(conn, id)?;
     }

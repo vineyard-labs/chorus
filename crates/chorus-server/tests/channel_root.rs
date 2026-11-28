@@ -298,8 +298,12 @@ fn the_root_indexes_are_used() {
     };
     let p = plan("SELECT id FROM channel WHERE root_channel_id = 'r'");
     assert!(p.contains("channel_root"), "{p}");
-    let p = plan("SELECT id FROM channel WHERE space_id = 's' AND root_channel_id IS NULL AND kind = 'thread'");
-    assert!(p.contains("channel_unplaced"), "{p}");
+    let p = plan(
+        "SELECT o.entity_id FROM op o WHERE o.kind IN ('message.send', 'message.forward')
+           AND (json_valid(o.payload) AND coalesce(json_extract(o.payload, '$.purged'), 0) = 1)
+           AND json_extract(o.payload, '$.channel_id') = 'c'",
+    );
+    assert!(p.contains("op_purged_send_channel"), "{p}");
     let p = plan("SELECT space_id FROM channel WHERE parent_message_id = 'm' AND root_channel_id IS NULL");
     assert!(p.contains("channel_parent_message"), "{p}");
 }
@@ -429,4 +433,73 @@ fn a_replayed_structural_replacement_re_places_the_subtree() {
         assert_eq!(chain::recorded_root(&c, &t2).unwrap(), Some((root_b.clone(), 2)), "{what}: its child");
         assert_live_walk_rebuild_agree(&mut c, what);
     }
+}
+
+/// Astra stage-A review, finding 7: an op that cannot change a chain's structure (a permission,
+/// a rename) runs no placement statement, and placing a new channel advances only from it: a
+/// backlog of threads waiting for parents that never arrive is not probed again and again.
+#[test]
+fn only_structural_ops_place_and_a_fill_advances_from_what_it_places() {
+    let s = space_scope(10);
+    let sp = id(10);
+    let root = id(20);
+    let c = fresh();
+    apply(&c, &op(0, "space.create", &s, &sp, json!({"kind": "internal", "name": "Home"})));
+    apply(&c, &op(1, "channel.create", &s, &root, json!({"space_id": sp, "kind": "text", "name": "g"})));
+    let m = new_id(9, [9; 10]);
+    apply(
+        &c,
+        &op(2, "message.send", &s, &m, json!({"channel_id": root, "authors": [id(50)], "text": "x", "entities": []})),
+    );
+    // a backlog: 40 threads waiting for parents that never arrive
+    for k in 0..40u64 {
+        let t = new_id(300 + k, [5; 10]);
+        let missing = new_id(400 + k, [6; 10]);
+        apply(
+            &c,
+            &op(
+                3 + k as usize,
+                "channel.create",
+                &s,
+                &t,
+                json!({"space_id": sp, "kind": "thread", "name": "w", "parent_message_id": missing}),
+            ),
+        );
+    }
+    let before = chain::placement_probes_on_this_thread();
+    for k in 0..10usize {
+        apply(
+            &c,
+            &op(
+                100 + k,
+                "channel.set_permission",
+                &s,
+                &root,
+                json!({"target_type": "role", "target_id": "everyone", "allow": ["view"], "deny": []}),
+            ),
+        );
+        apply(&c, &op(200 + k, "channel.set", &s, &root, json!({"name": format!("g{k}")})));
+    }
+    assert_eq!(
+        chain::placement_probes_on_this_thread() - before,
+        0,
+        "permission and rename ops ran placement statements"
+    );
+    // a new thread under a live message: placed, and its (empty) subtree visited, not the backlog
+    let before = chain::placement_probes_on_this_thread();
+    let t = new_id(500, [7; 10]);
+    apply(
+        &c,
+        &op(
+            300,
+            "channel.create",
+            &s,
+            &t,
+            json!({"space_id": sp, "kind": "thread", "name": "t", "parent_message_id": m}),
+        ),
+    );
+    assert_eq!(chain::recorded_root(&c, &t).unwrap(), Some((root.clone(), 1)));
+    let probes = chain::placement_probes_on_this_thread() - before;
+    assert!(probes <= 3, "placing one thread with no children ran {probes} placement statements");
+    assert_equals_walk(&c, "a backlog of waiters and unrelated channel ops");
 }

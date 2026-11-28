@@ -550,7 +550,8 @@ CREATE TABLE channel (
 );
 CREATE INDEX channel_special ON channel(space_id, special) WHERE special IS NOT NULL;
 CREATE INDEX channel_root ON channel(root_channel_id);
-CREATE INDEX channel_unplaced ON channel(space_id) WHERE root_channel_id IS NULL;
+CREATE INDEX op_purged_send_channel ON op(json_extract(payload, '$.channel_id'))  -- 0040: purged sends' kept channel (late fill)
+  WHERE kind IN ('message.send', 'message.forward') AND (json_valid(payload) AND coalesce(json_extract(payload, '$.purged'), 0) = 1);
 
 -- D-132 (0025): who took a handover (`handover.ack`, LWW per (message, member)) and the ticks on
 -- its checklist (`checklist.set`, LWW per (message, item)); derived, rebuilt from the log.
