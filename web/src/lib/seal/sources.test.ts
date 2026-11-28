@@ -491,9 +491,20 @@ describe("one answer to \"is this a real CryptoKey's shape\" (D-443)", () => {  
  */
 const FILE_KEY_PATH = /['"`](?:file_key|avatar_key|banner_key)['"`]/g;
 
-/** The quoted sealed file-key paths a source names in its code (comments are not code). */
+/**
+ * The same rule reached through a member name: a card carries its avatar key *inside* its own value
+ * (§4.5), so a validator read `(value as Record<string, unknown>).avatar_key` and judged its decoded
+ * length — which the quoted-path pattern cannot see. A dot or computed-key read of a sealed file-key
+ * path is page code judging the value at it just the same, so it is refused too; an ordinary member
+ * read (`.text`, `.length`, `.name`) is not a name this pattern knows (laneB E1 fix-r4 F8).
+ */
+const FILE_KEY_MEMBER =
+  /(?:\.|\?\.)\s*(?:file_key|avatar_key|banner_key)\b|\[\s*['"`](?:file_key|avatar_key|banner_key)['"`]\s*\]/g;
+
+/** The sealed file-key paths a source names in its code, as a path string or a member read. */
 function fileKeyRuleCopies(source: string): string[] {
-  return [...stripCodeComments(source).matchAll(FILE_KEY_PATH)].map((match) => match[0]);
+  const code = stripCodeComments(source);
+  return [...code.matchAll(FILE_KEY_PATH), ...code.matchAll(FILE_KEY_MEMBER)].map((match) => match[0]);
 }
 
 describe('one answer to "may this value stand at this sealed path" (D-443, R10)', () => {
@@ -503,6 +514,13 @@ describe('one answer to "may this value stand at this sealed path" (D-443, R10)'
       'const KEY_PATHS = ["avatar_key", "banner_key"];',
       'if (node.path === `file_key`) {}',
       'const wrong = path !== "banner_key" && value.length !== 43;',
+      // the former card branch: the rule reached through the card's own member, not a path string
+      'const avatar = (value as Record<string, unknown>).avatar_key;\n' +
+        'if (avatar !== undefined && unb64(avatar as string).length !== 32) throw bad;',
+      'const avatar = (value as Record<string, unknown>).avatar_key as string;',
+      'if (card.avatar_key !== undefined && unb64(card.avatar_key).length !== 32) throw bad;',
+      'const avatar = card?.avatar_key ?? null;',
+      'const avatar = card["avatar_key"] as string;',
     ]) {
       expect(fileKeyRuleCopies(source), source).not.toEqual([]);
     }
@@ -512,6 +530,10 @@ describe('one answer to "may this value stand at this sealed path" (D-443, R10)'
       '// a sealed file_key is b64(F) for 32 bytes, and core judges it',
       'const problem = await sealOpValueProblemJson(slot.path, value);',
       'const ok = path === otherPath;',
+      // ordinary member reads are not the card's avatar key
+      'const name = card.name; const color = card.color;',
+      'if (value.length !== 32) throw bad;',
+      'const { name, color } = card as Record<string, unknown>;',
     ]) {
       expect(fileKeyRuleCopies(source), source).toEqual([]);
     }
