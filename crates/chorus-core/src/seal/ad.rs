@@ -61,11 +61,12 @@ pub fn bound_token(token: &str) -> Result<String> {
     if !is_integer || text == "-0" {
         return Err(Error::BadInput(format!("{text} is not a bound value")));
     }
-    let number: i64 = text.parse().map_err(|_| Error::BadInput(format!("{text} is past ±(2^53 - 1)")))?;
-    if number.unsigned_abs() > (1u64 << 53) - 1 {
-        return Err(Error::BadInput(format!("{text} is past ±(2^53 - 1)")));
-    }
-    Ok(text.to_string())
+    // the spelling is the wire's, so it is judged here; the value itself then goes through
+    // `bound_text` like a parsed one, so §3.4's range has one answer for both inputs rather than
+    // two (laneB E1 fix-r5 finding 8)
+    let value: Value =
+        serde_json::from_str(text).map_err(|_| Error::BadInput(format!("{text} is past ±(2^53 - 1)")))?;
+    bound_text(&value)
 }
 
 fn kind(v: &Value) -> &'static str {
@@ -94,6 +95,7 @@ pub fn ad<N: AsRef<str>, V: AsRef<str>>(at: &Coordinates<'_>, bound: &[(N, V)]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn layout_by_hand() {
@@ -176,6 +178,38 @@ mod tests {
         // normalised to the integer it would become (§3.4, Astra B5)
         for bad in ["12e0", "1.2e1", "12.0", "-0", "1e0", "9007199254740992", "01", "00", "true", "{}", "[1]", r#""a"#]
         {
+            assert_eq!(bound_token(bad).unwrap_err().code(), "bad_input", "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_wire_token_and_a_parsed_value_take_the_one_range() {
+        // laneB E1 fix-r5 finding 8: the token path and the parsed path are one answer. The spelling
+        // is judged at the wire boundary (a fraction, exponent, leading zero or negative zero is
+        // refused as written) and the value then goes through `bound_text`, so §3.4's range cannot
+        // change for one of the two inputs and not the other.
+        let int = crate::seal::envelope::MAX_INT;
+        for value in [
+            json!(null),
+            json!(""),
+            json!("x"),
+            json!("a \"quote\" and a \\ backslash"),
+            json!(0),
+            json!(-1),
+            json!(int),
+            json!(-int),
+            json!(int as u64 + 1),
+            json!(-(int as i64) - 1),
+            json!(["a", "b"]),
+            json!([]),
+            json!(true),
+            json!({"a": 1}),
+        ] {
+            let token = serde_json::to_string(&value).expect("a token");
+            assert_eq!(bound_token(&token).ok(), bound_text(&value).ok(), "value {value}");
+        }
+        // the raw spellings stay refused, including the ones that would parse to the same integer
+        for bad in ["12e0", "1.2e1", "12.0", "-0", "1e0", "01", "00", "true", "{}", "[1]", r#""a"#] {
             assert_eq!(bound_token(bad).unwrap_err().code(), "bad_input", "{bad}");
         }
     }
