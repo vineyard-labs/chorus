@@ -1029,7 +1029,28 @@ points; each row is replaced in 1b by the module function as its reader moves:
 | every write | `ingest::accept` (`pub`) in a rolled-back `SAVEPOINT` | `write::judge` |
 
 In 1a the read matrix asks these per (account, object), unbatched, so it runs the **full** matrix
-every **3rd** step and **touched objects** every step (§6.2). In 1a the test's synthetic clock must
+every **3rd** step and **touched objects** every step (§6.2).
+
+**What 1a drives, and its known gaps (1a review r3).** Driven and compared both ways with the
+reference: A.1 every generated write; A.3 for every account (the space's owner too) and each probed
+message `message.edit`/`delete`/`restore`/`pin`, `reaction.add`, `read.mark`, a reply, a
+`message.forward` and a thread naming it, plus a send into each touched channel; A.4 seventeen
+kinds (the fifteen hold-eligible ones with a real `message.forward`, and `read.mark`/`read.set`);
+A.5 the enqueue and delivery sets of forced-wants recipients (`notify_channel:<root>` = `all` for
+every account) with title, text and `reply_as`; the reader families (sync over every op of the log,
+`messages::one`/`list`/`channels`, `spaces::list`/`authors`, `search::messages` and
+`CurrentView::message`, blobs over HTTP, receipts and typing, `scope_access`); and at case end the
+full read and write matrices and every family for every account before the rebuild snapshot.
+**Known gaps**, each closed by the slice that moves its reader into `access/`: digest equality
+(`visible_digest_in` is called, not compared with a digest of `receives`: slice 1b, `receives_sql`);
+live fan-out, backfill, SSE and webhooks (no socket in the harness: slice 1b's caller matrix,
+`tests/access_callers.rs`); REST `thread`, `revisions`, cards and search context (slice 1b);
+`channel.*` and `space.*` writes as probes, and a send into a thread under a hidden or never-seen
+ancestor as a generated probe (named case `reg_r3f1_…` only: slice 1b, `write::judge` over the
+full action table); search results the reference finds but the server omits are checked through
+`CurrentView::message`, not through `search::messages` pages (slice 1b, `read::message_sql(find)`);
+the leaving author's own `space.leave`, which §2.6 returns as the scope's last op while today's sync
+drops the scope with it, so the harness cannot see it return (slice 1b, `receives_sql`). In 1a the test's synthetic clock must
 stay **before** the wall clock (`crate::now_ms()`), because `perms.rs` (`:626`, `:734`) and
 `activity.rs` (`:485`) pass `crate::now_ms()` to `identity_load`'s `FRONT_LATER` check; slice 1b
 threads `now` through `identity::policy`.

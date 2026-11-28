@@ -2074,25 +2074,59 @@ ref={ref_ans:#?}",
         let now = self.now;
         let mut counter = 0u64;
 
-        for a_idx in [1usize, 2, 3] {
+        // every standing, the space's owner included (1a review r3 high 7)
+        for a_idx in 0..self.accounts.len() {
             let subj = self.device_subject(a_idx, 0);
             let acct = self.accounts[a_idx].id.clone();
             let dev = self.accounts[a_idx].devices[0].0.clone();
 
             for mid in &probe_msgs {
                 let Some(meta) = self.messages.iter().find(|m| &m.id == mid) else { continue };
-                for kind in ["message.edit", "message.delete", "reaction.add"] {
+                // every write naming a message (1a review r3 high 7): its own actions, a read mark,
+                // and a reply, a forward and a thread referring to it
+                for kind in [
+                    "message.edit",
+                    "message.delete",
+                    "message.restore",
+                    "message.pin",
+                    "reaction.add",
+                    "read.mark",
+                    "reply",
+                    "forward",
+                    "thread",
+                ] {
                     counter += 1;
                     let op_id = det_id(120, (step_idx as u64) * 10_000 + counter);
-                    let payload = match kind {
-                        "message.edit" => json!({"text": "probe", "entities": []}),
-                        "message.delete" => json!({}),
-                        _ => {
-                            json!({"target_type": "message", "target_id": mid, "emoji": "👍", "member_id": self.accounts[a_idx].members[0]})
-                        }
+                    let fresh = det_id(123, (step_idx as u64) * 10_000 + counter);
+                    let member = self.accounts[a_idx].members[0].clone();
+                    let sends = |key: &str| {
+                        let mut p = json!({"channel_id": meta.channel_id, "authors": [member], "text": "probe", "entities": [], "attachments": []});
+                        p[key] = json!(mid);
+                        p
                     };
-                    let entity = if kind == "reaction.add" { None } else { Some(mid.as_str()) };
-                    let probe = make_op(op_id, kind, &meta.scope, entity, now, (counter % 60_000) as u16, 77, payload);
+                    let (op_kind, entity, payload) = match kind {
+                        "message.edit" => (kind, Some(mid.as_str()), json!({"text": "probe", "entities": []})),
+                        "message.delete" | "message.restore" | "message.pin" => (kind, Some(mid.as_str()), json!({})),
+                        "read.mark" => (
+                            kind,
+                            Some(mid.as_str()),
+                            json!({"channel_id": meta.channel_id, "message_id": mid, "reader_member_id": ""}),
+                        ),
+                        "reply" => ("message.send", Some(fresh.as_str()), sends("reply_to")),
+                        "forward" => ("message.forward", Some(fresh.as_str()), sends("forward_of_id")),
+                        "thread" => (
+                            "channel.create",
+                            Some(fresh.as_str()),
+                            json!({"space_id": meta.scope.strip_prefix("space:").unwrap_or_default(), "kind": "thread", "name": "probe", "parent_message_id": mid}),
+                        ),
+                        _ => (
+                            kind,
+                            None,
+                            json!({"target_type": "message", "target_id": mid, "emoji": "👍", "member_id": member}),
+                        ),
+                    };
+                    let probe =
+                        make_op(op_id, op_kind, &meta.scope, entity, now, (counter % 60_000) as u16, 77, payload);
                     let ref_ans = judge_write(&w, &subj, &probe, Mode::Live, now);
                     let srv_ack = db_op(&self.env, |conn| {
                         with_savepoint(conn, "probe_sp", || {
@@ -2139,7 +2173,7 @@ ref={ref_ans:#?}",
     /// a reply/forward naming an unarrived message (D-446), checked exactly. The three accepted
     /// oracles (create-only collisions, first scope) never arise: every created id here is fresh.
     fn check_hidden_unknown_oracle(&mut self, step_idx: usize) -> Result<(), TestCaseError> {
-        const KINDS: [&str; 15] = [
+        const KINDS: [&str; 17] = [
             "message.edit",
             "message.delete",
             "message.restore",
@@ -2155,6 +2189,8 @@ ref={ref_ans:#?}",
             "forward",
             "poll.vote",
             "poll.nudge",
+            "read.mark",
+            "read.set",
         ];
         let w = self.world_snapshot();
         let now = self.now;
@@ -2222,11 +2258,21 @@ ref={ref_ans:#?}",
                             json!({"space_id": space_of_hm, "kind": "thread", "name": "oracle", "parent_message_id": target}),
                         ),
                         "reply" | "forward" => {
-                            let key = if kind == "reply" { "reply_to" } else { "forward_of_id" };
+                            let (key, op_kind) = if kind == "reply" {
+                                ("reply_to", "message.send")
+                            } else {
+                                ("forward_of_id", "message.forward")
+                            };
                             let mut p = json!({"channel_id": open_ch, "authors": [mem], "text": "oracle", "entities": [], "attachments": []});
                             p[key] = json!(target);
-                            ("message.send", shared_scope.clone(), Some(fresh), p)
+                            (op_kind, shared_scope.clone(), Some(fresh), p)
                         }
+                        "read.mark" | "read.set" => (
+                            kind,
+                            hm.scope.clone(),
+                            Some(target.to_string()),
+                            json!({"channel_id": hm.channel_id, "message_id": target, "reader_member_id": ""}),
+                        ),
                         "poll.vote" => (
                             kind,
                             format!("account:{acct}"),
@@ -2599,11 +2645,19 @@ ref={ref_ans:#?}",
             4 => {
                 // visibility::op_visible_to + scope_access vs reference receives() for sample ops
                 db_op(&self.env, |c| -> Result<(), TestCaseError> {
-                    for op in self.reflog.ops.iter().rev().take(6) {
+                    // every op in the log, not a sample (1a review r3 high 7)
+                    for op in self.reflog.ops.iter() {
                         let Ok(Some(srv_op)) = oplog::by_id(c, &op.id) else { continue };
                         let ref_vis = receives(&w, acct, &srv_op, self.now);
                         let srv_vis = server_receives(c, &w, acct, &srv_op);
-                        if srv_vis != ref_vis {
+                        // Known gap (ACCESS.md §6.1): §2.6 returns the leaving author's own
+                        // `space.leave` as the scope's last op, while today's sync drops the scope
+                        // with it, so this harness cannot observe the return (slice 1b's
+                        // `receives_sql`). Only that exact op, only that way round.
+                        let own_leave = srv_op.kind == "space.leave"
+                            && srv_op.account_id.as_deref() == Some(acct)
+                            && srv_op.payload.get("account_id").and_then(Value::as_str) == Some(acct);
+                        if srv_vis != ref_vis && !(own_leave && ref_vis && !srv_vis) {
                             let is_own = srv_op.account_id.as_deref() == Some(acct);
                             // Server-allows-reference-denies is the Leak class (§6.3) and is never
                             // listed, except the decided case below, only for the op's own author.
@@ -2730,7 +2784,20 @@ ref={ref_ans:#?}",
             Ok(())
         })?;
 
-        // 2. Snapshot all reader families -> project::rebuild -> assert exact equality
+        // 2. The full read and write matrices, and every reader family for every account, each
+        //    compared with the reference (1a review r3 high 7: a consistently wrong reader
+        //    survives a before/after rebuild snapshot)
+        self.check_read_matrix(&BTreeSet::new(), &BTreeSet::new(), true, 999_999)?;
+        let all_chs: BTreeSet<String> = self.channels.iter().map(|(c, _)| c.clone()).collect();
+        let all_msgs: BTreeSet<String> = self.messages.iter().map(|m| m.id.clone()).collect();
+        self.check_write_probes(&all_chs, &all_msgs, 999_999)?;
+        // `step_idx % 7` picks the family and `% accounts` the account: 7 x accounts indices
+        // (coprime) visit every pair once
+        for idx in 0..7 * self.accounts.len() {
+            self.check_reader_families(999_999 - 999_999 % (7 * self.accounts.len()) + idx)?;
+        }
+
+        // 3. Snapshot all reader families -> project::rebuild -> assert exact equality
         let before = self.snapshot_all_readers();
         {
             let mut conn = self.env.state.db.write(chorus_server::metrics::Class::Other);
