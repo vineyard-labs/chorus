@@ -255,8 +255,9 @@ pub fn finish(kind: &str, payload: &Value, sealed: &[(String, Value)]) -> Result
     let index = IdIndex::new(payload);
     let want = present(kind, &classified, payload, &index)?;
     // each slot's rule, read once: the envelope-form check is then a lookup per slot, not a scan of
-    // every sealed path (laneB E1 Astra A1, fix-r2 F7)
-    let rules: std::collections::HashMap<&str, KeyRule> = want.iter().map(|p| (p.path.as_str(), p.rule)).collect();
+    // every sealed path (laneB E1 Astra A1, fix-r2 F7). Ordered, not hashed: core holds no
+    // automatically seeded hash state (laneB E1 fix-r3 R9)
+    let rules: std::collections::BTreeMap<&str, KeyRule> = want.iter().map(|p| (p.path.as_str(), p.rule)).collect();
     let mut seen: Vec<&str> = Vec::with_capacity(sealed.len());
     for (path, envelope) in sealed {
         seen.push(path);
@@ -694,23 +695,24 @@ fn id_of(value: &Value) -> Option<&str> {
 /// The element positions of every id-addressed array in one payload, built once per op: an `Id`
 /// segment is then one map lookup, not a scan of the array, so opening N sealed fields behind an
 /// array of K elements costs O(N + K) rather than N × K (laneB E1 fix-r2 F3). Keyed by the address
-/// of the array's elements, which does not move while the payload is only read.
+/// of the array's elements, which does not move while the payload is only read. Ordered maps, not
+/// hashed ones: core holds no automatically seeded hash state (laneB E1 fix-r3 R9).
 struct IdIndex {
     /// Each array's id text to its element position. The texts are copied, so the index never
     /// borrows the payload: one built over a clone can be used while the clone is written in place.
-    arrays: std::collections::HashMap<usize, std::collections::HashMap<String, usize>>,
+    arrays: std::collections::BTreeMap<usize, std::collections::BTreeMap<String, usize>>,
 }
 
 impl IdIndex {
     /// Every array of `root` that has an `id`-bearing element, in one pass over the payload and
     /// with no recursion, so a deeply nested value cannot overflow the stack.
     fn new(root: &Value) -> Self {
-        let mut arrays = std::collections::HashMap::new();
+        let mut arrays = std::collections::BTreeMap::new();
         let mut stack: Vec<(&Value, usize)> = vec![(root, 0)];
         while let Some((value, depth)) = stack.pop() {
             match value {
                 Value::Array(items) => {
-                    let mut by_id = std::collections::HashMap::with_capacity(items.len());
+                    let mut by_id = std::collections::BTreeMap::new();
                     for (position, item) in items.iter().enumerate() {
                         if let Some(id) = id_of(item) {
                             note_id_visit();

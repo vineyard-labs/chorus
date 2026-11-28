@@ -106,9 +106,10 @@ pub fn open(env: &Envelope, held: impl Fn(&[u8; KID_LEN]) -> Option<[u8; KEY_LEN
 
 /// A `held` lookup over a list of keys. The key ids are derived once, when the lookup is made: a
 /// record naming many keys the device does not hold costs one derivation per held key, not one per
-/// named key times one per held key (laneB E1 Astra A6).
+/// named key times one per held key (laneB E1 Astra A6). The index is ordered: core holds no
+/// automatically seeded hash state (laneB E1 fix-r3 R9).
 pub fn held_in(keys: &[[u8; KEY_LEN]]) -> impl Fn(&[u8; KID_LEN]) -> Option<[u8; KEY_LEN]> + '_ {
-    let index: std::collections::HashMap<[u8; KID_LEN], [u8; KEY_LEN]> =
+    let index: std::collections::BTreeMap<[u8; KID_LEN], [u8; KEY_LEN]> =
         keys.iter().map(|k| (kid_secret_bytes(k), *k)).collect();
     move |kid| index.get(kid).copied()
 }
