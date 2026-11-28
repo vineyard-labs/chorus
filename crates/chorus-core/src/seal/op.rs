@@ -202,7 +202,12 @@ pub fn plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Result<Ve
     if presented.is_empty() {
         return Ok(Vec::new());
     }
-    let already_sealed = presented.iter().all(|p| envelope::looks_sealed(p.value));
+    // a payload that is already sealed is judged for its paths only: each sealed value is an
+    // envelope, not a plaintext, so the file-key rule is not theirs to judge. "Already sealed" is a
+    // well-formed envelope, not merely an object with `$s`: an object with a broken version at a
+    // file-key path is plaintext that must be refused here, or the plan would seal a value the
+    // reader answers `bad_input` for (laneB E1 fix-r3, found by `seal_op_props`)
+    let already_sealed = presented.iter().all(|p| envelope::Envelope::from_value(p.value).is_ok());
     let mut slots = Vec::with_capacity(classified.sealed.len());
     // the bound values every path shares are serialised once, not once per field (A1, A2)
     let (_, common) = classes::bound_common(op.kind, op.account_id, op.payload, created)?;
@@ -1463,6 +1468,23 @@ mod tests {
         let slots = plan(parts("message.send", "space:s1", Some("msg1"), &nulls), None).unwrap();
         let paths: Vec<&str> = slots.iter().map(|s| s.path.as_str()).collect();
         assert_eq!(paths, vec!["entities", "text"]);
+    }
+
+    /// laneB E1 fix-r3 (found by `seal_op_props`): an object that merely *looks* sealed (an object
+    /// with `$s`) at a file-key path was treated as an already-sealed value and exempted from the
+    /// file-key rule, so the plan sealed an object that every reader answers `bad_input` for. Only a
+    /// well-formed envelope is already sealed; anything else there is plaintext and is refused.
+    #[test]
+    fn a_file_key_that_only_looks_sealed_is_refused_not_sealed() {
+        let payload = json!({"avatar_key":{"$s":null,"text":false},"avatar_blob":[],
+            "color":[[]],"member_ids":{"value":0,"w":0}});
+        let err = plan(parts("channel.create", "space:s1", Some("ch1"), &payload), None).unwrap_err();
+        assert!(err.contains("avatar_key"), "{err}");
+        // a real envelope at that path is an already-sealed value and plans again, unchanged
+        let sealed = json!({"avatar_key":any_envelope(),"avatar_blob":[],"color":[]});
+        let slots = plan(parts("channel.create", "space:s1", Some("ch1"), &sealed), None).unwrap();
+        assert_eq!(slots.len(), 1, "{slots:?}");
+        assert_eq!(slots[0].path, "avatar_key");
     }
 
     /// laneB E1 fix-r3 R1: an op with no sealed field has nothing to seal, so it is planned as the
