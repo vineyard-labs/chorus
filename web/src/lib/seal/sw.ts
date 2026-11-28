@@ -299,9 +299,13 @@ export function buildAd(input: SwAdInput): Bytes {
  */
 export function buildAdFromValues(input: SwAdValuesInput): Bytes {
   if (input === null || typeof input !== 'object') throw new SwError('bad_input');
-  input = swInputs().jsonRecord(input) as unknown as SwAdValuesInput;
-  const coordinates = [input.scope, input.table, input.row, input.path].map(swText);
-  const bound = input.bound ?? [];
+  const snapshot = swInputs().jsonRecord(input) as unknown as SwAdValuesInput & { boundJson?: unknown };
+  // the wire's token table is `buildAd`'s input, never this builder's: ignoring it would build an
+  // AD with none of the bindings the caller meant, and with both forms present it silently chose
+  // one — the ambiguity core's `seal_ad` and `buildAd` refuse (laneB E1 fix-r5 F4)
+  if (snapshot.boundJson !== undefined && snapshot.boundJson !== null) throw new SwError('bad_input');
+  const coordinates = [snapshot.scope, snapshot.table, snapshot.row, snapshot.path].map(swText);
+  const bound = snapshot.bound ?? [];
   if (!Array.isArray(bound)) throw new SwError('bad_input');
   const values = bound.map((pair) => {
     if (!Array.isArray(pair) || pair.length !== 2) throw new SwError('bad_input');

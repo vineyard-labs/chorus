@@ -135,6 +135,21 @@ describe('buildAd: the bound values of §3.3', () => {
     }
   });
 
+  it('refuses the wire token table on the local builder: one input form per builder (fix-r5 F4)', () => {
+    // `boundJson` is the wire's own form (`buildAd`). The local builder used to ignore it and read
+    // `bound ?? []`, so a caller holding a vector's tokens got an AD with none of its bindings, and
+    // with both forms present it silently took the parsed one — the ambiguity the wire builder and
+    // core's `seal_ad` refuse.
+    const tokens = { ...base, boundJson: [['size', '12']] } as never;
+    expect(Array.from(buildAd(tokens))).not.toEqual([0, 0]);
+    expect(codeOf(() => buildAdFromValues(tokens))).toBe('bad_input');
+    expect(codeOf(() => buildAdFromValues({ ...base, bound: [['size', 12]], boundJson: [['size', '12']] } as never))).toBe(
+      'bad_input',
+    );
+    // and no `boundJson` at all is still the empty binding list it always was
+    expect(Array.from(buildAdFromValues({ ...base }))).toEqual(Array.from(buildAd({ ...base, boundJson: null })));
+  });
+
   it('judges a bound value by its wire text, refusing a forbidden number token before normalising it (B5)', () => {
     const numeric = buildAdFromValues({ ...base, bound: [['size', 12]] });
     expect(Array.from(buildAd({ ...base, boundJson: [['size', '12']] }))).toEqual(Array.from(numeric));
