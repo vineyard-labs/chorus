@@ -10,13 +10,17 @@
 //!   `chat_at`, `has_exclusions`, `HAS_EXCLUSIONS`, `excluded_on_chain`, `EXCLUDED_CHANNELS`,
 //!   `resolve_policy`;
 //! - **banned paths and use-tree items**: `access::{chat, chat_at, may_speak, server_chat_policy,
-//!   exclusions, *}`, `identity::{resolve, *}`, `identity_load::{load, resolved, has_exclusions,
-//!   excluded_on_chain, resolve_policy, *}`;
+//!   exclusions, self, *}`, `identity::{resolve, self, *}`, `identity_load::{load, resolved,
+//!   has_exclusions, excluded_on_chain, resolve_policy, *}`. Items are read by name, so a raw
+//!   identifier is the item it spells (`access::{r#chat}` is `access::chat`), and a group with no path
+//!   of its own is the same list as the one around it;
 //! - **a renamed module**: inside any `use` statement, `access`/`identity` followed by `as`, or a
-//!   `{self as …}` group under it. Every `use` is read forward to its terminating `;`, so the shape
-//!   of the tree (a bare group `use {…}`, doubled braces, nesting, an attribute carrying a `;`) does
-//!   not matter. The statement is the range; `identity as &dyn age::Identity` is not in one, and
-//!   neither is a precise-capture bound (`impl Sized + use<'a>`), which is not a statement;
+//!   `{self as …}` group under it (however much whitespace or how many lines sit between the `::` and
+//!   the `{`, and through redundant braces: `access::{{self as acc}}` is the same list). Every `use`
+//!   is read forward to its terminating `;`, so the shape of the tree (a bare group `use {…}`,
+//!   doubled braces, nesting, an attribute carrying a `;`) does not matter. The statement is the
+//!   range; `identity as &dyn age::Identity` is not in one, and neither is a precise-capture bound
+//!   (`impl Sized + use<'a>`), which is not a statement;
 //! - **the loader's name**: every occurrence of the token `identity_load` that does not start a `::`
 //!   path (the `pub mod identity_load;` in `lib.rs` is the exception), and any `::{…}` group under it
 //!   naming `self` or `*`. This is what catches a macro pasting the name (`import!(identity_load)`)
@@ -72,8 +76,8 @@ const BANNED_IDENTS: &[&str] = &[
 /// core's entry points (`access::chat`, `access::exclusions`), the whole `identity` module's
 /// `resolve`, and the loader.
 const BANNED_PATHS: &[(&str, &[&str])] = &[
-    ("access", &["chat", "chat_at", "may_speak", "server_chat_policy", "exclusions", "*"]),
-    ("identity", &["resolve", "*"]),
+    ("access", &["chat", "chat_at", "may_speak", "server_chat_policy", "exclusions", "self", "*"]),
+    ("identity", &["resolve", "self", "*"]),
     ("identity_load", &["load", "resolved", "has_exclusions", "excluded_on_chain", "resolve_policy", "*"]),
 ];
 
@@ -92,49 +96,66 @@ const LOADER: &str = "identity_load";
 /// The items named right after `module::` at `at` (one item, or each item of a `{…}` list; `*` for
 /// a glob). `at` points just past the `::`.
 fn items_after(code: &[char], at: usize) -> Vec<String> {
-    let mut i = skip_ws(code, at);
-    let ident = |mut k: usize| {
-        let s = k;
-        while k < code.len() && (is_ident(code[k]) || code[k] == '*') {
-            k += 1;
-        }
-        (code[s..k].iter().collect::<String>(), k)
-    };
+    let i = skip_ws(code, at);
     if code.get(i) != Some(&'{') {
-        return vec![ident(i).0];
+        if code.get(i) == Some(&'*') {
+            return vec!["*".to_string()];
+        }
+        return vec![ident_at(code, i).0];
     }
     let mut out = Vec::new();
-    let mut depth = 0usize;
-    // `load as fresh`: the alias after `as` is not an item
+    items_in_group(code, i, &mut out);
+    out
+}
+
+/// The items of the `{…}` group at `open` that belong to the module before it. A group behind a
+/// path (`model::{…}`) lists that module's items, not this one's, and is skipped; a group with no
+/// path of its own (`access::{{chat}}`) is the same list, so its items are collected (Astra R6-12).
+/// A raw identifier is the item it names (`r#chat` is `chat`).
+fn items_in_group(code: &[char], open: usize, out: &mut Vec<String>) {
+    let end = skip_group(code, open);
+    let mut i = open + 1;
+    let mut prefixed = false;
     let mut alias_next = false;
-    while i < code.len() {
+    while i < end {
         match code[i] {
+            ',' => {
+                prefixed = false;
+                alias_next = false;
+                i += 1;
+            }
             '{' => {
-                depth += 1;
-                i += 1;
-            }
-            '}' => {
-                depth -= 1;
-                i += 1;
-                if depth == 0 {
-                    break;
+                if !prefixed {
+                    items_in_group(code, i, out);
                 }
+                i = skip_group(code, i) + 1;
             }
-            c if is_ident(c) || c == '*' => {
-                let (name, k) = ident(i);
-                if alias_next {
-                    alias_next = false;
-                } else if name == "as" {
+            '*' => {
+                if !prefixed && !alias_next {
+                    out.push("*".to_string());
+                }
+                i += 1;
+            }
+            c if is_ident(c) => {
+                let (name, k) = ident_at(code, i);
+                if !prefixed && !alias_next && name != "as" {
+                    out.push(name.clone());
+                }
+                if name == "as" {
                     alias_next = true;
-                } else {
-                    out.push(name);
                 }
-                i = k;
+                let mut j = skip_ws(code, k);
+                if starts_with_at(code, j, "::") {
+                    prefixed = true;
+                    j = skip_ws(code, j + 2);
+                    i = j;
+                } else {
+                    i = k;
+                }
             }
             _ => i += 1,
         }
     }
-    out
 }
 
 /// The `(start, end)` char range of every `use` declaration: from the `use` keyword through its
@@ -168,10 +189,22 @@ fn use_statement_ranges(code: &[char]) -> Vec<(usize, usize)> {
     out
 }
 
-/// Does the `::{…}` group opening at `open` alias its own `self` (`access::{self as acc}`)? Only an
-/// item at the group's top level can be `self`, so nested groups that alias their own modules do not
-/// count.
-fn self_item_is_aliased(code: &[char], open: usize) -> bool {
+/// The identifier starting at `at`, with a raw prefix read as the name itself (`r#chat` is `chat`,
+/// Astra R6-12). Returns the name and the index just past it.
+fn ident_at(code: &[char], at: usize) -> (String, usize) {
+    let mut start = at;
+    if code.get(start) == Some(&'r') && code.get(start + 1) == Some(&'#') {
+        start += 2;
+    }
+    let mut k = start;
+    while k < code.len() && is_ident(code[k]) {
+        k += 1;
+    }
+    (code[start..k].iter().collect(), k)
+}
+
+/// The index of the `}` that closes the `{` at `open` (or the end of the input).
+fn skip_group(code: &[char], open: usize) -> usize {
     let mut depth = 0usize;
     let mut i = open;
     while i < code.len() {
@@ -180,27 +213,56 @@ fn self_item_is_aliased(code: &[char], open: usize) -> bool {
             '}' => {
                 depth -= 1;
                 if depth == 0 {
-                    break;
+                    return i;
                 }
             }
-            c if depth == 1 && is_ident(c) => {
-                let start = i;
-                let mut k = i;
-                while k < code.len() && is_ident(code[k]) {
-                    k += 1;
+            _ => {}
+        }
+        i += 1;
+    }
+    code.len()
+}
+
+/// Does the `::{…}` group opening at `open` alias its own `self` (`access::{self as acc}`)?
+///
+/// A nested group with no path of its own means exactly the items of the group around it, so
+/// `access::{{self as acc}}` aliases `access` too; a nested group behind a path (`b::{self as c}`)
+/// aliases `b`, not the module the group belongs to, and is skipped (Astra R6-12).
+fn self_item_is_aliased(code: &[char], open: usize) -> bool {
+    let end = skip_group(code, open);
+    let mut i = open + 1;
+    let mut prefixed = false;
+    while i < end {
+        match code[i] {
+            ',' => {
+                prefixed = false;
+                i += 1;
+            }
+            '{' => {
+                if !prefixed && self_item_is_aliased(code, i) {
+                    return true;
                 }
-                if code[start..k].iter().collect::<String>() == "self" {
+                i = skip_group(code, i) + 1;
+            }
+            c if is_ident(c) => {
+                let (word, k) = ident_at(code, i);
+                if word == "self" && !prefixed {
                     let after = skip_ws(code, k);
                     if starts_with_at(code, after, "as") && code.get(after + 2).is_none_or(|c| !is_ident(*c)) {
                         return true;
                     }
                 }
-                i = k;
-                continue;
+                let mut j = skip_ws(code, k);
+                if starts_with_at(code, j, "::") {
+                    prefixed = true;
+                    j = skip_ws(code, j + 2);
+                    i = j;
+                } else {
+                    i = k;
+                }
             }
-            _ => {}
+            _ => i += 1,
         }
-        i += 1;
     }
     false
 }
@@ -312,7 +374,9 @@ fn loader_violations(
             ));
             continue;
         }
-        if code.get(after + 2) == Some(&'{') && group_names_self_or_star(code, after + 2) {
+        // ordinary whitespace or a newline between `::` and the group is still a group (Astra R6-12)
+        let group = skip_ws(code, after + 2);
+        if code.get(group) == Some(&'{') && group_names_self_or_star(code, group) {
             out.push(format!(
                 "{rel}:{}: `{LOADER}::{{…}}` names `self` or `*` (a renamed or globbed module) outside {ALLOWED}",
                 line_of(at)
@@ -710,6 +774,32 @@ fn guard_catches_core_calls_loads_aliases_and_exclusion_reads() {
             "macro pastes the loader after self",
             "macro_rules! via { ($f:ident) => { self::identity_load::$f(conn, a, 0) }; }\nfn f() { via!(load); }",
         ),
+        // --- ordinary import shapes that hid the same alias (round 6, Astra #12) ---
+        (
+            "loader self group with spaces",
+            "use crate::identity_load :: { self as il };\nfn f() { il::load(conn, a, 0); }",
+        ),
+        (
+            "loader self group on the next line",
+            "use crate::identity_load::\n    { self as il };\nfn f() { il::load(conn, a, 0); }",
+        ),
+        (
+            "access self alias in redundant braces",
+            "use chorus_core::identity::access::{{self as acc}};\nfn f() { acc::chat(); }",
+        ),
+        (
+            "access self alias in two redundant groups",
+            "use chorus_core::identity::access::{{{ self as acc }}};\nfn f() { acc::chat(); }",
+        ),
+        (
+            "identity self alias in redundant braces",
+            "use chorus_core::identity::{{self as id}};\nfn f() { id::resolve(&c, &m); }",
+        ),
+        ("nested access self alias", "use chorus_core::identity::{access::{{self as acc}}};\nfn f() { acc::chat(); }"),
+        ("raw identifier on a banned item", "use chorus_core::identity::access::{r#chat};\nfn f() { chat(); }"),
+        ("raw identifier on a banned path item", "use chorus_core::identity::r#resolve;\n"),
+        ("identity imported as its own self", "use chorus_core::identity::{self};\n"),
+        ("access imported as its own self", "use chorus_core::identity::{access::{self}};\n"),
     ];
     for (what, text) in cases {
         assert!(!scan_source("activity.rs", text).is_empty(), "{what} must be caught: {text}");
@@ -739,6 +829,9 @@ fn guard_allows_the_choke_point_callers_comments_and_tests() {
     let fine = r#"
 use chorus_core::identity::access::{ChatPolicy, Kept};
 pub use chorus_core::identity::access::Speakers;
+/// A nested module's own `self` alias is that module's, not the choke point's (Astra R6-12).
+use chorus_core::identity::{model::{self as m}};
+use chorus_core::{db::{self as store, Conn}};
 // a comment may name server_chat_policy, may_speak and 'chat_exclude:' freely
 fn f() {
     let a = crate::identity_load::chat_policy(conn, account, now, channel)?;
