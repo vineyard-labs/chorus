@@ -230,11 +230,16 @@ export async function openOpPlanned(
 /**
  * Open every sealed value of an op against the caller's keys (§8.3). The plan names each path, its
  * associated data and its envelope; each envelope is opened with the keys its rule resolves to, and
- * the opened values are put back through `open_finish`. Every failure is reported as `[path, code]`
- * and sorted, so a structural refusal (`must_seal`), a missing key (`no_key`) and a corrupt
- * plaintext (`bad_input`) arrive together, and when there is any, nothing is delivered
- * (`{ok: false}`). A key map or resolver answer that is not a list of issued keys rejects the call
- * instead (`bad_input` / `bad_key`), as the record map is checked up front.
+ * the opened values are put back through `open_finish`. Every hard failure is reported as
+ * `[path, code]` and sorted — a structural refusal (`must_seal`, `bad_envelope`), a corrupt
+ * plaintext (`bad_input`), a tag that does not verify — and when there is one, nothing is delivered
+ * (`{ok: false}`).
+ *
+ * A missing key is not a hard failure: a path whose envelope no held key opens is `locked`, and one
+ * whose envelope is a later version is `newer`. Both outcomes are kept apart, and a field of either
+ * is left `null` beside the values that opened (§3.1, §8.3). A key map or resolver answer that is
+ * not a list of issued keys rejects the call instead (`bad_input` / `bad_key`), as the record map is
+ * checked up front.
  *
  * Success is `{ok: true, op, locked?, newer?}`: every sealed path is filled, with the opened value
  * or `null`, and the two optional lists name the paths that stayed null — `locked` (no key this
