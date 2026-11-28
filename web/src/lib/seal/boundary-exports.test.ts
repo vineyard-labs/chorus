@@ -423,7 +423,9 @@ const openOneOp = (): Record<string, unknown> => ({
   payload: { channel_id: 'ch1', authors: ['m1'], text: structuredClone(kEnvelope), entities: null },
 });
 /** The `ops_open_message` op, which the vector's space key opens fully. */
-const openVector = (): unknown => JSON.parse(String(fx('ops_open_message')[0]));
+// the wire text as the transport carries it: R6 takes the op (and the creating op) only in that
+// form, so a parsed record is not an argument this boundary has
+const openVector = (): string => String(fx('ops_open_message')[0]);
 const openKeyMap = (): Record<string, page.SealKey[]> => ({ space: [vectorKey] });
 spec(layout.sealOpOpenPlan, jsonArgs('ops_plan_member', ['json', 'optJson']));
 spec(layout.sealOpOpenPlanJson, {
@@ -459,8 +461,8 @@ spec(page.openOp, {
   args: () => [{ op: openVector(), keys: openKeyMap() }],
   slots: [
     { path: [0], kind: 'record' },
-    { path: [0, 'op'], kind: 'json' },
-    { path: [0, 'created'], kind: 'optJson' },
+    { path: [0, 'op'], kind: 'text' },
+    { path: [0, 'created'], kind: 'optText' },
     { path: [0, 'keys'], kind: 'keyMap' },
   ],
 });
