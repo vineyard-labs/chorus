@@ -1632,6 +1632,53 @@ fn reg_r3f1_read_mark_and_thread_send_on_hidden_answer_as_unknown() {
     );
 }
 
+/// Review r3 (Astra) high 2: a member who published an open poll and then lost `view` on its
+/// channel (still a member of the space) may no longer vote on it or nudge for it. The author is
+/// exempt from the poll's own audience and history, never from root `view` and the chain: the
+/// answer is §2.3's own-target row (the permission text at once, D-453), the reference's too.
+#[test]
+fn reg_r3f2_poll_author_without_view_cannot_vote_or_nudge() {
+    let mut w = FixtureWorld::new("r3f2");
+    let a = w.alpha.clone();
+    let b = w.bravo.clone();
+    let sc = w.sc_shared.clone();
+    let ch = w.ch_open.clone();
+    let m_b = w.m_b.clone();
+    let poll = w.next_id(810);
+    w.must_op(
+        &b,
+        "message.send",
+        &sc,
+        Some(&poll),
+        json!({"channel_id": ch, "authors": [m_b], "text": "lunch?", "entities": [], "attachments": [],
+               "poll": {"options": [{"id": "a", "text": "Soup"}, {"id": "b", "text": "Rice"}]}}),
+    );
+    w.must_op(
+        &a,
+        "channel.set_permission",
+        &sc,
+        Some(&ch),
+        json!({"target_type": "account", "target_id": b, "allow": [], "deny": ["view"]}),
+    );
+    let world = w.world();
+    let now = w.now + 5;
+    let sc_b = format!("account:{b}");
+    let refused = ("forbidden".to_string(), "you don't have the view permission in this channel".to_string(), false);
+    let vote = make_op(w.next_id(811), "poll.vote", &sc_b, Some(&poll), now, 4, 1, json!({"member_id": m_b, "choices": ["a"]}));
+    assert_eq!(server_and_reference(&w, &world, &b, &vote, now), refused, "vote after losing view");
+    let nudge = make_op(
+        w.next_id(812),
+        "poll.nudge",
+        &sc_b,
+        Some(&poll),
+        now,
+        4,
+        2,
+        json!({"member_ids": [m_b], "by_member_id": m_b}),
+    );
+    assert_eq!(server_and_reference(&w, &world, &b, &nudge, now), refused, "nudge after losing view");
+}
+
 #[test]
 fn reg_r3_scope_token_and_subject_invariants() {
     let w = FixtureWorld::new("reg-r3");

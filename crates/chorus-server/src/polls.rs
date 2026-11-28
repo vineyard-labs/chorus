@@ -79,6 +79,20 @@ fn readable(conn: &Connection, account: &str, id: &str, is_message: bool) -> any
     Ok(conn.prepare_cached(&sql)?.query_row(params![id, account], |r| r.get(0))?)
 }
 
+/// Whether `account` may vote or nudge on the poll now: it may read the parent, and, when it
+/// wrote the parent itself, still holds root `view` with the whole thread chain visible (review r3
+/// high 2). The author is exempt from its own message's audience and the history window, never
+/// from the channel: a member who lost `view` cannot keep voting on the poll it published.
+fn can_act(conn: &Connection, account: &str, id: &str, parent: &Parent) -> anyhow::Result<bool> {
+    if !can_read(conn, account, id, parent)? {
+        return Ok(false);
+    }
+    match parent.channel.as_deref() {
+        Some(channel) if parent.author == account => Ok(crate::visibility::channel_visible(conn, account, channel)?),
+        _ => Ok(true),
+    }
+}
+
 /// A poll the caller cannot read answers as an unknown one (`ACCESS.md` §2.3: `poll.*` is
 /// `account:`-scoped, so the never-seen answer is the unknown-poll hold for anyone; review r2
 /// finding 2). Only its author, who lost `view`, is refused with the permission text (D-453).
@@ -139,7 +153,7 @@ pub fn vote_denied(conn: &Connection, author: &str, o: &Op, now: i64) -> anyhow:
         let (why, early) = missing_parent_reason(conn, author, id)?;
         return Ok(Some((why.into(), early)));
     };
-    if !can_read(conn, author, id, &parent)? {
+    if !can_act(conn, author, id, &parent)? {
         return Ok(Some(unreadable(&parent, author)));
     }
     if closed(&parent, now) {
@@ -188,7 +202,7 @@ pub fn nudge_denied(conn: &Connection, author: &str, o: &Op, now: i64) -> anyhow
             (why, false) => refuse(why),
         };
     };
-    if !can_read(conn, author, id, &parent)? {
+    if !can_act(conn, author, id, &parent)? {
         return match unreadable(&parent, author) {
             (why, true) => later("unknown_parent", &why, 30_000),
             (why, false) => refuse(&why),
