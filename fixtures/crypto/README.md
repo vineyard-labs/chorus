@@ -180,14 +180,17 @@ FFI and WebCrypto-adjacent entry points, so every runner executes them: the web 
 through the whole seal/open path: `ops_plan_<case>` (what to seal, its AD and canonical text),
 `ops_finish_<case>` (the envelopes put back), `ops_check_<case>` (the server's keyless check, with
 the refusals for a plain sealed path, an envelope at a plain path and an unpadded ciphertext) and
-`ops_open_<case>` (opened with the keys each rule names; a wrong key fails every path). Rust and
-Android (UniFFI, which has the cipher) run all four; the web runs plan, finish and check through
-wasm and lists the eight `seal_op_open` files by name in `PENDING_ON_THE_WEB` (shown as skipped,
-never counted as passed): the wasm build has no cipher, no keyless export resolves and refills a
-sealed path, and the web's own op opener is E1d work. A ninth `seal_op_open` file fails the web
-run until it is named there. The service worker runs every file whose `fn` it implements
-(`seal_ad`, `seal_envelope_check`, `seal_open`, `seal_unwrap`), chosen by `fn`, not by file name.
-The Rust run skips `seal_op_open` without the `seal` feature. The
+`ops_open_<case>` (opened with the keys each rule names; a wrong key leaves every path locked, and a
+wrong tag beside a readable field is a refusal). Rust, Android (UniFFI) and the web run all four:
+the web's `seal_op_open` goes through the page's own opener (`web/src/lib/seal/op.ts`), which core's
+keyless `seal_op_open_plan`/`seal_op_open_finish` feed and WebCrypto fills, so a vector's `fn` is
+dispatched by name and a file with no implementation fails the run — there is no pending list. The
+Android runner dispatches the keyless refill (`seal_op_open_finish`) as well as the whole-op opener.
+The service worker runs every file whose `fn` it implements (`seal_ad`, `seal_envelope_check`,
+`seal_open`, `seal_unwrap`), chosen by `fn`, not by file name. The Rust run skips `seal_op_open`
+without the `seal` feature; the keyless refill runs under the default features too. A `seal_ad`
+vector gives its bound values as parsed values (`bound`) or as the wire's own tokens (`boundJson`),
+which are judged as written: the `ad_bound_token_*` vectors are the number spellings §3.4 refuses. The
 `sig_verify_wrong_statement` case is `false`
 rather than an error: a signature that parses but does not verify is an answer, not a refusal.
 `shamir_combine_too_few` shows that combine cannot know a threshold: one share alone gives a value
