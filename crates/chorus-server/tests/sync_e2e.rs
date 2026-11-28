@@ -248,7 +248,8 @@ impl Device {
                 panic!("server error: {message}");
             }
             let out = self.engine.on_frame(&mut self.store, f);
-            counts.pulls += out.iter().filter(|f| matches!(f, Frame::Pull { .. })).count();
+            counts.pulls += out.iter().filter(|f| matches!(f, Frame::Pull { after: 0, .. })).count();
+            counts.checks += out.iter().filter(|f| matches!(f, Frame::Pull { after, .. } if *after > 0)).count();
             self.send(out).await;
         }
     }
@@ -258,6 +259,8 @@ impl Device {
 struct Counts {
     /// Far end of the socket asking for a scope from zero: one repair round trip each.
     pulls: usize,
+    /// Pulls from the cursor: a scope checked again after an ack confirmed a restore copy in it.
+    checks: usize,
     /// Scope catch-ups that ended with the server's digest.
     caught: usize,
     /// Scopes the server took away (the reset the repair must not need).
@@ -4084,9 +4087,15 @@ async fn a_hidden_confirmed_op_is_evicted_by_the_digest_repair() {
         )
         .await;
     phone.drain(Q).await;
+    let repairs = laptop.engine.repairs;
     laptop.connect(&s).await;
     let counts = laptop.drain_counted(Q * 2).await;
-    assert_eq!(counts.pulls, 1, "one repair round trip with the restore copies queued: {counts:?}");
+    // One repair for the catch-up's mismatch, and one more when a copy the account no longer sees
+    // is acked by id after that repair's `caught` (r7 O9: the check never waits for the copies).
+    let new_repairs = laptop.engine.repairs - repairs;
+    assert!((1..=2).contains(&new_repairs), "one or two repairs with the restore copies queued: {counts:?}");
+    assert_eq!(counts.pulls as u64, new_repairs, "every pull from zero is a repair: {counts:?}");
+    println!("repairs: {new_repairs}, checks after restore acks: {}", counts.checks);
     assert!(laptop.store.restoring.is_empty(), "every restore copy was re-sent and answered");
     // The sweep keeps what the account may still see, and never silently drops a copy the server
     // does not have: a copy it no longer shows goes only after the server acknowledged it.

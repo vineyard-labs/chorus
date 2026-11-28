@@ -622,7 +622,8 @@ user action
   can hold more than the pull delivered, because the server stops live fan-out for a scope only
   once it has processed the pull — an op fanned out in between is recorded as arrived while the
   pull's snapshot (taken after a permission change hid it) does not contain it. Repairs are bounded
-  per connection (`REPAIR_ATTEMPTS`, three), so a divergence a full pull cannot settle stops
+  per connection (`REPAIR_ATTEMPTS`, three in a row without the digests agreeing; a check that
+  agrees starts the count again), so a divergence a full pull cannot settle stops
   pulling and is left to the next catch-up: a device agrees with the server, or knows it does not
   and retries later, but never a pull loop. This is how a device forgets a channel it lost `view`
   on (§4.2). A scope that goes
@@ -631,11 +632,19 @@ user action
   unsent ops stay, to be refused with a reason. An ack for a batch whose scope went away while
   it was in flight forgets that scope again: the server acks an op it already has by id before
   asking about access, which would otherwise confirm it on a device that no longer reads the
-  scope (found by the simulator, §9.2). A `caught` for a scope whose restore copies (§7.3) are
-  still on their way is settled — sweep and compare — only once the last is answered
-  (`ClientStore::restoring_in`): the server acks a copy it has by id before asking about access,
-  so a copy confirmed after the sweep would stay although the account no longer sees it
-  (`a_digest_check_waits_for_the_scopes_restore_copies`).
+  scope (found by the simulator, §9.2). **No check waits on an op.** A `caught` is settled —
+  sweep and compare — when it arrives, whatever restore copy (§7.3) of the scope is still held or
+  in flight. The server acks a copy it has by id before asking about access, so a copy confirmed
+  after that check may be one the account no longer sees: an ack that confirms a restore copy
+  opens the scope's check again. Any `caught` of the scope that comes after the ack compares with
+  the copy confirmed here, so the engine asks for one (a pull from the cursor) only when none is
+  due — the welcome's catch-up, a repair or an earlier check — and never has two out per scope.
+  The repair the comparison starts sweeps the copy; an ack of an op the store no longer holds
+  does nothing, so a duplicate ack cannot bring it back. A held copy therefore pins nothing: the
+  round 6 design deferred the whole check until every copy was answered, and one copy held through
+  a suspension kept revoked history on screen indefinitely
+  (`a_held_restore_does_not_keep_revoked_history_visible`,
+  `an_accepted_restore_copy_opens_its_scopes_check_again`).
 - **Backoff**: reconnect immediately on network change (Android `ConnectivityManager` callback,
   web `online` event) and on a push tickle; otherwise exponential 1 s → 5 min with ±30 % jitter.
 - **Liveness and sign-out (web, D-148)**: the connection is one state machine,
