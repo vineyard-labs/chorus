@@ -549,7 +549,7 @@ pub fn related_write_refusal(
         {
             return Ok(Some(Item));
         }
-        for key in ["reply_to_id", "reply_to", "forward_of_id"] {
+        for key in chorus_core::op::REFERENCE_KEYS {
             if let Some(mid) = o.payload.get(key).and_then(Value::as_str)
                 && !referenced_message_accessible(conn, author, &o.scope, mid, replay)?
             {

@@ -1064,7 +1064,7 @@ fn write_targets(w: &World, op: &Op) -> Vec<WriteTarget> {
         {
             out.push(WriteTarget { obj: classify_message(w, mid), kind: TargetKind::MessageSubject });
         }
-        for key in ["reply_to", "forward_of_id"] {
+        for key in op::REFERENCE_KEYS {
             if let Some(rid) = p.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
                 out.push(WriteTarget { obj: classify_message(w, rid), kind: TargetKind::Reference });
             }
@@ -1547,7 +1547,7 @@ fn g5_replay_checks(
         );
     }
     // References in posts/messages (`related_write_allowed` equivalent in G5)
-    for key in ["reply_to", "forward_of_id"] {
+    for key in op::REFERENCE_KEYS {
         if matches!(op.kind.as_str(), "message.send" | "message.forward")
             && let Some(mid) = op.payload.get(key).and_then(Value::as_str)
             && let Some(msg) = w.messages.get(mid)

@@ -139,7 +139,7 @@ fn plant() -> Plant {
 }
 
 fn reference_ids(op: &Op) -> Vec<&str> {
-    ["reply_to", "reply_to_id", "forward_of_id"]
+    chorus_core::op::REFERENCE_KEYS
         .iter()
         .filter_map(|k| op.payload.get(*k).and_then(Value::as_str))
         .filter(|s| !s.is_empty())

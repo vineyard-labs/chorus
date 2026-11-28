@@ -1822,6 +1822,66 @@ fn reg_r3f6_damaged_null_author_row_answers_as_unknown_everywhere() {
     }
 }
 
+/// Review r4 (Astra), `ACCESS.md` §2.3 and D-446: a payload field the projector ignores must not
+/// change an access answer. `reply_to_id` is the managed SQL column (`model::MANAGED_FIELDS`,
+/// derived from `reply_to`), so a send whose only "reference" is that field stores no reply: it must
+/// be accepted for a hidden target and for an id the log never saw alike, never refused for one and
+/// held for the other.
+#[test]
+fn reg_r4f7_an_ignored_reply_field_does_not_change_the_access_answer() {
+    let mut w = FixtureWorld::new("r4f7");
+    let a = w.alpha.clone();
+    let b = w.bravo.clone();
+    let sc = w.sc_shared.clone();
+    let ch = w.ch_open.clone();
+    let m_a1 = w.m_a1.clone();
+    let m_b = w.m_b.clone();
+    let aside = w.next_id(870);
+    w.must_op(
+        &a,
+        "message.send",
+        &sc,
+        Some(&aside),
+        json!({"channel_id": ch, "authors": [m_a1], "text": "aside", "entities": [], "attachments": [],
+               "visibility": {"mode": "system_only"}}),
+    );
+    let unknown = w.next_id(871);
+    let world = w.world();
+    let now = w.now + 5;
+    let mut send = |target: &str| {
+        let mid = w.next_id(872);
+        let op = make_op(
+            w.next_id(873),
+            "message.send",
+            &sc,
+            Some(&mid),
+            now,
+            6,
+            1,
+            json!({"channel_id": ch, "authors": [m_b], "text": "no real reply", "entities": [],
+                   "attachments": [], "reply_to_id": target}),
+        );
+        let reference = judge_write(&world, &Subject::owner(&b, false), &op, Mode::Live, now);
+        let ack = db_op(&w.env, |conn| {
+            let s = make_session(&b, &w.dev_bravo, now, 0);
+            ingest::accept(conn, &s, op.clone(), now, false).unwrap().0
+        });
+        let stored: Option<String> = db_op(&w.env, |conn| {
+            conn.query_row("SELECT reply_to_id FROM message WHERE id = ?1", [&mid], |r| r.get::<_, Option<String>>(0))
+                .unwrap()
+        });
+        (ack.error.map(|e| (e.code, e.message)), reference.is_allowed(), stored)
+    };
+    // review r4: `reply_to_id` is the managed SQL column the projector drops (`model::
+    // MANAGED_FIELDS`), derived from `reply_to`; as a payload-only field it is no reference at all
+    for (label, target) in [("another account's aside", &aside), ("an id the log never saw", &unknown)] {
+        let (error, reference_allows, stored) = send(target);
+        assert_eq!(error, None, "{label}: an ignored field is no reference");
+        assert!(reference_allows, "{label}: the reference agrees");
+        assert_eq!(stored, None, "{label}: and nothing is stored");
+    }
+}
+
 /// Review r3 high 7 (found by the wider A.3 probes), `ACCESS.md` §2.3's own-target row: a reply or
 /// forward naming the author's own message that it can no longer see (here soft-deleted) is
 /// refused at once with the permission text, as for every other own target; never "no such

@@ -553,7 +553,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     // `message.send`/`message.forward` referencing the author's own purged message via `reply_to`
     // or `forward_of_id` refuses with `"that message was erased"` (ACCESS.md §2.3, G4 before G6).
     if matches!(o.kind.as_str(), "message.send" | "message.forward") {
-        for key in ["reply_to_id", "reply_to", "forward_of_id"] {
+        for key in chorus_core::op::REFERENCE_KEYS {
             if let Some(mid) = str_of(&o.payload, key)
                 && crate::visibility::erased_target_told(conn, author, mid)? == Some(true)
             {
@@ -1097,7 +1097,7 @@ pub(crate) fn pre_related_channel_denial(conn: &Connection, author: &str, o: &Op
         return Ok(None);
     }
     let has_ref = matches!(o.kind.as_str(), "message.send" | "message.forward")
-        && ["reply_to_id", "reply_to", "forward_of_id"].iter().any(|k| str_of(&o.payload, k).is_some());
+        && chorus_core::op::REFERENCE_KEYS.iter().any(|k| str_of(&o.payload, k).is_some());
     if channel_lacks_view(conn, author, space, &channel)? {
         return Ok(Some(format!("you don't have the {} permission in this channel", perm_label(o))));
     }
