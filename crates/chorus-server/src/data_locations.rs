@@ -665,7 +665,10 @@ pub const TABLES: &[Table] = &[
                 "server settings and counters: instance id, epoch, schema version, VAPID key, last error (no \
                  content); legacy keys from the parked offsite uploader (D-466) - `offsite_receipts`, \
                  `offsite_last_failure_at`, `offsite_last_failure_kind` and `offsite_publishing_since` - keep \
-                 only object keys, sizes, digests and times, and a purge clears them",
+                 only object keys, sizes, digests and times, and a purge clears them; `purge_pool_owed` is the \
+                 durable queue of blob hashes whose copy in the backup pool a purge still owes a retry (round 5 \
+                 rule 2): hashes only, append-only across purges, and only the retry that settles a hash removes \
+                 it, so no purge's erase rule touches it",
             ),
         ],
         // D-466: the offsite uploader is parked, but a database from a build that ran it may still
@@ -1612,6 +1615,23 @@ mod tests {
         for kind in EVERY {
             assert!(applies(meta, *kind), "a {kind:?} purge clears the legacy offsite keys");
         }
+    }
+
+    /// Round 5 rule 2 (D-443, D-466): the durable pool queue is a `server_meta` key holding blob
+    /// hashes only, declared here, and no purge's erase rule touches it - only the retry that
+    /// settles a hash removes one, so a purge can never clear another purge's owed copy.
+    #[test]
+    fn the_purge_pool_queue_is_registered_and_holds_only_hashes() {
+        let meta = TABLES.iter().find(|t| t.name == "server_meta").expect("server_meta is declared");
+        assert!(meta.content.is_empty(), "the queue holds hashes, not content");
+        let described = meta.plain.iter().find(|(col, _)| *col == "value").map(|(_, what)| *what).unwrap_or("");
+        assert!(described.contains("purge_pool_owed"), "the durable pool queue is declared: {described}");
+        assert!(described.contains("hashes only") && described.contains("append-only"), "{described}");
+        let Erase::Rules(rules) = meta.erase else { panic!("server_meta has erase rules") };
+        assert!(
+            !rules.iter().any(|rule| rule.sql.contains("purge_pool_owed")),
+            "a purge must never clear or rewrite another purge's owed pool copies"
+        );
     }
 
     /// Round 7 finding 3 (D-443): the plaintext copies a crash can leave in the backup directory are

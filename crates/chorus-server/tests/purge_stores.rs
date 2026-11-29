@@ -830,7 +830,6 @@ fn a_later_blob_error_does_not_leave_an_earlier_hash_to_replay() {
         blobs: vec![h1.clone(), h2.clone()],
         uploads: vec![],
         deleted: vec![],
-        pool: vec![],
         exports_done: true,
     };
     exec(
@@ -883,7 +882,6 @@ fn a_later_upload_error_does_not_leave_an_earlier_file_to_replay() {
         blobs: vec![],
         uploads: vec![entry(&h1, &n1), entry(&h2, &n2)],
         deleted: vec![],
-        pool: vec![],
         exports_done: true,
     };
     exec(
@@ -1808,12 +1806,13 @@ fn a_purge_waits_for_an_active_backup_before_forgetting_the_pool_copy() {
     assert!(!files_with(&w.data(), "zqxbshared").is_empty(), "the live attachment itself stays");
 }
 
-/// Round 4 finding 1: the pool wait is bounded (a run holds the shared claim for all of `create`), so
-/// a run still holding it when the wait expires must not cost the purge its only retry. The hash
-/// stays in the durable pending record, the first purge pass finishes, and the retry every later
-/// pass and every start runs removes the copy once the pool is free - never a future backup.
+/// Round 5 rule 2 (was round 4 finding 1): the pool wait is bounded (a run holds the shared claim
+/// for all of `create`), so a run still holding it when the wait expires must not cost the purge its
+/// only retry. The hash goes to its own durable queue, the first purge pass finishes and deletes its
+/// record, and the retry every later pass and every start runs removes the copy once the pool is
+/// free - never a future backup.
 #[test]
-fn a_purge_that_cannot_take_the_pool_keeps_the_copy_in_its_pending_work() {
+fn a_purge_that_cannot_take_the_pool_keeps_the_copy_in_its_durable_queue() {
     let w = world();
     let body: &[u8] = b"zqxmblob the attached bytes";
     let hash = format!("{:x}", Sha256::digest(body));
@@ -1837,21 +1836,22 @@ fn a_purge_that_cannot_take_the_pool_keeps_the_copy_in_its_pending_work() {
     purge::run(&purge_cfg, &mut c, &purge::Target::Message(M.into()), "test").unwrap();
 
     assert!(pooled.is_file(), "the purge took the pool while a run still held it");
-    assert!(purge::pending(&c).unwrap(), "the purge forgot the copy it could not remove");
+    assert_eq!(purge::pool_owed(&c).unwrap(), vec![hash.clone()], "the purge forgot the copy it could not remove");
+    assert!(!purge::pending(&c).unwrap(), "the pool copy is owed by its own queue, not by a purge record");
     assert!(files_with(&w.data(), "zqxmblob").is_empty(), "the live copy is still gone");
 
     // the retry every later purge pass and every start runs (here: the start's own call)
     drop(claim);
     purge::finish_if_pending(&cfg, &c);
     assert!(!pooled.exists(), "the retry never removed the purged copy");
-    assert!(!purge::pending(&c).unwrap(), "the durable record was not finished");
+    assert!(purge::pool_owed(&c).unwrap().is_empty(), "the durable queue was not finished");
     assert!(live_pooled.is_file(), "a live attachment's pool copy is never removed");
     assert!(!files_with(&w.data(), "zqxbshared").is_empty(), "a live attachment itself stays");
 }
 
-/// Round 4 finding 1: the retry never removes a copy a snapshot a restore accepted still names. That
-/// snapshot keeps its own copy and still restores; the hash then leaves the record, because nothing
-/// is left for the retry to do.
+/// Round 4 finding 1, round 5 rule 2: the retry never removes a copy a snapshot a restore accepted
+/// still names. The hash is settled without an unlink - the bytes are not purged content any more -
+/// and the snapshot still restores; the pool file stays until that snapshot rotates out.
 #[test]
 fn the_pool_retry_never_removes_a_copy_a_verified_snapshot_names() {
     let w = world();
@@ -1866,7 +1866,7 @@ fn the_pool_retry_never_removes_a_copy_a_verified_snapshot_names() {
     let pooled = pool.join("blobs").join(&hash[..2]).join(&hash[2..4]).join(&hash);
     assert!(pooled.is_file(), "the fixture has the attachment in the backup pool");
 
-    // the same bounded wait as above: the copy is left in the record while the pool is busy
+    // the same bounded wait as above: the copy is left in the queue while the pool is busy
     let claim = backup::hold_pool_share(&cfg).unwrap();
     let db_path = cfg.db_path();
     let purge_cfg = cfg.clone();
@@ -1874,21 +1874,91 @@ fn the_pool_retry_never_removes_a_copy_a_verified_snapshot_names() {
     c.busy_timeout(std::time::Duration::from_secs(10)).unwrap();
     purge::run(&purge_cfg, &mut c, &purge::Target::Message(M.into()), "test").unwrap();
     assert!(pooled.is_file(), "a run holding the pool still owns the copy");
-    assert!(purge::pending(&c).unwrap(), "the copy stays in the record");
+    assert!(
+        purge::pool_owed(&c).unwrap().is_empty(),
+        "a complete snapshot's copy is settled without an unlink, so nothing is left to retry"
+    );
 
     drop(claim);
     purge::finish_if_pending(&cfg, &c);
     assert!(pooled.is_file(), "the retry removed a copy a verified snapshot still names");
-    assert!(!purge::pending(&c).unwrap(), "the retry left work in the record for nobody to do");
+    assert!(purge::pool_owed(&c).unwrap().is_empty(), "the retry left work in the queue for nobody to do");
     // the snapshot is still one a restore takes, with the attachment's bytes
     let work = w.scratch().join("named-work");
     fs::create_dir(&work).unwrap();
     backup::check_restorable(&snapshot, &work).unwrap();
 }
 
+/// Round 5 rule 2 (finding 2): owed pool work is one append-only durable queue, not part of a purge
+/// record a later purge replaces. Two purges of different targets while a run holds the pool each
+/// owe a copy; the second must not overwrite the first's retry, and one start then removes both.
+#[test]
+fn two_busy_purges_keep_both_pool_retries() {
+    let mut w = world();
+    let first_body: &[u8] = b"zqxmblob the attached bytes";
+    let first = format!("{:x}", Sha256::digest(first_body));
+    // a second message with its own attachment, the second purge's target
+    let second_body: &[u8] = b"zqxmtwo attachment bytes";
+    let second = format!("{:x}", Sha256::digest(second_body));
+    let file = w.cfg.blob_dir().join(&second[..2]).join(&second[2..4]).join(&second);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, second_body).unwrap();
+    exec(
+        &w.c,
+        "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete) VALUES (?1,?2,'image/png',0,?3,?2,1)",
+        params![second, second_body.len() as i64, A],
+    );
+    let (file2, m2) = ("0192f8c2-0000-7000-8000-000000000402", "0192f8c2-0000-7000-8000-000000000304");
+    let scope = format!("space:{SHARED}");
+    w.push(
+        A,
+        "attachment.create",
+        &scope,
+        file2,
+        json!({"blob_hash": second.clone(), "filename": "zqxm2.png", "mime": "image/png", "size": second_body.len()}),
+    );
+    w.push(
+        A,
+        "message.send",
+        &scope,
+        m2,
+        json!({"channel_id": GENERAL, "authors": [KAI], "text": "zqxmsecond", "entities": [], "attachments": [file2]}),
+    );
+
+    let pool = w.scratch().join("two-purges-pool");
+    let mut cfg = w.cfg.clone();
+    cfg.backup.dir = Some(pool.clone());
+    // a snapshot holding both attachments, rotated away: only the two pool copies are left
+    let snapshot = backup::create(&cfg, Some(&pool)).unwrap();
+    fs::remove_dir_all(&snapshot).unwrap();
+    let pooled = |hash: &str| pool.join("blobs").join(&hash[..2]).join(&hash[2..4]).join(hash);
+    assert!(pooled(&first).is_file() && pooled(&second).is_file(), "the fixture has both copies in the pool");
+
+    // one run holds the pool's shared claim across two purges of different targets
+    let claim = backup::hold_pool_share(&cfg).unwrap();
+    let db_path = cfg.db_path();
+    let mut c = Connection::open(&db_path).unwrap();
+    c.busy_timeout(std::time::Duration::from_secs(10)).unwrap();
+    purge::run(&cfg, &mut c, &purge::Target::Message(M.into()), "first").unwrap();
+    purge::run(&cfg, &mut c, &purge::Target::Message(m2.into()), "second").unwrap();
+    let queued: Option<String> =
+        c.query_row("SELECT value FROM server_meta WHERE key = 'purge_pool_owed'", [], |r| r.get(0)).ok();
+    let queued: Vec<String> = queued.map(|raw| serde_json::from_str(&raw).unwrap()).unwrap_or_default();
+    assert_eq!(queued, vec![first.clone(), second.clone()], "the second purge lost the first one's retry");
+
+    // one retry (what every start runs) removes both copies once the pool is free
+    drop(claim);
+    purge::finish_if_pending(&cfg, &c);
+    assert!(!pooled(&first).exists(), "the first purge's pool copy was never removed");
+    assert!(!pooled(&second).exists(), "the second purge's pool copy was never removed");
+    let queued: Option<String> =
+        c.query_row("SELECT value FROM server_meta WHERE key = 'purge_pool_owed'", [], |r| r.get(0)).ok();
+    assert!(queued.is_none(), "the durable queue was not finished");
+}
+
 /// Astra R6-7 (D-443): the backup pool is a second copy of the bytes a purge erases. A pool entry
-/// no retained snapshot names leaves with the purge, as the live file does; one a retained
-/// snapshot names stays with that snapshot until it rotates out.
+/// no complete snapshot names leaves with the purge, as the live file does; one a complete snapshot
+/// names stays with that snapshot until it rotates out.
 #[test]
 fn a_purge_removes_the_attachment_from_the_backup_pool() {
     let mut w = world();

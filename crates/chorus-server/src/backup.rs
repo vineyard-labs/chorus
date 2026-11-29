@@ -405,6 +405,18 @@ fn pool_references(root: &Path) -> anyhow::Result<HashSet<String>> {
     Ok(referenced)
 }
 
+/// [`pool_references`] for the configured backup directory: what the purge's durable queue asks
+/// before it may drop an owed copy (round 5 rule 2). A directory that is not a Chorus backup
+/// directory has no snapshot to protect.
+pub(crate) fn pool_references_for(cfg: &Config) -> anyhow::Result<HashSet<String>> {
+    let configured = cfg.backup_dir();
+    if !is_chorus_backup_dir(&configured) {
+        return Ok(HashSet::new());
+    }
+    let pinned = crate::private_fs::pin_trusted_dir(&configured)?;
+    pool_references(pinned.path())
+}
+
 /// Reclaim a marked backup directory's pool: remove a file no complete snapshot names, and the
 /// `part-`/`bad-` files a run leaves beside one. Only a plain file named as the pool names them is
 /// touched, and only while no backup holds the pool (Astra R6-7). The keep set is
