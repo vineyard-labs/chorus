@@ -186,12 +186,28 @@ Four questions a local backup answers, kept apart (round 5, D-466):
    `verified.json` marker answers only the second question (health, the nightly's "already taken
    today", which older copy rotation may delete). One function, `pool_references`, builds the keep
    set; the purge's pool removal and rotation's reclaim use it and nothing else. A snapshot
-   directory is deleted only by rotation, and only after a verified newer copy exists.
-2. **Owed pool work is its own append-only durable queue** (`server_meta.purge_pool_owed`), never
-   part of a purge record a later purge replaces. A purge appends the copies it may owe in its
-   commit transaction; a new purge never overwrites or clears it; a hash leaves only when its unlink
-   returned ok/not-found under the pool's exclusive claim (or when a complete snapshot names it and
-   no pending purge still claims it). Every purge pass and every start retries the whole queue.
+   directory is deleted only by rotation, and only after a verified copy **newer than it** exists:
+   one function, `may_delete(doomed, keepers)`, answers it, and it is the only way to
+   `safe_remove_snapshot` (round 6, a source scan guards it). Each doomed copy is asked on its own.
+   A keeper older than it never authorizes the deletion, however well it passes, so a failing newest
+   keeper and a passing older one leave every doomed copy between them in place. "Newer" means the
+   name (what retention ranks by) *and* the data: the purge generation, then the last op in the log.
+   A keeper whose name sorts newer because the clock ran ahead, but whose data is older, deletes
+   nothing. The same rule keeps copies taken before a restore from an older backup: they hold data
+   the restore rolled back, so rotation keeps them and logs how many until the owner removes them.
+   Before the answer the keeper must pass `check_restorable` (at most once per rotation) and still
+   be a complete, verified snapshot.
+2. **Owed pool work is its own append-only durable queue**: one `server_meta` row
+   `purge_pool_owed:<hash>` per owed hash (round 6), never part of a purge record a later purge
+   replaces. A purge adds the copies it may owe in its commit transaction, and finishing a record
+   from an older build adds that record's rows too. A new purge never overwrites or clears a row.
+   A row leaves only when its unlink returned ok/not-found under the pool's exclusive claim, when a
+   complete snapshot names the hash (no unlink is owed), or when the purge's file phase found the
+   live bytes stay. One retry handles a **bounded batch** (256 rows) under one exclusive claim and
+   one keep set. Every start, every purge pass and the CLI run one batch, and the nightly loop's
+   background pass continues every minute from the rows left (up to 10 s of batches), never
+   replacing them. A large backlog therefore never holds up the start. A round-5 JSON list under
+   `purge_pool_owed` (never deployed) is turned into rows by the first retry.
 3. **A marker certifies exactly the manifest bytes the restore check read.** `check_restorable`'s
    staged path hands the digest of the bytes it parsed to the one marker writer, which refuses if
    `manifest.json` on disk is no longer those bytes; the answer is never taken from a manifest
@@ -255,7 +271,14 @@ Four questions a local backup answers, kept apart (round 5, D-466):
   `chorus-*` directory once (or the backups directory itself) if other accounts can traverse its
   parent. The restore stages owner-only too and reports success only after the published tree and
   its parent directory are synced.
-- Rotation per `keep_*`. Only plain directories count as snapshots: a symlink or junction named
+- Rotation per `keep_*`. One rotation at a time: it holds the pool's exclusive claim from before it
+  chooses anything until after its reclaim, so a second rotation (the CLI's `backup` beside the
+  nightly one), a run copying into the pool or a purge's pool step cannot interleave with it. A pool
+  still busy after a short wait means this pass deletes nothing. A doomed copy is first marked as an
+  interrupted run's and renamed to `.unfinished-chorus-…`, and only then removed. A rotation killed
+  in between leaves an unfinished snapshot: it is never listed, a purge is told about it, and the
+  sweep of interrupted runs removes it a day later.
+  Only plain directories count as snapshots: a symlink or junction named
   like one is ignored, never followed. Only a snapshot with the marker above takes a retention slot:
   one a restore would refuse is never counted, reported or deleted, and never lets an older copy go.
   Before it deletes anything, and only then, rotation asks the restore's own question once more of
@@ -263,13 +286,15 @@ Four questions a local backup answers, kept apart (round 5, D-466):
   leaves its manifest and marker untouched: `restore`'s check stages a copy of the
   snapshot in a `chorus-restore-<id>/` scratch inside the backup directory and runs it end to end
   (manifest bounds, the database checksum, every attachment's bytes, SQLite integrity, the migration,
-  the projection rebuild); a copy a restore would refuse never displaces the last restorable one, and
-  with no restorable copy in rotation, every copy stays. A check a crash leaves behind is removed by
+  the projection rebuild). A copy a restore would refuse never displaces the last restorable one, a
+  doomed copy with no passing keeper newer than it stays (rule 1), and with no restorable copy in
+  rotation, every copy stays. A check a crash leaves behind is removed by
   the next backup once it is a day old. After a snapshot rotates out - and whether or not one did -
   the backup pool reclaims attachments no complete snapshot's manifest names (rule 1 above; and a
   purge waits for a copying run before removing a purged attachment's pool copy; one that a run
-  holds past that wait stays in the purge's own durable queue, which every later purge pass and every
-  start retries): the pool holds no plaintext for good.
+  holds past that wait stays in the purge's own durable queue, which every later purge pass, every
+  start and the nightly loop's background pass retry in bounded batches): the pool holds no
+  plaintext for good.
   **Pre-migration snapshots** (`pre-migrate-<ms>.db`, taken before every migration) are kept
   two-deep once a nightly snapshot on the current schema exists: they are a rollback aid, not an
   archive. They are written under `.unfinished-pre-migrate-<ms>.db` and renamed only once whole; an
