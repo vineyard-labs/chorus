@@ -248,6 +248,11 @@ export class SyncClient {
   /** Changes a save couldn't write (the browser's storage is full): tried again with the next
    * save, so nothing made here is lost while the tab is open (R29). */
   private unsaved: Changes | null = null;
+  /** Frames whose save failed (the disk is full): they go once a save after them commits, on the
+   * socket they were made for; never before (SYNC §6.5: no frame without a committed save). */
+  private unsentFrames: { ws: WebSocket | null; frames: unknown[] } | null = null;
+  /** Socket writes, one after another (`sendFenced`): each re-checks the fence right before it. */
+  private wire: Promise<void> = Promise.resolve();
   /** Ops made here that aren't in IndexedDB yet: written to localStorage if the page goes away
    * before they are (a reload right after an offline send lost the message, CI1). */
   private notSaved = new Map<string, { id: string }>();
@@ -493,6 +498,7 @@ export class SyncClient {
     this.leader = false;
     this.waitingOps = null;
     this.unsaved = null; // a change made while syncing is written under its fence or not at all
+    this.unsentFrames = null;
     if (this.status === 'connecting' || this.status === 'live' || this.status === 'renewing') this.move('offline');
     if (!had || !this.started || this.opening) return; // still opening: `openOps` follows at its end
     if (led) this.rebuild(true);
@@ -733,7 +739,7 @@ export class SyncClient {
     }
     if (b.act === 'ping') {
       this.pinged = now;
-      ws.send(JSON.stringify({ t: 'ping', clock: { wall: now, mono: null, boot_id: null } }));
+      this.sendFenced(ws, this.fence, [{ t: 'ping', clock: { wall: now, mono: null, boot_id: null } }]);
     }
     this.beatTimer = setTimeout(() => this.beat(), Math.max(0, b.next - now));
   }
@@ -1157,8 +1163,11 @@ export class SyncClient {
           this.emit();
           setTimeout(() => this.changed(), 15_000);
         }
-        // the frames still go, if the fence holds (a full disk must not stop syncing)
-        if (fence && (await fenceHolds(fence).catch(() => false))) this.send(ws, frames);
+        // nothing is sent without a committed save (SYNC §6.5): the frames wait for the next one
+        if (fence && frames.length) {
+          const held = this.unsentFrames?.ws === ws ? this.unsentFrames.frames : [];
+          this.unsentFrames = { ws, frames: [...held, ...frames] };
+        }
         return 'failed';
       }
       this.unsaved = null;
@@ -1167,7 +1176,11 @@ export class SyncClient {
         this.storageFull = false;
         this.emit();
       }
-      if (fence) this.send(ws, frames);
+      if (fence) {
+        const held = this.unsentFrames?.ws === ws ? this.unsentFrames.frames : [];
+        this.unsentFrames = null;
+        this.sendFenced(ws, fence, [...held, ...frames]);
+      }
       // the other tabs: the syncing one sends what this one made; the others build again from what
       // it committed, metadata-only changes included (D-481)
       if (this.bus) {
@@ -1220,7 +1233,7 @@ export class SyncClient {
 
   private transmitTyping(frame: TypingInput): void {
     if (this.status !== 'live' || this.ws?.readyState !== WebSocket.OPEN) return;
-    if (this.typingThrottle.allow(frame.channel, frame.state === 'start', Date.now())) this.ws.send(JSON.stringify(frame));
+    if (this.typingThrottle.allow(frame.channel, frame.state === 'start', Date.now())) this.sendFenced(this.ws, this.fence, [frame]);
   }
 
   private receiveTyping(frame: TypingFrame): void {
@@ -1268,11 +1281,23 @@ export class SyncClient {
     this.typingThrottle.clear();
   }
 
-  /** Frames to the server, on the socket they were made for: only after the save before them
-   * committed under this tab's fence (`changed`). */
-  private send(ws: WebSocket | null, frames: unknown[]): void {
-    if (!frames.length || !ws || ws !== this.ws || ws.readyState !== WebSocket.OPEN) return;
-    for (const f of frames) ws.send(JSON.stringify(f));
+  /**
+   * THE one way a frame reaches the socket (SYNC §6.5 fencing, D-481; a source scan holds every
+   * other write: `fenced_writes_choke_point.rs`). Frames go in order, one batch after another
+   * (`wire`), on the socket they were made for. Right before each write the fence is read again from
+   * IndexedDB, and nothing is awaited between that read and the write: a tab whose grant went
+   * meanwhile (its lock was taken after its save committed) sends nothing and steps down. The
+   * server refuses an older generation's hello and pushes too (`stale_tab`), which closes the last
+   * gap: a read that was current and a write that left after a newer tab said hello.
+   */
+  private sendFenced(ws: WebSocket | null, fence: Fence | null, frames: unknown[]): void {
+    if (!frames.length || !ws || !fence) return;
+    this.wire = this.wire.then(async () => {
+      const holds = await fenceHolds(fence).catch(() => false);
+      if (!holds) return this.lostFence(fence);
+      if (this.fence !== fence || ws !== this.ws || ws.readyState !== WebSocket.OPEN) return;
+      for (const f of frames) ws.send(JSON.stringify(f));
+    });
   }
 
   private url(): string {
@@ -1311,8 +1336,11 @@ export class SyncClient {
       if (this.ws !== ws) return;
       const clock = { wall: Date.now(), mono: null, boot_id: null };
       this.replica!.setWindow(this.keepAll ? undefined : Date.now() - WINDOW_DAYS * 86_400_000);
-      ws.send(this.replica!.connect(JSON.stringify(clock), this.device!.session));
-      this.changed(); // what the window dropped leaves storage too
+      // the server keeps the newest generation it has seen for this device (D-481)
+      this.replica!.setFence(this.fence && 'gen' in this.fence ? this.fence.gen : undefined);
+      // like every frame: after the save of what connecting changed (what the window dropped leaves
+      // storage too), through the fenced send
+      this.changed([JSON.parse(this.replica!.connect(JSON.stringify(clock), this.device!.session))]);
     };
     ws.onmessage = (ev) => {
       if (this.ws !== ws) return;
@@ -1334,6 +1362,12 @@ export class SyncClient {
         return;
       }
       if (frame.t === 'error' && frame.code === 'rate_limited') slowDown(null);
+      if (frame.t === 'error' && frame.code === 'stale_tab') {
+        // a newer tab of this browser said hello to the server (D-481): never shown; this tab steps
+        // down and builds again from what is saved
+        this.lostFence(this.fence);
+        return;
+      }
       if (frame.t === 'error' && frame.code === 'unauthenticated') {
         this.move('renewing');
         return;

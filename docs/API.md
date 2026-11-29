@@ -19,7 +19,8 @@ is for reads, auth, blobs, exports and third-party scripts.
   In a sync `ack`, a per-op error may add `retry_after_ms` (with `retry: true`): the device holds
   the op and sends it again no sooner (slow mode, D-076).
   Codes: `bad_request`, `unauthenticated`, `forbidden`, `not_found`, `conflict`, `too_large`,
-  `rate_limited`, `too_many_connections`, `unsupported_version`, `internal`; per op in a sync
+  `rate_limited`, `too_many_connections`, `stale_tab` (sync socket only: an older web tab, §6a),
+  `unsupported_version`, `internal`; per op in a sync
   `ack`, also `unprocessable` (valid-looking, but the server couldn't store it; never retried,
   and a gap in `op::validate` to fix: DATA_MODEL §2.2).
   Operator powers (D-167) add two: `suspended` (`403` for every REST write and for enrolling a new
@@ -586,6 +587,13 @@ its work waits for a lane (8 frames, 4 MiB, then `rate_limited` and a close); pe
 4 × `BATCH_OPS` = 2 000 ops (every op answered `rate_limited` with a retry beyond it, nothing
 stored); per device, the outgoing queue (`sync_queue_bytes` / `sync_queue_ops`, a closed
 `slow_consumer` socket).
+
+A web tab's `Hello` carries `fence`, its lock generation (D-481, SYNC.md §6.5): the server keeps
+the newest it has seen per device and answers an older one with the error frame `stale_tab`, then
+closes the socket — for a hello, for any push from a socket whose hello said an older one (nothing of
+the push is stored), and for such a socket once a newer hello arrives. The code is never shown to
+people; the tab stops syncing and builds again from what it saved. A hello without `fence` is not
+fenced.
 
 The `Welcome` frame carries `read_only` when the account may not write over this connection:
 `"suspended"` (D-167: a suspended account's devices read and export, and write nothing) or

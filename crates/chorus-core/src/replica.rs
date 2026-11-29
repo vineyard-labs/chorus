@@ -394,6 +394,12 @@ impl Replica {
         self.engine.window = window;
     }
 
+    /// The web tab's lock generation, said in the next hello (D-481): the server refuses an older
+    /// one. `None`: not fenced (one process, or a browser without Web Locks).
+    pub fn set_fence(&mut self, fence: Option<u64>) {
+        self.engine.fence = fence;
+    }
+
     pub fn on_frame(&mut self, frame: Frame, now: i64) -> Vec<Frame> {
         if let Frame::Ops { ops, .. } = &frame {
             for o in ops {

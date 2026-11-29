@@ -14,9 +14,10 @@
 //!    or exports its database handle;
 //! 3. a `write(…)` call touches the shared sync state (the `meta`, `hlc` or `snapshot` keys, or a
 //!    removal from `ops`) with an open fence (`{ open: … }`) instead of the generation it was given;
-//! 4. the client puts a frame on the socket anywhere but `send` (the frames after a fenced save),
-//!    `beat` (ping), `transmitTyping` (typing) and `openSocket` (the hello, after the fence check),
-//!    or calls `send` from anywhere but `changed`.
+//! 4. the client puts a frame on the socket anywhere but `sendFenced`, the one fenced send (D-481:
+//!    the hello, pushes, pings and typing alike), or `sendFenced` stops re-reading the fence right
+//!    before the write (`fenceHolds`, the one thing it awaits, before the socket write), or a
+//!    `this.send(` comes back.
 //!
 //! `guard_catches_planted_unfenced_writes` plants each kind of violation and requires it be found.
 
@@ -29,7 +30,7 @@ const PERSIST: &str = "web/src/lib/sync/persist.ts";
 const CLIENT: &str = "web/src/lib/sync/client.ts";
 
 /// Where the client may put frames on the socket (raw `ws.send(`), and why.
-const RAW_SENDS: &[&str] = &["send", "beat", "transmitTyping", "openSocket"];
+const RAW_SENDS: &[&str] = &["sendFenced"];
 
 fn line_of(chars: &[char], pos: usize) -> usize {
     chars[..pos.min(chars.len())].iter().filter(|c| **c == '\n').count() + 1
@@ -296,17 +297,35 @@ fn scan_other(rel: &str, src: &str) -> Vec<String> {
     }
     if rel == CLIENT {
         let methods = ts_methods(&code);
+        // the one fenced send re-reads the fence, and awaits nothing else before it writes
+        match methods.iter().find(|(n, ..)| n == "sendFenced") {
+            None => v.push(format!("{rel}: `sendFenced`, the one fenced send, is missing")),
+            Some((_, a, b)) => {
+                let body = &code[*a..*b];
+                let checks = find_all(body, "fenceHolds(");
+                let awaits = find_all(body, "await ");
+                let writes = find_all(body, ".send(");
+                let ok = checks.len() == 1
+                    && awaits.len() == 1
+                    && awaits[0] < checks[0]
+                    && !writes.is_empty()
+                    && writes.iter().all(|w| *w > checks[0]);
+                if !ok {
+                    v.push(format!(
+                        "{rel}:{}: `sendFenced` must await the fence check (`fenceHolds`) and nothing else before it writes",
+                        line_of(&chars, *a)
+                    ));
+                }
+            }
+        }
         for p in find_all(&code, ".send(") {
             let receiver: String =
                 code[..p].iter().rev().take_while(|c| is_ident(**c) || **c == '.' || **c == '?').collect();
             let receiver: String = receiver.chars().rev().collect();
             let at = enclosing(&methods, p).unwrap_or("");
             if receiver == "this" || receiver.ends_with("bus") {
-                if receiver == "this" && at != "changed" {
-                    v.push(format!(
-                        "{rel}:{}: `this.send` outside `changed` sends before a fenced save",
-                        line_of(&chars, p)
-                    ));
+                if receiver == "this" {
+                    v.push(format!("{rel}:{}: `this.send` sends around `sendFenced`", line_of(&chars, p)));
                 }
                 continue;
             }
@@ -427,5 +446,17 @@ fn guard_catches_planted_unfenced_writes() {
         "  private sneak(f: unknown[]): void {\n    this.send(this.ws, f);\n  }\n\n  private url(): string {",
         1,
     );
-    assert!(scan(CLIENT, &planted).iter().any(|m| m.contains("outside `changed`")));
+    assert!(scan(CLIENT, &planted).iter().any(|m| m.contains("around `sendFenced`")));
+    // the fenced send awaiting something between its check and the write (D-481)
+    let planted = client.replacen(
+        "      if (!holds) return this.lostFence(fence);",
+        "      if (!holds) return this.lostFence(fence);\n      await this.saving;",
+        1,
+    );
+    assert_ne!(planted, client, "the fenced send is where the test plants");
+    let v = scan(CLIENT, &planted);
+    assert!(v.iter().any(|m| m.contains("nothing else before it writes")), "{v:?}");
+    // the fenced send without its check
+    let planted = client.replacen("await fenceHolds(fence)", "await Promise.resolve(true)", 1);
+    assert!(scan(CLIENT, &planted).iter().any(|m| m.contains("nothing else before it writes")));
 }

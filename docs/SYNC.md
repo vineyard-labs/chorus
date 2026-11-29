@@ -278,7 +278,8 @@ Reviews are computed by the server (it knows `seq`) and sync down as rows.
  "digests":{"account:…":{"count":1234,"xor":"9f…"}},
  "clock":{"wall":1790000000000,"mono":81234567,"boot_id":"41"},
  "core":"1.2.0","app":"android 1.0.3","outbox":12,
- "window":1782000000000}          // optional: a windowed replica (§6.5)
+ "window":1782000000000,          // optional: a windowed replica (§6.5)
+ "fence":7}                       // optional: a web tab's lock generation (§6.5 fencing, D-481)
 
 // S→C
 {"t":"welcome","server_time":1790000000123,"epoch":"…","account_id":"…","offset_ms":-340,
@@ -667,7 +668,28 @@ remove the paths.
   the web client writes IndexedDB). A change made while the tab synced is written under the
   generation it held then, whole, or not at all: never downgraded to a follower's ops-only save.
   The socket opens only after such a check (`open`), and every frame the engine makes leaves only
-  after the save before it committed under the fence (`changed` → `send`). `lead()` takes the
+  after the save before it committed under the fence (`changed` → `sendFenced`); **nothing is
+  sent after a failed save** (the frames wait for the next save that commits, on the socket they
+  were made for). **Every socket write — the hello, pushes, pings, typing — goes through one
+  `sendFenced` (r12, D-481)**, which writes in order and reads the grant again from IndexedDB
+  immediately before each write, with nothing awaited between that read and the write: a tab whose
+  lock went after its save committed sends nothing and steps down
+  (`lock_steal_after_commit_before_send_does_not_push_cancelled_op` and the storage-failure case,
+  `web/src/lib/sync/sendfence.test.ts`). **The server enforces it too (D-481):** a check in the
+  browser cannot close the gap between the check and the write, so `hello` carries the tab's lock
+  generation (`fence`), the server keeps the newest it has seen per device (in memory; after a
+  restart the first hello sets it, and every tab checks its grant before it opens a socket), and it
+  refuses a hello from an older one, refuses every push from a socket whose hello said an older
+  one, and closes such a socket as soon as a newer hello arrives, each with the error code
+  `stale_tab`. People never see it: the tab steps down and builds again from what is saved. A hello
+  without `fence` (Android, one process; an older web build) is not fenced
+  (`a_push_from_an_older_tab_generation_is_refused`, `sync_e2e`). **What remains:** a push that
+  reached the server before the new tab's hello is an ordinary push that raced whatever the new tab
+  does next. If the new tab cancels that op (a held message, D-076), the server already has it:
+  its copy reaches the new tab, ends the tombstone, and the message stays sent, for everyone and in
+  this browser too. Turning that cancel into an ordinary delete of a sent message would change what
+  people see (it would show, then show as deleted), so it waits for the owner (Q58); until then
+  the message stays sent. `lead()` takes the
   generation and refuses without it. A fence that fails writes nothing, sends nothing, and the tab
   steps down (`stepDown`, the one way a tab stops syncing): it closes its socket, builds its replica
   again from what is saved (what it held only in memory was never written) and follows. IndexedDB

@@ -404,7 +404,11 @@ in a toast.
     longer current — its lock was taken while it opened, or while a slow save ran — therefore
     writes and sends nothing, steps down, builds again from what is saved and follows. A dismissal
     or cancel done for another tab is answered only once its fenced save committed; otherwise that
-    tab gets the one-tab refusal.
+    tab gets the one-tab refusal. Every socket write goes through one `sendFenced`, which reads the
+    grant again right before it writes; nothing goes after a failed save. The hello says the
+    tab's generation (`fence`), and the server refuses an older one's hello and pushes and closes
+    its socket (`stale_tab`, never shown; D-481), so a write that left a stale tab after its last
+    check still lands nowhere.
   - **No Web Locks** (a plain-http address): every tab syncs, as before.
   - **The safety net under all of this is in core:** when a replica opens, any unconfirmed op
     that the saved metadata doesn't list goes back in the outbox (`relist_unsent`). Two writers

@@ -151,6 +151,18 @@ struct Sockets {
     unsigned: HashMap<String, usize>,
     /// Signed-in sockets by account, oldest first, each with the way to close it.
     by_account: HashMap<String, Vec<(u64, Arc<tokio::sync::Notify>)>>,
+    /// Web tabs' lock generations by device (D-481): the newest a hello said, and the device's
+    /// signed-in sockets that said one, with the way to close each. Kept while the server runs (one
+    /// entry per device that ever said one).
+    fences: HashMap<String, DeviceFence>,
+}
+
+/// One device's web-tab fencing (D-481, SYNC §6.5).
+#[derive(Default)]
+struct DeviceFence {
+    newest: u64,
+    /// (socket id, the generation its hello said, the way to close it)
+    sockets: Vec<(u64, u64, Arc<tokio::sync::Notify>)>,
 }
 
 pub struct Shared {

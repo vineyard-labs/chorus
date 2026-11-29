@@ -622,6 +622,11 @@ impl JsonReplica {
         self.0.set_window(window);
     }
 
+    /// The web tab's lock generation for the next hello (D-481); `None`: not fenced.
+    pub fn set_fence(&mut self, fence: Option<u64>) {
+        self.0.set_fence(fence);
+    }
+
     pub fn connect(&mut self, clock_json: &str, token: &str) -> Result<String, String> {
         let c: crate::sync::ClockReading = parse("clock", clock_json)?;
         Ok(js(&self.0.connect(c, token)))

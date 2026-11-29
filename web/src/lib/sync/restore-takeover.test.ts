@@ -312,8 +312,9 @@ describe('a takeover during a restore (D-469)', () => {
     const sc = FakeSocket.all.at(-1)!;
     expect(sc).not.toBe(sb);
     expect(seen(b)).toEqual(seen(cold));
-    // and it would say the same to the server: cursors, epoch, digests, outbox, window
-    const hello = (s: FakeSocket) => { const { clock: _, ...rest } = s.sent[0] as Record<string, unknown>; return rest; };
+    // and it would say the same to the server: cursors, epoch, digests, outbox, window (the lock
+    // generation is each tab's own, not the saved state's)
+    const hello = (s: FakeSocket) => { const { clock: _, fence: __, ...rest } = s.sent[0] as Record<string, unknown>; return rest; };
     expect(hello(sb)).toEqual(hello(sc));
   });
 

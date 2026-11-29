@@ -273,6 +273,13 @@ impl WebReplica {
         self.0.set_window(window.map(|w| w as i64));
     }
 
+    /// The tab's lock generation, said in the next hello (D-481): the server refuses pushes from an
+    /// older one (`stale_tab`). `undefined`: not fenced (no Web Locks).
+    #[wasm_bindgen(js_name = setFence)]
+    pub fn set_fence(&mut self, fence: Option<f64>) {
+        self.0.set_fence(fence.filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64));
+    }
+
     pub fn connect(&mut self, clock_json: &str, token: &str) -> Result<String, JsError> {
         wrap(self.0.connect(clock_json, token))
     }

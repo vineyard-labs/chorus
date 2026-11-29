@@ -383,6 +383,7 @@ async fn bad_token_is_refused() {
         app: String::new(),
         outbox: 0,
         window: None,
+        fence: None,
     };
     ws.send(Message::Text(serde_json::to_string(&hello).unwrap().into())).await.unwrap();
     let Some(Ok(Message::Text(t))) = ws.next().await else { panic!("no reply") };
@@ -5691,4 +5692,73 @@ async fn thread_sharing_parent_message_id_ws_held_and_rejected_cases() {
     phone.drain(Q).await;
     assert_eq!(phone.store.parent_state(&pin_m2), ParentState::Confirmed);
     assert!(phone.store.confirmed().any(|o| o.id == pin_m2), "M2 pin must confirm after T2 rejection");
+}
+
+/// A raw sync socket whose hello carries `fence` (a web tab's lock generation, D-481), read up to
+/// its Welcome; `Err(code)` when the hello is refused.
+async fn fenced_socket(s: &Server, token: &str, device: &str, fence: u64) -> Result<Ws, String> {
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/api/v1/sync", s.base)).await.unwrap();
+    let clock = ClockReading { wall: chorus_server::now_ms(), mono: None, boot_id: None };
+    let hello = ClientEngine::new(device).on_connect(&mut MemStore::default(), clock, token);
+    // as JSON, so the field is the wire's and not this build's struct
+    let mut hello = serde_json::to_value(&hello).unwrap();
+    hello["fence"] = json!(fence);
+    ws.send(Message::Text(hello.to_string().into())).await.unwrap();
+    loop {
+        match next_frame(&mut ws).await {
+            Some(Frame::Welcome { .. }) => return Ok(ws),
+            Some(Frame::Error { code, .. }) => return Err(code),
+            Some(_) => {}
+            None => return Err("closed".into()),
+        }
+    }
+}
+
+/// D-481 (SYNC §6.5 fencing, server side): a web tab's `hello` carries its lock generation; the
+/// server keeps the newest it has seen per device, and refuses every push from, and closes, a
+/// socket of an older one (`stale_tab`, never shown to people), and a hello from an older one. A
+/// check in the browser cannot close the gap between the check and the socket write; this does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_from_an_older_tab_generation_is_refused() {
+    let s = start().await;
+    let a = enrol(&s, auth::InviteKind::System, None, 1, "stars").await;
+    let (token, device) = (a["session"].as_str().unwrap(), a["device_id"].as_str().unwrap());
+    let scope = format!("account:{}", a["account_id"].as_str().unwrap());
+    let mut maker = Device::new(&a, 1);
+    let mut old = fenced_socket(&s, token, device, 1).await.expect("the first tab signs in");
+    let mut new = fenced_socket(&s, token, device, 2).await.expect("the tab that took the lock signs in");
+    // the old tab pushes what it captured before the lock went: refused and closed, nothing stored
+    let op = maker.op("member.create", &scope, &new_id(1, [41; 10]), json!({"name": "Kai"}));
+    let push = Frame::Push { batch: "stale".into(), ops: vec![op.clone()], restore: false };
+    let _ = old.send(Message::Text(serde_json::to_string(&push).unwrap().into())).await;
+    let mut said = None;
+    while let Some(f) = next_frame(&mut old).await {
+        match f {
+            Frame::Error { code, .. } => said = Some(code),
+            Frame::Ack { results, .. } => panic!("an older generation's push was answered: {results:?}"),
+            _ => {}
+        }
+    }
+    assert_eq!(said.as_deref(), Some("stale_tab"), "the old tab is told why, and closed");
+    let stored: i64 = {
+        let c = s.state.db.lock().unwrap();
+        c.query_row("SELECT count(*) FROM op WHERE id = ?1", [&op.id], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(stored, 0, "nothing of the older generation's push is stored");
+    // a hello from the older generation is refused too
+    assert_eq!(fenced_socket(&s, token, device, 1).await.err().as_deref(), Some("stale_tab"));
+    // the newest generation pushes as usual
+    let push = Frame::Push { batch: "current".into(), ops: vec![op.clone()], restore: false };
+    new.send(Message::Text(serde_json::to_string(&push).unwrap().into())).await.unwrap();
+    let accepted = loop {
+        match next_frame(&mut new).await {
+            Some(Frame::Ack { results, .. }) => break results.iter().any(|r| r.id == op.id && r.seq.is_some()),
+            Some(_) => {}
+            None => panic!("the current tab's socket closed"),
+        }
+    };
+    assert!(accepted, "the current generation's push is stored");
+    // and a hello without a generation (Android, an older web build) is not fenced
+    let _plain = signed_socket(&s, token, device).await;
+    s.state.shutdown();
 }

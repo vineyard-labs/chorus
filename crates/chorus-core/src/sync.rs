@@ -226,6 +226,11 @@ pub enum Frame {
         /// none of them either, and reads older history over REST. `None`: everything.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         window: Option<i64>,
+        /// A web tab's lock generation (D-481, SYNC §6.5 fencing): the server keeps the newest it
+        /// has seen for this device and refuses pushes from, and closes, a socket of an older one
+        /// (`stale_tab`). `None` (Android, one process): not fenced.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fence: Option<u64>,
     },
     Welcome {
         server_time: i64,
@@ -755,6 +760,8 @@ pub struct ClientEngine {
     /// Keep only message-family ops written since this time (SYNC §6.5), `None`: everything.
     /// Takes effect at the next connect.
     pub window: Option<i64>,
+    /// The lock generation the hello carries (a web tab, D-481); `None`: not fenced.
+    pub fence: Option<u64>,
     /// Ops the server asked to get again later (slow mode, D-076): op id → device time (ms) it
     /// may be sent again. [`ClientEngine::pump`] skips them until then; `now` is the device
     /// time of the latest event, set by the caller (`Replica::on_frame`, `tick`, `create`).
@@ -800,6 +807,7 @@ impl ClientEngine {
             pulls_out: BTreeMap::new(),
             deferred: BTreeSet::new(),
             window: None,
+            fence: None,
             held: BTreeMap::new(),
             blocked_pending: BTreeMap::new(),
             creators: Creators::default(),
@@ -840,6 +848,7 @@ impl ClientEngine {
             app: String::new(),
             outbox: store.outbox_len(),
             window: self.window,
+            fence: self.fence,
         }
     }
 
