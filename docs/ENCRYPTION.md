@@ -861,9 +861,9 @@ it cannot recall earlier ciphertext.
 
 ### 4.4 Space keys
 
-*Stage 3: draft (E0d, 2026-11-29), not signed off. Do not build from this section.* Written on
-the triage file's "Direction for stage 3"; decisions D-470 to D-478; what it leaves open is
-§13 points 26 to 31. This section is the whole of stage 3's rules: §4.11 "In a space" and §5.5
+*Stage 3: draft (E0d, 2026-11-29; revision 2, 2026-11-30), not signed off. Do not build from
+this section.* Written on the triage file's "Direction for stage 3"; decisions D-470 to D-478;
+what it leaves open is §13 points 26 to 32. This section is the whole of stage 3's rules: §4.11 "In a space" and §5.5
 point here.
 
 The problem it solves (triage finding 1 and "Found while checking"): membership, roles,
@@ -892,9 +892,9 @@ A new live epoch (a **successor**) is due when:
 
 | Reason | When | Written by |
 | --- | --- | --- |
-| `leave` | an account that holds the current epoch is no longer a present member (it left, was removed, or, in an internal space, a guest lost `view`) | any holder device: after a random 0–30 s wait once it learns of it, and at the latest before its next sealed write in the space |
+| `leave` | an account that holds the current epoch (below: its holders as this device computes them now) is no longer a present member (it left, was removed, or, in an internal space, a guest lost `view`) | any holder device: after a random 0–30 s wait once it learns of it, and at the latest before its next sealed write in the space |
 | `join` | the person invites an account without `history`, or an account without a verified exchange key with or without `history`, or gives a guest `view` | the inviting device, in the same action |
-| `revoke` | a holder account's newest verified root is a revoking change (§4.2) above that account's floor for the current epoch (below) | the account itself right after its root batch is applied (§5.6 step 3); any other holder device as for `leave` |
+| `revoke` | a holder account's newest verified root is a revoking change (§4.2) above that account's floor for the current epoch (below); or the current epoch is **tainted** on this device: an account with a wrap of it (its entry in `grants`, or any account-addressed grant of it, counted or not) is not one of its holders now, because a signature its holding rested on became suspect (Two authorities, below) | the account itself right after its root batch is applied (§5.6 step 3); any other holder device as for `leave` |
 
 A join with `history` of an account that has a verified exchange key starts no epoch: the
 inviting device grants it every epoch it holds. Every successor lists, in `members`, the holders
@@ -903,37 +903,117 @@ listed account whose exchange key the writer has verified (§4.7). A listed acco
 key gets no wrap yet and is served later by any holder.
 
 **Holders and counting signatures.** These definitions read only signed records and the
-device's own verified key chains.
+device's own verified key chains. They are computed afresh, each time they are used, from **K**:
+everything the device has verified at that moment. Nothing in them is remembered from an
+earlier evaluation; what is remembered is only reading (Two authorities, below).
 
 - A signature `{by, e, s}` **verifies** if `s` checks under the signing key of `by`'s root epoch
   `e` on `by`'s chain as this device verified it (§4.7; for its own account, the chain it
   adopted, §4.2).
-- `floor_B(m)`: the root epoch of B whose exchange key B's wrap of m is addressed to (B's entry
-  in m's `grants`; else the highest such root epoch among the counting account-addressed grants
-  of m to B). With no wrap of m to B there is no floor, and no signature of B counts on m.
-- `rev_B`: the number of the newest revoking root of B this device has verified (adopted, for its
-  own account); 0 if none.
-- B's signature **counts on** live epoch m when it verifies, B is a holder of m, its `e` ≥
-  `floor_B(m)` and its `e` ≥ `rev_B`. In a DM, B must also be one of the DM's two accounts; in an
+- `rev_B`: the number of the newest revoking root of B in K: a revoking change of B (§4.2, §4.7)
+  this device has verified (adopted, for its own account), or a `reset` of B it has been shown,
+  whether or not its person has accepted it yet (a reset needs no signature from B's old chain,
+  so the operator can show a false one; treating it as revoking only narrows, at the cost of a
+  Left out the operator could cause by withholding anyway); 0 if none. A signature by B whose
+  `e` < `rev_B` is **suspect**.
+- `floor_B(m)`: the highest root epoch of B whose exchange key a wrap of m to B is addressed to,
+  over B's entry in m's `grants` and every account-addressed grant of m to B whose signature
+  verifies, counted or not. A wrap that doesn't count can only raise the floor, which only
+  narrows. With no wrap of m to B there is no floor, and no signature of B counts on m.
+- The **anchor**: the epochs a device accepts form a chain by `after` from the first one it
+  accepted by L2, L3, L4 or an ask (since its last Forget); that one is its anchor.
+- The **holders** H(m) of an epoch m on that chain, or on a path from it that the device is
+  linking (L1), are computed along it, each epoch from the one before, p = the epoch m's `after`
+  names. First m's **base**:
+  - for the anchor: its `members`; but if it was accepted by L2 or an ask and its own signature
+    is suspect now, only those of its `members` that p lists (in p's `members`, or as the
+    recipient of an account-addressed grant of p whose signature verifies, is not suspect and is
+    by an account in p's `members`; p's records are readable without its key), and only this
+    account if p's records are missing;
+  - for a later m whose signature counts on p: H(p) ∩ m's `members`, together with m's
+    **joiners**, the accounts in m's `members` that p lists nowhere (neither in p's `members` nor
+    as the recipient of any account-addressed grant of p);
+  - for a later m whose signature no longer counts on p (accepted earlier, now suspect): H(p) ∩
+    m's `members` only. A step that stopped counting can remove accounts, never add one.
+
+  Then H(m) is the least set that contains the base and is closed under: account Y is a holder
+  if an account-addressed `key.space_grant` of m to Y carries a signature that counts on m. The
+  device computes it as a fixpoint, never in an order of `at`; in a DM it is cut to the two
+  accounts whatever a grant says.
+- B's signature **counts on** live epoch m when it verifies, B ∈ H(m), its `e` ≥ `floor_B(m)` and
+  it is not suspect (`e` ≥ `rev_B`). In a DM, B must also be one of the DM's two accounts; in an
   internal space, B must be the space's owner (Internal spaces).
-- The **holders** of m are the least set of accounts that contains m's `members` and is closed
-  under: account Y is a holder if an account-addressed `key.space_grant` of m to Y carries a
-  signature that counts on m. The device computes it as a fixpoint, never in an order of `at`;
-  in a DM it is cut to the two accounts whatever a grant says.
-- **Sticky.** A record that counted on this device when the device first evaluated it keeps
-  counting there: a revoking change verified later stops the signer's older keys from counting
-  only for records the device evaluates after it. A device keeps, per space, the epochs it
-  accepts and the grants it counted, in its keyring. Two devices may therefore disagree about a
-  holder whose grant one saw before the revoking change and the other after; the difference can
-  only leave an account out of a successor, which that account's devices report ("Left out",
-  below).
+
+**Two authorities.** What a device has accepted, it may keep reading; what it does next, it
+decides only from what counts now.
+
+- **Reading is sticky.** An epoch the device accepted stays accepted: it keeps its key, keeps
+  reading what is sealed under it, and keeps it as its head. A grant of an older epoch it
+  opened stays opened. A revoking change verified later never takes away what the device could
+  already read.
+- **Authority is recomputed.** Every other use reads H and "counts" as defined above, under K
+  now: which successor it accepts by L1 (every new step's signature must count, and this account
+  must be in H of every epoch on the path), whom it lists in `members` and wraps to in a
+  successor it writes (rule 2 below), whom a grant it writes goes to (rules 2 and 3), whether a
+  `leave` or `revoke` is due, whom it marks "Can't read new messages" (Left out), whose grant of
+  an older epoch it opens, and which signer an ask names. A record that counted when the device
+  first evaluated it, and whose signature is suspect now, confers no successor-writing, granting
+  or recipient authority, though what it let the device read stays readable.
+- **A tainted head.** When K grows so that the head is tainted (the `revoke` row of the table
+  above), a `revoke` successor of the head is due, written as that row says, and until one is
+  applied the device seals nothing new under the head: messages wait in `pending_seal`. Its
+  `members` are H(head) less every account not present, so the accounts whose holding rested on
+  a suspect signature get nothing new.
+
+**Invariant: access only narrows across a revocation.** If K ⊆ K′ are what one device has
+verified at two moments, then for every epoch m on its chain H_K′(m) ⊆ H_K(m), and every
+signature that counts on m under K′ counts on m under K. So once a device has verified a
+revoking change of B at root r, no signature by B under a root below r contributes to any key it
+writes, any successor it accepts, or any account it lists or marks as a holder. Proof sketch:
+
+1. K enters the definitions only through `rev`. `rev_B` is a newest number, so it only grows
+   with K, and the set of suspect signatures only grows. `floor_B(m)` and "verifies" read records
+   and chains, not K's revocations; more records only raise a floor.
+2. "Counts on m" is a conjunction of conditions each of which can only turn false as K grows
+   (not suspect; B ∈ H(m), by induction below; `e` ≥ the floor).
+3. Bases. The anchor's base under K′ is its `members`, or a subset of them when its signature
+   has become suspect. A later m's base is H(p) ∩ `members` with or without the joiners; under
+   K′ H(p) is smaller (induction along the chain from the anchor), and a step that counted under
+   K and is suspect under K′ loses its joiners; a step that didn't count under K doesn't count
+   under K′ (2), so it contributes H(p) ∩ `members` under both.
+4. H(m) is the least fixpoint of an operator monotone in its base and in the counting relation;
+   both shrink from K to K′ (2, 3), so H_K′(m) ⊆ H_K(m). By induction along the chain, this holds
+   for every m, and (2) then holds with the induction hypothesis.
+5. Every authority use is monotone in H and "counts": L1 accepts fewer paths; rule 2's recipients
+   are H(p) less removals; rule 3 serves only accounts in H; a due `leave` or `revoke`, Left out
+   and a tainted head can only make a device write a successor with fewer accounts or seal
+   nothing. Rules 1, 4 and 5 add only accounts a person chose on this device, which no signature
+   of B decides.
+6. A suspect signature never counts under K′ (1), and a step whose signature is suspect gives
+   only H(p) ∩ `members` ⊆ H(p). So whatever H_K′ holds rests on the anchor, on non-suspect
+   counting signatures, or on this device's person, never on B below r. Reading kept by
+   stickiness gives no account any key it didn't already have: it opens nothing new and
+   writes nothing.
+
+The invariant is per device, over the signatures it evaluates: an honest device misled before it
+verified the change (shown the grant, not yet the root: the freshness limit, §1.1) may have
+written an epoch listing an account whose holding rested on the signed-out key. A device that
+has verified the change takes such an account into H of that epoch only as a joiner, that is,
+only if the grant that made it a holder before was withheld from it too (What is left, below).
+
+What it costs: an account that a holder B gave keys to by a grant of the current epoch, or
+listed in an epoch B signed, under a root B has since revoked, is left out of the next epoch
+on every device that verified the revocation, even when B's person gave it in good faith: the
+device can't tell B's genuine grant from one the signed-out device made. Its devices show
+"Left out" and holders mark it "Can't read new messages", so a person with `invite` uses "Give
+keys" (Q59, point 32).
 
 **Link or ask.** A device accepts a live epoch n only if it holds n's key (a wrap to its account
 opens: n's `grants` entry, or a counting account-addressed grant) and one of these holds:
 
 - **(L1) Link.** The device has a head (the newest live epoch it accepts) h, and there is a path
   h = x₀, x₁, …, x_k = n by `after` in which every step's signature counts on the epoch before
-  it, and this account is a holder of every xᵢ. The device may lack the keys of the xᵢ between:
+  it, and this account is in H of every xᵢ, both computed now (Two authorities). The device may lack the keys of the xᵢ between:
   `after`, `members`, `grants` and the signatures are readable without them. It accepts every xᵢ
   on the path whose key it holds.
 - **(L2) Own account.** A checkpoint of its own account that counts (Checkpoints, below) names n,
@@ -995,11 +1075,12 @@ what is applied and delivered, never what a device accepts. No device reads a ro
 permission to decide whether to accept a key. A device writes keys to an account only for:
 
 1. a joiner its own person chose (invite, give a guest `view`);
-2. the holders of the epoch before, as this device counts them, less every account the server
-   shows as not present and every account a removal on this device names: the server's member
-   list only removes;
-3. an account listed in a counting epoch's `members` that has no wrap of it and now has a
-   verified exchange key (any holder device, `keys::due`), and every later epoch that lists it;
+2. the holders of the epoch before, H as this device computes it now (Two authorities: never
+   what counted on it earlier), less every account the server shows as not present and every
+   account a removal on this device names: the server's member list only removes;
+3. an account in H(m) of an epoch m the device accepts, listed in m's `members`, that has no
+   wrap of m and now has a verified exchange key (any holder device, `keys::due`), and every
+   later epoch that lists it and holds it in H;
 4. older epochs to an account its person invited with `history` or gave `history` (it keeps
    that intent locally until the account has a verified exchange key; if the device is lost
    first, the person gives `history` again);
@@ -1012,8 +1093,9 @@ give its keys to anyone, as it can show anyone what it reads: the server's permi
 honest members' devices within their roles, which encryption does not enforce (§1.3).
 
 **Older epochs are for reading.** A device opens a grant of a live epoch older than its head, or
-of a history epoch, when the grant's signature is by a holder of the device's head and counts on
-the head, or is by the account the person accepted at this space's ask. A key-addressed grant
+of a history epoch, when the grant's signature is by an account in H of the device's head and
+counts on the head (both now), or is by the account the person accepted at this space's ask and
+is not suspect. A key-addressed grant
 (an older epoch wrapped under a newer one, `key:<kid>`) needs no signature: only holders of the
 newer one can make it. Older epochs are never sealed under and give their holders no authority
 to write an epoch or a grant. So a newcomer never verifies a chain from epoch 1, and never needs
@@ -1106,8 +1188,8 @@ blob.
 **Left out.** A device of account Y that holds h, whose account the server shows as present, and
 that sees an applied successor of h that doesn't list Y (and knows no leave of Y), shows "You
 don't have this chat's newest keys. Ask a member to give them to you" and lists it in Sync
-issues. Holder devices mark, in the member list, a present member that holds no current epoch,
-"Can't read new messages", and a person whose role has `invite` (the server's rule, used here
+issues. Holder devices mark, in the member list, a present member that is not in H of the
+current epoch (as each computes it now), "Can't read new messages", and a person whose role has `invite` (the server's rule, used here
 only to decide where the control is shown) can choose "Give keys" (point 28): a grant of the
 current epoch signed by that device, after a screen naming the account and whether its
 fingerprint was compared. No device re-adds anyone on its own: it can't tell a writer who
@@ -1159,15 +1241,25 @@ chat's first sealing are the server's; any device can be shown a chat as an ask 
 the operator made, which the person sees named; a device shown an older state of a chat seals
 for whoever that state lists, and a removed member or a signed-out device with the operator can
 give it a false continuation from an epoch it held (signed on the epoch current at a sign-out,
-until the device verifies the revoking change); a device left out by a writer who didn't count
-its grant reads no new messages until a person gives it keys.
+until the device verifies the revoking change); an honest device misled that way before it
+verified the change may list, in an epoch it writes, an account the signed-out key made a
+holder, and a device that verified the change and was also not shown that key's grant takes
+the account as a joiner of that epoch; a device left out by a writer who didn't count its grant,
+or whose holding rested on a key its granter has since signed out (Two authorities), reads no
+new messages until a person gives it keys.
 
 **Test vectors to come** (`fixtures/keys/`, E5; each with the decision it checks):
 
 - `space_link.json` (D-470, D-473): a path of three successors linked with the middle key not
   held; a step whose signer is not a holder refused; a step signed below the signer's floor
   refused, at the floor accepted; a step signed below the signer's newest verified revoking root
-  refused, the same record evaluated before that root verified accepted and kept (sticky);
+  refused, the same record evaluated before that root verified kept readable (reading is
+  sticky) but no longer a base for linking beyond H ∩ `members`, its joiners dropped (D-473 r2);
+  `revoked_fork`: B's old root signs a successor E2′ of E1 listing a new account C, the device
+  accepts it before verifying B's revoking root, then verifies it: E2′ stays readable, nothing
+  new is sealed under it, H(E2′) = {A, B}, a successor of E2′ signed by C is not linked (an ask);
+  `floor_raise`: a second, uncounted wrap to B at a higher root raises B's floor and so refuses a
+  signature it would otherwise count;
   holders as a fixpoint with grants whose `at` order is the reverse of their reach; a leave then
   a rejoin giving an ask, not a link; a DM grant to a third account giving nothing; an
   internal-space successor signed by a guest refused.
@@ -1183,7 +1275,18 @@ its grant reads no new messages until a person gives it keys.
   dependent before `applied`; messages before the first epoch from `pending_seal`.
 - `space_due.json` (D-474): rules 1 to 5; a server-written join with no holder action giving
   nothing; a keyless joiner served by another holder once its key verifies; `history` intent kept
-  across a restart.
+  across a restart. The review's sequence and its variants (D-473 r2, "access only narrows"):
+  `revoked_grant`: E1 held by A and B; the operator makes account C present; a grant G of E1 to C
+  signed by B's old root; device D of A counts G, then verifies B's revoking root, then writes
+  the due `revoke` successor E2: `members` {A, B}, no wrap to C, and C's devices show Left out;
+  the same with G evaluated after the root (G never counts); `revoked_grant_reset`: as
+  `revoked_grant` with B's `reset` shown instead, before and after A's person accepts it: the
+  same E2; `revoked_grant_removed`: as `revoked_grant` with B then removed from the space: the
+  `leave` successor lists A only, no wrap to C; `misled_writer`: honest A′ wrote E2 listing C
+  while it counted G, D (which verified B's root) takes C out of H(E2) because E1 lists C in G,
+  and with G withheld from D takes C as a joiner (the stated freshness limit); `tainted_head`:
+  D's head is tainted by the root, so D seals nothing under it until a `revoke` successor is
+  applied and its messages wait in `pending_seal`.
 - `space_catchup.json` (D-475): offline across four epochs and two member root changes; a missing
   middle record; a stale outbox message and its attachment remade under the new epoch with a new
   `F`.
@@ -1444,8 +1547,9 @@ genuine signing key fails, since the operator can't sign for that key.
   name instead, which ties the signature to that one request.
 - **B's floor (stage 3 only).** What bounds an old signing key of B is B's floor for a live space epoch n: the
   root epoch of B whose exchange key B's wrap of n is addressed to. That is the `to` of B's entry
-  in n's `grants`, which ends in the exchange key's kid; with none there, the highest such root
-  epoch among the account-addressed grants of n to B that count (the ones that made B a holder).
+  in n's `grants`, which ends in the exchange key's kid, or, if higher, the highest such root
+  epoch among the account-addressed grants of n to B whose signatures verify, counted or not
+  (§4.4: a wrap that doesn't count can only raise the floor).
   A signature by B on a successor of n, or on a grant of n, counts only if its `e` is at least
   B's floor for n; with no wrap of n to B, none counts. A revoking root change of B is followed by
   a new epoch of each space B is in, whose wrap goes to B's new exchange key (§4.11, §5.6), so a
@@ -3499,8 +3603,9 @@ place.
 
 E0d (2026-11-29, stage 3 draft, not signed off) records D-470 link or ask, D-471 own epochs
 accepted once applied, D-472 per-device checkpoints carried by `key.carry`, D-473 counting
-signatures (floor, newest revoking root, sticky), D-474 who grants and rotates, D-475 catching up
-and withholding, D-476 the `seal3` gate, D-477 internal spaces with guests and D-478 files in
+signatures (floor, newest revoking root; reading sticky, authority recomputed, so access only
+narrows across a revocation, r2), D-474 who grants and rotates, D-475 catching up and
+withholding, D-476 the `seal3` gate, D-477 internal spaces with guests and D-478 files in
 spaces; it amends D-245, D-255 and D-256 and stage 2's carry test (D-324). For the other docs:
 DATA_MODEL (`key.sealed` per device, row key `scope|device`), API (`bad_input` on a checkpoint,
 the space refusals of §4.4), SYNC (repair of a missing space epoch), CLIENTS (asks, Forget, Left
@@ -3641,3 +3746,10 @@ Each with the default this design uses until the owner says otherwise.
 31. **A message resealed after an epoch change gets a new file key and upload** (D-478, §4.4
     Files): `F` is never reused across epochs. Alternative: reseal the attachment with the same
     `F` when the new epoch excludes nobody (a `join`), saving the upload.
+32. **After a sign-out, accounts the signed-out key made holders need "Give keys"** (D-473 r2,
+    §4.4 Two authorities, Q59): an account given a chat's keys by a grant of its current epoch,
+    or listed in an epoch, signed under a root its granter has since revoked, is left out of the
+    next epoch, since no device can tell a genuine grant from one the signed-out device made;
+    it shows Left out and a person with `invite` gives keys again. Alternative: the device that
+    signs the other device out also lists those accounts on its sign-out screen, each with "Give
+    keys" (a person's choice; still no device re-adds anyone on its own).

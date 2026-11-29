@@ -956,7 +956,7 @@ Where the draft departs from or adds to the direction, and why:
 - **A path may cross epochs whose keys the device doesn't hold.** `after`, `members`, `grants`
   and signatures are readable without the key, so a device offline across several epochs links
   through them; it accepts each one it holds.
-- **The revoking-root condition is sticky.** Taken strictly, "at or above the signer's newest
+- **The revoking-root condition is sticky.** *(Superseded in revision 2, below: reading stays sticky, authority does not.)* Taken strictly, "at or above the signer's newest
   revoking root" would void genuine older links (a successor B signed before a later sign-out)
   for a device that learns of the sign-out first. A record that counted on a device keeps
   counting there; the condition applies to what it evaluates afterwards. Devices can then
@@ -988,3 +988,13 @@ L2 without signatures (can a checkpoint carried across a root change bring a dev
 a signed-out device made before the change?); the carry admitting `key.sealed` (the digest, the
 revoked-device exclusion, and a carry chain across several roots); and the eager successors
 racing a `join` (does "redo only if still due" always terminate and never drop a joiner?).
+
+## Stage 3 revision 2 (E0d r2, 2026-11-30, claude-opus-5.5)
+
+Answers the provisional review `e0d-kimi.md` (1 high, 3 medium, 1 low; not signed off). Astra
+and Hydrogen review the revision for real from 2026-12-03. One commit per finding; docs only.
+
+| Finding | Disposition | Where | Decision |
+| --- | --- | --- | --- |
+| 1 (high) A grant signed by a since-revoked root, counted before the revocation was verified, made its recipient a holder that carried into the next epoch's recipients | Accepted as stated, and widened: the same hole existed through a successor the old key signed (E2′ listing C) and through an honest writer that listed C while misled. Two authorities: reading stays sticky (an accepted epoch stays readable and the head); every authority use (L1, `members` and wraps of a successor, grants, what is due, Left out, an ask's signer) recomputes holders from what the device has verified now. Suspect signatures (below the signer's newest verified revoking root, or a reset shown) never count; holders are computed along the chain from the anchor, a step whose signature turned suspect keeping only the holders before it, joiners only through a step that still counts; the floor is the highest over every verifying wrap; a tainted head makes a `revoke` successor due and stops sealing under it. The invariant "access only narrows across a revocation" with a six-step proof sketch. Cost (honest accounts the signed-out key made holders are left out) is point 32 and Q59 | ENCRYPTION §4.4 (successor table, Holders and counting signatures, Two authorities, the invariant, rules 2 and 3, Older epochs, Left out, What is left, vectors), §4.7 floor, §12, §13 point 32; OPEN_QUESTIONS Q59 | D-473 (revised), D-474 |
+
