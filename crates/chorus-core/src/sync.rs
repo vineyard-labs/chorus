@@ -1422,6 +1422,12 @@ pub struct MemStore {
     /// holds in memory ([`MemStore::wants`]); one goes when a server copy of its op arrives.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub dropped: BTreeSet<String>,
+    /// Retry deadlines of held ops (D-076): op id -> device time (ms) it may go again. The engine's
+    /// own map ([`ClientEngine::held`]) is the live one; the replica saves it here with the outbox
+    /// and the one builder of a replica from what is saved reads it back (D-468), so a tab taking
+    /// over or a restart sends nothing before the server said it may (Astra r7 #10).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub held: BTreeMap<String, i64>,
 }
 
 fn de_dismissed_parents<'de, D: serde::Deserializer<'de>>(

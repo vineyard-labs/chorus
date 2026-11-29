@@ -726,6 +726,8 @@ export class SyncClient {
   private cancelHere(messageId: string): boolean {
     const h = this.heldUntil[messageId];
     if (!h || !this.replica?.cancelHeld(h.op)) return false;
+    // what waited on it goes now, not at some later event (Astra r7 #10): a pump
+    this.sendAll(JSON.parse(this.replica.tick(Date.now())) as unknown[]);
     this.changed();
     return true;
   }

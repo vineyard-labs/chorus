@@ -123,6 +123,8 @@ impl Replica {
     fn settle_saved(&mut self) {
         self.forget_dangling_restores();
         self.relist_unsent();
+        let store = &self.store;
+        self.engine.held.retain(|id, _| store.ops.get(id).is_some_and(|o| store.wants(o)));
     }
 
     /// Unconfirmed ops of this device that the metadata doesn't list go back in the outbox, in
@@ -262,7 +264,10 @@ impl Replica {
             Some(h) => HlcClock::resume(node, h),
             None => HlcClock::new(node),
         };
-        Replica { engine: ClientEngine::new(device_id), store, clock, projector: Projector::new(), indexing: None }
+        // the saved retry deadlines (D-076): nothing goes before the time the server gave
+        let mut engine = ClientEngine::new(device_id);
+        engine.held = store.held.clone();
+        Replica { engine, store, clock, projector: Projector::new(), indexing: None }
     }
 
     /// Persisted ops (a slice of them), each admitted against the saved metadata
@@ -545,6 +550,11 @@ impl Replica {
 
     pub fn take_changes(&mut self) -> Changes {
         self.store.compact();
+        // the retry deadlines are saved with the outbox (D-468)
+        if self.store.held != self.engine.held {
+            self.store.held = self.engine.held.clone();
+            self.store.meta_dirty = true;
+        }
         let (ops, meta) = self.store.take_dirty();
         let removed = std::mem::take(&mut self.store.removed).into_iter().collect();
         Changes { ops, removed, meta: meta.then(|| self.store.clone_meta()), hlc_last: self.clock.last }
@@ -594,6 +604,7 @@ impl MemStore {
             dismissed_parents: self.dismissed_parents.clone(),
             restore_version: 0,
             dropped: self.dropped.clone(),
+            held: self.held.clone(),
         }
     }
 }
@@ -2007,6 +2018,42 @@ mod tests {
             tab.connect(r9_clock(), "tok");
             let out = tab.on_frame(r9_welcome(&scopes, "e1", false), 2000);
             assert!(!r9_pushed(&out).contains(&m.id), "sliced {sliced}: M is sent");
+        }
+    }
+
+    /// Astra r7 #10: the server asked for M again in 30 s. The deadline is saved with the outbox: a
+    /// tab taking over one second in, and a restart, send nothing early and M once when it is due.
+    #[test]
+    fn a_retry_deadline_survives_a_takeover_and_a_restart() {
+        let space = format!("space:{}", crate::id::new_id(1, [90; 10]));
+        let scopes = vec![space.clone()];
+        let mut leader = Replica::new("dev", 1);
+        leader.connect(r9_clock(), "tok");
+        leader.on_frame(r9_welcome(&scopes, "e1", false), 1000);
+        let (m, frames) = leader.create(r9_send(&space, 91), &now(1000), [1; 10]).unwrap();
+        r9_hold(&mut leader, frames, &m.id, "slow_mode", 1000);
+        assert_eq!(leader.held().first().map(|h| h.until), Some(31_000));
+        let saved = leader.take_changes();
+        let disk: Vec<Op> = leader.store.ops.values().cloned().collect();
+        for takeover in [true, false] {
+            let mut tab = if takeover {
+                let (tab, refused) = take_over_or_reload(
+                    Replica::new("dev", 1),
+                    disk.clone(),
+                    saved.meta.clone().expect("saved"),
+                    saved.hlc_last,
+                );
+                assert!(!refused);
+                tab
+            } else {
+                Replica::restore("dev", 1, saved.meta.clone(), disk.clone(), Some(saved.hlc_last))
+            };
+            assert_eq!(tab.held().first().map(|h| h.until), Some(31_000), "takeover {takeover}: the deadline");
+            tab.connect(r9_clock(), "tok");
+            let mut early = r9_pushed(&tab.on_frame(r9_welcome(&scopes, "e1", false), 2000));
+            early.extend(r9_pushed(&tab.tick(30_999)));
+            assert!(early.is_empty(), "takeover {takeover}: sent before its time: {early:?}");
+            assert_eq!(r9_pushed(&tab.tick(31_000)), vec![m.id.clone()], "takeover {takeover}: then once");
         }
     }
 }

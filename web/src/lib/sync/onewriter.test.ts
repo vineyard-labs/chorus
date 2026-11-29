@@ -148,3 +148,18 @@ describe('the syncing tab is the one writer of the shared metadata (r9 B)', () =
     expect(log.filter((l) => l.startsWith('dismiss') || l.startsWith('save-meta'))).toEqual([]);
   });
 });
+
+describe('a cancelled hold releases what waited on it (Astra r7 #10)', () => {
+  it('cancelling the last held op pumps at once: a waiting dependent goes without another event', async () => {
+    held = [{ id: 'h', entity_id: 'm', until: Date.now() + 30_000 }];
+    const c = new SyncClient();
+    await c.start();
+    await settle();
+    await settle();
+    log.length = 0;
+    await c.cancelHeld('m');
+    await settle();
+    expect(log).toContain('cancel#1:h');
+    expect(log).toContain('sent:b2');
+  });
+});
