@@ -194,7 +194,10 @@ whatever G2–G4 say, plus the blobs it uploaded or holds; never another account
   plus its account-entity ownership; G1's scope writability for the **original** author; G5's
   same-space and reference checks (`foreign_scope`, `foreign_reference`, `related_write_allowed`).
   Holds, create-only, authorship and G6–G8 are skipped, as today: a replayed op was judged when first
-  written, and refusing it now would lose data. Replay is a named mode of `judge_write`.
+  written, and refusing it now would lose data. **A refusal of a skipped gate is skipped with the
+  gate** — a reach, state, speaker or right rule that denied live is not asked again
+  (`perms::WriteDenial::live`, `perms::replay_refusal`) — while a refusal that stands in both modes
+  (G0, G1, G5) stands. Replay is a named mode of `judge_write`.
 
 ### 2.3 The hold rule: one answer for hidden and unknown
 
@@ -1193,6 +1196,28 @@ reasons).
   accepted (`reg_r7_restore_replay_never_holds_post_reference`,
   `reg_r7_restore_replay_never_holds_a_send_destination`, `every_hold_site_answers_live_only`).
 
+**Round 9 (1a review r8, Kimi).** Live-only refusals, and the pair A.4 was skipping:
+
+- **A permanent refusal of a skipped gate is skipped too.** §2.2 skips G2–G4, holds, authorship and
+  G6–G8 in a replay, so the *refusal* of any of those gates is live-only; only G0, G1 and G5's
+  same-space and reference checks stand. `perms::WriteDenial::live(preserved, …)` is the second
+  mode-reading constructor (with `hold`): the poll nudge's closed-poll, own-member, unreadable and
+  no-such/erased-poll refusals all answer through it, and the reference-graph door
+  (`visibility::related_write_refusal`, the channel/item/reference/post reach checks) now returns
+  before any of them in a replay. The one refusal a replay still asks there is the reference's
+  `refer_private`: `perms::replay_refusal` answers §2.2's G5 pair — `foreign_space` ("that
+  channel/message is in another space") and a send's `reply_to`/`forward_of_id` naming another
+  account's message that is not public (§2.3's never-seen text, the named pre-1b drift) — in one
+  place, so a replay never re-decides a reach rule. `every_hold_site_answers_live_only` and the new
+  `every_refusal_site_answers_like_the_reference_in_replay` compare the replay answer with
+  `judge_write(..., Mode::Replay)` exactly (code, text, retry), and a row per site proves its live
+  answer first, so a row that stops reaching its site fails.
+- **`post.react`/`post.unreact` `target_id` is a G2–G4 target.** The two ids are the post being
+  reacted to (the reference's `TargetKind::Reference`), not the author's own reaction row (that is
+  the op's `entity`, still skipped), so they left `PROBE_SKIPPED` and their pair runs; the new
+  `Plant::SharedSplitPostTarget` negative control plants the same wrong hidden/unknown split in
+  server and reference on exactly that slot and must fail with `ORACLE LEAK`.
+
 **Seeds and shrinking.** The test builds its own `ProptestConfig`: `cases` from `ACCESS_CASES`
 (default 18), `rng_seed: RngSeed::Fixed(ACCESS_SEED)` (nightly passes a date seed and prints it),
 and `failure_persistence` pointing at the regression file (which stores the **pre-shrink** seed,
@@ -1474,6 +1499,13 @@ From the round-7 re-review (Kimi), answered in round 8:
 | Medium 1 A.4 accepted a split whenever the reference made it | the pair rule is the server's own (`hidden == unknown`), named slots only (`PROBE_SKIPPED`, `A4_ACCEPTED_SPLITS`), every offered slot must run, and `Plant::SharedSplit` proves a shared split fails | `every_catalogue_kind_that_names_an_object_has_an_a4_probe`, `access_differential_catches_planted_leaks` |
 | Medium 2 `named_targets` omitted whole field families | `named_targets` now reports every id a write names (both `read.*` ids, special-op payload ids, nested array ids) and `write_targets` stays field-explicit; `reader_id_fields` drives the completeness test, with a read-with-both-ids and a special-op control | `every_catalogue_kind_that_names_an_object_has_an_a4_probe` |
 | (D-480, owner) a send into a hidden or never-seen destination channel was refused | the destination-channel hold, before the owner's shortcut and any reference read; `perms::destination_hidden` is the one predicate | `reg_r6_owner_send_to_foreign_and_unknown_channel_answer_alike` |
+
+From the round-8 re-review (Kimi), answered in round 9:
+
+| Finding | Killed by | Case |
+| --- | --- | --- |
+| High 1 restore replay permanently refused previously accepted poll nudges | every permanent refusal of a skipped gate answers through `perms::WriteDenial::live(preserved, …)` (the nudge's closed-poll, own-member, unreadable and no-such/erased-poll branches), and the reference-graph door returns before its reach refusals in a replay; `perms::replay_refusal` asks only §2.2's G5 pair (`foreign_space`, a send's private reference); the table compares the replay answer with the reference's `Mode::Replay` exactly | `reg_r8_restore_replay_skips_permanent_nudge_refusals`, `every_refusal_site_answers_like_the_reference_in_replay` |
+| Medium 1 A.4 skipped `post.react`/`post.unreact` `target_id` as first scope | the post being reacted to is a G2–G4 target: both `PROBE_SKIPPED` rows are gone, the pair runs, and `Plant::SharedSplitPostTarget` requires `ORACLE LEAK` on that slot | `access_differential_catches_planted_leaks` |
 
 ---
 

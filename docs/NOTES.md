@@ -3592,6 +3592,25 @@ copy to rebuild; do it before a gate in a worktree that shares the target direct
   extraction-only field never becomes a gate target. Keep the two tables in step when a reader starts
   reading a new id.
 
+## ACCESS-1a review round 9: the refusal of a skipped gate is skipped too (2026-11-30)
+
+- **A gate that a replay skips also loses its refusal.** Round 8 made holds live-only but left
+  permanent denials of G2–G4/G6–G8 running in a restore replay: `polls::nudge_denied`'s closed-poll
+  and own-member branches (and its unreadable / no-such-poll / erased-poll ones) refused a preserved
+  nudge the server had already accepted, and `visibility::related_write_refusal`'s channel, item,
+  reference and post branches refused a preserved write because a target it had seen before is now
+  out of reach. A restore replay now answers through one place: `perms::WriteDenial::live(preserved,
+  …)` for a live-only permanent refusal (with `hold` for a retryable one), the reference-graph door
+  returns before its reach checks, and `perms::replay_refusal` asks only §2.2's G5 pair — the
+  same-space rule (`foreign_space`) and a send's reference to another account's non-public message
+  (the reference's `refer_private`) — which live mode already asked inside `write_decision`.
+  When adding a permanent refusal, decide which side of §2.2 it is on; the table tests compare a
+  replay with `judge_write(..., Mode::Replay)` exactly, not just "not retryable".
+- **An implicit field is still a target.** `post.react.target_id` is the post being reacted to, not
+  the author's own reaction row, so it belongs in A.4's pairs; the round-8 skip hid a whole target
+  family from the derived probes. A `PROBE_SKIPPED` entry now needs a reason that names the op's own
+  entity or first-scope row, not a field whose id is something else.
+
 ## ACCESS-1a review round 6 (2026-11-29)
 
 - **A shortcut keyed on "not elsewhere" still says yes to nowhere.** The round-5 owner skip in
