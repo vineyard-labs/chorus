@@ -110,9 +110,8 @@ baseline + 5 %** measured the same way, not on the absolute budgets alone.
   fan-out d32 means +9 % on a path stage A only renamed, and a second run swung 0.44 to 0.66 ms/op. Not
   certifiable against +5 % on this machine: **re-measure both in a quiet window before stage D**.
   Report: `F:\DunBuild\revisit-scratch\access-1b-a-report.md`.
-- [~] **Astra's stage-A review (`F:\DunBuild\revisit-scratch\reviews\access-1b-a-astra.md`, 8 findings) —
-  PAUSED again 2026-11-28** (tip after this commit; no gate). Fixed forward on `bb105805`, test first,
-  one commit each:
+- [x] **Astra's stage-A review (`F:\DunBuild\revisit-scratch\reviews\access-1b-a-astra.md`, 8 findings) —
+  all fixed, 2026-11-29; stage A is complete.** Fixed forward on `bb105805`, test first, one commit each:
   - [x] A-1 `a73b3b16`: the root hook runs in `project::after_insert` for every stored op, so a
     waited-on parent that arrives as a purged tombstone places its subtree
     (`late_parent_tombstone_places_waiting_subtree`).
@@ -130,27 +129,26 @@ baseline + 5 %** measured the same way, not on the absolute budgets alone.
     seeded wrong values (`the_derived_columns_are_no_payload_field_and_a_rebuild_repairs_a_wrong_one`).
   - [x] A-4 `f4fe075c`: `read::device_message_sql` is the one device read rule; `polls::readable` calls
     it (`access_callers::a_poll_vote_reads_a_message_exactly_as_rest_does`).
-  - [~] A-6 half, `a8d0e94d` (wip): the definitions scan's search exceptions are one rule per name
-    (`message_sql`, `channel_visible`), with a planted `op_visible_to` inside `search_view.rs` that must
-    be caught. Compiles; **not yet run green** (`cargo test -p chorus-server --test access_choke_point`).
-    Still to do for A-6: `data_locations::named_sources` names files by their path under `src/`
-    (not the bare file name). The map closure there occurs **twice** in `data_locations.rs` (only the
-    one in `named_sources` changes); then update `PARENT_CHANNEL_MODULES` (`access/chain.rs`),
-    `LIVE_MESSAGE_READERS` (`access/notify.rs`, `access/read.rs`, and after redact `access/redact.rs`),
-    the `find(name == "chain.rs")` in the alias test and the planted fixture names `chain.rs` /
-    `identity.rs` → `access/…`; add a test that `named_sources` contains `access/chain.rs` and no bare
-    `chain.rs` (red before the change).
-  - [ ] A-5 (the caller matrix drives production surfaces): not started. Plan: drive `messages::list`
-    and assert the returned ids (no hidden aside in a readable channel's page); typing through
-    `app::typing`'s relay (`receive` at `src/app/typing.rs:82`; test it in the module's own test
-    harness, or expose a `#[doc(hidden)] pub` relay-target function the handler calls); the notifier
-    through `process_due` with a queued notification; sync through the `sync_e2e`/`paged` harness; key
-    coverage to (file, function) call sites of `access::read::*` (parse calls inside each `fn`, grouped
-    `use` imports included), and prove with a test-only mutation that dropping one caller's check fails
-    its row.
-  **Exact next step:** run `access_choke_point` (A-6 half), finish A-6 as above, then A-5, then resume
-  stage B below. Known red at this tip: the lib test `data_locations::tests::the_parent_channel_lookup_is_answered_in_one_place`
-  and `access_choke_point` allow-lists, both from the stage-B redact WIP (`bbd07fb9`), fixed in its step.
+  - [x] A-6 `a8d0e94d` + `a8e4544e` + `d414d333`: the definitions scan's search exceptions are one rule
+    per name (`message_sql`, `channel_visible`) with a planted `op_visible_to` inside `search_view.rs`;
+    `data_locations::named_sources` names files by their path under `src/` (`access/chain.rs`, never a
+    bare `chain.rs`; `the_scans_name_a_file_by_its_path_under_src`), and `PARENT_CHANNEL_MODULES`,
+    `LIVE_MESSAGE_READERS` and the planted fixtures use those paths. `a8e4544e` also moved the
+    `access_choke_point` allow-list entries the redact WIP left on `spaces.rs` to `access/redact.rs` /
+    `access/read.rs` (both known-red tests at `028abf27` are green; no scan widened).
+  - [x] A-5 `9529cc84`: `tests/access_callers.rs` rows drive the production surfaces and assert what they
+    return or send: the page's ids (`messages::page`), a delivered notification's listing
+    (`notifier::source_available`), the typing relay through `typing::receive`
+    (`app::typing_relay_frames`, `#[doc(hidden)]`), the live fan-out through `sync::fan_out`
+    (`app::fan_out_op_ids`, `#[doc(hidden)]`, over a second build of the deterministic world).
+    Coverage is keyed to `(file, fn)` call sites of `access::read` (grouped/renamed `use` imports,
+    module imports and signatures included; `the_call_site_scan_sees_grouped_imports_and_a_second_caller_in_a_file`);
+    each site has a row or a `COVERED_ELSEWHERE` entry naming its test. Red first: the call-site test
+    listed 17 unregistered sites on the old rows. `a_caller_that_drops_its_check_fails_its_row` plants
+    check-less rows; a manual mutation dropping the relay's recipient check failed the typing row
+    (reverted). The paged catch-up (`app/paged.rs::visible`/`handoff`) stays covered by `sync_e2e`
+    (named there), not driven by a row.
+  Gate: `F:\DunBuild\revisit-scratch\access-1b-a-fix-gate.log`, report `F:\DunBuild\revisit-scratch\access-1b-a-fix-report.md`.
 - [~] **Stage B — PAUSED 2026-11-28 by the orchestrator** (tip `bbd07fb9`, no gate run for stage B yet).
   Done, each with its targeted tests green (`access_differential` green, no drift added):
   - `a9e68bf2` **identity**: `identity_load.rs` moved whole to `access/identity.rs`; one entry
@@ -174,14 +172,14 @@ baseline + 5 %** measured the same way, not on the absolute budgets alone.
     public/space_author_source}` and `messages::link_replies`; `read::SPACE_SQL` and
     `read::space_members_visible` serve `spaces::list` (a guest gets the name, never the member
     list). It **compiles**; nothing else was run on it.
-  **Exact next step:** run `cargo test --no-fail-fast -p chorus-server --lib --test access_choke_point
+  **Stage B starts with** (once the batch merge lands): `cargo test --no-fail-fast -p chorus-server --lib
   --test authors_scale --test privacy_audit --test identity_consumers_profiles --test private_chats
-  --test activity --test access_damaged --test access_differential --test ancestry_invariants`; fix the
-  `access_choke_point` allow-lists the move leaves stale or leaking (expect `spaces.rs` entries for
-  `space_member`/`scope_access`/`channel_permission` to move to `access/redact.rs`/`access/read.rs`)
-  and `data_locations`' `LIVE_MESSAGE_READERS` (`messages.rs::link_replies` → `redact.rs`,
-  `spaces.rs::message_author_cards` → `redact.rs`); then commit `refactor(server): access::redact …`
-  (not amending the wip).
+  --test activity --test access_damaged --test access_differential --test ancestry_invariants` on the
+  redact WIP (`bbd07fb9`). Its allow-list and `LIVE_MESSAGE_READERS` fixes already landed in stage A
+  (`a8e4544e`, `d414d333`), and the stage-A gate covers it; if green, redact is done (fix forward in a
+  `refactor(server): access::redact …` commit only if something fails, never amending the wip). Then
+  **blob**, and add a caller-matrix row (or `COVERED_ELSEWHERE` entry) for each new `access::read`
+  call site the scan reports as later moves land.
   Still to do in stage B, in this order: **blob** (`blobs::can_read`'s chat branch → `access/blob.rs`,
   §4.1 "1b, 4"); **CurrentView** (`search_view.rs`: `channel_visible`/`message` → `read`,
   `audience`/`cutoff` → `item`, `card` → `redact`; `search_view::message_sql` leaves the
