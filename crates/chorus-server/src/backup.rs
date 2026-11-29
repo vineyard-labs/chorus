@@ -151,13 +151,33 @@ pub(crate) fn is_plain_dir(path: &Path) -> bool {
 
 /// Remove one snapshot directory, named `chorus-<stamp>-<hex>` directly inside `root`, without
 /// resolving it: canonicalizing an alias would delete the directory it points at. Only a marked
-/// backup directory and a published name are ever deleted (Astra R6-4).
+/// backup directory and a published name are ever deleted (Astra R6-4). Its one production caller
+/// is rotation's [`remove_doomed`], after [`may_delete`] said yes (round 6; `tests/choke_points.rs`).
+///
+/// A kill part-way must not leave half a snapshot under its published name: the directory is first
+/// marked as an interrupted run's (the scratch marker, held by nobody) and renamed to the unfinished
+/// name in one step, and only then removed. What a kill leaves is an unfinished snapshot - never
+/// listed, counted or logged as an older build's damage, named to a purge with the other copies, and
+/// removed by the sweep of interrupted runs (round 6 item 1).
 fn safe_remove_snapshot(root: &Path, snapshot: &Path) -> anyhow::Result<()> {
+    let name = snapshot.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     ensure!(
-        is_chorus_backup_dir(root) && snapshot.file_name().is_some_and(|n| is_snapshot_name(&n.to_string_lossy())),
+        is_chorus_backup_dir(root) && is_snapshot_name(&name),
         "refusing to remove a directory that is not a Chorus snapshot"
     );
-    remove_named(root, snapshot, "chorus-")
+    ensure!(
+        snapshot.parent() == Some(root) && is_plain_dir(snapshot),
+        "refusing to remove snapshot outside backup directory"
+    );
+    drop(crate::private_fs::RunLock::hold(&snapshot.join(crate::private_fs::SCRATCH_MARKER))?);
+    let unfinished = root.join(format!("{UNFINISHED}{name}"));
+    ensure!(unfinished.symlink_metadata().is_err(), "the snapshot's removal name is taken");
+    fs::rename(snapshot, &unfinished)?;
+    #[cfg(test)]
+    if INTERRUPT_IN_ROTATION_DELETE.get() {
+        panic!("interrupted while removing a rotated snapshot (test)");
+    }
+    remove_named(root, &unfinished, UNFINISHED)
 }
 
 /// Remove one plain directory directly inside `root` whose name starts with `prefix`.
@@ -422,7 +442,14 @@ pub(crate) fn pool_references_for(cfg: &Config) -> anyhow::Result<HashSet<String
 /// touched, and only while no backup holds the pool (Astra R6-7). The keep set is
 /// [`pool_references`]'s - every complete snapshot, whether or not its marker makes it count.
 fn reclaim_pool_in(root: &Path) -> anyhow::Result<usize> {
-    let Some(_claim) = crate::private_fs::PoolLock::try_exclusive(root)? else { return Ok(0) };
+    let Some(claim) = crate::private_fs::PoolLock::try_exclusive(root)? else { return Ok(0) };
+    reclaim_pool_held(root, &claim)
+}
+
+/// [`reclaim_pool_in`] for a caller that already holds the pool's exclusive claim (rotation holds it
+/// for its whole pass, round 6). The claim is taken by the caller because a second claim from the
+/// same process would refuse itself.
+fn reclaim_pool_held(root: &Path, _claim: &crate::private_fs::PoolLock) -> anyhow::Result<usize> {
     // A manifest this code cannot read means the keep set is unknown: keep everything rather
     // than guess and delete a file a snapshot still needs.
     let referenced = pool_references(root)?;
@@ -584,6 +611,9 @@ thread_local! {
     /// Tests only: stop [`take`] dead (a panic, which skips its cleanup the way a crash or a kill
     /// does) right after the manifest file is created and before a byte of it is written.
     static INTERRUPT_IN_MANIFEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests only: stop rotation dead (a panic) after it renamed a doomed snapshot to its unfinished
+    /// name and before it removed it, the way a kill there would.
+    static INTERRUPT_IN_ROTATION_DELETE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Arm (or disarm with `None`) what [`take`] runs after the database copy and before it copies any
@@ -812,7 +842,9 @@ fn take(
             anyhow::bail!("the snapshot could not be published");
         }
         if crate::private_fs::sync_dir(root).is_err() {
-            safe_remove_snapshot(root, &published)?;
+            // this run's own publication, undone before anything was reported: not a rotation, so
+            // not [`safe_remove_snapshot`], whose only caller is rotation's [`remove_doomed`]
+            remove_named(root, &published, "chorus-")?;
             anyhow::bail!("the snapshot could not be made durable");
         }
         drop(reservation);
@@ -1488,6 +1520,15 @@ pub fn rotate(cfg: &Config) -> anyhow::Result<()> {
 }
 
 fn rotate_in(root: &Path, cfg: &Config) -> anyhow::Result<()> {
+    // One rotation at a time, and none beside a run copying into the pool or a purge's pool step:
+    // the exclusive claim is held from before anything is chosen until after the reclaim, so the
+    // keeper a deletion cites cannot be removed, nor the pool files it names reclaimed, by a second
+    // rotation in between (round 6 item 1). A pool that stays busy means this pass deletes nothing;
+    // the next one asks again.
+    let Some(claim) = exclusive_pool_claim(root)? else {
+        tracing::warn!("the backup pool is busy; rotation kept every copy this time");
+        return Ok(());
+    };
     // A snapshot published before the marker existed (the first rotation after an upgrade) is
     // checked once by the restore's own path, which writes its marker: an upgrade neither hides a
     // good old backup from health nor lets rotation delete it before something newer is known good
@@ -1521,36 +1562,97 @@ fn rotate_in(root: &Path, cfg: &Config) -> anyhow::Result<()> {
             doomed.push(path);
         }
     }
-    if doomed.is_empty() {
-        // nothing older to delete: no copy is asked the restore's question, but a purge's pool copy
-        // that could not leave while a run held the pool is reclaimed here (round 7 finding 4)
-        reclaim_pool_logged(root);
-        return Ok(());
-    }
-    // The kept copies replace every one older than them. Only a keeper whose marker still matches
-    // may authorize the deletion, and because a deletion cannot be undone the keeper is asked the
-    // restore's own question one last time (`check_restorable`: the manifest checksum, every
-    // attachment's bytes, SQLite's integrity, the migration and the projection rebuild, D-443 (a)) -
-    // damage to a published copy that left its manifest untouched must not cost the older copy. The
-    // newest keeper is asked first, and rotation pays for the check only when it is about to delete
-    // something older (Astra R6-3); a copy that fails is never taken as proof that the older ones may
-    // go (round 7 findings 1-2, round 4).
-    if kept.iter().any(|keeper| is_verified(keeper) && check_restorable(keeper, root).is_ok()) {
-        for path in doomed {
-            safe_remove_snapshot(root, &path)?;
+    // Each doomed copy is asked separately, newest first: a keeper replaces only copies older than
+    // it (round 6 finding 1), so a failing newest keeper and a passing older one leave every doomed
+    // copy between them in place.
+    let mut keepers: Vec<Keeper> = kept.into_iter().map(Keeper::new).collect();
+    let mut held = 0;
+    for path in doomed {
+        if !remove_doomed(root, &path, &mut keepers)? {
+            held += 1;
         }
-    } else {
-        tracing::warn!("no retained snapshot passes the restore's checks; rotation kept every copy");
+    }
+    if held > 0 {
+        tracing::warn!(held, "no newer retained snapshot passes the restore's checks; rotation kept those copies");
     }
     // The last snapshot naming a blob is gone: its plaintext leaves the shared pool with it
-    // (Astra R6-7). A busy pool is reclaimed by a later rotation.
-    reclaim_pool_logged(root);
+    // (Astra R6-7); with nothing doomed, a purge's pool copy that could not leave while a run held
+    // the pool is reclaimed here (round 7 finding 4).
+    reclaim_pool_logged(root, &claim);
     Ok(())
 }
 
-/// Reclaim the pool of a marked backup directory, logging what happened (Astra R6-7).
-fn reclaim_pool_logged(root: &Path) {
-    match reclaim_pool_in(root) {
+/// Where a snapshot's data sits in the live database's history: the purge counter it holds, then
+/// the last op its log holds. A purge raises the counter in its transaction, and between purges the
+/// op log only grows, so a copy taken later is never lower in this order - whatever its name says.
+/// A name is the local clock at the time it was taken, and a clock that ran ahead makes an older
+/// copy's name sort newer (round 6 item 1). `None` when the copy's database cannot be read.
+fn content_order(snapshot: &Path) -> Option<(i64, i64)> {
+    let database = open_immutable_readonly(&snapshot.join(DATABASE_NAME)).ok()?;
+    let generation = generation(&database).ok()?;
+    let last_op: i64 = database.query_row("SELECT coalesce(max(seq), 0) FROM op", [], |row| row.get(0)).ok()?;
+    Some((generation, last_op))
+}
+
+/// A retained snapshot rotation may cite to delete an older one. Its restore check runs at most
+/// once per rotation, and only when a deletion is about to depend on it (Astra R6-3).
+struct Keeper {
+    path: PathBuf,
+    order: Option<(i64, i64)>,
+    passed: Option<bool>,
+}
+
+impl Keeper {
+    fn new(path: PathBuf) -> Keeper {
+        let order = content_order(&path);
+        Keeper { path, order, passed: None }
+    }
+}
+
+/// The one answer to "may rotation delete this doomed snapshot" (round 6 finding 1, D-466,
+/// docs/OPS.md §5 rule 1): only when a keeper NEWER than it is verified and passes the restore's own
+/// check now. Newer means both its name (the order retention ranks by) and its data
+/// ([`content_order`]) - a keeper named newer by a clock that ran ahead, holding older data, is not
+/// newer. A keeper older than the doomed copy replaces only copies older than itself, so it never
+/// authorizes this one, whatever it passes. Because a deletion cannot be undone, the keeper is asked
+/// the restore's question one last time (`check_restorable`: the manifest checksum, every
+/// attachment's bytes, SQLite's integrity, the migration and the projection rebuild, D-443 (a)) and
+/// must still be a complete, verified snapshot at the moment of the answer: damage to a published
+/// copy that left its manifest untouched must not cost the older copy (round 7 findings 1-2, round
+/// 4). A doomed copy whose data order cannot be read is kept.
+fn may_delete(root: &Path, doomed: &Path, keepers: &mut [Keeper]) -> bool {
+    let Some(doomed_order) = content_order(doomed) else { return false };
+    let doomed_name = doomed.file_name();
+    for keeper in keepers.iter_mut() {
+        let newer_name = keeper.path.file_name() > doomed_name;
+        let newer_data = keeper.order.is_some_and(|order| order >= doomed_order);
+        if !newer_name || !newer_data {
+            continue;
+        }
+        let passed = *keeper
+            .passed
+            .get_or_insert_with(|| is_verified(&keeper.path) && check_restorable(&keeper.path, root).is_ok());
+        if passed && snapshot_is_eligible(&keeper.path) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Rotation's one way to delete a snapshot: [`may_delete`], then [`safe_remove_snapshot`]. `false`
+/// when the copy stays.
+fn remove_doomed(root: &Path, doomed: &Path, keepers: &mut [Keeper]) -> anyhow::Result<bool> {
+    if !may_delete(root, doomed, keepers) {
+        return Ok(false);
+    }
+    safe_remove_snapshot(root, doomed)?;
+    Ok(true)
+}
+
+/// Reclaim the pool of a marked backup directory under the claim the caller holds, logging what
+/// happened (Astra R6-7).
+fn reclaim_pool_logged(root: &Path, claim: &crate::private_fs::PoolLock) {
+    match reclaim_pool_held(root, claim) {
         Ok(0) => {}
         Ok(removed) => tracing::info!(removed, "reclaimed attachments no retained snapshot names from the backup pool"),
         Err(error) => {
@@ -2737,6 +2839,179 @@ mod tests {
         assert!(legacy.join(MANIFEST_NAME).is_file(), "the complete legacy snapshot is kept");
         assert!(!is_verified(&legacy), "the failing check marked nothing");
         assert!(pooled.is_file(), "rotation's reclaim took the legacy snapshot's only attachment");
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// Three snapshots for rotation's newer-keeper rule: `keep_daily = 1`, `keep_weekly = 2`, so
+    /// A (Wednesday) is the daily keeper, B (the Tuesday before, same week) is doomed and C (the
+    /// Tuesday of the week before) is the weekly keeper. B alone names one attachment; returns the
+    /// config, the three paths and that attachment's pool path.
+    fn keepers_around_a_doomed_snapshot(root: &Path) -> (Config, [PathBuf; 3], PathBuf) {
+        let mut cfg = empty_data_dir(root);
+        cfg.backup.keep_daily = 1;
+        cfg.backup.keep_weekly = 2;
+        cfg.backup.keep_monthly = 0;
+        let backups = cfg.backup_dir();
+        let c = create(&cfg, None).unwrap();
+        let hash = add_attachment(&cfg);
+        let b = create(&cfg, None).unwrap();
+        // the attachment leaves the live data without a purge, so A (taken after it) does not name it
+        // and holds the same purge generation and op log as B
+        db::open(&cfg.db_path()).unwrap().execute("DELETE FROM blob", []).unwrap();
+        let a = create(&cfg, None).unwrap();
+        let named = [
+            backups.join("chorus-20260107-040000-0000000a"),
+            backups.join("chorus-20260106-040000-0000000b"),
+            backups.join("chorus-20251230-040000-0000000c"),
+        ];
+        for (from, to) in [a, b, c].iter().zip(&named) {
+            fs::rename(from, to).unwrap();
+        }
+        let pooled = blob_path(&backups.join(BLOB_POOL), &hash).unwrap();
+        assert!(pooled.is_file(), "the fixture has B's attachment in the pool");
+        let names = |snapshot: &Path| read_bounded_manifest(snapshot).unwrap().blobs.iter().any(|b| b.hash == hash);
+        assert!(!names(&named[0]) && names(&named[1]) && !names(&named[2]), "B alone names the attachment");
+        (cfg, named, pooled)
+    }
+
+    /// Round 6 finding 1 (D-466): a doomed snapshot leaves only when a verified keeper NEWER than it
+    /// passes the restore's check. A (newest, kept daily) is damaged after its marker was written and
+    /// fails; C (older than B, kept weekly) passes. C replaces only copies older than C, so it must
+    /// not authorize deleting B - and with B kept, reclaim keeps the attachment only B names, which
+    /// may be its last backup copy.
+    #[test]
+    fn an_older_passing_keeper_does_not_authorize_deleting_a_newer_doomed_snapshot() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-newer-keeper-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (cfg, [a, b, c], pooled) = keepers_around_a_doomed_snapshot(&src.0);
+        // A's database changes under an unchanged manifest: its marker still matches, its check fails
+        let whole = fs::read(a.join(DATABASE_NAME)).unwrap();
+        {
+            let conn = db::open(&a.join(DATABASE_NAME)).unwrap();
+            conn.execute_batch("PRAGMA user_version = 7").unwrap();
+        }
+        assert!(is_verified(&a) && is_verified(&b) && is_verified(&c));
+        let work = src.0.join("work");
+        fs::create_dir(&work).unwrap();
+        assert!(check_restorable(&a, &work).is_err(), "the fixture's A fails the restore check");
+        assert!(check_restorable(&c, &work).is_ok(), "and C passes it");
+
+        rotate(&cfg).unwrap();
+        assert!(b.join(MANIFEST_NAME).is_file(), "C, older than B, authorized deleting B");
+        assert!(pooled.is_file(), "reclaim took the attachment only B names");
+        assert!(a.join(MANIFEST_NAME).is_file() && c.join(MANIFEST_NAME).is_file(), "both keepers stay");
+
+        // the control: once a keeper newer than B passes, B goes, and its attachment with it
+        fs::write(a.join(DATABASE_NAME), &whole).unwrap();
+        assert!(check_restorable(&a, &work).is_ok(), "A is whole again");
+        rotate(&cfg).unwrap();
+        assert!(!b.exists(), "a verified newer keeper replaces B");
+        assert!(!pooled.exists(), "and B's attachment leaves the pool with it");
+        fs::remove_dir_all(cfg.backup_dir()).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// Round 6 item 1 (clock skew): a keeper whose name is newer because the clock was wrong when it
+    /// was taken, but whose data is older (a purge committed after it and before the doomed copy),
+    /// is not newer than the doomed copy. The name alone never authorizes the deletion.
+    #[test]
+    fn a_keeper_named_newer_by_a_skewed_clock_does_not_delete_newer_data() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-skewed-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (mut cfg, _) = data_with_one_attachment(&src.0);
+        cfg.backup.keep_daily = 1;
+        cfg.backup.keep_weekly = 0;
+        cfg.backup.keep_monthly = 0;
+        let root = cfg.backup_dir();
+        let first = create(&cfg, None).unwrap();
+        // a purge committed between the two copies (what the purge does to the counter)
+        db::set_meta(&db::open(&cfg.db_path()).unwrap(), "purge_generation", "1").unwrap();
+        let second = create(&cfg, None).unwrap();
+        // the first was taken while the clock ran a year ahead, so its name sorts newer
+        let skewed = root.join("chorus-20271201-040000-0000000a");
+        let later = root.join("chorus-20261201-040000-0000000b");
+        fs::rename(&first, &skewed).unwrap();
+        fs::rename(&second, &later).unwrap();
+        assert_eq!(snapshot_generation(&skewed), Some(0));
+        assert_eq!(snapshot_generation(&later), Some(1));
+
+        rotate(&cfg).unwrap();
+        assert!(
+            later.join(MANIFEST_NAME).is_file(),
+            "a keeper named newer, holding older data, deleted the newer copy"
+        );
+        assert!(skewed.join(MANIFEST_NAME).is_file());
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// Round 6 item 1 (two rotations at once): a rotation holds the pool's exclusive claim from
+    /// before it chooses what to delete until after its reclaim, so a second rotation (the CLI's
+    /// `backup` beside the nightly one), a run copying into the pool, or a purge's pool step cannot
+    /// interleave with it. While another holds the claim, rotation deletes nothing.
+    #[test]
+    fn rotation_deletes_nothing_while_another_holds_the_pool() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-two-rotations-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (mut cfg, _) = data_with_one_attachment(&src.0);
+        cfg.backup.keep_daily = 1;
+        cfg.backup.keep_weekly = 0;
+        cfg.backup.keep_monthly = 0;
+        let root = cfg.backup_dir();
+        let first = create(&cfg, None).unwrap();
+        let older = root.join("chorus-20200101-040000-0000beef");
+        fs::rename(&first, &older).unwrap();
+        create(&cfg, None).unwrap();
+
+        let held = crate::private_fs::PoolLock::try_exclusive(&root).unwrap().expect("the pool is free");
+        rotate(&cfg).unwrap();
+        assert!(older.join(MANIFEST_NAME).is_file(), "rotation deleted while another held the pool");
+        drop(held);
+        rotate(&cfg).unwrap();
+        assert!(!older.exists(), "with the pool free, the older copy rotates out");
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// Round 6 item 1 (a crash mid-delete): rotation first marks the doomed copy as an interrupted
+    /// run's and renames it to the unfinished name, then removes it. A rotation killed in between
+    /// leaves no half-deleted directory under a published name (which every later pass would log as
+    /// an older build's damage): the leftover is an unfinished snapshot, never listed or counted,
+    /// named to a purge, and swept like any interrupted run's.
+    #[test]
+    fn a_rotation_killed_mid_delete_leaves_an_unfinished_copy_the_sweep_removes() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src =
+            crate::private_fs::Tree(target.join(format!("backup-killed-rotation-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (mut cfg, _) = data_with_one_attachment(&src.0);
+        cfg.backup.keep_daily = 1;
+        cfg.backup.keep_weekly = 0;
+        cfg.backup.keep_monthly = 0;
+        let root = cfg.backup_dir();
+        let first = create(&cfg, None).unwrap();
+        let older = root.join("chorus-20200101-040000-0000beef");
+        fs::rename(&first, &older).unwrap();
+        let newer = create(&cfg, None).unwrap();
+
+        INTERRUPT_IN_ROTATION_DELETE.set(true);
+        let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rotate(&cfg)));
+        INTERRUPT_IN_ROTATION_DELETE.set(false);
+        assert!(killed.is_err(), "the rotation was cut short");
+        assert!(!older.exists(), "the doomed copy left its published name");
+        let leftover = root.join(format!("{UNFINISHED}chorus-20200101-040000-0000beef"));
+        assert!(leftover.join(MANIFEST_NAME).is_file(), "what the kill left is the unfinished copy");
+        assert_eq!(snapshots(&root).unwrap(), vec![newer.clone()], "it is not listed");
+        assert!(ineligible_snapshot_dirs(&root).is_empty(), "nor logged as an older build's damage");
+        let (nightly, _, _) = snapshots_before_purge(&cfg);
+        assert!(nightly.contains(&leftover), "a purge is told it still holds a copy: {nightly:?}");
+        sweep_unfinished_older(&root, Duration::ZERO);
+        assert!(!leftover.exists(), "the sweep of interrupted runs removes it");
+        assert!(newer.join(MANIFEST_NAME).is_file());
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&src.0).unwrap();
     }

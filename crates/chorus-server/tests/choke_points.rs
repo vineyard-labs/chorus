@@ -826,3 +826,45 @@ fn the_layout_scan_catches_a_planted_copy_of_the_layout() {
     assert_eq!(occurrences(&planted, "\"blobs/", BLOBS_PREFIX_ALLOWED).len(), 1);
     assert!(occurrences(&planted, "\"chorus.db\"", &["other/verify.rs"]).is_empty());
 }
+
+/// The (file, function) pairs that may delete a published snapshot directory: rotation's
+/// `remove_doomed`, which asks `may_delete` first (round 6 finding 1, D-466).
+const SNAPSHOT_DELETE_ALLOWED: &[(&str, &str)] = &[("backup.rs", "remove_doomed")];
+
+/// A function that deletes a published snapshot directory.
+fn deletes_a_snapshot(body: &str, _literals: &str) -> bool {
+    body.contains("safe_remove_snapshot(")
+}
+
+/// Round 6 finding 1 (D-466): "may this snapshot be deleted" has one answer, `backup::may_delete`
+/// (a verified keeper newer than it passes the restore's check), and the one way to delete a
+/// published snapshot directory goes through it: `safe_remove_snapshot` has no production caller but
+/// `remove_doomed`, and `remove_doomed` asks `may_delete` before it.
+#[test]
+fn a_snapshot_is_deleted_only_after_may_delete_says_so() {
+    let files = production_sources(&source_root());
+    let found = functions_in_the_sources(&files);
+    assert!(
+        found.iter().any(|(f, n, body, _)| f == "backup.rs"
+            && n == "remove_doomed"
+            && body
+                .find("may_delete(")
+                .is_some_and(|ask| body.find("safe_remove_snapshot(").is_some_and(|rm| ask < rm))),
+        "backup.rs: fn remove_doomed must ask may_delete before it calls safe_remove_snapshot"
+    );
+    let violations = offenders(&found, SNAPSHOT_DELETE_ALLOWED, deletes_a_snapshot);
+    assert!(
+        violations.is_empty(),
+        "a published snapshot is deleted without backup::may_delete (route it through remove_doomed):\n{}",
+        violations.join("\n")
+    );
+    // the scan is not vacuous: a second deleter, in backup.rs or elsewhere, is caught
+    let planted = [(
+        "backup.rs".to_string(),
+        "fn prune(root: &Path, old: &Path) {\n    safe_remove_snapshot(root, old).unwrap();\n}\n".to_string(),
+    )];
+    assert_eq!(
+        offenders(&functions_in_the_sources(&planted), SNAPSHOT_DELETE_ALLOWED, deletes_a_snapshot),
+        vec!["backup.rs: fn prune".to_string()]
+    );
+}
