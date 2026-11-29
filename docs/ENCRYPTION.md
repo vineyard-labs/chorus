@@ -450,6 +450,11 @@ already pass 8 MiB (8.2 MiB), so a reader must apply this cap rather than assume
 bounds it. A payload's size bounds neither the number of sealed fields it holds nor the AD they
 bind, so every reader applies this cap itself.
 
+A `w` envelope's wraps bind the field's whole AD as `lp(context)` (§3.5, §4.9), so a field sealed
+for several audiences has at most 65 535 bytes of AD; a `w` envelope over a longer one can never be
+built or opened, and the writer and every reader refuse that field `too_long` (one more of the
+record limits `seal::op::limits` applies).
+
 ### 3.4 Padding
 
 Plaintext = the value as core's canonical JSON text (UTF-8, `len` bytes), then `0x80`, then

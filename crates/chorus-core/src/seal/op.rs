@@ -129,6 +129,8 @@ enum Limit<'m> {
         shared: &'m [(String, String)],
         extra: &'m [(String, String)],
         total: &'m mut usize,
+        /// The field holds a `w` envelope, whose every wrap binds this AD as one `lp` value.
+        wrapped: bool,
     },
 }
 
@@ -144,7 +146,8 @@ struct Exceeded {
 /// (laneB E1 fix-r6, D-443): the 256 KiB payload the server accepts (the same
 /// [`crate::op::MAX_PAYLOAD_BYTES`] and the same canonical JSON text `op::validate` measures, §8.3),
 /// the 65 535 bytes one `lp` value holds and the 65 535 bound pairs one AD holds (§3.3, §4.9, asked
-/// of [`ad::ad_len`], the predicate `ad::ad` asks too), and the 8 MiB of AD one op's sealed fields
+/// of [`ad::ad_len`], the predicate `ad::ad` asks too), the 65 535 bytes of AD a `w` envelope's
+/// wraps can bind (§3.5's `lp(context)`), and the 8 MiB of AD one op's sealed fields
 /// bind together ([`MAX_PLAN_AD_BYTES`], D-465). [`accept`] calls it over the whole record as the
 /// reader sees it — already-sealed fields included — for the writer's input and output and for
 /// every reader, so no writer can return a record a reader refuses for its size. Checked
@@ -162,12 +165,22 @@ fn limits(limit: Limit<'_>) -> Result<(), Exceeded> {
             }
             Ok(())
         }
-        Limit::Binding { coordinates, shared, extra, total } => {
+        Limit::Binding { coordinates, shared, extra, total, wrapped } => {
             let len = ad::ad_len(&coordinates.borrow(), &[shared, extra]).map_err(|e| Exceeded {
                 code: e.code(),
                 record: false,
                 reason: "a coordinate or bound value is past one lp, or the AD past 65 535 bound pairs",
             })?;
+            // §3.5, §4.9: each wrap of a `w` envelope binds the field's whole AD as `lp(context)`,
+            // so a wrapped field's AD is one lp value too; past it no wrap can be built or opened
+            // (laneB E1 fix-r6 item 4, found by the property test)
+            if wrapped && u16::try_from(len).is_err() {
+                return Err(Exceeded {
+                    code: "too_long",
+                    record: false,
+                    reason: "a w envelope's wraps bind its AD as one lp value, at most 65 535 bytes",
+                });
+            }
             match total.checked_add(len) {
                 Some(sum) if sum <= MAX_PLAN_AD_BYTES => {
                     *total = sum;
@@ -492,7 +505,10 @@ fn accept<'a, 'c>(
                     Ok(shared) => shared,
                     Err(e) => break 'measure Err(Failure::at(&path, "bad_input", Some(e.clone()))),
                 };
-                let limit = Limit::Binding { coordinates: &coordinates, shared, extra: &extra, total: &mut ad_total };
+                let wrapped =
+                    matches!(&value, Accepted::Open(parsed, _) if matches!(parsed.sealer, envelope::Sealer::Wraps(_)));
+                let limit =
+                    Limit::Binding { coordinates: &coordinates, shared, extra: &extra, total: &mut ad_total, wrapped };
                 match limits(limit) {
                     Ok(()) => Ok(Some(Binding { coordinates, extra })),
                     // the running total stops at the first field past the cap, so a hostile record is
@@ -1546,6 +1562,43 @@ mod tests {
             let refill = vec![("entities".to_string(), json!([])), ("text".to_string(), opened.clone())];
             assert!(open_finish("message.send", &sealed, &refill).is_err(), "{opened} was refilled");
         }
+    }
+
+    #[test]
+    fn a_wrapped_field_binds_at_most_one_lp_of_ad() {
+        // laneB E1 fix-r6 item 4, found by the property test: each wrap of a `w` envelope binds the
+        // field's whole AD as `lp(context)` (§3.5), so a field whose AD passes 65 535 bytes (a bound
+        // list just under one lp, plus the coordinates) can be sealed `k` but never `w`. A retry that
+        // carried such a `w` envelope planned and finished, and every reader failed it `open_failed`.
+        let message = |attachments: usize| {
+            let list: Vec<Value> = (0..attachments).map(|i| json!(format!("att_{i:05}"))).collect();
+            json!({"channel_id":"ch1","authors":["m1"],"attachments":list,"text":"hi","entities":[]})
+        };
+        let payload = message(5_461);
+        let op = parts("message.send", "space:s1", Some("m1"), &payload);
+        let slots = plan(op, None).unwrap();
+        assert!(slots.iter().all(|s| s.ad.len() > usize::from(u16::MAX)), "the AD passes one lp");
+        // a `k` seal finishes and opens
+        let sealed = finish(op, None, &slots.input, &seal_all(&slots)).unwrap();
+        assert!(open(parts("message.send", "space:s1", Some("m1"), &sealed), None, resolve_all).is_ok());
+        // a `w` envelope there (sealed over no AD, since no honest one can exist) is refused by the
+        // writer on a retry and by the opener
+        let keys = [[0x70u8; 32], [0x71u8; 32]];
+        let nonces = [[1u8; 12], [2u8; 12]];
+        let audiences: Vec<cipher::Audience<'_>> =
+            keys.iter().zip(&nonces).map(|(key, wrap_nonce)| cipher::Audience { key, wrap_nonce }).collect();
+        let mut wrapped = sealed.clone();
+        wrapped["text"] = cipher::seal_w(&KEY, &[9; 12], &audiences, &[], b"\"hi\"").unwrap().to_value();
+        let retry = parts("message.send", "space:s1", Some("m1"), &wrapped);
+        let err = plan(retry, None).unwrap_err();
+        assert!(err.contains("text") && err.contains("too_long"), "{err}");
+        assert_eq!(open_plan(retry, None).failures, vec![("text".to_string(), "too_long")]);
+        // and so is a finish whose slot is such an envelope
+        let w_slots: Vec<(String, Value)> = seal_all(&slots)
+            .into_iter()
+            .map(|(path, env)| if path == "text" { (path, wrapped["text"].clone()) } else { (path, env) })
+            .collect();
+        assert!(finish(op, None, &slots.input, &w_slots).unwrap_err().contains("too_long"));
     }
 
     #[test]

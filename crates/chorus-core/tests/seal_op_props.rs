@@ -19,7 +19,7 @@ use chorus_core::op::{self, CATALOGUE};
 use chorus_core::seal::classes::{
     Created, KeyRule, OpParts, SERVER_READ_PREF_KEYS, SERVER_READ_PREF_PREFIXES, Segment,
 };
-use chorus_core::seal::op::{check, finish, open, open_plan, plan, plan_input};
+use chorus_core::seal::op::{check, finish, open, open_plan, plan, plan_input, reseal};
 use chorus_core::seal::{ad, cipher, enc, envelope, pad};
 use proptest::prelude::*;
 use serde_json::{Map, Value, json};
@@ -1220,104 +1220,417 @@ fn put(root: &mut Value, segments: &[Segment], value: Value) {
     *slot = value;
 }
 
-/// One generated record retried the way a device retries: some of its sealed fields already hold an
-/// envelope (a partly sealed record), and on a second copy one field is of a later version. Every
-/// writer success — the fresh plan, the retry's plan, the finished record — opens with the reader;
-/// a writer refusal is no record at all, and a later-version field is refused rather than written
-/// over (laneB E1 fix-r5's structural rule).
-fn retry_opens(kind: &str, plain: &Value, seed: &mut Seed) {
-    let created = created_for(kind);
-    let creator = created.as_ref().map(|c| Created { account_id: "acc_creator", payload: c });
-    // a record this build cannot plan is nothing to retry: the property is about writer successes
-    let Ok(slots) = plan(parts_of(kind, plain), creator) else { return };
-    let classified = chorus_core::seal::classes::classify(kind, plain).expect("a classified record");
-    let envelope_of = |slot: &chorus_core::seal::op::Slot| {
-        cipher::seal_k(&key(slot.rule), &[0x5a; 12], &slot.ad, &slot.canonical).expect("a test key seals").to_value()
-    };
+/// How a test seals one value: a `k` envelope, a `w` envelope for `n` audiences (a card's is
+/// refused, §3.5), or a `k` envelope whose ciphertext is one byte past any padded size (§3.4).
+#[derive(Clone, Copy, Debug)]
+enum Form {
+    K,
+    W(usize),
+    Unpadded,
+}
 
-    // a retry over a partly sealed record: the fields still in plaintext are exactly what plan
-    // names, and finishing that plan opens back to the whole record
-    let mut partly = plain.clone();
-    let mut already: Vec<&str> = Vec::new();
-    for slot in slots.iter() {
-        if seed.below(2) == 1 {
-            continue;
+/// The audience keys a `w` envelope is sealed for: `n` distinct 32-byte keys.
+fn audience_keys(n: usize) -> Vec<[u8; 32]> {
+    (0..n)
+        .map(|i| {
+            let mut k = [0x80u8; 32];
+            k[0] = i as u8;
+            k[1] = (i >> 8) as u8;
+            k
+        })
+        .collect()
+}
+
+/// The widest `w` envelope the property seals: enough wraps that a record whose `k` form just fits
+/// the payload cap does not fit once every field carries them.
+const MANY: usize = 80;
+
+/// Every key a reader of these records holds: each rule's and every audience key.
+fn all_keys() -> Vec<[u8; 32]> {
+    let mut keys: Vec<[u8; 32]> = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66].iter().map(|b| [*b; 32]).collect();
+    keys.extend(audience_keys(MANY));
+    keys
+}
+
+fn seal_value(rule: KeyRule, form: Form, ad: &[u8], canonical: &[u8], salt: u8) -> Value {
+    let nonce = [salt; 12];
+    match form {
+        Form::K => cipher::seal_k(&key(rule), &nonce, ad, canonical).expect("a test key seals").to_value(),
+        Form::W(n) => {
+            let keys = audience_keys(n);
+            let nonces: Vec<[u8; 12]> = (0..n)
+                .map(|i| {
+                    let mut x = [salt; 12];
+                    x[10] = (i >> 8) as u8;
+                    x[11] = i as u8;
+                    x
+                })
+                .collect();
+            let audiences: Vec<cipher::Audience<'_>> =
+                keys.iter().zip(&nonces).map(|(key, wrap_nonce)| cipher::Audience { key, wrap_nonce }).collect();
+            // §3.5: each wrap binds the AD as one lp value, so past 65 535 bytes no honest `w`
+            // envelope exists; the one a hostile record carries is sealed over no AD instead
+            let ad = if ad.len() > usize::from(u16::MAX) { &[][..] } else { ad };
+            cipher::seal_w(&[0x99; 32], &nonce, &audiences, ad, canonical).expect("a test key seals").to_value()
         }
-        put(&mut partly, classified.segments(&slot.path).expect("a concrete path"), envelope_of(slot));
-        already.push(&slot.path);
+        Form::Unpadded => {
+            let mut env = cipher::seal_k(&key(rule), &nonce, ad, canonical).expect("a test key seals");
+            let mut len = env.ct.len() - envelope::TAG_LEN + 1;
+            while pad::is_padded_len(len as u64) {
+                len += 1;
+            }
+            env.ct.resize(len + envelope::TAG_LEN, 0);
+            env.to_value()
+        }
     }
-    let retry = plan(parts_of(kind, &partly), creator).unwrap_or_else(|e| panic!("{kind}: retry plan: {e}\n{partly}"));
-    let want: Vec<&str> = slots.iter().map(|s| s.path.as_str()).filter(|p| !already.contains(p)).collect();
-    assert_eq!(retry.iter().map(|s| s.path.as_str()).collect::<Vec<_>>(), want, "{kind}: the retry's slots");
-    for slot in retry.iter() {
-        let planned = slots.iter().find(|s| s.path == slot.path).expect("a planned path");
-        assert_eq!(slot.ad, planned.ad, "{kind}: {} AD", slot.path);
-        assert_eq!(slot.canonical, planned.canonical, "{kind}: {} plaintext", slot.path);
+}
+
+/// What the property saw: per kind, the records whose writer success sealed something and was
+/// opened, and the records skipped because a fresh plan refused them or had nothing to seal; per
+/// case class, the writer successes (each opened by every reader) and refusals.
+#[derive(Default)]
+struct Report {
+    kinds: std::collections::BTreeMap<&'static str, (usize, usize)>,
+    classes: std::collections::BTreeMap<&'static str, (usize, usize)>,
+    /// Why a kind's record was skipped, the last time it was: the plan's refusal, or nothing to seal.
+    skipped: std::collections::BTreeMap<&'static str, String>,
+}
+
+impl Report {
+    fn class(&mut self, class: &'static str, success: bool) {
+        let entry = self.classes.entry(class).or_default();
+        if success {
+            entry.0 += 1;
+        } else {
+            entry.1 += 1;
+        }
     }
-    let sealed = finish(parts_of(kind, &partly), creator, &retry.input, &seal_all(&retry))
-        .unwrap_or_else(|e| panic!("{kind}: finish: {e}"));
-    assert!(check(kind, &sealed).is_empty(), "{kind}: check: {:?}", check(kind, &sealed));
-    let opened_plan = open_plan(parts_of(kind, &sealed), creator);
-    assert!(opened_plan.failures.is_empty(), "{kind}: open_plan: {:?}", opened_plan.failures);
-    assert!(opened_plan.newer.is_empty(), "{kind}: newer: {:?}", opened_plan.newer);
-    let resolve = |rule: KeyRule, _field: Option<&'static str>, _kids: &[[u8; 16]]| vec![key(rule)];
-    let opened = open(parts_of(kind, &sealed), creator, resolve).unwrap_or_else(|f| panic!("{kind}: open: {f:?}"));
-    assert_eq!(&opened.op, plain, "{kind}: a writer success did not open with the reader");
-    // a retry of the finished record names nothing and gives it back unchanged
-    let again = plan(parts_of(kind, &sealed), creator).unwrap_or_else(|e| panic!("{kind}: sealed retry: {e}"));
+}
+
+/// One writer attempt on `record`: plan it, seal every slot in `form`, finish. A refusal at either
+/// step is no record (`false`). A success must be what every reader accepts: the server's check
+/// passes, the opener names every sealed path with no failure and nothing newer, opening with the
+/// keys gives back `expected` with nothing locked, and the sealed record re-planned is the empty
+/// list, finishes unchanged and is refused by a reseal (laneB E1 fix-r6 items 2-4). `plan` measures
+/// the smallest envelope each slot becomes, which is exact for `k`, so a plan success must finish
+/// in that form.
+fn writer_case(kind: &str, record: &Value, creator: Option<Created<'_>>, form: Form, expected: &Value) -> bool {
+    let op = parts_of(kind, record);
+    let Ok(planned) = plan(op, creator) else { return false };
+    let slots: Vec<(String, Value)> = planned
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.path.clone(), seal_value(s.rule, form, &s.ad, &s.canonical, i as u8 + 1)))
+        .collect();
+    let out = match finish(op, creator, &planned.input, &slots) {
+        Ok(out) => out,
+        Err(e) => {
+            assert!(!matches!(form, Form::K), "{kind}: plan accepted a record its k finish refuses: {e}");
+            return false;
+        }
+    };
+    let failures = check(kind, &out);
+    assert!(failures.is_empty(), "{kind} ({form:?}): a writer success the server refuses: {failures:?}");
+    let opener = open_plan(parts_of(kind, &out), creator);
+    assert!(
+        opener.failures.is_empty() && opener.newer.is_empty(),
+        "{kind} ({form:?}): a writer success the opener refuses: {:?} newer {:?}",
+        opener.failures,
+        opener.newer
+    );
+    let keys = all_keys();
+    let opened = open(parts_of(kind, &out), creator, |_, _, _| keys.clone())
+        .unwrap_or_else(|f| panic!("{kind} ({form:?}): a writer success did not open: {f:?}"));
+    assert!(opened.locked.is_empty(), "{kind}: locked {:?}", opened.locked);
+    assert_eq!(&opened.op, expected, "{kind} ({form:?}): a writer success opened to another record");
+    let again = plan(parts_of(kind, &out), creator).unwrap_or_else(|e| panic!("{kind}: the sealed record: {e}"));
     assert!(
         again.is_empty(),
         "{kind}: the sealed record planned {:?}",
         again.iter().map(|s| &s.path).collect::<Vec<_>>()
     );
-    assert_eq!(
-        finish(parts_of(kind, &sealed), creator, &again.input, &[])
-            .unwrap_or_else(|e| panic!("{kind}: finishing it again: {e}")),
-        sealed
-    );
+    let unchanged = finish(parts_of(kind, &out), creator, &again.input, &[])
+        .unwrap_or_else(|e| panic!("{kind}: finishing the sealed record again: {e}"));
+    assert_eq!(unchanged, out, "{kind}: finishing the sealed record changed it");
+    if out != *expected {
+        assert!(reseal(parts_of(kind, &out), creator).is_err(), "{kind}: a reseal planned around envelopes");
+    }
+    true
+}
+
+/// `plain` with some planned paths already holding an envelope, sealed with that slot's AD (or
+/// none, `with_ad: false`, for a record whose AD cannot be built) in the form `choose` picks.
+fn preseal(
+    kind: &str,
+    plain: &Value,
+    slots: &[chorus_core::seal::op::Slot],
+    with_ad: bool,
+    mut choose: impl FnMut(&chorus_core::seal::op::Slot) -> Option<Form>,
+) -> Value {
+    let classified = chorus_core::seal::classes::classify(kind, plain).expect("a classified record");
+    let mut out = plain.clone();
+    for (i, slot) in slots.iter().enumerate() {
+        let Some(form) = choose(slot) else { continue };
+        let ad: &[u8] = if with_ad { &slot.ad } else { &[] };
+        let value = seal_value(slot.rule, form, ad, &slot.canonical, 0x40 + i as u8);
+        put(&mut out, classified.segments(&slot.path).expect("a concrete path"), value);
+    }
+    out
+}
+
+/// The form a retry's already-sealed field takes: `k`, or (but for a card) a `w` for a few audiences.
+fn retry_form(slot: &chorus_core::seal::op::Slot, seed: &mut Seed) -> Form {
+    if slot.rule != KeyRule::Card && seed.below(2) == 0 { Form::W(1 + seed.below(3)) } else { Form::K }
+}
+
+/// `count` ids whose list is `12 × count + 1` bytes of canonical JSON: 5 461 is the longest under
+/// one `lp` value (65 535 bytes, §3.3), 5 462 the shortest past it.
+fn long_list(count: usize) -> Value {
+    Value::Array((0..count).map(|i| json!(format!("att_{i:05}"))).collect())
+}
+
+/// One generated record through every writer path a device takes (laneB E1 fix-r5, fix-r6 item 4):
+/// a fresh seal in `k` and `w` form, a retry over a partly and a fully sealed record (already-sealed
+/// fields in `k` and `w` form), a card already sealed for several audiences, an envelope of no
+/// padded size (already in the record, and handed to finish), a field of a later version, a bound
+/// list just under and just past one `lp` value (fresh and fully sealed), and — once per kind — a
+/// payload grown to the largest the plan accepts, finished in `k` and in a wide `w`. Every writer
+/// success is opened by every reader ([`writer_case`]); the report counts each class.
+fn retry_opens(kind: &'static str, plain: &Value, seed: &mut Seed, near_cap: bool, report: &mut Report) {
+    let created = created_for(kind);
+    let creator = created.as_ref().map(|c| Created { account_id: "acc_creator", payload: c });
+    let slots = match plan(parts_of(kind, plain), creator) {
+        Ok(slots) => slots,
+        Err(e) => {
+            report.kinds.entry(kind).or_default().1 += 1;
+            report.skipped.insert(kind, format!("plan: {e}"));
+            return;
+        }
+    };
+    let fresh = writer_case(kind, plain, creator, Form::K, plain);
+    assert!(fresh, "{kind}: a fresh plan did not finish");
+    report.class("fresh k", fresh);
+    if slots.is_empty() {
+        report.kinds.entry(kind).or_default().1 += 1;
+        report.skipped.insert(kind, format!("nothing to seal in {plain}"));
+        return;
+    }
+    report.kinds.entry(kind).or_default().0 += 1;
+    let audiences = 1 + seed.below(3);
+    report.class("fresh w", writer_case(kind, plain, creator, Form::W(audiences), plain));
+    report.class("finish unpadded", writer_case(kind, plain, creator, Form::Unpadded, plain));
+
+    // a partly sealed retry: the fields still in plaintext are exactly what plan names, and they
+    // keep the plan's AD and plaintext
+    let mut picked: Vec<String> = Vec::new();
+    let partly = preseal(kind, plain, &slots, true, |slot| {
+        if seed.below(2) == 1 {
+            return None;
+        }
+        picked.push(slot.path.clone());
+        Some(retry_form(slot, seed))
+    });
+    let retry = plan(parts_of(kind, &partly), creator).unwrap_or_else(|e| panic!("{kind}: retry plan: {e}\n{partly}"));
+    let want: Vec<&str> = slots.iter().map(|s| s.path.as_str()).filter(|p| !picked.iter().any(|q| q == p)).collect();
+    assert_eq!(retry.iter().map(|s| s.path.as_str()).collect::<Vec<_>>(), want, "{kind}: the retry's slots");
+    for slot in retry.iter() {
+        let planned = slots.iter().find(|s| s.path == slot.path).expect("a planned path");
+        assert_eq!((&slot.ad, &slot.canonical), (&planned.ad, &planned.canonical), "{kind}: {}", slot.path);
+    }
+    let ok = writer_case(kind, &partly, creator, Form::K, plain);
+    assert!(ok, "{kind}: a partly sealed retry did not finish");
+    report.class("partly sealed retry", ok);
+
+    // a fully sealed retry plans nothing and finishes as it stands
+    let fully = preseal(kind, plain, &slots, true, |slot| Some(retry_form(slot, seed)));
+    let ok = writer_case(kind, &fully, creator, Form::K, plain);
+    assert!(ok, "{kind}: a fully sealed retry did not finish");
+    report.class("fully sealed retry", ok);
+
+    // a card already sealed for several audiences (§3.5), and an already-sealed field of no padded
+    // size (§3.4): no writer path accepts either
+    if slots.iter().any(|s| s.rule == KeyRule::Card) {
+        let wrapped = preseal(kind, plain, &slots, true, |slot| (slot.rule == KeyRule::Card).then_some(Form::W(2)));
+        report.class("card sealed as w", writer_case(kind, &wrapped, creator, Form::K, plain));
+    }
+    let victim = slots[seed.below(slots.len())].path.clone();
+    let unpadded = preseal(kind, plain, &slots, true, |slot| (slot.path == victim).then_some(Form::Unpadded));
+    report.class("already sealed unpadded", writer_case(kind, &unpadded, creator, Form::K, plain));
 
     // a field of a later version: the writer refuses the whole record instead of writing over the
     // marker, and the reader still reports it as newer (§3.1)
-    if let Some(slot) = slots.first() {
-        let later = |payload: &Value| {
-            let mut out = payload.clone();
-            put(&mut out, classified.segments(&slot.path).expect("a concrete path"), json!({"$s": 2}));
+    let classified = chorus_core::seal::classes::classify(kind, plain).expect("a classified record");
+    let later = |payload: &Value| {
+        let mut out = payload.clone();
+        put(&mut out, classified.segments(&slots[0].path).expect("a concrete path"), json!({"$s": 2}));
+        out
+    };
+    let one = later(plain);
+    assert!(plan(parts_of(kind, &one), creator).is_err(), "{kind}: a later version at {} was planned", slots[0].path);
+    assert_eq!(open_plan(parts_of(kind, &one), creator).newer, vec![(slots[0].path.clone(), 2)], "{kind}: newer");
+    let mixed = later(&fully);
+    let mixed_op = parts_of(kind, &mixed);
+    assert!(plan(mixed_op, creator).is_err(), "{kind}: a later version planned in a sealed record");
+    assert!(
+        finish(mixed_op, creator, &plan_input(mixed_op, creator), &[]).is_err(),
+        "{kind}: a later version finished in a sealed record"
+    );
+    report.class("later version", false);
+
+    // a bound list at the `lp` limit, fresh and fully sealed: past it only the reader's binding of
+    // each sealed field breaks, and the writer must refuse what the reader cannot bind
+    let lists: [(&[&str], Vec<Segment>); 2] = [
+        (&["attachments"], vec![Segment::Key("attachments".into())]),
+        (
+            &["quote", "items", "0", "authors"],
+            vec![
+                Segment::Key("quote".into()),
+                Segment::Key("items".into()),
+                Segment::Index(0),
+                Segment::Key("authors".into()),
+            ],
+        ),
+    ];
+    for (steps, segments) in lists {
+        let present = steps.iter().try_fold(plain, |v, step| match step.parse::<usize>() {
+            Ok(i) => v.get(i),
+            Err(_) => v.get(*step),
+        });
+        if !present.is_some_and(Value::is_array) {
+            continue;
+        }
+        for count in [5_461, 5_462] {
+            let under = count == 5_461;
+            let mut long = plain.clone();
+            put(&mut long, &segments, long_list(count));
+            let fresh_class = if under { "bound list under lp" } else { "bound list past lp" };
+            report.class(fresh_class, writer_case(kind, &long, creator, Form::K, &long));
+            // already sealed with the record's own AD where it can be built, else with none: the
+            // writer cannot open them, so only the limits can refuse a binding the reader cannot build
+            let long_slots = plan(parts_of(kind, &long), creator).ok();
+            let (sealed, ad_ok) = match &long_slots {
+                Some(long_slots) => (preseal(kind, &long, long_slots, true, |_| Some(Form::K)), true),
+                None => (preseal(kind, &long, &slots, false, |_| Some(Form::K)), false),
+            };
+            let ok = writer_case(kind, &sealed, creator, Form::K, &long);
+            assert!(ok || !ad_ok, "{kind}: a fully sealed retry of a long list did not finish");
+            report.class(if under { "sealed list under lp" } else { "sealed list past lp" }, ok);
+            // the same fields already sealed for several audiences: each wrap binds the field's
+            // whole AD as one lp value (§3.5), which a list this long passes
+            if let Some(long_slots) = &long_slots
+                && long_slots.iter().any(|s| s.rule != KeyRule::Card && s.ad.len() > usize::from(u16::MAX))
+            {
+                let wrapped = preseal(kind, &long, long_slots, true, |slot| {
+                    Some(if slot.rule == KeyRule::Card { Form::K } else { Form::W(2) })
+                });
+                report.class("wrapped list past one lp of AD", writer_case(kind, &wrapped, creator, Form::K, &long));
+            }
+        }
+    }
+
+    // the payload grown to the largest the plan accepts at one sealed path: its `k` finish fits and
+    // opens, the same envelopes with many wraps do not fit and are refused by finish
+    if near_cap && let Some(slot) = slots.iter().find(|s| !s.path.ends_with("_key") && s.path != "card") {
+        let segments = classified.segments(&slot.path).expect("a concrete path").to_vec();
+        let grown = |len: usize| {
+            let mut out = plain.clone();
+            put(&mut out, &segments, json!("x".repeat(len)));
             out
         };
-        let one = later(plain);
-        assert!(plan(parts_of(kind, &one), creator).is_err(), "{kind}: a later version at {} was planned", slot.path);
-        assert_eq!(
-            open_plan(parts_of(kind, &one), creator).newer,
-            vec![(slot.path.clone(), 2)],
-            "{kind}: the newer list"
-        );
-        if slots.len() > 1 {
-            let mixed = later(&sealed);
-            assert!(
-                plan(parts_of(kind, &mixed), creator).is_err(),
-                "{kind}: a later version planned in a sealed record"
-            );
-            let mixed_op = parts_of(kind, &mixed);
-            assert!(
-                finish(mixed_op, creator, &plan_input(mixed_op, creator), &[]).is_err(),
-                "{kind}: a later version finished in a sealed record"
-            );
+        let plans = |len: usize| plan(parts_of(kind, &grown(len)), creator).is_ok();
+        let (mut lo, mut hi) = (1_000usize, op::MAX_PAYLOAD_BYTES);
+        if plans(lo) && !plans(hi) {
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2;
+                if plans(mid) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let fits = grown(lo);
+            let ok = writer_case(kind, &fits, creator, Form::K, &fits);
+            assert!(ok, "{kind}: the largest plan did not finish");
+            report.class("near cap k", ok);
+            report.class("near cap wide w", writer_case(kind, &fits, creator, Form::W(MANY), &fits));
+            let past = grown(hi);
+            report.class("past the plan's cap", writer_case(kind, &past, creator, Form::K, &past));
         }
     }
 }
 
-/// Every writer success opens with the reader, over the class-table generator: a fresh seal, a
-/// retry over a partly sealed record, a retry over a fully sealed one, and a record with a field of
-/// a later version, which the writer refuses without altering it (laneB E1 fix-r5).
+/// Every writer success opens with every reader, over the class-table generator and the hostile
+/// classes `retry_opens` adds (laneB E1 fix-r5, fix-r6 item 4). Nothing is skipped silently: every
+/// kind with a sealed path must have been sealed and opened at least once, and every class must
+/// have reached the side it exists for (a success, or a refusal for the classes no writer accepts).
 #[test]
 fn every_writer_success_opens_with_the_reader() {
     let mut seed = Seed(0x5EED_0000_0000_0001);
-    for _ in 0..4 {
-        let picks: Vec<bool> = (0..40).map(|_| seed.below(3) == 0).collect();
+    let mut report = Report::default();
+    for round in 0..4 {
+        // the last round carries every path a kind lists, so a kind whose sealed fields the random
+        // picks never drew is still sealed once (the report fails a kind that never is)
+        let picks: Vec<bool> = (0..40).map(|_| round == 3 || seed.below(3) == 0).collect();
         let vals: Vec<Value> = (0..40).map(|_| seed.value()).collect();
         for spec in CATALOGUE {
             let plain = normalize_file_keys(spec.kind, &payload_for(spec.kind, &picks, &vals));
-            retry_opens(spec.kind, &plain, &mut seed);
+            retry_opens(spec.kind, &plain, &mut seed, round == 0, &mut report);
         }
+        // the kinds sealed ahead of the catalogue (`card.set`, §4.5): a card value, with or without
+        // its own avatar key, so a card's envelope form (§3.5) is generated too
+        for (kind, _, _) in chorus_core::seal::classes::SEALED_AHEAD {
+            let mut card =
+                json!({"name": vals[round % vals.len()].clone(), "pronouns": vals[(round + 1) % vals.len()].clone()});
+            if picks[round % picks.len()] {
+                card["avatar_key"] = json!(enc::b64(&[0x77; 32]));
+            }
+            let plain = json!({"card": card, "of_id": "mem_kai", "of_type": "member"});
+            retry_opens(kind, &plain, &mut seed, round == 0, &mut report);
+        }
+    }
+    println!("kind: exercised / skipped");
+    for (kind, (done, skipped)) in &report.kinds {
+        println!("  {kind}: {done} / {skipped}");
+    }
+    println!("class: writer successes (each opened by every reader) / refusals");
+    for (class, (ok, refused)) in &report.classes {
+        println!("  {class}: {ok} / {refused}");
+    }
+    let sealed_kinds: BTreeSet<&str> =
+        op::SEALED.iter().chain(chorus_core::seal::classes::SEALED_AHEAD).map(|(kind, _, _)| *kind).collect();
+    let never: Vec<String> = sealed_kinds
+        .iter()
+        .filter(|kind| report.kinds.get(**kind).is_none_or(|(done, _)| *done == 0))
+        .map(|kind| format!("{kind} ({})", report.skipped.get(kind).map_or("never generated", String::as_str)))
+        .collect();
+    assert!(never.is_empty(), "kinds with a sealed path never sealed and opened: {never:?}");
+    let reached = |class: &str, success: bool| {
+        report.classes.get(class).is_some_and(|(ok, refused)| if success { *ok > 0 } else { *refused > 0 })
+    };
+    for class in [
+        "fresh k",
+        "fresh w",
+        "partly sealed retry",
+        "fully sealed retry",
+        "bound list under lp",
+        "sealed list under lp",
+        "near cap k",
+    ] {
+        assert!(reached(class, true), "the class `{class}` never produced a writer success");
+    }
+    for class in [
+        "finish unpadded",
+        "card sealed as w",
+        "already sealed unpadded",
+        "bound list past lp",
+        "sealed list past lp",
+        "wrapped list past one lp of AD",
+        "near cap wide w",
+        "past the plan's cap",
+    ] {
+        assert!(reached(class, false), "the class `{class}` never met a writer refusal");
+    }
+    for class in ["finish unpadded", "card sealed as w", "already sealed unpadded", "wrapped list past one lp of AD"] {
+        assert!(!reached(class, true), "the class `{class}` produced a writer success");
     }
 }
