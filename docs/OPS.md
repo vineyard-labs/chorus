@@ -196,14 +196,24 @@ chorus-server migrate                   # run pending schema migrations (also au
   counts it among the copies that predate a purge. A directory an older build left under a final
   name with a half-written manifest is not a snapshot either: it counts for nothing and the nightly
   step only logs how many there are - nothing is deleted on the strength of a name.
-- Before the rename, the snapshot must pass the restore's own reader: a manifest within its bounds
+- Before the rename, the snapshot must pass the restore's own check, with no exception for an older
+  schema: `check_restorable` runs restore's own staged path - a manifest within its bounds
   (64 MiB, 500,000 attachments) that lists exactly the attachments the copied database marks
-  complete, and its projections must rebuild from its op log to what the copy holds (the same
-  comparison a restore makes after it migrates its copy; a copy of an older schema is checked by the
-  restore that migrates it instead). A snapshot the restore would refuse is not kept, the night
-  records `local nightly backup failed`, and rotation does not run, so the last good snapshot stays.
-  (An installation that outgrows the bound gets that alarm every night: raise the bound in the
-  writer and the reader together.)
+  complete, the database checksum, every attachment's bytes, SQLite's integrity, the migration of its
+  copy and the projection rebuild - so a copy an unmigrated database produces is checked exactly as a
+  restore would take it. A snapshot the restore would refuse is not kept, the night records
+  `local nightly backup failed`, and rotation does not run, so the last good snapshot stays. (An
+  installation that outgrows the bound gets that alarm every night: raise the bound in the writer and
+  the reader together.) A manual `backup` refuses a database this build has not migrated with one
+  message - start the server once, then back up - because the server migrates at start.
+- **A backup counts once it has been restore-checked.** A passing check leaves `verified.json` inside
+  the snapshot: a digest of the exact `manifest.json` it accepted, and nothing else. "Last backup" in
+  the page and in `/admin/health`, the nightly's "already taken today", rotation's retention counts
+  and the pool's "is any retained snapshot still naming this attachment" all read that marker and
+  nothing else, so a snapshot damaged after publication - a re-digested or edited manifest no longer
+  matches its marker - is never shown as a good backup and never lets an older copy be deleted. A
+  snapshot published before the marker existed (an upgrade) is checked once by the next rotation,
+  which writes it: an upgrade neither hides a good old backup nor deletes one.
 - Chorus takes over a backup directory (`backup.dir`, or `backup --to <dir>`) only when it is new,
   empty, or already marked with `.chorus-backups`; it then writes the marker and makes the
   directory owner-only. A directory holding anything else, even only entries named the way Chorus
@@ -221,15 +231,20 @@ chorus-server migrate                   # run pending schema migrations (also au
   parent. The restore stages owner-only too and reports success only after the published tree and
   its parent directory are synced.
 - Rotation per `keep_*`. Only plain directories count as snapshots: a symlink or junction named
-  like one is ignored, never followed. Before it deletes anything, and only then, rotation asks the
-  restore's own question of the retained copies, newest first: `restore`'s check stages a copy of the
+  like one is ignored, never followed. Only a snapshot with the marker above takes a retention slot:
+  one a restore would refuse is never counted, reported or deleted, and never lets an older copy go.
+  Before it deletes anything, and only then, rotation asks the restore's own question once more of
+  the retained copy it is about to keep - deletion cannot be undone, and a database damaged in place
+  leaves its manifest and marker untouched: `restore`'s check stages a copy of the
   snapshot in a `chorus-restore-<id>/` scratch inside the backup directory and runs it end to end
   (manifest bounds, the database checksum, every attachment's bytes, SQLite integrity, the migration,
   the projection rebuild); a copy a restore would refuse never displaces the last restorable one, and
   with no restorable copy in rotation, every copy stays. A check a crash leaves behind is removed by
   the next backup once it is a day old. After a snapshot rotates out - and whether or not one did -
   the backup pool reclaims attachments no retained snapshot names (and a purge waits for a copying
-  run before removing a purged attachment's pool copy): the pool holds no plaintext for good.
+  run before removing a purged attachment's pool copy; one that a run holds past that wait stays in
+  the purge's durable pending work, which every later purge pass and every start retries): the pool
+  holds no plaintext for good.
   **Pre-migration snapshots** (`pre-migrate-<ms>.db`, taken before every migration) are kept
   two-deep once a nightly snapshot on the current schema exists: they are a rollback aid, not an
   archive. They are written under `.unfinished-pre-migrate-<ms>.db` and renamed only once whole; an
