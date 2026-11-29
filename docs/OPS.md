@@ -178,6 +178,30 @@ chorus-server migrate                   # run pending schema migrations (also au
 
 ## 5. Backups (D-043)
 
+Four questions a local backup answers, kept apart (round 5, D-466):
+
+1. **What may be deleted from the pool** and **does this snapshot count** are different questions.
+   The keep set is built from *every complete snapshot directory on disk* - checked, unchecked, an
+   older build's, and one whose check failed alike: a pool file any of them names is kept. The
+   `verified.json` marker answers only the second question (health, the nightly's "already taken
+   today", which older copy rotation may delete). One function, `pool_references`, builds the keep
+   set; the purge's pool removal and rotation's reclaim use it and nothing else. A snapshot
+   directory is deleted only by rotation, and only after a verified newer copy exists.
+2. **Owed pool work is its own append-only durable queue** (`server_meta.purge_pool_owed`), never
+   part of a purge record a later purge replaces. A purge appends the copies it may owe in its
+   commit transaction; a new purge never overwrites or clears it; a hash leaves only when its unlink
+   returned ok/not-found under the pool's exclusive claim (or when a complete snapshot names it and
+   no pending purge still claims it). Every purge pass and every start retries the whole queue.
+3. **A marker certifies exactly the manifest bytes the restore check read.** `check_restorable`'s
+   staged path hands the digest of the bytes it parsed to the one marker writer, which refuses if
+   `manifest.json` on disk is no longer those bytes; the answer is never taken from a manifest
+   re-read after the check.
+4. **One source scan guards both rules.** It rejects any production function outside the allowed
+   `(file, function)` pairs that writes the marker's file name (the constant, `verified.json` or the
+   part-file spelling) or calls a restore-verification primitive (`verify_rebuild`,
+   `compare_rebuild`, `check_inventory`, `copy_hashed`, `PRAGMA integrity_check`, migrating a
+   snapshot copy), with no other condition.
+
 - Nightly at `backup.time`: a snapshot directory `backups/chorus-<stamp>-<rand>/` with
   `chorus.db` (`VACUUM INTO`: rows and none of the source's free pages or WAL, D-457) and
   `manifest.json` (database sha256, blob list); blobs are immutable and copied once into
@@ -208,12 +232,13 @@ chorus-server migrate                   # run pending schema migrations (also au
   message - start the server once, then back up - because the server migrates at start.
 - **A backup counts once it has been restore-checked.** A passing check leaves `verified.json` inside
   the snapshot: a digest of the exact `manifest.json` it accepted, and nothing else. "Last backup" in
-  the page and in `/admin/health`, the nightly's "already taken today", rotation's retention counts
-  and the pool's "is any retained snapshot still naming this attachment" all read that marker and
-  nothing else, so a snapshot damaged after publication - a re-digested or edited manifest no longer
-  matches its marker - is never shown as a good backup and never lets an older copy be deleted. A
-  snapshot published before the marker existed (an upgrade) is checked once by the next rotation,
-  which writes it: an upgrade neither hides a good old backup nor deletes one.
+  the page and in `/admin/health`, the nightly's "already taken today" and rotation's retention
+  counts all read that marker and nothing else, so a snapshot damaged after publication - a
+  re-digested or edited manifest no longer matches its marker - is never shown as a good backup and
+  never lets an older copy be deleted. A snapshot published before the marker existed (an upgrade)
+  is checked once by the next rotation, which writes it: an upgrade neither hides a good old backup
+  nor deletes one. The marker does not protect bytes: the pool's keep set is every complete
+  snapshot's manifest, marked or not (rule 1 above).
 - Chorus takes over a backup directory (`backup.dir`, or `backup --to <dir>`) only when it is new,
   empty, or already marked with `.chorus-backups`; it then writes the marker and makes the
   directory owner-only. A directory holding anything else, even only entries named the way Chorus
@@ -241,10 +266,10 @@ chorus-server migrate                   # run pending schema migrations (also au
   the projection rebuild); a copy a restore would refuse never displaces the last restorable one, and
   with no restorable copy in rotation, every copy stays. A check a crash leaves behind is removed by
   the next backup once it is a day old. After a snapshot rotates out - and whether or not one did -
-  the backup pool reclaims attachments no retained snapshot names (and a purge waits for a copying
-  run before removing a purged attachment's pool copy; one that a run holds past that wait stays in
-  the purge's durable pending work, which every later purge pass and every start retries): the pool
-  holds no plaintext for good.
+  the backup pool reclaims attachments no complete snapshot's manifest names (rule 1 above; and a
+  purge waits for a copying run before removing a purged attachment's pool copy; one that a run
+  holds past that wait stays in the purge's own durable queue, which every later purge pass and every
+  start retries): the pool holds no plaintext for good.
   **Pre-migration snapshots** (`pre-migrate-<ms>.db`, taken before every migration) are kept
   two-deep once a nightly snapshot on the current schema exists: they are a rollback aid, not an
   archive. They are written under `.unfinished-pre-migrate-<ms>.db` and renamed only once whole; an
