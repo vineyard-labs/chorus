@@ -611,6 +611,23 @@ pub fn before_publish(f: Option<BeforePublish>) {
     BEFORE_PUBLISH.with(|c| *c.borrow_mut() = f);
 }
 
+#[cfg(test)]
+type AfterStage = Box<dyn Fn(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: run after [`stage`] has read and verified a snapshot and before its answer can be
+    /// certified - the exact window a second writer could swap the manifest in (round 5 rule 3).
+    static AFTER_STAGE: std::cell::RefCell<Option<AfterStage>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Arm (or disarm with `None`) what [`check_restorable`] runs between [`stage`]'s answer and the
+/// marker it writes (round 5 rule 3's determinism).
+#[cfg(test)]
+fn after_stage(f: Option<AfterStage>) {
+    AFTER_STAGE.with(|hook| *hook.borrow_mut() = f);
+}
+
 /// Create one self-describing snapshot directory inside `to` (or configured `backup.dir`).
 /// The DB copy is a `VACUUM INTO`; blobs are copied by content hash. A snapshot a purge overlapped
 /// is discarded and taken once more (M1). The overlap is checked right after the database copy -
@@ -887,44 +904,36 @@ fn read_checked_blobs<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Ve
     decoder.deserialize_seq(BlobVisitor)
 }
 
-struct CountingReader<R> {
-    inner: R,
-    bytes: u64,
-}
-
-impl<R: Read> Read for CountingReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        self.bytes += n as u64;
-        Ok(n)
-    }
-}
-
-fn read_bounded_manifest(snapshot: &Path) -> anyhow::Result<Manifest> {
+fn read_manifest_and_digest(snapshot: &Path) -> anyhow::Result<(Manifest, String)> {
     let file = File::open(snapshot.join("manifest.json")).context("the snapshot has no manifest.json")?;
     let oversize = "the snapshot manifest exceeds the byte limit";
     let (max_bytes, max_blobs) = manifest_limits(snapshot);
     ensure!(file.metadata()?.len() <= max_bytes, "{oversize}");
-    let mut reader = CountingReader { inner: std::io::BufReader::new(file).take(max_bytes + 1), bytes: 0 };
+    // One read of the bytes, the digest of exactly those bytes, and the parse of the same bytes:
+    // a caller that certifies the result never re-reads a manifest that may have changed since
+    // (round 5 rule 3).
+    let mut bytes = Vec::new();
+    std::io::BufReader::new(file).take(max_bytes + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= max_bytes, "{oversize}");
+    let digest = format!("{:x}", Sha256::digest(&bytes));
     BLOB_LIMIT.set(max_blobs);
-    let parsed: Result<Manifest<CheckedBlobs>, _> = serde_json::from_reader(&mut reader);
+    let parsed: Result<Manifest<CheckedBlobs>, _> = serde_json::from_slice(&bytes);
     BLOB_LIMIT.set(MAX_INNER_MANIFEST_BLOBS);
-    // Drain any remaining bytes up to the cap so the byte count covers the whole file.
-    let mut sink = [0u8; 8 * 1024];
-    while reader.bytes <= max_bytes {
-        if reader.read(&mut sink)? == 0 {
-            break;
-        }
-    }
-    ensure!(reader.bytes <= max_bytes, "{oversize}");
     let manifest = parsed.map_err(redacted("the snapshot manifest is not the expected JSON"))?;
     ensure!(manifest.format == 1, "unsupported snapshot manifest format");
-    Ok(Manifest {
-        format: manifest.format,
-        created_at_ms: manifest.created_at_ms,
-        database_sha256: manifest.database_sha256,
-        blobs: manifest.blobs.0,
-    })
+    Ok((
+        Manifest {
+            format: manifest.format,
+            created_at_ms: manifest.created_at_ms,
+            database_sha256: manifest.database_sha256,
+            blobs: manifest.blobs.0,
+        },
+        digest,
+    ))
+}
+
+fn read_bounded_manifest(snapshot: &Path) -> anyhow::Result<Manifest> {
+    Ok(read_manifest_and_digest(snapshot)?.0)
 }
 
 fn push_percent_encoded_byte(out: &mut String, byte: u8) {
@@ -1168,11 +1177,20 @@ pub fn restore(from: &Path, into: &Path) -> anyhow::Result<()> {
 /// (round 4, D-443 (a)). A check that fails writes no marker at all.
 pub fn check_restorable(from: &Path, work: &Path) -> anyhow::Result<()> {
     let work = crate::private_fs::pin_trusted_dir(work)?;
-    stage(from, work.path(), |_| Ok(())).map(drop)?;
+    // the digest of the exact manifest bytes the staged path just accepted; the marker names that,
+    // never a manifest re-read later (round 5 rule 3)
+    let (scratch, checked) = stage(from, work.path(), |_| Ok(()))?;
+    drop(scratch);
+    #[cfg(test)]
+    AFTER_STAGE.with(|hook| {
+        if let Some(armed) = hook.borrow().as_ref() {
+            armed(from);
+        }
+    });
     // A snapshot that already carries a marker for this exact manifest is checked again (rotation
     // does before it deletes anything) but needs no second write.
     if !is_verified(from) {
-        write_marker(from)?;
+        write_marker(from, &checked)?;
     }
     Ok(())
 }
@@ -1187,13 +1205,15 @@ fn manifest_sha256(snapshot: &Path) -> anyhow::Result<String> {
 const VERIFIED_PART: &str = ".verified-part-";
 
 /// The one writer of a snapshot's verified marker, called by [`check_restorable`] and by nothing
-/// else, and only after the restore's own staged path passed on this snapshot. It names the
-/// manifest's exact bytes, so any later change to the manifest (a re-digest after damage, an edit)
-/// no longer matches and the snapshot stops counting.
-fn write_marker(snapshot: &Path) -> anyhow::Result<()> {
+/// else, and only after the restore's own staged path passed on this snapshot. `checked` is the
+/// digest [`stage`] returned for the manifest bytes it parsed; this writer refuses if the manifest
+/// on disk is no longer those bytes, so a marker can only ever certify what the check read (round 5
+/// rule 3). Any later change to the manifest (a re-digest after damage, an edit) stops matching and
+/// the snapshot stops counting.
+fn write_marker(snapshot: &Path, checked: &str) -> anyhow::Result<()> {
     let category = "the snapshot's verification marker could not be written";
-    let bytes =
-        serde_json::to_vec(&Verified { manifest_sha256: manifest_sha256(snapshot)? }).map_err(redacted(category))?;
+    ensure!(manifest_sha256(snapshot)? == checked, "the snapshot's manifest changed after the restore check read it");
+    let bytes = serde_json::to_vec(&Verified { manifest_sha256: checked.to_string() }).map_err(redacted(category))?;
     let marker = snapshot.join(VERIFIED);
     let part = snapshot.join(format!("{VERIFIED_PART}{:08x}", rand::random::<u32>()));
     let mut file = crate::private_fs::create_private_file(&part).map_err(redacted(category))?;
@@ -1250,7 +1270,7 @@ fn restore_with_hook(
     let target = parent.join(into.file_name().context("restore destination has no name")?);
     ensure!(target.symlink_metadata().is_err(), "restore destination already exists");
 
-    let scratch = stage(from, &parent, &sync_dir)?;
+    let (scratch, _) = stage(from, &parent, &sync_dir)?;
     before_publish();
     let result = scratch.publish(&target).and_then(|()| {
         sync_dir(&parent).map_err(|_| {
@@ -1265,11 +1285,13 @@ fn restore_with_hook(
 
 /// Copy and verify `from` into a fresh private scratch inside `parent`: everything a restore checks
 /// before it publishes, with every directory it made synced. On failure the scratch is cleaned up.
+/// The digest it returns is of the exact manifest bytes it parsed and verified, so a caller can
+/// certify that answer without re-reading the manifest (round 5 rule 3).
 fn stage(
     from: &Path,
     parent: &Path,
     sync_dir: impl Fn(&Path) -> std::io::Result<()>,
-) -> anyhow::Result<crate::private_fs::Scratch> {
+) -> anyhow::Result<(crate::private_fs::Scratch, String)> {
     ensure!(from.is_dir(), "backup directory does not exist");
     // what an interrupted restore or check left here (Astra R2-7)
     crate::private_fs::sweep_abandoned(parent, crate::private_fs::RESTORE_SCRATCH, crate::private_fs::ABANDONED_AFTER);
@@ -1277,8 +1299,8 @@ fn stage(
     let mut scratch = crate::private_fs::Scratch::acquire(parent, &scratch_name)
         .context("creating private restore staging directory")?;
     let staging = scratch.create_tree()?;
+    let (manifest, checked) = read_manifest_and_digest(from)?;
     let result = (|| -> anyhow::Result<()> {
-        let manifest = read_bounded_manifest(from)?;
         let database = staging.join(DATABASE_NAME);
         // back what the backup took (data_locations), each to its place in the new data
         // directory: the database first (the blobs to copy are the ones its copy names)
@@ -1350,7 +1372,7 @@ fn stage(
         }
         Ok(())
     })();
-    result.map(|()| scratch)
+    result.map(|()| (scratch, checked))
 }
 
 fn valid_time(time: &str) -> bool {
@@ -2715,6 +2737,41 @@ mod tests {
         assert!(legacy.join(MANIFEST_NAME).is_file(), "the complete legacy snapshot is kept");
         assert!(!is_verified(&legacy), "the failing check marked nothing");
         assert!(pooled.is_file(), "rotation's reclaim took the legacy snapshot's only attachment");
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// Round 5 rule 3 (finding 3): a marker certifies exactly the manifest bytes the restore check
+    /// read. A second writer between the staged read and the marker used to let the check pass for
+    /// M0 while the marker named M1, so health, scheduling and retention counted a copy no restore
+    /// had staged. `stage` now hands its digest to the writer, which refuses when the manifest on
+    /// disk is no longer those bytes.
+    #[test]
+    fn check_refuses_a_manifest_swapped_after_the_staged_read() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-swap-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (cfg, _) = data_with_one_attachment(&src.0);
+        let root = cfg.backup_dir();
+        let snapshot = create(&cfg, None).unwrap();
+        let checked = read_bounded_manifest(&snapshot).unwrap();
+        // M1: the same database and blobs under a different manifest, as a re-digest or an edit leaves
+        let mut swapped = read_bounded_manifest(&snapshot).unwrap();
+        swapped.created_at_ms += 1;
+        let swapped_bytes = serde_json::to_vec_pretty(&swapped).unwrap();
+        let work = src.0.join("work");
+        fs::create_dir(&work).unwrap();
+        let armed = snapshot.clone();
+        after_stage(Some(Box::new(move |from: &Path| {
+            assert_eq!(from, armed, "the barrier runs on the snapshot the check just staged");
+            fs::write(from.join(MANIFEST_NAME), &swapped_bytes).unwrap();
+        })));
+        let error = format!("{:#}", check_restorable(&snapshot, &work).unwrap_err());
+        after_stage(None);
+        assert!(error.contains("changed after the restore check read it"), "{error}");
+        assert!(!is_verified(&snapshot), "a marker certified a manifest the check never read");
+        // the swap happened: the manifest on disk is the one no staged path accepted
+        assert_ne!(read_bounded_manifest(&snapshot).unwrap().created_at_ms, checked.created_at_ms);
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&src.0).unwrap();
     }
