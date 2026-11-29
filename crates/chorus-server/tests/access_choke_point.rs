@@ -138,8 +138,8 @@ const RULES: &[Rule] = &[
                 reason: "projector writes & `refresh_channel_guests` table maintenance",
             },
             AllowEntry {
-                file: "crates/chorus-server/src/spaces.rs",
-                reason: "`spaces::list` guest channel-override membership check until Slice 1b `access/`",
+                file: "crates/chorus-server/src/access/read.rs",
+                reason: "`read::SPACE_SQL`: a guest of one of a space's channels may know the space exists (§2.6)",
             },
             AllowEntry { file: "crates/chorus-core/src/model.rs", reason: "pure core op projection model table map" },
             AllowEntry { file: "crates/chorus-core/src/op.rs", reason: "op kind catalogue table names" },
@@ -166,7 +166,11 @@ const RULES: &[Rule] = &[
             },
             AllowEntry {
                 file: "crates/chorus-server/src/spaces.rs",
-                reason: "membership writes & Slice 1a `list`/`accounts_in`/`authors`/`existing_dm` until Slice 1b `access/`",
+                reason: "membership writes & `present`/`accounts_in`/`existing_dm` until Slice 1b `access/`",
+            },
+            AllowEntry {
+                file: "crates/chorus-server/src/access/redact.rs",
+                reason: "DM-member authors of author cards and avatars (`public_author_source`, `space_author_source`, `author_avatar_visible`, moved from `spaces.rs`)",
             },
             AllowEntry {
                 file: "crates/chorus-server/src/digests.rs",
@@ -415,8 +419,8 @@ const RULES: &[Rule] = &[
                 reason: "`CurrentView` scope filter until Slice 1b `access/`",
             },
             AllowEntry {
-                file: "crates/chorus-server/src/spaces.rs",
-                reason: "space/author/avatar read scope check until Slice 1b `access/`",
+                file: "crates/chorus-server/src/access/redact.rs",
+                reason: "author/avatar read scope check (`access::redact`, moved from `spaces.rs`)",
             },
             AllowEntry {
                 file: "crates/chorus-server/src/access/read.rs",
