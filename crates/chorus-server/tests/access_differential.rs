@@ -3541,35 +3541,6 @@ fn planted_leak_spec() -> TestCaseSpec {
     }
 }
 
-/// Review r4 high 4, negative control: account 0 needs identity level 2. Its level-1 device
-/// session is refused `upgrade_required` by the reference while the server does not enforce the
-/// level at ingest, so the two answers differ; a classifier that re-judged with an owner subject
-/// and a live mode filed that difference under D-454.
-fn identity_level_spec() -> TestCaseSpec {
-    TestCaseSpec {
-        init: InitConfig {
-            seed: 0x000A_CCE5_51A0_0006,
-            d_is_admin: false,
-            has_guest_c: false,
-            follow_b_to_a: false,
-            open_restore_early: false,
-            build_deep_thread: false,
-            identity_level: true,
-        },
-        steps: vec![GenStep::SendMessage {
-            actor: 0,
-            dev: 0,
-            ch: 2,
-            vis: MsgVis::All,
-            with_blob: false,
-            with_poll: false,
-            reply_to: None,
-            forward_of: None,
-            mention_member: false,
-        }],
-    }
-}
-
 /// Review r4 high 7: a public message and another account's aside in one channel, then enough
 /// cheap steps that reader family 2 (channels and the message page) runs for Bravo, who may fetch
 /// the public one and not the aside: the two page plants then have something to inject and omit.
@@ -3800,24 +3771,55 @@ fn access_differential_catches_planted_leaks() {
             }
         }
     }
-    // Review r4 high 4, negative control 1: a level-1 device whose account needs identity level 2    // is refused `upgrade_required` by the reference while today's ingest accepts it. Judged with
-    // the original device subject, no entry explains it; an owner subject (no device level) let the
-    // acceptance match D-454's legacy-floor answer.
-    let run_dev = |plant: Plant| -> Result<(), TestCaseError> {
-        LOCAL_DRIFT.with(|cell| {
-            *cell.borrow_mut() = Some(Arc::new(DriftTracker::load().expect("load fixtures/access/known_drift.json")))
+    // Review r4 high 4, negative control 1, asked of the classifier itself (1a review r4 Opus low
+    // 2): a level-1 device whose account needs identity level 2 is refused `upgrade_required` by
+    // the reference, and an acceptance of it is nobody's listed entry. The acceptance is
+    // synthesized, not today's ingest: the control used to run the server and passed only because
+    // the server has no version gate yet, so the gate's arrival would have blamed the classifier.
+    {
+        let mut h = WorldHarness::new(&InitConfig {
+            seed: 0x000A_CCE5_51A0_0006,
+            d_is_admin: false,
+            has_guest_c: false,
+            follow_b_to_a: false,
+            open_restore_early: false,
+            build_deep_thread: false,
+            identity_level: true,
         });
-        PLANT.with(|p| p.set(plant));
-        let out = run_case(&identity_level_spec(), &AtomicU64::new(0), &AtomicU64::new(0));
-        PLANT.with(|p| p.set(Plant::None));
-        out
-    };
-    match run_dev(Plant::None) {
-        Ok(()) => panic!("a device below its account's identity level was explained by a listed entry"),
-        Err(e) => {
-            let msg = e.to_string();
-            assert!(msg.contains("UNLISTED"), "the device-level control failed for another reason: {msg}");
-        }
+        let (channel, scope) = h.channels[2].clone();
+        let now = h.now;
+        let alpha = h.accounts[0].id.clone();
+        let member = h.accounts[0].members[0].clone();
+        let device = h.accounts[0].devices[0].0.clone();
+        let fresh = h.next_id(90);
+        let mut send = make_op(
+            h.next_id(91),
+            "message.send",
+            &scope,
+            Some(&fresh),
+            now,
+            5,
+            1,
+            json!({"channel_id": channel, "authors": [member], "text": "below the level", "entities": [],
+                   "attachments": []}),
+        );
+        send.account_id = Some(alpha);
+        send.device_id = Some(device);
+        let w = h.world_snapshot();
+        let device_subject = h.device_subject(0, 0);
+        let rf = ref_sig(&judge_write(&w, &device_subject, &send, Mode::Live, now));
+        assert_eq!(rf.0, "upgrade_required", "the reference refuses the device below its level: {rf:?}");
+        let accepted: Sig = ("ok".into(), String::new(), false, None);
+        assert_eq!(
+            classify_answer_drift(&w, &device_subject, &send, &accepted, &rf, now, Mode::Live),
+            None,
+            "an acceptance below the identity level is nobody's listed entry"
+        );
+        assert_eq!(
+            classify_answer_drift(&w, &h.owner_subject(0), &send, &accepted, &rf, now, Mode::Live),
+            Some("d454_guest_or_history_drift"),
+            "the owner-subject judgement is what the old classifier filed"
+        );
     }
     // Review r4 high 4, negative control 2: a restore replay judged live. This op is preserved in
     // an open window, so its replay is admitted while its live answer holds it. A classifier that
