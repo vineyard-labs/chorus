@@ -1036,8 +1036,9 @@ every **3rd** step and **touched objects** every step (§6.2).
 **What 1a drives, and its known gaps (1a review r3).** Driven and compared both ways with the
 reference: A.1 every generated write; A.3 for every account (the space's owner too) and each probed
 message `message.edit`/`delete`/`restore`/`pin`, `reaction.add`, `read.mark`, a reply, a
-`message.forward` and a thread naming it, plus a send into each touched channel; A.4 seventeen
-kinds (the fifteen hold-eligible ones with a real `message.forward`, and `read.mark`/`read.set`);
+`message.forward` and a thread naming it, plus a send into each touched channel; A.4 the
+hand-listed kinds (the hold-eligible ones with a real `message.forward`, `read.mark`/`read.set`,
+the `@own`/`@ownch` variants) **plus the catalogue-derived set of round 7** (§6.1, round 7);
 A.5 the enqueue and delivery sets of forced-wants recipients (`notify_channel:<root>` = `all` for
 every account) with title, text and `reply_as`; the reader families (sync over every op of the log,
 `messages::one`/`list`/`channels`, `spaces::list`/`authors`, `search::messages` and
