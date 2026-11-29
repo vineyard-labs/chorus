@@ -665,10 +665,11 @@ pub const TABLES: &[Table] = &[
                 "server settings and counters: instance id, epoch, schema version, VAPID key, last error (no \
                  content); legacy keys from the parked offsite uploader (D-466) - `offsite_receipts`, \
                  `offsite_last_failure_at`, `offsite_last_failure_kind` and `offsite_publishing_since` - keep \
-                 only object keys, sizes, digests and times, and a purge clears them; `purge_pool_owed` is the \
-                 durable queue of blob hashes whose copy in the backup pool a purge still owes a retry (round 5 \
-                 rule 2): hashes only, append-only across purges, and only the retry that settles a hash removes \
-                 it, so no purge's erase rule touches it",
+                 only object keys, sizes, digests and times, and a purge clears them; the `purge_pool_owed:<hash>` \
+                 keys are the durable queue of blob hashes whose copy in the backup pool a purge still owes a \
+                 retry (round 5 rule 2, round 6: one row per hash, value the time it was queued): hashes only, \
+                 append-only across purges, and only the retry that settles a hash removes its row, so no \
+                 purge's erase rule touches it",
             ),
         ],
         // D-466: the offsite uploader is parked, but a database from a build that ran it may still
@@ -952,7 +953,7 @@ pub const FILES: &[Location] = &[
              (round 5 rule 1): one leaves when the last snapshot naming it rotates out (rotation reclaims the \
              pool), and a purge removes a purged attachment's copy as it removes the live file (Astra R6-7); a \
              snapshot that still names it keeps its copy, and a copy a busy pool would not yield stays in the \
-             purge's durable queue (`server_meta.purge_pool_owed`) until the retry removes it",
+             purge's durable queue (a `server_meta.purge_pool_owed:<hash>` row) until the retry removes it",
         ),
         backup: InBackup::No("it is the backup"),
     },
@@ -1625,7 +1626,8 @@ mod tests {
         let meta = TABLES.iter().find(|t| t.name == "server_meta").expect("server_meta is declared");
         assert!(meta.content.is_empty(), "the queue holds hashes, not content");
         let described = meta.plain.iter().find(|(col, _)| *col == "value").map(|(_, what)| *what).unwrap_or("");
-        assert!(described.contains("purge_pool_owed"), "the durable pool queue is declared: {described}");
+        assert!(described.contains("purge_pool_owed:<hash>"), "the durable pool queue is declared: {described}");
+        assert!(described.contains("one row per hash"), "each owed hash is its own row (round 6): {described}");
         assert!(described.contains("hashes only") && described.contains("append-only"), "{described}");
         let Erase::Rules(rules) = meta.erase else { panic!("server_meta has erase rules") };
         assert!(

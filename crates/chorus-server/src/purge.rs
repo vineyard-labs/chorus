@@ -90,9 +90,9 @@ fn blobs_of(conn: &Connection, ids: &[String]) -> anyhow::Result<BTreeSet<String
 /// [`crate::blobs::destination_may_go`]). The check and the delete are one IMMEDIATE transaction, so
 /// an upload that settles between them is either seen by the check or waits for it (D1 round 7
 /// finding 3); the caller holds the upload/purge lock, so the unlink cannot race a rename onto the
-/// same file either. The backup pool is a second copy of the same bytes (D-443): the caller hands
-/// the hash to [`crate::backup::drop_purged_pool_blob`] and keeps it in its durable pending work
-/// while the pool is busy (round 4 finding 1).
+/// same file either. The backup pool is a second copy of the same bytes (D-443): its removal is
+/// owed in the durable pool queue from the purge's commit, and settled by the queue's batch retry
+/// (round 4 finding 1, round 6 item 2).
 pub(crate) fn drop_unused_blob(
     cfg: &Config,
     conn: &Connection,
@@ -172,89 +172,123 @@ const SCRUB: &str = "purge_scrub";
 /// that reported part of the job and can never complete it.
 const PENDING: &str = "purge_pending";
 
-/// `server_meta` key: the hashes whose copy in the backup pool a committed purge still owes a
-/// removal, as a JSON list (round 5 rule 2). It is **append-only across purges**: a purge appends
-/// its own candidates in the same transaction that commits it, and a new purge never replaces or
-/// clears what an earlier one still owes, so a second purge while the pool is busy cannot make the
-/// first one's copy disappear. A hash leaves only when its unlink returned ok/not-found under the
-/// pool's exclusive claim (or when it no longer needs one: see [`retry_pool_owed`]). Hashes only,
-/// so it is a `server_meta` setting declared in [`crate::data_locations`], not content.
-const POOL_OWED: &str = "purge_pool_owed";
+/// `server_meta` key prefix of the durable pool queue: one row `purge_pool_owed:<hash>` per hash
+/// whose copy in the backup pool a committed purge still owes a removal (round 5 rule 2, round 6
+/// item 2). It is **append-only across purges**: a purge adds its own candidates in the same
+/// transaction that commits it, and a new purge never replaces or clears what an earlier one still
+/// owes. A row leaves only when [`crate::backup::drop_purged_pool_blobs`] settled its hash (its
+/// unlink returned ok/not-found under the pool's exclusive claim, or a complete snapshot names it),
+/// or when the purge's file phase found the live bytes stay. One row per hash, so adding or
+/// settling one is one keyed write, never a rewrite of the whole queue. Hashes only, so these are
+/// `server_meta` settings declared in [`crate::data_locations`], not content.
+const POOL_OWED: &str = "purge_pool_owed:";
 
-fn read_pool_owed(conn: &Connection) -> anyhow::Result<Vec<String>> {
-    match crate::db::meta(conn, POOL_OWED)? {
-        Some(raw) => Ok(serde_json::from_str(&raw)?),
-        None => Ok(Vec::new()),
-    }
+/// The end of [`POOL_OWED`]'s key range (`;` follows `:`), so the queue is read off the key index.
+const POOL_OWED_END: &str = "purge_pool_owed;";
+
+/// The round-5 build's spelling of the queue, one JSON list under this key. That build was never
+/// deployed or merged, but a test install may have run it: the first retry converts its list into
+/// rows (each row first, the old key last, so a crash in between converts again).
+const POOL_OWED_LEGACY: &str = "purge_pool_owed";
+
+/// How many owed hashes one retry settles: what the start does before it serves, under one pool
+/// claim and one keep set; the nightly loop's background pass continues in batches of the same size
+/// (round 6 item 2). Public for the backlog test.
+#[doc(hidden)]
+pub const POOL_OWED_BATCH: usize = 256;
+
+/// How long one background pass keeps taking batches before it leaves the rest to the next minute.
+const POOL_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The first `limit` owed hashes, in key order (`None`: all of them).
+fn read_pool_owed(conn: &Connection, limit: Option<usize>) -> anyhow::Result<Vec<String>> {
+    let limit = limit.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
+    let mut st = conn.prepare(
+        "SELECT substr(key, length(?1) + 1) FROM server_meta WHERE key > ?1 AND key < ?2 ORDER BY key LIMIT ?3",
+    )?;
+    Ok(st.query_map(params![POOL_OWED, POOL_OWED_END, limit], |r| r.get(0))?.collect::<Result<_, _>>()?)
 }
 
-fn save_pool_owed(conn: &Connection, owed: &[String]) -> anyhow::Result<()> {
-    if owed.is_empty() {
-        conn.execute("DELETE FROM server_meta WHERE key = ?1", [POOL_OWED])?;
-    } else {
-        crate::db::set_meta(conn, POOL_OWED, &serde_json::to_string(owed)?)?;
-    }
-    Ok(())
-}
-
-/// Append the hashes this purge's commit may owe a pool removal for: every stored file the file
-/// phase re-checks, and the destination of each unfinished upload. Called inside the purge's own
-/// transaction, so the queue is durable before the first unlink and a crash leaves the retry; the
-/// file phase settles each hash as it learns whether the live bytes went (round 5 rule 2).
+/// Add the hashes this purge's commit may owe a pool removal for: every stored file the file phase
+/// re-checks, and the destination of each unfinished upload. Called inside the purge's own
+/// transaction, so the queue is durable before the first unlink and a crash leaves the retry; a row
+/// already there is left as it is (round 5 rule 2).
 fn owe_pool_copies(conn: &Connection, hashes: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
-    let mut owed = read_pool_owed(conn)?;
+    let mut st = conn.prepare("INSERT OR IGNORE INTO server_meta(key, value) VALUES (?1 || ?2, ?3)")?;
+    let at = crate::now_ms().to_string();
     for hash in hashes {
-        if crate::blobs::valid_hash(&hash) && !owed.contains(&hash) {
-            owed.push(hash);
+        if crate::blobs::valid_hash(&hash) {
+            st.execute(params![POOL_OWED, hash, at])?;
         }
     }
-    save_pool_owed(conn, &owed)
-}
-
-/// Forget one settled hash, leaving every other entry where it is.
-fn settle_pool_owed(conn: &Connection, hash: &str) -> anyhow::Result<()> {
-    let mut owed = read_pool_owed(conn)?;
-    if let Some(index) = owed.iter().position(|entry| entry == hash) {
-        owed.remove(index);
-        save_pool_owed(conn, &owed)?;
-    }
     Ok(())
 }
 
-/// The whole queue, retried by every purge pass and every start (round 5 rule 2). A hash a complete
-/// snapshot names is dropped without unlinking when no pending purge still claims it: the bytes are
-/// not purged content any more (a snapshot keeps them, or a survivor re-uploaded them), so there is
-/// nothing left to remove. While a pending purge still names the hash, that purge's content rule
-/// decides ([`crate::backup::drop_purged_pool_blob`] keeps a complete snapshot's copy and settles
-/// the entry). A busy pool leaves the entry for the next pass; the queue's order is kept.
-fn retry_pool_owed(cfg: &Config, conn: &Connection) -> anyhow::Result<()> {
-    let mut owed = read_pool_owed(conn)?;
-    if owed.is_empty() {
+/// Forget settled hashes, in one transaction, leaving every other row where it is.
+fn settle_pool_owed(conn: &Connection, hashes: &[String]) -> anyhow::Result<()> {
+    if hashes.is_empty() {
         return Ok(());
     }
-    let claimed: std::collections::HashSet<String> =
-        read_pending(conn)?.map(|pending| pending.pool_candidates()).unwrap_or_default();
-    // fail closed: a keep set this code cannot read leaves every entry queued for a later pass
-    let Ok(references) = crate::backup::pool_references_for(cfg) else { return Ok(()) };
-    while let Some(hash) = owed.first().cloned() {
-        let done = if references.contains(&hash) && !claimed.contains(&hash) {
-            true
-        } else {
-            crate::backup::drop_purged_pool_blob(cfg, &hash)
-        };
-        if !done {
-            // the pool is busy for every later entry too: the next pass retries the whole queue
-            break;
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    {
+        let mut st = tx.prepare("DELETE FROM server_meta WHERE key = ?1 || ?2")?;
+        for hash in hashes {
+            st.execute(params![POOL_OWED, hash])?;
         }
-        owed.remove(0);
-        save_pool_owed(conn, &owed)?;
     }
+    tx.commit()?;
     Ok(())
+}
+
+/// Turn the round-5 JSON list (if a test install left one) into rows.
+fn convert_legacy_pool_owed(conn: &Connection) -> anyhow::Result<()> {
+    let Some(raw) = crate::db::meta(conn, POOL_OWED_LEGACY)? else { return Ok(()) };
+    let hashes: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+    owe_pool_copies(conn, hashes)?;
+    conn.execute("DELETE FROM server_meta WHERE key = ?1", [POOL_OWED_LEGACY])?;
+    Ok(())
+}
+
+/// One bounded batch of the queue (round 5 rule 2, round 6 item 2): at most [`POOL_OWED_BATCH`]
+/// rows, under one exclusive pool claim and one keep set
+/// ([`crate::backup::drop_purged_pool_blobs`]). A hash a complete snapshot names is settled without
+/// an unlink - the snapshot keeps its copy, and the file leaves with the last snapshot naming it;
+/// that holds whether or not a pending purge still names the hash, so the purge's content rule and
+/// the queue's agree. A row the batch could not settle (a busy pool, an unlink that failed) stays as
+/// it is for the next pass. Returns how many rows the batch settled.
+fn retry_pool_owed(cfg: &Config, conn: &Connection) -> anyhow::Result<usize> {
+    convert_legacy_pool_owed(conn)?;
+    let batch = read_pool_owed(conn, Some(POOL_OWED_BATCH))?;
+    if batch.is_empty() {
+        return Ok(0);
+    }
+    let settled = crate::backup::drop_purged_pool_blobs(cfg, &batch);
+    settle_pool_owed(conn, &settled)?;
+    Ok(settled.len())
+}
+
+/// The background pass the nightly loop runs every minute (round 6 item 2): what the start left of
+/// the queue, in batches of [`POOL_OWED_BATCH`], while each batch settles all of its rows and for at
+/// most [`POOL_DRAIN_BUDGET`]. It never replaces a row: one it cannot settle stays for the next
+/// minute. Best effort: a failure is logged and the next minute tries again.
+pub fn drain_pool_owed(cfg: &Config) {
+    let outcome = (|| -> anyhow::Result<()> {
+        if !cfg.db_path().is_file() {
+            return Ok(());
+        }
+        let conn = crate::db::open(&cfg.db_path())?;
+        let started = std::time::Instant::now();
+        while retry_pool_owed(cfg, &conn)? == POOL_OWED_BATCH && started.elapsed() < POOL_DRAIN_BUDGET {}
+        Ok(())
+    })();
+    if let Err(error) = outcome {
+        tracing::warn!(error = %error, "purge: the backup pool queue could not be retried; the next minute tries again");
+    }
 }
 
 /// What the durable pool queue still owes (`/admin/health`, and the tests that drive it).
 pub fn pool_owed(conn: &Connection) -> anyhow::Result<Vec<String>> {
-    read_pool_owed(conn)
+    read_pool_owed(conn, None)
 }
 
 /// What [`PENDING`] holds. `run` names this purge so its audit line is written once however many
@@ -285,10 +319,10 @@ pub struct Pending {
 }
 
 impl Pending {
-    /// The hashes this purge's file phase has not settled yet: every stored file it will re-check,
-    /// plus the destination of each unfinished upload. While one of these is still here, a queued
-    /// pool copy is that purge's content decision, not the queue retry's (round 5 rule 2). Owed pool
-    /// work itself is *not* part of this record: it lives in [`POOL_OWED`], which no purge replaces.
+    /// The hashes this purge's commit may owe a pool removal for: every stored file its file phase
+    /// will re-check, plus the destination of each unfinished upload, queued in the commit's own
+    /// transaction (round 5 rule 2). Owed pool work itself is *not* part of this record: it lives in
+    /// [`POOL_OWED`], which no purge replaces.
     fn pool_candidates(&self) -> std::collections::HashSet<String> {
         self.blobs
             .iter()
@@ -314,8 +348,8 @@ pub fn crashes_after(n: usize) {
 
 /// Every step a test can stop after (1: the commit, then one per stage of [`finish_pending`]). There
 /// is no step 6: the last durable thing is the scrub, whose own key is retried, so the pending key
-/// is gone by then - unless a busy pool still owes copies, which the record keeps on purpose
-/// (round 4 finding 1).
+/// is gone by then. Owed pool copies are not kept in it: they are the durable queue's rows, which
+/// outlive the record (round 5 rule 2).
 pub const CRASH_STEPS: &[usize] = &[1, 2, 3, 4, 5];
 
 fn step(n: usize) -> anyhow::Result<()> {
@@ -376,10 +410,9 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
         crate::db::pending_migrations(conn)? == 0,
         "the database needs migrating first: start the server once, then purge"
     );
-    // work an earlier purge left behind (D-462) belongs to it, not to this one; its owed pool copies
-    // are retried even when its record is already gone (round 5 rule 2)
+    // work an earlier purge left behind (D-462) belongs to it, not to this one; one batch of owed
+    // pool copies is retried even when its record is already gone (round 5 rule 2)
     finish_pending(cfg, conn)?;
-    retry_pool_owed(cfg, conn)?;
     let purge_guard = match target {
         Target::Account(_) => Some(crate::blobs::UploadPurgeGuard::exclusive(cfg)?),
         Target::Op(_) | Target::Message(_) => None,
@@ -460,23 +493,32 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
         (ids, pending)
     };
     step(1)?;
-    // and now what the commit could not hold: files, the audit line and the scrub (D-462)
+    // and now what the commit could not hold: files, the audit line and the scrub (D-462), then one
+    // batch of the pool queue - this purge's own copies in line with any earlier ones
     finish_recorded(cfg, conn, &pending)?;
+    retry_pool_owed(cfg, conn)?;
     Ok(ids)
 }
 
 /// Finish what [`PENDING`] records (D-462): an earlier run's files, blobs, audit line and scrub.
 /// Every step is idempotent, so a run that stops in the middle is finished by the next one; the
-/// key goes last. `None` when there was nothing pending.
+/// key goes last. Then one bounded batch of the pool queue, whether or not a record was pending
+/// (round 6 item 2). `None` when there was nothing pending.
 pub fn finish_pending(cfg: &Config, conn: &Connection) -> anyhow::Result<Option<Pending>> {
-    let Some(pending) = read_pending(conn)? else { return Ok(None) };
-    tracing::warn!(
-        asked = %pending.asked,
-        ops = pending.ids.len(),
-        "finishing a purge that an earlier run could not complete"
-    );
-    finish_recorded(cfg, conn, &pending)?;
-    Ok(Some(pending))
+    let finished = match read_pending(conn)? {
+        Some(pending) => {
+            tracing::warn!(
+                asked = %pending.asked,
+                ops = pending.ids.len(),
+                "finishing a purge that an earlier run could not complete"
+            );
+            finish_recorded(cfg, conn, &pending)?;
+            Some(pending)
+        }
+        None => None,
+    };
+    retry_pool_owed(cfg, conn)?;
+    Ok(finished)
 }
 
 /// Write the pending record after a phase, so a retry starts from what is left (round 3 finding 4).
@@ -485,21 +527,20 @@ fn save_pending(conn: &Connection, pending: &Pending) -> anyhow::Result<()> {
 }
 
 /// [`finish_pending`]'s steps for one recorded purge, in the order a crash shrinks:
-/// (0) the pool copies the durable queue still owes, (1) the export bundles and CLI exports of
+/// (1) the export bundles and CLI exports of
 /// the authors (D-458), (2) the target's upload part files, (3) the stored files nothing needs any
 /// more, (4) the audit line, (5) the scrub.
 ///
 /// Each finished phase is cleared from [`PENDING`] before the next one starts, and the key is
 /// deleted before the scrub. Owed pool work is never part of this record: it is the append-only
-/// [`POOL_OWED`] queue, which every pass retries and no purge replaces (round 5 rule 2). A retried
+/// [`POOL_OWED`] queue, which no purge replaces (round 5 rule 2). This phase only settles the rows of
+/// hashes whose live bytes stay; the pool copies themselves are removed by the queue's batch retry
+/// the caller runs next, under one claim and one keep set (round 6 item 2). A retried
 /// step must never run again against files that arrived after the purge (a survivor's new upload of
 /// the same bytes, a new CLI export). `purge_scrub` is its own durable key that [`finish_if_pending`]
 /// retries (round 3 finding 4).
 fn finish_recorded(cfg: &Config, conn: &Connection, recorded: &Pending) -> anyhow::Result<()> {
     let mut pending = recorded.clone();
-    // The whole pool queue first: a run may have held the shared claim beyond the purge's wait, or a
-    // crash may have left this purge's commit before a single unlink (round 5 rule 2).
-    retry_pool_owed(cfg, conn)?;
     if !pending.exports_done {
         data_locations::erase_files(cfg, conn, &pending.authors)?;
         pending.exports_done = true;
@@ -532,16 +573,13 @@ fn finish_recorded(cfg: &Config, conn: &Connection, recorded: &Pending) -> anyho
                 // the shared destination is a stored file: the one "who still needs these bytes"
                 // rule decides, never this loop (D-456)
                 if drop_unused_blob(cfg, conn, &hash, &pending.authors, &mut named)? {
+                    // the pool's copy goes with the live file: its row, owed since the commit, is
+                    // the queue's batch retry's to settle (round 5 rule 2, round 6 item 2)
                     pending.deleted.push(hash.clone());
-                    // the pool's copy goes with the live file; a busy pool leaves the hash in the
-                    // durable queue for the next pass (round 5 rule 2)
-                    if crate::backup::drop_purged_pool_blob(cfg, &hash) {
-                        settle_pool_owed(conn, &hash)?;
-                    }
                 } else {
                     // the live bytes stay (a survivor still needs them): not purged content, so the
                     // queue entry this purge committed is settled without unlinking
-                    settle_pool_owed(conn, &hash)?;
+                    settle_pool_owed(conn, std::slice::from_ref(&hash))?;
                 }
                 crate::blobs::cleanup_done(conn, &hash, &account, &file)?;
             } else {
@@ -566,22 +604,16 @@ fn finish_recorded(cfg: &Config, conn: &Connection, recorded: &Pending) -> anyho
     // hash must not replay an earlier one onto a survivor's post-purge re-upload (round 4 finding 9a).
     while let Some(h) = pending.blobs.first().cloned() {
         if drop_unused_blob(cfg, conn, &h, &pending.authors, &mut named)? {
+            // ... and its pool copy stays owed in the durable queue, never in a hope that a later
+            // backup succeeds (round 5 rule 2): the batch retry after this phase removes it
             pending.deleted.push(h.clone());
-            // ... and its pool copy: a busy pool leaves the hash in the durable queue, never in a
-            // hope that a later backup succeeds (round 5 rule 2)
-            if crate::backup::drop_purged_pool_blob(cfg, &h) {
-                settle_pool_owed(conn, &h)?;
-            }
         } else {
             // the live bytes stay: the queue entry is not purged content any more
-            settle_pool_owed(conn, &h)?;
+            settle_pool_owed(conn, std::slice::from_ref(&h))?;
         }
         pending.blobs.retain(|x| x != &h);
         save_pending(conn, &pending)?;
     }
-    // settle anything the loops did not: an upload destination that was never a stored file, and a
-    // copy the pool freed since the first retry (round 5 rule 2)
-    retry_pool_owed(cfg, conn)?;
     step(4)?;
     drop(file_guard);
     log_once(cfg, &pending)?;
@@ -744,16 +776,21 @@ pub fn finish_if_pending(cfg: &Config, conn: &Connection) {
             tracing::warn!(
                 "finishing a purge that a stop, a crash or a failure cut short after its commit (this may rewrite the whole database)"
             );
+            // its record, then one batch of the pool queue
             finish_pending(cfg, conn)?;
-        } else if crate::db::meta(conn, SCRUB)?.is_some() {
+            return Ok(());
+        }
+        if crate::db::meta(conn, SCRUB)?.is_some() {
             tracing::warn!(
                 "finishing a purge's scrub of the database file (VACUUM: this rewrites the whole database and can take a minute per GB)"
             );
             scrub(cfg, conn)?;
         }
-        // the queue outlives any one purge record: every start retries whatever pool copies are
-        // still owed, even when no purge record is left (round 5 rule 2)
-        retry_pool_owed(cfg, conn)
+        // The queue outlives any one purge record: every start retries owed pool copies even when no
+        // purge record is left (round 5 rule 2) - one bounded batch under one claim and one keep set,
+        // so a large backlog cannot hold up the start; the nightly loop's background pass drains
+        // the rest (round 6 item 2).
+        retry_pool_owed(cfg, conn).map(drop)
     })();
     match outcome {
         Ok(()) => {
@@ -779,7 +816,11 @@ pub fn state(conn: &Connection) -> anyhow::Result<Value> {
             "files": p.blobs.len(), "uploads": p.uploads.len(),
         })),
         // round 5 rule 2: pool copies owed by this or an earlier purge, in their own durable queue
-        "pool_owed": read_pool_owed(conn)?.len(),
+        "pool_owed": conn.query_row(
+            "SELECT count(*) FROM server_meta WHERE key > ?1 AND key < ?2",
+            params![POOL_OWED, POOL_OWED_END],
+            |r| r.get::<_, i64>(0),
+        )?,
         "last_error": crate::db::meta(conn, "purge_last_error")?.filter(|e| !e.is_empty()),
     }))
 }

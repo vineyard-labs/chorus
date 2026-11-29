@@ -1941,19 +1941,18 @@ fn two_busy_purges_keep_both_pool_retries() {
     c.busy_timeout(std::time::Duration::from_secs(10)).unwrap();
     purge::run(&cfg, &mut c, &purge::Target::Message(M.into()), "first").unwrap();
     purge::run(&cfg, &mut c, &purge::Target::Message(m2.into()), "second").unwrap();
-    let queued: Option<String> =
-        c.query_row("SELECT value FROM server_meta WHERE key = 'purge_pool_owed'", [], |r| r.get(0)).ok();
-    let queued: Vec<String> = queued.map(|raw| serde_json::from_str(&raw).unwrap()).unwrap_or_default();
-    assert_eq!(queued, vec![first.clone(), second.clone()], "the second purge lost the first one's retry");
+    let mut queued = purge::pool_owed(&c).unwrap();
+    queued.sort();
+    let mut both = vec![first.clone(), second.clone()];
+    both.sort();
+    assert_eq!(queued, both, "the second purge lost the first one's retry");
 
     // one retry (what every start runs) removes both copies once the pool is free
     drop(claim);
     purge::finish_if_pending(&cfg, &c);
     assert!(!pooled(&first).exists(), "the first purge's pool copy was never removed");
     assert!(!pooled(&second).exists(), "the second purge's pool copy was never removed");
-    let queued: Option<String> =
-        c.query_row("SELECT value FROM server_meta WHERE key = 'purge_pool_owed'", [], |r| r.get(0)).ok();
-    assert!(queued.is_none(), "the durable queue was not finished");
+    assert!(purge::pool_owed(&c).unwrap().is_empty(), "the durable queue was not finished");
 }
 
 /// Astra R6-7 (D-443): the backup pool is a second copy of the bytes a purge erases. A pool entry
@@ -3079,4 +3078,85 @@ fn every_file_the_server_writes_is_registered() {
     let unregistered: Vec<_> =
         all.iter().filter(|p| !data_locations::FILES.iter().any(|l| l.covers(&w.cfg, p))).collect();
     assert!(unregistered.is_empty(), "files in no data_locations::FILES entry: {unregistered:?}");
+}
+
+/// Round 6 item 2 (round 5 review finding 3): a large owed-pool backlog must not hold up the start.
+/// The queue is one durable row per hash; the start drains one bounded batch under ONE exclusive pool
+/// claim and ONE `pool_references()` keep set, leaves every other row in place, and the nightly
+/// loop's background pass continues from those rows (never replacing them).
+#[test]
+fn a_pool_backlog_drains_in_bounded_batches_under_one_claim_and_keep_set() {
+    let w = world();
+    let pool = w.scratch().join("backlog-pool");
+    let mut cfg = w.cfg.clone();
+    cfg.backup.dir = Some(pool.clone());
+    // a kept snapshot: the keep set reads a real manifest, and names none of the backlog
+    let snapshot = backup::create(&cfg, Some(&pool)).unwrap();
+    let batch = purge::POOL_OWED_BATCH;
+    let extra = 40;
+    let c = Connection::open(cfg.db_path()).unwrap();
+    let mut owed = Vec::new();
+    for n in 0..batch + extra {
+        let body = format!("zqxbacklog orphan copy {n}");
+        let hash = format!("{:x}", Sha256::digest(body.as_bytes()));
+        let file = pool.join("blobs").join(&hash[..2]).join(&hash[2..4]).join(&hash);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, body).unwrap();
+        owed.push((hash, file));
+    }
+    // what busy purges leave: one durable row per owed hash
+    for (hash, _) in &owed {
+        exec(&c, "INSERT INTO server_meta(key, value) VALUES ('purge_pool_owed:' || ?1, '0')", [hash]);
+    }
+    let still_owed = || purge::pool_owed(&c).unwrap();
+    assert_eq!(still_owed().len(), batch + extra);
+
+    // the start's own call
+    backup::take_pool_work_counts();
+    purge::finish_if_pending(&cfg, &c);
+    let (claims, keep_sets) = backup::take_pool_work_counts();
+    assert_eq!((claims, keep_sets), (1, 1), "the start paid per owed hash, not per batch");
+    let removed = owed.iter().filter(|(_, file)| !file.exists()).count();
+    assert_eq!(removed, batch, "the start drained more (or less) than one bounded batch");
+    let left = still_owed();
+    assert_eq!(left.len(), extra, "the rows the start did not reach must stay durable");
+    for (hash, file) in &owed {
+        assert_eq!(file.exists(), left.contains(hash), "a row and its pool file disagree");
+    }
+
+    // the background pass (what the nightly loop runs every minute) continues from those rows
+    purge::drain_pool_owed(&cfg);
+    let (claims, keep_sets) = backup::take_pool_work_counts();
+    assert_eq!((claims, keep_sets), (1, 1), "the rest fits one more batch");
+    assert!(still_owed().is_empty(), "the background pass left owed copies");
+    assert!(owed.iter().all(|(_, file)| !file.exists()), "an owed pool copy survived the drain");
+    assert!(snapshot.join("manifest.json").is_file(), "the kept snapshot is untouched");
+    let work = w.scratch().join("backlog-work");
+    fs::create_dir(&work).unwrap();
+    backup::check_restorable(&snapshot, &work).unwrap();
+}
+
+/// Round 6 item 2: the round-5 build's queue was one JSON list under `purge_pool_owed`. It was never
+/// deployed, but a test install may hold one: the first retry turns it into rows and finishes them.
+#[test]
+fn a_round5_json_pool_queue_is_carried_into_rows() {
+    let w = world();
+    let pool = w.scratch().join("legacy-queue-pool");
+    let mut cfg = w.cfg.clone();
+    cfg.backup.dir = Some(pool.clone());
+    backup::create(&cfg, Some(&pool)).unwrap();
+    let body = b"zqxlegacy orphan copy";
+    let hash = format!("{:x}", Sha256::digest(body));
+    let file = pool.join("blobs").join(&hash[..2]).join(&hash[2..4]).join(&hash);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, body).unwrap();
+    let c = Connection::open(cfg.db_path()).unwrap();
+    exec(&c, "INSERT INTO server_meta(key, value) VALUES ('purge_pool_owed', ?1)", [json!([hash]).to_string()]);
+
+    purge::finish_if_pending(&cfg, &c);
+    assert!(!file.exists(), "the round-5 queue's owed copy was forgotten");
+    assert!(purge::pool_owed(&c).unwrap().is_empty());
+    let legacy: Option<String> =
+        c.query_row("SELECT value FROM server_meta WHERE key = 'purge_pool_owed'", [], |r| r.get(0)).ok();
+    assert!(legacy.is_none(), "the round-5 list stays behind after it was carried over");
 }

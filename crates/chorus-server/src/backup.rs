@@ -347,45 +347,88 @@ pub fn hold_pool_share(cfg: &Config) -> anyhow::Result<PoolShare> {
     Ok(PoolShare { _claim: crate::private_fs::PoolLock::share(pinned.path())? })
 }
 
-/// A purge removed a blob from live storage: its copy in the backup pool goes too, unless a
-/// complete snapshot names it (then that snapshot keeps its own copy, and the pool file leaves when
+/// A purge removed blobs from live storage: their copies in the backup pool go too, unless a
+/// complete snapshot names one (then that snapshot keeps its own copy, and the pool file leaves when
 /// the last snapshot naming it rotates out). Holding the pool exclusively means a running backup is
-/// never raced: a run holds the shared claim only while it copies, so the purge waits a bounded time
-/// for it and removes the file itself (round 7 finding 4). A pool still busy after that returns
-/// `false`: the caller keeps the hash in its durable queue, and every later purge pass and every
-/// start retries it - never only a future successful backup (round 4 finding 1).
+/// never raced: a run holds the shared claim for all of `create`, so the purge waits a bounded time
+/// for it and removes the files itself (round 7 finding 4). Returns the hashes that are settled -
+/// nothing is left to do for them: removed, already gone, not a valid hash, not a Chorus pool, or
+/// still named by a complete snapshot. Every other hash stays in the caller's durable queue, which
+/// every later purge pass, every start and the nightly loop's background pass retry (round 4
+/// finding 1, round 5 rule 2).
+///
+/// Round 6 item 2 (round 5 review finding 3): a whole batch pays for ONE exclusive claim and ONE
+/// keep set, never one of each per hash - the queue's backlog can be large, and the keep set reads
+/// every snapshot's manifest. A pool still busy after the wait unlinks nothing, but a hash a complete
+/// snapshot names is settled anyway: no unlink is owed for it.
 ///
 /// Round 5 rule 1: whether a snapshot counts as good and whether its bytes are protected are
 /// different questions. The keep set is [`pool_references`] - every complete snapshot directory on
 /// disk, marked or not - so an older build's snapshot still awaiting its first check keeps its
-/// attachment. `true` is "nothing is left to do": removed, already gone, not a Chorus pool, or still
-/// named by a complete snapshot.
-pub(crate) fn drop_purged_pool_blob(cfg: &Config, hash: &str) -> bool {
-    (|| -> anyhow::Result<bool> {
-        let configured = cfg.backup_dir();
-        if !is_chorus_backup_dir(&configured) || !crate::blobs::valid_hash(hash) {
-            return Ok(true);
-        }
+/// attachment.
+pub(crate) fn drop_purged_pool_blobs(cfg: &Config, hashes: &[String]) -> Vec<String> {
+    let (valid, mut settled): (Vec<String>, Vec<String>) =
+        hashes.iter().cloned().partition(|hash| crate::blobs::valid_hash(hash));
+    let configured = cfg.backup_dir();
+    if valid.is_empty() || !is_chorus_backup_dir(&configured) {
+        settled.extend(valid);
+        return settled;
+    }
+    let outcome = (|| -> anyhow::Result<()> {
         let pinned = crate::private_fs::pin_trusted_dir(&configured)?;
-        let Some(_claim) = exclusive_pool_claim(pinned.path())? else {
-            tracing::warn!("purge: a backup still holds the pool; the copy stays in the pending work");
-            return Ok(false);
-        };
-        if pool_references(pinned.path())?.contains(hash) {
-            return Ok(true);
-        }
-        let path = blob_path(&pinned.path().join(BLOB_POOL), hash)?;
-        match fs::remove_file(&path) {
-            Ok(()) => tracing::info!("purge: removed the attachment's copy from the backup pool"),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                tracing::warn!(error = %error, "purge: the backup pool's copy cannot be removed yet");
-                return Ok(false);
+        let claim = exclusive_pool_claim(pinned.path())?;
+        // fail closed: a keep set this code cannot read settles nothing
+        let referenced = pool_references(pinned.path())?;
+        let pool = pinned.path().join(BLOB_POOL);
+        let (mut removed, mut stuck) = (0usize, 0usize);
+        for hash in valid {
+            if referenced.contains(&hash) {
+                settled.push(hash);
+                continue;
+            }
+            if claim.is_none() {
+                stuck += 1;
+                continue;
+            }
+            match fs::remove_file(blob_path(&pool, &hash)?) {
+                Ok(()) => {
+                    removed += 1;
+                    settled.push(hash);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => settled.push(hash),
+                Err(_) => stuck += 1,
             }
         }
-        Ok(true)
-    })()
-    .unwrap_or(false)
+        if removed > 0 {
+            tracing::info!(removed, "purge: removed attachments' copies from the backup pool");
+        }
+        if stuck > 0 {
+            tracing::warn!(
+                stuck,
+                busy = claim.is_none(),
+                "purge: backup pool copies cannot be removed yet; they stay in the durable queue"
+            );
+        }
+        Ok(())
+    })();
+    if let Err(error) = outcome {
+        tracing::warn!(error = %error, "purge: the backup pool could not be read; its owed copies stay queued");
+    }
+    settled
+}
+
+thread_local! {
+    /// Round 6 item 2's instrument, per thread (the tests run in parallel): how many exclusive pool
+    /// claims were asked for and how many keep sets [`pool_references`] built on this thread.
+    static POOL_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Tests only (`tests/purge_stores.rs` is an integration test, so this is in every build): the
+/// exclusive pool claims asked for and the keep sets built on this thread since the last call, which
+/// resets both. A queue drain must pay for one of each per batch, not one per owed hash.
+#[doc(hidden)]
+pub fn take_pool_work_counts() -> (usize, usize) {
+    POOL_WORK.with(|counts| counts.replace((0, 0)))
 }
 
 /// How long a purge waits for a backup run to stop copying into the shared pool before it leaves the
@@ -395,6 +438,7 @@ const POOL_WAIT: Duration = Duration::from_secs(2);
 /// The pool's exclusive claim, asked again for up to [`POOL_WAIT`]: a run copying into the pool holds
 /// the shared claim only for that copy, so the purge usually gets it in a moment.
 fn exclusive_pool_claim(root: &Path) -> std::io::Result<Option<crate::private_fs::PoolLock>> {
+    POOL_WORK.with(|counts| counts.set((counts.get().0 + 1, counts.get().1)));
     let started = std::time::Instant::now();
     loop {
         if let Some(claim) = crate::private_fs::PoolLock::try_exclusive(root)? {
@@ -417,24 +461,13 @@ fn exclusive_pool_claim(root: &Path) -> std::io::Result<Option<crate::private_fs
 /// still listed here is one a restore can take. The one builder of the keep set: every caller below
 /// uses it and nothing re-derives it.
 fn pool_references(root: &Path) -> anyhow::Result<HashSet<String>> {
+    POOL_WORK.with(|counts| counts.set((counts.get().0, counts.get().1 + 1)));
     let mut referenced = HashSet::new();
     for snapshot in snapshot_dirs(root) {
         let snapshot = Snapshot::open(&snapshot)?;
         referenced.extend(snapshot.manifest().blobs.iter().map(|blob| blob.hash.clone()));
     }
     Ok(referenced)
-}
-
-/// [`pool_references`] for the configured backup directory: what the purge's durable queue asks
-/// before it may drop an owed copy (round 5 rule 2). A directory that is not a Chorus backup
-/// directory has no snapshot to protect.
-pub(crate) fn pool_references_for(cfg: &Config) -> anyhow::Result<HashSet<String>> {
-    let configured = cfg.backup_dir();
-    if !is_chorus_backup_dir(&configured) {
-        return Ok(HashSet::new());
-    }
-    let pinned = crate::private_fs::pin_trusted_dir(&configured)?;
-    pool_references(pinned.path())
 }
 
 /// Reclaim a marked backup directory's pool: remove a file no complete snapshot names, and the
@@ -1802,12 +1835,17 @@ pub fn snapshots_before_purge(cfg: &Config) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<
     (nightly, pre, checks)
 }
 
-/// Check once a minute; missed backup time is caught up when `serve` starts later that day.
+/// Check once a minute; missed backup time is caught up when `serve` starts later that day. The same
+/// loop continues draining the purge's durable pool queue in the background (round 6 item 2).
 pub fn start_nightly(cfg: Config) -> anyhow::Result<()> {
     ensure!(valid_time(&cfg.backup.time), "backup.time must be HH:MM");
     tokio::spawn(async move {
         loop {
             run_local_nightly_step(&cfg).await;
+            // what the start left of the purge's durable pool queue, a bounded batch at a time, off
+            // the start and off the request path (round 6 item 2)
+            let drain = cfg.clone();
+            let _ = tokio::task::spawn_blocking(move || crate::purge::drain_pool_owed(&drain)).await;
             tokio::time::sleep(Duration::from_secs(60)).await;
         }
     });
