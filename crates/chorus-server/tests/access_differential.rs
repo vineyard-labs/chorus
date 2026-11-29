@@ -2907,14 +2907,7 @@ ref={ref_ans:#?}",
                         let Ok(Some(srv_op)) = oplog::by_id(c, &op.id) else { continue };
                         let ref_vis = receives(&w, acct, &srv_op, self.now);
                         let srv_vis = server_receives(c, &w, acct, &srv_op);
-                        // Known gap (ACCESS.md §6.1): §2.6 returns the leaving author's own
-                        // `space.leave` as the scope's last op, while today's sync drops the scope
-                        // with it, so this harness cannot observe the return (slice 1b's
-                        // `receives_sql`). Only that exact op, only that way round.
-                        let own_leave = srv_op.kind == "space.leave"
-                            && srv_op.account_id.as_deref() == Some(acct)
-                            && srv_op.payload.get("account_id").and_then(Value::as_str) == Some(acct);
-                        if srv_vis != ref_vis && !(own_leave && ref_vis && !srv_vis) {
+                        if srv_vis != ref_vis && !own_leave_unobserved(&srv_op, acct, srv_vis, ref_vis) {
                             let drift_id = if srv_vis && !ref_vis && d453_explains(&w, acct, &srv_op, self.now) {
                                 // Pre-1c D-453 (`visibility.rs:339`): sender retains own ops even after
                                 // losing `view` or when an ancestor in the chain was erased.
@@ -3180,6 +3173,83 @@ fn classify_answer_drift(
     None
 }
 
+/// Known gap (ACCESS.md §6.1): §2.6 returns the leaving author's own `space.leave` as the scope's
+/// last op, while today's sync drops the scope with it, so the harness cannot observe the return
+/// (slice 1b's `receives_sql`). Only that exact op, to that one account, only that way round:
+/// another account's view of the same leave is still compared.
+fn own_leave_unobserved(op: &Op, acct: &str, srv_vis: bool, ref_vis: bool) -> bool {
+    op.kind == "space.leave"
+        && op.account_id.as_deref() == Some(acct)
+        && op.payload.get("account_id").and_then(Value::as_str) == Some(acct)
+        && ref_vis
+        && !srv_vis
+}
+
+/// 1a review r4 (Opus) nit 4: the `space.leave` skip in reader family 4 stays exactly as narrow
+/// as §6.1 says. Alpha leaves; Bravo's view of that leave, a removal of someone else, a join, and
+/// the other direction are all still compared.
+#[test]
+fn the_own_leave_skip_is_one_op_to_one_account_one_way() {
+    let (alpha, bravo) = (det_id(240, 1), det_id(240, 2));
+    let leave = |by: &str, whom: &str, kind: &str| {
+        let mut op = make_op(det_id(241, 1), kind, "space:s", Some("s"), 0, 1, 1, json!({"account_id": whom}));
+        op.account_id = Some(by.to_string());
+        op
+    };
+    let own = leave(&alpha, &alpha, "space.leave");
+    assert!(own_leave_unobserved(&own, &alpha, false, true), "the leaver's own return is the listed gap");
+    for (what, op, acct, srv, rf) in [
+        ("another account's view of the leave", &own, &bravo, false, true),
+        ("the server sending it where the reference does not", &own, &alpha, true, false),
+        ("a removal of another account, to the remover", &leave(&alpha, &bravo, "space.leave"), &alpha, false, true),
+        ("a removal of another account, to the removed", &leave(&alpha, &bravo, "space.leave"), &bravo, false, true),
+        ("a join", &leave(&alpha, &alpha, "space.join"), &alpha, false, true),
+    ] {
+        assert!(!own_leave_unobserved(op, acct, srv, rf), "{what} must still be compared");
+    }
+}
+
+/// 1a review r4 (Opus) nit 3: D-453 explains an own op only when the reference refuses it at or
+/// after reach, for an own tombstone exactly as for a live row. A standing refusal of the author's
+/// own erased message (here G1's read standing: an account the world no longer has) is an
+/// independent rule, not D-453.
+#[test]
+fn d453_never_explains_a_standing_refusal_of_an_own_tombstone() {
+    let mut h = WorldHarness::new(&InitConfig {
+        seed: 0x000A_CCE5_51A0_0008,
+        d_is_admin: false,
+        has_guest_c: false,
+        follow_b_to_a: false,
+        open_restore_early: false,
+        build_deep_thread: false,
+        identity_level: false,
+    });
+    let alpha = h.accounts[0].id.clone();
+    let (mid, scope, channel) = {
+        let m = h.messages.iter().find(|m| m.author == alpha).expect("Alpha's welcome message");
+        (m.id.clone(), m.scope.clone(), m.channel_id.clone())
+    };
+    let mut tomb = make_op(
+        det_id(242, 1),
+        "message.send",
+        &scope,
+        Some(&mid),
+        h.now,
+        1,
+        1,
+        json!({"channel_id": channel, "purged": true}),
+    );
+    tomb.account_id = Some(alpha.clone());
+    let mut w = h.world_snapshot();
+    w.accounts.get_mut(&alpha).expect("Alpha in the world").exists = false;
+    let ans = can(&w, &Subject::owner(&alpha, false), Action::Receive, &subject_object(&w, &tomb), h.now);
+    assert!(
+        !ans.is_allowed() && ans.decided_by < Gate::G2Reach,
+        "an account the world does not have is refused by standing: {ans:?}"
+    );
+    assert!(!d453_explains(&w, &alpha, &tomb, h.now), "a standing refusal of an own tombstone is not D-453");
+}
+
 /// The op's space's owner or a present member of it (`perms::is_member` in the reference's world).
 fn in_op_space(w: &World, op: &Op, acct: &str) -> bool {
     op.scope
@@ -3188,13 +3258,13 @@ fn in_op_space(w: &World, op: &Op, acct: &str) -> bool {
         .is_some_and(|sp| sp.owner == acct || sp.members.get(acct).is_some_and(|m| m.is_present))
 }
 
-/// `op` without the `reply_to`/`forward_of_id` fields naming any of `ids`.
+/// `op` without the reference fields (`op::REFERENCE_KEYS`) naming any of `ids`. `reply_to_id`
+/// is not a reference (the fold drops it), so it stays, as it does for the server.
 fn without_refs(op: &Op, ids: &[&str]) -> Op {
     let mut out = op.clone();
     if let Some(p) = out.payload.as_object_mut() {
         p.retain(|k, v| {
-            !(matches!(k.as_str(), "reply_to" | "reply_to_id" | "forward_of_id")
-                && v.as_str().is_some_and(|id| ids.contains(&id)))
+            !(chorus_core::op::REFERENCE_KEYS.contains(&k.as_str()) && v.as_str().is_some_and(|id| ids.contains(&id)))
         });
     }
     out
@@ -3274,6 +3344,13 @@ fn legacy_own_row_readable(w: &World, acct: &str, mid: &str) -> bool {
 /// identity level) is an independent rule; no listed entry may excuse a difference caused by it.
 fn d453_explains(w: &World, acct: &str, op: &Op, now: i64) -> bool {
     if op.account_id.as_deref() != Some(acct) {
+        return false;
+    }
+    // G1 read standing for an owner subject (the reference's `g1_standing`: the account exists),
+    // asked of own tombstones and erased targets exactly as of live rows (1a review r4 Opus nit
+    // 3). A tombstone may keep nothing that names its target (a reaction's keeps only `purged`),
+    // so its standing cannot be read off a `can` on the object it names.
+    if !w.accounts.get(acct).is_some_and(|a| a.exists) {
         return false;
     }
     // A D-463 tombstone keeps only its structure: the reference is refusing the kept item (its

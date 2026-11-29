@@ -1998,9 +1998,10 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
     }
 }
 
-/// A cross-message reference (`forward_of_id`) requires a readable destination. `reply_to_id` is
-/// the managed SQL column the projector derives from `reply_to`, so as a payload-only field it is
-/// ignored by the access rules (1a review r4; `access_damaged::reg_r4f7_..` pins both values).
+/// A cross-message reference (each of `op::REFERENCE_KEYS`: `reply_to`, `forward_of_id`) requires
+/// a readable destination. `reply_to_id` is the managed SQL column the projector derives from
+/// `reply_to`, so as a payload-only field it is ignored by the access rules (1a review r4;
+/// `access_damaged::reg_r4f7_..` pins both values).
 #[test]
 fn forward_of_id_requires_channel_view() {
     let mut w = World::new();
@@ -2034,56 +2035,58 @@ fn forward_of_id_requires_channel_view() {
     let deleted_msg = w.say(&alice, &shared, &open, &[&kai], "deleted later");
     w.op(&alice, "message.delete", &scope, &deleted_msg, json!({"message_id": deleted_msg}));
 
-    let field = "forward_of_id";
-    for (label, target) in [
-        ("secret_channel", &secret_msg),
-        ("internal_space", &internal_msg),
-        ("system_aside", &aside_msg),
-        ("soft_deleted", &deleted_msg),
-    ] {
-        let t = w.at();
-        let op = make_op(
-            w.id(),
-            "message.send",
-            &scope,
-            Some(&w.id()),
-            t,
-            40,
-            json!({
-                "channel_id": open,
-                "authors": [pat],
-                "text": format!("probe {field}"),
-                "entities": [],
-                field: target
-            }),
-        );
-        assert!(
-            !visibility::related_write_allowed(&w.c, &bob, &op).unwrap(),
-            "{label} {field}: related_write_allowed must refuse hidden/cross-space/deleted target"
-        );
-        let (ack, accepted) = ingest::accept(&w.c, &session(&bob, t), op, t, false).unwrap();
-        assert!(accepted.is_none(), "{label} {field}: ingest must reject: {ack:?}");
-    }
+    // the canonical reply field too (1a review r4 Opus nit 2: dropping `reply_to_id` left it out)
+    for field in chorus_core::op::REFERENCE_KEYS {
+        for (label, target) in [
+            ("secret_channel", &secret_msg),
+            ("internal_space", &internal_msg),
+            ("system_aside", &aside_msg),
+            ("soft_deleted", &deleted_msg),
+        ] {
+            let t = w.at();
+            let op = make_op(
+                w.id(),
+                "message.send",
+                &scope,
+                Some(&w.id()),
+                t,
+                40,
+                json!({
+                    "channel_id": open,
+                    "authors": [pat],
+                    "text": format!("probe {field}"),
+                    "entities": [],
+                    field: target
+                }),
+            );
+            assert!(
+                !visibility::related_write_allowed(&w.c, &bob, &op).unwrap(),
+                "{label} {field}: related_write_allowed must refuse hidden/cross-space/deleted target"
+            );
+            let (ack, accepted) = ingest::accept(&w.c, &session(&bob, t), op, t, false).unwrap();
+            assert!(accepted.is_none(), "{label} {field}: ingest must reject: {ack:?}");
+        }
 
-    // Control: referencing a readable public message in #open stays allowed.
-    {
-        let t = w.at();
-        let op = make_op(
-            w.id(),
-            "message.send",
-            &scope,
-            Some(&w.id()),
-            t,
-            41,
-            json!({
-                "channel_id": open,
-                "authors": [pat],
-                "text": format!("ok {field}"),
-                "entities": [],
-                field: pub_msg
-            }),
-        );
-        assert!(visibility::related_write_allowed(&w.c, &bob, &op).unwrap(), "control {field} allowed");
+        // Control: referencing a readable public message in #open stays allowed.
+        {
+            let t = w.at();
+            let op = make_op(
+                w.id(),
+                "message.send",
+                &scope,
+                Some(&w.id()),
+                t,
+                41,
+                json!({
+                    "channel_id": open,
+                    "authors": [pat],
+                    "text": format!("ok {field}"),
+                    "entities": [],
+                    field: pub_msg
+                }),
+            );
+            assert!(visibility::related_write_allowed(&w.c, &bob, &op).unwrap(), "control {field} allowed");
+        }
     }
 
     // Channel send/view denial must precede reply_to/forward_of_id checks and never emit an
