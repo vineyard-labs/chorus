@@ -20,7 +20,10 @@ mod common;
 
 use std::path::Path;
 
+use chorus_server::ancestry;
+use common::identity::World;
 use common::source_scan::{collect_rs_files, is_ident, keyword_at, lex, skip_ws, starts_with_at, test_module_ranges};
+use serde_json::json;
 
 /// The one module allowed to answer the chat-policy question.
 const ALLOWED: &str = "identity_load.rs";
@@ -152,6 +155,52 @@ fn scan_source(rel: &str, full: &str) -> Vec<String> {
     out.sort();
     out.dedup();
     out
+}
+
+/// Review r4 medium: the fan-out shortcut (`chat_policy_after`) and search (`ChatReader::visible`)
+/// ask one question — does this account have an exclusion on this chain — through one function, so
+/// which ancestors count cannot drift between the two callers. A root exclusion closes a nested
+/// thread and hides it from search; an exclusion on a channel off the chain does neither.
+#[test]
+fn one_exclusion_answer_serves_the_fanout_and_search() {
+    use chorus_core::identity::access::Kept;
+    use chorus_server::identity_load::{ChatReader, chat_policy_after};
+
+    let mut w = World::new();
+    let a = w.account("system", "a");
+    let kai = w.member(&a, "Kai");
+    let space = w.space(&a, "shared", "Club");
+    let root = w.channel(&a, &space, "text", "open", json!({}));
+    let off_chain = w.channel(&a, &space, "text", "elsewhere", json!({}));
+    let parent = w.say(&a, &space, &root, &[&kai], "parent");
+    let t1 = w.channel(&a, &space, "thread", "t1", json!({"parent_message_id": parent}));
+    let middle = w.say(&a, &space, &t1, &[&kai], "middle");
+    let t2 = w.channel(&a, &space, "thread", "t2", json!({"parent_message_id": middle}));
+    // Kai is here, so an exclusion on a chat's chain hides that chat from its front
+    w.legacy_switch(&a, json!([{"subject_type": "member", "subject_id": kai, "level": "front"}]));
+    let now = w.at();
+    let policy_kept =
+        |w: &World, ch: &str| chat_policy_after(&w.c, &a, now, ch, &ancestry::walk(&w.c, ch).unwrap()).unwrap().kept;
+    let visible = |w: &World, ch: &str| {
+        let walk = ancestry::walk(&w.c, ch).unwrap();
+        ChatReader::new(&a, now).visible(&w.c, ch, walk.hops()).unwrap()
+    };
+
+    // control: no exclusion anywhere
+    assert_eq!(policy_kept(&w, &t2), Kept::Open);
+    assert_eq!(visible(&w, &t2), None, "no exclusion on the chain: search asks stage 4 nothing");
+
+    // off-chain control: an exclusion on another channel changes neither answer
+    w.pref(&a, &format!("chat_exclude:{off_chain}"), json!([kai.clone()]));
+    assert_eq!(policy_kept(&w, &t2), Kept::Open, "an off-chain exclusion leaves the thread open");
+    assert_eq!(visible(&w, &t2), None, "and search still asks nothing");
+
+    // the same nested thread, now with an exclusion on its root: both callers see it
+    w.pref(&a, &format!("chat_exclude:{root}"), json!([kai]));
+    for ch in [&root, &t1, &t2] {
+        assert_eq!(policy_kept(&w, ch), Kept::Closed, "the root exclusion closes {ch} for fan-out");
+        assert_eq!(visible(&w, ch), Some(false), "and hides {ch} from search");
+    }
 }
 
 #[test]

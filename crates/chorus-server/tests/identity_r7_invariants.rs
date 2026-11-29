@@ -1331,7 +1331,9 @@ fn group_e_refusal_order_matrix() {
             "{state}: reaction on hidden #secret is never seen"
         );
 
-        // 2. Thread under Alice's private aside in `#open`: Bob MUST get `forbidden` ("private"), never `chat_read_only`
+        // 2. Thread under Alice's private aside in `#open`: Bob MUST get `forbidden`, never
+        // `chat_read_only`, with §2.3's text for a write into a chain he may not see (the one a
+        // never-seen ancestor gets; review r3 high 1), never "that item is private"
         let id3 = w.id();
         let (acode, amsg) = w.refusal(
             &bob,
@@ -1341,7 +1343,7 @@ fn group_e_refusal_order_matrix() {
             json!({"channel_id": aside_thread, "authors": [pat], "text": "probe", "entities": []}),
         );
         assert_eq!(acode, "forbidden", "{state}: aside thread must refuse forbidden before read_only: {amsg}");
-        assert!(amsg.contains("private"), "{state}: expected private refusal, got: {amsg}");
+        assert_eq!(amsg, "you don't have the send permission in this channel", "{state}: aside thread text");
 
         // 3. Bob editing Alice's message in closed `#open`: author check runs BEFORE read_only, agreeing across ingest & perms
         let (ecode, emsg) = w.refusal(
@@ -1434,7 +1436,10 @@ fn group_e_refusal_order_matrix() {
     let bid = w.id();
     let (bcode, bmsg) =
         w.refusal(&bob, "message.send", &scope, &bid, json!({"channel_id": thread, "authors": [pat], "text": "x"}));
-    assert_eq!((bcode.as_str(), bmsg.as_str()), (READ_ONLY, "The message this thread belongs to was deleted"));
+    // A raw row delete keeps no D-463 tombstone, so this parent reads as never arrived: §2.3's
+    // permission text, the same as for an unknown id (review r4 high 1; a purge's tombstone keeps
+    // the `chat_read_only` reason, `group_f_..`).
+    assert_eq!((bcode.as_str(), bmsg.as_str()), ("forbidden", "you don't have the send permission in this channel"));
 }
 
 /// Opus 5: `"only its author can edit a message"`, `"a message's channel cannot be changed"`, and
@@ -1699,8 +1704,9 @@ fn backfill_includes_earlier_owner_reaction_keyed_only_by_target_id() {
 /// after upgrade.
 #[test]
 fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
-    const READ_ONLY: &str = "chat_read_only";
-    const PARENT_DELETED: &str = "The message this thread belongs to was deleted";
+    const SEND_DENIED: &str = "you don't have the send permission in this channel";
+    const VIEW_DENIED: &str = "you don't have the view permission in this channel";
+    const REACT_DENIED: &str = "you don't have the react permission in this channel";
 
     // 1. Soft delete leaves threads OPEN (D-273), while physical erasure closes them (D-271),
     //    in BOTH shared space (resolving + shortcut + hidden viewer) and DM space.
@@ -1866,8 +1872,10 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
                 "entities": [{"type": "mention", "offset": 0, "length": 2, "target_type": "account", "target_id": b}],
             }),
         );
+        // A raw row delete (no D-463 tombstone) is the never-arrived case for `read_only`: the send
+        // takes §2.3's permission text, while a purge's tombstone keeps `chat_read_only`
+        // (`reg_r4f1_thread_with_an_unarrived_parent_answers_as_unknown`, review r4 high 1).
         w.c.execute("DELETE FROM message WHERE id = ?1", [&m0]).unwrap();
-
         for (writer, member) in [(&a, &june), (&b, &robin)] {
             for ch in [&t1, &t2] {
                 let id = w.id();
@@ -1880,7 +1888,7 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
                 );
                 assert_eq!(
                     (code.as_str(), why.as_str()),
-                    (READ_ONLY, PARENT_DELETED),
+                    ("forbidden", SEND_DENIED),
                     "is_dm={is_dm}: send after erase"
                 );
             }
@@ -1892,7 +1900,7 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
             &m2_b,
             json!({"message_id": m2_b, "text": "edited after erase", "authors": [robin], "entities": []}),
         );
-        assert_eq!((ecode.as_str(), ewhy.as_str()), (READ_ONLY, PARENT_DELETED), "is_dm={is_dm}: edit after erase");
+        assert_eq!((ecode.as_str(), ewhy.as_str()), ("forbidden", VIEW_DENIED), "is_dm={is_dm}: edit after erase");
         let (rcode, rwhy) = w.refusal(
             &b,
             "reaction.add",
@@ -1900,7 +1908,7 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
             &m2_b,
             json!({"target_type": "message", "target_id": m2_b, "member_id": robin, "emoji": "heart"}),
         );
-        assert_eq!((rcode.as_str(), rwhy.as_str()), (READ_ONLY, PARENT_DELETED), "is_dm={is_dm}: react after erase");
+        assert_eq!((rcode.as_str(), rwhy.as_str()), ("forbidden", REACT_DENIED), "is_dm={is_dm}: react after erase");
 
         let at2 = w.at();
         for ch in [&t1, &t2] {
@@ -1990,8 +1998,11 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
     }
 }
 
+/// A cross-message reference (`forward_of_id`) requires a readable destination. `reply_to_id` is
+/// the managed SQL column the projector derives from `reply_to`, so as a payload-only field it is
+/// ignored by the access rules (1a review r4; `access_damaged::reg_r4f7_..` pins both values).
 #[test]
-fn reply_to_id_and_forward_of_id_require_channel_view() {
+fn forward_of_id_requires_channel_view() {
     let mut w = World::new();
     let alice = w.account("system", "alice");
     let bob = w.account("person", "bob");
@@ -2023,40 +2034,39 @@ fn reply_to_id_and_forward_of_id_require_channel_view() {
     let deleted_msg = w.say(&alice, &shared, &open, &[&kai], "deleted later");
     w.op(&alice, "message.delete", &scope, &deleted_msg, json!({"message_id": deleted_msg}));
 
+    let field = "forward_of_id";
     for (label, target) in [
         ("secret_channel", &secret_msg),
         ("internal_space", &internal_msg),
         ("system_aside", &aside_msg),
         ("soft_deleted", &deleted_msg),
     ] {
-        for field in ["reply_to_id", "forward_of_id"] {
-            let t = w.at();
-            let op = make_op(
-                w.id(),
-                "message.send",
-                &scope,
-                Some(&w.id()),
-                t,
-                40,
-                json!({
-                    "channel_id": open,
-                    "authors": [pat],
-                    "text": format!("probe {field}"),
-                    "entities": [],
-                    field: target
-                }),
-            );
-            assert!(
-                !visibility::related_write_allowed(&w.c, &bob, &op).unwrap(),
-                "{label} {field}: related_write_allowed must refuse hidden/cross-space/deleted target"
-            );
-            let (ack, accepted) = ingest::accept(&w.c, &session(&bob, t), op, t, false).unwrap();
-            assert!(accepted.is_none(), "{label} {field}: ingest must reject: {ack:?}");
-        }
+        let t = w.at();
+        let op = make_op(
+            w.id(),
+            "message.send",
+            &scope,
+            Some(&w.id()),
+            t,
+            40,
+            json!({
+                "channel_id": open,
+                "authors": [pat],
+                "text": format!("probe {field}"),
+                "entities": [],
+                field: target
+            }),
+        );
+        assert!(
+            !visibility::related_write_allowed(&w.c, &bob, &op).unwrap(),
+            "{label} {field}: related_write_allowed must refuse hidden/cross-space/deleted target"
+        );
+        let (ack, accepted) = ingest::accept(&w.c, &session(&bob, t), op, t, false).unwrap();
+        assert!(accepted.is_none(), "{label} {field}: ingest must reject: {ack:?}");
     }
 
     // Control: referencing a readable public message in #open stays allowed.
-    for field in ["reply_to_id", "forward_of_id"] {
+    {
         let t = w.at();
         let op = make_op(
             w.id(),
@@ -2201,7 +2211,9 @@ fn read_mark_rejects_purged_hidden_and_foreign_message_targets() {
             &bob,
             "foreign space message_id with open channel_id",
             json!({"channel_id": open_a, "message_id": foreign_msg, "reader_member_id": ""}),
-            "that channel is in another space",
+            // review r4 high 1: a target in a space it cannot enter answers as an unknown id, never
+            // "that channel is in another space"
+            "you don't have the view permission in this channel",
         ),
         (
             &bob,

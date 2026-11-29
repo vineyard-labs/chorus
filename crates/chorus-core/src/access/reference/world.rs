@@ -18,6 +18,17 @@ use crate::op::{self, Op};
 use crate::perms::PERMISSIONS;
 use crate::poll::{self, Poll};
 
+/// G0 shape for a message's stored audience (`ACCESS.md` 2.4, D-446): unset (the legacy public
+/// default) or one of the three modes the model writes. A row with any other value is damaged and
+/// fails closed like one never seen, so no reader may differ on it for another reason (own
+/// content, history) and no drift entry may excuse that difference (1a review r4 high 4).
+pub fn valid_message_visibility(vis: Option<&Value>) -> bool {
+    match vis {
+        None | Some(Value::Null) => true,
+        Some(v) => matches!(v.get("mode").and_then(Value::as_str), Some("all" | "system_only" | "members")),
+    }
+}
+
 /// Extra facts outside the accepted op log (`docs/ACCESS.md` §3.2).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Facts {
@@ -58,6 +69,9 @@ pub struct PurgeFact {
     pub kind: ErasedKind,
     pub account_id: Option<String>,
     pub received_at: Option<i64>,
+    /// The purged message's occurrence time, for the find cutoff on its hop (review r4 medium).
+    #[serde(default)]
+    pub occurred_at: Option<i64>,
     pub channel_id: Option<String>,
     pub visibility: Option<Value>,
 }
@@ -95,6 +109,10 @@ pub struct ErasedRecord {
     pub kind: ErasedKind,
     pub account_id: Option<String>,
     pub received_at: Option<i64>,
+    /// When it was written (occurred_at) — search's clear-chat cutoff compares against this, the
+    /// same way the server's search_view does for a purged parent (1a review r4 medium).
+    #[serde(default)]
+    pub occurred_at: Option<i64>,
     pub channel_id: Option<String>,
     pub visibility: Option<Value>,
 }
@@ -433,8 +451,14 @@ impl World {
         for (id, ch) in &self.channels {
             let space_kind = ch.space_id.as_deref().and_then(|sid| self.spaces.get(sid));
             let space_deleted = space_kind.is_some_and(|s| s.deleted);
-            let parent_ch =
-                ch.parent_message_id.as_deref().and_then(|pm| self.messages.get(pm)).and_then(|m| m.channel_id.clone());
+            // D-463: an erased parent keeps its channel in the structural tombstone, so the thread
+            // keeps its parent chat for stage 4 as it does for the chain (1a review r3)
+            let parent_ch = ch.parent_message_id.as_deref().and_then(|pm| {
+                self.messages
+                    .get(pm)
+                    .and_then(|m| m.channel_id.clone())
+                    .or_else(|| self.erased.get(pm).and_then(|e| e.channel_id.clone()))
+            });
             let listed = parse_listed_member_ids(ch.member_ids.as_ref());
             let kind = match ch.kind.as_deref() {
                 Some("thread") => ChannelKind::Thread,
@@ -489,6 +513,14 @@ impl World {
             == Some(false)
     }
 
+    /// G0 shape for a message's stored audience (`ACCESS.md` 2.4, D-446): unset (the legacy public
+    /// default) or one of the three modes the model writes. A row with any other value is damaged and
+    /// fails closed like one never seen, so no reader may differ on it for another reason (own
+    /// content, history) and no drift entry may excuse that difference (1a review r4 high 4).
+    pub fn message_visibility_valid(&self, mid: &str) -> bool {
+        self.messages.get(mid).is_some_and(|m| valid_message_visibility(m.visibility.as_ref()))
+    }
+
     /// Shown display name for an account ("@handle" or display_name or "Someone").
     pub fn account_shown_name(&self, account: &str) -> String {
         let Some(acc) = self.accounts.get(account) else { return "Someone".into() };
@@ -523,6 +555,7 @@ impl World {
                         kind,
                         account_id: o.account_id.clone(),
                         received_at: Some(op_received_at(o, facts)),
+                        occurred_at: Some(o.occurred_at.unwrap_or_else(|| o.time())),
                         channel_id: o.payload.get("channel_id").and_then(Value::as_str).map(str::to_string),
                         visibility: o.payload.get("visibility").cloned(),
                     });
@@ -553,6 +586,7 @@ impl World {
                 kind: pf.kind,
                 account_id: pf.account_id.clone(),
                 received_at: pf.received_at,
+                occurred_at: pf.occurred_at,
                 channel_id: pf.channel_id.clone(),
                 visibility: pf.visibility.clone(),
             });

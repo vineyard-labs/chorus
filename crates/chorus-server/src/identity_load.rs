@@ -158,14 +158,14 @@ fn policy(
     }
     let readable_space = ReadableSpace;
     let shared = !matches!(kind.as_deref(), None | Some("internal" | "dm"));
-    if shared && !excluded_on_chain(conn, account, hops)? {
+    if shared && !exclusion_on_chain(conn, account, hops, &mut None)? {
         return Ok(shortcut_answer(readable, hops));
     }
     // 4c (ACCESS.md §4.3, slice 0): a DM whose every hop lists none of our members has no D-098
     // speaker limit to apply, and no exclusion on this chain, so the shared line above answers it
     // exactly. `kind` must be `"dm"` strictly: NULL is `SpaceKind::Internal`, never a DM.
     if kind.as_deref() == Some("dm")
-        && !excluded_on_chain(conn, account, hops)?
+        && !exclusion_on_chain(conn, account, hops, &mut None)?
         && dm_lists_none_of_ours(conn, account, hops)?
     {
         return Ok(shortcut_answer(readable, hops));
@@ -205,6 +205,52 @@ fn dm_lists_none_of_ours(
         }
     }
     Ok(true)
+}
+
+/// Stage 4's read answer for one account (`identity::access::chat`'s `visible`, what the
+/// reference's G7 asks for `find`; D-188 enforces it in current-front search), resolved at most
+/// once per reader and asked per chat. Search keeps its own D-098 rule and asks this on top, so it
+/// only ever narrows (1a review r3: search returned results stage 4 hides, a leak).
+pub struct ChatReader {
+    account: String,
+    at: i64,
+    /// The account's `chat_exclude:` channels, read once (one range read of `pref`).
+    excluded: Option<std::collections::HashSet<String>>,
+    resolved: Option<(Loaded, chorus_core::identity::Resolution)>,
+}
+
+impl ChatReader {
+    pub fn new(account: &str, at: i64) -> Self {
+        Self { account: account.to_string(), at, excluded: None, resolved: None }
+    }
+
+    /// Stage 4 for `channel`, whose `Root` walk the caller already has (`hops`). `None` when no
+    /// `chat_exclude:` row of the account lies on the chain: then stage 4 reads nothing an
+    /// exclusion changes, and the caller's own rules (liveness, and D-098's kept chats from the
+    /// recorded front in `search_view`) stand. Otherwise `Some(visible)`, after at most one load
+    /// and resolve per reader, so search pays the resolve only for an excluded chat (SPEC §9).
+    pub fn visible(
+        &mut self,
+        conn: &Connection,
+        channel: &str,
+        hops: &[crate::ancestry::ChainStep],
+    ) -> anyhow::Result<Option<bool>> {
+        if !exclusion_on_chain(conn, &self.account, hops, &mut self.excluded)? {
+            return Ok(None);
+        }
+        self.resolved_visible(conn, channel).map(Some)
+    }
+
+    fn resolved_visible(&mut self, conn: &Connection, channel: &str) -> anyhow::Result<bool> {
+        if self.resolved.is_none() {
+            let loaded = load(conn, &self.account, self.at)?;
+            let moment = chorus_core::identity::Moment { at: self.at, presence: &loaded.presence, reader: None };
+            let resolution = chorus_core::identity::resolve(&loaded.config, &moment);
+            self.resolved = Some((loaded, resolution));
+        }
+        let (loaded, resolution) = self.resolved.as_ref().expect("resolved above");
+        Ok(access::chat(&loaded.config, resolution.counted.value(), &loaded.chats, channel, None).visible)
+    }
 }
 
 /// Stage 4 through a cold load and resolve.
@@ -1215,16 +1261,22 @@ pub fn loads_on_this_thread() -> u64 {
 /// (D3 merge, review finding 4b; before, any row of the account turned the shortcut off). One range
 /// read of `pref`'s primary key, over the exact keys the loader turns into
 /// `Config.prefs.chat_exclude` (an account has few), matched against the hops in memory.
-fn excluded_on_chain(conn: &Connection, account: &str, hops: &[crate::ancestry::ChainStep]) -> anyhow::Result<bool> {
-    let mut st = conn.prepare_cached(EXCLUDED_CHANNELS)?;
-    let mut rows = st.query(params![account])?;
-    while let Some(row) = rows.next()? {
-        let channel = row.get_ref(0)?.as_str()?;
-        if hops.iter().any(|h| h.channel.id == channel) {
-            return Ok(true);
-        }
+///
+/// **The one answer** to that question for both callers (1a review r4 medium): the fan-out shortcut
+/// (`policy`) and search's `ChatReader` ask this, so which ancestors count cannot drift between
+/// them. `cache` keeps search's per-request read (the same set is asked per chat); the fan-out
+/// passes a fresh `None`, as it asks once per op.
+fn exclusion_on_chain(
+    conn: &Connection,
+    account: &str,
+    hops: &[crate::ancestry::ChainStep],
+    cache: &mut Option<std::collections::HashSet<String>>,
+) -> anyhow::Result<bool> {
+    if cache.is_none() {
+        let mut st = conn.prepare_cached(EXCLUDED_CHANNELS)?;
+        *cache = Some(st.query_map(params![account], |r| r.get::<_, String>(0))?.collect::<Result<_, _>>()?);
     }
-    Ok(false)
+    Ok(cache.as_ref().is_some_and(|set| hops.iter().any(|h| set.contains(&h.channel.id))))
 }
 
 /// The resolver's `Config` for `account` from today's tables. Read-only; counts as a load (the

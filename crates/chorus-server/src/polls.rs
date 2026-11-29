@@ -22,11 +22,15 @@ struct Parent {
 }
 
 fn parent(conn: &Connection, id: &str) -> anyhow::Result<Option<Parent>> {
+    // A damaged parent channel (no space, or a row G0 refuses) is no poll at all: the answer is the
+    // unknown-poll hold, never a decode error on the NULL `space_id` (1a review r4 high 6).
     let message: Option<(String, String, String, String)> = conn
-        .prepare_cached(
+        .prepare_cached(&format!(
             "SELECT m.poll, m.account_id, m.channel_id, c.space_id FROM message m JOIN channel c ON c.id = m.channel_id
-             WHERE m.id = ?1 AND m.poll IS NOT NULL",
-        )?
+             WHERE m.id = ?1 AND m.poll IS NOT NULL AND c.space_id IS NOT NULL AND c.space_id <> ''
+               AND {}",
+            crate::visibility::message_row_shape_sql("m")
+        ))?
         .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         .optional()?;
     let early: Option<i64> = conn
@@ -64,9 +68,10 @@ fn readable(conn: &Connection, account: &str, id: &str, is_message: bool) -> any
     let sql = if is_message {
         format!(
             "SELECT EXISTS(SELECT 1 FROM message m JOIN channel c ON c.id = m.channel_id
-               WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL
+               WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL AND {}
                  AND EXISTS (SELECT 1 FROM scope_access sa WHERE sa.account_id = ?2 AND sa.scope = 'space:'||c.space_id)
                  AND ((m.account_id = ?2 AND {}) OR {}))",
+            crate::visibility::message_row_shape_sql("m"),
             crate::visibility::live_channel_sql("m.channel_id"),
             crate::visibility::visible_message_sql("?2")
         )
@@ -77,6 +82,20 @@ fn readable(conn: &Connection, account: &str, id: &str, is_message: bool) -> any
         )
     };
     Ok(conn.prepare_cached(&sql)?.query_row(params![id, account], |r| r.get(0))?)
+}
+
+/// Whether `account` may vote or nudge on the poll now: it may read the parent, and, when it
+/// wrote the parent itself, still holds root `view` with the whole thread chain visible (review r3
+/// high 2). The author is exempt from its own message's audience and the history window, never
+/// from the channel: a member who lost `view` cannot keep voting on the poll it published.
+fn can_act(conn: &Connection, account: &str, id: &str, parent: &Parent) -> anyhow::Result<bool> {
+    if !can_read(conn, account, id, parent)? {
+        return Ok(false);
+    }
+    match parent.channel.as_deref() {
+        Some(channel) if parent.author == account => Ok(crate::visibility::channel_visible(conn, account, channel)?),
+        _ => Ok(true),
+    }
 }
 
 /// A poll the caller cannot read answers as an unknown one (`ACCESS.md` §2.3: `poll.*` is
@@ -104,8 +123,12 @@ fn closed(parent: &Parent, now: i64) -> bool {
 /// `visibility::erased_target_told` alone (its author only, as for every other write; review r2
 /// finding 5), so the text is not an existence or author oracle.
 fn missing_parent_reason(conn: &Connection, author: &str, id: &str) -> anyhow::Result<(&'static str, bool)> {
+    // a damaged message row is no row at all (D-446 G0; review r3 high 6)
     let row: Option<bool> = conn
-        .prepare_cached("SELECT 1 FROM message WHERE id = ?1 UNION ALL SELECT 0 FROM post WHERE id = ?1 LIMIT 1")?
+        .prepare_cached(&format!(
+            "SELECT 1 FROM message m WHERE m.id = ?1 AND {} UNION ALL SELECT 0 FROM post WHERE id = ?1 LIMIT 1",
+            crate::visibility::message_row_shape_sql("m")
+        ))?
         .query_row([id], |r| r.get(0))
         .optional()?;
     if let Some(is_message) = row {
@@ -139,7 +162,7 @@ pub fn vote_denied(conn: &Connection, author: &str, o: &Op, now: i64) -> anyhow:
         let (why, early) = missing_parent_reason(conn, author, id)?;
         return Ok(Some((why.into(), early)));
     };
-    if !can_read(conn, author, id, &parent)? {
+    if !can_act(conn, author, id, &parent)? {
         return Ok(Some(unreadable(&parent, author)));
     }
     if closed(&parent, now) {
@@ -188,7 +211,7 @@ pub fn nudge_denied(conn: &Connection, author: &str, o: &Op, now: i64) -> anyhow
             (why, false) => refuse(why),
         };
     };
-    if !can_read(conn, author, id, &parent)? {
+    if !can_act(conn, author, id, &parent)? {
         return match unreadable(&parent, author) {
             (why, true) => later("unknown_parent", &why, 30_000),
             (why, false) => refuse(&why),

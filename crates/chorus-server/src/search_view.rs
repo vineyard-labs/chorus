@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 pub struct CurrentView<'a> {
     conn: &'a Connection,
     p: &'a Principal,
+    chat_reader: crate::identity_load::ChatReader,
     front: HashSet<String>,
     channels: HashMap<String, bool>,
     /// The D-098 verdict per channel, cached for this request (the front cannot change inside one).
@@ -30,6 +31,7 @@ impl<'a> CurrentView<'a> {
         Ok(Self {
             conn,
             p,
+            chat_reader: crate::identity_load::ChatReader::new(&p.account_id, crate::now_ms()),
             front,
             channels: HashMap::new(),
             kept: HashMap::new(),
@@ -64,6 +66,13 @@ impl<'a> CurrentView<'a> {
         };
         let root_id = &hops.last().expect("Root has at least one hop").channel.id;
         if !crate::perms::can(self.conn, &self.p.account_id, root_id, "view")? {
+            self.channels.insert(id.to_string(), false);
+            return Ok(false);
+        }
+        // stage 4 (`identity::access::chat`) judges every chat a shortcut cannot answer, as the
+        // reference's G7 does for `find` (D-188, D-264; 1a review r3); it only ever narrows what
+        // the rules below allow
+        if self.chat_reader.visible(self.conn, id, &hops)? == Some(false) {
             self.channels.insert(id.to_string(), false);
             return Ok(false);
         }

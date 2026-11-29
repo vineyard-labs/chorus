@@ -11,7 +11,7 @@ mod common;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use common::source_scan::{Lexed, collect_rs_files, is_ident, keyword_at, lex, test_module_ranges};
+use common::source_scan::{Lexed, block_end, collect_rs_files, is_ident, keyword_at, lex, skip_ws, test_module_ranges};
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -49,15 +49,28 @@ enum MatchKind {
     CodeLineBoth(&'static str, &'static str),
 }
 
+/// A hit allowed only inside one named function of one file (review r3 medium 2): the rest of the
+/// file is scanned as anywhere else, so a second copy of the rule in the same file still fails.
+#[derive(Clone, Copy)]
+struct FnAllow {
+    file: &'static str,
+    func: &'static str,
+    reason: &'static str,
+}
+
 struct Rule {
     name: &'static str,
     patterns: &'static [MatchKind],
+    /// Whole files the pattern may appear in.
     allow: &'static [AllowEntry],
+    /// Single functions the pattern may appear in.
+    fn_allow: &'static [FnAllow],
 }
 
 const RULES: &[Rule] = &[
     Rule {
         name: "channel_permission / space_permission SQL access or projection",
+        fn_allow: &[],
         patterns: &[MatchKind::StringWord("channel_permission"), MatchKind::StringWord("space_permission")],
         allow: &[
             AllowEntry {
@@ -78,6 +91,7 @@ const RULES: &[Rule] = &[
     },
     Rule {
         name: "space_member read/write with is_present / joined_at / role",
+        fn_allow: &[],
         patterns: &[MatchKind::StringWordWithAny {
             anchor: "space_member",
             companions: &["is_present", "joined_at", "role"],
@@ -121,29 +135,70 @@ const RULES: &[Rule] = &[
             },
         ],
     },
-    // D-443, review r2 finding 3: "is this account a member of the space" (its owner, or present in
-    // it) has one answer, `perms::is_member`. The wider `space_member` rule above allows whole files,
-    // so a second copy inside one of them went unnoticed; this rule names the predicate itself.
+    // D-443, review r2 finding 3 and r3 medium 2: "is this account a member of the space" (its
+    // owner, or present in it) has one answer, `perms::is_member`. The wider `space_member` rule
+    // above allows whole files, so this rule names the predicate itself and allows it only in
+    // named functions: a second copy anywhere else, the permissions file included, fails.
     Rule {
         name: "space membership predicate (owner OR present member): only `perms::is_member`",
-        patterns: &[MatchKind::StringWordsAll(&["owner_account_id", "space_member", "is_present"])],
-        allow: &[
-            AllowEntry {
+        fn_allow: &[
+            FnAllow { file: "crates/chorus-server/src/perms.rs", func: "is_member", reason: "the one answer" },
+            FnAllow {
                 file: "crates/chorus-server/src/perms.rs",
-                reason: "`is_member` itself, and `perm_sql`'s owner/role folding that it agrees with",
+                func: "one_sql",
+                reason: "the channel-permission SQL generator: the owner has every permission, a present member its role's",
             },
-            AllowEntry {
+            FnAllow {
+                file: "crates/chorus-server/src/perms.rs",
+                func: "can_space_sql",
+                reason: "the space-permission SQL generator: the owner has every permission, a present member its role's",
+            },
+            FnAllow {
                 file: "crates/chorus-server/src/data_locations.rs",
+                func: "select",
                 reason: "purge r6: the set of spaces an erased author owns or is present in (a set, not a check)",
             },
-            AllowEntry {
+            FnAllow {
                 file: "crates/chorus-server/src/digests.rs",
+                func: "invalidate",
                 reason: "digest invalidation: the set of accounts a space's rules apply to (a set, not a check)",
             },
         ],
+        patterns: &[MatchKind::StringWordsAll(&["owner_account_id", "space_member", "is_present"])],
+        allow: &[],
+    },
+    // r3 medium 2: membership rebuilt in Rust from the role row (`role(..).is_some()`, `role.is_none()`)
+    // instead of asking `perms::is_member`. The reference evaluator keeps its own (§3).
+    Rule {
+        name: "space membership from a role lookup: ask `perms::is_member`",
+        fn_allow: &[],
+        patterns: &[MatchKind::CodeLineBoth("role", "is_some"), MatchKind::CodeLineBoth("role", "is_none")],
+        allow: &[AllowEntry {
+            file: "crates/chorus-core/src/access/reference/gates.rs",
+            reason: "the reference evaluator's own G8 role and membership reading (ACCESS.md §3)",
+        }],
+    },
+    // r3 medium 2: the space's account roster is released in one function (`spaces::roster_for`).
+    Rule {
+        name: "space account roster release: only `spaces::roster_for`",
+        fn_allow: &[
+            FnAllow {
+                file: "crates/chorus-server/src/spaces.rs",
+                func: "roster_for",
+                reason: "the one release decision (owner or present member)",
+            },
+            FnAllow {
+                file: "crates/chorus-server/src/spaces.rs",
+                func: "accounts_in",
+                reason: "the roster query itself, called only by `roster_for`",
+            },
+        ],
+        patterns: &[MatchKind::CodeWord("accounts_in")],
+        allow: &[],
     },
     Rule {
         name: "message visibility SQL / '$.mode' / visible_message_sql / history floor",
+        fn_allow: &[],
         patterns: &[
             MatchKind::StringSubstr("'$.mode'"),
             MatchKind::StringSqlPhrase(&["visibility", "IS", "NULL"]),
@@ -201,6 +256,7 @@ const RULES: &[Rule] = &[
     },
     Rule {
         name: "WITH RECURSIVE / parent_message_id thread walk or schema link",
+        fn_allow: &[],
         patterns: &[MatchKind::StringSqlPhrase(&["WITH", "RECURSIVE"]), MatchKind::StringWord("parent_message_id")],
         allow: &[
             AllowEntry {
@@ -247,6 +303,7 @@ const RULES: &[Rule] = &[
     },
     Rule {
         name: "identity policy callers, Kept::/Speakers::, chat_exclude:/chat_hidden:, excluded_on_chain, identity_cache",
+        fn_allow: &[],
         patterns: &[
             MatchKind::CodeWord("server_chat_policy"),
             MatchKind::CodeWord("may_speak"),
@@ -307,6 +364,7 @@ const RULES: &[Rule] = &[
     },
     Rule {
         name: "scope_access writes",
+        fn_allow: &[],
         patterns: &[MatchKind::ScopeAccessWrite],
         allow: &[
             AllowEntry {
@@ -329,6 +387,7 @@ const RULES: &[Rule] = &[
     },
     Rule {
         name: "scope_access SQL reads",
+        fn_allow: &[],
         patterns: &[MatchKind::StringWord("scope_access")],
         allow: &[
             AllowEntry {
@@ -391,6 +450,7 @@ const RULES: &[Rule] = &[
     },
     Rule {
         name: "restore::allowed / subject_mismatch / message_subject choke points",
+        fn_allow: &[],
         patterns: &[
             MatchKind::CodePath("restore::allowed"),
             MatchKind::CodeWord("subject_mismatch"),
@@ -429,6 +489,7 @@ const RULES: &[Rule] = &[
     },
     Rule {
         name: "audience_sql / bucket_assignment",
+        fn_allow: &[],
         patterns: &[MatchKind::CodeWord("audience_sql"), MatchKind::StringWord("bucket_assignment")],
         allow: &[
             AllowEntry {
@@ -511,15 +572,6 @@ fn contains_path_in_code(code: &[char], test_ranges: &[(usize, usize)], pat: &st
     false
 }
 
-fn string_literals(lexed: &Lexed, test_ranges: &[(usize, usize)]) -> Vec<String> {
-    lexed
-        .strings
-        .iter()
-        .filter(|&&(s, _)| !in_ranges(s, test_ranges))
-        .map(|&(s, e)| lexed.chars[s..e].iter().collect::<String>())
-        .collect()
-}
-
 fn prod_code_chars(lexed: &Lexed, test_ranges: &[(usize, usize)]) -> Vec<char> {
     let mut chars = lexed.code.clone();
     for &(s, e) in test_ranges {
@@ -536,35 +588,81 @@ struct ParsedSource<'a> {
     rel: &'a str,
     lexed: Lexed,
     test_ranges: Vec<(usize, usize)>,
-    lits: Vec<String>,
     prod_chars: Vec<char>,
     prod_text: String,
+    fns: Vec<(usize, usize, String)>,
 }
 
-fn matches_kind(src: &ParsedSource<'_>, kind: MatchKind) -> bool {
+/// Where `kind` hits in `src`: the start of each matching string literal, of each matching code
+/// word, or of each matching code line (`CodePath` hits report position 0: whole-file only).
+fn kind_hits(src: &ParsedSource<'_>, kind: MatchKind) -> Vec<usize> {
+    let lit_hits = |pred: &dyn Fn(&str) -> bool| -> Vec<usize> {
+        src.lexed
+            .strings
+            .iter()
+            .filter(|&&(st, _)| !in_ranges(st, &src.test_ranges))
+            .filter(|&&(st, en)| pred(&src.lexed.chars[st..en].iter().collect::<String>()))
+            .map(|&(st, _)| st)
+            .collect()
+    };
     match kind {
-        MatchKind::StringWord(w) => src.lits.iter().any(|s| contains_word_ci(s, w, false)),
-        MatchKind::StringSubstr(sub) => src.lits.iter().any(|s| s.contains(sub)),
-        MatchKind::StringWordWithAny { anchor, companions } => src.lits.iter().any(|s| {
+        MatchKind::StringWord(w) => lit_hits(&|s| contains_word_ci(s, w, false)),
+        MatchKind::StringSubstr(sub) => lit_hits(&|s| s.contains(sub)),
+        MatchKind::StringWordWithAny { anchor, companions } => lit_hits(&|s| {
             contains_word_ci(s, anchor, false)
                 && companions.iter().any(|c| s.contains(c) || contains_word_ci(s, c, true))
         }),
-        MatchKind::StringSqlPhrase(words) => src.lits.iter().any(|s| contains_sql_phrase(s, words)),
-        MatchKind::StringWordsAll(words) => {
-            src.lits.iter().any(|s| words.iter().all(|w| contains_word_ci(s, w, false)))
-        }
-        MatchKind::ScopeAccessWrite => src.lits.iter().any(|s| {
+        MatchKind::StringSqlPhrase(words) => lit_hits(&|s| contains_sql_phrase(s, words)),
+        MatchKind::StringWordsAll(words) => lit_hits(&|s| words.iter().all(|w| contains_word_ci(s, w, false))),
+        MatchKind::ScopeAccessWrite => lit_hits(&|s| {
             contains_word_ci(s, "scope_access", false)
                 && (contains_sql_phrase(s, &["INTO", "scope_access"])
                     || contains_sql_phrase(s, &["DELETE", "FROM", "scope_access"])
                     || contains_sql_phrase(s, &["UPDATE", "scope_access"]))
         }),
-        MatchKind::CodeWord(w) => !keyword_at(&src.prod_chars, w).is_empty(),
-        MatchKind::CodePath(p) => contains_path_in_code(&src.lexed.code, &src.test_ranges, p),
+        MatchKind::CodeWord(w) => keyword_at(&src.prod_chars, w),
+        MatchKind::CodePath(p) => {
+            if contains_path_in_code(&src.lexed.code, &src.test_ranges, p) {
+                vec![0]
+            } else {
+                Vec::new()
+            }
+        }
         MatchKind::CodeLineBoth(a, b) => {
-            src.prod_text.lines().any(|line| contains_word_ci(line, a, false) && contains_word_ci(line, b, false))
+            let mut out = Vec::new();
+            let mut at = 0;
+            for line in src.prod_text.split('\n') {
+                if contains_word_ci(line, a, false) && contains_word_ci(line, b, false) {
+                    out.push(at);
+                }
+                at += line.chars().count() + 1;
+            }
+            out
         }
     }
+}
+
+/// Every `fn name … { … }` in `code` as (from the `fn` keyword, past its closing brace, name).
+fn fn_ranges(code: &[char]) -> Vec<(usize, usize, String)> {
+    let mut out = Vec::new();
+    for at in keyword_at(code, "fn") {
+        let start = skip_ws(code, at + 2);
+        let name: String = code[start..].iter().take_while(|c| is_ident(**c)).collect();
+        if name.is_empty() {
+            continue; // a `fn(..)` pointer type
+        }
+        let Some(open) = (start..code.len()).find(|&i| code[i] == '{' || code[i] == ';') else { continue };
+        if code[open] == ';' {
+            continue; // a declaration without a body
+        }
+        out.push((at, block_end(code, open), name));
+    }
+    out
+}
+
+/// The innermost function around `pos`, if any.
+fn enclosing_fn(ranges: &[(usize, usize, String)], pos: usize) -> Option<&str> {
+    ranges.iter().filter(|(s, e, _)| *s <= pos && pos < *e).min_by_key(|(s, e, _)| e - s).map(|(_, _, n)| n.as_str())
 }
 
 fn audit_files(files: &[(&str, &str)], check_stale: bool) -> Vec<String> {
@@ -574,10 +672,10 @@ fn audit_files(files: &[(&str, &str)], check_stale: bool) -> Vec<String> {
         .map(|&(rel, text)| {
             let lexed = lex(text);
             let test_ranges = test_module_ranges(&lexed.code);
-            let lits = string_literals(&lexed, &test_ranges);
             let prod_chars = prod_code_chars(&lexed, &test_ranges);
             let prod_text: String = prod_chars.iter().collect();
-            ParsedSource { rel, lexed, test_ranges, lits, prod_chars, prod_text }
+            let fns = fn_ranges(&lexed.code);
+            ParsedSource { rel, lexed, test_ranges, prod_chars, prod_text, fns }
         })
         .collect();
 
@@ -585,12 +683,30 @@ fn audit_files(files: &[(&str, &str)], check_stale: bool) -> Vec<String> {
         let allow_set: BTreeSet<&str> = rule.allow.iter().map(|e| e.file).collect();
         assert_eq!(allow_set.len(), rule.allow.len(), "duplicate allow entry in rule `{}`", rule.name);
         let mut matched_files = BTreeSet::new();
+        let mut matched_fns = BTreeSet::new();
         for src in &parsed {
-            if rule.patterns.iter().any(|&kind| matches_kind(src, kind)) {
-                matched_files.insert(src.rel);
-                if !allow_set.contains(src.rel) {
-                    violations.push(format!("[{}] pattern leaked outside allow-list in `{}`", rule.name, src.rel));
+            let hits: BTreeSet<usize> = rule.patterns.iter().flat_map(|&kind| kind_hits(src, kind)).collect();
+            if hits.is_empty() {
+                continue;
+            }
+            matched_files.insert(src.rel);
+            if allow_set.contains(src.rel) {
+                continue;
+            }
+            for pos in hits {
+                let func = enclosing_fn(&src.fns, pos);
+                if let Some(f) = func
+                    && rule.fn_allow.iter().any(|a| a.file == src.rel && a.func == f)
+                {
+                    matched_fns.insert((src.rel, f.to_string()));
+                    continue;
                 }
+                violations.push(format!(
+                    "[{}] pattern leaked outside allow-list in `{}` (fn `{}`)",
+                    rule.name,
+                    src.rel,
+                    func.unwrap_or("<none>")
+                ));
             }
         }
         if check_stale {
@@ -600,6 +716,15 @@ fn audit_files(files: &[(&str, &str)], check_stale: bool) -> Vec<String> {
                     violations.push(format!(
                         "[{}] stale allow-list entry `{}` ({}) no longer matches production code",
                         rule.name, entry.file, entry.reason
+                    ));
+                }
+            }
+            for entry in rule.fn_allow {
+                assert!(!entry.reason.is_empty(), "fn allow entry `{}` must have a reason", entry.func);
+                if !matched_fns.contains(&(entry.file, entry.func.to_string())) {
+                    violations.push(format!(
+                        "[{}] stale fn allow-list entry `{}::{}` ({}) no longer matches production code",
+                        rule.name, entry.file, entry.func, entry.reason
                     ));
                 }
             }
@@ -689,6 +814,22 @@ fn choke_point_catches_planted_bypasses_and_ignores_tests_and_comments() {
             "fn q() -> &'static str { \"SELECT 1 FROM space s LEFT JOIN space_member m ON m.space_id = s.id
                  WHERE s.owner_account_id = ?1 OR (m.account_id = ?1 AND m.is_present)\" }",
         ),
+        // r3 medium 2: a fallback copy inside the permissions file itself, outside `is_member`
+        (
+            "crates/chorus-server/src/perms.rs",
+            "pub fn is_member() -> &'static str { \"SELECT 1\" }
+             fn fallback_member() -> &'static str { \"SELECT EXISTS(SELECT 1 FROM space WHERE owner_account_id = ?1)
+                 OR EXISTS(SELECT 1 FROM space_member WHERE account_id = ?1 AND is_present)\" }",
+        ),
+        // r3 medium 2: membership rebuilt from the role row, and a second roster release
+        (
+            "crates/chorus-server/src/api_rogue_role.rs",
+            "fn q(c: &C, a: &str, s: &str) -> bool { owner == a || role(c, a, s).unwrap().is_some() }",
+        ),
+        (
+            "crates/chorus-server/src/api_rogue_roster.rs",
+            "fn q(c: &C, s: &str) -> Vec<Value> { crate::spaces::accounts_in(c, s).unwrap() }",
+        ),
         // Non-access / comment / test module mentions must NEVER falsely fail
         (
             "crates/chorus-server/src/innocent_clean.rs",
@@ -722,6 +863,9 @@ fn choke_point_catches_planted_bypasses_and_ignores_tests_and_comments() {
         "api_rogue_aud.rs",
         "membership predicate (owner OR present member): only `perms::is_member`] pattern leaked outside allow-list in `crates/chorus-server/src/spaces.rs`",
         "membership predicate (owner OR present member): only `perms::is_member`] pattern leaked outside allow-list in `crates/chorus-server/src/visibility.rs`",
+        "membership predicate (owner OR present member): only `perms::is_member`] pattern leaked outside allow-list in `crates/chorus-server/src/perms.rs` (fn `fallback_member`)",
+        "from a role lookup: ask `perms::is_member`] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_role.rs`",
+        "roster release: only `spaces::roster_for`] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_roster.rs`",
     ] {
         assert!(
             violations.iter().any(|v| v.contains(expected_file)),

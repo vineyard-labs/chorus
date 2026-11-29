@@ -272,6 +272,22 @@ pub(crate) fn perm_label(o: &Op) -> &'static str {
     }
 }
 
+/// The refusal text for a write [`crate::visibility::related_write_refusal`] stopped, from the op's
+/// kind and which target failed only (`ACCESS.md` §2.3; review r3 high 1): `read.*` (never
+/// hold-eligible) and a write into a channel whose chain the author may not see take the
+/// permission text a never-seen target gets, and so does a hidden `reply_to`/`forward_of_id` of the
+/// author's own (§2.3's own-target row); another account's is "no such message"; anything else
+/// the author may not see stays "that item is private".
+pub(crate) fn related_refusal_text(o: &Op, refusal: crate::visibility::RelatedRefusal) -> String {
+    use crate::visibility::RelatedRefusal::{Channel, Item, OwnReference, Reference};
+    match refusal {
+        _ if o.kind.starts_with("read.") => "you don't have the view permission in this channel".into(),
+        Channel | OwnReference => format!("you don't have the {} permission in this channel", perm_label(o)),
+        Reference => "no such message".into(),
+        Item => "that item is private".into(),
+    }
+}
+
 /// `ACCESS.md` §2.3's hold rule for a write's message target, answered in one place (D-446; review
 /// r2 findings 2 and 6). A hold-eligible write naming a message its author may not see, another
 /// account's erased message, or an id the server never saw gets one answer, from the op's kind and
@@ -284,11 +300,11 @@ pub(crate) fn perm_label(o: &Op) -> &'static str {
 /// or the space is not projected yet); the remaining rules decide.
 pub fn target_hold(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<Option<WriteDenial>> {
     let Some(space) = o.scope.strip_prefix("space:") else { return Ok(None) };
-    let space_owner: Option<String> = conn
-        .prepare_cached("SELECT owner_account_id FROM space WHERE id = ?1")?
-        .query_row([space], |r| r.get(0))
-        .optional()?;
-    let Some(space_owner) = space_owner else { return Ok(None) };
+    let projected: bool =
+        conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM space WHERE id = ?1)")?.query_row([space], |r| r.get(0))?;
+    if !projected {
+        return Ok(None);
+    }
     let (target, fetch) = match o.kind.as_str() {
         "message.edit" | "message.delete" | "message.restore" | "message.pin" | "message.unpin"
         | "message.poll_close" | "handover.ack" | "checklist.set" => (message_target(o), false),
@@ -314,15 +330,9 @@ pub fn target_hold(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<Op
     if let Some(told) = crate::visibility::erased_target_told(conn, author, id)? {
         return Ok(Some(if told { WriteDenial::forbidden(erased_target_text(o, true)) } else { never_seen()? }));
     }
-    let Some((channel, sender)) = message_channel(conn, id)? else {
-        // §2.3 / §6.3: until `ACCESS-core-deps` lets a device wait on its own held (uploading,
-        // slow-mode) message, the space owner's new thread on a message that has not arrived yet
-        // passes, as before this slice (`thread_reverse_link_survives_arrival_order_and_rebuild`).
-        if o.kind == "channel.create" && space_owner == author {
-            return Ok(None);
-        }
-        return Ok(Some(never_seen()?));
-    };
+    // §2.3: an id never seen takes the same answer for everyone of a standing, the space's owner
+    // included (review r3 high 3: §6.3 stages only `reply_to`/`forward_of_id` for slice 1b).
+    let Some((channel, sender)) = message_channel(conn, id)? else { return Ok(Some(never_seen()?)) };
     // A broken chain (a parent row gone without its D-463 tombstone, a cycle, a foreign hop) is a
     // damaged input: its answers stay with the later rules until slice 1b (ACCESS.md §6.3).
     if !matches!(crate::ancestry::walk(conn, &channel)?, crate::ancestry::WalkOutcome::Root { .. }) {
@@ -343,7 +353,23 @@ pub fn target_hold(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<Op
 fn channel_lacks_view(conn: &Connection, author: &str, space: &str, channel: &str) -> rusqlite::Result<bool> {
     let has_root: bool =
         conn.prepare_cached(&format!("SELECT {} IS NOT NULL", root_sql("?1")))?.query_row([channel], |r| r.get(0))?;
-    if has_root { Ok(!can(conn, author, channel, "view")?) } else { Ok(role(conn, author, space)?.is_none()) }
+    if has_root { Ok(!can(conn, author, channel, "view")?) } else { Ok(!is_member(conn, author, space)?) }
+}
+
+/// Reach for a `read.*` target (`ACCESS.md` 2.6, 2.7): the message's own audience, join history
+/// and ancestry (`visibility::message_accessible`) **and** root `view` on its stored channel. The
+/// item check alone omits root `view`, so a public message in a space the author never joined
+/// passed it; `read.*` is not hold-eligible, so its hidden-or-unknown answer must be one text
+/// (`ACCESS.md` 2.3, review r4 high 1: one read-side rule for both).
+fn read_target_reachable(conn: &Connection, author: &str, id: &str) -> anyhow::Result<bool> {
+    if !crate::visibility::message_accessible(conn, author, id)? {
+        return Ok(false);
+    }
+    let Some(channel) = message_channel(conn, id)?.map(|(c, _)| c).filter(|c| !c.is_empty()) else {
+        return Ok(false);
+    };
+    let home = crate::ancestry::channel_space(conn, &channel)?.unwrap_or_default();
+    Ok(!channel_lacks_view(conn, author, &home, &channel)?)
 }
 
 fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
@@ -414,7 +440,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     // Whatever the op points at (a channel, a message, a thread's parent) must be in the op's own
     // space, whoever the author is: otherwise an op in one space could put a message, reaction,
     // pin or thread into another space's channel.
-    if let Some(elsewhere) = foreign_space(conn, o, space)? {
+    if let Some(elsewhere) = foreign_space(conn, author, o, space)? {
         return Ok(Some(WriteDenial::forbidden(format!("that {elsewhere} is in another space"))));
     }
     // D3 r7 Group E / D3 r8 Opus 5: check channel `view` BEFORE erasure, edit-author, repeat-send /
@@ -490,8 +516,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
             // (an erased message keeps its D-463 tombstone, so `message_channel` is `Some` for it;
             // `None` is an id never seen, and `target_hold` answers those first in a projected space)
             None => {
-                let is_space_member = owner == author || role(conn, author, space)?.is_some();
-                return Ok(Some(if is_space_member {
+                return Ok(Some(if is_member(conn, author, space)? {
                     WriteDenial::later("unknown_parent", "that message isn't here yet", 30_000)
                 } else {
                     WriteDenial::forbidden("no such message")
@@ -528,7 +553,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     // `message.send`/`message.forward` referencing the author's own purged message via `reply_to`
     // or `forward_of_id` refuses with `"that message was erased"` (ACCESS.md §2.3, G4 before G6).
     if matches!(o.kind.as_str(), "message.send" | "message.forward") {
-        for key in ["reply_to_id", "reply_to", "forward_of_id"] {
+        for key in chorus_core::op::REFERENCE_KEYS {
             if let Some(mid) = str_of(&o.payload, key)
                 && crate::visibility::erased_target_told(conn, author, mid)? == Some(true)
             {
@@ -560,8 +585,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
             .optional()?;
         let missing_text =
             |member: bool| if member { "the thread's message isn't here yet" } else { "no such message" };
-        let is_space_member =
-            || -> anyhow::Result<bool> { Ok(owner == author || role(conn, author, space)?.is_some()) };
+        let is_space_member = || is_member(conn, author, space);
         match deleted {
             Some(false) => {}
             Some(true) => return Ok(Some(WriteDenial::forbidden(missing_text(is_space_member()?)))),
@@ -579,8 +603,8 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     // D-271 / D-273: an archived or deleted chat, a deleted space or an erased (purged) thread
     // parent is read-only for everyone who can see the chat, with its own code (`chat_read_only`)
     // and reason. A soft-deleted (restorable) parent leaves the thread open.
-    if let Some(why) = read_only(conn, o)? {
-        return Ok(Some(WriteDenial::read_only(why)));
+    if let Some(denial) = read_only(conn, o)? {
+        return Ok(Some(denial));
     }
     // private chats (D-098) are a DM's only (D-155), but an exclusion is hard in any chat outside
     // our own space (D-264): `private_chat` still leaves `member_ids` alone outside a DM.
@@ -597,7 +621,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     if o.kind == "space.set_sharing" {
         return Ok(if kind.as_deref() != Some("shared") {
             Some(WriteDenial::forbidden("only shared spaces have sharing settings"))
-        } else if owner != author && role(conn, author, space)?.is_none() {
+        } else if !is_member(conn, author, space)? {
             Some(WriteDenial::forbidden("only the space's members can do that"))
         } else {
             None
@@ -644,6 +668,9 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
         return Ok(None);
     }
     let role = role(conn, author, space)?;
+    // one answer to "is this account a member of the space" (D-443; review r3 medium 2): the
+    // role row only says which role a member has
+    let member = is_member(conn, author, space)?;
     // D-133: bringing someone else in takes `invite` (admins have it), in a shared space, and
     // only someone the inviter is connected to (as `POST /spaces/{id}/members` checks)
     if o.kind == "space.join"
@@ -660,7 +687,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
             None
         });
     }
-    let manager = role.as_deref() == Some("admin") || (kind.as_deref() == Some("dm") && role.is_some());
+    let manager = role.as_deref() == Some("admin") || (kind.as_deref() == Some("dm") && member);
     let need = |channel: Option<&str>, perm: &str| -> anyhow::Result<Option<String>> {
         let Some(channel) = channel else { return Ok(Some("no such channel".into())) };
         Ok((!can(conn, author, channel, perm)?)
@@ -670,7 +697,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     // present member of the op's space (it may still arrive) and refused as never seen for anyone
     // else (review r2 finding 7). The owner returned above.
     let unarrived = || {
-        if role.is_some() {
+        if member {
             WriteDenial::later("unknown_parent", "that message isn't here yet", 30_000)
         } else {
             WriteDenial::forbidden("no such message")
@@ -679,7 +706,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     let p = &o.payload;
     let k = o.kind.as_str();
     let msg = match k {
-        "space.leave" if str_of(p, "account_id") == Some(author) && role.is_some() => None,
+        "space.leave" if str_of(p, "account_id") == Some(author) && member => None,
         _ if k.starts_with("space.") => {
             (!manager || kind.as_deref() == Some("dm")).then(|| "only the space's owner or an admin can do that".into())
         }
@@ -748,7 +775,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
         }
         // files are only ever reachable through a message someone may view
         _ if k.starts_with("attachment.") => None,
-        _ => role.is_none().then(|| "only the space's members can do that".into()),
+        _ => (!member).then(|| "only the space's members can do that".into()),
     };
     Ok(msg.map(WriteDenial::forbidden))
 }
@@ -1070,7 +1097,7 @@ pub(crate) fn pre_related_channel_denial(conn: &Connection, author: &str, o: &Op
         return Ok(None);
     }
     let has_ref = matches!(o.kind.as_str(), "message.send" | "message.forward")
-        && ["reply_to_id", "reply_to", "forward_of_id"].iter().any(|k| str_of(&o.payload, k).is_some());
+        && chorus_core::op::REFERENCE_KEYS.iter().any(|k| str_of(&o.payload, k).is_some());
     if channel_lacks_view(conn, author, space, &channel)? {
         return Ok(Some(format!("you don't have the {} permission in this channel", perm_label(o))));
     }
@@ -1145,7 +1172,12 @@ const GONE: &str = "This thread's chat can't be found";
 /// the space or loops is closed too, with its own text. An unprojected target is an early reference
 /// and is left alone, as is a target in another space (`foreign_space` refuses that). Each hop is
 /// a primary-key lookup.
-pub fn read_only(conn: &Connection, o: &Op) -> anyhow::Result<Option<String>> {
+/// A thread's parent whose row is absent (the thread arrived first) is **not** a deleted parent:
+/// only a hop that resolved through a purge tombstone proves erasure (`has_purged_parent`) and
+/// keeps "was deleted". An absent parent is the hidden-or-unknown case (ACCESS.md 2.3), the
+/// permission text, so a space's owner never learns from the wording that the parent had existed
+/// (review r4 high 1, second half).
+pub fn read_only(conn: &Connection, o: &Op) -> anyhow::Result<Option<WriteDenial>> {
     let Some(space) = o.scope.strip_prefix("space:") else { return Ok(None) };
     let row: Option<(Option<String>, bool)> = conn
         .prepare_cached("SELECT kind, deleted_at IS NOT NULL FROM space WHERE id = ?1")?
@@ -1167,24 +1199,28 @@ pub fn read_only(conn: &Connection, o: &Op) -> anyhow::Result<Option<String>> {
         return Ok(None);
     }
     if space_deleted {
-        return Ok(Some(SPACE_DELETED.into()));
+        return Ok(Some(WriteDenial::read_only(SPACE_DELETED)));
     }
     for step in outcome.hops() {
         if step.channel.deleted {
-            return Ok(Some(DELETED.into()));
+            return Ok(Some(WriteDenial::read_only(DELETED)));
         }
         if check_archived && step.channel.archived {
-            return Ok(Some(ARCHIVED.into()));
+            return Ok(Some(WriteDenial::read_only(ARCHIVED)));
         }
     }
     // D-271/D-463: a purged parent keeps its thread's structure for reading, never for writing.
     if outcome.has_purged_parent() {
-        return Ok(Some(PARENT_ERASED.into()));
+        return Ok(Some(WriteDenial::read_only(PARENT_ERASED)));
     }
     match outcome {
         crate::ancestry::WalkOutcome::Root { space_id, .. } if space_id == space => Ok(None),
-        crate::ancestry::WalkOutcome::MissingParentMessage { .. } => Ok(Some(PARENT_ERASED.into())),
-        _ => Ok(Some(GONE.into())),
+        // An absent parent row is the never-seen answer, not the deleted one (review r4 high 1):
+        // only `has_purged_parent` above proves erasure.
+        crate::ancestry::WalkOutcome::MissingParentMessage { .. } => {
+            Ok(Some(WriteDenial::forbidden(format!("you don't have the {} permission in this channel", perm_label(o)))))
+        }
+        _ => Ok(Some(WriteDenial::read_only(GONE))),
     }
 }
 
@@ -1200,9 +1236,10 @@ fn refusal(dm: bool) -> String {
     }
 }
 
-/// What `o` refers to in a space other than `space` ("channel" or "message"), if anything.
+/// What `o` refers to in a space other than `space` ("channel" or "message"), if anything, that
+/// `author` may reach: a `read.*` target it may not see is not named, so it answers as unknown.
 /// Things not projected yet are left alone (their op waits in the log like any early op).
-fn foreign_space(conn: &Connection, o: &Op, space: &str) -> anyhow::Result<Option<&'static str>> {
+fn foreign_space(conn: &Connection, author: &str, o: &Op, space: &str) -> anyhow::Result<Option<&'static str>> {
     let p = &o.payload;
     let k = o.kind.as_str();
     let channel_space = |id: &str| -> rusqlite::Result<Option<String>> { crate::ancestry::channel_space(conn, id) };
@@ -1246,12 +1283,26 @@ fn foreign_space(conn: &Connection, o: &Op, space: &str) -> anyhow::Result<Optio
     } else if k.starts_with("channel.") {
         ("channel", o.entity().map(channel_space).transpose()?.flatten())
     } else if k.starts_with("read.") {
+        // Reach before the space mismatch (review r4 high 1): a `read.*` target in another space
+        // the author may not see answers exactly as an id the log never saw (`ACCESS.md` 2.3's
+        // view-first text through the read-side rule). Only a target it can see is named as
+        // being elsewhere; otherwise "in another space" tells it that message or channel exists.
         if let Some(cid) = str_of(p, "channel_id")
-            && channel_space(cid)?.is_some_and(|h| h != space)
+            && let Some(home) = channel_space(cid)?
+            && home != space
         {
-            return Ok(Some("channel"));
+            return Ok(if channel_lacks_view(conn, author, &home, cid)? { None } else { Some("channel") });
         }
-        ("channel", message_target(o).map(message_space).transpose()?.flatten())
+        match message_target(o).map(message_space).transpose()?.flatten() {
+            Some(home) if home != space => {
+                return Ok(if read_target_reachable(conn, author, message_target(o).unwrap_or_default())? {
+                    Some("channel")
+                } else {
+                    None
+                });
+            }
+            _ => return Ok(None),
+        }
     } else if matches!(k, "message.send" | "message.forward") {
         ("channel", str_of(p, "channel_id").map(channel_space).transpose()?.flatten())
     } else if k.starts_with("message.")

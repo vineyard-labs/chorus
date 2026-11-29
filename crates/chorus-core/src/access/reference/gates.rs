@@ -17,7 +17,7 @@ use crate::access::reference::journal::{member_profile_open, member_profile_part
 use crate::access::reference::{
     Action, Answer, ChannelRecord, ErasedRecord, Gate, HOLD_RETRY_MS, MAX_THREAD_DEPTH, Mode, Object, Principal,
     READ_ONLY_CODE, SERVER_DEVICE, SpaceRecord, Subject, TOO_DEEP_CODE, TOO_DEEP_MESSAGE, TraceStep, World,
-    classify_channel, classify_message, subject_id,
+    classify_channel, classify_message, subject_id, valid_message_visibility,
 };
 use crate::emoji;
 use crate::front::SubjectType;
@@ -252,13 +252,6 @@ fn channel_row_healthy(w: &World, ch: &ChannelRecord) -> bool {
 
 fn valid_json_roles(v: &Value) -> bool {
     v.is_null() || v.is_array()
-}
-
-fn valid_message_visibility(vis: Option<&Value>) -> bool {
-    match vis {
-        None | Some(Value::Null) => true,
-        Some(v) => matches!(v.get("mode").and_then(Value::as_str), Some("all" | "system_only" | "members")),
-    }
 }
 
 /// **G0 Write Shape** (D-119, D-123, D-446): `op::validate_new`/`validate`, `subject_mismatch`,
@@ -568,22 +561,22 @@ fn g3_chain<'a>(
         | ResolvedTarget::ReadMark(_, ch) => *ch,
         ResolvedTarget::Unknown | ResolvedTarget::Erased | ResolvedTarget::Damaged => return Err(true),
     };
+    let mut through_erased = None;
     let walk = match walk_chain_raw(w, ch) {
         Ok(walk) => walk,
         // An erased ancestor (`ACCESS.md` §2.3 G3, D-463) keeps the thread's structure: G3 passes
         // to G6 when the chain's recorded root is reached and the purged message passes the aside,
         // token and history parts of the item rule on its kept fields. Writes are refused by
-        // `g6_state_write`; a chain whose erased hop lost its channel stays broken.
+        // `g6_state_write`; a chain whose erased hop lost its channel stays broken. The live
+        // ancestors on that chain still take the item rule below (§2.7; 1a review r3).
         Err(ChainError::ErasedAncestor { resolved_root: Some((root, space)), hops, ancestors, erased })
-            if erased.iter().all(|(er, _)| erased_ancestor_ok(w, s, space, root, er)) =>
+            if erased.iter().all(|(er, er_ch)| {
+                erased_ancestor_ok(w, s, space, root, er)
+                    && (a != Action::Find || erased_not_cleared(w, &s.account, er, er_ch.as_deref()))
+            }) =>
         {
-            trace.push(TraceStep {
-                gate: Gate::G3Chain,
-                passed: true,
-                rule: "g3_chain_erased_ancestor".into(),
-                detail: format!("{} hops to root {} through {} erased ancestor(s)", hops.len(), root.id, erased.len()),
-            });
-            return Ok(Some(ChainWalk { space, root, hops, ancestors }));
+            through_erased = Some(erased.len());
+            ChainWalk { space, root, hops, ancestors }
         }
         Err(ChainError::Unknown | ChainError::Damaged | ChainError::ErasedAncestor { .. }) => {
             trace.push(TraceStep {
@@ -608,11 +601,19 @@ fn g3_chain<'a>(
             return Err(true);
         }
     }
-    trace.push(TraceStep {
-        gate: Gate::G3Chain,
-        passed: true,
-        rule: "g3_chain".into(),
-        detail: format!("{} hops to root {}", walk.hops.len(), walk.root.id),
+    trace.push(match through_erased {
+        Some(n) => TraceStep {
+            gate: Gate::G3Chain,
+            passed: true,
+            rule: "g3_chain_erased_ancestor".into(),
+            detail: format!("{} hops to root {} through {n} erased ancestor(s)", walk.hops.len(), walk.root.id),
+        },
+        None => TraceStep {
+            gate: Gate::G3Chain,
+            passed: true,
+            rule: "g3_chain".into(),
+            detail: format!("{} hops to root {}", walk.hops.len(), walk.root.id),
+        },
     });
     Ok(Some(walk))
 }
@@ -1066,7 +1067,7 @@ fn write_targets(w: &World, op: &Op) -> Vec<WriteTarget> {
         {
             out.push(WriteTarget { obj: classify_message(w, mid), kind: TargetKind::MessageSubject });
         }
-        for key in ["reply_to", "forward_of_id"] {
+        for key in op::REFERENCE_KEYS {
             if let Some(rid) = p.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
                 out.push(WriteTarget { obj: classify_message(w, rid), kind: TargetKind::Reference });
             }
@@ -1549,7 +1550,7 @@ fn g5_replay_checks(
         );
     }
     // References in posts/messages (`related_write_allowed` equivalent in G5)
-    for key in ["reply_to", "forward_of_id"] {
+    for key in op::REFERENCE_KEYS {
         if matches!(op.kind.as_str(), "message.send" | "message.forward")
             && let Some(mid) = op.payload.get(key).and_then(Value::as_str)
             && let Some(msg) = w.messages.get(mid)
@@ -2545,6 +2546,14 @@ pub(crate) fn can_space_perm(w: &World, account: &str, sp: &SpaceRecord, perm: &
 /// keeps: its author, receive time and `{"mode": ...}`-only visibility. An account that could read
 /// the purged message keeps the thread's structure for reading; everything else fails closed. A
 /// legacy bare `{"purged":true}` tombstone has no visibility and is never public.
+/// Search's clear-chat cutoff on an **erased** hop (`chat_hidden:<channel>`, D-097; 1a review r4
+/// medium): a purged parent at or before the reader's cutoff for the channel it lived in hides the
+/// descendant, the same rule the server's `search_view` applies to a live ancestor and to a purged
+/// parent's occurrence time. A tombstone that kept no occurrence time fails open, as before.
+fn erased_not_cleared(w: &World, account: &str, er: &ErasedRecord, channel: Option<&str>) -> bool {
+    let (Some(ch), Some(at)) = (channel, er.occurred_at) else { return true };
+    w.clear_cutoff(account, ch).is_none_or(|cut| at > cut)
+}
 fn erased_ancestor_ok(w: &World, s: &Subject, space: &SpaceRecord, root: &ChannelRecord, er: &ErasedRecord) -> bool {
     let acct = s.account.as_str();
     let is_author = er.account_id.as_deref() == Some(acct);

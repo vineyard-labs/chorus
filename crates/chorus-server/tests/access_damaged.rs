@@ -662,27 +662,26 @@ fn damaged_db_fails_closed_without_panic_and_preserves_healthy_siblings() {
             }
             for mid in &damaged_messages {
                 let one = messages::one(conn, &p, mid).unwrap();
+                // Scenario 21 (NULL account_id) is damaged (D-446 G0): hidden from every viewer
+                // (review r3 high 6), the same answer the poll path gives it
+                assert!(!(*mid == &msg_null_acct && one.is_some()), "{viewer} read the NULL-author row");
                 if one.is_some() {
-                    if *mid == &msg_null_acct || *mid == &msg_in_bad_perm_ch {
-                        // Scenario 21 (NULL account_id) or malformed perm JSON must never leak to outsiders
+                    if *mid == &msg_in_bad_perm_ch {
+                        // malformed perm JSON must never leak to outsiders
                         assert_ne!(viewer, &w.delta, "outsider Delta read `{mid}`!");
                         continue;
                     }
-                    if viewer == &w.alpha
-                        && (*mid == &msg_bad_json_vis
-                            || *mid == &msg_unknown_mode_vis
-                            || *mid == &msg_empty_members_vis
-                            || *mid == &msg_nonarr_members_vis
-                            || *mid == &msg_null_ch
-                            || *mid == &msg_empty_ch
-                            || *mid == &msg_missing_ch)
-                    {
-                        check_or_record_drift(
-                            "damaged_author_own_row_drift",
-                            &format!("author reads own damaged visibility/channel message {mid}"),
-                        );
+                    // a `members` aside with a malformed list keeps G0's shape (its mode is known,
+                    // as the reference's `valid_message_visibility` reads it): its author reads it,
+                    // as its own aside. Unparseable or unknown-mode visibility fails closed for the
+                    // author too (D-446; 1a review r3: no author shortcut before G0).
+                    if viewer == &w.alpha && (*mid == &msg_empty_members_vis || *mid == &msg_nonarr_members_vis) {
                         continue;
                     }
+                    assert!(
+                        !(*mid == &msg_bad_json_vis || *mid == &msg_unknown_mode_vis),
+                        "{viewer} read damaged-visibility message {mid}"
+                    );
                     check_or_record_drift(
                         "damaged_message_read_drift",
                         &format!("damaged message {mid} readable by {viewer}"),
@@ -747,6 +746,11 @@ fn damaged_db_fails_closed_without_panic_and_preserves_healthy_siblings() {
                     ref_healthy,
                     "healthy sibling missing in messages::list for {viewer}"
                 );
+                // 1a review r4 high 6: the page asks G0's row shape like `messages::one`, so a row
+                // whose stored audience is unparseable or unknown is absent for its author too
+                for mid in [&msg_bad_json_vis, &msg_unknown_mode_vis] {
+                    assert!(!ids.contains(mid), "{viewer} read damaged-visibility message {mid} in the page");
+                }
             }
         }
     });
@@ -938,6 +942,7 @@ fn reg_r5c_erased_ancestor_kept_item_rule() {
                 kind: ErasedKind::Message,
                 account_id: Some(a.clone()),
                 received_at: w.reflog.op_meta.get(&orig_op.id).map(|m| m.received_at),
+                occurred_at: orig_op.occurred_at.or(Some(orig_op.time())),
                 channel_id: Some(ch.clone()),
                 visibility: vis.clone(),
             },
@@ -1053,13 +1058,10 @@ fn reg_r7_subsystem_exclusions_and_member_names() {
     assert!(
         !can(&world2, &Subject::owner(&a, true), Action::Find, &Object::Message(m_msg.clone()), w.now).is_allowed()
     );
+    // the excluded member's chat is not found (stage 4, as the reference's G7): a leak if it were
+    // (1a review r3), never drift
     let srv_find_after_excl = db_op(&w.env, |conn| CurrentView::new(conn, &ap).unwrap().message(&m_msg).unwrap());
-    if srv_find_after_excl {
-        check_or_record_drift(
-            "pre1b_current_front_search_drift",
-            "CurrentView::message pre-Row-4 ignores chat_exclude while reference Find returns false",
-        );
-    }
+    assert!(!srv_find_after_excl, "search found a message in a chat its only fronter is excluded from");
 
     // Clear cutoffs via `space.set_sharing`: member_names false
     w.must_op(
@@ -1492,6 +1494,7 @@ fn reg_r2f8_read_mark_on_another_accounts_erased_message_answers_as_unknown() {
             kind: ErasedKind::Message,
             account_id: Some(a.clone()),
             received_at: w.reflog.op_meta.get(&send.id).map(|m| m.received_at),
+            occurred_at: send.occurred_at.or(Some(send.time())),
             channel_id: Some(ch.clone()),
             visibility: Some(json!({"mode": "all"})),
         },
@@ -1536,6 +1539,391 @@ fn reg_r2f8_read_mark_on_another_accounts_erased_message_answers_as_unknown() {
         ("forbidden".into(), "that message was erased".into(), false),
         "the author is told"
     );
+}
+
+/// The server's and the reference's (code, text, retry) for `op` by `who` at `now`, asserted equal.
+fn server_and_reference(w: &FixtureWorld, world: &World, who: &str, op: &Op, now: i64) -> (String, String, bool) {
+    let reference = judge_write(world, &Subject::owner(who, false), op, Mode::Live, now);
+    let dev = w.dev_for(who).to_string();
+    let ack = db_op(&w.env, |conn| {
+        let s = make_session(who, &dev, now, 0);
+        with_savepoint(conn, "r3f1", || ingest::accept(conn, &s, op.clone(), now, false).unwrap().0)
+    });
+    let server = ack.error.map(|e| (e.code, e.message, e.retry)).unwrap_or(("ok".into(), String::new(), false));
+    let reference = match reference.decision {
+        Decision::Pending { code, text, .. } => (code, text, true),
+        Decision::Deny { code, text, .. } => (code, text, false),
+        Decision::Allow => ("ok".into(), String::new(), false),
+    };
+    assert_eq!(server, reference, "server vs reference: {} by {who}", op.kind);
+    server
+}
+
+/// Review r3 (Astra) high 1, `ACCESS.md` §2.3: `read.mark`/`read.set` naming another account's
+/// live private aside in a channel the reader can view, and an id the server never saw, get one
+/// answer (`read.*` is not hold-eligible: the view-first text). So does a send into a thread whose
+/// parent is another account's aside, which the sender may not see: the permission text, never
+/// "that item is private".
+#[test]
+fn reg_r3f1_read_mark_and_thread_send_on_hidden_answer_as_unknown() {
+    let mut w = FixtureWorld::new("r3f1");
+    let a = w.alpha.clone();
+    let b = w.bravo.clone();
+    let sc = w.sc_shared.clone();
+    let sp = w.sp_shared.clone();
+    let ch = w.ch_open.clone();
+    let m_a1 = w.m_a1.clone();
+    let aside = w.next_id(800);
+    w.must_op(
+        &a,
+        "message.send",
+        &sc,
+        Some(&aside),
+        json!({"channel_id": ch, "authors": [m_a1], "text": "aside", "entities": [], "attachments": [],
+               "visibility": {"mode": "system_only"}}),
+    );
+    let thread = w.next_id(801);
+    w.must_op(
+        &a,
+        "channel.create",
+        &sc,
+        Some(&thread),
+        json!({"space_id": sp, "kind": "thread", "name": "aside thread", "parent_message_id": aside}),
+    );
+    let unknown = w.next_id(802);
+    let world = w.world();
+    let now = w.now + 5;
+    let view_text = ("forbidden".to_string(), "you don't have the view permission in this channel".to_string(), false);
+    for kind in ["read.mark", "read.set"] {
+        let mut answer = |mid: &str| {
+            let op = make_op(
+                w.next_id(804),
+                kind,
+                &sc,
+                Some(mid),
+                now,
+                4,
+                1,
+                json!({"channel_id": ch, "message_id": mid, "reader_member_id": ""}),
+            );
+            server_and_reference(&w, &world, &b, &op, now)
+        };
+        let hidden = answer(&aside);
+        let never_seen = answer(&unknown);
+        assert_eq!(hidden, never_seen, "{kind}: a live private aside must answer as an unknown id");
+        assert_eq!(never_seen, view_text, "{kind}: the never-seen answer is the view-first text");
+    }
+    let mut send_into = |channel: &str| {
+        let (op_id, msg_id, m_b) = (w.next_id(805), w.next_id(806), w.m_b.clone());
+        let op = make_op(
+            op_id,
+            "message.send",
+            &sc,
+            Some(&msg_id),
+            now,
+            4,
+            1,
+            json!({"channel_id": channel, "authors": [m_b], "text": "hi", "entities": [], "attachments": []}),
+        );
+        server_and_reference(&w, &world, &b, &op, now)
+    };
+    let under_hidden = send_into(&thread);
+    assert_eq!(
+        under_hidden,
+        ("forbidden".into(), "you don't have the send permission in this channel".into(), false),
+        "a send into a thread under a hidden parent takes §2.3's permission text"
+    );
+}
+
+/// Review r3 (Astra) high 2: a member who published an open poll and then lost `view` on its
+/// channel (still a member of the space) may no longer vote on it or nudge for it. The author is
+/// exempt from the poll's own audience and history, never from root `view` and the chain: the
+/// answer is §2.3's own-target row (the permission text at once, D-453), the reference's too.
+#[test]
+fn reg_r3f2_poll_author_without_view_cannot_vote_or_nudge() {
+    let mut w = FixtureWorld::new("r3f2");
+    let a = w.alpha.clone();
+    let b = w.bravo.clone();
+    let sc = w.sc_shared.clone();
+    let ch = w.ch_open.clone();
+    let m_b = w.m_b.clone();
+    let poll = w.next_id(810);
+    w.must_op(
+        &b,
+        "message.send",
+        &sc,
+        Some(&poll),
+        json!({"channel_id": ch, "authors": [m_b], "text": "lunch?", "entities": [], "attachments": [],
+               "poll": {"options": [{"id": "a", "text": "Soup"}, {"id": "b", "text": "Rice"}]}}),
+    );
+    w.must_op(
+        &a,
+        "channel.set_permission",
+        &sc,
+        Some(&ch),
+        json!({"target_type": "account", "target_id": b, "allow": [], "deny": ["view"]}),
+    );
+    let world = w.world();
+    let now = w.now + 5;
+    let sc_b = format!("account:{b}");
+    let refused = ("forbidden".to_string(), "you don't have the view permission in this channel".to_string(), false);
+    let vote = make_op(
+        w.next_id(811),
+        "poll.vote",
+        &sc_b,
+        Some(&poll),
+        now,
+        4,
+        1,
+        json!({"member_id": m_b, "choices": ["a"]}),
+    );
+    assert_eq!(server_and_reference(&w, &world, &b, &vote, now), refused, "vote after losing view");
+    let nudge = make_op(
+        w.next_id(812),
+        "poll.nudge",
+        &sc_b,
+        Some(&poll),
+        now,
+        4,
+        2,
+        json!({"member_ids": [m_b], "by_member_id": m_b}),
+    );
+    assert_eq!(server_and_reference(&w, &world, &b, &nudge, now), refused, "nudge after losing view");
+}
+
+/// Review r3 (Astra) high 3, `ACCESS.md` §2.3: the space owner's new thread on another account's
+/// private aside and on a parent the server never saw get one answer, the members' hold. There is
+/// no owner exception: §6.3 stages only `reply_to`/`forward_of_id` for slice 1b.
+#[test]
+fn reg_r3f3_owner_thread_on_unknown_parent_is_held_like_a_hidden_one() {
+    let mut w = FixtureWorld::new("r3f3");
+    let a = w.alpha.clone();
+    let b = w.bravo.clone();
+    let sc = w.sc_shared.clone();
+    let sp = w.sp_shared.clone();
+    let ch = w.ch_open.clone();
+    let m_b = w.m_b.clone();
+    let aside = w.next_id(820);
+    w.must_op(
+        &b,
+        "message.send",
+        &sc,
+        Some(&aside),
+        json!({"channel_id": ch, "authors": [m_b], "text": "aside", "entities": [], "attachments": [],
+               "visibility": {"mode": "system_only"}}),
+    );
+    let unknown = w.next_id(821);
+    let world = w.world();
+    let now = w.now + 5;
+    let mut thread_on = |parent: &str| {
+        let (op_id, thread) = (w.next_id(822), w.next_id(823));
+        let op = make_op(
+            op_id,
+            "channel.create",
+            &sc,
+            Some(&thread),
+            now,
+            4,
+            1,
+            json!({"space_id": sp, "kind": "thread", "name": "t", "parent_message_id": parent}),
+        );
+        server_and_reference(&w, &world, &a, &op, now)
+    };
+    let hidden = thread_on(&aside);
+    let never_seen = thread_on(&unknown);
+    assert_eq!(hidden, never_seen, "the owner's thread: a hidden parent answers as an unknown one");
+    assert_eq!(never_seen, ("unknown_parent".into(), "the thread's message isn't here yet".into(), true));
+}
+
+/// Review r3 (Astra) high 6, D-446 G0: a stored message with a NULL `account_id` is damaged, and
+/// every path answers it as unknown: REST hides it, and `poll.vote`/`poll.nudge` take the
+/// unknown-poll hold for every viewer, with or without a poll definition on the row, exactly as for
+/// an id never seen (before: "no such poll" for a readable non-poll row, a database error for one
+/// with a poll).
+#[test]
+fn reg_r3f6_damaged_null_author_row_answers_as_unknown_everywhere() {
+    let mut w = FixtureWorld::new("r3f6");
+    let ch = w.ch_open.clone();
+    let (plain, with_poll, unknown) = (w.next_id(830), w.next_id(831), w.next_id(832));
+    // Review r4 (Astra) high 6: a valid poll under a channel with NULL `space_id` (a damaged parent)
+    // must answer like an unknown poll (held), never a decode error.
+    let orphan_poll = w.next_id(836);
+    let orphan_ch = w.next_id(837);
+    let t = w.now;
+    db_op(&w.env, |conn| {
+        for (mid, poll) in
+            [(&plain, None), (&with_poll, Some(r#"{"options":[{"id":"a","text":"Soup"},{"id":"b","text":"Rice"}]}"#))]
+        {
+            conn.execute(
+                "INSERT INTO message(id, channel_id, account_id, device_id, occurred_at, kind, text, poll)
+                 VALUES (?1, ?2, NULL, 'd', ?3, 'text', 'null-author', ?4)",
+                params![mid, ch, t, poll],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO channel(id, space_id, kind, name, created_at) VALUES (?1, NULL, 'text', 'orphan', ?2)",
+            params![orphan_ch, t],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message(id, channel_id, account_id, device_id, occurred_at, kind, text, poll)
+             VALUES (?1, ?2, ?3, 'd', ?4, 'text', 'orphan poll', ?5)",
+            params![
+                orphan_poll,
+                orphan_ch,
+                w.alpha,
+                t,
+                r#"{"options":[{"id":"a","text":"Soup"},{"id":"b","text":"Rice"}]}"#
+            ],
+        )
+        .unwrap();
+    });
+    let world = w.world();
+    let now = w.now + 5;
+    let held = ("unknown_parent".to_string(), "that poll isn't here yet".to_string(), true);
+    let viewers = [
+        (w.alpha.clone(), w.m_a1.clone()),
+        (w.bravo.clone(), w.m_b.clone()),
+        (w.charlie.clone(), w.m_c.clone()),
+        (w.delta.clone(), w.m_d.clone()),
+    ];
+    for (who, mem) in &viewers {
+        let p = ServerPrincipal::owner(who);
+        for mid in [&plain, &with_poll, &orphan_poll] {
+            assert!(
+                db_op(&w.env, |conn| messages::one(conn, &p, mid).unwrap().is_none()),
+                "REST hides {mid} from {who}"
+            );
+        }
+        let scope = format!("account:{who}");
+        for mid in [&plain, &with_poll, &unknown, &orphan_poll] {
+            let vote = make_op(
+                w.next_id(833),
+                "poll.vote",
+                &scope,
+                Some(mid),
+                now,
+                4,
+                1,
+                json!({"member_id": mem, "choices": ["a"]}),
+            );
+            assert_eq!(server_and_reference(&w, &world, who, &vote, now), held, "vote on {mid} by {who}");
+            let nudge = make_op(
+                w.next_id(834),
+                "poll.nudge",
+                &scope,
+                Some(mid),
+                now,
+                4,
+                2,
+                json!({"member_ids": [mem], "by_member_id": mem}),
+            );
+            assert_eq!(server_and_reference(&w, &world, who, &nudge, now), held, "nudge on {mid} by {who}");
+        }
+    }
+}
+
+/// Review r4 (Astra), `ACCESS.md` §2.3 and D-446: a payload field the projector ignores must not
+/// change an access answer. `reply_to_id` is the managed SQL column (`model::MANAGED_FIELDS`,
+/// derived from `reply_to`), so a send whose only "reference" is that field stores no reply: it must
+/// be accepted for a hidden target and for an id the log never saw alike, never refused for one and
+/// held for the other.
+#[test]
+fn reg_r4f7_an_ignored_reply_field_does_not_change_the_access_answer() {
+    let mut w = FixtureWorld::new("r4f7");
+    let a = w.alpha.clone();
+    let b = w.bravo.clone();
+    let sc = w.sc_shared.clone();
+    let ch = w.ch_open.clone();
+    let m_a1 = w.m_a1.clone();
+    let m_b = w.m_b.clone();
+    let aside = w.next_id(870);
+    w.must_op(
+        &a,
+        "message.send",
+        &sc,
+        Some(&aside),
+        json!({"channel_id": ch, "authors": [m_a1], "text": "aside", "entities": [], "attachments": [],
+               "visibility": {"mode": "system_only"}}),
+    );
+    let unknown = w.next_id(871);
+    let world = w.world();
+    let now = w.now + 5;
+    let mut send = |target: &str| {
+        let mid = w.next_id(872);
+        let op = make_op(
+            w.next_id(873),
+            "message.send",
+            &sc,
+            Some(&mid),
+            now,
+            6,
+            1,
+            json!({"channel_id": ch, "authors": [m_b], "text": "no real reply", "entities": [],
+                   "attachments": [], "reply_to_id": target}),
+        );
+        let reference = judge_write(&world, &Subject::owner(&b, false), &op, Mode::Live, now);
+        let ack = db_op(&w.env, |conn| {
+            let s = make_session(&b, &w.dev_bravo, now, 0);
+            ingest::accept(conn, &s, op.clone(), now, false).unwrap().0
+        });
+        let stored: Option<String> = db_op(&w.env, |conn| {
+            conn.query_row("SELECT reply_to_id FROM message WHERE id = ?1", [&mid], |r| r.get::<_, Option<String>>(0))
+                .unwrap()
+        });
+        (ack.error.map(|e| (e.code, e.message)), reference.is_allowed(), stored)
+    };
+    // review r4: `reply_to_id` is the managed SQL column the projector drops (`model::
+    // MANAGED_FIELDS`), derived from `reply_to`; as a payload-only field it is no reference at all
+    for (label, target) in [("another account's aside", &aside), ("an id the log never saw", &unknown)] {
+        let (error, reference_allows, stored) = send(target);
+        assert_eq!(error, None, "{label}: an ignored field is no reference");
+        assert!(reference_allows, "{label}: the reference agrees");
+        assert_eq!(stored, None, "{label}: and nothing is stored");
+    }
+}
+
+/// Review r3 high 7 (found by the wider A.3 probes), `ACCESS.md` §2.3's own-target row: a reply or
+/// forward naming the author's own message that it can no longer see (here soft-deleted) is
+/// refused at once with the permission text, as for every other own target; never "no such
+/// message", which is the answer about other accounts' targets.
+#[test]
+fn reg_r3f7_reply_or_forward_to_own_hidden_message_takes_the_permission_text() {
+    let mut w = FixtureWorld::new("r3f7");
+    let a = w.alpha.clone();
+    let sc = w.sc_shared.clone();
+    let ch = w.ch_open.clone();
+    let m_a1 = w.m_a1.clone();
+    let own = w.next_id(840);
+    w.must_op(
+        &a,
+        "message.send",
+        &sc,
+        Some(&own),
+        json!({"channel_id": ch, "authors": [m_a1], "text": "mine", "entities": [], "attachments": []}),
+    );
+    w.must_op(&a, "message.delete", &sc, Some(&own), json!({}));
+    let world = w.world();
+    let now = w.now + 5;
+    for (kind, key) in [("message.send", "reply_to"), ("message.forward", "forward_of_id")] {
+        let (op_id, fresh) = (w.next_id(841), w.next_id(842));
+        let op = make_op(
+            op_id,
+            kind,
+            &sc,
+            Some(&fresh),
+            now,
+            4,
+            1,
+            json!({"channel_id": ch, "authors": [m_a1], "text": "re", "entities": [], "attachments": [], key: own}),
+        );
+        assert_eq!(
+            server_and_reference(&w, &world, &a, &op, now),
+            ("forbidden".to_string(), "you don't have the send permission in this channel".to_string(), false),
+            "{kind} naming the author's own soft-deleted message"
+        );
+    }
 }
 
 #[test]
@@ -1760,6 +2148,27 @@ fn reg_q51_and_o3_foreign_space_hidden_target() {
     }
 }
 
+/// Review r3 (Astra) medium 1: a drift entry's decision number is checked against that decision's
+/// row in `docs/DECISIONS.md` and the class it permits, not only its format. Every listed entry
+/// passes; an entry borrowing a real decision for a class it does not permit, a decision that
+/// permits no listed difference, an unknown decision or the leak class is refused.
+#[test]
+fn known_drift_entries_are_checked_against_their_decisions() {
+    let decisions = access_common::decisions_text().unwrap();
+    let text = std::fs::read_to_string(access_common::drift_path()).unwrap();
+    let entries: Vec<access_common::DriftEntry> = serde_json::from_str(&text).unwrap();
+    for e in &entries {
+        access_common::check_drift_entry(e, &decisions).unwrap_or_else(|err| panic!("{err}"));
+    }
+    let base = entries.iter().find(|e| e.tracking == "D-453").expect("the D-453 entry").clone();
+    for (tracking, kind) in
+        [("D-453", "changed_answer"), ("D-188", "product_change"), ("D-999", "product_change"), ("D-453", "leak")]
+    {
+        let forged = access_common::DriftEntry { tracking: tracking.into(), kind: kind.into(), ..base.clone() };
+        assert!(access_common::check_drift_entry(&forged, &decisions).is_err(), "{tracking} / {kind} must be refused");
+    }
+}
+
 #[test]
 fn access_damaged_no_stale_known_drift() {
     struct Reset;
@@ -1788,4 +2197,151 @@ fn access_damaged_no_stale_known_drift() {
     if let Err(msg) = fresh.assert_no_stale("damaged") {
         panic!("{msg}");
     }
+}
+
+/// Review r4 (Astra) high 1, `ACCESS.md` 2.3/2.6: a `read.mark`/`read.set` naming a public message
+/// in another space the reader cannot enter answers exactly as an id the server never saw. The
+/// reader's own writable channel and the op's scope stay fixed, so only the target differs: "that
+/// message is in another space" would tell it the message exists there.
+#[test]
+fn reg_r4f1_read_mark_on_a_foreign_spaces_public_message_answers_as_unknown() {
+    let mut w = FixtureWorld::new("r4f1");
+    let b = w.bravo.clone();
+    let d = w.delta.clone();
+    let sc = w.sc_shared.clone();
+    let ch = w.ch_open.clone();
+    // a second shared space, owned by Delta, that Bravo never joins
+    let sp2 = w.next_id(820);
+    let sc2 = format!("space:{sp2}");
+    db_op(&w.env, |conn| ingest::grant(conn, &d, &sc2).unwrap());
+    w.must_op(&d, "space.create", &sc2, Some(&sp2), json!({"kind": "shared", "name": "Elsewhere"}));
+    w.must_op(&d, "space.join", &sc2, Some(&sp2), json!({"account_id": d}));
+    let ch2 = w.next_id(821);
+    w.must_op(&d, "channel.create", &sc2, Some(&ch2), json!({"space_id": sp2, "kind": "text", "name": "open"}));
+    let m_elsewhere = w.next_id(822);
+    let m_d = w.m_d.clone();
+    w.must_op(
+        &d,
+        "message.send",
+        &sc2,
+        Some(&m_elsewhere),
+        json!({"channel_id": ch2, "authors": [m_d], "text": "elsewhere", "entities": [], "attachments": []}),
+    );
+    let unknown = w.next_id(823);
+    let world = w.world();
+    let now = w.now + 5;
+    let view_text = ("forbidden".to_string(), "you don't have the view permission in this channel".to_string(), false);
+    for kind in ["read.mark", "read.set"] {
+        let mut answer = |mid: &str| {
+            let op = make_op(
+                w.next_id(824),
+                kind,
+                &sc,
+                Some(mid),
+                now,
+                4,
+                1,
+                json!({"channel_id": ch, "message_id": mid, "reader_member_id": ""}),
+            );
+            server_and_reference(&w, &world, &b, &op, now)
+        };
+        let foreign = answer(&m_elsewhere);
+        let never_seen = answer(&unknown);
+        assert_eq!(
+            foreign, never_seen,
+            "{kind}: a public message in a space it cannot enter must answer as an unknown id"
+        );
+        assert_eq!(never_seen, view_text, "{kind}: the never-seen answer is the view-first text");
+    }
+}
+
+/// Review r4 (Astra) high 1, second half (`ACCESS.md` 2.3, 2.6): a live send into a thread whose
+/// parent message the log has never seen (the thread arrived first, in a restore replay) answers
+/// exactly as one into a thread under another account's aside: the permission text. It never says
+/// "that message was deleted", which told a space's owner that the parent had existed.
+#[test]
+fn reg_r4f1_thread_with_an_unarrived_parent_answers_as_unknown() {
+    let mut w = FixtureWorld::new("r4f1t");
+    let a = w.alpha.clone();
+    let b = w.bravo.clone();
+    let sc = w.sc_shared.clone();
+    let sp = w.sp_shared.clone();
+    let ch = w.ch_open.clone();
+    let m_b = w.m_b.clone();
+    // a thread under another account's private aside: sending into it takes the permission text
+    let aside = w.next_id(830);
+    w.must_op(
+        &b,
+        "message.send",
+        &sc,
+        Some(&aside),
+        json!({"channel_id": ch, "authors": [m_b], "text": "aside", "entities": [], "attachments": [],
+               "visibility": {"mode": "system_only"}}),
+    );
+    let hidden_thread = w.next_id(831);
+    w.must_op(
+        &b,
+        "channel.create",
+        &sc,
+        Some(&hidden_thread),
+        json!({"space_id": sp, "kind": "thread", "name": "aside thread", "parent_message_id": aside}),
+    );
+    // a thread that arrived ahead of its parent, the way already-accepted history does (a restore
+    // replay); its parent never arrives, so the walk stops at an absent message row.
+    let late_thread = w.next_id(832);
+    let missing_parent = w.next_id(833);
+    let written_at = w.now + 50;
+    let mut create = make_op(
+        w.next_id(834),
+        "channel.create",
+        &sc,
+        Some(&late_thread),
+        written_at,
+        5,
+        1,
+        json!({"space_id": sp, "kind": "thread", "name": "late thread", "parent_message_id": missing_parent}),
+    );
+    create.account_id = Some(a.clone());
+    create.device_id = Some(w.dev_alpha.clone());
+    create.occurred_at = Some(written_at);
+    create.received_at = Some(written_at + 1);
+    let now = w.now + 200;
+    w.reflog.restore_windows.push((now, now + reconcile::WINDOW_MS));
+    db_op(&w.env, |conn| reconcile::start(conn, now).unwrap());
+    let (ack, accepted) = db_op(&w.env, |conn| {
+        let s = make_session(&a, &w.dev_alpha, now + 1, 0);
+        ingest::accept(conn, &s, create.clone(), now + 1, true).unwrap()
+    });
+    assert!(ack.error.is_none(), "a restore must replay the early thread: {ack:?}");
+    assert_eq!(accepted.as_ref().map(|x| x.op.kind.as_str()), Some("channel.create"));
+    if let Some(x) = accepted {
+        w.reflog.push_accepted(&x.op);
+        for d in &x.derived {
+            w.reflog.push_accepted(d);
+        }
+    }
+    let world = w.world();
+    let now = w.now + 300;
+    let mut send_into = |channel: &str| {
+        let op = make_op(
+            w.next_id(835),
+            "message.send",
+            &sc,
+            Some(&w.next_id(836)),
+            now,
+            6,
+            1,
+            json!({"channel_id": channel, "authors": [w.m_a1.clone()], "text": "hi", "entities": [],
+                   "attachments": []}),
+        );
+        server_and_reference(&w, &world, &a, &op, now)
+    };
+    let unarrived = send_into(&late_thread);
+    let hidden = send_into(&hidden_thread);
+    assert_eq!(
+        hidden,
+        ("forbidden".into(), "you don't have the send permission in this channel".into(), false),
+        "a send into a thread under a hidden parent takes the permission text"
+    );
+    assert_eq!(unarrived, hidden, "an unarrived parent must not report that the parent was deleted");
 }
