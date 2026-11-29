@@ -10,13 +10,22 @@ The revision's decisions are D-220 to D-232; D-170 to D-179 are amended where th
 Revised again 2026-11-16 for two independent reviews of that revision (round 2: A1 to A19, B1 to
 B11), triaged in the same file; its decisions start at D-233, and earlier ones are amended in place.
 
+Stage 2 was rewritten as E0c on 2026-11-16 (D-310 to D-317) and revised on 2026-11-17 for its
+first reviews (E0c round 2, D-324 to D-329), then for their re-review (E0c round 3, D-332 to
+D-334, D-324 to D-329 amended in place), and last for the re-review of rounds 3 and 4 (E0c
+round 5: wording and consistency only, D-324, D-326, D-328, D-332, D-333 and D-340 amended in
+place). Signed off after round 5, it was reopened for one owner decision (E0c round 6, D-338: one
+post fingerprint per root change; D-328 and D-332 amended in place), revised after its first
+review (E0c round 7: the fingerprint is computed at the writer's MAC'd `seen`, the server's
+fifth test is gone); its review closure and departures are in the triage file.
+
 The design is signed off in stages, each before its build (`docs/handoff/encryption-review-triage.md`,
 "Round 3's re-review, and the change of plan"). Build only from a stage that is signed off.
 
 | Stage | Sections | Build | Status |
 | --- | --- | --- | --- |
 | 1. Roots, devices, recovery with the code, account-private data | §3, §4.1, §4.2, §4.8 (rows `key.root`, `key.wrap`, `key.device`, `key.recovery`; "Who writes what" for roots; "Epochs go alone"), §4.9, §4.10, §4.11's "Root recipients", §5.1, §5.2, §5.6 steps 1, 2 and 6, §5.7, §5.9 steps 1 to 3, §8.2 for `P`, §9.1, §9.2 for the account's own scope | E2, E3 | Not signed off yet: rewritten (round 4), awaiting its two reviews; see triage |
-| 2. Audiences and whose word counts in an account | §4.3, §4.5, §4.6, §4.7, §4.11's account half, §5.3, §5.4, §6.2 to §6.5 | E4 | Not signed off, see triage |
+| 2. Audiences and whose word counts in an account | §4.3, §4.5, §4.6, §4.7, §4.8 (rows `key.audience`, `key.carry` with `key.root`'s `carry` and `carry_mac`, `follow.*`, `bucket.*`, `key.grant`, `card.set`; "Who writes what" for stages 2 and 3), §4.9's stage 2 statements (MAC purposes `audience`, `root-carry`, `op`, `follow`; signature `follow-accept`; the authority and carry digests; the filtered view), §4.11's account half, §5.3, §5.4, §6.2 to §6.5 | E4 | Signed off 2026-11-17 (E0c round 7, D-338; Astra found nothing, Hydrogen one wording point, fixed by the orchestrator) |
 | 3. Spaces | §4.4, §4.11's space half, §5.5, §5.6 steps 3 to 5 | E5 | Not signed off, see triage |
 | 4. Sealing in place, friends, tokens | §9.3 to §9.5, §5.8, §6.9 | E6, E7, E8 | Not signed off, see triage |
 
@@ -97,17 +106,18 @@ Checked against the code; each is fixed in the section named.
 
 | Who | Can | Cannot |
 | --- | --- | --- |
-| **The operator** (runs the server; has the database, backups, logs, the admin CLI; ships the web app and the Android in-app update, D-060) | See all metadata (§1.2). Withhold, delay or replay ops and views (availability, and an older value of a field). Show a device an older state of its account's records or of a chat's keys, such as a removal, a restatement, a checkpoint or a rotation withheld (freshness): the design does not prevent it (§4.11). Between rotations that includes hiding a newer narrowing of an audience from a device, which then goes on sealing new edits for the older, wider one; after a rotation only restated values count, and a hidden restatement leaves "Only us" (§4.11). Make invites and a device in any account (it gets no keys). Hand a device a false key for an account it has not exchanged keys with before (trust on first use, §4.7), and so read what that device then shares with that account; comparing fingerprints shows it. At the moment an account or a chat is first sealed, choose who is in its follower, bucket and member lists, who then get keys like the others; the lists show it (§4.11). Tell a device that has never held its account's keys, or a new one that hasn't yet synced a chat's checkpoint, that the chat is plain, and a brand-new device enrolled by an admin invite that the whole account is not sealed yet (§9.2). Show any device a chat as a new invitation from an account the operator made, which the person sees named and must open before anything there is opened or sealed (§4.11). With a device that was signed out or a member that was removed: the next row. Ship a changed web app or APK (the row after). | Read sealed values in the database, backups, logs, push payloads or exports. Recover anyone's content. Otherwise than the column beside says, make a device, recovery key, token, follower, bucket member or space member that receives keys, or a key that devices then seal with: every record that decides a grant is authenticated by the account or by the space's members (§4.11). |
+| **The operator** (runs the server; has the database, backups, logs, the admin CLI; ships the web app and the Android in-app update, D-060) | See all metadata (§1.2). Withhold, delay or replay ops and views (availability, and an older value of a field). Show a device an older state of its account's records or of a chat's keys, such as a removal, a carry, a checkpoint or a rotation withheld (freshness): the design does not prevent it (§4.11). Hiding a narrowing op leaves the older, wider audience in force on that device until a rotation. Hiding a removal and its newer snapshot keeps a removed follower in that device's old snapshot. A device shown an older state acts on it; if that device then rotates the root or a family, its view becomes the account's, until a device that knows better sees it (§4.11). Make invites and a device in any account (it gets no keys). Hand a device a false key for an account it has not exchanged keys with before (trust on first use, §4.7), and so read what that device then shares with that account; comparing fingerprints shows it. At the moment an account or a chat is first sealed, or an account is reset (§4.3), choose who is in its follower, bucket and member lists, who then get keys like the others; the lists show it (§4.11). Tell a device that has never held its account's keys, or a new one that hasn't yet synced a chat's checkpoint, that the chat is plain, and a brand-new device enrolled by an admin invite that the whole account is not sealed yet (§9.2). Show any device a chat as a new invitation from an account the operator made, which the person sees named and must open before anything there is opened or sealed (§4.11). With a device that was signed out or a member that was removed: the next row. Ship a changed web app or APK (the row after). | Read sealed values in the database, backups, logs, push payloads or exports. Recover anyone's content. Otherwise than the column beside says, make a device, recovery key, token, follower, bucket member or space member that receives keys, or a key that devices then seal with: every record that decides a grant is authenticated by the account or by the space's members (§4.11). |
 | **A database or backup thief** | Everything the operator can see at rest. Offsite copies are also wrapped with the owner's `age` key (D-165). | Read sealed values or files. |
 | **A network observer** | Timing and sizes. Push services (Google, Mozilla, Apple, ntfy) see timing and size of RFC 8291 records (D-061). | Read anything: TLS to the server, RFC 8291 to push services, and the inner payload is sealed again. |
 | **Whoever controls a client build** (the operator for the web app, served on every load; whoever signs the in-app Android update, installed silently on Android 12+, D-060) | Once a device runs the changed build: take its keys, and so read everything its account can open, history included. | Read accounts none of whose devices ran it. Change a phone that installed the release-signed APK from GitHub (D-072): it refuses an update signed with another key. |
-| **Other accounts** (followers, co-members) | Read what they are given, as today, and keep it. A removed member keeps what it already had. A later member of an audience, given old ciphertext by the operator, can open what was sealed for that audience before it joined, items since narrowed or deleted included (§4.3). A guest of one internal channel holds the key of the whole internal space (§4.4, open point 5). With the operator's help, a member of a space can make a sealed message read as another member's to the rest (they share its key). | Read content written after their removal (new epochs), or before they joined a space without `history` (join epochs). |
-| **A signed-out or stolen device** | Read its local copy (as today: SQLCipher on Android; the browser profile on the web). Until another device rotates, decrypt new ciphertext if someone gives it some; with the operator hiding the rotation from other accounts, act as its account toward them until they learn of it (§4.7). With the operator, against a device that hasn't been shown the rotation: write ops under the root it held, which such a device still counts (§4.11); on a chat's epoch that was current at its sign-out, sign a fork or a grant, which misleads only a device that hasn't accepted the true successor (§4.7, §4.11); and give a device recovering the account a forged continuation, unless a new recovery code was made at the sign-out (§5.6 step 6, §5.7). A removed member, with the operator, can do the same in a chat for a device new to its account. | Fetch anything: its session is gone at once (D-152). Write anything that counts on a device that has adopted the rotation, whatever date it carries. |
+| **Other accounts** (followers, co-members) | Read what they are given, as today, and keep it. A removed member keeps what it already had. A later member of an audience, given old ciphertext by the operator, can open what was sealed for that audience before it joined, items since narrowed or deleted included (§4.3). A guest of one internal channel holds the key of the whole internal space (§4.4, open point 5). With the operator's help, a member of a space can make a sealed message read as another member's to the rest (they share its key). | Read content written under new epochs that exclude them, or before they joined a space without `history` (join epochs). Hiding removals can leave a device writing for an old wider family (§1.3). |
+| **A signed-out or stolen device** | Read its local copy (as today: SQLCipher on Android; the browser profile on the web). Until another device rotates, decrypt new ciphertext if someone gives it some; with the operator hiding the rotation from other accounts, act as its account toward them until they learn of it (§4.7). With the operator, against a device that hasn't been shown the rotation: write ops under the root it held, which such a device still counts (§4.11); on a chat's epoch that was current at its sign-out, sign a fork or a grant, which misleads only a device that hasn't accepted the true successor (§4.7, §4.11); and give a device recovering the account a forged continuation, unless a new recovery code was made at the sign-out (§5.6 step 6, §5.7). A removed member, with the operator, can do the same in a chat for a device new to its account. | Fetch anything: its session is gone at once (D-152). Write anything that counts on a device that has adopted the rotation, whatever date it carries, a post's visibility included: each root fixes every post's deciding op by one fingerprint (§4.11 "Posts", D-338), and an older-root op it doesn't fix only leaves the post private on edit. |
 | **Recovery friends** | Any 2 of them (the threshold) together can recover the account's keys, by design. | Fewer than the threshold learn nothing (Shamir). One dishonest friend, even with the operator, knows only the code read to it, which no other friend's device accepts (§4.9). |
 
 ### 1.2 What stays visible
 
-Account ids, handles, display names and avatars (an account's public face, §2.3); member,
+Account ids and handles (strangers see `@handle`; account display names and avatars are
+sealed, D-340, §4.5); member,
 group, front, layer, state, channel, space, post and message ids; who is in which space and
 channel, roles and permissions; follows, buckets each follower is in (not bucket names), the
 members each key epoch lists (§4.8), ceilings and notification preferences; **when** everything
@@ -134,9 +144,9 @@ look at stored data."
 
 Those steps, without changing an app:
 
-1. **The lists at first sealing.** When an account or a chat is first sealed, its followers,
-   bucket members and space members are the ones the server shows then (§4.11); the person sees
-   them in those lists.
+1. **The lists at first sealing.** When an account or a chat is first sealed, or an account is
+   reset, its followers, bucket members and space members are the ones the server shows then
+   (§4.3, §4.11); the person sees them in those lists.
 2. **A device that knows nothing yet.** A device that has never held its account's keys, or a new
    one before it has synced a chat's checkpoint, can be told the chat is not sealed (§9.2). A
    brand-new device enrolled by an admin invite, which carries no key, can be told the whole
@@ -144,21 +154,40 @@ Those steps, without changing an app:
    from an account the operator made: the person sees an inviter they don't know, and nothing in
    the chat is opened until they open it (§4.11).
 3. **An older state.** Any device can be shown an older state of its account's records or of a
-   chat's keys: a removal, a restatement, a checkpoint or a rotation withheld (§4.11). Between
-   rotations, hiding a newer narrowing of an audience leaves the older, wider one in force on that
-   device until the next rotation.
+   chat's keys: a removal, a carry, a checkpoint or a rotation withheld (§4.11). Hiding a narrowing
+   op from a second device leaves the wider audience in force there until a rotation. Hiding a
+   removal and the newer snapshot keeps a removed follower in an old snapshot on that device.
+   A device shown an older state acts on it; if that device then rotates the root or a family,
+   its view becomes the account's. That lasts until a device that knows better sees it: any
+   device that knows of a removal applies it again, and a narrowing left out of a root's carry
+   is listed on the device that made it, for the person to make again. A stale post audience
+   restated before an edit has the same limit. Nothing here detects that the server showed an
+   older view; a rotation does not establish freshness. No device finishes another's
+   interrupted key change from its own older view: a root change, its carry and its family keys
+   are applied together or not at all (§4.11).
 4. **First contact.** The first time a device meets another account, the operator can give it a
    false key for that account (§4.7). Comparing fingerprints in person shows this, and only this.
 5. **With a signed-out device or a removed member.** Together with a device signed out of the
    account, or a member removed from a chat, and an older state withheld from the device it
    targets: use that device's or member's old keys against a device not yet shown the removal or
    the rotation (§4.7, §4.11), and against a device recovering the account, forge its
-   continuation unless a new recovery code was made at the sign-out (§5.6 step 6, §5.7).
+   continuation unless a new recovery code was made at the sign-out (§5.6 step 6, §5.7). What
+   the rotating device had synced when it wrote the root counts afterwards, as it did before: an op
+   the signed-out device wrote under the old root before the root change was written, a post's
+   visibility included (each root's fingerprint fixes every post's deciding op as the writer saw
+   it, §4.11 "Posts"). An old-root op written after it counts only on a device not yet shown the
+   rotation; on one that has adopted it, an old-root op the fingerprint doesn't fix can at most
+   leave its post private on edit, and its own device lists it.
 
 Changing an app is the other way: a changed build shows by its hash (open point 16). Not claimed
 either: that metadata is hidden (§1.2); that what was once sealed for an audience stays out of
-reach of that audience's later members if the operator hands it to them (§4.3); that a guest of
-one internal channel can't read the rest of the internal space (open point 5).
+reach of that audience's later members if the operator hands it to them (§4.3); that a name
+card shown to only some of an account's followers stays out of reach of its other followers and
+followed accounts if the operator hands it to them, or a fault in the server's delivery rule
+sends it (one card key serves all of them, §4.5; owner, 2026-11-17). No ordinary user can see
+those names: the app never shows them, and an honest server sends a card only to the accounts
+§4.5's delivery rule allows, so a changed client with a valid login gets nothing more; that
+a guest of one internal channel can't read the rest of the internal space (open point 5).
 
 ### 1.4 README wording
 
@@ -185,16 +214,25 @@ ordinary words every step §1.3 lists and everything §1.3 doesn't claim:
 >   invite can be told your whole account isn't.
 > - Any of your devices can be shown a chat as a new invitation from an account they made. You
 >   would see an inviter you don't know. Nothing in the chat opens until you open it.
-> - Any device can be shown an older state of your account or of a chat's keys. Then someone
->   removed from a chat could keep reading what that device writes there. A post or field you
->   made more private could stay readable to the wider group from that device until your keys
->   next change, which happens when you sign a device out.
+> - Any device can be shown an older state of your account or a chat's keys. A removed
+>   follower or chat member could keep reading what that device writes. A post or field you
+>   made more private could still be shared with the wider group from that device until keys
+>   change. If a device shown an older state changes your account's keys or a group's keys,
+>   that older view becomes your account's view, until one of your devices that knows better
+>   sees it: it removes the follower again, or shows you the change that was lost so you can
+>   make it again. Encryption cannot detect this on its own.
 > - With a device you signed out, they could act as your account toward a device that hasn't
 >   heard of the sign-out. They could also fool a device you later recover your account on. Make
 >   a new recovery code when you sign out a device you don't trust.
 >
-> Two more things to know. People who join an audience later can open your earlier posts for that
-> audience, even ones you deleted or made more private, if the server hands them over. And a guest
+> Three more things to know. People who join an audience later can open your earlier posts for that
+> audience, even ones you deleted or made more private, if the server hands them over. The names
+> of members you show to only some of your followers stay hidden from everyone else: the app
+> never shows them, and the server sends each only to the people your settings allow, even if
+> someone uses a changed app.
+> But they are not sealed separately for each group, so if whoever runs your server deliberately
+> hands them over, or the server has a bug in that rule, anyone who follows you, or whom you
+> follow, could read them. And a guest
 > in one channel of your internal space holds the key to the whole internal space. If you lose
 > every device, your recovery code, or enough of the friends you chose, is the only way back:
 > nobody, the operator included, can recover your content without it.
@@ -235,12 +273,16 @@ A member profile part with a missing or null override inherits the profile's
 state (§4.11). The full-name exception follows D-126.
 
 Legend: **plain** fields first, then *sealed (rule)*, then what the server reads today and what
-replaces it. Kinds with no payload fields (`*.archive`, `*.unarchive`, `*.delete`, `*.restore`,
+replaces it. The table describes the union of each paired Create/Set shape, not permission for a Set to
+carry create-only fields: `member.set` excludes `is_self`, `field.set_def` excludes `type`,
+`space.set` excludes `kind`, and `channel.set` excludes `space_id`, `kind`, `parent_message_id`
+and `special`, exactly as `KindSpec.create_only` requires.
+Kinds with no payload fields (`*.archive`, `*.unarchive`, `*.delete`, `*.restore`,
 `front.retract`/`unretract` beyond their `target_op_id`) are plain and not listed again.
 
 | Kind | Plain | Sealed | Server use today → after |
 | --- | --- | --- | --- |
-| `account.set` | `display_name`, `handle`, `avatar_blob` (a plain file), `settings` | — | Handles (one namespace, D-126); `settings.follow_ceiling` legacy. Unchanged. |
+| `account.set` | `handle`, `settings` | *`display_name`, `avatar_blob`, new `avatar_key` (card key, §4.5)* | Handles (one namespace, D-126); `settings.follow_ceiling` legacy. Display names and avatars → account cards; server-rendered fallback is `@handle`. `avatar_blob` names encrypted bytes (§3.6), never a public image. Sealed from E4 only, once the account has a card key: before its first `key.audience` (an account sealed in E2/E3 included) these fields stay plain and `must_seal` does not ask for them; with its first `key.audience` its devices write `account.set` again with them sealed and the account card (§4.5), and the plain values in older ops are sealed in place at E6 (§9.4). |
 | `system.set` | `color`, `timezone` (front_daily local days) | *`name`, `tag`, `description`, `description_entities`, `terminology` (Private)*; `name`/`tag` also in the system card (§4.5) | `name` ends a default handle when the account has no handle → computed by devices (§6.5). |
 | `member.create`, `member.set` | `color`, `avatar_blob`, `banner_blob` (hashes), `pinned_post_id`, `is_locked`, `visibility`, `field_visibility`, `notify_policy`, `short_id`, `is_self`, `handles` (claims) | *`name` (Audience `field_visibility.name`, default private), `display_name` (Audience `visibility`), `pronouns`, `description`+`description_entities`, `birthday`, new `banner_key` (Audience of the corresponding `field_visibility` part, with entities sharing `description`), new `avatar_key` (Audience `visibility`), `sigils`, `proxy_tags`, `sort_key`, `pk_id` (Private)* | Names in front views, author cards, notifications, handles, profiles (`notifier::names_for`, `activity::name_of`, `spaces::authors`, `handles::Book`, `profiles.rs`) → cards and views (§4.5, §6). `sigils[0]` as glyph → cards. `sort_key` can embed hex of names (D-091 fallback midpoints), so it is sealed. Proxy tags are parsed only on devices (core `speaker`). |
 | `group.create`, `group.set` | `kind`, `parent_id`, `color`, `avatar_blob`, `can_front`, `visibility` | *`name`, `description`+`description_entities`, `icon`, new `avatar_key` (Audience `visibility`), `sort_key` (Private)*; group card | Subsystem names in default handles → devices. A group fronting as a unit is named in front views → card. |
@@ -252,14 +294,14 @@ replaces it. Kinds with no payload fields (`*.archive`, `*.unarchive`, `*.delete
 | `front.review_resolve` | all | — | — |
 | `front.define` | `follow_source`, `authorship_layers`, `notification_layers`, `purpose_layers`, `deleted` | *`name` (Private)*; front card | Granted fronts' names in follower views (`follower_front_view.front_name`, D-084) → card. |
 | `front.layer` | `layer_id`, `level`, `deleted` | *`name` (Private)*; layer card | Custom layer names in switch notifications (`notifier::level_phrase`) → card. |
-| `front.change` | `action`, `entries`, `layer_id`, `is_primary`, `position`, `based_on`, `target_op_id`, `occurred_at`, `effective_at`, `history_only` | *`note` (Private)* | As `front.switch`. |
+| `front.change` | `action`, `entries` (subject ids, `layer_id`; v2 also `layer_ids`, `blend_id`), `layer_id`, `is_primary`, `position`, `based_on`, `target_op_id`, `occurred_at`, `effective_at`, `history_only` | *`note` (Private); v2 `entries.<subject_type>:<subject_id>.annotation` (Private)* | As `front.switch`; annotation is sealed per entry, keyed by its subject type and id, never its array index (IDENTITY §3.2). |
 | `space.create`, `space.set` | `kind`, `color`, `settings` | *`name`, `icon`, `description` (Space)* | Space names in notification titles (`activity::chat_visual`) → devices. |
 | `space.join`/`leave`/`set_role` | `account_id`, `role` | — | — |
-| `space.set_roles` | `roles[].id`, `color`, `perms` | *`roles.<id>.name` (Space)* | Permissions read `perms` only. |
+| `space.set_roles` | `roles[].id`, `roles[].color`, `roles[].perms` | *`roles.<id>.name` (Space)* | Permissions read `perms` only. |
 | `space.set_permission`, `channel.set_permission`, `space.set_sharing` | all | — | — |
 | `channel.create`, `channel.set` | `space_id`, `kind`, `parent_message_id`, `member_ids`, `settings`, `special`, `color`, `avatar_blob` | *`name`, `topic`, `icon`, `category`, `sort_key`, new `avatar_key` (Space)* | Channel names in notification titles and "thread"/"general" checks (`activity::chat_visual`, `first_glyph`) → devices. Server-written default names ("Home", "general", "Handover", "Notes…") are sealed in place by the account's devices (§9.4). |
-| `message.send` | `channel_id`, `authors`, `reply_to`, `visibility`, `attachments`, `sent_offline`, `kind`, `poll.options[].id`, `poll.multiple`, `poll.closes_at`, `handover.deliver`, `handover.checklist[].id`, `quote.message_id`, `quote.offset`, `quote.length`, `quote.items[].{message_id, authors, occurred_at, offset, length}`, new `mentions` | *`text`, `entities`, `segments`, `cw`, `tags`, `poll.question`, `poll.options.<id>.text`, `handover.checklist.<id>.text`, `quote.text`, `quote.items.<i>.{text, entities, channel_name}` (Space)* | Mention pings and the `mention` table → `mentions` `[{type: member/group/account/front, id}]`. Segment rows copy text (`message_segment.text`) → only `message_author` from `authors`. Text in notifications (280 chars) → devices. FTS → devices. Speaker checks read `authors` (and today segment authors) → `authors` only, segments checked by readers (§8). Poll and handover rules split (§8.1). |
-| `message.forward` | as `message.send`, plus `forward_of_id`, `forward_snapshot[].{message_id, authors, occurred_at, offset, length}` | as `message.send`, plus *`forward_snapshot.<i>.{channel_name, text, entities}` (Space)* | Notification text "Forwarded a message" (D-151) → a device template. |
+| `message.send` | `channel_id`, `authors`, `reply_to`, `visibility`, `attachments`, `sent_offline`, `kind`, `poll.options[].id`, `poll.multiple`, `poll.closes_at`, `handover.deliver`, `handover.checklist[].id`, `quote.message_id`, `quote.offset`, `quote.length`, `quote.items[].{message_id, authors, occurred_at, offset, length}`, copied attachment structure (below), new `mentions` | *`text`, `entities`, `segments`, `cw`, `tags`, `poll.question`, `poll.options.<id>.text`, `handover.checklist.<id>.text`, `quote.text`, `quote.entities`, `quote.items.<i>.{text, entities, channel_name}`, copied attachment content (below) (Space)* | Mention pings and the `mention` table → `mentions` `[{type: member/group/account/front, id}]`. Segment rows copy text (`message_segment.text`) → only `message_author` from `authors`. Text in notifications (280 chars) → devices. FTS → devices. Speaker checks read `authors` (and today segment authors) → `authors` only, segments checked by readers (§8). Poll and handover rules split (§8.1). |
+| `message.forward` | `message.send`'s message structure except `handover`, plus `forward_of_id`, `forward_snapshot[].{message_id, authors, occurred_at, offset, length}`, copied attachment structure | `message.send`'s sealed message content except `handover`, plus *`forward_snapshot.<i>.{channel_name, text, entities}`, copied attachment content (Space)* | Notification text "Forwarded a message" (D-151) → a device template. |
 | `message.edit` | `message_id`, `mentions` | *`text`, `entities`, `segments`, `cw` (Space)* | Revisions (`message_revision`) store envelopes. |
 | `message.pin`/`unpin`/`delete`/`restore` | `message_id` | — | — |
 | `handover.ack`, `checklist.set` | all | — | — |
@@ -269,31 +311,70 @@ replaces it. Kinds with no payload fields (`*.archive`, `*.unarchive`, `*.delete
 | `post.attachment` (account) | as `attachment.create` | as `attachment.create`, under the item key of the post that will list it (Item); the device makes the post's id and `I` before writing the files | Checked when the post arrives (§8.2). |
 | `attachment.set` | `is_spoiler` | *`alt_text` (Attached)* | — |
 | `post.create` | `kind`, `authors`, `reply_to`, `quote`, `repost_of`, `attachments`, `visibility`, `alerts`, `poll.options[].id`, `poll.multiple`, `poll.closes_at`, new `mentions`, new `keys` (item-key wraps, §4.6) | *`title`, `text`, `entities`, `mood`, `tags`, `cw`, `poll.question`, `poll.options.<id>.text`, new `author_cards` (only for everyone here, §4.5) (Item)* | Post FTS (`post_fts`, `GET /search/posts`), author names (`posts::for_viewer`) and the alert text → devices. Readability (`posts::readable_sql`) reads `visibility`. |
-| `post.edit` | `post_id`, `mentions`, new `keys` (only when the edit makes a new item key, §4.6) | *`title`, `text`, `entities`, `mood`, `tags`, `cw` (Item)* | Diffs (`post_history.rs`) → stored whole, diffed on devices (§6.6). |
-| `post.set_visibility` | `visibility`, new `keys` | — | `POST_SET_FIELDS` gains `keys`. Carries `auth` (§4.11). |
+| `post.edit` | `post_id`, `mentions` (an edit never makes an item key, §4.6) | *`title`, `text`, `entities`, `mood`, `tags`, `cw` (Item)* | Diffs (`post_history.rs`) → stored whole, diffed on devices (§6.6). |
+| `post.set_visibility` | `visibility`, new `item_key`, `based_on` and `keys` (§4.6) | — | `POST_SET_FIELDS` gains `keys`, `item_key` and `based_on`. Carries `auth` (§4.11). |
 | `post.react`/`unreact`, `highlight.*`, `poll.vote`, `poll.nudge`, `*.poll_tally`, `*.poll_close` | all | — | Tallies count option ids (D-086). |
 | `draft.set` | `context`, `authors` | *`text`, `entities` (Private)* | — |
 | `reltype.set` | `is_symmetric`, `color` | *`name`, `inverse_name`, `icon` (Private)*; relationship-type card | Type names on shared relationships → card. |
 | `relationship.set` | `from_member_id`, `to_kind`, `to_id`, `type_id`, `visibility` | *`to_label`, `note` (Audience `visibility`)* | Target checks (D-107, D-123) read ids. |
-| `list.set` | `visibility` | *`name`, `description` (Audience `visibility`)* | Feeds resolve `from:list:"name"` → ids stored in the AST at save. |
+| `list.set` | `visibility` | *`name`, `description` (Audience `visibility`)* | Name references are resolved by the reading device at evaluation time; they are not replaced by ids at save. |
 | `list.add`/`remove` | all | — | — |
-| `feed.set` | `visibility`, `query_ast` with sealed leaves | *`name`, `description`, `query`, and in `query_ast` every free-text, `tag:` and `mood:` operand (Audience `visibility`)* | The server evaluates the AST with sealed leaves as unknown (§6.7). |
+| `feed.set` | `visibility`, `query_ast` with sealed leaves | *`name`, `description`, `query`, and in `query_ast` every free-text, `tag:`, `mood:` and name operand, including `from.name` for both `type: name` and `type: list` (Audience `visibility`)* | The server evaluates the AST with sealed leaves as unknown (§6.7). |
 | `bucket.set` | `color`, `ceiling` | *`name`, `icon`, `sort_key` (Private)* | Ceilings read `ceiling`. |
-| `bucket.assign`/`unassign`, `follow.*` | all | — | `follow.accept`, `bucket.assign` and the follow request carry `auth` (§4.11). |
+| `bucket.assign`/`unassign`, `follow.*` | all, including `since`, the request or assignment name `at` and an acceptance's `sig` (§4.11) | — | Additions carry `auth`; a named end or unassignment needs none. |
 | `stage.save` | — | *`name`, `definition` (Private)* | — |
 | `pref.set` | `device`, `key`; `value` for the keys the server reads: `notify_channel:*`, `notify_chat`, `notify_member:*`, `share_typing`, `share_reads`, `follow_ceiling`, `member_subsystem:*`, `authorship_front:*` (core `front_system` keys), `members.view` | *`value` of every other key (Private)*; `member_status:*` keeps `at`, `clear_on_leave`, `audience` plain and moves `{tags, note, text}` into one sealed `value.sealed` (Audience `audience`) | `bookmark:*` (server Saved search, `posts.rs`) and `chat_hidden:*` (`search_view.rs`) were server-read only for search, which moves to devices. Custom state names in a state: the writing device resolves `state:<id>` tags into the sealed part (amends D-159). |
 | `emoji.*` | all (the `server` scope) | — | — |
 | `admin.*` | server-only, plain | — | — |
 | new key records (§4.8) | all structure, MACs and signatures | *private keys and wrapped secrets inside, already ciphertext* | Validated from plain fields only. |
-| new `card.set` | `of_type`, `of_id`, `space_id`, `color`, `avatar_blob` | *`card` (Card)* | Delivered as views (§4.5). |
+| new `card.set` | `of_type`, `of_id`, `space_id`, `color`, `avatar_blob`; selectors: `variant`, `selector_id`, `read_from`, `read_until`, `written_from`, `written_until`, `as_ids`, `source` | *`card` (Card), or null to evict* | Delivered as views (§4.5). |
+
+A quote or forward snapshot holds copies of whole attachment rows, not attachment ids alone.
+At `quote.attachments.<j>`, `quote.items.<i>.attachments.<j>` and
+`forward_snapshot.<i>.attachments.<j>`, the row's `id`, `account_id`, `blob_hash`,
+`thumb_blob_hash`, `size` and `is_spoiler` stay plain; `filename`, `mime`, `alt_text`, `width`,
+`height`, `duration_ms`, `waveform` and `file_key` are sealed under the destination message's
+`Space` rule. A copying device opens and reseals those fields at the destination coordinates;
+it never pastes envelopes with the source attachment's AD. The ciphertext file itself may be
+shared with its copied file key. Each copied file-key envelope binds that copied row's account,
+hashes and size in addition to the enclosing snapshot's bindings (§3.3). Indices are decimal
+with no leading zeros. Omitted optional fields stay omitted; a schema-permitted null is not
+an envelope containing an invented value.
+
+`note` is sealed on `front.add`, `front.remove` and `front.update` as well as switch/amend:
+the legacy parser accepts it on all of them. `front.change` uses `layer_id`, never legacy
+`level`; v2 annotations are independent per subject entry, as listed above. `message.forward`
+cannot carry `handover` at all, including its otherwise plain controls. A `message.send` does
+not carry `forward`; that stale DATA_MODEL entry must be dropped (§12).
+
+The table specifies the target payloads. A missing field in today's catalogue is not an
+already-implemented feature. E1 supplies the classes, coordinates and fixtures; the following
+phases add the payload acceptance and projection before clients emit these fields:
+
+| Addition absent from today's catalogue field lists or explicit payload schema | Phase adding the payload |
+| --- | --- |
+| `member.avatar_key`, `member.banner_key`, `group.avatar_key`, `channel.avatar_key` | E3 adds the allowed fields and private-file support; E4 applies the audience rules; shared-space use is E5. This design adds no `group.banner_key` or `channel.banner_key`. |
+| `attachment.create`/`post.attachment` `file_key`, `width`, `height`, `duration_ms`, `waveform` | E3 adds explicit attachment payload fields for private files; E4 adds post item-key use. `filename`, `mime`, `alt_text` remain sealed too. |
+| Copied whole attachment rows in quotes and forward snapshots | E3 adds the private-message shape and destination sealing; E5 enables shared-space use. |
+| `mentions` on `message.send`, `message.forward`, `message.edit` | E3 adds the plain id list and projection; it is not extracted from ciphertext. |
+| `mentions` on `post.create`, `post.edit`; `keys` on `post.create`, `post.set_visibility`; `item_key`, `based_on` on `post.set_visibility` | E4 adds the post payloads and `POST_SET_FIELDS.keys`, `item_key` and `based_on`; `keys` maps item kids to sorted wrap lists, never holds raw item keys. |
+| `post.create.author_cards` | E4 adds one Item-sealed list of `{of_type, of_id, card}` for the post's authors, with `card` holding shown card content and `of_id` binding that content's subject inside the same sealed list. |
+| `pref.set.value.sealed` for `member_status:*` | E3 adds the split object `{at, clear_on_leave, audience, sealed}`; E4 enables nonprivate audiences. `sealed` opens to `{tags, note, text}`, including resolved custom-state names; ordinary preference values retain their own class. |
+| `account.avatar_key`; `account.set`'s `display_name` and `avatar_blob` sealed under the card key | E4, from the account's first `key.audience`; plain before it, E3 included (above). |
+| `card.set` and all selector fields | E4 adds the kind, projection and ordinary-card payload; selectors additionally require the identity gate and release validation in IDENTITY. |
+
+`query_ast` is a tree, so `query_ast.from.name` means that leaf at any depth, including
+`query_ast.args.<i>.from.name` and `query_ast.arg.from.name`. Its `op`/`type` tags stay plain;
+name leaves are sealed. `feedParse` stores names and resolves them only while evaluating with
+the reader's context (`feed.rs`, `FromRef::Name`/`List`); the old save-time id claim in §6.7
+was wrong. E1 classifies these leaves and E4 makes the server treat every sealed operand as
+unknown and the device resolve names after opening. An `in` operand naming a channel is also
+a sealed name leaf; booleans, kind tags and numeric/date time bounds remain plain.
 
 ### 2.3 Plain on purpose (agent's proposal, for the owner to confirm)
 
 - **Reaction emoji**: §0.4. Hiding them would need keyed tags per scope; the set of emoji is
   small, so tags would still leak by frequency (open point 1).
-- **Account display name and avatar**: shown to anyone who looks a handle up, follows or is
-  asked to follow, in shared spaces when member names are off (D-160): every signed-in account,
-  so the operator too (open point 2).
 - **Device names**: the server lists devices and reconcile status by name; the default is the
   platform or model (open point 3).
 - **The system's time zone**: the server cuts `front_daily` at local midnight.
@@ -304,7 +385,7 @@ replaces it. Kinds with no payload fields (`*.archive`, `*.unarchive`, `*.delete
 
 | Data | After |
 | --- | --- |
-| Blobs (files, thumbnails, avatars, banners, channel images) | Ciphertext (§3.6) under a file key held in a sealed field; `blob.mime` is `application/octet-stream`; the hash is the ciphertext's, so dedup across accounts ends and D-119's holder proofs work on ciphertext. Account avatars and custom emoji stay plain files. |
+| Blobs (files, thumbnails, avatars, banners, channel images) | Ciphertext (§3.6) under a file key held in a sealed field; `blob.mime` is `application/octet-stream`; the hash is the ciphertext's, so dedup across accounts ends and D-119's holder proofs work on ciphertext. Account avatars are sealed too (D-340, §4.5); custom emoji stay plain files. |
 | `account` | As `account.set`, plus server columns `sealed_at` and `needs` (§9.1). |
 | `device` | `name`, `platform`, `public_key` plain; new `seal_key` (SPKI) and `seal_sig` (§4.1). |
 | Push subscriptions | Plain (`push_endpoint`, `push_p256dh`, `push_auth`): needed to send. |
@@ -401,7 +482,8 @@ AD = "chorus-seal/1" 0x00 lp(scope) lp(table) lp(row) lp(path) u16be(m) ‖ (lp(
   `attachment.create` and `post.attachment`).
 - `row`: the projection's row key for that table, exactly as `chorus_core::model` keys it (the
   entity id; `<member>|<field>` for field values; `<account>|<device>|<key>` for prefs;
-  `<space or ''>|<of_type>|<of_id>` for cards). E1 exports `seal::coordinates(op)` so every
+  `<space or ''>|<of_type>|<of_id>` for ordinary cards, with
+  `|heir|<selector_id>` appended for heir selectors, §4.5). E1 exports `seal::coordinates(op)` so every
   platform builds the same bytes.
 - `path`: the dotted path of §2.1.
 - The `m` **bound values**: plain values that fix who wrote the item, where, and with which
@@ -418,9 +500,11 @@ AD = "chorus-seal/1" 0x00 lp(scope) lp(table) lp(row) lp(path) u16be(m) ‖ (lp(
 | `message` | `forward_snapshot.<i>.…` | the four above, then `forward_snapshot.<i>.message_id`, `forward_snapshot.<i>.authors`, `forward_snapshot.<i>.occurred_at` |
 | `post` | every sealed path | `account`, `authors`, `attachments` |
 | `attachment` | every sealed path | `account`, `blob_hash`, `thumb_blob_hash`, `size` |
+| `message` | copied attachment paths (`quote.attachments.<j>.…`, `quote.items.<i>.attachments.<j>.…`, `forward_snapshot.<i>.attachments.<j>.…`) | the enclosing message/snapshot bindings above, then that attachment prefix's `id`, `account_id`, `blob_hash`, `thumb_blob_hash`, `size` |
 | `member` | `avatar_key`; `banner_key` | `avatar_blob`; `banner_blob` |
 | `member_group`, `channel` | `avatar_key` | `avatar_blob` |
-| `card` | `card` | `avatar_blob` |
+| `card` | ordinary `card` | `avatar_blob` |
+| `card` | heir selector `card` | `avatar_blob`, `variant`, `selector_id`, `read_from`, `read_until`, `written_from`, `written_until`, `as_ids` |
 
 `account` is the account id of the op that created the item (`message.send`, `message.forward`,
 `post.create`, `attachment.create`, `post.attachment`), the row's `account_id`; the other values
@@ -676,33 +760,102 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
 
 *Stage 2: not signed off. Do not build from this section.*
 
-Families of account A: `followers`, `friends`, `following`, `bucket:<id>` (one per bucket), and
-`open` for the `server` audience.
+Account A has the families `followers`, `following`, `friends`, `bucket:<id>` and `open`
+(the `server` audience). Card families are described in §4.5. Each family has numbered epochs
+`AK(f, n)`, 32 random bytes, with 1 ≤ n < 2³². An epoch is a snapshot, not a time cutoff.
+`key.audience {family, epoch, kid, root, ring, prev, members, mac, open?}` carries its number,
+the key wrapped under the named root's `Ring`, the previous family key wrapped under this one,
+and sorted account ids. `root` is the root's kid; its number comes from the adopted root chain.
+The MAC covers the whole snapshot (§4.9). The first family epoch has `prev: null`, and so has a
+family's first epoch under a reset root (below), since the device that reset holds no older key.
 
-- Each family has epochs `AK(f, n)`, 32 random bytes; `key.audience` carries `ring` (the key
-  sealed under A's `Ring` of the root it names), `prev` (`AK(f, n−1)` wrapped under `AK(f, n)`),
-  the family's `members` when it was written, `as_of` (the HLC up to which `members` counts the
-  family's additions and removals, §4.11), and a MAC over all of them (§4.8, §4.9). New members get the current
-  epoch and read older ones through `prev`, as a new follower reads older posts today.
-- Granted to each account in the family (`key.grant` to its exchange key). Who is in a family
-  comes only from authenticated structure (§4.11): followers = accounts with A's authenticated
-  `follow.accept`, not since ended; following = accounts A asked to follow by an authenticated
-  request, not since ended; friends = both; a bucket = A's authenticated `bucket.assign`s not
-  since undone (D-115, D-129).
-- **New epoch** when an account leaves the family (follow ended or blocked, unassigned, bucket
-  deleted), when a member account's root has a revoking change (§4.2: `signout`, `token`,
-  `recovery`, an accepted `reset`; open point 8), and for every family of A, empty ones included,
-  when A's own root changes (§4.11, restatement).
-- Old epochs are never dropped: content sealed under them stays readable. Their records stay in
-  the log, each device keeps every key it was ever granted, and recovery reaches them all.
-  Because `prev` reaches back, whoever is granted a later epoch can open anything ever sealed for
-  the family, items since narrowed or deleted included, if the operator hands it the old
-  ciphertext. Narrowing a post or a part stops its delivery and seals what is written after for
-  the narrower audience; it does not recall what was sealed before (§1.1).
-- `open` has one epoch whose secret is published plain in its `key.audience` record, served to
-  every signed-in account with the exchange keys (`GET /accounts/{id}/keys`, the `account` view):
-  content for "everyone here" stays readable by every account and by the operator, as the plan
-  said, but goes through the same code path as everything else.
+**Which families exist.** When the account's audiences are first sealed (at setup, or by the
+first E4 device of an account sealed before E4, §4.11 "What is left"), the device writes epoch 1
+of `followers`, `following`, `friends`, `open`, the card family and every bucket. A bucket made
+later gets its epoch 1 in the push after `bucket.create`, before anything is assigned to it,
+from the device that makes it, or, if that device stops first, from any device of the account
+(`keys::due`: a live bucket with no epoch); a root change while it has none writes no successor
+for it, and its epoch 1 then comes under the new root. So every family an addition names has an
+epoch; an assignment to a bucket that has none yet waits in the outbox.
+
+**A reset starts every family again.** After a reset (§5.9) the device that reset holds none of
+the account's older keys and can verify nothing written before the reset. Once its reset root is
+applied, and once the person has seen the account's follower, following and bucket lists as the
+server shows them (as at first sealing, §4.11 "What is left"), it writes one batch: the first
+epoch under the reset root of every family the account has (each numbered `latest + 1`, or 1
+if it has no prior epoch, with `prev: null`, members from those lists), the card family's included. From then on the account is
+as if first sealed at the reset: only records and ops under the reset root or later count or take
+a merge position (§4.11), and the acceptances listed are signed again (§4.11 Follows). The
+person sees only the lists to confirm; followers see "@a started over with new keys" (§4.7) and,
+once their people accept it, grant their keys again (§5.9).
+
+Membership starts with the newest verified snapshot's `members` (greatest epoch number among
+snapshots that count by §4.11, not latest HLC). Only a snapshot under the current root counts:
+every root change writes a successor of every family in its batch (§4.11). An **addition** names,
+in `since` (an integer), the epoch of its one family it was made against, and counts only
+against that exact epoch, with `auth.e` the number of that snapshot's root. The additions are:
+to `followers`, A's authenticated acceptance of a named request; to `following`, A's own
+authenticated request, accepted or not yet; to `bucket:<id>`, an authenticated named assignment
+(§4.11). `friends` has no additions of its own: its members are the accounts admitted to both
+`followers` and `following`. A listed or added account is **admitted**; it is **effective**, and
+gets grants, when also: in `following`, the other account's signed acceptance of A's request is
+verified (§4.11); in `friends`, the acceptance in both directions counts; in a bucket, it is an
+effective follower. A MAC-valid snapshot vouches for its members' admission without the old
+acceptance ops being delivered again. Unsealed requests can be accepted by A: A's authenticated
+acceptance is the authority for A's `followers`, not B's MAC.
+
+The **admitted membership** the server computes from plain records, to check a successor
+(§4.8), is the same set seen from the server: in `followers`, the requesters of A's applied
+acceptances; in `following`, the targets of A's applied requests; in `friends`, the accounts in
+both; in a bucket, the accounts of its applied assignments that are admitted followers; in each,
+less the accounts whose admitting request or assignment a removal names (unless another,
+unremoved one admits them). `open` and card families have none. The server refuses a successor
+that lists an account outside this set, never one that leaves an account out (§4.11 "What the
+server refuses"): leaving out only narrows, and an addition left out is made again (below).
+
+**An addition left out.** An applied addition that a successor doesn't list (it reached the
+server after the successor's writer last synced) no longer counts, since its `since` names the
+older epoch. It is made again against the current epoch, with the same name (`at`), under the
+current root, by the device that wrote it, or, while the addition's own root is still the
+account's current root, by any device of the account; an acceptance made again is signed again.
+A device drops it instead when a removal it knows names it. Additions are set elements with no
+merge position and every removal is a veto on their name, so making one again can't revive what
+was removed or outrank anything. Across a root change only the device that wrote it makes it
+again: another device can't tell it from one forged under the older root by a device signed out
+since. If that device is gone, the person makes it again (an acceptance: accept the same request
+on another device).
+
+A **removal** is a named end of a request (§4.11) or a named unassignment. It needs no
+authenticator and carries no epoch: it is a veto, for ever and in every epoch, on the addition
+it names; admitting the account again takes a new request or assignment with a new name. It
+stops grants and wider writes at once for every family the account leaves, and requires a
+successor snapshot without the account before any further write there; the successors, with the
+card family's when the account leaves the last of A's families, are one batch (§4.11). A device
+that knows a removal of an account, and knows no other unremoved addition admitting it there,
+treats a snapshot still listing it as needing that successor, whoever wrote the snapshot. A
+block, where Chorus has one, is written with a named end of every request between the two
+accounts the blocking device knows, in the same push, and those ends are its removal; the block
+itself is only a delivery veto while it lasts, so lifting it revives nothing, and a request the
+blocking device hadn't seen is ended when one of the two accounts' devices meets it. A device that missed a removal can still use
+its older snapshot: §1.3 states that limit. The server keeps the first applied record for each
+(family, epoch). A device shown different MAC-valid bodies for one number treats that family as
+conflicted and seals only under P until a successor based on its accepted copy is applied; it
+never orders them by HLC. A losing writer forgets its key, syncs and builds its batch again if it
+is still due. No dependent write uses an unapplied epoch. An addition refused for a stale
+`since` is redone by the device that holds it (§4.11).
+
+Every root change starts a new epoch of every existing family, including empty families,
+`open`, and card families, in the root's batch. An epoch for `open` publishes its 32-byte secret
+as `open`; it is readable by the operator and every signed-in account. It rotates by the same
+rule as other families. A member account's verified revoking root change rotates every family
+whose current epoch was granted to it under an older exchange key, and the card family when §4.7's test makes it due.
+Until the required successor is applied, new writes for that family wait or seal under `P`; no
+old key is used for a new wider write.
+Grants go to each effective member's current verified exchange key (§4.7). A new member gets the
+current epoch and reads earlier keys through `prev`. Old epochs are kept. Consequently a
+later member given old ciphertext can open earlier content for the family, including content
+since narrowed or deleted. Narrowing stops delivery and changes the key for later writes;
+it cannot recall earlier ciphertext.
 
 ### 4.4 Space keys
 
@@ -744,10 +897,11 @@ Families of account A: `followers`, `friends`, `following`, `bucket:<id>` (one p
 
 What another account must render by name, when it may not read the thing itself: a **card**,
 `card.set {space_id?, of_type, of_id, card, color?, avatar_blob?}` in the owner's account scope,
-one per (space or none, subject). `card` is sealed and opens to:
+one ordinary card per (space or none, subject). `card` is sealed and opens to:
 
 | `of_type` | Holds |
 | --- | --- |
+| `account` | `display_name`, `avatar_blob` (encrypted blob hash), `avatar_key`; `of_id` is the owner account id |
 | `member` | `name` (the shown name, `profiles::shown_name`: display name, else name), `glyph` (`sigils[0]`), `handle` (the shown handle: first claim, else the default, §6.5), `avatar_key` |
 | `group`, `state` | `name`, `icon` |
 | `front`, `layer` | `name` |
@@ -755,17 +909,84 @@ one per (space or none, subject). `card` is sealed and opens to:
 | `field` | `name`, `type` |
 | `system` | `name`, `tag` |
 
+**Account card (D-340, owner, 2026-11-17).** The account itself has an ordinary
+`of_type: "account"` card, with no heir selector. Its avatar hash and file key are inside
+`card`; the outer `avatar_blob` is absent (bound as null). The avatar bytes are sealed as in
+§3.6. `account.set`'s sealed fields are the source; devices rewrite the card on a name or
+avatar change and reseal it on every card epoch change. No plain name or image copy is kept
+for lookup, account views or pushes.
+
+For audience delivery, R receives A's account card while R is an admitted follower of A or
+an account A follows (the authenticated `followers`/`following` families, §4.3). Both see the
+display name and avatar after opening it; an unrelated stranger sees only `@handle` and a
+generic avatar, including on handle lookup or a pending follow request. The card uses the
+same audience card key, family wraps, rotation, authentication and null-eviction rules as
+member cards below; these delivery predicates add no key grants. A space co-member receives
+A's account space card under `CK(A, s, m)` while A and R are present in S, even with member
+names off (D-160); this discloses no member card. A's devices write that account card before
+A's first message in S. Space delivery and rotation otherwise follow the member-card rules.
+A recipient without an available card/key sees `@handle` and a generic avatar until it can
+open the card. The server still needs the plain handle for lookup and this fallback, including
+a notification push to a device that cannot open the card yet; it needs no plain display name
+or avatar. An operator admitted as a follower/followed account or co-member can read the card
+through that relationship, as with other entitled recipients.
+
+A member can also have heir selectors. Their payload is
+`{space_id?, of_type: "member", of_id, variant: "heir", selector_id, read_from,
+read_until?, written_from?, written_until?, as_ids, source, card}`, with no `color` or
+`avatar_blob` (bound as null, §3.3): a reader takes those from each selected id's ordinary card.
+`selector_id` is an opaque own id, stable for this selector rectangle; `variant` is the fixed
+text `heir`, not that id. All fields except `card` are plain structure. Bounds are integer
+milliseconds, intervals are half-open, absent upper or written bounds are infinite; every
+finite lower bound is below its upper bound. `as_ids` is an ordered list of 1–32 distinct own member
+ids; `source` is the ordered `[{remap, entry}]` path. `card` opens to a JSON array with one
+entry per id of `as_ids`, in that order, each the object an ordinary `member` card holds (the
+table above); it is sealed under the same card key as an ordinary card. `card: null` evicts that
+row; it carries no envelope. Selectors contain no merge policy.
+
+At release the server recomputes IDENTITY §4.8's Record answer over the whole read-time ×
+written-time rectangle using every applicable, unheld, unreversed remap, not only `source`.
+It checks all boundaries, exact ordered `as_ids`, and exact path provenance. It withholds a
+selector that disagrees, including one made stale by a subsequent remap. Every mapping and end
+must be released and eligible for this viewer, and every selected id must have an otherwise
+eligible ordinary card. A private mapping or hidden end gives the original ordinary card;
+an invalid selector is never an authorization fallback. Selectors do not create grants.
+`source` remains server-only and is omitted from other accounts' card views.
+
+An ordinary row retains `<space or ''>|<of_type>|<of_id>`. A selector row appends
+`|heir|<selector_id>`; ids and `of_type` cannot contain `|`. The row is UTF-8 text inside
+§3.3's existing `lp(row)`, never concatenated binary `lp` fields. The selector coordinates
+and `as_ids` are also bound by AD (§3.3). Another account receives the complete public
+coordinates needed to open that card, but not `source`. Delivery, replacement and null eviction
+are atomic in the released identity revision (IDENTITY §10.2). A reader uses that revision's
+query time; its own clock cannot reveal or expire a selector early. Ordinary cards keep their
+existing bytes. These selectors and ordinary cards are rewritten on rename or on a change of
+released identity mapping, never merely because someone starts or stops fronting.
+
 - **Audience cards** (no `space_id`) are sealed under the **card key** `CK(A, m)`, a family of
   A's like the audience keys (`key.audience {family: "card"}`), wrapped under the current epoch
-  of every non-empty audience family (`key.grant {to: "key:<kid>"}`). New epoch when an account
-  leaves the last of A's families (it no longer follows A and A no longer follows it; a bucket
-  move keeps it), or a member account's root has a revoking change (§4.2); then every audience
-  card is resealed.
+  of every one of A's families except `open`, empty ones included (`key.grant {to:
+  "key:<kid>"}`), so the first member of a family that was empty opens A's cards through that
+  family's key with no further step. Its `members` is empty: recipients come from those family
+  grants, not a second independently maintained membership list. It is never wrapped under
+  `open`, whose key the operator reads. New epoch when an account leaves the last of A's
+  families (it is admitted to none of them: no request between it and A that no end names; a
+  bucket move keeps it), when a
+  member account has a revoking change and §4.7's test makes it due, and on every own root change; the card
+  successor is in the same batch as the family successors that cause it (§4.11). From the
+  moment a device knows of such a removal or change, it seals nothing under the card key's
+  current epoch until that batch is applied; then every audience card and selector is resealed.
+  It follows the same epoch rules as §4.3. One card key for all of A's families (owner,
+  2026-11-17, D-327) means a card meant for one bucket's members opens for any account in any of
+  A's families that the operator hands it to, or that a fault in the server's delivery rule
+  sends it to: delivery (below) is the server's rule, not a key's (§1.3). No ordinary account
+  gets one otherwise: the app never shows a card outside its delivery, and an honest server
+  sends none outside it, whatever client asks.
 - **Posts for everyone here** reach readers who hold none of A's family keys, so such a post
   carries its authors' cards in a sealed `author_cards` (Item; readable by all, like the post).
   A reader shows a name from the first it can open: the space card, the audience card, the
   profile view, the post's `author_cards`.
-- **Space cards** (`space_id` set) are sealed under A's card key for that space,
+- **Space cards** (stage 3; `space_id` set) are sealed under A's card key for that space,
   `CK(A, s, m)` (`family: "card:<space id>"`), wrapped under the space's current epoch with a
   `key.space_grant` A writes in the space. New epoch when someone leaves the space or a member
   account has a revoking change (§4.2; a space epoch with reason `leave` or `revoke`); then A
@@ -775,7 +996,7 @@ one per (space or none, subject). `card` is sealed and opens to:
   `notify_policy.announce` reaches R, R's ceiling doesn't hide X), or R can read a post X wrote, a
   relationship of type X or a value of field X, or R is granted front or layer X (D-084). (A
   relationship naming another account's member already needs that member's profile to allow R,
-  D-107, so the profile rule covers it.) Space cards go to the space's present members while A
+  D-107, so the profile rule covers it.) Member space cards go to the space's present members while A
   shares member names there (`space.set_sharing.member_names`, D-160). A card leaving R's set is
   sent as a null view.
 - **Which space cards exist**: A's devices write one in space S for each of A's members who wrote
@@ -784,25 +1005,85 @@ one per (space or none, subject). `card` is sealed and opens to:
   writes a member's card before that member's first message in S.
 - The owner's devices rewrite a card when its words change (rename, new sigil, new default
   handle), never as a consequence of a switch.
+- **Who vouches for a card.** `card.set` carries `auth` (§4.11, purpose `op`), and the owner's
+  own devices take a `card.set` as theirs only if its MAC verifies under a root on their chain
+  since the last reset; one the operator writes into the account (an eviction, a changed
+  `color`, `avatar_blob` or selector) is not, and they write the card again. Of a row's
+  authenticated `card.set`s they take the one under the highest root, then by the ordinary
+  merge, so one written under an older root by a device signed out since never wins over the
+  card written after the rotation (every own root change reseals every card, above). Another account can't check that MAC. It
+  takes a card's words only from an envelope that opens under A's card key (or space card key),
+  whose associated data binds the row, the selector's coordinates and `as_ids`, and
+  `avatar_blob` (§3.3); the operator, who never holds a card key, can't make one. It can still
+  withhold a card, evict it with a null view, deliver an older card A replaced (availability
+  and freshness, §1.3), or change `color`, which no associated data binds and which is shown
+  only as a colour. A card carries no authority: it is never carried, and no grant or audience
+  follows from it.
 
 ### 4.6 Item and file keys
 
 *Stage 2: not signed off. Do not build from this section. (Files are §3.6, stage 1.)*
 
-- **Posts**: an item key `I` per post, made before `post.create` (with the post's id, so its
-  `post.attachment`s, written first, can use it); every sealed field of the post, its edits and
-  its attachments seal under `I`. `keys = {"<kid of I>": [["<audience kid>", "<wrap>"],
-  …]}` (each list a wrap list, §4.9) wraps it under the current epoch of each audience family the post reaches (`private` →
-  P; `buckets` → each bucket; `open` for everyone here). `post.set_visibility` carries new `keys`
-  covering every item key of the post, and `auth`; only the person's device widens a post
-(§4.11). Narrowing also makes a new item key for later edits.
-  **After a revocation**, an edit makes a new item key `I′`, with wraps for the post's current
-  audience in the edit's own `keys`, whenever any key that wraps the post's current item key is
-  no longer the current epoch of its family (a follower removed, a device signed out, a token
-  revoked) or, for a private post, no longer the current `P`. The edit and later ones seal under
-  `I′`; earlier revisions stay under the key they were sealed with. A post's `keys` is the union
-  by item key id of its ops' `keys`, a later op's list for an item key replacing an earlier one.
+- **Posts**: item keys belong to a post's audience, not to its edits. `post.create` makes the
+  first, `I₁`, before the post (with the post's id, so its `post.attachment`s, written first,
+  can use it). `keys = {"<kid of I>": [["<audience kid>", "<wrap>"], …]}` (each list a wrap
+  list, §4.9) wraps an item key under the current epoch of each family the post reaches
+  (`private` → P; `followers`, `friends`; `buckets` → each bucket; `open` for everyone here).
+  Every `post.set_visibility` makes a new item key `I′`: the person's widening or narrowing, and
+  the restatement an editing device writes after a root change (§4.11) alike. It names `I′` in
+  `item_key` (its kid), carries `keys` with `I′` wrapped for its audience and every earlier item
+  key of the post rewrapped for it, names in `based_on` the id of the `post.create` or
+  `post.set_visibility` whose audience it replaces, and carries `auth`; only the person's device
+  widens a post (§4.11). Edits and attachments never make an item key: they seal under the
+  post's **current item key**, the `item_key` of the post's decider (§4.11 "Posts": the greatest
+  of the ops that count for it, by root number (`auth.e`), then by the ordinary merge), or `I₁`
+  while that is the `post.create`: an op under a lower root never wins over one under a higher
+  root, whatever its HLC, and an older-root op that no root's fingerprint fixed never counts
+  (D-338). A post with no authority (§4.11) has no current item key: an edit first makes it
+  private. On an honest server this is the order of `based_on` (below), since each
+  change names the one before, is under the current root and has a later HLC. So concurrent edits seal under
+  one key, and of two visibility changes the one that is applied first wins (below) and every
+  later edit uses its key. Each envelope names its key (`k`), so earlier revisions open under
+  the key they were sealed with. A reader opens an item key from any wrap of it in any of the
+  post's ops; no op's list replaces another's.
+- **Before an edit.** An edit needs the current item key wrapped only under keys that are still
+  current: the current epoch of each family the post reaches, or the current `P` for a private
+  post. When one is not (a follower removed, a device signed out, a token revoked, a root
+  change), the editing device first writes a `post.set_visibility` with the post's verified
+  audience, and so a new item key, then the edit, in the same push. A removed member who kept an
+  older item key opens no later edit. Existing displayed audiences do not change while this is
+  pending.
+- **What the server refuses.** An edit sealed under another key than the current item key on
+  the server (the plain winner's `item_key`, or `I₁`) (`stale_key`); a post that lists an attachment not sealed under one of the item keys in its
+  `keys` (§8.2: an attachment is written before its post, so it is checked when the post that
+  lists it arrives); and a `post.set_visibility` whose `based_on` is not the op that
+  currently decides the post's visibility on the server (the greatest of the post's ops carrying
+  `auth`, by `auth.e` and then the ordinary merge, or the `post.create` while none of its ops
+  carries `auth`, as for a post from before E4; the server checks no MAC or fingerprint), or
+  whose HLC is not later than that op's (`conflict`).
+  The refused device syncs and builds its change again from the winner **only if the winner
+  counts** (§4.11 "Posts"). If it doesn't, the device takes nothing from it, neither its key nor
+  its audience: an edit (with any restatement before it) becomes a `post.set_visibility` to
+  private (`P`) based on the winner, then the edit under that new key; a push that held only the
+  person's own visibility change writes nothing, and that change is shown to the person to make
+  again (D-320's rule). If the winner counts: an edit is sealed under
+  the winner's key; a restatement before an edit is dropped if the winner's item key is wrapped
+  only under keys still current (the edit then seals under it), and otherwise takes the winner's
+  audience; the person's own visibility change is rebuilt by itself when the winner was a
+  restatement that kept the audience it was based on, and otherwise is shown to the person to
+  make again (D-320's rule). A rebuilt `post.set_visibility` is a new op: a fresh id, a fresh
+  item key and an HLC later than the winner's, so it also wins the ordinary merge. (Only an op
+  refused for `stale_key` is redone with its own id and HLC, §4.11.) So a narrowing can't be
+  undone by another device's restatement from an older view unless the operator hides it (§1.3).
   A quote's own audience is its own; it borrows the quoted post's only for reading (D-127).
+- **At a root change (D-338).** The root's fingerprint names each post's decider by its record
+  digest, which covers its `item_key`, `keys` and `based_on`: so it fixes, per post, the current
+  item key and the point the `based_on` chain had reached, without restating or rewrapping
+  anything. D-328 is unchanged: every visibility change still makes a new item key and names the
+  op whose audience it replaces; one made after the root is under the new root and counts as
+  any op does; a rebuilt one (`conflict`) is a new op too. The server's `based_on` check takes
+  the plain winner, so an op that doesn't count but wins it is named in `based_on` by the next
+  change, which then decides (§4.11 "Posts", "No authority").
 - **Files**: §3.6. Avatars and banners carry their key in the sealed `avatar_key`/`banner_key`
   beside the plain hash, and in the member's cards.
 
@@ -810,9 +1091,16 @@ one per (space or none, subject). `card` is sealed and opens to:
 
 *Stage 2: not signed off. Do not build from this section.*
 
-A device wrapping to account B uses B's current exchange key from `GET /accounts/{id}/keys` (or
+A device wrapping to account B uses B's newest verified exchange key from `GET /accounts/{id}/keys` (or
 B's account view), and only from a **verified statement** (§4.9): one whose `self` signature
-verifies under the signing key it names. So an exchange key the operator substitutes under B's
+verifies under the signing key it names. The server refuses a grant to any other key of B than
+its current root's (`stale_key`, §4.8), so a stale client can't address one to a key B has
+retired; if B's rotation is hidden from A's device, it still wraps to B's older key, which a
+device B signed out can open, and there is no freshness oracle (§1.1).
+A received audience grant is for reading; it never authorizes this account to change the
+sender's membership or seal new values under a key chosen by the server. Filtered family
+records and ECIES grants alone do not prove content authorship to a recipient.
+So an exchange key the operator substitutes under B's
 genuine signing key fails, since the operator can't sign for that key.
 
 - **Pinning.** The first time, the device pins the whole verified statement of the first epoch
@@ -820,12 +1108,14 @@ genuine signing key fails, since the operator can't sign for that key.
   key, exchange key, `p`, reason, `at` together; trust on first use), never the signing key alone.
   For an epoch it has pinned or verified it refuses any different statement ("@b's keys
   changed").
-- **Before a reset.** Epochs of B from before its last reset are used only by a device that had
-  pinned or verified them before the reset. Nothing in this design asks any other device to verify
-  a signature from before a reset: a newcomer to a space starts from its account's checkpoint or
-  from an invitation, and reads older epochs through grants (§4.11). A starting point its
-  account's checkpoint names (§4.11 (a)) needs no check of a signature its signer made before a
-  reset: the checkpoint vouches for it.
+- **Before a reset.** A device keeps statements it pinned or verified before B reset, for
+  reading old grants and history only. A device meeting B after its reset pins the reset chain,
+  never takes a pre-reset public key from the operator as a continuation, and needs no space
+  checkpoint to decide B's current exchange key. The rules for historical space signatures
+  belong to stage 3; they cannot grant authority in A's audience families. B's acceptances of
+  A's requests signed before B's reset count no more; B's devices sign them again under the
+  reset chain (§4.11 "Signing an acceptance again"), and A counts them once A's person has
+  accepted B's reset. A's own acceptances and requests are unaffected by B's reset.
 - **Later epochs.** A later epoch is taken quietly only when its statement verifies (`self`) and
   its `chain` verifies epoch by epoch from the pinned one: each `key.root` after the first is
   signed by the signing key of the epoch before (§4.9, purpose `root`), which only B's devices
@@ -833,12 +1123,28 @@ genuine signing key fails, since the operator can't sign for that key.
   `GET /accounts/{id}/keys`, or a statement or chain that doesn't verify shows "@b's keys changed"
   before anything is wrapped to B, and the old pin stays until the person accepts the new key. A
   reset the person accepts is pinned the same way, from its own verified statement.
-- **Signatures by B** (`{by, e, s}` on space epochs and grants, §4.11) are checked with the
+- **When B's root changes.** Every root change of B after its setup is revoking (§4.2): a
+  `signout`, `token` or `recovery` change that verifies on B's chain from A's pin, or a `reset`
+  once the person has accepted B's new key. A device of A that verifies one treats every family
+  of A whose current epoch it granted to B under an exchange key older than that change as
+  needing a successor, and A's card family too if any family is, or if the current card epoch
+  is wrapped (`key:<kid>`) under a family epoch that was granted to B under such an older key
+  (B's old device holds the card key through it): one batch with the same members (§4.11),
+  granted to B's new exchange key afterwards. From the moment it verifies the change until the batch is
+  applied it seals nothing new under those families' or the card family's current keys (new
+  values wait or use `P`). The test reads only what is granted, so every device reaches the
+  same answer, after a restart too, and nothing is due once the successors are granted to B's
+  new key. A reset the person hasn't accepted stops every wrap to B (above), so nothing is
+  granted to either key until then. If B's change is hidden from A's devices, a device B signed
+  out keeps reading what A seals for those families (§1.1, §1.3).
+- **Signatures by B** (`{by, e, s}` on space epochs and grants, and on B's acceptance of a
+  follow request, §4.11) are checked with the
   signing key of B's root epoch `e`, taken from B's verified chain, never with the newest. So a
   record B signed before rotating still verifies on a device that rebuilds the space after the
-  rotation. Every signed statement carries `at`, the signer's HLC, inside its signed fields
-  (§4.9), as information only: no rule reads it.
-- **B's floor.** What bounds an old signing key of B is B's floor for a live space epoch n: the
+  rotation. Every other signed statement carries `at`, the signer's HLC, inside its signed
+  fields (§4.9), as information only: no rule reads it. An acceptance's `at` is the request's
+  name instead, which ties the signature to that one request.
+- **B's floor (stage 3 only).** What bounds an old signing key of B is B's floor for a live space epoch n: the
   root epoch of B whose exchange key B's wrap of n is addressed to. That is the `to` of B's entry
   in n's `grants`, which ends in the exchange key's kid; with none there, the highest such root
   epoch among the account-addressed grants of n to B that count (the ones that made B a holder).
@@ -856,17 +1162,22 @@ genuine signing key fails, since the operator can't sign for that key.
 Advanced shows each account's 60-digit fingerprint (§4.9) of the signing key of the newest epoch
 the device has verified from its pin, with that epoch's number; the account's own devices show
 their current one. Compared in person at the same epoch (open point 9), equal fingerprints mean
-the pin was genuine, and with it every exchange key since: each is bound to its signing key by
-`self`, and each signing key to the one before by `chain`. So the fingerprint stays over the
-signing key alone. Comparing it is what shows a key the operator swapped before the first pin;
-nothing else can (§1.3). It shows nothing about who is in a list, or about a chat a device was
+that epoch's signing key is B's own, and with it the exchange key of that epoch and of every
+later epoch the device verifies from it: each is bound to its signing key by `self`, and each
+signing key to the one before by `chain`. They say nothing about earlier epochs: an operator who
+swapped the first pin holds that false key and can sign B's genuine next statement with it as a
+`chain`, so a comparison after that epoch matches while what was wrapped to the false key
+earlier was readable to the operator. So the fingerprint stays over the signing key alone, and
+the person should compare at the newest epoch, early. Comparing it is what shows a key the
+operator swapped at first contact; nothing else can (§1.3). It shows nothing about who is in a list, or about a chat a device was
 told is not sealed (§1.3).
 
 ### 4.8 The records
 
-All are ops, so they sync, back up, restore and replicate like everything else. All are
-`Action::Special` (their key is in the payload), written by a device session of the owning
-account, never by the server or a token. None is eligible for the cold archive (D-166). Server
+Key and card records are ops, so they sync, back up, restore and replicate like everything else.
+They are `Action::Special` (their key is in the payload), written by a device session of the owning
+account, never by the server or a token. The table also specifies stage 2's follow delivery
+statements (server-forwarded) and bucket actions (changed to Special by E4). None is eligible for the cold archive (D-166). Server
 checks use plain fields only; MACs and signatures are checked by devices (§4.11).
 
 | Kind (scope) | Payload | Row key | Server checks |
@@ -876,16 +1187,19 @@ checks use plain fields only; MACs and signatures are checked by devices (§4.11
 | `key.device` (account) | `{device_id, epoch, seal_public, link?, mac}`; `mac` under `Kmac` of `epoch` (§4.9, `device`); `link` (§4.9, `chorus-linked/1`) only on the record a device that redeemed a Link writes for itself, not covered by `mac` | device | Active device of the account; `seal_public` equals its registered `seal_key`; `epoch` is an applied root; `mac` 43 characters; `link`, if present, 43 characters and the author is the device itself. |
 | `key.recovery` (account) | `{rid, kind: code \| shares, public, private, threshold?, holders?, epoch, mac}`; `private` = the PKCS#8 private half wrapped under `Krec` or `Kf`; `mac` under `Kmac` of `epoch` (`recovery`); its own record only when made apart from a root, else carried in that `key.root`'s `recovery` (§4.2) | kind | P-256 public; `private` well formed; shares: 2 ≤ threshold ≤ holders ≤ 10, each holder an account (§5.8); `epoch` an applied root; `mac` 43 characters. |
 | `key.token` (account) | `{token_id, root, ring, revoked, mac}`; `ring` = the token key `TK` (§6.9) wrapped under the `Ring` of `root`; `mac` under `Kmac` of `root` (`token`) | `token_id` | The token is the account's and has content access; `root` is an applied root. |
-| `key.audience` (account) | Whole only in the account's own scope. A grant's recipient receives, in its `key` view, the filtered record `{family, epoch, kid, prev}` (and `open` for the `open` family): never `members`, `ring`, `root`, `as_of` or `mac`, which would show it the other followers and bucket members. `{family, epoch, kid, root, ring, prev, members, as_of, mac, open?}`; `root` = the kid of the root whose `Ring` seals `ring`; `members` = account ids, sorted (empty for `open` and the card families); `as_of` = the HLC (26 characters) up to which `members` counts the family's additions and removals: the writing device's HLC for the record; `mac` under `Kmac` of `root` (`audience`) | `family\|epoch` | Family valid and the author's (`followers`, `friends`, `following`, `open`, `bucket:<own live bucket>`, `card`, `card:<space it is in>`); `epoch` = latest + 1, else `conflict`; `root` an applied root; `members` within the family as the server's rows have it; `open` (the secret, plain) on family `open` only, which has one epoch. |
-| `key.grant` (account) | `{kid, to, c}`; `to` = `account:<id>/<exchange kid>` or `key:<kid>` | `kid\|to` | `kid` is the author's applied audience or card epoch; an account recipient is in that family now (follows, buckets) and `to` names one of its exchange keys; a key recipient is one of the author's current family keys. Delivered to the recipient account as a `key` view. |
+| `key.audience` (account) | `{family, epoch, kid, root, ring, prev, members, mac, open?}`; `root` is the kid of the root it is written under; `ring` wraps this key under that root's Ring; `prev` wraps the previous family key under this one, null if and only if `epoch` = 1 or this is the family's first epoch under a `reset` root (§4.3); `members` is sorted distinct account ids (§4.3), empty for `open` and card families; `open` is b64 of the 32-byte key, on `open` only; MAC purpose `audience`. A recipient receives exactly `{family, epoch, kid, prev}`, plus `open` for that family; never `root`, `ring`, `members`, `mac` or any other account's grants. | `family\|epoch` | Own valid family; 1 ≤ epoch < 2³² and epoch = latest + 1, else `conflict`; root is the current applied root, else `stale_key`; a successor at a root change only in that root's batch, except that the first epochs under a `setup` or `reset` root are their own batch after the root (§4.3), as is a family's epoch 1 when it has none yet (the first sealing of an account sealed before E4, or a bucket made later, §4.3 "Which families exist"), and a removal's or revocation's successors as one batch (§4.11), applied together or refused together; `prev` null if and only if epoch = 1 or no epoch of the family names this `reset` root yet (the server reads the root's plain `reason`); key ids 22 characters, mac 43; ring/prev well-formed wraps; members sorted with none twice, each in the account's admitted membership of that family (§4.3), else `conflict` (an account left out is never a reason to refuse); open 43 characters decoding to 32 bytes and only on open. Devices independently verify the MAC and membership. |
+| `key.carry` (account) | `{root, part, parts, ops}`; `root` is the new root's kid; `parts` an integer 1 ≤ parts < 2¹⁶; `part` an integer 0 ≤ part < parts; `ops` this part's slice of one list sorted by ref, of `[ref, digest]` pairs, `ref` = `op:<op id>`, one per carried op (§4.9, §4.11). No MAC of its own: the root's `carry_mac` binds the identifier of all its parts. Empty `ops` is valid (one part). From E4 `key.root` also carries `carry` (that identifier, 43 characters, null if and only if `reason` is `setup` or `reset`), `posts` (the post fingerprint, §4.9, §4.11 "Posts", 43 characters, null at `setup` and `reset` and from a device that disagrees; D-338), `seen` (an integer, the writer's cursor of the account's scope, SYNC §4.4, when it built the batch; null with `posts`, under `carry_mac`) and `carry_mac` (`root-carry`, §4.9, null with `carry`); stage 1's root fields, MAC and signatures are unchanged. | `root\|part` (immutable) | Only in the same push batch as the `key.root` it names and that root's family successors, applied together with them or refused with them; every part from 0 to parts − 1 present, with the same parts; the whole list sorted by ref with none twice; each part ≤ 256 KiB; every ref an applied op of the account carrying `auth`, of an audience-setting kind (§4.11), never a post kind; each digest the server's own computation over the stored op; each ref's op written under the previous root (`auth.e` = this root's epoch − 1) or named, with the same digest, in the previous root's carry, else `conflict`; the root's `carry` equal to the identifier of the parts; the root's `posts` 43 characters and `seen` an integer 0 ≤ seen < 2⁵³, both null or neither, both null if `carry` is; nothing else about them (the server never compares `posts` or `seen` with its log, §4.11 "Posts"); nothing about which ops win their parts or which are left out (§4.11 "What the server refuses"); a `key.root` other than `setup` or `reset` of an account that has any `key.audience` refused without them. The server checks shape, references, digests and completeness; devices check the identifier, digests, MACs and the chain. |
+| `follow.request` / `follow.accept` / `follow.end` | Request statement `{requester, target, at, since, auth}`; POST omits requester, which is the session account; `since` is the requester's `following` epoch, an integer, and `auth` is `{e, m}` (`follow`), both null if the requester is unsealed. Accept `{requester, target, at, since, auth, sig}`: `since` is the target's `followers` epoch, `auth` op auth, `sig` `{by, e, s}` (`follow-accept`, §4.9), inside the payload, so the op MAC covers it (the device signs, then MACs; only `auth` is outside the payload); all three null if the target is unsealed. End `{requester, target, at}`, no authenticator and no epoch. `at` is a canonical 22-character random request name, not a time. Each account gets an end in its scope/follow view. | `(requester, target, at)`; the projection keeps the newest statement of each kind | The requester may create a request, the target may accept it, either endpoint may end it; a request name belongs to one requester and target and is never used for another request; the requester may state its request again, and the target its acceptance, with the same names against a later epoch (an addition left out or restated, §4.3, §4.11), and every statement of a request or acceptance is kept in the log. Both ids valid; each at decodes to 16 bytes; a sealed requester's `since` is its current applied `following` epoch and a sealed target's its current `followers` epoch, and `auth.e` the current applied root of its account, else `stale_key`; `sig.by` is the target and `sig.e` its current applied root, else `stale_key`; `sig.s` 86 characters. An end may precede delivery of the request and remains a tombstone for it; an acceptance, or a request stated again, of an ended request is refused. |
+| `bucket.assign` / `bucket.unassign` | Assign `{bucket_id, account_id, at, since}` with op auth: `at` a fresh 22-character random assignment name, `since` the bucket's epoch, an integer. Unassign `{bucket_id, account_id, at}` naming the assignment it ends, no authenticator and no epoch. Special actions, not SET elements. | `(bucket_id, account_id, at)` | Own live bucket with an applied epoch; the account an admitted follower; `at` decodes to 16 bytes and names one bucket and account (an assignment made again keeps its `at`, §4.3; every statement of an assignment is kept in the log and the projection keeps the newest, as for follows); an assignment's `since` the bucket's current applied epoch and `auth.e` the current applied root, else `stale_key`, for the device holding it to redo; an assignment that an unassignment already names is refused. An unassignment may precede delivery of its assignment and remains a tombstone for it; it never grants access. |
+| `key.grant` (account) | `{kid, to, c}`; `to` = `account:<id>/<exchange kid>` or `key:<kid>` | `kid\|to` | `kid` is the author's applied audience or card epoch; an account recipient is effective in that family now (§4.3: an accepted follow for `followers`, `following` and `friends`, both directions for `friends`, an admitted follower for a bucket) and `to` names the exchange key of the recipient's current applied root, else `stale_key`; a key recipient is a current epoch of one of the author's families other than `open`, for a card epoch. Delivered to the recipient account as a `key` view. |
 | `key.share` (account) | `{rid, to, x, c}` | `rid\|x` | The recipient follows or is followed by the author; `x` ≤ holders. Delivered to the holder as a `key` view. |
 | `key.sealed` (account) | The account's checkpoint of a sealed scope (§4.11): `{scope, epoch, kid, root, at, gen, mac}`; `epoch` and `kid` = the newest live epoch of the space a device of the account accepts; `root` = the kid of the root whose `Kmac` makes `mac`; `at` = the writing device's HLC (information only); `gen` = an integer 0 ≤ `gen` < 2³², the highest `gen` of the account's counting checkpoints for the scope, one higher after "Use this device's copy" (§4.11); `mac` (`sealed`) | scope (the server's row is the last written; devices read every one in the log) | A space the account is or was in; `epoch` an applied live epoch of it whose kid is `kid`; `root` an applied root; `gen` an integer in range; `mac` 43 characters. |
-| `card.set` (account) | `{space_id?, of_type, of_id, card, color?, avatar_blob?}` | `space\|type\|id` | `of_id` is the author's (D-119); the author is in `space_id`. |
+| `card.set` (account) | Ordinary `{space_id?, of_type, of_id, card, color?, avatar_blob?}`; heir selector `{space_id?, of_type: "member", of_id, variant: "heir", selector_id, read_from, read_until?, written_from?, written_until?, as_ids, source, card}`, with no `color` or `avatar_blob` (§4.5). `card` is a Card envelope (for a selector, of an array with one ordinary member card per `as_ids` entry, in order) or null to evict. Carries op `auth` (§4.11). All selector structure is plain; source is server-only. | ordinary `space\|type\|id`; selector `space\|member\|id\|heir\|selector_id` | Own subject; membership for a space card; selector only for member, with no `color` or `avatar_blob`; own selector id, own as_ids (1–32 ordered distinct ids) and source remaps; finite integer millisecond bounds and valid intervals; `auth` present with `auth.e` the current applied root, else `stale_key`; an audience card's envelope `k` the current card epoch. At every release recompute all applicable mappings, exact ordered as_ids and source, withholding a disagreement. Delivery is limited by ordinary card eligibility and the released identity revision. |
 | `key.space_epoch` (space) | `{epoch, kid, reason, covers?, after, members, grants, at, sig}`; `reason` ∈ `start`, `leave`, `join`, `revoke` (a member account's revoking change, §4.2), `history`; `covers` = `{from, until}` received-time range, history epochs only (§9.4); `after` = the kid of the live epoch it succeeds, null only for the space's first; for a history epoch, the current live epoch; `members` = the account ids it is for, sorted; `grants` = a wrap list (§4.9) of `[to, c]`, one per member account with an exchange key, `to` = `account:<id>/<exchange kid>`, `c` the ECIES wrap of the space-epoch row of §4.9; `at` = the writing device's HLC; `sig` by the writing account (`space-epoch`) | epoch | Author is a present member and `sig.by` is the author; `sig.e` is the author's current applied root epoch, else `stale_key`; `epoch` = latest + 1, else `conflict`; `after` is the kid of the space's current live epoch (null only when it has none), and for a live epoch, that epoch has no live successor yet, else `conflict` (these two are availability rules: devices hold the chain by §4.11); `members` are present members (members during `covers`, for history epochs); each `grants` entry names an account in `members` and one of its exchange keys, at most one per account, `c` 167 characters. Delivered to every member. |
 | `key.space_grant` (space) | `{kid, to, c, at, sig?}`; `at` = the writing device's HLC; `sig` by the granting account on an account-addressed grant (`space-grant`) | `kid\|to` | `kid` is an applied epoch of this space, or the author's own `card:<space>` key; an account recipient has the scope and is entitled to that epoch (§4.4), `sig.by` is the author and `sig.e` the author's current applied root epoch, else `stale_key`; a key recipient is an epoch of this space. Delivered to every member, account-addressed ones too: the other members need the signed record to know who holds an epoch (§4.11), and `c` opens only for its recipient. |
 
 Server tables (projections, rebuilt from the log; one migration): `key_root`, `key_wrap`,
-`key_device`, `key_recovery`, `key_token`, `key_audience`, `key_grant`, `key_share`,
+`key_device`, `key_recovery`, `key_token`, `key_audience`, `key_carry`, `key_grant`, `key_share`,
 `key_sealed`, `card`, `space_key`, `space_grant`; plus `op.auth` (§4.11), `device.seal_key`,
 `device.seal_sig`, `device_link` (§5.2), `recovery_request`, `recovery_release` (§5.8),
 `op_reseal` (§9.4), `account.sealed_at`, `account.needs`.
@@ -897,8 +1211,9 @@ structure it holds (its account scope, its spaces, `follow` and `key` views), co
 itself added that is neither in the roster of the newest root it holds nor an addition under it,
 and that no root on its chain revokes, a new record and wrap under that root (§4.2); never a wrap
 to a revoked name, and no record written again after a rotation. Stages 2 and 3 add, not signed
-off: new epochs; grants to authenticated members that have none; card rewrites; after a root
-change, whatever is not yet stated under the new root (§4.11); values whose authenticated
+off: new epochs, each key change as one batch (with a root change, its carry and every family's
+successor; §4.11); grants to authenticated members that have none; card rewrites; never mass
+entity restatement; values whose authenticated
 audience changed and that the device which changed it didn't finish resealing. It never adds a member,
 widens an audience, adds a wrap to a post or grants an older space epoch on its own: those follow
 a person's action on one device, which writes them in the same push (§4.11). Fixtures: `fixtures/keys/`.
@@ -1053,13 +1368,92 @@ mac = b64(HMAC-SHA256(Kmacₑ, "chorus-mac/1" 0x00 lp(purpose) lp(account id) �
 | `recovery` | `key.recovery.mac` | lp(rid) lp(kind) lp(SPKI(public)) lp(private) u8(threshold, 0 if none) ls(holders, sorted) |
 | `token` | `key.token.mac` | lp(token_id) lp(root) lp(ring) u8(revoked: 1 or 0) |
 | `sealed` | `key.sealed.mac` | lp(scope) u32be(epoch) lp(kid) lp(at) u32be(gen) |
-| `audience` | `key.audience.mac` | lp(family) u32be(epoch) lp(kid) lp(root) lp(ring) lp(prev, empty if null) ls(members, sorted) lp(as_of) lp(open, empty if absent) |
-| `op` | an op's `auth.m` (§4.11) | lp(id) lp(kind) lp(scope) lp(entity_id, empty if none) lp(hlc, its 26-character text) lp32(canonical payload) |
-| `follow` | a follow request's `auth.m` | lp(target account id) u64be(at) |
+| `audience` | `key.audience.mac` | lp(family) u32be(epoch) lp(kid) lp(root) lp(ring) lp(prev, empty if null) ls(members, sorted) lp(open, empty if absent) |
+| `root-carry` | `key.root.carry_mac` (stage 2) | u32be(epoch) lp(kid) lp(carry, empty if null) lp(posts, empty if null) u64be(seen, 0 if null): the root's own number and kid, then its carry identifier, its post fingerprint and the cursor it was computed at (below); `seen` is null exactly when `posts` is, so the empty `posts` tells a null `seen` from 0 |
+| `op` | an op's `auth.m` (§4.11) | u32be(auth.e) lp(id) lp(kind) u32be(v) lp(scope) lp(entity_id, empty if none) lp(hlc, its 26-character text) lp32(canonical payload) |
+| `follow` | a follow request's `auth.m` | u32be(auth.e) lp(target account id) lp(at) u32be(since) |
 
 Texts are the record's own strings (ids, base64url values as their ASCII). The canonical payload
 is core's canonical JSON of the payload as sent, envelopes included (serde_json, compact, object
 keys sorted): every platform gets it from core (wasm on the web), never from its own JSON writer.
+
+Stage 2 account-authority authenticators have exactly `{e, m}`. `e` is an integer 1..2³²−1, the
+number of the root whose `Kmacₑ` makes `m`. The account id in the MAC frame is the op's owning
+account, or the request's `requester`. `v` is the payload version integer, not an inferred
+current version. All MACs use the root named by `e`, not a key chosen from unauthenticated server
+metadata. There are no renewals: an op refused before it was stored is sealed and MACed again
+under the current root with the same id, kind and HLC (§4.11), and is then simply that op.
+
+```
+refs(ops) = u32be(count) ‖ (lp(ref) lp(digest)) × count
+```
+
+Refs are sorted by their ASCII bytes with none twice; an empty list encodes `00 00 00 00`. An
+addition's `since` is an integer in its op's canonical payload, and so in its `op` MAC; a
+request's `since` is in its own `follow` MAC as `u32be`. A named `follow.end` or
+`bucket.unassign` has no MAC or signature statement: its whole payload is the fields in §4.8 and
+its only authority is a veto. An accept's `at` and `sig` are covered as payload, not as an op
+time: its `sig` is made first and sits in the payload, and its `auth.m` is over the payload with
+it; `scope` and `entity_id` in its frame are the op's own, as for every op.
+
+A reference is `op:<op id>`; op ids cannot contain `:`. The record digest is:
+
+```
+digest = b64(SHA-256("chorus-authority/1" 0x00 lp32(canonical authority object)))
+```
+
+The authority object is exactly `{id, kind, v, scope, entity_id, hlc, payload, auth}`; an absent
+entity_id is JSON null. It excludes every server-assigned field, including seq, account_id and
+device_id. All numbers, strings, nulls, arrays and objects use §3.1/§3.4's strict canonical JSON
+rules. Hashes are full 32-byte SHA-256, carried as their 43-character texts; `lp(digest)` uses
+that text, not decoded bytes. Ref resolution must find the exact digest: any other op under the
+same id is a different authority object and counts for nothing.
+
+The carry identifier, `key.root.carry`, is over every part of the carry, in part order:
+
+```
+carry_id = b64(SHA-256("chorus-carry/1" 0x00 lp(root) u16be(parts) refs(ops)))
+```
+
+`root` is the new root's kid text and `ops` the whole sorted list, the concatenation of the
+parts' `ops` in order of `part`, so the identifier fixes the whole list and the number of
+parts, not where the list is split between them: two splits of one list into the same number
+of parts have one identifier, which is harmless, since devices count the list, not its parts. The root's
+`carry_mac` (`root-carry`, above) is what authenticates it; a part has no MAC of its own. A carry
+never names itself, a root or another carry; it directly names any older originals it preserves,
+even across several roots. A carry holds at most 2³² − 1 refs and 2¹⁶ − 1 parts.
+
+The post fingerprint, `key.root.posts` (D-338), is one digest over one entry per post:
+
+```
+posts_id = b64(SHA-256("chorus-posts/1" 0x00 lp(root) refs(entries)))
+```
+
+`root` is the new root's kid text. `entries` is the list of `[post id, digest]` for every post
+p that has a `D_i(p)` (§4.11 "Posts"), `digest` being the record digest (`chorus-authority/1`,
+above) of `D_i(p)`; it is sorted by post id as ASCII bytes with none twice, and encoded as
+`refs` above with the bare post id (no `op:` prefix) in place of the ref. An empty list encodes
+`00 00 00 00`. Like a carry it is a `refs` list counted by u32be, so it holds up to 2³² − 1
+entries; the 65 535-entry limit above is for `ls` lists and `lp` inputs, and the entries' ids
+and digests are each far below it. `seen`, the cursor the list was computed at, is in
+`root-carry` beside it as u64be; both are null at `setup` and `reset` and in a root written by
+a device that disagrees (§4.11). The fingerprint is under `carry_mac`, so only a holder of the
+new root makes one; it is never split and never grows with the number of posts in the batch.
+A filtered audience view has exactly the canonical JSON object `{family, epoch, kid, prev}`;
+`prev` is always present, null at epoch 1 and at a family's first epoch after a reset; a
+recipient takes a null `prev` as the start of what it can walk, whatever the epoch's number.
+For `family: "open"` it additionally has `open`.
+Its owning account and record kind are the view coordinates, not extra fields in this object.
+There is no MAC or signature on this filtered object: its MAC needs hidden membership. A
+recipient opens its grant with wrap AD `what` = that record's `kid`. It opens epoch n's `prev`
+with `what` = the `kid` of epoch n − 1's filtered record, which it must hold first, `to` =
+`key:<kid of epoch n>` and `context` = `prev`; after each opening it checks that the opened key's
+kid equals that `what`. A withheld record for n − 1 stops the walk there (availability). This supports reading, not authenticated authorship or authority to grant new keys.
+
+Stage 2 adds one signature purpose, `follow-accept` (below): a target's acceptance, which the
+requester checks through §4.7 with the target's signing key of epoch `sig.e`. The unchanged
+public root statements (`root`, `root-self`) are the signatures used to verify recipients'
+exchange keys (§4.7); the table below fixes their fields. `space-epoch` and `space-grant` remain stage 3 and are not required for account audiences.
 
 **Signatures** (made by an account's devices, checked by other accounts through §4.7):
 
@@ -1077,6 +1471,7 @@ carried as {"by": <account id>, "e": <e>, "s": b64(r ‖ s)}     r and s 32 byte
 | `root-self` (`key.root.self`) | `Gₑ` of the account (so `e` = `epoch`) | the root fields |
 | `space-epoch` (`key.space_epoch.sig`) | the writing account | lp(space id) u32be(epoch) lp(kid) lp(reason) covers lp(after, empty if null) ls(members, sorted) grants lp(at) |
 | `space-grant` (`key.space_grant.sig`) | the granting account | lp(space id) lp(kid) lp(to) lp(c) lp(at) |
+| `follow-accept` (`follow.accept.sig`, stage 2) | the target account (the frame's account id) | lp(requester account id) lp(at), `at` the request's 22-character name, not an HLC |
 
 The **root fields**, one statement for `self`, `chain` and `mac`:
 
@@ -1085,7 +1480,7 @@ u32be(epoch) lp(kid) lp(p) lp(SPKI(Xₑ)) lp(SPKI(Gₑ)) lp(reason) lp(at)
 ```
 
 The account id is in the frame (`lp(account id)` of the MAC or the signature). `at` in every
-statement is the 26-character HLC text, and a record carries it as that text. The roster and
+statement but `follow-accept` is the 26-character HLC text, and a record carries it as that text. The roster and
 `revoked` are in the MAC only, not in the statement `self` and `chain` sign: other accounts never
 see them, and `GET /accounts/{id}/keys` doesn't return them. In the MAC:
 
@@ -1228,84 +1623,321 @@ through §4.7) where other accounts act on it.
 
 **In a sealed account's own scope.**
 
-- Ops carry, outside the payload, an optional `auth = {"e": <root epoch>, "m": <MAC>}` (§4.9,
-  purpose `op`), computed after sealing over the op as sent. It sits outside the payload so SET
-  element keys (§0.4) and the classes (§2) don't change. The server stores and forwards it
-  (`op.auth`) and can't check it.
-- `auth` is required on `follow.accept`, `bucket.assign`, and every op that sets an audience
-  field (`visibility`, `field_visibility`, `default_visibility`, a member state's `audience`;
-  so `post.create`, `post.set_visibility`, `member.*`, `group.*`, `field.*`, `relationship.set`,
-  `list.set`, `feed.set`, `pref.set` of `member_status:*` when they carry one). The follow request
-  is written by the server in the other account's scope, so `POST /follows` takes
-  `auth = {e, m, at}` (purpose `follow`, `at` the device's time) and the server stores it on the
-  `follow.request` op; the asking account's devices read it in their `follow` view. A request
-  counts only if its `at` is later than the last end of a follow between the same two accounts
-  that the device has seen, so an old request the server writes again doesn't re-add anyone.
-- **The first root.** Ops of these kinds dated before the `at` of the account's first `key.root`
-  (epoch 1, or the reset its chain starts from) are history: they project for display and are
-  never authority for sealing (below). That comparison uses the root's authenticated `at` (§4.9),
-  after the device has verified the record (by its `mac` for an epoch it can open, else by `self`
-  and `chain`); a device without a verified record of the first root treats every op of these
-  kinds as written after sealing. It is the only rule in the account scope that compares an op's
-  HLC with a root's.
-- **Authority is the current root.** On a device, an op of those kinds dated after the first root
-  is a **failed** record (§8.3) unless its `auth` verifies under a root the device holds: kept, not
-  projected, listed in Sync issues as "Not written by this account's devices". One under a root the
-  device doesn't hold yet waits until it does. An op whose `auth` verifies counts for a present
-  decision (who is in a family beyond its snapshot, which audience a value is sealed for) only if
-  its `auth.e` is the newest root the device has adopted at the moment it applies the op. One under
-  an older root projects for display, as history does, and decides nothing, whatever HLC it
-  carries. So a signed-out device, which holds only older roots, can write nothing that counts on
-  a device that has adopted the rotation. What counted on the device under the root it held before
-  is its **verified copy** of each value; ops under that root that reach it after it adopted the
-  next one never change the copy. The device uses the copy only to write the value again under the
-  new root (restatement, below).
-- **Family membership** (§4.3) is the `members` of the family's newest epoch record whose MAC
-  verifies and whose `root` is the current root, plus accounts added by ops that count (above) and
-  are dated after that record's `as_of`, minus accounts removed since. Both times come from the
-  account's own devices under the same root. An old addition replayed after a snapshot that left
-  the account out is dated before `as_of` and doesn't count. Removals (`follow.end`,
-  `bucket.unassign`, blocks) need no `auth`: a forged one only takes access away (availability).
-  A family whose newest record names an older root is due a new epoch (below); until it has one,
-  the device grants nothing in it and seals nothing for it. An addition a device made offline and
-  pushed after a newer snapshot that left it out doesn't count either; that device, which holds
-  the person's action, writes it again when it sees so.
-- **Audiences.** A device seals a value for an audience wider than private only on the strength
-  of an op that counts (above). A field or entity with no such op (it has only history from before
-  sealing, ops under an older root, or nothing) is sealed under `P`, and its audience shows "Only
-  us" until an op that counts sets it. History and ops under older roots still project for display
-  but never widen what a device seals for.
-- **Restatement, by rule.** After any root change, whatever is not yet stated under the current
-  root is due (`keys::due`, on any device of the account that holds the root): a new epoch record
-  for **every** audience family, empty ones and the card families included, so that no family's
-  newest record names an older root (its `members` from the writing device's verified copy); one
-  authenticated op per member, group, field, relationship, list, feed and member state that has an
-  audience field, carrying the value of the device's verified copy, in batches. Device, recovery
-  and token records are not written again: the new root's roster carries them (§4.2). The device that wrote the root restates
-  at once; another device writes what is still due when it has adopted the root, after the random
-  wait of §4.8. This is also how a sign-out interrupted after its root is finished (§5.6 step 5):
-  nothing tests for "a sign-out newer than the current root". Until an entity is restated, a device
-  seals its values under `P`. The restatement at setup (§5.1) covers posts too, and is what gives
-  every entity its first authenticated audience.
-- **Posts** are restated lazily after a rotation. Before a device seals an edit to a post or adds a
-  wrap to its `keys`, if the post's newest audience op that verifies is under an older root, the
-  device first writes the post's audience again under the current root, from its verified copy
-  (`post.set_visibility` with `auth`), in the same push. `keys::due` never adds a wrap to a post on
-  its own; a post's audience widens only when the person's device writes `post.set_visibility` and
-  the new `keys` in one push.
-- **A device's own ops under an older root.** A device that authenticated ops under root e and then
-  adopts e + 1 writes again, under e + 1 with a new HLC, those of its own ops that are still the
-  newest for their key (by the usual merge) and newer than that key's restatement. Only the
-  authoring device does this, from its own record of what it wrote. No device ever writes again
-  another device's op under an older root: that is how a signed-out device's backdated op would be
-  laundered.
-- **What hiding does.** Between rotations, a server that hides an authenticated op from a device
-  can keep an older one in force there. Hiding a newer narrowing op (a field taken from followers
-  to private, a post from everyone here to a bucket) leaves the older, wider one in force on that
-  device, which goes on sealing new edits for the wider audience; hiding an addition only narrows.
-  This is the freshness limit (§1.1, §1.3 step 3). What bounds it: after a rotation only restated
-  values count, and hiding a restatement from a device leaves its values "Only us". A device shown
-  an older state restates what it was shown, which is the same limit.
+An audience-setting op or addition carries `auth = {e, m}` outside its payload, computed after
+sealing (§4.9, purpose `op`): `m` is made with `Kmacₑ` of root `e`. The required kinds are
+`follow.accept`, `bucket.assign`, `card.set` and any op carrying `visibility`,
+`field_visibility`, `default_visibility` or a member state's `audience`.
+Audience parts are independent merge keys: an entity's `visibility`, each `field_visibility`
+entry, a field's default and a state's audience. A sparse change to one part changes no other.
+History without authenticators remains display data and never authorizes a wider write. No
+comparison with the first root's `at`, an op's HLC or another device's clock classifies authority.
+An invalid authenticator fails the record; one under a root not yet held waits. Each audience
+part is decided among the account's ops for that part whose `auth` verifies under a root on
+the adopted chain since the last reset, whichever root that is, and whether or not the entity is
+deleted or archived: the greatest by root number (`auth.e`) wins, then by the ordinary merge
+among ops under that root, so an op under a lower root never wins over one under a higher root,
+whatever its HLC (as for cards, §4.5, and post visibility, §4.6). Ops without `auth` take no
+part (display data, above). The winner counts if it is under the current root, or older and named by the current
+root's carry (below); otherwise the part has no authority and new wider values for it seal under
+`P`. So an older-root op that isn't carried gives nothing, but keeps its merge position: it can
+make its part private, never wider. A `field_visibility` entry that no authenticated op has set,
+or whose winner sets it to null, has no audience of its own: it takes the `visibility` part's
+decision, as D-260 says (§2.2), and so is never wider than that part.
+
+**A refused write is redone, never renewed.** The server stores nothing it refuses. It refuses
+an authenticated op whose `e` is not its current applied root, an addition whose `since` is not
+the family's current epoch, and a value sealed under a key that is no longer current
+(`stale_key`, §4.8, §8.2). The device holding that op in its outbox syncs, seals it again from
+its plaintext (§8.2) under the current keys and MACs it under the current root, keeping its id, kind, HLC and the person's
+choices, with `since` set to the current epoch for an addition, and pushes it again. Its merge
+position is the current root, then its own HLC, as for any op, so a later action by another device still wins. (A
+`post.set_visibility` refused for `conflict` is not redone but rebuilt as a new op, §4.6.) It
+drops the op instead, and says so in Sync issues ("Your change to … didn't go through; make it
+again if you still want it"), when a known end, unassignment or block cancels the addition or
+the thing it changes is gone. Outside two repairs that their own rules name, no device writes
+an op again for another device, and nothing is restated across roots: an op the server applied
+counts under its own root until the next root change, and after it only if that root's carry
+names it. The two repairs are an applied addition a successor left out, which its writer makes
+again, or any device of the account while the addition's root is still current (§4.3 "An
+addition left out"), and an acceptance that any device holding the current root signs again
+(below, "Signing an acceptance again"); each is a new statement under the current root and
+epoch with the same names, never a refused op redone.
+**Follows.** `POST /follows` takes `{target, at, since, auth: {e, m}}`. Here `at` is a fresh
+random 16-byte request name encoded as 22-character base64url, not a date, and `since` is the
+asking account's current `following` epoch. The server forwards these unchanged in the incoming
+`follow.request` and the asker's `follow` view. The MAC is made by the asking account, purpose
+`follow`; an unsealed asker sends `since` and `auth` null. A request is the asker's addition to
+its own `following`: it is admitted, pending, until accepted or ended, and the asker's
+successor snapshots keep listing it. `follow.accept {requester, target, at, since, auth, sig}` is
+the target's addition to its `followers`: `since` is the target's current `followers` epoch,
+`auth` its op MAC for its own devices, and `sig` its signature (`follow-accept`, §4.9) for the
+requester. A requester treats its request as accepted only with a `sig` that verifies under the
+target's signing key of epoch `sig.e` on the target's chain it has verified since the target's
+last reset (§4.7); the server's word, or an `auth` it can't check, is never enough. So the operator
+alone can't make a requester grant its `following` or `friends` key to an account that didn't
+accept. A signature by an epoch below a revoking change of the target still counts: an acceptance
+made just before a sign-out stays good. A device of the target signed out since could, with the
+operator, sign an acceptance the target never made; that gives the target's current devices the
+requester's key, wrapped to its current exchange key (§4.7), and nothing to the signed-out device.
+**Signing an acceptance again.** A requester can't count an acceptance made while the target
+was unsealed (no `sig`), nor one signed before the target's last reset (its signing key is not on
+the chain the requester verifies since then). So any device of the target that holds its current
+root signs again each acceptance of its account that its current `followers` snapshot lists and
+no end names, when that acceptance has no `sig` by a key on its account's chain since the last
+reset: a `follow.accept` with the same `requester`, `target` and `at` (from the stored
+acceptance), the current `since`, `auth` and a new `sig` (`keys::due`, so it happens at first
+sealing, after a reset and on whichever device is online, and again if refused). The snapshot,
+under the account's current root, is the authority: a device signs no acceptance for an account
+its snapshot doesn't list. The requester's person sees nothing new; after the target's reset the
+requester counts it once its person has accepted the target's new key (§4.7).
+`follow.end {requester, target, at}` ends only that named request, for ever. Either endpoint can
+end it; each account receives the end in its scope or `follow` view and applies it to its own
+families. A request counts unless an end names its exact `(requester, target, at)`. A new
+attempt has a new `at`; no time comparison can revive an ended request. Removal authenticity is
+unnecessary: a forged end only removes access. The server never substitutes an account's current
+request name for the one an end actually names. A request or acceptance refused for a stale
+`since` is redone (above), keeping its `at`; one a successor left out is made again (§4.3 "An
+addition left out"), also keeping its `at`. Each statement counts against its own `since`, and
+an end vetoes every statement of the request it names.
+**Buckets.** `bucket.assign {bucket_id, account_id, at, since}` with `auth` is a named addition to
+`bucket:<id>`: `at` is a fresh random 16-byte assignment name (22 characters, as a request's),
+`since` the bucket's current epoch, an integer. `bucket.unassign {bucket_id, account_id, at}`
+names the assignment it ends and needs no authenticator; like an end, it is a veto for ever, in
+every epoch, on that assignment alone, and assigning the account again takes a new `at`. A
+replayed or redone assignment therefore can't outlive its unassignment, whatever `since` it
+carries. These are special actions in E4 (today's catalogue uses SetAdd/SetRemove), keyed by
+their names, not whole-payload SET element keys: redoing an assignment with a new `since` can't
+leave a second set entry. A bucket member must be an admitted follower: ending the follow
+removes it from every bucket in the same batch. An end initiated by the other account is applied
+by each account to its own families; neither ever uses the other account's epoch numbers.
+**Family membership.** Use §4.3's numbered snapshot plus eligible additions, less known
+removals, before granting anything. A removal is complete only after the successor snapshot is
+applied. The successor's members are the device's admitted membership with the removal applied,
+including every addition it has seen; an honest server refuses a successor that keeps a removed
+account (§4.8), and the device syncs and builds it again; an addition it hadn't seen is made
+again afterwards (§4.3 "An addition left out"). Friends are
+the accounts admitted to both `followers` and `following`; a follow ended in either direction
+takes the account out of `friends` too. Re-following requires a new request and acceptance. A
+stale successor can keep a removed member, on a device that hadn't seen the removal, until a
+device that knows the removal sees the snapshot (§4.3); §1.3 admits it.
+**Audiences.** A wider-than-private write needs a counting authenticated op for its audience
+part and a current family key. Otherwise it seals under `P`. Display continues to project the
+last audience and content the device knows; waiting for authority does not relabel existing
+items or posts as "Only us". A value newly sealed under `P` is marked as waiting to share; after
+authority arrives the device may reseal that pending value for the authorized audience. It
+never silently adds wraps to an existing post. At first sealing, devices authenticate the
+existing displayed audiences only as part of the setup work or the person's audience action;
+until then those audiences authorize nothing. No device infers an audience from unauthenticated
+history after setup.
+
+**A key change is one batch.** Everything one cause changes about the account's keys is pushed
+as one batch, which the server applies whole or refuses whole: a root change is its `key.root`,
+its `key.carry` (every part) and a successor epoch of every existing family under the new root,
+open, card and empty families included; a removal is a successor of every family it affects,
+with the card family's when an account leaves the last of A's families (§4.3, §4.5); a member
+account's revoking change is a successor of every family it was granted under its older
+exchange key, and the card family's when §4.7's test makes it due. The device builds the whole batch, persists it and
+pushes it; it waits the random 0–30 s of "Epochs go alone" (§4.8) only before the first push of
+a batch that every device may find due at once (a removal or revocation it learned by syncing),
+never for a root change the person asked for and never before pushing a refused batch again;
+it writes nothing sealed or wrapped
+under a key in it until the server acknowledges the batch `applied`. This is the one way stage 2
+departs from "Epochs go alone": the records of one change travel together, so no record of it is
+ever applied without the others. Grants of the new keys to member accounts are separate ops
+after it, which any device of the account may write (`keys::due`).
+
+**What the server refuses.** The server refuses a batch only where applying it would grant or
+keep something an applied removal excludes, would let an op count that the previous root didn't,
+or would break the epoch order. It never refuses a root for its post fingerprint (§4.11 "Posts"). Exactly, from plain fields (`conflict` unless named otherwise):
+
+1. an epoch in it that is not its family's `latest + 1` (for the root, stage 1's checks);
+2. a successor whose `members` lists an account outside the account's admitted membership of
+   that family (§4.3), which the server computes from applied requests, acceptances,
+   assignments, ends and unassignments, all plain;
+3. a carry part missing, malformed, over 256 KiB or out of order, or an identifier that is not
+   the SHA-256 of §4.9 over the parts (the server computes it);
+4. a carry ref that is not an applied, `auth`-carrying, audience-setting op of the account, whose
+   digest (computed by the server from the stored op) differs, or whose `auth.e` is not the
+   previous root's number and which the previous root's carry doesn't name with that digest.
+
+Nothing else. The server doesn't project which op wins a part, and doesn't refuse a carry that
+leaves an op out or names one that has since lost its part, or a successor that leaves an
+account out: each of those can only narrow what counts on devices (an op left out of the carry
+gives no authority, and one that lost its part still loses it, by the merge rule at the start of
+this section; an account left out gets no grant). So no action that reaches the server while a
+batch is built or waits can make it refused, except a removal of an account the batch keeps;
+each retry takes in the removals it was refused for, and only a further removal of a listed
+account, which needs a new end or unassignment each time, can refuse it again. A busy account's
+root change, removal or revocation is never starved by additions, audience changes or posts. These are
+availability checks: a device refused for the root itself drops its
+whole batch, and the person redoes the change that caused it (stage 1); a device refused for a
+successor or the carry syncs, rebuilds them from what it now knows and pushes the batch again,
+changing in the root only `carry`, `posts`, `seen` and `carry_mac` (the root's keys,
+`roster`, `self`, `chain` and `mac` stay the same); a device refused for a removal or revocation
+batch syncs and builds it again if it is still due. Devices never rely on these checks: they
+verify every record themselves.
+
+**What a late action costs.** An action applied after the batch's writer last synced is not
+lost silently. A late addition is made again (§4.3 "An addition left out"). A late
+audience-setting op under the previous root isn't in the carry, so after the root change it
+counts for nothing and, while it wins its part, leaves that part private; its own device lists
+it in Sync issues for the person to make again under the new root (D-320's rule: "Your change
+to … didn't go through; make it again if you still want it"). Nothing turns wider.
+
+**Carrying authority across a root change.** `key.carry {root, part, parts, ops}` lists, as
+sorted `[ref, digest]` pairs, the winner of each audience part on the rotating device, by the
+merge rule at the start of this section (deleted and archived entities' parts included, so a
+restore keeps its authority), when that winner counts there now: written under the previous
+root, or named by the previous root's carry. A part whose winner doesn't count is left out and
+stays private. A
+digest binds the exact authenticated bytes (§4.9), since a signed-out device can forge an
+older-root MAC under a carried id. The carry names the original records and gives them no new
+merge position. Family snapshots, additions and requests are not carried: the new root's
+successor of every family, in the same batch, lists its members. Posts are never carried; one fingerprint per root fixes them (below).
+Space checkpoints may be named as opaque authenticated records; how a space uses them is stage 3.
+
+A carry longer than one op's 256 KiB payload limit is split in its sorted order into parts `0`,
+`1`, … `parts − 1`, each fitting the limit, all in the same batch. Nothing is left out for size.
+
+The root names its carry: from E4 every `key.root` carries `carry`, the carry's identifier over all
+its parts (§4.9), and `carry_mac`, a MAC under the new root (`root-carry`) that binds that
+identifier to the root's number and kid. `carry` is null if and only if the root's reason is
+`setup` or `reset`; the reason is under the root's own MAC (§4.2). There is exactly one carry per
+root, written by the device that writes the root, in the root's batch. No other device writes
+one, and there is no fallback: the carry is applied with its root or not at all.
+
+A device counts an older-root op under root e only through root e's carry: the parts it holds
+must hash to the identifier `carry_mac` verifies, and each named op must be fetched, match its
+digest, verify under its own root on the adopted chain since the last reset, belong to this
+account, and have been written under root e − 1 or named, with the same digest, by root
+e − 1's carry (so a carry can't bring back what the carry before it dropped). A named op that
+is missing, changed or outside that set counts for nothing; the others still count, each only
+while it wins its part. A
+device that has adopted a root but doesn't yet hold its verified carry and successors (they were
+withheld from it), or that meets a root other than `setup` or `reset` with no carry although
+the account had a family epoch before it (only an older build or a dishonest server makes one),
+makes no family epoch or wider write from it: new
+wider values seal under `P`, wait to share (Audiences, above), and the existing screen stays as it was.
+A root with no carry in an account that had no family epoch before it (an account sealed before
+E4 that rotated its root before its first E4 device) carries nothing, and that first E4 device
+writes epoch 1 of every family under it as at first sealing (§4.3).
+Setup and reset have no older authority to carry; their first authenticated snapshots and
+audience actions are written under their own root. After a reset nothing written before it
+counts or takes a merge position on any device (only roots since the last reset verify), and the
+next root's carry can name only ops under the reset root (§4.8), so the pre-reset log never
+enters a carry test. Carrying pre-sealing history is forbidden.
+
+**What hiding does.** Honest devices racing never widen anything and never lose an action
+silently (above). A server that shows a device an older state and accepts what it
+writes from it can still make that view the account's: hiding a narrowing op leaves the older
+wider audience in force on that device until a rotation, and if that device rotates the root,
+the narrowing is left out of the carry and the wider audience counts on every device not shown
+the narrowing (a device that holds it keeps the part private, since the narrowing still wins
+its part, uncarried); hiding a
+removal and its newer snapshot keeps the removed follower in that device's old snapshot, and in
+any successor it writes. Each is undone once a device that knows better sees it: the device
+whose own applied action is neither carried nor superseded (each device keeps a durable record
+of the ops it authored) lists it in Sync issues for the person to make again (D-320's rule, never
+an automatic restatement); a device that knows an end or unassignment still in force removes
+that member again, since removals are vetoes (§4.3). Until then the wider view is in force, and
+what was sealed for it can't be recalled. Hiding an addition narrows access. These are freshness
+limits, not MAC failures; nothing here detects them, and a rotation does not prove freshness.
+
+**Posts (D-338).** Posts are not carried op by op: each root change fixes every post's
+visibility with one fingerprint, `key.root.posts` (§4.9), over the ops its writer had synced,
+which `key.root.seen` marks; `carry_mac` binds both. A post's **visibility ops** are its
+`post.create` and `post.set_visibility` ops whose `auth` verifies under a root on the adopted
+chain since the last reset (deleted and archived posts included; ops without `auth` are display
+data). "Greatest" below is by root number (`auth.e`) first, then the ordinary merge. For a root
+i, `D_i(p)` is the op root i fixes for post p:
+
+- if root i's `posts` is null (a `setup` or `reset` root, a root written by a device that
+  disagrees, below, or one rotated before the account's first E4 device), none, for every post,
+  and there is nothing to check;
+- otherwise the greatest of `D_{i−1}(p)` and p's visibility ops under root i − 1 whose `seq` is
+  at most root i's `seen`.
+
+Root i's fingerprint lists `[p, digest of D_i(p)]` for every post that has one. Under the
+current root k, a post's **counting ops** are its visibility ops under root k and `D_k(p)`;
+nothing else counts. Its **decider** is the greatest of them, and its audience and current item
+key are the decider's (§4.6). So an op under an older root that no root fixed never counts
+again, on any device, whatever its HLC.
+
+- **Writing it.** The writer of root i builds the list from `D_{i−1}` and the applied ops it has
+  synced through its cursor of the account's scope (SYNC §4.4), which it puts in `seen`; never
+  from its outbox. It pushes the root batch before any of its own pending ops; one of those under
+  root i − 1 is then refused `stale_key` and redone under root i (above), where it counts. The
+  server checks nothing about `posts` or `seen` beyond their shape, so no post, edit or
+  visibility change on another device can get a root refused: a sign-out always gets through.
+- **An op the root didn't fix.** A visibility op under root i − 1 applied after the writer's
+  `seen` (in the seconds between its sync and the root landing) isn't fixed and doesn't count
+  under root i. Its device (each device keeps a record of the ops it authored) sees that its
+  `seq` is above root i's `seen`, and lists it in Sync issues for the person to make again
+  (D-320's rule: "Your change to … didn't go through; make it again if you still want it").
+  Until then the post has no authority if that op is its greatest (below): closed, never wider.
+- **Checking it.** Each device checks every root since the last reset, in order, at adoption;
+  a device that links later or was offline through a rotation does the same from the ops it
+  syncs. At root i with `posts` it builds the list from its `D_{i−1}` and its visibility ops under
+  root i − 1 with `seq` at most `seen`, and compares the identifier. There is one computation and
+  one order (the server's `seq`), and a list that matches is the writer's list (SHA-256): the
+  operator, by adding, withholding or renumbering ops, can only make it differ. The device keeps
+  `D_i` (a post id and an op id per post) and each visibility op's digest, computed once when it
+  syncs the op; a device that has checked a root never computes it again.
+- **A restored server.** A restore keeps the seqs of the ops in the backup and gives new ones to
+  the ops pushed again after it (SYNC §7.3). A root in the backup marks the same ops as before.
+  A root written after the backup was taken may not: a device that checks it for the first time
+  on the restored server (one linked since, or one that hadn't checked it yet) may find the ops
+  renumbered and disagree. Devices that had checked it keep their `D_i`. That is the restore
+  limit: it can only make a device disagree, which fails closed (below).
+- **When they disagree.** If the identifier differs, the device can't tell which post differs.
+  From root i on, a post whose decider on this device would be under a root below i has no
+  authority there; Sync issues says "Your devices disagree about who can see some of your
+  posts", and nothing is restated by itself. The device carries on with its own list in place of
+  `D_i`, and agrees again at the first later root whose list it computes the same, at the latest
+  the next root without `posts`. A root it writes while it disagrees has `posts` and `seen` null:
+  it fixes nothing, so every device, it included, has `D` none at that root and they all agree
+  again. Every post last changed before that root then has no authority until the person sets
+  its audience again (its displayed audience stays; an edit makes it private), and each device
+  says so once in Sync issues ("Your devices disagreed about who can see your older posts; set
+  a post's audience again to share it beyond you"). Closed, never wider, and it converges. There
+  is no approval path: no device can tell which post differs.
+- **No authority.** While the post's greatest visibility op of all (the op the server takes as
+  deciding, which a `post.set_visibility` must name in `based_on`, §4.6) is one that doesn't
+  count, or no op counts, the post has no authority: its displayed audience stays as it was, an
+  edit is preceded by a `post.set_visibility` to private (`P`) based on that op, and only the
+  person widens it again. The device that wrote an op that doesn't count lists it in Sync issues
+  for the person to make again (D-320's rule).
+- **Editing after a root change.** Before editing or adding a wrap after a root change, the
+  editing device writes `post.set_visibility` under the current root in the same push before the
+  edit, from the decider's audience, naming in `based_on` the op the server takes as deciding;
+  it makes a new item key (§4.6). An honest server refuses it if another change to the post's
+  visibility came first, and the device rebuilds it from that change if that change counts
+  (§4.6). It is a new audience action by the person editing this post on that device, not a
+  background repair of another device's state. The UI keeps the post's displayed audience while
+  the operation waits; it does not label all old posts private. A device shown a stale post
+  audience, by a server that then accepts its restatement, can authorize that stale audience on
+  edit; this is within §1.3's limit.
+- **Cost.** The batch grows by `posts` (43 characters) and `seen` (an integer), whatever the
+  number of posts; the server does no work for them. At 10,000 posts the list is about 730 KB
+  (entry: lp of a 26-character id and of a 43-character digest), one SHA-256: 0.44 ms measured
+  on the owner's PC (1.7 GB/s), an estimated 1–4 ms on a phone (ARMv8 SHA-2 instructions,
+  0.2–1 GB/s). The record digests are computed once per op as it syncs; computing all 10,000 at
+  once (1.3 KB canonical objects, 13 MB) took 0.2 s in Python on the PC, estimated 0.1–0.3 s in
+  core on a phone, once, for a device that links later. Measured with a script over synthetic
+  `post.set_visibility` objects; E4 records the phone figure (§10).
+- **What remains.** A device signed out since, with the operator, can no longer change the
+  audience of a post untouched since the rotation on a device that has adopted the rotation: an
+  op it writes under the root it held is fixed by no successor and doesn't count; if it is the
+  post's greatest op it only leaves the post without authority (private on edit, the person
+  told). What the root's writer had synced when it wrote the root counts, as with the carry: an
+  op written under the old root before then, even by the device being signed out, and a post
+  audience the writer was shown in an older state (§1.3 steps 3 and 5). A device not yet shown
+  the rotation still counts the old root's ops (§1.3 step 5). An honest change applied in the
+  seconds between the writer's sync and the root counts for nothing and is listed to be made
+  again. The operator can make a device disagree (by adding, withholding or, after a restore,
+  renumbering ops); that only closes: the device's edits make posts private, and a root it
+  writes leaves every older post without authority until the person sets it again.
+
 - **Root recipients** are stage 1 and are §4.2's: a root is wrapped only to its roster and to the
   additions under it, each name to the key its roster or record gives, never to a name revoked by
   a root on the device's chain since the last reset. Nothing is restated after a rotation for the
@@ -1400,7 +2032,8 @@ through §4.7) where other accounts act on it.
 
 **What is left.** Before an account or a chat is first sealed there is nothing to authenticate
 with: the first epochs are granted to the followers, bucket members and space members the server
-shows then, which the person sees in those lists (§1.1); an existing shared space is sealed by its
+shows then, which the person sees in those lists (§1.1); after a reset, the account's first
+epochs under the reset root are made the same way (§4.3); an existing shared space is sealed by its
 owner after seeing the list (§9.2). A device that has never held its account's keys can't check
 any of this (§9.2).
 
@@ -1492,36 +2125,54 @@ once per sign-out.
 
 *Stage 2: not signed off. Do not build from this section.*
 
-1. B asks to follow (`POST /follows`, with B's `auth` if B is sealed); A's person accepts and A's
-   device writes `follow.accept` (maybe `bucket.assign`), each with `auth`, and in the same push
-   `key.grant` of each family's current epoch to B's exchange key (§4.7): `followers`, `friends`
-   if A follows B, the bucket.
-2. If B has no exchange key yet, or that device stops first, the next of A's devices online
-   grants it: B is an authenticated member (§4.11). When A starts following B (A's request, with
-   `auth`), A's devices grant `following` (and `friends`) once B's acceptance shows in A's
-   `follow` view.
-3. The server checks B is in each family and delivers the grants to B as `key` views, with A's
-   `key.audience` records for those families, filtered to `{family, epoch, kid, prev}` (§4.8),
-   and the card key's
-   key-addressed grants.
-4. B's devices open the grants with `X_B`, walk `prev` for older epochs, open the card key, and
-   now open the cards, posts and profile parts the server sends them.
-5. B without an exchange key (not sealed yet) gets no grant; B's device shows "@a's posts are
-   sealed; set up encryption to read them".
+1. B makes a request with a fresh `at` and, if sealed, its current `following` epoch in `since`
+   and its MAC. A accepts that exact request and writes `follow.accept` with A's current
+   `followers` epoch, `auth` and `sig`. A may also assign B to a bucket against the bucket's
+   current epoch (§4.11). Each addition is independent; one the server refuses for a stale
+   `since` is redone by the device that holds it, with the same names.
+2. A grants each family B is effective in, at its current epoch, to B's current verified
+   exchange key (§4.7): `followers`, `friends` if both directions count, and the bucket. If B
+   has no exchange key, the grant waits; any device of A can finish it once B has one. No new
+   membership is invented by this repair.
+3. B's own authenticated request, once A's signed acceptance verifies on B's devices, makes A
+   effective in B's `following` and possibly `friends`, and B grants those keys to A. A request
+   replayed after its named end authorizes neither. An acceptance that reached the server is in
+   every later snapshot, even if the device that made it is lost: the successor's writer lists
+   it, or, if it reached the server after that writer last synced, it is made again (§4.3 "An
+   addition left out"; across a root change only by the device that made it, else the person
+   accepts the same request again on another device). One that never reached the server never
+   happened, and the person accepts the request again on another device. An acceptance A made
+   while unsealed, or before A's reset, carries no `sig` B can count; A's devices sign it again
+   at A's first sealing or after the reset (§4.11 "Signing an acceptance again"), and B's
+   devices count it from then on (after a reset, once B's person accepts A's new key).
+4. The server checks delivery membership and sends only B's grants, the filtered family records
+   `{family, epoch, kid, prev}` (plus `open` only for that family), and eligible key-addressed
+   card grants. B opens them, walks `prev`, and opens the views and cards it is sent.
+   A keyless B sees "@a's posts are sealed; set up encryption to read them".
 
 ### 5.4 A follower is removed or moves between buckets
 
 *Stage 2: not signed off. Do not build from this section.*
 
-1. Removal (either side ends the follow, or a block): the server stops sending at once and sends
-   null views for what B may no longer see.
-2. A's next device writes new epochs of `followers`, of `friends` if B was one, and of each bucket
-   B was in, each with `prev` and listing the remaining members; grants to them; a new card-key
-   epoch, its grants, and every audience card resealed under it.
-3. A move from bucket b1 to b2 (D-115), made by A's person (`bucket.assign` with `auth`): a new
-   epoch of b1 with grants to who remains; a grant of b2's current epoch to B (older ones
-   through `prev`). B still follows, so the card key stays.
-4. Pending reveals are re-planned by the server as today (D-115); ceilings and prefs change no key.
+1. Either side ends the exact request by `at`, or blocks. Delivery stops immediately and null
+   views evict what B may no longer see. The device stops new writes for every affected family
+   until its removal batch is applied. Removals need no MAC, never grant access, and are vetoes
+   for ever on what they name.
+2. A's device writes successor epochs for the affected `followers` or `following`, `friends`
+   and buckets, listing only remaining admitted members, with the card family's when B leaves
+   the last of A's families, as one batch (§4.11). It then grants the new keys; after a card
+   rotation all cards are resealed. A verified revoking change of B's root rotates, the same
+   way, every family whose current epoch was granted to B's older exchange key, and the card
+   family when §4.7's test makes it due.
+3. Moving from b1 to b2 is an unassignment naming B's b1 assignment and a new authenticated
+   assignment to b2 with b2's current epoch. The b1 successor, without B, is applied before any
+   further write there; B receives b2's current key. A b2 assignment refused for a stale `since`
+   is redone by the device that holds it, unless it knows of an unassignment naming it. A
+   bucket move does not rotate the card key while B remains in another family.
+4. Pending reveals are replanned as today (D-115). Ceilings and notification preferences change
+   delivery, not keys. A hidden removal can leave B reading a misled device's new writes under
+   its old family key, and a rotation from that stale view keeps B until a device that knows
+   the removal sees it (§1.3).
 
 ### 5.5 Joining and leaving a space
 
@@ -1559,8 +2210,8 @@ once per sign-out.
    `recovery` holding the new code's `key.recovery` if one was made; the server drops unused link
    invites. The root's part of a sign-out ends here: nothing is certified again.
 3. *(Stages 2 and 3, not signed off.)* D1 starts new epochs of every audience family (empty ones included), the card keys, and every
-   space the account is in (`reason: revoke`), with their grants, and restates the account's
-   audiences (§4.11). For stage 1, only this: `P` changes with the root (§4.2).
+   space the account is in (`reason: revoke`), with their grants. Stage 2 first writes the
+   carry of §4.11 and binds every family epoch to it; it never mass-restates entity audiences. For stage 1, only this: `P` changes with the root (§4.2).
 4. *(Stages 2 and 3, not signed off.)* Other accounts' devices see the revoking root change (§4.7) and rotate their own audience
    families and card keys the account is in (§4.3, §4.5; open point 8). A space the account is in
    is rotated by the account itself (step 3); any other holder's device writes the successor
@@ -1568,8 +2219,8 @@ once per sign-out.
    successor per epoch (§4.8), so these never fork.
 5. D3 learns it was signed out at renewal and erases its copy, keys included, at `wipe_at`
    (D-152). The root's part needs no finishing: step 2's op is complete by itself. If D1 stops
-   after it, what stages 2 and 3 add is due on any remaining device that holds the root (§4.11,
-   not signed off).
+   after it, stage 2's fallback carry, family rotations and grants are due on a remaining
+   holder (§4.11); stage 3's space successors remain due lazily before writing there (step 4).
 6. Before step 2, the sign-out screen offers "Make a new recovery code" (and a new split among
    friends, if set up): a device signed out after the recovery code was made, together with the
    operator, could forge a continuation of the account that a recovering device would take
@@ -1710,8 +2361,8 @@ history pages in over REST as now and is searched as it arrives.
 
 *Stage 2: not signed off. Do not build from this section.*
 
-Rows (`notification.payload`) and pushes carry ids, plain account details (`{id, handle,
-display_name}`) and copies of envelopes the server already holds; devices write the words with
+Rows (`notification.payload`) and pushes carry ids, plain account details (`{id, handle}`)
+and copies of envelopes the server already holds; devices write the words with
 core templates. `notifier::describe` moves into `chorus_core::notify` (fixtures
 `fixtures/notify/describe.json`).
 
@@ -1722,15 +2373,19 @@ core templates. `notifier::describe` moves into `chorus_core::notify` (fixtures
 | `post`, `post_reply` | `{t, kind, post_id, account, authors, attachments: [ids], cards, keys (the post's wraps), text}` (`attachments` for the same reason) |
 | `own_switch`, `poll_nudge`, `follow`, `recovery`, `recovery_request` | ids only; own-account ones render from the replica |
 
-`account` is `{id, handle, display_name}`; `text` is the item's `text` envelope (or null);
+`account` is `{id, handle}` (D-340: the display name and avatar are in the account card; an
+account whose `account.set` is still plain, §2.2, also carries its plain `display_name`, which
+the server holds anyway); `text` is the item's `text` envelope (or null);
 `chat` the channel's and space's `name` envelopes; `cards` a list of `{space, of_type, of_id,
-avatar_blob, card}` (`space` the space id or null, `card` the envelope) for the authors or the
-subjects shown, copied from the `card` table (the space card where there is one, else the audience
+avatar_blob, card, variant?, selector_id?, read_from?, read_until?, written_from?, written_until?, as_ids?}` (`space` the space id or null, `card` the envelope) for the account named
+(its `of_type: "account"` card), the authors and the subjects shown, copied from the `card` table (the space card where there is one, else the audience
 card), each only if the recipient is in that card's delivery set (§4.5). Every card in a payload
 is of the account the payload names (`account`, or `target` for a switch), which gives its scope;
-with `space`, `of_type`, `of_id` and `avatar_blob` the device has the card's whole associated data
+with these coordinates and selector bounds (absent bounds represented as `null` in AD), the
+device has the card's whole associated data
 (§3.3). Every copy of a sealed value in a payload or the inbox carries the plain values its
-associated data binds.
+associated data binds. A device that has no account card for the account named, or cannot
+open it yet, shows `@handle` and a generic avatar (§4.5).
 
 - **Android** (FCM, UnifiedPush, the 5-minute check, D-096): the app process opens the envelopes
   with its keyring and the cards in its views. Before the first unlock after a reboot (its files
@@ -1744,8 +2399,8 @@ associated data binds.
   copy of the switch sentence. Its JS runs on `fixtures/crypto/ad.json`, `envelope.json`,
   `wrap.json`, `multi_envelope.json`, `push.json` (a post with attachments, a card with a non-null
   avatar, each opened from its payload alone) and `fixtures/notify/describe.json`. Missing a key (an
-  epoch granted while no tab was open, until one opens), it shows the account's display name or
-  handle with a generic line ("New message", "Switched", "New post"), never anything it couldn't
+  epoch granted while no tab was open, until one opens), it shows `@handle` and a generic avatar
+  with a generic line ("New message", "Switched", "New post"), never anything it couldn't
   read.
 - A payload over the push limit (3000 bytes, FCM 2700) drops `text`; the device fetches the item
   (`GET /messages/{id}`, sealed) and opens it.
@@ -1762,10 +2417,17 @@ decides now), `card`, `post` (with revisions and `keys`), `relationship`, `list`
 `field_def`, `front` (`follower_front_view`), `key` (grants, shares and the `key.audience`
 records of the viewer's families, filtered to `{family, epoch, kid, prev}` by the server when it
 builds the view, §4.8), `follow` (follows where the viewer is the follower, which
-its own scope doesn't hold), `account` (handle, display name, avatar, kind, exchange keys).
+its own scope doesn't hold), `account` (handle, kind, exchange keys; no plain display name or
+avatar). Account display names and avatars come from the separately delivered account card
+(§4.5), with `@handle` and a generic avatar while absent or unopened. A follower or followed
+account receives the audience card; a space co-member receives the space card even with member
+names off; a stranger receives neither through lookup alone.
 `view_log(account_id, view_seq, kind, id)` and regeneration on demand, as §4.3 sketched. REST
 reads (`/accounts/{id}/members`, `/posts`, `/follows/{id}/view`…) keep their shapes with sealed
-fields for older code paths and tokens. Friends' posts are kept offline at last.
+fields for older code paths and tokens. Friends' posts are kept offline at last. Card views include selector coordinates, ordered
+`as_ids` and the released revision; they omit `source`. Notifications use only cards from the
+same released revision as their shown subjects. A null for one selector evicts only its row,
+not the ordinary card or other selectors of that subject.
 
 ### 6.4 Follower front names
 
@@ -1793,9 +2455,10 @@ opens and diffs (core `revisions`). Message revisions the same.
 
 ### 6.7 Saved feeds
 
-`query_ast` keeps its shape; operands that are words (free text, `tag:`, `mood:`) are envelopes,
-names are resolved to ids when the feed is saved (`from:@kai` → the member id, `from:list:"close
-friends"` → the list id). The server evaluates with three values: a sealed leaf is *unknown*,
+`query_ast` keeps its shape; free-text, tag, mood and name operands are envelopes, including
+`from.name` for member/group and list names at every depth and `in.value` for a channel name.
+Names are resolved by the reading device at evaluation time, as `feedParse` and `feed::Context`
+already require; saving a feed does not replace them with ids (§2.2). The server evaluates with three values: a sealed leaf is *unknown*,
 `and`/`or`/`not` propagate unknown, and it keeps an item that is true or unknown. `fronting:`
 (D-069) still runs on the server under the reader's ceiling. The device then evaluates the whole
 AST on the opened items. `has:` is evaluated on the device.
@@ -1922,7 +2585,15 @@ and a post unless each is sealed under one of the item keys in its `keys`. Resto
 the current-epoch check only while the restore window is open (`ingest::restore_open`, SYNC §7.3)
 and only for ops whose `occurred_at` is before it opened; any other push marked `restore` is
 checked as a new write. A record that names an epoch that isn't applied is refused (§4.8).
-Posts: `keys` covers the post's audience families. Every key id the server compares is given to
+For an `Audience` field the current `P` is also an allowed conservative fallback even when
+the displayed audience metadata is wider. For a post the corresponding fallback is a fresh
+item key wrapped only to the current `P`. It never mixes a private-only fallback with stale
+family wraps. The server can deliver this ciphertext but other accounts cannot open it; the
+owning device keeps its pending-share state locally. An honest server supplies the missing
+carry/current epochs and a retry finishes sharing. It never requires widening a fallback just
+to make a write valid.
+Posts: `keys` covers the post's effective audience families, or only current `P` for the
+conservative fallback above. Every key id the server compares is given to
 it in plain in a record: epochs by `kid` in `key.root`, `key.audience` and `key.space_epoch`, `P`
 by `key.root.p`, item keys by `keys`; no other derived key is ever an envelope's `k` or `w` key.
 Ops into a plain scope must hold no envelope.
@@ -1930,6 +2601,36 @@ The server holds no key, so it can't check a MAC, a signature or `auth`: it chec
 (lengths, `sig.by` and `auth.e` present) and stores and forwards them. It can't tell a ciphertext
 from garbage either; it only stops an honest writer from sealing to the wrong readers or to
 readers who left.
+
+Stage 2 checks also validate `auth = {e, m}` shape and current-root e on new
+additions/audience writes, except an explicit old-op restore in its existing restore window.
+It checks each addition's `since` against the family's current epoch, accepts named ends and
+unassignments as tombstones without needing the addition first, and rejects a second family
+epoch with the same number. It applies each key change's batch whole or refuses it whole: a
+root with its carry and every family successor, a removal's or revocation's successors (§4.11).
+It refuses a batch only by §4.11's four tests ("What the server refuses"): an epoch not
+`latest + 1`, a successor listing an account outside the admitted membership (§4.3), a malformed
+or misidentified carry, or a carried op that isn't an applied audience-setting op with that
+digest under the previous root or in its carry. It projects no audience part winners (a post's
+plain winner it already keeps for `based_on`), checks only the shape of a root's `posts` and
+`seen` (D-338), and never refuses for something left out. An old-root audience op restored in the restore window is applied like
+any restored op; it counts on devices only if the current root's carry names it, and otherwise
+can only leave its part private (§4.11); an old addition restored there counts only if made
+again (§4.3). Neither can make a later batch refused.
+It refuses a post edit sealed under another key than the post's current item key, a post that
+lists an attachment not sealed under one of the item keys in its `keys` (an attachment is
+written before the post that lists it, and may name an item key the server has not yet seen, so
+its key is checked when that post arrives, never when the attachment does), and a `post.set_visibility` whose `based_on` is not the op deciding the post's visibility now,
+or whose HLC is not later than that op's (§4.6). Family epochs and grants require the current applied root; current epoch/key checks include
+empty, open and card families. Card selectors are checked again at each identity release, not
+merely at ingest. The server never sends a whole audience record, carry or another recipient's
+account grant in a follower's key view. From an account's first `key.audience` the server adds
+`seal2` (a build that makes and checks stage 2's `auth`, carries, family epochs and acceptances)
+to its `account.needs`, and §9.1's gate applies to it as to `seal1`: a device without it is
+refused `upgrade_required` and sent no sealed op, so an older build can't write a `key.root`
+without its carry or an audience op without `auth` there. These are delivery and availability checks, which make
+honest concurrent changes refused rather than merged; devices repeat the MAC, digest, carry,
+membership and key-id checks against an adversarial server.
 
 ### 8.3 Readers
 
@@ -2111,6 +2812,7 @@ sends an op's payload with its sealed paths sealed.
 | Reconnect with 5 000 queued ops ≤ 10 s | Outbox already sealed; incoming ops opened on arrival: native AES-GCM is fast, WebCrypto costs a call per field (estimated 0.05–0.2 ms). | opening 5 000 typical ops on web and Android |
 | Server ingestion ≥ 2 000 ops/s; rebuild 1 M ops ≤ 60 s | No crypto on the server; bigger payloads to parse and write. | `perf.rs` and the G1 load run with a sealed corpus |
 | Authenticated structure (§4.11) | An HMAC per authenticated op, an ECDSA signature or verification per space epoch or grant (WebCrypto and native, 0.1–0.5 ms each); none per message. | time for a profile edit and for opening a chat's key records on web and Android |
+| Post fingerprint per root change (§4.11 "Posts", D-338) | One SHA-256 over about 73 bytes per post (730 KB at 10,000 posts: 0.44 ms on the PC, estimated 1–4 ms on a phone) at each rotation and each check of one; record digests once per synced visibility op (13 MB for 10,000, estimated 0.1–0.3 s on a phone, once, for a device that links later). | fingerprint and full recomputation at 10,000 posts on Android, wasm and the PC |
 | Sync payload size | Per sealed field about 90 bytes of envelope (22-character key ids), base64 adds a third, Padmé up to 12 %; ciphertext doesn't deflate. A short message's op is estimated at 2× on the wire, the server database at +60–100 % (payloads and rows both hold envelopes); devices keep the wire and opened copies. | a corpus (demo seed plus 10 000 generated messages, 2 000 posts, 500 members): op bytes, deflated frame bytes, `chorus.db` size, before and after |
 
 Record the measurements in NOTES.md; if a budget fails, E1 says what to change before E2.
@@ -2126,7 +2828,7 @@ Record the measurements in NOTES.md; if a budget fails, E1 says what to change b
 | **E1** Core | `chorus_core::seal` (classes, coordinates, bound values, AD, Padmé, envelope plan/finish/open/check) and `chorus_core::keys` (keyring, `due` with §4.11's rules, the space chain, recovery code, comparison codes, fingerprints, Shamir, wraps, MAC and signature statements, file layout); `authors` and `attachments` added to `REVISE_IMMUTABLE_FIELDS`; the `seal` feature with the ciphers (aes-gcm 0.10, hkdf 0.12, hmac 0.12, sha2 0.10, p256 0.14 `ecdh`+`ecdsa`+`pkcs8`; all already in the lockfile); wasm exports of the layouts and statements; UniFFI exports of the whole; `web/src/lib/seal/` on WebCrypto; the SW's AD builder and one-level unwrap | Every vector in `fixtures/crypto/` and `fixtures/keys/` passes on Rust, wasm in Node, UniFFI in the Android JVM tests and WebCrypto in vitest (the SW's JS on `ad.json`, `envelope.json`, `wrap.json`, `multi_envelope.json`); the fuzzers generate envelopes and never fail a projection; §10's measurements are in NOTES |
 | **E2** Root and devices (stage 1) | Seal keys registered after redeem, the call repeatable to add or replace the approval tag; `key.root` with signing keys, `p`, `at`, `self`, `chain`, `mac`, `wraps` and `roster` (with their own server checks), `revoked` and `recovery`; who holds a root (roster and additions) and the rotation's roster (§4.2); adoption by the `prev` chain; `key.wrap`, `key.device` with `link`, `key.recovery {code}`; `keys::due`'s root part (wraps to additions; each device adding again what it added, the Link's maker included); reset roots listed under Sync issues and never adopted; Link with the fragment secret (the QR encoder moved into core); approving a device by the typed secret code with its tag and proof; recovery anchored in the code's secret; the new recovery code offered at sign-out and carried in the rotation's root; setup with the code; restore with the code; sign-out rotation of the root; `caps`, the gate and `welcome.read_only` | On the emulator and the web against an isolated demo server: a second device links by QR and reads; a third links while the second signs a fourth out without having seen the third, and gets the newest root from the Link's maker; with all signed out, a new one restores with the code; a build without `seal1` gets no envelope, its push is refused and its welcome says `upgrade_required`; every stage 1 fixture of §11.2 passes; privacy_audit a32, a37, a57, and a47's root and device cases |
 | **E3** Private data (stage 1) | `P`, changing with the root (older values read through `prev`); the internal space's channels and messages under `P` while it has never had a guest (no space epochs); asides and members-only messages there, `mentions`, prefs, drafts, stages, front notes, the private names (§2.2), profile parts whose audience is private, sort keys, sigils, proxy tags; **files** of everything sealed here; `must_seal` and `stale_key` for `P` by the root's `p`; device-side exports; the server's exports refused for sealed data | A scan of the demo database after writing a private entry, aside, pref, note and photo on a sealed account finds no canary text and no plain file bytes; after a sign-out, older private values still open on the remaining devices and new ones are sealed under the new `P`; a device's export equals the server's export of the same data on a plain copy of the account (fixture); privacy_audit a38, a44 |
-| **E4** Views and audiences (stage 2) | `op.auth` stored and forwarded; only current-root ops counting; private posts (item keys under `P`) with the other posts; Views (§6.3), with `key.audience` filtered for other accounts; audience snapshots with `as_of`; "Only us" for an audience with no authenticated op; new item keys on an edit after a revocation; audience families with `members`, card keys, grants, `keys::due`; `auth` on the ops of §4.11 and on `POST /follows`; restated audiences; cards; posts' item keys; default handles from owning devices; feeds' three values; notifications rendered on devices (Android, web push, inbox) | privacy_audit a33–a35, a42, a46, a47's account cases and the extended reveal property test pass; a friend's profile and posts open offline; a follower's switch notification from a sealed account shows names on Android and in web push |
+| **E4** Views and audiences (stage 2) | Auth shapes and statements of §4.9; numbered family snapshots, since-scoped additions and named removals; signed acceptances; each key change as one batch applied whole or refused; one digest-bound carry and one post fingerprint per root, named by the root (D-338); refused writes redone under the current root, never renewed; conservative P fallback with stable display; explicit post audience restatement before an edit, and item keys changed only with visibility; private and shared-audience posts, files and keys; filtered key views; cards and heir selectors with the identity release gate; the account card, with `account.set`'s `display_name`, `avatar_blob` and `avatar_key` sealed under the card key from the account's first `key.audience` (plain until then, D-340); default handles; sealed feed name leaves and three-valued server filters; Android, push and inbox text on devices | All stage 2 fixtures below pass on core, wasm, WebCrypto, UniFFI and the SW where applicable; privacy_audit a33–a35, a42, a46, a47's account cases, a50, a51, a54, a55, a58–a65 and the reveal property test pass; concurrent actions never widen and are never lost silently: the server refuses a key change only where it would widen, an addition left out is made again and a late audience change is listed for the person; a friend's profile/posts open offline and switch notifications render names |
 | **E5** Spaces (stage 3) | `key.sealed`; an internal space's own epochs from its first guest; Signed space epochs (start, leave, join without history, revoke) with their `after` and `grants`, grants delivered to every member, the checkpoints (with `gen`) and chain of §4.11, floors, the server's `conflict` and `stale_key` on epochs and grants, invitations opened by the person, lazy successors after another member's revoking change, space card keys, the owner's Seal now with its list, sealed-scope memory, guests, files in spaces | Two accounts chat on an isolated demo with the server holding only ciphertext (scan); a removed member's keys don't open a message written after; a joiner without `history` can't open earlier ciphertext of that epoch; privacy_audit a36, a47's space cases, a49; the chaos test (SYNC §9.3) runs with key ops and envelopes |
 | **E6** Seal in place (stage 4) | `/ops/{id}/seal`, `/ops/seal` with files, `resealed` frames and cursor with the compare, history epochs, projections regenerated, FTS dropped, plain blobs deleted, `secure_delete`, checkpoint and `VACUUM`, `seal-status` with `--scan`, the deletion script | On a copy of the live database: the run completes, the scan finds no plain content for sealed accounts, no free pages and an empty WAL, and lists the rest; a backup taken after is restored and scanned; the owner runs the deletion; privacy_audit a39, a45 |
 | **E7** Friends (stage 4) | `key.recovery {shares}`, `key.share`, requests and releases (`recovery_release` records, their wrap and the subset search), one typed secret code per holder and the `tags` list, the split's own anchor, the recovery order of §5.8 step 7, the request shown and cancellable on the account's own devices | A restore with 2 of 3 friends on a demo; releases open only on the new device; privacy_audit a41, a48 |
@@ -2175,7 +2877,169 @@ exact bytes of every statement it makes and the expected result:
   roster), `device` and `recovery`; `sig.json` for `root` and `root-self`; the `chorus-linked/1`
   tag with them as `linked`.
 
-Every other fixture below is stage 2, 3 or 4's and changes with those stages.
+**Stage 2's fixtures** (E4; fixed keys/nonces, exact statements, MACs, digests, wrap AD,
+canonical JSON and expected decisions). These cases extend the existing named files, not a
+second copy of the same protocol:
+
+- `crypto/mac.json`: purposes audience (epoch 1 and successors, empty members and open),
+  root-carry (null and non-null carry and `posts`), op (`auth = {e, m}` over every field, version
+  mutation; a `follow.accept` whose payload holds its `sig`, a changed `sig` failing the MAC),
+  follow (every request field, integer `since`). Wrong account, key/root, field
+  order, list order, digest and request name fail.
+- `crypto/sig.json`: unchanged root/root-self statements verify recipient chains; the
+  `follow-accept` statement's exact bytes (frame with the target's id and `sig.e`, then
+  requester id and the 22-character request name `at`, never an HLC), verified with the
+  target's key of `sig.e`; another requester, `at` or epoch fails. `crypto/wrap.json`/`ecies.json`: audience ring/prev/account grants, card-to-family
+  grants and item-key wraps with every what/to/context in §4.9, including a `prev` opened with
+  the previous filtered record's kid.
+- `keys/audience.json`: newest epoch by number; snapshot plus exact-`since` additions, stale
+  `since` and `auth.e` of another root ignored; same-number different snapshots conflict rather
+  than being ordered by HLC; every family existing from first sealing and a bucket's epoch 1
+  before its first assignment; `following` listing a pending request and granting only after a
+  verified `follow-accept`; `friends` as both directions, effective only when both acceptances
+  count; bucket membership requires a follower; named ends and unassignments before/after their
+  addition, vetoing in every later epoch; a snapshot still listing a removed account making a
+  successor due on a device that knows the removal; re-follow and re-assignment with fresh
+  names; removal pauses writes until its batch is applied; the server's admitted membership
+  refusing a successor that keeps a removed account and accepting one that leaves an addition
+  out, which its device then makes again with the same name; an addition left out made again by
+  any device while its root is current and only by its own device across a root change, dropped
+  when an end names it, and counted only against its new `since`; a block written with the ends
+  of every request between the two accounts, its lifting reviving nothing; a bucket whose
+  creator stopped getting its epoch 1 from another device, and a root change meanwhile writing
+  no successor for it.
+- `keys/carry.json`: a root batch (root with `carry`/`carry_mac`, carry parts, every family's
+  successor including empty, open and card) applied whole; two splits of one list into the
+  same number of parts giving one identifier, another number of parts another; a root without
+  its carry, or with a carry that doesn't hash to `carry`, giving no older authority and no
+  family epoch, with writes sealed under P and display unchanged; `carry` null with
+  `setup`/`reset` only; substituted bytes under a carried id (valid old-root MAC) failing the
+  digest; the server's four tests exactly: a carry naming a post, a non-audience op, another
+  digest, or an op two roots old that the previous carry doesn't name refused, and devices
+  counting none of these either; a carry leaving a winner out, or naming an op that has since
+  lost its part, accepted, with that part private on devices that hold the newer op, never the
+  older value; a part decided by authenticated ops only, deleted entities' parts carried; a
+  part's op under an older root with a later HLC (carried or not) never winning over one under
+  the current root, and an uncarried one winning only where no op of a higher root exists, then
+  leaving the part private; a refused batch rebuilt changing only the root's `carry` and `carry_mac`; a refused root
+  dropped; no second carry for a root counting.
+- `keys/races.json` (round 3): **a busy account's revocation gets through**: a second device
+  continuously changing audiences, accepting requests and assigning buckets while the first
+  pushes a sign-out root batch, a removal batch and a member-revocation batch, with no wait
+  before a person's root change or a retry; each batch applied on its first push, or on its
+  next when an account it listed was removed meanwhile, whatever posts, edits and post
+  visibility changes the second device makes; the late additions made again and
+  counted, the late audience changes left private and listed for the person. **A late old
+  narrowing does not deadlock**: an old-root narrowing applied after the rotator last synced,
+  left out of the carry, keeps its part private on devices that hold it; an old-root op
+  restored in the restore window, and one a misled rotator left out, never make a later root
+  batch refused; the next rotation applies on its first push.
+- `keys/reset.json` (round 3): **a reset's first epochs**: the reset root pushed alone, then
+  every family's first epoch under it as one batch, numbered `latest + 1` with `prev: null`,
+  members from the lists the person confirmed; the server refusing `prev: null` on a second
+  epoch under that root and accepting it on the first; a recipient's `prev` walk ending there;
+  pre-reset ops neither counting nor taking a merge position, and the next carry unable to name
+  one; the target's acceptances signed again under the reset chain and counted by a requester
+  only once its person accepts the reset, and by a newly linked device of the requester; a
+  requester's reset leaving the target's acceptances good; an acceptance made while the target
+  was unsealed signed again at its first sealing and then counted (the requester then grants
+  `following`); an account sealed before E4 whose root rotated without a carry getting epoch 1
+  of every family under that root.
+- `keys/redo.json`: an outbox op refused `stale_key` across one and two root changes, resealed
+  and MACed under the current root with its id, kind and HLC, losing to a later action by
+  another device and beating an earlier one by the ordinary merge; an addition redone with the
+  current `since`; one dropped with a Sync issue when an end or unassignment names it; an
+  applied own op left out of a carry by a misled rotator listed for the person, never restated
+  by itself; no device redoing another device's op; a `post.set_visibility` refused for
+  `conflict` rebuilt as a new op with a later HLC, not redone.
+- `keys/post.json`: no post in a carry; a current-root `set_visibility` with a new `item_key`
+  preceding an edit after a root change or revocation; two concurrent edits sealing under one
+  key; two concurrent `set_visibility` with the same `based_on`, the second refused and rebuilt
+  (a restatement takes the winner's audience; the person's narrowing rebuilt by itself after a
+  restatement, and shown to the person after a real change); an edit racing a narrowing refused
+  and resealed under the narrowed key; every `set_visibility`, widening included, making a key
+  a member removed earlier can't open; the union of wraps; displayed old audiences persisting
+  until editing; an explicit edit from a stale verified audience as the documented freshness
+  case; a P-only fallback opening only locally; Hydrogen's trace (a narrowing rebuilt after a
+  root-change restatement with a later HLC) ending narrowed on every device; a
+  `set_visibility` whose HLC isn't later than its `based_on`'s refused; a refused restatement
+  dropped when the winner's key is wrapped only under current keys; an op under a lower root
+  with a later HLC never winning.
+- `keys/posts.json` (D-338): `posts_id` bytes for an empty list and for three posts given out
+  of order (sorted by post id, bare ids, authority digests, u32be count), and `root-carry` with
+  `posts` and `seen` null (empty lp, then eight zero bytes) and non-null, `seen` 0 included; `D_i`
+  across two rotations (a post's decider under root i − 2 fixed again by root i, a post created
+  under root i − 1, a deleted post kept, an op under root i − 1 with `seq` above `seen` left
+  out); `D` none at a `setup`, a `reset` and a root rotated before E4, with nothing checked; a
+  root with `posts` and `seen` set when `carry` is null, or only one of them null, refused. **A
+  forged old-root widening is rejected**: after a sign-out rotation, an operator-inserted
+  `post.set_visibility` under the old root, valid MAC from the signed-out device's key, later
+  HLC, wider audience, on a post untouched since the rotation: placed after the root (`seq`
+  above `seen`), it doesn't count on any device that adopted the rotation, the post has no
+  authority, an edit restates it private, nothing wider is sealed; placed below `seen` for a
+  device that links later, that device disagrees, lists it and seals nothing wider. **A
+  conflict rebuilt from a winner that doesn't count**: an edit racing that forged op is refused,
+  and the device restates the post to `P` based on the forged op and seals the edit under the
+  new key, never the forged one; a person's own visibility change refused against it is shown
+  to make again. **An honest late old-root change is dropped and reported**: one applied
+  between the writer's sync and its root (`seq` above `seen`) is not fixed, doesn't count, leaves
+  the post private on edit if it is the greatest, and is listed on its device "Your change to …
+  didn't go through"; the root is applied on its first push all the same; one reaching the server
+  after the root is refused `stale_key` and redone under the new root, where it counts; a
+  writer's own pending op is pushed after its root and redone, never fixed from the outbox. **A
+  device joining after the rotation agrees**: a device linked after two rotations, syncing the
+  whole log, computes the writer's list at both roots; one shown an extra forged op below
+  `seen`, or missing a decider, disagrees and says so in Sync issues; on a restored server, a
+  root in the backup checks the same, and one written after the backup was taken may make a
+  device that first checks it there disagree (the restore limit), never agree to another list.
+  **A disagreement clears**: a disagreeing device writes the next root (a sign-out) with
+  `posts` and `seen` null; every device, it included, then has `D` none, agrees, lists once that
+  older posts need their audience set again, and treats them as private on edit; a later
+  visibility change by the person counts on every device. Separately, a disagreeing device that
+  doesn't write a root agrees again at a later root whose list it computes the same. The
+  server's `based_on` decider for a post whose ops carry no `auth` (from before E4) is its
+  `post.create`.
+- `keys/chain.json`: whole-statement pin, substituted exchange key, conflicting statement,
+  verified continuation, accepted reset and hidden revoking root; grants only to the current
+  exchange key; the revocation test (families granted to B's older key rotating in one batch
+  with the card family, nothing due afterwards, a reset only once accepted; an ex-follower's
+  change making nothing due, the card family included; a card epoch held through an older
+  family epoch granted to B's old key making the card family due alone); a swapped first
+  pin whose chained epoch-2 fingerprint matches; signatures using their own root epoch, not
+  wall time.
+- `crypto/classes.json`, `plan.json`, `check.json`, `ad.json`: every §2.2 addition and phase;
+  create-only fields rejected on Set, no forward handover, legacy notes, per-subject v2
+  annotations, whole copied attachment rows under destination coordinates, sealed feed name
+  leaves at arbitrary depth, and private fallback.
+- `keys/cards.json`: ordinary row bytes unchanged; two heir selectors for one subject have
+  different rows; a selector's `card` as an array in `as_ids` order, with no `color` or
+  `avatar_blob` (bound as null); bounds/as_ids/avatar mutations fail AD; an unauthenticated
+  `card.set` not taken by the owner's devices; null evicts only its row; all-remap
+  recomputation withholds stale selectors; hidden mappings/ends never grant; source never sent;
+  atomic released revisions and local clock advance give no early identity fact; the card key
+  wrapped under an empty family and opened by its first member; a member leaving the last
+  family rotating the card key in the same batch, with nothing sealed under the old card epoch
+  meanwhile; a `card.set` under an older root with a later HLC never winning over the card
+  resealed after the rotation; an account card with sealed display name, avatar hash and file
+  key, no outer avatar hash, avatar ciphertext opening only with that file key; follower and
+  followed-account delivery, stranger/pending-request lookup yielding only `@handle` and a
+  generic avatar; co-member account card delivered with member names off and no member card;
+  removal from the last eligible relationship evicts its audience card and rotates as above,
+  without evicting a still-entitled space card; name/avatar edits and epoch changes rewrite
+  account cards. `keys/views.json` and `crypto/push.json` include no plain account name or avatar;
+  an unopened/missing card renders `@handle` and a generic avatar on every client.
+- `keys/views.json`: exact filtered canonical JSON for normal/open families, no membership or
+  other recipient's grant. `crypto/push.json`: ordinary/selector cards, post keys and copied
+  attachment-bound text open from the payload alone. `notify/describe.json`: the same privacy
+  inputs yield the same Android/web/SW/inbox words, including a missing-key generic message.
+- `keys/limits.json`: two-device hidden narrowing, hidden removal plus snapshot, a stale root
+  rotator (its carry omits the narrowing, its successors keep the removed member) and the
+  devices that knew better undoing it, a stale family rotator and a stale post edit. Assert the
+  wider writes the claim admits; do not assert secrecy that these traces cannot provide.
+Every other fixture below is stage 2, 3 or 4's and changes with those stages. For account
+authority the stage 2 cases above are normative; stage 3's old checkpoint/re-statement cases
+below remain unreviewed and do not determine E4 behavior.
+
 
 `fixtures/crypto/`:
 
@@ -2228,33 +3092,17 @@ Every other fixture below is stage 2, 3 or 4's and changes with those stages.
 - `plan.json`: a sample op of each family through plan and finish, and `auth` after it.
 - `check.json`: reader rules, accepted and refused, an unauthenticated op that must fail among
   them; a newly linked device with the genuine root whose first `key.root` is delivered with a
-  later HLC and an unauthenticated audience change dated between: the change is history and
+  later HLC and an unauthenticated audience change dated between: dates decide no authority and
   seals nothing wider than `P`; an entity whose only audience op is history sealed under `P`; an
-  op under root 1 applied after the device adopted root 2, with any HLC: projected, sealing under
-  `P`, the device's verified copy unchanged; an op under a root the device doesn't hold yet
+  uncarried op under root 1 first delivered after adopting root 2: display history only,
+  no wider sealing; a digest-matching carried op keeps its original authority position; an op under a root the device doesn't hold yet
   waiting; an op whose `auth` verifies under no held root failed.
-- `audience.json`: a family snapshot with `as_of`; an authenticated addition dated before
-  `as_of` and missing from `members` (a replayed accept) not counted; one dated after counted;
-  an addition under an older root, dated after `as_of`, not counted; a snapshot naming an older
-  root not counted (the family is due).
-
 `fixtures/keys/`:
 
-- `due/*.json`: follow accepted, removed, bucket move, an edit of an existing post after a
-  follower is removed, after a device is signed out and after a content token is revoked (each
-  making a new item key), join with and without history, a keyless
-  joiner, leave, sign-out (a new epoch of every family, an empty one included, the restated
-  audiences, the checkpoints again, and `revoked`), a sign-out whose writer stopped right after
-  its root, finished by another device from the same rule; a post edited after a rotation (its
-  audience written again first, from the verified copy); a device's own op under the older root
-  that still wins, written again by it, and another device's not written again by anyone;
-  another member's revoking change above its floor, with the successor
-  written before the next sealed write; reset; card delivery inputs; and each forged input
-  of a47 (unauthenticated accept, assign or audience change; an op under an old root; a join
-  without a holder's grant; a space epoch or grant signed by a non-holder or below its signer's
-  floor; `key.recovery` or `key.token` without a valid MAC; a `reset` root seen by a device holding
-  a root; a `key.device` under an old root, written after the next root, for a device nobody
-  added; a revoked device the server lists as active) giving no grant, wrap or seal.
+- `due/*.json` (stage 3 cases): join with and without history, keyless joiner, leave,
+  lazy successors after a member's revoking change, card keys for spaces, forged joins and
+  grants giving no space authority. Account carry, redo and post cases are in the stage 2
+  files above; there are no mass account restatement vectors.
 - `chain.json`: other accounts' root chains accepted and refused (§4.7): a genuine signing key
   with a substituted exchange key refused (its `self` fails), a second statement for a pinned
   epoch refused, a space epoch signed by epoch 1's key verified after the signer rotated to epoch
@@ -2327,10 +3175,10 @@ MAC, a `reset` root); E3 adds a38 (for `P`) and a44. The rest are later stages'.
 - a46 Card delivery is the same whoever is fronting.
 - a47 Forged structure gives nothing: with ops the test writes straight into the server's
   database (a `follow.accept`, `bucket.assign`, `post.set_visibility` or `member.set` widening an
-  audience without `auth` or under an old root; a `space.join` with no holder's grant; a
+  audience without `auth` or under an uncarried old root; a `space.join` with no holder's grant; a
   `key.space_epoch` and grants under a key the test knows; a `key.recovery` or `key.token`
   without a valid MAC; a `reset` root; a genuine first `key.root` re-dated later with an audience
-  change slipped in before it; an old `follow.accept` replayed after a snapshot that left it out;
+  change slipped in before it (no timestamp makes unauthenticated history authoritative); an old `follow.accept` replayed after a snapshot that left it out;
   a genuine signing key published with the test's exchange key; a space whose `space.create` is
   re-stamped with the test's account and a full chain it signs, shown to a new device of a member
   account), the clients' `keys::due` and
@@ -2342,7 +3190,7 @@ MAC, a `reset` root); E3 adds a38 (for `P`) and a44. The rest are later stages'.
 - a50 After a follower is removed, a device signed out, or a content token revoked, an edit of an
   existing post opens with none of the keys the removed account, device or token held.
 - a51 A follower can't list another follower or bucket member from key records: its `key` view
-  holds no `members`, `ring`, `root`, `as_of` or `mac`, and no other account's grant.
+  holds no `members`, `ring`, `root`, `carry` or `mac`, and no other account's grant.
 - a52 Withheld checkpoints with an invented join: a new device of an account already in S, shown
   none of its account's checkpoints and a `space.join` the test wrote with an account it made and
   a chain that account signs, opens and seals nothing in S until the person opens the invitation,
@@ -2350,16 +3198,52 @@ MAC, a `reset` root); E3 adds a38 (for `P`) and a44. The rest are later stages'.
 - a53 Conflicting checkpoints: given two counting checkpoints on different chains, a new device
   seals nothing in S and lists it in Sync issues; a checkpoint the test writes with a high `gen`
   under an older root moves no device.
-- a54 An old-root op after a rotation: a `post.set_visibility`, `bucket.assign` or `follow.accept`
+- a54 An uncarried old-root op after a rotation: a `post.set_visibility`, `bucket.assign` or `follow.accept`
   under the old root, written by the test after the rotation with any HLC, gives no grant, wrap or
   envelope the test's keys open.
 - a55 An empty family after a rotation has a new epoch under the new root; an addition under the
-  old root dated between its last snapshot and the rotation counts for nothing.
+  old root not explicitly carried counts for nothing, regardless of timestamps or since.
 - a56 One dishonest friend with the operator: the test, holding the server and one holder's code,
   makes a request for a device of its own; no other holder's device releases to it.
 - a57 A signed-out device named active by the server: the test marks a revoked device active and
   writes, with the old root, a certificate for a device of its own; no device wraps the current
   root to either.
+
+- a58 Selective omission: hidden narrowing stays wide on the targeted second device; hidden
+  removal and snapshot keep the removed follower in its old epoch. A stale rotator trace has
+  exactly the consequences admitted in §1.3 (until a device that knows better sees it), without
+  a false promise that rotation detects the omission.
+- a59 A root's carry with a narrowing is never overwritten by another device; a revoked key
+  holder substituting a validly MAC'd body under a carried id fails the digest; altering the
+  root's `carry` or any part fails `carry_mac` or the identifier; the operator alone can't make a
+  requester count an acceptance without the target's `follow-accept` signature, or the owner's
+  devices take a `card.set` without `auth`.
+- a60 Key changes as batches: a root, its carry and its successors are applied together or not
+  at all; a root whose carry is withheld seals only for P and changes no existing audience
+  label; empty, open and card families get current-root epochs in the root's batch; a removal
+  leaving the last family rotates the card key in the same batch.
+- a61 Concurrent audience parts, follow acceptances and bucket assignments across one or two
+  rotations: an addition a successor left out is made again and counts; an audience op left out
+  of a carry leaves its part private (never the older wider value) and is listed for the person;
+  an op refused before storage is resealed with its own id and HLC, never overwriting a newer
+  part because it was pushed later; a busy second device never keeps a revocation from being
+  applied.
+- a62 Named ends and unassignments arriving before their addition, replayed accepts and
+  old-since additions never revive what they name, in any later epoch; fresh re-follow or
+  re-assignment needs a new name. Removal stops wider writes before its batch is acknowledged.
+- a63 Two selectors of one subject cannot share a row; stale selector, changed as_ids/bounds,
+  hidden mapping/end, local clock passage or a raw source record produces no early name or key
+  grant; released replacement/null views are atomic. Ordinary card ciphertext still opens.
+- a64 Quoted/forwarded attachment filename, mime, alt text and file key, saved feed names,
+  legacy front notes and v2 annotations leave no plain canary; no create-only Set field or
+  forward handover is accepted. Each copied file key binds its destination and file hashes.
+- a65 Post fingerprint (D-338): after a sign-out rotation, a `post.set_visibility` the signed-out
+  device's old root MACs, inserted by the test's operator on a post untouched since the
+  rotation, widens nothing on any device that adopted the rotation (no member outside the
+  fixed audience opens a later edit); a device linked afterwards either agrees with the
+  fingerprint or lists the disagreement and seals nothing wider; a sign-out root is applied on
+  its first push while another device keeps posting and changing post visibility; a root written
+  by a disagreeing device widens nothing anywhere.
 
 ---
 
@@ -2391,9 +3275,36 @@ D-255 the space chain without clocks, D-256 invitations and checkpoint generatio
 records and devices, D-258 recovery codes per friend, anchors and order, D-259 the wording. D-256,
 D-258 and D-259 change what people see and are the agent's proposals (open points 25, 19, 24, 22).
 
+E0c records D-310 numbered families and named ends, D-311 exact carries, D-312 own renewals
+and post edits, D-313 heir cards, D-314 catalogue reconciliation, D-315 honest limits, D-316
+wire/check/review contract and D-317 bounded carries. E0c round 2 (2026-11-17, for stage 2's
+first reviews) records D-324 key changes as one batch with one carry named by its root and no
+renewals, D-325 follows with one-integer epochs, signed acceptances and lasting ends, D-326
+named bucket assignments, D-327 cards, D-328 post item keys and stale visibility changes, and
+D-329 current exchange keys, a member's root change and fingerprint scope. E0c round 3
+(2026-11-17, for their re-review) records D-332 server checks that refuse only what could widen
+(no starvation, additions left out made again), D-333 resets starting every family again and
+acceptances signed again, and D-334 the `seal2` capability. Earlier decisions are amended in
+place.
+
+E0c round 2 adds to the other docs: SYNC §2 and §6.2, a push batch the server applies whole or
+refuses whole (§4.11's key changes), and `auth = {e, m}`; API, `POST /follows` with `auth: {e,
+m}` and an integer `since`, and acceptances with `sig`; the stage 1 owner of `key.root`'s row
+(§4.8) and of §9.1, `key.root`'s stage 2 fields `carry` and `carry_mac` and a version gate that
+keeps an older build from rotating the root of an account with family epochs (`seal2` in
+`account.needs`, D-334). Round 3 adds: API, a request or acceptance may be stated again with the
+same `at` (§4.8); SYNC, nothing beyond round 2. Rounds 6 and 7 (D-338) add `key.root`'s stage 2
+fields `posts` and `seen` (shape checks only on the server), and SYNC §7.3's note that a root
+written after a backup was taken may make a device that first checks it on the restored server
+disagree (§4.11 "Posts").
+
+Other docs that must change: DATA_MODEL §3 drops `message.send.forward?`; forwarding is
+`message.forward` only, with no handover. IDENTITY §3.2/§4.8 uses §4.5's fixed `variant: heir`,
+separate `selector_id` and existing text row encoding (see the triage contract correction).
+
 Docs each phase updates: DATA_MODEL §2–§4 (classes, new kinds and tables including `key.token`
 and `key.sealed` as a checkpoint with `gen`, `key.root`'s `p`, `at`, `self`, `mac`, `wraps` and `revoked`, `key.space_epoch`'s
-`after`, `grants` and `at`, `key.audience.as_of`, `key.wrap.proof`, `recovery_release`, `post.edit.keys`, `op.auth`, `mentions`, `keys`, the bound values, `REVISE_IMMUTABLE_FIELDS`),
+`after`, `grants` and `at`, `key.audience.epoch`, `key.root.carry`, `posts`, `seen` and `carry_mac`, `key.carry` with its parts, an addition's integer `since`, named `follow.end.at` and `bucket.assign.at`, `follow.accept.sig`, `key.wrap.proof`, `recovery_release`, `post.set_visibility.item_key` and `based_on`, `op.auth`, `mentions`, `keys`, the bound values, `REVISE_IMMUTABLE_FIELDS`),
 SYNC §1 invariant 4, §2 (the op's optional `auth`), §4.2, §4.3 (the `follow` view carries a
 request's `auth`), §6.2 (`caps`, `reseal`, `resealed`, views), §7.3 (the epoch check inside the
 restore window), §8, §9.1, API (§2 seal keys registered after redeem with `approve` tags, links,
@@ -2403,7 +3314,7 @@ restore window), §8, §9.1, API (§2 seal keys registered after redeem with `ap
 `POST /follows` with `auth`, recovery requests cancelled by the account, seal endpoints with
 files, exports, tokens), NOTIFICATIONS §1, §5, §7 (payloads with `attachments`, card copies with their coordinates and
 avatar hash, the `recovery_request` kind; §5 notes that a follower sees an audience epoch change), CLIENTS (keyring storage, pins, sealed scopes, setup, typed codes,
-recovery screens with one code per friend, "Only us", the new recovery code at sign-out and its
+recovery screens with one code per friend, stable audience labels while private writes wait to share, the new recovery code at sign-out and its
 warning when declined, chat invitations as the first acceptance, "Use this device's copy of this
 chat", "This account may have been started over on another device"), OPS (seal-status `--scan` with
 the exports directory, `secure_delete`, the vacuum, backups), SPEC (§1
@@ -2415,8 +3326,8 @@ Each with the default this design uses until the owner says otherwise.
 
 1. **Reaction emoji** stay plain (§2.3). Alternative: keyed tags per scope, at the cost of
    reworking post reactions across accounts.
-2. **Account display name and avatar** stay plain. Alternative: seal them under the card key and
-   show `@handle` to strangers.
+2. **Resolved, D-340 (owner, 2026-11-17): account display name and avatar** are sealed under
+   the card key (§4.5); strangers see `@handle`.
 3. **Device names** stay plain; the rename field says the operator sees it.
 4. **When a shared space seals**: a DM when both sides are ready; a new space among sealed
    accounts at creation; an existing one when its owner confirms (§9.2, point 21). Alternative:
@@ -2466,14 +3377,16 @@ Each with the default this design uses until the owner says otherwise.
     the lists at first sealing, a device that knows nothing yet (an admin-invited one told the
     whole account isn't sealed), a chat shown as a new invitation from an account the operator
     made, an older state (a removed member reading what a misled device writes, a narrowed audience
-    still in force there), first contact, a signed-out device against other devices and recovery,
+    still in force there, stale root/family rotation making an older view authoritative until a
+    device that knows better sees it), the lists at a reset, first contact, a signed-out device against other devices, recovery (a post untouched since the rotation is no longer one: D-338),
     later audience members opening earlier posts, and internal-channel guests. Alternative: name
     only first contact in the README and leave the rest in this document.
-23. **"Only us" until an audience is authenticated** (D-242, §4.11): in a sealed account, a field
-    or entity whose audience comes only from before sealing is sealed for the account alone and
-    shows "Only us" until it is set again on a device; the setup restatement sets every one, so
-    people see it only when an op is withheld. Alternative: follow the history's audience, which
-    lets the server choose it.
+23. **Private sealing while authority is missing** (D-242, amended by E0c, §4.11): a new
+    wider-than-private value without counting authority is sealed under current P. Existing
+    content and audience labels stay as last displayed. Pending new values say they are waiting
+    to share; carried authority or an explicit audience action can finish them. Posts restate their
+    audience explicitly on the editing device before editing. Alternative: derive authority
+    from old unauthenticated display state, which lets the server choose recipients.
 24. **A new recovery code offered at sign-out** (D-250, D-258, §5.6 step 6), on by default when
     the device is marked lost or stolen, made and confirmed before the rotation; declining it shows
     what stays open. Alternative: only a note in Settings that an old recovery code trusts the

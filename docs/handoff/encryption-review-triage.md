@@ -298,7 +298,7 @@ its build, each small enough for two independent reviews to converge:
 | Stage | Sections | Before | Status |
 | --- | --- | --- | --- |
 | 1. Roots, devices, recovery with the code, account-private data | §4.1, §4.2, the root, device and recovery records of §4.8 and their statements in §4.9, §5.1 (without audiences), §5.2, §5.6 (the root's part), §5.7, §5.9, §9.1, §9.2 for the account's own scope | E2, E3 | Rewritten (round 4), awaiting its two reviews |
-| 2. Audiences and whose word counts in an account | §4.3, §4.5, §4.6, §4.7, §4.11's account half, §5.3, §5.4, §6.2 to §6.5 | E4 | Not signed off; direction below |
+| 2. Audiences and whose word counts in an account | §4.3, §4.5, §4.6, §4.7, §4.11's account half, §5.3, §5.4, §6.2 to §6.5 | E4 | Rewritten (E0c), awaiting its two reviews |
 | 3. Spaces | §4.4, §4.11's space half, §5.5, §5.6 steps 3 to 5 | E5 | Not signed off; direction below |
 | 4. Sealing in place, friends, tokens | §9.3 to §9.5, §5.8, §6.9 | E6, E7, E8 | Not re-reviewed since round 2 |
 
@@ -390,3 +390,543 @@ Changed from the orchestrator's brief, with the reason:
 
 The other round 3 findings (part 1; part 2 findings 1, 4, 5, 8, 9, 11, 12, 13) stay open under
 their stage.
+
+
+## Stage 2 rewrite (E0c)
+
+Rewritten in six groups on `t3/rewrite-encryption-audiences`, by gpt-6.1-sol, 2026-11-16.
+Decisions D-310 to D-317; stage 2 is **Rewritten (E0c), awaiting its two reviews**, not signed
+off. Build no E4 from it yet. Stage 1 and stage 3/4 semantics were not rewritten; account-only
+references in the sign-out flow now point to carries, leaving its root and space steps intact.
+
+**IDENTITY contract correction.** IDENTITY §3.2/§4.8 proposes an opaque `variant` and a
+length-prefixed four-field row. ENCRYPTION §3.3 already encodes its row as delimiter-separated
+UTF-8 text inside one `lp(row)`. Changing ordinary rows would break existing AD. IDENTITY
+should use `variant: "heir"` plus `selector_id: <opaque own id>` and the row
+`<space or ''>|member|<of_id>|heir|<selector_id>`; ordinary rows keep their three-field text.
+The selector's bounds and ordered `as_ids` also travel with the card and bind its AD; `source`
+stays server-only. This file records the cross-lane change because E0c may not edit IDENTITY.
+ENCRYPTION §4.5 contains the release checks against all remaps, per IDENTITY, and §2.2 seals
+v2 annotations at `entries.<subject_type>:<subject_id>.annotation`.
+
+
+| Review finding | Closure in E0c | Where / acceptance |
+| --- | --- | --- |
+| Round 3 part 2, 1: a stale second device mass-restates a wider audience over a narrowing | D-311, D-312. Carry pins original bytes/positions; no mass entity restatement. Only the original author renews its own source and cannot refresh its position. A fallback's wider view is explicitly admitted, rather than described as private-only forever. | §4.11 carry/own actions; §4.9 source projection; keys/carry.json, renew.json, limits.json; a59–a61 |
+| Round 3 part 2, 4: concurrent audience edits, accepts and assignments lost at rotation | D-310, D-312. Sparse independent audience parts keep original positions; own omitted additions retry current since unless cancelled; the same rule spans any number of roots. No snapshot creation HLC supersedes the person's action. | §4.3, §4.11, §5.3–§5.4; keys/renew.json; a61 |
+| Round 3 part 2, 8: clock skew and request replay revive an ended follow | D-310. since is an epoch map, as_of and first-root time tests are removed, and end names requester/target/at. at is a random request name. Ended names never revive. | §4.3, §4.8–§4.9, §4.11; keys/audience.json; a62 |
+| Round 3 part 2, 9: hidden removal/new snapshot preserves a removed follower | D-315. The claim says it does, including a stale root/family rotator making that view authoritative. No claim that MACs detect selective omission. | §1.1, §1.3–§1.4, §4.11; keys/limits.json; a58 |
+| Round 3 part 2, 11: open rotates or does not rotate depending on paragraph | D-310. Every own root change rotates every existing family, including empty, open and card; each open epoch publishes its new secret. | §4.3, §4.8; keys/audience.json; a55/a60 |
+| Round 3 part 2, 12: display flips all old items/posts to Only us | D-312, D-315. Existing displayed audience/content remains; only new unauthorised writes use P and wait to share. Posts explicitly renew their audience before edit on the editing device, never in a mass repair. | §4.6, §4.11, §8.2, §13.23; keys/post.json, carry.json; a60 |
+| Round 2 part 2, 7: a hidden narrowing restores the older wider sealing audience | D-311/D-315. A delivered primary carry authenticates its exact narrow source and a stale background renewal cannot outrank it. Hiding the narrowing before a rotator sees it, or hiding that primary and showing a stale fallback, remains possible and is fully named in the claim. This is closed by an honest limitation, not a proof of freshness. | §1.1, §1.3–§1.4, §4.11; keys/limits.json; a58–a59 |
+| Round 2 part 2, 9: empty families keep old-root authority after rotation | D-310/D-311. Empty families rotate too; old-root additions count only by exact selected carry and the new snapshot's since/root rules. | §4.3, §4.11, §8.2; keys/audience.json; a55/a60 |
+
+### Departures and exactness beyond the direction
+
+1. **Carries bind ref plus digest, not bare op id** (D-311). An op id is not a content hash.
+   After revocation, the old key holder and operator can forge another MAC-valid old-root
+   payload under a carried id. The current-root carry must pin all authenticated bytes.
+   §4.9 defines full SHA-256 with its domain, canonical object and exclusions. Outgoing follow
+   statements have stable named refs because their incoming server delivery op id is not an
+   authenticated identity. Ref resolution retains versions by digest.
+2. **Root-writer priority is an authenticated assertion** (D-311). op.device_id is assigned by
+   the server and the unchanged stage 1 root does not bind a writing device. key.carry therefore
+   MACs by and primary. Only a device with its own applied root in its durable journal asserts
+   primary. This does not prove who wrote the root against a malicious current-root holder;
+   that holder already has full account authority. It prevents the operator or an old-root
+   holder from relabelling a fallback. Fallback ties use the lowest by; conflicting same-by
+   bodies or different primaries fail closed, never HLC order.
+3. **New family snapshots bind their selected carry** (D-311). Otherwise a fallback could turn
+   its stale members into a valid current-root snapshot that survived the later primary. A
+   late winning carry retires the other carry's snapshots for new writes, requiring successors.
+   Already disclosed ciphertext is not recalled. A hidden-primary fallback still can disclose
+   wider new writes: §1 explicitly admits that stronger freshness limit.
+4. **Own renewals bind original sources and preserve their merge positions** (D-312). Merely
+   writing again with a fresh HLC can overwrite a newer narrowing delivered later, even if the
+   renewing device wrote the old wider op itself. auth.d/source, MAC-bound version and sparse
+   parts make this testable. The authority layer consumes the existing ordinary merge winner
+   the direction asks for; it adds no cross-device clock comparison or time cutoff. Chorus's
+   pre-existing LWW-F merge still orders source ops; this is not a replacement sync protocol.
+5. **Removals carry observed epochs; request names are random** (D-310). A removal stops grants
+   and writes until its successor is applied, and its old since cannot invalidate a new epoch.
+   An exact named end remains a veto on that request's additions, not every future request for
+   that account. A 16-byte random at avoids accidental same-millisecond names on two devices;
+   it is no longer a timestamp or an order relation. bucket assign/unassign must become special
+   epoch-scoped projections in E4: today's whole-payload SET key would treat a since retry as
+   another element. §2.2/§4.8 explicitly identify this catalogue change.
+6. **Conservative private fallback is accepted at ingest** (D-312). Otherwise the old §8.2
+   rule would reject P while displayed metadata still says followers, contradicting both the
+   direction's private sealing and unchanged screen. P is an allowed under-sharing fallback;
+   posts use a fresh item key wrapped only to current P, never stale family wraps. It confers
+   no access on recipients and is kept as waiting-to-share on the owning device.
+7. **The carry is bounded** (D-317). Existing ops have a 256 KiB payload limit. Hash-bound refs
+   can exceed it on a large account, so the exact contract keeps a deterministic fitting prefix;
+   omitted authority stays private with a visible Sync issue, and only own actions renew
+   automatically. This is an explicit availability cost for review. No silent list truncation,
+   blanket confirmation of another device's suffix, or new unbounded op class is allowed.
+8. **Cards reconcile the lane A contract** (D-313). The precise IDENTITY correction is above:
+   fixed variant heir plus selector_id, append to the existing text AD row, never change its
+   encoding. Public selector coordinates and as_ids bind AD and accompany copies; source
+   remains server-only. This preserves ordinary ciphertext and prevents two selectors sharing
+   a row or an operator swapping their bounds/as_ids without an AD failure. Identity release
+   checks remain server policy, and do not grant a cryptographic freshness proof.
+9. **Field-class/code disagreements are settled** (D-314). feedParse's save-time-name claim was
+   wrong, so §6.7 now matches its evaluation-time resolution; name operands seal at every
+   depth. §2.2 names all E1/E3/E4 schema additions, whole attachment copies, forward handover
+   exclusion, Set create-only exclusions, legacy notes and v2 per-subject annotations. §12
+   lists DATA_MODEL's message.send.forward deletion, without editing that unauthorized file.
+
+### Review focus and handoff
+
+The least certain rule is fallback carry selection. The current-root MAC can authenticate a
+fallback's view but cannot establish that it is fresh, or that the primary device is dead.
+An operator can hide a narrowing/removal from D2, let D1 rotate with the correct primary,
+hide that primary, and show D2's stale fallback. D2 may publish new family keys and seal wider
+before the primary arrives. Binding snapshots to the selected carry stops that fallback's
+state remaining authoritative after the primary is delivered, but cannot recall those writes.
+The attack is admitted in §1 and keys/limits.json; reviewers must not mistake this rewrite for
+an authenticated freshness service. Also review source-preserving projection (especially
+field_visibility map entries), late-primary/epoch races, and the bounded carry's availability
+cost. No implementation or executable crypto fixture is claimed by these documentation commits.
+
+Validation for each group: api-check.py, projection-check.py and verify.py --changed=HEAD,
+plus git diff --check. The only repository files touched are ENCRYPTION.md, DECISIONS.md and
+this triage. The external running handoff is F:/DunBuild/revisit-scratch/e0c-notes.md.
+
+## Stage 2's first review (E0c round 1)
+
+Four reviews of stage 2 at `583af76f` (2026-11-17): Codex (A1, A2), Hydrogen S2a (Ha1–Ha9), S2b
+(Hb1–Hb9) and S2c (Hc1–Hc10). The files are in `F:\DunBuild\revisit-scratch\reviews\`
+(`stage2-astra.md`, `stage2-h-a.md`, `stage2-h-b.md`, `stage2-h-c.md`). No reviewer found the
+operator able to read content directly. Three findings let the operator alone widen who gets
+keys or forge structure (Hb1, Hb2, Hc1); about twenty strand or split honest devices, most of
+them in the carry and renewal machinery.
+
+Revised by claude-opus-5.5 on `t3/rewrite-encryption-audiences` (E0c round 2, taking over from
+gpt-6.1-sol, which wrote round 1), in six groups, D-324 to D-329. The direction was the owner's
+decision on stage 1 (D-320, 2026-11-17): concurrent key changes are refused, not merged, and the
+device that loses drops its change and tells the person. Applied here, that removes the fallback
+carry and every renewal: an honest server applies a key change whole or refuses it whole, and
+refuses a carry or a successor that misses an applied action, so nothing has to be merged or
+renewed afterwards. Stage 2 is **Revised (E0c round 2), awaiting a short re-review**; build no
+E4 from it yet.
+
+### Where each finding went
+
+Verdicts: **closed** (a rule closes it, named), **gone** (the machinery it is about no longer
+exists), **limit** (stated as a limit, quoted).
+
+| # | Finding | Verdict | Where |
+| --- | --- | --- | --- |
+| A1 | Renewed request versions need immutable retention, or a carry can't resolve its digest | Gone | D-324, D-325: requests are never renewed or carried; a request is stored once, in one version (§4.8 `follow.*` row "a stored request is never replaced"); a refused request is redone with the same `at`, which the server never stored. |
+| A2 | Concurrent post edits leave no current item key | Closed | D-328, §4.6: only `post.create` and `post.set_visibility` make item keys; the current item key is the `item_key` of the winning `post.set_visibility`; edits seal under it; wraps are a union, no list replaces another. |
+| Ha1 | An empty family's first member never gets the card key | Closed | D-327, §4.5: the card key is wrapped under every family's current epoch except `open`, empty ones included. |
+| Ha2 | A narrowing racing a root change and another device's restatement before an edit is undone or splits devices | Closed | D-328, §4.6 "What the server refuses", §4.11 Posts: every `post.set_visibility` names `based_on`; the server refuses a stale one (`conflict`); the restating device rebuilds from the narrowing. With the operator hiding the narrowing it is §1.3 step 3. |
+| Ha3 | A concurrent edit's new item key keeps wide wraps on a narrowed post | Closed | D-328, §4.6: edits never make item keys; an edit sealed under a key that is no longer current is refused `stale_key` and resealed under the narrowed key. |
+| Ha4 | A widening or restatement rewraps the old item key, so an earlier-removed member reads later edits | Closed | D-328, §4.6: every `post.set_visibility` makes a new item key; an edit after any wrapping-key change is preceded by one. |
+| Ha5 | One card key for every family: a card for one bucket opens for any follower the operator hands it to | Limit (owner-accepted, 2026-11-17) | D-327, §4.5, §1.3: "that a name card shown to only some of an account's followers stays out of reach of its other followers and followed accounts if the operator hands it to them (one card key serves all of them, §4.5)" is not claimed; README (§1.4) says so. Proposal P1 below. |
+| Ha6 | Crash between a last-family removal and the card rotation leaves the card key in use | Closed | D-327, §4.5, §4.11 "A key change is one batch": the card successor is in the removal's batch, and nothing is sealed under the old card epoch from the moment the device knows the removal. |
+| Ha7 | Not said that a member account's reset rotates the keys it held | Closed | D-329, §4.7 "When B's root changes": every change after setup is revoking, a reset once the person accepts it; §4.3 and §4.5 point there. |
+| Ha8 | Equal fingerprints don't authenticate the first pin | Closed | D-329, §4.7: equal fingerprints vouch for the compared epoch and later chained ones, not earlier ones; compare at the newest epoch, early. |
+| Ha9 | (a) selector `card` shape and `color`/`avatar_blob` on heir rows; (b) §4.6 omits followers/friends; (c) does a reissued request keep its `at` | Closed | (a) D-327, §4.5, §4.8: an array of ordinary member cards in `as_ids` order, no `color`/`avatar_blob` (bound as null). (b) §4.6 lists them. (c) D-325, §4.11 Follows: a redone request keeps its `at`. |
+| Hb1 | `card.set` has no MAC: the operator forges evictions, colours, avatars and selectors | Closed, part limit | D-327, §4.5 "Who vouches for a card", §4.8: `card.set` carries op `auth`, and the owner's devices take only authenticated ones. Other accounts authenticate a card's words by its envelope under the card key, whose AD binds the row, selector coordinates, `as_ids` and `avatar_blob`. Limit, §4.5: the operator "can still withhold a card, evict it with a null view, deliver an older card A replaced (availability and freshness, §1.3), or change `color`, which no associated data binds" (§3.3 is stage 1's, so `color` stays unbound). |
+| Hb2 | A bucket assignment renewed with a later `since` resurrects a removed member | Closed | D-326, §4.8, §4.11 Buckets: assignments are named (`at`); an unassignment names one and vetoes it for ever, in every epoch; nothing is renewed. |
+| Hb3 | A late primary carry stalls or poisons an applied fallback-bound epoch | Gone | D-324, §4.11: there is no fallback; the root, its carry and every family successor are one batch. |
+| Hb4 | Request renewals conflict with immutable request identity and optional version retention | Gone | D-324, D-325 (as A1). |
+| Hb5 | `follow.accept` has no stale `since` check; `since` keys per action undefined | Closed | D-325, §4.8: `since` is one integer, the requester's `following` or the target's `followers` epoch, checked `stale_key`; an end has no epoch. |
+| Hb6 | `bucket.*` `since`: integer in §4.8, map in §4.11 | Closed | D-326: an integer, the bucket's epoch; an unassignment has none. |
+| Hb7 | `key.audience.carry` null rule ambiguous | Gone, and closed | D-324: `key.audience` has no `carry`; `key.root.carry` is null if and only if the reason is `setup` or `reset` (§4.8 `key.carry` row, §4.11). |
+| Hb8 | A grant may name any historical exchange key of the recipient | Closed | D-329, §4.7, §4.8 `key.grant`: the recipient's current applied root's exchange key, else `stale_key`; hidden rotation is §1.1's signed-out-device row. |
+| Hb9 | `prev` wrap AD inputs; `prev` null rule; "carry body digest" naming | Closed | D-329, §4.9 filtered view: `what` = the kid of epoch n − 1's filtered record, `to` = `key:<kid of n>`, `context` = `prev`, then the kid check; §4.8: `prev` null if and only if epoch 1; the carry identifier is `key.root.carry` (§4.9). |
+| Hc1 | `follow.accept` has no signature the requester can check: the operator fakes an acceptance | Closed | D-325, §4.9, §4.11 Follows: `follow.accept.sig`, purpose `follow-accept`, checked through §4.7; a requester counts its request accepted only with it. A target's signed-out device with the operator could sign one; that gives the target's current devices the key and the signed-out device nothing (§4.11). |
+| Hc2 | A removal naming epoch 1 racing a rotation to epoch 2 leaves the member, or an other-initiated end names the wrong epochs | Closed | D-325, D-326, §4.3: removals carry no epoch and veto what they name in every epoch; a snapshot still listing a removed account makes a successor due on any device that knows the removal; the server refuses a successor that keeps a removed account. |
+| Hc3 | Renewing a refused (never stored) outbox op: other devices can't resolve its source; LWW orders by the fresh HLC | Gone | D-324, §4.11 "A refused write is redone, never renewed": the op is resealed and MACed again with its own id, kind and HLC; there is no source. |
+| Hc4 | Own-author renewal over a truncated carry overwrites a narrowing verified under the old root | Gone | D-324: no renewals and no truncation; the server refuses a carry that misses a current winner. |
+| Hc5 | An accepted follower is stranded if the accepting device is lost; a requester's moved `following` epoch strands its request | Closed (own rule) | D-325, §4.3, §5.3 step 3: an applied acceptance is in every later snapshot (the server refuses a successor without it); one that never reached the server never happened, and the person accepts again. A pending request is an admitted member of `following`, kept by every successor, effective once the signed acceptance verifies. |
+| Hc6 | Carry truncation can cut a family snapshot; resolving a carry conflict wipes older authority | Gone | D-324: snapshots aren't carried (the root's batch has every successor); a long carry is split into parts, never truncated; there are no carry conflicts to resolve. |
+| Hc7 | The rotation on a member's revoking root change has no trigger, verification, pause or reset rule | Closed | D-329, §4.7 "When B's root changes", §4.11, §5.4 step 2: one idempotent test (a family granted to B under an older exchange key), one batch with the card family, writes pause until applied, a reset once accepted. |
+| Hc8 | `since` for a family with no epoch yet; "friends, if applicable" | Closed | D-325, §4.3 "Which families exist": every family has epoch 1 from first sealing, a bucket from just after its creation; `friends` has no additions of its own. |
+| Hc9 | A late primary's successor `prev` and additions naming the invalidated epoch are undefined | Gone | D-324: no fallback, so nothing is invalidated. |
+| Hc10 | §5.3 step 3 says "A's own request" where B is the requester | Closed | §5.3 step 3 rewritten from B's side. |
+
+The fallback-carry assessments (Codex, S2a, S2b, S2c) all asked for the carry to be bound in the
+root and applied with it; D-324 does that and goes further (every family successor in the same
+batch, no second writer). The limit that remains is the one they said no small change closes:
+a device shown an older state before it rotates. §1.3 step 3 now reads: "A device shown an older
+state acts on it; if that device then rotates the root or a family, its view becomes the
+account's. That lasts until a device that knows better sees it: any device that knows of a
+removal applies it again, and a narrowing left out of a root's carry is listed on the device that
+made it, for the person to make again. … No device finishes another's interrupted key change from
+its own older view: a root change, its carry and its family keys are applied together or not at
+all (§4.11)."
+
+### New bytes
+
+- `root-carry` MAC, `key.root.carry_mac` (stage 2 field of a stage 1 record):
+  `b64(HMAC-SHA256(Kmacₑ, "chorus-mac/1" 0x00 lp("root-carry") lp(account id) u32be(epoch) lp(kid) lp(carry, empty if null)))`,
+  `e` the root's own epoch, `kid` its kid text, `carry` the 43-character identifier text.
+- Carry identifier: `carry_id = b64(SHA-256("chorus-carry/1" 0x00 lp(root) u16be(parts) refs(ops)))`,
+  `refs(ops) = u32be(count) ‖ (lp(ref) lp(digest)) × count` over the whole sorted list, the parts
+  concatenated in order. `key.carry` itself has no MAC.
+- `op` MAC (changed: `auth.d` and `source` removed):
+  `… lp("op") lp(account id) u32be(auth.e) lp(id) lp(kind) u32be(v) lp(scope) lp(entity_id, empty if none) lp(hlc) lp32(canonical payload)`.
+- `follow` MAC (changed): `… lp("follow") lp(requester account id) u32be(auth.e) lp(target account id) lp(at) u32be(since)`.
+- `audience` MAC (changed: `lp(carry)` removed):
+  `… lp("audience") lp(account id) lp(family) u32be(epoch) lp(kid) lp(root) lp(ring) lp(prev, empty if null) ls(members, sorted) lp(open, empty if absent)`.
+- `follow-accept` signature, `follow.accept.sig`: ECDSA P-256/SHA-256 by the target's `G_sig.e` over
+  `"chorus-sig/1" 0x00 lp("follow-accept") lp(target account id) u32be(sig.e) lp(requester account id) lp(at)`,
+  carried as `{by, e, s}`.
+- Authority digest: unchanged bytes; the authority object is now only an op's
+  `{id, kind, v, scope, entity_id, hlc, payload, auth}` (the request object is gone).
+- New plain payload fields: `key.root.carry`, `key.root.carry_mac`; `key.carry.part`, `parts`;
+  `bucket.assign.at`, `bucket.unassign.at`; `follow.accept.sig`; `post.set_visibility.item_key`
+  and `based_on`. Removed: `key.carry.by`, `primary`, `mac`; `key.audience.carry`; `auth.d`,
+  `auth.source`; `post.edit.keys`; `since` on ends and unassignments.
+
+### Proposal for the owner
+
+- **P1 (Ha5).** Keep one card key per account and say so: §1.3 now doesn't claim that a name card
+  shown to only some followers stays from the rest if the operator hands it over, and the README
+  text (still the agent's proposal, open point 22) adds: "Anyone who follows you, or whom you
+  follow, can read the names of members you show to only some of them, if the server hands those
+  name cards over." The alternative is a card key per family (a card sealed once per audience it
+  reaches), which multiplies card writes on every rotation. The design is built on P1.
+  *Confirmed by the owner, 2026-11-17 (D-327; "Stage 2's round 2 re-review", Owner decision).*
+
+Everything else a person now sees is D-320's accepted pattern ("the person redoes it"): a change
+the server refused and the device dropped because an end or unassignment cancels it; an applied
+change left out of a carry by a misled rotator (only with a dishonest server); the person's post
+visibility change that lost to another real change; an acceptance whose device was lost before
+it reached the server.
+
+### Edits outside stage 2's listed sections, and stage 1 text for the other branch
+
+Stage 2's own text that sits in shared sections was edited: §1.1's operator row, §1.3 step 3 and
+the not-claimed list, §1.4's README bullet and closing paragraph, §2.2's rows for
+`post.set_visibility`, `post.edit`, `bucket.*`/`follow.*` and the `keys` phase row, §4.8's
+"Who writes what" stage 2 sentence, §4.9's MAC rows `audience`/`op`/`follow`/`root-carry` and a
+`follow-accept` row added at the end of the signatures table, §8.2's stage 2 paragraph, §11.1's
+E4 row, §11.2's stage 2 fixtures, §11.3 a58–a62, §12, §13.22–23. Nothing in §4.1, §4.2, the
+stage 1 rows of §4.8, §4.9's stage 1 statements, §5.1, §5.2, §5.6, §5.7, §5.9 or §9 changed.
+
+For the stage 1 branch, when the two meet:
+1. `key.root`'s row (§4.8) should list the stage 2 fields `carry` and `carry_mac`; they are
+   specified in the `key.carry` row and §4.11 meanwhile. If stage 1 prefers to put `carry` in
+   the root's own MAC fields, `root-carry` can go.
+2. "Epochs go alone" (§4.8) should say that stage 2 pushes a key change as one batch (§4.11).
+3. §5.6 step 5 still says "stage 2's fallback carry, family rotations and grants are due on a
+   remaining device": it should say the rotating device's root batch carries the carry and the
+   family successors, and grants are due on any remaining device.
+4. §9.1's version gate should keep a build without E4 from writing a `key.root` for an account
+   that has family epochs (the server also refuses one without `carry`).
+5. SYNC needs a push batch applied whole or refused whole (§12 lists it).
+
+### Least sure, for the re-review
+
+The server's completeness check on a carry: "exactly the account's current winning authenticated
+audience parts as the server projects them". It makes honest races refused instead of merged,
+but the server must project, per audience part (`field_visibility` entries included), the
+ordinary merge winner among ops that carry `auth`, carried ones included, compute each digest
+from stored bytes, and keep doing so while ops keep arriving (a busy account could refuse a
+rotator several times). Reviewers should check that the server can always compute that set from
+plain data, that no honest op that should count can fall outside it (a restore-window op, a
+`P`-sealed pending value), and the admitted-membership equality check on successors in the same
+way.
+
+Validation for each group: api-check.py, projection-check.py and git diff --check. Notes:
+`F:\DunBuild\revisit-scratch\e0c-r2-notes.md`.
+
+## Stage 2's round 2 re-review
+
+Three readers re-reviewed round 2 at `b6ecd4c8` (2026-11-17): Astra (Codex, R1–R3) and Hydrogen
+S2r-a (a1–a11) and S2r-b (b1–b9); the notes are `F:\DunBuild\revisit-scratch\reviews\stage2-r2-astra.md`,
+`stage2-r2-h-a.md` and `stage2-r2-h-b.md`. **None found an operator-alone fault.** They found
+build-level gaps, converging on two: the server's exactness checks (a busy account starves a
+revocation; a restore-window or omitted old op deadlocks every later carry; server and device
+disagree on deleted entities and unblocks), and resets (a keyless device can't write `prev`;
+pre-reset ops stay in the carry projection; acceptances signed before a reset stop verifying).
+
+Revised by claude-opus-5.5 (E0c round 3), D-332 to D-334, with D-316 and D-324 to D-329 amended
+in place. D-320's model and round 2's bytes are kept. Stage 2 is **Revised (E0c round 3),
+awaiting a short re-review**; build no E4 from it yet.
+
+### Theme 1: the server refuses only what could widen (D-332)
+
+Devices now decide each audience part by the ordinary merge among every op for it whose `auth`
+verifies under any root since the last reset, and count the winner only if it is under the
+current root or carried (§4.11, opening paragraphs). An uncarried older-root op keeps its merge
+position but gives nothing, so it can only make its part private. That makes omission and
+staleness harmless in the narrowing direction, and the server no longer projects winners. The
+exact predicate the server evaluates on a key change's batch (§4.11 "What the server refuses",
+§4.8 rows, §8.2), all from plain fields, `conflict` unless stated:
+
+1. each epoch in the batch is its family's `latest + 1` (stage 1's checks for the root);
+2. each successor's `members` ⊆ admitted(family), where admitted is computed from applied
+   requests, acceptances and assignments less those an applied end or unassignment names
+   (followers: requesters of A's applied acceptances; following: targets of A's applied
+   requests; friends: both; bucket: unvetoed assignments of admitted followers);
+3. every carry part present, well formed, ≤ 256 KiB, sorted with none twice, and
+   `key.root.carry` = the §4.9 SHA-256 the server computes over the parts;
+4. each carry ref is an applied, `auth`-carrying, audience-setting op of the account (never a
+   post kind), its digest equals the server's own over the stored op, and its `auth.e` is the
+   previous root's number or the previous root's carry names it with that digest.
+
+Nothing else: no completeness, no "is this the winner", no equality of members. Every input is
+a plain field the server already stores (epochs, `auth.e`, kinds, refs, stored bytes, follow and
+bucket rows). Soundness: devices count the winner by the merge over all authenticated ops, so a
+carry that leaves a winner out leaves its part private, one that names a superseded op counts it
+for nothing, and a successor that leaves an account out grants it nothing; test 2 is exactly
+what a removal must exclude, test 4 is what a carry must not bring back, and devices repeat
+both. So no honest action that arrives while a batch waits can refuse it except a removal of an
+account it lists, and each retry takes that removal in: a busy account's revocation gets
+through. What a late action costs is said, not hidden: an addition left out is made again with
+its name (by its device, or by any device while its root is current; §4.3 "An addition left
+out"); an old-root audience change left out leaves its part private and is listed for the
+person (D-320). No 0–30 s wait precedes a person's root change or a retry.
+
+### Theme 2: a reset starts every family again (D-333)
+
+After a reset the device that reset, once the reset root is applied and the person has seen the
+lists (as at first sealing), writes every family's first epoch under the reset root as one
+batch, `latest + 1`, `prev: null` (allowed by the server only there and at epoch 1), members from
+those lists. Nothing before the reset counts or takes a merge position, and test 4 above starts
+at the reset root, so the pre-reset log never enters a carry test. Acceptances a requester can't
+count (made while the target was unsealed, or signed before the target's reset) are signed again
+by any device of the target whose current `followers` snapshot lists the requester
+(`keys::due`), with the same names. What the person sees: the lists to confirm at a reset;
+followers see "@a started over with new keys" and accept it, as before.
+
+### Where each finding went
+
+Verdicts: **closed** (a rule closes it, named), **limit** (stated as a limit), **stage 1** (text
+the other branch owns, listed below).
+
+| # | Finding | Verdict | Where |
+| --- | --- | --- | --- |
+| Astra R1 | Exactness retries starve a rotation | Closed | D-332, §4.11 "What the server refuses": no concurrent addition or audience change can refuse a batch; no wait before a person's root change or a retry; `keys/races.json`. No reservation step: the checks no longer need one. |
+| Astra R2 | The carry identifier doesn't bind part boundaries, but the fixture says it does | Closed (wording) | D-324 amended, §4.9: the identifier binds the list and the number of parts, not the split; `keys/carry.json` now expects one identifier for two splits with the same part count. No byte change. |
+| Astra R3 | A follow accepted before the target seals has no signed acceptance | Closed | D-333, §4.11 "Signing an acceptance again", §5.3 step 3: any device of the target signs again each listed acceptance with no `sig` on its chain; `keys/reset.json`. |
+| a1 | Reset: `prev` impossible; the root-batch rule contradicts §5.9 | Closed | D-333, §4.3 "A reset starts every family again", §4.8 `key.audience` (`prev` null at a reset root's first epoch; setup and reset first epochs are their own batch after the root), §4.9 filtered view. |
+| a2 | Acceptances signed before the target's reset stop verifying | Closed | D-333, §4.7 "Before a reset", §4.11 "Signing an acceptance again". |
+| a3 | A narrowing rebuilt with its old HLC loses the merge to the restatement | Closed | D-328 amended, §4.6: a conflict-refused `post.set_visibility` is rebuilt as a new op with a later HLC; the server refuses one whose HLC isn't later than its `based_on`'s; a refused restatement is dropped when the winner's key is current-only. |
+| a4 | Carry completeness deadlocks after a restore-window op or a stale omission; deleted entities | Closed | D-332: test 4 is the device's own set (previous root or previous carry); the server never checks completeness; deleted entities' parts are carried by devices and don't concern the server. |
+| a5 | The card family due for ever when no family matches B's older key | Closed | D-329 amended, §4.7: the card family is due if and only if a family is, or the current card epoch is wrapped under a family epoch granted to B's older key (Hydrogen's fix). |
+| a6 | Unblock revives server admission, deadlocking successors | Closed | D-332, §4.3: a block is written with named ends of every request between the two accounts; "less blocked accounts" is gone from the admitted membership; and test 2 never refuses an omission anyway. |
+| a7 | `follow.accept.sig` inside or outside the payload; `at` in `follow-accept` | Closed | D-325 amended, §4.7, §4.8, §4.9: `sig` is inside the payload, made before `auth`, covered by the op MAC (b3's reading; a7 proposed the other, and both asked for one); `at` is the request name, not an HLC. |
+| a8 | Busy-account starvation with the 0–30 s wait | Closed | As Astra R1. |
+| a9 | An older-root `card.set` or `post.set_visibility` with a later HLC wins over a current-root one | Closed, part limit | D-327, D-328 amended: root number first, then the merge (§4.5, §4.6). Limit, stated in §1.1, §1.3 step 5 and §4.11 Posts: with the operator, a device signed out since can change the audience of a post untouched since the rotation (posts aren't carried, so nothing tells that change from one made before the sign-out). For the owner, below. |
+| a10 | Stage 1 contradictions (§5.1 step 6, E3-rotated accounts, §5.6) | Closed for stage 2; stage 1 | E3-rotated accounts: D-333, §4.11 (a root with no carry in an account that had no family epoch carries nothing, and the first E4 device writes epoch 1 under it). §5.1 step 6 and §5.6 steps 2, 3 and 5 are stage 1 text: listed below. |
+| a11 | Wording: "(below)", the bucket epoch 1 writer, §4.6 attachments, §4.5 "admitted" | Closed | §4.7 "(above)"; §4.3 any device writes a missing bucket epoch 1; §4.6 attachments checked when the post that lists them arrives (§8.2, aligned only in round 5, "Stage 2's rounds 3-4 re-review"); §4.5 "admitted to none of them". |
+| b1 | A reset can't build `key.audience`; pre-reset ops wedge carries; members after a reset | Closed | As a1 and a4; members come from the confirmed lists, checked by test 2. |
+| b2 | Restore-window old ops wedge carries and successors | Closed, not as proposed | D-332, §8.2: rather than refusing restored ops, neither check can be wedged by them: an uncarried old op only makes its part private on devices, and an old addition counts only if made again. |
+| b3 | `follow.accept.sig` placement | Closed | As a7 (b3's reading). |
+| b4 | "The root record stays the same" breaks `carry` and `carry_mac` on a rebuilt carry | Closed | §4.11: a rebuilt batch changes only the root's `carry` and `carry_mac`. |
+| b5 | Busy-account starvation | Closed | As Astra R1. |
+| b6 | Deleted entities and unauthenticated winners; a crashed bucket creator | Closed | D-332, §4.11 opening (authenticated ops only, deleted and archived entities included; the server projects no winners); §4.3 bucket epoch 1 from any device, and no successor at a root change for a bucket with no epoch. |
+| b7 | §9.1's gate lets E2/E3 builds into an E4 account | Closed | D-334, §8.2: `seal2` joins `account.needs` at the first `key.audience`. §9.1 (stage 1) should name it. |
+| b8 | Stage 1 text contradicts the batch and no-fallback rules | Stage 1 | Listed in round 2; still for the other branch (below). |
+| b9 | `carry_id` binds the part count, not the split | Closed (wording) | As Astra R2. |
+
+### Bytes changed relative to round 2
+
+No MAC, signature, digest or identifier layout changed. Fixed where round 2 allowed two
+readings: `follow.accept`'s op MAC input is its canonical payload with `sig` in it (§4.9), and
+the `follow-accept` statement's `lp(at)` is the 22-character request name. New allowed values,
+not new bytes: `key.audience.prev` null at a family's first epoch under a `reset` root;
+`account.needs` may hold `seal2`. New server rules on plain fields: a `post.set_visibility`'s HLC
+later than its `based_on`'s; a request or acceptance may be stated again with the same names
+(every statement kept, each counting against its own `since`).
+
+### For the owner
+
+- **P1 (round 2): decided by the owner, 2026-11-17** (below).
+- **A post untouched since a rotation: answered by the owner, 2026-11-17: closed at constant size (D-338, "Stage 2 reopened for D-338" below).** With the operator, a device signed out since can
+  change such a post's audience under the old root (posts aren't carried, so nothing tells that
+  change from one made before the sign-out), and the next edit restates it. Stated as a limit
+  (§1.1, §1.3 step 5). Closing it would mean carrying each post's current visibility op in the
+  root's carry (a ref per post with an audience, every rotation). The agent's suggestion is to
+  keep the limit: such a device already holds the keys to those posts' existing content.
+- What the person now sees from honest races (D-320's pattern): an audience change made on one
+  device in the seconds while another device's root change was in flight is listed "Your change
+  to … didn't go through; make it again if you still want it", and its part stays private
+  meanwhile. At a reset, the follower, following and bucket lists to confirm, as at setup.
+
+### Owner decision (2026-11-17)
+
+**P1 is confirmed: one card key per account** (D-327, "owner, 2026-11-17"). The owner's reason:
+the names of members shown to only some followers are not visible in the app; they leak only if
+the server operator hands those cards over against the delivery rule, and a modified client
+with a valid login cannot get them from an honest server. The text now says exactly that: §1.3's
+not-claimed list says the gap needs the operator or a fault in the server's delivery rule and
+that no ordinary user can see those names; §4.5 says the same; the README text (§1.4) no longer
+reads as if any follower could see them, and says it takes whoever runs the server handing them
+over deliberately, or a bug in that rule. Ha5's verdict stays "limit", now an owner-accepted one.
+
+### Edits outside stage 2's listed sections, and stage 1 text for the other branch
+
+Shared-section edits: §1.1's operator row (the lists at a reset) and signed-out row (its
+"Cannot", the post exception); §1.3 steps 1 and 5; §4.9's root-fields sentence (`at` "in every
+statement but `follow-accept`"); §11.1's E4 row; §12. For the stage 1 branch, after round 2's
+five:
+
+6. §5.9 step 3: the reset root is pushed alone; stage 2's first epochs under it follow as their
+   own batch with `prev: null`, after the person confirms the lists (§4.3).
+7. §5.1 step 6: "the families that have members" should be every family, empty ones included.
+8. §5.6 steps 2 and 3: the root is not pushed alone and the carry isn't separate (one batch).
+9. §9.1: name `seal2` (D-334) beside `seal1`.
+
+### Least sure, for the re-review
+
+- The merge over all authenticated ops since the last reset (§4.11 opening): check that no
+  honest flow needs an uncarried old op ignored rather than keeping its merge position, and
+  that a part it leaves private is always shown to the person who can fix it.
+- Additions made again across a root change only by their own device: a lost device then costs
+  the person an acceptance. Check that any-device-under-the-same-root is safe (it relies on a
+  device signed out never holding the current root).
+- The re-signing rule takes the `followers` snapshot as the authority to sign acceptances: check
+  it can't sign for an account a removal has ended but a stale snapshot still lists (the end is
+  a veto the signing device checks).
+
+Validation for each group: api-check.py, projection-check.py and git diff --check. Notes:
+`F:\DunBuild\revisit-scratch\e0c-r3-notes.md`.
+
+### Owner decisions after round 3
+
+- **D-340 (owner, 2026-11-17):** account display names and avatars are sealed under
+  their card key. Account cards cover followers, followed accounts and space co-members;
+  strangers and devices without an open card use `@handle` and a generic avatar. The server
+  needs the plain handle, never a plain display name or avatar. ENCRYPTION §1.2, §2.2–§2.3,
+  §4.5, §6.3, §11.2 and resolved point 2 in §13 updated.
+
+- **A post untouched since a rotation:** limit kept by default, awaiting the owner's answer (asked 2026-11-17). *Answered later the same day: closed by D-338 (below).*
+  The owner has not accepted this limit. Keep the existing design: each post's visibility is
+  not carried in the root's carry. The question and its cost remain under "For the owner" above.
+
+Status after round 4: revised (E0c round 4), awaiting a short re-review (done; below).
+
+## Stage 2's rounds 3-4 re-review
+
+Three reviewers re-read rounds 3 and 4 (notes `F:\DunBuild\revisit-scratch\reviews\stage2-r3-sol.md`,
+`stage2-r3-astra.md`, `stage2-r3-h.md`). None found a fault that breaks the claim; the design
+stands. Astra and Hydrogen confirmed every round 2 finding closed except a11 (below) and the
+stage 1 branch edits already tracked (a10, b7, b8). E0c round 5 (claude-opus-5.5, 2026-11-17)
+fixes only what they found, each with the smallest change, and does not redesign.
+
+| Finding | Severity | Where it is closed |
+| --- | --- | --- |
+| sol 1: the blanket "no device writes an op again for another device" contradicts §4.3's repair by any device and the acceptance re-signing | Wording | §4.11 "A refused write is redone, never renewed" names the two repairs as the only exceptions (an addition a successor left out, §4.3; an acceptance signed again, §4.11 Follows); D-324 amended. |
+| Astra 1: §8.2 refuses an attachment under another key than the post's current item key, but §4.6 writes attachments first and checks them when the post arrives; a11 only partly closed | Will not build | §8.2 now refuses the post that lists an attachment not sealed under one of its `keys`' item keys, checked when that post arrives, never when the attachment does; only an edit is refused on arrival. a11 is now closed. D-328 amended. |
+| Hydrogen 1: §6.2 rows and pushes carry plain `display_name`, no account card, and fall back to the display name | Will not build | §6.2: `account` is `{id, handle}` (plus a plain `display_name` only while the account's `account.set` is still plain); `cards` includes the account's `of_type: "account"` card where the recipient is in its delivery set; a device without it, and the web push fallback, show `@handle` and a generic avatar. D-340 amended. |
+| Hydrogen 2: §2.4 says account avatars stay plain files | Will not build | §2.4 Blobs row: account avatars are sealed (D-340, §4.5); custom emoji stay plain. |
+| Hydrogen 3: `account.set` card sealing can't work before the account has a card key; `account.avatar_key` missing from the phase table | Will not build | §2.2 `account.set` row: sealed from E4 only, from the account's first `key.audience`; plain before (E3 included), written again sealed with the account card then, older plain values sealed in place at E6 (§9.4). New phase-table row for `account.avatar_key` and the sealed fields; §11.1's E4 row names the account card. D-340 amended. |
+| Hydrogen 4: §4.11's audience-part merge orders by HLC across roots, so an uncarried older-root op with a far-future HLC beats a current-root op | Weakens | §4.11: root number (`auth.e`) first, then the ordinary merge, as §4.5 and §4.6 already do; a redone op's merge position is the current root, then its HLC; `keys/carry.json` gains the case. D-332 amended. |
+| Hydrogen 5: three wording slips | Wording | §4.3 reset: `latest + 1`, or 1 with no prior epoch (D-333 amended); §4.8 `key.audience`: a family's epoch 1 when it has none yet (first sealing of an account sealed before E4, a bucket made later) is its own batch (D-333 amended); §4.8 `bucket.assign`: every statement kept in the log, the projection keeps the newest, as for follows (D-326 amended). |
+
+No bytes change. Commits: `ec177d00` (sol 1, Astra 1), `e90f1f79` (Hydrogen 1-3), `bb1fac84`
+(Hydrogen 4), `ed65e45e` (Hydrogen 5), `904a1512` (decisions), and this section with the status.
+
+**Status: Signed off by the orchestrator, 2026-11-17.**
+
+The round 3 and 4 re-review (Sol on part, Astra on the rest, Hydrogen on all) found no fault
+that breaks the claim; round 5 fixed its one wording point, its one build gap (§8.2's
+attachment check) and Hydrogen's five findings without changing any byte. The orchestrator read
+every round 5 edit against the findings (§4.11's root-first merge and repair exceptions, §6.2's
+plain account details and fallback, §2.2's E4 phase for account cards, §2.4, §4.3, §4.8, §8.2)
+and found each as asked. Open for the owner: whether to keep the stated limit on a post
+untouched since a rotation (kept by default). Stage 2 is built in E4, after stage 1's E2 and E3.
+
+## Stage 2 reopened for D-338 (E0c round 6, 2026-11-17)
+
+The owner answered the open question: the limit on a post untouched since a rotation is closed,
+at constant size, by one fingerprint of every post's current visibility decision per root
+change. Stage 2 reopens only for this; nothing else changed. claude-opus-5.5 specified it.
+
+| What the owner asked | Where it is specified |
+| --- | --- |
+| One fingerprint per root change, in the root's batch | §4.8 `key.carry` row (`key.root.posts`, `seen`), §4.9 `posts_id` and `root-carry`, §4.11 "Posts" |
+| The exact bytes, authenticated | `posts_id = b64(SHA-256("chorus-posts/1" 0x00 lp(root) refs(entries)))` over `[post id, chorus-authority/1 digest]` sorted by post id; bound by `carry_mac` (`root-carry` gains lp(posts)) |
+| Other devices compute it from their own copy; a device that links later or was offline | §4.11 "Posts", "Checking it": the roots since the last reset in order; `D_i(p)` = greatest by root number, then the ordinary merge, of p's visibility ops under root i − 1 and `D_{i−1}(p)`; candidate (1) every such op held, then (2) only those before root i's `key.root` in the server's log; any match is exact, so the operator can only cause a mismatch |
+| An older-root op not fixed never counts; the person is told on the authoring device | §4.11 "Posts", "No authority" (D-320's wording); §4.6 current item key |
+| Disagreement | §4.11 "When they disagree": the posts decided below that root lose authority on that device, Sync issues, nothing restated, cleared at a later matching root; no approval path (no device can tell which post differs) |
+| Cost at 10,000 posts | §4.11 "Cost", §10: 730 KB hashed per root, 0.44 ms measured on the PC, estimated 1–4 ms on a phone; record digests once per synced op, estimated 0.1–0.3 s for 10,000 on a phone for a device that links later |
+| Interaction with D-328 | §4.6 "At a root change": the fingerprint pins each decider's digest (so its `item_key`, `keys`, `based_on`); every change still makes a new item key; the server's `based_on` winner stays the plain one |
+| The stated limit | Removed from §1.1 and §4.11; §1.3 step 5 restates what remains; §13 point 22 updated |
+| Fixtures | §11.2 `keys/posts.json` (forged old-root widening rejected; honest late old-root change fixed by the rebuilt root, redone, or dropped and reported; a device joining after the rotation agrees), `crypto/mac.json`, `keys/races.json`; §11.3 a65 |
+
+**A departure the reviewer should check.** For devices to recompute the writer's list, the
+writer's copy must be complete when the root lands. The design adds a fifth server test (D-332
+amended): a root whose `seen` (the writer's cursor) is below the seq of an applied post
+visibility op is refused, and the writer rebuilds it changing only `carry`, `posts`, `seen` and
+`carry_mac`. Without it an honest change made in the seconds before the root lands would make
+every other device disagree. The cost: a root change, unlike a removal or revocation, can now
+be refused by a post visibility change made by the person on another device between a retry's
+sync and push (a signed-out device has no session to make one). `seen` is in no MAC: a wrong
+value only gets the root refused or lets a dishonest server skip a check it could skip anyway.
+
+**What remains** (§1.3 step 5): what the rotating device held when it wrote the root counts,
+as with the carry; a device not yet shown the rotation still counts old-root ops; a post the
+writer was shown in an older state is fixed as shown (§1.3 step 3), though a device that holds
+the newer op now sees a disagreement instead of nothing.
+
+Bytes changed: `root-carry`'s fields; `key.root` gains `posts` and `seen`; new `posts_id`.
+Commits: `221e5f6f` (the design), `847ace07` (fixture, audit case, phase row, doc list), and
+the decisions, triage and status commit.
+
+Status after round 6: revised (E0c round 6, D-338), awaiting a short re-review (done; below).
+
+## D-338's first review
+
+Hydrogen reviewed round 6 (notes `stage2-r6-h.md`: breaks 2, will not build 3, weakens 3,
+wording 1; the second reviewer's run stopped on a usage limit). It confirmed that the operator
+cannot make a device accept a list other than the writer's, that the bytes are unambiguous and
+that a reset excludes what came before it. The owner's rule was the fingerprint (B) if it can
+be made clean, else the fallback (A: devices online at a rotation refuse a widening old-root
+post change that arrives afterwards; the stated limit for devices offline through it stays).
+
+**Decision: B.** Every finding had a sound, small fix, and none of them needs a rule I couldn't
+state exactly. The two that broke it came from round 6's own additions (a disagreeing writer's
+partial list, a rebuild that trusted the winner), not from the fingerprint. The server test
+that made the list deterministic (test 5) is replaced by a rule devices apply themselves: the
+list is over the ops at or below the writer's `seen`, which is now under `carry_mac`. That
+removes the starvation (H8), the reset and pre-E4 refusals (H4) and the two-candidate rule,
+which is no longer needed: there is one computation in one order, and any change the operator
+makes only causes a disagreement. What B costs over round 6: an honest post change in the
+seconds between the writer's sync and its root is dropped and listed rather than refused and
+fixed, and a restore can make a device disagree about a root written after the backup.
+
+| Finding | Severity | Where it is closed |
+| --- | --- | --- |
+| H1: a disagreeing writer's root leaves every device disagreeing for ever | Breaks | §4.11 "Posts", "When they disagree": a root written by a disagreeing device has `posts` and `seen` null, so every device has `D` none there and all agree again; older posts then need their audience set again (closed, never wider). Fixture "A disagreement clears" (`keys/posts.json`). |
+| H2: §4.6's conflict rebuild takes a winner that may not count | Breaks | §4.6 "What the server refuses": rebuilt from the winner only if it counts; otherwise restate to `P` based on it and show the person's change to make again. Fixture "A conflict rebuilt from a winner that doesn't count". D-328 amended. |
+| H3: "No authority" said "wins the ordinary merge" | Will not build | §4.11 "Posts": "greatest" is defined once as root number first, then the ordinary merge; "No authority" uses the post's greatest visibility op of all. |
+| H4: test 5 refuses reset roots and pre-E4 roots | Will not build | Test 5 removed. `D_i` is none, with nothing checked, when `posts` is null (setup, reset, a root rotated before E4, a disagreeing writer's root). §4.8 `key.carry` row, §4.9, §4.11. |
+| H5: the server's `based_on` decider for a post with no `auth` | Will not build | §4.6: or the `post.create` while none of the post's ops carries `auth` (from before E4). D-328 amended. |
+| H6: a restored server can defeat both candidates | Weakens | The candidates are gone; §4.11 "A restored server" states the limit: a root in the backup checks as before; one written after the backup may make a device that first checks it on the restored server disagree, never agree to another list. |
+| H7: the writer must use only applied, synced ops | Weakens | §4.11 "Writing it": applied ops synced through `seen`, never the outbox; the root is pushed before its own pending ops, which are redone under the new root. |
+| H8: test 5 lets a busy account hold up a sign-out | Weakens | Test 5 removed; §4.11's four tests are back and the starvation claim is whole again ("never starved by additions, audience changes or posts"); §8.2; `keys/races.json`; a65. D-332 amended. |
+| H9: the 65 535-entry limit against a u32be-counted list | Wording | §4.9: the fingerprint is a `refs` list counted by u32be (up to 2³² − 1 entries); the 65 535 limit is for `ls` lists and `lp` inputs. |
+
+Bytes changed relative to round 6: `root-carry` gains u64be(seen, 0 if null) after lp(posts);
+`seen` is now authenticated and read by devices; `posts` and `seen` are null together (also at
+a disagreeing writer's root). `posts_id` is unchanged.
+
+**What remains** (§4.11 "Posts", "What remains"; §1.3 step 5): what the writer had synced when
+it wrote the root counts, as with the carry; a device not yet shown the rotation still counts
+old-root ops; an honest change made in the seconds before a root is dropped and listed; the
+operator can make a device disagree (adding, withholding or, after a restore, renumbering ops),
+which only closes: that device's edits make posts private, and a root it writes leaves every
+older post without authority until the person sets it again.
+
+Commits: `c33f0aa8` (ENCRYPTION), and the decisions, triage and status commit.
+
+**Status: Revised (E0c round 7, D-338), awaiting a short re-review.**
+
+### Stage 2 signed off again (orchestrator, 2026-11-17)
+
+D-338 (the post fingerprint, round 7) was re-reviewed by Astra (no findings) and Hydrogen (one
+wording point: §4.6's rebuild when the winner does not count merged the edit case and the
+visibility-only case; the orchestrator split it, so a push holding only the person's own
+visibility change writes nothing and the change is shown to redo). Hydrogen confirmed: the
+operator cannot make a device accept another list; honest devices converge; `seq <= seen` is
+deterministic, with the restore limit stated; nothing about posts can hold up a sign-out; the
+bytes of `posts_id` and `root-carry` are unambiguous. Stage 2 is signed off; it is built in E4.
