@@ -1329,9 +1329,18 @@ fn writer_case(kind: &str, record: &Value, creator: Option<Created<'_>>, form: F
             return false;
         }
     };
-    let failures = check(kind, &out);
+    readers_accept(kind, &out, creator, form, expected);
+    true
+}
+
+/// What every writer success must be: the server's check passes, the opener names every sealed path
+/// with no failure and nothing newer, opening with the keys gives back `expected` with nothing
+/// locked, and the sealed record re-planned is the empty list, finishes unchanged and is refused by
+/// a reseal.
+fn readers_accept(kind: &str, out: &Value, creator: Option<Created<'_>>, form: Form, expected: &Value) {
+    let failures = check(kind, out);
     assert!(failures.is_empty(), "{kind} ({form:?}): a writer success the server refuses: {failures:?}");
-    let opener = open_plan(parts_of(kind, &out), creator);
+    let opener = open_plan(parts_of(kind, out), creator);
     assert!(
         opener.failures.is_empty() && opener.newer.is_empty(),
         "{kind} ({form:?}): a writer success the opener refuses: {:?} newer {:?}",
@@ -1339,23 +1348,63 @@ fn writer_case(kind: &str, record: &Value, creator: Option<Created<'_>>, form: F
         opener.newer
     );
     let keys = all_keys();
-    let opened = open(parts_of(kind, &out), creator, |_, _, _| keys.clone())
+    let opened = open(parts_of(kind, out), creator, |_, _, _| keys.clone())
         .unwrap_or_else(|f| panic!("{kind} ({form:?}): a writer success did not open: {f:?}"));
     assert!(opened.locked.is_empty(), "{kind}: locked {:?}", opened.locked);
     assert_eq!(&opened.op, expected, "{kind} ({form:?}): a writer success opened to another record");
-    let again = plan(parts_of(kind, &out), creator).unwrap_or_else(|e| panic!("{kind}: the sealed record: {e}"));
+    let again = plan(parts_of(kind, out), creator).unwrap_or_else(|e| panic!("{kind}: the sealed record: {e}"));
     assert!(
         again.is_empty(),
         "{kind}: the sealed record planned {:?}",
         again.iter().map(|s| &s.path).collect::<Vec<_>>()
     );
-    let unchanged = finish(parts_of(kind, &out), creator, &again.input, &[])
+    let unchanged = finish(parts_of(kind, out), creator, &again.input, &[])
         .unwrap_or_else(|e| panic!("{kind}: finishing the sealed record again: {e}"));
-    assert_eq!(unchanged, out, "{kind}: finishing the sealed record changed it");
-    if out != *expected {
-        assert!(reseal(parts_of(kind, &out), creator).is_err(), "{kind}: a reseal planned around envelopes");
+    assert_eq!(&unchanged, out, "{kind}: finishing the sealed record changed it");
+    if out != expected {
+        assert!(reseal(parts_of(kind, out), creator).is_err(), "{kind}: a reseal planned around envelopes");
     }
-    true
+}
+
+/// The value at the typed segments `classify` recorded for a path, as `op::at` reads it.
+fn get<'a>(root: &'a Value, segments: &[Segment]) -> Option<&'a Value> {
+    segments.iter().try_fold(root, |cur, segment| match (cur, segment) {
+        (Value::Object(map), Segment::Key(key)) => map.get(key),
+        (Value::Array(items), Segment::Index(index)) => items.get(*index),
+        (Value::Array(items), Segment::Id(id)) => {
+            items.iter().find(|item| item.get("id").and_then(Value::as_str) == Some(id.as_str()))
+        }
+        _ => None,
+    })
+}
+
+/// A record whose file key (or a card's own avatar key) is what the generator drew rather than
+/// `b64(F)` for 32 bytes (§3.6), beside `good`, the same record with a genuine key. The plan refuses
+/// it; so must a `finish` called directly by a caller that sealed the drawn key itself, with the AD
+/// the good record's plan names (§3.3's AD does not depend on the sealed value). A success at
+/// either is held to every reader (laneB E1 r6 review finding 1, fix-r7 item 1).
+fn bad_file_key(kind: &str, raw: &Value, good: &Value, report: &mut Report) {
+    let created = created_for(kind);
+    let creator = created.as_ref().map(|c| Created { account_id: "acc_creator", payload: c });
+    let Ok(slots) = plan(parts_of(kind, good), creator) else { return };
+    report.class("bad file key planned", writer_case(kind, raw, creator, Form::K, raw));
+    let classified = chorus_core::seal::classes::classify(kind, raw).expect("a classified record");
+    let envelopes: Vec<(String, Value)> = slots
+        .iter()
+        .enumerate()
+        .map(|(i, slot)| {
+            let segments = classified.segments(&slot.path).expect("a concrete path");
+            let value = get(raw, segments).expect("the good record's paths are the drawn one's");
+            let canonical = envelope::canonical_value(value).expect("a JSON-domain value").into_bytes();
+            (slot.path.clone(), seal_value(slot.rule, Form::K, &slot.ad, &canonical, i as u8 + 1))
+        })
+        .collect();
+    let op = parts_of(kind, raw);
+    let finished = finish(op, creator, &plan_input(op, creator), &envelopes);
+    if let Ok(out) = &finished {
+        readers_accept(kind, out, creator, Form::K, raw);
+    }
+    report.class("bad file key finished directly", finished.is_ok());
 }
 
 /// `plain` with some planned paths already holding an envelope, sealed with that slot's AD (or
@@ -1573,7 +1622,12 @@ fn every_writer_success_opens_with_the_reader() {
         let picks: Vec<bool> = (0..40).map(|_| round == 3 || seed.below(3) == 0).collect();
         let vals: Vec<Value> = (0..40).map(|_| seed.value()).collect();
         for spec in CATALOGUE {
-            let plain = normalize_file_keys(spec.kind, &payload_for(spec.kind, &picks, &vals));
+            let drawn = payload_for(spec.kind, &picks, &vals);
+            let plain = normalize_file_keys(spec.kind, &drawn);
+            // the file keys as drawn, too: a value that is not b64(F) for 32 bytes (§3.6)
+            if drawn != plain {
+                bad_file_key(spec.kind, &drawn, &plain, &mut report);
+            }
             retry_opens(spec.kind, &plain, &mut seed, round == 0, &mut report);
         }
         // the kinds sealed ahead of the catalogue (`card.set`, §4.5): a card value, with or without
@@ -1585,6 +1639,14 @@ fn every_writer_success_opens_with_the_reader() {
                 card["avatar_key"] = json!(enc::b64(&[0x77; 32]));
             }
             let plain = json!({"card": card, "of_id": "mem_kai", "of_type": "member"});
+            // the card's own avatar key as drawn, never a genuine one (a drawn null is a card
+            // without an avatar, so the bad key falls back to a short string)
+            let mut drawn = plain.clone();
+            drawn["card"]["avatar_key"] =
+                Some(vals[(round + 2) % vals.len()].clone()).filter(|v| !v.is_null()).unwrap_or(json!("Fh3k"));
+            let mut good = plain.clone();
+            good["card"]["avatar_key"] = json!(enc::b64(&[0x77; 32]));
+            bad_file_key(kind, &drawn, &good, &mut report);
             retry_opens(kind, &plain, &mut seed, round == 0, &mut report);
         }
     }
@@ -1627,10 +1689,19 @@ fn every_writer_success_opens_with_the_reader() {
         "wrapped list past one lp of AD",
         "near cap wide w",
         "past the plan's cap",
+        "bad file key planned",
+        "bad file key finished directly",
     ] {
         assert!(reached(class, false), "the class `{class}` never met a writer refusal");
     }
-    for class in ["finish unpadded", "card sealed as w", "already sealed unpadded", "wrapped list past one lp of AD"] {
+    for class in [
+        "finish unpadded",
+        "card sealed as w",
+        "already sealed unpadded",
+        "wrapped list past one lp of AD",
+        "bad file key planned",
+        "bad file key finished directly",
+    ] {
         assert!(!reached(class, true), "the class `{class}` produced a writer success");
     }
 }

@@ -449,6 +449,16 @@ fn accept<'a, 'c>(
         let path = sealed.path;
         // the state, and the code this reader answers for a plaintext field (the writer seals it)
         let (value, plain_code) = match held(sealed.rule, sealed.value) {
+            // §3.6: a file key (or a card's own avatar key) is `b64(F)` for 32 bytes. A plaintext
+            // record holding another value is one its reader refuses once opened, so the writer's
+            // input and the refill's output refuse it here, the one place a record is accepted
+            // (laneB E1 r6 review finding 1, fix-r7 item 1)
+            Held::Plain(value)
+                if matches!(reader, Reader::Writer | Reader::Plain) && file_key_problem(&path, value) =>
+            {
+                failures.push(Failure::at(&path, "bad_input", Some("a file key is the base64url of 32 bytes".into())));
+                continue;
+            }
             Held::Plain(value) if matches!(reader, Reader::Writer | Reader::Plain) => (Accepted::Seal(value), None),
             Held::Plain(value) => (Accepted::Seal(value), Some("must_seal")),
             Held::Envelope(..) if reader == Reader::Plain => {
@@ -618,14 +628,8 @@ fn plan_from(input: Reader, op: OpParts<'_>, created: Option<classes::Created<'_
         if position + ENVELOPE_DEPTH > OP_DEPTH {
             return Err(format!("{kind}: {path}: bad_input (no room for its envelope within {OP_DEPTH})"));
         }
-        // §3.6: a file key (or a card's avatar key) is `b64(F)` for 32 bytes; a writer that holds
-        // another string cannot seal a key any reader would use, so it is refused before encryption.
-        // This is the reader's own rule (`open` and `open_finish` call the same function on the
-        // opened value), so no slot leaves `plan` that the writer's own reader rejects (fix-r4 F1)
-        if file_key_problem(&path, value) {
-            return Err(format!("{kind}: {path}: bad_input (a file key is the base64url of 32 bytes)"));
-        }
-        // §3.4: a fraction, an integer outside ±(2^53 - 1) or nesting past the limit has no text
+        // §3.6's file-key rule is the writer's acceptance (`accept`), so no slot leaves `plan` that
+        // the writer's own reader rejects (fix-r4 F1, fix-r7 item 1). §3.4: a fraction, an integer outside ±(2^53 - 1) or nesting past the limit has no text
         // every platform reproduces, so it can never be a sealed value: the same check the
         // single-value entry points use refuses it here, before anything is encrypted
         let canonical =
@@ -867,14 +871,6 @@ pub fn open_finish(kind: &str, payload: &Value, opened: &[(String, Value)]) -> R
         if !value.is_null() && newer.contains(path.as_str()) {
             return Err(format!("{kind}: {path}: bad_input (a field of a newer version is refilled as null)"));
         }
-        // §3.6: the refill is a reader boundary too — a caller cannot hand back a file key that
-        // decodes to another length, or a card whose avatar key does (Astra A3). A `null` is not
-        // judged: it is the refill of a locked or newer field (§8.3, §3.1), the only legitimate
-        // null at a sealed path, and a key the reader never opened has no length to check
-        // (laneB E1 fix-r2 F1)
-        if !value.is_null() && file_key_problem(path, value) {
-            return Err(format!("{kind}: {path}: bad_input (a file key is the base64url of 32 bytes)"));
-        }
         let segments =
             classified.segments(path).ok_or_else(|| format!("{kind}: the sealed path {path} has no segments"))?;
         if !set(&mut out, segments, value.clone(), &out_index) {
@@ -882,8 +878,10 @@ pub fn open_finish(kind: &str, payload: &Value, opened: &[(String, Value)]) -> R
         }
     }
     // the refill's own output is a plaintext record a writer plans again: judged as one, so an opened
-    // value that looks sealed (which a plan would keep as an envelope, not seal as content) or a
-    // refilled record past a limit is refused, never returned (laneB E1 fix-r6 item 2)
+    // value that looks sealed (which a plan would keep as an envelope, not seal as content), a file
+    // key that is not `b64(F)` for 32 bytes (§3.6, Astra A3) or a refilled record past a limit is
+    // refused, never returned (laneB E1 fix-r6 item 2, fix-r7 item 1). A `null` is not judged: it is
+    // absent, the refill of a locked or newer field (§8.3, §3.1; fix-r2 F1)
     {
         let output = OpParts { payload: &out, ..input };
         let plain = accept(Reader::Plain, output, Bind::Skip, Some(classified)).map_err(|f| f.error(kind))?;
@@ -917,13 +915,16 @@ pub fn open(
         let result = cipher::open(&slot.parsed, cipher::held_in(&keys), &slot.ad)
             .and_then(|plain| envelope::parse_bounded(&plain, envelope::MAX_DEPTH));
         match result {
-            Ok(value) if file_key_problem(&slot.path, &value) => failures.push((slot.path, "bad_input")),
             Ok(value) => opened.push((slot.path, value)),
             // §8.3: a key the device does not hold yet leaves that field locked, not the record
             Err(Error::NoKey) => locked.push(slot.path),
             Err(e) => failures.push((slot.path, e.code())),
         }
     }
+    // a value that opened but cannot stand where it was sealed (§3.6: a file key that is not 32
+    // bytes) fails at its path beside every other failure: the opened values put in place, judged by
+    // the refill's own acceptance, never by a copy of its rule here (fix-r7 item 1)
+    failures.extend(opened_failures(op, created, &opened));
     if !failures.is_empty() {
         crate::sort::by(&mut failures, |a, b| a.0.cmp(&b.0));
         return Err(failures);
@@ -937,6 +938,36 @@ pub fn open(
     }
     let op = open_finish(op.kind, op.payload, &refill).map_err(|_| vec![(String::new(), "bad_input")])?;
     Ok(Opened { op, locked, newer: newer_paths })
+}
+
+/// The paths among `opened` that the refill's acceptance refuses once each value is in place
+/// (`Reader::Plain`), with their codes: what [`open`] reports at a field's own path. The other
+/// sealed paths still hold their envelopes, so only the opened paths' answers are kept; a record
+/// the refill refuses whole is [`open_finish`]'s to answer.
+#[cfg(feature = "seal")]
+fn opened_failures(
+    op: OpParts<'_>,
+    created: Option<classes::Created<'_>>,
+    opened: &[(String, Value)],
+) -> Vec<(String, &'static str)> {
+    let Ok(classified) = classes::classify(op.kind, op.payload) else { return Vec::new() };
+    let mut out = op.payload.clone();
+    let index = IdIndex::new(&out);
+    for (path, value) in opened {
+        if let Some(segments) = classified.segments(path) {
+            set(&mut out, segments, value.clone(), &index);
+        }
+    }
+    let paths: std::collections::BTreeSet<&str> = opened.iter().map(|(path, _)| path.as_str()).collect();
+    match accept(Reader::Plain, OpParts { payload: &out, ..op }, Bind::Measure(created), Some(&classified)) {
+        Ok(verdict) => verdict
+            .failures
+            .into_iter()
+            .filter(|failure| paths.contains(failure.path.as_str()))
+            .map(|failure| (failure.path, failure.code))
+            .collect(),
+        Err(_) => Vec::new(),
+    }
 }
 
 /// The server's keyless view of a sealed op (§8.2): every sealed path present holds a well-formed
@@ -1795,6 +1826,38 @@ mod tests {
         assert!(!file_key_problem("file_key", &json!(good_key)));
         assert!(file_key_problem("card", &json!({"avatar_key":"Fh3k"})));
         assert!(!file_key_problem("card", &json!({"avatar_key":null})));
+    }
+
+    #[test]
+    fn finish_refuses_a_file_key_its_reader_rejects() {
+        // laneB E1 r6 review finding 1: the file-key rule was a separate decision in `plan`, not part
+        // of the reader's acceptance, so a caller that sealed a bad `avatar_key` itself and called
+        // `finish` directly got back a record `open` refuses. §3.3's AD does not depend on the sealed
+        // value, so the good record's plan gives exactly the slots such a caller would build.
+        let with_key = |key: Value| json!({"display_name":"Kai","avatar_blob":"ab","avatar_key":key,"visibility":{"mode":"private"}});
+        let bad = with_key(json!("x"));
+        let op = parts("member.set", "account:acc", Some("mem1"), &bad);
+        assert!(plan(op, None).unwrap_err().contains("avatar_key"), "plan refuses the key");
+        let good = with_key(json!(super::super::enc::b64(&[0x44; 32])));
+        let slots = plan(parts("member.set", "account:acc", Some("mem1"), &good), None).unwrap();
+        assert!(slots.iter().any(|s| s.path == "avatar_key"), "{slots:?}");
+        let envelopes: Vec<(String, Value)> = slots
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let canonical = if s.path == "avatar_key" { b"\"x\"".to_vec() } else { s.canonical.clone() };
+                (s.path.clone(), cipher::seal_k(&KEY, &[i as u8 + 1; 12], &s.ad, &canonical).unwrap().to_value())
+            })
+            .collect();
+        let err = finish(op, None, &plan_input(op, None), &envelopes).unwrap_err();
+        assert!(err.contains("avatar_key") && err.contains("bad_input"), "{err}");
+        // the same slots with the good key finish and open: only the key's value is refused
+        let good_op = parts("member.set", "account:acc", Some("mem1"), &good);
+        let sealed = finish(good_op, None, &slots.input, &seal_all(&slots)).unwrap();
+        let opened = open(parts("member.set", "account:acc", Some("mem1"), &sealed), None, resolve_all).unwrap();
+        assert_eq!(opened.op, good);
+        // a reseal from plaintext is the writer too
+        assert!(reseal(op, None).unwrap_err().contains("avatar_key"));
     }
 
     #[test]
@@ -3157,11 +3220,31 @@ mod open_tests {
         for marker in ["MAX_PAYLOAD_BYTES", "MAX_PLAN_AD_BYTES", "ad_len("] {
             assert!(text[limits.clone()].contains(marker), "`limits` does not apply `{marker}`");
         }
-        let allowed = [span("accept"), span("held"), limits, span("plain_envelopes"), span("envelope_form_problem")];
-        for marker in ["held(", "Held::", "limits(", "plain_envelopes(", "envelope_form_problem(", "is_padded_len("] {
+        // `file_key_problem` is §3.6's rule; `value_problem` is that rule exposed whole to the page's
+        // opener (`api::seal_op_value_problem`), which opens with WebCrypto and has no record to ask
+        // `accept` about (fix-r7 item 1)
+        let allowed = [
+            span("accept"),
+            span("held"),
+            limits,
+            span("plain_envelopes"),
+            span("envelope_form_problem"),
+            span("file_key_problem"),
+            span("value_problem"),
+        ];
+        for marker in [
+            "held(",
+            "Held::",
+            "limits(",
+            "plain_envelopes(",
+            "envelope_form_problem(",
+            "is_padded_len(",
+            "file_key_problem(",
+        ] {
             let stray = outside(&allowed, marker);
             assert!(stray.is_empty(), "an acceptance decision (`{marker}`) is made outside `accept`: {stray:?}");
         }
+        assert!(text[span("accept")].contains("file_key_problem("), "`accept` does not apply §3.6's file-key rule");
         for consumer in ["plan_from", "finish", "open_plan", "open_finish", "check_classified"] {
             assert!(text[span(consumer)].contains("accept("), "`{consumer}` does not ask `accept`");
         }

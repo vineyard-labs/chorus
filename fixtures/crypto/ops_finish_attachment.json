@@ -1,10 +1,10 @@
 {
   "args": [
-    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"att_1\",\"kind\":\"attachment.create\",\"payload\":{\"alt_text\":\"A note\",\"blob_hash\":\"h1\",\"file_key\":\"Fh3k\",\"filename\":\"a.txt\",\"is_spoiler\":false,\"mime\":\"text/plain\",\"size\":12,\"thumb_blob_hash\":\"h2\"},\"scope\":\"space:spc_lanterns\"}",
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"att_1\",\"kind\":\"attachment.create\",\"payload\":{\"alt_text\":\"A note\",\"blob_hash\":\"h1\",\"file_key\":\"REREREREREREREREREREREREREREREREREREREREREQ\",\"filename\":\"a.txt\",\"is_spoiler\":false,\"mime\":\"text/plain\",\"size\":12,\"thumb_blob_hash\":\"h2\"},\"scope\":\"space:spc_lanterns\"}",
     "",
-    "{\"input\":\"XoPilW8EBUMX1faSsEmbeeZKRJswiqj6NBmLaiq4gCs\",\"slots\":[{\"envelope\":{\"$s\":1,\"c\":\"pg0v2FxTQ-Kd2F6ZjBYBRYLvJ1Ij-6-f86ooihVUmudRVK02UgLwAtyzQg6J58SC\",\"k\":\"HKK2DcUd8pUQXF1eHiIZEQ\",\"n\":\"AQEBAQEBAQEBAQEB\"},\"path\":\"alt_text\"},{\"envelope\":{\"$s\":1,\"c\":\"UlL4yr33hSzjmL2VIYDuCjLmrGSlHpFZDkof5MmQqllijfjU4x3riEgfD4vW7aUp\",\"k\":\"HKK2DcUd8pUQXF1eHiIZEQ\",\"n\":\"AgICAgICAgICAgIC\"},\"path\":\"file_key\"},{\"envelope\":{\"$s\":1,\"c\":\"r3F5N7uZhZG7-ny-ciK0ODvJlOVUhzNoHx7ZflB1gNGzBluwvOb2LV_mq5Ds7PtS\",\"k\":\"HKK2DcUd8pUQXF1eHiIZEQ\",\"n\":\"AwMDAwMDAwMDAwMD\"},\"path\":\"filename\"},{\"envelope\":{\"$s\":1,\"c\":\"894e7P_GJiP8BzqYLsE67_Y1w9Y5fYzAtMv4bLxhf7FF6uDWEoD2wmOEu86_ma0T\",\"k\":\"HKK2DcUd8pUQXF1eHiIZEQ\",\"n\":\"BAQEBAQEBAQEBAQE\"},\"path\":\"mime\"}]}"
+    "{\"input\":\"1zfbk5w6W689fLfshhblSSvkuHM_4NHHx4YoQiUNtcw\",\"slots\":[{\"envelope\":{\"$s\":1,\"c\":\"pg0v2FxTQ-Kd2F6ZjBYBRYLvJ1Ij-6-f86ooihVUmudRVK02UgLwAtyzQg6J58SC\",\"k\":\"HKK2DcUd8pUQXF1eHiIZEQ\",\"n\":\"AQEBAQEBAQEBAQEB\"},\"path\":\"alt_text\"},{\"envelope\":{\"$s\":1,\"c\":\"UkbVq5OHQH6myvjHZNKrWHe06TbgTNQLSxhatozC7wto6PxQiYuftnJ310tE3JP6Ru2HV7SWMkXD-fmhpNZHVg\",\"k\":\"HKK2DcUd8pUQXF1eHiIZEQ\",\"n\":\"AgICAgICAgICAgIC\"},\"path\":\"file_key\"},{\"envelope\":{\"$s\":1,\"c\":\"r3F5N7uZhZG7-ny-ciK0ODvJlOVUhzNoHx7ZflB1gNGzBluwvOb2LV_mq5Ds7PtS\",\"k\":\"HKK2DcUd8pUQXF1eHiIZEQ\",\"n\":\"AwMDAwMDAwMDAwMD\"},\"path\":\"filename\"},{\"envelope\":{\"$s\":1,\"c\":\"894e7P_GJiP8BzqYLsE67_Y1w9Y5fYzAtMv4bLxhf7FF6uDWEoD2wmOEu86_ma0T\",\"k\":\"HKK2DcUd8pUQXF1eHiIZEQ\",\"n\":\"BAQEBAQEBAQEBAQE\"},\"path\":\"mime\"}]}"
   ],
-  "description": "an attachment: its words and its file key under the key of the item that lists it — the envelopes put back, which must cover exactly the planned paths",
+  "description": "an attachment: its words and its file key under the key of the item that lists it — the envelopes put back, which must cover exactly the planned paths (a 32-byte file key, the one ops_plan_attachment plans and ops_open_attachment opens; laneB E1 fix-r7 item 1)",
   "expect": {
     "account_id": "acc_vayne",
     "entity_id": "att_1",
@@ -19,7 +19,7 @@
       "blob_hash": "h1",
       "file_key": {
         "$s": 1,
-        "c": "UlL4yr33hSzjmL2VIYDuCjLmrGSlHpFZDkof5MmQqllijfjU4x3riEgfD4vW7aUp",
+        "c": "UkbVq5OHQH6myvjHZNKrWHe06TbgTNQLSxhatozC7wto6PxQiYuftnJ310tE3JP6Ru2HV7SWMkXD-fmhpNZHVg",
         "k": "HKK2DcUd8pUQXF1eHiIZEQ",
         "n": "AgICAgICAgICAgIC"
       },
