@@ -986,13 +986,13 @@ impl WorldHarness {
             Some(&secret_msg),
             json!({"channel_id": ch_secret, "authors": [m_a1], "text": "mods only", "entities": [], "attachments": []}),
         );
-        self.messages.push(MsgMeta {
+        let secret_meta = MsgMeta {
             id: secret_msg,
             scope: sc_shared.clone(),
             channel_id: ch_secret.clone(),
             has_poll: false,
             author: a_id.clone(),
-        });
+        };
         self.sp_shared = sp_shared;
         self.channels.push((ch_open.clone(), sc_shared.clone()));
         self.channels.push((ch_secret, sc_shared.clone()));
@@ -1062,6 +1062,8 @@ impl WorldHarness {
             has_poll: false,
             author: a_id.clone(),
         });
+        // Appended after the seed message so the fixed specs' message indices are unchanged.
+        self.messages.push(secret_meta);
 
         // Private journal posts, each with a poll (round 7): for every other account an existing
         // post and an existing poll it may not see, for the quote, repost, highlight, post-reaction
@@ -4354,11 +4356,13 @@ fn planted_leak_spec() -> TestCaseSpec {
             identity_level: false,
         },
         steps: vec![
+            // message indices: 0 is the seed message, 1 the seeded #mods message (round 7), so the
+            // #mods message this case sends is 2
             send(0, 3, None),
             send(1, 2, None),
-            send(1, 2, Some(1)),
-            GenStep::PurgeMessage { msg: 1 },
-            GenStep::ReactMessage { actor: 1, msg: 1, add: true },
+            send(1, 2, Some(2)),
+            GenStep::PurgeMessage { msg: 2 },
+            GenStep::ReactMessage { actor: 1, msg: 2, add: true },
         ],
     }
 }
