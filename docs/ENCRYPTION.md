@@ -760,7 +760,7 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
 
 ### 4.3 Audience keys
 
-*Stage 2: not signed off. Do not build from this section.*
+*Stage 2: signed off 2026-11-17 (E0c round 7, D-338; see the status table at the top).*
 
 Account A has the families `followers`, `following`, `friends`, `bucket:<id>` and `open`
 (the `server` audience). Card families are described in §4.5. Each family has numbered epochs
@@ -1365,7 +1365,7 @@ new messages until a person gives it keys.
 
 ### 4.5 Cards
 
-*Stage 2: not signed off. Do not build from this section.*
+*Stage 2: signed off 2026-11-17 (E0c round 7, D-338; see the status table at the top).*
 
 What another account must render by name, when it may not read the thing itself: a **card**,
 `card.set {space_id?, of_type, of_id, card, color?, avatar_blob?}` in the owner's account scope,
@@ -1494,7 +1494,7 @@ released identity mapping, never merely because someone starts or stops fronting
 
 ### 4.6 Item and file keys
 
-*Stage 2: not signed off. Do not build from this section. (Files are §3.6, stage 1.)*
+*Stage 2: signed off 2026-11-17 (E0c round 7, D-338; see the status table at the top). (Files are §3.6, stage 1.)*
 
 - **Posts**: item keys belong to a post's audience, not to its edits. `post.create` makes the
   first, `I₁`, before the post (with the post's id, so its `post.attachment`s, written first,
@@ -1561,7 +1561,7 @@ released identity mapping, never merely because someone starts or stops fronting
 
 ### 4.7 Other accounts' keys
 
-*Stage 2: not signed off. Do not build from this section.*
+*Stage 2: signed off 2026-11-17 (E0c round 7, D-338; see the status table at the top).*
 
 A device wrapping to account B uses B's newest verified exchange key from `GET /accounts/{id}/keys` (or
 B's account view), and only from a **verified statement** (§4.9): one whose `self` signature
@@ -1683,8 +1683,8 @@ structure it holds (its account scope, its spaces, `follow` and `key` views), co
 `key.wrap` of the current root to each addition under it that has none; for each name the device
 itself added that is neither in the roster of the newest root it holds nor an addition under it,
 and that no root on its chain revokes, a new record and wrap under that root (§4.2); never a wrap
-to a revoked name, and no record written again after a rotation. Stages 2 and 3 add, not signed
-off: new epochs, each key change as one batch (with a root change, its carry and every family's
+to a revoked name, and no record written again after a rotation. Stages 2 (signed off) and 3 (draft,
+not signed off) add: new epochs, each key change as one batch (with a root change, its carry and every family's
 successor; §4.11); grants to authenticated members that have none; card rewrites; never mass
 entity restatement; values whose authenticated
 audience changed and that the device which changed it didn't finish resealing. It never adds a member,
@@ -2087,7 +2087,7 @@ combine. In core, about sixty lines, no dependency.
 
 ### 4.11 Authenticated structure
 
-*Stages 2 and 3: not signed off. Do not build from this section, except its paragraph "Root recipients", which is stage 1 and restates §4.2.*
+*Stage 2, the account half: signed off 2026-11-17 (E0c round 7, D-338). Stage 3, the space half (a pointer to §4.4): draft, not signed off; build nothing of it. Its paragraph "Root recipients" is stage 1 and restates §4.2.*
 
 Ops are not signed as a whole (§3.7), and the server can write any op into any scope. So nothing
 the server alone can write may make a device give a key to someone new, seal for a wider
@@ -2525,7 +2525,7 @@ once per sign-out.
 
 ### 5.3 A new follower or friend gets an audience key
 
-*Stage 2: not signed off. Do not build from this section.*
+*Stage 2: signed off 2026-11-17 (E0c round 7, D-338; see the status table at the top).*
 
 1. B makes a request with a fresh `at` and, if sealed, its current `following` epoch in `since`
    and its MAC. A accepts that exact request and writes `follow.accept` with A's current
@@ -2554,7 +2554,7 @@ once per sign-out.
 
 ### 5.4 A follower is removed or moves between buckets
 
-*Stage 2: not signed off. Do not build from this section.*
+*Stage 2: signed off 2026-11-17 (E0c round 7, D-338; see the status table at the top).*
 
 1. Either side ends the exact request by `at`, or blocks. Delivery stops immediately and null
    views evict what B may no longer see. The device stops new writes for every affected family
@@ -2612,10 +2612,10 @@ once per sign-out.
    under it D1 had verified when the person chose the sign-out, less what it revokes (§4.2), and
    `recovery` holding the new code's `key.recovery` if one was made; the server drops unused link
    invites. The root's part of a sign-out ends here: nothing is certified again.
-3. *(Stages 2 and 3, not signed off.)* D1 starts new epochs of every audience family (empty ones included), the card keys, and every
+3. *(Stage 2 signed off 2026-11-17; stage 3, the spaces, a draft, not signed off.)* D1 starts new epochs of every audience family (empty ones included), the card keys, and every
    space the account is in (`reason: revoke`), with their grants, each alone once the root batch is applied and signed under the new root (§4.4). Stage 2 first writes the
    carry of §4.11 and binds every family epoch to it; it never mass-restates entity audiences. For stage 1, only this: `P` changes with the root (§4.2).
-4. *(Stages 2 and 3, not signed off.)* Other accounts' devices see the revoking root change (§4.7) and rotate their own audience
+4. *(Stage 2 signed off 2026-11-17; stage 3, the spaces, a draft, not signed off.)* Other accounts' devices see the revoking root change (§4.7) and rotate their own audience
    families and card keys the account is in (§4.3, §4.5; open point 8). A space the account is in
    is rotated by the account itself (step 3); any other holder's device writes the successor
    after the random wait, or before its next sealed write there, if none exists yet (§4.4). The server keeps one
@@ -2762,7 +2762,7 @@ history pages in over REST as now and is searched as it arrives.
 
 ### 6.2 Notification text
 
-*Stage 2: not signed off. Do not build from this section.*
+*Stage 2: signed off 2026-11-17 (E0c round 7, D-338; see the status table at the top).*
 
 Rows (`notification.payload`) and pushes carry ids, plain account details (`{id, handle}`)
 and copies of envelopes the server already holds; devices write the words with
@@ -2811,7 +2811,7 @@ open it yet, shows `@handle` and a generic avatar (§4.5).
 
 ### 6.3 Other accounts' profiles, directories, front names and posts
 
-*Stage 2: not signed off. Do not build from this section.*
+*Stage 2: signed off 2026-11-17 (E0c round 7, D-338; see the status table at the top).*
 
 SYNC §4.3 views, built at last. The server pushes privacy-filtered rows with sealed fields over
 the socket (`{"t":"views", "records": [...], "to": view_seq}`), the device stores them, a null
@@ -2834,7 +2834,7 @@ not the ordinary card or other selectors of that subject.
 
 ### 6.4 Follower front names
 
-*Stage 2: not signed off. Do not build from this section.*
+*Stage 2: signed off 2026-11-17 (E0c round 7, D-338; see the status table at the top).*
 
 The view stays ids and levels; names, glyphs and avatars come from cards; a state is the
 `value.sealed` envelope the server copied into the entry when the change was queued, so it still
@@ -2843,7 +2843,7 @@ once instead of at the next reveal; a name reveals nothing about fronting.
 
 ### 6.5 Default handles (D-126)
 
-*Stage 2: not signed off. Do not build from this section.*
+*Stage 2: signed off 2026-11-17 (E0c round 7, D-338; see the status table at the top).*
 
 The owning account's devices compute every member's default with `chorus_core::handles` (they
 see every name, so collisions resolve as D-126 says) and put the shown handle in the member's
