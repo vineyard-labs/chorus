@@ -136,6 +136,11 @@ enum Plant {
     /// reference — the same wrong answer on both sides of one pair — so no reference comparison can
     /// see it and only A.4's own pair rule can fail. Test-only, applied by the probe passes.
     SharedSplit,
+    /// Negative control (review r8 medium 1): the same shared split, planted only on
+    /// `post.react`/`post.unreact` `target_id` — the post being reacted to, a G2–G4 target. Before
+    /// round 9 those slots were in `PROBE_SKIPPED`, so the pair never ran and `SharedSplit` could
+    /// not reach them.
+    SharedSplitPostTarget,
 }
 
 std::thread_local! {
@@ -599,8 +604,9 @@ const PROBE_SKIPPED: &[(&str, &str, &str)] = &[
     ("post.delete", "entity", "first scope (D-446): another account's post row id is refused by G0/D-119"),
     ("post.restore", "entity", "first scope (D-446): another account's post row id is refused by G0/D-119"),
     ("post.set_visibility", "entity", "first scope (D-446): another account's post row id is refused by G0/D-119"),
-    ("post.react", "target_id", "first scope (D-446): a post reaction row is the author's own (D-119)"),
-    ("post.unreact", "target_id", "first scope (D-446): a post reaction row is the author's own (D-119)"),
+    // Review r8 (Kimi) medium 1: `post.react`/`post.unreact` `target_id` is the post being reacted
+    // to — a G2-G4 target the reference maps to `TargetKind::Reference` — never the author's own
+    // reaction row (that is the op's `entity`, skipped above). Both are probed as a pair.
     // The account-scoped payload ids D-119 owns: another account's member is refused, a fresh one
     // is not (G0, first scope).
     ("group.add_member", "member_id", "first scope (D-446): another account's member id is refused by G0/D-119"),
@@ -2783,7 +2789,13 @@ ref={ref_ans:#?}",
                 }
                 // the shared-split control: the same wrong answer on the server and the reference
                 // for the hidden half, which only the pair rule below can see
-                let (sig_h, ref_h) = if plant() == Plant::SharedSplit {
+                let planted_split = match plant() {
+                    Plant::SharedSplit => true,
+                    // review r8 medium 1: the pair that was skipped before round 9
+                    Plant::SharedSplitPostTarget => matches!(base_kind(kind), "post.react" | "post.unreact"),
+                    _ => false,
+                };
+                let (sig_h, ref_h) = if planted_split {
                     let planted: Sig = ("forbidden".into(), "planted shared split".into(), false, None);
                     (planted.clone(), planted)
                 } else {
@@ -2933,11 +2945,24 @@ ref={ref_ans:#?}",
                             }
                         };
                         let (sig_h, sig_u) = (ack_sig(&ack_h), ack_sig(&ack_u));
+                        // Review r8 medium 1: the same shared split planted on
+                        // `post.react`/`post.unreact` `target_id` — the post being reacted to, a
+                        // G2–G4 target that was wrongly skipped before round 9. Both
+                        // implementations answer the planted value, so the pair rule is the only
+                        // check that can see it.
+                        let (sig_h, ref_h, sig_u) = if matches!(plant(), Plant::SharedSplitPostTarget)
+                            && matches!(base_kind(kind), "post.react" | "post.unreact")
+                        {
+                            let planted: Sig = ("forbidden".into(), "planted shared split".into(), false, None);
+                            (planted.clone(), planted, sig_u)
+                        } else {
+                            (sig_h, ref_sigs[0].clone(), sig_u)
+                        };
                         if failures.len() == before && sig_h != sig_u {
                             let accepted = a4_split_accepted(
                                 kind,
                                 slot.field,
-                                explained(&op_h, &sig_h, &ref_sigs[0]),
+                                explained(&op_h, &sig_h, &ref_h),
                                 explained(&op_u, &sig_u, &ref_sigs[1]),
                             );
                             if !accepted {
@@ -4865,6 +4890,19 @@ fn access_differential_catches_planted_leaks() {
         Err(e) => {
             let msg = e.to_string();
             assert!(msg.contains("ORACLE LEAK"), "SharedSplit caught for another reason: {msg}");
+        }
+    }
+    // Review r8 medium 1: the same shared split on `post.react.target_id`/`post.unreact.target_id`
+    // — a G2-G4 target, not the author's own reaction row. The pair must run (it was skipped
+    // before round 9) and only A.4's own rule can see it, so it fails with `ORACLE LEAK`.
+    match run_nc(Plant::SharedSplitPostTarget) {
+        Ok(()) => panic!("negative control SharedSplitPostTarget was not caught: the post target pair never ran"),
+        Err(e) => {
+            let msg = e.to_string();
+            assert!(
+                msg.contains("ORACLE LEAK") && (msg.contains("kind=post.react") || msg.contains("kind=post.unreact")),
+                "SharedSplitPostTarget caught for another reason: {msg}"
+            );
         }
     }
     for plant in [Plant::PreJoinAsideShown, Plant::ClearedSearchShown] {
