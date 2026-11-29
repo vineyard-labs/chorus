@@ -48,6 +48,106 @@ pub fn typing_channel_eligible(conn: &Connection, account: &str, channel: &str) 
     typing::channel(conn, account, channel).is_some()
 }
 
+/// The typing frames a socket's `start` reaches, through the relay itself (`typing::receive`, its
+/// sender check and each recipient's): `devices` are `(device, account)` peers that all hold
+/// `scope`, and `sender` starts typing in `channel` to everyone (no member). Exposed for the caller
+/// matrix (`tests/access_callers.rs`, Astra stage-A review finding 5); returns each device's frames.
+#[doc(hidden)]
+pub fn typing_relay_frames(
+    conn: &Connection,
+    devices: &[(&str, &str)],
+    scope: &str,
+    sender: &str,
+    channel: &str,
+    now: i64,
+) -> BTreeMap<String, Vec<serde_json::Value>> {
+    let mut peers = HashMap::new();
+    let mut rx = Vec::new();
+    for (device, account) in devices {
+        let (queue, receiver) = queue::Queue::new(0, 0);
+        rx.push((device.to_string(), queue.clone(), receiver));
+        let peer = Peer {
+            account: account.to_string(),
+            scopes: [scope.to_owned()].into(),
+            paused: BTreeSet::new(),
+            window: None,
+            typing: typing::DeviceTyping::default(),
+            queue,
+        };
+        peers.insert(device.to_string(), peer);
+    }
+    let input = typing::Input {
+        channel: channel.to_owned(),
+        member: None,
+        audience: typing::Audience::All,
+        state: typing::State::Start,
+    };
+    typing::receive(conn, &mut peers, sender, input, now, &mut typing::Starts::default());
+    drain(rx)
+}
+
+/// The ops the live fan-out (`sync::fan_out`, the path every accepted push takes) sends each device,
+/// by op id: `devices` are `(account, device)` pairs registered as a socket's hello registers them,
+/// with the account's scopes; `ops` are stored ops fanned out as one accepted batch. Exposed for the
+/// caller matrix (`tests/access_callers.rs`, Astra stage-A review finding 5).
+#[doc(hidden)]
+pub fn fan_out_op_ids(
+    s: &AppState,
+    devices: &[(&str, &str)],
+    ops: Vec<Op>,
+) -> anyhow::Result<BTreeMap<String, Vec<String>>> {
+    let conn = s.db.write(Class::Ingest);
+    let mut rx = Vec::new();
+    for (account, device) in devices {
+        let (queue, receiver) = queue::Queue::new(0, 0);
+        let scopes = ingest::scopes_of(&conn, account)?;
+        let gone = std::sync::atomic::AtomicBool::new(false);
+        sync::register(s, &conn, &queue, account, device, scopes, None, &gone);
+        rx.push((device.to_string(), queue, receiver));
+    }
+    let accepted: Vec<ingest::Accepted> =
+        ops.into_iter().map(|op| ingest::Accepted { op, derived: Vec::new() }).collect();
+    sync::fan_out(s, &conn, &accepted, None)?;
+    fn ids(v: &serde_json::Value, out: &mut Vec<String>) {
+        match v {
+            serde_json::Value::Object(m) => {
+                if let Some(serde_json::Value::Array(ops)) = m.get("ops") {
+                    out.extend(ops.iter().filter_map(|o| o["id"].as_str().map(str::to_owned)));
+                }
+                m.values().for_each(|x| ids(x, out));
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|x| ids(x, out)),
+            _ => {}
+        }
+    }
+    Ok(drain(rx)
+        .into_iter()
+        .map(|(device, frames)| {
+            let mut out = Vec::new();
+            frames.iter().for_each(|f| ids(f, &mut out));
+            (device, out)
+        })
+        .collect())
+}
+
+/// Every frame queued on each test peer, in order (the two drivers above).
+fn drain(
+    rx: Vec<(String, queue::Queue, mpsc::UnboundedReceiver<queue::Queued>)>,
+) -> BTreeMap<String, Vec<serde_json::Value>> {
+    let mut out = BTreeMap::new();
+    for (device, queue, mut receiver) in rx {
+        let counters = queue.counters();
+        let mut frames = Vec::new();
+        while let Ok(queued) = receiver.try_recv() {
+            let (item, written) = queued.take(&counters);
+            written();
+            frames.push(serde_json::to_value(&item).unwrap_or_default());
+        }
+        out.insert(device, frames);
+    }
+    out
+}
+
 /// Keep durable frames typed until the socket writer serializes them. Typing never enters core.
 #[derive(serde::Serialize)]
 #[serde(untagged)]

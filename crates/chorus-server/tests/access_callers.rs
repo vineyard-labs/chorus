@@ -1,19 +1,22 @@
 //! The caller matrix (`docs/ACCESS.md` §6.5, D-443), slice 1b stage A: every read surface that
 //! moved onto `access::read` is driven by one closure over one world, for an owner, a member, a
 //! guest and an outsider, and must give the answer the world's labels say — and the same answer as
-//! `access::read` itself. A source scan fails when a server file starts asking `access::read`
-//! without a row here (or a named reason pointing at the test that drives it).
+//! `access::read` itself. A row drives the production surface (the handler, the relay, the live
+//! fan-out) and asserts what it returns or sends, so a caller that stops applying its check fails
+//! its own row (Astra stage-A review, finding 5). A source scan keys coverage to the production
+//! function: every `(file, fn)` outside `access/` that names something from `access::read` has a
+//! row here, or names the test that drives it.
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use chorus_server::access::read;
 use chorus_server::api_data::Principal;
-use chorus_server::{messages, oplog, receipts};
-use common::identity::World;
-use common::source_scan::collect_rs_files;
+use chorus_server::{app, messages, notifier, oplog, receipts};
+use common::identity::{NOW, World};
+use common::source_scan::{block_end, collect_rs_files, is_ident, keyword_at, lex, starts_with_at, test_module_ranges};
 use serde_json::json;
 
 struct Fixture {
@@ -24,12 +27,13 @@ struct Fixture {
     /// (name, id) of the messages, and whether each viewer may read it
     messages: Vec<(&'static str, String, [bool; 4])>,
     viewers: [String; 4],
+    /// The op ids the live fan-out (`app::fan_out_op_ids`) sent each viewer's device when every
+    /// message's send op was fanned out as one batch, over a second copy of the same world.
+    fanned: BTreeMap<String, BTreeSet<String>>,
 }
 
-/// One shared space owned by Alice. Bob is a member denied `view` on #closed; Carol is a guest let
-/// into #open by an account override; Dave is an account outside the space. #open has a public
-/// message with a thread under it and Alice's aside (her members only) with a thread under it.
-fn fixture() -> Fixture {
+/// The world, without the fan-out (which needs its own copy of the database).
+fn world() -> Fixture {
     let mut w = World::new();
     let alice = w.account("system", "alice");
     let bob = w.account("system", "bob");
@@ -73,6 +77,19 @@ fn fixture() -> Fixture {
     let m_t_aside = w.say(&alice, &space, &t_aside, &[&a_member], "under the aside");
     let m_closed = w.say(&alice, &space, &closed, &[&a_member], "closed door");
     let m_bob = w.say(&bob, &space, &open, &[&b_member], "bob here");
+    // Every viewer shares typing with other accounts and has two live devices, so the relay's
+    // own checks are what decide who a typing frame reaches.
+    for account in [&alice, &bob, &carol, &dave] {
+        w.pref(account, "share_typing", json!(true));
+        for d in ["a", "b"] {
+            w.c.execute(
+                "INSERT INTO device(id,account_id,short_id,name,platform,public_key,created_at)
+                 VALUES (?1,?2,?1,?1,'cli','key',0)",
+                [device(account, d), account.clone()],
+            )
+            .unwrap();
+        }
+    }
     Fixture {
         w,
         space,
@@ -91,114 +108,498 @@ fn fixture() -> Fixture {
             ("member's message", m_bob, [true, true, true, false]),
         ],
         viewers: [alice, bob, carol, dave],
+        fanned: BTreeMap::new(),
     }
 }
 
-type ChannelRow = fn(&Fixture, &str, &str) -> bool;
-type MessageRow = fn(&Fixture, &str, &str) -> bool;
+/// One shared space owned by Alice. Bob is a member denied `view` on #closed; Carol is a guest let
+/// into #open by an account override; Dave is an account outside the space. #open has a public
+/// message with a thread under it and Alice's aside (her members only) with a thread under it.
+fn fixture() -> Fixture {
+    let mut f = world();
+    // The live fan-out owns its database (`AppState`), so it runs over a second build of the same
+    // (deterministic) world.
+    let copy = world();
+    assert_eq!(copy.messages, f.messages, "the world is not deterministic");
+    let sends: Vec<_> = copy.messages.iter().map(|(_, m, _)| send_of(&copy.w.c, m)).collect();
+    let devices: Vec<(String, String)> = copy.viewers.iter().map(|v| (v.clone(), device(v, "a"))).collect();
+    let conn = copy.w.c;
+    let s = app::Shared::new(conn, chorus_server::config::Config::default()).unwrap();
+    let pairs: Vec<(&str, &str)> = devices.iter().map(|(a, d)| (a.as_str(), d.as_str())).collect();
+    let sent = app::fan_out_op_ids(&s, &pairs, sends).unwrap();
+    f.fanned = sent.into_iter().map(|(d, ids)| (d, ids.into_iter().collect())).collect();
+    f
+}
 
-/// One row per channel read surface: (caller file, surface, closure(fixture, viewer, channel)).
-const CHANNEL_ROWS: &[(&str, &str, ChannelRow)] = &[
-    ("access/read.rs", "read::channel_visible (the rule)", |f, v, ch| read::channel_visible(&f.w.c, v, ch).unwrap()),
-    ("messages.rs", "GET /channels/{id}/messages", |f, v, ch| {
+fn device(account: &str, which: &str) -> String {
+    format!("{account}-{which}")
+}
+
+fn send_of(c: &rusqlite::Connection, m: &str) -> chorus_core::op::Op {
+    oplog::for_entity(c, m).unwrap().into_iter().find(|o| o.kind == "message.send").unwrap()
+}
+
+fn channel_of(f: &Fixture, m: &str) -> String {
+    f.w.c.query_row("SELECT channel_id FROM message WHERE id = ?1", [m], |r| r.get(0)).unwrap()
+}
+
+/// The typing frames a `start` from `sender`'s first device sends `receiver`'s second device, through
+/// the relay itself (`app::typing_relay_frames`).
+fn typing_reaches(f: &Fixture, sender: &str, receiver: &str, ch: &str) -> bool {
+    let devices: Vec<(String, String)> =
+        f.viewers.iter().flat_map(|v| ["a", "b"].map(|d| (device(v, d), v.clone()))).collect();
+    let pairs: Vec<(&str, &str)> = devices.iter().map(|(d, a)| (d.as_str(), a.as_str())).collect();
+    let frames = app::typing_relay_frames(&f.w.c, &pairs, &format!("space:{}", f.space), &device(sender, "a"), ch, NOW);
+    frames[&device(receiver, "b")].iter().any(|t| t["t"] == "typing" && t["channel"] == ch && t["state"] == "start")
+}
+
+/// A notification that was delivered while its message was readable is listed only while it still
+/// is (`notifier::list_for` → `source_available`, D-149).
+fn notification_listed(f: &Fixture, v: &str, m: &str) -> bool {
+    let id = format!("n-{v}-{m}");
+    let payload = json!({"message_id": m, "channel_id": channel_of(f, m), "title": "t", "text": "x"}).to_string();
+    f.w.c
+        .execute(
+            "INSERT INTO notification(id,recipient_account_id,kind,payload,created_at,due_at,delivered_at)
+             VALUES (?1,?2,'message',?3,?4,?4,?4)",
+            rusqlite::params![id, v, payload, NOW],
+        )
+        .unwrap();
+    let listed =
+        notifier::list(&f.w.c, v, 500).unwrap()["items"].as_array().unwrap().iter().any(|n| n["message_id"] == m);
+    f.w.c.execute("DELETE FROM notification WHERE id = ?1", [&id]).unwrap();
+    listed
+}
+
+type Row = fn(&Fixture, &str, &str) -> bool;
+
+/// One row per channel read surface: (caller file, caller fn, surface, closure(fixture, viewer,
+/// channel)).
+const CHANNEL_ROWS: &[(&str, &str, &str, Row)] = &[
+    ("access/read.rs", "channel_visible", "read::channel_visible (the rule)", |f, v, ch| {
+        read::channel_visible(&f.w.c, v, ch).unwrap()
+    }),
+    ("messages.rs", "list", "GET /channels/{id}/messages: a page at all", |f, v, ch| {
         messages::list(&f.w.c, &Principal::owner(v), ch, &messages::Page::default()).unwrap().is_some()
     }),
-    ("messages.rs", "GET /spaces/{id}/channels", |f, v, ch| {
+    ("messages.rs", "channels", "GET /spaces/{id}/channels", |f, v, ch| {
         messages::channels(&f.w.c, &Principal::owner(v), &f.space)
             .unwrap()
             .is_some_and(|l| l["items"].as_array().unwrap().iter().any(|c| c["id"] == ch))
     }),
-    ("receipts.rs", "read receipts: eligible_space", |f, v, ch| receipts::eligible_space(&f.w.c, v, ch).is_some()),
-    ("receipts.rs", "GET /channels/{id}/reads", |f, v, ch| {
+    ("receipts.rs", "eligible_space", "read receipts: eligible_space", |f, v, ch| {
+        receipts::eligible_space(&f.w.c, v, ch).is_some()
+    }),
+    ("receipts.rs", "reads", "GET /channels/{id}/reads", |f, v, ch| {
         receipts::reads(&f.w.c, &Principal::owner(v), ch).unwrap().is_some()
     }),
-    ("app/typing.rs", "live typing: read::live_channel", |f, v, ch| read::live_channel(&f.w.c, v, ch).is_some()),
-];
-
-/// One row per message read surface: (caller file, surface, closure(fixture, viewer, message)).
-const MESSAGE_ROWS: &[(&str, &str, MessageRow)] = &[
-    ("messages.rs", "GET /messages/{id}", |f, v, m| messages::one(&f.w.c, &Principal::owner(v), m).unwrap().is_some()),
-    ("notifier.rs", "notification delivery: read::readable_by", |f, v, m| read::readable_by(&f.w.c, v, m).unwrap()),
-    ("app/sync.rs", "live sync and catch-up: read::op_visible_to", |f, v, m| {
-        let send = oplog::for_entity(&f.w.c, m).unwrap().into_iter().find(|o| o.kind == "message.send").unwrap();
-        read::op_visible_to(&f.w.c, v, &send).unwrap()
+    ("app/typing.rs", "channel", "live typing: the viewer's start reaches their other device", |f, v, ch| {
+        typing_reaches(f, v, v, ch)
+    }),
+    ("app/typing.rs", "channel", "live typing: the owner's start reaches the viewer", |f, v, ch| {
+        typing_reaches(f, &f.viewers[0], v, ch)
     }),
 ];
 
-/// Server files that ask `access::read` and are driven elsewhere, with the test that drives them.
-const COVERED_ELSEWHERE: &[(&str, &str)] = &[
-    ("app/paged.rs", "the paged catch-up reads `op_visible_to`/`digest_between`: `sync_e2e`, `incremental_digests`"),
+/// One row per message read surface: (caller file, caller fn, surface, closure(fixture, viewer,
+/// message)).
+const MESSAGE_ROWS: &[(&str, &str, &str, Row)] = &[
+    ("messages.rs", "one_impl", "GET /messages/{id}", |f, v, m| {
+        messages::one(&f.w.c, &Principal::owner(v), m).unwrap().is_some()
+    }),
+    ("messages.rs", "page", "GET /channels/{id}/messages: the message is on its channel's page", |f, v, m| {
+        messages::list(&f.w.c, &Principal::owner(v), &channel_of(f, m), &messages::Page::default())
+            .unwrap()
+            .is_some_and(|page| page["items"].as_array().unwrap().iter().any(|i| i["id"] == m))
+    }),
+    ("notifier.rs", "source_available", "GET /notifications: a delivered message notification", |f, v, m| {
+        notification_listed(f, v, m)
+    }),
+    ("app/sync.rs", "fan_out", "live sync: the send op reaches the viewer's device", |f, v, m| {
+        let send = send_of(&f.w.c, m);
+        f.fanned.get(&device(v, "a")).is_some_and(|ids| ids.contains(&send.id))
+    }),
+];
+
+/// `(file, fn)` call sites that ask `access::read` and are driven elsewhere, with the test that
+/// drives them.
+const COVERED_ELSEWHERE: &[(&str, &str, &str)] = &[
     (
-        "digests.rs",
-        "stored digests over `visible_digest_in`: `visibility_digest`, `fanout_agreement`, `incremental_digests`",
+        "activity.rs",
+        "on_op",
+        "notification fan-out's chain cache: `fanout_agreement::fanout_recipients_equal_sync_recipients_over_generated_worlds` (stage B moves it to `access::notify`)",
     ),
     (
         "activity.rs",
-        "notification fan-out over `op_recipients`: `fanout_agreement` (stage B moves it to `access::notify`)",
+        "queue",
+        "the same cache, threaded through: `fanout_agreement::on_op_resolves_at_most_once_per_recipient`",
     ),
-    ("polls.rs", "a poll's readability: `purge_stores::poll_vote_cannot_probe_purged_aside_or_foreign_space_message`"),
-    ("spaces.rs", "author cards and avatars: `authors_scale`, `privacy_audit`"),
-    ("visibility.rs", "the write side (stage C, `access::write`): `access_differential`, `access_damaged`"),
+    (
+        "app/paged.rs",
+        "handoff",
+        "the paged catch-up's digest: `sync_e2e::a_hidden_confirmed_op_is_evicted_by_the_digest_repair`, `incremental_digests`",
+    ),
+    (
+        "app/paged.rs",
+        "visible",
+        "the paged catch-up's op filter: `sync_e2e::a_guest_override_before_its_channel_streams_once_the_channel_arrives`, `sync_e2e::a_hidden_confirmed_op_is_evicted_by_the_digest_repair`",
+    ),
+    (
+        "app/sync.rs",
+        "fan_out_reference",
+        "the test-only reference fan-out (`#[cfg(test)]`), compared frame for frame with `fan_out` in `app::sync`'s own tests",
+    ),
+    (
+        "digests.rs",
+        "after_project",
+        "stored digest maintenance: `incremental_digests::a_guest_override_reveals_earlier_channel_messages`",
+    ),
+    (
+        "digests.rs",
+        "digest_at",
+        "stored digests: `visibility_digest::batched_digest_matches_individual_visibility_across_pages`",
+    ),
+    (
+        "digests.rs",
+        "digest_in",
+        "stored digests: `visibility_digest::batched_digest_matches_individual_visibility_across_pages`",
+    ),
+    (
+        "digests.rs",
+        "verify",
+        "the digest self-check: `incremental_digests::random_visibility_changes_always_equal_full_refolds`",
+    ),
+    (
+        "messages.rs",
+        "send",
+        "the REST write's channel reach (write side, stage C `access::write`): `access_differential`, `purge_stores::writes_into_a_thread_under_an_erased_aside_are_refused`",
+    ),
+    (
+        "polls.rs",
+        "readable",
+        "a poll's target: `a_poll_vote_reads_a_message_exactly_as_rest_does` (above), `purge_stores::poll_vote_cannot_probe_purged_aside_or_foreign_space_message`",
+    ),
+    (
+        "receipts.rs",
+        "upto_for",
+        "a receipt's message: `app::reads::tests::live_read_receipts_respect_ancestor_visibility`, `ancestry_invariants`",
+    ),
+    (
+        "spaces.rs",
+        "list",
+        "a guest gets the space's name, never its members: `authors_scale::guest_cannot_see_space_member_list_via_accounts_in`",
+    ),
+    (
+        "visibility.rs",
+        "referenced_message_accessible",
+        "the write side (stage C, `access::write`): `access_differential`, `access_damaged::reg_o_hidden_vs_unknown_oracle`",
+    ),
+    (
+        "visibility.rs",
+        "write_target_visible",
+        "the write side (stage C, `access::write`): `access_differential`, `access_damaged`",
+    ),
 ];
 
-#[test]
-fn every_read_surface_gives_every_viewer_the_labelled_answer() {
-    let f = fixture();
+/// What every row says that disagrees with the world's labels (or, for channels, with the rule).
+fn disagreements(
+    f: &Fixture,
+    channel_rows: &[(&str, &str, &str, Row)],
+    message_rows: &[(&str, &str, &str, Row)],
+) -> Vec<String> {
     let mut wrong = Vec::new();
     for (vi, viewer) in f.viewers.iter().enumerate() {
         for (name, ch, want) in &f.channels {
             let rule = read::channel_visible(&f.w.c, viewer, ch).unwrap();
-            for (file, surface, row) in CHANNEL_ROWS {
-                let got = row(&f, viewer, ch);
+            for (file, func, surface, row) in channel_rows {
+                let got = row(f, viewer, ch);
                 if got != want[vi] || got != rule {
-                    wrong
-                        .push(format!("viewer {vi} {name}: {file} {surface} = {got}, label {}, rule {rule}", want[vi]));
+                    wrong.push(format!(
+                        "viewer {vi} {name}: {file}::{func} {surface} = {got}, label {}, rule {rule}",
+                        want[vi]
+                    ));
                 }
             }
         }
         for (name, m, want) in &f.messages {
-            for (file, surface, row) in MESSAGE_ROWS {
-                let got = row(&f, viewer, m);
+            for (file, func, surface, row) in message_rows {
+                let got = row(f, viewer, m);
                 if got != want[vi] {
-                    wrong.push(format!("viewer {vi} {name}: {file} {surface} = {got}, label {}", want[vi]));
+                    wrong.push(format!("viewer {vi} {name}: {file}::{func} {surface} = {got}, label {}", want[vi]));
                 }
             }
         }
     }
+    wrong
+}
+
+#[test]
+fn every_read_surface_gives_every_viewer_the_labelled_answer() {
+    let f = fixture();
+    let wrong = disagreements(&f, CHANNEL_ROWS, MESSAGE_ROWS);
     assert!(wrong.is_empty(), "read surfaces disagree with the world:\n{}", wrong.join("\n"));
 }
 
-/// Every server file outside `access/` that asks `access::read` has a row in the matrix, or names the
-/// test that drives it; and no row names a file that no longer asks.
+/// The matrix fails a caller that drops its check (Astra A-5): the same surfaces with the check
+/// taken out (a channel page of every row, typing to anyone holding the scope, a fan-out to every
+/// device) each give some viewer an answer the labels forbid, and the matrix names that row.
 #[test]
-fn every_read_caller_has_a_row() {
+fn a_caller_that_drops_its_check_fails_its_row() {
+    let f = fixture();
+    let dropped_channel: &[(&str, &str, &str, Row)] =
+        &[("app/typing.rs", "channel", "typing with no recipient check", |_, _, _| true)];
+    let dropped_message: &[(&str, &str, &str, Row)] = &[
+        ("messages.rs", "list", "a page of every row in the channel", |f, _, m| {
+            let ch = channel_of(f, m);
+            let mut st = f.w.c.prepare("SELECT id FROM message WHERE channel_id = ?1").unwrap();
+            let ids: Vec<String> = st.query_map([ch], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+            ids.contains(&m.to_owned())
+        }),
+        ("app/sync.rs", "fan_out", "a fan-out to every device holding the scope", |_, _, _| true),
+    ];
+    let wrong = disagreements(&f, dropped_channel, dropped_message);
+    for (file, func, ..) in dropped_channel.iter().chain(dropped_message) {
+        let needle = format!("{file}::{func} ");
+        assert!(wrong.iter().any(|w| w.contains(&needle)), "a dropped check in {file}::{func} passes the matrix");
+    }
+}
+
+/// Every `(fn, read name)` in one file's code that names something from `access::read`: a full
+/// `access::read::x` path, a `read::x` through an imported module, or a bare name imported by a
+/// `use` (grouped imports included). Inline `#[cfg(test)] mod` blocks are not production code.
+fn read_references(text: &str) -> BTreeSet<(String, String)> {
+    let lexed = lex(text);
+    let mut code = lexed.code.clone();
+    for (from, to) in test_module_ranges(&lexed.code) {
+        common::source_scan::blank(&mut code, from, to);
+    }
+    // the `use` items: which local names mean `access::read` (the module) or one of its items
+    let mut modules: BTreeSet<String> = BTreeSet::new();
+    let mut items: BTreeMap<String, String> = BTreeMap::new();
+    for at in keyword_at(&code, "use") {
+        let end = (at..code.len()).find(|&k| code[k] == ';').unwrap_or(code.len());
+        let tree: String = code[at + 3..end].iter().collect();
+        let mut leaves = Vec::new();
+        expand_use(&tidy(&tree), "", &mut leaves);
+        for (path, alias) in leaves {
+            let path = path.trim_start_matches("::").to_owned();
+            if path == "crate::access::read" {
+                modules.insert(alias);
+            } else if let Some(name) = path.strip_prefix("crate::access::read::") {
+                assert!(name != "*", "a glob import of access::read hides its callers");
+                items.insert(alias, name.to_owned());
+            }
+        }
+        common::source_scan::blank(&mut code, at, end);
+    }
+    let fns = fn_spans(&code);
+    let in_fn = |pos: usize| -> String {
+        fns.iter()
+            .filter(|(start, end, _)| *start <= pos && pos < *end)
+            .max_by_key(|(start, ..)| *start)
+            .map_or_else(|| "<module>".to_owned(), |(.., name)| name.clone())
+    };
+    let ident_at = |k: usize| -> String { code[k..].iter().take_while(|c| is_ident(**c)).collect() };
+    let mut out = BTreeSet::new();
+    let path_starts: Vec<usize> = keyword_at(&code, "access");
+    for at in path_starts {
+        let rest = skip_path_ws(&code, at + "access".len());
+        if starts_with_at(&code, rest, "::") {
+            let r = skip_path_ws(&code, rest + 2);
+            if starts_with_at(&code, r, "read") && code.get(r + 4).is_some_and(|c| !is_ident(*c)) {
+                let s = skip_path_ws(&code, r + 4);
+                if starts_with_at(&code, s, "::") {
+                    out.insert((in_fn(at), ident_at(skip_path_ws(&code, s + 2))));
+                }
+            }
+        }
+    }
+    for alias in &modules {
+        for at in keyword_at(&code, alias) {
+            if preceded_by_path(&code, at) {
+                continue;
+            }
+            let s = skip_path_ws(&code, at + alias.chars().count());
+            if starts_with_at(&code, s, "::") {
+                out.insert((in_fn(at), ident_at(skip_path_ws(&code, s + 2))));
+            }
+        }
+    }
+    for (alias, name) in &items {
+        for at in keyword_at(&code, alias) {
+            if !preceded_by_path(&code, at) {
+                out.insert((in_fn(at), name.clone()));
+            }
+        }
+    }
+    out
+}
+
+fn skip_path_ws(code: &[char], mut i: usize) -> usize {
+    while i < code.len() && code[i].is_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+/// Whether the token at `at` is a path segment, a field or a method (`x::name`, `x.name`), not a use
+/// of an imported name.
+fn preceded_by_path(code: &[char], at: usize) -> bool {
+    let mut k = at;
+    while k > 0 && code[k - 1].is_whitespace() {
+        k -= 1;
+    }
+    k > 0 && (code[k - 1] == '.' || (code[k - 1] == ':' && k > 1 && code[k - 2] == ':'))
+}
+
+/// A use tree with whitespace dropped except around `as`.
+fn tidy(tree: &str) -> String {
+    let words: Vec<&str> = tree.split_whitespace().collect();
+    let mut s = words.join(" ");
+    for p in ["::", "{", "}", ","] {
+        s = s.replace(&format!(" {p}"), p).replace(&format!("{p} "), p);
+    }
+    s
+}
+
+/// Every leaf of a use tree as `(full path, local name)`.
+fn expand_use(tree: &str, prefix: &str, out: &mut Vec<(String, String)>) {
+    let tree = tree.trim();
+    if tree.is_empty() {
+        return;
+    }
+    if let Some(open) = tree.find('{') {
+        let head = &tree[..open];
+        let inner = &tree[open + 1..tree.rfind('}').unwrap_or(tree.len())];
+        let mut depth = 0usize;
+        let mut from = 0;
+        for (k, c) in inner.char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                ',' if depth == 0 => {
+                    expand_use(&inner[from..k], &format!("{prefix}{head}"), out);
+                    from = k + 1;
+                }
+                _ => {}
+            }
+        }
+        expand_use(&inner[from..], &format!("{prefix}{head}"), out);
+        return;
+    }
+    let (path, alias) = match tree.split_once(" as ") {
+        Some((p, a)) => (p, Some(a.to_owned())),
+        None => (tree, None),
+    };
+    let mut full = format!("{prefix}{path}");
+    if let Some(stripped) = full.strip_suffix("::self") {
+        full = stripped.to_owned();
+    }
+    let alias = alias.unwrap_or_else(|| full.rsplit("::").next().unwrap_or_default().to_owned());
+    out.push((full, alias));
+}
+
+/// `(start, end, name)` of every `fn` item with a body: from the `fn` keyword (so its signature
+/// counts) to its closing brace.
+fn fn_spans(code: &[char]) -> Vec<(usize, usize, String)> {
+    let mut out = Vec::new();
+    for at in keyword_at(code, "fn") {
+        let n = skip_path_ws(code, at + 2);
+        let name: String = code[n..].iter().take_while(|c| is_ident(**c)).collect();
+        if name.is_empty() {
+            continue; // a `fn(..)` pointer type
+        }
+        let Some(open) = (n..code.len()).find(|&k| code[k] == '{' || code[k] == ';') else { continue };
+        if code[open] == ';' {
+            continue;
+        }
+        out.push((at, block_end(code, open), name));
+    }
+    out
+}
+
+/// Every `(file, fn)` outside `access/` that names something from `access::read`, with the names.
+fn read_call_sites() -> BTreeMap<(String, String), BTreeSet<String>> {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     collect_rs_files(&src, &mut files);
-    let mut callers = BTreeMap::new();
+    let mut sites: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
     for p in files {
         let rel = p.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
         if rel.starts_with("access/") {
             continue;
         }
-        let text = std::fs::read_to_string(&p).unwrap();
-        let code = common::source_scan::lex(&text).code.iter().collect::<String>();
-        if code.contains("access::read") {
-            callers.insert(rel, ());
+        for (func, name) in read_references(&std::fs::read_to_string(&p).unwrap()) {
+            sites.entry((rel.clone(), func)).or_default().insert(name);
         }
     }
-    let mut known: BTreeMap<&str, ()> = BTreeMap::new();
-    for (file, ..) in CHANNEL_ROWS.iter().map(|(f, s, _)| (f, s)).chain(MESSAGE_ROWS.iter().map(|(f, s, _)| (f, s))) {
-        known.insert(file, ());
+    sites
+}
+
+/// Every `(file, fn)` outside `access/` that asks `access::read` has a row in the matrix, or names the
+/// test that drives it; and no row names a call site that no longer asks.
+#[test]
+fn every_read_call_site_has_a_row() {
+    let sites = read_call_sites();
+    let mut known: BTreeSet<(&str, &str)> = BTreeSet::new();
+    for (file, func, ..) in CHANNEL_ROWS.iter().chain(MESSAGE_ROWS) {
+        known.insert((file, func));
     }
-    for (file, why) in COVERED_ELSEWHERE {
+    for (file, func, why) in COVERED_ELSEWHERE {
         assert!(!why.is_empty());
-        assert!(known.insert(file, ()).is_none(), "{file} is both a row and covered elsewhere");
+        assert!(known.insert((file, func)), "{file}::{func} is both a row and covered elsewhere");
     }
-    let missing: Vec<&String> = callers.keys().filter(|f| !known.contains_key(f.as_str())).collect();
-    assert!(missing.is_empty(), "files asking access::read without a caller-matrix row: {missing:?}");
-    let stale: Vec<&&str> = known.keys().filter(|f| !f.starts_with("access/") && !callers.contains_key(**f)).collect();
-    assert!(stale.is_empty(), "caller-matrix rows for files that no longer ask access::read: {stale:?}");
+    let missing: Vec<String> = sites
+        .iter()
+        .filter(|((file, func), _)| !known.contains(&(file.as_str(), func.as_str())))
+        .map(|((file, func), names)| format!("{file}::{func} ({names:?})"))
+        .collect();
+    assert!(missing.is_empty(), "call sites asking access::read without a caller-matrix row:\n{}", missing.join("\n"));
+    let stale: Vec<&(&str, &str)> = known
+        .iter()
+        .filter(|(file, func)| {
+            !file.starts_with("access/") && !sites.contains_key(&(file.to_string(), func.to_string()))
+        })
+        .collect();
+    assert!(stale.is_empty(), "caller-matrix rows for call sites that no longer ask access::read: {stale:?}");
+}
+
+/// The call-site scan finds a second caller in a file that already has one, grouped and renamed
+/// imports, module imports, and references in a signature; and ignores comments, strings, a
+/// field or method of the same name and an inline test module.
+#[test]
+fn the_call_site_scan_sees_grouped_imports_and_a_second_caller_in_a_file() {
+    let planted = r#"
+use crate::access::{chain::message_channel, read::{self as rd, channel_visible, readable_by as can_read}};
+use crate::access::read;
+
+fn first(c: &C) -> bool { channel_visible(c, "a", "b").unwrap() }
+fn second(c: &C) -> bool { can_read(c, "a", "m").unwrap() }
+fn third(c: &mut crate::access::read::Chains) {}
+fn fourth(c: &C) -> bool { rd::live_channel(c, "a", "b").is_some() }
+fn fifth(c: &C) -> bool { read::op_visible_to(c, "a", &o).unwrap() }
+fn quiet(c: &C) -> bool {
+    // channel_visible(c, "a", "b")
+    let s = "access::read::readable_by";
+    c.channel_visible() && other::readable_by(c)
+}
+#[cfg(test)]
+mod tests {
+    fn hidden() { crate::access::read::readable_by(c, "a", "m"); }
+}
+"#;
+    let got: BTreeSet<(String, String)> = read_references(planted);
+    let want: BTreeSet<(String, String)> = [
+        ("first", "channel_visible"),
+        ("second", "readable_by"),
+        ("third", "Chains"),
+        ("fourth", "live_channel"),
+        ("fifth", "op_visible_to"),
+    ]
+    .into_iter()
+    .map(|(a, b)| (a.to_owned(), b.to_owned()))
+    .collect();
+    assert_eq!(got, want);
 }
 
 fn vote_on(w: &mut World, voter: &str, member: &str, target: &str) -> chorus_core::op::Op {
@@ -231,7 +632,7 @@ fn vote_on(w: &mut World, voter: &str, member: &str, target: &str) -> chorus_cor
 /// the same answer as a vote naming an id the server has never seen.
 #[test]
 fn a_poll_vote_reads_a_message_exactly_as_rest_does() {
-    let mut f = fixture();
+    let mut f = world();
     let (alice, bob) = (f.viewers[0].clone(), f.viewers[1].clone());
     let open = f.channels[0].1.clone();
     let a_member: String =
