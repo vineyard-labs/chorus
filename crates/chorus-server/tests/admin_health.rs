@@ -39,9 +39,9 @@ async fn health_requires_admin_session_and_reports_live_counts() {
     )
     .unwrap();
     db::set_meta(&conn, "last_error", r#"{"source":"backup","at":12,"message":"test failure"}"#).unwrap();
-    let snapshot = cfg.backup_dir().join("chorus-20260101-040000-00000001");
-    std::fs::create_dir_all(&snapshot).unwrap();
-    std::fs::write(snapshot.join("chorus.db"), b"db!").unwrap();
+    // A real snapshot, published by the writer: health names only one a restore accepted (round 4),
+    // so a hand-written manifest with no verification marker is not a backup.
+    let snapshot = chorus_server::backup::create(&cfg, None).unwrap();
     // a directory whose name Chorus never gives a snapshot is not one (Astra R6-4)
     let look_alike = cfg.backup_dir().join("chorus-test");
     std::fs::create_dir_all(&look_alike).unwrap();
@@ -52,12 +52,12 @@ async fn health_requires_admin_session_and_reports_live_counts() {
             .to_string(),
     )
     .unwrap();
-    // A manifest as `backup` writes it: health reads it with the restore's bounded reader.
-    let manifest = serde_json::json!({
-        "format": 1, "created_at_ms": 1234, "database_sha256": "0".repeat(64),
-        "blobs": [{"hash": "a".repeat(64), "size": 10}],
-    });
-    std::fs::write(snapshot.join("manifest.json"), manifest.to_string()).unwrap();
+    let at = std::fs::read_to_string(snapshot.join("manifest.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|manifest| manifest["created_at_ms"].as_i64())
+        .unwrap();
+    let size_bytes = std::fs::metadata(snapshot.join("chorus.db")).unwrap().len();
 
     let ntfy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     cfg.push.ntfy_url = Some(format!("http://{}", ntfy_listener.local_addr().unwrap()));
@@ -80,8 +80,8 @@ async fn health_requires_admin_session_and_reports_live_counts() {
     assert_eq!(health["pending_notifications"], 1);
     assert_eq!(health["connected_devices"], 0);
     assert!(health["db_bytes"].as_u64().unwrap() > 0);
-    assert_eq!(health["last_backup"]["at"], 1234);
-    assert_eq!(health["last_backup"]["size_bytes"], 13);
+    assert_eq!(health["last_backup"]["at"], at);
+    assert_eq!(health["last_backup"]["size_bytes"], size_bytes);
     assert_eq!(health["last_error"]["source"], "backup");
     assert_eq!(health["ntfy_reachable"], true);
     // D-167: free space and the alarm for the data and backups volumes. On Windows the server has

@@ -1142,7 +1142,9 @@ pub fn check_restorable(from: &Path, work: &Path) -> anyhow::Result<()> {
     stage(from, work.path(), |_| Ok(())).map(drop)?;
     // A snapshot that already carries a marker for this exact manifest is checked again (rotation
     // does before it deletes anything) but needs no second write.
-    if !is_verified(from) { write_marker(from)?; }
+    if !is_verified(from) {
+        write_marker(from)?;
+    }
     Ok(())
 }
 
@@ -1348,32 +1350,55 @@ fn day_number(date: &str) -> Option<i64> {
     Some(era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468)
 }
 
-/// Is this directory a snapshot the current writer published? One eligibility check for scheduling,
-/// retention and reporting (Astra R6-11): the published name, a plain directory, the restore's
-/// bounded manifest reader accepting it, and the database a snapshot takes. A directory an older
-/// build left half-written under a final-looking name is not one.
-pub(crate) fn snapshot_is_eligible(path: &Path) -> bool {
+/// Is this directory shaped like a snapshot the current writer published? The published name, a
+/// plain directory, the restore's bounded manifest reader accepting it, and the database a snapshot
+/// takes. A directory an older build left half-written under a final-looking name is not one. This
+/// is shape only; a snapshot counts when [`snapshot_is_eligible`] says so.
+fn snapshot_is_complete(path: &Path) -> bool {
     is_plain_dir(path)
         && path.file_name().is_some_and(|name| is_snapshot_name(&name.to_string_lossy()))
         && read_bounded_manifest(path).is_ok()
         && (!takes(InBackup::Database) || path.join(DATABASE_NAME).is_file())
 }
 
-/// The snapshot directories in `root`, newest first (their names start with the local stamp). Only
-/// an eligible snapshot is listed, counted or rotated (Astra R6-4, R6-11).
+/// Is this a snapshot that counts? The one eligibility check for scheduling, retention, rotation and
+/// reporting: shaped like a published snapshot AND carrying the marker `check_restorable` wrote for
+/// its exact manifest (round 4, D-443 (a)). Nothing else makes a snapshot good - a manifest that
+/// parses is not an answer to "would a restore take this one".
+pub(crate) fn snapshot_is_eligible(path: &Path) -> bool {
+    snapshot_is_complete(path) && is_verified(path)
+}
+
+/// Every published-looking snapshot directory in `root`, newest first (their names start with the
+/// local stamp): the upgrade pass and the "not complete" report need the ones without a marker too.
+fn snapshot_dirs(root: &Path) -> Vec<PathBuf> {
+    if !root.exists() {
+        return Vec::new();
+    }
+    let mut found: Vec<PathBuf> = fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| snapshot_is_complete(p))
+        .collect();
+    found.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+    found
+}
+
+/// The snapshot directories in `root` a restore has accepted, newest first. Only a verified snapshot
+/// is listed, counted, reported or rotated (Astra R6-4, R6-11, round 4).
 pub fn snapshots(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
     if !root.exists() {
         return Ok(Vec::new());
     }
-    let mut found: Vec<PathBuf> =
-        fs::read_dir(root)?.filter_map(Result::ok).map(|e| e.path()).filter(|p| snapshot_is_eligible(p)).collect();
-    found.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
-    Ok(found)
+    Ok(snapshot_dirs(root).into_iter().filter(|path| snapshot_is_eligible(path)).collect())
 }
 
-/// The names under `root` that look like a published snapshot but are not eligible ones: what an
+/// The names under `root` that look like a published snapshot but are not complete ones: what an
 /// older build's interrupted write left under its final name. Only logged: nothing is deleted on
-/// the strength of a name (Astra R6-11).
+/// the strength of a name (Astra R6-11). A snapshot that is complete but was made before the marker
+/// existed is not reported here: rotation checks it and marks it.
 fn ineligible_snapshot_dirs(root: &Path) -> Vec<String> {
     fs::read_dir(root)
         .into_iter()
@@ -1382,25 +1407,26 @@ fn ineligible_snapshot_dirs(root: &Path) -> Vec<String> {
         .filter(|entry| {
             let path = entry.path();
             let named = entry.file_name().to_string_lossy().into_owned();
-            is_plain_dir(&path) && is_snapshot_name(&named) && !snapshot_is_eligible(&path)
+            is_plain_dir(&path) && is_snapshot_name(&named) && !snapshot_is_complete(&path)
         })
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect()
 }
 
-/// Is there a finished snapshot of `date` (`YYYYMMDD`) in `root`? What the nightly schedule asks:
-/// only a published snapshot counts, so an interrupted attempt is taken again (Astra R2-3).
+/// Is there a finished snapshot of `date` (`YYYYMMDD`) in `root` that a restore has accepted? What
+/// the nightly schedule asks: only a verified snapshot counts, so an interrupted attempt, or one
+/// damaged after publication, is taken again (Astra R2-3, round 4).
 fn has_snapshot_for(root: &Path, date: &str) -> anyhow::Result<bool> {
     let prefix = format!("chorus-{date}");
     Ok(snapshots(root)?.iter().any(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&prefix))))
 }
 
 /// Keep the newest snapshot for each day, Monday-based week and month up to each configured count.
+/// Only snapshots a restore has accepted (their marker) take a place; a copy a restore would refuse
+/// is neither counted, reported nor deleted, and never lets an older one go (round 4, Astra R6-3).
 /// Rotation deletes only in a directory this code marked, and only published snapshot names
 /// (Astra R6-4), through the root's pinned identity rather than the configured spelling again
-/// (Astra R6-5). Before anything is deleted, the newest snapshot must pass the restore's own
-/// database checks: a snapshot a restore would refuse never displaces the last restorable copy
-/// (Astra R6-3).
+/// (Astra R6-5).
 pub fn rotate(cfg: &Config) -> anyhow::Result<()> {
     let configured = cfg.backup_dir();
     if !is_chorus_backup_dir(&configured) {
@@ -1411,6 +1437,16 @@ pub fn rotate(cfg: &Config) -> anyhow::Result<()> {
 }
 
 fn rotate_in(root: &Path, cfg: &Config) -> anyhow::Result<()> {
+    // A snapshot published before the marker existed (the first rotation after an upgrade) is
+    // checked once by the restore's own path, which writes its marker: an upgrade neither hides a
+    // good old backup from health nor lets rotation delete it before something newer is known good
+    // (round 4 finding 2). Only a passing check writes a marker, so a snapshot a restore refuses
+    // stays unverified and is never deleted on the strength of its name.
+    for path in snapshot_dirs(root) {
+        if !is_verified(&path) {
+            let _ = check_restorable(&path, root);
+        }
+    }
     let mut days = HashSet::new();
     let mut weeks = HashSet::new();
     let mut months = HashSet::new();
@@ -1440,14 +1476,15 @@ fn rotate_in(root: &Path, cfg: &Config) -> anyhow::Result<()> {
         reclaim_pool_logged(root);
         return Ok(());
     }
-    // The kept copies replace every one older than them, and the question asked of them is the
-    // restore's own: `check_restorable` runs exactly the restore's staged path - the manifest
-    // checksum, every attachment's bytes, SQLite's integrity, the migration and the projection
-    // rebuild - never a partial copy of it that can disagree with the restore (round 7 findings 1-2,
-    // D-443 (a)). The newest keeper is asked first, and rotation pays for the check only when it is
-    // about to delete something older (Astra R6-3); a copy that fails is never taken as proof that
-    // the older ones may go.
-    if kept.iter().any(|keeper| check_restorable(keeper, root).is_ok()) {
+    // The kept copies replace every one older than them. Only a keeper whose marker still matches
+    // may authorize the deletion, and because a deletion cannot be undone the keeper is asked the
+    // restore's own question one last time (`check_restorable`: the manifest checksum, every
+    // attachment's bytes, SQLite's integrity, the migration and the projection rebuild, D-443 (a)) -
+    // damage to a published copy that left its manifest untouched must not cost the older copy. The
+    // newest keeper is asked first, and rotation pays for the check only when it is about to delete
+    // something older (Astra R6-3); a copy that fails is never taken as proof that the older ones may
+    // go (round 7 findings 1-2, round 4).
+    if kept.iter().any(|keeper| is_verified(keeper) && check_restorable(keeper, root).is_ok()) {
         for path in doomed {
             safe_remove_snapshot(root, &path)?;
         }
@@ -2511,11 +2548,13 @@ mod tests {
         fs::remove_dir_all(&src.0).unwrap();
     }
 
-    /// Astra R6-3, round 7 finding 5: a snapshot a restore would refuse - a live projection that
-    /// disagrees with the op log - never displaces the last restorable copy. The writer no longer
-    /// publishes one, so this fixture plants the disagreement in the published copy and re-digests
-    /// its manifest: what a build that did not check before publishing, or damage afterwards,
-    /// leaves behind still cannot cost the operator the copy a restore would take.
+    /// Astra R6-3, round 7 finding 5, round 4 finding 2: a snapshot a restore would refuse - a live
+    /// projection that disagrees with the op log - never displaces the last restorable copy. The
+    /// writer no longer publishes one, so this fixture plants the disagreement in the published copy
+    /// and re-digests its manifest: what a build that did not check before publishing, or damage
+    /// afterwards, leaves behind still cannot cost the operator the copy a restore would take.
+    /// The marker names the manifest that was checked, so the re-digested one stops counting: health
+    /// skips it and shows the older good copy, and the night is taken again.
     #[test]
     fn rotation_keeps_the_last_restorable_copy_over_a_snapshot_a_restore_would_refuse() {
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
@@ -2525,6 +2564,7 @@ mod tests {
         cfg.backup.keep_daily = 1;
         cfg.backup.keep_weekly = 0;
         cfg.backup.keep_monthly = 0;
+        cfg.backup.time = "00:00".into();
         let root = cfg.backup_dir();
         let good = create(&cfg, None).unwrap();
         let older = root.join("chorus-20200101-040000-0000beef");
@@ -2550,9 +2590,66 @@ mod tests {
         assert!(format!("{refused:#}").contains("projection mismatch"), "{refused:#}");
         check_restorable(&older, &work).unwrap();
 
+        // the marker names the manifest the check accepted; the re-digested one is not that manifest
+        assert!(!is_verified(&newer), "a snapshot whose manifest changed after its check is not verified");
+        assert!(is_verified(&older));
+        // health names only a verified snapshot, so it skips the damaged one and shows the older copy
+        let older_at = read_bounded_manifest(&older).unwrap().created_at_ms;
+        let older_bytes = Snapshot::open(&older).unwrap().content_bytes().unwrap();
+        assert_eq!(
+            crate::health::latest_backup(&cfg).unwrap(),
+            Some(serde_json::json!({"at": older_at, "size_bytes": older_bytes})),
+            "health reported the damaged copy instead of the older good one"
+        );
+        // ... and the night is not counted as done, so the nightly step takes another backup
+        let (stamp, _) = local_stamp().unwrap();
+        assert!(!has_snapshot_for(&root, &stamp[..8]).unwrap(), "the damaged copy counted the night as done");
+
         rotate(&cfg).unwrap();
         assert!(older.join(MANIFEST_NAME).is_file(), "the last restorable copy survives");
         assert!(newer.join(MANIFEST_NAME).is_file(), "the refusing copy is kept too, not reported as good");
+
+        // the nightly step makes the replacement the damaged copy could not stand in for
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        assert!(runtime.block_on(run_local_nightly_step(&cfg)).is_some(), "no replacement was taken");
+        assert!(newer.join(MANIFEST_NAME).is_file(), "and rotation never deletes the unverified copy");
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// Round 4 finding 2: a backup made before the marker existed (the first rotation after an
+    /// upgrade) is checked once by the restore's own path, marked, and then counts like any other -
+    /// an upgrade neither hides a good old backup from health nor lets rotation delete it.
+    #[test]
+    fn a_snapshot_from_before_the_marker_is_checked_once_and_kept() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-legacy-marker-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (mut cfg, _) = data_with_one_attachment(&src.0);
+        cfg.backup.keep_daily = 1;
+        cfg.backup.keep_weekly = 0;
+        cfg.backup.keep_monthly = 0;
+        let root = cfg.backup_dir();
+        let good = create(&cfg, None).unwrap();
+        let legacy = root.join("chorus-20200101-040000-0000beef");
+        fs::rename(&good, &legacy).unwrap();
+        // what an older build left: a published snapshot and no marker
+        fs::remove_file(legacy.join(VERIFIED)).unwrap();
+        assert!(!is_verified(&legacy));
+        assert!(snapshots(&root).unwrap().is_empty(), "an unmarked snapshot is not listed yet");
+        assert!(crate::health::latest_backup(&cfg).unwrap().is_none(), "nor reported as a good backup");
+        let (stamp, _) = local_stamp().unwrap();
+        assert!(!has_snapshot_for(&root, &stamp[..8]).unwrap(), "nor counted as a backup");
+
+        rotate(&cfg).unwrap();
+        assert!(is_verified(&legacy), "rotation checked the old copy once and marked it");
+        assert!(legacy.join(MANIFEST_NAME).is_file(), "and kept it: nothing newer is known good");
+        assert_eq!(snapshots(&root).unwrap(), vec![legacy.clone()], "it counts again");
+        assert!(crate::health::latest_backup(&cfg).unwrap().is_some(), "and health reports it again");
+        // a second rotation does not need the expensive check again: the marker is the answer
+        let checked = fs::read(legacy.join(VERIFIED)).unwrap();
+        rotate(&cfg).unwrap();
+        assert_eq!(fs::read(legacy.join(VERIFIED)).unwrap(), checked, "the marker was not rewritten");
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&src.0).unwrap();
     }

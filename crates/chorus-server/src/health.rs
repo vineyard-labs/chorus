@@ -8,10 +8,11 @@ use serde_json::{Value, json};
 
 use crate::{config::Config, db};
 
-/// The newest local snapshot whose manifest reads within the restore's bounds (the same reader,
-/// so an oversized manifest is refused by its length and never read whole) and whose size total
-/// does not overflow. A snapshot that fails either is skipped, so it cannot hide the others. What
-/// the size total counts is `backup`'s answer (D-443 (a), H4), not this module's idea of it.
+/// The newest local snapshot a restore has accepted (it carries the marker the writer's check left
+/// for its exact manifest, `backup::is_verified`), whose size total does not overflow. A snapshot
+/// without that marker - damaged after publication, or never checked - is skipped, so it cannot hide
+/// the others. What the size total counts is `backup`'s answer (D-443 (a), H4), not this module's
+/// idea of it.
 pub(crate) fn latest_backup(cfg: &Config) -> anyhow::Result<Option<Value>> {
     // Snapshot names start with their local stamp, so the listing is newest first.
     for path in crate::backup::snapshots(&cfg.backup_dir())? {
@@ -130,37 +131,54 @@ mod tests {
         fs::write(dir.join("manifest.json"), manifest).unwrap();
     }
 
-    /// The health answer reads local manifests with the restore's bounds: an oversized manifest is
-    /// skipped without being read whole, a corrupt size total cannot overflow, and the newest good
-    /// snapshot is still reported (Astra R8-11).
+    /// The health answer names only a snapshot a restore accepted: the one with a marker. An
+    /// oversized manifest is skipped without being read whole, a corrupt one and one that was never
+    /// checked (no marker) are skipped too, and none of them hides the verified snapshot (Astra
+    /// R8-11, round 4). What rotation measures is the same answer.
     #[tokio::test]
-    async fn health_skips_an_oversized_or_overflowing_manifest_and_reports_the_good_one() {
+    async fn health_skips_unverified_snapshots_and_reports_the_checked_one() {
         let target =
             std::env::var_os("CARGO_TARGET_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
         let root = crate::private_fs::Tree(target.join(format!("health-backups-{:016x}", rand::random::<u64>())));
         fs::create_dir(&root.0).unwrap();
         let mut cfg = Config::default();
         cfg.server.data_dir = root.0.join("data");
-        cfg.backup.dir = Some(root.0.join("backups"));
+        fs::create_dir_all(&cfg.server.data_dir).unwrap();
+        {
+            let mut conn = crate::db::open(&cfg.db_path()).unwrap();
+            crate::db::migrate(&mut conn).unwrap();
+        }
+        // a snapshot the writer published: the one a restore accepted, with its marker
+        let good = crate::backup::create(&cfg, None).unwrap();
+        let reported = crate::backup::Snapshot::open(&good).unwrap();
+        let at = reported.manifest().created_at_ms;
+        let size = reported.content_bytes().unwrap();
         let backups = cfg.backup_dir();
-        fs::create_dir_all(&backups).unwrap();
+
+        // newer names that are not backups: a manifest the reader refuses by length, one whose size
+        // total would overflow, one that is not a manifest at all, and a complete copy that was
+        // never checked for verification (no marker)
         let digest = "0".repeat(64);
-        let good = json!({"format": 1, "created_at_ms": 1000, "database_sha256": digest, "blobs": [{"hash": "a".repeat(64), "size": 5}]});
-        snapshot(&backups, "chorus-20260101-040000-00000001", &serde_json::to_vec(&good).unwrap());
         let overflow = json!({"format": 1, "created_at_ms": 3000, "database_sha256": digest, "blobs": [
             {"hash": "b".repeat(64), "size": u64::MAX}, {"hash": "c".repeat(64), "size": u64::MAX}
         ]});
-        snapshot(&backups, "chorus-20260102-040000-00000001", &serde_json::to_vec(&overflow).unwrap());
-        snapshot(&backups, "chorus-20260103-040000-00000001", b"{}");
-        let oversized =
-            std::fs::File::create(backups.join("chorus-20260103-040000-00000001").join("manifest.json")).unwrap();
+        snapshot(&backups, "chorus-20990102-040000-00000001", &serde_json::to_vec(&overflow).unwrap());
+        snapshot(&backups, "chorus-20990103-040000-00000001", b"{}");
+        let too_long = backups.join("chorus-20990104-040000-00000001");
+        fs::create_dir(&too_long).unwrap();
+        fs::write(too_long.join("chorus.db"), b"db").unwrap();
+        let oversized = std::fs::File::create(too_long.join("manifest.json")).unwrap();
         oversized.set_len(crate::backup::MAX_INNER_MANIFEST_BYTES + 1).unwrap();
         drop(oversized);
+        let unverified = backups.join("chorus-20990101-040000-00000001");
+        fs::create_dir(&unverified).unwrap();
+        fs::copy(good.join("chorus.db"), unverified.join("chorus.db")).unwrap();
+        fs::copy(good.join("manifest.json"), unverified.join("manifest.json")).unwrap();
 
         let started = std::time::Instant::now();
         let disk = snapshot_disk(&cfg).await.unwrap();
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
-        assert_eq!(disk["last_backup"], json!({"at": 1000, "size_bytes": 7}));
+        assert_eq!(disk["last_backup"], json!({"at": at, "size_bytes": size}));
         // the flat number and the data volume come from the same `statvfs`
         assert_eq!(disk["disk_free_bytes"], disk["disk"]["volumes"]["data"]["free_bytes"]);
     }
