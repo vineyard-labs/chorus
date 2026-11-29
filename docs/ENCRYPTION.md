@@ -1053,6 +1053,18 @@ per space, the account the person accepted at the ask (for older epochs, below).
 A device never moves its head to an epoch that does not descend from it, except by an ask the
 person opens or by "Forget this chat's keys on this device" (below).
 
+**Two successors of one epoch.** The server keeps one live successor per epoch (§4.8), so two
+that both verify mean a dishonest server or a signed-out key (§4.7 "What remains"). A device
+shown two live successors of one epoch, on its chain or on a path it is linking, whose
+signatures both count, follows neither by L1 and seals under neither by itself: it keeps its
+head, lists the chat in Sync issues ("This chat's keys split in two") and asks, the ask
+offering each branch with its signer. If its head is already on one branch (it accepted it
+before it was shown the other), it stays there and still reports and asks. Only its own
+account's counting checkpoint on one branch (L2) or the person at the ask picks a branch. No
+kid order, no later epoch built on a branch (the key that signed the branch can sign its
+continuation too) and no server order picks one. This is the only fork rule (D-470 r2): the
+lower-kid choice of D-246 and D-255 is withdrawn.
+
 **Own epochs are accepted once applied.** A device that writes an epoch pushes it alone (§4.8
 "Epochs go alone": its `grants` in the same record; space epochs are not part of stage 2's
 batches) and does not accept it, seal under it, checkpoint it, grant it or wrap a card key under
@@ -1280,6 +1292,11 @@ new messages until a person gives it keys.
   holders as a fixpoint with grants whose `at` order is the reverse of their reach; a leave then
   a rejoin giving an ask, not a link; a DM grant to a third account giving nothing; an
   internal-space successor signed by a guest refused.
+- `space_link.json` `fork_no_checkpoint` (D-470 r2): head h, two successors x and y of h whose
+  signatures both count, no checkpoint: the head stays h, nothing is sealed under x or y,
+  the chat is in Sync issues and the ask offers both; x with the lower kid is not taken; a later
+  epoch built on x changes nothing; a counting checkpoint of the account naming x then moves the
+  head to x (L2); a device whose head was already x stays on x and reports y.
 - `space_ask.json` (D-470): each ask case and its text; the signer shown when the joiner is
   reached by a grant from another holder; the revoking-change warning; nothing opened or sealed
   before opening; L4 for a DM's starting device.
