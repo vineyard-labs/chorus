@@ -2447,6 +2447,49 @@ mod tests {
         fs::remove_dir_all(&src.0).unwrap();
     }
 
+    /// Round 7 finding 2: the attachment bytes are part of the restore's question. A snapshot whose
+    /// pool copy is missing, or no longer its bytes, is not one a restore accepts, so rotation keeps
+    /// the older copy - its verifier used to read the database alone.
+    #[test]
+    fn rotation_rejects_a_snapshot_with_a_missing_or_changed_pool_blob() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-pool-bytes-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let mut cfg = empty_data_dir(&src.0);
+        cfg.backup.keep_daily = 1;
+        cfg.backup.keep_weekly = 0;
+        cfg.backup.keep_monthly = 0;
+        let root = cfg.backup_dir();
+        // the older copy holds no attachment, so it is a recovery point every restore takes
+        let good = create(&cfg, None).unwrap();
+        let older = root.join("chorus-20200101-040000-0000beef");
+        fs::rename(&good, &older).unwrap();
+        let hash = add_attachment(&cfg);
+        let newer = create(&cfg, None).unwrap();
+        let pooled = blob_path(&root.join(BLOB_POOL), &hash).unwrap();
+        assert!(pooled.is_file(), "the newer copy names the attachment's pool file");
+        let work = src.0.join("work");
+        fs::create_dir(&work).unwrap();
+
+        fs::remove_file(&pooled).unwrap();
+        let refused = check_restorable(&newer, &work).unwrap_err();
+        assert!(format!("{refused:#}").contains("opening backup file"), "{refused:#}");
+        rotate(&cfg).unwrap();
+        assert!(older.join(MANIFEST_NAME).is_file(), "a missing pool copy never displaces the last restorable copy");
+        assert!(newer.join(MANIFEST_NAME).is_file(), "and the incomplete copy is kept, not reported as good");
+
+        fs::write(&pooled, b"not the bytes the manifest names").unwrap();
+        let refused = check_restorable(&newer, &work).unwrap_err();
+        assert!(format!("{refused:#}").contains("backup blob mismatch"), "{refused:#}");
+        rotate(&cfg).unwrap();
+        assert!(
+            older.join(MANIFEST_NAME).is_file(),
+            "changed pool bytes never displace the last restorable copy either"
+        );
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
     /// A real snapshot copied under another name, so rotation's checks (it verifies the newest
     /// copy before deleting older ones) have genuine databases to look at.
     fn copy_snapshot(from: &Path, to: &Path) {
