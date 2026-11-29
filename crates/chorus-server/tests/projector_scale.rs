@@ -49,6 +49,17 @@ impl World {
         ingest::grant(&c, &account, &scope).unwrap();
         let pm = new_id(1, [2; 10]);
         let post = new_id(1, [3; 10]);
+        // The post exists: a highlight naming one the server has not seen is held (round 7).
+        ingest::server_op(
+            &c,
+            &account,
+            "post.create",
+            &scope,
+            Some(&post),
+            json!({"kind": "note", "authors": [pm], "text": "x", "entities": [], "visibility": {"mode": "private"}}),
+            NOW,
+        )
+        .unwrap();
         ingest::server_op(
             &c,
             &account,
