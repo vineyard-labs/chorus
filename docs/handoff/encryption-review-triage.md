@@ -936,7 +936,7 @@ bytes of `posts_id` and `root-carry` are unambiguous. Stage 2 is signed off; it 
 Written on "Direction for stage 3" above, after stage 2's text was brought onto
 `t3/revisit-lane-e` (bc85e1a0, as signed off at f57633e3). All of stage 3's rules are now in
 ENCRYPTION §4.4; §4.11's space half and §5.5 point there. Decisions D-470 to D-478; open points
-§13 26 to 31; owner questions Q55 to Q57. Not reviewed yet.
+§13 26 to 31; owner questions Q55 to Q57. Revised once after a provisional review (Stage 3 revision 2, below).
 
 | Direction point | Where | Decision |
 | --- | --- | --- |
@@ -1001,3 +1001,25 @@ and Hydrogen review the revision for real from 2026-12-03. One commit per findin
 | 3 (medium) The carry admitted `key.sealed` refs in §4.11 only; §4.8 and §8.2 still refused them, and the digest of an op with no `auth` was undefined | Accepted as suggested, with `auth: null`. §4.11 test 4 is now the one statement (a `key.sealed` of a device no root since the last reset revokes, one per (scope, device), under the previous root by its `root` or named by the previous carry with its digest; the server checks the revoked device and the one-per-pair rule from plain fields); §4.8's row and §8.2 refer to it; §4.9 says `auth` is always present, null when the op has none; stage 2's `carry.json` "non-audience op" case excludes `key.sealed` | ENCRYPTION §4.8 `key.carry`, §4.9 record digest, §4.11 test 4, §8.2, §4.4 and §11.2 vectors | D-472 (revised) |
 | 4 (medium) Two signed successors, no checkpoint: D-246/D-255 still chose the lower kid, stage 3 asked | Accepted. One rule in §4.4 "Two successors of one epoch" (keep the head, seal under neither, report, ask offering both; a device already on one branch stays and reports); only the account's own counting checkpoint or the person picks; a later epoch built on a branch picks nothing, since the key that signed a fork can sign its continuation. Amendment notes on D-246 and D-255 withdraw the lower-kid rule | ENCRYPTION §4.4 (new paragraph, vectors) | D-470 (revised), D-246, D-255 |
 | 5 (low) An epoch wrap's exchange key: "one of its exchange keys" (§4.8) against "the current one" (§4.4), and no rule for a receiving device | Accepted. Stated once in §4.4 "Which exchange key a wrap goes to": the recipient's current applied root's exchange key, else `stale_key`, for epochs and account-addressed grants alike (§4.8's two rows now say so). A receiving device never refuses or ignores a record for another account's wrap (it can't tell whose view is stale); every wrap sets the recipient's floor, so an older key only narrows, and one below the recipient's verified revoking root makes a `revoke` due | ENCRYPTION §4.4 (new paragraph, refusals, vectors), §4.8 `key.space_epoch`, `key.space_grant` | D-474 (revised) |
+
+Also in revision 2: D-342's row brought onto this branch from the integration branch (cited by
+§4.9 and §13 point 7); stage 2's section markers now say signed off, as the status table does.
+D-320, cited in §4.11 as "D-320's rule", has no row on either branch (left for the orchestrator).
+
+What the reviewers should attack first in revision 2:
+
+1. **The holder recursion of finding 1.** Is H well defined and computable on every device from
+   records it can hold (along the chain from the anchor, one step behind a suspect anchor)? Can
+   the joiner rule (an account the epoch before lists nowhere) be used by the operator, by
+   withholding a grant, to bring back an account a suspect signature made a holder, beyond the
+   stated case of a writer misled before it verified the change?
+2. **The proof sketch.** Is every authority use really monotone in H (L1, rules 2 and 3, due,
+   Left out, a tainted head), and does anything still read a stored earlier evaluation?
+3. **The cost.** How often an honest account is left out after a sign-out (Q59), and whether a
+   tainted head that stops sealing can be used to stall a chat (a false reset shown).
+4. **The `leave` check.** Can "at least one account left out is absent" still let a stale
+   `leave` drop a rejoined account where the inviting device's standing choice (rule 1) doesn't
+   repair it (an invitation from a device that is then lost)?
+5. **The fork rule.** A device already on one branch stays there: can a signed-out key use that
+   to keep a device sealing on a branch it made, past the freshness limit already stated?
+
