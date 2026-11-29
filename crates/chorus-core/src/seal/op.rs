@@ -988,21 +988,30 @@ fn opened_failures(
 /// The server's keyless view of a sealed op (§8.2): every sealed path present holds a well-formed
 /// envelope with a Padmé-size ciphertext (`must_seal`, `bad_envelope`, `bad_size`), and no plain
 /// path holds an object with `$s` (`bad_envelope`). Every failure as `(path, code)`; empty passes.
+/// It asks [`accept`] directly, which applies the payload cap before it classifies: a record past
+/// the cap is refused before any field is read (§8.3; laneB E1 r6 review finding 3, fix-r7 item 3),
+/// and one that cannot be classified is one `bad_input`.
 pub fn check(kind: &str, payload: &Value) -> Vec<(String, &'static str)> {
-    let Ok(classified) = classes::classify(kind, payload) else {
-        return vec![(String::new(), "bad_input")];
-    };
-    check_classified(kind, &classified, payload)
+    let op = OpParts { kind, scope: None, entity_id: None, account_id: None, event_id: None, payload };
+    server_failures(accept(Reader::Server, op, Bind::Skip, None))
 }
 
-/// [`check`] for a payload that is already classified. A sealed path the payload cannot resolve is
-/// `bad_input`, never a silent pass. The verdict is [`accept`]'s — the same one the writer and the
+/// [`check`] for a payload that is already classified: test builds only, for the regression that
+/// hands [`accept`] a classification the payload does not match. A sealed path the payload cannot
+/// resolve is `bad_input`, never a silent pass. The verdict is [`accept`]'s — the same one the writer and the
 /// readers ask — with the server's own answers: `must_seal` for a plaintext field,
 /// `newer_version` for an envelope of a later version (§8.2 refuses it as a new write), and the
 /// parse, form or `bad_size` code otherwise; a payload past the server's cap is one `bad_input`.
+#[cfg(all(test, feature = "seal"))]
 fn check_classified(kind: &str, classified: &classes::Classified, payload: &Value) -> Vec<(String, &'static str)> {
     let op = OpParts { kind, scope: None, entity_id: None, account_id: None, event_id: None, payload };
-    let verdict = match accept(Reader::Server, op, Bind::Skip, Some(classified)) {
+    server_failures(accept(Reader::Server, op, Bind::Skip, Some(classified)))
+}
+
+/// The server's answer to its verdict: a whole-record refusal as one `(path, code)` (an empty
+/// path), else every field's failure sorted by path. Shared by [`check`] and [`check_classified`].
+fn server_failures(verdict: Result<Verdict<'_, '_>, Failure>) -> Vec<(String, &'static str)> {
+    let verdict = match verdict {
         Ok(verdict) => verdict,
         Err(failure) => return vec![(failure.path, failure.code)],
     };
@@ -1402,6 +1411,10 @@ mod tests {
         assert!(planned.slots.is_empty());
         assert_eq!(planned.failures, vec![(String::new(), "bad_input")]);
         assert_eq!(classes::tests_counter::get(), 0, "the cap is checked before the first classification");
+        // the server's keyless check too: §8.3 refuses the record before any field is read, so `check`
+        // asks `accept` directly rather than classifying first (laneB E1 r6 review finding 3)
+        assert_eq!(check("message.send", &over), vec![(String::new(), "bad_input")]);
+        assert_eq!(classes::tests_counter::get(), 0, "check refuses past the cap before it classifies");
         assert!(
             open_finish(parts("message.send", "space:s1", Some("m1"), &over), None, &[]).is_err(),
             "the refill boundary refuses it too"
@@ -3348,13 +3361,13 @@ mod open_tests {
             assert!(stray.is_empty(), "an acceptance decision (`{marker}`) is made outside `accept`: {stray:?}");
         }
         assert!(text[span("accept")].contains("file_key_problem("), "`accept` does not apply §3.6's file-key rule");
-        for consumer in ["plan_from", "finish", "open_plan", "open_finish", "check_classified"] {
+        for consumer in ["plan_from", "finish", "open_plan", "open_finish", "check", "check_classified"] {
             assert!(text[span(consumer)].contains("accept("), "`{consumer}` does not ask `accept`");
         }
         // every call of `accept` measures §3.3's bindings, but the server's keyless pre-check, which
         // has no coordinates to measure with (fix-r7 item 2: the refill skipped them, so it
         // returned records a writer refuses); the allow-list is by (file, function)
-        let skip_allowed: &[(&str, &str)] = &[("op.rs", "check_classified")];
+        let skip_allowed: &[(&str, &str)] = &[("op.rs", "check"), ("op.rs", "check_classified")];
         let mut skipping = Vec::new();
         for (at, _) in text.match_indices("accept(") {
             if text[..at].ends_with("fn ") {

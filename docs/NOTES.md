@@ -2483,3 +2483,8 @@ a 128-deep answer sits one container deeper in its file.
   `sealOpOpenFinishJson(op, created, slots)`; `openOpPlanned` passes the creating op's text it
   planned with). The source scan fails when any call of `accept` passes `Bind::Skip`, but the
   server's keyless check, allowed by (file, function).
+- **`check` refuses past the cap before it classifies (fix-r7 item 3).** It used to classify the
+  payload and then hand the classification to `accept`, so an over-cap record got a full field walk
+  before its refusal, against §8.3. `check` now asks `accept(Reader::Server, …, None)` directly, and
+  `accept` applies the cap first; `check_classified` remains only for a test that passes a
+  fabricated classification.
