@@ -478,15 +478,16 @@ fn main() -> anyhow::Result<()> {
             }
             println!("This erases {} op(s) for {asked} from the server for good.", ids.len());
             println!("Devices that already synced them keep their copies. Projections are rebuilt.");
-            // what a purge cannot reach, said plainly (M4, M5, D-460)
-            let (nightly, pre) = backup::snapshots_before_purge(&cfg);
+            // what a purge cannot reach, said plainly (M4, M5, D-460, round 7 finding 3)
+            let (nightly, pre, checks) = backup::snapshots_before_purge(&cfg);
             let listed: std::collections::HashSet<std::path::PathBuf> = nightly.iter().cloned().collect();
-            if !nightly.is_empty() || !pre.is_empty() {
+            if !nightly.is_empty() || !pre.is_empty() || !checks.is_empty() {
                 println!(
-                    "{} backup snapshot(s) and {} pre-migration snapshot(s) predate this purge and keep a copy \
-                     of it until rotation removes them (see docs/OPS.md §5).",
+                    "{} backup snapshot(s), {} pre-migration snapshot(s) and {} restore check(s) predate this purge \
+                     and keep a copy of it until rotation removes them (see docs/OPS.md §5).",
                     nightly.len(),
-                    pre.len()
+                    pre.len(),
+                    checks.len()
                 );
             }
             // A running server holds the database: every write of it fails for the whole purge

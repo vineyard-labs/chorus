@@ -959,6 +959,24 @@ pub const FILES: &[Location] = &[
         backup: InBackup::No("it is a backup"),
     },
     Location {
+        name: "pre-migration copy in progress",
+        path: Some(backups),
+        shape: Shape::Named(crate::backup::UNFINISHED_PRE_MIGRATION),
+        erase: FileErase::OutOfReach(
+            "the plaintext copy an upgrade writes before it migrates is staged under this name and renamed to pre-migrate-<ms>.db once it is whole (Astra R6-11): a crash leaves a full database here, the next pre-migration rotation removes one a day old, and the purge command counts it with the pre-migration copies that predate a purge",
+        ),
+        backup: InBackup::No("it is a copy being written"),
+    },
+    Location {
+        name: "backup restore check",
+        path: Some(backups),
+        shape: Shape::Named(crate::private_fs::RESTORE_SCRATCH),
+        erase: FileErase::OutOfReach(
+            "rotation runs the restore's own check against a disposable staged copy before it deletes anything older, owner-only under the restore's own name (chorus-restore-<id>/, never inside the snapshot) in the backup directory: the run removes it, the next backup removes one an interrupted run left once it is a day old, and the purge command counts it with the copies that predate a purge",
+        ),
+        backup: InBackup::No("a working copy of a backup"),
+    },
+    Location {
         name: "catch-up spools",
         path: None,
         shape: Shape::Tree,
@@ -1590,6 +1608,51 @@ mod tests {
         for kind in EVERY {
             assert!(applies(meta, *kind), "a {kind:?} purge clears the legacy offsite keys");
         }
+    }
+
+    /// Round 7 finding 3 (D-443): the plaintext copies a crash can leave in the backup directory are
+    /// registered under the names this code writes them, with what cleans each up. An unregistered
+    /// one is a copy no purge is told about and no sweep knows to remove.
+    #[test]
+    fn the_backup_directory_copies_an_interrupted_run_leaves_are_registered() {
+        let mut cfg = Config::default();
+        cfg.backup.dir = Some(PathBuf::from("/srv/chorus/backups"));
+        let find =
+            |name: &str| FILES.iter().find(|loc| loc.name == name).unwrap_or_else(|| panic!("{name} is registered"));
+
+        // the pre-migration copy is written whole under a staging name and renamed only once whole
+        // (Astra R6-11): a crash during the upgrade leaves a full plaintext database there
+        let staged = find("pre-migration copy in progress");
+        let FileErase::OutOfReach(staged_reason) = staged.erase else {
+            panic!("a purge never writes a pre-migration copy")
+        };
+        assert!(staged_reason.contains("pre-migration") && staged_reason.contains("day"), "{staged_reason}");
+        assert!(matches!(staged.backup, InBackup::No(_)));
+        let staged_path = PathBuf::from("/srv/chorus/backups/.unfinished-pre-migrate-1790000000000.db");
+        assert!(staged.covers(&cfg, &staged_path), "the staging name is this location");
+        assert!(
+            !staged.covers(&cfg, &PathBuf::from("/srv/chorus/backups/pre-migrate-1790000000000.db")),
+            "a finished copy is the other location"
+        );
+
+        // rotation stages its restore check in the backup directory, under the restore's own name
+        let check = find("backup restore check");
+        let FileErase::OutOfReach(check_reason) = check.erase else {
+            panic!("a purge never writes a restore's staging copy")
+        };
+        assert!(check_reason.contains(crate::private_fs::RESTORE_SCRATCH), "{check_reason}");
+        let named = match &check.shape {
+            Shape::Named(prefix) => *prefix,
+            _ => panic!("the restore's scratch is the name the check stages under"),
+        };
+        assert_eq!(named, crate::private_fs::RESTORE_SCRATCH);
+        assert!(matches!(check.backup, InBackup::No(_)));
+        let leftover = PathBuf::from("/srv/chorus/backups/chorus-restore-0123456789abcdef/tree/chorus.db");
+        assert!(check.covers(&cfg, &leftover), "a killed check's staged copy is this location");
+        assert!(
+            !check.covers(&cfg, &PathBuf::from("/srv/chorus/backups/chorus-20260101-040000-00000001/chorus.db")),
+            "a published snapshot is not a check"
+        );
     }
 
     /// Astra R2-7: the recovery scratch and the installer's import staging hold a full plaintext

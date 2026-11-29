@@ -187,6 +187,12 @@ pub(crate) fn scratch_name(prefix: &str) -> std::ffi::OsString {
     std::ffi::OsString::from(format!("{prefix}{:016x}", rand::random::<u64>()))
 }
 
+/// Is `name` a scratch name this code makes: `prefix` and 16 lowercase hex digits ([`scratch_name`])?
+pub(crate) fn is_scratch_name(prefix: &str, name: &str) -> bool {
+    name.strip_prefix(prefix)
+        .is_some_and(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+
 /// Remove what interrupted runs left in `parent`: plain directories (never a link or reparse point)
 /// named exactly `prefix` and 16 lowercase hex digits (what [`scratch_name`] makes), last modified
 /// at least `older_than` ago, carrying [`SCRATCH_MARKER`] and **not** held by a live run. A run that
@@ -196,8 +202,8 @@ pub(crate) fn sweep_abandoned(parent: &Path, prefix: &str, older_than: std::time
     let mut removed = 0;
     for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
         let name = entry.file_name();
-        let Some(id) = name.to_str().and_then(|n| n.strip_prefix(prefix)) else { continue };
-        if id.len() != 16 || !id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        let Some(name) = name.to_str() else { continue };
+        if !is_scratch_name(prefix, name) {
             continue;
         }
         let path = entry.path();

@@ -476,6 +476,123 @@ fn snapshot_eligibility_and_shard_names_are_answered_once() {
     assert!(shards.is_empty(), "a blob's shard layout is spelled outside blobs::sharded:\n{}", shards.join("\n"));
 }
 
+/// Round 7 findings 1-3 (D-443 (a)): "would a restore accept this snapshot" has one answer,
+/// `check_restorable`, which runs restore's own staged path - the manifest checksum, every
+/// attachment's bytes, SQLite's integrity, the migration and the projection rebuild. Rotation kept a
+/// partial copy of it (`database_is_restorable`: a database copy, integrity, migration and rebuild,
+/// but never the checksum or a pool member) and so could certify a snapshot every restore refuses.
+/// Only the restore's own staging path and the writer's pre-publication check may verify a
+/// snapshot's database; another function that reads `DATABASE_NAME` and copies, migrates or rebuilds
+/// it fails here.
+#[test]
+fn a_snapshot_is_verified_through_the_restore_path_only() {
+    let files = production_sources(&source_root());
+    let allowed = ["stage", "take"];
+    let found = functions_in_the_sources(&files);
+    // the scan reads real functions: the two allowed ones are there, and they are the pattern
+    for name in allowed {
+        assert!(
+            found.iter().any(|(_, found_name, body)| found_name == name && verifies_a_snapshot(body)),
+            "the scan did not find fn {name} verifying a snapshot, so it would not catch a copy of it"
+        );
+    }
+    let mut violations: Vec<String> = found
+        .into_iter()
+        .filter(|(_, name, body)| !allowed.contains(&name.as_str()) && verifies_a_snapshot(body))
+        .map(|(file, name, _)| format!("{file}: fn {name}"))
+        .collect();
+    violations.sort();
+    assert!(
+        violations.is_empty(),
+        "a snapshot's database is verified outside the restore path (call \
+         backup::check_restorable instead of re-deriving its checks):\n{}",
+        violations.join("\n")
+    );
+}
+
+/// The scan above is not vacuous: the verifier this round deleted, planted in another module, is
+/// caught, and the restore's own path is not.
+#[test]
+fn the_snapshot_verification_scan_catches_a_planted_partial_verifier() {
+    let planted = "fn rotation_certifies(snapshot: &Path, work: &Path) -> bool {\n    \
+                   let copy = work.join(\"verify.db\");\n    \
+                   if fs::copy(snapshot.join(DATABASE_NAME), &copy).is_err() {\n        \
+                   return false;\n    }\n    \
+                   let Ok(mut conn) = db::open(&copy) else { return false };\n    \
+                   db::migrate(&mut conn).is_ok() && verify_rebuild(&copy).is_ok()\n}\n";
+    let found = functions_in_the_sources(&[("other/verify.rs".to_string(), planted.to_string())]);
+    assert!(
+        found.iter().any(|(_, name, body)| name == "rotation_certifies" && verifies_a_snapshot(body)),
+        "the planted partial verifier was not recognised: {found:?}"
+    );
+    let allowed = "fn stage(from: &Path, parent: &Path) -> anyhow::Result<()> {\n    \
+                   let database = parent.join(DATABASE_NAME);\n    \
+                   verify_rebuild(&database)\n}\n";
+    let found = functions_in_the_sources(&[("backup.rs".to_string(), allowed.to_string())]);
+    assert!(
+        found.iter().any(|(_, name, body)| name == "stage" && verifies_a_snapshot(body)),
+        "the restore's own staging path is the pattern too, so it has to be allowed by name: {found:?}"
+    );
+}
+
+/// A function that verifies a snapshot's database: it names the snapshot's database and runs one of
+/// the restore's checks on it.
+fn verifies_a_snapshot(body: &str) -> bool {
+    const CHECKS: &[&str] = &["verify_rebuild(", "db::migrate(", "db::backup_to("];
+    body.contains("DATABASE_NAME") && CHECKS.iter().any(|check| body.contains(check))
+}
+
+/// Every function with a body in these (production) sources, as (file, name, body). A declaration
+/// (`fn f();`) has no body and is skipped; a function's own body ends at its closing brace.
+fn functions_in_the_sources(files: &[(String, String)]) -> Vec<(String, String, String)> {
+    let mut found = Vec::new();
+    for (file, source) in files {
+        // comments are already blanked; blank the string contents too so a brace or an `fn` inside a
+        // literal cannot move a body's end
+        let (code, _) = lex_comments_and_literals(source);
+        let mut i = 0;
+        while i < code.len() {
+            if !starts_keyword_at(&code, i, "fn") {
+                i += 1;
+                continue;
+            }
+            let mut j = skip_ws(&code, i + 2);
+            let start = j;
+            while j < code.len() && is_ident(code[j]) {
+                j += 1;
+            }
+            if start == j {
+                i += 2;
+                continue;
+            }
+            let name: String = code[start..j].iter().collect();
+            let mut depth = 0i32;
+            let mut open = None;
+            while j < code.len() {
+                match code[j] {
+                    '(' | '[' => depth += 1,
+                    ')' | ']' => depth -= 1,
+                    ';' if depth == 0 => break,
+                    '{' if depth == 0 => {
+                        open = Some(j);
+                        break;
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            let Some(open) = open else {
+                i += 2;
+                continue;
+            };
+            let end = block_end(&code, open);
+            found.push((file.clone(), name, code[open..end].iter().collect()));
+            i = end;
+        }
+    }
+    found
+}
+
 /// The scan above is not vacuous: a second copy of the inventory SQL, even inside backup.rs, and a
 /// re-spelled shard check are caught.
 #[test]

@@ -197,6 +197,14 @@ fn is_pre_migration_name(name: &str) -> bool {
         .is_some_and(|stamp| !stamp.is_empty() && stamp.len() <= 20 && stamp.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// A pre-migration copy being written: `.unfinished-pre-migrate-<unix ms>.db`, renamed to
+/// [`is_pre_migration_name`]'s name once it is whole (Astra R6-11).
+fn is_unfinished_pre_migration_name(name: &str) -> bool {
+    name.strip_prefix(UNFINISHED_PRE_MIGRATION)
+        .and_then(|rest| rest.strip_suffix(".db"))
+        .is_some_and(|stamp| !stamp.is_empty() && stamp.len() <= 20 && stamp.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Is this a backup directory this code made and marked? Only a marked directory may have anything
 /// in it deleted (Astra R6-4).
 pub(crate) fn is_chorus_backup_dir(root: &Path) -> bool {
@@ -1429,11 +1437,7 @@ fn rotate_pre_migration_in(root: &Path) -> anyhow::Result<usize> {
     // R6-11). Only the one name this code stages under is.
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let staged = name
-            .strip_prefix(UNFINISHED)
-            .and_then(|rest| rest.strip_prefix("pre-migrate-"))
-            .and_then(|rest| rest.strip_suffix(".db"))
-            .is_some_and(|stamp| !stamp.is_empty() && stamp.bytes().all(|b| b.is_ascii_digit()));
+        let staged = is_unfinished_pre_migration_name(&name);
         let old = entry
             .metadata()
             .and_then(|meta| meta.modified())
@@ -1468,13 +1472,16 @@ fn rotate_pre_migration_in(root: &Path) -> anyhow::Result<usize> {
     Ok(removed)
 }
 
-/// The snapshots that exist now and so predate a purge about to run: nightly snapshots and
-/// pre-migration databases. A purge never writes them; each one also holds a copy of its target
-/// until rotation removes it (M4). The CLI prints this before it asks to go on.
-pub fn snapshots_before_purge(cfg: &Config) -> (Vec<PathBuf>, Vec<PathBuf>) {
+/// The copies that exist now and so predate a purge about to run: nightly snapshots, pre-migration
+/// databases (a finished one or one an interrupted upgrade is still writing) and a restore check
+/// rotation staged. A purge never writes them; each one also holds a copy of its target until
+/// rotation or the next backup removes it (M4, Astra R6-11, round 7 finding 3). The CLI prints this
+/// before it asks to go on.
+pub fn snapshots_before_purge(cfg: &Config) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
     let root = cfg.backup_dir();
     let mut nightly = Vec::new();
     let mut pre = Vec::new();
+    let mut checks = Vec::new();
     for path in fs::read_dir(&root).into_iter().flatten().flatten().map(|e| e.path()) {
         let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
         // an unfinished snapshot an interrupted run left holds a copy too, until it is swept. Only
@@ -1482,13 +1489,18 @@ pub fn snapshots_before_purge(cfg: &Config) -> (Vec<PathBuf>, Vec<PathBuf>) {
         // (Astra R6-4)
         if path.is_dir() && (is_snapshot_name(&name) || is_unfinished_name(&name)) {
             nightly.push(path);
-        } else if is_pre_migration_name(&name) && path.is_file() {
+        } else if (is_pre_migration_name(&name) || is_unfinished_pre_migration_name(&name)) && path.is_file() {
             pre.push(path);
+        } else if path.is_dir() && crate::private_fs::is_scratch_name(crate::private_fs::RESTORE_SCRATCH, &name) {
+            // rotation runs the restore's own check on a staged copy in this directory; one a
+            // crashed check left holds a snapshot's plaintext until a backup sweeps it
+            checks.push(path);
         }
     }
     nightly.sort();
     pre.sort();
-    (nightly, pre)
+    checks.sort();
+    (nightly, pre, checks)
 }
 
 /// Check once a minute; missed backup time is caught up when `serve` starts later that day.
@@ -2144,8 +2156,12 @@ mod tests {
         );
         assert!(root.join("chorus-20260101-040000-00000001.tmp").exists(), "and nothing else is touched");
         assert!(staged.is_file(), "a copy an interrupted upgrade was writing is not counted or deleted");
-        let (nightly, pre) = snapshots_before_purge(&cfg);
-        assert!(nightly.is_empty() && pre.len() == 2, "a purge is told what predates it");
+        // round 7 finding 3: what an interrupted upgrade left still holds its bytes, and a purge is
+        // told about it too
+        let (nightly, pre, _) = snapshots_before_purge(&cfg);
+        assert!(nightly.is_empty(), "{nightly:?}");
+        assert_eq!(pre.len(), 3, "the two rollback copies and the staged one a purge is told about: {pre:?}");
+        assert!(pre.iter().any(|path| path == &staged), "{pre:?}");
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -2172,12 +2188,25 @@ mod tests {
         fs::create_dir(&live).unwrap();
         let held = crate::private_fs::RunLock::hold(&live.join(crate::private_fs::SCRATCH_MARKER)).unwrap();
         fs::write(live.join("chorus.db"), b"a run still writing").unwrap();
+        // round 7 finding 3: rotation stages its restore check in this directory too; a killed one
+        // (marked, nobody holding it) is swept by the same rule, a live one is not
+        let crashed_check = root.join(format!("{}{:016x}", crate::private_fs::RESTORE_SCRATCH, rand::random::<u64>()));
+        fs::create_dir(&crashed_check).unwrap();
+        fs::create_dir(crashed_check.join("tree")).unwrap();
+        fs::write(crashed_check.join("tree").join(DATABASE_NAME), b"a staged copy").unwrap();
+        drop(crate::private_fs::RunLock::hold(&crashed_check.join(crate::private_fs::SCRATCH_MARKER)).unwrap());
+        let live_check = root.join(format!("{}{:016x}", crate::private_fs::RESTORE_SCRATCH, rand::random::<u64>()));
+        fs::create_dir(&live_check).unwrap();
+        let check_held = crate::private_fs::RunLock::hold(&live_check.join(crate::private_fs::SCRATCH_MARKER)).unwrap();
 
         sweep_unfinished_older(&root, Duration::ZERO);
         assert!(!abandoned.exists(), "the marked attempt of a killed run is swept");
         assert_eq!(fs::read(unmarked.join("notes.txt")).unwrap(), b"the owner's file", "an unmarked one is kept");
         assert_eq!(fs::read(live.join("chorus.db")).unwrap(), b"a run still writing", "a live run's is kept");
+        assert!(!crashed_check.exists(), "the restore check a killed run left is swept");
+        assert!(live_check.join(crate::private_fs::SCRATCH_MARKER).is_file(), "a check still running is never swept");
         drop(held);
+        drop(check_held);
 
         // what is published is a finished snapshot: no marker, and sweeping leaves it alone
         let published = create(&cfg, None).unwrap();
@@ -2249,7 +2278,7 @@ mod tests {
         assert!(!has_snapshot_for(&root, &stamp[..8]).unwrap(), "the night is not counted as done");
         rotate(&cfg).unwrap();
         assert!(older.join(MANIFEST_NAME).is_file(), "rotation kept the good snapshot");
-        let (nightly, _) = snapshots_before_purge(&cfg);
+        let (nightly, _, _) = snapshots_before_purge(&cfg);
         assert_eq!(nightly.len(), 2, "but a purge is told the unfinished copy holds its data too: {nightly:?}");
     }
 
@@ -2488,6 +2517,42 @@ mod tests {
         );
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// Round 7 finding 3 (D-443): the plaintext copies a crash can leave in the backup directory are
+    /// named to a purge about to run. The snapshot being written and the pre-migration copy being
+    /// written were known; the pre-migration staging name was not registered at all, and neither it
+    /// nor the restore check rotation stages there was counted.
+    #[test]
+    fn a_purge_is_told_about_the_copies_an_interrupted_run_leaves() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = target.join(format!("backup-pre-purge-{:016x}", rand::random::<u64>()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join(MARKER), b"Chorus backups\n").unwrap();
+        let mut cfg = Config::default();
+        cfg.backup.dir = Some(root.clone());
+        let published = root.join("chorus-20260101-040000-00000001");
+        fs::create_dir(&published).unwrap();
+        fs::write(published.join(MANIFEST_NAME), b"{}").unwrap();
+        let unfinished = root.join(format!("{UNFINISHED}chorus-20260102-040000-00000001"));
+        fs::create_dir(&unfinished).unwrap();
+        fs::write(unfinished.join(DATABASE_NAME), b"half a copy").unwrap();
+        let pre_copy = root.join("pre-migrate-1790000000000.db");
+        fs::write(&pre_copy, b"a rollback copy").unwrap();
+        let staged_pre = root.join(format!("{UNFINISHED_PRE_MIGRATION}1790000000001.db"));
+        fs::write(&staged_pre, b"a rollback copy being written").unwrap();
+        // a restore check a killed run left in the backup directory: a snapshot's plaintext
+        let leftover = root.join(format!("{}{:016x}", crate::private_fs::RESTORE_SCRATCH, rand::random::<u64>()));
+        fs::create_dir(&leftover).unwrap();
+        fs::create_dir(leftover.join("tree")).unwrap();
+        fs::write(leftover.join("tree").join(DATABASE_NAME), b"a staged copy").unwrap();
+
+        let (nightly, pre, checks) = snapshots_before_purge(&cfg);
+        assert!(nightly.contains(&published) && nightly.contains(&unfinished), "{nightly:?}");
+        assert_eq!(pre.len(), 2, "a finished pre-migration copy and one an upgrade was writing: {pre:?}");
+        assert!(pre.contains(&pre_copy) && pre.contains(&staged_pre), "{pre:?}");
+        assert_eq!(checks, vec![leftover.clone()], "a restore check an interrupted run left holds a copy too");
+        fs::remove_dir_all(&root).unwrap();
     }
 
     /// A real snapshot copied under another name, so rotation's checks (it verifies the newest
