@@ -204,7 +204,10 @@ pub fn close_denied(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<O
 /// account can read, each not nudged here in the last 4 hours and within the account's hourly cap.
 /// The two limits say when to come back. A member who has voted isn't refused: the nudge just
 /// doesn't ring for them (`activity.rs`). Its `unknown_parent` hold goes through
-/// [`crate::perms::WriteDenial::hold`] (`ACCESS.md` §2.2), the one place a hold reads the mode.
+/// [`crate::perms::WriteDenial::hold`] and its permanent refusals through
+/// [`crate::perms::WriteDenial::live`] (`ACCESS.md` §2.2), the one places a denial reads the mode:
+/// a restored nudge was judged when first written, so a poll closed since, a member archived since
+/// or a poll its author can no longer read must not refuse it (round 9, review r8 high 1).
 pub fn nudge_denied(
     conn: &Connection,
     author: &str,
@@ -215,7 +218,7 @@ pub fn nudge_denied(
     if o.kind != "poll.nudge" {
         return Ok(None);
     }
-    let refuse = |why: &str| Some(WriteDenial::forbidden(why));
+    let refuse = |why: &str| WriteDenial::live(preserved, "forbidden", why);
     let later = |code: &'static str, why: &str, wait: i64| WriteDenial::hold(preserved, code, why, wait);
     let id = o.entity().unwrap_or_default();
     let Some(parent) = parent(conn, id)? else {

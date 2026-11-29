@@ -1610,20 +1610,467 @@ fn every_hold_site_answers_live_only() {
         replayed.device_id = Some(w.dev_alpha.clone());
         replayed.occurred_at = Some(now + 1);
         replayed.received_at = Some(now + 2);
-        let world = w.world();
-        let reference = judge_write(&world, &Subject::owner(&a, false), &replayed, Mode::Replay, now + 1);
-        assert!(
-            !matches!(reference.decision, Decision::Pending { .. }),
-            "{kind}: the reference's replay never holds: {reference:#?}"
+        let (server, reference, stored) = replay_answer(&w, &a, &replayed, now + 1);
+        assert_eq!(
+            server, reference,
+            "{kind}: a restore replay must answer exactly what the reference's Mode::Replay answers"
         );
-        let ack = db_op(&w.env, |conn| {
-            let s = make_session(&a, &w.dev_alpha, now + 1, 0);
-            ingest::accept(conn, &s, replayed, now + 1, true).unwrap().0
-        });
-        assert!(
-            ack.error.as_ref().is_none_or(|e| !e.retry),
-            "{kind}: a restore replay must not return a hold: {ack:?}"
+        if server.0 == "ok" {
+            assert!(stored, "{kind}: a replay the reference allows must be stored");
+        }
+    }
+}
+
+/// The server's live answer (code, text, retry) for `op` by `who`, inside a savepoint.
+fn live_answer(w: &FixtureWorld, who: &str, op: &Op, now: i64) -> (String, String, bool) {
+    let dev = w.dev_for(who).to_string();
+    let ack = db_op(&w.env, |conn| {
+        let s = make_session(who, &dev, now, 0);
+        with_savepoint(conn, "r9live", || ingest::accept(conn, &s, op.clone(), now, false).unwrap().0)
+    });
+    ack.error.map(|e| (e.code, e.message, e.retry)).unwrap_or(("ok".into(), String::new(), false))
+}
+
+/// The server's and the reference's (code, text, retry) for a **preserved** `op` replayed inside an
+/// open restore window (`ACCESS.md` §2.2): `ingest::accept(..., restore = true)` against
+/// `judge_write(..., Mode::Replay)`, plus whether the server stored it. Review r8 (Kimi) high 1:
+/// a replay answer is not merely "not retryable" — it is exactly the reference's replay answer,
+/// because both modes must judge one op the same way (`every_hold_site_answers_live_only`,
+/// `every_refusal_site_answers_like_the_reference_in_replay`).
+fn replay_answer(
+    w: &FixtureWorld,
+    who: &str,
+    op: &Op,
+    now: i64,
+) -> ((String, String, bool), (String, String, bool), bool) {
+    let dev = w.dev_for(who).to_string();
+    let world = w.world();
+    let reference = judge_write(&world, &Subject::owner(who, false), op, Mode::Replay, now);
+    let reference = match reference.decision {
+        Decision::Pending { code, text, .. } => (code, text, true),
+        Decision::Deny { code, text, .. } => (code, text, false),
+        Decision::Allow => ("ok".into(), String::new(), false),
+    };
+    let (ack, accepted) = db_op(&w.env, |conn| {
+        let s = make_session(who, &dev, now, 0);
+        with_savepoint(conn, "r9replay", || ingest::accept(conn, &s, op.clone(), now, true).unwrap())
+    });
+    let server = ack.error.map(|e| (e.code, e.message, e.retry)).unwrap_or(("ok".into(), String::new(), false));
+    (server, reference, accepted.is_some())
+}
+
+/// Review r8 (Kimi) high 1, `ACCESS.md` §2.2 and "never lose user data": a restore replay of a
+/// preserved `poll.nudge` must be accepted and stored even when the poll has since closed or one of
+/// its members was archived. Both are permanent refusals of the live nudge rule (G6 state and G8
+/// right), and §2.2 skips those in a replay because the op was judged when first written. The
+/// reference's `Mode::Replay` agrees; before round 9 the server refused both and stored nothing.
+#[test]
+fn reg_r8_restore_replay_skips_permanent_nudge_refusals() {
+    let mut w = FixtureWorld::new("r8nudge");
+    let a = w.alpha.clone();
+    let sc_a = format!("account:{a}");
+    let sc = w.sc_shared.clone();
+    let ch = w.ch_open.clone();
+    let m1 = w.m_a1.clone();
+    let m2 = w.m_a2.clone();
+    let poll = |w: &mut FixtureWorld, tag: u16| {
+        let id = w.next_id(tag);
+        let (alpha, sc, ch, m1) = (w.alpha.clone(), w.sc_shared.clone(), w.ch_open.clone(), w.m_a1.clone());
+        w.must_op(
+            &alpha,
+            "message.send",
+            &sc,
+            Some(&id),
+            json!({"channel_id": ch, "authors": [m1], "text": "lunch?", "entities": [],
+                   "attachments": [], "poll": {"options": [{"id": "a", "text": "Soup"}, {"id": "b", "text": "Rice"}]}}),
         );
+        id
+    };
+    // A nudge accepted live while its poll is open and its member is active, then the poll closes.
+    let closed_poll = poll(&mut w, 900);
+    let (ack, nudge_closed) =
+        w.push_op(&a, "poll.nudge", &sc_a, Some(&closed_poll), json!({"member_ids": [m1], "by_member_id": m1}));
+    assert!(ack.error.is_none(), "the nudge is accepted live: {ack:?}");
+    w.must_op(&a, "message.poll_close", &sc, Some(&closed_poll), json!({"channel_id": ch}));
+    // The same, then the nudged member is archived.
+    let archived_poll = poll(&mut w, 910);
+    let (ack, nudge_archived) =
+        w.push_op(&a, "poll.nudge", &sc_a, Some(&archived_poll), json!({"member_ids": [m2], "by_member_id": m2}));
+    assert!(ack.error.is_none(), "the nudge is accepted live: {ack:?}");
+    w.must_op(&a, "member.archive", &sc_a, Some(&m2), json!({}));
+
+    let now = w.now + 300;
+    w.reflog.restore_windows.push((now, now + reconcile::WINDOW_MS));
+    db_op(&w.env, |conn| reconcile::start(conn, now).unwrap());
+    for (case, mut op, live_refusal) in [
+        ("after the poll closed", nudge_closed, "this poll has closed"),
+        ("after the member was archived", nudge_archived, "a nudge is from and to your own members"),
+    ] {
+        // the live probe is a fresh op id: the original is already stored and would answer ok
+        op.id = w.next_id(920);
+        let live = live_answer(&w, &a, &op, now);
+        assert_eq!(
+            live,
+            ("forbidden".to_string(), live_refusal.to_string(), false),
+            "{case}: the live nudge is refused by its permanent rule"
+        );
+        // the same op as a preserved replay, with a fresh op id so it is stored, not deduplicated
+        op.id = w.next_id(920);
+        op.account_id = Some(a.clone());
+        op.device_id = Some(w.dev_alpha.clone());
+        op.occurred_at = Some(now - 10);
+        op.received_at = Some(now - 5);
+        let (server, reference, stored) = replay_answer(&w, &a, &op, now);
+        assert_eq!(server, reference, "{case}: the replay answers as the reference's replay does");
+        assert_eq!(server, ("ok".into(), String::new(), false), "{case}: a formerly accepted nudge is accepted");
+        assert!(stored, "{case}: and it is stored, not lost");
+    }
+}
+
+/// One row of [`every_refusal_site_answers_like_the_reference_in_replay`]: the label, the pushing
+/// account, the replay op id, the live op, its live answer (code, text, retry) and — for a row whose
+/// refusal text is a named pre-1b drift — the server's and the reference's replay texts.
+type RefusalRow =
+    (&'static str, &'static str, String, Op, (String, String, bool), Option<(&'static str, &'static str)>);
+
+/// Review r8 (Kimi) high 1, widened, `ACCESS.md` §2.2: every **permanent refusal site** reachable
+/// with `preserved` true answers in a restore replay exactly what the reference's `Mode::Replay`
+/// answers. A site that is live-only (the poll nudge's closed-poll and own-member checks, a channel,
+/// message or post the author may not reach, an item that is no longer visible) passes, because the
+/// op was judged when first written; a site that stands in both modes (G0 shape and ownership, G1
+/// standing, G5's same-space and reference checks) refuses with the same code and text on both
+/// sides. Each row first proves its live answer, so a row that stops reaching its site fails too.
+#[test]
+fn every_refusal_site_answers_like_the_reference_in_replay() {
+    let mut w = FixtureWorld::new("r9ref");
+    let a = w.alpha.clone();
+    let b = w.bravo.clone();
+    let sc = w.sc_shared.clone();
+    let sc_a = format!("account:{a}");
+    let sc_b = format!("account:{b}");
+    let ch = w.ch_open.clone();
+    let ch_secret = w.ch_secret.clone();
+    let m_a1 = w.m_a1.clone();
+    let m_b = w.m_b.clone();
+    let c = w.charlie.clone();
+    let m_c = w.m_c.clone();
+    let now = w.now + 400;
+    let forbidden = |text: &str| ("forbidden".to_string(), text.to_string(), false);
+    let held = |text: &str| ("unknown_parent".to_string(), text.to_string(), true);
+
+    // a poll the author can no longer read, one he owns, one with no poll at all
+    let view_poll = w.next_id(900);
+    w.must_op(
+        &b,
+        "message.send",
+        &sc,
+        Some(&view_poll),
+        json!({"channel_id": ch, "authors": [m_b], "text": "pick", "entities": [], "attachments": [],
+               "poll": {"options": [{"id": "a", "text": "Soup"}, {"id": "b", "text": "Rice"}]}}),
+    );
+    w.must_op(
+        &a,
+        "channel.set_permission",
+        &sc,
+        Some(&ch),
+        json!({"target_type": "account", "target_id": b, "allow": [], "deny": ["view"]}),
+    );
+    let foreign_member_poll = w.next_id(901);
+    w.must_op(
+        &a,
+        "message.send",
+        &sc,
+        Some(&foreign_member_poll),
+        json!({"channel_id": ch, "authors": [m_a1], "text": "pick", "entities": [], "attachments": [],
+               "poll": {"options": [{"id": "a", "text": "Soup"}, {"id": "b", "text": "Rice"}]}}),
+    );
+    let erased_poll = w.next_id(902);
+    let erased_send = w.must_op(
+        &a,
+        "message.send",
+        &sc,
+        Some(&erased_poll),
+        json!({"channel_id": ch, "authors": [m_a1], "text": "gone", "entities": [], "attachments": [],
+               "poll": {"options": [{"id": "a", "text": "Soup"}, {"id": "b", "text": "Rice"}]}}),
+    );
+    {
+        let cfg = w.env.state.cfg.clone();
+        let mut conn = w.env.state.db.write(chorus_server::metrics::Class::Other);
+        let ids = purge::ops_for(&conn, &purge::Target::Message(erased_poll.clone())).unwrap();
+        purge::run(&cfg, &mut conn, &purge::Target::Message(erased_poll.clone()), &a).unwrap();
+        for oid in &ids {
+            if let Some(op_mut) = w.reflog.ops.iter_mut().find(|o| &o.id == oid) {
+                op_mut.payload = json!({"purged": true, "channel_id": ch, "visibility": {"mode": "all"}});
+            }
+        }
+    }
+    w.reflog.purged.insert(
+        erased_poll.clone(),
+        PurgeFact {
+            kind: ErasedKind::Message,
+            account_id: Some(a.clone()),
+            received_at: w.reflog.op_meta.get(&erased_send.id).map(|m| m.received_at),
+            occurred_at: erased_send.occurred_at.or(Some(erased_send.time())),
+            channel_id: Some(ch.clone()),
+            visibility: Some(json!({"mode": "all"})),
+        },
+    );
+    // an aside Bravo may not see, for the item and reference sites
+    let aside = w.next_id(903);
+    w.must_op(
+        &a,
+        "message.send",
+        &sc,
+        Some(&aside),
+        json!({"channel_id": ch, "authors": [m_a1], "text": "secret", "entities": [], "attachments": [],
+               "visibility": {"mode": "system_only"}}),
+    );
+    // a second shared space Bravo owns and Alpha joined, with one channel Alpha can view: a target
+    // in another space is the one G5 check a replay still asks (`ACCESS.md` §2.2)
+    let sp2 = w.next_id(904);
+    let sc2 = format!("space:{sp2}");
+    let ch2 = w.next_id(905);
+    db_op(&w.env, |conn| ingest::grant(conn, &b, &sc2).unwrap());
+    w.must_op(&b, "space.create", &sc2, Some(&sp2), json!({"kind": "shared", "name": "Other"}));
+    w.must_op(&b, "space.join", &sc2, Some(&sp2), json!({"account_id": b}));
+    w.must_op(&b, "space.join", &sc2, Some(&sp2), json!({"account_id": a}));
+    w.must_op(&b, "channel.create", &sc2, Some(&ch2), json!({"space_id": sp2, "kind": "text", "name": "there"}));
+
+    // every op id and fresh entity id the rows name, allocated before `w` is borrowed by the rows
+    let healthy = w.healthy_msg.clone();
+    let reply_entity = w.next_id(961);
+    let id_nudge = [w.next_id(950), w.next_id(950), w.next_id(950), w.next_id(950)];
+    let id_channel = w.next_id(951);
+    let id_delete = w.next_id(952);
+    let id_reply = w.next_id(953);
+    let id_speaker = w.next_id(954);
+    let id_scope = w.next_id(955);
+    let id_follow = w.next_id(956);
+    let id_tally = w.next_id(957);
+    let ent_speaker = w.next_id(958);
+    let ent_follow = w.next_id(959);
+    let replay_ids: Vec<String> = (0..10).map(|_| w.next_id(962)).collect();
+    let id_space = w.next_id(966);
+    let entity_space = w.next_id(965);
+    let replay_tally = w.next_id(968);
+    let replay_foreign = w.next_id(969);
+
+    let rows: Vec<RefusalRow> = vec![
+        // ── the poll nudge's permanent refusals: live-only (G4 reach, G6 state, G8 right) ──
+        (
+            "nudge: like one of another account's members",
+            "alpha",
+            replay_ids[0].clone(),
+            make_op(
+                id_nudge[0].clone(),
+                "poll.nudge",
+                &sc_a,
+                Some(&foreign_member_poll),
+                now,
+                1,
+                1,
+                json!({"member_ids": [m_b], "by_member_id": m_b}),
+            ),
+            forbidden("a nudge is from and to your own members"),
+            None,
+        ),
+        (
+            "nudge: the author lost view on the poll",
+            "bravo",
+            replay_ids[1].clone(),
+            make_op(
+                id_nudge[1].clone(),
+                "poll.nudge",
+                &sc_b,
+                Some(&view_poll),
+                now,
+                1,
+                2,
+                json!({"member_ids": [m_b], "by_member_id": m_b}),
+            ),
+            forbidden("you don't have the view permission in this channel"),
+            None,
+        ),
+        (
+            "nudge: a readable message that is no poll",
+            "alpha",
+            replay_ids[2].clone(),
+            make_op(
+                id_nudge[2].clone(),
+                "poll.nudge",
+                &sc_a,
+                Some(&healthy),
+                now,
+                1,
+                3,
+                json!({"member_ids": [m_a1], "by_member_id": m_a1}),
+            ),
+            forbidden("no such poll"),
+            None,
+        ),
+        (
+            "nudge: a poll that was erased",
+            "alpha",
+            replay_ids[3].clone(),
+            make_op(
+                id_nudge[3].clone(),
+                "poll.nudge",
+                &sc_a,
+                Some(&erased_poll),
+                now,
+                1,
+                4,
+                json!({"member_ids": [m_a1], "by_member_id": m_a1}),
+            ),
+            forbidden("that poll was erased"),
+            None,
+        ),
+        // ── the reference graph's reach refusals: live-only (G2-G4) ──
+        (
+            "channel.set: a channel the author may not view",
+            "bravo",
+            replay_ids[4].clone(),
+            make_op(id_channel.clone(), "channel.set", &sc, Some(&ch_secret), now, 1, 5, json!({"name": "x"})),
+            forbidden("you don't have the manage permission in this channel"),
+            None,
+        ),
+        (
+            "message.delete: another account's aside",
+            "bravo",
+            replay_ids[5].clone(),
+            make_op(id_delete.clone(), "message.delete", &sc, Some(&aside), now, 1, 6, json!({})),
+            held("that message isn't here yet"),
+            None,
+        ),
+        // ── the reference's own replay rule: a send's reply to another account's private message.
+        // The two texts are the named pre-1b drift (`pre1b_reply_or_forward_hidden_denied_not_held`):
+        // live and replay both refuse, and §2.3's never-seen text is the server's (§2.3), not the
+        // reference's "message is private to another account".
+        (
+            "message.send: a reply naming another account's private aside",
+            "charlie",
+            replay_ids[6].clone(),
+            make_op(
+                id_reply.clone(),
+                "message.send",
+                &sc,
+                Some(&reply_entity),
+                now,
+                1,
+                7,
+                json!({"channel_id": ch, "authors": [m_c], "text": "r", "entities": [], "attachments": [],
+                       "reply_to": aside}),
+            ),
+            forbidden("no such message"),
+            Some(("no such message", "message is private to another account")),
+        ),
+        // ── G5's same-space check: the one refusal a replay still asks (§2.2) ──
+        (
+            "message.send: a destination channel in another space",
+            "alpha",
+            replay_foreign,
+            make_op(
+                id_space,
+                "message.send",
+                &sc,
+                Some(&entity_space),
+                now,
+                1,
+                13,
+                json!({"channel_id": ch2, "authors": [m_a1], "text": "x", "entities": [], "attachments": []}),
+            ),
+            forbidden("that channel is in another space"),
+            None,
+        ),
+        // ── G0/G1 sites that stand in both modes ──
+        (
+            "message.send: a speaker of another account",
+            "alpha",
+            replay_ids[7].clone(),
+            make_op(
+                id_speaker,
+                "message.send",
+                &sc,
+                Some(&ent_speaker),
+                now,
+                1,
+                8,
+                json!({"channel_id": ch, "authors": [m_b], "text": "x", "entities": [], "attachments": []}),
+            ),
+            forbidden("that member belongs to another account"),
+            None,
+        ),
+        (
+            "member.set: an entity in another account's scope",
+            "bravo",
+            replay_ids[8].clone(),
+            make_op(id_scope, "member.set", &sc_b, Some(&m_a1), now, 1, 9, json!({"name": "x"})),
+            forbidden("that member belongs to another account"),
+            None,
+        ),
+        (
+            "follow.request: a server-only kind from a device",
+            "alpha",
+            replay_ids[9].clone(),
+            make_op(id_follow, "follow.request", &sc_a, Some(&ent_follow), now, 1, 11, json!({"followee": b})),
+            forbidden("follow.request goes through /api/v1/follows"),
+            None,
+        ),
+        (
+            "message.poll_tally: a server-only kind from a device",
+            "alpha",
+            replay_tally,
+            make_op(
+                id_tally,
+                "message.poll_tally",
+                &sc,
+                Some(&foreign_member_poll),
+                now,
+                1,
+                12,
+                json!({"channel_id": ch, "counts": []}),
+            ),
+            forbidden("poll totals are computed by the server"),
+            None,
+        ),
+    ];
+
+    // the replay window both sides judge `preserved` by
+    w.reflog.restore_windows.push((now, now + reconcile::WINDOW_MS));
+    db_op(&w.env, |conn| reconcile::start(conn, now).unwrap());
+
+    for (label, who, replay_id, mut op, expected_live, text_drift) in rows {
+        let who = match who {
+            "alpha" => a.clone(),
+            "charlie" => c.clone(),
+            _ => b.clone(),
+        };
+        let live = live_answer(&w, &who, &op, now);
+        assert_eq!(live, expected_live, "{label}: the live answer is this site's");
+        op.id = replay_id;
+        op.account_id = Some(who.clone());
+        op.device_id = Some(w.dev_for(&who).to_string());
+        op.occurred_at = Some(now - 10);
+        op.received_at = Some(now - 5);
+        let (server, reference, stored) = replay_answer(&w, &who, &op, now);
+        match text_drift {
+            Some((server_text, reference_text)) => {
+                // a named pre-1b drift: the decision and code agree, the text is each side's own
+                assert_eq!(
+                    (server.0.clone(), server.2, server.1.as_str()),
+                    (reference.0.clone(), reference.2, server_text),
+                    "{label}: the replay decision agrees, with the server's §2.3 text"
+                );
+                assert_eq!(reference.1, reference_text, "{label}: the reference's own text is unchanged");
+            }
+            None => assert_eq!(
+                server, reference,
+                "{label}: a restore replay must answer exactly what the reference's Mode::Replay answers"
+            ),
+        }
+        if server.0 == "ok" {
+            assert!(stored, "{label}: a replay the reference allows is stored, not lost");
+        }
     }
 }
 

@@ -497,6 +497,16 @@ impl WriteDenial {
     pub fn hold(preserved: bool, code: &'static str, message: impl Into<String>, retry_after_ms: i64) -> Option<Self> {
         (!preserved).then(|| Self { code, message: message.into(), retry_after_ms: Some(retry_after_ms) })
     }
+    /// A **permanent refusal a restore replay skips**: the other half of §2.2's mode. A rule that
+    /// judges the target's reach (G2–G4), the chat's state (G6), the speakers (G7) or the action's
+    /// right (G8) was applied when the op was first written; in a replay the same op must pass, or
+    /// the restore loses it "for good" (review r8 high 1). A refusal that stands in both modes —
+    /// G0 shape and ownership, G1 standing, G5's same-space and reference checks — is built with
+    /// [`Self::forbidden`] instead. Together with [`Self::hold`] these are the two places a server
+    /// denial reads the live/replay mode.
+    pub fn live(preserved: bool, code: &'static str, message: impl Into<String>) -> Option<Self> {
+        (!preserved).then(|| Self { code, message: message.into(), retry_after_ms: None })
+    }
 }
 
 /// The code of `ACCESS.md` §2.3's hold (§2.2: live only), named once so no other module spells it
@@ -508,6 +518,48 @@ pub(crate) const UNKNOWN_PARENT: &str = "unknown_parent";
 /// that isn't projected yet (its own `space.create`) is left to the scope rules.
 pub fn write_denied(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<Option<String>> {
     Ok(write_decision(conn, author, o)?.map(|d| d.message))
+}
+
+/// `ACCESS.md` §2.2's restore replay: the **G5 checks a replay still asks**, and nothing else —
+/// exactly the reference's `eval_write_replay` (`g5_replay_checks`). The same-space rule
+/// (`foreign_space`: "that channel/message is in another space") and, for a send/forward, a
+/// `reply_to`/`forward_of_id` naming another account's message that is not public. Every reach
+/// check (G2–G4), a hold, authorship and G6–G8 are skipped: the op was judged when first written,
+/// and re-deciding them now would refuse an op the restore must keep (review r8 high 1). `None`
+/// live: the live path asks [`write_decision`], which contains this rule and everything else.
+pub(crate) fn replay_refusal(
+    conn: &Connection,
+    author: &str,
+    o: &Op,
+    preserved: bool,
+) -> anyhow::Result<Option<WriteDenial>> {
+    if !preserved {
+        return Ok(None);
+    }
+    if let Some(space) = o.scope.strip_prefix("space:")
+        && let Some(elsewhere) = foreign_space(conn, author, o, space)?
+    {
+        return Ok(Some(WriteDenial::forbidden(format!("that {elsewhere} is in another space"))));
+    }
+    if matches!(o.kind.as_str(), "message.send" | "message.forward") {
+        // `g5_replay_checks`'s `refer_private`: the message exists now (a purged one keeps only its
+        // tombstone, and the reference's world drops it, so a tombstone is not this rule), belongs
+        // to another account and is not public. The text is §2.3's never-seen one, as in live mode
+        // (the reference's own "message is private to another account" is the named pre-1b drift).
+        for key in chorus_core::op::REFERENCE_KEYS {
+            let Some(id) = str_of(&o.payload, key) else { continue };
+            let sql = format!(
+                "SELECT coalesce((EXISTS (SELECT 1 FROM message vm_r WHERE vm_r.id = ?1)
+                   AND {} <> ?2 AND NOT {}), 0)",
+                crate::visibility::message_account_sql("?1"),
+                crate::visibility::message_public_sql("?1")
+            );
+            if conn.prepare_cached(&sql)?.query_row(params![id, author], |r| r.get::<_, bool>(0))? {
+                return Ok(Some(WriteDenial::forbidden("no such message")));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Typed write decision used by `ingest`: distinguishes permanent refusals (`forbidden`,

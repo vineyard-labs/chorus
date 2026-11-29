@@ -245,6 +245,12 @@ fn accept_op(
     if !preserved && let Some(denial) = crate::perms::write_decision(conn, &author, &o)? {
         return Ok((denial_ack(&o, denial), None));
     }
+    // ACCESS.md §2.2: a restore replay asks only G5's same-space and reference checks (the
+    // reference's `eval_write_replay`); every reach rule, hold and G6-G8 above/below is skipped,
+    // because the op was judged when first written and re-deciding it would lose it.
+    if let Some(denial) = crate::perms::replay_refusal(conn, &author, &o, preserved)? {
+        return Ok((denial_ack(&o, denial), None));
+    }
     // slow mode (perms.rs, R22.7 default): on when the server receives it, not when it was written
     // slow mode (D-076): not refused, held: the device sends it again when the wait is over
     if !preserved && let Some((why, wait_ms)) = crate::perms::slow_mode(conn, &author, &o, now)? {

@@ -410,20 +410,9 @@ fn in_op_space(conn: &Connection, author: &str, scope: &str) -> rusqlite::Result
 /// Unknown ids pass pre-1b only for owners/present space members (ACCESS.md §2.3, §6.3);
 /// non-members (guests) are denied immediately just like hidden references.
 ///
-/// A restore replay (`replay`, ACCESS.md §2.2) keeps the rule the op was first judged by: the
-/// aside, history and ancestry check of `message_accessible` alone. A target soft-deleted or purged
-/// since, or a channel the author has lost `view` on since, must not refuse a reply the server
-/// already accepted, or the restore would lose it (review r2 finding 1).
-fn referenced_message_accessible(
-    conn: &Connection,
-    author: &str,
-    scope: &str,
-    id: &str,
-    replay: bool,
-) -> rusqlite::Result<bool> {
-    if replay {
-        return message_accessible(conn, author, id);
-    }
+/// Live mode only: [`related_write_refusal`] returns before this in a restore replay, whose one
+/// reference rule is [`crate::perms::replay_refusal`] (`ACCESS.md` §2.2).
+fn referenced_message_accessible(conn: &Connection, author: &str, scope: &str, id: &str) -> rusqlite::Result<bool> {
     let row: Option<(Option<String>, Option<i64>)> = conn
         .prepare_cached("SELECT channel_id, deleted_at FROM message WHERE id = ?1")?
         .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -484,10 +473,12 @@ pub enum RelatedRefusal {
     Post,
 }
 
-/// [`related_write_allowed_in`]'s refusal, if any: `None` when every target passes. This is where
-/// `ACCESS.md` §2.2's replay mode is read for the reference graph: a target that only *holds* (a
-/// post reference, a D-480 send destination) passes a restore replay, while an applicable refusal
-/// stays permanent.
+/// [`related_write_allowed_in`]'s refusal, if any: `None` when every target passes. This door is
+/// the **reach** rule for a write's targets: the channel it writes into, a message it refers to,
+/// the item it changes, a post it names. All of them are G2–G4 (`ACCESS.md` §2.3, §2.9), so a
+/// restore replay passes them all — the op was judged when first written — and §2.2's replay-only
+/// G5 rules (the same-space check and a send's reference to another account's private message) are
+/// [`crate::perms::replay_refusal`]'s.
 pub fn related_write_refusal(
     conn: &Connection,
     author: &str,
@@ -495,11 +486,12 @@ pub fn related_write_refusal(
     replay: bool,
 ) -> anyhow::Result<Option<RelatedRefusal>> {
     use RelatedRefusal::{Channel, Item, OwnReference, Post, Reference};
+    if replay {
+        return Ok(None);
+    }
     let item = |ok: bool| if ok { None } else { Some(Item) };
-    // §2.2: holds are live-only, and `WriteDenial::hold` makes that one decision: a post the author
-    // may not read and one the server has never seen answer alike with one account-scoped hold
-    // (round 7, `ACCESS.md` §2.3), and a restore replay passes it (the op was judged when first
-    // written), as the reference's replay does.
+    // §2.3's one answer for a post the author may not read and one the server has never seen: a
+    // live-only hold (round 7), passed by a restore replay above.
     let post = |state: Option<bool>| if state == Some(true) { None } else { Some(Post) };
     if o.kind == "post.create" {
         for post_id in [
@@ -554,11 +546,9 @@ pub fn related_write_refusal(
     }
     if matches!(o.kind.as_str(), "message.send" | "message.forward") {
         // The destination channel's hidden-or-never-seen answer is one rule (D-480): the hold
-        // `perms::target_hold` answers in ingest. This door still reports it — except in a restore
-        // replay, where §2.2 passes it — so a caller asking "may this write's targets be read" gets
-        // the same verdict as ingest's hold.
-        if !replay
-            && let Some(cid) = o.payload.get("channel_id").and_then(Value::as_str)
+        // `perms::target_hold` answers in ingest. This door still reports it, so a caller asking
+        // "may this write's targets be read" gets the same verdict as ingest's hold.
+        if let Some(cid) = o.payload.get("channel_id").and_then(Value::as_str)
             && crate::perms::destination_hidden(conn, author, o.scope.strip_prefix("space:").unwrap_or_default(), cid)?
         {
             return Ok(Some(Channel));
@@ -573,7 +563,7 @@ pub fn related_write_refusal(
         }
         for key in chorus_core::op::REFERENCE_KEYS {
             if let Some(mid) = o.payload.get(key).and_then(Value::as_str)
-                && !referenced_message_accessible(conn, author, &o.scope, mid, replay)?
+                && !referenced_message_accessible(conn, author, &o.scope, mid)?
             {
                 let own: bool = conn
                     .prepare_cached(&format!("SELECT coalesce({} = ?2, 0)", message_account_sql("?1")))?
