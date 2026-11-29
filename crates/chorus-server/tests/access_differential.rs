@@ -608,6 +608,26 @@ const PROBE_SKIPPED: &[(&str, &str, &str)] = &[
     ("relationship.set", "to_id", "first scope (D-446): the relationship's other end is first scope (D-119)"),
     ("field.set_value", "member_id", "first scope (D-446): a member id is the author's own (D-119)"),
     ("field.set_value", "field_id", "first scope (D-446): a field id is the author's own (D-119)"),
+    // Round 8's wider extraction: the nested ids are the author's own uploads and own members
+    // (D-119, first scope) on every kind that carries them.
+    ("message.send", "attachments[].blob", "the sender's own upload (D-119, G0's blob rule)"),
+    ("message.send", "authors[]", "the sender's own members (D-119)"),
+    ("message.forward", "attachments[].blob", "the forwarder's own upload (D-119)"),
+    ("message.forward", "authors[]", "the forwarder's own members (D-119)"),
+    ("message.edit", "attachments[].blob", "the editor's own upload (D-119)"),
+    ("message.edit", "authors[]", "the editor's own members (D-119)"),
+    ("post.create", "attachments[].blob", "the author's own upload (D-119)"),
+    ("post.create", "authors[]", "the author's own members (D-119)"),
+    ("post.edit", "attachments[].blob", "the author's own upload (D-119)"),
+    ("post.edit", "authors[]", "the author's own members (D-119)"),
+    ("channel.create", "member_ids[]", "the creator's own members (D-119)"),
+    ("channel.set", "member_ids[]", "the author's own members (D-119)"),
+    ("poll.nudge", "member_ids[]", "the nudge's own members (D-136, D-119)"),
+    (
+        "channel.set_permission",
+        "target_id",
+        "first scope (D-446): the grant subject is an account, member or role id (D-119)",
+    ),
 ];
 
 fn base_kind(kind: &str) -> &str {
@@ -709,8 +729,23 @@ fn probe_slot(kind: &str, field: &str) -> bool {
 fn set_payload_field(payload: &mut Value, field: &str, id: &str) {
     match field {
         "quote.post_id" => payload["quote"] = json!({"post_id": id}),
-        "profile_member_id" | "member_id" | "from_member_id" | "to_id" | "target_id" | "post_id" | "channel_id"
-        | "message_id" | "parent_message_id" | "reply_to" | "repost_of" | "forward_of_id" => {
+        "attachments[].blob" => payload["attachments"] = json!([{"blob": id}]),
+        "authors[]" => payload["authors"] = json!([id]),
+        "member_ids[]" => payload["member_ids"] = json!([id]),
+        "profile_member_id"
+        | "member_id"
+        | "from_member_id"
+        | "to_id"
+        | "target_id"
+        | "post_id"
+        | "channel_id"
+        | "message_id"
+        | "parent_message_id"
+        | "reply_to"
+        | "repost_of"
+        | "forward_of_id"
+        | "account_id"
+        | "follower_account_id" => {
             payload[field] = json!(id);
         }
         other => panic!("probe field {other} has no setter"),
@@ -3202,6 +3237,9 @@ ref={ref_ans:#?}",
                 hidden.filter(|id| !id.is_empty()).map(|id| (id, fresh, String::new()))
             }
             NamedObject::Highlight => None,
+            // first scope (D-119): an attachment, an account id or an own row is never a G2–G4
+            // target, and every slot that names one is skipped in `PROBE_SKIPPED`
+            NamedObject::Attachment | NamedObject::Account | NamedObject::OwnRow => None,
         }
     }
 
@@ -4031,15 +4069,45 @@ fn own_leave_unobserved(op: &Op, acct: &str, srv_vis: bool, ref_vis: bool) -> bo
 #[test]
 fn every_catalogue_kind_that_names_an_object_has_an_a4_probe() {
     use chorus_core::op::CATALOGUE;
-    // Probe payload keys the reference may legitimately ignore, each for a stated reason.
-    const NOT_NAMED_FIELDS: &[(&str, &str)] = &[
-        ("pinned_post_id", "the member's own journal pin: journal rows are slice 4 (§2.13, D-127)"),
-        ("short_id", "an import identifier, not an object id"),
-        ("pk_id", "an import identifier, not an object id"),
-        ("parent_id", "a group's parent, an own-account row (first scope, D-446)"),
-        ("space_id", "the place a channel is made in, judged by the same-space rule"),
-        ("member_ids", "own members put in one's own channel (D-119)"),
-        ("type_id", "the account's own relationship type (D-119)"),
+    // Probe payload keys the reference may legitimately ignore, each for a stated reason. `"*"` in
+    // the kind column means every kind that carries the field.
+    const NOT_NAMED_FIELDS: &[(&str, &str, &str)] = &[
+        ("*", "pinned_post_id", "the member's own journal pin: journal rows are slice 4 (§2.13, D-127)"),
+        ("*", "short_id", "an import identifier, not an object id"),
+        ("*", "pk_id", "an import identifier, not an object id"),
+        ("*", "parent_id", "a group's parent, an own-account row (first scope, D-446)"),
+        ("*", "space_id", "the place a channel is made in, judged by the same-space rule"),
+        ("*", "member_ids", "own members put in one's own channel (D-119)"),
+        ("*", "type_id", "the account's own relationship type (D-119)"),
+        // Round 8's reader-driven rule: ids the readers read that are not separate objects.
+        ("handover.ack", "message_id", "the message a handover keys on: its entity (`op::message_subject`, D-132)"),
+        (
+            "checklist.set",
+            "message_id",
+            "the message a checklist tick keys on: its entity (`op::message_subject`, D-132)",
+        ),
+        ("post.attachment", "post_id", "the appended row's own post row (D-119, first scope)"),
+        ("poll.nudge", "by_member_id", "the nudging member: the author's own (D-119)"),
+        ("group.add_member", "entity", "the group row is the author's own (D-119, first scope)"),
+        ("group.remove_member", "entity", "the group row is the author's own (D-119, first scope)"),
+        // The speaker/actor of an op that carries no payload row of its own (D-119: the author's
+        // own member, checked by G7/G0, never a G2–G4 target).
+        ("reaction.add", "member_id", "the reacting member is the author's own (D-119)"),
+        ("reaction.remove", "member_id", "the reacting member is the author's own (D-119)"),
+        ("post.react", "member_id", "the reacting member is the author's own (D-119)"),
+        ("post.unreact", "member_id", "the reacting member is the author's own (D-119)"),
+        ("handover.ack", "member_id", "the acking member is the author's own (D-132, D-119)"),
+        ("checklist.set", "member_id", "the ticking member is the author's own (D-132, D-119)"),
+        ("poll.vote", "member_id", "the voting member is the author's own (D-086, D-119)"),
+        // The op's own scope is not a payload target: the space a join/leave is sent in is judged by
+        // scope access, and the space row is the op's entity only where the catalogue says so.
+        ("space.join", "entity", "the space is the op's own scope (D-133)"),
+        ("space.leave", "entity", "the space is the op's own scope (D-119)"),
+        ("relationship.set", "entity", "the relationship row is the author's own (D-119, first scope)"),
+        // A highlight's post row on remove/reorder is the row the highlight already holds (§2.13).
+        ("highlight.remove", "post_id", "the highlight row's own post (§2.13, slice 4)"),
+        ("highlight.reorder", "post_id", "the highlight row's own post (§2.13, slice 4)"),
+        ("post.attachment", "entity", "the appended attachment row is the author's own (D-119)"),
     ];
     // Kinds whose only named objects are the account's own payload ids (D-119, first scope): the
     // pair answers alike for a visible and a hidden foreign id because ownership is visibility
@@ -4054,6 +4122,17 @@ fn every_catalogue_kind_that_names_an_object_has_an_a4_probe() {
         ),
         ("highlight.reorder", "the same row as highlight.remove (D-119, §2.13)"),
         ("post.poll_tally", "server-derived; a client's tally is refused at G1 (D-081, D-086)"),
+        // Round 8's wider extraction: the ids these kinds name are all first scope — the author's
+        // own rows and own members/accounts (D-119, G5), never a G2–G4 target §2.3's hold reaches.
+        ("list.add", "the author's own list row and member (D-119, first scope)"),
+        ("list.remove", "the same rows as list.add (D-119)"),
+        ("bucket.assign", "the author's own bucket and a follower account (D-119, first scope)"),
+        ("bucket.unassign", "the same rows as bucket.assign (D-119)"),
+        ("space.join", "the invitee's account is first scope (D-133); the space is the op's scope"),
+        ("space.leave", "the leaving account is first scope (D-119)"),
+        ("space.set_role", "a member's account in the op's own space (D-119, first scope)"),
+        ("space.set_permission", "the grant subject is first scope (D-119); the space is the op's scope"),
+        ("post.attachment", "the appended attachment row is the author's own (D-119)"),
     ];
     let bases: BTreeSet<&str> = PROBE_KINDS.iter().map(|k| base_kind(k)).collect();
     let mut problems: Vec<String> = Vec::new();
@@ -4069,7 +4148,10 @@ fn every_catalogue_kind_that_names_an_object_has_an_a4_probe() {
             "repost_of",
             "target_id",
             "space_id",
+            "account_id",
             "member_id",
+            "field_id",
+            "follower_account_id",
             "from_member_id",
             "to_id",
             "type_id",
@@ -4078,18 +4160,33 @@ fn every_catalogue_kind_that_names_an_object_has_an_a4_probe() {
             payload[key] = json!(det_id(250, 1));
         }
         payload["quote"] = json!({"post_id": det_id(250, 2)});
-        payload["member_ids"] = json!([det_id(250, 3)]);
         for field in spec.fields {
             payload[field] = json!(det_id(251, 1));
         }
+        // arrays last: a catalogue field of the same name would otherwise overwrite them with a bare id
+        payload["member_ids"] = json!([det_id(250, 3)]);
+        payload["authors"] = json!([det_id(250, 4)]);
+        payload["attachments"] = json!([{"blob": det_id(250, 5)}]);
         let op = make_op(det_id(252, 1), spec.kind, "space:s", Some(&det_id(253, 1)), 0, 1, 1, payload.clone());
         let named = named_targets(&op);
+        // The reader-driven rule (round 8): every id the readers read for this kind must be a named
+        // target or explained. The list comes from `reader_id_fields` — the payload ids `ingest`,
+        // `perms`, `polls`, `posts`, `highlights` and the projector actually read — not only from
+        // `KindSpec.fields`, whose `Special`/`SetAdd` kinds carry none.
+        for field in chorus_core::access::reference::reader_id_fields(spec.kind) {
+            let reported = named.iter().any(|t| t.field == *field);
+            let explained = NOT_NAMED_FIELDS.iter().any(|(k, f, _)| f == field && (*k == "*" || *k == spec.kind));
+            if !reported && !explained {
+                problems.push(format!("{} reads `{field}` but it is neither a named target nor explained", spec.kind));
+            }
+        }
         // A create-only field cannot be a reference on the ops that may not set it (channel.set's
         // `parent_message_id`), so only the kinds that can set it are held to the field rule.
         for field in
             spec.fields.iter().filter(|f| (f.ends_with("_id") || f.ends_with("_ids")) && !spec.create_only.contains(f))
         {
-            if !named.iter().any(|t| t.field == *field) && !NOT_NAMED_FIELDS.iter().any(|(f, _)| f == field) {
+            let explained = NOT_NAMED_FIELDS.iter().any(|(k, f, _)| f == field && (*k == "*" || *k == spec.kind));
+            if !named.iter().any(|t| t.field == *field) && !explained {
                 problems.push(format!(
                     "{} names `{field}` but the field is neither a named target nor explained",
                     spec.kind
@@ -4102,6 +4199,48 @@ fn every_catalogue_kind_that_names_an_object_has_an_a4_probe() {
                 spec.kind,
                 named.iter().map(|t| t.field).collect::<Vec<_>>()
             ));
+        }
+    }
+    // Negative control 1 (round 8): a `read.*` op carrying both ids reports both. The old extraction
+    // chose one and silently dropped the other.
+    {
+        let both = make_op(
+            det_id(252, 2),
+            "read.mark",
+            "space:s",
+            Some(&det_id(253, 2)),
+            0,
+            1,
+            1,
+            json!({"message_id": det_id(250, 6), "channel_id": det_id(250, 7)}),
+        );
+        let fields: Vec<&str> = named_targets(&both).iter().map(|t| t.field).collect();
+        for want in ["message_id", "channel_id"] {
+            if !fields.contains(&want) {
+                problems.push(format!("read.mark with both ids does not report `{want}`: {fields:?}"));
+            }
+        }
+    }
+    // Negative control 2: a special op whose payload names a target the extraction must not miss.
+    for (kind, field) in [
+        ("channel.set_permission", "target_id"),
+        ("space.set_permission", "target_id"),
+        ("space.set_role", "account_id"),
+        ("list.add", "member_id"),
+        ("bucket.assign", "follower_account_id"),
+    ] {
+        let special = make_op(
+            det_id(252, 3),
+            kind,
+            "space:s",
+            Some(&det_id(253, 3)),
+            0,
+            1,
+            1,
+            json!({field: det_id(250, 8), "target_type": "account"}),
+        );
+        if !named_targets(&special).iter().any(|t| t.field == field) {
+            problems.push(format!("{kind} does not report its `{field}`"));
         }
     }
     for kind in PROBE_KINDS {

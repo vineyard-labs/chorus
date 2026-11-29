@@ -1072,6 +1072,16 @@ pub enum NamedObject {
     Member,
     Space,
     Highlight,
+    /// A nested attachment descriptor in a message or post payload (`attachments[].blob`): the
+    /// account's own upload (D-119 first scope; G0's `blob_pending`), never a G2–G4 target.
+    Attachment,
+    /// An account id in a special op's payload (`space.set_role.account_id`,
+    /// `bucket.assign.follower_account_id`, a permission's `target_id` when it names an account):
+    /// first scope, checked by G5, never a G2–G4 target.
+    Account,
+    /// One of the author's own account-scoped rows named by an op's payload or entity (a list, a
+    /// bucket, a draft, a stage): first scope (D-119), never a G2–G4 target.
+    OwnRow,
 }
 
 /// One object a write op names by id: the payload key that carries it (`"entity"` for the op's
@@ -1099,6 +1109,37 @@ pub fn named_targets(op: &Op) -> Vec<NamedTarget> {
         }
     };
     let entity = || op.entity().filter(|s| !s.is_empty()).map(str::to_string);
+    // The ids nested in arrays (round 8): an attachment descriptor's blob, an author's member id, a
+    // `member_ids` list. All first scope (D-119's own uploads and own members, G0's blob rule), so
+    // they are reported for the probes and the completeness test, never judged as G2–G4 targets.
+    // Extracted before the per-kind arms below, which return early.
+    let arrays: &[(&str, Option<&str>, NamedObject)] = match k {
+        "message.send" | "message.forward" | "message.edit" | "post.create" | "post.edit" => {
+            &[("attachments[].blob", Some("blob"), NamedObject::Attachment), ("authors[]", None, NamedObject::Member)]
+        }
+        "channel.create" | "channel.set" | "poll.nudge" => &[("member_ids[]", None, NamedObject::Member)],
+        // the payload ids an account-scoped row names are reported below; the row itself is the
+        // op's own (first scope, D-119)
+        _ => &[],
+    };
+    for (field, inner, object) in arrays {
+        let field = *field;
+        let name = field.split('[').next().unwrap_or(field);
+        let Some(list) = p.get(name).and_then(Value::as_array) else { continue };
+        let mut seen = std::collections::BTreeSet::new();
+        for cell in list {
+            let id = match (inner, cell) {
+                (Some(key), Value::Object(_)) => cell.get(*key).and_then(Value::as_str),
+                (None, Value::String(s)) => Some(s.as_str()),
+                _ => None,
+            };
+            if let Some(id) = id.filter(|s| !s.is_empty())
+                && seen.insert(id.to_string())
+            {
+                push(field, *object, Some(id.to_string()));
+            }
+        }
+    }
     if matches!(k, "message.send" | "message.forward") {
         push("channel_id", NamedObject::Channel, get("channel_id"));
         push("entity", NamedObject::Message, entity());
@@ -1141,15 +1182,19 @@ pub fn named_targets(op: &Op) -> Vec<NamedTarget> {
     }
     if k.starts_with("channel.") {
         push("entity", NamedObject::Channel, entity());
+        if k == "channel.set_permission" {
+            // the grant subject (an account, a member, a role) is first scope (D-119), reported so
+            // the completeness test sees it (round 8)
+            push("target_id", NamedObject::Account, get("target_id"));
+        }
         return out;
     }
     if k.starts_with("read.") {
-        // `read.*`'s entity is the read-state row; the message it names is `message_id`, and a
-        // channel-only mark names `channel_id` (round 6).
-        match get("message_id") {
-            Some(mid) => push("message_id", NamedObject::Message, Some(mid)),
-            None => push("channel_id", NamedObject::Channel, get("channel_id")),
-        }
+        // `read.*`'s entity is the read-state row; it names BOTH a message (`message_id`) and a
+        // channel (`channel_id`), and the server checks both (round 8): report every field it
+        // carries, not one of them.
+        push("message_id", NamedObject::Message, get("message_id"));
+        push("channel_id", NamedObject::Channel, get("channel_id"));
         return out;
     }
     if k == "post.create" {
@@ -1185,8 +1230,19 @@ pub fn named_targets(op: &Op) -> Vec<NamedTarget> {
     }
     // A `space.*` op's entity is the space it is *sent in* (its scope), not another named object:
     // scope access refuses an unwritable one before any target rule runs (ACCESS.md §2.4, §6.1).
-    // `space.create`'s entity is its own new row; neither is a hidden-vs-unknown target.
+    // `space.create`'s entity is its own new row; neither is a hidden-vs-unknown target. The ids its
+    // *payload* carries are reported (round 8): a role change names the account, a permission names
+    // its grant subject. Both are first scope (G5), never G2–G4 targets.
     if k.starts_with("space.") {
+        if matches!(
+            k,
+            "space.join" | "space.leave" | "space.set_role" | "space.set_permissions" | "space.set_permission"
+        ) {
+            push("account_id", NamedObject::Account, get("account_id"));
+        }
+        if k == "space.set_permission" {
+            push("target_id", NamedObject::Account, get("target_id"));
+        }
         return out;
     }
     // The account-scoped rows whose payload ids name another of the account's own objects
@@ -1201,9 +1257,55 @@ pub fn named_targets(op: &Op) -> Vec<NamedTarget> {
             push("from_member_id", NamedObject::Member, get("from_member_id"));
             push("to_id", NamedObject::Member, get("to_id"));
         }
+        "list.add" | "list.remove" => {
+            // the list row is the op's entity, the member it adds or removes is its payload (D-119)
+            push("entity", NamedObject::OwnRow, entity());
+            push("member_id", NamedObject::Member, get("member_id"));
+        }
+        "bucket.assign" | "bucket.unassign" => {
+            push("entity", NamedObject::OwnRow, entity());
+            push("follower_account_id", NamedObject::Account, get("follower_account_id"));
+        }
         _ => {}
     }
     out
+}
+
+/// The payload fields whose ids the *readers* check, per kind (round 8): the list the probe
+/// completeness test is driven from, beside the catalogue's own field names. Every id a reader
+/// reads must be a `named_targets` entry or a `NOT_NAMED_FIELDS` one with a reason.
+pub fn reader_id_fields(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "message.send" | "message.forward" => {
+            &["channel_id", "entity", "reply_to", "forward_of_id", "attachments[].blob", "authors[]"]
+        }
+        "message.edit" => &["entity", "attachments[].blob", "authors[]"],
+        "message.delete" | "message.restore" | "message.pin" | "message.unpin" | "message.poll_close" => &["entity"],
+        "handover.ack" | "checklist.set" => &["entity", "message_id", "member_id"],
+        "reaction.add" | "reaction.remove" => &["target_id", "member_id"],
+        "poll.vote" => &["entity", "member_id"],
+        "poll.nudge" => &["entity", "member_ids[]", "by_member_id"],
+        "channel.create" => &["entity", "parent_message_id", "member_ids[]"],
+        "channel.set" => &["entity", "member_ids[]"],
+        "channel.archive" | "channel.unarchive" | "channel.delete" | "channel.restore" => &["entity"],
+        "channel.set_permission" => &["entity", "target_id"],
+        "read.mark" | "read.set" => &["message_id", "channel_id"],
+        "post.create" => &["entity", "reply_to", "repost_of", "quote.post_id", "attachments[].blob", "authors[]"],
+        "post.edit" => &["entity", "attachments[].blob", "authors[]"],
+        "post.delete" | "post.restore" | "post.set_visibility" | "post.poll_close" => &["entity"],
+        "post.react" | "post.unreact" => &["target_id", "member_id"],
+        "post.attachment" => &["entity", "post_id"],
+        "highlight.add" | "highlight.remove" | "highlight.reorder" => &["entity", "post_id", "profile_member_id"],
+        "space.set_role" | "space.set_permissions" => &["account_id"],
+        "space.set_permission" => &["account_id", "target_id"],
+        "space.join" | "space.leave" => &["entity", "account_id"],
+        "list.add" | "list.remove" => &["entity", "member_id"],
+        "bucket.assign" | "bucket.unassign" => &["entity", "follower_account_id"],
+        "group.add_member" | "group.remove_member" => &["entity", "member_id"],
+        "relationship.set" => &["entity", "from_member_id", "to_id", "type_id"],
+        "field.set_value" => &["member_id", "field_id"],
+        _ => &[],
+    }
 }
 
 /// The `Object` a named id resolves to in `w`, as the gates classify it.
@@ -1219,6 +1321,9 @@ fn named_object(w: &World, object: NamedObject, id: &str) -> Object {
         // a highlight is one of the account's own journal rows; it is checked in G5, never a
         // G2–G4 target, so no gate ever resolves this
         NamedObject::Highlight => Object::Unknown(id.to_string()),
+        // an attachment, an account id and an own row (a list, a bucket, a draft) are all first
+        // scope too: G0's blob rule or G5's ownership rule answers them, never G2–G4
+        NamedObject::Attachment | NamedObject::Account | NamedObject::OwnRow => Object::Unknown(id.to_string()),
     }
 }
 
@@ -1235,7 +1340,7 @@ fn write_targets(w: &World, op: &Op) -> Vec<WriteTarget> {
                 }
                 TargetKind::MessageSubject
             }
-            ("message.send" | "message.forward", _, _) => TargetKind::Reference,
+            ("message.send" | "message.forward", f, _) if op::REFERENCE_KEYS.contains(&f) => TargetKind::Reference,
             (_, "entity", _)
                 if matches!(
                     k,
@@ -1251,8 +1356,8 @@ fn write_targets(w: &World, op: &Op) -> Vec<WriteTarget> {
             {
                 TargetKind::MessageSubject
             }
-            ("reaction.add" | "reaction.remove", _, NamedObject::Message) => TargetKind::MessageSubject,
-            ("poll.vote" | "poll.nudge", _, _) => TargetKind::PollTarget,
+            ("reaction.add" | "reaction.remove", "target_id", NamedObject::Message) => TargetKind::MessageSubject,
+            ("poll.vote" | "poll.nudge", "entity", _) => TargetKind::PollTarget,
             ("channel.create", "parent_message_id", _) => TargetKind::ThreadParent,
             ("channel.create", "entity", _) => {
                 if !(w.channels.contains_key(&t.id) || w.erased.contains_key(&t.id)) {
@@ -1260,7 +1365,7 @@ fn write_targets(w: &World, op: &Op) -> Vec<WriteTarget> {
                 }
                 TargetKind::ChannelSubject
             }
-            _ if k.starts_with("channel.") => TargetKind::ChannelSubject,
+            (_, "entity", _) if k.starts_with("channel.") => TargetKind::ChannelSubject,
             ("read.mark" | "read.set", "message_id", _) => TargetKind::MessageSubject,
             ("read.mark" | "read.set", "channel_id", _) => TargetKind::ChannelSubject,
             // A post the write names (§2.3: references, post reactions and a post poll's parent

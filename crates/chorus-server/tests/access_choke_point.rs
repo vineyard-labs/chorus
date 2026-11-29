@@ -526,6 +526,11 @@ const RULES: &[Rule] = &[
                 func: "REVISE_IMMUTABLE_FIELDS",
                 reason: "the fold's create-only fields (an edit never changes them), not an access reference list",
             },
+            FnAllow {
+                file: "crates/chorus-core/src/access/reference/gates.rs",
+                func: "reader_id_fields",
+                reason: "the round-8 table of the payload ids each reader reads, beside `named_targets` (a survey, not a rule)",
+            },
         ],
         patterns: &[MatchKind::StringsNear {
             first: &["reply_to", "reply_to_id"],
