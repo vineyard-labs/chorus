@@ -196,11 +196,15 @@ fn accept_op(
         return Ok((AckResult::err(o.id, "forbidden", why, false), None));
     }
     if let Some(refusal) = crate::visibility::related_write_refusal(conn, &author, &o, preserved)? {
-        let msg = crate::perms::related_refusal_text(&o, refusal);
-        return Ok((AckResult::err(o.id, "forbidden", msg, false), None));
+        let denial = crate::perms::related_refusal_denial(conn, &author, &o, refusal)?;
+        let ack = match denial.retry_after_ms {
+            Some(wait) => AckResult::later(o.id, denial.code, denial.message, wait),
+            None => AckResult::err(o.id, denial.code, denial.message, false),
+        };
+        return Ok((ack, None));
     }
     // another scope's entity, or a payload naming another account's member, field or file
-    if let Some(why) = foreign_scope(conn, &o)? {
+    if let Some(why) = foreign_scope(conn, &author, &o)? {
         return Ok((AckResult::err(o.id, "forbidden", why, false), None));
     }
     if let Some(why) = foreign_reference(conn, &author, &o)? {
@@ -510,7 +514,7 @@ fn kinds_writing(table: &str) -> &'static str {
 /// entity id into its row, so an op on it from any other scope — one the author can write,
 /// such as their own account — would change someone else's member, bucket, feed or follow.
 /// An entity the server hasn't seen yet passes (made offline, still on its way).
-pub(crate) fn foreign_scope(conn: &Connection, o: &Op) -> anyhow::Result<Option<String>> {
+pub(crate) fn foreign_scope(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<Option<String>> {
     let Some(spec) = op::spec(&o.kind) else { return Ok(None) };
     // an account's and a system's row is keyed by the account id itself
     if matches!(o.kind.as_str(), "account.set" | "system.set") {
@@ -527,6 +531,19 @@ pub(crate) fn foreign_scope(conn: &Connection, o: &Op) -> anyhow::Result<Option<
         .query_row(params![id, o.scope], |r| r.get(0))
         .optional()?;
     let whose = if o.scope.starts_with("space:") { "is in another space" } else { "belongs to another account" };
+    if table == "channel" && other.is_some() {
+        // Reach before the scope mismatch, as `perms::foreign_space` does for `read.*` and
+        // `channel.*` (round 7): a channel in another space the author may not see answers as an id
+        // the log never saw, through the later `view` rule. Only a channel it can see is named as
+        // being elsewhere; otherwise "in another space" tells it that channel exists
+        // (`ACCESS.md` §2.3).
+        let Some(home) = crate::ancestry::channel_space(conn, id)? else { return Ok(None) };
+        if home != o.scope.strip_prefix("space:").unwrap_or("")
+            && crate::perms::channel_lacks_view(conn, author, &home, id)?
+        {
+            return Ok(None);
+        }
+    }
     Ok(other.map(|_| format!("that {table} {whose}")))
 }
 

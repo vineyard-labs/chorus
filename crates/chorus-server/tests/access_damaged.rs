@@ -2328,6 +2328,193 @@ fn reg_r5_owner_channel_only_read_set_foreign_and_unknown_answer_alike() {
     }
 }
 
+/// Review r6 (Kimi) high 1, `ACCESS.md` §2.3: an owner could tell a hidden destination channel from
+/// a never-seen one with `message.send`/`message.forward`. The early send-permission branch only
+/// ran for a channel the server had placed in some space, so a fresh `channel_id` fell through to
+/// the owner's shortcut and was accepted, while another account's channel was refused with the
+/// send text. Both halves now answer with the send text, before the owner shortcut.
+#[test]
+fn reg_r6_owner_send_to_foreign_and_unknown_channel_answer_alike() {
+    let mut w = FixtureWorld::new("r6k1");
+    let a = w.alpha.clone();
+    let d = w.delta.clone();
+    let sc = w.sc_shared.clone();
+    let m_a1 = w.m_a1.clone();
+    // a space and channel of Delta's that Alpha (the op space's owner) never joins
+    let sp2 = w.next_id(860);
+    let sc2 = format!("space:{sp2}");
+    db_op(&w.env, |conn| ingest::grant(conn, &d, &sc2).unwrap());
+    w.must_op(&d, "space.create", &sc2, Some(&sp2), json!({"kind": "shared", "name": "Elsewhere"}));
+    w.must_op(&d, "space.join", &sc2, Some(&sp2), json!({"account_id": d}));
+    let ch2 = w.next_id(861);
+    w.must_op(&d, "channel.create", &sc2, Some(&ch2), json!({"space_id": sp2, "kind": "text", "name": "open"}));
+    let unknown_ch = w.next_id(862);
+    let world = w.world();
+    let now = w.now + 5;
+    let send_text = ("forbidden".to_string(), "you don't have the send permission in this channel".to_string(), false);
+    for kind in ["message.send", "message.forward"] {
+        let mut answer = |cid: &str, tag: u16| {
+            let ent = w.next_id(tag);
+            let op = make_op(
+                w.next_id(tag + 1),
+                kind,
+                &sc,
+                Some(ent.as_str()),
+                now,
+                11,
+                1,
+                json!({"channel_id": cid, "authors": [m_a1], "text": "probe", "entities": [], "attachments": []}),
+            );
+            server_and_reference(&w, &world, &a, &op, now)
+        };
+        let foreign = answer(&ch2, 863);
+        let never_seen = answer(&unknown_ch, 865);
+        assert_eq!(foreign, never_seen, "{kind}: a hidden destination channel must answer as a fresh channel id");
+        assert_eq!(never_seen, send_text, "{kind}: the never-seen answer is the send-permission text");
+    }
+}
+
+/// Review r6 (Kimi) high 2, `ACCESS.md` §2.3: a post reference the author may not read was refused
+/// "that item is private" while the same reference to a fresh id passed (and the write was
+/// accepted). Every caller — `post.create`'s `reply_to`/`repost_of`/`quote`, `highlight.add`,
+/// `post.react`/`unreact`, and a post-targeted `reaction.add`/`remove` — now answers with one
+/// account-scoped `unknown_parent` hold for both, so an honest offline reference waits for its
+/// target instead of being lost.
+#[test]
+fn reg_r6_private_and_unknown_post_references_answer_alike() {
+    let mut w = FixtureWorld::new("r6k2");
+    let a = w.alpha.clone();
+    let b = w.bravo.clone();
+    let sc_b = format!("account:{b}");
+    let sc = w.sc_shared.clone();
+    let m_a1 = w.m_a1.clone();
+    let m_b = w.m_b.clone();
+    // Bravo's private post, with a poll: hidden from Alpha, and visible to Bravo
+    let post = w.next_id(870);
+    w.must_op(
+        &b,
+        "post.create",
+        &sc_b,
+        Some(&post),
+        json!({"kind": "note", "authors": [m_b], "text": "private", "entities": [],
+               "visibility": {"mode": "private"},
+               "poll": {"question": "Pick one?", "multiple": false,
+                        "options": [{"id": "o1", "text": "One"}, {"id": "o2", "text": "Two"}]}}),
+    );
+    let unknown = w.next_id(871);
+    let world = w.world();
+    let now = w.now + 5;
+    let hold = ("unknown_parent".to_string(), "that post isn't here yet".to_string(), true);
+    for (kind, field, scope) in [
+        ("post.create", "reply_to", None),
+        ("post.create", "repost_of", None),
+        ("post.create", "quote", None),
+        ("highlight.add", "post_id", None),
+        ("post.react", "target_id", None),
+        ("post.unreact", "target_id", None),
+        ("reaction.add", "target_id", Some(&sc)),
+        ("reaction.remove", "target_id", Some(&sc)),
+    ] {
+        let mut answer = |pid: &str, tag: u16| {
+            let ent = w.next_id(tag);
+            let mut payload = match kind {
+                "post.create" => {
+                    json!({"kind": "note", "authors": [m_a1], "text": "probe", "entities": [],
+                           "visibility": {"mode": "private"}})
+                }
+                "highlight.add" => json!({"profile_member_id": m_a1}),
+                "post.react" | "post.unreact" => json!({"target_type": "post", "member_id": m_a1, "emoji": "🔥"}),
+                _ => json!({"target_type": "post", "member_id": m_a1, "emoji": "🔥"}),
+            };
+            if field == "quote" {
+                payload["quote"] = json!({"post_id": pid});
+            } else {
+                payload[field] = json!(pid);
+            }
+            let op_scope = scope.map(|s| s.to_string()).unwrap_or_else(|| format!("account:{a}"));
+            let op = make_op(w.next_id(tag + 1), kind, &op_scope, Some(ent.as_str()), now, 12, 1, payload);
+            server_and_reference(&w, &world, &a, &op, now)
+        };
+        let hidden = answer(&post, 872);
+        let never_seen = answer(&unknown, 874);
+        let label = format!("{kind}.{field}");
+        assert_eq!(hidden, never_seen, "{label}: a private post must answer as a post id the log never saw");
+        assert_eq!(never_seen, hold, "{label}: the never-seen answer is the account-scoped hold");
+    }
+}
+
+/// Review r6 (Kimi) high 3, `ACCESS.md` §2.3: `post.poll_close` checked authorship before
+/// readability, so a non-author learned that a private poll existed ("only the poll's author can
+/// close it") while a fresh id was held. `can_act` now answers first, as it already did for a vote
+/// and a nudge, and both halves are the same retryable unknown-poll answer.
+#[test]
+fn reg_r6_post_poll_close_private_and_unknown_answer_alike() {
+    let mut w = FixtureWorld::new("r6k3");
+    let a = w.alpha.clone();
+    let b = w.bravo.clone();
+    let sc_b = format!("account:{b}");
+    let m_b = w.m_b.clone();
+    let post = w.next_id(880);
+    w.must_op(
+        &b,
+        "post.create",
+        &sc_b,
+        Some(&post),
+        json!({"kind": "note", "authors": [m_b], "text": "poll", "entities": [],
+               "visibility": {"mode": "private"},
+               "poll": {"question": "Pick one?", "multiple": false,
+                        "options": [{"id": "o1", "text": "One"}, {"id": "o2", "text": "Two"}]}}),
+    );
+    let unknown = w.next_id(881);
+    let world = w.world();
+    let now = w.now + 5;
+    let hold = ("unknown_parent".to_string(), "that poll isn't here yet".to_string(), true);
+    let mut answer = |pid: &str, tag: u16| {
+        let op = make_op(w.next_id(tag), "post.poll_close", &format!("account:{a}"), Some(pid), now, 13, 1, json!({}));
+        server_and_reference(&w, &world, &a, &op, now)
+    };
+    let private = answer(&post, 882);
+    let never_seen = answer(&unknown, 883);
+    assert_eq!(private, never_seen, "a private poll must answer as a poll id the log never saw");
+    assert_eq!(never_seen, hold, "the never-seen answer is the unknown-poll hold");
+}
+
+/// Round 7, `ACCESS.md` §2.3 (found by the catalogue-derived probes): an owner's `channel.*` write
+/// naming a channel in another space answered "that channel is in another space" while a fresh
+/// channel id was accepted by the owner shortcut — both an existence oracle and a cross-space write.
+/// The owner's shortcut now holds only for a channel in the op's own space, and the view-first rule
+/// answers both halves as a channel id the log never saw.
+#[test]
+fn reg_r7_owner_channel_op_on_foreign_and_unknown_channel_answers_alike() {
+    let mut w = FixtureWorld::new("r7ch");
+    let a = w.alpha.clone();
+    let d = w.delta.clone();
+    let sc = w.sc_shared.clone();
+    let sp2 = w.next_id(890);
+    let sc2 = format!("space:{sp2}");
+    db_op(&w.env, |conn| ingest::grant(conn, &d, &sc2).unwrap());
+    w.must_op(&d, "space.create", &sc2, Some(&sp2), json!({"kind": "shared", "name": "Elsewhere"}));
+    w.must_op(&d, "space.join", &sc2, Some(&sp2), json!({"account_id": d}));
+    let ch2 = w.next_id(891);
+    w.must_op(&d, "channel.create", &sc2, Some(&ch2), json!({"space_id": sp2, "kind": "text", "name": "open"}));
+    let unknown_ch = w.next_id(892);
+    let world = w.world();
+    let now = w.now + 5;
+    let manage_text =
+        ("forbidden".to_string(), "you don't have the manage permission in this channel".to_string(), false);
+    for kind in ["channel.delete", "channel.set", "channel.archive"] {
+        let mut answer = |cid: &str, tag: u16| {
+            let payload = if kind == "channel.set" { json!({"name": "probe"}) } else { json!({}) };
+            let op = make_op(w.next_id(tag), kind, &sc, Some(cid), now, 14, 1, payload);
+            server_and_reference(&w, &world, &a, &op, now)
+        };
+        let foreign = answer(&ch2, 893);
+        let never_seen = answer(&unknown_ch, 894);
+        assert_eq!(foreign, never_seen, "{kind}: a channel elsewhere must answer as a fresh channel id");
+        assert_eq!(never_seen, manage_text, "{kind}: the never-seen answer is the manage text");
+    }
+}
+
 /// Review r5 (Kimi) high 1, the other half of the fix: narrowing `owner_here` to
 /// `channel_space(...) == Some(space)` must not refuse a legitimate own read mark — the offline
 /// flow that creates a channel and marks it read. The batch loop (`app/sync.rs`) judges and

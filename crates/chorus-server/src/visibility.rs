@@ -330,12 +330,17 @@ fn visible_attachment_sql(account: &str) -> String {
     )
 }
 
-fn post_readable(conn: &Connection, author: &str, id: &str) -> rusqlite::Result<bool> {
+/// Whether `author` may read post `id`: `Some(true)` yes, `Some(false)` the post exists and it may
+/// not, `None` the server has no such post (an honest reference still on its way, or a fresh id).
+/// The two failures answer alike (`ACCESS.md` §2.3): a post reference takes the account-scoped
+/// `unknown_parent` hold, so an offline quote, repost, highlight or reaction can wait for its
+/// target instead of being refused, and a hidden post cannot be told from one the log never saw
+/// (round 7; before this, a hidden reference was refused "that item is private" while a fresh id
+/// passed). A deleted post reads as unreadable, which the hold also covers.
+fn post_readable(conn: &Connection, author: &str, id: &str) -> rusqlite::Result<Option<bool>> {
     let readable = crate::posts::readable_sql("?2");
     let sql = format!("SELECT p.deleted_at IS NULL AND {readable} FROM post p WHERE p.id=?1");
-    // Own offline references may reach the server before their target. An existing post,
-    // including one owned by another account, must be readable when the referencing op is accepted.
-    Ok(conn.query_row(&sql, params![id, author], |r| r.get(0)).optional()?.unwrap_or(true))
+    Ok(conn.query_row(&sql, params![id, author], |r| r.get::<_, bool>(0)).optional()?)
 }
 
 /// Walk every ancestor channel/message of `channel_id` via [`crate::ancestry::walk`], verifying
@@ -473,6 +478,10 @@ pub enum RelatedRefusal {
     OwnReference,
     /// The item the op acts on (a message, post or thread parent) the author may not see.
     Item,
+    /// A post the op names (a quote, repost, reply, highlight or post reaction) that it may not
+    /// read or that the server has not seen: one account-scoped `unknown_parent` hold for both
+    /// (round 7, §2.3; the post-side equivalent of [`Reference`]).
+    Post,
 }
 
 /// [`related_write_allowed_in`]'s refusal, if any: `None` when every target passes.
@@ -482,8 +491,11 @@ pub fn related_write_refusal(
     o: &Op,
     replay: bool,
 ) -> anyhow::Result<Option<RelatedRefusal>> {
-    use RelatedRefusal::{Channel, Item, OwnReference, Reference};
+    use RelatedRefusal::{Channel, Item, OwnReference, Post, Reference};
     let item = |ok: bool| if ok { None } else { Some(Item) };
+    // A post the author may not read and one the server has never seen answer alike: one
+    // account-scoped hold (round 7, `ACCESS.md` §2.3).
+    let post = |state: Option<bool>| if state == Some(true) { None } else { Some(Post) };
     if o.kind == "post.create" {
         for post_id in [
             o.payload.get("reply_to").and_then(Value::as_str),
@@ -493,15 +505,15 @@ pub fn related_write_refusal(
         .into_iter()
         .flatten()
         {
-            if !post_readable(conn, author, post_id)? {
-                return Ok(Some(Item));
+            if post(post_readable(conn, author, post_id)?).is_some() {
+                return Ok(Some(Post));
             }
         }
         return Ok(None);
     }
     if o.kind == "highlight.add" {
         if let Some(post_id) = o.payload.get("post_id").and_then(Value::as_str) {
-            return Ok(item(post_readable(conn, author, post_id)?));
+            return Ok(post(post_readable(conn, author, post_id)?));
         }
         return Ok(None);
     }
@@ -519,7 +531,7 @@ pub fn related_write_refusal(
         if !owned {
             return Ok(Some(Item));
         }
-        return Ok(item(post_readable(conn, author, target)?));
+        return Ok(post(post_readable(conn, author, target)?));
     }
     if o.kind == "channel.create" {
         if let Some(parent) = o.payload.get("parent_message_id").and_then(Value::as_str) {

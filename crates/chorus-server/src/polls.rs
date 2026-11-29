@@ -184,6 +184,11 @@ pub fn close_denied(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<O
         let (why, early) = missing_parent_reason(conn, author, id)?;
         return Ok(Some((why.into(), early)));
     };
+    // Readability first (round 7; the same rule vote and nudge use): a poll the caller cannot read
+    // answers as an unknown one, so authorship is never an existence oracle (`ACCESS.md` §2.3).
+    if !can_act(conn, author, id, &parent)? {
+        return Ok(Some(unreadable(&parent, author)));
+    }
     if parent.author != author {
         return Ok(Some(("only the poll's author can close it".into(), false)));
     }

@@ -279,13 +279,41 @@ pub(crate) fn perm_label(o: &Op) -> &'static str {
 /// author's own (§2.3's own-target row); another account's is "no such message"; anything else
 /// the author may not see stays "that item is private".
 pub(crate) fn related_refusal_text(o: &Op, refusal: crate::visibility::RelatedRefusal) -> String {
-    use crate::visibility::RelatedRefusal::{Channel, Item, OwnReference, Reference};
+    use crate::visibility::RelatedRefusal::{Channel, Item, OwnReference, Post, Reference};
     match refusal {
         _ if o.kind.starts_with("read.") => "you don't have the view permission in this channel".into(),
         Channel | OwnReference => format!("you don't have the {} permission in this channel", perm_label(o)),
         Reference => "no such message".into(),
+        Post => "that post isn't here yet".into(),
         Item => "that item is private".into(),
     }
+}
+
+/// The typed answer for a [`crate::visibility::related_write_refusal`]: a post reference the
+/// author may not read or that the server has not seen is an account-scoped `unknown_parent` hold
+/// (`ACCESS.md` §2.3, round 7), every other refusal stays the permanent text.
+pub(crate) fn related_refusal_denial(
+    conn: &Connection,
+    author: &str,
+    o: &Op,
+    refusal: crate::visibility::RelatedRefusal,
+) -> anyhow::Result<WriteDenial> {
+    if refusal == crate::visibility::RelatedRefusal::Post {
+        // §2.3's two rows for a post target: an `account:`-scoped op holds for anyone (a quote, a
+        // repost, a highlight, a post reaction); a space-scoped one (a post reaction sent in a
+        // channel) holds for the space's owner or a present member and is "no such message" for
+        // anyone else — the same pair `target_hold` answers for a message.
+        let member = match o.scope.strip_prefix("space:") {
+            Some(space) => is_member(conn, author, space)?,
+            None => true,
+        };
+        return Ok(if member {
+            WriteDenial::later("unknown_parent", "that post isn't here yet", 30_000)
+        } else {
+            WriteDenial::forbidden("no such message")
+        });
+    }
+    Ok(WriteDenial::forbidden(related_refusal_text(o, refusal)))
 }
 
 /// `ACCESS.md` §2.3's hold rule for a write's message target, answered in one place (D-446; review
@@ -350,7 +378,7 @@ pub fn target_hold(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<Op
     Ok(Some(never_seen()?))
 }
 
-fn channel_lacks_view(conn: &Connection, author: &str, space: &str, channel: &str) -> rusqlite::Result<bool> {
+pub(crate) fn channel_lacks_view(conn: &Connection, author: &str, space: &str, channel: &str) -> rusqlite::Result<bool> {
     let has_root: bool =
         conn.prepare_cached(&format!("SELECT {} IS NOT NULL", root_sql("?1")))?.query_row([channel], |r| r.get(0))?;
     if has_root { Ok(!can(conn, author, channel, "view")?) } else { Ok(!is_member(conn, author, space)?) }
@@ -425,17 +453,24 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     let Some((owner, kind)) = row else { return Ok(None) };
     // A send into another space's channel the author may not view gets the view-first permission
     // text (D3 r8, ACCESS.md §2.3 "any other write into a channel"): "in another space" would tell
-    // it the channel exists. Only a channel it can see is named as being elsewhere (G5).
+    // it the channel exists. Only a channel it can see is named as being elsewhere (G5). A
+    // destination the server never saw takes the same text (round 7): it is answered before the
+    // owner shortcut below, so an owner cannot tell a hidden destination channel from a fresh id.
     if matches!(o.kind.as_str(), "message.send" | "message.forward")
         && let Some(ch) = chat_target(conn, o)?
-        && let Some(ch_space) = crate::ancestry::channel_space(conn, &ch)?
-        && ch_space != space
-        && channel_lacks_view(conn, author, &ch_space, &ch)?
     {
-        return Ok(Some(WriteDenial::forbidden(format!(
-            "you don't have the {} permission in this channel",
-            perm_label(o)
-        ))));
+        let elsewhere_hidden = match crate::ancestry::channel_space(conn, &ch)? {
+            Some(ch_space) if ch_space == space => false,
+            Some(ch_space) => channel_lacks_view(conn, author, &ch_space, &ch)?,
+            // a channel the log never saw: hidden and unknown answer alike (§2.3)
+            None => true,
+        };
+        if elsewhere_hidden {
+            return Ok(Some(WriteDenial::forbidden(format!(
+                "you don't have the {} permission in this channel",
+                perm_label(o)
+            ))));
+        }
     }
     // Whatever the op points at (a channel, a message, a thread's parent) must be in the op's own
     // space, whoever the author is: otherwise an op in one space could put a message, reaction,
@@ -674,7 +709,20 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     {
         return Ok(Some(WriteDenial::forbidden("only the creator or deleting account may restore this item")));
     }
-    if owner == author {
+    // The owner's shortcut holds only for a target the server placed in the op's own space (round
+    // 7; the same rule r5/r6 applied to `read.*`): a `channel.*` op naming another space's channel
+    // — or an id the log never saw — is judged by the target rules below, so an owner's answer can
+    // never tell a hidden channel from a fresh id (`ACCESS.md` §2.3). `channel.create` is its own
+    // new row, and a repeat create is refused by `foreign_space`'s structural guard.
+    let owner_here = if o.kind.starts_with("channel.") && o.kind != "channel.create" {
+        match o.entity() {
+            Some(id) => crate::ancestry::channel_space(conn, id)?.as_deref() == Some(space),
+            None => false,
+        }
+    } else {
+        true
+    };
+    if owner == author && owner_here {
         return Ok(None);
     }
     let role = role(conn, author, space)?;
@@ -1291,7 +1339,18 @@ fn foreign_space(conn: &Connection, author: &str, o: &Op, space: &str) -> anyhow
             None => return Ok(None),
         }
     } else if k.starts_with("channel.") {
-        ("channel", o.entity().map(channel_space).transpose()?.flatten())
+        let home = o.entity().map(channel_space).transpose()?.flatten();
+        // Reach before the space mismatch, as for `read.*` (review r4 high 1, round 7): a channel
+        // in another space the author may not see answers as an id the log never saw, through the
+        // later `view` rule. Only a channel it can see is named as being elsewhere; otherwise
+        // "in another space" tells it that channel exists (`ACCESS.md` §2.3).
+        if let (Some(h), Some(cid)) = (home.as_deref(), o.entity())
+            && h != space
+            && channel_lacks_view(conn, author, h, cid)?
+        {
+            return Ok(None);
+        }
+        ("channel", home)
     } else if k.starts_with("read.") {
         // Reach before the space mismatch (review r4 high 1): a `read.*` target in another space
         // the author may not see answers exactly as an id the log never saw (`ACCESS.md` 2.3's

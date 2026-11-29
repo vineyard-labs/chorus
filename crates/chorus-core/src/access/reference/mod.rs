@@ -24,6 +24,7 @@ use crate::op::{self, Op};
 
 pub use blob::can_read_blob;
 pub use effects::{Effects, effects};
+pub use gates::{NamedObject, NamedTarget, named_targets};
 pub use journal::post_readable;
 pub use notify::{ExportSet, NotifyPayload, export_set, gone, notify_payload};
 pub use world::{
