@@ -463,7 +463,11 @@ is preserved because staging never removes/re-adds a scope as a reset.
 **Held ops (D-076).** An ack error with `retry: true` and `retry_after_ms` holds that op: `pump`
 skips it until then, `tick(now)` sends it once the time has come, `held()` lists them for the UI
 and `cancel_held(id)` drops one before it is sent (it leaves through `Changes.removed`). Other
-retryable errors stay pending and go again with the next pump, as before.
+retryable errors stay pending and go again with the next pump, as before. The deadline is saved with
+the outbox (`MemStore::held`, D-468): a tab taking over and a restart send nothing before the time
+the server gave (`a_retry_deadline_survives_a_takeover_and_a_restart`). Cancelling a held op pumps at
+once on both hosts (the web's `cancelHeld`, Android's `cancelHeld` call `tick`), so a dependent that
+waited on it goes without another event.
 
 **A dependent of a held op (same batch).** The server judges a batch's ops in order. When it
 answers a **creating** op `later` without storing it (`slow_mode`, `blob_pending`, `unknown_parent`),
@@ -491,8 +495,8 @@ as fresh ops, and its same-batch hold does not reach into the next batch, so the
 refused for good (`a_restoring_reaction_waits_across_a_batch_boundary`). A restore copy waits only
 for other restore copies, never for a new op (it was accepted once, after its parents, which are on
 the server or in the restore set), so the two queues cannot wait on each other in a cycle. The rule
-does not depend on the outbox being in creation order: a resume that
-merges another tab's list (`reload_meta`), a tab adopting another's ops (`adopt_local`) or two
+does not depend on the outbox being in creation order: an outbox saved by an older build, a tab
+adopting another's ops (`adopt_local`) or two
 tabs writing in the same millisecond can leave a dependent first, and the engine holds it
 (`ClientEngine::pump`, `fill_batch`). The entities created by pending new ops come
 from `ClientStore::pending_creates`, recomputed once per `pump`: a pass over the outbox ids (a
@@ -553,8 +557,9 @@ dismissal (a refused or dismissed rename marks its dependents `Rejected`, like a
 Neither can change an answer: a confirmed `set` in the store wins in `table_dep_state`, and
 `parent_state` is read only on an `unknown_parent` ack.
 
-The clocks are part of the answer (SYNC 3.1): `absorb` observes the HLCs of the ops a tab takes
-over, and `restore` advances past the newest op it restored even when no `hlc_last` was saved, so
+The clocks are part of the answer (SYNC 3.1): `absorb` observes the HLCs of the ops another tab
+broadcast, and the builder (`add_ops`) advances past every saved op it loads even when no
+`hlc_last` was saved, so
 an op this device makes is always newer than everything it already holds — two tabs in the same
 millisecond included. The outbox's own HLC sort (`relist_unsent`) is display order; nothing about
 safety relies on it.
@@ -563,20 +568,58 @@ safety relies on it.
 the saved outbox; a tab that got it read only what was on disk while no other tab could change it,
 and syncs as a fresh start. A tab that did not get it follows. When the lock comes to it later (the
 syncing tab closed), it takes over only if neither the saved metadata nor its own memory lists a
-restore copy (`Replica::takeover_refused`): then it reads the saved ops as a broadcast (`absorb`: a
-confirmed copy never goes back to pending) and the saved metadata (`reload_meta`: cursors, scopes,
-outbox, tombstones), and connects only after both are in. Otherwise the takeover is **refused**: the
-tab neither connects nor writes the shared metadata, lets the lock go, and its connection strip says
-*"Chorus is finishing a restore in another tab of this browser: use that one, or reload this tab if
-you closed it."* A reload is a fresh start. A takeover therefore never meets a demoted copy, which
-is what rounds 4 to 7 kept reconciling (`a_takeover_never_meets_a_restore_copy`).
+restore copy (`Replica::takeover_refused`): then it waits for its own saves, builds its replica
+again from what is saved, exactly as a reload does (below), and connects only after that. Otherwise
+the takeover is **refused**: the tab neither connects nor writes the shared metadata, lets the lock
+go, and its connection strip says *"Chorus is finishing a restore in another tab of this browser: use
+that one, or reload this tab if you closed it."* A reload is a fresh start. A takeover therefore
+never meets a demoted copy, which is what rounds 4 to 7 kept reconciling
+(`a_takeover_never_meets_a_restore_copy`).
+
+**What is saved is the truth: one builder, one writer (D-468, ACCESS-core-deps r9).** Eight rounds
+patched the paths by which a tab's memory and the disk disagreed one at a time; these invariants
+remove the paths.
+
+- **One builder.** Exactly one function turns what a device saved into a replica's working state:
+  `Replica::begin` (the saved metadata) → `Replica::add_ops` (every saved row, in slices) →
+  `Replica::settle_saved` (through `adopt` or `restore`). A cold start, a reload, the journal of the
+  last page (it is written to the disk first and read like any row), a web tab taking over, and
+  Android all come through it: on the web through `SyncClient.openSaved`, on Android through its one
+  `CoreReplica.restore`. Each saved row is admitted against the saved metadata by
+  `MemStore::admit_saved`, the single cancellation and scope filter: a row a saved tombstone names
+  that the server never stamped is not loaded and leaves the disk
+  (`a_cold_start_never_shows_or_sends_a_row_its_tombstone_names`); a server copy of a tombstoned op
+  ends the tombstone; a confirmed row or restore copy of a scope the saved list no longer names is
+  forgotten, the device's own unsent ops staying to be refused with a reason
+  (`a_takeover_forgets_a_scope_the_last_syncing_tab_lost`). The saved retry deadlines come back with
+  the metadata. Nothing of a previous tab's memory is unioned over it: a tombstone in memory applies
+  only through the tab's own writes, which reach the disk before the build reads it, and never
+  removes a newer saved copy (`an_old_tombstone_never_deletes_a_newer_saved_copy`). Guarded by
+  `crates/chorus-server/tests/saved_state_choke_point.rs`, a scan of core, the web client and the
+  Android data layer with a planted second builder of each kind.
+- **One writer of the shared metadata.** Only the syncing tab saves the metadata (outbox, tombstones,
+  cursors, scopes, refusals, deadlines). A tab that follows saves only the ops it makes and sends
+  them to the syncing tab. A person's action there that changes the shared metadata — dismissing a
+  refused op from *Sync issues*, cancelling a held op — goes to the syncing tab over the tabs'
+  channel and is answered once that tab has saved it; with no syncing tab answering, it is refused
+  with *"Chorus syncs in another tab of this browser: use that one."* and nothing changes. It is never
+  applied only in the follower's memory (`web/src/lib/sync/onewriter.test.ts`).
+- **Hidden is not deleted.** A pending restore copy written by another account is not shown — not in
+  the projection, its revisions or search (`MemStore::shown`, the one answer every reader of the
+  replica asks) — until the server accepts it or sends its own copy. The server may hold such a copy
+  for good (the account is suspended, or no longer reads that history) and no catch-up can tell, so
+  the device must not keep showing what only its own old copy says. It stays on the device (D-467
+  rule 2: nothing local is deleted while the window is open) and shows again once confirmed
+  (`a_held_restore_copy_of_another_account_is_not_readable_until_confirmed`). The device's own
+  account's copies stay shown.
 
 **What the person gave up stays given up, in every tab.** Cancelling a held op (D-076) or
 dismissing a refused one takes it out of both queues and leaves a tombstone in the saved outbox
 (`MemStore::dropped`, kept until a server copy of the op arrives). `MemStore::wants` — no server
 `seq`, not refused, not given up — is the one answer to "is this op still on its way"; both queue
-walks, the creator index, the outbox count, `relist_unsent`, `adopt_local` and the takeover ask it.
-A tab that missed the removal when the syncing tab closed drops its copy at takeover instead of
+walks, the creator index, the outbox count, `relist_unsent` and `adopt_local` ask it.
+A tab that missed the removal when the syncing tab closed builds its replica from the disk at
+takeover, where the copy is gone and the tombstone filters any row a journal put back, instead of
 sending it again (`takeover_does_not_replay_what_was_given_up`: a cancelled or dismissed restore
 copy, metadata from an older build that still lists it, and a cancelled new op; the restore cases
 are refusals since D-467 and still send nothing).
@@ -650,7 +693,7 @@ user action
   copy it has by id before asking about access, so a copy confirmed during the window may be one the
   account no longer sees: that check finds it and its repair sweeps it. Until then it stays on the
   device: a copy held through a suspension keeps the window, and what the account lost meanwhile,
-  until it is answered (the cost D-467 accepts). A scope the server says the account left is still
+  until it is answered (the cost D-467 accepts), off the screen when another account wrote it (D-468). A scope the server says the account left is still
   forgotten at once: that is the server's statement, not a check's inference
   (`nothing_is_swept_while_a_restore_is_pending`).
 - **Backoff**: reconnect immediately on network change (Android `ConnectivityManager` callback,

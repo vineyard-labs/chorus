@@ -536,7 +536,8 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   `a_held_op_is_counted_by_reason` (a suspended account pushes one op over the socket: held by
   `suspended`, `result="held"` grew, `rejected` did not).
 
-- Order-independent dependent ops (second review of the ordering rule, A and B): the outbox order
+- Order-independent dependent ops (second review of the ordering rule, A and B; `reload_meta` was
+  removed in ACCESS-core-deps r9, D-468, a takeover now builds from what is saved): the outbox order
   can be wrong without a restart — `reload_meta` appends this tab's ops after another tab's list,
   `adopt_local` appends another tab's op, and `relist_unsent` returns before its sort when nothing
   is unlisted — and its HLC sort was not creation order across tabs anyway (`absorb` did not

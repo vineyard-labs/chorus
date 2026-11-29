@@ -373,15 +373,19 @@ in a toast.
     clock) in IndexedDB.
   - **Other tabs** stay fully usable. They save only the ops they make, send them over the
     `chorus-sync` `BroadcastChannel` (the leader `adoptLocal`s and sends them), take in what the
-    leader saved (`absorb`), and show its status.
+    leader saved (`absorb`), and show its status. They never write the shared metadata: a
+    dismissal from *Sync issues* or a held op's cancel goes to the syncing tab and is answered
+    once it has saved it, or is refused with *"Chorus syncs in another tab of this browser: use
+    that one."* when no syncing tab answers (D-468).
   - **A tab asks for the lock before it reads the saved outbox** (D-467): one that gets it read
     the disk while no other tab could change it and syncs as a fresh start.
   - **When the syncing tab closes,** the next one gets the lock and takes over, unless the saved
-    metadata or its own memory lists a restore copy (`takeoverRefused`). It reads the saved ops
-    (`absorb`) and metadata (`reloadMeta`) again first, and only then counts as the syncing tab
-    (connects, saves metadata), so an op the old leader made and never sent still goes out, and
-    one the person cancelled or dismissed there (a tombstone in the saved outbox) does not
-    (SYNC §6.5).
+    metadata or its own memory lists a restore copy (`takeoverRefused`). It waits for its own
+    saves, then builds its replica again from what is saved (`openSaved`, the one builder a cold
+    start uses too, D-468), and only then counts as the syncing tab (connects, saves metadata), so
+    an op the old leader made and never sent still goes out, one the person cancelled or dismissed
+    there (a tombstone in the saved outbox) does not, a space the account lost there is not shown
+    here, and a held op keeps its saved retry deadline (SYNC §6.5).
   - **A restore is not handed over** (D-467): with a restore copy listed, the tab neither
     connects nor saves metadata, lets the lock go, and its connection strip says *"Chorus is
     finishing a restore in another tab of this browser: use that one, or reload this tab if you
