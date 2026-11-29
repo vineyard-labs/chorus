@@ -26,6 +26,10 @@ pub(crate) struct Manifest<B = Vec<BlobEntry>> {
     pub(crate) created_at_ms: i64,
     pub(crate) database_sha256: String,
     pub(crate) blobs: B,
+    /// The history branch the snapshot's database is on ([`branch`]; round 7 item 2). A manifest an
+    /// older build wrote has none, and its snapshot is on the branch its database names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) branch_id: Option<String>,
 }
 
 fn digest(path: &Path) -> anyhow::Result<(String, u64)> {
@@ -612,6 +616,103 @@ pub fn generation(conn: &Connection) -> anyhow::Result<i64> {
     Ok(db::meta(conn, "purge_generation")?.and_then(|v| v.parse().ok()).unwrap_or(0))
 }
 
+// ─── history branches (round 7 item 2, D-466) ─────────────────────────────────
+//
+// A restore rolls the data back to an older snapshot, and the restored server's op log and purge
+// counter then grow again from there: after enough writes its copies outrank, by their counters, a
+// copy taken before the restore that holds data the restore rolled back. The counters order copies
+// only along one line of history, so a restore starts a new line - a branch - and rotation compares
+// counters only between copies on the live database's branch.
+
+/// The `server_meta` key naming the branch a database is on: a random id a restore writes into the
+/// restored database before any server opens it.
+const BRANCH_ID: &str = "branch_id";
+/// The `server_meta` key naming the branch the restored snapshot was on.
+const RESTORED_FROM_BRANCH: &str = "restored_from_branch";
+/// The branch of a database no restore made (from before branches existed, or never restored):
+/// one line of history, so the first restore moves the live database off it.
+pub(crate) const LEGACY_BRANCH: &str = "legacy";
+/// The backup root's restore record: one appended JSON line per restore from a snapshot in it -
+/// when, the new branch, the branch it came from and the snapshot's name (ids and times only). The
+/// branch in the restored database is the rule; this record is how the owner can tell why copies
+/// from another branch stay.
+pub(crate) const RESTORES: &str = ".chorus-restores";
+
+/// The branch `conn`'s database is on.
+pub fn branch(conn: &Connection) -> anyhow::Result<String> {
+    Ok(db::meta(conn, BRANCH_ID)?.unwrap_or_else(|| LEGACY_BRANCH.to_string()))
+}
+
+/// The branch the live database is on, read without writing; `None` when it cannot be read.
+fn live_branch(cfg: &Config) -> Option<String> {
+    let path = cfg.db_path();
+    if !path.is_file() {
+        return None;
+    }
+    branch(&Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?).ok()
+}
+
+/// The branch a published snapshot is on: what its database names, which its manifest (when it
+/// names one) must agree with. `None` when either cannot be read or they disagree - a copy whose
+/// line of history is not known is never deleted and never authorizes a deletion.
+fn snapshot_branch(snapshot: &Path) -> Option<String> {
+    let named = read_bounded_manifest(snapshot).ok()?.branch_id;
+    let held = branch(&open_immutable_readonly(&snapshot.join(DATABASE_NAME)).ok()?).ok()?;
+    named.is_none_or(|named| named == held).then_some(held)
+}
+
+/// The one answer to "is this snapshot on the live database's branch" (round 7 item 2): rotation's
+/// retention, its deletion rule and the count health shows all ask here. A snapshot on another
+/// branch - every copy taken before a restore, once the restored database is live - is never
+/// deleted automatically, only by the owner (docs/OPS.md §5).
+fn on_branch(snapshot: &Path, live: &str) -> bool {
+    snapshot_branch(snapshot).is_some_and(|branch| branch == live)
+}
+
+/// What a restore wrote into the restored database: its new branch and the one it came from.
+struct Restored {
+    branch: String,
+    from: String,
+}
+
+/// Append this restore to the record beside the backups it came from ([`RESTORES`]), when the
+/// snapshot sits in a marked backup directory. Best effort: the restored database already names its
+/// branch, which is what rotation reads, so a backup directory that cannot be written to (a
+/// read-only copy) never stops a recovery; it is logged.
+fn record_restore(from: &Path, restored: &Restored) {
+    let Some(root) = from.parent().filter(|root| is_chorus_backup_dir(root)) else { return };
+    let snapshot =
+        from.file_name().map(|name| name.to_string_lossy().into_owned()).filter(|name| is_snapshot_name(name));
+    let line = serde_json::json!({
+        "at": now_ms(),
+        "branch_id": restored.branch,
+        "restored_from": restored.from,
+        "snapshot": snapshot,
+    });
+    if append_line(&root.join(RESTORES), &line.to_string()).is_err() {
+        tracing::warn!(
+            "the restore could not be recorded beside the backups; the restored database still names its branch"
+        );
+    }
+}
+
+/// Append one line to an owner-only plain file, creating it when it is not there; never through an
+/// alias.
+fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
+    let mut file = match crate::private_fs::create_private_file(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            if !path.symlink_metadata()?.file_type().is_file() {
+                return Err(std::io::Error::other("the restore record is not a plain file"));
+            }
+            fs::OpenOptions::new().append(true).open(path)?
+        }
+        Err(error) => return Err(error),
+    };
+    file.write_all(format!("{line}\n").as_bytes())?;
+    file.sync_all()
+}
+
 /// Is `copy` (a database copy) as new as `live`? False when a purge committed while the copy was
 /// being made, so the copy may hold rows the purge erased: it must not be published (M1).
 pub fn copy_is_current(copy: &Path, live: &Connection) -> anyhow::Result<bool> {
@@ -800,6 +901,7 @@ fn take(
         // first: the files to copy are the ones its copy names)
         let database = snapshot.join(DATABASE_NAME);
         let mut database_sha256 = String::new();
+        let mut branch_id = None;
         let mut blobs = Vec::new();
         let mut new_dirs = HashSet::new();
         for loc in data_locations::FILES {
@@ -820,12 +922,15 @@ fn take(
                         return Ok(None);
                     }
                     database_sha256 = digest(&database)?.0;
+                    // the branch the copy is on, read from the copy itself (round 7 item 2)
+                    let copy = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                    branch_id = Some(branch(&copy)?);
                 }
                 InBackup::Blobs => blobs = copy_blobs(cfg, root, &database, &mut new_dirs, sync_file)?,
                 InBackup::No(_) => {}
             }
         }
-        let manifest = Manifest { format: 1, created_at_ms: now_ms(), database_sha256, blobs };
+        let manifest = Manifest { format: 1, created_at_ms: now_ms(), database_sha256, blobs, branch_id };
         // Owner-only, like the database: a copy of every hash and size is a plaintext record of what
         // the system holds (D-424).
         let mut file = crate::private_fs::create_private_file(&snapshot.join(MANIFEST_NAME))?;
@@ -992,6 +1097,7 @@ fn read_manifest_and_digest(snapshot: &Path) -> anyhow::Result<(Manifest, String
             created_at_ms: manifest.created_at_ms,
             database_sha256: manifest.database_sha256,
             blobs: manifest.blobs.0,
+            branch_id: manifest.branch_id,
         },
         digest,
     ))
@@ -1244,7 +1350,7 @@ pub fn check_restorable(from: &Path, work: &Path) -> anyhow::Result<()> {
     let work = crate::private_fs::pin_trusted_dir(work)?;
     // the digest of the exact manifest bytes the staged path just accepted; the marker names that,
     // never a manifest re-read later (round 5 rule 3)
-    let (scratch, checked) = stage(from, work.path(), |_| Ok(()))?;
+    let (scratch, checked, _) = stage(from, work.path(), |_| Ok(()))?;
     drop(scratch);
     #[cfg(test)]
     AFTER_STAGE.with(|hook| {
@@ -1335,7 +1441,7 @@ fn restore_with_hook(
     let target = parent.join(into.file_name().context("restore destination has no name")?);
     ensure!(target.symlink_metadata().is_err(), "restore destination already exists");
 
-    let (scratch, _) = stage(from, &parent, &sync_dir)?;
+    let (scratch, _, restored) = stage(from, &parent, &sync_dir)?;
     before_publish();
     let result = scratch.publish(&target).and_then(|()| {
         sync_dir(&parent).map_err(|_| {
@@ -1345,18 +1451,23 @@ fn restore_with_hook(
         })
     });
     drop(scratch);
+    if result.is_ok() {
+        record_restore(from, &restored);
+    }
     result
 }
 
 /// Copy and verify `from` into a fresh private scratch inside `parent`: everything a restore checks
 /// before it publishes, with every directory it made synced. On failure the scratch is cleaned up.
 /// The digest it returns is of the exact manifest bytes it parsed and verified, so a caller can
-/// certify that answer without re-reading the manifest (round 5 rule 3).
+/// certify that answer without re-reading the manifest (round 5 rule 3). The staged database starts
+/// a new history branch (round 7 item 2): it names a fresh random branch and the one the snapshot
+/// was on, before any server opens it.
 fn stage(
     from: &Path,
     parent: &Path,
     sync_dir: impl Fn(&Path) -> std::io::Result<()>,
-) -> anyhow::Result<(crate::private_fs::Scratch, String)> {
+) -> anyhow::Result<(crate::private_fs::Scratch, String, Restored)> {
     ensure!(from.is_dir(), "backup directory does not exist");
     // what an interrupted restore or check left here (Astra R2-7)
     crate::private_fs::sweep_abandoned(parent, crate::private_fs::RESTORE_SCRATCH, crate::private_fs::ABANDONED_AFTER);
@@ -1365,7 +1476,7 @@ fn stage(
         .context("creating private restore staging directory")?;
     let staging = scratch.create_tree()?;
     let (manifest, checked) = read_manifest_and_digest(from)?;
-    let result = (|| -> anyhow::Result<()> {
+    let result = (|| -> anyhow::Result<Restored> {
         let database = staging.join(DATABASE_NAME);
         // back what the backup took (data_locations), each to its place in the new data
         // directory: the database first (the blobs to copy are the ones its copy names)
@@ -1407,7 +1518,7 @@ fn stage(
                 InBackup::No(_) => {}
             }
         }
-        {
+        let restored = {
             // Fixed categories from here on: SQLite's text can quote what the snapshot's schema
             // supplies, and the open helper names the staging path (Astra R8-12).
             let mut conn = db::open(&database).map_err(redacted("the snapshot's database could not be opened"))?;
@@ -1420,13 +1531,19 @@ fn stage(
             db::migrate(&mut conn)
                 .map_err(redacted("the snapshot's database could not be migrated to this version"))?;
             verify_rebuild(&database)?;
-            (|| -> anyhow::Result<()> {
+            (|| -> anyhow::Result<Restored> {
                 let epoch = db::meta(&conn, "epoch")?.and_then(|s| s.parse::<u64>().ok()).unwrap_or(1) + 1;
                 db::set_meta(&conn, "epoch", &epoch.to_string())?;
-                crate::reconcile::start(&conn, crate::now_ms())
+                // a new line of history: the restored server's copies are never compared with
+                // copies taken on the line it was restored from (round 7 item 2)
+                let restored = Restored { branch: format!("{:032x}", rand::random::<u128>()), from: branch(&conn)? };
+                db::set_meta(&conn, BRANCH_ID, &restored.branch)?;
+                db::set_meta(&conn, RESTORED_FROM_BRANCH, &restored.from)?;
+                crate::reconcile::start(&conn, crate::now_ms())?;
+                Ok(restored)
             })()
-            .map_err(redacted("the restored database could not be prepared for serving"))?;
-        }
+            .map_err(redacted("the restored database could not be prepared for serving"))?
+        };
         // Every directory entry this run made is on disk before the tree is published, and the
         // publication before success is reported, so a power loss after "restored" cannot lose part
         // of the recovery (Astra R8-9). Leaves first; the tree itself last.
@@ -1435,9 +1552,9 @@ fn stage(
         for dir in dirs.iter().chain(std::iter::once(&staging)) {
             sync_dir(dir).map_err(redacted("the restored tree could not be made durable"))?;
         }
-        Ok(())
+        Ok(restored)
     })();
-    result.map(|()| (scratch, checked))
+    result.map(|restored| (scratch, checked, restored))
 }
 
 fn valid_time(time: &str) -> bool {
@@ -1572,12 +1689,24 @@ fn rotate_in(root: &Path, cfg: &Config) -> anyhow::Result<()> {
             let _ = check_restorable(&path, root);
         }
     }
+    // Counters order copies along one line of history only: retention ranks, and deletion
+    // compares, the copies on the live database's branch (round 7 item 2). A live database whose
+    // branch cannot be read leaves every copy in place.
+    let Some(live) = live_branch(cfg) else {
+        tracing::warn!("the live database could not be read; rotation kept every copy this time");
+        reclaim_pool_logged(root, &claim);
+        return Ok(());
+    };
     let mut days = HashSet::new();
     let mut weeks = HashSet::new();
     let mut months = HashSet::new();
     let mut kept: Vec<PathBuf> = Vec::new();
     let mut doomed: Vec<PathBuf> = Vec::new();
     for path in snapshots(root)? {
+        // a copy on another branch takes no retention slot and is never doomed: the owner removes it
+        if !on_branch(&path, &live) {
+            continue;
+        }
         let name = path.file_name().unwrap().to_string_lossy();
         let date = name.get(7..15).unwrap_or("");
         let Some(day) = day_number(date) else { continue };
@@ -1601,7 +1730,7 @@ fn rotate_in(root: &Path, cfg: &Config) -> anyhow::Result<()> {
     let mut keepers: Vec<Keeper> = kept.into_iter().map(Keeper::new).collect();
     let mut held = 0;
     for path in doomed {
-        if !remove_doomed(root, &path, &mut keepers)? {
+        if !remove_doomed(root, &path, &live, &mut keepers)? {
             held += 1;
         }
     }
@@ -1615,9 +1744,11 @@ fn rotate_in(root: &Path, cfg: &Config) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Where a snapshot's data sits in the live database's history: the purge counter it holds, then
-/// the last op its log holds. A purge raises the counter in its transaction, and between purges the
-/// op log only grows, so a copy taken later is never lower in this order - whatever its name says.
+/// Where a snapshot's data sits along its branch's history: the purge counter it holds, then the
+/// last op its log holds. A purge raises the counter in its transaction, and between purges the op
+/// log only grows, so on one branch a copy taken later is never lower in this order - whatever its
+/// name says. Across a restore it says nothing: compare it only between copies on one branch
+/// ([`on_branch`], round 7 item 2).
 /// A name is the local clock at the time it was taken, and a clock that ran ahead makes an older
 /// copy's name sort newer (round 6 item 1). `None` when the copy's database cannot be read.
 fn content_order(snapshot: &Path) -> Option<(i64, i64)> {
@@ -1631,14 +1762,16 @@ fn content_order(snapshot: &Path) -> Option<(i64, i64)> {
 /// once per rotation, and only when a deletion is about to depend on it (Astra R6-3).
 struct Keeper {
     path: PathBuf,
+    branch: Option<String>,
     order: Option<(i64, i64)>,
     passed: Option<bool>,
 }
 
 impl Keeper {
     fn new(path: PathBuf) -> Keeper {
+        let branch = snapshot_branch(&path);
         let order = content_order(&path);
-        Keeper { path, order, passed: None }
+        Keeper { path, branch, order, passed: None }
     }
 }
 
@@ -1653,10 +1786,21 @@ impl Keeper {
 /// must still be a complete, verified snapshot at the moment of the answer: damage to a published
 /// copy that left its manifest untouched must not cost the older copy (round 7 findings 1-2, round
 /// 4). A doomed copy whose data order cannot be read is kept.
-fn may_delete(root: &Path, doomed: &Path, keepers: &mut [Keeper]) -> bool {
+///
+/// Both copies must be on the live database's branch (round 7 item 2): a restore starts a new line
+/// of history, so a copy taken after it can outrank, by its counters, a copy holding data the
+/// restore rolled back. A copy on another branch is never deleted here - only by the owner - and a
+/// keeper on another branch never authorizes a deletion.
+fn may_delete(root: &Path, doomed: &Path, live: &str, keepers: &mut [Keeper]) -> bool {
     let Some(doomed_order) = content_order(doomed) else { return false };
+    if !on_branch(doomed, live) {
+        return false;
+    }
     let doomed_name = doomed.file_name();
     for keeper in keepers.iter_mut() {
+        if keeper.branch.as_deref() != Some(live) {
+            continue;
+        }
         let newer_name = keeper.path.file_name() > doomed_name;
         // strictly newer: equal counters do not prove the keeper holds what the doomed copy holds
         // (an attachment completes with no op), so equal data order never authorizes (round 7)
@@ -1676,8 +1820,8 @@ fn may_delete(root: &Path, doomed: &Path, keepers: &mut [Keeper]) -> bool {
 
 /// Rotation's one way to delete a snapshot: [`may_delete`], then [`safe_remove_snapshot`]. `false`
 /// when the copy stays.
-fn remove_doomed(root: &Path, doomed: &Path, keepers: &mut [Keeper]) -> anyhow::Result<bool> {
-    if !may_delete(root, doomed, keepers) {
+fn remove_doomed(root: &Path, doomed: &Path, live: &str, keepers: &mut [Keeper]) -> anyhow::Result<bool> {
+    if !may_delete(root, doomed, live, keepers) {
         return Ok(false);
     }
     safe_remove_snapshot(root, doomed)?;
@@ -3009,6 +3153,203 @@ mod tests {
         fs::remove_dir_all(&src.0).unwrap();
     }
 
+    /// What the restored branch does after the restore, in round 7 item 2's sequence.
+    #[derive(Clone, Copy)]
+    enum AfterRestore {
+        /// writes one op past the last op the pre-restore copy holds
+        Writes,
+        /// commits a purge, which raises the purge generation
+        Purges,
+    }
+
+    /// Round 7 item 2's sequence (the review's): O holds ops 1-50, P ops 1-100 and the one copy of
+    /// attachment H; O is restored into a new data directory, the restored server writes past P's
+    /// last op (or purges), and takes N. The live database starts on `branch` (`None`: a database
+    /// from before branches existed), and with `legacy_manifests` O's and P's manifests are the ones
+    /// an older build wrote (no `branch_id`). Returns the restored server's config, `[O, P, N]` and
+    /// H's pool path.
+    fn a_restore_from_an_older_backup(
+        root: &Path,
+        branch: Option<&str>,
+        legacy_manifests: bool,
+        after: AfterRestore,
+    ) -> (Config, [PathBuf; 3], PathBuf) {
+        let live = root.join("live");
+        fs::create_dir(&live).unwrap();
+        let mut cfg = empty_data_dir(&live);
+        cfg.backup.keep_daily = 1;
+        cfg.backup.keep_weekly = 0;
+        cfg.backup.keep_monthly = 0;
+        let backups = cfg.backup_dir();
+        {
+            let conn = db::open(&cfg.db_path()).unwrap();
+            if let Some(branch) = branch {
+                db::set_meta(&conn, "branch_id", branch).unwrap();
+            }
+            (1..=50).for_each(|seq| write_op(&conn, seq));
+        }
+        let o = backups.join("chorus-20260101-040000-0000000a");
+        fs::rename(create(&cfg, None).unwrap(), &o).unwrap();
+        let hash = add_attachment(&cfg);
+        {
+            let conn = db::open(&cfg.db_path()).unwrap();
+            (51..=100).for_each(|seq| write_op(&conn, seq));
+        }
+        let p = backups.join("chorus-20260102-040000-0000000b");
+        fs::rename(create(&cfg, None).unwrap(), &p).unwrap();
+        let work = root.join("work");
+        fs::create_dir(&work).unwrap();
+        if legacy_manifests {
+            for snapshot in [&o, &p] {
+                let mut manifest: serde_json::Value =
+                    serde_json::from_slice(&fs::read(snapshot.join(MANIFEST_NAME)).unwrap()).unwrap();
+                manifest.as_object_mut().unwrap().remove("branch_id");
+                fs::write(snapshot.join(MANIFEST_NAME), serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+                fs::remove_file(snapshot.join(VERIFIED)).unwrap();
+                check_restorable(snapshot, &work).unwrap();
+            }
+        }
+        let pooled = blob_path(&backups.join(BLOB_POOL), &hash).unwrap();
+        assert!(pooled.is_file(), "the fixture has P's attachment in the pool");
+
+        let restored = root.join("restored");
+        restore(&o, &restored).unwrap();
+        let mut after_cfg = Config::default();
+        after_cfg.server.data_dir = restored;
+        after_cfg.backup = cfg.backup.clone();
+        after_cfg.backup.dir = Some(backups.clone());
+        {
+            let conn = db::open(&after_cfg.db_path()).unwrap();
+            match after {
+                AfterRestore::Writes => write_op(&conn, 101),
+                AfterRestore::Purges => db::set_meta(&conn, "purge_generation", "1").unwrap(),
+            }
+        }
+        let n = backups.join("chorus-20260103-040000-0000000c");
+        fs::rename(create(&after_cfg, None).unwrap(), &n).unwrap();
+        // the counter pair alone ranks N above P: only the lineage tells them apart
+        assert!(content_order(&n) > content_order(&p), "the fixture's N looks newer than P by its counters");
+        (after_cfg, [o, p, n], pooled)
+    }
+
+    /// Round 7 item 2 (D-466): a restore starts a new branch, and a snapshot on another branch is
+    /// never deleted automatically. P holds ops 51-100 and an attachment no other copy holds; after
+    /// O (seq 50) is restored and the new branch writes seq 101 and takes N, N's counters are higher
+    /// than P's but N does not hold P's rolled-back ops - so rotation keeps P, its attachment and O.
+    /// The new branch still rotates its own copies.
+    #[test]
+    fn a_post_restore_branch_never_authorizes_deleting_pre_restore_data() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-branch-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (cfg, [o, p, n], pooled) =
+            a_restore_from_an_older_backup(&src.0, Some(EARLIER_BRANCH), false, AfterRestore::Writes);
+
+        rotate(&cfg).unwrap();
+        assert!(p.join(MANIFEST_NAME).is_file(), "a post-restore branch deleted the pre-restore copy");
+        assert!(pooled.is_file(), "and reclaim took its unique attachment");
+        assert!(o.join(MANIFEST_NAME).is_file(), "the copy the restore came from is kept too");
+        assert!(n.join(MANIFEST_NAME).is_file());
+
+        // the control: on its own branch, a strictly newer copy still replaces an older one
+        advance_op_log(&cfg);
+        let n2 = cfg.backup_dir().join("chorus-20260104-040000-0000000d");
+        fs::rename(create(&cfg, None).unwrap(), &n2).unwrap();
+        rotate(&cfg).unwrap();
+        assert!(!n.exists(), "the new branch's own older copy rotates out");
+        assert!(p.join(MANIFEST_NAME).is_file() && o.join(MANIFEST_NAME).is_file() && pooled.is_file());
+        fs::remove_dir_all(cfg.backup_dir()).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// A branch id the live database got from an earlier restore.
+    const EARLIER_BRANCH: &str = "0123456789abcdef0123456789abcdef";
+
+    /// Round 7 item 2, the purge variant: a purge on the restored branch raises its generation, so
+    /// N outranks P by the purge counter alone, before its op log catches up. P stays.
+    #[test]
+    fn a_purge_on_a_post_restore_branch_never_authorizes_deleting_pre_restore_data() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-branch-purge-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (cfg, [o, p, n], pooled) =
+            a_restore_from_an_older_backup(&src.0, Some(EARLIER_BRANCH), false, AfterRestore::Purges);
+        assert_eq!(snapshot_generation(&n), Some(1));
+        assert_eq!(snapshot_generation(&p), Some(0));
+
+        rotate(&cfg).unwrap();
+        assert!(p.join(MANIFEST_NAME).is_file(), "a purge on the restored branch deleted the pre-restore copy");
+        assert!(pooled.is_file(), "and reclaim took its unique attachment");
+        assert!(o.join(MANIFEST_NAME).is_file() && n.join(MANIFEST_NAME).is_file());
+        fs::remove_dir_all(cfg.backup_dir()).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// Round 7 item 2, the legacy variant: a database and snapshots from before branches existed
+    /// (no `branch_id` in `server_meta`, manifests an older build wrote) are the legacy branch. The
+    /// first restore moves the live database off it, so every legacy snapshot is the owner's to
+    /// remove from then on.
+    #[test]
+    fn a_restore_from_a_legacy_snapshot_never_lets_rotation_delete_legacy_data() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-branch-legacy-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (cfg, [o, p, n], pooled) = a_restore_from_an_older_backup(&src.0, None, true, AfterRestore::Writes);
+
+        rotate(&cfg).unwrap();
+        assert!(p.join(MANIFEST_NAME).is_file(), "a post-restore branch deleted a legacy snapshot");
+        assert!(pooled.is_file(), "and reclaim took its unique attachment");
+        assert!(o.join(MANIFEST_NAME).is_file() && n.join(MANIFEST_NAME).is_file());
+        fs::remove_dir_all(cfg.backup_dir()).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// Round 7 item 2: what a restore leaves behind. The restored database names a fresh random
+    /// branch and the branch it was restored from before any server opens it, the backup root gets
+    /// one appended line per restore (ids and times only), and every snapshot's manifest carries the
+    /// branch its database is on.
+    #[test]
+    fn a_restore_starts_a_new_branch_and_records_it_beside_the_backups() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-branch-record-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (cfg, [o, _, n], _) = a_restore_from_an_older_backup(&src.0, None, false, AfterRestore::Writes);
+        let meta = |db_path: &Path, key: &str| db::meta(&open_immutable_readonly(db_path).unwrap(), key).unwrap();
+        let branch = meta(&cfg.db_path(), "branch_id").expect("the restored database names its branch");
+        assert!(branch.len() == 32 && branch.bytes().all(|b| b.is_ascii_hexdigit()), "{branch}");
+        assert_eq!(meta(&cfg.db_path(), "restored_from_branch").as_deref(), Some("legacy"));
+        let manifest = |snapshot: &Path| -> serde_json::Value {
+            serde_json::from_slice(&fs::read(snapshot.join(MANIFEST_NAME)).unwrap()).unwrap()
+        };
+        assert_eq!(manifest(&n)["branch_id"], serde_json::json!(branch), "N's manifest names its branch");
+        assert_eq!(manifest(&o)["branch_id"], serde_json::json!("legacy"), "O's names the legacy branch");
+
+        let record = cfg.backup_dir().join(".chorus-restores");
+        let lines = |path: &Path| -> Vec<serde_json::Value> {
+            fs::read_to_string(path).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+        };
+        let first = lines(&record);
+        assert_eq!(first.len(), 1, "one line per restore");
+        let keys: Vec<&str> = first[0].as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, vec!["at", "branch_id", "restored_from", "snapshot"], "ids and times only");
+        assert_eq!(first[0]["branch_id"], serde_json::json!(branch));
+        assert_eq!(first[0]["restored_from"], serde_json::json!("legacy"));
+        assert_eq!(first[0]["snapshot"], serde_json::json!("chorus-20260101-040000-0000000a"));
+
+        // a second restore, from the new branch, appends: the first line stays as it was
+        let again = src.0.join("again");
+        restore(&n, &again).unwrap();
+        let second = meta(&again.join(DATABASE_NAME), "branch_id").unwrap();
+        assert_ne!(second, branch, "every restore starts its own branch");
+        assert_eq!(meta(&again.join(DATABASE_NAME), "restored_from_branch"), Some(branch.clone()));
+        let both = lines(&record);
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0], first[0], "the record is append-only");
+        assert_eq!(both[1]["restored_from"], serde_json::json!(branch));
+        fs::remove_dir_all(cfg.backup_dir()).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
     /// Round 6 item 1 (clock skew): a keeper whose name is newer because the clock was wrong when it
     /// was taken, but whose data is older (a purge committed after it and before the doomed copy),
     /// is not newer than the doomed copy. The name alone never authorizes the deletion.
@@ -3682,6 +4023,7 @@ mod tests {
             created_at_ms: 0,
             database_sha256: digest(&database).unwrap().0,
             blobs: Vec::<BlobEntry>::new(),
+            branch_id: None,
         };
         fs::write(snapshot.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
         // The inventory check the restore runs opens this path by the same URI.
@@ -3766,6 +4108,7 @@ mod tests {
             created_at_ms: 0,
             database_sha256: digest(&backslash_db).unwrap().0,
             blobs: Vec::<BlobEntry>::new(),
+            branch_id: None,
         };
         fs::write(backslash_snap.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
         // If `\` were rewritten to `/`, SQLite would open `a/b/snapshot/chorus.db` (1 blob) and
@@ -3790,6 +4133,7 @@ mod tests {
             created_at_ms: 0,
             database_sha256: digest(&raw_db).unwrap().0,
             blobs: Vec::<BlobEntry>::new(),
+            branch_id: None,
         };
         fs::write(raw_snap.join("manifest.json"), serde_json::to_vec(&raw_manifest).unwrap()).unwrap();
         let mut none: Vec<BlobEntry> = Vec::new();

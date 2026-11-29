@@ -669,7 +669,9 @@ pub const TABLES: &[Table] = &[
                  keys are the durable queue of blob hashes whose copy in the backup pool a purge still owes a \
                  retry (round 5 rule 2, round 6: one row per hash, value the time it was queued): hashes only, \
                  append-only across purges, and only the retry that settles a hash removes its row, so no \
-                 purge's erase rule touches it",
+                 purge's erase rule touches it; `branch_id` and `restored_from_branch` are random ids a \
+                 restore writes (the history branch the database is on, and the one it was restored \
+                 from: round 7 item 2, D-466)",
             ),
         ],
         // D-466: the offsite uploader is parked, but a database from a build that ran it may still
@@ -927,6 +929,15 @@ pub const FILES: &[Location] = &[
         shape: Shape::Named(".chorus-backups"),
         erase: FileErase::NoContent("one fixed line: marks a directory Chorus took over for backups"),
         backup: InBackup::No("made again by the next backup"),
+    },
+    Location {
+        name: "backup restore record",
+        path: Some(backups),
+        shape: Shape::Named(crate::backup::RESTORES),
+        erase: FileErase::NoContent(
+            "one appended JSON line per restore from a snapshot in this directory: when, the new history branch's random id, the branch it was restored from and the snapshot's name - ids and times only (round 7 item 2, D-466); it tells the owner why copies from before a restore stay until they remove them",
+        ),
+        backup: InBackup::No("a record beside the backups"),
     },
     Location {
         name: "backup pool lock",
