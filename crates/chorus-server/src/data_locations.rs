@@ -1570,7 +1570,7 @@ mod tests {
     /// The one module that answers "which channel is this message in" (D-443): `visibility.rs`'s
     /// SQL generators, over both the live row and the purge tombstone, and `access/chain.rs`'s walk.
     /// `data_locations.rs` is here because this guard holds the fixtures.
-    const PARENT_CHANNEL_MODULES: [&str; 3] = ["chain.rs", "visibility.rs", "data_locations.rs"];
+    const PARENT_CHANNEL_MODULES: [&str; 3] = ["access/chain.rs", "visibility.rs", "data_locations.rs"];
 
     /// Live-message readers that may read one message's channel by id. Each proves the row readable
     /// in the same statement (`readable()`, a `poll`/`poll_nudge` still live, `deleted_at IS NULL`,
@@ -1580,16 +1580,16 @@ mod tests {
     const LIVE_MESSAGE_READERS: [(&str, &str); 10] = [
         ("activity.rs", "poll_nudge"),
         // a notification's delivery check: is this one message readable by the recipient?
-        ("notify.rs", "source_readable"),
-        ("messages.rs", "link_replies"),
-        ("read.rs", "readable_by"),
+        ("access/notify.rs", "source_readable"),
+        ("access/redact.rs", "link_replies"),
+        ("access/read.rs", "readable_by"),
         ("messages.rs", "one_impl"),
         ("polls.rs", "parent"),
         // the poll target rule: a poll (or any message) the caller can read now (finding 4)
         ("polls.rs", "readable"),
         ("perms.rs", "special_denied"),
         ("search_view.rs", "message"),
-        ("spaces.rs", "message_author_cards"),
+        ("access/redact.rs", "message_author_cards"),
     ];
 
     /// The parent-channel rule's source scan, over `(file name, whole text)` pairs (round 4
@@ -1819,10 +1819,16 @@ mod tests {
         code[start..k].iter().collect()
     }
 
+    /// Each source by its path under `src/` with `/` separators (`access/chain.rs`, not `chain.rs`;
+    /// Astra stage-A review, finding 6), so an exemption names one module and no namesake.
     fn named_sources() -> Vec<(String, String)> {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         sources()
             .into_iter()
-            .map(|(path, text)| (path.file_name().unwrap_or_default().to_string_lossy().into_owned(), text))
+            .map(|(path, text)| {
+                let rel = path.strip_prefix(&src).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+                (rel, text)
+            })
             .collect()
     }
 
@@ -1854,9 +1860,19 @@ mod tests {
             }
             assert!(sql.contains("vm_"), "the helpers namespace their aliases: {sql}");
         }
-        let ancestry = named_sources().into_iter().find(|(name, _)| name == "chain.rs").map(|(_, t)| t).unwrap();
+        let ancestry = named_sources().into_iter().find(|(name, _)| name == "access/chain.rs").map(|(_, t)| t).unwrap();
         assert!(!ancestry.contains("FROM channel t "), "thread_parent_meta still binds its parent channel as `t`");
         assert!(ancestry.contains("FROM channel th "), "thread_parent_meta namespaces its parent channel as `th`");
+    }
+
+    /// Astra stage-A review, finding 6: the scans name a file by its path under `src/`, so a future
+    /// module that is merely called `chain.rs` does not inherit `access/chain.rs`'s exemption.
+    #[test]
+    fn the_scans_name_a_file_by_its_path_under_src() {
+        let names: Vec<String> = named_sources().into_iter().map(|(name, _)| name).collect();
+        assert!(names.iter().any(|n| n == "access/chain.rs"), "{names:?}");
+        assert!(names.iter().any(|n| n == "data_locations.rs"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "chain.rs" || n.contains('\\')), "{names:?}");
     }
 
     #[test]
@@ -1898,7 +1914,7 @@ mod tests {
                     .to_string(),
             ),
             (
-                "identity.rs".to_string(),
+                "access/identity.rs".to_string(),
                 "fn channels() {\n    let sql = \"SELECT account_id, visibility, channel_id FROM message WHERE id = ?1\";\n}"
                     .to_string(),
             ),
@@ -1933,7 +1949,7 @@ mod tests {
                 "fn f() {\n    let sql = \"SELECT channel_id FROM message WHERE id = ?1\";\n}".to_string(),
             ),
             (
-                "chain.rs".to_string(),
+                "access/chain.rs".to_string(),
                 "fn f() {\n    let sql = \"SELECT channel_id FROM message WHERE id = ?1\";\n}".to_string(),
             ),
         ];
@@ -1942,7 +1958,7 @@ mod tests {
         assert_eq!(problems.iter().filter(|p| p.contains("perms.rs")).count(), 3, "{problems:?}");
         assert_eq!(problems.iter().filter(|p| p.contains("app/http.rs")).count(), 1, "{problems:?}");
         assert_eq!(problems.iter().filter(|p| p.contains("activity.rs")).count(), 1, "{problems:?}");
-        assert!(problems.iter().any(|p| p.contains("identity.rs")), "{problems:?}");
+        assert!(problems.iter().any(|p| p.contains("access/identity.rs")), "{problems:?}");
         assert!(problems.iter().any(|p| p.contains("elsewhere.rs")), "{problems:?}");
     }
 }
