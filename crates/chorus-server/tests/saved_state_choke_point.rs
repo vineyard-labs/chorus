@@ -76,7 +76,7 @@ fn scan_rust(rel: &str, text: &str) -> Vec<String> {
     let excluded = test_module_ranges(code);
     let fns: Vec<(String, usize, usize)> =
         fn_ranges(code).into_iter().filter(|(_, a, _)| !in_ranges(&excluded, *a)).collect();
-    let enclosing = |pos: usize| fns.iter().filter(|(_, a, b)| pos >= *a && pos < *b).last().map(|(n, ..)| n.as_str());
+    let enclosing = |pos: usize| fns.iter().rfind(|(_, a, b)| pos >= *a && pos < *b).map(|(n, ..)| n.as_str());
     let mut v = Vec::new();
     for (name, a, _) in &fns {
         if FORBIDDEN_FNS.contains(&name.as_str()) {
