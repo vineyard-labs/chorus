@@ -132,6 +132,10 @@ enum Plant {
     PageShowsPrivate,
     /// Negative control (review r4 high 7): the channel page omits a message the reference allows.
     PageOmitsVisible,
+    /// Negative control (review r7 medium 1): a hidden/unknown split shared by the server AND the
+    /// reference — the same wrong answer on both sides of one pair — so no reference comparison can
+    /// see it and only A.4's own pair rule can fail. Test-only, applied by the probe passes.
+    SharedSplit,
 }
 
 std::thread_local! {
@@ -493,7 +497,7 @@ struct PostMeta {
 
 /// Which standing the probe's author holds for the op it sends (`ACCESS.md` §2.3): it owns the
 /// op's space, it is a present member of it, or it is not in it at all.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum ProbeRole {
     Owner,
     Member,
@@ -587,10 +591,107 @@ const PROBE_SKIPPED: &[(&str, &str, &str)] = &[
     ("group.add_member", "entity", "a group the author owns; the member is the probed id (D-119)"),
     ("relationship.set", "entity", "a relationship the author owns; its members are the probed ids (D-119)"),
     ("highlight.add", "profile_member_id", "the author's own member (D-119)"),
+    // Review r7 medium 1, named by hand: D-446's first-scope oracle. A journal post is the author's
+    // own row (D-119/G0), so another account's post id is refused "belongs to another account"
+    // while a fresh one is created — an existence oracle §2.3 accepts by name, and not a hidden
+    // target the hold rule reaches.
+    ("post.edit", "entity", "first scope (D-446): another account's post row id is refused by G0/D-119"),
+    ("post.delete", "entity", "first scope (D-446): another account's post row id is refused by G0/D-119"),
+    ("post.restore", "entity", "first scope (D-446): another account's post row id is refused by G0/D-119"),
+    ("post.set_visibility", "entity", "first scope (D-446): another account's post row id is refused by G0/D-119"),
+    ("post.react", "target_id", "first scope (D-446): a post reaction row is the author's own (D-119)"),
+    ("post.unreact", "target_id", "first scope (D-446): a post reaction row is the author's own (D-119)"),
+    // The account-scoped payload ids D-119 owns: another account's member is refused, a fresh one
+    // is not (G0, first scope).
+    ("group.add_member", "member_id", "first scope (D-446): another account's member id is refused by G0/D-119"),
+    ("relationship.set", "from_member_id", "first scope (D-446): a member id is the author's own (D-119)"),
+    ("relationship.set", "to_id", "first scope (D-446): the relationship's other end is first scope (D-119)"),
+    ("field.set_value", "member_id", "first scope (D-446): a member id is the author's own (D-119)"),
+    ("field.set_value", "field_id", "first scope (D-446): a field id is the author's own (D-119)"),
 ];
 
 fn base_kind(kind: &str) -> &str {
     kind.split('@').next().unwrap_or(kind)
+}
+
+/// A.4 slots allowed to split a hidden target from an unknown one, each with the two listed
+/// `known_drift.json` entries that must explain its halves (`ACCESS.md` §6.1, D-446). Everything
+/// else must answer alike *without* asking the reference: the pair rule is checked on the server's
+/// own two answers, so a split both implementations share is still a leak. The pre-1b reply/forward
+/// drift is the only per-slot one: a hidden `reply_to`/`forward_of_id` is refused where an unarrived
+/// one passes, both to be unified by Slice 1b.
+const A4_ACCEPTED_SPLITS: &[(&str, &str, [&str; 2])] = &[
+    (
+        "message.send",
+        "reply_to",
+        ["pre1b_reply_or_forward_hidden_denied_not_held", "pre1b_reply_or_forward_unknown_parent"],
+    ),
+    (
+        "message.send",
+        "forward_of_id",
+        ["pre1b_reply_or_forward_hidden_denied_not_held", "pre1b_reply_or_forward_unknown_parent"],
+    ),
+    (
+        "message.forward",
+        "reply_to",
+        ["pre1b_reply_or_forward_hidden_denied_not_held", "pre1b_reply_or_forward_unknown_parent"],
+    ),
+    (
+        "message.forward",
+        "forward_of_id",
+        ["pre1b_reply_or_forward_hidden_denied_not_held", "pre1b_reply_or_forward_unknown_parent"],
+    ),
+];
+
+/// Listed entries that may account for a hidden/unknown split *as a pair*, by name (round 8): each
+/// half must be explained by one of these on its exact condition, so a split can only be a known
+/// product drift — never an agreement between two implementations that are both wrong. D-454's
+/// legacy history floor is here because the server still shows a `members`-audience message the
+/// reference hides, and the two pre-1b reply/forward entries are here for the same reason.
+const A4_PAIR_DRIFTS: &[&str] = &[
+    "d454_guest_or_history_drift",
+    "pre1b_reply_or_forward_hidden_denied_not_held",
+    "pre1b_reply_or_forward_unknown_parent",
+];
+
+/// The accepted-split entries for a probed slot, if it is one (`reply`/`forward` are the hand list's
+/// names for the same two slots).
+fn accepted_split(kind: &str, field: &str) -> Option<[&'static str; 2]> {
+    let (kind, field) = match (kind, field) {
+        ("reply", _) => ("message.send", "reply_to"),
+        ("forward", _) => ("message.forward", "forward_of_id"),
+        other => other,
+    };
+    A4_ACCEPTED_SPLITS.iter().find(|(k, f, _)| *k == kind && *f == field).map(|(_, _, e)| *e)
+}
+
+/// Whether a hidden/unknown split of `(kind, field)` is one of the named, listed ones: the slot's
+/// own entries when [`accepted_split`] names it, else each half either equals the reference or is
+/// explained by an entry in [`A4_PAIR_DRIFTS`]. `explained_h`/`explained_u` are each half's own
+/// `classify_answer_drift` id (`Some("equal")` when the half already matches the reference).
+fn a4_split_accepted(
+    kind: &str,
+    field: &str,
+    explained_h: Option<&'static str>,
+    explained_u: Option<&'static str>,
+) -> bool {
+    const EQUAL: &str = "equal";
+    let (Some(h), Some(u)) = (explained_h, explained_u) else { return false };
+    let named = |e: &str| A4_PAIR_DRIFTS.contains(&e);
+    // Both halves must be accounted for, and at least one by a listed entry: two answers that each
+    // simply match the reference are a split the reference makes too, which is exactly the leak
+    // this rule exists to catch (round 8's negative control).
+    let listed = |e: &str| e == EQUAL || named(e);
+    if !(listed(h) && listed(u)) || !(named(h) || named(u)) {
+        return false;
+    }
+    // The pre-1b reply/forward entries belong to one named slot each, so they may only explain a
+    // split on that slot.
+    let pre1b = |e: &str| e.starts_with("pre1b_reply_or_forward");
+    if pre1b(h) || pre1b(u) {
+        return accepted_split(kind, field).is_some();
+    }
+    true
 }
 
 /// Whether this named slot is probed as a hidden-vs-unknown pair. A `channel.*` op's entity is
@@ -641,6 +742,11 @@ struct WorldHarness {
     seed: u64,
     last_op_id: Option<String>,
     checked_notifs: BTreeSet<String>,
+    /// A.4's derived slots this case offered to pair, keyed by (kind, role, field), and the ones
+    /// that ran a pair (`ACCESS.md` §6.1, round 8): a slot in the first set that never runs a pair
+    /// for any actor by tier B fails, so a `PROBE_KINDS` entry is not evidence on its own.
+    a4_expected: BTreeSet<(String, ProbeRole, String)>,
+    a4_ran: BTreeSet<(String, ProbeRole, String)>,
     /// Root channels every account rings for (`notify_channel:<id>` = `all`, as in
     /// `fanout_agreement`), so the queue shows the whole fan-out (ACCESS.md §6.1 A.5 ii).
     rung: BTreeSet<String>,
@@ -783,6 +889,8 @@ impl WorldHarness {
             seed: init.seed,
             last_op_id: None,
             checked_notifs: BTreeSet::new(),
+            a4_expected: BTreeSet::new(),
+            a4_ran: BTreeSet::new(),
             tracked_notifs: BTreeMap::new(),
             decided_notifs: BTreeSet::new(),
             rung: BTreeSet::new(),
@@ -2638,25 +2746,52 @@ ref={ref_ans:#?}",
                     )?;
                     ref_sigs.push(ref_sig(&ref_ans));
                 }
-                let (sig_h, sig_u) = (ack_sig(&ack_h), ack_sig(&ack_u));
+                // the shared-split control: the same wrong answer on the server and the reference
+                // for the hidden half, which only the pair rule below can see
+                let (sig_h, ref_h) = if plant() == Plant::SharedSplit {
+                    let planted: Sig = ("forbidden".into(), "planted shared split".into(), false, None);
+                    (planted.clone(), planted)
+                } else {
+                    (ack_sig(&ack_h), ref_sigs[0].clone())
+                };
+                let sig_u = ack_sig(&ack_u);
                 if sig_h == sig_u {
                     continue;
                 }
-                // The server split the pair, and each half already equals the reference's answer or
-                // is explained by an entry checked on its exact condition (1a review r3: no
-                // pair-level exception of its own). The split is then those entries' alone, provided
-                // the reference itself answers hidden and unknown alike, as §2.3 says it must.
-                if ref_sigs[0] == ref_sigs[1] {
-                    continue;
-                }
-                let detail = format!(
-                    "hidden != unknown acct={acct} kind={kind} hidden={} ({}): hidden={sig_h:?} unknown={sig_u:?} reference hidden={:?} unknown={:?}",
-                    hm.id, hm.scope, ref_sigs[0], ref_sigs[1]
+                // Review r7 medium 1: the server's hidden answer must equal its unknown one on its
+                // OWN, not only where the reference happens to agree. A split is a leak unless the
+                // slot is one of the named accepted splits AND the two listed entries explain each
+                // half by itself (1a review r3: no pair-level exception of its own).
+                let field = if kind == "reply" {
+                    "reply_to"
+                } else if kind == "forward" {
+                    "forward_of_id"
+                } else {
+                    "entity"
+                };
+                let explained = |op: &Op, srv: &Sig, rf: &Sig| -> Option<&'static str> {
+                    if *srv == *rf {
+                        Some("equal")
+                    } else {
+                        classify_answer_drift(&w, &self.device_subject(actor, 0), op, srv, rf, now, Mode::Live)
+                    }
+                };
+                let accepted = a4_split_accepted(
+                    kind,
+                    field,
+                    explained(&op_h, &sig_h, &ref_h),
+                    explained(&op_u, &sig_u, &ref_sigs[1]),
                 );
-                return Err(TestCaseError::fail(format!(
-                    "ORACLE LEAK seed={} step={step_idx}: {detail}\nhidden op={op_h:?}",
-                    self.seed
-                )));
+                if !accepted {
+                    let detail = format!(
+                        "hidden != unknown acct={acct} kind={kind} hidden={} ({}): hidden={sig_h:?} unknown={sig_u:?} reference hidden={:?} unknown={:?}",
+                        hm.id, hm.scope, ref_sigs[0], ref_sigs[1]
+                    );
+                    return Err(TestCaseError::fail(format!(
+                        "ORACLE LEAK seed={} step={step_idx}: {detail}\nhidden op={op_h:?}",
+                        self.seed
+                    )));
+                }
             }
         }
         Ok(())
@@ -2693,9 +2828,17 @@ ref={ref_ans:#?}",
                         if !probe_slot(kind, slot.field) {
                             continue;
                         }
+                        let key = (kind.to_string(), shape.role, slot.field.to_string());
+                        self.a4_expected.insert(key.clone());
+                        // Reference and poll slots are judged with `Fetch`, a direct target with
+                        // `Exist` (the same action their own gate asks, ACCESS.md §2.9).
+                        let reference = matches!(slot.field, "reply_to" | "forward_of_id")
+                            || matches!(slot.object, NamedObject::Poll);
                         let Some((hidden, unknown, home)) =
-                            self.probe_ids(&w, actor, slot.object, shape.role, step_idx as u64)
+                            self.probe_ids(&w, actor, slot.object, shape.role, step_idx as u64, reference)
                         else {
+                            // no hidden object of this kind for this role yet: the pair is recorded
+                            // as expected and tier B fails if it never ran in the whole case
                             continue;
                         };
                         n += 1;
@@ -2719,6 +2862,7 @@ ref={ref_ans:#?}",
                             });
                             (h, u)
                         });
+                        self.a4_ran.insert(key);
                         let before = failures.len();
                         let mut ref_sigs = Vec::with_capacity(2);
                         for (label, op, ack) in [("hidden", &op_h, &ack_h), ("unknown", &op_u, &ack_u)] {
@@ -2741,23 +2885,32 @@ ref={ref_ans:#?}",
                                 ));
                             }
                         }
-                        // A split the reference does not make is a leak (§2.3), unless a listed
-                        // entry explains each half by itself — the same checked-answer rule the
-                        // A.4 kind pass uses; a listed pre-1b difference stays listed.
+                        // Review r7 medium 1: the pair rule is the server's own — its hidden answer
+                        // equals its unknown one, with the reference not consulted. Only a named
+                        // accepted split may differ, and then the two listed entries must explain
+                        // each half by itself (D-446, §6.1).
                         let subj = self.device_subject(actor, 0);
-                        let explained = |op: &Op, srv: &Sig, rf: &Sig| {
-                            *srv == *rf || classify_answer_drift(&w, &subj, op, srv, rf, now, Mode::Live).is_some()
+                        let explained = |op: &Op, srv: &Sig, rf: &Sig| -> Option<&'static str> {
+                            if *srv == *rf {
+                                Some("equal")
+                            } else {
+                                classify_answer_drift(&w, &subj, op, srv, rf, now, Mode::Live)
+                            }
                         };
                         let (sig_h, sig_u) = (ack_sig(&ack_h), ack_sig(&ack_u));
-                        if failures.len() == before
-                            && sig_h != sig_u
-                            && ref_sigs[0] == ref_sigs[1]
-                            && !(explained(&op_h, &sig_h, &ref_sigs[0]) && explained(&op_u, &sig_u, &ref_sigs[1]))
-                        {
-                            failures.push(format!(
-                                "ORACLE LEAK kind={kind} role={:?} field={} acct={acct} scope={} hidden={hidden}: hidden={sig_h:?} unknown={sig_u:?} reference={:?}",
-                                shape.role, slot.field, op_h.scope, ref_sigs[0]
-                            ));
+                        if failures.len() == before && sig_h != sig_u {
+                            let accepted = a4_split_accepted(
+                                kind,
+                                slot.field,
+                                explained(&op_h, &sig_h, &ref_sigs[0]),
+                                explained(&op_u, &sig_u, &ref_sigs[1]),
+                            );
+                            if !accepted {
+                                failures.push(format!(
+                                    "ORACLE LEAK kind={kind} role={:?} field={} acct={acct} scope={} hidden={hidden}: hidden={sig_h:?} unknown={sig_u:?} reference={:?}\nhidden op={op_h:?}\nunknown op={op_u:?}",
+                                    shape.role, slot.field, op_h.scope, ref_sigs[0]
+                                ));
+                            }
                         }
                     }
                 }
@@ -2970,8 +3123,12 @@ ref={ref_ans:#?}",
     }
 
     /// The pair's ids (round 7): an existing object the author may not see, and a fresh id, plus
-    /// the hidden object's home scope for kinds whose entity *is* the target. `None` when the world
-    /// has no hidden object of that kind for this role, so the probe cannot say anything.
+    /// the hidden object's home scope for kinds whose entity *is* the target. The "may not see" is
+    /// asked with the action the write's own target check uses (`ACCESS.md` §2.9): `Fetch` for a
+    /// reference or a poll target (a message the author cannot read), `Exist` for a direct target (a
+    /// message the author cannot even name). Asking the wrong one paired an aside — hidden to
+    /// `Fetch`, visible to `Exist` — with a fresh id and reported a split both implementations
+    /// share (round 8). `None` when the world has no such object for this role.
     fn probe_ids(
         &self,
         w: &World,
@@ -2979,11 +3136,13 @@ ref={ref_ans:#?}",
         object: NamedObject,
         role: ProbeRole,
         salt: u64,
+        reference: bool,
     ) -> Option<(String, String, String)> {
         let acct = self.accounts[actor].id.clone();
         let shared = format!("space:{}", self.sp_shared);
         let fresh = det_id(240 + object as u16, salt);
-        let visible = |o: &Object| can(w, &self.owner_subject(actor), Action::Fetch, o, self.now).is_allowed();
+        let action = if reference { Action::Fetch } else { Action::Exist };
+        let visible = |o: &Object| can(w, &self.owner_subject(actor), action, o, self.now).is_allowed();
         let pick = |items: Vec<(String, String, String)>| items.into_iter().next();
         match object {
             NamedObject::Message => {
@@ -3654,6 +3813,21 @@ ref={ref_ans:#?}",
 
     /// Tier B end-of-case: exports completeness/isolation + 9 reader snapshot + project::rebuild equivalence.
     fn finish_tier_b(&mut self) -> Result<(), TestCaseError> {
+        // A.4 (round 8): every slot the derived pass offered in this case must have executed its
+        // pair somewhere — a `PROBE_KINDS` entry or an executed slot list is not evidence on its own.
+        let missing: Vec<String> = self
+            .a4_expected
+            .difference(&self.a4_ran)
+            .map(|(kind, role, field)| format!("kind={kind} role={role:?} field={field}"))
+            .collect();
+        if !missing.is_empty() {
+            return Err(TestCaseError::fail(format!(
+                "A.4 slot(s) never ran a pair in this case ({} of {}):\n{}",
+                missing.len(),
+                self.a4_expected.len(),
+                missing.join("\n")
+            )));
+        }
         let w = self.world_snapshot();
         // 1. Exports vs export_set + cross-account leak guard
         db_op(&self.env, |c| -> Result<(), TestCaseError> {
@@ -4543,6 +4717,16 @@ fn access_differential_catches_planted_leaks() {
     };
     if let Err(e) = run_nc(Plant::None) {
         panic!("the negative-control case must pass with no plant: {e}");
+    }
+    // Review r7 medium 1: a hidden/unknown split planted on both implementations at once — the
+    // reference agrees with the server, so no reference comparison can see it — must fail A.4's own
+    // pair rule. Before, the pair check was skipped whenever both sides split.
+    match run_nc(Plant::SharedSplit) {
+        Ok(()) => panic!("negative control SharedSplit was not caught"),
+        Err(e) => {
+            let msg = e.to_string();
+            assert!(msg.contains("ORACLE LEAK"), "SharedSplit caught for another reason: {msg}");
+        }
     }
     for plant in [Plant::PreJoinAsideShown, Plant::ClearedSearchShown] {
         match run_nc(plant) {
