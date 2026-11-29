@@ -491,6 +491,9 @@ struct WorldHarness {
     sp_shared: String,
     sp_dm: String,
     channels: Vec<(String, String)>, // (channel_id, scope)
+    /// (owner, scope, channel): a channel in a space the account owns, for A.4's foreign-target
+    /// `read.*` probe (review r4 Opus high 1). Kept out of `channels`, so random steps never use it.
+    owned_rooms: Vec<(usize, String, String)>,
     messages: Vec<MsgMeta>,
     blob_a: String,
     blob_c_unheld: String,
@@ -631,6 +634,7 @@ impl WorldHarness {
             sp_shared: String::new(),
             sp_dm: String::new(),
             channels: Vec::new(),
+            owned_rooms: Vec::new(),
             messages: Vec::new(),
             blob_a,
             blob_c_unheld,
@@ -791,6 +795,7 @@ impl WorldHarness {
             json!({"space_id": sp_int, "kind": "text", "name": "Handover"}),
         );
         self.sp_internal = sp_int;
+        self.owned_rooms.push((0, sc_int.clone(), ch_int.clone()));
         self.channels.push((ch_int, sc_int.clone()));
         self.channels.push((ch_handover, sc_int));
 
@@ -863,6 +868,28 @@ impl WorldHarness {
         );
         self.sp_dm = sp_dm;
         self.channels.push((ch_dm, sc_dm.clone()));
+
+        // Delta's own internal space: every account owns one, so A.4 asks hidden-vs-unknown of an
+        // owner naming a target outside the space it owns (review r4 Opus high 1).
+        let sp_d_int = self.next_id(30);
+        let sc_d_int = format!("space:{sp_d_int}");
+        db_op(&self.env, |c| ingest::grant(c, &d_id, &sc_d_int).unwrap());
+        self.apply_seed_op(
+            3,
+            "space.create",
+            &sc_d_int,
+            Some(&sp_d_int),
+            json!({"kind": "internal", "name": "Internal"}),
+        );
+        let ch_d_int = self.next_id(31);
+        self.apply_seed_op(
+            3,
+            "channel.create",
+            &sc_d_int,
+            Some(&ch_d_int),
+            json!({"space_id": sp_d_int, "kind": "text", "name": "notes"}),
+        );
+        self.owned_rooms.push((3, sc_d_int, ch_d_int));
 
         // Seed 1 initial public message in shared #open
         let init_msg = self.next_id(40);
@@ -2220,7 +2247,7 @@ ref={ref_ans:#?}",
     /// a reply/forward naming an unarrived message (D-446), checked exactly. The three accepted
     /// oracles (create-only collisions, first scope) never arise: every created id here is fresh.
     fn check_hidden_unknown_oracle(&mut self, step_idx: usize) -> Result<(), TestCaseError> {
-        const KINDS: [&str; 17] = [
+        const KINDS: [&str; 19] = [
             "message.edit",
             "message.delete",
             "message.restore",
@@ -2238,6 +2265,9 @@ ref={ref_ans:#?}",
             "poll.nudge",
             "read.mark",
             "read.set",
+            // the same, sent in a space the actor owns while the target lies elsewhere
+            "read.mark@own",
+            "read.set@own",
         ];
         let w = self.world_snapshot();
         let now = self.now;
@@ -2262,8 +2292,16 @@ ref={ref_ans:#?}",
             }
             let hm = hidden[(step_idx / 4 + actor) % hidden.len()];
             let space_of_hm = hm.scope.strip_prefix("space:").unwrap_or_default().to_string();
+            let own_room = self
+                .owned_rooms
+                .iter()
+                .find(|(owner, sc, _)| *owner == actor && sc != &hm.scope)
+                .map(|(_, sc, ch)| (sc.clone(), ch.clone()));
             for kind in KINDS {
                 n += 1;
+                if kind.ends_with("@own") && own_room.is_none() {
+                    continue;
+                }
                 let unknown = det_id(200, (step_idx as u64) * 1_000 + n);
                 let build = |target: &str, tag: u64| -> Op {
                     let fresh = det_id(202, ((step_idx as u64) * 1_000 + n) * 2 + tag);
@@ -2320,6 +2358,17 @@ ref={ref_ans:#?}",
                             Some(target.to_string()),
                             json!({"channel_id": hm.channel_id, "message_id": target, "reader_member_id": ""}),
                         ),
+                        "read.mark@own" | "read.set@own" => {
+                            // a fresh entity: the target's id as the `read_state` entity in
+                            // another scope would hit §6.1's accepted first-scope oracle instead
+                            let (own_scope, own_ch) = own_room.clone().unwrap_or_default();
+                            (
+                                kind.trim_end_matches("@own"),
+                                own_scope,
+                                Some(fresh),
+                                json!({"channel_id": own_ch, "message_id": target, "reader_member_id": ""}),
+                            )
+                        }
                         "poll.vote" => (
                             kind,
                             format!("account:{acct}"),

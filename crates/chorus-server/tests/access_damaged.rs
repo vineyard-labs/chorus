@@ -2205,12 +2205,25 @@ fn access_damaged_no_stale_known_drift() {
 /// message is in another space" would tell it the message exists there.
 #[test]
 fn reg_r4f1_read_mark_on_a_foreign_spaces_public_message_answers_as_unknown() {
-    let mut w = FixtureWorld::new("r4f1");
-    let b = w.bravo.clone();
+    foreign_public_read_mark_answers_as_unknown("r4f1", false);
+}
+
+/// Review r4 (Opus) high 1: the same probe with Alpha, the op space's **owner**, as the reader.
+/// The owner's `view` shortcut holds only inside its own space; a target in a space it cannot
+/// enter answers as an unknown id (every account owns its internal space, so any account could
+/// otherwise test whether an id is a public message somewhere).
+#[test]
+fn reg_r4f1_owner_read_mark_on_a_foreign_spaces_public_message_answers_as_unknown() {
+    foreign_public_read_mark_answers_as_unknown("r5o1", true);
+}
+
+fn foreign_public_read_mark_answers_as_unknown(tag: &str, owner_reads: bool) {
+    let mut w = FixtureWorld::new(tag);
+    let b = if owner_reads { w.alpha.clone() } else { w.bravo.clone() };
     let d = w.delta.clone();
     let sc = w.sc_shared.clone();
     let ch = w.ch_open.clone();
-    // a second shared space, owned by Delta, that Bravo never joins
+    // a second shared space, owned by Delta, that the reader never joins
     let sp2 = w.next_id(820);
     let sc2 = format!("space:{sp2}");
     db_op(&w.env, |conn| ingest::grant(conn, &d, &sc2).unwrap());

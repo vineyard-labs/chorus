@@ -527,8 +527,16 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     // `read.*` requires `view` on both `payload.channel_id` and `message_id`'s stored channel, and
     // must fail on purged message targets even for the space owner.
     if o.kind.starts_with("read.") {
-        if owner != author
-            && let Some(cid) = str_of(&o.payload, "channel_id")
+        // The owner's `view` shortcut holds only inside its own space (review r4 Opus high 1):
+        // `foreign_space` lets an unreachable `read.*` target in another space through to here so
+        // that it answers as an unknown id, and every account owns a space (its internal one), so
+        // skipping `view` there would accept a hidden id while refusing an unknown one. A channel
+        // not projected yet keeps the shortcut, as before.
+        let owner_here = |channel: &str| -> rusqlite::Result<bool> {
+            Ok(owner == author && crate::ancestry::channel_space(conn, channel)?.is_none_or(|home| home == space))
+        };
+        if let Some(cid) = str_of(&o.payload, "channel_id")
+            && !owner_here(cid)?
             && !can(conn, author, cid, "view")?
         {
             return Ok(Some(WriteDenial::forbidden("you don't have the view permission in this channel")));
@@ -542,7 +550,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
             let Some((msg_ch, _)) = message_channel(conn, id)? else {
                 return Ok(Some(WriteDenial::forbidden(NEVER_SEEN)));
             };
-            if owner != author && !can(conn, author, &msg_ch, "view")? {
+            if !owner_here(&msg_ch)? && !can(conn, author, &msg_ch, "view")? {
                 return Ok(Some(WriteDenial::forbidden(NEVER_SEEN)));
             }
             if let Some(told) = crate::visibility::erased_target_told(conn, author, id)? {
