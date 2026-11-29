@@ -17,7 +17,7 @@ import { TypingState, TypingThrottle, type TypingEntry, type TypingFrame, type T
 import { ReadReceipts, type ReadFrame, type Receipt } from '../read-receipts';
 import { apiFetch } from '../http';
 import type { CurrentFrontSystem } from '../core/fronts';
-import { heartbeat, MOVES, signedOutBy, WELCOME_WITHIN_MS, wipeIn, type Status } from './lifecycle';
+import { heartbeat, MOVES, signedOutBy, WELCOME_WITHIN_MS, whenLocked, wipeIn, type Status } from './lifecycle';
 
 export type { Status } from './lifecycle';
 
@@ -188,6 +188,14 @@ export class SyncClient {
   /** One tab per browser syncs (SYNC §6.1): the one holding the `chorus-sync` Web Lock. The
    * others send it the ops they make and take in what it saves, over `bus`. */
   private leader = false;
+  /** This tab holds the lock but isn't the syncing tab yet (opening, or reading what the last one
+   * saved): ops other tabs send meanwhile wait here, and go out once it is (D-467). */
+  private waitingOps: { id: string }[] | null = null;
+  /** Lets go of the lock while this tab holds it. */
+  private release: (() => void) | null = null;
+  /** The sync lock came to this tab while a restore copy was listed: it doesn't sync, and the
+   * connection strip says to finish in the other tab or reload this one (D-467, SYNC §6.5). */
+  restoreElsewhere = false;
   private bus: BroadcastChannel | null = null;
   /** Changes a save couldn't write (the browser's storage is full): tried again with the next
    * save, so nothing made here is lost while the tab is open (R29). */
@@ -213,12 +221,15 @@ export class SyncClient {
   async start(): Promise<void> {
     // open-time marks (CLIENTS.md §4.3: a 100k-op device opens in ≤ 2 s); web/perf measures them
     performance.mark('chorus:start');
+    // the lock first, then the disk (D-467): a tab holding it reads what no other tab can change
+    const first = await this.lockFirst();
     const p = await loadHead();
     performance.mark('chorus:loaded');
     this.device = p.device;
     this.wasErased = erasedHere();
     this.listen();
     if (!this.device) {
+      this.letLockGo(); // enrolling starts again, and asks again
       this.status = 'no-device';
       this.emit();
       return;
@@ -226,12 +237,14 @@ export class SyncClient {
     // signed out (D-153): onboarding, and nothing of the kept copy is opened; it waits on disk
     // until `wipe_at` or the next enrolment
     if (this.device.signed_out) {
+      this.letLockGo();
       this.status = 'signed-out';
       this.watchWipe();
       this.emit();
       return;
     }
     this.started = true;
+    if (first) this.waitingOps = [];
     // the replica and outbox are the only copy of offline work: ask not to be evicted
     void keepStorage();
     await restoreUnsaved();
@@ -256,7 +269,7 @@ export class SyncClient {
       if (!document.hidden) this.reconnectNow();
       else if (this.snapshotDirty) this.writeSnapshot();
     });
-    const opened = this.openOps(snapshot).catch((e) => console.error('opening the replica failed', e));
+    const opened = this.openOps(snapshot, first).catch((e) => console.error('opening the replica failed', e));
     if (!snapshot) await opened;
     this.emit();
   }
@@ -268,7 +281,7 @@ export class SyncClient {
   }
 
   /** Read every persisted op into the core and index it, a slice at a time; then sync. */
-  private async openOps(snapshot: Snapshot | null): Promise<void> {
+  private async openOps(snapshot: Snapshot | null, first: boolean): Promise<void> {
     const replica = this.replica!;
     let after: string | undefined;
     for (;;) {
@@ -292,56 +305,96 @@ export class SyncClient {
     performance.mark('chorus:restored');
     this.keepAll = await keepEverything();
     this.emit();
-    this.claim();
+    if (first) this.lead();
+    else this.follow();
   }
 
-  /** Sync here if no other tab of this browser does; else follow it, and take over when it goes. */
-  private claim(): void {
-    const locks = (navigator as Navigator & { locks?: LockManager }).locks;
-    if (!locks) {
-      // no Web Locks (a plain-http address): every tab syncs, as before
-      void this.lead(false);
-      return;
-    }
-    // the lock is held until the tab goes (the callback's promise never settles)
-    void locks.request('chorus-sync', { ifAvailable: true }, (lock) => {
-      if (lock) {
-        void this.lead(false);
-        return new Promise<void>(() => {});
-      }
-      this.bus?.postMessage({ t: 'hello' } satisfies BusMessage);
-      void locks.request('chorus-sync', () => {
-        void this.lead(true);
-        return new Promise<void>(() => {});
-      });
-      return undefined;
+  private get locks(): LockManager | undefined {
+    return (navigator as Navigator & { locks?: LockManager }).locks;
+  }
+
+  /**
+   * Take the `chorus-sync` lock if no tab holds it, before anything is read (D-467). True when
+   * this tab got it (held until the tab goes, or `letLockGo`), or when there are no Web Locks (a
+   * plain-http address: every tab syncs, as before).
+   */
+  private lockFirst(): Promise<boolean> {
+    const locks = this.locks;
+    if (!locks || this.release) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      locks
+        .request('chorus-sync', { ifAvailable: true }, (lock) => {
+          resolve(!!lock);
+          return lock ? new Promise<void>((done) => { this.release = done; }) : undefined;
+        })
+        .catch((e) => {
+          console.warn('asking for the sync lock failed', e);
+          resolve(false);
+        });
     });
   }
 
-  /** This tab syncs. Taking over from a tab that went: what it saved is the truth, including
-   * ops it made and never got to send, so read the metadata and the ops again first. */
-  private async lead(takingOver: boolean): Promise<void> {
+  private letLockGo(): void {
+    this.release?.();
+    this.release = null;
+  }
+
+  /** Another tab syncs: follow it; when the lock comes here, take over or refuse (D-467). */
+  private follow(): void {
+    this.bus?.postMessage({ t: 'hello' } satisfies BusMessage);
+    void this.locks?.request('chorus-sync', () => {
+      this.waitingOps = [];
+      return new Promise<void>((done) => {
+        this.release = done;
+        void this.takeOver();
+      });
+    });
+  }
+
+  /**
+   * The lock came to this tab after it read the disk. What the last syncing tab saved is the
+   * truth, ops it made and never sent and what the person gave up there included: read it all
+   * again first, and only then sync (`lead`). Until then no socket and no metadata saved. With a
+   * restore copy listed the tab doesn't take over at all: a restore isn't handed between tabs.
+   */
+  private async takeOver(): Promise<void> {
+    const p = await loadHead();
+    const replica = this.replica;
+    if (!replica) return this.letLockGo();
+    const meta = p.meta ? JSON.stringify(p.meta) : '';
+    if (whenLocked(false, () => replica.takeoverRefused(meta)) === 'refuse') {
+      this.waitingOps = null;
+      this.restoreElsewhere = true;
+      this.status = 'offline'; // nothing syncs here; the strip says why
+      this.letLockGo();
+      this.emit();
+      return;
+    }
+    let after: string | undefined;
+    for (;;) {
+      const ops = await loadOps(after, OPS_PER_READ);
+      if (!ops.length) break;
+      replica.absorb(JSON.stringify(ops), '[]');
+      after = ops[ops.length - 1].id;
+      if (ops.length < OPS_PER_READ) break;
+      await yieldToUi();
+    }
+    if (this.replica !== replica) return this.letLockGo();
+    replica.reloadMeta(meta, p.hlc ?? '', Date.now());
+    this.lead();
+  }
+
+  /** This tab syncs: what other tabs sent while it got ready joins the outbox, then it connects. */
+  private lead(): void {
     this.leader = true;
+    const waiting = this.waitingOps ?? [];
+    this.waitingOps = null;
     // the last syncing tab learned this device was signed out: so is this one
-    if (this.status === 'signed-out') return;
+    if (this.status === 'signed-out' || !this.replica) return;
     // a status shown so far was the last syncing tab's; this one holds no socket yet
     this.status = 'offline';
-    if (takingOver && this.replica) {
-      const p = await loadHead();
-      let after: string | undefined;
-      for (;;) {
-        const ops = await loadOps(after, OPS_PER_READ);
-        if (!ops.length) break;
-        // what is on disk wins over this tab's copies (SYNC §6.5): a restore copy the last tab
-        // demoted is pending here because the disk says so; what it gave up is tombstoned in meta
-        this.replica.absorbSaved(JSON.stringify(ops));
-        after = ops[ops.length - 1].id;
-        if (ops.length < OPS_PER_READ) break;
-        await yieldToUi();
-      }
-      this.replica.reloadMeta(p.meta ? JSON.stringify(p.meta) : '', p.hlc ?? '', Date.now());
-      this.changed();
-    }
+    if (waiting.length) this.replica.adoptLocal(JSON.stringify(waiting), Date.now());
+    this.changed();
     this.connect();
   }
 
@@ -370,6 +423,10 @@ export class SyncClient {
       this.readReceipts.receive(m.frame);
       this.receiptsVersion++;
       this.emit();
+      return;
+    }
+    if (m.t === 'ops' && this.waitingOps) {
+      this.waitingOps.push(...m.ops); // joins the outbox once this tab syncs (`lead`)
       return;
     }
     if (this.leader) {

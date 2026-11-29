@@ -40,7 +40,7 @@ vi.mock('../core/pkg/chorus_wasm.js', () => ({
       takeChanges: () => '{"ops":[],"hlc_last":"","meta":{}}',
       projection: () => '{"rows":{},"sets":{},"fronts":{},"opaque":0}', projectionDelta: () => '{"full":true}', projectionDigest: () => '',
       absorb: () => { log.push('absorb'); },
-      absorbSaved: () => { log.push('absorb'); },
+      adoptLocal: () => '[]',
       reloadMeta: () => { log.push('reload-meta'); },
       takeoverRefused: (meta: string) => ((meta ? JSON.parse(meta) : {}).restoring ?? []).length > 0,
     }),
@@ -54,7 +54,11 @@ class FakeSocket {
   onopen: (() => void) | null = null;
   onmessage: ((e: { data: string }) => void) | null = null;
   onclose: (() => void) | null = null;
-  constructor() { FakeSocket.all.push(this); log.push('socket'); }
+  constructor() {
+    FakeSocket.all.push(this);
+    log.push('socket');
+    setTimeout(() => { this.readyState = FakeSocket.OPEN; this.onopen?.(); }, 0);
+  }
   send() {}
   close() { this.readyState = 3; }
 }

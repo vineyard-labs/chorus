@@ -32,6 +32,10 @@ export function connection(status: string, failures: number, network: boolean): 
   return failures >= ASLEEP_AFTER ? 'asleep' : 'away';
 }
 
+/** A tab that may not take over while another tab's restore is unfinished (D-467). */
+export const RESTORE_ELSEWHERE_TEXT =
+  'Chorus is finishing a restore in another tab of this browser: use that one, or reload this tab if you closed it.';
+
 /** A Chorus Home install is "home"; the public server never is (D-095). */
 export function connectionText(kind: Connection, home: boolean): string | null {
   switch (kind) {

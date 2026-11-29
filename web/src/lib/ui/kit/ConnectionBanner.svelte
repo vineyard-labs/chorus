@@ -1,12 +1,13 @@
 <script lang="ts">
   // The strip under the app bar while changes can't reach the server (F2.5 away, F10.3 asleep with
   // Retry). It waits a moment before showing, so a quick reconnect doesn't flash it.
-  import { connection, connectionText, type Connection } from '../../notices';
+  import { connection, connectionText, RESTORE_ELSEWHERE_TEXT, type Connection } from '../../notices';
   import { sync } from '../../sync/client';
   import { homeStatus } from '../../home';
   import Icon from '../Icon.svelte';
 
-  let { status }: { status: string } = $props();
+  // restoreElsewhere: this tab may not sync while another tab's restore is unfinished (D-467)
+  let { status, restoreElsewhere = false }: { status: string; restoreElsewhere?: boolean } = $props();
 
   let failures = $state(0);
   let network = $state(typeof navigator === 'undefined' ? true : navigator.onLine);
@@ -35,7 +36,7 @@
     const t = setTimeout(() => (shown = k), 1500);
     return () => clearTimeout(t);
   });
-  const text = $derived(connectionText(shown, home));
+  const text = $derived(restoreElsewhere ? RESTORE_ELSEWHERE_TEXT : connectionText(shown, home));
   // the strip is in the page's flow: tell the full-height screens (Chat) how much of the window it takes
   let strip: HTMLDivElement | undefined = $state();
   $effect(() => {
