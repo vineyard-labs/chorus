@@ -476,36 +476,47 @@ fn snapshot_eligibility_and_shard_names_are_answered_once() {
     assert!(shards.is_empty(), "a blob's shard layout is spelled outside blobs::sharded:\n{}", shards.join("\n"));
 }
 
-/// Round 7 findings 1-3 (D-443 (a)): "would a restore accept this snapshot" has one answer,
-/// `check_restorable`, which runs restore's own staged path - the manifest checksum, every
+/// Round 7 findings 1-3, round 4 finding 4 (D-443 (a)): "would a restore accept this snapshot" has
+/// one answer, `check_restorable`, which runs restore's own staged path - the manifest checksum, every
 /// attachment's bytes, SQLite's integrity, the migration and the projection rebuild. Rotation kept a
 /// partial copy of it (`database_is_restorable`: a database copy, integrity, migration and rebuild,
 /// but never the checksum or a pool member) and so could certify a snapshot every restore refuses.
-/// Only the restore's own staging path and the writer's pre-publication check may verify a
-/// snapshot's database; another function that reads `DATABASE_NAME` and copies, migrates or rebuilds
-/// it fails here.
+///
+/// The allow-list is a list of (file, function) pairs, not names: a `fn take` in another module is a
+/// second path. The pattern covers every primitive a verifier is built from - the snapshot's
+/// database by its name, the `Snapshot` accessor or the reader that opens one, with an inventory, a
+/// hashed copy, an integrity check, a migration, a rebuild comparison or a verification copy. The
+/// marker that makes a snapshot count is scanned the same way: one writer, one reader.
 #[test]
 fn a_snapshot_is_verified_through_the_restore_path_only() {
     let files = production_sources(&source_root());
-    let allowed = ["stage", "take"];
     let found = functions_in_the_sources(&files);
-    // the scan reads real functions: the two allowed ones are there, and they are the pattern
-    for name in allowed {
+    // the scan reads real functions: each allowed pair is there and matches the pattern
+    for (file, name) in VERIFY_ALLOWED {
         assert!(
-            found.iter().any(|(_, found_name, body)| found_name == name && verifies_a_snapshot(body)),
-            "the scan did not find fn {name} verifying a snapshot, so it would not catch a copy of it"
+            found.iter().any(|(f, n, body, literals)| f == file && n == name && verifies_a_snapshot(body, literals)),
+            "the scan did not find {file}: fn {name} verifying a snapshot, so it would not catch a copy of it"
         );
     }
-    let mut violations: Vec<String> = found
-        .into_iter()
-        .filter(|(_, name, body)| !allowed.contains(&name.as_str()) && verifies_a_snapshot(body))
-        .map(|(file, name, _)| format!("{file}: fn {name}"))
-        .collect();
-    violations.sort();
+    let violations = offenders(&found, VERIFY_ALLOWED, verifies_a_snapshot);
     assert!(
         violations.is_empty(),
         "a snapshot's database is verified outside the restore path (call \
          backup::check_restorable instead of re-deriving its checks):\n{}",
+        violations.join("\n")
+    );
+    // and the marker that makes a snapshot count is written and read in that one place too
+    for (file, name) in MARKER_ALLOWED {
+        assert!(
+            found.iter().any(|(f, n, body, literals)| f == file && n == name && touches_a_marker(body, literals)),
+            "the scan did not find {file}: fn {name} writing or reading the marker, so it would not catch a copy"
+        );
+    }
+    let violations = offenders(&found, MARKER_ALLOWED, touches_a_marker);
+    assert!(
+        violations.is_empty(),
+        "a snapshot's verified marker is written or read outside its one writer and reader (a \
+         snapshot then counts without the restore's check):\n{}",
         violations.join("\n")
     );
 }
@@ -522,34 +533,152 @@ fn the_snapshot_verification_scan_catches_a_planted_partial_verifier() {
                    db::migrate(&mut conn).is_ok() && verify_rebuild(&copy).is_ok()\n}\n";
     let found = functions_in_the_sources(&[("other/verify.rs".to_string(), planted.to_string())]);
     assert!(
-        found.iter().any(|(_, name, body)| name == "rotation_certifies" && verifies_a_snapshot(body)),
+        found.iter().any(|(_, name, body, literals)| name == "rotation_certifies" && verifies_a_snapshot(body, literals)),
         "the planted partial verifier was not recognised: {found:?}"
+    );
+    assert_eq!(
+        offenders(&found, VERIFY_ALLOWED, verifies_a_snapshot),
+        vec!["other/verify.rs: fn rotation_certifies".to_string()]
     );
     let allowed = "fn stage(from: &Path, parent: &Path) -> anyhow::Result<()> {\n    \
                    let database = parent.join(DATABASE_NAME);\n    \
                    verify_rebuild(&database)\n}\n";
     let found = functions_in_the_sources(&[("backup.rs".to_string(), allowed.to_string())]);
     assert!(
-        found.iter().any(|(_, name, body)| name == "stage" && verifies_a_snapshot(body)),
-        "the restore's own staging path is the pattern too, so it has to be allowed by name: {found:?}"
+        found.iter().any(|(_, name, body, literals)| name == "stage" && verifies_a_snapshot(body, literals)),
+        "the restore's own staging path is the pattern too, so it has to be allowed: {found:?}"
     );
+    assert!(offenders(&found, VERIFY_ALLOWED, verifies_a_snapshot).is_empty());
 }
 
-/// A function that verifies a snapshot's database: it names the snapshot's database and runs one of
-/// the restore's checks on it.
-fn verifies_a_snapshot(body: &str) -> bool {
-    const CHECKS: &[&str] = &["verify_rebuild(", "db::migrate(", "db::backup_to("];
-    body.contains("DATABASE_NAME") && CHECKS.iter().any(|check| body.contains(check))
+/// Round 4 finding 4: the scan is by (file, function) and covers every primitive, so the ways a
+/// second verifier or a second marker writer is written are all caught.
+#[test]
+fn the_snapshot_scan_catches_a_renamed_verifier_a_rebuild_comparison_and_a_second_marker_writer() {
+    // the writer's own name, in another module: allowed by the pair, never by the name
+    let out_of_module = [(
+        "other/verify.rs".to_string(),
+        "fn take(snapshot: &Path, work: &Path) -> bool {\n    \
+         let database = snapshot.join(DATABASE_NAME);\n    \
+         verify_rebuild(&database).is_ok()\n}\n"
+            .to_string(),
+    )];
+    assert_eq!(
+        offenders(&functions_in_the_sources(&out_of_module), VERIFY_ALLOWED, verifies_a_snapshot),
+        vec!["other/verify.rs: fn take".to_string()]
+    );
+
+    // the snapshot's accessor with the rebuild comparison: neither the literal name nor the three
+    // spellings the old scan knew
+    let accessor = [(
+        "other/verify.rs".to_string(),
+        "fn certifies(snapshot: &Snapshot, staged: &Path) -> bool {\n    \
+         compare_rebuild(staged, &snapshot.database_path()).is_ok()\n}\n"
+            .to_string(),
+    )];
+    assert_eq!(
+        offenders(&functions_in_the_sources(&accessor), VERIFY_ALLOWED, verifies_a_snapshot),
+        vec!["other/verify.rs: fn certifies".to_string()]
+    );
+
+    // an inventory walk and a direct integrity check are the same question spelled differently
+    let inventory = [(
+        "other/verify.rs".to_string(),
+        "fn counts(snapshot: &Snapshot) -> bool {\n    \
+         let copy = snapshot.database_path();\n    \
+         check_inventory(&copy, &mut []).is_ok()\n}\n"
+            .to_string(),
+    )];
+    assert_eq!(
+        offenders(&functions_in_the_sources(&inventory), VERIFY_ALLOWED, verifies_a_snapshot),
+        vec!["other/verify.rs: fn counts".to_string()]
+    );
+    let integrity = [(
+        "other/verify.rs".to_string(),
+        "fn healthy(snapshot: &Path) -> bool {\n    \
+         let mut conn = db::open(&snapshot.join(DATABASE_NAME)).unwrap();\n    \
+         conn.query_row(\"PRAGMA integrity_check\", [], |r| r.get::<_, String>(0)).is_ok()\n}\n"
+            .to_string(),
+    )];
+    assert_eq!(
+        offenders(&functions_in_the_sources(&integrity), VERIFY_ALLOWED, verifies_a_snapshot),
+        vec!["other/verify.rs: fn healthy".to_string()]
+    );
+
+    // a second marker writer would make a snapshot count without the restore's check
+    let marker = [(
+        "other/verify.rs".to_string(),
+        "fn trust(snapshot: &Path) {\n    \
+         std::fs::write(snapshot.join(VERIFIED), b\"{}\").unwrap();\n}\n"
+            .to_string(),
+    )];
+    assert_eq!(
+        offenders(&functions_in_the_sources(&marker), MARKER_ALLOWED, touches_a_marker),
+        vec!["other/verify.rs: fn trust".to_string()]
+    );
+    // the real writer and reader are not offenders
+    let real = [(
+        "backup.rs".to_string(),
+        "fn marker_digest(snapshot: &Path) -> Option<String> {\n    \
+         let path = snapshot.join(VERIFIED);\n    \
+         None\n}\n"
+            .to_string(),
+    )];
+    assert!(offenders(&functions_in_the_sources(&real), MARKER_ALLOWED, touches_a_marker).is_empty());
 }
 
-/// Every function with a body in these (production) sources, as (file, name, body). A declaration
-/// (`fn f();`) has no body and is skipped; a function's own body ends at its closing brace.
-fn functions_in_the_sources(files: &[(String, String)]) -> Vec<(String, String, String)> {
+/// The (file, function) pairs that may verify a snapshot: restore's own staging path, and the writer
+/// that runs it on a snapshot before publication. A pair, so no other module can answer with a
+/// function of the same name.
+const VERIFY_ALLOWED: &[(&str, &str)] = &[("backup.rs", "stage"), ("backup.rs", "take")];
+
+/// The (file, function) pairs that may write or read a snapshot's verified marker: the one writer
+/// `check_restorable` calls after its staged path passed, and the one reader.
+const MARKER_ALLOWED: &[(&str, &str)] = &[("backup.rs", "write_marker"), ("backup.rs", "marker_digest")];
+
+/// Every function that matches `matches` and is not one of the allowed pairs, as `file: fn name`.
+fn offenders(
+    found: &[(String, String, String, String)],
+    allowed: &[(&str, &str)],
+    matches: impl Fn(&str, &str) -> bool,
+) -> Vec<String> {
+    let mut out: Vec<String> = found
+        .iter()
+        .filter(|(file, name, _, _)| !allowed.iter().any(|(f, n)| f == file && n == name))
+        .filter(|(_, _, body, literals)| matches(body, literals))
+        .map(|(file, name, _, _)| format!("{file}: fn {name}"))
+        .collect();
+    out.sort();
+    out
+}
+
+/// A function that verifies a snapshot's database: it reaches that database (by the name it is
+/// stored under, the `Snapshot` accessor, or the reader that opens one) and runs one of the
+/// restore's checks on it. The integrity check is an SQL string, so it is looked for in `literals`,
+/// the same body with its string contents intact.
+fn verifies_a_snapshot(body: &str, literals: &str) -> bool {
+    const DATABASE: &[&str] = &["DATABASE_NAME", "database_path", "Snapshot::open("];
+    const CHECKS: &[&str] =
+        &["check_inventory(", "copy_hashed", "db::migrate(", "compare_rebuild(", "verify_rebuild(", "db::backup_to("];
+    DATABASE.iter().any(|database| body.contains(database))
+        && (CHECKS.iter().any(|check| body.contains(check)) || literals.contains("PRAGMA integrity_check"))
+}
+
+/// A function that writes or reads a snapshot's verified marker.
+fn touches_a_marker(body: &str, _literals: &str) -> bool {
+    body.contains("VERIFIED")
+}
+
+/// Every function with a body in these (production) sources, as `(file, name, code, literals)`: the
+/// body with comments and string contents blanked (for braces and identifiers), and the same body
+/// with only comments blanked (so an SQL string is still readable). A declaration (`fn f();`) has no
+/// body and is skipped; a function's own body ends at its closing brace.
+fn functions_in_the_sources(files: &[(String, String)]) -> Vec<(String, String, String, String)> {
     let mut found = Vec::new();
     for (file, source) in files {
         // comments are already blanked; blank the string contents too so a brace or an `fn` inside a
         // literal cannot move a body's end
-        let (code, _) = lex_comments_and_literals(source);
+        let (code, literals) = lex_comments_and_literals(source);
         let mut i = 0;
         while i < code.len() {
             if !starts_keyword_at(&code, i, "fn") {
@@ -586,7 +715,12 @@ fn functions_in_the_sources(files: &[(String, String)]) -> Vec<(String, String, 
                 continue;
             };
             let end = block_end(&code, open);
-            found.push((file.clone(), name, code[open..end].iter().collect()));
+            found.push((
+                file.clone(),
+                name,
+                code[open..end].iter().collect(),
+                literals[open..end].iter().collect(),
+            ));
             i = end;
         }
     }
