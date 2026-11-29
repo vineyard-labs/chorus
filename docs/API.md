@@ -643,7 +643,9 @@ POST /admin/backup                      run a backup now
 GET  /admin/health                      admin device session only; DB/WAL bytes, applied op count
                                         (maintained, not scanned per request), connected devices,
                                         pending notifications, latest backup
-                                        {at,size_bytes}, last recorded error, ntfy reachability,
+                                        {at,size_bytes}, backups_before_restore (how many backups
+                                        from before a restore rotation keeps until the owner
+                                        removes them, OPS §5), last recorded error, ntfy reachability,
                                         restore_window (below), process memory and free disk where
                                         the platform says (null otherwise)
 GET  /metrics                           admin device session only, and only with `[server] metrics

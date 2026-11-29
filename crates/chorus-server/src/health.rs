@@ -85,12 +85,15 @@ pub async fn snapshot_disk(cfg: &Config) -> anyhow::Result<Value> {
         let db_bytes = fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
         let wal_bytes = fs::metadata(db_path.with_extension("db-wal")).map(|m| m.len()).unwrap_or(0);
         let last_backup = latest_backup(&for_scan)?;
+        // copies from before a restore, which rotation never deletes (round 7 item 3)
+        let backups_before_restore = crate::backup::kept_from_before_a_restore(&for_scan);
         // one `report` for both the number and the volumes: `statvfs` runs once per volume
         let report = crate::disk::report(&for_scan);
         Ok(json!({
             "db_bytes": db_bytes,
             "wal_bytes": wal_bytes,
             "last_backup": last_backup,
+            "backups_before_restore": backups_before_restore,
             "ntfy_configured": for_scan.push.ntfy_url.is_some(),
             "process_rss_bytes": crate::metrics::resident_bytes(),
             "disk_free_bytes": report.data.free_bytes,

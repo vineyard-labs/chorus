@@ -1666,10 +1666,12 @@ pub fn rotate(cfg: &Config) -> anyhow::Result<()> {
         return Ok(());
     }
     let pinned = crate::private_fs::pin_trusted_dir(&configured)?;
-    rotate_in(pinned.path(), cfg)
+    rotate_in(pinned.path(), cfg).map(|_| ())
 }
 
-fn rotate_in(root: &Path, cfg: &Config) -> anyhow::Result<()> {
+/// One rotation pass; returns how many copies it kept because they are on another branch than the
+/// live database's (round 7 item 3), which it also logs once.
+fn rotate_in(root: &Path, cfg: &Config) -> anyhow::Result<usize> {
     // One rotation at a time, and none beside a run copying into the pool or a purge's pool step:
     // the exclusive claim is held from before anything is chosen until after the reclaim, so the
     // keeper a deletion cites cannot be removed, nor the pool files it names reclaimed, by a second
@@ -1677,7 +1679,7 @@ fn rotate_in(root: &Path, cfg: &Config) -> anyhow::Result<()> {
     // the next one asks again.
     let Some(claim) = exclusive_pool_claim(root)? else {
         tracing::warn!("the backup pool is busy; rotation kept every copy this time");
-        return Ok(());
+        return Ok(0);
     };
     // A snapshot published before the marker existed (the first rotation after an upgrade) is
     // checked once by the restore's own path, which writes its marker: an upgrade neither hides a
@@ -1695,16 +1697,18 @@ fn rotate_in(root: &Path, cfg: &Config) -> anyhow::Result<()> {
     let Some(live) = live_branch(cfg) else {
         tracing::warn!("the live database could not be read; rotation kept every copy this time");
         reclaim_pool_logged(root, &claim);
-        return Ok(());
+        return Ok(0);
     };
     let mut days = HashSet::new();
     let mut weeks = HashSet::new();
     let mut months = HashSet::new();
     let mut kept: Vec<PathBuf> = Vec::new();
     let mut doomed: Vec<PathBuf> = Vec::new();
+    let mut other_branch = 0;
     for path in snapshots(root)? {
         // a copy on another branch takes no retention slot and is never doomed: the owner removes it
         if !on_branch(&path, &live) {
+            other_branch += 1;
             continue;
         }
         let name = path.file_name().unwrap().to_string_lossy();
@@ -1737,11 +1741,26 @@ fn rotate_in(root: &Path, cfg: &Config) -> anyhow::Result<()> {
     if held > 0 {
         tracing::warn!(held, "no newer retained snapshot passes the restore's checks; rotation kept those copies");
     }
+    if other_branch > 0 {
+        tracing::info!(
+            kept = other_branch,
+            "backups from before a restore are kept until the owner removes them (docs/OPS.md section 5)"
+        );
+    }
     // The last snapshot naming a blob is gone: its plaintext leaves the shared pool with it
     // (Astra R6-7); with nothing doomed, a purge's pool copy that could not leave while a run held
     // the pool is reclaimed here (round 7 finding 4).
     reclaim_pool_logged(root, &claim);
-    Ok(())
+    Ok(other_branch)
+}
+
+/// How many backups from before a restore exist: the snapshots a restore has accepted that are on
+/// another branch than the live database's ([`on_branch`]), which rotation keeps until the owner
+/// removes them (round 7 item 3). What health shows; 0 when the live database or the backup
+/// directory cannot be read.
+pub(crate) fn kept_from_before_a_restore(cfg: &Config) -> usize {
+    let Some(live) = live_branch(cfg) else { return 0 };
+    snapshots(&cfg.backup_dir()).map(|found| found.iter().filter(|path| !on_branch(path, &live)).count()).unwrap_or(0)
 }
 
 /// Where a snapshot's data sits along its branch's history: the purge counter it holds, then the
@@ -3346,6 +3365,35 @@ mod tests {
         assert_eq!(both.len(), 2);
         assert_eq!(both[0], first[0], "the record is append-only");
         assert_eq!(both[1]["restored_from"], serde_json::json!(branch));
+        fs::remove_dir_all(cfg.backup_dir()).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// Round 7 item 3: the copies kept because they are on another branch are counted once per
+    /// rotation (and logged), and health shows the same number, so the owner knows they exist. The
+    /// owner's one step - deleting such a snapshot directory - is then finished by the next
+    /// rotation, whose reclaim removes the attachments only it named.
+    #[test]
+    fn copies_from_before_a_restore_are_counted_by_rotation_and_shown_by_health() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-branch-count-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (cfg, [o, p, n], pooled) =
+            a_restore_from_an_older_backup(&src.0, Some(EARLIER_BRANCH), false, AfterRestore::Writes);
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let shown = || runtime.block_on(crate::health::snapshot_disk(&cfg)).unwrap()["backups_before_restore"].clone();
+
+        assert_eq!(rotate_in(&cfg.backup_dir(), &cfg).unwrap(), 2, "rotation counts O and P as kept");
+        assert_eq!(shown(), serde_json::json!(2), "health shows the copies from before the restore");
+        assert!(o.is_dir() && p.is_dir() && n.is_dir() && pooled.is_file());
+
+        // the owner removes them (docs/OPS.md §5): the next rotation reclaims what only they named
+        fs::remove_dir_all(&o).unwrap();
+        fs::remove_dir_all(&p).unwrap();
+        assert_eq!(rotate_in(&cfg.backup_dir(), &cfg).unwrap(), 0);
+        assert!(!pooled.exists(), "P's attachment left the pool with the last snapshot naming it");
+        assert_eq!(shown(), serde_json::json!(0), "and health no longer shows any");
+        assert!(n.join(MANIFEST_NAME).is_file());
         fs::remove_dir_all(cfg.backup_dir()).unwrap();
         fs::remove_dir_all(&src.0).unwrap();
     }
