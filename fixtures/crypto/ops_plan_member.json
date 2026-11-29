@@ -4,63 +4,66 @@
     ""
   ],
   "description": "Plan a profile with a private full name and a biography that inherits the friends audience (§3.3, §3.4)",
-  "expect": [
-    {
-      "ad": "Y2hvcnVzLXNlYWwvMQAAEWFjY291bnQ6YWNjX3ZheW5lAAZtZW1iZXIAB21lbV9rYWkAC2Rlc2NyaXB0aW9uAAA",
-      "bound": [],
-      "canonical": "IlF1aWV0IG1vcm5pbmdzLiI",
-      "coordinates": {
+  "expect": {
+    "input": "02XumQm3lupuT9AhUcl8Imb-TDwBiuCGdGPrQzmbV2s",
+    "slots": [
+      {
+        "ad": "Y2hvcnVzLXNlYWwvMQAAEWFjY291bnQ6YWNjX3ZheW5lAAZtZW1iZXIAB21lbV9rYWkAC2Rlc2NyaXB0aW9uAAA",
+        "bound": [],
+        "canonical": "IlF1aWV0IG1vcm5pbmdzLiI",
+        "coordinates": {
+          "path": "description",
+          "row": "mem_kai",
+          "scope": "account:acc_vayne",
+          "table": "member"
+        },
+        "field": "field_visibility.description",
         "path": "description",
-        "row": "mem_kai",
-        "scope": "account:acc_vayne",
-        "table": "member"
+        "rule": "audience"
       },
-      "field": "field_visibility.description",
-      "path": "description",
-      "rule": "audience"
-    },
-    {
-      "ad": "Y2hvcnVzLXNlYWwvMQAAEWFjY291bnQ6YWNjX3ZheW5lAAZtZW1iZXIAB21lbV9rYWkAFGRlc2NyaXB0aW9uX2VudGl0aWVzAAA",
-      "bound": [],
-      "canonical": "W10",
-      "coordinates": {
+      {
+        "ad": "Y2hvcnVzLXNlYWwvMQAAEWFjY291bnQ6YWNjX3ZheW5lAAZtZW1iZXIAB21lbV9rYWkAFGRlc2NyaXB0aW9uX2VudGl0aWVzAAA",
+        "bound": [],
+        "canonical": "W10",
+        "coordinates": {
+          "path": "description_entities",
+          "row": "mem_kai",
+          "scope": "account:acc_vayne",
+          "table": "member"
+        },
+        "field": "field_visibility.description",
         "path": "description_entities",
-        "row": "mem_kai",
-        "scope": "account:acc_vayne",
-        "table": "member"
+        "rule": "audience"
       },
-      "field": "field_visibility.description",
-      "path": "description_entities",
-      "rule": "audience"
-    },
-    {
-      "ad": "Y2hvcnVzLXNlYWwvMQAAEWFjY291bnQ6YWNjX3ZheW5lAAZtZW1iZXIAB21lbV9rYWkADGRpc3BsYXlfbmFtZQAA",
-      "bound": [],
-      "canonical": "IkthaSI",
-      "coordinates": {
+      {
+        "ad": "Y2hvcnVzLXNlYWwvMQAAEWFjY291bnQ6YWNjX3ZheW5lAAZtZW1iZXIAB21lbV9rYWkADGRpc3BsYXlfbmFtZQAA",
+        "bound": [],
+        "canonical": "IkthaSI",
+        "coordinates": {
+          "path": "display_name",
+          "row": "mem_kai",
+          "scope": "account:acc_vayne",
+          "table": "member"
+        },
+        "field": "visibility",
         "path": "display_name",
-        "row": "mem_kai",
-        "scope": "account:acc_vayne",
-        "table": "member"
+        "rule": "audience"
       },
-      "field": "visibility",
-      "path": "display_name",
-      "rule": "audience"
-    },
-    {
-      "ad": "Y2hvcnVzLXNlYWwvMQAAEWFjY291bnQ6YWNjX3ZheW5lAAZtZW1iZXIAB21lbV9rYWkABG5hbWUAAA",
-      "bound": [],
-      "canonical": "IkthaSI",
-      "coordinates": {
+      {
+        "ad": "Y2hvcnVzLXNlYWwvMQAAEWFjY291bnQ6YWNjX3ZheW5lAAZtZW1iZXIAB21lbV9rYWkABG5hbWUAAA",
+        "bound": [],
+        "canonical": "IkthaSI",
+        "coordinates": {
+          "path": "name",
+          "row": "mem_kai",
+          "scope": "account:acc_vayne",
+          "table": "member"
+        },
+        "field": "field_visibility.name",
         "path": "name",
-        "row": "mem_kai",
-        "scope": "account:acc_vayne",
-        "table": "member"
-      },
-      "field": "field_visibility.name",
-      "path": "name",
-      "rule": "audience"
-    }
-  ],
+        "rule": "audience"
+      }
+    ]
+  },
   "fn": "seal_op_plan"
 }

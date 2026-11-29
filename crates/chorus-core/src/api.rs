@@ -811,11 +811,13 @@ fn slot_json(slot: &crate::seal::op::Slot) -> Value {
     })
 }
 
-/// What to seal in one op: `[{"path","rule","field","coordinates","bound","ad","canonical"}]`,
-/// sorted by path, with `ad` and `canonical` as base64url bytes (§3.3, §3.4). `canonical` is the
-/// value's canonical JSON text unpadded: `cipher::seal_k`/`seal_w` pad it once. A sealed path that
-/// already holds a well-formed envelope is already sealed and gets no slot, so a sealed op plans as
-/// the empty list (`ops_plan_already_sealed_empty`); `seal_op_finish` reads the same rule.
+/// What to seal in one op: `{"input": b64, "slots": [{"path","rule","field","coordinates","bound","ad",
+/// "canonical"}]}`, the slots sorted by path, with `ad` and `canonical` as base64url bytes (§3.3,
+/// §3.4). `canonical` is the value's canonical JSON text unpadded: `cipher::seal_k`/`seal_w` pad it
+/// once. A sealed path that already holds a well-formed envelope is already sealed and gets no slot,
+/// so a sealed op plans as no slots (`ops_plan_already_sealed_empty`); `seal_op_finish` reads the
+/// same rule. `input` is the digest of what was planned: the caller hands it back to
+/// `seal_op_finish` with the same op and creating op (laneB E1 fix-r6 item 2).
 pub fn seal_op_plan(op_json: &str, created_json: &str) -> Result<String, String> {
     let (o, payload) = op_and_payload(op_json)?;
     let kind = class_kind(&o)?.to_string();
@@ -831,25 +833,44 @@ pub fn seal_op_plan(op_json: &str, created_json: &str) -> Result<String, String>
         event_id: o.get("id").and_then(Value::as_str),
         payload: &payload,
     };
-    let slots = crate::seal::op::plan(parts, creator).map_err(|_| bad_input())?;
-    Ok(js(&slots.iter().map(slot_json).collect::<Vec<_>>()))
+    let plan = crate::seal::op::plan(parts, creator).map_err(|_| bad_input())?;
+    let slots: Vec<Value> = plan.slots.iter().map(slot_json).collect();
+    Ok(js(&serde_json::json!({"input": enc::b64(&plan.input), "slots": slots})))
 }
 
-/// Put each envelope back: `[{"path","envelope"}]`, exactly the paths plan returned, and the op
-/// with its payload sealed. A slot list that does not cover those paths is `bad_input`.
-pub fn seal_op_finish(op_json: &str, slots_json: &str) -> Result<String, String> {
+/// Put each envelope back: `{"input": b64, "slots": [{"path","envelope"}]}` with the `input`
+/// `seal_op_plan` returned and exactly the paths it planned, for the same op and creating op; the
+/// answer is the op with its payload sealed. A slot list that does not cover those paths, an op or
+/// creating op that is not the one planned, and a finished record any reader would refuse are
+/// `bad_input`.
+pub fn seal_op_finish(op_json: &str, created_json: &str, slots_json: &str) -> Result<String, String> {
     let (o, payload) = op_and_payload(op_json)?;
     let kind = class_kind(&o)?.to_string();
-    // Array of slots -> slot -> envelope -> w array -> [kid, wrap].
-    let slots = bounded_json(slots_json, 5)?;
-    let list = slots.as_array().ok_or_else(bad_input)?;
+    let created = created_op(created_json)?;
+    let creator = created
+        .as_ref()
+        .map(|(account, payload)| crate::seal::classes::Created { account_id: account.as_str(), payload });
+    // Document -> array of slots -> slot -> envelope -> w array -> [kid, wrap].
+    let doc = bounded_json(slots_json, 6)?;
+    let input =
+        enc::unb64(doc.get("input").and_then(Value::as_str).ok_or_else(bad_input)?, "input").map_err(code_err)?;
+    let input = <[u8; 32]>::try_from(input.as_slice()).map_err(|_| bad_input())?;
+    let list = doc.get("slots").and_then(Value::as_array).ok_or_else(bad_input)?;
     let mut sealed: Vec<(String, Value)> = Vec::with_capacity(list.len());
     for slot in list {
         let path = text(slot, "path")?;
         let envelope = slot.get("envelope").cloned().ok_or_else(bad_input)?;
         sealed.push((path, envelope));
     }
-    let finished = crate::seal::op::finish(&kind, &payload, &sealed).map_err(|_| bad_input())?;
+    let parts = crate::seal::classes::OpParts {
+        kind: &kind,
+        scope: o.get("scope").and_then(Value::as_str),
+        entity_id: o.get("entity_id").and_then(Value::as_str),
+        account_id: o.get("account_id").and_then(Value::as_str),
+        event_id: o.get("id").and_then(Value::as_str),
+        payload: &payload,
+    };
+    let finished = crate::seal::op::finish(parts, creator, &input, &sealed).map_err(|_| bad_input())?;
     Ok(js(&with_payload(&o, finished)))
 }
 

@@ -1,7 +1,8 @@
 {
   "args": [
     "{\"account_id\":\"acc_vayne\",\"entity_id\":\"ch_1\",\"kind\":\"channel.create\",\"payload\":{\"avatar_key\":{\"$s\":1,\"c\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"k\":\"MzMzMzMzMzMzMzMzMzMzMw\",\"n\":\"AAAAAAAAAAAAAAAA\"},\"avatar_blob\":[],\"color\":[]},\"scope\":\"space:spc_lanterns\"}",
-    "[]"
+    "",
+    "{\"input\":\"NUlUWreIjk2WXoVXMVq7-2V4iAZrW4ysnom3u6mtYqE\",\"slots\":[]}"
   ],
   "description": "Finishing an already-sealed op with the empty slot list gives it back unchanged: plan and finish read the same rule for what still needs sealing (laneB E1 fix-r4 F1).",
   "expect": {
@@ -9,13 +10,13 @@
     "entity_id": "ch_1",
     "kind": "channel.create",
     "payload": {
+      "avatar_blob": [],
       "avatar_key": {
         "$s": 1,
         "c": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
         "k": "MzMzMzMzMzMzMzMzMzMzMw",
         "n": "AAAAAAAAAAAAAAAA"
       },
-      "avatar_blob": [],
       "color": []
     },
     "scope": "space:spc_lanterns"

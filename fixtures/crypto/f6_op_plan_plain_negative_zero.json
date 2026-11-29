@@ -4,21 +4,24 @@
     ""
   ],
   "description": "A plain value is never judged (only sealed and bound ones are, ENCRYPTION 3.4): an op with -0 at a plain path plans as with any other number, on every reader (laneB F6, Opus 2)",
-  "expect": [
-    {
-      "ad": "Y2hvcnVzLXNlYWwvMQAAEWFjY291bnQ6YWNjX3ZheW5lAARwcmVmACBhY2NfdmF5bmV8fG1lbWJlcl9zdGF0dXM6bWVtX2thaQAMdmFsdWUuc2VhbGVkAAA",
-      "bound": [],
-      "canonical": "ImVudjki",
-      "coordinates": {
+  "expect": {
+    "input": "UAvHLbqZ3ZAddcwLCME6MJOv1tb_k_gHhTWk3jV9L9k",
+    "slots": [
+      {
+        "ad": "Y2hvcnVzLXNlYWwvMQAAEWFjY291bnQ6YWNjX3ZheW5lAARwcmVmACBhY2NfdmF5bmV8fG1lbWJlcl9zdGF0dXM6bWVtX2thaQAMdmFsdWUuc2VhbGVkAAA",
+        "bound": [],
+        "canonical": "ImVudjki",
+        "coordinates": {
+          "path": "value.sealed",
+          "row": "acc_vayne||member_status:mem_kai",
+          "scope": "account:acc_vayne",
+          "table": "pref"
+        },
+        "field": "audience",
         "path": "value.sealed",
-        "row": "acc_vayne||member_status:mem_kai",
-        "scope": "account:acc_vayne",
-        "table": "pref"
-      },
-      "field": "audience",
-      "path": "value.sealed",
-      "rule": "audience"
-    }
-  ],
+        "rule": "audience"
+      }
+    ]
+  },
   "fn": "seal_op_plan"
 }

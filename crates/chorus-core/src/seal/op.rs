@@ -208,6 +208,71 @@ pub struct Slot {
     pub canonical: Vec<u8>,
 }
 
+/// What [`plan`] answers: the slots to seal, and a digest of the input it planned ([`plan_input`]).
+/// [`finish`] takes the digest back and refuses an op or creating op that is not the one planned, so
+/// envelopes bound to one payload can never be finished into another (laneB E1 fix-r6 item 2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Plan {
+    /// SHA-256 over the planned op's kind, identity parts and payload and the creating op: opaque
+    /// to a caller, which only hands it back to [`finish`].
+    pub input: [u8; 32],
+    pub slots: Vec<Slot>,
+}
+
+/// A plan reads as its slots: `plan.iter()`, `plan.len()` and `&plan[..]` are the slots in path
+/// order, as before the digest was added.
+impl std::ops::Deref for Plan {
+    type Target = [Slot];
+
+    fn deref(&self) -> &[Slot] {
+        &self.slots
+    }
+}
+
+/// The digest [`plan`] returns and [`finish`] checks: SHA-256 over a framed encoding of everything
+/// a plan reads — the op's kind, scope, entity id, account id and event id (each marked present or
+/// absent), its payload as canonical JSON text, and the creating op's account and payload. Any
+/// change between the two calls (an attachment added, another creator, another row) is a different
+/// digest. Core's JSON maps are sorted, so the same op always has the same text. Public because a
+/// caller (or a test) may need the digest of an op it did not plan; it is a contract against
+/// finishing the wrong op, not a secret: what `finish` returns is still judged by [`accept`].
+pub fn plan_input(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    fn part(hash: &mut Sha256, text: Option<&str>) {
+        match text {
+            None => hash.update([0u8]),
+            Some(text) => {
+                hash.update([1u8]);
+                hash.update((text.len() as u64).to_be_bytes());
+                hash.update(text.as_bytes());
+            }
+        }
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"chorus-seal-plan/1\0");
+    for text in [Some(op.kind), op.scope, op.entity_id, op.account_id, op.event_id] {
+        part(&mut hash, text);
+    }
+    part(&mut hash, Some(&envelope::canonical(op.payload)));
+    part(&mut hash, created.map(|c| c.account_id));
+    part(&mut hash, created.map(|c| envelope::canonical(c.payload)).as_deref());
+    hash.finalize().into()
+}
+
+/// The smallest envelope a slot's value can become: a `k` envelope (§3.1) over its padded
+/// plaintext (§3.4). A `w` envelope is larger by its wrap list, so a record of these is a lower
+/// bound on the finished one: [`plan`] refuses what even this cannot fit, and [`finish`] measures
+/// the real envelopes.
+fn smallest_envelope(canonical_len: usize) -> Value {
+    let ct = pad::padded_len(canonical_len as u64) as usize + envelope::TAG_LEN;
+    envelope::Envelope {
+        nonce: [0; envelope::NONCE_LEN],
+        ct: vec![0; ct],
+        sealer: envelope::Sealer::Key([0; envelope::KID_LEN]),
+    }
+    .to_value()
+}
+
 /// A sealed path of this payload that holds a value, with the typed segments that resolve it and
 /// the value itself.
 struct Present<'a> {
@@ -244,18 +309,22 @@ fn present<'a>(
 /// Which reader judges a record. Every reader reads the same states ([`held`]) and applies the
 /// same [`limits`]; this names how it answers each state, in [`accept`] and nowhere else:
 ///
-/// | state | `Writer` | `Sent` | `Opener` | `Refill` | `Server` |
-/// | --- | --- | --- | --- | --- | --- |
-/// | plaintext | seal it | `must_seal` | `must_seal` | `must_seal` | `must_seal` |
-/// | readable envelope | keep it | keep it | open it | refill it | pass |
-/// | later version | `bad_input` | `bad_input` | listed `newer` | listed `newer` | `newer_version` |
-/// | anything else | its code | its code | its code | its code | its code |
+/// | state | `Writer` | `Plain` | `Sent` | `Opener` | `Refill` | `Server` |
+/// | --- | --- | --- | --- | --- | --- | --- |
+/// | plaintext | seal it | seal it | `must_seal` | `must_seal` | `must_seal` | `must_seal` |
+/// | readable envelope | keep it | `bad_input` | keep it | open it | refill it | pass |
+/// | later version | `bad_input` | `bad_input` | `bad_input` | listed `newer` | listed `newer` | `newer_version` |
+/// | anything else | its code | its code | its code | its code | its code | its code |
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Reader {
     /// The writer's input ([`plan`], [`finish`]): plaintext is what it seals. A later version is
     /// not this build's to rewrite, so the record is refused rather than sealed over (§3.1; laneB
     /// E1 fix-r5 finding 3).
     Writer,
+    /// A plaintext record: the refill's output ([`open_finish`]), which a device plans again, and a
+    /// reseal's input. Every sealed field is plaintext or absent; a value that looks
+    /// sealed is refused, since a plan would keep it as an envelope rather than seal it as content.
+    Plain,
     /// A record as the writer hands it over ([`finish`]'s output, [`plan`]'s predicted output):
     /// every sealed field holds an envelope this build reads.
     Sent,
@@ -367,8 +436,16 @@ fn accept<'a, 'c>(
         let path = sealed.path;
         // the state, and the code this reader answers for a plaintext field (the writer seals it)
         let (value, plain_code) = match held(sealed.rule, sealed.value) {
-            Held::Plain(value) if reader == Reader::Writer => (Accepted::Seal(value), None),
+            Held::Plain(value) if matches!(reader, Reader::Writer | Reader::Plain) => (Accepted::Seal(value), None),
             Held::Plain(value) => (Accepted::Seal(value), Some("must_seal")),
+            Held::Envelope(..) if reader == Reader::Plain => {
+                failures.push(Failure {
+                    path,
+                    code: "bad_input",
+                    reason: Some("a plaintext record holds no envelope".into()),
+                });
+                continue;
+            }
             Held::Envelope(parsed, value) => (Accepted::Open(parsed, value), None),
             // §3.1: a later `$s` is "needs a newer Chorus" for a reader, a new write the server
             // refuses, and a record a writer of this build cannot rewrite
@@ -376,7 +453,7 @@ fn accept<'a, 'c>(
                 match reader {
                     Reader::Opener | Reader::Refill => newer.push((path, version)),
                     Reader::Server => failures.push(Failure { path, code: "newer_version", reason: None }),
-                    Reader::Writer | Reader::Sent => failures.push(Failure {
+                    Reader::Writer | Reader::Plain | Reader::Sent => failures.push(Failure {
                         path,
                         code: "bad_input",
                         reason: Some("the field's envelope is of a later version this build cannot rewrite".into()),
@@ -471,7 +548,12 @@ const ENVELOPE_DEPTH: usize = 3;
 /// `finish`, `check` and `open` within [`OP_DEPTH`], so a value whose position (the op object, the
 /// payload and every container on its path) plus a `w` envelope would pass that bound is refused
 /// here, before anything is sealed, rather than sealed into an op no reader accepts (b3-r3 A2).
-pub fn plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Result<Vec<Slot>, String> {
+///
+/// The plan's own output is judged as the reader will judge the finished record: each slot's path
+/// holding the smallest envelope its value can become ([`smallest_envelope`]), every limit measured
+/// over that whole record. A record that cannot fit even so is refused here; [`finish`] measures the
+/// real envelopes (laneB E1 r5 review finding 1, fix-r6 item 2).
+pub fn plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Result<Plan, String> {
     let kind = op.kind;
     let verdict = accept(Reader::Writer, op, Bind::Measure(created), None).map_err(|f| f.error(kind))?;
     // the reader's own acceptance of this record: a value it cannot read is never sealed around
@@ -511,7 +593,23 @@ pub fn plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Result<Ve
         let ad = ad::ad(&coordinates.borrow(), &bound).map_err(|e| format!("{kind}: {path}: {}", e.code()))?;
         slots.push(Slot { path, rule: field.rule, coordinates, bound, ad, canonical });
     }
-    Ok(slots)
+    // the reader's acceptance of the record this plan will become, before anything is sealed
+    let mut predicted = op.payload.clone();
+    let predicted_index = IdIndex::new(&predicted);
+    for slot in &slots {
+        let segments = classified
+            .segments(&slot.path)
+            .ok_or_else(|| format!("{kind}: the sealed path {} has no segments", slot.path))?;
+        if !set(&mut predicted, segments, smallest_envelope(slot.canonical.len()), &predicted_index) {
+            return Err(format!("{kind}: {} is not in the payload", slot.path));
+        }
+    }
+    let sent = accept(Reader::Sent, OpParts { payload: &predicted, ..op }, Bind::Measure(created), Some(&*classified))
+        .map_err(|f| f.error(kind))?;
+    if let Some(failure) = sent.failures.first() {
+        return Err(failure.error(kind));
+    }
+    Ok(Plan { input: plan_input(op, created), slots })
 }
 
 /// Put each envelope at its path (a value in §3.1's form) and return the payload. Refuses a slot
@@ -522,11 +620,24 @@ pub fn plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Result<Ve
 ///
 /// The finished payload is judged once more by the reader's acceptance ([`accept`]): a card
 /// carrying a wrap list, a value that looks sealed but is not an envelope, a ciphertext that is no
-/// padded size, a path left plaintext or a record past a limit is a writer error, never a returned
-/// op (laneB E1 fix-r5 finding 1, fix-r6).
-pub fn finish(kind: &str, payload: &Value, sealed: &[(String, Value)]) -> Result<Value, String> {
-    let input = OpParts { kind, scope: None, entity_id: None, account_id: None, event_id: None, payload };
-    let verdict = accept(Reader::Writer, input, Bind::Skip, None).map_err(|f| f.error(kind))?;
+/// padded size, a path left plaintext, a binding the reader cannot build or a record past a limit
+/// is a writer error, never a returned op (laneB E1 fix-r5 finding 1, fix-r6).
+///
+/// `op` and `created` are the ones planned, and `input` is the [`Plan::input`] plan returned for
+/// them: an op whose payload, identity or creating op changed between the two calls (an attachment
+/// added, so every envelope binds a list the record no longer holds) is refused before anything is
+/// put in place (laneB E1 r5 review finding 3, fix-r6 item 2).
+pub fn finish(
+    op: OpParts<'_>,
+    created: Option<classes::Created<'_>>,
+    input: &[u8; 32],
+    sealed: &[(String, Value)],
+) -> Result<Value, String> {
+    let kind = op.kind;
+    if plan_input(op, created) != *input {
+        return Err(format!("{kind}: bad_input (the op or its creating op is not the one planned)"));
+    }
+    let verdict = accept(Reader::Writer, op, Bind::Measure(created), None).map_err(|f| f.error(kind))?;
     if let Some(failure) = verdict.failures.first() {
         return Err(failure.error(kind));
     }
@@ -549,8 +660,8 @@ pub fn finish(kind: &str, payload: &Value, sealed: &[(String, Value)]) -> Result
         // once, and a same-length list costs one comparison per path (laneB E1 fix-r4 F4)
         return Err(format!("{kind}: slots do not match the sealed paths"));
     }
-    let classified = &verdict.classified;
-    let mut out = payload.clone();
+    let classified: &classes::Classified = &verdict.classified;
+    let mut out = op.payload.clone();
     // the clone's own id index, built before the first write (F3; see `open_finish`)
     let out_index = IdIndex::new(&out);
     for (path, envelope) in sealed {
@@ -563,8 +674,8 @@ pub fn finish(kind: &str, payload: &Value, sealed: &[(String, Value)]) -> Result
     // the reader's acceptance of the writer's own output: every sealed path holds an envelope it
     // reads, none is left plaintext, and the record is within every limit
     {
-        let output = OpParts { payload: &out, ..input };
-        let sent = accept(Reader::Sent, output, Bind::Skip, Some(classified)).map_err(|f| f.error(kind))?;
+        let output = OpParts { payload: &out, ..op };
+        let sent = accept(Reader::Sent, output, Bind::Measure(created), Some(classified)).map_err(|f| f.error(kind))?;
         if let Some(failure) = sent.failures.first() {
             return Err(failure.error(kind));
         }
@@ -703,7 +814,7 @@ pub fn open_finish(kind: &str, payload: &Value, opened: &[(String, Value)]) -> R
         // as `finish`: a length difference answers at once, a same-length one in one pass (F4)
         return Err(format!("{kind}: slots do not match the sealed paths"));
     }
-    let classified = &verdict.classified;
+    let classified: &classes::Classified = &verdict.classified;
     let mut out = payload.clone();
     // the clone's own id index: a set replaces a leaf, which can give an array a new address, so the
     // index is built over the value that is written (F3)
@@ -726,6 +837,16 @@ pub fn open_finish(kind: &str, payload: &Value, opened: &[(String, Value)]) -> R
             classified.segments(path).ok_or_else(|| format!("{kind}: the sealed path {path} has no segments"))?;
         if !set(&mut out, segments, value.clone(), &out_index) {
             return Err(format!("{kind}: {path} is not in the payload"));
+        }
+    }
+    // the refill's own output is a plaintext record a writer plans again: judged as one, so an opened
+    // value that looks sealed (which a plan would keep as an envelope, not seal as content) or a
+    // refilled record past a limit is refused, never returned (laneB E1 fix-r6 item 2)
+    {
+        let output = OpParts { payload: &out, ..input };
+        let plain = accept(Reader::Plain, output, Bind::Skip, Some(classified)).map_err(|f| f.error(kind))?;
+        if let Some(failure) = plain.failures.first() {
+            return Err(failure.error(kind));
         }
     }
     Ok(out)
@@ -1285,6 +1406,122 @@ mod tests {
         assert!(planned.failures.iter().all(|(_, code)| *code == "must_seal"), "{:?}", planned.failures);
     }
 
+    /// The size of a payload as the server measures it (`op::validate`).
+    fn wire_len(payload: &Value) -> usize {
+        serde_json::to_vec(payload).unwrap().len()
+    }
+
+    #[test]
+    fn a_writer_never_returns_a_record_past_the_payload_cap() {
+        // laneB E1 r5 review finding 1: sealing grows a record (padding, tag, base64url, envelope),
+        // and neither plan nor finish measured the result, so a 200 KB text planned and finished
+        // into a record every reader refuses as one `bad_input` (§8.3, the 256 KiB `op::validate`
+        // accepts). Plan now refuses from the smallest envelope each slot can become.
+        let message = |len: usize| json!({"channel_id":"ch1","authors":["m1"],"text":"x".repeat(len),"entities":[]});
+        let big = message(200_000);
+        assert!(wire_len(&big) < crate::op::MAX_PAYLOAD_BYTES, "under the cap as plaintext");
+        let err = plan(parts("message.send", "space:s1", Some("m1"), &big), None).map(|p| p.len()).unwrap_err();
+        assert!(err.contains("bad_input") && err.contains("256 KiB"), "{err}");
+        // the control: 150 KB plans, finishes within the cap and opens
+        let small = message(150_000);
+        let slots = plan(parts("message.send", "space:s1", Some("m1"), &small), None).unwrap();
+        let sealed = finish(
+            parts("message.send", "space:s1", Some("m1"), &small),
+            None,
+            &plan_input(parts("message.send", "space:s1", Some("m1"), &small), None),
+            &seal_all(&slots),
+        )
+        .unwrap();
+        assert!(wire_len(&sealed) <= crate::op::MAX_PAYLOAD_BYTES);
+        let opened = open(parts("message.send", "space:s1", Some("m1"), &sealed), None, resolve_all).unwrap();
+        assert_eq!(opened.op, small);
+
+        // finish measures exactly: a `w` envelope is larger than the `k` one plan counts, so a
+        // display name whose `k` record just fits is refused once sealed for eighty audiences
+        let member = |len: usize| json!({"display_name":"x".repeat(len),"visibility":{"mode":"friends"}});
+        let fits = (180_000..200_000)
+            .step_by(512)
+            .filter(|len| plan(parts("member.set", "account:acc", Some("mem1"), &member(*len)), None).is_ok())
+            .max()
+            .expect("a display name that plans");
+        let payload = member(fits);
+        let slots = plan(parts("member.set", "account:acc", Some("mem1"), &payload), None).unwrap();
+        let as_k = finish(
+            parts("member.set", "account:acc", Some("mem1"), &payload),
+            None,
+            &plan_input(parts("member.set", "account:acc", Some("mem1"), &payload), None),
+            &seal_all(&slots),
+        )
+        .unwrap();
+        assert!(wire_len(&as_k) <= crate::op::MAX_PAYLOAD_BYTES);
+        let keys: Vec<[u8; 32]> = (0..80u8).map(|i| [i.wrapping_add(0x40); 32]).collect();
+        let nonces: Vec<[u8; 12]> = (0..80u8).map(|i| [i; 12]).collect();
+        let audiences: Vec<cipher::Audience<'_>> =
+            keys.iter().zip(&nonces).map(|(key, wrap_nonce)| cipher::Audience { key, wrap_nonce }).collect();
+        let wrapped: Vec<(String, Value)> = slots
+            .iter()
+            .map(|slot| {
+                let env = cipher::seal_w(&KEY, &[9; 12], &audiences, &slot.ad, &slot.canonical).unwrap();
+                (slot.path.clone(), env.to_value())
+            })
+            .collect();
+        let err = finish(
+            parts("member.set", "account:acc", Some("mem1"), &payload),
+            None,
+            &plan_input(parts("member.set", "account:acc", Some("mem1"), &payload), None),
+            &wrapped,
+        )
+        .unwrap_err();
+        assert!(err.contains("bad_input") && err.contains("256 KiB"), "{err}");
+    }
+
+    #[test]
+    fn finish_refuses_an_op_that_is_not_the_one_planned() {
+        // laneB E1 r5 review finding 3: `finish` took no op parts, so a caller that planned
+        // `attachments: ["a1"]` and added "a2" before finishing got a record whose every envelope
+        // binds the old list; every reader fails it `open_failed`. The plan's digest is checked now.
+        let planned = json!({"channel_id":"ch1","authors":["m1"],"attachments":["a1"],"text":"hi","entities":[]});
+        let op = parts("message.send", "space:s1", Some("m1"), &planned);
+        let slots = plan(op, None).unwrap();
+        let envelopes = seal_all(&slots);
+        let mut grown = planned.clone();
+        grown["attachments"] = json!(["a1", "a2"]);
+        let err =
+            finish(parts("message.send", "space:s1", Some("m1"), &grown), None, &slots.input, &envelopes).unwrap_err();
+        assert!(err.contains("not the one planned"), "{err}");
+        // another row, another account or another creating op is another op too
+        let moved = parts("message.send", "space:s1", Some("m2"), &planned);
+        assert!(finish(moved, None, &slots.input, &envelopes).is_err());
+        let other = OpParts { account_id: Some("acc_other"), ..op };
+        assert!(finish(other, None, &slots.input, &envelopes).is_err());
+        let creating = json!({"channel_id":"ch1","authors":["m1"],"text":"x","entities":[]});
+        let creator = classes::Created { account_id: "acc", payload: &creating };
+        assert!(finish(op, Some(creator), &slots.input, &envelopes).is_err());
+        // the op that was planned finishes and opens
+        let sealed = finish(op, None, &slots.input, &envelopes).unwrap();
+        assert_eq!(
+            open(parts("message.send", "space:s1", Some("m1"), &sealed), None, resolve_all).unwrap().op,
+            planned
+        );
+    }
+
+    #[test]
+    fn the_refill_never_returns_a_record_a_writer_refuses() {
+        // laneB E1 fix-r6 item 2: the refill is a writer exit too. Its output is the plaintext
+        // record a device plans again (a reseal starts from it), so an opened value that looks
+        // sealed — which a plan reads as an envelope, not content — is refused, not returned.
+        let payload = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[]});
+        let slots = plan(parts("message.send", "space:s1", Some("m1"), &payload), None).unwrap();
+        let op = parts("message.send", "space:s1", Some("m1"), &payload);
+        let sealed = finish(op, None, &slots.input, &seal_all(&slots)).unwrap();
+        let fine = vec![("entities".to_string(), json!([])), ("text".to_string(), json!("hi"))];
+        assert_eq!(open_finish("message.send", &sealed, &fine).unwrap(), payload);
+        for opened in [json!({"$s": 1}), json!({"$s": 2}), any_envelope()] {
+            let refill = vec![("entities".to_string(), json!([])), ("text".to_string(), opened.clone())];
+            assert!(open_finish("message.send", &sealed, &refill).is_err(), "{opened} was refilled");
+        }
+    }
+
     #[test]
     fn a_locked_or_newer_field_does_not_hide_a_readable_sibling() {
         // §8.3: a missing key leaves the field locked and §3.1: a newer envelope shows so; neither
@@ -1293,7 +1530,7 @@ mod tests {
             "field_visibility":{"name":{"mode":"private"}},"visibility":{"mode":"friends"}});
         let record = parts("member.set", "account:acc", Some("mem1"), &payload);
         let slots = plan(record, None).unwrap();
-        let sealed = finish("member.set", &payload, &seal_all(&slots)).unwrap();
+        let sealed = finish(record, None, &plan_input(record, None), &seal_all(&slots)).unwrap();
         let read = |_: KeyRule, field: Option<&'static str>, _: &[[u8; 16]]| -> Vec<[u8; 32]> {
             if field == Some("visibility") { vec![KEY] } else { Vec::new() }
         };
@@ -1323,7 +1560,13 @@ mod tests {
         let payload = json!({"display_name":"Kai","banner_blob":"bn","banner_key":good_key.clone(),
             "field_visibility":{"banner":{"mode":"private"}},"visibility":{"mode":"friends"}});
         let slots = plan(parts("member.set", "account:acc", Some("mem1"), &payload), None).unwrap();
-        let sealed = finish("member.set", &payload, &seal_all(&slots)).unwrap();
+        let sealed = finish(
+            parts("member.set", "account:acc", Some("mem1"), &payload),
+            None,
+            &plan_input(parts("member.set", "account:acc", Some("mem1"), &payload), None),
+            &seal_all(&slots),
+        )
+        .unwrap();
         let read = |_: KeyRule, field: Option<&'static str>, _: &[[u8; 16]]| -> Vec<[u8; 32]> {
             if field == Some("visibility") { vec![KEY] } else { Vec::new() }
         };
@@ -1337,7 +1580,13 @@ mod tests {
         let file = json!({"blob_hash":"h1","thumb_blob_hash":"h2","size":12,"filename":"a.txt",
             "file_key":good_key});
         let slots = plan(parts("attachment.create", "space:s1", Some("att1"), &file), None).unwrap();
-        let mut later = finish("attachment.create", &file, &seal_all(&slots)).unwrap();
+        let mut later = finish(
+            parts("attachment.create", "space:s1", Some("att1"), &file),
+            None,
+            &plan_input(parts("attachment.create", "space:s1", Some("att1"), &file), None),
+            &seal_all(&slots),
+        )
+        .unwrap();
         later["file_key"] = json!({"$s":2});
         let opened = open(parts("attachment.create", "space:s1", Some("att1"), &later), None, resolve_all).unwrap();
         assert_eq!(opened.newer, vec!["file_key".to_string()]);
@@ -1362,14 +1611,26 @@ mod tests {
         assert_eq!(planned.failures, vec![("card".to_string(), "bad_envelope")]);
         // the writer's finish refuses it too
         let plain = json!({"of_type":"member","of_id":"m1","card":{"name":"Kai"}});
-        let err = finish("card.set", &plain, &[("card".to_string(), w)]).unwrap_err();
+        let err = finish(
+            parts("card.set", "account:acc", Some("c1"), &plain),
+            None,
+            &plan_input(parts("card.set", "account:acc", Some("c1"), &plain), None),
+            &[("card".to_string(), w)],
+        )
+        .unwrap_err();
         assert!(err.contains("bad_envelope"), "{err}");
         // the retry path as well: planning the record as it stands names no slot (the card parses
         // as an envelope) and finishing it with that empty list used to give the card back
         // unchanged, though `check` and `open_plan` refuse it (laneB E1 fix-r5 finding 1)
         let err = plan(parts("card.set", "account:acc", Some("c1"), &wrapped), None).unwrap_err();
         assert!(err.contains("card") && err.contains("bad_envelope"), "{err}");
-        let err = finish("card.set", &wrapped, &[]).unwrap_err();
+        let err = finish(
+            parts("card.set", "account:acc", Some("c1"), &wrapped),
+            None,
+            &plan_input(parts("card.set", "account:acc", Some("c1"), &wrapped), None),
+            &[],
+        )
+        .unwrap_err();
         assert!(err.contains("card") && err.contains("bad_envelope"), "{err}");
     }
 
@@ -1384,7 +1645,13 @@ mod tests {
         let good =
             json!({"blob_hash":"h1","thumb_blob_hash":null,"size":12,"filename":"a.txt","file_key":good_key.clone()});
         let slots = plan(parts("attachment.create", "space:s1", Some("att1"), &good), None).unwrap();
-        let sealed = finish("attachment.create", &good, &seal_all(&slots)).unwrap();
+        let sealed = finish(
+            parts("attachment.create", "space:s1", Some("att1"), &good),
+            None,
+            &plan_input(parts("attachment.create", "space:s1", Some("att1"), &good), None),
+            &seal_all(&slots),
+        )
+        .unwrap();
         // the refill is a reader boundary too: a caller cannot hand back a short key
         let short_key: Vec<(String, Value)> = slots
             .iter()
@@ -1461,7 +1728,13 @@ mod tests {
         }
         let slots = plan(parts("message.send", "space:s1", Some("m1"), &partly), None).unwrap();
         assert_eq!(slots.iter().map(|s| s.path.as_str()).collect::<Vec<_>>(), vec!["text"]);
-        let finished = finish("message.send", &partly, &seal_all(&slots)).unwrap();
+        let finished = finish(
+            parts("message.send", "space:s1", Some("m1"), &partly),
+            None,
+            &plan_input(parts("message.send", "space:s1", Some("m1"), &partly), None),
+            &seal_all(&slots),
+        )
+        .unwrap();
         assert!(check("message.send", &finished).is_empty(), "{:?}", check("message.send", &finished));
     }
 
@@ -1481,7 +1754,13 @@ mod tests {
         assert!(planned.failures.iter().all(|(path, _)| path == "entities"), "{:?}", planned.failures);
         // finishing refuses it rather than writing over it, even with the slot list plan gives for
         // the plaintext fields
-        let err = finish("message.send", &payload, &[("entities".to_string(), any_envelope())]).unwrap_err();
+        let err = finish(
+            parts("message.send", "space:s1", Some("m1"), &payload),
+            None,
+            &plan_input(parts("message.send", "space:s1", Some("m1"), &payload), None),
+            &[("entities".to_string(), any_envelope())],
+        )
+        .unwrap_err();
         assert!(err.contains("text") && err.contains("bad_input"), "{err}");
 
         // the same at a file-key path, which the old retry failed in the plaintext key check
@@ -1506,7 +1785,13 @@ mod tests {
         // pads once, and the round trip below proves these bytes are the ones a caller seals
         assert_eq!(slots[0].canonical, b"[]");
         assert!(!pad::is_padded_len(slots[0].canonical.len() as u64));
-        let sealed = finish("message.send", &payload, &seal_all(&slots)).unwrap();
+        let sealed = finish(
+            parts("message.send", "space:s1", Some("msg1"), &payload),
+            None,
+            &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None),
+            &seal_all(&slots),
+        )
+        .unwrap();
         assert!(envelope::looks_sealed(&sealed["text"]));
         assert_eq!(sealed["channel_id"], json!("ch1"));
         assert!(check("message.send", &sealed).is_empty(), "{:?}", check("message.send", &sealed));
@@ -1527,7 +1812,13 @@ mod tests {
         // the ciphertext is one padded length over the canonical text (§3.4)
         assert!(pad::is_padded_len((env.ct.len() - envelope::TAG_LEN) as u64));
         assert_eq!(cipher::open(&env, cipher::held_in(&[KEY]), &text.ad).unwrap(), text.canonical);
-        let sealed = finish("message.send", &payload, &seal_all(&slots)).unwrap();
+        let sealed = finish(
+            parts("message.send", "space:s1", Some("msg1"), &payload),
+            None,
+            &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None),
+            &seal_all(&slots),
+        )
+        .unwrap();
         assert_eq!(
             open(parts("message.send", "space:s1", Some("msg1"), &sealed), None, resolve_all).unwrap().op,
             payload
@@ -1539,7 +1830,13 @@ mod tests {
         let payload = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],"cw":null});
         let slots = plan(parts("message.send", "space:s1", Some("msg1"), &payload), None).unwrap();
         assert_eq!(slots.len(), 2, "{slots:?}");
-        let sealed = finish("message.send", &payload, &seal_all(&slots)).unwrap();
+        let sealed = finish(
+            parts("message.send", "space:s1", Some("msg1"), &payload),
+            None,
+            &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None),
+            &seal_all(&slots),
+        )
+        .unwrap();
         assert_eq!(sealed["cw"], Value::Null);
         assert!(check("message.send", &sealed).is_empty());
     }
@@ -1549,21 +1846,58 @@ mod tests {
         let payload = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[]});
         let slots = plan(parts("message.send", "space:s1", Some("msg1"), &payload), None).unwrap();
         let mut sealed = seal_all(&slots);
-        assert!(finish("message.send", &payload, &sealed).is_ok());
+        assert!(
+            finish(
+                parts("message.send", "space:s1", Some("msg1"), &payload),
+                None,
+                &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None),
+                &sealed
+            )
+            .is_ok()
+        );
         // missing one, and one that is not a sealed path (same length, so its cost is one pass)
         let short = vec![sealed[0].clone()];
-        let err = finish("message.send", &payload, &short).unwrap_err();
+        let err = finish(
+            parts("message.send", "space:s1", Some("msg1"), &payload),
+            None,
+            &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None),
+            &short,
+        )
+        .unwrap_err();
         assert!(err.contains("do not match"), "{err}");
         // an envelope at a plain path
         sealed.push(("channel_id".into(), sealed[0].1.clone()));
-        let err = finish("message.send", &payload, &sealed).unwrap_err();
+        let err = finish(
+            parts("message.send", "space:s1", Some("msg1"), &payload),
+            None,
+            &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None),
+            &sealed,
+        )
+        .unwrap_err();
         assert!(err.contains("do not match"), "{err}");
         // the same path twice
         let twice = vec![sealed[0].clone(), sealed[0].clone()];
-        assert!(finish("message.send", &payload, &twice).unwrap_err().contains("twice"));
+        assert!(
+            finish(
+                parts("message.send", "space:s1", Some("msg1"), &payload),
+                None,
+                &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None),
+                &twice
+            )
+            .unwrap_err()
+            .contains("twice")
+        );
         // not an envelope
         let not = vec![(slots[0].path.clone(), json!("plain"))];
-        assert!(finish("message.send", &payload, &not).is_err());
+        assert!(
+            finish(
+                parts("message.send", "space:s1", Some("msg1"), &payload),
+                None,
+                &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None),
+                &not
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1577,12 +1911,29 @@ mod tests {
         let slots = plan(parts("message.send", "space:s1", Some("m1"), &payload), None).unwrap();
         assert_eq!(slots.len(), n + 3);
         let sealed = seal_all(&slots);
-        assert!(finish("message.send", &payload, &sealed).is_ok());
+        assert!(
+            finish(
+                parts("message.send", "space:s1", Some("m1"), &payload),
+                None,
+                &plan_input(parts("message.send", "space:s1", Some("m1"), &payload), None),
+                &sealed
+            )
+            .is_ok()
+        );
         // the same count of slots, one of them renamed: same length, so every position is compared
         let mut renamed = sealed.clone();
         renamed[0].0 = "not_a_sealed_path".into();
         tests_counter::reset();
-        assert!(finish("message.send", &payload, &renamed).unwrap_err().contains("do not match"));
+        assert!(
+            finish(
+                parts("message.send", "space:s1", Some("m1"), &payload),
+                None,
+                &plan_input(parts("message.send", "space:s1", Some("m1"), &payload), None),
+                &renamed
+            )
+            .unwrap_err()
+            .contains("do not match")
+        );
         let compares = tests_counter::path_compares();
         assert!(compares >= sealed.len(), "one comparison per position, not fewer: {compares}");
         assert!(compares <= 2 * sealed.len(), "{compares} path comparisons for {} paths", sealed.len());
@@ -1590,7 +1941,16 @@ mod tests {
         let mut short = sealed.clone();
         short.pop();
         tests_counter::reset();
-        assert!(finish("message.send", &payload, &short).unwrap_err().contains("do not match"));
+        assert!(
+            finish(
+                parts("message.send", "space:s1", Some("m1"), &payload),
+                None,
+                &plan_input(parts("message.send", "space:s1", Some("m1"), &payload), None),
+                &short
+            )
+            .unwrap_err()
+            .contains("do not match")
+        );
         assert_eq!(tests_counter::path_compares(), 0, "a length difference needs no comparison");
         // the refill boundary is the same match over the reader's path list
         let sealed_payload = sealed_everywhere(&payload);
@@ -1618,17 +1978,35 @@ mod tests {
         assert_eq!(failures, vec![("entities".into(), "must_seal"), ("text".into(), "must_seal")]);
         // an envelope where a plain value belongs (§3.1)
         let slots = plan(parts("message.send", "space:s1", Some("msg1"), &payload), None).unwrap();
-        let mut sealed = finish("message.send", &payload, &seal_all(&slots)).unwrap();
+        let mut sealed = finish(
+            parts("message.send", "space:s1", Some("msg1"), &payload),
+            None,
+            &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None),
+            &seal_all(&slots),
+        )
+        .unwrap();
         sealed["channel_id"] = sealed["text"].clone();
         assert_eq!(check("message.send", &sealed), vec![("channel_id".into(), "bad_envelope")]);
         // a ciphertext that is not a Padmé size (§3.4)
-        let mut unpadded = finish("message.send", &payload, &seal_all(&slots)).unwrap();
+        let mut unpadded = finish(
+            parts("message.send", "space:s1", Some("msg1"), &payload),
+            None,
+            &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None),
+            &seal_all(&slots),
+        )
+        .unwrap();
         let mut ct = super::super::enc::unb64(unpadded["text"]["c"].as_str().unwrap(), "c").unwrap();
         ct.push(0);
         unpadded["text"]["c"] = json!(super::super::enc::b64(&ct));
         assert_eq!(check("message.send", &unpadded), vec![("text".into(), "bad_size")]);
         // a malformed envelope
-        let mut bad = finish("message.send", &payload, &seal_all(&slots)).unwrap();
+        let mut bad = finish(
+            parts("message.send", "space:s1", Some("msg1"), &payload),
+            None,
+            &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None),
+            &seal_all(&slots),
+        )
+        .unwrap();
         bad["text"] = json!({"$s":1});
         assert_eq!(check("message.send", &bad), vec![("text".into(), "bad_envelope")]);
     }
@@ -1637,7 +2015,13 @@ mod tests {
     fn open_reports_every_failing_path_and_changes_nothing() {
         let payload = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[]});
         let slots = plan(parts("message.send", "space:s1", Some("msg1"), &payload), None).unwrap();
-        let sealed = finish("message.send", &payload, &seal_all(&slots)).unwrap();
+        let sealed = finish(
+            parts("message.send", "space:s1", Some("msg1"), &payload),
+            None,
+            &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None),
+            &seal_all(&slots),
+        )
+        .unwrap();
         // a wrong key: every path is locked, and the result is still readable with nulls in place
         let wrong = |_: KeyRule, _: Option<&'static str>, _: &[[u8; 16]]| vec![[0x22; 32]];
         let opened = open(parts("message.send", "space:s1", Some("msg1"), &sealed), None, wrong).unwrap();
@@ -1670,7 +2054,13 @@ mod tests {
         let audiences =
             [cipher::Audience { key: &a, wrap_nonce: &[7; 12] }, cipher::Audience { key: &b, wrap_nonce: &[8; 12] }];
         let env = cipher::seal_w(&[0x55; 32], &[9; 12], &audiences, &slots[0].ad, &slots[0].canonical).unwrap();
-        let sealed = finish("pref.set", &payload, &[(slots[0].path.clone(), env.to_value())]).unwrap();
+        let sealed = finish(
+            parts("pref.set", "account:acc", None, &payload),
+            None,
+            &plan_input(parts("pref.set", "account:acc", None, &payload), None),
+            &[(slots[0].path.clone(), env.to_value())],
+        )
+        .unwrap();
         assert!(check("pref.set", &sealed).is_empty());
         for key in [a, b] {
             let held = move |_: KeyRule, _: Option<&'static str>, _: &[[u8; 16]]| vec![key];
@@ -1691,7 +2081,13 @@ mod tests {
         let slots = plan(parts("message.edit", "space:s1", Some("msg1"), &edit), Some(creator)).unwrap();
         let bound: Vec<&str> = slots[0].bound.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(bound, vec!["account", "channel_id", "authors", "attachments"]);
-        let sealed = finish("message.edit", &edit, &seal_all(&slots)).unwrap();
+        let sealed = finish(
+            parts("message.edit", "space:s1", Some("msg1"), &edit),
+            Some(creator),
+            &plan_input(parts("message.edit", "space:s1", Some("msg1"), &edit), Some(creator)),
+            &seal_all(&slots),
+        )
+        .unwrap();
         // opened with the same created op
         let opened =
             open(parts("message.edit", "space:s1", Some("msg1"), &sealed), Some(creator), resolve_all).unwrap().op;
@@ -1712,7 +2108,7 @@ mod tests {
         let editor = parts("message.edit", "space:s1", Some("msg1"), &edit);
         let slots = plan(editor, Some(creator)).unwrap();
         assert_eq!(slots[0].bound[0], ("account".to_string(), "\"acc_creator\"".to_string()));
-        let sealed = finish("message.edit", &edit, &seal_all(&slots)).unwrap();
+        let sealed = finish(editor, Some(creator), &plan_input(editor, Some(creator)), &seal_all(&slots)).unwrap();
         let sealed_parts = parts("message.edit", "space:s1", Some("msg1"), &sealed);
         let opened = open(sealed_parts, Some(creator), resolve_all).unwrap().op;
         assert_eq!(opened, edit);
@@ -1772,7 +2168,15 @@ mod tests {
             "quote":{"message_id":"m0","offset":0,"length":1,"text":"x","entities":[]}});
         assert!(classes::classify("message.send", &aliased).is_err());
         assert!(plan(parts("message.send", "space:s1", Some("msg1"), &aliased), None).is_err());
-        assert!(finish("message.send", &aliased, &[]).is_err());
+        assert!(
+            finish(
+                parts("message.send", "space:s1", Some("msg1"), &aliased),
+                None,
+                &plan_input(parts("message.send", "space:s1", Some("msg1"), &aliased), None),
+                &[]
+            )
+            .is_err()
+        );
         assert_eq!(check("message.send", &aliased), vec![(String::new(), "bad_input")]);
         let failures = open(parts("message.send", "space:s1", Some("msg1"), &aliased), None, resolve_all).unwrap_err();
         assert_eq!(failures, vec![(String::new(), "bad_input")]);
@@ -1826,14 +2230,29 @@ mod tests {
         // a real envelope at that path is an already-sealed value: nothing to seal, and finishing
         // with the empty list gives the op back as it stands — a retry, not a second seal
         let sealed = json!({"avatar_key":any_envelope(),"avatar_blob":[],"color":[]});
-        assert_eq!(plan(parts("channel.create", "space:s1", Some("ch1"), &sealed), None).unwrap(), Vec::new());
-        assert_eq!(finish("channel.create", &sealed, &[]).unwrap(), sealed);
+        assert_eq!(plan(parts("channel.create", "space:s1", Some("ch1"), &sealed), None).unwrap().slots, Vec::new());
+        assert_eq!(
+            finish(
+                parts("channel.create", "space:s1", Some("ch1"), &sealed),
+                None,
+                &plan_input(parts("channel.create", "space:s1", Some("ch1"), &sealed), None),
+                &[]
+            )
+            .unwrap(),
+            sealed
+        );
         // the normal contract on the same case: the 32-byte key plans, seals, finishes and opens back
         let plain = json!({"avatar_key":super::super::enc::b64(&[0x44; 32]),"avatar_blob":[],"color":[]});
         let slots = plan(parts("channel.create", "space:s1", Some("ch1"), &plain), None).unwrap();
         assert_eq!(slots.len(), 1, "{slots:?}");
         assert_eq!(slots[0].path, "avatar_key");
-        let finished = finish("channel.create", &plain, &seal_all(&slots)).unwrap();
+        let finished = finish(
+            parts("channel.create", "space:s1", Some("ch1"), &plain),
+            None,
+            &plan_input(parts("channel.create", "space:s1", Some("ch1"), &plain), None),
+            &seal_all(&slots),
+        )
+        .unwrap();
         let opened = open(parts("channel.create", "space:s1", Some("ch1"), &finished), None, resolve_all).unwrap();
         assert_eq!(opened.op, plain);
     }
@@ -1854,10 +2273,10 @@ mod tests {
             event_id: Some("op_1"),
             payload: &payload,
         };
-        assert_eq!(plan(local, None).unwrap(), Vec::new());
+        assert_eq!(plan(local, None).unwrap().slots, Vec::new());
         // the same op after ingest stamped the account is still the empty plan
         let stamped = OpParts { account_id: Some("acc"), ..local };
-        assert_eq!(plan(stamped, None).unwrap(), Vec::new());
+        assert_eq!(plan(stamped, None).unwrap().slots, Vec::new());
         // the shared fixture is that same op on the wire
         let wire: Value =
             serde_json::from_str(include_str!("../../../../fixtures/crypto/ops_plan_local_delete_empty.json")).unwrap();
@@ -1872,7 +2291,7 @@ mod tests {
             event_id: None,
             payload: &payload,
         };
-        assert_eq!(plan(parts, None).unwrap(), Vec::new());
+        assert_eq!(plan(parts, None).unwrap().slots, Vec::new());
         // an op that does have a sealed field still needs the account it binds
         let payload = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[]});
         let unsent = OpParts {
@@ -1919,7 +2338,7 @@ mod tests {
         let slots = plan(op, None).unwrap();
         let text = slots.iter().find(|s| s.path == "text").unwrap();
         assert_eq!(text.bound[0], ("account".to_string(), "\"acc\"".to_string()));
-        let sealed = finish("message.send", &payload, &seal_all(&slots)).unwrap();
+        let sealed = finish(op, None, &plan_input(op, None), &seal_all(&slots)).unwrap();
         let opened = open(
             OpParts {
                 kind: "message.send",
@@ -2005,7 +2424,13 @@ mod tests {
                         (slot.path.clone(), envelope.to_value())
                     })
                     .collect();
-                let sealed = finish(kind, &payload, &envelopes).unwrap();
+                let sealed = finish(
+                    parts(kind, "account:acc", Some("mem_kai"), &payload),
+                    None,
+                    &plan_input(parts(kind, "account:acc", Some("mem_kai"), &payload), None),
+                    &envelopes,
+                )
+                .unwrap();
                 let op = parts(kind, "account:acc", Some("mem_kai"), &sealed);
                 let owner = open(op, None, |_, field, _| profile_key(field).into_iter().collect()).unwrap();
                 assert_eq!(owner.op, payload);
@@ -2047,7 +2472,7 @@ mod tests {
         assert!(plan(op, None).unwrap_err().contains("creating op"));
         assert!(classes::bound_values_opt("message.edit", Some("acc"), &edit, "text", None).is_err());
         let slots = plan(op, Some(creator)).unwrap();
-        let sealed = finish("message.edit", &edit, &seal_all(&slots)).unwrap();
+        let sealed = finish(op, Some(creator), &plan_input(op, Some(creator)), &seal_all(&slots)).unwrap();
         let sealed_op = parts("message.edit", "space:s1", Some("msg1"), &sealed);
         assert_eq!(
             open(sealed_op, None, resolve_all).unwrap_err(),
@@ -2075,7 +2500,13 @@ mod tests {
         assert!(paths.contains(&"poll.options.a%2Ab.text"), "{paths:?}");
         assert!(paths.contains(&"handover.checklist.c%2E1.text"), "{paths:?}");
         assert!(paths.contains(&"handover.checklist.d%2A2.text"), "{paths:?}");
-        let sealed = finish("message.send", &payload, &seal_all(&slots)).unwrap();
+        let sealed = finish(
+            parts("message.send", "space:s1", Some("m1"), &payload),
+            None,
+            &plan_input(parts("message.send", "space:s1", Some("m1"), &payload), None),
+            &seal_all(&slots),
+        )
+        .unwrap();
         assert!(check("message.send", &sealed).is_empty(), "{:?}", check("message.send", &sealed));
         // the ids are untouched, so a vote or a tick still references the element
         let opened = open(parts("message.send", "space:s1", Some("m1"), &sealed), None, resolve_all).unwrap().op;
@@ -2121,7 +2552,13 @@ mod tests {
         let slots = plan(parts("message.send", "space:s1", Some("msg1"), &honest), None).unwrap();
         let paths: Vec<&str> = slots.iter().map(|s| s.path.as_str()).collect();
         assert!(paths.contains(&"quote.items.2.text"), "{paths:?}");
-        let sealed = finish("message.send", &honest, &seal_all(&slots)).unwrap();
+        let sealed = finish(
+            parts("message.send", "space:s1", Some("msg1"), &honest),
+            None,
+            &plan_input(parts("message.send", "space:s1", Some("msg1"), &honest), None),
+            &seal_all(&slots),
+        )
+        .unwrap();
         assert!(check("message.send", &sealed).is_empty());
         assert_eq!(
             open(parts("message.send", "space:s1", Some("msg1"), &sealed), None, resolve_all).unwrap().op,
@@ -2181,7 +2618,13 @@ mod tests {
         // first's id and plaintext of its own. check must never pass it.
         let honest = message(json!([{"id":"a","text":"Yes"},{"id":"b","text":"No"}]));
         let slots = plan(parts("message.send", "space:s1", Some("m1"), &honest), None).unwrap();
-        let mut sealed = finish("message.send", &honest, &seal_all(&slots)).unwrap();
+        let mut sealed = finish(
+            parts("message.send", "space:s1", Some("m1"), &honest),
+            None,
+            &plan_input(parts("message.send", "space:s1", Some("m1"), &honest), None),
+            &seal_all(&slots),
+        )
+        .unwrap();
         assert!(check("message.send", &sealed).is_empty());
         sealed["poll"]["options"][1]["id"] = json!("a");
         sealed["poll"]["options"][1]["text"] = json!("ATTACKER PLAINTEXT");
@@ -2226,7 +2669,13 @@ mod tests {
                 match planned {
                     Ok(slots) => {
                         assert!(named, "poll.options with ids {ids:?} was accepted");
-                        let sealed = finish("message.send", &payload, &seal_all(&slots)).unwrap();
+                        let sealed = finish(
+                            parts("message.send", "space:s1", Some("m1"), &payload),
+                            None,
+                            &plan_input(parts("message.send", "space:s1", Some("m1"), &payload), None),
+                            &seal_all(&slots),
+                        )
+                        .unwrap();
                         assert!(check("message.send", &sealed).is_empty(), "{ids:?}");
                         let opened =
                             open(parts("message.send", "space:s1", Some("m1"), &sealed), None, resolve_all).unwrap().op;
@@ -2254,7 +2703,13 @@ mod tests {
                 (slot.path.clone(), env.to_value())
             })
             .collect();
-        let sealed = finish("message.send", &payload, &envelopes).unwrap();
+        let sealed = finish(
+            parts("message.send", "space:s1", Some("msg1"), &payload),
+            None,
+            &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None),
+            &envelopes,
+        )
+        .unwrap();
         assert_eq!(
             open(parts("message.send", "space:s1", Some("msg1"), &sealed), None, resolve_all).unwrap_err(),
             vec![("text".into(), "bad_input")]
@@ -2487,7 +2942,7 @@ mod open_tests {
         // at the limit: one lp of exactly 65 535 bytes binds, and writer and reader agree
         let at_limit = sealed_with(2);
         assert_eq!(serde_json::to_string(&at_limit["attachments"]).unwrap().len(), 65_535);
-        assert_eq!(plan(parts("message.send", &at_limit), None).unwrap(), Vec::new());
+        assert_eq!(plan(parts("message.send", &at_limit), None).unwrap().slots, Vec::new());
         let read = open_plan(parts("message.send", &at_limit), None);
         assert!(read.failures.is_empty() && read.slots.len() == 2, "{:?}", read.failures);
         // one byte past it: the reader fails both fields `too_long`, so the writer must refuse

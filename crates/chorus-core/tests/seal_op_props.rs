@@ -19,7 +19,7 @@ use chorus_core::op::{self, CATALOGUE};
 use chorus_core::seal::classes::{
     Created, KeyRule, OpParts, SERVER_READ_PREF_KEYS, SERVER_READ_PREF_PREFIXES, Segment,
 };
-use chorus_core::seal::op::{check, finish, open, open_plan, plan};
+use chorus_core::seal::op::{check, finish, open, open_plan, plan, plan_input};
 use chorus_core::seal::{ad, cipher, enc, envelope, pad};
 use proptest::prelude::*;
 use serde_json::{Map, Value, json};
@@ -503,7 +503,8 @@ fn round_trip(kind: &str, payload: &Value) {
     let created = created_for(kind);
     let creator = created.as_ref().map(|c| Created { account_id: "acc_creator", payload: c });
     let slots = plan(parts, creator).unwrap_or_else(|e| panic!("{kind}: plan: {e}\n{payload}"));
-    let sealed = finish(kind, payload, &seal_all(&slots)).unwrap_or_else(|e| panic!("{kind}: finish: {e}"));
+    let sealed =
+        finish(parts, creator, &slots.input, &seal_all(&slots)).unwrap_or_else(|e| panic!("{kind}: finish: {e}"));
     let failures = check(kind, &sealed);
     assert!(failures.is_empty(), "{kind}: check: {failures:?}\n{sealed}");
     // the sealed op has nothing left to seal: a retry plans as the empty list, and finishing it with
@@ -526,7 +527,8 @@ fn round_trip(kind: &str, payload: &Value) {
         "{kind}: the sealed op plans slots: {:?}",
         again.iter().map(|s| &s.path).collect::<Vec<_>>()
     );
-    let unchanged = finish(kind, &sealed, &[]).unwrap_or_else(|e| panic!("{kind}: finish of the sealed op: {e}"));
+    let unchanged = finish(OpParts { payload: &sealed, ..parts }, creator, &again.input, &[])
+        .unwrap_or_else(|e| panic!("{kind}: finish of the sealed op: {e}"));
     assert_eq!(unchanged, sealed, "{kind}: finishing the sealed op with no slots changed it");
     let paths: Vec<&str> = slots.iter().map(|s| s.path.as_str()).collect();
     // the keyless opener names the same paths with the same ADs, so the cipher loop it feeds opens
@@ -672,7 +674,7 @@ fn a_sealed_feed_tree_opens_at_any_depth() {
     ]}});
     let slots = plan(parts_of("feed.set", &payload), None).unwrap();
     assert!(slots.iter().any(|s| s.path == "query_ast.args.1.args.1.args.0.value"), "{slots:?}");
-    let sealed = finish("feed.set", &payload, &seal_all(&slots)).unwrap();
+    let sealed = finish(parts_of("feed.set", &payload), None, &slots.input, &seal_all(&slots)).unwrap();
     assert!(check("feed.set", &sealed).is_empty(), "{:?}", check("feed.set", &sealed));
     let opened = open(parts_of("feed.set", &sealed), None, |rule, _, _| vec![key(rule)]).unwrap().op;
     assert_eq!(opened, payload);
@@ -702,8 +704,8 @@ fn the_json_plan_requires_the_creating_account() {
             "scope":"space:s1"})
         .to_string()
     };
-    let slots: Value = serde_json::from_str(&chorus_core::api::seal_op_plan(&op(json!("acc")), "").unwrap()).unwrap();
-    assert_eq!(slots[0]["bound"][0], json!(["account", "acc"]), "{slots}");
+    let plan: Value = serde_json::from_str(&chorus_core::api::seal_op_plan(&op(json!("acc")), "").unwrap()).unwrap();
+    assert_eq!(plan["slots"][0]["bound"][0], json!(["account", "acc"]), "{plan}");
     for account in [Value::Null, json!(""), json!({"a":1})] {
         assert!(chorus_core::api::seal_op_plan(&op(account.clone()), "").is_err(), "{account}");
     }
@@ -741,9 +743,10 @@ fn nested_value(depth: usize) -> Value {
 
 fn seal_json_op(op: &Value, created: &str, key: &[u8; 32]) -> String {
     let text = op.to_string();
-    let plan: Vec<Value> = serde_json::from_str(&api::seal_op_plan(&text, created).unwrap()).unwrap();
-    assert!(!plan.is_empty());
-    let sealed: Vec<_> = plan
+    let plan: Value = serde_json::from_str(&api::seal_op_plan(&text, created).unwrap()).unwrap();
+    let slots = plan["slots"].as_array().unwrap();
+    assert!(!slots.is_empty());
+    let sealed: Vec<_> = slots
         .iter()
         .enumerate()
         .map(|(i, slot)| {
@@ -755,7 +758,7 @@ fn seal_json_op(op: &Value, created: &str, key: &[u8; 32]) -> String {
             json!({"path": slot["path"], "envelope": envelope})
         })
         .collect();
-    api::seal_op_finish(&text, &json!(sealed).to_string()).unwrap()
+    api::seal_op_finish(&text, created, &json!({"input": plan["input"], "slots": sealed}).to_string()).unwrap()
 }
 
 #[test]
@@ -804,9 +807,11 @@ fn every_accepted_feed_plan_finishes_checks_and_opens_in_both_forms() {
         let text = op.to_string();
         let Ok(plan) = api::seal_op_plan(&text, "") else { continue };
         accepted += 1;
-        let plan: Vec<Value> = serde_json::from_str(&plan).unwrap();
+        let plan: Value = serde_json::from_str(&plan).unwrap();
         for form in ["k", "w"] {
-            let sealed: Vec<_> = plan
+            let sealed: Vec<_> = plan["slots"]
+                .as_array()
+                .unwrap()
                 .iter()
                 .enumerate()
                 .map(|(i, slot)| {
@@ -822,8 +827,9 @@ fn every_accepted_feed_plan_finishes_checks_and_opens_in_both_forms() {
                     json!({"path": slot["path"], "envelope": envelope})
                 })
                 .collect();
-            let finished = api::seal_op_finish(&text, &json!(sealed).to_string())
-                .unwrap_or_else(|e| panic!("{levels} levels, {form}: finish {e}"));
+            let finished =
+                api::seal_op_finish(&text, "", &json!({"input": plan["input"], "slots": sealed}).to_string())
+                    .unwrap_or_else(|e| panic!("{levels} levels, {form}: finish {e}"));
             let checked =
                 api::seal_op_check(&finished).unwrap_or_else(|e| panic!("{levels} levels, {form}: check {e}"));
             assert_eq!(checked, json!({"ok": true, "failures": []}).to_string(), "{levels} levels, {form}");
@@ -887,7 +893,7 @@ fn an_attacker_modified_op_is_refused() {
     let original = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],
         "poll":{"question":"q","multiple":false,"options":[{"id":"a","text":"Yes"},{"id":"b","text":"No"}]}});
     let slots = plan(parts_of("message.send", &original), None).unwrap();
-    let sealed = finish("message.send", &original, &seal_all(&slots)).unwrap();
+    let sealed = finish(parts_of("message.send", &original), None, &slots.input, &seal_all(&slots)).unwrap();
     assert!(check("message.send", &sealed).is_empty());
     assert!(open(parts_of("message.send", &sealed), None, |r, _, _| vec![key(r)]).is_ok());
 
@@ -913,7 +919,8 @@ fn an_attacker_modified_op_is_refused() {
     // from another op: the same kind, another row and another channel
     let other = json!({"channel_id":"ch2","authors":["m1"],"text":"hi","entities":[]});
     let other_slots = plan(parts_of("message.send", &other), None).unwrap();
-    let other_sealed = finish("message.send", &other, &seal_all(&other_slots)).unwrap();
+    let other_sealed =
+        finish(parts_of("message.send", &other), None, &other_slots.input, &seal_all(&other_slots)).unwrap();
     let mut borrowed = sealed.clone();
     borrowed["text"] = other_sealed["text"].clone();
     let failures = open(parts_of("message.send", &borrowed), None, |r, _, _| vec![key(r)]).unwrap_err();
@@ -960,7 +967,7 @@ fn the_generator_produces_sealed_paths() {
     // not the one-element-shadows-nothing case the reviews found
     let options = payload["poll"]["options"].as_array().expect("a poll");
     assert!(options.len() >= 2, "{options:?}");
-    let sealed = finish("message.send", &payload, &seal_all(&slots)).unwrap();
+    let sealed = finish(parts, None, &slots.input, &seal_all(&slots)).unwrap();
     for (i, option) in sealed["poll"]["options"].as_array().unwrap().iter().enumerate() {
         let id = option["id"].as_str().unwrap_or_else(|| panic!("option {i} has no id: {option}"));
         assert!(option["text"].get("$s").is_some(), "option {id} is not sealed: {option}");
@@ -1010,7 +1017,8 @@ fn accepted_plan_round_trips(kind: &str, payload: &Value) {
     let created = created_for(kind);
     let creator = created.as_ref().map(|c| Created { account_id: "acc_creator", payload: c });
     let Ok(slots) = plan(parts, creator) else { return };
-    let sealed = finish(kind, payload, &seal_all(&slots)).unwrap_or_else(|e| panic!("{kind}: finish: {e}\n{payload}"));
+    let sealed = finish(parts, creator, &slots.input, &seal_all(&slots))
+        .unwrap_or_else(|e| panic!("{kind}: finish: {e}\n{payload}"));
     let failures = check(kind, &sealed);
     assert!(failures.is_empty(), "{kind}: plan accepted an op check refuses: {failures:?}\n{payload}");
     let resolve = |rule: KeyRule, _field: Option<&'static str>, _kids: &[[u8; 16]]| vec![key(rule)];
@@ -1084,7 +1092,7 @@ fn a_plan_refuses_an_envelope_shape_at_a_plain_path() {
 fn a_structural_and_a_cipher_failure_arrive_together() {
     let payload = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[]});
     let slots = plan(parts_of("message.send", &payload), None).unwrap();
-    let mut sealed = finish("message.send", &payload, &seal_all(&slots)).unwrap();
+    let mut sealed = finish(parts_of("message.send", &payload), None, &slots.input, &seal_all(&slots)).unwrap();
     sealed["text"] = json!("plain");
     let op = parts_of("message.send", &sealed);
     let opener = open_plan(op, None);
@@ -1101,7 +1109,7 @@ fn a_structural_and_a_cipher_failure_arrive_together() {
 fn open_plan_refuses_an_envelope_at_a_plain_path_beside_the_slots() {
     let payload = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[]});
     let slots = plan(parts_of("message.send", &payload), None).unwrap();
-    let mut sealed = finish("message.send", &payload, &seal_all(&slots)).unwrap();
+    let mut sealed = finish(parts_of("message.send", &payload), None, &slots.input, &seal_all(&slots)).unwrap();
     // `reply_to` is plain and bound by nothing, so the ADs of the sealed paths do not change
     sealed["reply_to"] = sealed["text"].clone();
     let opener = open_plan(parts_of("message.send", &sealed), None);
@@ -1123,7 +1131,7 @@ fn open_plan_refuses_an_envelope_at_a_plain_path_beside_the_slots() {
 fn the_json_finish_refills_the_opener_s_paths_and_nothing_else() {
     let payload = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[]});
     let slots = plan(parts_of("message.send", &payload), None).unwrap();
-    let sealed = finish("message.send", &payload, &seal_all(&slots)).unwrap();
+    let sealed = finish(parts_of("message.send", &payload), None, &slots.input, &seal_all(&slots)).unwrap();
     let op = json!({"account_id": "acc", "entity_id": "m1", "kind": "message.send", "scope": "space:s1",
         "payload": sealed});
     let opened = json!([{"path": "entities", "value": []}, {"path": "text", "value": "opened"}]);
@@ -1231,7 +1239,7 @@ fn retry_opens(kind: &str, plain: &Value, seed: &mut Seed) {
     // names, and finishing that plan opens back to the whole record
     let mut partly = plain.clone();
     let mut already: Vec<&str> = Vec::new();
-    for slot in &slots {
+    for slot in slots.iter() {
         if seed.below(2) == 1 {
             continue;
         }
@@ -1241,12 +1249,13 @@ fn retry_opens(kind: &str, plain: &Value, seed: &mut Seed) {
     let retry = plan(parts_of(kind, &partly), creator).unwrap_or_else(|e| panic!("{kind}: retry plan: {e}\n{partly}"));
     let want: Vec<&str> = slots.iter().map(|s| s.path.as_str()).filter(|p| !already.contains(p)).collect();
     assert_eq!(retry.iter().map(|s| s.path.as_str()).collect::<Vec<_>>(), want, "{kind}: the retry's slots");
-    for slot in &retry {
+    for slot in retry.iter() {
         let planned = slots.iter().find(|s| s.path == slot.path).expect("a planned path");
         assert_eq!(slot.ad, planned.ad, "{kind}: {} AD", slot.path);
         assert_eq!(slot.canonical, planned.canonical, "{kind}: {} plaintext", slot.path);
     }
-    let sealed = finish(kind, &partly, &seal_all(&retry)).unwrap_or_else(|e| panic!("{kind}: finish: {e}"));
+    let sealed = finish(parts_of(kind, &partly), creator, &retry.input, &seal_all(&retry))
+        .unwrap_or_else(|e| panic!("{kind}: finish: {e}"));
     assert!(check(kind, &sealed).is_empty(), "{kind}: check: {:?}", check(kind, &sealed));
     let opened_plan = open_plan(parts_of(kind, &sealed), creator);
     assert!(opened_plan.failures.is_empty(), "{kind}: open_plan: {:?}", opened_plan.failures);
@@ -1261,7 +1270,11 @@ fn retry_opens(kind: &str, plain: &Value, seed: &mut Seed) {
         "{kind}: the sealed record planned {:?}",
         again.iter().map(|s| &s.path).collect::<Vec<_>>()
     );
-    assert_eq!(finish(kind, &sealed, &[]).unwrap_or_else(|e| panic!("{kind}: finishing it again: {e}")), sealed);
+    assert_eq!(
+        finish(parts_of(kind, &sealed), creator, &again.input, &[])
+            .unwrap_or_else(|e| panic!("{kind}: finishing it again: {e}")),
+        sealed
+    );
 
     // a field of a later version: the writer refuses the whole record instead of writing over the
     // marker, and the reader still reports it as newer (§3.1)
@@ -1284,7 +1297,11 @@ fn retry_opens(kind: &str, plain: &Value, seed: &mut Seed) {
                 plan(parts_of(kind, &mixed), creator).is_err(),
                 "{kind}: a later version planned in a sealed record"
             );
-            assert!(finish(kind, &mixed, &[]).is_err(), "{kind}: a later version finished in a sealed record");
+            let mixed_op = parts_of(kind, &mixed);
+            assert!(
+                finish(mixed_op, creator, &plan_input(mixed_op, creator), &[]).is_err(),
+                "{kind}: a later version finished in a sealed record"
+            );
         }
     }
 }

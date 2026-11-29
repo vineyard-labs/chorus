@@ -4,77 +4,80 @@
     "{\"account_id\":\"acc_vayne\",\"payload\":{\"attachments\":[\"att_1\"],\"authors\":[\"mem_kai\"],\"channel_id\":\"chg_general\",\"entities\":[],\"text\":\"Morning\"}}"
   ],
   "description": "an edit by another account: its envelope binds the account of the op that created the message, not the editor's (ENCRYPTION 3.3) - what to seal, with each value's associated data and canonical plaintext (3.4)",
-  "expect": [
-    {
-      "ad": "Y2hvcnVzLXNlYWwvMQAAEnNwYWNlOnNwY19sYW50ZXJucwAHbWVzc2FnZQAFbXNnXzEACGVudGl0aWVzAAQAB2FjY291bnQACyJhY2NfdmF5bmUiAApjaGFubmVsX2lkAA0iY2hnX2dlbmVyYWwiAAdhdXRob3JzAAtbIm1lbV9rYWkiXQALYXR0YWNobWVudHMACVsiYXR0XzEiXQ",
-      "bound": [
-        [
-          "account",
-          "acc_vayne"
-        ],
-        [
-          "channel_id",
-          "chg_general"
-        ],
-        [
-          "authors",
+  "expect": {
+    "input": "Xe8BY2O216D6BeshW81NwFK6Jzi27qiQQKr0Ef7_dJQ",
+    "slots": [
+      {
+        "ad": "Y2hvcnVzLXNlYWwvMQAAEnNwYWNlOnNwY19sYW50ZXJucwAHbWVzc2FnZQAFbXNnXzEACGVudGl0aWVzAAQAB2FjY291bnQACyJhY2NfdmF5bmUiAApjaGFubmVsX2lkAA0iY2hnX2dlbmVyYWwiAAdhdXRob3JzAAtbIm1lbV9rYWkiXQALYXR0YWNobWVudHMACVsiYXR0XzEiXQ",
+        "bound": [
           [
-            "mem_kai"
+            "account",
+            "acc_vayne"
+          ],
+          [
+            "channel_id",
+            "chg_general"
+          ],
+          [
+            "authors",
+            [
+              "mem_kai"
+            ]
+          ],
+          [
+            "attachments",
+            [
+              "att_1"
+            ]
           ]
         ],
-        [
-          "attachments",
-          [
-            "att_1"
-          ]
-        ]
-      ],
-      "canonical": "W10",
-      "coordinates": {
+        "canonical": "W10",
+        "coordinates": {
+          "path": "entities",
+          "row": "msg_1",
+          "scope": "space:spc_lanterns",
+          "table": "message"
+        },
+        "field": null,
         "path": "entities",
-        "row": "msg_1",
-        "scope": "space:spc_lanterns",
-        "table": "message"
+        "rule": "space"
       },
-      "field": null,
-      "path": "entities",
-      "rule": "space"
-    },
-    {
-      "ad": "Y2hvcnVzLXNlYWwvMQAAEnNwYWNlOnNwY19sYW50ZXJucwAHbWVzc2FnZQAFbXNnXzEABHRleHQABAAHYWNjb3VudAALImFjY192YXluZSIACmNoYW5uZWxfaWQADSJjaGdfZ2VuZXJhbCIAB2F1dGhvcnMAC1sibWVtX2thaSJdAAthdHRhY2htZW50cwAJWyJhdHRfMSJd",
-      "bound": [
-        [
-          "account",
-          "acc_vayne"
-        ],
-        [
-          "channel_id",
-          "chg_general"
-        ],
-        [
-          "authors",
+      {
+        "ad": "Y2hvcnVzLXNlYWwvMQAAEnNwYWNlOnNwY19sYW50ZXJucwAHbWVzc2FnZQAFbXNnXzEABHRleHQABAAHYWNjb3VudAALImFjY192YXluZSIACmNoYW5uZWxfaWQADSJjaGdfZ2VuZXJhbCIAB2F1dGhvcnMAC1sibWVtX2thaSJdAAthdHRhY2htZW50cwAJWyJhdHRfMSJd",
+        "bound": [
           [
-            "mem_kai"
+            "account",
+            "acc_vayne"
+          ],
+          [
+            "channel_id",
+            "chg_general"
+          ],
+          [
+            "authors",
+            [
+              "mem_kai"
+            ]
+          ],
+          [
+            "attachments",
+            [
+              "att_1"
+            ]
           ]
         ],
-        [
-          "attachments",
-          [
-            "att_1"
-          ]
-        ]
-      ],
-      "canonical": "Ik1vcm5pbmcsIGFsbCEi",
-      "coordinates": {
+        "canonical": "Ik1vcm5pbmcsIGFsbCEi",
+        "coordinates": {
+          "path": "text",
+          "row": "msg_1",
+          "scope": "space:spc_lanterns",
+          "table": "message"
+        },
+        "field": null,
         "path": "text",
-        "row": "msg_1",
-        "scope": "space:spc_lanterns",
-        "table": "message"
-      },
-      "field": null,
-      "path": "text",
-      "rule": "space"
-    }
-  ],
+        "rule": "space"
+      }
+    ]
+  },
   "fn": "seal_op_plan"
 }

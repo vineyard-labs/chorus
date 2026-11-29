@@ -128,7 +128,7 @@ describe('openOp: the page opens a whole op (§8.3)', () => {
     const plain = { channel_id: 'ch1', authors: ['m1'], text: 'hi', entities: [], segments: null };
     const op = { kind: 'message.send', scope: 'space:s1', entity_id: 'm1', account_id: 'acc', payload: plain };
     const plan = await sealOpPlan(op, null);
-    const adOf = (path: string): Bytes => unb64(plan.find((s) => s.path === path)!.ad);
+    const adOf = (path: string): Bytes => unb64(plan.slots.find((s) => s.path === path)!.ad);
     const nonce = new Uint8Array(12).fill(0x5a);
     // text: a ciphertext that opens but holds no JSON (§3.4), under the right key and AD
     const corrupt = await aesSeal(key.seal, nonce, pad(utf8('{bad')), adOf('text'));
@@ -330,7 +330,7 @@ describe('openOp: the page opens a whole op (§8.3)', () => {
     };
     const op = { kind: 'message.send', scope: 'space:s1', entity_id: 'm1', account_id: 'acc', payload: plain };
     const plan = await sealOpPlan(op, null);
-    const adOf = (path: string): Bytes => unb64(plan.find((s) => s.path === path)!.ad);
+    const adOf = (path: string): Bytes => unb64(plan.slots.find((s) => s.path === path)!.ad);
     const nonce = new Uint8Array(12).fill(0x6b);
     const payload = {
       ...plain,
@@ -368,7 +368,7 @@ describe('openOp: the page opens a whole op (§8.3)', () => {
       payload: { channel_id: 'ch1', authors: ['m1'], text: 'hi', entities: [] },
     };
     const plan = await sealOpPlan(op, null);
-    const adOf = (path: string): Bytes => unb64(plan.find((s) => s.path === path)!.ad);
+    const adOf = (path: string): Bytes => unb64(plan.slots.find((s) => s.path === path)!.ad);
     const nonce = new Uint8Array(12).fill(0x7c);
     const payload = {
       ...op.payload,

@@ -61,7 +61,7 @@ describe('the writer never returns a record its own reader refuses (§3.1–§3.
       code: (plan.expect as { message: string }).message,
     });
     await expect(
-      sealOpFinish(JSON.parse(String(finish.args[0])), [{ path: 'entities', envelope: FAKE }]),
+      sealOpFinish(JSON.parse(String(finish.args[0])), null, JSON.parse(String(finish.args[2])) as never),
     ).rejects.toMatchObject({ name: 'SealError', code: (finish.expect as { message: string }).message });
 
     // the reader still shows the field as newer, never as content: a fully sealed record with one
@@ -83,7 +83,7 @@ describe('the writer never returns a record its own reader refuses (§3.1–§3.
       name: 'SealError',
       code: (plan.expect as { message: string }).message,
     });
-    await expect(sealOpFinish(JSON.parse(String(finish.args[0])), [])).rejects.toMatchObject({
+    await expect(sealOpFinish(JSON.parse(String(finish.args[0])), null, JSON.parse(String(finish.args[2])) as never)).rejects.toMatchObject({
       name: 'SealError',
       code: (finish.expect as { message: string }).message,
     });
@@ -95,10 +95,10 @@ describe('the writer never returns a record its own reader refuses (§3.1–§3.
     const finished = fx('ops_finish_retry_partly_sealed_control');
     const input = JSON.parse(String(planned.args[0])) as { payload: Record<string, unknown> };
     const key = await spaceKey();
-    const slots = await sealOpPlan(input, null);
-    expect(slots.map((s) => s.path)).toEqual(['text']);
-    expect(slots).toEqual(planned.expect);
-    const op = await sealOpFinish(input, await sealSlots(slots, key));
+    const plan = await sealOpPlan(input, null);
+    expect(plan.slots.map((s) => s.path)).toEqual(['text']);
+    expect(plan).toEqual(planned.expect);
+    const op = await sealOpFinish(input, null, { input: plan.input, slots: await sealSlots(plan.slots, key) });
     // the retry wrote only the plaintext field: every other field stands exactly as it was, and
     // `text` is now an envelope under this key (the shared vector's finished form has a made-up
     // envelope there, since it cannot seal)
@@ -157,6 +157,6 @@ describe('the writer never returns a record its own reader refuses (§3.1–§3.
     });
     // the control: the same shape with two items is under the cap and plans its one plaintext field
     const small = { ...op, payload: { ...op.payload, attachments: attachments.slice(0, 3), quote: { message_id: 'q0', items: items.slice(0, 2) } } };
-    await expect(sealOpPlan(small, null)).resolves.toMatchObject([{ path: 'text' }]);
+    await expect(sealOpPlan(small, null)).resolves.toMatchObject({ slots: [{ path: 'text' }] });
   });
 });

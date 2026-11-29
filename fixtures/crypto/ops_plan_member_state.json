@@ -4,21 +4,24 @@
     ""
   ],
   "description": "a member's state, whose words are sealed with the state's audience — what to seal, with each value's associated data and padded plaintext (ENCRYPTION 3.3, 3.4)",
-  "expect": [
-    {
-      "ad": "Y2hvcnVzLXNlYWwvMQAAEWFjY291bnQ6YWNjX3ZheW5lAARwcmVmACBhY2NfdmF5bmV8fG1lbWJlcl9zdGF0dXM6bWVtX2thaQAMdmFsdWUuc2VhbGVkAAA",
-      "bound": [],
-      "coordinates": {
+  "expect": {
+    "input": "W00Bno4cE4x6KuWuPsVc0U0lssQgcIBd_IGi0OBGETc",
+    "slots": [
+      {
+        "ad": "Y2hvcnVzLXNlYWwvMQAAEWFjY291bnQ6YWNjX3ZheW5lAARwcmVmACBhY2NfdmF5bmV8fG1lbWJlcl9zdGF0dXM6bWVtX2thaQAMdmFsdWUuc2VhbGVkAAA",
+        "bound": [],
+        "canonical": "ImVudjki",
+        "coordinates": {
+          "path": "value.sealed",
+          "row": "acc_vayne||member_status:mem_kai",
+          "scope": "account:acc_vayne",
+          "table": "pref"
+        },
+        "field": "audience",
         "path": "value.sealed",
-        "row": "acc_vayne||member_status:mem_kai",
-        "scope": "account:acc_vayne",
-        "table": "pref"
-      },
-      "field": "audience",
-      "path": "value.sealed",
-      "canonical": "ImVudjki",
-      "rule": "audience"
-    }
-  ],
+        "rule": "audience"
+      }
+    ]
+  },
   "fn": "seal_op_plan"
 }

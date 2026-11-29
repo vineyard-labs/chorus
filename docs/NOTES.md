@@ -2418,3 +2418,30 @@ a 128-deep answer sits one container deeper in its file.
   where the value's length (or a comparison with 32) is judged; a forwarded read is not, and a
   destructured alias or an assignment from the read is followed to its check. Keep every pattern
   bounded: one unbounded `{...}` window still ran over every production source and took minutes.
+
+### 2026-11-29: fix round 6 - the writer returns only what every reader accepts, by construction
+
+- **One acceptance function and one limits function (`seal::op::accept`, `seal::op::limits`).**
+  Round 5 shared the per-field state read but still composed acceptance five times, and the limits
+  lived in three places, so the payload cap and the per-value `lp` limit were each missed by a writer
+  exit. Every writer exit and every reader now calls `accept`, whose `Reader` table is the only
+  place a state becomes an answer, and `limits` is the only place a limit is applied: the 256 KiB
+  payload cap (`op::MAX_PAYLOAD_BYTES`), the per-value `lp` limit and the 65 535 bound pairs
+  (`ad::ad_len`, which `ad::ad` asks before building), and the 8 MiB AD total (D-465). The source
+  scan `acceptance_and_limits_are_one_function_each` fails when either leaks into another function;
+  if you add a limit, put it in `limits`, not in a consumer.
+- **`finish` takes what `plan` took.** `finish(op, created, input, slots)`: `input` is the plan's
+  digest (`plan_input`, SHA-256 over the op's kind, identity parts, payload and creating op), so an
+  op changed between the two calls (an attachment added) is refused instead of finished into
+  envelopes that bind the old list. This supersedes round 5's note that `finish` cannot re-measure
+  the AD: it now runs the whole acceptance, bindings included, on its output. On the wire
+  `seal_op_plan` answers `{input, slots}` and `seal_op_finish(op, created, {input, slots})`.
+- **`plan` judges its own output.** It builds the record each slot will become with the smallest
+  envelope its value can take (a `k` envelope over the padded plaintext) and asks `accept` about
+  that, so a text that fits as plaintext but not once sealed is refused before anything is
+  encrypted. A `w` envelope is larger; `finish` measures the real one.
+- **The refill is a writer exit too.** `open_finish`'s output is a plaintext record a device plans
+  again, judged by the `Plain` reader: a refilled value that looks sealed is refused, since a plan
+  would keep it as an envelope rather than seal it as content.
+- **`-0` and `0` plan to different digests.** The digest binds the op as written; the slots are
+  the same. A test comparing a whole plan across the two compares `.slots`.

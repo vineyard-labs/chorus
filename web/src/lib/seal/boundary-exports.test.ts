@@ -410,7 +410,7 @@ spec(layout.sealClassify, jsonArgs('classes_account_set', ['json']));
 spec(layout.sealCoordinates, jsonArgs('classes_coordinates_card', ['json', 'text']));
 spec(layout.sealBound, jsonArgs('classes_bound_attachment', ['json', 'text', 'optJson']));
 spec(layout.sealOpPlan, jsonArgs('ops_plan_member', ['json', 'optJson']));
-spec(layout.sealOpFinish, jsonArgs('ops_finish_member', ['json', 'json']));
+spec(layout.sealOpFinish, jsonArgs('ops_finish_member', ['json', 'optJson', 'json']));
 spec(layout.sealOpCheck, jsonArgs('ops_check_attachment', ['json']));
 
 // the whole-op opener (§8.3, laneB E1d): core's keyless plan and finish, and the page's cipher loop/** One message with a single sealed path (`text`), so a finish call has one slot. */

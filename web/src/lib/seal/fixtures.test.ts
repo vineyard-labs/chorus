@@ -176,7 +176,11 @@ const table: Record<string, Entry> = {
   seal_op_finish: {
     impl: 'wasm',
     run: (f) =>
-      seal.sealOpFinish(JSON.parse(String(f.args[0])), JSON.parse(String(f.args[1])) as { path: string; envelope: unknown }[]),
+      seal.sealOpFinish(
+        JSON.parse(String(f.args[0])),
+        String(f.args[1]) === '' ? null : (JSON.parse(String(f.args[1])) as seal.SealCreatedOp),
+        JSON.parse(String(f.args[2])) as { input: string; slots: { path: string; envelope: unknown }[] },
+      ),
   },
   // §8.3's refill half, on its own: a whole op's JSON text and the opened-or-null values, as the
   // page's opener hands them back. A field of a later version takes exactly null (R7).

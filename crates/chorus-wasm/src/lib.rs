@@ -507,10 +507,11 @@ pub fn seal_op_plan(op_json: &str, created_json: &str) -> Result<String, JsError
     wrap(api::seal_op_plan(op_json, created_json))
 }
 
-/// The op with each envelope put back at its planned path: `[{path, envelope}]` in, the op out.
+/// The op with each envelope put back at its planned path: the op and creating op that were
+/// planned and `{input, slots: [{path, envelope}]}` in, the op out.
 #[wasm_bindgen(js_name = sealOpFinish)]
-pub fn seal_op_finish(op_json: &str, slots_json: &str) -> Result<String, JsError> {
-    wrap(api::seal_op_finish(op_json, slots_json))
+pub fn seal_op_finish(op_json: &str, created_json: &str, slots_json: &str) -> Result<String, JsError> {
+    wrap(api::seal_op_finish(op_json, created_json, slots_json))
 }
 
 /// What to open in one op (§8.3), without a cipher: `{slots: [{path, rule, field, coordinates,

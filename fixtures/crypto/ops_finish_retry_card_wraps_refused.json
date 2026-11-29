@@ -1,7 +1,8 @@
 {
   "args": [
     "{\"account_id\":\"acc_vayne\",\"entity_id\":\"card_1\",\"kind\":\"card.set\",\"payload\":{\"card\":{\"$s\":1,\"c\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"n\":\"AAAAAAAAAAAAAAAA\",\"w\":[[\"MzMzMzMzMzMzMzMzMzMzMw\",\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"]]},\"of_id\":\"mem_kai\",\"of_type\":\"member\"},\"scope\":\"space:spc_lanterns\"}",
-    "[]"
+    "",
+    "{\"input\":\"gocywSNgYvnWgNAtoZjHNewXOUqiCD_MshUmjukMAbM\",\"slots\":[]}"
   ],
   "description": "The same card record finished with the empty slot list plan returns for it is refused rather than returned as it stands (3.5; laneB E1 fix-r5 finding 1).",
   "expect": {

@@ -354,10 +354,11 @@ pub fn seal_op_plan(op_json: String, created_json: String) -> Result<String, Cor
     wrap(api::seal_op_plan(&op_json, &created_json))
 }
 
-/// The op with each envelope put back at its planned path: `[{path, envelope}]` in, the op out.
+/// The op with each envelope put back at its planned path: the op and creating op that were
+/// planned and `{input, slots: [{path, envelope}]}` in, the op out.
 #[uniffi::export]
-pub fn seal_op_finish(op_json: String, slots_json: String) -> Result<String, CoreError> {
-    wrap(api::seal_op_finish(&op_json, &slots_json))
+pub fn seal_op_finish(op_json: String, created_json: String, slots_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_op_finish(&op_json, &created_json, &slots_json))
 }
 
 /// The op with each opened value put back at its path (§8.3's refill): `[{path, value}]` in, the op

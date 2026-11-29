@@ -376,23 +376,42 @@ export interface SealOpSlot {
 }
 
 /**
- * What to seal in one op (§3.3), sorted by path. `created` is the creating op `{account_id,
- * payload}` an edit requires; absent or `null` for an op that binds its own values.
+ * One op's seal plan (§3.3): the slots, sorted by path, and `input`, core's digest of the op and
+ * creating op it planned. `sealOpFinish` takes the digest back with the same op and creating op,
+ * and refuses another (laneB E1 fix-r6 item 2).
  */
-export async function sealOpPlan(op: unknown, created?: SealCreatedOp | null): Promise<SealOpSlot[]> {
+export interface SealOpPlan {
+  input: string;
+  slots: SealOpSlot[];
+}
+
+/**
+ * What to seal in one op (§3.3). `created` is the creating op `{account_id, payload}` an edit
+ * requires; absent or `null` for an op that binds its own values.
+ */
+export async function sealOpPlan(op: unknown, created?: SealCreatedOp | null): Promise<SealOpPlan> {
   // the op's own JSON text is its snapshot's: a hole or a non-finite number is bad_input here, as
   // core answers for the text, never a different value planned in its place (Astra 3); a -0 is
   // written as `-0` and judged by core where it judges (laneB F6)
   const opJson = opText(op);
   const createdJson = createdText(created);
-  return call(() => wasm.sealOpPlan(opJson, createdJson), json<SealOpSlot[]>);
+  return call(() => wasm.sealOpPlan(opJson, createdJson), json<SealOpPlan>);
 }
 
-/** The op with each envelope put back at its planned path; the slots must be exactly the plan's. */
-export async function sealOpFinish(op: unknown, slots: { path: string; envelope: unknown }[]): Promise<unknown> {
+/**
+ * The op with each envelope put back at its planned path. `op` and `created` are the ones planned,
+ * `plan.input` is the digest `sealOpPlan` returned for them and `plan.slots` exactly its paths; a
+ * finished record any reader would refuse is `bad_input` (laneB E1 fix-r6 item 2).
+ */
+export async function sealOpFinish(
+  op: unknown,
+  created: SealCreatedOp | null | undefined,
+  plan: { input: string; slots: { path: string; envelope: unknown }[] },
+): Promise<unknown> {
   const opJson = opText(op);
-  const slotsJson = jsonText(slots);
-  return call(() => wasm.sealOpFinish(opJson, slotsJson), json<unknown>);
+  const createdJson = createdText(created);
+  const planJson = jsonText(plan);
+  return call(() => wasm.sealOpFinish(opJson, createdJson, planJson), json<unknown>);
 }
 
 /** The server's keyless view of a sealed op (§8.2): `{ok, failures: [[path, code], …]}`. */

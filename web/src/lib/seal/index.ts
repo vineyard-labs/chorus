@@ -105,6 +105,7 @@ export type {
   SealOpInput,
   SealOpOpenPlan,
   SealOpOpenSlot,
+  SealOpPlan,
   SealOpSlot,
 } from './layout';
 

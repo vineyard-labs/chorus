@@ -207,7 +207,7 @@ describe('a JSON argument reaches core as the value that was passed (laneB F5, A
   const member = () => JSON.parse(fixture.args[0]) as { payload: Record<string, unknown> };
 
   it('plans the member fixture as it stands', async () => {
-    expect((await sealOpPlan(member(), null)).length).toBeGreaterThan(0);
+    expect((await sealOpPlan(member(), null)).slots.length).toBeGreaterThan(0);
   });
 
   it.each([
@@ -259,7 +259,11 @@ describe('-0 in a whole op is judged where core judges it (laneB F6, Opus 2)', (
   };
 
   it('plans -0 at a plain path as the op with any other number there', async () => {
-    expect(await sealOpPlan(memberState(), null)).toEqual(vector('ops_plan_member_state').expect);
+    // the same slots as the op with 0 there; the plan's input digest binds the op as written, so
+    // it is its own (laneB E1 fix-r6 item 2)
+    expect((await sealOpPlan(memberState(), null)).slots).toEqual(
+      (vector('ops_plan_member_state').expect as { slots: unknown }).slots,
+    );
     expect((await sealClassify(memberState() as never)).plain).toContain('value.at');
     expect((await sealOpCheck(memberState())).failures).toEqual([['value.sealed', 'must_seal']]);
     expect((await sealCoordinates(memberState() as never, 'value.sealed')).path).toBe('value.sealed');
