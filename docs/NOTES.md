@@ -3524,6 +3524,34 @@ its own `chorus-core` with a newer mtime, this worktree's build reuses it: here 
 "cannot find `access` in `chorus_core`". Touching `crates/chorus-core/src/lib.rs` forces the local
 copy to rebuild; do it before a gate in a worktree that shares the target directory.
 
+## ACCESS-1a review round 7: A.4 probes are derived from the catalogue (2026-11-29)
+
+- **A hand list of probe kinds will always fall behind.** Every round found the next kind someone had
+  not listed, so A.4 now asks `chorus_core::access::reference::named_targets(&op)` — the same
+  construction `write_targets` builds the gates' targets from — which objects each write names, and
+  probes every (kind, field) it reports against an existing-but-hidden object and a fresh id, for
+  each author role the world offers. A new catalogue kind that names an object fails
+  `every_catalogue_kind_that_names_an_object_has_an_a4_probe` until it has a probe. When adding a
+  payload field that carries another object's id, add it to `named_targets` and to the probe
+  template; the coverage test also checks every `spec.fields` `*_id`/`*_ids` against
+  `NOT_NAMED_FIELDS`.
+- **Post references were never targets in the reference.** `post.create`'s `reply_to`/`repost_of`/
+  `quote.post_id`, `highlight.add`'s `post_id`, `post.react` and post reactions were absent from
+  `write_targets`, so the reference allowed what the server refused and the server refused what it
+  let through. They are `Reference` targets now, and both sides answer one account-scoped
+  `unknown_parent` hold for a hidden and an unarrived post. That turns an honest offline quote or
+  highlight of a not-yet-arrived post from a permanent refusal into a wait — the round-7 brief asked
+  for it, and it is in the report for the owner to confirm.
+- **An owner shortcut is a claim about where the target is (again).** `channel.*` was behind the same
+  owner skip `read.*` had in rounds 5–6: with `foreign_space` now reach-first, an owner could delete
+  a channel in another space, and a fresh channel id was accepted while a hidden one was named. The
+  skip needs `channel_space(entity) == Some(op space)` (except `channel.create`, whose entity is its
+  own new row).
+- **Order matters for a referenced send.** `perms::pre_related_channel_denial` refuses a sender who
+  cannot speak before judging `reply_to`/`forward_of_id`; the reference now asks the same `send`
+  question (a new `Action::Speak` in G8) for a referenced `message.send`/`forward` before the
+  references, so a non-speaker cannot learn anything from a reference in either.
+
 ## ACCESS-1a review round 6 (2026-11-29)
 
 - **A shortcut keyed on "not elsewhere" still says yes to nowhere.** The round-5 owner skip in

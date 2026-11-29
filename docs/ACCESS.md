@@ -1107,6 +1107,54 @@ threads `now` through `identity::policy`.
   created earlier in the same batch (the batch loop projects each op before the next) and in an
   earlier batch (`reg_r5_owner_read_mark_on_its_own_new_channel_still_passes`).
 
+**Round 7 (1a review r6, Kimi).** A.4's probe set is now derived, not hand-listed:
+
+- **One construction.** `chorus_core::access::reference::named_targets(&op)` returns every object a
+  write names by id (`field`, the object kind, the id) — the payload field list the reference's
+  G2–G4 targets are built from (`write_targets` consumes it) and the list the probes are generated
+  from. It is pure (no `World`), so the suite can ask it about any op.
+  `every_catalogue_kind_that_names_an_object_has_an_a4_probe` fails when a catalogue kind reports
+  a named object and `PROBE_KINDS` has no probe for it, when a catalogue `*_id`/`*_ids` field is
+  neither reported nor declared in `NOT_NAMED_FIELDS` with a reason, or when a probe kind is not a
+  catalogue kind. `PROBE_SKIPPED` names, with reasons, the only slots not paired (a fresh id the
+  author itself creates — §6.1's accepted create-only oracle, D-446 — and the author's own member).
+- **What runs.** For a quarter of the kinds per pass (so every kind within four passes) and each
+  author role the world offers — owner of the op's space, present member of the shared space,
+  outsider (the target's own space) — two ops that differ only in one named id (an existing object
+  the author cannot see, a fresh id, fresh entities otherwise) must answer alike; each half must
+  equal the reference; a split the reference does not make is a leak unless a listed entry explains
+  each half (`known_drift.json`).
+- **Post references are targets.** `post.create`'s `reply_to`/`repost_of`/`quote.post_id`,
+  `highlight.add`'s `post_id`, `post.react`/`unreact` and a post-targeted `reaction.add`/`remove`,
+  and `post.poll_close`'s parent are `Reference` targets in the reference. A post the author may
+  not read and one the log never saw get one account-scoped `unknown_parent` hold — a space-scoped
+  post reaction holds for the space's owner or a present member and answers "no such message" for
+  anyone else, the same pair `target_hold` gives a message. The server answers the same
+  (`visibility::post_readable` now distinguishes *unreadable* from *absent*, and
+  `perms::related_refusal_denial` makes both a hold). This changes user-visible behaviour for an
+  honest offline reference (a quote or highlight of a post that has not arrived waits instead of
+  failing), which the owner's brief for round 7 asked for; the round-7 report records it for the
+  owner to confirm.
+- **Send destinations and channel ops.** A `message.send`/`forward` destination the log never saw
+  takes the send-permission text before the owner's shortcut (`perms::write_decision`), and an
+  owner's `channel.*` write names only a channel the server placed in the op's own space — otherwise
+  the target rules answer, so hidden and unknown are alike. `perms::foreign_space` and
+  `ingest::foreign_scope` apply the reach-first rule (a channel it cannot see is not named as "in
+  another space"), and the reference gains `Action::Speak` (G8's channel `send`), asked for a
+  referenced send before the reference is judged, matching the server's
+  `perms::pre_related_channel_denial`.
+- **Poll parents.** `polls::close_denied` asks `can_act` right after loading the parent, before
+  authorship and scope, as vote and nudge already did.
+
+**Bounds.** A member, group, field or highlight row is the account's own payload id (D-119,
+first scope): the pair can split on existence in both server and reference, because ownership is
+visibility-independent, so §2.3's hold rule does not reach it (the coverage test names those kinds
+in `PROBE_KIND_SKIPPED` with that reason). A `space.*` op's entity is the place it is sent in, and
+scope access refuses an unwritable one before any target rule (D-119, §2.4). `post.attachment`'s
+entity is the attachment row, not a post. `pinned_post_id`, `short_id`, `pk_id`, `parent_id`,
+`space_id`, `member_ids` and `type_id` are not named object targets (`NOT_NAMED_FIELDS`, with
+reasons).
+
 **Seeds and shrinking.** The test builds its own `ProptestConfig`: `cases` from `ACCESS_CASES`
 (default 18), `rng_seed: RngSeed::Fixed(ACCESS_SEED)` (nightly passes a date seed and prints it),
 and `failure_persistence` pointing at the regression file (which stores the **pre-shrink** seed,
@@ -1127,7 +1175,7 @@ Corrected for A.4 rotation and G7 (release build, SQLite in memory, ≤ 4 accoun
 | read matrix, G7 for restricted pairs | load + resolve on both sides, 0.05–0.15 ms each | 12 ms |
 | read matrix, reference | ≈ 1,100 evaluations × 5 µs | 6 ms |
 | write matrix (touched objects + one eighth) | ≈ 130 dry runs × 150 µs, plus reference | 20 ms |
-| hidden = unknown (A.4 rotated every 4 steps: ≈ 50 dry runs) + notifications | | 10 ms |
+| hidden = unknown (A.4 rotated every 4 steps: ≈ 50 dry runs; round 7's derived probes add a quarter of their kinds per pass, ≈ 30 more) + notifications | | 13 ms |
 | one reader family | | 12 ms |
 | **step total** | | **≈ 80 ms** |
 
@@ -1175,6 +1223,11 @@ against IDENTITY §5.8), own messages after losing `view` (D-453), guest history
   "no such channel"); owner early reactions are held; D3's fifth read-only text ("This thread's chat
   can't be found", `GONE`) becomes `Unknown`; threads whose parent was purged **before D-463 / amended
   D-457** (tombstones lacking `channel_id`) keep NULL `root_channel_id` and get `Deny(forbidden, ...)`.
+- **Post references** (round 7): a private or not-yet-arrived post named by `post.create`'s
+  `reply_to`/`repost_of`/`quote`, `highlight.add`, `post.react` or a post reaction is
+  `Pending(unknown_parent, 30 s)` for an `account:`-scoped op (a space-scoped post reaction holds
+  for the space's owner or a present member and says "no such message" to anyone else), where the
+  server used to answer `forbidden` "that item is private" for a hidden post and accept a fresh id.
 
 ### 6.4 Fixtures
 
@@ -1365,6 +1418,15 @@ From the round-5 re-review (Kimi), answered in round 6:
 | Finding | Killed by | Case |
 | --- | --- | --- |
 | High 1 a channel-only `read.set` split hidden from unknown for an owner | the owner's `view` shortcut needs the channel projected in the op's own space; A.4's `read.*@ownch` probes | `reg_r5_owner_channel_only_read_set_foreign_and_unknown_answer_alike`, `reg_r5_owner_read_mark_on_its_own_new_channel_still_passes` |
+
+From the round-6 re-review (Kimi), answered in round 7:
+
+| Finding | Killed by | Case |
+| --- | --- | --- |
+| High 1 an owner split a hidden destination channel from an unknown one with `message.send`/`forward` | the send-permission answer for a destination the log never saw, before the owner's shortcut; A.4's derived channel probes | `reg_r6_owner_send_to_foreign_and_unknown_channel_answer_alike` |
+| High 2 a private post reference refused while a fresh id was accepted | post references are `Reference` targets in the reference; one account-scoped `unknown_parent` hold for both (`visibility::post_readable`, `perms::related_refusal_denial`); A.4's derived post probes | `reg_r6_private_and_unknown_post_references_answer_alike` |
+| High 3 `post.poll_close` checked authorship before readability | `can_act` before the author and scope checks, as vote and nudge already did | `reg_r6_post_poll_close_private_and_unknown_answer_alike` |
+| (found by the derived probes) an owner's `channel.*` write on another space's channel answered "in another space" while a fresh id was accepted | the owner's shortcut needs the channel in the op's own space; reach-first in `foreign_space` and `foreign_scope` | `reg_r7_owner_channel_op_on_foreign_and_unknown_channel_answers_alike` |
 
 ---
 
