@@ -21,9 +21,12 @@ vi.mock('./persist', () => ({
   },
   saveDevice: async () => {},
   loadOps: async () => [],
-  save: async (_c: unknown, opsOnly: boolean) => { log.push(opsOnly ? 'save-ops' : 'save-meta'); },
+  save: async (_c: unknown, fence: { open?: string }) => { log.push(fence.open === 'own-ops' ? 'save-ops' : 'save-meta'); },
   saveSnapshot: async () => {},
   mergeJournal: () => [],
+  claimGeneration: async () => 1,
+  fenceHolds: async () => true,
+  FenceLost: class FenceLost extends Error {},
 }));
 vi.mock('./erase', () => ({ eraseKeptCopy: async () => {}, erasedHere: () => false, forgetErased() {}, forgetTab() {} }));
 vi.mock('./uploads', () => ({ flushUploads: async () => {}, stageBlob: async () => {} }));

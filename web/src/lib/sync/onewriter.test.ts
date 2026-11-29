@@ -15,11 +15,14 @@ vi.mock('./persist', () => ({
   loadHead: async () => ({ device, meta: null, hlc: '', snapshot: null }),
   saveDevice: async () => {},
   loadOps: async () => [],
-  save: async (c: { removed?: string[] }, opsOnly: boolean) => {
-    log.push(`${opsOnly ? 'save-ops' : 'save-meta'}${c.removed?.length ? `:-${c.removed.join(',')}` : ''}`);
+  save: async (c: { removed?: string[] }, fence: { open?: string }) => {
+    log.push(`${fence.open === 'own-ops' ? 'save-ops' : 'save-meta'}${c.removed?.length ? `:-${c.removed.join(',')}` : ''}`);
   },
   saveSnapshot: async () => {},
   mergeJournal: () => [],
+  claimGeneration: async () => 1,
+  fenceHolds: async () => true,
+  FenceLost: class FenceLost extends Error {},
 }));
 vi.mock('./erase', () => ({ eraseKeptCopy: async () => {}, erasedHere: () => false, forgetErased() {}, forgetTab() {} }));
 vi.mock('./uploads', () => ({ flushUploads: async () => {}, stageBlob: async () => {} }));

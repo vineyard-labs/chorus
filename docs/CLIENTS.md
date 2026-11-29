@@ -393,6 +393,15 @@ in a toast.
   - **A tab that loses the lock while open** (the browser lets another tab steal it) stops
     syncing and writing the shared metadata at once and follows; if the lock comes back it takes
     over from what is saved.
+  - **Fencing** (SYNC §6.5): the syncing tab is whoever holds the current *lock generation*, a
+    counter in IndexedDB that a tab raises as soon as the lock is granted to it, before it reads
+    anything. Every write of the shared state is one transaction that checks it first (`write` in
+    `persist.ts`, the only code that writes IndexedDB), the socket opens only after a check, and
+    frames leave only after the save before them committed under it. A tab whose generation is no
+    longer current — its lock was taken while it opened, or while a slow save ran — therefore
+    writes and sends nothing, steps down, builds again from what is saved and follows. A dismissal
+    or cancel done for another tab is answered only once its fenced save committed; otherwise that
+    tab gets the one-tab refusal.
   - **No Web Locks** (a plain-http address): every tab syncs, as before.
   - **The safety net under all of this is in core:** when a replica opens, any unconfirmed op
     that the saved metadata doesn't list goes back in the outbox (`relist_unsent`). Two writers

@@ -617,6 +617,35 @@ remove the paths.
   (`a_held_restore_copy_of_another_account_is_not_readable_until_confirmed`). The device's own
   account's copies stay shown. **Owner-confirmed (D-469, 2026-11-29):** this hiding is the intended
   behaviour, not a regression to fix; reviewers need not raise it again.
+- **Fencing: the syncing tab is whoever holds the current lock generation (ACCESS-core-deps r11).**
+  Rounds 6–10 closed web tab races one at a time (a lock taken while a tab still opened, a save
+  that finished after the lock went); this removes the class. IndexedDB keeps a counter, the lock
+  generation, with the metadata it guards (`kv` key `lock_generation`). A tab the Web Lock is
+  granted to raises it in its own transaction **before it reads anything** (`claimGeneration`).
+  Every write the syncing tab makes to the shared state — ops, removals, tombstones, the outbox and
+  the rest of the metadata, the clock, the snapshot — is one transaction that first reads the
+  stored generation and aborts unless it is the tab's own (`write` in `persist.ts`, the one way
+  the web client writes IndexedDB). A change made while the tab synced is written under the
+  generation it held then, whole, or not at all: never downgraded to a follower's ops-only save.
+  The socket opens only after such a check (`open`), and every frame the engine makes leaves only
+  after the save before it committed under the fence (`changed` → `send`). `lead()` takes the
+  generation and refuses without it. A fence that fails writes nothing, sends nothing, and the tab
+  steps down (`stepDown`, the one way a tab stops syncing): it closes its socket, builds its replica
+  again from what is saved (what it held only in memory was never written) and follows. IndexedDB
+  runs transactions over the same store in the order they were made, so a tab that raised the
+  generation reads only after every write fenced with the old one has committed, and every such
+  write made after that fails: **a stale tab cannot write or send by construction, whatever its
+  awaits were doing when the lock went.** An action done for a follower (a dismissal, a cancel) is
+  acknowledged only after its fenced transaction committed; if the fence failed the follower gets
+  the one-tab refusal above and nothing is acknowledged. A tab that doesn't sync writes only the
+  ops it made, each only if no copy is stored, so it never replaces another tab's copy. Tests:
+  `web/src/lib/sync/fencing.test.ts` (`startup_lock_steal_before_open_completes_never_leads`, paused
+  in the head read and in an op slice; `lock_steal_during_cancel_save_does_not_ack_or_resend`, a
+  slow earlier save), with the real core and the real `persist.ts` over a fake IndexedDB that keeps
+  the transaction order (`browser.test.kit.ts`); guarded by
+  `crates/chorus-server/tests/fenced_writes_choke_point.rs`, which fails on an IndexedDB write
+  outside `write`, on the shared state written with an open fence, or on a frame put on the socket
+  outside the fenced path, each with a planted violation.
 
 **What the person gave up stays given up, in every tab.** Cancelling a held op (D-076) or
 dismissing a refused one takes it out of both queues and leaves a tombstone in the saved outbox

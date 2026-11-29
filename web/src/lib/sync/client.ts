@@ -2,7 +2,7 @@
 // Durable protocol logic is in chorus-core (WebReplica); ephemeral typing stays in TypeScript.
 import { WebReplica, newId } from '../core/pkg/chorus_wasm.js';
 import type { SwitchRow } from '../front.svelte';
-import { loadHead, loadOps, mergeJournal, save, saveDevice, saveSnapshot, type Changes, type DeviceRecord, type Head, type SignedOut, type Snapshot } from './persist';
+import { claimGeneration, fenceHolds, FenceLost, loadHead, loadOps, mergeJournal, save, saveDevice, saveSnapshot, type Changes, type DeviceRecord, type Fence, type Head, type SignedOut, type Snapshot } from './persist';
 import { eraseKeptCopy, erasedHere, forgetErased, forgetTab } from './erase';
 import { apiBase, renew } from './device';
 import { ONE_TAB_TEXT, slowDown } from '../notices';
@@ -79,12 +79,25 @@ type BusMessage =
   | { t: 'ops'; ops: { id: string }[] }
   | { t: 'changed'; ops: { id: string }[]; removed: string[] }
   | { t: 'ask'; req: string; act: 'dismiss' | 'cancel-held'; id: string }
-  | { t: 'answer'; req: string; ok: boolean }
+  | { t: 'answer'; req: string; ok: boolean; refused?: boolean }
   | { t: 'erased' }
   | { t: 'relinked' };
 
 /** How long a tab that doesn't sync waits for the syncing tab to answer an `ask` (D-468). */
 const ASK_WITHIN_MS = 5_000;
+
+/** A browser without Web Locks (a plain-http address): every tab syncs, as before. */
+const NO_LOCKS: Fence = { open: 'no-web-locks' };
+/** What a tab that doesn't sync writes: the ops it made, never over a stored copy. */
+const OWN_OPS: Fence = { open: 'own-ops' };
+
+/** How a save ended (`changed`): committed, refused by the fence, or failed (storage). */
+type Saved = 'saved' | 'fence' | 'failed';
+
+/** The syncing tab could not do what it was asked durably: its fence failed (another tab syncs). */
+class Refused extends Error {
+  constructor() { super(ONE_TAB_TEXT); }
+}
 
 /** Two sets of changes as one save: the later copy of an op wins, and the latest metadata. */
 /** Where ops not yet in IndexedDB wait when the page goes away (`pagehide` allows only
@@ -111,7 +124,7 @@ async function restoreUnsaved(): Promise<void> {
     return;
   }
   if (!Array.isArray(ops) || !ops.length) return;
-  await save({ ops, hlc_last: '' }, true);
+  await save({ ops, hlc_last: '' }, OWN_OPS);
   try { localStorage.removeItem(UNSAVED); } catch { /* kept: saving it again is harmless */ }
 }
 
@@ -198,11 +211,21 @@ export class SyncClient {
   private waitingOps: { id: string }[] | null = null;
   /** Lets go of the lock while this tab holds it. */
   private release: (() => void) | null = null;
+  /** The lock generation this tab raised when the lock was granted to it (SYNC §6.5 fencing): every
+   * write of the shared state and every send of the syncing tab is checked against it. null: no
+   * grant (another tab syncs). */
+  private fence: Fence | null = null;
+  /** A request for the lock is queued (`follow`): one at a time. */
+  private queued = false;
+  /** The socket a `connecting` move opens, once its fence check passed: a later move supersedes. */
+  private opens = 0;
+  /** A rebuild from what is saved after stepping down (`reopen`), which a takeover waits for. */
+  private rebuilt: Promise<void> = Promise.resolve();
   /** Said once on the connection strip, then gone: an action this tab could not do here. */
   notice: string | null = null;
   private noticeTimer: ReturnType<typeof setTimeout> | null = null;
   /** Asks this tab sent the syncing tab, by request id (D-468: one writer of the shared metadata). */
-  private asks = new Map<string, (ok: boolean) => void>();
+  private asks = new Map<string, (a: { ok: boolean; refused?: boolean }) => void>();
   private bus: BroadcastChannel | null = null;
   /** Changes a save couldn't write (the browser's storage is full): tried again with the next
    * save, so nothing made here is lost while the tab is open (R29). */
@@ -228,7 +251,8 @@ export class SyncClient {
   async start(): Promise<void> {
     // open-time marks (CLIENTS.md §4.3: a 100k-op device opens in ≤ 2 s); web/perf measures them
     performance.mark('chorus:start');
-    // the lock first, then the disk (D-467): a tab holding it reads what no other tab can change
+    // the lock and a new generation first, then the disk (D-467, SYNC §6.5 fencing): a tab holding
+    // the current generation reads what no other tab can change
     const first = await this.lockFirst();
     const p = await loadHead();
     performance.mark('chorus:loaded');
@@ -251,7 +275,7 @@ export class SyncClient {
       return;
     }
     this.started = true;
-    if (first) this.waitingOps = [];
+    if (first && this.fence === first) this.waitingOps = [];
     // the replica and outbox are the only copy of offline work: ask not to be evicted
     void keepStorage();
     await restoreUnsaved();
@@ -312,8 +336,9 @@ export class SyncClient {
     return { replica, adopted: replica.adopt(digest) };
   }
 
-  /** Open this tab's replica from what is saved, a slice at a time; then sync. */
-  private async openOps(p: Head, snapshot: Snapshot | null, first: boolean): Promise<void> {
+  /** Open this tab's replica from what is saved, a slice at a time; then sync, if the grant `first`
+   * (the fence raised before the disk was read) is still this tab's. */
+  private async openOps(p: Head, snapshot: Snapshot | null, first: Fence | null): Promise<void> {
     const { adopted } = await this.openSaved(p, snapshot && this.cached ? snapshot.digest : '', (r) => { this.replica = r; });
     this.opening = false;
     if (adopted) this.refresh(); // ops created while opening
@@ -325,8 +350,7 @@ export class SyncClient {
     performance.mark('chorus:restored');
     this.keepAll = await keepEverything();
     this.emit();
-    if (first) this.lead();
-    else this.follow();
+    if (!(first && this.lead(first))) this.follow();
   }
 
   private get locks(): LockManager | undefined {
@@ -334,80 +358,160 @@ export class SyncClient {
   }
 
   /**
-   * Take the `chorus-sync` lock if no tab holds it, before anything is read (D-467). True when
-   * this tab got it (held until the tab goes, or `letLockGo`), or when there are no Web Locks (a
-   * plain-http address: every tab syncs, as before).
+   * Take the `chorus-sync` lock if no tab holds it, and raise the lock generation, before anything
+   * is read (D-467, SYNC §6.5 fencing). The fence when this tab got both (the lock is held until the
+   * tab goes, `letLockGo`, or the browser takes it), `NO_LOCKS` when there are no Web Locks (a
+   * plain-http address: every tab syncs, as before), null when another tab holds the lock.
    */
-  private lockFirst(): Promise<boolean> {
+  private lockFirst(): Promise<Fence | null> {
     const locks = this.locks;
-    if (!locks || this.release) return Promise.resolve(true);
+    if (!locks) return Promise.resolve((this.fence = NO_LOCKS));
+    if (this.release) return Promise.resolve(this.fence);
     return new Promise((resolve) => {
       let mine: (() => void) | null = null;
       locks
         .request('chorus-sync', { ifAvailable: true }, (lock) => {
-          resolve(!!lock);
-          return lock ? new Promise<void>((done) => { this.release = mine = done; }) : undefined;
+          if (!lock) {
+            resolve(null);
+            return undefined;
+          }
+          return new Promise<void>((done) => {
+            this.release = mine = done;
+            void this.claim(done).then(resolve);
+          });
         })
         .then(() => this.lockGone(mine), (e) => {
           if (!mine) {
             console.warn('asking for the sync lock failed', e);
-            resolve(false);
+            resolve(null);
           } else this.lockGone(mine);
         });
     });
   }
 
+  /** The lock was granted (`mine`): raise the generation before anything is read. The fence, or
+   * null when the lock went meanwhile (or IndexedDB could not be written). */
+  private async claim(mine: () => void): Promise<Fence | null> {
+    let gen: number;
+    try {
+      gen = await claimGeneration();
+    } catch (e) {
+      console.warn('raising the sync lock generation failed', e);
+      return null;
+    }
+    if (this.release !== mine) return null;
+    this.fence = { gen };
+    return this.fence;
+  }
+
   /**
    * The request that held the lock ended. Through `letLockGo` nothing more happens; otherwise the
-   * browser took the lock from this tab while it is open (another tab stole it): it stops syncing
-   * and writing the shared metadata at once, and follows. If the lock comes back it takes over from
-   * what is saved, as any tab does (D-469).
+   * browser took the lock from this tab while it is open (another tab stole it): it steps down.
    */
   private lockGone(mine: (() => void) | null): void {
     if (!mine || this.release !== mine) return;
     this.release = null;
-    const was = this.leader || this.waitingOps !== null;
+    this.stepDown();
+  }
+
+  /** A fenced write or check failed: another tab raised the generation since `fence` was raised. */
+  private lostFence(fence: Fence | null): void {
+    if (fence && this.fence === fence) this.stepDown();
+  }
+
+  /**
+   * The one way a tab stops syncing: the browser took its lock, or a fence check found another
+   * generation. It forgets its grant at once (`lead` refuses without one, and every write and send
+   * of a syncing tab is checked against it), closes its socket, builds its replica again from what
+   * is saved (what it held only in memory as the syncing tab was never written: D-468 A) and
+   * follows. If the lock comes back it takes over from what is saved, as any tab does (D-469).
+   */
+  private stepDown(): void {
+    const had = this.fence !== null && this.fence !== NO_LOCKS;
+    const led = this.leader;
+    const mine = this.release;
+    this.release = null;
+    mine?.(); // a lock this tab still thinks it holds is another tab's now
+    this.fence = null;
     this.leader = false;
     this.waitingOps = null;
-    if (!was) return;
+    this.unsaved = null; // a change made while syncing is written under its fence or not at all
     if (this.status === 'connecting' || this.status === 'live' || this.status === 'renewing') this.move('offline');
+    if (!had || !this.started || this.opening) return; // still opening: `openOps` follows at its end
+    if (led) this.reopen();
     this.follow();
   }
 
   private letLockGo(): void {
     this.release?.();
     this.release = null;
+    this.fence = null;
+  }
+
+  /** Build this tab's replica again from what is saved, now that it no longer syncs. */
+  private reopen(): void {
+    this.rebuilt = this.rebuilt
+      .then(async () => {
+        await this.saving.catch(() => {});
+        const old = this.replica;
+        if (!old || this.leader) return;
+        const p = await loadHead();
+        const { replica } = await this.openSaved(p, '');
+        if (this.leader || this.replica !== old) {
+          replica.free();
+          return;
+        }
+        // ops made here that are not on the disk: this tab's own, through the outbox rules
+        const unsaved = [...this.notSaved.values()];
+        if (unsaved.length) replica.adoptLocal(JSON.stringify(unsaved), Date.now());
+        this.replica = replica;
+        old.free();
+        this.refresh();
+        this.changed(); // as a tab that doesn't sync: its own ops to the disk and the syncing tab
+      })
+      .catch((e) => console.error('rebuilding the replica failed', e));
   }
 
   /** Another tab syncs: follow it; when the lock comes here, take over (D-469). */
   private follow(): void {
     this.bus?.postMessage({ t: 'hello' } satisfies BusMessage);
+    if (!this.locks || this.queued || this.release) return;
+    this.queued = true;
     let mine: (() => void) | null = null;
     void this.locks
-      ?.request('chorus-sync', () => {
+      .request('chorus-sync', () => {
+        this.queued = false;
         this.waitingOps = [];
         return new Promise<void>((done) => {
           this.release = mine = done;
-          void this.takeOver(done);
+          void this.claim(done).then((fence) => {
+            if (fence) void this.takeOver(done, fence);
+            else if (this.release === done) this.letLockGo();
+          });
         });
       })
-      .then(() => this.lockGone(mine), () => this.lockGone(mine));
+      .then(() => this.lockGone(mine), () => {
+        this.queued = false;
+        this.lockGone(mine);
+      });
   }
 
   /**
-   * The lock came to this tab after it read the disk. What the last syncing tab saved is the
-   * truth, ops it made and never sent and what the person gave up there included: this tab builds
-   * its replica again from it (`openSaved`, as a reload does) once its own ops are on the disk, and
-   * only then syncs (`lead`). Until then no socket and no metadata saved. Restore copies on their way
-   * are no exception: the build is the one a reload makes, so this tab carries the restore on (D-469).
+   * The lock came to this tab after it read the disk, and it raised the generation (`fence`). What
+   * the last syncing tab saved is the truth, ops it made and never sent and what the person gave up
+   * there included: this tab builds its replica again from it (`openSaved`, as a reload does) once
+   * its own ops are on the disk, and only then syncs (`lead`). Until then no socket and no metadata
+   * saved. Restore copies on their way are no exception: the build is the one a reload makes, so
+   * this tab carries the restore on (D-469).
    */
-  private async takeOver(mine: () => void): Promise<void> {
+  private async takeOver(mine: () => void, fence: Fence): Promise<void> {
+    await this.rebuilt;
     await this.saving.catch(() => {}); // what this tab made is on the disk before it is read
     const p = await loadHead();
     const old = this.replica;
     if (!old) return this.letLockGo();
     const { replica } = await this.openSaved(p, '');
-    if (this.release !== mine) return replica.free(); // the lock was taken from this tab meanwhile
+    if (this.release !== mine || this.fence !== fence) return replica.free(); // the lock went meanwhile
     if (this.replica !== old) {
       replica.free();
       return this.letLockGo();
@@ -418,21 +522,24 @@ export class SyncClient {
     this.replica = replica;
     old.free();
     this.refresh(); // the whole projection again
-    this.lead();
+    this.lead(fence);
   }
 
-  /** This tab syncs: what other tabs sent while it got ready joins the outbox, then it connects. */
-  private lead(): void {
+  /** This tab syncs, if `fence` is still its grant; otherwise it refuses (false). What other tabs
+   * sent while it got ready joins the outbox, then it connects. */
+  private lead(fence: Fence): boolean {
+    if (this.fence !== fence) return false;
     this.leader = true;
     const waiting = this.waitingOps ?? [];
     this.waitingOps = null;
     // the last syncing tab learned this device was signed out: so is this one
-    if (this.status === 'signed-out' || !this.replica) return;
+    if (this.status === 'signed-out' || !this.replica) return true;
     // a status shown so far was the last syncing tab's; this one holds no socket yet
     this.status = 'offline';
     if (waiting.length) this.replica.adoptLocal(JSON.stringify(waiting), Date.now());
     this.changed();
     this.connect();
+    return true;
   }
 
   private onBus(m: BusMessage): void {
@@ -451,7 +558,7 @@ export class SyncClient {
       return;
     }
     if (m.t === 'answer') {
-      this.asks.get(m.req)?.(m.ok);
+      this.asks.get(m.req)?.(m);
       this.asks.delete(m.req);
       return;
     }
@@ -476,8 +583,7 @@ export class SyncClient {
       if (m.t === 'hello') this.bus?.postMessage({ t: 'status', status: this.status } satisfies BusMessage);
       if (m.t === 'ask') void this.answer(m);
       if (m.t === 'ops' && m.ops.length) {
-        this.sendAll(JSON.parse(this.replica.adoptLocal(JSON.stringify(m.ops), Date.now())) as unknown[]);
-        this.changed();
+        this.changed(JSON.parse(this.replica.adoptLocal(JSON.stringify(m.ops), Date.now())) as unknown[]);
         if (this.device) void flushUploads(this.device); // files staged with them
       }
       return;
@@ -697,7 +803,11 @@ export class SyncClient {
     this.refresh();
     const snapshot: Snapshot = { projection: JSON.stringify(this.cached), digest: this.replica.projectionDigest(), at: Date.now() };
     this.snapshotDirty = false;
-    this.saving = this.saving.then(() => saveSnapshot(snapshot)).catch((e) => console.error('snapshot failed', e));
+    const fence = this.fence;
+    if (!fence) return;
+    this.saving = this.saving
+      .then(() => saveSnapshot(snapshot, fence))
+      .catch((e) => (e instanceof FenceLost ? this.lostFence(fence) : console.error('snapshot failed', e)));
   }
 
   /** After enrolment. A browser that was signed out starts again from what is saved: the kept
@@ -732,33 +842,50 @@ export class SyncClient {
   /** Don't send a held message after all (slow mode, D-076); it's deleted from this device. A tab
    * that doesn't sync asks the syncing tab, which owns the outbox (D-468). */
   cancelHeld(messageId: string): Promise<boolean> {
-    return this.leader || !this.bus ? Promise.resolve(this.cancelHere(messageId)) : this.ask('cancel-held', messageId);
+    return this.leader || !this.bus ? this.here(this.cancelHere(messageId)) : this.ask('cancel-held', messageId);
   }
 
-  private cancelHere(messageId: string): boolean {
+  /** Done in the syncing tab: true once saved under its fence (SYNC §6.5), false when there was
+   * nothing to do or saving failed; refused (`Refused`) when the fence failed: nothing was written,
+   * and the tab steps down and builds again from what is saved. */
+  private cancelHere(messageId: string): Promise<boolean> {
     const h = this.heldUntil[messageId];
-    if (!h || !this.replica?.cancelHeld(h.op)) return false;
+    if (!h || !this.replica?.cancelHeld(h.op)) return Promise.resolve(false);
     // what waited on it goes now, not at some later event (Astra r7 #10): a pump
-    this.sendAll(JSON.parse(this.replica.tick(Date.now())) as unknown[]);
-    this.changed();
-    return true;
+    return this.durably(this.changed(JSON.parse(this.replica.tick(Date.now())) as unknown[]));
+  }
+
+  private async durably(saved: Promise<Saved>): Promise<boolean> {
+    const r = await saved;
+    if (r === 'fence') throw new Refused();
+    return r === 'saved';
+  }
+
+  /** What this tab did itself, as the person sees it: a refusal says the one-tab text. */
+  private async here(done: Promise<boolean>): Promise<boolean> {
+    try {
+      return await done;
+    } catch (e) {
+      if (e instanceof Refused) this.say(ONE_TAB_TEXT);
+      throw e;
+    }
   }
 
   /** Let go of a refused op once seen (deleted from this device too). A tab that doesn't sync asks
    * the syncing tab, the one writer of the shared metadata (D-468, Astra r7 #8): a dismissal made
    * only in this tab's memory would be back once it closed. */
   dismissIssue(id: string): Promise<boolean> {
-    return this.leader || !this.bus ? Promise.resolve(this.dismissHere(id)) : this.ask('dismiss', id);
+    return this.leader || !this.bus ? this.here(this.dismissHere(id)) : this.ask('dismiss', id);
   }
 
-  private dismissHere(id: string): boolean {
-    if (!this.replica?.dismissIssue(id)) return false;
-    this.changed();
-    return true;
+  private dismissHere(id: string): Promise<boolean> {
+    if (!this.replica?.dismissIssue(id)) return Promise.resolve(false);
+    return this.durably(this.changed());
   }
 
-  /** Ask the syncing tab to do `act`; it answers once it has saved it. Nobody answering: refused,
-   * with the one-tab text on the connection strip, and nothing changed here. */
+  /** Ask the syncing tab to do `act`; it answers once it has saved it under its fence. Nobody
+   * answering, or the syncing tab losing its fence first: refused, with the one-tab text on the
+   * connection strip, and nothing changed here. */
   private ask(act: 'dismiss' | 'cancel-held', id: string): Promise<boolean> {
     const req = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
     return new Promise((resolve, reject) => {
@@ -767,16 +894,27 @@ export class SyncClient {
         this.say(ONE_TAB_TEXT);
         reject(new Error(ONE_TAB_TEXT));
       }, ASK_WITHIN_MS);
-      this.asks.set(req, (ok) => { clearTimeout(timer); resolve(ok); });
+      this.asks.set(req, (a) => {
+        clearTimeout(timer);
+        if (!a.refused) return resolve(a.ok);
+        this.say(ONE_TAB_TEXT);
+        reject(new Refused());
+      });
       this.bus!.postMessage({ t: 'ask', req, act, id } satisfies BusMessage);
     });
   }
 
-  /** The syncing tab does what another tab asked, saves it, then answers. */
+  /** The syncing tab does what another tab asked, saves it under its fence, then answers. A fence
+   * that failed meanwhile is a refusal: nothing is acknowledged (SYNC §6.5). */
   private async answer(m: { req: string; act: 'dismiss' | 'cancel-held'; id: string }): Promise<void> {
-    const ok = m.act === 'dismiss' ? this.dismissHere(m.id) : this.cancelHere(m.id);
-    await this.saving;
-    this.bus?.postMessage({ t: 'answer', req: m.req, ok } satisfies BusMessage);
+    let answer: BusMessage;
+    try {
+      const ok = await (m.act === 'dismiss' ? this.dismissHere(m.id) : this.cancelHere(m.id));
+      answer = { t: 'answer', req: m.req, ok };
+    } catch {
+      answer = { t: 'answer', req: m.req, ok: false, refused: true };
+    }
+    this.bus?.postMessage(answer satisfies BusMessage);
   }
 
   /** A line on the connection strip for a few seconds. */
@@ -850,8 +988,7 @@ export class SyncClient {
         randomBytes(),
       ),
     ) as { op: { id: string }; frames: unknown[] };
-    this.sendAll(out.frames);
-    this.changed();
+    this.changed(out.frames);
     return out.op.id;
   }
 
@@ -865,8 +1002,7 @@ export class SyncClient {
         JSON.stringify({ now: Date.now(), tz_offset_min: -new Date().getTimezoneOffset() }),
       ),
     ) as { added: number; frames: unknown[] };
-    this.sendAll(out.frames);
-    this.changed();
+    this.changed(out.frames);
     return out.added;
   }
 
@@ -898,7 +1034,7 @@ export class SyncClient {
       };
       this.caughtWatch = (scope) => { waiting.delete(scope); check(); };
       check();
-      this.sendAll(frames);
+      this.changed(frames);
     });
   }
 
@@ -910,52 +1046,67 @@ export class SyncClient {
     for (const l of this.listeners) l();
   }
 
-  private changed(): void {
-    if (!this.replica) return; // signed out: nothing more is written
+  /**
+   * Save what changed, then send `frames` (SYNC §6.5 fencing). A change made while this tab syncs is
+   * written under the fence it held then, in one transaction with the metadata, or not at all: a
+   * fence that failed writes nothing, sends nothing, and the tab steps down (`stepDown`). A tab that
+   * doesn't sync writes only the ops it made, never over a stored copy. Resolves `saved` once
+   * committed, `fence` when the fence failed, `failed` when saving failed (retried, R29).
+   */
+  private changed(frames: unknown[] = []): Promise<Saved> {
+    if (!this.replica) return Promise.resolve('failed'); // signed out: nothing more is written
     this.refresh();
     this.watchHeld();
-    const fresh = JSON.parse(this.replica!.takeChanges()) as Changes;
+    const fresh = JSON.parse(this.replica.takeChanges()) as Changes;
     for (const o of fresh.ops) this.notSaved.set(o.id, o);
     // made here while this tab gets ready to sync: they join the outbox it syncs from (`lead`)
     if (this.waitingOps && !this.leader) this.waitingOps.push(...fresh.ops);
-    const madeLeading = this.leader;
-    this.saving = this.saving
-      .then(async () => {
-        // the shared metadata only from the syncing tab, and only while it still is (D-469)
-        const leader = madeLeading && this.leader;
-        const ch = mergeChanges(this.unsaved, fresh);
-        try {
-          await save(ch, !leader);
-        } catch (e) {
-          this.unsaved = ch;
-          console.warn('saving on this device failed; trying again', e);
-          if (!this.storageFull) {
-            this.storageFull = true;
-            this.emit();
-            setTimeout(() => this.changed(), 15_000);
-          }
-          return;
+    const fence = this.leader ? this.fence : null;
+    const ws = this.ws;
+    const done: Promise<Saved> = this.saving.then(async () => {
+      const ch = fence ? mergeChanges(this.unsaved, fresh) : { ops: mergeChanges(this.unsaved, fresh).ops, hlc_last: '' };
+      try {
+        await save(ch, fence ?? OWN_OPS);
+      } catch (e) {
+        if (e instanceof FenceLost) {
+          this.lostFence(fence);
+          return 'fence';
         }
-        this.unsaved = null;
-        for (const o of ch.ops) this.notSaved.delete(o.id);
-        if (this.storageFull) {
-          this.storageFull = false;
+        this.unsaved = ch;
+        console.warn('saving on this device failed; trying again', e);
+        if (!this.storageFull) {
+          this.storageFull = true;
           this.emit();
+          setTimeout(() => this.changed(), 15_000);
         }
-        // the other tabs: the syncing one sends what this one made; the others show what it saved
-        if (!this.bus) return;
-        if (leader && (ch.ops.length || ch.removed?.length)) {
+        // the frames still go, if the fence holds (a full disk must not stop syncing)
+        if (fence && (await fenceHolds(fence).catch(() => false))) this.send(ws, frames);
+        return 'failed';
+      }
+      this.unsaved = null;
+      for (const o of ch.ops) this.notSaved.delete(o.id);
+      if (this.storageFull) {
+        this.storageFull = false;
+        this.emit();
+      }
+      if (fence) this.send(ws, frames);
+      // the other tabs: the syncing one sends what this one made; the others show what it saved
+      if (this.bus) {
+        if (fence && (ch.ops.length || ch.removed?.length)) {
           this.bus.postMessage({ t: 'changed', ops: ch.ops, removed: ch.removed ?? [] } satisfies BusMessage);
-        } else if (!leader && ch.ops.length) {
+        } else if (!fence && ch.ops.length) {
           this.bus.postMessage({ t: 'ops', ops: ch.ops } satisfies BusMessage);
         }
-      })
-      .catch((e) => console.error('persist failed', e));
+      }
+      return 'saved';
+    });
+    this.saving = done.then(() => {}, (e) => console.error('persist failed', e));
     if (!this.opening) {
       this.snapshotDirty = true;
       this.scheduleSnapshot();
     }
     this.emit();
+    return done.catch(() => 'failed' as const);
   }
 
   /** Keep `heldUntil` current and wake at the soonest one to send it (D-076). */
@@ -971,8 +1122,7 @@ export class SyncClient {
     this.heldTimer = setTimeout(() => {
       this.heldTimer = null;
       if (!this.replica) return;
-      this.sendAll(JSON.parse(this.replica.tick(Date.now())) as unknown[]);
-      this.changed();
+      this.changed(JSON.parse(this.replica.tick(Date.now())) as unknown[]);
     }, Math.max(0, held[0].until - Date.now()) + 50);
   }
 
@@ -1038,9 +1188,11 @@ export class SyncClient {
     this.typingThrottle.clear();
   }
 
-  private sendAll(frames: unknown[]): void {
-    if (this.ws?.readyState !== WebSocket.OPEN) return;
-    for (const f of frames) this.ws.send(JSON.stringify(f));
+  /** Frames to the server, on the socket they were made for: only after the save before them
+   * committed under this tab's fence (`changed`). */
+  private send(ws: WebSocket | null, frames: unknown[]): void {
+    if (!frames.length || !ws || ws !== this.ws || ws.readyState !== WebSocket.OPEN) return;
+    for (const f of frames) ws.send(JSON.stringify(f));
   }
 
   private url(): string {
@@ -1053,8 +1205,26 @@ export class SyncClient {
     this.move('connecting');
   }
 
-  /** The socket of a `connecting` move. */
+  /** The socket of a `connecting` move: opened only once this tab's fence is checked and holds
+   * (SYNC §6.5 fencing). A tab whose fence moved steps down instead. */
   private open(): void {
+    const fence = this.leader ? this.fence : null;
+    const attempt = ++this.opens;
+    void (fence ? fenceHolds(fence) : Promise.resolve(false)).then(
+      (ok) => {
+        if (attempt !== this.opens || this.status !== 'connecting') return;
+        if (!ok || this.fence !== fence) {
+          if (fence) this.lostFence(fence);
+          if (this.status === 'connecting') this.move('offline');
+          return;
+        }
+        this.openSocket();
+      },
+      () => { if (attempt === this.opens && this.status === 'connecting') this.move('offline'); },
+    );
+  }
+
+  private openSocket(): void {
     const ws = new WebSocket(this.url());
     this.ws = ws;
     ws.onopen = () => {
@@ -1095,9 +1265,8 @@ export class SyncClient {
         void this.keepFiles();
       }
       const out = JSON.parse(this.replica!.onFrame(ev.data as string, Date.now())) as unknown[];
-      this.sendAll(out);
       if (frame.t === 'welcome' && frame.reconcile) void this.reuploadAfterRestore();
-      this.changed();
+      this.changed(out);
       if (frame.t === 'caught') this.caughtWatch?.(frame.scope);
     };
     ws.onclose = () => {

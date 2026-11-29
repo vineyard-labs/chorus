@@ -1,5 +1,5 @@
 // IndexedDB persistence for the replica (write-behind; docs/CLIENTS.md §4).
-import { openDB, type IDBPDatabase } from 'idb';
+import { openDB, type IDBPDatabase, type IDBPTransaction } from 'idb';
 
 export interface DeviceRecord {
   device_id: string;
@@ -96,46 +96,107 @@ export async function deviceSetting<T>(key: string): Promise<T | undefined> {
   return (await db()).get('kv', `setting:${key}`);
 }
 
-export async function saveDeviceSetting(key: string, value: unknown): Promise<void> {
-  await (await db()).put('kv', value, `setting:${key}`);
+/**
+ * The lock generation (SYNC §6.5 fencing, CLIENTS §4.1): a counter kept with the metadata it
+ * guards. The syncing tab is whoever holds the CURRENT generation. A tab the Web Lock is granted to
+ * raises it (`claimGeneration`) before it reads anything; every write of the shared sync state
+ * checks it first (`write`).
+ */
+const GENERATION = 'lock_generation';
+
+/** Who writes. `{ gen }`: the syncing tab, with the generation it raised; the transaction aborts
+ * unless that is still the stored one. `{ open }`: a write that is not the shared sync state, and
+ * why: `own-ops` the ops this tab made (added, never over a stored copy), `claim` raising the
+ * generation itself, `no-web-locks` a browser without Web Locks (every tab syncs, as before),
+ * `device`, `setting`, `upload`, `wipe`. */
+export type Fence =
+  | { gen: number }
+  | { open: 'own-ops' | 'claim' | 'no-web-locks' | 'device' | 'setting' | 'upload' | 'wipe' };
+
+/** A fenced write found that another tab raised the generation: nothing of it was written. */
+export class FenceLost extends Error {
+  constructor() {
+    super('another tab of this browser syncs now');
+    this.name = 'FenceLost';
+  }
 }
 
-export async function saveSnapshot(snapshot: Snapshot): Promise<void> {
-  await (await db()).put('kv', snapshot, 'snapshot');
-}
+type WriteTx = IDBPTransaction<unknown, string[], 'readwrite'>;
 
-/** `opsOnly`: a tab that doesn't sync (another tab of this browser does, SYNC §6.1) saves the
- * ops it makes and nothing of the shared metadata, which the syncing tab owns. */
-export async function save(ch: Changes, opsOnly = false): Promise<void> {
-  if (opsOnly) {
-    if (!ch.ops.length) return;
-    const tx = (await db()).transaction('ops', 'readwrite');
-    for (const o of ch.ops) void tx.store.put(o);
-    await tx.done;
-    return;
-  }
-  if (!ch.ops.length && !ch.removed?.length && ch.meta === undefined) {
-    const d = await db();
-    await d.put('kv', ch.hlc_last, 'hlc');
-    return;
-  }
+/**
+ * THE one way anything in `web/src/lib/sync/` writes IndexedDB (a source scan holds every other
+ * write to it: `fenced_writes_choke_point.rs`). One transaction. With a `{ gen }` fence the stored
+ * generation is read first, and the whole transaction aborts (throwing `FenceLost`) unless it is
+ * `gen`. IndexedDB runs transactions over the same store one after another in the order they were
+ * made, so a tab that raised the generation reads only after every write fenced with the old one
+ * has committed, and every such write made after that fails.
+ */
+async function write(stores: string[], fence: Fence, body: (tx: WriteTx) => void | Promise<void>): Promise<void> {
   const d = await db();
-  const tx = d.transaction(['ops', 'kv'], 'readwrite');
-  const ops = tx.objectStore('ops');
-  for (const o of ch.ops) void ops.put(o);
-  for (const id of ch.removed ?? []) void ops.delete(id);
-  const kv = tx.objectStore('kv');
-  if (ch.meta !== undefined) void kv.put(ch.meta, 'meta');
-  void kv.put(ch.hlc_last, 'hlc');
+  const fenced = 'gen' in fence;
+  const scope = fenced && !stores.includes('kv') ? [...stores, 'kv'] : stores;
+  const tx = d.transaction(scope, 'readwrite') as unknown as WriteTx;
+  if (fenced && (await tx.objectStore('kv').get(GENERATION)) !== fence.gen) {
+    tx.abort();
+    await tx.done.catch(() => {});
+    throw new FenceLost();
+  }
+  await body(tx);
   await tx.done;
 }
 
+/** Raise the lock generation (the Web Lock was just granted to this tab): the new one. */
+export async function claimGeneration(): Promise<number> {
+  let gen = 0;
+  await write(['kv'], { open: 'claim' }, async (tx) => {
+    const kv = tx.objectStore('kv');
+    gen = (((await kv.get(GENERATION)) as number | undefined) ?? 0) + 1;
+    await kv.put(gen, GENERATION);
+  });
+  return gen;
+}
+
+/** Whether `fence` still holds: a read, before the socket opens. */
+export async function fenceHolds(fence: Fence): Promise<boolean> {
+  return !('gen' in fence) || (await (await db()).get('kv', GENERATION)) === fence.gen;
+}
+
+export async function saveDeviceSetting(key: string, value: unknown): Promise<void> {
+  await write(['kv'], { open: 'setting' }, (tx) => void tx.objectStore('kv').put(value, `setting:${key}`));
+}
+
+export async function saveSnapshot(snapshot: Snapshot, fence: Fence): Promise<void> {
+  await write(['kv'], fence, (tx) => void tx.objectStore('kv').put(snapshot, 'snapshot'));
+}
+
+/** Save `ch`. The syncing tab (`{ gen }`, or `no-web-locks`): its ops, removals, metadata and clock
+ * in one transaction. A tab that doesn't sync (`own-ops`, SYNC §6.1): the ops it made, each only if
+ * no copy is stored (another tab's copy is never replaced), and nothing of the shared metadata. */
+export async function save(ch: Changes, fence: Fence): Promise<void> {
+  if ('open' in fence && fence.open === 'own-ops') {
+    if (!ch.ops.length) return;
+    await write(['ops'], fence, async (tx) => {
+      const ops = tx.objectStore('ops');
+      await Promise.all(ch.ops.map(async (o) => { if ((await ops.get(o.id)) === undefined) await ops.put(o); }));
+    });
+    return;
+  }
+  await write(['ops', 'kv'], fence, (tx) => {
+    const ops = tx.objectStore('ops');
+    for (const o of ch.ops) void ops.put(o);
+    for (const id of ch.removed ?? []) void ops.delete(id);
+    const kv = tx.objectStore('kv');
+    if (ch.meta !== undefined) void kv.put(ch.meta, 'meta');
+    void kv.put(ch.hlc_last, 'hlc');
+  });
+}
+
 export async function saveDevice(dev: DeviceRecord): Promise<void> {
-  await (await db()).put('kv', dev, 'device');
+  await write(['kv'], { open: 'device' }, (tx) => void tx.objectStore('kv').put(dev, 'device'));
 }
 
 export async function queueBlob(upload: BlobUpload): Promise<void> {
-  await (await db()).put('blob_uploads', upload);
+  await write(['blob_uploads'], { open: 'upload' }, (tx) => void tx.objectStore('blob_uploads').put(upload));
 }
 
 export async function pendingBlobs(): Promise<BlobUpload[]> {
@@ -147,28 +208,25 @@ export async function pendingBlob(hash: string): Promise<Blob | undefined> {
 }
 
 export async function uploadedBlob(hash: string): Promise<void> {
-  await (await db()).delete('blob_uploads', hash);
+  await write(['blob_uploads'], { open: 'upload' }, (tx) => void tx.objectStore('blob_uploads').delete(hash));
 }
 
 /** The server refused this upload for good (a quota, a suspension, a bad hash): keep the bytes and
  * the reason, so Sync issues can show it and the uploader stops retrying it every ten seconds. */
 export async function blockBlob(hash: string, code: string, message: string, at: number): Promise<void> {
-  const d = await db();
-  const upload = (await d.get('blob_uploads', hash)) as BlobUpload | undefined;
-  if (!upload) return;
-  await d.put('blob_uploads', { ...upload, blocked: { code, message, at } });
+  await write(['blob_uploads'], { open: 'upload' }, async (tx) => {
+    const store = tx.objectStore('blob_uploads');
+    const upload = (await store.get(hash)) as BlobUpload | undefined;
+    if (upload) await store.put({ ...upload, blocked: { code, message, at } });
+  });
 }
 
 /** Clear that refusal: the next flush tries this upload again (the person's Retry). */
 export async function retryBlob(hash: string): Promise<void> {
-  const d = await db();
-  const upload = (await d.get('blob_uploads', hash)) as BlobUpload | undefined;
-  if (!upload) return;
-  await d.put('blob_uploads', {
-    hash: upload.hash,
-    blob: upload.blob,
-    mime: upload.mime,
-    account_id: upload.account_id,
+  await write(['blob_uploads'], { open: 'upload' }, async (tx) => {
+    const store = tx.objectStore('blob_uploads');
+    const upload = (await store.get(hash)) as BlobUpload | undefined;
+    if (upload) await store.put({ hash: upload.hash, blob: upload.blob, mime: upload.mime, account_id: upload.account_id });
   });
 }
 
@@ -179,9 +237,9 @@ export async function blockedBlobs(): Promise<BlobUpload[]> {
 
 /** Every store of this browser's copy. Only `erase.ts` calls it (D-152). */
 export async function wipe(): Promise<void> {
-  const d = await db();
-  const tx = d.transaction(['ops', 'kv', 'blob_uploads'], 'readwrite');
-  await Promise.all([tx.objectStore('ops').clear(), tx.objectStore('kv').clear(), tx.objectStore('blob_uploads').clear(), tx.done]);
+  await write(['ops', 'kv', 'blob_uploads'], { open: 'wipe' }, async (tx) => {
+    await Promise.all([tx.objectStore('ops').clear(), tx.objectStore('kv').clear(), tx.objectStore('blob_uploads').clear()]);
+  });
 }
 
 /** The unsaved-ops journal with `ops` added (tabs of one browser share it): by op id, `ops`' copy

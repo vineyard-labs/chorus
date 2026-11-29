@@ -3462,3 +3462,22 @@ down (`lockGone`: stops syncing and writing the shared metadata, follows). A fak
 `restore-takeover.test.ts` adds `steal()`. Also there: a real-core web test can give each tab its
 own module instance (`vi.resetModules()` + `vi.doMock('./persist', ...)` + a fresh `import`), so
 each tab's disk writes are its own, while the globals (sockets, channel, locks) stay shared.
+
+## A fake IndexedDB for fencing tests (2026-11-29, ACCESS-core-deps r11)
+
+`web/src/lib/sync/browser.test.kit.ts` runs the real `persist.ts` over a fake of the `idb` package
+(`vi.doMock('idb', ...)`), shared by the tabs of one test browser. Three traps, all found the hard
+way:
+- **Commit on a real turn, not a fake timer.** IndexedDB commits a transaction once a turn of the
+  event loop passes with no request left on it. With `vi.useFakeTimers()`, a fake that commits on
+  `setTimeout` never commits under a plain `await tab.start()`; the kit captures the real
+  `setImmediate` at import and commits on it, and `settle()` waits for real turns as well as fake
+  timers.
+- **Hold back a read as a slow page, a write as a slow commit.** Transactions run one after another
+  in the order they were made (that order is what the fencing relies on). A held-back *read* that
+  kept its transaction open would block every later write of every tab, which no browser does:
+  a paused `loadHead` is the page awaiting, not a stuck transaction. So `gate` delivers a read's
+  result late while its transaction completes, and keeps a held-back write's transaction open
+  (later ones wait, as they would behind a slow commit).
+- **Name the kit `*.test.kit.ts`.** Vitest runs `*.test.ts` only, and the source scans skip
+  `.test.` files, so a helper with that name is neither a test suite nor scanned as app code.

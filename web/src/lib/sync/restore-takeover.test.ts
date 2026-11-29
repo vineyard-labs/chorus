@@ -15,8 +15,8 @@ const wasmBytes = readFileSync(fileURLToPath(new URL('../core/pkg/chorus_wasm_bg
 
 type Op = { id: string; entity_id?: string | null; seq?: number | null; [k: string]: unknown };
 type Meta = { restoring?: string[]; dropped?: string[]; epoch?: string; [k: string]: unknown } | null;
-/** One browser's IndexedDB: the ops store and the shared metadata. */
-type Disk = { ops: Map<string, Op>; meta: Meta; hlc: string };
+/** One browser's IndexedDB: the ops store, the shared metadata and the lock generation. */
+type Disk = { ops: Map<string, Op>; meta: Meta; hlc: string; gen?: number };
 
 const device = { device_id: 'd1', short_id: '0a', account_id: 'a1', is_admin: false, session: 's1', expires_at: 0, keys: {} };
 /** What reached a disk, tagged by the tab that wrote it. */
@@ -24,7 +24,9 @@ const writes: { tab: string; meta: boolean; removed: string[]; ops: string[] }[]
 /** Read by a tab's takeover (its second `loadHead`): a copy, for the cold start to open. */
 let takenOverFrom: Disk | null = null;
 
-const copy = (d: Disk): Disk => ({ ops: new Map([...d.ops].map(([k, v]) => [k, structuredClone(v)])), meta: structuredClone(d.meta), hlc: d.hlc });
+const copy = (d: Disk): Disk => ({ ops: new Map([...d.ops].map(([k, v]) => [k, structuredClone(v)])), meta: structuredClone(d.meta), hlc: d.hlc, gen: d.gen });
+
+class FenceLost extends Error {}
 
 /** `persist.ts` for one tab: every tab of a browser shares `disk`. */
 function persistFor(tab: string, disk: Disk) {
@@ -37,8 +39,12 @@ function persistFor(tab: string, disk: Disk) {
     saveDevice: async () => {},
     loadOps: async (after: string | undefined, n: number) =>
       [...disk.ops.keys()].sort().filter((id) => after === undefined || id > after).slice(0, n).map((id) => structuredClone(disk.ops.get(id)!)),
-    save: async (ch: { ops: Op[]; removed?: string[]; meta?: Meta; hlc_last: string }, opsOnly = false) => {
-      for (const o of ch.ops) disk.ops.set(o.id, structuredClone(o));
+    // as persist.ts: a fenced save aborts unless its generation is the stored one; a tab that
+    // doesn't sync adds the ops it made, never over a stored copy
+    save: async (ch: { ops: Op[]; removed?: string[]; meta?: Meta; hlc_last: string }, fence: { gen?: number; open?: string }) => {
+      const opsOnly = fence.open === 'own-ops';
+      if (fence.gen !== undefined && fence.gen !== disk.gen) throw new FenceLost();
+      for (const o of ch.ops) if (!opsOnly || !disk.ops.has(o.id)) disk.ops.set(o.id, structuredClone(o));
       if (!opsOnly) {
         for (const id of ch.removed ?? []) disk.ops.delete(id);
         if (ch.meta !== undefined) disk.meta = structuredClone(ch.meta);
@@ -48,6 +54,9 @@ function persistFor(tab: string, disk: Disk) {
     },
     saveSnapshot: async () => {},
     mergeJournal: () => [],
+    claimGeneration: async () => (disk.gen = (disk.gen ?? 0) + 1),
+    fenceHolds: async (fence: { gen?: number }) => fence.gen === undefined || fence.gen === disk.gen,
+    FenceLost,
   };
 }
 
