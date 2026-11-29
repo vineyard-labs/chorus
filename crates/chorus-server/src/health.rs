@@ -12,7 +12,7 @@ use crate::{config::Config, db};
 /// so an oversized manifest is refused by its length and never read whole) and whose size total
 /// does not overflow. A snapshot that fails either is skipped, so it cannot hide the others. What
 /// the size total counts is `backup`'s answer (D-443 (a), H4), not this module's idea of it.
-fn latest_backup(cfg: &Config) -> anyhow::Result<Option<Value>> {
+pub(crate) fn latest_backup(cfg: &Config) -> anyhow::Result<Option<Value>> {
     // Snapshot names start with their local stamp, so the listing is newest first.
     for path in crate::backup::snapshots(&cfg.backup_dir())? {
         let Ok(snapshot) = crate::backup::Snapshot::open(&path) else { continue };

@@ -719,12 +719,14 @@ fn take(
         file.write_all(&serde_json::to_vec_pretty(&manifest)?)?;
         file.sync_all()?;
         drop(file);
-        // Complete means the restore's own reader accepts it: the bounded manifest (its byte and
-        // blob limits) and the inventory against the copied database. A snapshot every restore
-        // would refuse is never published, so it can never be reported as a backup or
-        // rotate a good one away (Astra R2-1).
+        // Complete means the restore's own reader accepts it - the bounded manifest (its byte and
+        // blob limits) and the inventory against the copied database - and its projections rebuild
+        // to what the copy holds. A snapshot every restore would refuse is never published, so it
+        // can never be reported as a backup or rotate a good one away (Astra R2-1, round 7 finding
+        // 5).
         Snapshot::open(&snapshot)
             .and_then(|mut written| written.check_inventory())
+            .and_then(|()| projection_check(&database))
             .map_err(|error| anyhow::anyhow!("the snapshot would not restore, so it was not kept: {error}"))?;
         // The expensive syncs come first, then one short write reservation covers the final
         // comparison and the rename: a purge cannot commit in the gap between them (Astra R6-6).
@@ -1069,6 +1071,23 @@ fn verify_rebuild(database: &Path) -> anyhow::Result<()> {
         let _ = fs::remove_file(&verify);
     }
     result
+}
+
+/// The writer's last check before publication: the projections a restore rebuilds from the op log
+/// must equal the copy's (round 7 finding 5). A copy of an older schema is not asked: restore
+/// migrates its own copy first, so on that schema the rebuild answers a different question (and
+/// rotation's full check, which migrates a copy, still guards every published copy before deletion).
+fn projection_check(database: &Path) -> anyhow::Result<()> {
+    let copy = open_immutable_readonly(database).map_err(redacted("the snapshot's database could not be opened"))?;
+    let version = db::schema_version(&copy).map_err(redacted("the snapshot's database could not be opened"))?;
+    drop(copy);
+    if version != db::MIGRATIONS.len() {
+        tracing::info!(
+            "the snapshot holds a database of an older schema; the restore that migrates it checks its projections"
+        );
+        return Ok(());
+    }
+    verify_rebuild(database)
 }
 
 /// Rebuild the copy and require every authoritative projection to equal the staged database's.
@@ -2435,10 +2454,11 @@ mod tests {
         fs::remove_dir_all(&src.0).unwrap();
     }
 
-    /// Astra R6-3: a snapshot a restore would refuse - a live projection that disagrees with the op
-    /// log, while SQLite and the manifest are healthy - may be published, but it never displaces the
-    /// last restorable copy: rotation runs the restore's own database checks on the newest copy
-    /// before it deletes anything older.
+    /// Astra R6-3, round 7 finding 5: a snapshot a restore would refuse - a live projection that
+    /// disagrees with the op log - never displaces the last restorable copy. The writer no longer
+    /// publishes one, so this fixture plants the disagreement in the published copy and re-digests
+    /// its manifest: what a build that did not check before publishing, or damage afterwards,
+    /// leaves behind still cannot cost the operator the copy a restore would take.
     #[test]
     fn rotation_keeps_the_last_restorable_copy_over_a_snapshot_a_restore_would_refuse() {
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
@@ -2453,18 +2473,20 @@ mod tests {
         let older = root.join("chorus-20200101-040000-0000beef");
         fs::rename(&good, &older).unwrap();
 
-        // the live projection disagrees with the op log; the writer publishes the copy (SQLite and
-        // the manifest are healthy), and a restore refuses it
+        let newer = create(&cfg, None).unwrap();
+        // the copy's projections disagree with its op log; its SQLite and its manifest are healthy
+        // (the digest is recomputed, so the checksum is not what a restore would refuse it for)
         {
-            let conn = db::open(&cfg.db_path()).unwrap();
+            let conn = db::open(&newer.join(DATABASE_NAME)).unwrap();
             conn.execute(
                 "INSERT INTO pref(account_id,device_id,key,value,hlc) VALUES ('alice','','stray','true','1-0-0')",
                 [],
             )
             .unwrap();
         }
-        let newer = create(&cfg, None).unwrap();
-        assert!(Snapshot::open(&newer).is_ok(), "the writer published it");
+        let mut manifest = read_bounded_manifest(&newer).unwrap();
+        manifest.database_sha256 = digest(&newer.join(DATABASE_NAME)).unwrap().0;
+        fs::write(newer.join(MANIFEST_NAME), serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
         let work = src.0.join("work");
         fs::create_dir(&work).unwrap();
         let refused = check_restorable(&newer, &work).unwrap_err();
@@ -2513,6 +2535,52 @@ mod tests {
         assert!(older.join(MANIFEST_NAME).is_file(), "the last restorable copy survives a copy no restore accepts");
         assert!(newer.join(MANIFEST_NAME).is_file(), "and the copy the restore refuses is kept, not reported as good");
         fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// Round 7 finding 5: a snapshot whose projections a restore rebuilds differently is never
+    /// published, so health never reports it as the last good backup and the nightly step never
+    /// counts the day as done.
+    #[test]
+    fn the_writer_does_not_publish_or_report_a_projection_mismatch() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-mismatch-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (mut cfg, _) = data_with_one_attachment(&src.0);
+        cfg.backup.time = "00:00".into();
+        let root = cfg.backup_dir();
+        // the live projection disagrees with the op log, while SQLite and the manifest are healthy
+        {
+            let conn = db::open(&cfg.db_path()).unwrap();
+            conn.execute(
+                "INSERT INTO pref(account_id,device_id,key,value,hlc) VALUES ('alice','','stray','true','1-0-0')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let error = format!("{:#}", create(&cfg, None).unwrap_err());
+        assert!(error.contains("would not restore"), "{error}");
+        assert!(error.contains("projection mismatch"), "{error}");
+        // nothing was published, and no half-written attempt was left behind
+        let names: Vec<String> = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(!names.iter().any(|name| is_snapshot_name(name) || is_unfinished_name(name)), "{names:?}");
+        let (stamp, _) = local_stamp().unwrap();
+        assert!(!has_snapshot_for(&root, &stamp[..8]).unwrap(), "the night is not counted as backed up");
+        assert!(crate::health::latest_backup(&cfg).unwrap().is_none(), "health reports no backup");
+
+        // the nightly step records the failure, and health still reports no backup
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        assert!(runtime.block_on(run_local_nightly_step(&cfg)).is_none());
+        let conn = db::open(&cfg.db_path()).unwrap();
+        let recorded = db::meta(&conn, "last_error").unwrap().unwrap_or_default();
+        assert!(recorded.contains("local nightly backup failed"), "{recorded}");
+        drop(conn);
+        assert!(crate::health::latest_backup(&cfg).unwrap().is_none(), "health still reports no backup");
         fs::remove_dir_all(&src.0).unwrap();
     }
 

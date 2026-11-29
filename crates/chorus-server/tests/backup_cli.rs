@@ -117,30 +117,42 @@ fn backup_and_restore_commands_verify_blobs_and_refuse_overwrite() {
     );
 
     // A valid checksum and healthy SQLite file still fail if materialized state cannot be
-    // recreated from the append-only op log. The stray row is in the live fixture before the copy
-    // is taken, so this is a snapshot the writer itself published: retention, not the writer, is
-    // what has to protect the last restorable copy (Astra R6-3).
+    // recreated from the append-only op log. The writer refuses such a snapshot outright (round 7
+    // finding 5): nothing is published, so health has nothing to report as a good backup.
     fs::write(&saved_blob, b"immutable backup blob").unwrap();
+    let stray = "INSERT INTO pref(account_id,device_id,key,value,hlc) VALUES ('alice','','stray','true','1-0-0')";
     {
         let live = Connection::open(fixture.root.join("data/chorus.db")).unwrap();
-        live.execute(
-            "INSERT INTO pref(account_id,device_id,key,value,hlc) VALUES ('alice','','stray','true','1-0-0')",
-            [],
-        )
-        .unwrap();
+        live.execute(stray, []).unwrap();
     }
     let second_root = fixture.root.join("second-backups");
     let inconsistent_backup = fixture.run(&["backup", "--to", &second_root.to_string_lossy()]);
-    assert!(inconsistent_backup.status.success(), "{}", String::from_utf8_lossy(&inconsistent_backup.stderr));
-    let inconsistent_snapshot = PathBuf::from(String::from_utf8(inconsistent_backup.stdout).unwrap().trim());
+    let said = String::from_utf8_lossy(&inconsistent_backup.stderr).into_owned();
+    assert!(!inconsistent_backup.status.success(), "the writer published a snapshot a restore refuses");
+    assert!(said.contains("would not restore") && said.contains("projection mismatch"), "{said}");
+    let left: Vec<String> = fs::read_dir(&second_root)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("chorus-") || name.starts_with(".unfinished-"))
+        .collect();
+    assert!(left.is_empty(), "a refused snapshot leaves nothing published: {left:?}");
+
+    // ... and a restore still refuses a published copy that holds one (a build that did not check
+    // before publishing, or a copy damaged afterwards): its manifest is re-digested, so only the
+    // projection rebuild can refuse it.
+    {
+        let copy = db::open(&snapshot.join("chorus.db")).unwrap();
+        copy.execute(stray, []).unwrap();
+    }
+    let digest = format!("{:x}", Sha256::digest(fs::read(snapshot.join("chorus.db")).unwrap()));
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(snapshot.join("manifest.json")).unwrap()).unwrap();
+    manifest["database_sha256"] = serde_json::Value::String(digest);
+    fs::write(snapshot.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
     let inconsistent = fixture.root.join("inconsistent");
-    let bad_projection = fixture.run(&[
-        "restore",
-        "--from",
-        &inconsistent_snapshot.to_string_lossy(),
-        "--into",
-        &inconsistent.to_string_lossy(),
-    ]);
+    let bad_projection =
+        fixture.run(&["restore", "--from", &snapshot.to_string_lossy(), "--into", &inconsistent.to_string_lossy()]);
     assert!(!bad_projection.status.success());
     let said = String::from_utf8_lossy(&bad_projection.stderr).into_owned();
     assert!(said.contains("projection mismatch"), "{said}");
