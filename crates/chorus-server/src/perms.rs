@@ -291,13 +291,15 @@ pub(crate) fn related_refusal_text(o: &Op, refusal: crate::visibility::RelatedRe
 
 /// The typed answer for a [`crate::visibility::related_write_refusal`]: a post reference the
 /// author may not read or that the server has not seen is an account-scoped `unknown_parent` hold
-/// (`ACCESS.md` §2.3, round 7), every other refusal stays the permanent text.
+/// (`ACCESS.md` §2.3, round 7; live only, §2.2 — a restore replay passes it), every other refusal
+/// stays the permanent text.
 pub(crate) fn related_refusal_denial(
     conn: &Connection,
     author: &str,
     o: &Op,
     refusal: crate::visibility::RelatedRefusal,
-) -> anyhow::Result<WriteDenial> {
+    preserved: bool,
+) -> anyhow::Result<Option<WriteDenial>> {
     if refusal == crate::visibility::RelatedRefusal::Post {
         // §2.3's two rows for a post target: an `account:`-scoped op holds for anyone (a quote, a
         // repost, a highlight, a post reaction); a space-scoped one (a post reaction sent in a
@@ -308,12 +310,12 @@ pub(crate) fn related_refusal_denial(
             None => true,
         };
         return Ok(if member {
-            WriteDenial::later("unknown_parent", "that post isn't here yet", 30_000)
+            WriteDenial::hold(preserved, "unknown_parent", "that post isn't here yet", 30_000)
         } else {
-            WriteDenial::forbidden("no such message")
+            Some(WriteDenial::forbidden("no such message"))
         });
     }
-    Ok(WriteDenial::forbidden(related_refusal_text(o, refusal)))
+    Ok(Some(WriteDenial::forbidden(related_refusal_text(o, refusal))))
 }
 
 /// Whether a `message.send`/`message.forward`'s destination channel is outside its author's view —
@@ -350,8 +352,16 @@ pub(crate) fn destination_hidden(
 /// hidden target from an unknown one. Only the author's own targets differ, and they reveal
 /// nothing: a message it can no longer see is refused with the permission text (D-453), an erased
 /// one is "that message was erased". `None`: the target is visible (or the op names none, or the
-/// space is not projected yet); the remaining rules decide.
-pub fn target_hold(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<Option<WriteDenial>> {
+/// space is not projected yet, or this is a restore replay — §2.2 skips holds, so G4 is not asked at
+/// all); the remaining rules decide.
+pub fn target_hold(conn: &Connection, author: &str, o: &Op, preserved: bool) -> anyhow::Result<Option<WriteDenial>> {
+    // §2.2's replay mode: this is the G4 hold rule, and holds are live-only. In a restore replay
+    // an unarrived target passes (it was judged when first written) and an applicable refusal is
+    // permanent — but every refusal here (the own-erased row, the standing row) is this rule's, so
+    // replay skips the rule whole, as the reference's `eval_write_replay` does.
+    if preserved {
+        return Ok(None);
+    }
     let Some(space) = o.scope.strip_prefix("space:") else { return Ok(None) };
     let projected: bool =
         conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM space WHERE id = ?1)")?.query_row([space], |r| r.get(0))?;
@@ -369,11 +379,12 @@ pub fn target_hold(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<Op
         && let Some(ch) = str_of(&o.payload, "channel_id")
         && destination_hidden(conn, author, space, ch)?
     {
-        return Ok(Some(WriteDenial::later(
+        return Ok(WriteDenial::hold(
+            preserved,
             "unknown_parent",
             format!("you don't have the {} permission in this channel", perm_label(o)),
             30_000,
-        )));
+        ));
     }
     let (target, fetch) = match o.kind.as_str() {
         "message.edit" | "message.delete" | "message.restore" | "message.pin" | "message.unpin"
@@ -385,24 +396,24 @@ pub fn target_hold(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<Op
         _ => return Ok(None),
     };
     let Some(id) = target.filter(|t| !t.is_empty()) else { return Ok(None) };
-    let never_seen = || -> rusqlite::Result<WriteDenial> {
+    let never_seen = || -> rusqlite::Result<Option<WriteDenial>> {
         Ok(if is_member(conn, author, space)? {
             let text = if o.kind == "channel.create" {
                 "the thread's message isn't here yet"
             } else {
                 "that message isn't here yet"
             };
-            WriteDenial::later("unknown_parent", text, 30_000)
+            WriteDenial::hold(preserved, "unknown_parent", text, 30_000)
         } else {
-            WriteDenial::forbidden("no such message")
+            Some(WriteDenial::forbidden("no such message"))
         })
     };
     if let Some(told) = crate::visibility::erased_target_told(conn, author, id)? {
-        return Ok(Some(if told { WriteDenial::forbidden(erased_target_text(o, true)) } else { never_seen()? }));
+        return Ok(if told { Some(WriteDenial::forbidden(erased_target_text(o, true))) } else { never_seen()? });
     }
     // §2.3: an id never seen takes the same answer for everyone of a standing, the space's owner
     // included (review r3 high 3: §6.3 stages only `reply_to`/`forward_of_id` for slice 1b).
-    let Some((channel, sender)) = message_channel(conn, id)? else { return Ok(Some(never_seen()?)) };
+    let Some((channel, sender)) = message_channel(conn, id)? else { return Ok(never_seen()?) };
     // A broken chain (a parent row gone without its D-463 tombstone, a cycle, a foreign hop) is a
     // damaged input: its answers stay with the later rules until slice 1b (ACCESS.md §6.3).
     if !matches!(crate::ancestry::walk(conn, &channel)?, crate::ancestry::WalkOutcome::Root { .. }) {
@@ -417,7 +428,7 @@ pub fn target_hold(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<Op
             perm_label(o)
         ))));
     }
-    Ok(Some(never_seen()?))
+    Ok(never_seen()?)
 }
 
 pub(crate) fn channel_lacks_view(
@@ -476,10 +487,21 @@ impl WriteDenial {
     pub fn with_code(code: &'static str, message: impl Into<String>) -> Self {
         Self { code, message: message.into(), retry_after_ms: None }
     }
-    pub fn later(code: &'static str, message: impl Into<String>, retry_after_ms: i64) -> Self {
-        Self { code, message: message.into(), retry_after_ms: Some(retry_after_ms) }
+    /// A retryable hold — and `ACCESS.md` §2.2's **one place** the live/replay distinction is made
+    /// for one: a live judgement gets the hold (the device retries after `wait`), while a restore
+    /// replay (`preserved`) passes it, because the op was judged when first written and refusing it
+    /// now would lose data; a permanent refusal is [`Self::forbidden`] and stands in both modes.
+    /// Every hold path in the server answers through here — the post references, D-480's send
+    /// destination channel, `target_hold`, `write_decision` and the polls — and
+    /// `every_hold_answers_through_the_one_mode_gate` scans the sources for a hold built elsewhere.
+    pub fn hold(preserved: bool, code: &'static str, message: impl Into<String>, retry_after_ms: i64) -> Option<Self> {
+        (!preserved).then(|| Self { code, message: message.into(), retry_after_ms: Some(retry_after_ms) })
     }
 }
+
+/// The code of `ACCESS.md` §2.3's hold (§2.2: live only), named once so no other module spells it
+/// out — the §6.5 scan fails on a retryable answer built anywhere but [`WriteDenial::hold`].
+pub(crate) const UNKNOWN_PARENT: &str = "unknown_parent";
 
 /// Why `author` may not write `o` in a space (`None`: it may). Checked at ingest (not for restore
 /// pushes, which were checked when first accepted). Only space scopes have permissions; a space
@@ -581,11 +603,11 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
             // (an erased message keeps its D-463 tombstone, so `message_channel` is `Some` for it;
             // `None` is an id never seen, and `target_hold` answers those first in a projected space)
             None => {
-                return Ok(Some(if is_member(conn, author, space)? {
-                    WriteDenial::later("unknown_parent", "that message isn't here yet", 30_000)
+                return Ok(if is_member(conn, author, space)? {
+                    WriteDenial::hold(false, "unknown_parent", "that message isn't here yet", 30_000)
                 } else {
-                    WriteDenial::forbidden("no such message")
-                }));
+                    Some(WriteDenial::forbidden("no such message"))
+                });
             }
         }
     }
@@ -790,9 +812,9 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     // else (review r2 finding 7). The owner returned above.
     let unarrived = || {
         if member {
-            WriteDenial::later("unknown_parent", "that message isn't here yet", 30_000)
+            WriteDenial::hold(false, "unknown_parent", "that message isn't here yet", 30_000)
         } else {
-            WriteDenial::forbidden("no such message")
+            Some(WriteDenial::forbidden("no such message"))
         }
     };
     let p = &o.payload;
@@ -835,7 +857,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
         "message.pin" | "message.unpin" => {
             let channel = message_target(o).map(|m| message_channel(conn, m)).transpose()?.flatten().map(|(c, _)| c);
             if channel.is_none() {
-                return Ok(Some(unarrived()));
+                return Ok(unarrived());
             }
             need(channel.as_deref(), "pin")?
         }
@@ -844,7 +866,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
             match message_channel(conn, id)? {
                 Some((channel, owner)) if owner.as_deref() == Some(author) => need(Some(&channel), "view")?,
                 Some((channel, _)) => need(Some(&channel), "manage")?,
-                None => return Ok(Some(unarrived())),
+                None => return Ok(unarrived()),
             }
         }
         _ if k.starts_with("reaction.") => {

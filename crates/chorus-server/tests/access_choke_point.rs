@@ -575,6 +575,36 @@ const RULES: &[Rule] = &[
         patterns: &[MatchKind::CodeWord("EXCLUDED_CHANNELS"), MatchKind::StringSubstr("'chat_exclude:'")],
         allow: &[],
     },
+    // ACCESS.md §2.2: a hold is live-only, and `perms::WriteDenial::hold` is the one place the mode
+    // is read for one. A retryable answer built anywhere else (a `later` constructor, an
+    // `unknown_parent` ack) would hold a restore replay and could lose the op, so the scan fails on
+    // one. `metrics.rs` only names the code in its held-reason labels; it decides nothing.
+    Rule {
+        name: "a retryable `unknown_parent` hold: only `perms::WriteDenial::hold`",
+        fn_allow: &[
+            FnAllow {
+                file: "crates/chorus-core/src/access/reference/gates.rs",
+                func: "apply_hold_rule",
+                reason: "the reference's own hold; `eval_write_replay` returns before it, so §2.2's mode is one early return",
+            },
+            FnAllow {
+                file: "crates/chorus-core/src/sync.rs",
+                func: "on_frame",
+                reason: "the device reads the code off an ack (its hold cap), it decides nothing",
+            },
+        ],
+        patterns: &[MatchKind::StringSubstr("unknown_parent"), MatchKind::CodePath("WriteDenial::later")],
+        allow: &[
+            AllowEntry {
+                file: "crates/chorus-server/src/perms.rs",
+                reason: "`WriteDenial::hold` and its `UNKNOWN_PARENT` code — the one place a hold reads live/replay (§2.2)",
+            },
+            AllowEntry {
+                file: "crates/chorus-server/src/metrics.rs",
+                reason: "the `HELD_REASONS` metric labels: a code name, not a decision",
+            },
+        ],
+    },
 ];
 
 fn in_ranges(pos: usize, ranges: &[(usize, usize)]) -> bool {

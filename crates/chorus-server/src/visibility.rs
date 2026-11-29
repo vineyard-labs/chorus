@@ -485,8 +485,9 @@ pub enum RelatedRefusal {
 }
 
 /// [`related_write_allowed_in`]'s refusal, if any: `None` when every target passes. This is where
-/// `ACCESS.md` §2.2's replay mode is read for a D-480 send destination: a destination that only
-/// *holds* passes a restore replay, while an applicable refusal stays permanent.
+/// `ACCESS.md` §2.2's replay mode is read for the reference graph: a target that only *holds* (a
+/// post reference, a D-480 send destination) passes a restore replay, while an applicable refusal
+/// stays permanent.
 pub fn related_write_refusal(
     conn: &Connection,
     author: &str,
@@ -495,9 +496,10 @@ pub fn related_write_refusal(
 ) -> anyhow::Result<Option<RelatedRefusal>> {
     use RelatedRefusal::{Channel, Item, OwnReference, Post, Reference};
     let item = |ok: bool| if ok { None } else { Some(Item) };
-    // §2.2: holds are live-only. A post the author may not read and one the server has never seen
-    // answer alike with one account-scoped hold (round 7, `ACCESS.md` §2.3), and a restore replay
-    // passes it (the op was judged when first written), as the reference's replay does.
+    // §2.2: holds are live-only, and `WriteDenial::hold` makes that one decision: a post the author
+    // may not read and one the server has never seen answer alike with one account-scoped hold
+    // (round 7, `ACCESS.md` §2.3), and a restore replay passes it (the op was judged when first
+    // written), as the reference's replay does.
     let post = |state: Option<bool>| if state == Some(true) { None } else { Some(Post) };
     if o.kind == "post.create" {
         for post_id in [

@@ -99,6 +99,15 @@ pub fn accept(
     Ok((result, new))
 }
 
+/// `ACCESS.md` §2.2's one place: a typed refusal or hold becomes the ack ingest returns. The hold
+/// was already decided by `perms::WriteDenial::hold` (live only), so this only carries the wait.
+fn denial_ack(o: &Op, denial: crate::perms::WriteDenial) -> AckResult {
+    match denial.retry_after_ms {
+        Some(wait) => AckResult::later(o.id.clone(), denial.code, denial.message, wait),
+        None => AckResult::err(o.id.clone(), denial.code, denial.message, false),
+    }
+}
+
 fn accept_op(
     conn: &Connection,
     s: &Session,
@@ -181,13 +190,11 @@ fn accept_op(
     }
     // ACCESS.md §2.3: a hold-eligible write naming a message its author may not see, another
     // account's erased message or an id never seen gets one answer, before anything else reads the
-    // target (`view`, asides, same space, authorship, state), so no text tells them apart.
-    if !preserved && let Some(denial) = crate::perms::target_hold(conn, &author, &o)? {
-        let ack = match denial.retry_after_ms {
-            Some(wait) => AckResult::later(o.id, denial.code, denial.message, wait),
-            None => AckResult::err(o.id, denial.code, denial.message, false),
-        };
-        return Ok((ack, None));
+    // target (`view`, asides, same space, authorship, state), so no text tells them apart. The
+    // hold is live-only and `target_hold` reads the mode itself (§2.2), so a restore replay passes
+    // through here.
+    if let Some(denial) = crate::perms::target_hold(conn, &author, &o, preserved)? {
+        return Ok((denial_ack(&o, denial), None));
     }
     // Early channel reach (`view`, plus `send` on a referenced send) checked BEFORE the
     // related-write rule, so a caller without permission in the target chat cannot probe
@@ -196,12 +203,10 @@ fn accept_op(
         return Ok((AckResult::err(o.id, "forbidden", why, false), None));
     }
     if let Some(refusal) = crate::visibility::related_write_refusal(conn, &author, &o, preserved)? {
-        let denial = crate::perms::related_refusal_denial(conn, &author, &o, refusal)?;
-        let ack = match denial.retry_after_ms {
-            Some(wait) => AckResult::later(o.id, denial.code, denial.message, wait),
-            None => AckResult::err(o.id, denial.code, denial.message, false),
-        };
-        return Ok((ack, None));
+        // the typed answer reads §2.2's mode itself: a post hold passes a restore replay
+        if let Some(denial) = crate::perms::related_refusal_denial(conn, &author, &o, refusal, preserved)? {
+            return Ok((denial_ack(&o, denial), None));
+        }
     }
     // another scope's entity, or a payload naming another account's member, field or file
     if let Some(why) = foreign_scope(conn, &author, &o)? {
@@ -238,11 +243,7 @@ fn accept_op(
     }
     // channel permissions, read-only, speaker policy, and early-edit holds (perms.rs, D-047, D-271)
     if !preserved && let Some(denial) = crate::perms::write_decision(conn, &author, &o)? {
-        let ack = match denial.retry_after_ms {
-            Some(wait) => AckResult::later(o.id, denial.code, denial.message, wait),
-            None => AckResult::err(o.id, denial.code, denial.message, false),
-        };
-        return Ok((ack, None));
+        return Ok((denial_ack(&o, denial), None));
     }
     // slow mode (perms.rs, R22.7 default): on when the server receives it, not when it was written
     // slow mode (D-076): not refused, held: the device sends it again when the wait is over
@@ -259,23 +260,24 @@ fn accept_op(
         ));
     }
     // a vote must be one of the author's members, on a poll its account can read (D-081)
-    if !preserved
-        && let Some((why, early)) = match crate::polls::vote_denied(conn, &author, &o, now)? {
-            None => crate::polls::close_denied(conn, &author, &o)?,
-            refused => refused,
+    if let Some((why, early)) = match crate::polls::vote_denied(conn, &author, &o, now)? {
+        None => crate::polls::close_denied(conn, &author, &o)?,
+        refused => refused,
+    } {
+        // §2.3: a poll the server hasn't seen yet holds live and passes a restore replay (§2.2);
+        // every other poll refusal is this rule's (G8), so a replay does not answer it either.
+        if early {
+            if let Some(denial) = crate::perms::WriteDenial::hold(preserved, crate::perms::UNKNOWN_PARENT, why, 30_000)
+            {
+                return Ok((denial_ack(&o, denial), None));
+            }
+        } else if !preserved {
+            return Ok((AckResult::err(o.id, "forbidden", why, false), None));
         }
-    {
-        // a poll the server hasn't seen yet: the device holds the vote and sends it again
-        let ack = if early {
-            AckResult::later(o.id, "unknown_parent", why, 30_000)
-        } else {
-            AckResult::err(o.id, "forbidden", why, false)
-        };
-        return Ok((ack, None));
     }
     // a nudge names our own members on an open poll, and not too often (D-136)
-    if !preserved && let Some(ack) = crate::polls::nudge_denied(conn, &author, &o, now)? {
-        return Ok((ack, None));
+    if let Some(denial) = crate::polls::nudge_denied(conn, &author, &o, now, preserved)? {
+        return Ok((denial_ack(&o, denial), None));
     }
     // Poll totals are derived by the server from account-private votes (D-086); a device that
     // pushed one could publish made-up totals.

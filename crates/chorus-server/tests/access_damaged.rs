@@ -1420,6 +1420,213 @@ fn restore_replay_keeps_reply_to_deleted_purged_or_unviewable_target() {
     }
 }
 
+/// Review r7 (Kimi) high 1, `ACCESS.md` §2.2: a hold is live-only. A restore replay of a preserved
+/// post reference — a quote, a reply, a repost, a highlight or a post reaction — naming a post that
+/// has not been restored yet must be accepted, not held: the op was judged when first written, and
+/// holding it would leave a previously accepted op retrying until the device's hold cap filed it,
+/// losing the author's words. The reference's `Mode::Replay` agrees, and a later-arriving creator
+/// converges: the same op is still accepted once the quoted post exists.
+#[test]
+fn reg_r7_restore_replay_never_holds_post_reference() {
+    let mut w = FixtureWorld::new("r7rp");
+    let a = w.alpha.clone();
+    let b = w.bravo.clone();
+    let sc_b = format!("account:{b}");
+    let sc = w.sc_shared.clone();
+    let m_b = w.m_b.clone();
+    let target = w.next_id(770);
+    let now = w.now + 200;
+    w.reflog.restore_windows.push((now, now + reconcile::WINDOW_MS));
+    db_op(&w.env, |conn| reconcile::start(conn, now).unwrap());
+    let cases: [(&str, &str, &str); 6] = [
+        ("post.create", "quote", &sc_b),
+        ("post.create", "reply_to", &sc_b),
+        ("post.create", "repost_of", &sc_b),
+        ("highlight.add", "post_id", &sc_b),
+        ("post.react", "target_id", &sc_b),
+        // a space-scoped post reaction (the same rule in a channel's space)
+        ("reaction.add", "target_id", &sc),
+    ];
+    let mut replayed = Vec::new();
+    for (kind, field, scope) in cases {
+        let entity = w.next_id(771);
+        let mut payload = match kind {
+            "post.create" => json!({"kind": "note", "authors": [m_b], "text": "replay",
+                                    "entities": [], "visibility": {"mode": "private"}}),
+            "highlight.add" => json!({"profile_member_id": m_b}),
+            "post.react" => json!({"target_type": "post", "member_id": m_b, "emoji": "🔥"}),
+            _ => json!({"target_type": "post", "member_id": m_b, "emoji": "🔥"}),
+        };
+        if field == "quote" {
+            payload["quote"] = json!({"post_id": target});
+        } else {
+            payload[field] = json!(target);
+        }
+        let mut op = make_op(w.next_id(772), kind, scope, Some(&entity), now + 1, 21, 1, payload);
+        op.account_id = Some(b.clone());
+        op.device_id = Some(w.dev_bravo.clone());
+        op.occurred_at = Some(now + 1);
+        op.received_at = Some(now + 2);
+        let world = w.world();
+        let reference = judge_write(&world, &Subject::owner(&b, false), &op, Mode::Replay, now + 1);
+        assert!(reference.is_allowed(), "{kind}.{field}: the reference's replay keeps it: {reference:#?}");
+        let (ack, accepted) = db_op(&w.env, |conn| {
+            let s = make_session(&b, &w.dev_bravo, now + 1, 0);
+            ingest::accept(conn, &s, op.clone(), now + 1, true).unwrap()
+        });
+        assert!(ack.error.is_none(), "{kind}.{field}: a restore must not hold a post reference: {ack:?}");
+        assert!(accepted.is_some(), "{kind}.{field}: the replayed op must be stored");
+        replayed.push(op);
+    }
+    // a later-arriving creator: the quoted post's own create reaches the server afterwards and the
+    // replayed ops stay accepted (nothing is held, nothing is lost, nothing is duplicated)
+    w.must_op(
+        &a,
+        "post.create",
+        &format!("account:{a}"),
+        Some(&target),
+        json!({"kind": "note", "authors": [w.m_a1.clone()], "text": "the target", "entities": [],
+               "visibility": {"mode": "private"}}),
+    );
+    let world = w.world();
+    for op in &replayed {
+        let reference = judge_write(&world, &Subject::owner(&b, false), op, Mode::Replay, now + 60);
+        assert!(reference.is_allowed(), "{}: still accepted once the post exists: {reference:#?}", op.kind);
+        let kept: bool = db_op(&w.env, |conn| {
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM op WHERE id = ?1)", [&op.id], |r| r.get(0)).unwrap()
+        });
+        assert!(kept, "{}: the replayed op is in the log", op.kind);
+    }
+}
+
+/// Review r7 (Kimi) high 1, `ACCESS.md` §2.2 and D-480: the destination-channel hold of a send is
+/// live-only too. A preserved `message.send` into a channel the log never saw, or into one its
+/// author has since lost `view` on, is accepted on replay — the reference's `Mode::Replay` agrees —
+/// while a live one holds (the r7 tests above pin that half).
+#[test]
+fn reg_r7_restore_replay_never_holds_a_send_destination() {
+    let mut w = FixtureWorld::new("r7rs");
+    let a = w.alpha.clone();
+    let b = w.bravo.clone();
+    let sc = w.sc_shared.clone();
+    let ch = w.ch_open.clone();
+    let m_b = w.m_b.clone();
+    // Bravo loses `view` on #open after the sends were written
+    w.must_op(
+        &a,
+        "channel.set_permission",
+        &sc,
+        Some(&ch),
+        json!({"target_type": "account", "target_id": b, "allow": [], "deny": ["view"]}),
+    );
+    let now = w.now + 200;
+    w.reflog.restore_windows.push((now, now + reconcile::WINDOW_MS));
+    db_op(&w.env, |conn| reconcile::start(conn, now).unwrap());
+    let unknown_ch = w.next_id(760);
+    for channel in [&ch, &unknown_ch] {
+        let mut op = make_op(
+            w.next_id(761),
+            "message.send",
+            &sc,
+            Some(&w.next_id(762)),
+            now + 1,
+            22,
+            1,
+            json!({"channel_id": channel, "authors": [m_b], "text": "early", "entities": [],
+                   "attachments": []}),
+        );
+        op.account_id = Some(b.clone());
+        op.device_id = Some(w.dev_bravo.clone());
+        op.occurred_at = Some(now + 1);
+        op.received_at = Some(now + 2);
+        let world = w.world();
+        let reference = judge_write(&world, &Subject::owner(&b, false), &op, Mode::Replay, now + 1);
+        assert!(reference.is_allowed(), "send into {channel}: the reference's replay keeps it: {reference:#?}");
+        let (ack, accepted) = db_op(&w.env, |conn| {
+            let s = make_session(&b, &w.dev_bravo, now + 1, 0);
+            ingest::accept(conn, &s, op.clone(), now + 1, true).unwrap()
+        });
+        assert!(ack.error.is_none(), "send into {channel}: a restore must not hold it: {ack:?}");
+        assert!(accepted.is_some(), "send into {channel}: the replayed op must be stored");
+    }
+}
+
+/// Review r7 (Kimi) high 1, `ACCESS.md` §2.2: EVERY hold site answers live-only. One op per hold
+/// path — the ones that hold in the live tests above and in the r6/r7 tables — judged live (a
+/// retryable `unknown_parent`) and as a preserved restore replay (never retryable: accepted, or a
+/// permanent refusal). Both sides answer alike, so a new hold path that forgets `WriteDenial::hold`
+/// fails here.
+#[test]
+fn every_hold_site_answers_live_only() {
+    let mut w = FixtureWorld::new("r7hv");
+    let a = w.alpha.clone();
+    let m_a1 = w.m_a1.clone();
+    let sc = w.sc_shared.clone();
+    let sp = w.sp_shared.clone();
+    let ch = w.ch_open.clone();
+    let sc_a = format!("account:{a}");
+    let now = w.now + 300;
+    w.reflog.restore_windows.push((now, now + reconcile::WINDOW_MS));
+    db_op(&w.env, |conn| reconcile::start(conn, now).unwrap());
+    let cases: [(&str, &str, Option<String>, Value); 11] = [
+        ("message.edit", &sc, None, json!({"text": "x", "entities": []})),
+        ("message.delete", &sc, None, json!({})),
+        ("reaction.add", &sc, None, json!({"target_type": "message", "member_id": m_a1, "emoji": "🔥"})),
+        ("message.poll_close", &sc, None, json!({"channel_id": ch})),
+        ("message.send", &sc, None, json!({"authors": [m_a1], "text": "x", "entities": [], "attachments": []})),
+        (
+            "post.create",
+            &sc_a,
+            None,
+            json!({"kind": "note", "authors": [m_a1], "text": "x", "entities": [],
+                                            "visibility": {"mode": "private"}}),
+        ),
+        ("post.react", &sc_a, None, json!({"target_type": "post", "member_id": m_a1, "emoji": "🔥"})),
+        ("poll.vote", &sc_a, None, json!({"member_id": m_a1, "choices": ["o1"]})),
+        ("poll.nudge", &sc_a, None, json!({"member_ids": [m_a1], "by_member_id": m_a1})),
+        ("post.poll_close", &sc_a, None, json!({})),
+        // a new thread whose parent the log never saw
+        ("channel.create", &sc, Some(sp.clone()), json!({"space_id": sp, "kind": "thread", "name": "t"})),
+    ];
+    for (tag, (kind, scope, entity, payload)) in cases.into_iter().enumerate() {
+        let mut payload = payload;
+        // every named target is an id the log never saw
+        let unknown = w.next_id(700 + tag as u16);
+        match kind {
+            "message.send" => payload["channel_id"] = json!(unknown),
+            "channel.create" => payload["parent_message_id"] = json!(unknown),
+            "post.create" => payload["quote"] = json!({"post_id": unknown}),
+            "reaction.add" | "post.react" => payload["target_id"] = json!(unknown),
+            _ => {}
+        }
+        let entity = entity.unwrap_or_else(|| unknown.clone());
+        let live = make_op(w.next_id(730 + tag as u16), kind, scope, Some(&entity), now, 30, 1, payload.clone());
+        let (code, _, retry) = server_and_reference(&w, &w.world(), &a, &live, now);
+        assert_eq!((code.as_str(), retry), ("unknown_parent", true), "{kind}: live is the hold");
+        // the same op as a preserved restore replay: never a retryable answer
+        let mut replayed = live.clone();
+        replayed.id = w.next_id(750 + tag as u16);
+        replayed.account_id = Some(a.clone());
+        replayed.device_id = Some(w.dev_alpha.clone());
+        replayed.occurred_at = Some(now + 1);
+        replayed.received_at = Some(now + 2);
+        let world = w.world();
+        let reference = judge_write(&world, &Subject::owner(&a, false), &replayed, Mode::Replay, now + 1);
+        assert!(
+            !matches!(reference.decision, Decision::Pending { .. }),
+            "{kind}: the reference's replay never holds: {reference:#?}"
+        );
+        let ack = db_op(&w.env, |conn| {
+            let s = make_session(&a, &w.dev_alpha, now + 1, 0);
+            ingest::accept(conn, &s, replayed, now + 1, true).unwrap().0
+        });
+        assert!(
+            ack.error.as_ref().is_none_or(|e| !e.retry),
+            "{kind}: a restore replay must not return a hold: {ack:?}"
+        );
+    }
+}
+
 /// Review r2 finding 7 (`ACCESS.md` §2.3): a hold-eligible moderation op (`message.delete`,
 /// `restore`, `pin`, `unpin`) naming a message the server has not seen yet is held for a present
 /// member of the op's space, and refused as "no such message" for anyone else, exactly as the
