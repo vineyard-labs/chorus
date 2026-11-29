@@ -1373,7 +1373,9 @@ fn g2_to_g4_write_targets(
         // judged (round 7; the server's `perms::pre_related_channel_denial`): a reader who may view
         // but not speak gets the send text, never a hint about the referenced message.
         if wt.kind == TargetKind::DestinationChannel
-            && op::REFERENCE_KEYS.iter().any(|k| op.payload.get(*k).and_then(Value::as_str).is_some_and(|s| !s.is_empty()))
+            && op::REFERENCE_KEYS
+                .iter()
+                .any(|k| op.payload.get(*k).and_then(Value::as_str).is_some_and(|s| !s.is_empty()))
             && !eval_can(w, s, Action::Speak, &wt.obj, now).is_allowed()
         {
             return Some(Answer::deny(

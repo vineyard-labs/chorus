@@ -15,8 +15,8 @@ use access_common::{
 };
 use chorus_core::access::reference::{
     AccountRecord, Action, Answer, BlobFact, Decision, ErasedKind, Gate, Mode, NamedObject, NotifyPayload, Object,
-    Principal, PurgeFact, Subject, World, can, can_read_blob, export_set, judge_write, named_targets,
-    notify_payload, receives, subject_id, subject_object, valid_message_visibility,
+    Principal, PurgeFact, Subject, World, can, can_read_blob, export_set, judge_write, named_targets, notify_payload,
+    receives, subject_id, subject_object, valid_message_visibility,
 };
 use chorus_core::op::Op;
 use chorus_core::sync::AckResult;
@@ -602,8 +602,8 @@ fn probe_slot(kind: &str, field: &str) -> bool {
 fn set_payload_field(payload: &mut Value, field: &str, id: &str) {
     match field {
         "quote.post_id" => payload["quote"] = json!({"post_id": id}),
-        "profile_member_id" | "member_id" | "from_member_id" | "to_id" | "target_id" | "post_id"
-        | "channel_id" | "message_id" | "parent_message_id" | "reply_to" | "repost_of" | "forward_of_id" => {
+        "profile_member_id" | "member_id" | "from_member_id" | "to_id" | "target_id" | "post_id" | "channel_id"
+        | "message_id" | "parent_message_id" | "reply_to" | "repost_of" | "forward_of_id" => {
             payload[field] = json!(id);
         }
         other => panic!("probe field {other} has no setter"),
@@ -1066,7 +1066,9 @@ impl WorldHarness {
         // Private journal posts, each with a poll (round 7): for every other account an existing
         // post and an existing poll it may not see, for the quote, repost, highlight, post-reaction
         // and poll-parent probes.
-        for (idx, scope, member, tag) in [(1usize, b_scope.clone(), m_b.clone(), 50u16), (2, c_scope.clone(), m_c1.clone(), 51)] {
+        for (idx, scope, member, tag) in
+            [(1usize, b_scope.clone(), m_b.clone(), 50u16), (2, c_scope.clone(), m_c1.clone(), 51)]
+        {
             let pid = self.next_id(tag);
             self.apply_seed_op(
                 idx,
@@ -2683,7 +2685,9 @@ ref={ref_ans:#?}",
                         if !probe_slot(kind, slot.field) {
                             continue;
                         }
-                        let Some((hidden, unknown, home)) = self.probe_ids(&w, actor, slot.object, shape.role, step_idx as u64) else {
+                        let Some((hidden, unknown, home)) =
+                            self.probe_ids(&w, actor, slot.object, shape.role, step_idx as u64)
+                        else {
                             continue;
                         };
                         n += 1;
@@ -2691,8 +2695,10 @@ ref={ref_ans:#?}",
                         // space (the author is then an outsider there); payload-named kinds keep
                         // the role's own space.
                         let scope = if probe_home_scope(kind) && !home.is_empty() { home } else { shape.scope.clone() };
-                        let op_h = self.probe_variant(actor, kind, &shape, slot.field, &hidden, 1, step_idx as u64 * 16 + n);
-                        let op_u = self.probe_variant(actor, kind, &shape, slot.field, &unknown, 2, step_idx as u64 * 16 + n);
+                        let op_h =
+                            self.probe_variant(actor, kind, &shape, slot.field, &hidden, 1, step_idx as u64 * 16 + n);
+                        let op_u =
+                            self.probe_variant(actor, kind, &shape, slot.field, &unknown, 2, step_idx as u64 * 16 + n);
                         let op_h = Op { scope: scope.clone(), ..op_h };
                         let op_u = Op { scope, ..op_u };
                         let (ack_h, ack_u) = db_op(&self.env, |conn| {
@@ -2732,8 +2738,7 @@ ref={ref_ans:#?}",
                         // A.4 kind pass uses; a listed pre-1b difference stays listed.
                         let subj = self.device_subject(actor, 0);
                         let explained = |op: &Op, srv: &Sig, rf: &Sig| {
-                            *srv == *rf
-                                || classify_answer_drift(&w, &subj, op, srv, rf, now, Mode::Live).is_some()
+                            *srv == *rf || classify_answer_drift(&w, &subj, op, srv, rf, now, Mode::Live).is_some()
                         };
                         let (sig_h, sig_u) = (ack_sig(&ack_h), ack_sig(&ack_u));
                         if failures.len() == before
@@ -2769,12 +2774,7 @@ ref={ref_ans:#?}",
         let mem = self.accounts[actor].members.first().cloned().unwrap_or_default();
         let own = self.owned_rooms.iter().find(|(o, _, _)| *o == actor).cloned();
         let shared = format!("space:{}", self.sp_shared);
-        let shared_ch = self
-            .channels
-            .iter()
-            .find(|(_, sc)| *sc == shared)
-            .map(|(c, _)| c.clone())
-            .unwrap_or_default();
+        let shared_ch = self.channels.iter().find(|(_, sc)| *sc == shared).map(|(c, _)| c.clone()).unwrap_or_default();
         let acct_scope = format!("account:{}", self.accounts[actor].id);
         let owned = own.as_ref().map(|(_, sc, ch)| (sc.clone(), ch.clone()));
         let room = owned.clone().unwrap_or_else(|| (shared.clone(), shared_ch.clone()));
@@ -2807,12 +2807,9 @@ ref={ref_ans:#?}",
             "message.delete" | "message.restore" | "message.pin" | "message.unpin" => {
                 subject(&mut out, ProbeRole::Outsider, Some(fresh(224, 2)), json!({}))
             }
-            "message.poll_close" => subject(
-                &mut out,
-                ProbeRole::Outsider,
-                Some(fresh(224, 3)),
-                json!({"channel_id": room.1}),
-            ),
+            "message.poll_close" => {
+                subject(&mut out, ProbeRole::Outsider, Some(fresh(224, 3)), json!({"channel_id": room.1}))
+            }
             "handover.ack" => subject(
                 &mut out,
                 ProbeRole::Outsider,
@@ -3906,21 +3903,17 @@ fn every_catalogue_kind_that_names_an_object_has_an_a4_probe() {
         let named = named_targets(&op);
         // A create-only field cannot be a reference on the ops that may not set it (channel.set's
         // `parent_message_id`), so only the kinds that can set it are held to the field rule.
-        for field in spec
-            .fields
-            .iter()
-            .filter(|f| (f.ends_with("_id") || f.ends_with("_ids")) && !spec.create_only.contains(f))
+        for field in
+            spec.fields.iter().filter(|f| (f.ends_with("_id") || f.ends_with("_ids")) && !spec.create_only.contains(f))
         {
-            if !named.iter().any(|t| t.field == *field)
-                && !NOT_NAMED_FIELDS.iter().any(|(f, _)| f == field)
-            {
-                problems.push(format!("{} names `{field}` but the field is neither a named target nor explained", spec.kind));
+            if !named.iter().any(|t| t.field == *field) && !NOT_NAMED_FIELDS.iter().any(|(f, _)| f == field) {
+                problems.push(format!(
+                    "{} names `{field}` but the field is neither a named target nor explained",
+                    spec.kind
+                ));
             }
         }
-        if !named.is_empty()
-            && !bases.contains(spec.kind)
-            && !PROBE_KIND_SKIPPED.iter().any(|(k, _)| *k == spec.kind)
-        {
+        if !named.is_empty() && !bases.contains(spec.kind) && !PROBE_KIND_SKIPPED.iter().any(|(k, _)| *k == spec.kind) {
             problems.push(format!(
                 "{} names an object via {:?} but has no A.4 probe",
                 spec.kind,
@@ -3934,17 +3927,6 @@ fn every_catalogue_kind_that_names_an_object_has_an_a4_probe() {
         }
     }
     assert!(problems.is_empty(), "A.4's probe set is not complete by construction:\n{}", problems.join("\n"));
-}
-
-#[test]
-fn zz_debug_shapes() {
-    let mut h = WorldHarness::new(&InitConfig { seed: 1, d_is_admin: false, has_guest_c: false, follow_b_to_a: false, open_restore_early: false, build_deep_thread: false, identity_level: false });
-    for actor in 0..4 {
-        for s in h.probe_shapes(actor, "message.send") {
-            println!("actor {actor} role {:?} scope {} payload {}", s.role, s.scope, s.payload);
-        }
-    }
-    h.now += 1;
 }
 
 /// 1a review r4 (Opus) nit 4: the `space.leave` skip in reader family 4 stays exactly as narrow

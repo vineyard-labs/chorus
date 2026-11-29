@@ -378,7 +378,12 @@ pub fn target_hold(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<Op
     Ok(Some(never_seen()?))
 }
 
-pub(crate) fn channel_lacks_view(conn: &Connection, author: &str, space: &str, channel: &str) -> rusqlite::Result<bool> {
+pub(crate) fn channel_lacks_view(
+    conn: &Connection,
+    author: &str,
+    space: &str,
+    channel: &str,
+) -> rusqlite::Result<bool> {
     let has_root: bool =
         conn.prepare_cached(&format!("SELECT {} IS NOT NULL", root_sql("?1")))?.query_row([channel], |r| r.get(0))?;
     if has_root { Ok(!can(conn, author, channel, "view")?) } else { Ok(!is_member(conn, author, space)?) }
