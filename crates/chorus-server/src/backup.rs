@@ -577,8 +577,9 @@ const UNFINISHED_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Remove what interrupted runs left: `.unfinished-chorus-…` plain directories directly inside
 /// `root`, older than [`UNFINISHED_AFTER`], carrying the scratch marker and not held by a live run
-/// (Astra R6-1). Best effort: a failure here never stops a backup, and a directory Chorus cannot
-/// prove it made is never removed.
+/// (Astra R6-1), and the restore scratch rotation's own check stages there, under the restore's own
+/// name and the same rule (round 7 finding 3). Best effort: a failure here never stops a backup, and
+/// a directory Chorus cannot prove it made is never removed.
 fn sweep_unfinished(root: &Path) {
     sweep_unfinished_older(root, UNFINISHED_AFTER);
 }
@@ -597,6 +598,12 @@ fn sweep_unfinished_older(root: &Path, older_than: Duration) {
         {
             tracing::info!("removed a backup snapshot an interrupted run left unfinished");
         }
+    }
+    // rotation's restore check stages into this directory too; the restore's own sweep is the one
+    // rule for what a killed run left there (a marked directory no live run holds, a day old)
+    let swept = crate::private_fs::sweep_abandoned(root, crate::private_fs::RESTORE_SCRATCH, older_than);
+    if swept > 0 {
+        tracing::info!(swept, "removed a restore check an interrupted run left in the backup directory");
     }
 }
 
@@ -1311,32 +1318,33 @@ fn rotate_in(root: &Path, cfg: &Config) -> anyhow::Result<()> {
         }
     }
     if doomed.is_empty() {
+        // nothing older to delete: no copy is asked the restore's question, but a purge's pool copy
+        // that could not leave while a run held the pool is reclaimed here (round 7 finding 4)
+        reclaim_pool_logged(root);
         return Ok(());
     }
-    // The kept copies replace every one older than them. At least one of them must be a copy a
-    // restore would accept: the live projection can disagree with the op log while SQLite and the
-    // manifest are healthy, and rotating the good copy out would leave no recovery point
-    // (Astra R6-3). The newest keeper is checked first; a failing one is never taken as proof that
-    // the older copies may go.
-    let mut restorable = false;
-    if let Some(work) = verification_dir(root) {
-        for keeper in &kept {
-            restorable = database_is_restorable(keeper, &work);
-            if restorable {
-                break;
-            }
+    // The kept copies replace every one older than them, and the question asked of them is the
+    // restore's own: `check_restorable` runs exactly the restore's staged path - the manifest
+    // checksum, every attachment's bytes, SQLite's integrity, the migration and the projection
+    // rebuild - never a partial copy of it that can disagree with the restore (round 7 findings 1-2,
+    // D-443 (a)). The newest keeper is asked first, and rotation pays for the check only when it is
+    // about to delete something older (Astra R6-3); a copy that fails is never taken as proof that
+    // the older ones may go.
+    if kept.iter().any(|keeper| check_restorable(keeper, root).is_ok()) {
+        for path in doomed {
+            safe_remove_snapshot(root, &path)?;
         }
-        let _ = fs::remove_dir_all(&work);
-    }
-    if !restorable {
+    } else {
         tracing::warn!("no retained snapshot passes the restore's checks; rotation kept every copy");
-        return Ok(());
-    }
-    for path in doomed {
-        safe_remove_snapshot(root, &path)?;
     }
     // The last snapshot naming a blob is gone: its plaintext leaves the shared pool with it
     // (Astra R6-7). A busy pool is reclaimed by a later rotation.
+    reclaim_pool_logged(root);
+    Ok(())
+}
+
+/// Reclaim the pool of a marked backup directory, logging what happened (Astra R6-7).
+fn reclaim_pool_logged(root: &Path) {
     match reclaim_pool_in(root) {
         Ok(0) => {}
         Ok(removed) => tracing::info!(removed, "reclaimed attachments no retained snapshot names from the backup pool"),
@@ -1344,37 +1352,6 @@ fn rotate_in(root: &Path, cfg: &Config) -> anyhow::Result<()> {
             tracing::warn!(error = %error, "the backup pool could not be reclaimed; a later rotation tries again")
         }
     }
-    Ok(())
-}
-
-/// A disposable directory inside `root` for rotation's checks (owner-only, removed afterwards).
-fn verification_dir(root: &Path) -> Option<PathBuf> {
-    let dir = root.join(format!(".verify-{:016x}", rand::random::<u64>()));
-    crate::private_fs::create_private_dir(&dir).ok()?;
-    Some(dir)
-}
-
-/// Would a restore accept this snapshot's database? The restore's own database checks - the bounded
-/// manifest, the inventory against the copy, SQLite's integrity, the copy migrated to this version
-/// and its projections rebuilt from the op log and compared - run on a disposable copy in `work`,
-/// never on the snapshot. Attachment bytes are not re-read here: the question is whether the
-/// snapshot is a recovery point at all, and rotation only pays for it when it is about to delete
-/// something older (Astra R6-3).
-fn database_is_restorable(snapshot: &Path, work: &Path) -> bool {
-    (|| -> anyhow::Result<()> {
-        Snapshot::open(snapshot)?.check_inventory()?;
-        // the snapshot holds a completed copy (VACUUM INTO wrote it whole): copying the file cannot
-        // leave or read a WAL sidecar, and the check never touches the snapshot itself
-        let copy = work.join("verify.db");
-        fs::copy(snapshot.join(DATABASE_NAME), &copy)?;
-        let mut conn = db::open(&copy)?;
-        let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
-        ensure!(integrity == "ok", "SQLite integrity check failed");
-        db::migrate(&mut conn)?;
-        drop(conn);
-        verify_rebuild(&copy)
-    })()
-    .is_ok()
 }
 
 /// Run one local nightly backup check/snapshot/rotation step with redacted logging and health state.
@@ -1537,14 +1514,21 @@ mod tests {
         (cfg, snapshot)
     }
 
-    /// A data directory whose database marks one attachment complete; returns the blob's hash.
-    fn data_with_one_attachment(root: &Path) -> (Config, String) {
+    /// A data directory a backup can be taken from, on this build's schema.
+    fn empty_data_dir(root: &Path) -> Config {
         let mut cfg = Config::default();
         cfg.server.data_dir = root.to_path_buf();
-        let contents = b"attachment";
-        let hash = format!("{:x}", Sha256::digest(contents));
         let mut conn = db::open(&cfg.db_path()).unwrap();
         db::migrate(&mut conn).unwrap();
+        drop(conn);
+        cfg
+    }
+
+    /// Mark one complete attachment in the live database and write its file; returns its hash.
+    fn add_attachment(cfg: &Config) -> String {
+        let contents = b"attachment";
+        let hash = format!("{:x}", Sha256::digest(contents));
+        let conn = db::open(&cfg.db_path()).unwrap();
         conn.execute(
             "INSERT INTO blob (hash, size, mime, stored_at, uploaded_by, received, is_complete)              VALUES (?1, ?2, 'text/plain', 0, 'test', ?2, 1)",
             (&hash, contents.len() as i64),
@@ -1554,6 +1538,13 @@ mod tests {
         let path = blob_path(&cfg.blob_dir(), &hash).unwrap();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, contents).unwrap();
+        hash
+    }
+
+    /// A data directory whose database marks one attachment complete; returns the blob's hash.
+    fn data_with_one_attachment(root: &Path) -> (Config, String) {
+        let cfg = empty_data_dir(root);
+        let hash = add_attachment(&cfg);
         (cfg, hash)
     }
 
@@ -2414,6 +2405,44 @@ mod tests {
         rotate(&cfg).unwrap();
         assert!(older.join(MANIFEST_NAME).is_file(), "the last restorable copy survives");
         assert!(newer.join(MANIFEST_NAME).is_file(), "the refusing copy is kept too, not reported as good");
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// Round 7 finding 1: rotation asks the restore's own question, checksum included. A newer copy
+    /// whose `chorus.db` no longer matches its manifest is not one a restore accepts, so it never
+    /// displaces the older restorable copy - rotation's partial verifier used to certify it and
+    /// delete the copy every restore would take.
+    #[test]
+    fn rotation_rejects_a_database_that_fails_the_manifest_checksum() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-checksum-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (mut cfg, _) = data_with_one_attachment(&src.0);
+        cfg.backup.keep_daily = 1;
+        cfg.backup.keep_weekly = 0;
+        cfg.backup.keep_monthly = 0;
+        let root = cfg.backup_dir();
+        let good = create(&cfg, None).unwrap();
+        let older = root.join("chorus-20200101-040000-0000beef");
+        fs::rename(&good, &older).unwrap();
+
+        let newer = create(&cfg, None).unwrap();
+        // the finding's B: the copy's database changes without its manifest changing, and stays a
+        // valid SQLite database with the same logical contents (only its header's user_version moves)
+        {
+            let conn = db::open(&newer.join(DATABASE_NAME)).unwrap();
+            conn.execute_batch("PRAGMA user_version = 7").unwrap();
+        }
+        let work = src.0.join("work");
+        fs::create_dir(&work).unwrap();
+        let refused = check_restorable(&newer, &work).unwrap_err();
+        assert!(format!("{refused:#}").contains("database checksum mismatch"), "{refused:#}");
+        check_restorable(&older, &work).unwrap();
+
+        rotate(&cfg).unwrap();
+        assert!(older.join(MANIFEST_NAME).is_file(), "the last restorable copy survives a copy no restore accepts");
+        assert!(newer.join(MANIFEST_NAME).is_file(), "and the copy the restore refuses is kept, not reported as good");
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&src.0).unwrap();
     }
