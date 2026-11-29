@@ -340,7 +340,7 @@ fn visible_attachment_sql(account: &str) -> String {
 fn post_readable(conn: &Connection, author: &str, id: &str) -> rusqlite::Result<Option<bool>> {
     let readable = crate::posts::readable_sql("?2");
     let sql = format!("SELECT p.deleted_at IS NULL AND {readable} FROM post p WHERE p.id=?1");
-    Ok(conn.query_row(&sql, params![id, author], |r| r.get::<_, bool>(0)).optional()?)
+    conn.query_row(&sql, params![id, author], |r| r.get::<_, bool>(0)).optional()
 }
 
 /// Walk every ancestor channel/message of `channel_id` via [`crate::ancestry::walk`], verifying

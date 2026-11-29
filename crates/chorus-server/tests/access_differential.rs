@@ -2664,7 +2664,7 @@ ref={ref_ans:#?}",
     fn check_named_target_oracle(&mut self, step_idx: usize) -> Result<(), TestCaseError> {
         let w = self.world_snapshot();
         let now = self.now;
-        let pass = (step_idx / 4) as usize;
+        let pass = step_idx / 4;
         let mut failures: Vec<String> = Vec::new();
         let mut n = 0u64;
         for (i, kind) in PROBE_KINDS.iter().enumerate() {
@@ -3040,6 +3040,7 @@ ref={ref_ans:#?}",
 
     /// One op of a probe kind with `field` set to `id` (the op's entity when `field` is
     /// `"entity"`), a fresh op id and — for a creating kind — a fresh entity id per half.
+    #[allow(clippy::too_many_arguments)]
     fn probe_variant(
         &self,
         actor: usize,
