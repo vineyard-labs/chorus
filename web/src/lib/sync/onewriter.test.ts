@@ -41,7 +41,6 @@ vi.mock('../core/pkg/chorus_wasm.js', () => ({
         projection: () => '{"rows":{},"sets":{},"fronts":{},"opaque":0}', projectionDelta: () => '{"full":true}', projectionDigest: () => '',
         absorb() {},
         adoptLocal: () => '[]',
-        takeoverRefused: () => false,
         dismissIssue: (id: string) => { log.push(`dismiss#${n}:${id}`); removed = [id]; return true; },
         cancelHeld: (id: string) => { log.push(`cancel#${n}:${id}`); held = []; removed = [id]; return true; },
       };
@@ -79,15 +78,17 @@ class FakeLocks {
   request(_name: string, a: unknown, b?: unknown): Promise<unknown> {
     const opts = (typeof a === 'function' ? {} : a) as { ifAvailable?: boolean };
     const cb = (typeof a === 'function' ? a : b) as (lock: object | null) => unknown;
-    if (opts.ifAvailable && this.holder) { cb(null); return Promise.resolve(); }
-    const grant = () => {
-      const me = {};
-      this.holder = me;
-      void Promise.resolve(cb({ name: 'chorus-sync' })).then(() => { if (this.holder === me) { this.holder = null; this.queue.shift()?.(); } });
-    };
-    if (this.holder) this.queue.push(grant);
-    else grant();
-    return Promise.resolve();
+    if (opts.ifAvailable && this.holder) return Promise.resolve(cb(null));
+    // as Web Locks: the request's promise settles when the holder lets go
+    return new Promise((done) => {
+      const grant = () => {
+        const me = {};
+        this.holder = me;
+        void Promise.resolve(cb({ name: 'chorus-sync' })).then((v) => { if (this.holder === me) { this.holder = null; done(v); this.queue.shift()?.(); } });
+      };
+      if (this.holder) this.queue.push(grant);
+      else grant();
+    });
   }
 }
 

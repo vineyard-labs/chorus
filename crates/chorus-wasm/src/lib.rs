@@ -254,15 +254,6 @@ impl WebReplica {
         self.0.absorb(ops_json, removed_json).map_err(|m| JsError::new(&m))
     }
 
-    /// The sync lock came to this tab after it read the disk: true when it may not take over,
-    /// because the saved metadata (`meta_json`, `''` when none) or its memory lists a restore copy
-    /// (D-467, SYNC §6.5). Otherwise build a replica again from what is saved (`begin`, `addOps`,
-    /// `adopt`), as a reload does (r9 A).
-    #[wasm_bindgen(js_name = takeoverRefused)]
-    pub fn takeover_refused(&self, meta_json: &str) -> Result<bool, JsError> {
-        self.0.takeover_refused(meta_json).map_err(|m| JsError::new(&m))
-    }
-
     /// A windowed replica (SYNC §6.5): keep message-family ops written since `window` (epoch
     /// ms), or everything (`undefined`). Takes effect at the next connect.
     #[wasm_bindgen(js_name = setWindow)]

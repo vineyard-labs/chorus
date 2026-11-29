@@ -108,7 +108,6 @@
 
   let status: Status = $state(sync.status);
   let storageFull = $state(sync.storageFull);
-  let restoreElsewhere = $state(sync.restoreElsewhere);
   let notice = $state(sync.notice);
   // raw: the client hands us a new object per change (deltas, copy-on-write); no deep proxies
   let projection: Projection | null = $state.raw(sync.projection());
@@ -116,7 +115,6 @@
     sync.subscribe(() => {
       status = sync.status;
       storageFull = sync.storageFull;
-      restoreElsewhere = sync.restoreElsewhere;
       notice = sync.notice;
       projection = sync.projection();
     }),
@@ -238,7 +236,7 @@
         {/if}
         {#if !person && !['home', 'fronting'].includes(router.route.name)}<button class="icon-button mobile-switch" onclick={() => (switching = true)} aria-label="Open switcher"><Icon name="swap" /></button>{/if}
       </header>
-    <ConnectionBanner {status} {restoreElsewhere} {notice} />
+    <ConnectionBanner {status} {notice} />
     {#if storageFull}
       <p class="storage-full" role="alert">
         This browser's storage is full, so changes made here aren't saved on this device yet. They

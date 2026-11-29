@@ -601,16 +601,6 @@ impl JsonReplica {
         Ok(())
     }
 
-    /// Whether this tab, which read the disk before it held the sync lock, may not take over:
-    /// the saved metadata (`meta_json`, empty when none was saved) or its memory lists a restore
-    /// copy still on its way (D-467, SYNC §6.5). If not refused, build the replica again from what is
-    /// saved (`begin`, `add_ops`, `adopt`: r9 A), as a reload does.
-    pub fn takeover_refused(&self, meta_json: &str) -> Result<bool, String> {
-        let meta: Option<crate::sync::MemStore> =
-            if meta_json.trim().is_empty() { None } else { Some(parse("meta", meta_json)?) };
-        Ok(self.0.takeover_refused(meta.as_ref()))
-    }
-
     /// Keep only message-family ops written since `window` ms (SYNC §6.5); `None` = everything.
     pub fn set_window(&mut self, window: Option<i64>) {
         self.0.set_window(window);

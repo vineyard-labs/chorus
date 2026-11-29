@@ -17,7 +17,7 @@ import { TypingState, TypingThrottle, type TypingEntry, type TypingFrame, type T
 import { ReadReceipts, type ReadFrame, type Receipt } from '../read-receipts';
 import { apiFetch } from '../http';
 import type { CurrentFrontSystem } from '../core/fronts';
-import { heartbeat, MOVES, signedOutBy, WELCOME_WITHIN_MS, whenLocked, wipeIn, type Status } from './lifecycle';
+import { heartbeat, MOVES, signedOutBy, WELCOME_WITHIN_MS, wipeIn, type Status } from './lifecycle';
 
 export type { Status } from './lifecycle';
 
@@ -198,9 +198,6 @@ export class SyncClient {
   private waitingOps: { id: string }[] | null = null;
   /** Lets go of the lock while this tab holds it. */
   private release: (() => void) | null = null;
-  /** The sync lock came to this tab while a restore copy was listed: it doesn't sync, and the
-   * connection strip says to finish in the other tab or reload this one (D-467, SYNC §6.5). */
-  restoreElsewhere = false;
   /** Said once on the connection strip, then gone: an action this tab could not do here. */
   notice: string | null = null;
   private noticeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -345,16 +342,36 @@ export class SyncClient {
     const locks = this.locks;
     if (!locks || this.release) return Promise.resolve(true);
     return new Promise((resolve) => {
+      let mine: (() => void) | null = null;
       locks
         .request('chorus-sync', { ifAvailable: true }, (lock) => {
           resolve(!!lock);
-          return lock ? new Promise<void>((done) => { this.release = done; }) : undefined;
+          return lock ? new Promise<void>((done) => { this.release = mine = done; }) : undefined;
         })
-        .catch((e) => {
-          console.warn('asking for the sync lock failed', e);
-          resolve(false);
+        .then(() => this.lockGone(mine), (e) => {
+          if (!mine) {
+            console.warn('asking for the sync lock failed', e);
+            resolve(false);
+          } else this.lockGone(mine);
         });
     });
+  }
+
+  /**
+   * The request that held the lock ended. Through `letLockGo` nothing more happens; otherwise the
+   * browser took the lock from this tab while it is open (another tab stole it): it stops syncing
+   * and writing the shared metadata at once, and follows. If the lock comes back it takes over from
+   * what is saved, as any tab does (D-469).
+   */
+  private lockGone(mine: (() => void) | null): void {
+    if (!mine || this.release !== mine) return;
+    this.release = null;
+    const was = this.leader || this.waitingOps !== null;
+    this.leader = false;
+    this.waitingOps = null;
+    if (!was) return;
+    if (this.status === 'connecting' || this.status === 'live' || this.status === 'renewing') this.move('offline');
+    this.follow();
   }
 
   private letLockGo(): void {
@@ -362,40 +379,35 @@ export class SyncClient {
     this.release = null;
   }
 
-  /** Another tab syncs: follow it; when the lock comes here, take over or refuse (D-467). */
+  /** Another tab syncs: follow it; when the lock comes here, take over (D-469). */
   private follow(): void {
     this.bus?.postMessage({ t: 'hello' } satisfies BusMessage);
-    void this.locks?.request('chorus-sync', () => {
-      this.waitingOps = [];
-      return new Promise<void>((done) => {
-        this.release = done;
-        void this.takeOver();
-      });
-    });
+    let mine: (() => void) | null = null;
+    void this.locks
+      ?.request('chorus-sync', () => {
+        this.waitingOps = [];
+        return new Promise<void>((done) => {
+          this.release = mine = done;
+          void this.takeOver(done);
+        });
+      })
+      .then(() => this.lockGone(mine), () => this.lockGone(mine));
   }
 
   /**
    * The lock came to this tab after it read the disk. What the last syncing tab saved is the
    * truth, ops it made and never sent and what the person gave up there included: this tab builds
    * its replica again from it (`openSaved`, as a reload does) once its own ops are on the disk, and
-   * only then syncs (`lead`). Until then no socket and no metadata saved. With a restore copy listed
-   * the tab doesn't take over at all: a restore isn't handed between tabs (D-467).
+   * only then syncs (`lead`). Until then no socket and no metadata saved. Restore copies on their way
+   * are no exception: the build is the one a reload makes, so this tab carries the restore on (D-469).
    */
-  private async takeOver(): Promise<void> {
+  private async takeOver(mine: () => void): Promise<void> {
     await this.saving.catch(() => {}); // what this tab made is on the disk before it is read
     const p = await loadHead();
     const old = this.replica;
     if (!old) return this.letLockGo();
-    const meta = p.meta ? JSON.stringify(p.meta) : '';
-    if (whenLocked(false, () => old.takeoverRefused(meta)) === 'refuse') {
-      this.waitingOps = null;
-      this.restoreElsewhere = true;
-      this.status = 'offline'; // nothing syncs here; the strip says why
-      this.letLockGo();
-      this.emit();
-      return;
-    }
     const { replica } = await this.openSaved(p, '');
+    if (this.release !== mine) return replica.free(); // the lock was taken from this tab meanwhile
     if (this.replica !== old) {
       replica.free();
       return this.letLockGo();
@@ -906,9 +918,11 @@ export class SyncClient {
     for (const o of fresh.ops) this.notSaved.set(o.id, o);
     // made here while this tab gets ready to sync: they join the outbox it syncs from (`lead`)
     if (this.waitingOps && !this.leader) this.waitingOps.push(...fresh.ops);
-    const leader = this.leader;
+    const madeLeading = this.leader;
     this.saving = this.saving
       .then(async () => {
+        // the shared metadata only from the syncing tab, and only while it still is (D-469)
+        const leader = madeLeading && this.leader;
         const ch = mergeChanges(this.unsaved, fresh);
         try {
           await save(ch, !leader);

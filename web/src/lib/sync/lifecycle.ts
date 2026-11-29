@@ -20,18 +20,6 @@ export const MOVES: Readonly<Record<Status, readonly Status[]>> = {
   'signed-out': [],
 };
 
-/**
- * What a tab does once it holds the `chorus-sync` lock (D-467, SYNC §6.5). `first`: it got the
- * lock before it read the disk, so what it read no other tab could change: it syncs as a fresh
- * start (`lead`). Otherwise it read while another tab synced and takes over (`take-over`: read
- * the saved ops and metadata again, then sync), unless a restore copy is listed (`restoreListed`,
- * asked only then, after that read): a restore isn't handed between tabs (`refuse`).
- */
-export function whenLocked(first: boolean, restoreListed: () => boolean): 'lead' | 'take-over' | 'refuse' {
-  if (first) return 'lead';
-  return restoreListed() ? 'refuse' : 'take-over';
-}
-
 /** A live socket that has heard nothing for this long sends a `ping`... */
 export const PING_AFTER_MS = 25_000;
 /** ...and is given up if nothing at all arrives this long after it. */

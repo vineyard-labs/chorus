@@ -1,11 +1,10 @@
-// One syncing tab per browser, and a restore is never handed between tabs (D-467, SYNC §6.5).
+// One syncing tab per browser (D-467, SYNC §6.5); any tab may take over, a restore included (D-469).
 // SyncClient with a fake Web Locks manager, socket, replica and storage. Astra r7 #2: a tab that
 // read the disk while another tab synced must not send from that memory — not when the lock is
 // free at once, not while its takeover is still reading the disk (an `online` or focus event, a
-// local write) — and a tab with a restore copy listed does not take over at all. r9 A: a takeover
-// builds its replica again from what is saved (a second `begin`), as a reload does.
+// local write). r9 A: a takeover builds its replica again from what is saved (a second `begin`), as
+// a reload does, with restore copies listed or not (D-469; the real core: restore-takeover.test.ts).
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { whenLocked } from './lifecycle';
 import type { DeviceRecord } from './persist';
 
 vi.mock('./device', () => ({ renew: async (d: unknown) => d, apiBase: () => 'http://chorus.test/api/v1' }));
@@ -43,7 +42,6 @@ vi.mock('../core/pkg/chorus_wasm.js', () => ({
       projection: () => '{"rows":{},"sets":{},"fronts":{},"opaque":0}', projectionDelta: () => '{"full":true}', projectionDigest: () => '',
       absorb: () => { log.push('absorb'); },
       adoptLocal: () => '[]',
-      takeoverRefused: (meta: string) => ((meta ? JSON.parse(meta) : {}).restoring ?? []).length > 0,
     }),
   },
 }));
@@ -68,7 +66,6 @@ class FakeSocket {
 class FakeLocks {
   holder: string | null = null;
   queue: { who: string; grant: () => void }[] = [];
-  private release: (() => void) | null = null;
   /** another tab, syncing now */
   hold(who: string) { this.holder = who; }
   /** that tab goes: the next one in the queue gets the lock */
@@ -76,16 +73,17 @@ class FakeLocks {
   request(_name: string, a: unknown, b?: unknown): Promise<unknown> {
     const opts = (typeof a === 'function' ? {} : a) as { ifAvailable?: boolean };
     const cb = (typeof a === 'function' ? a : b) as (lock: object | null) => unknown;
-    if (opts.ifAvailable && this.holder) { cb(null); return Promise.resolve(); }
-    const grant = () => {
-      this.holder = 'this tab';
-      const held = cb({ name: 'chorus-sync' });
-      void Promise.resolve(held).then(() => { if (this.holder === 'this tab') { this.holder = null; this.next(); } });
-    };
-    if (this.holder) this.queue.push({ who: 'this tab', grant });
-    else grant();
-    void this.release;
-    return Promise.resolve();
+    if (opts.ifAvailable && this.holder) return Promise.resolve(cb(null));
+    // as Web Locks: the request's promise settles when the holder lets go
+    return new Promise((done) => {
+      const grant = () => {
+        this.holder = 'this tab';
+        const held = cb({ name: 'chorus-sync' });
+        void Promise.resolve(held).then((v) => { if (this.holder === 'this tab') { this.holder = null; done(v); this.next(); } });
+      };
+      if (this.holder) this.queue.push({ who: 'this tab', grant });
+      else grant();
+    });
   }
   private next() { const n = this.queue.shift(); n?.grant(); }
 }
@@ -170,19 +168,14 @@ describe('a tab that read the disk while another synced (Astra r7 #2)', () => {
   });
 });
 
-describe('a restore is not handed over (D-467)', () => {
-  it('a tab whose lock comes while a restore copy is listed does not sync and lets the lock go', async () => {
+describe('a restore is handed over like anything else (D-469)', () => {
+  it('a tab whose lock comes while a restore copy is listed builds again from what is saved, then syncs', async () => {
     disk.meta = { restoring: ['m'] };
-    const c = await followerTakingOver('after-claim');
-    listeners.online?.();
-    c.reconnectNow();
-    await settle();
-    expect(c.restoreElsewhere).toBe(true);
-    expect(log).not.toContain('socket');
+    await followerTakingOver('after-claim');
+    expect(log.filter((l) => l === 'begin')).toHaveLength(2); // the cold start, then the takeover's build
+    expect(log.lastIndexOf('begin')).toBeLessThan(log.indexOf('socket'));
     expect(log).not.toContain('absorb');
-    expect(log.filter((l) => l === 'begin')).toHaveLength(1); // no takeover build
-    expect(log).not.toContain('save-meta');
-    expect(locks.holder).toBeNull();
+    expect(locks.holder).toBe('this tab');
   });
 
   it('a tab that got the lock before reading syncs as a fresh start, a restore included', async () => {
@@ -190,14 +183,7 @@ describe('a restore is not handed over (D-467)', () => {
     const c = new SyncClient();
     await c.start();
     await settle();
-    expect(c.restoreElsewhere).toBe(false);
     expect(log).toContain('socket');
     expect(log.filter((l) => l === 'begin')).toHaveLength(1);
-  });
-
-  it('decides once it holds the lock: lead, take over, or refuse', () => {
-    expect(whenLocked(true, () => true)).toBe('lead');
-    expect(whenLocked(false, () => false)).toBe('take-over');
-    expect(whenLocked(false, () => true)).toBe('refuse');
   });
 });

@@ -203,21 +203,9 @@ impl Replica {
         self.store.local_order.retain(|id| ops.get(id).is_some_and(|o| o.seq.is_none()));
     }
 
-    /// Whether a tab that read the disk before it held the sync lock must not take over (D-467,
-    /// SYNC §6.5): the saved metadata (`meta`) or this tab's memory lists a restore copy still on its
-    /// way. A restore is never handed between tabs; the refused tab tells the person to finish in
-    /// the other tab or reload this one. A takeover that goes ahead builds its replica again from
-    /// what is saved, as a reload does ([`Replica::begin`], r9 A). Conservative on purpose: a saved
-    /// id whose op the disk no longer holds (metadata of an older build that cancelled it) refuses
-    /// too; the fresh start drops it ([`Replica::settle_saved`]).
-    pub fn takeover_refused(&self, meta: Option<&MemStore>) -> bool {
-        self.store.restore_pending()
-            || meta
-                .is_some_and(|m| m.restoring.iter().any(|id| !m.rejected.contains_key(id) && !m.dropped.contains(id)))
-    }
-
     /// A restoring id whose op this device does not hold can never be sent: drop it from the list
-    /// once every saved op is read, so it does not refuse every later takeover.
+    /// once every saved op is read, so it does not hold the restore window open for ever (D-467
+    /// rules 2 and 3 wait on that window).
     fn forget_dangling_restores(&mut self) {
         let ops = &self.store.ops;
         let gone: Vec<String> =
@@ -1269,11 +1257,10 @@ mod tests {
         let saved_meta = saved.meta.clone().expect("the new epoch and restoring list are saved");
         assert_eq!(saved_meta.restoring.iter().collect::<Vec<_>>(), vec![m.id.as_str()]);
 
-        // the leader's tab closes; the follower may not take the restore over (D-467): the person
-        // reloads it, a fresh start from what the leader saved
+        // the leader's tab closes; the follower takes the restore over (D-469): a build from what the
+        // leader saved, as a reload is
         let disk: Vec<Op> = leader.store.ops.values().cloned().collect();
-        let (mut follower, refused) = take_over_or_reload(follower, disk, saved_meta, saved.hlc_last);
-        assert!(refused, "a restore is not handed over");
+        let mut follower = take_over(follower, disk, saved_meta, saved.hlc_last);
         follower.connect(clock, "tok");
         let out = follower.on_frame(welcome("e2", false), 5001);
         let pushes: Vec<(bool, Vec<String>, String)> = out
@@ -1320,12 +1307,12 @@ mod tests {
     }
 
     /// What `web/src/lib/sync/client.ts` does when the lock comes to a tab that read the disk
-    /// before it held the lock (D-467, r9 A): refused while a restore copy is listed — the person
-    /// reloads it — and otherwise a takeover, which builds the replica again from what is saved, as
-    /// the reload does. Nothing of the old tab's memory is carried over: what it made is on the disk.
-    fn take_over_or_reload(follower: Replica, disk: Vec<Op>, meta: MemStore, hlc: crate::hlc::Hlc) -> (Replica, bool) {
-        let refused = follower.takeover_refused(Some(&meta));
-        (Replica::restore("dev", 1, Some(meta), disk, Some(hlc)), refused)
+    /// before it held the lock (r9 A, D-469): a takeover, with restore copies listed or not, builds
+    /// the replica again from what is saved, as a reload does. Nothing of the old tab's memory is
+    /// carried over: what it made is on the disk.
+    fn take_over(follower: Replica, disk: Vec<Op>, meta: MemStore, hlc: crate::hlc::Hlc) -> Replica {
+        drop(follower);
+        Replica::restore("dev", 1, Some(meta), disk, Some(hlc))
     }
 
     /// Astra r7 finding 1, both starting states. The leader reconciles with a restored server and
@@ -1431,10 +1418,8 @@ mod tests {
                 }
                 let disk: Vec<Op> = leader.store.ops.values().cloned().collect();
                 assert!(!disk.iter().any(|o| o.id == m.id), "{at}: M is not on disk");
-                let (mut tab, refused) = take_over_or_reload(follower, disk, meta, saved.hlc_last);
-                if legacy || matches!(start, Start::Pending) {
-                    assert!(refused, "{at}: a restore copy is listed, so the takeover is refused");
-                }
+                // a restore copy may be listed: the takeover goes ahead all the same (D-469)
+                let mut tab = take_over(follower, disk, meta, saved.hlc_last);
                 let gone = |tab: &Replica, when: &str| {
                     assert!(!tab.store.ops.contains_key(&m.id), "{at}: M is shown {when}");
                     assert_eq!(tab.pending_count(), 0, "{at}: nothing is on its way {when}");
@@ -1590,10 +1575,10 @@ mod tests {
             meta.restoring.push(given_up.clone());
             meta.dropped.clear();
         }
-        // the disk holds no copy of it; a listed restore copy refuses the takeover (D-467) and the
-        // reload is a fresh start from the disk
+        // the disk holds no copy of it; the takeover, a restore copy listed or not (D-469), is a
+        // fresh start from the disk
         let disk: Vec<Op> = leader.store.ops.values().cloned().collect();
-        let (mut follower, _) = take_over_or_reload(follower, disk, meta, saved.hlc_last);
+        let mut follower = take_over(follower, disk, meta, saved.hlc_last);
         assert_eq!(follower.pending_count(), 0, "{how:?}: nothing is on its way");
         follower.connect(clock, "tok");
         let out = follower.on_frame(welcome("e2", false), 5003);
@@ -1931,8 +1916,7 @@ mod tests {
         let saved = leader.take_changes();
         assert!(saved.removed.contains(&h.id) && saved.removed.contains(&d.id), "the leader forgot the space");
         let disk: Vec<Op> = leader.store.ops.values().cloned().collect();
-        let (mut tab, refused) = take_over_or_reload(follower, disk, saved.meta.expect("saved"), saved.hlc_last);
-        assert!(!refused, "no restore copy is listed any more");
+        let mut tab = take_over(follower, disk, saved.meta.expect("saved"), saved.hlc_last);
         for (o, name) in [(&h, "H"), (&d, "D")] {
             assert!(!tab.store.ops.contains_key(&o.id), "{name} is held after the takeover");
             assert!(!r9_readable(&mut tab, o), "{name} is readable after the takeover");
@@ -1976,8 +1960,7 @@ mod tests {
         assert!(!meta.dropped.contains(&m.id));
         let disk: Vec<Op> = leader.store.ops.values().cloned().collect();
         assert!(disk.iter().any(|o| o.id == m.id && o.seq == Some(9)), "M is saved confirmed");
-        let (mut tab, refused) = take_over_or_reload(follower, disk, meta, saved.hlc_last);
-        assert!(!refused);
+        let mut tab = take_over(follower, disk, meta, saved.hlc_last);
         assert_eq!(tab.store.ops.get(&m.id).and_then(|o| o.seq), Some(9), "the saved copy is kept");
         assert!(!tab.take_changes().removed.contains(&m.id), "and not deleted from the disk");
         // a second restore of the server: M is offered, once
@@ -2039,14 +2022,7 @@ mod tests {
         let disk: Vec<Op> = leader.store.ops.values().cloned().collect();
         for takeover in [true, false] {
             let mut tab = if takeover {
-                let (tab, refused) = take_over_or_reload(
-                    Replica::new("dev", 1),
-                    disk.clone(),
-                    saved.meta.clone().expect("saved"),
-                    saved.hlc_last,
-                );
-                assert!(!refused);
-                tab
+                take_over(Replica::new("dev", 1), disk.clone(), saved.meta.clone().expect("saved"), saved.hlc_last)
             } else {
                 Replica::restore("dev", 1, saved.meta.clone(), disk.clone(), Some(saved.hlc_last))
             };
