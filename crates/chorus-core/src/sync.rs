@@ -1618,6 +1618,17 @@ impl<'de> Deserialize<'de> for RestoreQueue {
     }
 }
 
+/// What a reader of a stored op wants it for ([`MemStore::readable`], the one device-side read rule).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Read {
+    /// Its content: the projection, revisions, histories, search.
+    Content,
+    /// As a refusal in *Sync issues* (its text can be read and copied there).
+    Issue,
+    /// That it exists and where it stands (the Fixed list's status, a held message's timer).
+    Status,
+}
+
 impl MemStore {
     pub fn add_local(&mut self, op: Op) {
         self.touched.insert(op.id.clone());
@@ -1655,31 +1666,78 @@ impl MemStore {
     }
 
     /// What the UI would project: confirmed + pending, minus rejected, minus another account's
-    /// restore copies the server has not taken yet ([`MemStore::shown`]).
+    /// restore copies the server has not taken yet ([`MemStore::readable`] with [`Read::Content`]).
     pub fn visible(&self) -> impl Iterator<Item = &Op> {
-        self.ops.values().filter(|o| self.shows(o))
+        self.ops.values().filter(|o| self.admits(o, Read::Content))
     }
 
-    /// `id`'s copy if the UI may read it: the one answer every projection, revision list and search
-    /// of the replica asks ([`MemStore::visible`], the incremental projector's refresh).
+    /// `id`'s copy if the UI may read its content ([`MemStore::readable`] with [`Read::Content`]).
     pub fn shown(&self, id: &str) -> Option<&Op> {
-        self.ops.get(id).filter(|o| self.shows(o))
+        self.readable(id, Read::Content)
     }
 
-    /// Hidden is not deleted (D-468, Astra r7 #6): a refused op is not shown, and neither is a
-    /// pending restore copy written by another account (or by an account this device cannot name
-    /// yet). The server may hold such a copy for good — the account is suspended, or may no longer
-    /// read that history — and no catch-up can tell, so the device must not keep showing what only
-    /// its own old copy says. It stays on the device (D-467 rule 2) and is shown again once the
-    /// server accepts it or sends its own copy.
-    fn shows(&self, o: &Op) -> bool {
-        if self.rejected.contains_key(&o.id) {
-            return false;
-        }
+    /// The refused ops *Sync issues* may show, with why ([`MemStore::readable`] with [`Read::Issue`]).
+    pub fn issues(&self) -> impl Iterator<Item = (&Op, &AckError)> {
+        self.rejected.iter().filter_map(|(id, e)| self.readable(id, Read::Issue).map(|o| (o, e)))
+    }
+
+    /// THE device-side read rule (SYNC §6.5, D-468 C, Kimi r8–r10 findings 3 and 4): whether the
+    /// stored copy of `id` may be shown on this device, and as what. Every reader of stored ops asks
+    /// it — the projection and its incremental refresh, revisions, front histories, search (which
+    /// reads the projection), *Sync issues* and its Fixed list, held messages, and through
+    /// [`MemStore::shown_key`] the cold-start snapshot — on the web and on Android alike. A source
+    /// scan holds the readers to it (`device_read_choke_point.rs`).
+    ///
+    /// Hidden is not deleted (D-468, Astra r7 #6): a pending restore copy written by another account
+    /// (or by an account this device cannot name yet) is not shown as anything — not its content,
+    /// not as a refusal, not by its status. The server may hold or refuse such a copy for good (the
+    /// account is suspended, or may no longer read that history) and no catch-up can tell, so the
+    /// device must not show what only its own old copy says. It stays on the device (D-467 rule 2)
+    /// and is shown again once the server accepts it or sends its own copy. Otherwise a refused op
+    /// is shown as an issue and not as content, and every other copy as content.
+    pub fn readable(&self, id: &str, read: Read) -> Option<&Op> {
+        self.ops.get(id).filter(|o| self.admits(o, read))
+    }
+
+    fn admits(&self, o: &Op, read: Read) -> bool {
         let foreign_restore = o.seq.is_none()
             && self.is_restoring(&o.id)
             && o.account_id.as_deref().is_some_and(|author| self.account.as_deref() != Some(author));
-        !foreign_restore
+        if foreign_restore {
+            return false;
+        }
+        let refused = self.rejected.contains_key(&o.id);
+        match read {
+            Read::Content => !refused,
+            Read::Issue => refused,
+            Read::Status => true,
+        }
+    }
+
+    /// Everything [`MemStore::readable`] depends on besides the op copies themselves: this account,
+    /// the scope list (what a build admits), the restoring list, the refusals and the tombstones. A
+    /// view saved under one key is stale under another, before any op is read: the web's cold-start
+    /// snapshot carries the key it was taken under and is not shown when the saved metadata's key
+    /// differs (SYNC §6.5).
+    pub fn shown_key(&self) -> String {
+        use sha2::{Digest as _, Sha256};
+        let mut h = Sha256::new();
+        let mut field = |tag: &str, items: &mut dyn Iterator<Item = &str>| {
+            h.update(tag.as_bytes());
+            for i in items {
+                h.update((i.len() as u64).to_le_bytes());
+                h.update(i.as_bytes());
+            }
+            h.update([0xff]);
+        };
+        field("account", &mut self.account.iter().map(String::as_str));
+        let scopes = crate::sort::set(self.scopes.iter().map(String::as_str));
+        field("scopes", &mut scopes.into_iter());
+        let restoring = crate::sort::set(self.restoring.iter());
+        field("restoring", &mut restoring.into_iter());
+        field("rejected", &mut self.rejected.keys().map(String::as_str));
+        field("dropped", &mut self.dropped.iter().map(String::as_str));
+        h.finalize().iter().take(16).map(|b| format!("{b:02x}")).collect()
     }
 
     /// The one filter of a saved row on its way into a replica built from what is saved (r9 A: the

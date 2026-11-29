@@ -19,7 +19,7 @@ const ops = JSON.stringify([{
 function saved(): Snapshot {
   const replica = WebReplica.restore('dev', 1, '', ops, '');
   try {
-    return { projection: replica.projection(), digest: replica.projectionDigest(), at: 1000 };
+    return { projection: replica.projection(), digest: replica.projectionDigest(), shown: replica.shownKey(), at: 1000 };
   } finally {
     replica.free();
   }
@@ -28,7 +28,7 @@ function saved(): Snapshot {
 describe('saved projections through the actual wasm core', () => {
   it('shows a compatible snapshot and adopts its indexed operations', () => {
     const snapshot = saved();
-    expect(readSnapshot(snapshot)).toEqual(JSON.parse(snapshot.projection));
+    expect(readSnapshot(snapshot, null)).toEqual(JSON.parse(snapshot.projection));
     const opened = WebReplica.begin('dev', 1, '', '');
     try {
       opened.addOps(ops);
@@ -52,7 +52,7 @@ describe('saved projections through the actual wasm core', () => {
       JSON.stringify({ ...token, ops: { count: 1, xor: `aé${'a'.repeat(29)}` } }),
       '{bad json',
     ]) {
-      expect(readSnapshot({ ...snapshot, digest })).toBeNull();
+      expect(readSnapshot({ ...snapshot, digest }, null)).toBeNull();
       const opened = WebReplica.begin('dev', 1, '', '');
       try {
         opened.addOps(ops);
@@ -68,8 +68,21 @@ describe('saved projections through the actual wasm core', () => {
   it('discards broken projection JSON before the first UI display', () => {
     const snapshot = saved();
     for (const projection of ['{broken', 'null', '[]', '{}', JSON.stringify({ rows: null, sets: {}, fronts: {}, opaque: 0 })]) {
-      expect(readSnapshot({ ...snapshot, projection })).toBeNull();
+      expect(readSnapshot({ ...snapshot, projection }, null)).toBeNull();
     }
-    expect(readSnapshot(null)).toBeNull();
+    expect(readSnapshot(null, null)).toBeNull();
+  });
+
+  it('is not shown when the saved metadata says the read rule changed since (SYNC §6.5)', () => {
+    const snapshot = saved();
+    // taken before the key existed
+    expect(readSnapshot({ ...snapshot, shown: undefined }, null)).toBeNull();
+    // a restore listed a copy, a scope went, a refusal came, the account changed
+    for (const meta of [{ restoring: ['0192f8c2-0000-7000-8000-000000000001'] }, { scopes: ['space:x'] },
+      { rejected: { '0192f8c2-0000-7000-8000-000000000001': { code: 'forbidden', message: 'no', retry: false } } }, { account: 'a2' }]) {
+      expect(readSnapshot(snapshot, meta)).toBeNull();
+    }
+    // metadata that cannot be read
+    expect(readSnapshot(snapshot, { scopes: 7 })).toBeNull();
   });
 });

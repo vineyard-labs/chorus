@@ -42,7 +42,7 @@ vi.mock('../core/pkg/chorus_wasm.js', () => ({
       connect: () => { log.push('hello'); return '{"t":"hello"}'; },
       onFrame: () => '[]', held: () => '[]', tick: () => '[]',
       takeChanges: () => '{"ops":[],"hlc_last":"","meta":{}}',
-      projection: () => '{"rows":{},"sets":{},"fronts":{},"opaque":0}', projectionDelta: () => '{"full":true}', projectionDigest: () => '',
+      projection: () => '{"rows":{},"sets":{},"fronts":{},"opaque":0}', projectionDelta: () => '{"full":true}', projectionDigest: () => '', shownKey: () => '',
       absorb: () => { log.push('absorb'); },
       adoptLocal: () => '[]',
     }),

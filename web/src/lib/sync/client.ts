@@ -287,7 +287,7 @@ export class SyncClient {
     // Open from the last projection shown, at once; read and index the ops behind it in slices
     // (CLIENTS.md §4.3). Without a snapshot (first start) the app waits for the ops, as before.
     this.opening = true;
-    this.cached = readSnapshot(p.snapshot);
+    this.cached = readSnapshot(p.snapshot, p.meta);
     const snapshot = this.cached ? p.snapshot : null;
     if (this.cached) {
       performance.mark('chorus:projected');
@@ -801,7 +801,7 @@ export class SyncClient {
   private writeSnapshot(): void {
     if (!this.replica || this.opening || !this.leader || !this.projection()) return;
     this.refresh();
-    const snapshot: Snapshot = { projection: JSON.stringify(this.cached), digest: this.replica.projectionDigest(), at: Date.now() };
+    const snapshot: Snapshot = { projection: JSON.stringify(this.cached), digest: this.replica.projectionDigest(), shown: this.replica.shownKey(), at: Date.now() };
     this.snapshotDirty = false;
     const fence = this.fence;
     if (!fence) return;

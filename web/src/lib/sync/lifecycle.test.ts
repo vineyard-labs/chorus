@@ -36,7 +36,7 @@ vi.mock('../core/pkg/chorus_wasm.js', () => ({
       addOps() {}, indexStep: () => true, adopt: () => true, setWindow() {}, disconnect() {},
       connect: (_clock: string, session: string) => { sessions.push(session); return '{"t":"hello"}'; },
       onFrame: () => '[]', held: () => '[]', takeChanges: () => '{"ops":[],"hlc_last":""}',
-      projection: () => '{"rows":{},"sets":{},"fronts":{},"opaque":0}', projectionDelta: () => '{"full":true}', projectionDigest: () => '',
+      projection: () => '{"rows":{},"sets":{},"fronts":{},"opaque":0}', projectionDelta: () => '{"full":true}', projectionDigest: () => '', shownKey: () => '',
     }),
   },
 }));

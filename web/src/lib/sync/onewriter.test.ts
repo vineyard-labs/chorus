@@ -41,7 +41,7 @@ vi.mock('../core/pkg/chorus_wasm.js', () => ({
         onFrame: () => '[]', held: () => JSON.stringify(held),
         tick: () => { log.push(`tick#${n}`); return '[{"t":"push","batch":"b2"}]'; },
         takeChanges: () => { const r = removed; removed = []; return JSON.stringify({ ops: [], removed: r, hlc_last: '', meta: {} }); },
-        projection: () => '{"rows":{},"sets":{},"fronts":{},"opaque":0}', projectionDelta: () => '{"full":true}', projectionDigest: () => '',
+        projection: () => '{"rows":{},"sets":{},"fronts":{},"opaque":0}', projectionDelta: () => '{"full":true}', projectionDigest: () => '', shownKey: () => '',
         absorb() {},
         adoptLocal: () => '[]',
         dismissIssue: (id: string) => { log.push(`dismiss#${n}:${id}`); removed = [id]; return true; },

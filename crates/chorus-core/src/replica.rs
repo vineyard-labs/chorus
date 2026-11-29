@@ -12,7 +12,7 @@ use crate::hlc::{Hlc, HlcClock};
 use crate::model::Projection;
 use crate::op::{self, Op, OpError};
 use crate::projector::{Delta, Projector};
-use crate::sync::{ClientEngine, ClientState, ClientStore, ClockReading, Frame, MemStore};
+use crate::sync::{ClientEngine, ClientState, ClientStore, ClockReading, Frame, MemStore, Read};
 use crate::time::TimeSource;
 
 /// An op the server asked for again later (slow mode, D-076): it goes out at `until` (device ms).
@@ -422,7 +422,7 @@ impl Replica {
             .iter()
             .map(|(id, until)| Held {
                 id: id.clone(),
-                entity_id: self.store.ops.get(id).and_then(|o| o.entity_id.clone()),
+                entity_id: self.store.readable(id, Read::Status).and_then(|o| o.entity_id.clone()),
                 until: *until,
             })
             .collect();
@@ -474,20 +474,17 @@ impl Replica {
     pub fn sync_issues(&self) -> Vec<SyncIssue> {
         let mut v: Vec<SyncIssue> = self
             .store
-            .rejected
-            .iter()
-            .filter_map(|(id, e)| {
-                self.store.ops.get(id).map(|o| SyncIssue {
-                    id: id.clone(),
-                    kind: o.kind.clone(),
-                    scope: o.scope.clone(),
-                    entity_id: o.entity_id.clone(),
-                    member_id: o.member_id.clone(),
-                    payload: o.payload.clone(),
-                    at: o.device_at,
-                    code: e.code.clone(),
-                    message: e.message.clone(),
-                })
+            .issues()
+            .map(|(o, e)| SyncIssue {
+                id: o.id.clone(),
+                kind: o.kind.clone(),
+                scope: o.scope.clone(),
+                entity_id: o.entity_id.clone(),
+                member_id: o.member_id.clone(),
+                payload: o.payload.clone(),
+                at: o.device_at,
+                code: e.code.clone(),
+                message: e.message.clone(),
             })
             .collect();
         crate::sort::by(&mut v, |a, b| (a.at, &a.id).cmp(&(b.at, &b.id)));
@@ -497,12 +494,23 @@ impl Replica {
     /// Where one of this device's ops stands, for *Sync issues*' Fixed list (F10.4): `confirmed`
     /// (the server stamped it), `refused`, `pending`, or `unknown` (never here, or dismissed).
     pub fn op_status(&self, id: &str) -> &'static str {
-        match self.store.ops.get(id) {
+        match self.store.readable(id, Read::Status) {
             None => "unknown",
-            Some(_) if self.store.rejected.contains_key(id) => "refused",
+            Some(_) if self.store.readable(id, Read::Issue).is_some() => "refused",
             Some(o) if o.seq.is_some() => "confirmed",
             Some(_) => "pending",
         }
+    }
+
+    /// The refusals *Sync issues* may show, by op id ([`MemStore::issues`]).
+    pub fn refusals(&self) -> std::collections::BTreeMap<String, crate::sync::AckError> {
+        self.store.issues().map(|(o, e)| (o.id.clone(), e.clone())).collect()
+    }
+
+    /// The key of what the read rule depends on besides the op copies ([`MemStore::shown_key`]):
+    /// saved with a cold-start snapshot, which is not shown under another.
+    pub fn shown_key(&self) -> String {
+        self.store.shown_key()
     }
 
     /// Let go of a refused op once the person has seen it (it's deleted from storage too).
@@ -2092,5 +2100,60 @@ mod tests {
         };
         tab.on_frame(ack(&batch, std::slice::from_ref(&u.id), 2), 40_001);
         assert!(r9_readable(&mut tab, &u), "U is readable once confirmed");
+    }
+
+    /// Kimi r8–r10 finding 4: one device-side read rule ([`MemStore::shown`]). Another account's
+    /// restore copy U that the server refuses for good is never confirmed: it must not reach the
+    /// person through *Sync issues* (its text could be read and copied there) any more than through
+    /// the projection or the revision list. This account's own refused copy O is listed, as before.
+    /// U stays on the device (hidden is not deleted, D-468 C).
+    #[test]
+    fn a_refused_restore_copy_of_another_account_is_not_in_sync_issues() {
+        let space = format!("space:{}", crate::id::new_id(1, [110; 10]));
+        let scopes = vec![space.clone()];
+        let mut tab = Replica::new("dev", 1);
+        let mut u = r9_stamped(tab.create(r9_send(&space, 111), &now(1000), [1; 10]).unwrap().0, 5, "b");
+        u.payload["text"] = json!("another account's words");
+        let o = r9_stamped(tab.create(r9_send(&space, 112), &now(1001), [2; 10]).unwrap().0, 6, "a");
+        for op in [&u, &o] {
+            tab.store.put_remote(op.clone());
+        }
+        tab.store.compact();
+        tab.store.set_epoch("e1");
+        tab.store.set_scopes(&scopes);
+        tab.take_changes();
+        tab.connect(r9_clock(), "tok");
+        let out = tab.on_frame(r9_welcome(&scopes, "e2", true), 2000);
+        let batch = out
+            .iter()
+            .find_map(|f| match f {
+                Frame::Push { batch, restore: true, .. } => Some(batch.clone()),
+                _ => None,
+            })
+            .expect("the restore copies go out");
+        let no = |id: &str| crate::sync::AckResult {
+            id: id.into(),
+            seq: None,
+            occurred_at: None,
+            received_at: None,
+            account_id: None,
+            device_id: None,
+            error: Some(crate::sync::AckError {
+                code: "forbidden".into(),
+                message: "not yours to restore".into(),
+                retry: false,
+                retry_after_ms: None,
+            }),
+        };
+        tab.on_frame(Frame::Ack { batch, results: vec![no(&u.id), no(&o.id)] }, 2001);
+        let issues = tab.sync_issues();
+        assert!(issues.iter().any(|i| i.id == o.id), "this account's own refusal is listed: {issues:?}");
+        assert!(!issues.iter().any(|i| i.id == u.id), "another account's refused copy is not: {issues:?}");
+        assert!(!serde_json::to_string(&issues).unwrap().contains("another account's words"));
+        assert!(!r9_readable(&mut tab, &u), "nor readable anywhere else");
+        assert_eq!(tab.op_status(&u.id), "unknown", "nor named in the Fixed list");
+        assert!(tab.held().iter().all(|h| h.id != u.id || h.entity_id.is_none()));
+        assert!(tab.store.ops.contains_key(&u.id), "U stays on the device");
+        assert!(!tab.take_changes().removed.contains(&u.id), "U is not deleted from the disk");
     }
 }

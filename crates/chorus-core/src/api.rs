@@ -527,6 +527,22 @@ pub fn projection_snapshot_compatible(digest_json: &str) -> bool {
     crate::projector::ProjectionDigest::parse_current(digest_json).is_some()
 }
 
+/// Whether a saved UI projection taken under `key` ([`JsonReplica::shown_key`]) may be shown with
+/// the saved metadata `meta_json`, before any op is read: false when what the read rule depends on
+/// changed since (a restore demoted another account's copies, a scope went, a refusal came), or
+/// the metadata cannot be read (SYNC §6.5).
+pub fn snapshot_shows(meta_json: &str, key: &str) -> bool {
+    let meta: crate::sync::MemStore = if meta_json.trim().is_empty() {
+        Default::default()
+    } else {
+        match serde_json::from_str(meta_json) {
+            Ok(m) => m,
+            Err(_) => return false,
+        }
+    };
+    !key.is_empty() && meta.shown_key() == key
+}
+
 fn rand10(bytes: &[u8]) -> Result<[u8; 10], String> {
     bytes.get(..10).and_then(|b| b.try_into().ok()).ok_or_else(|| "need 10 random bytes".to_string())
 }
@@ -682,8 +698,14 @@ impl JsonReplica {
         self.0.settled()
     }
 
+    /// The refusals *Sync issues* may show, by op id (JSON object; the device-side read rule).
     pub fn rejected(&self) -> String {
-        js(&self.0.store.rejected)
+        js(&self.0.refusals())
+    }
+
+    /// The key a cold-start snapshot is saved with ([`crate::replica::Replica::shown_key`]).
+    pub fn shown_key(&self) -> String {
+        self.0.shown_key()
     }
 
     /// Refused ops with why (JSON array of `{id, kind, scope, entity_id, member_id, payload, at,

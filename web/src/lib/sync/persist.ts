@@ -63,6 +63,8 @@ export interface Snapshot {
   projection: string;
   /** the core's `projectionDigest()` when it was taken */
   digest: string;
+  /** the core's `shownKey()` when it was taken: what the read rule depended on (SYNC §6.5) */
+  shown?: string;
   at: number;
 }
 

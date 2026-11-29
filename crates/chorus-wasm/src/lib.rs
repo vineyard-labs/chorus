@@ -20,6 +20,12 @@ pub fn projection_snapshot_compatible(digest_json: &str) -> bool {
     api::projection_snapshot_compatible(digest_json)
 }
 
+/// Whether a cold-start snapshot saved under `key` may be shown with the saved metadata (SYNC §6.5).
+#[wasm_bindgen(js_name = snapshotShows)]
+pub fn snapshot_shows(meta_json: &str, key: &str) -> bool {
+    api::snapshot_shows(meta_json, key)
+}
+
 #[wasm_bindgen(js_name = memberHandles)]
 pub fn member_handles(input_json: &str) -> Result<String, JsError> {
     wrap(api::member_handles(input_json))
@@ -236,6 +242,12 @@ impl WebReplica {
     #[wasm_bindgen(js_name = projectionDigest)]
     pub fn projection_digest(&mut self) -> String {
         self.0.projection_digest()
+    }
+
+    /// The key a cold-start snapshot is saved with: what the read rule depends on (SYNC §6.5).
+    #[wasm_bindgen(js_name = shownKey)]
+    pub fn shown_key(&self) -> String {
+        self.0.shown_key()
     }
 
     pub fn create(&mut self, new_op_json: &str, device_now_json: &str, random: &[u8]) -> Result<String, JsError> {

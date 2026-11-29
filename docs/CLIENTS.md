@@ -539,15 +539,25 @@ search over posts and switches from the replica.
 **Opening a big replica** (R18, D-070: a 100k-op device opens in ≤ 2 s). Projecting 100k ops
 takes seconds in wasm, so the app opens from the last projection it showed:
 
-1. *Snapshot.* The client saves `kv.snapshot = {projection (JSON text), digest, at}` 10 s after
+1. *Snapshot.* The client saves `kv.snapshot = {projection (JSON text), digest, shown, at}` 10 s after
    the last change and whenever the page is hidden, chained after the op writes. `digest` is the
    core's `projectionDigest()`: `{version, ops}`. `ops` is a `Digest` over each projected op's id
    and server stamp, kept incrementally by the projector, so it names exactly the op copies the
    projection came from. `version` identifies the projection shape and semantics, independently
    of the network sync digest. Bump `projector::PROJECTION_VERSION` when adding recognized kinds
    or changing projection behavior/shape; equal operations alone do not make an old UI cache valid.
+   `shown` is the core's `shownKey()`: a key of everything the one device-side read rule depends
+   on besides the op copies (this account, the scope list, the restoring list, the refusals, the
+   tombstones; SYNC §6.5).
 2. *Open.* `start()` reads only the head (device, meta, hlc, snapshot). Before parsing or showing
-   the saved projection, core's `projectionSnapshotCompatible` checks its versioned digest.
+   the saved projection, core's `projectionSnapshotCompatible` checks its versioned digest, and
+   `snapshotShows(meta, shown)` checks that the saved metadata gives the same read-rule key
+   (`readSnapshot`, the one reader of a saved snapshot). A snapshot taken before a restore demoted
+   another account's copies, a space went or a refusal came — the page was closed before the
+   snapshot was written again — is not shown at all, not even until the ops are read: the app
+   waits for the ops, as on a first start (`cold_start_does_not_show_stale_snapshot_during_restore_or_scope_revocation`,
+   `web/src/lib/sync/readrule.test.ts`). A snapshot saved before the key existed is not shown
+   either (one slower start after the update).
    Unversioned, malformed or future-version caches rebuild from the retained ops; invalid JSON
    or missing top-level projection sections also rebuild. A compatible snapshot mounts at once.
    The core replica starts empty (`WebReplica.begin`).

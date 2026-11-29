@@ -609,14 +609,37 @@ remove the paths.
   with *"Chorus syncs in another tab of this browser: use that one."* and nothing changes. It is never
   applied only in the follower's memory (`web/src/lib/sync/onewriter.test.ts`).
 - **Hidden is not deleted.** A pending restore copy written by another account is not shown — not in
-  the projection, its revisions or search (`MemStore::shown`, the one answer every reader of the
-  replica asks) — until the server accepts it or sends its own copy. The server may hold such a copy
+  the projection, its revisions or search, not in *Sync issues* if the server refuses it, not by
+  its status — until the server accepts it or sends its own copy (the one read rule, next). The server may hold such a copy
   for good (the account is suspended, or no longer reads that history) and no catch-up can tell, so
   the device must not keep showing what only its own old copy says. It stays on the device (D-467
   rule 2: nothing local is deleted while the window is open) and shows again once confirmed
   (`a_held_restore_copy_of_another_account_is_not_readable_until_confirmed`). The device's own
   account's copies stay shown. **Owner-confirmed (D-469, 2026-11-29):** this hiding is the intended
   behaviour, not a regression to fix; reviewers need not raise it again.
+- **One device-side read rule (ACCESS-core-deps r11).** One function decides whether a stored op may
+  be shown on this device, and as what: `MemStore::readable(id, Read)` (its body is
+  `MemStore::admits`), with `Read::Content` (the projection and its incremental refresh,
+  revisions, front histories, search — which reads the projection — and notifications rendered
+  from the model), `Read::Issue` (*Sync issues*, whose text can be read and copied: web
+  `SyncIssuesPage`, Android `Chorus.refreshIssues`, both from `Replica::sync_issues` through
+  `MemStore::issues`) and `Read::Status` (the Fixed list's `op_status`, a held message's entity).
+  `shown`, `visible` and `issues` are that rule; nothing else in core compares an op's author with
+  this account. Exports are built by the server, never from a device's copy. The cold-start
+  snapshot is shown only under the rule it was taken under: it carries `MemStore::shown_key` (a key
+  of this account, the scope list, the restoring list, the refusals and the tombstones), and
+  `readSnapshot` checks it against the saved metadata before the first display (CLIENTS §4.3), so a
+  snapshot taken before a restore demoted another account's copy, or before a space went, is
+  never shown while the ops are read; the builder then validates the rest (`adopt`). Tests:
+  `a_refused_restore_copy_of_another_account_is_not_in_sync_issues` in core (`replica.rs`), on the
+  web (`readrule.test.ts`, real core) and on Android (`RefusedRestoreCopyTest`, the phone's
+  `CoreReplica`); `cold_start_does_not_show_stale_snapshot_during_restore_or_scope_revocation`
+  (`readrule.test.ts`, ops read slowly). Guarded by
+  `crates/chorus-server/tests/device_read_choke_point.rs`: a second author rule in core, a
+  `Replica` function outside the named sync machinery (or the wasm, UniFFI or JSON binding)
+  reading stored ops or refusals past the rule, a web read of stored ops outside `loadOps`, a
+  snapshot parsed outside `readSnapshot` or without the core's check, and an Android query of
+  stored rows beyond the one restore, each with a planted bypass.
 - **Fencing: the syncing tab is whoever holds the current lock generation (ACCESS-core-deps r11).**
   Rounds 6–10 closed web tab races one at a time (a lock taken while a tab still opened, a save
   that finished after the lock went); this removes the class. IndexedDB keeps a counter, the lock
