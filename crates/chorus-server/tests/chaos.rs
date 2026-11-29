@@ -1022,7 +1022,9 @@ impl World {
     /// Everyone online until nothing moves: no frames for a while and every outbox empty. The
     /// deadline allows for ACCESS.md §2.3's hold cap: a dependent op held with
     /// `unknown_parent` is retried every 30 s and ends after five tries, so a run that hits one
-    /// needs about 150 s, not 90 (2026-11-29, a seed-1 thread create whose parent was hidden).
+    /// needs about 150 s, not 90 (2026-11-29). A seed-1 thread create whose parent was hidden was
+    /// the first; since D-480 a send into a hidden or never-seen destination channel holds the same
+    /// way instead of being refused, so a doubly dependent send waits out the cap too.
     async fn quiesce(&mut self) {
         let end = Instant::now() + Duration::from_secs(240);
         loop {

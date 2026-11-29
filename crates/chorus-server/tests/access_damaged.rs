@@ -1630,8 +1630,8 @@ fn reg_r3f1_read_mark_and_thread_send_on_hidden_answer_as_unknown() {
     let under_hidden = send_into(&thread);
     assert_eq!(
         under_hidden,
-        ("forbidden".into(), "you don't have the send permission in this channel".into(), false),
-        "a send into a thread under a hidden parent takes §2.3's permission text"
+        ("unknown_parent".into(), "you don't have the send permission in this channel".into(), true),
+        "a send into a thread under a hidden parent is the destination-channel hold (D-480)"
     );
 }
 
@@ -2328,11 +2328,12 @@ fn reg_r5_owner_channel_only_read_set_foreign_and_unknown_answer_alike() {
     }
 }
 
-/// Review r6 (Kimi) high 1, `ACCESS.md` §2.3: an owner could tell a hidden destination channel from
-/// a never-seen one with `message.send`/`message.forward`. The early send-permission branch only
-/// ran for a channel the server had placed in some space, so a fresh `channel_id` fell through to
-/// the owner's shortcut and was accepted, while another account's channel was refused with the
-/// send text. Both halves now answer with the send text, before the owner shortcut.
+/// Review r6 (Kimi) high 1, `ACCESS.md` §2.3 (amended by D-480): a send/forward into a destination
+/// channel that is hidden or that the log never saw both HOLD — `unknown_parent`, the send text,
+/// 30 s, the §2.3 hold cap on the device — so an honest early-arriving send waits for its channel
+/// instead of being lost, and the two halves cannot be told apart. The refusal text is what the
+/// hold carries, so the device that gives up at the cap files the send-permission refusal, the same
+/// for both halves.
 #[test]
 fn reg_r6_owner_send_to_foreign_and_unknown_channel_answer_alike() {
     let mut w = FixtureWorld::new("r6k1");
@@ -2351,7 +2352,8 @@ fn reg_r6_owner_send_to_foreign_and_unknown_channel_answer_alike() {
     let unknown_ch = w.next_id(862);
     let world = w.world();
     let now = w.now + 5;
-    let send_text = ("forbidden".to_string(), "you don't have the send permission in this channel".to_string(), false);
+    let send_hold =
+        ("unknown_parent".to_string(), "you don't have the send permission in this channel".to_string(), true);
     for kind in ["message.send", "message.forward"] {
         let mut answer = |cid: &str, tag: u16| {
             let ent = w.next_id(tag);
@@ -2370,7 +2372,7 @@ fn reg_r6_owner_send_to_foreign_and_unknown_channel_answer_alike() {
         let foreign = answer(&ch2, 863);
         let never_seen = answer(&unknown_ch, 865);
         assert_eq!(foreign, never_seen, "{kind}: a hidden destination channel must answer as a fresh channel id");
-        assert_eq!(never_seen, send_text, "{kind}: the never-seen answer is the send-permission text");
+        assert_eq!(never_seen, send_hold, "{kind}: both halves are the send hold");
     }
 }
 
@@ -2677,8 +2679,8 @@ fn reg_r4f1_thread_with_an_unarrived_parent_answers_as_unknown() {
     let hidden = send_into(&hidden_thread);
     assert_eq!(
         hidden,
-        ("forbidden".into(), "you don't have the send permission in this channel".into(), false),
-        "a send into a thread under a hidden parent takes the permission text"
+        ("unknown_parent".into(), "you don't have the send permission in this channel".into(), true),
+        "a send into a thread under a hidden parent is the destination-channel hold (D-480)"
     );
     assert_eq!(unarrived, hidden, "an unarrived parent must not report that the parent was deleted");
 }

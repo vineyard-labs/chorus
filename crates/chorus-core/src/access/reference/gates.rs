@@ -1461,6 +1461,22 @@ fn apply_hold_rule(
         }
     }
 
+    // `ACCESS.md` §2.3 (D-480): a send/forward into a destination channel that is hidden or that
+    // the log never saw takes ONE answer — a live `unknown_parent` hold carrying the send text —
+    // before the owner's shortcut and before any reference is read, so an honest early-arriving
+    // send waits for its channel instead of being lost and the two halves cannot be told apart. A
+    // device that gives up at §2.3's hold cap files the refusal text this hold carries, the same
+    // for both halves.
+    if target_kind == TargetKind::DestinationChannel {
+        return Answer::pending(
+            Gate::G4Item,
+            "unknown_parent",
+            hold_deny_text_for_write(op, s, w),
+            HOLD_RETRY_MS,
+            trace.clone(),
+        );
+    }
+
     let hold_eligible = is_hold_eligible(op, target_kind);
     if !hold_eligible {
         return Answer::deny(Gate::G2Reach, "forbidden", hold_deny_text_for_write(op, s, w), false, trace.clone());

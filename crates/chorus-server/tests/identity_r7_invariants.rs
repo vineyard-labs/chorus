@@ -1276,8 +1276,11 @@ fn group_e_refusal_order_matrix() {
             &live_id2,
             json!({"channel_id": secret, "authors": [gmem], "text": "probe", "entities": []}),
         );
-        assert_eq!(live_bob.0, "forbidden");
-        assert_eq!(live_guest.0, "forbidden");
+        // ACCESS §2.3 (D-480): a send into a channel the author may not see is a hold carrying the
+        // send text — the same for a hidden and a never-seen channel, still without leaking the
+        // closed/archived state below.
+        assert_eq!(live_bob.0, "unknown_parent");
+        assert_eq!(live_guest.0, "unknown_parent");
 
         let expected_ro_text = match state {
             "archived" => {
@@ -1331,9 +1334,9 @@ fn group_e_refusal_order_matrix() {
             "{state}: reaction on hidden #secret is never seen"
         );
 
-        // 2. Thread under Alice's private aside in `#open`: Bob MUST get `forbidden`, never
-        // `chat_read_only`, with §2.3's text for a write into a chain he may not see (the one a
-        // never-seen ancestor gets; review r3 high 1), never "that item is private"
+        // 2. Thread under Alice's private aside in `#open`: Bob MUST get §2.3's send answer, never
+        // `chat_read_only`, with the text a never-seen ancestor gets (review r3 high 1), never
+        // "that item is private". Since D-480 the answer is the destination-channel hold.
         let id3 = w.id();
         let (acode, amsg) = w.refusal(
             &bob,
@@ -1342,7 +1345,7 @@ fn group_e_refusal_order_matrix() {
             &id3,
             json!({"channel_id": aside_thread, "authors": [pat], "text": "probe", "entities": []}),
         );
-        assert_eq!(acode, "forbidden", "{state}: aside thread must refuse forbidden before read_only: {amsg}");
+        assert_eq!(acode, "unknown_parent", "{state}: aside thread must hold before read_only: {amsg}");
         assert_eq!(amsg, "you don't have the send permission in this channel", "{state}: aside thread text");
 
         // 3. Bob editing Alice's message in closed `#open`: author check runs BEFORE read_only, agreeing across ingest & perms
@@ -1404,8 +1407,9 @@ fn group_e_refusal_order_matrix() {
         );
     }
 
-    // 5. Guest of `#public` sending into a thread whose parent was physically erased -> `forbidden` (never `chat_read_only`),
-    //    whereas a space member gets `chat_read_only` ("The message this thread belongs to was deleted").
+    // 5. Guest of `#public` sending into a thread whose parent was physically erased -> the
+    //    destination-channel hold (D-480; never `chat_read_only`), whereas a space member gets
+    //    `chat_read_only` ("The message this thread belongs to was deleted").
     let mut w = World::new();
     let alice = w.account("system", "alice");
     let bob = w.account("person", "bob");
@@ -1432,14 +1436,17 @@ fn group_e_refusal_order_matrix() {
     let gid = w.id();
     let (gcode, _) =
         w.refusal(&guest, "message.send", &scope, &gid, json!({"channel_id": thread, "authors": [gmem], "text": "x"}));
-    assert_eq!(gcode, "forbidden", "guest without root channel must get forbidden, not chat_read_only");
+    assert_eq!(gcode, "unknown_parent", "guest without root channel must hold, not chat_read_only");
     let bid = w.id();
     let (bcode, bmsg) =
         w.refusal(&bob, "message.send", &scope, &bid, json!({"channel_id": thread, "authors": [pat], "text": "x"}));
-    // A raw row delete keeps no D-463 tombstone, so this parent reads as never arrived: §2.3's
-    // permission text, the same as for an unknown id (review r4 high 1; a purge's tombstone keeps
-    // the `chat_read_only` reason, `group_f_..`).
-    assert_eq!((bcode.as_str(), bmsg.as_str()), ("forbidden", "you don't have the send permission in this channel"));
+    // A raw row delete keeps no D-463 tombstone, so this parent reads as never arrived: D-480's
+    // destination-channel hold carrying §2.3's permission text, the same as for an unknown id
+    // (review r4 high 1; a purge's tombstone keeps the `chat_read_only` reason, `group_f_..`).
+    assert_eq!(
+        (bcode.as_str(), bmsg.as_str()),
+        ("unknown_parent", "you don't have the send permission in this channel")
+    );
 }
 
 /// Opus 5: `"only its author can edit a message"`, `"a message's channel cannot be changed"`, and
@@ -1825,7 +1832,8 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
             assert!(view.message(&m2_b).unwrap(), "is_dm={is_dm}: M2 in T2 under soft-deleted M0 must be searchable");
         }
 
-        // Hidden viewer still gets `forbidden` and cannot see T2 in search
+        // Hidden viewer still cannot send (D-480's hold, the same answer a never-seen channel
+        // gets) and cannot see T2 in search
         if let (Some(c), Some(cm)) = (hidden_account.as_deref(), hidden_member.as_deref()) {
             let cid = w.id();
             let (ccode, _) = w.refusal(
@@ -1835,7 +1843,7 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
                 &cid,
                 json!({"channel_id": t2, "authors": [cm], "text": "probe", "entities": []}),
             );
-            assert_eq!(ccode, "forbidden", "denied viewer still gets forbidden on open thread");
+            assert_eq!(ccode, "unknown_parent", "denied viewer still holds on open thread");
             let pc = Principal::owner(c);
             let mut view_c = search_view::CurrentView::new(&w.c, &pc).unwrap();
             assert!(!view_c.message(&m2_b).unwrap(), "denied viewer cannot search T2 under soft-deleted M0");
@@ -1873,7 +1881,7 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
             }),
         );
         // A raw row delete (no D-463 tombstone) is the never-arrived case for `read_only`: the send
-        // takes §2.3's permission text, while a purge's tombstone keeps `chat_read_only`
+        // is D-480's destination-channel hold, while a purge's tombstone keeps `chat_read_only`
         // (`reg_r4f1_thread_with_an_unarrived_parent_answers_as_unknown`, review r4 high 1).
         w.c.execute("DELETE FROM message WHERE id = ?1", [&m0]).unwrap();
         for (writer, member) in [(&a, &june), (&b, &robin)] {
@@ -1888,7 +1896,7 @@ fn group_f_soft_delete_parent_and_digest_upgrade_matrix() {
                 );
                 assert_eq!(
                     (code.as_str(), why.as_str()),
-                    ("forbidden", SEND_DENIED),
+                    ("unknown_parent", SEND_DENIED),
                     "is_dm={is_dm}: send after erase"
                 );
             }

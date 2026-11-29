@@ -211,7 +211,8 @@ kind and the subject's standing in **the op's space**, the space in the op's own
 | hold-eligible kind, `space:` scope | owner or present member of the op's space | `Pending(unknown_parent, 30 s)` |
 | hold-eligible kind, `space:` scope | anyone else | `Deny(forbidden, "no such message")` |
 | hold-eligible kind, `account:` scope (`poll.vote`, `poll.nudge` have no op's space) | anyone | `Pending(unknown_parent, 30 s)` (today's unknown-poll answer) |
-| any other write into a channel (`message.send`/`forward`, `channel.*`), including a thread whose chain has a hidden or never-seen ancestor | anyone | `Deny(forbidden, "you don't have the <perm> permission in this channel")` (D3 r8's view-first text) |
+| `message.send`/`message.forward` into a destination channel, including a thread whose chain has a hidden or never-seen ancestor (D-480) | anyone | `Pending(unknown_parent, 30 s)`, carrying the text below, so an honest early-arriving send waits instead of being lost; a device that gives up at the hold cap files that text. The hidden and never-seen halves answer alike at every step |
+| any other write into a channel (`channel.*`) | anyone | `Deny(forbidden, "you don't have the <perm> permission in this channel")` (D3 r8's view-first text) |
 
 **Hold-eligible kinds**: `message.edit`, `message.delete`/`restore`/`pin`/`unpin`,
 `reaction.add`/`remove`, `message.poll_close`, `poll.vote`, `poll.nudge`, `channel.create` with

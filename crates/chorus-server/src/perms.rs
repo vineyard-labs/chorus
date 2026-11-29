@@ -316,22 +316,64 @@ pub(crate) fn related_refusal_denial(
     Ok(WriteDenial::forbidden(related_refusal_text(o, refusal)))
 }
 
-/// `ACCESS.md` §2.3's hold rule for a write's message target, answered in one place (D-446; review
-/// r2 findings 2 and 6). A hold-eligible write naming a message its author may not see, another
-/// account's erased message, or an id the server never saw gets one answer, from the op's kind and
-/// the author's standing in the op's own space only: `unknown_parent` (a hold) for the space's owner
-/// or a present member, `forbidden` "no such message" for anyone else. It runs before every other
-/// check that reads the target (`view` on its channel, asides, same space, authorship, state), so no
-/// refusal text tells a hidden target from an unknown one. Only the author's own targets differ, and
-/// they reveal nothing: a message it can no longer see is refused with the permission text (D-453),
-/// an erased one is "that message was erased". `None`: the target is visible (or the op names none,
-/// or the space is not projected yet); the remaining rules decide.
+/// Whether a `message.send`/`message.forward`'s destination channel is outside its author's view —
+/// hidden by its space, its permissions or its thread's chain, or an id the log never saw
+/// (`ACCESS.md` §2.3, D-480). One predicate for the hold [`target_hold`] answers and for the
+/// reference-graph door (`visibility::related_write_refusal`), so the two can never disagree. An
+/// unprojected op space has no standing to judge (§2.3 reads the author's standing in the op's own
+/// space), and a fresh id there is the pre-1b pass it always was (`ACCESS.md` §6.3).
+pub(crate) fn destination_hidden(
+    conn: &Connection,
+    author: &str,
+    space: &str,
+    channel: &str,
+) -> rusqlite::Result<bool> {
+    let space_projected: bool =
+        conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM space WHERE id = ?1)")?.query_row([space], |r| r.get(0))?;
+    Ok(match crate::ancestry::channel_space(conn, channel)? {
+        // a channel the log never saw (or a row with no space): unknown, answered like a hidden one
+        None => space_projected,
+        Some(_) => {
+            !can(conn, author, channel, "view")? || !crate::visibility::channel_accessible(conn, author, channel)?
+        }
+    })
+}
+
+/// `ACCESS.md` §2.3's hold rule for a write's message target and for a send's destination channel,
+/// answered in one place (D-446, D-480; review r2 findings 2 and 6). A hold-eligible write naming a
+/// message its author may not see, another account's erased message, or an id the server never saw
+/// gets one answer, from the op's kind and the author's standing in the op's own space only:
+/// `unknown_parent` (a hold) for the space's owner or a present member, `forbidden` "no such
+/// message" for anyone else. A send/forward into a destination channel that is hidden or never seen
+/// holds with the send text (D-480). It runs before every other check that reads the target
+/// (`view` on its channel, asides, same space, authorship, state), so no refusal text tells a
+/// hidden target from an unknown one. Only the author's own targets differ, and they reveal
+/// nothing: a message it can no longer see is refused with the permission text (D-453), an erased
+/// one is "that message was erased". `None`: the target is visible (or the op names none, or the
+/// space is not projected yet); the remaining rules decide.
 pub fn target_hold(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<Option<WriteDenial>> {
     let Some(space) = o.scope.strip_prefix("space:") else { return Ok(None) };
     let projected: bool =
         conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM space WHERE id = ?1)")?.query_row([space], |r| r.get(0))?;
     if !projected {
         return Ok(None);
+    }
+    // `ACCESS.md` §2.3 (D-480): a send/forward into a destination channel the author may not see —
+    // hidden by its space, its permissions or its thread's chain — or that the log never saw takes
+    // ONE answer, before the owner's shortcut and before any reference is read: an `unknown_parent`
+    // hold carrying the send text. The hold is what keeps an honest early-arriving send (a device's
+    // channel create still on its way) instead of losing it, and the two halves cannot be told
+    // apart. A device that gives up at §2.3's hold cap files the send-permission refusal this hold
+    // carries, the same for both halves.
+    if matches!(o.kind.as_str(), "message.send" | "message.forward")
+        && let Some(ch) = str_of(&o.payload, "channel_id")
+        && destination_hidden(conn, author, space, ch)?
+    {
+        return Ok(Some(WriteDenial::later(
+            "unknown_parent",
+            format!("you don't have the {} permission in this channel", perm_label(o)),
+            30_000,
+        )));
     }
     let (target, fetch) = match o.kind.as_str() {
         "message.edit" | "message.delete" | "message.restore" | "message.pin" | "message.unpin"
@@ -448,7 +490,8 @@ pub fn write_denied(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<O
 
 /// Typed write decision used by `ingest`: distinguishes permanent refusals (`forbidden`,
 /// `chat_read_only`) from retryable holds (`unknown_parent` for an edit whose message hasn't
-/// arrived yet, D3 r7 Group C).
+/// arrived yet, D3 r7 Group C). This is the live path only: `ingest` skips it in a restore replay
+/// (`ACCESS.md` §2.2), so its holds are built in the live mode.
 pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<Option<WriteDenial>> {
     let Some(space) = o.scope.strip_prefix("space:") else { return Ok(None) };
     let row: Option<(String, Option<String>)> = conn
@@ -456,27 +499,9 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
         .query_row([space], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
     let Some((owner, kind)) = row else { return Ok(None) };
-    // A send into another space's channel the author may not view gets the view-first permission
-    // text (D3 r8, ACCESS.md §2.3 "any other write into a channel"): "in another space" would tell
-    // it the channel exists. Only a channel it can see is named as being elsewhere (G5). A
-    // destination the server never saw takes the same text (round 7): it is answered before the
-    // owner shortcut below, so an owner cannot tell a hidden destination channel from a fresh id.
-    if matches!(o.kind.as_str(), "message.send" | "message.forward")
-        && let Some(ch) = chat_target(conn, o)?
-    {
-        let elsewhere_hidden = match crate::ancestry::channel_space(conn, &ch)? {
-            Some(ch_space) if ch_space == space => false,
-            Some(ch_space) => channel_lacks_view(conn, author, &ch_space, &ch)?,
-            // a channel the log never saw: hidden and unknown answer alike (§2.3)
-            None => true,
-        };
-        if elsewhere_hidden {
-            return Ok(Some(WriteDenial::forbidden(format!(
-                "you don't have the {} permission in this channel",
-                perm_label(o)
-            ))));
-        }
-    }
+    // A send's destination channel is answered by `target_hold` before this (D-480): a hidden or
+    // never-seen one is a live hold carrying the send text, one answer for both. A channel it *can*
+    // see and that lives elsewhere is named as being elsewhere below (G5).
     // Whatever the op points at (a channel, a message, a thread's parent) must be in the op's own
     // space, whoever the author is: otherwise an op in one space could put a message, reaction,
     // pin or thread into another space's channel.

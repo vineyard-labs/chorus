@@ -739,9 +739,10 @@ fn a_closed_chat_is_read_only_for_everyone_with_its_reason() {
                     &id,
                     json!({"channel_id": target, "authors": [member], "text": "late", "entities": []}),
                 );
-                // review r4 high 1: a parent row deleted without a tombstone is the never-arrived case
+                // review r4 high 1: a parent row deleted without a tombstone is the never-arrived
+                // case, which D-480 answers with the live destination-channel hold
                 let expected = if damage == "erased parent" {
-                    ("forbidden", perm_text("message.send"))
+                    ("unknown_parent", perm_text("message.send"))
                 } else {
                     (READ_ONLY, text)
                 };
@@ -909,7 +910,14 @@ fn closed_nested_shared_chats_refuse_each_access_consumer() {
                 // the slow path keeps a nested chain with a malformed list anywhere in it closed for
                 // `a`, whose exclusion applies (`server_chat_policy`); `b` has no speaker rule
                 let narrowed = writer == &a && damage.starts_with("malformed");
-                let expected = if read_only && damage == "missing parent" {
+                let expected = if read_only
+                    && matches!(kind, "message.send" | "message.forward")
+                    && matches!(damage, "missing parent" | "cycle" | "other space")
+                {
+                    // D-480: the destination channel's chain cannot be walked, so the channel is
+                    // hidden and the send holds — the same answer a never-seen channel gets.
+                    Some(("unknown_parent", perm_text(kind)))
+                } else if read_only && damage == "missing parent" {
                     // review r4 high 1: the deletion reason needs a purge tombstone; a raw-deleted
                     // parent row is the never-arrived case and takes 2.3's kind-specific text
                     Some(("forbidden", perm_text(kind)))

@@ -443,7 +443,13 @@ fn gate_g3_chain_depth_32_33_and_erased_ancestor_d463() {
         json!({"channel_id": thread_ch, "text": "x", "entities": []}),
     );
     let ans_out = judge_write(&w2, &Subject::owner(&outsider, false), &reply_out, Mode::Live, 20);
-    assert_eq!(ans_out.code(), Some("forbidden"), "outsider without root view must not get D-271 reason: {ans_out}");
+    // D-480: the destination channel is hidden from the outsider, so the send is the same hold a
+    // never-seen channel gets — never D-271's `chat_read_only` reason.
+    assert_eq!(
+        ans_out.code(),
+        Some("unknown_parent"),
+        "outsider without root view must not get D-271 reason: {ans_out}"
+    );
 }
 
 #[test]
@@ -1014,7 +1020,13 @@ fn gate_g3_iterative_erased_ancestor_hold_vs_read_only_and_depth_32() {
         json!({"channel_id": th2, "text": "hi", "entities": []}),
     );
     let a1 = judge_write(&w, &mem_sub, &send_under_hidden_above_erased, Mode::Live, 50);
-    assert_eq!(a1.code(), Some("forbidden"), "send under hidden above erased must not return chat_read_only: {a1}");
+    // D-480: a send into a destination channel whose chain is hidden holds (the same answer a
+    // never-seen channel gets), and it must never leak `chat_read_only`.
+    assert_eq!(
+        a1.code(),
+        Some("unknown_parent"),
+        "send under hidden above erased must not return chat_read_only: {a1}"
+    );
     assert_eq!(a1.text(), Some("you don't have the send permission in this channel"));
 
     // Hold-eligible reaction under aside above erased holds (`unknown_parent`), never leaks `chat_read_only`

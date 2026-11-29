@@ -348,7 +348,7 @@ fn post_readable(conn: &Connection, author: &str, id: &str) -> rusqlite::Result<
 /// matching `ancestry::chain_admits`. An unprojected starting channel or a broken/erased public
 /// post-join chain passes here so `perms::write_decision` applies root `view` first and then
 /// `forbidden` / D-271 `chat_read_only`.
-fn channel_accessible(conn: &Connection, author: &str, channel_id: &str) -> rusqlite::Result<bool> {
+pub(crate) fn channel_accessible(conn: &Connection, author: &str, channel_id: &str) -> rusqlite::Result<bool> {
     let outcome = crate::ancestry::walk(conn, channel_id)?;
     let hist_sql = format!("SELECT {}", crate::visibility::message_history_sql("?2", "?1"));
     for step in outcome.hops() {
@@ -484,7 +484,9 @@ pub enum RelatedRefusal {
     Post,
 }
 
-/// [`related_write_allowed_in`]'s refusal, if any: `None` when every target passes.
+/// [`related_write_allowed_in`]'s refusal, if any: `None` when every target passes. This is where
+/// `ACCESS.md` §2.2's replay mode is read for a D-480 send destination: a destination that only
+/// *holds* passes a restore replay, while an applicable refusal stays permanent.
 pub fn related_write_refusal(
     conn: &Connection,
     author: &str,
@@ -493,8 +495,9 @@ pub fn related_write_refusal(
 ) -> anyhow::Result<Option<RelatedRefusal>> {
     use RelatedRefusal::{Channel, Item, OwnReference, Post, Reference};
     let item = |ok: bool| if ok { None } else { Some(Item) };
-    // A post the author may not read and one the server has never seen answer alike: one
-    // account-scoped hold (round 7, `ACCESS.md` §2.3).
+    // §2.2: holds are live-only. A post the author may not read and one the server has never seen
+    // answer alike with one account-scoped hold (round 7, `ACCESS.md` §2.3), and a restore replay
+    // passes it (the op was judged when first written), as the reference's replay does.
     let post = |state: Option<bool>| if state == Some(true) { None } else { Some(Post) };
     if o.kind == "post.create" {
         for post_id in [
@@ -548,8 +551,13 @@ pub fn related_write_refusal(
         return Ok(None);
     }
     if matches!(o.kind.as_str(), "message.send" | "message.forward") {
-        if let Some(cid) = o.payload.get("channel_id").and_then(Value::as_str)
-            && !channel_accessible(conn, author, cid)?
+        // The destination channel's hidden-or-never-seen answer is one rule (D-480): the hold
+        // `perms::target_hold` answers in ingest. This door still reports it — except in a restore
+        // replay, where §2.2 passes it — so a caller asking "may this write's targets be read" gets
+        // the same verdict as ingest's hold.
+        if !replay
+            && let Some(cid) = o.payload.get("channel_id").and_then(Value::as_str)
+            && crate::perms::destination_hidden(conn, author, o.scope.strip_prefix("space:").unwrap_or_default(), cid)?
         {
             return Ok(Some(Channel));
         }
