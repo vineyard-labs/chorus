@@ -247,22 +247,43 @@ impl Device {
             if let Frame::Error { message, .. } = &f {
                 panic!("server error: {message}");
             }
+            // a repair is the engine's transition (`ClientEngine::repairs`), one pull from zero each;
+            // every other pull is an ordinary one, whatever its cursor (a scope this device holds
+            // nothing of is pulled from zero without being repaired)
+            let repairs = self.engine.repairs;
             let out = self.engine.on_frame(&mut self.store, f);
-            counts.pulls += out.iter().filter(|f| matches!(f, Frame::Pull { after: 0, .. })).count();
-            counts.checks += out.iter().filter(|f| matches!(f, Frame::Pull { after, .. } if *after > 0)).count();
+            let repaired = (self.engine.repairs - repairs) as usize;
+            let pulls = out.iter().filter(|f| matches!(f, Frame::Pull { .. })).count();
+            let from_zero: Vec<&str> = out
+                .iter()
+                .filter_map(|f| match f {
+                    Frame::Pull { scope, after: 0 } => Some(scope.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert!(from_zero.len() >= repaired, "a repair pulls from zero: {out:?}");
+            counts.pulls += repaired;
+            counts.checks += pulls - repaired;
+            // which of them were the repairs: the scopes the engine is repairing now
+            let repairing = self.engine.repairing();
+            counts
+                .zero_checks
+                .extend(from_zero.into_iter().filter(|sc| !repairing.iter().any(|r| r == sc)).map(str::to_string));
             self.send(out).await;
         }
     }
 }
 
-#[derive(Default, Debug, Clone, Copy)]
+#[derive(Default, Debug, Clone)]
 struct Counts {
-    /// Far end of the socket asking for a scope from zero: one repair round trip each.
+    /// Repair pulls: one round trip each, counted by the engine's repair transition
+    /// (`ClientEngine::repairs`), not by the cursor a pull carries.
     pulls: usize,
-    /// Pulls from the cursor: a scope checked again (a closing restore window, D-467). A check of a
-    /// scope whose cursor is 0 is a pull from zero too and counts in `pulls`: repairs are counted by
-    /// the engine (`ClientEngine::repairs`), not here.
+    /// Every other pull: a scope checked again (a closing restore window, D-467), a scope added, a
+    /// recheck. Counted whatever its cursor.
     checks: usize,
+    /// The scopes of those `checks` that went from cursor zero (a scope this device holds nothing of).
+    zero_checks: Vec<String>,
     /// Scope catch-ups that ended with the server's digest.
     caught: usize,
     /// Scopes the server took away (the reset the repair must not need).
@@ -4149,11 +4170,21 @@ async fn a_hidden_confirmed_op_is_evicted_by_the_digest_repair() {
     let counts = laptop.drain_counted(Q * 2).await;
     // D-467: nothing is compared while the copies are pending; when the last is answered each scope
     // gets one check, and the scope whose digest differs (a copy acked by id that the account no
-    // longer sees) one repair.
+    // longer sees) one repair. Repairs are the engine's (`ClientEngine::repairs`); every other pull,
+    // whatever its cursor, is an ordinary one.
     let new_repairs = laptop.engine.repairs - repairs;
     assert_eq!(new_repairs, 1, "one repair, after the restore window closed: {counts:?}");
-    assert!(counts.pulls as u64 >= new_repairs, "the repair pulled from zero: {counts:?}");
-    println!("repairs: {new_repairs}, pulls from zero: {}, checks from a cursor: {}", counts.pulls, counts.checks);
+    assert_eq!(counts.pulls as u64, new_repairs, "every repair pull is one the engine recorded: {counts:?}");
+    // Astra r7 #11 / Kimi r8–r10 finding 5, the empty visible scope: the `server` scope holds nothing
+    // this account sees (on this test server, nothing at all), so its cursor is zero and its check
+    // when the window closed was a pull from zero. It is an ordinary check, not a repair.
+    assert!(visible_ops(&s.state, &friend_id, "server").is_empty(), "the server scope shows this account nothing");
+    assert_eq!(laptop.store.cursor("server"), 0);
+    assert_eq!(counts.zero_checks, vec!["server".to_string()], "one ordinary check from cursor zero: {counts:?}");
+    println!(
+        "repairs: {new_repairs}, repair pulls: {}, ordinary pulls: {} (from cursor zero: {:?})",
+        counts.pulls, counts.checks, counts.zero_checks
+    );
     assert!(laptop.store.restoring.is_empty(), "every restore copy was re-sent and answered");
     // The sweep keeps what the account may still see, and never silently drops a copy the server
     // does not have: a copy it no longer shows goes only after the server acknowledged it.
