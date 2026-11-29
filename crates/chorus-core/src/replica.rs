@@ -122,8 +122,12 @@ impl Replica {
         if let Some(max) = store.ops.values().map(|o| o.hlc).max() {
             clock.observe(max, max.pt);
         }
+        let had_ops = !store.ops.is_empty();
         let mut r =
             Replica { engine: ClientEngine::new(device_id), store, clock, projector: Projector::new(), indexing: None };
+        if had_ops {
+            r.forget_dangling_restores();
+        }
         r.relist_unsent();
         r
     }
@@ -184,8 +188,8 @@ impl Replica {
     /// catches up, and ops it evicted leave (SYNC §6.1). Nothing here is saved again.
     pub fn absorb(&mut self, ops: Vec<Op>, removed: Vec<String>) {
         for o in ops {
-            // a broadcast never moves a confirmed copy back to pending: only the takeover's read of
-            // the disk may ([`Replica::absorb_saved`])
+            // a confirmed copy never goes back to pending here: a broadcast, or the takeover's read
+            // of the disk, which never meets a demoted copy (D-467, [`Replica::takeover_refused`])
             if let Some(mine) = self.store.ops.get(&o.id)
                 && mine.seq.is_some()
                 && o.seq.is_none()
@@ -203,25 +207,29 @@ impl Replica {
         self.store.local_order.retain(|id| ops.get(id).is_some_and(|o| o.seq.is_none()));
     }
 
-    /// This tab takes over syncing (SYNC §6.5, r7 O6): the ops as the last syncing tab saved them,
-    /// read from disk a slice at a time, before [`Replica::reload_meta`]. What is on disk is the
-    /// truth over this tab's copies — it was saved before anything was broadcast — so the saved copy
-    /// wins, a confirmed one included: a restore copy the last tab demoted (pending, its server
-    /// stamps kept) is pending here because the disk says so, not because a list says so. The one
-    /// stale copy a disk can hold is a copy without a server stamp that another tab saved after this
-    /// op was confirmed (a pre-ack copy saved late): it never replaces a stamped one.
-    pub fn absorb_saved(&mut self, ops: Vec<Op>) {
-        for o in ops {
-            if let Some(mine) = self.store.ops.get(&o.id)
-                && mine.seq.is_some()
-                && o.received_at.is_none()
-            {
-                continue;
-            }
-            self.take_copy(o);
-        }
+    /// Whether a tab that read the disk before it held the sync lock must not take over (D-467,
+    /// SYNC §6.5): the saved metadata (`meta`) or this tab's memory lists a restore copy still on its
+    /// way. A restore is never handed between tabs; the refused tab tells the person to finish in
+    /// the other tab or reload this one, a fresh start from the disk. So a takeover that goes ahead
+    /// never meets a demoted copy, and reads the saved ops as a broadcast ([`Replica::absorb`]).
+    /// Conservative on purpose: a saved id whose op the disk no longer holds (metadata of an older
+    /// build that cancelled it) refuses too; the fresh start drops it ([`Replica::adopt`]).
+    pub fn takeover_refused(&self, meta: Option<&MemStore>) -> bool {
+        self.store.restore_pending()
+            || meta
+                .is_some_and(|m| m.restoring.iter().any(|id| !m.rejected.contains_key(id) && !m.dropped.contains(id)))
+    }
+
+    /// A restoring id whose op this device does not hold can never be sent: drop it from the list
+    /// once every saved op is read, so it does not refuse every later takeover.
+    fn forget_dangling_restores(&mut self) {
         let ops = &self.store.ops;
-        self.store.local_order.retain(|id| ops.get(id).is_some_and(|o| o.seq.is_none()));
+        let gone: Vec<String> =
+            self.store.restoring.iter().filter(|id| !ops.contains_key(*id)).map(str::to_string).collect();
+        for id in gone {
+            self.store.restoring.remove(&id);
+            self.store.meta_dirty = true;
+        }
     }
 
     /// Hold `o` as this tab's copy (from another tab, or from disk).
@@ -242,10 +250,8 @@ impl Replica {
 
     /// This tab takes over syncing: the metadata as the last syncing tab saved it (cursors,
     /// scopes, outbox, tombstones), plus anything of this tab's own that isn't listed there; the
-    /// clock goes past the saved one. Read the saved ops first ([`Replica::absorb_saved`]): the
-    /// saved restoring list never *makes* a copy pending — an id on it whose op the disk does not
-    /// hold pending is simply not sent (metadata from an older build can list an op the person
-    /// cancelled, Astra r6 #1).
+    /// clock goes past the saved one. Read the saved ops first ([`Replica::absorb`]), and only when
+    /// [`Replica::takeover_refused`] said no: then the saved restoring list holds nothing on its way.
     pub fn reload_meta(&mut self, meta: Option<MemStore>, hlc_last: Option<crate::hlc::Hlc>, now: i64) {
         if let Some(m) = meta {
             let mine = std::mem::take(&mut self.store.local_order);
@@ -324,6 +330,7 @@ impl Replica {
         while !self.index_step(usize::MAX) {}
         self.indexing = None;
         // ops created or changed while opening: the snapshot can't include them
+        self.forget_dangling_restores();
         self.relist_unsent();
         let fresh = self.store.take_touched();
         let ok = self.projector.adopt(snapshot, &fresh);
@@ -1278,9 +1285,11 @@ mod tests {
         let saved_meta = saved.meta.clone().expect("the new epoch and restoring list are saved");
         assert_eq!(saved_meta.restoring.iter().collect::<Vec<_>>(), vec![m.id.as_str()]);
 
-        // the leader's tab closes; the follower reads what it saved and takes over
-        follower.absorb_saved(saved.ops.clone());
-        follower.reload_meta(Some(saved_meta), Some(saved.hlc_last), 5001);
+        // the leader's tab closes; the follower may not take the restore over (D-467): the person
+        // reloads it, a fresh start from what the leader saved
+        let disk: Vec<Op> = leader.store.ops.values().cloned().collect();
+        let (mut follower, refused) = take_over_or_reload(follower, disk, saved_meta, saved.hlc_last);
+        assert!(refused, "a restore is not handed over");
         follower.connect(clock, "tok");
         let out = follower.on_frame(welcome("e2", false), 5001);
         let pushes: Vec<(bool, Vec<String>, String)> = out
@@ -1324,6 +1333,157 @@ mod tests {
             })
             .collect();
         assert_eq!(sent, vec![react.id.clone()], "then the reaction");
+    }
+
+    /// What `web/src/lib/sync/client.ts` does when the lock comes to a tab that read the disk
+    /// before it held the lock (D-467): a takeover, unless a restore copy is listed — then the tab
+    /// is refused and the person reloads it, a fresh start from what is on disk.
+    fn take_over_or_reload(follower: Replica, disk: Vec<Op>, meta: MemStore, hlc: crate::hlc::Hlc) -> (Replica, bool) {
+        let mut follower = follower;
+        if follower.takeover_refused(Some(&meta)) {
+            return (Replica::restore("dev", 1, Some(meta), disk, Some(hlc)), true);
+        }
+        follower.absorb(disk, Vec::new());
+        follower.reload_meta(Some(meta), Some(hlc), 5002);
+        (follower, false)
+    }
+
+    /// Astra r7 finding 1, both starting states. The leader reconciles with a restored server and
+    /// saves M demoted; the follower either starts after that save (M pending in its memory) or
+    /// held M confirmed from before (it keeps its confirmed copy, as a broadcast must). The person
+    /// cancels M in the leader, which saves the removal — with a tombstone, or as an older build did,
+    /// leaving M on the saved restoring list — and closes before the follower hears of it. The
+    /// follower never sends M again and never shows it: not on the next welcome, not after a
+    /// repair, not in a second restore.
+    #[test]
+    fn a_takeover_never_meets_a_restore_copy() {
+        #[derive(Clone, Copy, Debug)]
+        enum Start {
+            Pending,
+            Confirmed,
+        }
+        for start in [Start::Pending, Start::Confirmed] {
+            for legacy in [false, true] {
+                let at = format!("{start:?}, legacy metadata {legacy}");
+                let space = format!("space:{}", crate::id::new_id(1, [8; 10]));
+                let channel = crate::id::new_id(1, [2; 10]);
+                let scopes = vec![space.clone()];
+                let welcome = |epoch: &str, reconcile: bool| Frame::Welcome {
+                    server_time: 5000,
+                    epoch: epoch.into(),
+                    account_id: "a".into(),
+                    offset_ms: 0,
+                    scopes: scopes.clone(),
+                    max_seq: Default::default(),
+                    reconcile,
+                    core_min: String::new(),
+                    read_only: None,
+                };
+                let clock = ClockReading { wall: 5000, mono: None, boot_id: None };
+                let pushed = |frames: &[Frame]| -> Vec<String> {
+                    frames
+                        .iter()
+                        .flat_map(|f| match f {
+                            Frame::Push { ops, .. } => ops.iter().map(|o| o.id.clone()).collect(),
+                            _ => vec![],
+                        })
+                        .collect()
+                };
+                let mut leader = Replica::new("dev", 1);
+                let (mut m, _) = leader
+                    .create(
+                        NewOp {
+                            kind: "message.send".into(),
+                            scope: space.clone(),
+                            entity_id: Some(crate::id::new_id(1, [3; 10])),
+                            payload: json!({"channel_id": channel, "text": "hi", "authors": []}),
+                            member_id: None,
+                            user_time: None,
+                        },
+                        &now(1000),
+                        [4; 10],
+                    )
+                    .unwrap();
+                m.seq = Some(7);
+                m.account_id = Some("a".into());
+                m.device_id = Some("dev".into());
+                m.received_at = Some(1000);
+                m.occurred_at = Some(1000);
+                leader.store.put_remote(m.clone());
+                leader.store.compact();
+                leader.store.set_epoch("e1");
+                leader.store.set_scopes(&scopes);
+                leader.take_changes();
+                let mut follower = Replica::new("dev", 1);
+                follower.store.put_remote(m.clone());
+                follower.store.compact();
+                follower.store.set_epoch("e1");
+                follower.store.set_scopes(&scopes);
+                follower.take_changes();
+                // the leader reconciles: M demoted and pushed, and saved
+                leader.connect(clock.clone(), "tok");
+                let out = leader.on_frame(welcome("e2", true), 5000);
+                let Some(Frame::Push { batch, restore: true, .. }) = out.into_iter().next() else {
+                    panic!("{at}: M's restore copy goes out")
+                };
+                let demoted = leader.take_changes();
+                match start {
+                    // a tab opened now reads M pending and the saved restoring list
+                    Start::Pending => {
+                        let disk: Vec<Op> = leader.store.ops.values().cloned().collect();
+                        follower = Replica::restore("dev", 1, demoted.meta.clone(), disk, Some(demoted.hlc_last));
+                        assert!(follower.store.unaccepted(&m.id), "{at}: the follower holds M pending");
+                    }
+                    Start::Confirmed => {
+                        follower.absorb(demoted.ops.clone(), demoted.removed.clone());
+                        assert!(follower.store.ops[&m.id].seq.is_some(), "{at}: the follower keeps M confirmed");
+                    }
+                }
+                // held, then cancelled in the leader, which saves and closes
+                let later = crate::sync::AckResult::later(m.id.clone(), "suspended", "wait".into(), 30_000);
+                leader.on_frame(Frame::Ack { batch, results: vec![later] }, 5001);
+                assert!(leader.cancel_held(&m.id), "{at}: cancelled");
+                let saved = leader.take_changes();
+                let mut meta = saved.meta.clone().expect("the outbox is saved");
+                if legacy {
+                    meta.restoring.push(m.id.clone());
+                    meta.dropped.clear();
+                }
+                let disk: Vec<Op> = leader.store.ops.values().cloned().collect();
+                assert!(!disk.iter().any(|o| o.id == m.id), "{at}: M is not on disk");
+                let (mut tab, refused) = take_over_or_reload(follower, disk, meta, saved.hlc_last);
+                if legacy || matches!(start, Start::Pending) {
+                    assert!(refused, "{at}: a restore copy is listed, so the takeover is refused");
+                }
+                let gone = |tab: &Replica, when: &str| {
+                    assert!(!tab.store.ops.contains_key(&m.id), "{at}: M is shown {when}");
+                    assert_eq!(tab.pending_count(), 0, "{at}: nothing is on its way {when}");
+                };
+                gone(&tab, "after the takeover");
+                tab.connect(clock.clone(), "tok");
+                let out = tab.on_frame(welcome("e2", false), 5003);
+                assert!(!pushed(&out).contains(&m.id), "{at}: the welcome sends M: {out:?}");
+                // a repair of the scope
+                let out = tab.on_frame(
+                    Frame::Caught { scope: space.clone(), to: 0, digest: crate::sync::Digest::of(["x"]) },
+                    5004,
+                );
+                assert!(out.iter().any(|f| matches!(f, Frame::Pull { after: 0, .. })), "{at}: a repair: {out:?}");
+                let out = tab.on_frame(
+                    Frame::Caught { scope: space.clone(), to: 0, digest: crate::sync::Digest::default() },
+                    5005,
+                );
+                assert!(!pushed(&out).contains(&m.id), "{at}: the repair sends M");
+                gone(&tab, "after a repair");
+                assert!(!pushed(&tab.tick(60_000)).contains(&m.id), "{at}: a tick sends M");
+                // a second restore of the server
+                tab.disconnect();
+                tab.connect(clock.clone(), "tok");
+                let out = tab.on_frame(welcome("e3", true), 70_000);
+                assert!(!pushed(&out).contains(&m.id), "{at}: the second restore sends M: {out:?}");
+                gone(&tab, "after a second restore");
+            }
+        }
     }
 
     /// How the person gave up an op in [`takeover_does_not_replay_what_was_given_up`].
@@ -1450,9 +1610,10 @@ mod tests {
             meta.restoring.push(given_up.clone());
             meta.dropped.clear();
         }
-        // the disk holds no copy of it: the takeover's read of the saved ops has none to give
-        follower.absorb_saved(Vec::new());
-        follower.reload_meta(Some(meta), Some(saved.hlc_last), 5002);
+        // the disk holds no copy of it; a listed restore copy refuses the takeover (D-467) and the
+        // reload is a fresh start from the disk
+        let disk: Vec<Op> = leader.store.ops.values().cloned().collect();
+        let (mut follower, _) = take_over_or_reload(follower, disk, meta, saved.hlc_last);
         assert_eq!(follower.pending_count(), 0, "{how:?}: nothing is on its way");
         follower.connect(clock, "tok");
         let out = follower.on_frame(welcome("e2", false), 5003);

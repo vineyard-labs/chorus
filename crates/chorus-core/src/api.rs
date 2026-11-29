@@ -600,12 +600,14 @@ impl JsonReplica {
         Ok(())
     }
 
-    /// Taking over syncing: the saved ops (JSON array), read from disk before `reload_meta`; the
-    /// saved copy wins over this tab's (SYNC §6.5).
-    pub fn absorb_saved(&mut self, ops_json: &str) -> Result<(), String> {
-        let ops = parse_ops(ops_json)?;
-        self.0.absorb_saved(ops);
-        Ok(())
+    /// Whether this tab, which read the disk before it held the sync lock, may not take over:
+    /// the saved metadata (`meta_json`, empty when none was saved) or its memory lists a restore
+    /// copy still on its way (D-467, SYNC §6.5). If not refused, read the saved ops with `absorb`
+    /// and then `reload_meta`.
+    pub fn takeover_refused(&self, meta_json: &str) -> Result<bool, String> {
+        let meta: Option<crate::sync::MemStore> =
+            if meta_json.trim().is_empty() { None } else { Some(parse("meta", meta_json)?) };
+        Ok(self.0.takeover_refused(meta.as_ref()))
     }
 
     /// Take over syncing from what the last syncing tab saved (`meta_json`, `hlc_last`: empty
