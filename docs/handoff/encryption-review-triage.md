@@ -930,3 +930,61 @@ visibility change writes nothing and the change is shown to redo). Hydrogen conf
 operator cannot make a device accept another list; honest devices converge; `seq <= seen` is
 deterministic, with the restore limit stated; nothing about posts can hold up a sign-out; the
 bytes of `posts_id` and `root-carry` are unambiguous. Stage 2 is signed off; it is built in E4.
+
+## Stage 3 draft (E0d, 2026-11-29, claude-opus-5.5)
+
+Written on "Direction for stage 3" above, after stage 2's text was brought onto
+`t3/revisit-lane-e` (bc85e1a0, as signed off at f57633e3). All of stage 3's rules are now in
+ENCRYPTION §4.4; §4.11's space half and §5.5 point there. Decisions D-470 to D-478; open points
+§13 26 to 31; owner questions Q55 to Q57. Not reviewed yet.
+
+| Direction point | Where | Decision |
+| --- | --- | --- |
+| Link or ask | §4.4 Link or ask (L1 to L4, the ask and its texts) | D-470 |
+| Own epochs only once applied; the loser follows the winner and redoes its change | §4.4 Own epochs | D-471 |
+| Checkpoints per (scope, device), carried, no `gen`, Forget | §4.4 Checkpoints, §4.8, §4.9, §4.11 carry test 4 | D-472 |
+| A signature counts at or above the floor and the newest verified revoking root; DM holders | §4.4 Holders and counting signatures | D-473 |
+| A keyless joiner always in `members` | §4.4 successor table, rules 3 and 4, §5.5 step 2 | D-474 |
+| Older epochs for reading | §4.4 Older epochs | D-473 |
+
+Where the draft departs from or adds to the direction, and why:
+
+- **Linking needs the account to hold every epoch on the path** (L1). This replaces round 3's
+  "checkpoints newer than the latest join, in the server's order": a leave and a rejoin can't
+  link, so the device asks without comparing a checkpoint with a join, and no rule reads the
+  server's log order.
+- **A path may cross epochs whose keys the device doesn't hold.** `after`, `members`, `grants`
+  and signatures are readable without the key, so a device offline across several epochs links
+  through them; it accepts each one it holds.
+- **The revoking-root condition is sticky.** Taken strictly, "at or above the signer's newest
+  revoking root" would void genuine older links (a successor B signed before a later sign-out)
+  for a device that learns of the sign-out first. A record that counted on a device keeps
+  counting there; the condition applies to what it evaluates afterwards. Devices can then
+  disagree about who holds an epoch, only ever leaving an account out, which that account's
+  devices report ("Left out"). A device stuck on such a link moves on by its own account's
+  checkpoint (L2) when another device of the account accepted further, else it asks.
+- **L2 needs no signature to count.** The account's own MAC under its root vouches for the epoch,
+  so a device can follow a sibling that accepted it when the signatures in between no longer
+  count on it.
+- **Successors for a leave or a revoking change are eager** (any holder, after the random wait,
+  at the latest before its next write), not only lazy: lazily, a device writing offline before it
+  syncs seals for a removed member (point 26).
+- **"Give keys"** (Q55) is the one repair for a present member left without the current epoch;
+  no device re-adds anyone itself, because it can't tell a writer who didn't count a grant from
+  one who saw a removal it hasn't.
+- **Files**: a message resealed after an epoch change gets a new attachment and file key (point
+  31), since the first attachment was already delivered to the old epoch's holders.
+- **The carry admits checkpoints** by amending stage 2's server carry test 4 (D-324): a ref may
+  be an applied `key.sealed` under the previous root, or carried by its carry. Stage 2 already
+  said checkpoints "may be named"; its test did not allow it.
+- **`seal3` on the account** from its first checkpoint, so a stage 2 build can't rotate a root
+  with a carry that drops checkpoints (D-476).
+- **Internal spaces** keep open point 5's default; what is new is that pre-guest messages stay
+  under `P` and so out of a guest's reach until stage 4 (Q56).
+
+What the reviewers should attack first: the sticky rule and the disagreements it allows (can
+two honest devices' different holder sets ever widen, rather than only leave someone out?);
+L2 without signatures (can a checkpoint carried across a root change bring a device onto a chain
+a signed-out device made before the change?); the carry admitting `key.sealed` (the digest, the
+revoked-device exclusion, and a carry chain across several roots); and the eager successors
+racing a `join` (does "redo only if still due" always terminate and never drop a joiner?).
