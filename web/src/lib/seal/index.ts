@@ -80,6 +80,7 @@ export {
   sealOpOpenFinish,
   sealOpOpenPlan,
   sealOpPlan,
+  sealOpReseal,
   sealPad,
   sealPaddedLen,
   sealRecoverySecret,

@@ -410,6 +410,7 @@ spec(layout.sealClassify, jsonArgs('classes_account_set', ['json']));
 spec(layout.sealCoordinates, jsonArgs('classes_coordinates_card', ['json', 'text']));
 spec(layout.sealBound, jsonArgs('classes_bound_attachment', ['json', 'text', 'optJson']));
 spec(layout.sealOpPlan, jsonArgs('ops_plan_member', ['json', 'optJson']));
+spec(layout.sealOpReseal, jsonArgs('ops_reseal_plain_message', ['json', 'optJson']));
 spec(layout.sealOpFinish, jsonArgs('ops_finish_member', ['json', 'optJson', 'json']));
 spec(layout.sealOpCheck, jsonArgs('ops_check_attachment', ['json']));
 

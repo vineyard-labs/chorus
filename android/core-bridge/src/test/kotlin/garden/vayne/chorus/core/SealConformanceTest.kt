@@ -42,6 +42,7 @@ import uniffi.chorus_ffi.sealOpFinish
 import uniffi.chorus_ffi.sealOpOpen
 import uniffi.chorus_ffi.sealOpOpenFinish
 import uniffi.chorus_ffi.sealOpPlan
+import uniffi.chorus_ffi.sealOpReseal
 import uniffi.chorus_ffi.sealOpen
 import uniffi.chorus_ffi.sealPad
 import uniffi.chorus_ffi.sealPaddedLen
@@ -165,6 +166,7 @@ class SealConformanceTest {
         // §3.3, §8.2 and §8.3's whole-op entry points (b3-r3 A4): this build has the cipher, so
         // every `ops_` vector runs here, the member vectors among them
         "seal_op_plan" to { a -> sealOpPlan(a.text(0), a.text(1)) },
+        "seal_op_reseal" to { a -> sealOpReseal(a.text(0), a.text(1)) },
         "seal_op_finish" to { a -> sealOpFinish(a.text(0), a.text(1), a.text(2)) },
         "seal_op_open_finish" to { a -> sealOpOpenFinish(a.text(0), a.text(1)) },
         "seal_op_open" to { a -> sealOpOpen(a.text(0), a.text(1), a.text(2)) },

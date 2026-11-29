@@ -173,6 +173,14 @@ const table: Record<string, Entry> = {
         String(f.args[1]) === '' ? null : (JSON.parse(String(f.args[1])) as seal.SealCreatedOp),
       ),
   },
+  seal_op_reseal: {
+    impl: 'wasm',
+    run: (f) =>
+      seal.sealOpReseal(
+        JSON.parse(String(f.args[0])),
+        String(f.args[1]) === '' ? null : (JSON.parse(String(f.args[1])) as seal.SealCreatedOp),
+      ),
+  },
   seal_op_finish: {
     impl: 'wasm',
     run: (f) =>

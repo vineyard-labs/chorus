@@ -819,6 +819,28 @@ fn slot_json(slot: &crate::seal::op::Slot) -> Value {
 /// same rule. `input` is the digest of what was planned: the caller hands it back to
 /// `seal_op_finish` with the same op and creating op (laneB E1 fix-r6 item 2).
 pub fn seal_op_plan(op_json: &str, created_json: &str) -> Result<String, String> {
+    plan_json(op_json, created_json, crate::seal::op::plan)
+}
+
+/// [`seal_op_plan`] for §8.2's `stale_key` retry: the same answer from the op's plaintext, and
+/// `bad_input` for an op that still holds an envelope (or a later-version field) at a sealed path.
+/// A writer without keys cannot vouch for an envelope already in the record, so a reseal starts
+/// from the device's pending plaintext or the op opened with its keys (`ops_reseal_*`; laneB E1
+/// fix-r6 item 3).
+pub fn seal_op_reseal(op_json: &str, created_json: &str) -> Result<String, String> {
+    plan_json(op_json, created_json, crate::seal::op::reseal)
+}
+
+/// The JSON boundary of a writer's plan: the op and creating op read once, `entry` asked, the plan
+/// answered as `{input, slots}`.
+fn plan_json(
+    op_json: &str,
+    created_json: &str,
+    entry: for<'a> fn(
+        crate::seal::classes::OpParts<'a>,
+        Option<crate::seal::classes::Created<'a>>,
+    ) -> Result<crate::seal::op::Plan, String>,
+) -> Result<String, String> {
     let (o, payload) = op_and_payload(op_json)?;
     let kind = class_kind(&o)?.to_string();
     let created = created_op(created_json)?;
@@ -833,7 +855,7 @@ pub fn seal_op_plan(op_json: &str, created_json: &str) -> Result<String, String>
         event_id: o.get("id").and_then(Value::as_str),
         payload: &payload,
     };
-    let plan = crate::seal::op::plan(parts, creator).map_err(|_| bad_input())?;
+    let plan = entry(parts, creator).map_err(|_| bad_input())?;
     let slots: Vec<Value> = plan.slots.iter().map(slot_json).collect();
     Ok(js(&serde_json::json!({"input": enc::b64(&plan.input), "slots": slots})))
 }

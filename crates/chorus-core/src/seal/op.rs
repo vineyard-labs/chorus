@@ -442,7 +442,10 @@ fn accept<'a, 'c>(
                 failures.push(Failure {
                     path,
                     code: "bad_input",
-                    reason: Some("a plaintext record holds no envelope".into()),
+                    reason: Some(
+                        "a plaintext record holds no envelope: a reseal starts from plaintext, since a writer                          without keys cannot vouch for an envelope already sealed (§8.2)"
+                            .into(),
+                    ),
                 });
                 continue;
             }
@@ -553,9 +556,32 @@ const ENVELOPE_DEPTH: usize = 3;
 /// holding the smallest envelope its value can become ([`smallest_envelope`]), every limit measured
 /// over that whole record. A record that cannot fit even so is refused here; [`finish`] measures the
 /// real envelopes (laneB E1 r5 review finding 1, fix-r6 item 2).
+///
+/// A retry may hand back a record with some fields already sealed (`must_seal`: the device seals
+/// what is left and sends again), and `plan` keeps each well-formed envelope as it stands. A writer
+/// without keys cannot tell under which epoch or binding such an envelope was sealed, so this is
+/// right only for envelopes this device sealed for this exact op; a reseal after §8.2's
+/// `stale_key` starts from plaintext through [`reseal`] instead (laneB E1 r5 review finding 4).
 pub fn plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Result<Plan, String> {
+    plan_from(Reader::Writer, op, created)
+}
+
+/// [`plan`] for §8.2's `stale_key` retry: "the device reseals pending ops under current keys and
+/// sends again". A reseal starts from the op's plaintext — the device's pending copy, or the op
+/// opened with its keys ([`open`]) — because a writer without keys cannot vouch for an envelope
+/// already in the record: it may be sealed under the stale epoch or bind values the record no
+/// longer holds. So a record that still holds an envelope (or a later-version field) at any sealed
+/// path is refused with an error naming it, never planned around and resent; from plaintext it is
+/// exactly [`plan`], and [`finish`] takes its digest (laneB E1 fix-r6 item 3).
+pub fn reseal(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Result<Plan, String> {
+    plan_from(Reader::Plain, op, created)
+}
+
+/// The body of [`plan`] and [`reseal`]: `input` is the reader that judges the writer's input
+/// (`Writer` keeps an envelope already present, `Plain` refuses it).
+fn plan_from(input: Reader, op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Result<Plan, String> {
     let kind = op.kind;
-    let verdict = accept(Reader::Writer, op, Bind::Measure(created), None).map_err(|f| f.error(kind))?;
+    let verdict = accept(input, op, Bind::Measure(created), None).map_err(|f| f.error(kind))?;
     // the reader's own acceptance of this record: a value it cannot read is never sealed around
     // (laneB E1 Astra A4, fix-r5 findings 1 and 3)
     if let Some(failure) = verdict.failures.first() {
@@ -1519,6 +1545,48 @@ mod tests {
         for opened in [json!({"$s": 1}), json!({"$s": 2}), any_envelope()] {
             let refill = vec![("entities".to_string(), json!([])), ("text".to_string(), opened.clone())];
             assert!(open_finish("message.send", &sealed, &refill).is_err(), "{opened} was refilled");
+        }
+    }
+
+    #[test]
+    fn a_reseal_starts_from_plaintext() {
+        // laneB E1 r5 review finding 4, fix-r6 item 3: a writer without keys cannot tell under which
+        // epoch or binding an envelope already in a record was sealed, so `plan` keeps it as it
+        // stands — right for a `must_seal` retry of fields this device sealed, wrong for §8.2's
+        // `stale_key` retry, which would resend the stale envelopes. `reseal` is that retry's entry:
+        // it refuses any envelope, so the device starts from plaintext.
+        let payload = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[]});
+        let op = parts("message.send", "space:s1", Some("m1"), &payload);
+        let first = plan(op, None).unwrap();
+        let sealed = finish(op, None, &first.input, &seal_all(&first)).unwrap();
+        let sealed_op = parts("message.send", "space:s1", Some("m1"), &sealed);
+        assert!(plan(sealed_op, None).unwrap().is_empty(), "plan keeps a well-formed envelope");
+        let err = reseal(sealed_op, None).unwrap_err();
+        assert!(err.contains("bad_input") && err.contains("a reseal starts from plaintext"), "{err}");
+        // partly sealed: the envelope that is still there is named
+        let mut partly = payload.clone();
+        partly["text"] = sealed["text"].clone();
+        let err = reseal(parts("message.send", "space:s1", Some("m1"), &partly), None).unwrap_err();
+        assert!(err.contains("text") && err.contains("a reseal starts from plaintext"), "{err}");
+        // a later version is no plaintext either
+        let mut later = payload.clone();
+        later["text"] = json!({"$s": 2});
+        assert!(reseal(parts("message.send", "space:s1", Some("m1"), &later), None).is_err());
+        // from plaintext it is a fresh plan: the same slots and digest, finished and opened
+        let again = reseal(op, None).unwrap();
+        assert_eq!(again, first);
+        let resealed = finish(op, None, &again.input, &seal_all(&again)).unwrap();
+        assert_eq!(open(sealed_op_of(&resealed), None, resolve_all).unwrap().op, payload);
+
+        fn sealed_op_of(payload: &Value) -> OpParts<'_> {
+            OpParts {
+                kind: "message.send",
+                scope: Some("space:s1"),
+                entity_id: Some("m1"),
+                account_id: Some("acc"),
+                event_id: Some("op_1"),
+                payload,
+            }
         }
     }
 
@@ -3041,8 +3109,12 @@ mod open_tests {
             let stray = outside(&allowed, marker);
             assert!(stray.is_empty(), "an acceptance decision (`{marker}`) is made outside `accept`: {stray:?}");
         }
-        for consumer in ["plan", "finish", "open_plan", "open_finish", "check_classified"] {
+        for consumer in ["plan_from", "finish", "open_plan", "open_finish", "check_classified"] {
             assert!(text[span(consumer)].contains("accept("), "`{consumer}` does not ask `accept`");
+        }
+        // both writer entries are `plan_from` with their input reader (fix-r6 item 3)
+        for entry in ["plan", "reseal"] {
+            assert!(text[span(entry)].contains("plan_from("), "`{entry}` does not go through `plan_from`");
         }
         // the AD builder asks the same per-value predicate the limits ask
         let ad_source = include_str!("ad.rs").replace("\r\n", "\n");

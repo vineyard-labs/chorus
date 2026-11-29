@@ -399,6 +399,19 @@ export async function sealOpPlan(op: unknown, created?: SealCreatedOp | null): P
 }
 
 /**
+ * What to seal when resealing an op after the server's `stale_key` (§8.2): `sealOpPlan` from the
+ * op's plaintext only. A writer without keys cannot vouch for an envelope already in the op, so an
+ * op that still holds one (or a later-version field) at a sealed path is `bad_input`, never planned
+ * around and resent: reseal from the pending plaintext, or from the op opened with `openOp`
+ * (laneB E1 fix-r6 item 3).
+ */
+export async function sealOpReseal(op: unknown, created?: SealCreatedOp | null): Promise<SealOpPlan> {
+  const opJson = opText(op);
+  const createdJson = createdText(created);
+  return call(() => wasm.sealOpReseal(opJson, createdJson), json<SealOpPlan>);
+}
+
+/**
  * The op with each envelope put back at its planned path. `op` and `created` are the ones planned,
  * `plan.input` is the digest `sealOpPlan` returned for them and `plan.slots` exactly its paths; a
  * finished record any reader would refuse is `bad_input` (laneB E1 fix-r6 item 2).

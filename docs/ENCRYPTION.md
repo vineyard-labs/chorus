@@ -1904,7 +1904,12 @@ an internal space that has no epoch; the author's `P` for a non-public message, 
 private kid, never by deriving it; for `attachment.create` either of those; an item key of that post; the
 audience families of the field's audience; the card key), and for new writes the **current**
 epoch of its family (`stale_key`, retry: the device reseals pending ops under current keys and
-sends again, so an offline device can't seal under an epoch a removed member holds). A
+sends again, so an offline device can't seal under an epoch a removed member holds). A reseal
+starts from the op's plaintext (the pending copy, or the op opened with the device's keys): a
+writer cannot tell without keys under which epoch or binding an envelope already in the op was
+sealed, so `seal::op::reseal` refuses an op that still holds one, while `seal::op::plan` keeps a
+well-formed envelope as it stands, which is right only for the `must_seal` retry of fields this
+device sealed for this same op. A
 `post.attachment` can't be checked when it arrives (its post comes after), so the check is on the
 item that lists attachments: a message is refused (`must_seal`) unless each attachment it lists
 is sealed under the message's own rule (the epoch, or `P` for an aside or members-only message),

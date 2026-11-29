@@ -347,11 +347,18 @@ pub fn seal_bound(op_json: String, path: String, created_json: String) -> Result
     wrap(api::seal_bound(&op_json, &path, &created_json))
 }
 
-/// What to seal in one op (§3.3): `[{path, rule, field, coordinates, bound, ad, canonical}]`.
+/// What to seal in one op (§3.3): `{input, slots: [{path, rule, field, coordinates, bound, ad, canonical}]}`.
 /// `created_json` is the creating op `{account_id, payload}` for an edit, or empty.
 #[uniffi::export]
 pub fn seal_op_plan(op_json: String, created_json: String) -> Result<String, CoreError> {
     wrap(api::seal_op_plan(&op_json, &created_json))
+}
+
+/// What to seal when resealing an op after `stale_key` (§8.2): as `seal_op_plan`, from the op's
+/// plaintext only; an op that still holds an envelope is `bad_input`.
+#[uniffi::export]
+pub fn seal_op_reseal(op_json: String, created_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_op_reseal(&op_json, &created_json))
 }
 
 /// The op with each envelope put back at its planned path: the op and creating op that were

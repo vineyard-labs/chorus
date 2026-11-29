@@ -2443,5 +2443,12 @@ a 128-deep answer sits one container deeper in its file.
 - **The refill is a writer exit too.** `open_finish`'s output is a plaintext record a device plans
   again, judged by the `Plain` reader: a refilled value that looks sealed is refused, since a plan
   would keep it as an envelope rather than seal it as content.
+- **A reseal starts from plaintext (`seal::op::reseal`, `api::seal_op_reseal`, `sealOpReseal`).**
+  `plan` keeps a well-formed envelope already in the record, which is right for the `must_seal`
+  retry of fields this device sealed for this op, but a writer holds no keys to tell whether that
+  envelope is under the current epoch or binds the record's current values. After `stale_key` the
+  device calls `reseal` on its pending plaintext (or the op opened with `open`); handed a sealed op
+  it refuses with "a reseal starts from plaintext" instead of planning nothing and resending the
+  stale envelopes (r5 review finding 4; ENCRYPTION.md §8.2).
 - **`-0` and `0` plan to different digests.** The digest binds the op as written; the slots are
   the same. A test comparing a whole plan across the two compares `.slots`.

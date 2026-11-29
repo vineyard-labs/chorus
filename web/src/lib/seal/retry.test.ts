@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { loadCore } from '../core';
 import { unb64 } from './bytes';
-import { importSecret, openOp, seal, sealOpFinish, sealOpPlan } from './index';
+import { importSecret, openOp, seal, sealOpFinish, sealOpPlan, sealOpReseal } from './index';
 import type { SealKey, SealOpSlot } from './index';
 
 const dir = fileURLToPath(new URL('../../../../fixtures/crypto/', import.meta.url));
@@ -119,6 +119,30 @@ describe('the writer never returns a record its own reader refuses (§3.1–§3.
     const locked = (opened as { locked?: string[] }).locked ?? [];
     expect(locked).toContain('entities');
     expect(locked).toContain('quote.items.0.text');
+  });
+
+  it('a stale_key reseal starts from plaintext: a sealed op handed back is refused (§8.2)', async () => {
+    // laneB E1 fix-r6 item 3: a writer without keys cannot vouch for an envelope already in the op
+    // (it may be under the stale epoch), so `sealOpPlan` would keep it and resend it; the reseal
+    // refuses it, and from the opened plaintext it is a fresh plan
+    const sealedCase = fx('ops_reseal_sealed_refused');
+    const sealedOp = JSON.parse(String(sealedCase.args[0])) as unknown;
+    await expect(sealOpPlan(sealedOp, null)).resolves.toMatchObject({ slots: [] });
+    await expect(sealOpReseal(sealedOp, null)).rejects.toMatchObject({ name: 'SealError', code: 'bad_input' });
+    const partly = fx('ops_reseal_partly_sealed_refused');
+    await expect(sealOpReseal(JSON.parse(String(partly.args[0])), null)).rejects.toMatchObject({
+      name: 'SealError',
+      code: 'bad_input',
+    });
+    // the device reseals from plaintext under its current key, and its reader opens the result
+    const control = fx('ops_reseal_plain_message');
+    const plain = JSON.parse(String(control.args[0])) as { payload: unknown };
+    const plan = await sealOpReseal(plain, null);
+    expect(plan).toEqual(await sealOpPlan(plain, null));
+    const key = await spaceKey();
+    const op = await sealOpFinish(plain, null, { input: plan.input, slots: await sealSlots(plan.slots, key) });
+    const opened = await openOp({ op: JSON.stringify(op), keys: { space: [key] } });
+    expect(opened).toMatchObject({ ok: true, op: { payload: plain.payload } });
   });
 
   it('budgets a partly sealed retry over the whole record, and the reader agrees (D-465)', async () => {
