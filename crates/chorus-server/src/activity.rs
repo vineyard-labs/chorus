@@ -968,9 +968,22 @@ fn sender_of(name: &str, card: &AuthorCard) -> Value {
 /// A forward's notification text when its forwarder added no comment.
 const FORWARDED: &str = "Forwarded a message";
 
+thread_local! {
+    static SENDER_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many senders ([`sender_parts`], [`withheld_sender`]) were built on this thread. The fan-out
+/// cost test pins that `queue` builds them per message, not per recipient (1a review r4 low 1);
+/// nothing else reads it.
+#[doc(hidden)]
+pub fn sender_builds_on_this_thread() -> u64 {
+    SENDER_BUILDS.with(std::cell::Cell::get)
+}
+
 /// What a notification's `sender` shows for `o`'s authors: each name (shown name, else
 /// "Someone", joined with " & ") and the first author's card.
 fn sender_parts(conn: &Connection, o: &Op) -> anyhow::Result<(Value, String, AuthorCard)> {
+    SENDER_BUILDS.with(|n| n.set(n.get() + 1));
     let author_ids: Vec<&str> =
         o.payload.get("authors").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
     let mut authors = Vec::new();
@@ -988,6 +1001,7 @@ fn sender_parts(conn: &Connection, o: &Op) -> anyhow::Result<(Value, String, Aut
 /// What a shared space shows for an author that withholds its member names there (D-133): the
 /// account's own display name, else its `@handle`, else "Someone", and the account's avatar.
 fn withheld_sender(conn: &Connection, author: &str) -> anyhow::Result<(Value, String, AuthorCard)> {
+    SENDER_BUILDS.with(|n| n.set(n.get() + 1));
     let row: Option<(Option<String>, Option<String>, Option<String>)> = conn
         .query_row("SELECT display_name, handle, avatar_blob FROM account WHERE id = ?1", [author], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -1002,24 +1016,47 @@ fn withheld_sender(conn: &Connection, author: &str) -> anyhow::Result<(Value, St
     Ok((sender_of(&system, &card), system, card))
 }
 
-/// The sender a notification for `recipient` carries: [`sender_parts`], unless `shared` is a shared
-/// space whose author withholds its member names and the recipient is not that author, in which
-/// case [`withheld_sender`]. One rule for both clocks: `queue` asks at enqueue and `process_due`
-/// asks again at delivery, so a share withdrawn (or turned on) in between is honoured and a queued
-/// row never delivers a member's name or avatar after sharing ended (review r4 high 5).
-fn shown_sender(
-    conn: &Connection,
-    o: &Op,
-    shared: Option<&str>,
-    recipient: &str,
-) -> anyhow::Result<(Value, String, AuthorCard)> {
-    if let (Some(space), Some(author)) = (shared, o.account_id.as_deref())
-        && author != recipient
-        && crate::spaces::names_hidden(conn, author, space)?
-    {
-        return withheld_sender(conn, author);
+type Sender = (Value, String, AuthorCard);
+
+/// The sender a notification for each recipient of `o` carries: [`sender_parts`], unless `shared`
+/// is a shared space whose author withholds its member names and the recipient is not that author,
+/// in which case [`withheld_sender`]. One rule for both clocks: `queue` asks at enqueue and
+/// `process_due` asks again at delivery, so a share withdrawn (or turned on) in between is honoured
+/// and a queued row never delivers a member's name or avatar after sharing ended (review r4 high 5).
+///
+/// Each variant, and the sharing row, is read at most once per op: `queue` runs inside `ingest`, so
+/// a message to many recipients costs what one costs (1a review r4 low 1; SPEC §9).
+struct ShownSender<'o> {
+    o: &'o Op,
+    shared: Option<&'o str>,
+    names_hidden: Option<bool>,
+    named: Option<Sender>,
+    withheld: Option<Sender>,
+}
+
+impl<'o> ShownSender<'o> {
+    fn new(o: &'o Op, shared: Option<&'o str>) -> Self {
+        Self { o, shared, names_hidden: None, named: None, withheld: None }
     }
-    sender_parts(conn, o)
+
+    fn for_recipient(&mut self, conn: &Connection, recipient: &str) -> anyhow::Result<Sender> {
+        let withhold = match (self.shared, self.o.account_id.as_deref()) {
+            (Some(space), Some(author)) if author != recipient => match self.names_hidden {
+                Some(hidden) => hidden,
+                None => *self.names_hidden.insert(crate::spaces::names_hidden(conn, author, space)?),
+            },
+            _ => false,
+        };
+        let slot = if withhold { &mut self.withheld } else { &mut self.named };
+        if let Some(sender) = slot {
+            return Ok(sender.clone());
+        }
+        let built = match self.o.account_id.as_deref() {
+            Some(author) if withhold => withheld_sender(conn, author)?,
+            _ => sender_parts(conn, self.o)?,
+        };
+        Ok(slot.insert(built).clone())
+    }
 }
 
 fn queue(
@@ -1044,6 +1081,7 @@ fn queue(
     // original's, which the recipient may not be able to see
     let own_text = if o.kind == "message.forward" && own_text.trim().is_empty() { FORWARDED } else { own_text };
     let text: String = own_text.chars().take(280).collect();
+    let mut senders = ShownSender::new(o, shared);
     for (recipient, kind) in why {
         let policy = policies.of(conn, chains, &recipient, channel_id)?;
         let kept = match &policy.kept {
@@ -1051,7 +1089,7 @@ fn queue(
             Kept::Open => None,
             Kept::Members(members) => Some(members),
         };
-        let (sender, who, first_author) = shown_sender(conn, o, shared, &recipient)?;
+        let (sender, who, first_author) = senders.for_recipient(conn, &recipient)?;
         let (title, chat) =
             chat_visual(conn, meta, channel_id, &recipient, o.account_id.as_deref(), &who, &first_author)?;
         let mut payload = json!({
@@ -1246,7 +1284,7 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Vec<push::Outb
         // A ping that names the author's members (`title`, `sender`) is decided at delivery, not
         // copied at enqueue: D-133's sharing rule as it is now, so a share withdrawn in between
         // never delivers a member's name or avatar, and one restored in between delivers them
-        // (review r4 high 5; `queue` asks the same `shown_sender`).
+        // (review r4 high 5; `queue` asks the same `ShownSender`).
         if matches!(kind.as_str(), "mention" | "dm" | "reply" | "message" | "member_dm")
             && let Some(op_id) = source_op_id.as_deref()
             && let Some(op) = crate::oplog::by_id(conn, op_id)?
@@ -1261,7 +1299,7 @@ pub fn process_due(conn: &Connection, now: i64) -> anyhow::Result<Vec<push::Outb
                 None => None,
             };
             let shared = space.as_deref().filter(|_| kind_now.flatten().as_deref() == Some("shared"));
-            let (sender, who, card) = shown_sender(conn, &op, shared, &recipient)?;
+            let (sender, who, card) = ShownSender::new(&op, shared).for_recipient(conn, &recipient)?;
             let meta = load_channel_meta(conn, channel)?;
             let (title, chat) = chat_visual(conn, &meta, channel, &recipient, op.account_id.as_deref(), &who, &card)?;
             if p.get("sender") != Some(&sender) || p.get("title").and_then(Value::as_str) != Some(title.as_str()) {
