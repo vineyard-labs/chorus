@@ -476,34 +476,52 @@ fn snapshot_eligibility_and_shard_names_are_answered_once() {
     assert!(shards.is_empty(), "a blob's shard layout is spelled outside blobs::sharded:\n{}", shards.join("\n"));
 }
 
-/// Round 7 findings 1-3, round 4 finding 4 (D-443 (a)): "would a restore accept this snapshot" has
-/// one answer, `check_restorable`, which runs restore's own staged path - the manifest checksum, every
-/// attachment's bytes, SQLite's integrity, the migration and the projection rebuild. Rotation kept a
-/// partial copy of it (`database_is_restorable`: a database copy, integrity, migration and rebuild,
-/// but never the checksum or a pool member) and so could certify a snapshot every restore refuses.
+/// Round 7 findings 1-3, round 4 finding 4, round 5 rule 4 (D-443 (a)): "would a restore accept this
+/// snapshot" has one answer, `check_restorable`, which runs restore's own staged path - the manifest
+/// checksum, every attachment's bytes, SQLite's integrity, the migration and the projection rebuild.
+/// Rotation kept a partial copy of it (`database_is_restorable`: a database copy, integrity,
+/// migration and rebuild, but never the checksum or a pool member) and so could certify a snapshot
+/// every restore refuses.
 ///
 /// The allow-list is a list of (file, function) pairs, not names: a `fn take` in another module is a
-/// second path. The pattern covers every primitive a verifier is built from - the snapshot's
-/// database by its name, the `Snapshot` accessor or the reader that opens one, with an inventory, a
-/// hashed copy, an integrity check, a migration, a rebuild comparison or a verification copy. The
-/// marker that makes a snapshot count is scanned the same way: one writer, one reader.
+/// second path. The pattern covers every primitive a verifier is built from - an inventory, a hashed
+/// copy, an integrity check, a migration, a rebuild comparison or a verification copy - with no
+/// separate "this is a snapshot" spelling required: a verifier that takes the database path directly
+/// is caught too. The marker that makes a snapshot count is scanned the same way (the constant, or
+/// the file's name as a literal): one writer, one reader.
 #[test]
 fn a_snapshot_is_verified_through_the_restore_path_only() {
     let files = production_sources(&source_root());
     let found = functions_in_the_sources(&files);
-    // the scan reads real functions: each allowed pair is there and matches the pattern
-    for (file, name) in VERIFY_ALLOWED {
-        assert!(
-            found.iter().any(|(f, n, body, literals)| f == file && n == name && verifies_a_snapshot(body, literals)),
-            "the scan did not find {file}: fn {name} verifying a snapshot, so it would not catch a copy of it"
-        );
-    }
+    // the scan reads real functions: the restore's own staged path matches the pattern, so the scan
+    // is not vacuous (`take` publishes its answer and calls no primitive itself)
+    assert!(
+        found
+            .iter()
+            .any(|(f, n, body, literals)| f == "backup.rs" && n == "stage" && verifies_a_snapshot(body, literals)),
+        "the scan did not find backup.rs: fn stage verifying a snapshot, so it would not catch a copy of it"
+    );
     let violations = offenders(&found, VERIFY_ALLOWED, verifies_a_snapshot);
     assert!(
         violations.is_empty(),
         "a snapshot's database is verified outside the restore path (call \
          backup::check_restorable instead of re-deriving its checks):\n{}",
         violations.join("\n")
+    );
+    // SQLite's integrity check on the live database, and migrating a database that is not a
+    // snapshot (start, an export copy, a rebuild target, seed data), have genuine non-snapshot
+    // callers; each is allow-listed by pair
+    let integrity = offenders(&found, INTEGRITY_ALLOWED, checks_integrity);
+    assert!(
+        integrity.is_empty(),
+        "a database's integrity is checked outside the restore path:\n{}",
+        integrity.join("\n")
+    );
+    let migrated = offenders(&found, MIGRATE_ALLOWED, migrates_a_database);
+    assert!(
+        migrated.is_empty(),
+        "a snapshot's database is migrated outside the restore path:\n{}",
+        migrated.join("\n")
     );
     // and the marker that makes a snapshot count is written and read in that one place too
     for (file, name) in MARKER_ALLOWED {
@@ -603,7 +621,7 @@ fn the_snapshot_scan_catches_a_renamed_verifier_a_rebuild_comparison_and_a_secon
             .to_string(),
     )];
     assert_eq!(
-        offenders(&functions_in_the_sources(&integrity), VERIFY_ALLOWED, verifies_a_snapshot),
+        offenders(&functions_in_the_sources(&integrity), INTEGRITY_ALLOWED, checks_integrity),
         vec!["other/verify.rs: fn healthy".to_string()]
     );
 
@@ -618,6 +636,30 @@ fn the_snapshot_scan_catches_a_renamed_verifier_a_rebuild_comparison_and_a_secon
         offenders(&functions_in_the_sources(&marker), MARKER_ALLOWED, touches_a_marker),
         vec!["other/verify.rs: fn trust".to_string()]
     );
+
+    // round 5 rule 4: a verifier that takes the database path directly, with no snapshot spelling
+    // at all - the old scan required one and missed this
+    let bare = [(
+        "other/verify.rs".to_string(),
+        "fn certifies(database: &Path) -> bool {\n    verify_rebuild(database).is_ok()\n}\n".to_string(),
+    )];
+    assert_eq!(
+        offenders(&functions_in_the_sources(&bare), VERIFY_ALLOWED, verifies_a_snapshot),
+        vec!["other/verify.rs: fn certifies".to_string()]
+    );
+
+    // ... and a marker writer that spells the file name instead of the constant
+    let literal = [(
+        "other/verify.rs".to_string(),
+        "fn trust(snapshot: &Path) {\n    \
+         std::fs::write(snapshot.join(\"verified.json\"), b\"{}\").unwrap();\n}\n"
+            .to_string(),
+    )];
+    assert_eq!(
+        offenders(&functions_in_the_sources(&literal), MARKER_ALLOWED, touches_a_marker),
+        vec!["other/verify.rs: fn trust".to_string()]
+    );
+
     // the real writer and reader are not offenders
     let real = [(
         "backup.rs".to_string(),
@@ -629,10 +671,29 @@ fn the_snapshot_scan_catches_a_renamed_verifier_a_rebuild_comparison_and_a_secon
     assert!(offenders(&functions_in_the_sources(&real), MARKER_ALLOWED, touches_a_marker).is_empty());
 }
 
-/// The (file, function) pairs that may verify a snapshot: restore's own staging path, and the writer
-/// that runs it on a snapshot before publication. A pair, so no other module can answer with a
-/// function of the same name.
-const VERIFY_ALLOWED: &[(&str, &str)] = &[("backup.rs", "stage"), ("backup.rs", "take")];
+/// The (file, function) pairs that may verify a snapshot: restore's own staging path, the rebuild
+/// comparison it calls, and the writer that publishes what the check accepted. A pair, so no other
+/// module can answer with a function of the same name. `take` calls no primitive itself; it is
+/// listed because the publication path must not be flagged.
+const VERIFY_ALLOWED: &[(&str, &str)] =
+    &[("backup.rs", "stage"), ("backup.rs", "verify_rebuild"), ("backup.rs", "take")];
+
+/// The (file, function) pairs that may migrate a database: the snapshot's staged copy (`stage`), and
+/// the genuine non-snapshot migrators - the live file at start, an export copy, a rebuild target and
+/// seed data. They spell `db::migrate` like the restore path but answer no restore question; every
+/// other verification primitive is still rejected in them by [`VERIFY_ALLOWED`]'s scan.
+const MIGRATE_ALLOWED: &[(&str, &str)] = &[
+    ("backup.rs", "stage"),
+    ("lib.rs", "open_and_migrate"),
+    ("project.rs", "rebuild_swap_timed"),
+    ("seed.rs", "run"),
+    ("seed_demo.rs", "run"),
+    ("exports.rs", "sqlite_copy"),
+];
+
+/// The (file, function) pairs that may run SQLite's integrity check: the snapshot's staged copy, and
+/// the operator's `chorus-server check`, which checks the live database (not a snapshot).
+const INTEGRITY_ALLOWED: &[(&str, &str)] = &[("backup.rs", "stage"), ("main.rs", "main")];
 
 /// The (file, function) pairs that may write or read a snapshot's verified marker: the one writer
 /// `check_restorable` calls after its staged path passed, and the one reader.
@@ -654,21 +715,33 @@ fn offenders(
     out
 }
 
-/// A function that verifies a snapshot's database: it reaches that database (by the name it is
-/// stored under, the `Snapshot` accessor, or the reader that opens one) and runs one of the
-/// restore's checks on it. The integrity check is an SQL string, so it is looked for in `literals`,
-/// the same body with its string contents intact.
-fn verifies_a_snapshot(body: &str, literals: &str) -> bool {
-    const DATABASE: &[&str] = &["DATABASE_NAME", "database_path", "Snapshot::open("];
-    const CHECKS: &[&str] =
-        &["check_inventory(", "copy_hashed", "db::migrate(", "compare_rebuild(", "verify_rebuild(", "db::backup_to("];
-    DATABASE.iter().any(|database| body.contains(database))
-        && (CHECKS.iter().any(|check| body.contains(check)) || literals.contains("PRAGMA integrity_check"))
+/// A function that calls one of the restore's verification primitives, however it reaches the
+/// database: an inventory, a hashed copy, a rebuild comparison or a verification copy. No separate
+/// "this is a snapshot" spelling is required - a verifier that takes the database path directly is
+/// exactly the bypass this scan must catch (round 5 rule 4). SQLite's integrity check and a
+/// migration are the same question spelled differently; they have genuine non-snapshot callers and
+/// are scanned against their own pair lists ([`INTEGRITY_ALLOWED`], [`MIGRATE_ALLOWED`]).
+fn verifies_a_snapshot(body: &str, _literals: &str) -> bool {
+    const CHECKED: &[&str] = &["check_inventory(", "copy_hashed(", "compare_rebuild(", "verify_rebuild("];
+    CHECKED.iter().any(|check| body.contains(check))
 }
 
-/// A function that writes or reads a snapshot's verified marker.
-fn touches_a_marker(body: &str, _literals: &str) -> bool {
-    body.contains("VERIFIED")
+/// A function that runs SQLite's integrity check (the SQL is a string, so it is looked for in
+/// `literals`, the same body with its string contents intact).
+fn checks_integrity(_body: &str, literals: &str) -> bool {
+    literals.contains("PRAGMA integrity_check")
+}
+
+/// A function that migrates a database.
+fn migrates_a_database(body: &str, _literals: &str) -> bool {
+    body.contains("db::migrate(")
+}
+
+/// A function that writes or reads a snapshot's verified marker: by the constant this code uses, or
+/// by either spelling of the file on disk. The literal form is what a second writer uses when it
+/// never names the constant (round 5 rule 4).
+fn touches_a_marker(body: &str, literals: &str) -> bool {
+    body.contains("VERIFIED") || literals.contains("verified.json") || literals.contains(".verified-part-")
 }
 
 /// Every function with a body in these (production) sources, as `(file, name, code, literals)`: the
