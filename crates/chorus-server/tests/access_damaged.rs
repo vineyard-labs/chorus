@@ -2323,10 +2323,7 @@ fn reg_r5_owner_channel_only_read_set_foreign_and_unknown_answer_alike() {
             );
             server_and_reference(&w, &world, &a, &op, now)
         };
-        assert_eq!(
-            foreign, never_seen,
-            "{kind}: a channel elsewhere must answer as a channel id the log never saw"
-        );
+        assert_eq!(foreign, never_seen, "{kind}: a channel elsewhere must answer as a channel id the log never saw");
         assert_eq!(never_seen, view_text, "{kind}: the never-seen answer is the view-first text");
     }
 }
