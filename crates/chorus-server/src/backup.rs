@@ -331,33 +331,36 @@ pub fn hold_pool_share(cfg: &Config) -> anyhow::Result<PoolShare> {
 /// snapshot names it (then that snapshot keeps its own copy, and the pool file leaves when the last
 /// snapshot naming it rotates out). Holding the pool exclusively means a running backup is never
 /// raced: a run holds the shared claim only while it copies, so the purge waits a bounded time for
-/// it and removes the file itself (round 7 finding 4); a pool still busy after that is left to the
-/// next rotation's reclaim, which now runs even when rotation deletes nothing (Astra R6-7, D-443).
-pub(crate) fn drop_purged_pool_blob(cfg: &Config, hash: &str) {
-    (|| -> anyhow::Result<()> {
+/// it and removes the file itself (round 7 finding 4). A pool still busy after that returns `false`:
+/// the caller keeps the hash in its durable pending record, and every later purge pass and every
+/// start retries it - never only a future successful backup (round 4 finding 1). `true` is "nothing
+/// is left to do": removed, already gone, not a Chorus pool, or still named by a retained snapshot.
+pub(crate) fn drop_purged_pool_blob(cfg: &Config, hash: &str) -> bool {
+    (|| -> anyhow::Result<bool> {
         let configured = cfg.backup_dir();
         if !is_chorus_backup_dir(&configured) || !crate::blobs::valid_hash(hash) {
-            return Ok(());
+            return Ok(true);
         }
         let pinned = crate::private_fs::pin_trusted_dir(&configured)?;
         let Some(_claim) = exclusive_pool_claim(pinned.path())? else {
-            tracing::warn!("purge: a backup still holds the pool; the next rotation removes the copy");
-            return Ok(());
+            tracing::warn!("purge: a backup still holds the pool; the copy stays in the pending work");
+            return Ok(false);
         };
         if retained_hashes(pinned.path())?.contains(hash) {
-            return Ok(());
+            return Ok(true);
         }
         let path = blob_path(&pinned.path().join(BLOB_POOL), hash)?;
         match fs::remove_file(&path) {
             Ok(()) => tracing::info!("purge: removed the attachment's copy from the backup pool"),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
-                tracing::warn!(error = %error, "purge: the backup pool's copy cannot be removed yet")
+                tracing::warn!(error = %error, "purge: the backup pool's copy cannot be removed yet");
+                return Ok(false);
             }
         }
-        Ok(())
+        Ok(true)
     })()
-    .ok();
+    .unwrap_or(false)
 }
 
 /// How long a purge waits for a backup run to stop copying into the shared pool before it leaves the
@@ -379,7 +382,9 @@ fn exclusive_pool_claim(root: &Path) -> std::io::Result<Option<crate::private_fs
     }
 }
 
-/// Every hash the retained snapshots' manifests name: what a pool file has to stay for.
+/// Every hash the retained snapshots' manifests name: what a pool file has to stay for. Only a
+/// snapshot a restore has accepted retains a copy (round 4); one no restore would take is not a
+/// backup, and it must not pin bytes a purge erased.
 fn retained_hashes(root: &Path) -> anyhow::Result<HashSet<String>> {
     let mut retained = HashSet::new();
     for snapshot in snapshots(root)? {

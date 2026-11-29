@@ -90,7 +90,9 @@ fn blobs_of(conn: &Connection, ids: &[String]) -> anyhow::Result<BTreeSet<String
 /// [`crate::blobs::destination_may_go`]). The check and the delete are one IMMEDIATE transaction, so
 /// an upload that settles between them is either seen by the check or waits for it (D1 round 7
 /// finding 3); the caller holds the upload/purge lock, so the unlink cannot race a rename onto the
-/// same file either.
+/// same file either. The backup pool is a second copy of the same bytes (D-443): the caller hands
+/// the hash to [`crate::backup::drop_purged_pool_blob`] and keeps it in its durable pending work
+/// while the pool is busy (round 4 finding 1).
 pub(crate) fn drop_unused_blob(
     cfg: &Config,
     conn: &Connection,
@@ -141,9 +143,6 @@ pub(crate) fn drop_unused_blob(
                 "purge: an unused blob file cannot be removed yet; the expiry sweep retries it"
             ),
         }
-        // the backup pool is a second copy of the live bytes (D-443): it goes too unless a retained
-        // snapshot names it (then it leaves when that snapshot rotates out) - Astra R6-7
-        crate::backup::drop_purged_pool_blob(cfg, hash);
     }
     Ok(true)
 }
@@ -194,6 +193,12 @@ pub struct Pending {
     /// phase's progress, so a retry does not delete them again or forget them (round 3 finding 4).
     #[serde(default)]
     pub deleted: Vec<String>,
+    /// Blobs whose copy in the backup pool a run held beyond the purge's wait: the live bytes are
+    /// gone, so this is the only durable record of the pool copy, and every later purge pass and
+    /// every start retries it (`finish_pending` never depends on a future backup succeeding).
+    /// Round 4 finding 1.
+    #[serde(default)]
+    pub pool: Vec<String>,
     /// The export bundles and CLI exports are already gone (D-458): `authors` stays, because the
     /// file phases still ask it who is going (round 3 finding 4).
     #[serde(default)]
@@ -216,7 +221,8 @@ pub fn crashes_after(n: usize) {
 
 /// Every step a test can stop after (1: the commit, then one per stage of [`finish_pending`]). There
 /// is no step 6: the last durable thing is the scrub, whose own key is retried, so the pending key
-/// is gone by then (round 3 finding 4).
+/// is gone by then - unless a busy pool still owes copies, which the record keeps on purpose
+/// (round 4 finding 1).
 pub const CRASH_STEPS: &[usize] = &[1, 2, 3, 4, 5];
 
 fn step(n: usize) -> anyhow::Result<()> {
@@ -343,6 +349,7 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
                 })
                 .collect(),
             deleted: Vec::new(),
+            pool: Vec::new(),
             exports_done: false,
         };
         crate::db::set_meta(&tx, PENDING, &serde_json::to_string(&pending)?)?;
@@ -381,15 +388,29 @@ fn save_pending(conn: &Connection, pending: &Pending) -> anyhow::Result<()> {
 }
 
 /// [`finish_pending`]'s steps for one recorded purge, in the order a crash shrinks:
-/// (1) the export bundles and CLI exports of the authors (D-458), (2) the target's upload part
-/// files, (3) the stored files nothing needs any more, (4) the audit line, (5) the scrub.
+/// (0) the pool copies an earlier pass could not remove, (1) the export bundles and CLI exports of
+/// the authors (D-458), (2) the target's upload part files, (3) the stored files nothing needs any
+/// more, (4) the audit line, (5) the scrub.
 ///
 /// Each finished phase is cleared from [`PENDING`] before the next one starts, and the key is
-/// deleted before the scrub: a retried step must never run again against files that arrived after
-/// the purge (a survivor's new upload of the same bytes, a new CLI export), and `purge_scrub` is
-/// its own durable key that [`finish_if_pending`] retries (round 3 finding 4).
+/// deleted before the scrub - unless pool copies are still owed, which the record keeps so every
+/// later pass and every start retries them (round 4 finding 1); a retried step must never run again
+/// against files that arrived after the purge (a survivor's new upload of the same bytes, a new CLI
+/// export). `purge_scrub` is its own durable key that [`finish_if_pending`] retries (round 3 finding
+/// 4).
 fn finish_recorded(cfg: &Config, conn: &Connection, recorded: &Pending) -> anyhow::Result<()> {
     let mut pending = recorded.clone();
+    // The pool copies earlier passes could not remove (a run held the shared claim beyond the purge's
+    // wait): retried here on every later purge pass and at every start, never only when a backup
+    // happens to succeed (round 4 finding 1). `true` means done - removed, already gone, or still
+    // named by a snapshot a restore accepted, which keeps its own copy.
+    while let Some(hash) = pending.pool.first().cloned() {
+        if !crate::backup::drop_purged_pool_blob(cfg, &hash) {
+            break;
+        }
+        pending.pool.retain(|x| x != &hash);
+        save_pending(conn, &pending)?;
+    }
     if !pending.exports_done {
         data_locations::erase_files(cfg, conn, &pending.authors)?;
         pending.exports_done = true;
@@ -423,6 +444,11 @@ fn finish_recorded(cfg: &Config, conn: &Connection, recorded: &Pending) -> anyho
                 // rule decides, never this loop (D-456)
                 if drop_unused_blob(cfg, conn, &hash, &pending.authors, &mut named)? {
                     pending.deleted.push(hash.clone());
+                    // the pool's copy goes with it, or stays in the durable record while the pool is
+                    // busy (round 4 finding 1)
+                    if !crate::backup::drop_purged_pool_blob(cfg, &hash) && !pending.pool.contains(&hash) {
+                        pending.pool.push(hash.clone());
+                    }
                 }
                 crate::blobs::cleanup_done(conn, &hash, &account, &file)?;
             } else {
@@ -448,6 +474,11 @@ fn finish_recorded(cfg: &Config, conn: &Connection, recorded: &Pending) -> anyho
     while let Some(h) = pending.blobs.first().cloned() {
         if drop_unused_blob(cfg, conn, &h, &pending.authors, &mut named)? {
             pending.deleted.push(h.clone());
+            // ... and its pool copy: a busy pool keeps the hash in the record, not in a hope that a
+            // later backup succeeds (round 4 finding 1)
+            if !crate::backup::drop_purged_pool_blob(cfg, &h) && !pending.pool.contains(&h) {
+                pending.pool.push(h.clone());
+            }
         }
         pending.blobs.retain(|x| x != &h);
         save_pending(conn, &pending)?;
@@ -459,9 +490,18 @@ fn finish_recorded(cfg: &Config, conn: &Connection, recorded: &Pending) -> anyho
     // The key goes before the scrub: `purge_scrub` is its own durable key, so a scrub that fails
     // (or a crash in it) is retried by `finish_if_pending` - and the file phases, already cleared
     // from what is left to do, can never replay over a survivor's new upload or export (round 3
-    // finding 4).
-    conn.execute("DELETE FROM server_meta WHERE key = ?1", [PENDING])?;
-    scrub(cfg, conn)?;
+    // finding 4). The one thing that keeps the key is a pool copy a run still holds: it is the only
+    // record of it, and every later pass and every start retries it (round 4 finding 1).
+    if pending.pool.is_empty() {
+        conn.execute("DELETE FROM server_meta WHERE key = ?1", [PENDING])?;
+    } else {
+        save_pending(conn, &pending)?;
+    }
+    // only when a scrub is still owed (a retry that found the work already scrubbed does not VACUUM
+    // the database again)
+    if crate::db::meta(conn, SCRUB)?.is_some() {
+        scrub(cfg, conn)?;
+    }
     Ok(())
 }
 
@@ -643,6 +683,7 @@ pub fn state(conn: &Connection) -> anyhow::Result<Value> {
         "pending": read_pending(conn)?.map(|p| json!({
             "asked": p.asked, "at": p.at, "ops": p.ids.len(),
             "files": p.blobs.len(), "uploads": p.uploads.len(),
+            "pool": p.pool.len(),
         })),
         "last_error": crate::db::meta(conn, "purge_last_error")?.filter(|e| !e.is_empty()),
     }))
