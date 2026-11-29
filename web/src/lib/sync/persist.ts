@@ -76,6 +76,9 @@ export interface Head {
   /** How many changes of the shared state the syncing tabs committed (`save`): a tab that doesn't
    * sync knows from it whether what it was built from is still the newest (SYNC §6.5). */
   commit: number;
+  /** Which copy of the database this is (the grant's `store`, renewed by a wipe): a tab's own-ops
+   * fence carries the one it opened. */
+  store: string;
 }
 
 /**
@@ -103,14 +106,22 @@ async function read<T>(stores: string[], body: (tx: ReadTx) => Promise<T>): Prom
 export async function loadHead(): Promise<Head> {
   return read(['kv'], async (tx) => {
     const kv = tx.objectStore('kv');
-    const [device, meta, hlc, snapshot, commit] = await Promise.all([
+    const [device, meta, hlc, snapshot, commit, grant] = await Promise.all([
       kv.get('device'),
       kv.get('meta'),
       kv.get('hlc'),
       kv.get('snapshot'),
       kv.get(COMMIT),
+      kv.get(GRANT),
     ]);
-    return { device: device ?? null, meta: meta ?? null, hlc: hlc ?? '', snapshot: snapshot ?? null, commit: (commit as number | undefined) ?? 0 };
+    return {
+      device: device ?? null,
+      meta: meta ?? null,
+      hlc: hlc ?? '',
+      snapshot: snapshot ?? null,
+      commit: (commit as number | undefined) ?? 0,
+      store: (grant as Grant | undefined)?.store ?? '',
+    };
   });
 }
 
@@ -126,23 +137,44 @@ export async function deviceSetting<T>(key: string): Promise<T | undefined> {
 }
 
 /**
- * The lock generation (SYNC §6.5 fencing, CLIENTS §4.1): a counter kept with the metadata it
- * guards. The syncing tab is whoever holds the CURRENT generation. A tab the Web Lock is granted to
- * raises it (`claimGeneration`) before it reads anything; every write of the shared sync state
- * checks it first (`write`).
+ * The lock grant (SYNC §6.5 fencing, CLIENTS §4.1), kept with the metadata it guards: `gen`, a
+ * counter that only grows (the order: the server keeps the newest it has seen, D-481), `token`, a
+ * fresh random 128-bit value per grant (what the fence compares), and `store`, a random value that
+ * names this copy of the database and changes only when it is wiped. The syncing tab is whoever
+ * holds the CURRENT grant. A tab the Web Lock is granted to claims a new one (`claimGeneration`)
+ * before it reads anything; every write of the shared sync state checks it first (`write`). A wipe
+ * clears everything else but never this record: it claims a new grant and a new `store` itself, so
+ * no write fenced before the wipe — the syncing tab's, or another tab's own ops — can land after it,
+ * whatever generation a later enrolment's first tab gets (Kimi r11 finding 4).
  */
-const GENERATION = 'lock_generation';
+const GRANT = 'lock_grant';
+/** Before the grant record: the bare counter (read once, when the next grant is claimed). */
+const LEGACY_GENERATION = 'lock_generation';
 
-/** Who writes. `{ gen }`: the syncing tab, with the generation it raised; the transaction aborts
- * unless that is still the stored one. `{ open }`: a write that is not the shared sync state, and
- * why: `own-ops` the ops this tab made (added, never over a stored copy), `claim` raising the
- * generation itself, `no-web-locks` a browser without Web Locks (every tab syncs, as before),
- * `device`, `setting`, `upload`, `wipe`. */
+interface Grant {
+  gen: number;
+  token: string;
+  store: string;
+}
+
+/** A fresh random 128-bit value, as hex. */
+function random128(): string {
+  return [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** Who writes. `{ gen, token }`: the syncing tab, with the grant it claimed; the transaction aborts
+ * unless that is still the stored one. `{ open, store }`: a tab that doesn't sync writing the ops it
+ * made (`own-ops`: added, never over a stored copy), or every tab of a browser without Web Locks
+ * (`no-web-locks`: all of them sync, as before) — aborted unless the database is still the copy the
+ * tab opened (`store`, renewed by a wipe). `{ open }`: a write that is not the shared sync state, and
+ * why: `claim` the grant itself, `device`, `setting`, `upload`, `wipe`. */
 export type Fence =
-  | { gen: number }
-  | { open: 'own-ops' | 'claim' | 'no-web-locks' | 'device' | 'setting' | 'upload' | 'wipe' };
+  | { gen: number; token: string }
+  | { open: 'own-ops' | 'no-web-locks'; store: string }
+  | { open: 'claim' | 'device' | 'setting' | 'upload' | 'wipe' };
 
-/** A fenced write found that another tab raised the generation: nothing of it was written. */
+/** A fenced write found that another tab claimed the lock, or the database was wiped: nothing of
+ * it was written. */
 export class FenceLost extends Error {
   constructor() {
     super('another tab of this browser syncs now');
@@ -152,20 +184,27 @@ export class FenceLost extends Error {
 
 type WriteTx = IDBPTransaction<unknown, string[], 'readwrite'>;
 
+/** Whether the stored grant still admits `fence` (no check for the open fences that carry none). */
+function admits(grant: Grant | undefined, fence: Fence): boolean {
+  if ('gen' in fence) return grant?.gen === fence.gen && grant.token === fence.token;
+  if ('store' in fence) return (grant?.store ?? '') === fence.store;
+  return true;
+}
+
 /**
  * THE one way anything in `web/src/lib/sync/` writes IndexedDB (a source scan holds every other
- * write to it: `fenced_writes_choke_point.rs`). One transaction. With a `{ gen }` fence the stored
- * generation is read first, and the whole transaction aborts (throwing `FenceLost`) unless it is
- * `gen`. IndexedDB runs transactions over the same store one after another in the order they were
- * made, so a tab that raised the generation reads only after every write fenced with the old one
- * has committed, and every such write made after that fails.
+ * write to it: `fenced_writes_choke_point.rs`). One transaction. With a fence that carries a grant
+ * or a store, the stored grant is read first, and the whole transaction aborts (throwing
+ * `FenceLost`) unless it admits the fence. IndexedDB runs transactions over the same store one after
+ * another in the order they were made, so a tab that claimed the grant reads only after every write
+ * fenced with the old one has committed, and every such write made after that fails.
  */
 async function write(stores: string[], fence: Fence, body: (tx: WriteTx) => void | Promise<void>): Promise<void> {
   const d = await db();
-  const fenced = 'gen' in fence;
+  const fenced = 'gen' in fence || 'store' in fence;
   const scope = fenced && !stores.includes('kv') ? [...stores, 'kv'] : stores;
   const tx = d.transaction(scope, 'readwrite') as unknown as WriteTx;
-  if (fenced && (await tx.objectStore('kv').get(GENERATION)) !== fence.gen) {
+  if (fenced && !admits((await tx.objectStore('kv').get(GRANT)) as Grant | undefined, fence)) {
     tx.abort();
     await tx.done.catch(() => {});
     throw new FenceLost();
@@ -174,20 +213,22 @@ async function write(stores: string[], fence: Fence, body: (tx: WriteTx) => void
   await tx.done;
 }
 
-/** Raise the lock generation (the Web Lock was just granted to this tab): the new one. */
-export async function claimGeneration(): Promise<number> {
-  let gen = 0;
+/** Claim a new grant (the Web Lock was just granted to this tab): the fence it gives. */
+export async function claimGeneration(): Promise<{ gen: number; token: string }> {
+  let grant!: Grant;
   await write(['kv'], { open: 'claim' }, async (tx) => {
     const kv = tx.objectStore('kv');
-    gen = (((await kv.get(GENERATION)) as number | undefined) ?? 0) + 1;
-    await kv.put(gen, GENERATION);
+    const old = (await kv.get(GRANT)) as Grant | undefined;
+    const gen = old?.gen ?? (((await kv.get(LEGACY_GENERATION)) as number | undefined) ?? 0);
+    grant = { gen: gen + 1, token: random128(), store: old?.store ?? '' };
+    await kv.put(grant, GRANT);
   });
-  return gen;
+  return { gen: grant.gen, token: grant.token };
 }
 
-/** Whether `fence` still holds: a read, before the socket opens. */
+/** Whether `fence` still holds: a read, right before a socket write (`sendFenced`) or opening one. */
 export async function fenceHolds(fence: Fence): Promise<boolean> {
-  return !('gen' in fence) || (await (await db()).get('kv', GENERATION)) === fence.gen;
+  return admits((await (await db()).get('kv', GRANT)) as Grant | undefined, fence);
 }
 
 export async function saveDeviceSetting(key: string, value: unknown): Promise<void> {
@@ -272,10 +313,18 @@ export async function blockedBlobs(): Promise<BlobUpload[]> {
   return ((await pendingBlobs()) as BlobUpload[]).filter((u) => u.blocked);
 }
 
-/** Every store of this browser's copy. Only `erase.ts` calls it (D-152). */
+/** Every store of this browser's copy. Only `erase.ts` calls it (D-152). The grant record stays and
+ * moves on — a new generation, a new token and a new `store` — and the commit count keeps growing:
+ * every write fenced before the wipe, queued anywhere, is refused after it (Kimi r11 finding 4). */
 export async function wipe(): Promise<void> {
   await write(['ops', 'kv', 'blob_uploads'], { open: 'wipe' }, async (tx) => {
-    await Promise.all([tx.objectStore('ops').clear(), tx.objectStore('kv').clear(), tx.objectStore('blob_uploads').clear()]);
+    const kv = tx.objectStore('kv');
+    const old = (await kv.get(GRANT)) as Grant | undefined;
+    const gen = old?.gen ?? (((await kv.get(LEGACY_GENERATION)) as number | undefined) ?? 0);
+    const commit = ((await kv.get(COMMIT)) as number | undefined) ?? 0;
+    await Promise.all([tx.objectStore('ops').clear(), kv.clear(), tx.objectStore('blob_uploads').clear()]);
+    await kv.put({ gen: gen + 1, token: random128(), store: random128() } satisfies Grant, GRANT);
+    await kv.put(commit + 1, COMMIT);
   });
 }
 

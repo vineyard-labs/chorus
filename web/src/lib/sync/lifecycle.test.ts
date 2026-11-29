@@ -20,7 +20,7 @@ vi.mock('./persist', () => ({
   save: async () => {},
   saveSnapshot: async () => {},
   mergeJournal: () => [],
-  claimGeneration: async () => 1,
+  claimGeneration: async () => ({ gen: 1, token: 't1' }),
   fenceHolds: async () => true,
   FenceLost: class FenceLost extends Error {},
 }));

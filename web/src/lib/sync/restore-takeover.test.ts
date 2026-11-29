@@ -55,7 +55,7 @@ function persistFor(tab: string, disk: Disk) {
     },
     saveSnapshot: async () => {},
     mergeJournal: () => [],
-    claimGeneration: async () => (disk.gen = (disk.gen ?? 0) + 1),
+    claimGeneration: async () => ({ gen: (disk.gen = (disk.gen ?? 0) + 1), token: `t${disk.gen}` }),
     fenceHolds: async (fence: { gen?: number }) => fence.gen === undefined || fence.gen === disk.gen,
     FenceLost,
   };

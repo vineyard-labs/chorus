@@ -88,10 +88,13 @@ type BusMessage =
 /** How long a tab that doesn't sync waits for the syncing tab to answer an `ask` (D-468). */
 const ASK_WITHIN_MS = 5_000;
 
-/** A browser without Web Locks (a plain-http address): every tab syncs, as before. */
-const NO_LOCKS: Fence = { open: 'no-web-locks' };
-/** What a tab that doesn't sync writes: the ops it made, never over a stored copy. */
-const OWN_OPS: Fence = { open: 'own-ops' };
+/** A browser without Web Locks (a plain-http address): every tab syncs, as before; its writes are
+ * fenced by the copy of the database it opened (`store`, set once the head is read). */
+const noLocks = (store: string): Fence => ({ open: 'no-web-locks', store });
+const isNoLocks = (f: Fence | null): boolean => !!f && 'open' in f && f.open === 'no-web-locks';
+/** What a tab that doesn't sync writes: the ops it made, never over a stored copy, and only into the
+ * copy of the database it opened (a wipe renews it, D-481). */
+const ownOps = (store: string): Fence => ({ open: 'own-ops', store });
 
 /** How a save ended (`changed`): committed, refused by the fence, or failed (storage). */
 type Saved = 'saved' | 'fence' | 'failed';
@@ -118,7 +121,7 @@ function journalUnsaved(ops: { id: string }[]): void {
 
 /** Put a journal from the last page into IndexedDB before the ops are read. Ops only: the core
  * puts this device's unconfirmed ops back in the outbox when it opens (relist_unsent). */
-async function restoreUnsaved(): Promise<void> {
+async function restoreUnsaved(store: string): Promise<void> {
   let ops: { id: string }[] = [];
   try {
     ops = JSON.parse(localStorage.getItem(UNSAVED) ?? '[]');
@@ -126,7 +129,7 @@ async function restoreUnsaved(): Promise<void> {
     return;
   }
   if (!Array.isArray(ops) || !ops.length) return;
-  await save({ ops, hlc_last: '' }, OWN_OPS);
+  await save({ ops, hlc_last: '' }, ownOps(store));
   try { localStorage.removeItem(UNSAVED); } catch { /* kept: saving it again is harmless */ }
 }
 
@@ -217,6 +220,9 @@ export class SyncClient {
    * write of the shared state and every send of the syncing tab is checked against it. null: no
    * grant (another tab syncs). */
   private fence: Fence | null = null;
+  /** The copy of the database this tab opened (`Head.store`, renewed by a wipe): its own-ops writes
+   * carry it, so none queued before a wipe lands after it. Read once, at start. */
+  private store = '';
   /** A request for the lock is queued (`follow`): one at a time. */
   private queued = false;
   /** The socket a `connecting` move opens, once its fence check passed: a later move supersedes. */
@@ -271,6 +277,8 @@ export class SyncClient {
     const first = await this.lockFirst();
     const head = await loadHead();
     performance.mark('chorus:loaded');
+    this.store = head.store;
+    if (isNoLocks(this.fence)) this.fence = noLocks(this.store);
     this.device = head.device;
     this.wasErased = erasedHere();
     if (!this.device) {
@@ -289,10 +297,10 @@ export class SyncClient {
       return;
     }
     this.started = true;
-    if (first && this.fence === first) this.waitingOps = [];
+    if (first && !isNoLocks(first) && this.fence === first) this.waitingOps = [];
     // the replica and outbox are the only copy of offline work: ask not to be evicted
     void keepStorage();
-    await restoreUnsaved();
+    await restoreUnsaved(this.store);
     addEventListener('pagehide', () => { if (!this.erased) journalUnsaved([...this.notSaved.values()]); });
     // Older saved devices predate the admin capability in the enrolment response.
     if (this.device.is_admin === undefined && navigator.onLine) {
@@ -317,7 +325,7 @@ export class SyncClient {
       if (!document.hidden) this.reconnectNow();
       else if (this.snapshotDirty) this.writeSnapshot();
     });
-    const opened = this.openOps(p, snapshot, first).catch((e) => console.error('opening the replica failed', e));
+    const opened = this.openOps(p, snapshot, isNoLocks(first) ? this.fence : first).catch((e) => console.error('opening the replica failed', e));
     if (!snapshot) await opened;
     this.emit();
   }
@@ -409,12 +417,12 @@ export class SyncClient {
   /**
    * Take the `chorus-sync` lock if no tab holds it, and raise the lock generation, before anything
    * is read (D-467, SYNC §6.5 fencing). The fence when this tab got both (the lock is held until the
-   * tab goes, `letLockGo`, or the browser takes it), `NO_LOCKS` when there are no Web Locks (a
+   * tab goes, `letLockGo`, or the browser takes it), `noLocks` when there are no Web Locks (a
    * plain-http address: every tab syncs, as before), null when another tab holds the lock.
    */
   private lockFirst(): Promise<Fence | null> {
     const locks = this.locks;
-    if (!locks) return Promise.resolve((this.fence = NO_LOCKS));
+    if (!locks) return Promise.resolve((this.fence = noLocks(this.store)));
     if (this.release) return Promise.resolve(this.fence);
     return new Promise((resolve) => {
       let mine: (() => void) | null = null;
@@ -441,15 +449,15 @@ export class SyncClient {
   /** The lock was granted (`mine`): raise the generation before anything is read. The fence, or
    * null when the lock went meanwhile (or IndexedDB could not be written). */
   private async claim(mine: () => void): Promise<Fence | null> {
-    let gen: number;
+    let fence: Fence;
     try {
-      gen = await claimGeneration();
+      fence = await claimGeneration();
     } catch (e) {
       console.warn('raising the sync lock generation failed', e);
       return null;
     }
     if (this.release !== mine) return null;
-    this.fence = { gen };
+    this.fence = fence;
     return this.fence;
   }
 
@@ -476,7 +484,7 @@ export class SyncClient {
    * follows. If the lock comes back it takes over from what is saved, as any tab does (D-469).
    */
   private stepDown(): void {
-    const had = this.fence !== null && this.fence !== NO_LOCKS;
+    const had = this.fence !== null && !isNoLocks(this.fence);
     const led = this.leader;
     const mine = this.release;
     this.release = null;
@@ -1136,7 +1144,7 @@ export class SyncClient {
       const ch = fence ? mergeChanges(this.unsaved, fresh) : { ops: mergeChanges(this.unsaved, fresh).ops, hlc_last: '' };
       let commit: number | null;
       try {
-        commit = await save(ch, fence ?? OWN_OPS);
+        commit = await save(ch, fence ?? ownOps(this.store));
       } catch (e) {
         if (e instanceof FenceLost) {
           this.lostFence(fence);

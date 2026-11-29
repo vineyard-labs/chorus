@@ -651,8 +651,16 @@ remove the paths.
 - **Fencing: the syncing tab is whoever holds the current lock generation (ACCESS-core-deps r11).**
   Rounds 6–10 closed web tab races one at a time (a lock taken while a tab still opened, a save
   that finished after the lock went); this removes the class. IndexedDB keeps a counter, the lock
-  generation, with the metadata it guards (`kv` key `lock_generation`). A tab the Web Lock is
-  granted to raises it in its own transaction **before it reads anything** (`claimGeneration`).
+  generation, with the metadata it guards (since r12 the `kv` record `lock_grant`: `gen`, a
+  counter that only grows; `token`, a fresh random 128-bit value per grant, which the fence
+  compares; `store`, a random value naming this copy of the database). A tab the Web Lock is
+  granted to claims a new grant in its own transaction **before it reads anything**
+  (`claimGeneration`). **The fence survives a wipe (r12):** erasing a signed-out copy (`wipe`)
+  clears everything but this record, and moves it on itself — a new generation, a new token, a
+  new `store` — so a write fenced before the wipe and still queued in any tab (the syncing tab's
+  save, or another tab's own ops, whose fence carries the `store` it opened) is refused after it,
+  whatever generation a later enrolment's first tab gets
+  (`wipe_then_reenrol_does_not_admit_old_fenced_save`, `fencing.test.ts`).
   Every write the syncing tab makes to the shared state — ops, removals, tombstones, the outbox and
   the rest of the metadata, the clock, the snapshot — is one transaction that first reads the
   stored generation and aborts unless it is the tab's own (`write` in `persist.ts`, the one way

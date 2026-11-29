@@ -24,7 +24,7 @@ vi.mock('./persist', () => ({
   save: async (_c: unknown, fence: { open?: string }) => { log.push(fence.open === 'own-ops' ? 'save-ops' : 'save-meta'); },
   saveSnapshot: async () => {},
   mergeJournal: () => [],
-  claimGeneration: async () => 1,
+  claimGeneration: async () => ({ gen: 1, token: 't1' }),
   fenceHolds: async () => true,
   FenceLost: class FenceLost extends Error {},
 }));

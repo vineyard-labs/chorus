@@ -382,8 +382,8 @@ fn guard_catches_planted_unfenced_writes() {
     let v = scan(PERSIST, &planted);
     assert!(v.iter().any(|m| m.contains("`'readonly'`")), "{v:?}");
     let planted = persist.replacen(
-        "const [device, meta, hlc, snapshot, commit] = await Promise.all([",
-        "void kv.put(1, 'meta'); const [device, meta, hlc, snapshot, commit] = await Promise.all([",
+        "const [device, meta, hlc, snapshot, commit, grant] = await Promise.all([",
+        "void kv.put(1, 'meta'); const [device, meta, hlc, snapshot, commit, grant] = await Promise.all([",
         1,
     );
     assert_ne!(planted, persist, "the head read is where the test plants");

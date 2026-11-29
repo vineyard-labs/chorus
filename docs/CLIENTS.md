@@ -394,9 +394,11 @@ in a toast.
   - **A tab that loses the lock while open** (the browser lets another tab steal it) stops
     syncing and writing the shared metadata at once and follows; if the lock comes back it takes
     over from what is saved.
-  - **Fencing** (SYNC §6.5): the syncing tab is whoever holds the current *lock generation*, a
-    counter in IndexedDB that a tab raises as soon as the lock is granted to it, before it reads
-    anything. Every write of the shared state is one transaction that checks it first (`write` in
+  - **Fencing** (SYNC §6.5): the syncing tab is whoever holds the current *lock grant* (a
+    growing counter and a fresh random token per grant, kept in IndexedDB), which a tab claims as
+    soon as the lock is granted to it, before it reads anything. Erasing a signed-out copy keeps
+    the record and moves it on, with a new name for the copy of the database, so nothing any tab
+    queued before the erase is written into what a new enrolment saves. Every write of the shared state is one transaction that checks it first (`write` in
     `persist.ts`, the only code that writes IndexedDB), the socket opens only after a check, and
     frames leave only after the save before them committed under it. A tab whose generation is no
     longer current — its lock was taken while it opened, or while a slow save ran — therefore
