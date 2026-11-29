@@ -168,7 +168,7 @@ class SealConformanceTest {
         "seal_op_plan" to { a -> sealOpPlan(a.text(0), a.text(1)) },
         "seal_op_reseal" to { a -> sealOpReseal(a.text(0), a.text(1)) },
         "seal_op_finish" to { a -> sealOpFinish(a.text(0), a.text(1), a.text(2)) },
-        "seal_op_open_finish" to { a -> sealOpOpenFinish(a.text(0), a.text(1)) },
+        "seal_op_open_finish" to { a -> sealOpOpenFinish(a.text(0), a.text(1), a.text(2)) },
         "seal_op_open" to { a -> sealOpOpen(a.text(0), a.text(1), a.text(2)) },
         "seal_op_check" to { a -> sealOpCheck(a.text(0)) },
     )

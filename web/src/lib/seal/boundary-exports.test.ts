@@ -443,17 +443,19 @@ spec(layout.sealOpOpenPlanJson, {
   ],
 });
 spec(layout.sealOpOpenFinish, {
-  args: () => [openOneOp(), [{ path: 'text', value: 'hi' }]],
+  args: () => [openOneOp(), null, [{ path: 'text', value: 'hi' }]],
   slots: [
     { path: [0], kind: 'json' },
-    { path: [1], kind: 'json' },
+    { path: [1], kind: 'optJson' },
+    { path: [2], kind: 'json' },
   ],
 });
 spec(layout.sealOpOpenFinishJson, {
-  args: () => [JSON.stringify(openOneOp()), JSON.stringify([{ path: 'text', value: 'hi' }])],
+  args: () => [JSON.stringify(openOneOp()), '', JSON.stringify([{ path: 'text', value: 'hi' }])],
   slots: [
     { path: [0], kind: 'text' },
     { path: [1], kind: 'text' },
+    { path: [2], kind: 'text' },
   ],
 });
 // the file-key rule the opener asks core for instead of keeping its own copy (F6)

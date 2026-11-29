@@ -180,11 +180,13 @@ function ordered(failures: [string, string][]): [string, string][] {
  * rule resolves to, then `open_finish` with the opened values. Exported for `./raw`'s vector
  * adapter, which plans once from the caller's JSON text and must not round-trip it through
  * `JSON.parse` (a bound number core refuses as non-canonical would come back canonical; laneB E1d,
- * Neon 2); `./index` does not export it. The caller owns `i` and clears it.
+ * Neon 2); `./index` does not export it. The caller owns `i` and clears it. `createdJson` is the
+ * creating op's text the plan was read with, which the refill measures again (laneB E1 fix-r7 item 2).
  */
 export async function openOpPlanned(
   i: Inputs,
   opJson: string,
+  createdJson: string,
   plan: SealOpOpenPlan,
   keys: Keys,
 ): Promise<OpenOpResult> {
@@ -221,7 +223,7 @@ export async function openOpPlanned(
   // the refill needs every sealed path: a locked or newer field stays null, and the caller learns
   // which paths they are
   const nulls = [...locked, ...newer].map((path) => ({ path, value: null }));
-  const op = await sealOpOpenFinishJson(opJson, jsonWithNegativeZero([...opened, ...nulls]));
+  const op = await sealOpOpenFinishJson(opJson, createdJson, jsonWithNegativeZero([...opened, ...nulls]));
   const result: { ok: true; op: unknown; locked?: string[]; newer?: string[] } = { ok: true, op };
   if (locked.length > 0) result.locked = locked;
   if (newer.length > 0) result.newer = newer;
@@ -260,7 +262,7 @@ export async function openOp(input: OpenOpInput): Promise<OpenOpResult> {
     const createdJson = o.created === undefined || o.created === null ? '' : i.text(o.created);
     const keys = snapshotKeys(i, o.keys);
     const plan: SealOpOpenPlan = await sealOpOpenPlanJson(opJson, createdJson);
-    return await openOpPlanned(i, opJson, plan, keys);
+    return await openOpPlanned(i, opJson, createdJson, plan, keys);
   } finally {
     i.clear();
   }

@@ -344,7 +344,8 @@ enum Reader {
     /// [`open_plan`] (§8.3): a later version is "needs a newer Chorus", kept apart so a readable
     /// sibling still opens (§3.1, A10).
     Opener,
-    /// [`open_finish`]'s input: the opener's answers, without keys or bindings.
+    /// [`open_finish`]'s input: the opener's answers, without keys; its bindings are measured as
+    /// the opener measures them (fix-r7 item 2).
     Refill,
     /// [`check`], the server's keyless view (§8.2): a later version is refused as a new write.
     Server,
@@ -835,13 +836,26 @@ pub fn open_plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Open
 /// is not exactly the sealed paths of this payload — a missing, extra or duplicate path — a sealed
 /// path whose value is no envelope, and a plain value shaped like an envelope (`bad_envelope`,
 /// §3.1). Nothing is changed unless the whole list matches.
-pub fn open_finish(kind: &str, payload: &Value, opened: &[(String, Value)]) -> Result<Value, String> {
-    let input = OpParts { kind, scope: None, entity_id: None, account_id: None, event_id: None, payload };
+///
+/// `op` and `created` are the op as it arrived and the op that created its item, as [`open_plan`]
+/// took them: the refill measures every field's §3.3 binding against the record's limits on its
+/// input, as the opener does, and on its output, as a writer that plans it again will. A refilled
+/// record past the per-value `lp` limit or the 8 MiB AD total is refused, never returned (laneB E1
+/// r6 review finding 2, fix-r7 item 2).
+pub fn open_finish(
+    op: OpParts<'_>,
+    created: Option<classes::Created<'_>>,
+    opened: &[(String, Value)],
+) -> Result<Value, String> {
+    let kind = op.kind;
+    let payload = op.payload;
     // F3: the refill boundary applies the same limits, before classify or any lookup; every sealed
     // path present must still hold an envelope this build reads, since an opened value belongs where
     // one was. A later version is not an error, but it is refilled as null only (R7)
-    let verdict = accept(Reader::Refill, input, Bind::Skip, None).map_err(|f| f.error(kind))?;
-    if let Some(failure) = verdict.failures.first() {
+    let verdict = accept(Reader::Refill, op, Bind::Measure(created), None).map_err(|f| f.error(kind))?;
+    // the first failure in path order, as `open_plan` sorts them (§8.3): a plain path holding an
+    // envelope (`channel_id`) is named before the bindings it breaks
+    if let Some(failure) = verdict.failures.iter().min_by(|a, b| a.path.cmp(&b.path)) {
         return Err(failure.error(kind));
     }
     let newer: std::collections::BTreeSet<&str> = verdict.newer.iter().map(|(path, _)| path.as_str()).collect();
@@ -883,9 +897,10 @@ pub fn open_finish(kind: &str, payload: &Value, opened: &[(String, Value)]) -> R
     // refused, never returned (laneB E1 fix-r6 item 2, fix-r7 item 1). A `null` is not judged: it is
     // absent, the refill of a locked or newer field (§8.3, §3.1; fix-r2 F1)
     {
-        let output = OpParts { payload: &out, ..input };
-        let plain = accept(Reader::Plain, output, Bind::Skip, Some(classified)).map_err(|f| f.error(kind))?;
-        if let Some(failure) = plain.failures.first() {
+        let output = OpParts { payload: &out, ..op };
+        let plain =
+            accept(Reader::Plain, output, Bind::Measure(created), Some(classified)).map_err(|f| f.error(kind))?;
+        if let Some(failure) = plain.failures.iter().min_by(|a, b| a.path.cmp(&b.path)) {
             return Err(failure.error(kind));
         }
     }
@@ -936,7 +951,7 @@ pub fn open(
     for path in locked.iter().chain(newer_paths.iter()) {
         refill.push((path.clone(), Value::Null));
     }
-    let op = open_finish(op.kind, op.payload, &refill).map_err(|_| vec![(String::new(), "bad_input")])?;
+    let op = open_finish(op, created, &refill).map_err(|_| vec![(String::new(), "bad_input")])?;
     Ok(Opened { op, locked, newer: newer_paths })
 }
 
@@ -1387,7 +1402,10 @@ mod tests {
         assert!(planned.slots.is_empty());
         assert_eq!(planned.failures, vec![(String::new(), "bad_input")]);
         assert_eq!(classes::tests_counter::get(), 0, "the cap is checked before the first classification");
-        assert!(open_finish("message.send", &over, &[]).is_err(), "the refill boundary refuses it too");
+        assert!(
+            open_finish(parts("message.send", "space:s1", Some("m1"), &over), None, &[]).is_err(),
+            "the refill boundary refuses it too"
+        );
 
         // one well under the cap is still classified, so the cap is not off by a payload
         let under = json!({"channel_id":"ch1","authors":["m1"],
@@ -1588,10 +1606,13 @@ mod tests {
         let op = parts("message.send", "space:s1", Some("m1"), &payload);
         let sealed = finish(op, None, &slots.input, &seal_all(&slots)).unwrap();
         let fine = vec![("entities".to_string(), json!([])), ("text".to_string(), json!("hi"))];
-        assert_eq!(open_finish("message.send", &sealed, &fine).unwrap(), payload);
+        assert_eq!(open_finish(parts("message.send", "space:s1", Some("m1"), &sealed), None, &fine).unwrap(), payload);
         for opened in [json!({"$s": 1}), json!({"$s": 2}), any_envelope()] {
             let refill = vec![("entities".to_string(), json!([])), ("text".to_string(), opened.clone())];
-            assert!(open_finish("message.send", &sealed, &refill).is_err(), "{opened} was refilled");
+            assert!(
+                open_finish(parts("message.send", "space:s1", Some("m1"), &sealed), None, &refill).is_err(),
+                "{opened} was refilled"
+            );
         }
     }
 
@@ -1812,7 +1833,8 @@ mod tests {
                 (s.path.clone(), value)
             })
             .collect();
-        let err = open_finish("attachment.create", &sealed, &short_key).unwrap_err();
+        let err =
+            open_finish(parts("attachment.create", "space:s1", Some("att1"), &sealed), None, &short_key).unwrap_err();
         assert!(err.contains("file_key"), "{err}");
 
         // a card's avatar key is inside the card value: absent or null is a card with no avatar,
@@ -2144,11 +2166,15 @@ mod tests {
                 .iter()
                 .map(|slot| (slot.path.clone(), Value::Null))
                 .collect();
-        assert!(open_finish("message.send", &sealed_payload, &opened).is_ok());
+        assert!(open_finish(parts("message.send", "space:s1", Some("m1"), &sealed_payload), None, &opened).is_ok());
         let mut stale = opened.clone();
         stale[0].0 = "not_a_sealed_path".into();
         tests_counter::reset();
-        assert!(open_finish("message.send", &sealed_payload, &stale).unwrap_err().contains("do not match"));
+        assert!(
+            open_finish(parts("message.send", "space:s1", Some("m1"), &sealed_payload), None, &stale)
+                .unwrap_err()
+                .contains("do not match")
+        );
         let compares = tests_counter::path_compares();
         assert!(compares >= opened.len(), "{compares}");
         assert!(compares <= 2 * opened.len(), "{compares} path comparisons for {} paths", opened.len());
@@ -2946,12 +2972,12 @@ mod open_tests {
         let payload = json!({"display_name": envelope(KID, [1; 12], 32), "name": json!({"$s": 2}),
             "visibility": {"mode": "friends"}});
         let nulls = vec![("display_name".to_string(), json!("Kai")), ("name".to_string(), Value::Null)];
-        let finished = open_finish("member.set", &payload, &nulls).unwrap();
+        let finished = open_finish(parts("member.set", &payload), None, &nulls).unwrap();
         assert_eq!(finished["name"], Value::Null);
         assert_eq!(finished["display_name"], json!("Kai"));
         // the same list with content where the record said newer is the caller's error
         let filled = vec![("display_name".to_string(), json!("Kai")), ("name".to_string(), json!("cached Kai"))];
-        let err = open_finish("member.set", &payload, &filled).unwrap_err();
+        let err = open_finish(parts("member.set", &payload), None, &filled).unwrap_err();
         assert!(err.contains("name") && err.contains("bad_input"), "{err}");
         // and through the reader that produces the refill: the later field arrives as null
         #[cfg(feature = "seal")]
@@ -3033,8 +3059,8 @@ mod open_tests {
     fn open_finish_refills_every_path() {
         let payload = sealed_message();
         let finished = open_finish(
-            "message.send",
-            &payload,
+            parts("message.send", &payload),
+            None,
             &[("entities".into(), json!([])), ("text".into(), json!("Morning, all."))],
         )
         .unwrap();
@@ -3048,21 +3074,24 @@ mod open_tests {
     fn open_finish_refuses_a_slot_list_that_does_not_match() {
         let payload = sealed_message();
         let full = || vec![("entities".to_string(), json!([])), ("text".to_string(), json!("hi"))];
-        assert!(open_finish("message.send", &payload, &full()).is_ok());
+        assert!(open_finish(parts("message.send", &payload), None, &full()).is_ok());
         // one missing
         let short = vec![("text".to_string(), json!("hi"))];
-        assert!(open_finish("message.send", &payload, &short).unwrap_err().contains("do not match"), "{short:?}");
+        assert!(
+            open_finish(parts("message.send", &payload), None, &short).unwrap_err().contains("do not match"),
+            "{short:?}"
+        );
         // one extra
         let mut extra = full();
         extra.push(("channel_id".to_string(), json!("ch1")));
-        assert!(open_finish("message.send", &payload, &extra).unwrap_err().contains("do not match"));
+        assert!(open_finish(parts("message.send", &payload), None, &extra).unwrap_err().contains("do not match"));
         // the same path twice
         let twice = vec![
             ("text".to_string(), json!("hi")),
             ("text".to_string(), json!("again")),
             ("entities".to_string(), json!([])),
         ];
-        assert!(open_finish("message.send", &payload, &twice).unwrap_err().contains("twice"));
+        assert!(open_finish(parts("message.send", &payload), None, &twice).unwrap_err().contains("twice"));
     }
 
     #[test]
@@ -3072,18 +3101,18 @@ mod open_tests {
         // a plain value where an envelope belongs (§2.1)
         let mut plain = payload.clone();
         plain["text"] = json!("plain");
-        assert!(open_finish("message.send", &plain, &opened).unwrap_err().contains("must_seal"));
+        assert!(open_finish(parts("message.send", &plain), None, &opened).unwrap_err().contains("must_seal"));
         // a malformed envelope
         let mut malformed = payload.clone();
         malformed["text"] = json!({"$s": 1});
-        assert!(open_finish("message.send", &malformed, &opened).unwrap_err().contains("bad_envelope"));
+        assert!(open_finish(parts("message.send", &malformed), None, &opened).unwrap_err().contains("bad_envelope"));
         // an envelope on a plain path (§3.1)
         let mut spoofed = payload.clone();
         spoofed["channel_id"] = payload["text"].clone();
-        assert!(open_finish("message.send", &spoofed, &opened).unwrap_err().contains("bad_envelope"));
+        assert!(open_finish(parts("message.send", &spoofed), None, &opened).unwrap_err().contains("bad_envelope"));
         // an op that cannot be classified at all
         let aliased = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[],"quote.text":"x"});
-        assert!(open_finish("message.send", &aliased, &[]).is_err());
+        assert!(open_finish(parts("message.send", &aliased), None, &[]).is_err());
     }
 
     #[test]
@@ -3149,6 +3178,61 @@ mod open_tests {
         assert!(err.contains("quote.items.0") && err.contains("too_long"), "{err}");
     }
 
+    #[test]
+    fn the_refill_measures_every_binding_a_writer_measures() {
+        // laneB E1 r6 review finding 2: the refill judged its input and its output without
+        // measuring §3.3's bindings, so a sealed message whose `attachments` list is one byte past
+        // one `lp` value refilled into a record `plan` and `reseal` refuse `too_long`. It now takes
+        // the op's parts and the creating op, and measures both sides as the opener and writer do.
+        let sealed_with = |extra: usize| {
+            json!({"channel_id":"ch1","authors":["m1"],"attachments": attachment_ids(5_461, extra),
+                   "text": envelope(KID, [1; 12], 32), "entities": envelope(KID, [2; 12], 32)})
+        };
+        let refill = [("entities".to_string(), json!([])), ("text".to_string(), json!("hi"))];
+        let past = sealed_with(3);
+        assert_eq!(serde_json::to_string(&past["attachments"]).unwrap().len(), 65_536);
+        let err = open_finish(parts("message.send", &past), None, &refill).unwrap_err();
+        assert!(err.contains("too_long"), "{err}");
+        // the control at the limit refills, and the writer plans what it returns
+        let at_limit = sealed_with(2);
+        let record = open_finish(parts("message.send", &at_limit), None, &refill).unwrap();
+        assert_eq!(record["text"], json!("hi"));
+        assert!(plan(parts("message.send", &record), None).is_ok());
+
+        // many sealed quote items over one long list bind more than the 8 MiB AD total (D-465): the
+        // refill refuses the record as the opener does, and the same record with a short list refills
+        let quoted = |ids: usize| {
+            let items: Vec<Value> = (0..200)
+                .map(|i| {
+                    json!({"message_id": format!("q{i}"), "authors": ["m1"], "occurred_at": "1",
+                           "text": envelope(KID, [3; 12], 32), "entities": envelope(KID, [4; 12], 32)})
+                })
+                .collect();
+            json!({"channel_id":"ch1","authors":["m1"],"attachments": attachment_ids(ids, 0),
+                   "text": envelope(KID, [1; 12], 32), "entities": envelope(KID, [2; 12], 32),
+                   "quote": {"message_id": "q0", "items": items}})
+        };
+        let opened = |payload: &Value| -> Vec<(String, Value)> {
+            open_plan(parts("message.send", payload), None)
+                .slots
+                .iter()
+                .map(|slot| {
+                    let value = if slot.path.ends_with("entities") { json!([]) } else { json!("x") };
+                    (slot.path.clone(), value)
+                })
+                .collect()
+        };
+        let small = quoted(3);
+        let small_refill = opened(&small);
+        assert_eq!(small_refill.len(), 402);
+        let record = open_finish(parts("message.send", &small), None, &small_refill).unwrap();
+        assert!(plan(parts("message.send", &record), None).is_ok());
+        let hostile = quoted(5_000);
+        assert_eq!(open_plan(parts("message.send", &hostile), None).failures, vec![(String::new(), "bad_input")]);
+        let err = open_finish(parts("message.send", &hostile), None, &small_refill).unwrap_err();
+        assert!(err.contains("associated data"), "{err}");
+    }
+
     /// This file's production text: the test modules cut out, comments dropped, line endings
     /// normalised, so a marker is code, never a word in a doc comment.
     fn production_source(source: &str) -> String {
@@ -3183,6 +3267,25 @@ mod open_tests {
             }
         }
         panic!("an unclosed item");
+    }
+
+    /// The length of the call starting at `text`, through the parenthesis that closes its first `(`.
+    fn item_len_parens(text: &str) -> usize {
+        let open = text.find('(').expect("a call");
+        let mut depth = 0usize;
+        for (i, c) in text[open..].char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return open + i + 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("an unclosed call");
     }
 
     /// The span of `fn name` (signature and body) in `text`.
@@ -3248,6 +3351,26 @@ mod open_tests {
         for consumer in ["plan_from", "finish", "open_plan", "open_finish", "check_classified"] {
             assert!(text[span(consumer)].contains("accept("), "`{consumer}` does not ask `accept`");
         }
+        // every call of `accept` measures §3.3's bindings, but the server's keyless pre-check, which
+        // has no coordinates to measure with (fix-r7 item 2: the refill skipped them, so it
+        // returned records a writer refuses); the allow-list is by (file, function)
+        let skip_allowed: &[(&str, &str)] = &[("op.rs", "check_classified")];
+        let mut skipping = Vec::new();
+        for (at, _) in text.match_indices("accept(") {
+            if text[..at].ends_with("fn ") {
+                continue;
+            }
+            let call = &text[at..at + item_len_parens(&text[at..])];
+            let function = text[..at].rfind("\nfn ").max(text[..at].rfind("\npub fn ")).map(|start| {
+                let sig = text[start..].trim_start_matches('\n').trim_start_matches("pub ").trim_start_matches("fn ");
+                sig.split(['(', '<']).next().unwrap_or_default().to_string()
+            });
+            let function = function.unwrap_or_default();
+            if call.contains("Bind::Skip") && !skip_allowed.contains(&("op.rs", function.as_str())) {
+                skipping.push(function);
+            }
+        }
+        assert!(skipping.is_empty(), "a writer exit or reader asks `accept` without measuring: {skipping:?}");
         // both writer entries are `plan_from` with their input reader (fix-r6 item 3)
         for entry in ["plan", "reseal"] {
             assert!(text[span(entry)].contains("plan_from("), "`{entry}` does not go through `plan_from`");

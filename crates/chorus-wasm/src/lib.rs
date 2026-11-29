@@ -529,10 +529,11 @@ pub fn seal_op_open_plan(op_json: &str, created_json: &str) -> Result<String, Js
     wrap(api::seal_op_open_plan(op_json, created_json))
 }
 
-/// The op with each opened value put back at its path: `[{path, value}]` in, the op out.
+/// The op with each opened value put back at its path: the op, the creating op (as
+/// [`seal_op_open_plan`] took it) and `[{path, value}]` in, the op out.
 #[wasm_bindgen(js_name = sealOpOpenFinish)]
-pub fn seal_op_open_finish(op_json: &str, slots_json: &str) -> Result<String, JsError> {
-    wrap(api::seal_op_open_finish(op_json, slots_json))
+pub fn seal_op_open_finish(op_json: &str, created_json: &str, slots_json: &str) -> Result<String, JsError> {
+    wrap(api::seal_op_open_finish(op_json, created_json, slots_json))
 }
 
 /// The server's keyless view of a sealed op (§8.2): `{ok, failures: [[path, code], …]}`. Opening an

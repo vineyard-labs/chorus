@@ -368,11 +368,12 @@ pub fn seal_op_finish(op_json: String, created_json: String, slots_json: String)
     wrap(api::seal_op_finish(&op_json, &created_json, &slots_json))
 }
 
-/// The op with each opened value put back at its path (§8.3's refill): `[{path, value}]` in, the op
-/// out. Every sealed path must appear; a locked or newer field is `null` (a newer one only).
+/// The op with each opened value put back at its path (§8.3's refill): the op, the creating op (as
+/// `seal_op_open_plan` took it) and `[{path, value}]` in, the op out. Every sealed path must appear;
+/// a locked or newer field is `null` (a newer one only).
 #[uniffi::export]
-pub fn seal_op_open_finish(op_json: String, slots_json: String) -> Result<String, CoreError> {
-    wrap(api::seal_op_open_finish(&op_json, &slots_json))
+pub fn seal_op_open_finish(op_json: String, created_json: String, slots_json: String) -> Result<String, CoreError> {
+    wrap(api::seal_op_open_finish(&op_json, &created_json, &slots_json))
 }
 
 /// Every sealed value of an op opened with the caller's keys (§8.3): `{ok: true, op, locked?, newer?}`

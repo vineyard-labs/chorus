@@ -19,7 +19,7 @@ use chorus_core::op::{self, CATALOGUE};
 use chorus_core::seal::classes::{
     Created, KeyRule, OpParts, SERVER_READ_PREF_KEYS, SERVER_READ_PREF_PREFIXES, Segment,
 };
-use chorus_core::seal::op::{check, finish, open, open_plan, plan, plan_input, reseal};
+use chorus_core::seal::op::{check, finish, open, open_finish, open_plan, plan, plan_input, reseal};
 use chorus_core::seal::{ad, cipher, enc, envelope, pad};
 use proptest::prelude::*;
 use serde_json::{Map, Value, json};
@@ -1136,7 +1136,7 @@ fn the_json_finish_refills_the_opener_s_paths_and_nothing_else() {
         "payload": sealed});
     let opened = json!([{"path": "entities", "value": []}, {"path": "text", "value": "opened"}]);
     let finished: Value =
-        serde_json::from_str(&api::seal_op_open_finish(&op.to_string(), &opened.to_string()).unwrap()).unwrap();
+        serde_json::from_str(&api::seal_op_open_finish(&op.to_string(), "", &opened.to_string()).unwrap()).unwrap();
     assert_eq!(finished["payload"]["text"], json!("opened"));
     assert_eq!(finished["payload"]["entities"], json!([]));
     assert_eq!(finished["payload"]["channel_id"], json!("ch1"));
@@ -1145,14 +1145,21 @@ fn the_json_finish_refills_the_opener_s_paths_and_nothing_else() {
         json!([{"path":"entities","value":[]},{"path":"text","value":"opened"},{"path":"channel_id","value":"ch1"}]),
         json!([{"path":"entities","value":[]},{"path":"text","value":"a"},{"path":"text","value":"b"}]),
     ] {
-        assert_eq!(api::seal_op_open_finish(&op.to_string(), &bad.to_string()), Err("bad_input".to_string()), "{bad}");
+        assert_eq!(
+            api::seal_op_open_finish(&op.to_string(), "", &bad.to_string()),
+            Err("bad_input".to_string()),
+            "{bad}"
+        );
     }
     // a value one container past §3.4's limit is `bad_input`, at the limit it is read
     let limit = envelope::MAX_DEPTH;
     let deep =
         |depth: usize| json!([{"path": "entities", "value": nested_value(depth)}, {"path": "text", "value": "x"}]);
-    assert!(api::seal_op_open_finish(&op.to_string(), &deep(limit).to_string()).is_ok());
-    assert_eq!(api::seal_op_open_finish(&op.to_string(), &deep(limit + 1).to_string()), Err("bad_input".to_string()));
+    assert!(api::seal_op_open_finish(&op.to_string(), "", &deep(limit).to_string()).is_ok());
+    assert_eq!(
+        api::seal_op_open_finish(&op.to_string(), "", &deep(limit + 1).to_string()),
+        Err("bad_input".to_string())
+    );
 }
 
 // ---- the writer cannot produce a record its own reader refuses (laneB E1 fix-r5) ----
@@ -1407,6 +1414,54 @@ fn bad_file_key(kind: &str, raw: &Value, good: &Value, report: &mut Report) {
     report.class("bad file key finished directly", finished.is_ok());
 }
 
+/// The refill called directly at its public boundary (laneB E1 r6 review finding 2, fix-r7 item 2),
+/// not through `open` after `open_plan` has measured the record: `sealed` refilled at every sealed
+/// path it holds with `plain`'s value there (`null` for a later version, as §3.1 asks). A refill
+/// success is the plaintext record a device plans again, so the writer must accept it. A record with
+/// a later-version field is the exception: its refill holds `null` where the newer value is, which
+/// no device plans again (the writer refuses a later version outright, §3.1), so there the null is
+/// what is checked.
+fn refill_case(
+    kind: &str,
+    sealed: &Value,
+    plain: &Value,
+    creator: Option<Created<'_>>,
+    class: &'static str,
+    report: &mut Report,
+) -> bool {
+    let classified = chorus_core::seal::classes::classify(kind, sealed).expect("a classified record");
+    let mut later: Vec<&[Segment]> = Vec::new();
+    let opened: Vec<(String, Value)> = classified
+        .sealed
+        .iter()
+        .filter_map(|(path, _)| {
+            let segments = classified.segments(path)?;
+            let held = get(sealed, segments).filter(|v| !v.is_null())?;
+            let newer = held.get("$s").and_then(Value::as_u64).is_some_and(|version| version > 1);
+            let value = if newer {
+                later.push(segments);
+                Value::Null
+            } else {
+                get(plain, segments)?.clone()
+            };
+            Some((path.clone(), value))
+        })
+        .collect();
+    let refilled = open_finish(parts_of(kind, sealed), creator, &opened);
+    if let Ok(record) = &refilled {
+        if later.is_empty()
+            && let Err(e) = plan(parts_of(kind, record), creator)
+        {
+            panic!("{kind} ({class}): the refill returned a record the writer refuses: {e}");
+        }
+        for segments in &later {
+            assert_eq!(get(record, segments), Some(&Value::Null), "{kind} ({class}): a later field was refilled");
+        }
+    }
+    report.class(class, refilled.is_ok());
+    refilled.is_ok()
+}
+
 /// `plain` with some planned paths already holding an envelope, sealed with that slot's AD (or
 /// none, `with_ad: false`, for a record whose AD cannot be built) in the form `choose` picks.
 fn preseal(
@@ -1495,6 +1550,8 @@ fn retry_opens(kind: &'static str, plain: &Value, seed: &mut Seed, near_cap: boo
     let ok = writer_case(kind, &fully, creator, Form::K, plain);
     assert!(ok, "{kind}: a fully sealed retry did not finish");
     report.class("fully sealed retry", ok);
+    let ok = refill_case(kind, &fully, plain, creator, "refill a sealed record", report);
+    assert!(ok, "{kind}: a fully sealed record did not refill");
 
     // a card already sealed for several audiences (§3.5), and an already-sealed field of no padded
     // size (§3.4): no writer path accepts either
@@ -1505,6 +1562,10 @@ fn retry_opens(kind: &'static str, plain: &Value, seed: &mut Seed, near_cap: boo
     let victim = slots[seed.below(slots.len())].path.clone();
     let unpadded = preseal(kind, plain, &slots, true, |slot| (slot.path == victim).then_some(Form::Unpadded));
     report.class("already sealed unpadded", writer_case(kind, &unpadded, creator, Form::K, plain));
+    let all_unpadded = preseal(kind, plain, &slots, true, |slot| {
+        Some(if slot.path == victim { Form::Unpadded } else { retry_form(slot, seed) })
+    });
+    refill_case(kind, &all_unpadded, plain, creator, "refill an unpadded envelope", report);
 
     // a field of a later version: the writer refuses the whole record instead of writing over the
     // marker, and the reader still reports it as newer (§3.1)
@@ -1525,6 +1586,9 @@ fn retry_opens(kind: &'static str, plain: &Value, seed: &mut Seed, near_cap: boo
         "{kind}: a later version finished in a sealed record"
     );
     report.class("later version", false);
+    // the refill of that record: the later field is null beside the values that opened
+    let ok = refill_case(kind, &mixed, plain, creator, "refill a later version", report);
+    assert!(ok, "{kind}: a sealed record with a later field did not refill");
 
     // a bound list at the `lp` limit, fresh and fully sealed: past it only the reader's binding of
     // each sealed field breaks, and the writer must refuse what the reader cannot bind
@@ -1564,6 +1628,8 @@ fn retry_opens(kind: &'static str, plain: &Value, seed: &mut Seed, near_cap: boo
             let ok = writer_case(kind, &sealed, creator, Form::K, &long);
             assert!(ok || !ad_ok, "{kind}: a fully sealed retry of a long list did not finish");
             report.class(if under { "sealed list under lp" } else { "sealed list past lp" }, ok);
+            let refill_class = if under { "refill a sealed list under lp" } else { "refill a sealed list past lp" };
+            refill_case(kind, &sealed, &long, creator, refill_class, report);
             // the same fields already sealed for several audiences: each wrap binds the field's
             // whole AD as one lp value (§3.5), which a list this long passes
             if let Some(long_slots) = &long_slots
@@ -1573,6 +1639,7 @@ fn retry_opens(kind: &'static str, plain: &Value, seed: &mut Seed, near_cap: boo
                     Some(if slot.rule == KeyRule::Card { Form::K } else { Form::W(2) })
                 });
                 report.class("wrapped list past one lp of AD", writer_case(kind, &wrapped, creator, Form::K, &long));
+                refill_case(kind, &wrapped, &long, creator, "refill a wrapped list past one lp of AD", report);
             }
         }
     }
@@ -1620,7 +1687,10 @@ fn every_writer_success_opens_with_the_reader() {
         // the last round carries every path a kind lists, so a kind whose sealed fields the random
         // picks never drew is still sealed once (the report fails a kind that never is)
         let picks: Vec<bool> = (0..40).map(|_| round == 3 || seed.below(3) == 0).collect();
-        let vals: Vec<Value> = (0..40).map(|_| seed.value()).collect();
+        // the last round draws no null either: a null at a kind's only sealed path is nothing to
+        // seal, and which kinds that hits would depend on how many draws the classes before it took
+        let vals: Vec<Value> =
+            (0..40).map(|_| Some(seed.value()).filter(|v| round < 3 || !v.is_null()).unwrap_or(json!("x"))).collect();
         for spec in CATALOGUE {
             let drawn = payload_for(spec.kind, &picks, &vals);
             let plain = normalize_file_keys(spec.kind, &drawn);
@@ -1691,8 +1761,14 @@ fn every_writer_success_opens_with_the_reader() {
         "past the plan's cap",
         "bad file key planned",
         "bad file key finished directly",
+        "refill an unpadded envelope",
+        "refill a sealed list past lp",
+        "refill a wrapped list past one lp of AD",
     ] {
         assert!(reached(class, false), "the class `{class}` never met a writer refusal");
+    }
+    for class in ["refill a sealed record", "refill a later version", "refill a sealed list under lp"] {
+        assert!(reached(class, true), "the class `{class}` never refilled a record");
     }
     for class in [
         "finish unpadded",
@@ -1701,6 +1777,8 @@ fn every_writer_success_opens_with_the_reader() {
         "wrapped list past one lp of AD",
         "bad file key planned",
         "bad file key finished directly",
+        "refill an unpadded envelope",
+        "refill a wrapped list past one lp of AD",
     ] {
         assert!(!reached(class, true), "the class `{class}` produced a writer success");
     }

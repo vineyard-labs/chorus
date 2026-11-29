@@ -194,7 +194,7 @@ const table: Record<string, Entry> = {
   // page's opener hands them back. A field of a later version takes exactly null (R7).
   seal_op_open_finish: {
     impl: 'wasm',
-    run: (f) => sealOpOpenFinishJson(f.args[0] as string, f.args[1] as string),
+    run: (f) => sealOpOpenFinishJson(f.args[0] as string, f.args[1] as string, f.args[2] as string),
   },
   seal_op_check: { impl: 'wasm', run: (f) => seal.sealOpCheck(JSON.parse(String(f.args[0]))) },
   // §8.3's whole-op opener: core's keyless plan and finish, WebCrypto's cipher for each slot

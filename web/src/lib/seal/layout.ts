@@ -485,22 +485,26 @@ export async function sealOpOpenPlan(opJson: string, createdJson: string): Promi
  * goes straight to core, which keeps every number as written — including a `-0` a legacy ciphertext
  * holds, which the caller writes out with `jsonWithNegativeZero` (§3.4). `sealOpOpenFinish` below
  * refuses `-0` instead: it takes values through `jsonText`, which only carries what a sealed
- * plaintext may hold.
+ * plaintext may hold. `createdJson` is the creating op's text, as `sealOpOpenPlanJson` takes it: the
+ * refill measures every field's binding as the opener and the writer do, so a refilled record a
+ * writer would refuse is `bad_input` (laneB E1 fix-r7 item 2).
  */
-export async function sealOpOpenFinishJson(opJson: string, slotsJson: string): Promise<unknown> {
+export async function sealOpOpenFinishJson(opJson: string, createdJson: string, slotsJson: string): Promise<unknown> {
   const i = inputs();
-  const [op, slots] = [i.text(opJson), i.text(slotsJson)];
-  return call(() => wasm.sealOpOpenFinish(op, slots), json<unknown>);
+  const [op, created, slots] = [i.text(opJson), i.text(createdJson), i.text(slotsJson)];
+  return call(() => wasm.sealOpOpenFinish(op, created, slots), json<unknown>);
 }
 
 /** The op with each opened value put back at its path; the slots must be exactly the plan's. */
 export async function sealOpOpenFinish(
   op: unknown,
+  created: SealCreatedOp | null | undefined,
   slots: { path: string; value: unknown }[],
 ): Promise<unknown> {
   const opJson = opText(op);
+  const createdJson = createdText(created);
   const slotsJson = jsonText(slots);
-  return sealOpOpenFinishJson(opJson, slotsJson);
+  return sealOpOpenFinishJson(opJson, createdJson, slotsJson);
 }
 
 /**

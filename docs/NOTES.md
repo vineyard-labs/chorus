@@ -2474,3 +2474,12 @@ a 128-deep answer sits one container deeper in its file.
   WebCrypto opener, and the source scan allows exactly that. The shared vector
   `ops_finish_attachment` finished a 3-byte key (`Fh3k`); it now finishes the 32-byte key the plan
   and open vectors use, and the short key is `ops_finish_attachment_short_key_refused`.
+- **The refill measures (fix-r7 item 2).** `open_finish(op, created, opened)` takes the op's parts
+  and the creating op, as `open_plan` does, and asks `accept` with `Bind::Measure` on its input and
+  its output. Round 6's refill took only the kind and payload and skipped every binding, so a
+  sealed message one byte past one `lp` of `attachments` (or many quote items past the 8 MiB AD
+  total) refilled into a record `plan` and `reseal` refuse. On the wire it is
+  `seal_op_open_finish(op, created, slots)` (wasm `sealOpOpenFinish`, UniFFI, the page's
+  `sealOpOpenFinishJson(op, created, slots)`; `openOpPlanned` passes the creating op's text it
+  planned with). The source scan fails when any call of `accept` passes `Bind::Skip`, but the
+  server's keyless check, allowed by (file, function).

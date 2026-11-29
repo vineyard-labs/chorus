@@ -246,7 +246,7 @@ export async function openOp(opJson: string, createdJson: string, keysJson: stri
         map.set(rule, await Promise.all(secrets.map((secret) => importSecret(secret))));
       }),
     );
-    return await openOpPlanned(i, opText, plan, { map });
+    return await openOpPlanned(i, opText, createdText, plan, { map });
   } finally {
     i.clear();
   }
