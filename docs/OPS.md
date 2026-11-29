@@ -191,12 +191,22 @@ Four questions a local backup answers, kept apart (round 5, D-466):
    `safe_remove_snapshot` (round 6, a source scan guards it). Each doomed copy is asked on its own.
    A keeper older than it never authorizes the deletion, however well it passes, so a failing newest
    keeper and a passing older one leave every doomed copy between them in place. "Newer" means the
-   name (what retention ranks by) *and* the data: the purge generation, then the last op in the log.
-   A keeper whose name sorts newer because the clock ran ahead, but whose data is older, deletes
-   nothing. The same rule keeps copies taken before a restore from an older backup: they hold data
-   the restore rolled back, so rotation keeps them and logs how many until the owner removes them.
-   Before the answer the keeper must pass `check_restorable` (at most once per rotation) and still
-   be a complete, verified snapshot.
+   name (what retention ranks by) *and* strictly newer data: the purge generation, then the last op
+   in the log. Equal counters are not newer (an attachment completes with no op), and a keeper whose
+   name sorts newer because the clock ran ahead, or was renamed, deletes nothing on its name alone
+   (round 7). **Lineage:** a restore starts a new history branch (a fresh random `branch_id`, and
+   the branch it came from, written into the restored database before the server starts; every
+   manifest names its database's branch), and rotation ranks and deletes only copies on the live
+   database's branch. So a copy taken before a restore - after the first restore, every copy from
+   before branches existed too (the `legacy` branch) - is never deleted automatically, only by the
+   owner. Each pass logs how many it kept that way, and Server health (`/admin/health` →
+   `backups_before_restore`) shows "N backups from before a restore are kept until you remove them".
+   To remove one, delete its `chorus-<stamp>-<rand>/` directory from the backup directory; the next
+   rotation reclaims the pool files only it named. `.chorus-restores` in the backup directory lists
+   every restore made from it (when, the new branch, the branch it came from, the snapshot: ids and
+   times only), and a snapshot's `manifest.json` names its `branch_id`, so you can tell which copies
+   came before which restore. Before the answer the keeper must pass `check_restorable` (at most
+   once per rotation) and still be a complete, verified snapshot.
 2. **Owed pool work is its own append-only durable queue**: one `server_meta` row
    `purge_pool_owed:<hash>` per owed hash (round 6), never part of a purge record a later purge
    replaces. A purge adds the copies it may owe in its commit transaction, and finishing a record
@@ -225,7 +235,7 @@ Four questions a local backup answers, kept apart (round 5, D-466):
   `purge_generation`; the copy carries the value it was taken at, so the backup notices it is
   stale and takes the snapshot once more instead of publishing one that keeps what the purge
   erased. `chorus-server restore --from <snapshot> --into <new dir>` verifies checksums, integrity
-  and a projection rebuild, then bumps the epoch. It never unpacks into the directory it was run
+  and a projection rebuild, then bumps the epoch and starts a new history branch (rule 1). It never unpacks into the directory it was run
   from: `--into` is a new, named destination whose parent must exist and be trusted, and if the
   staging directory cannot be created there the command stops with nothing written.
 - A snapshot is built under `backups/.unfinished-chorus-<stamp>-<rand>/` and renamed to
@@ -307,7 +317,8 @@ Four questions a local backup answers, kept apart (round 5, D-466):
   silently skipped; the error says "a different build" and never the stored name, and a database
   that cannot be opened never names the configured path (fixed categories - the path is not for a
   log or a service's stderr).
-- `GET /admin/health` and Settings → Data show "Last backup: 04:00 today · 212 MB", and the purge
+- `GET /admin/health` and Settings → Data show "Last backup: 04:00 today · 212 MB", the copies from
+  before a restore that rotation keeps (rule 1; one line, only when there are any), and the purge
   state (`purge.scrub_pending`, what work remains, the last failure). "Last backup" names only a
   snapshot the writer published, and the writer publishes one only after the checks above pass: a
   snapshot a restore would refuse is never what the page calls a good backup.
