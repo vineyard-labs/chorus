@@ -3564,6 +3564,34 @@ copy to rebuild; do it before a gate in a worktree that shares the target direct
   question (a new `Action::Speak` in G8) for a referenced `message.send`/`forward` before the
   references, so a non-speaker cannot learn anything from a reference in either.
 
+## ACCESS-1a review round 8: holds are live-only, and the pair rule is the server's own (2026-11-30)
+
+- **A hold added after the fact forgets the mode.** Round 7's post-reference hold was built in
+  `related_refusal_denial` without reading `preserved`, so a restore replay of a preserved quote,
+  reply, repost, highlight or post reaction to a post not yet restored was held and could be filed
+  by the device's cap — the never-lose-user-data path regressed. Every hold now comes from
+  `perms::WriteDenial::hold(preserved, …)` (the only way to build a retryable denial), `target_hold`
+  reads the mode itself, and a §6.5 scan fails on an `unknown_parent` literal anywhere else. When
+  adding a hold path, go through that constructor; a `Mode::Replay` table test over every hold site
+  (`every_hold_site_answers_live_only`) catches one that does not.
+- **"Hidden" must be asked with the action the rule asks.** A.4 chose its hidden half with
+  `Action::Fetch` for every kind, but a direct write target is judged with `Exist` (§2.9): another
+  account's aside is hidden to `Fetch` and visible to `Exist`, so pairing it with a fresh id reported
+  a split both server and reference make, and the strict rule then flagged real code for it. The
+  probe now uses `Fetch` only for references and poll targets.
+- **A split both implementations share is still a leak.** The pair check used to continue whenever
+  the reference split the same way; it now asserts `hidden == unknown` on the server alone and only
+  lets a *named* slot differ (the D-446 first-scope list, the pre-1b reply/forward drift, or a half
+  explained by `d454_guest_or_history_drift` on its exact condition). The `Plant::SharedSplit`
+  control plants the same wrong answer on both sides and must fail.
+- **`named_targets` is only as good as the reader survey beside it.** `KindSpec.fields` is empty for
+  `Special`/`SetAdd` kinds, so a completeness test over it could not see a missing `account_id`, a
+  permission `target_id` or an array id. `reader_id_fields(kind)` lists the payload ids the readers
+  actually read and `named_targets` reports them (including `read.*`'s both ids and
+  `attachments[].blob`/`authors[]`/`member_ids[]`); `write_targets` stays field-explicit so an
+  extraction-only field never becomes a gate target. Keep the two tables in step when a reader starts
+  reading a new id.
+
 ## ACCESS-1a review round 6 (2026-11-29)
 
 - **A shortcut keyed on "not elsewhere" still says yes to nowhere.** The round-5 owner skip in

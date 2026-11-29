@@ -1160,6 +1160,39 @@ entity is the attachment row, not a post. `pinned_post_id`, `short_id`, `pk_id`,
 `space_id`, `member_ids` and `type_id` are not named object targets (`NOT_NAMED_FIELDS`, with
 reasons).
 
+**Round 8 (1a review r7, Kimi).** The pair rule, the extraction and D-480:
+
+- **Hidden equals unknown, checked on the server's own answers.** Both A.4 passes now assert
+  `hidden == unknown` for the server alone, then each half against the reference; before, a split
+  was skipped whenever the reference made the same one, so two implementations agreeing on a leak
+  passed (the new `Plant::SharedSplit` control plants exactly that and must fail). Only named slots
+  may differ: the D-446 first-scope slots are listed by kind and field in `PROBE_SKIPPED`, the
+  pre-1b `reply_to`/`forward_of_id` drift in `A4_ACCEPTED_SPLITS`, and a split is accepted only when
+  each half is explained by one of those entries (or by `d454_guest_or_history_drift`) on its exact
+  condition. The derived pass records every `(kind, role, field)` it offers and fails at tier B if
+  one never ran a pair.
+- **The probe asks the question the rule asks.** A pair's "may not see" half is chosen with `Fetch`
+  for a reference or a poll target and `Exist` for a direct target (§2.9): an aside hidden to
+  `Fetch` but visible to `Exist` is not a hidden *target*, and pairing it with a fresh id reported a
+  split both implementations share.
+- **Every id a write names.** `named_targets` also reports `read.*`'s `message_id` **and**
+  `channel_id`, the special-op payload ids (`space.set_role.account_id`, `space.set_permission` and
+  `channel.set_permission` `target_id`, `list.add`/`remove` and `bucket.assign`/`unassign` entities
+  and payload rows) and the ids nested in arrays (`attachments[].blob`, `authors[]`,
+  `member_ids[]`). `write_targets` maps fields explicitly, so an extraction-only field is never a
+  G2–G4 target. `reader_id_fields` lists the payload ids the readers read; the completeness test
+  asserts every one is reported or explained, with two controls (a `read.*` op carrying both ids,
+  and a special op whose `target_id` the extraction must not miss).
+- **D-480 sends hold.** A `message.send`/`forward` into a destination channel that is hidden or never
+  seen is a live `unknown_parent` hold carrying the send text (§2.3's row), one answer for both
+  halves, so an honest early-arriving send waits instead of being lost.
+- **Holds are live-only.** `perms::WriteDenial::hold(preserved, …)` is the one constructor of a
+  retryable denial; `target_hold` reads the mode itself, the reference-graph door passes a
+  destination that only holds, and a §6.5 scan fails on an `unknown_parent` built anywhere else. A
+  restore replay of a preserved post reference or of a send into a channel that is now hidden is
+  accepted (`reg_r7_restore_replay_never_holds_post_reference`,
+  `reg_r7_restore_replay_never_holds_a_send_destination`, `every_hold_site_answers_live_only`).
+
 **Seeds and shrinking.** The test builds its own `ProptestConfig`: `cases` from `ACCESS_CASES`
 (default 18), `rng_seed: RngSeed::Fixed(ACCESS_SEED)` (nightly passes a date seed and prints it),
 and `failure_persistence` pointing at the regression file (which stores the **pre-shrink** seed,
@@ -1432,6 +1465,15 @@ From the round-6 re-review (Kimi), answered in round 7:
 | High 2 a private post reference refused while a fresh id was accepted | post references are `Reference` targets in the reference; one account-scoped `unknown_parent` hold for both (`visibility::post_readable`, `perms::related_refusal_denial`); A.4's derived post probes | `reg_r6_private_and_unknown_post_references_answer_alike` |
 | High 3 `post.poll_close` checked authorship before readability | `can_act` before the author and scope checks, as vote and nudge already did | `reg_r6_post_poll_close_private_and_unknown_answer_alike` |
 | (found by the derived probes) an owner's `channel.*` write on another space's channel was accepted, and answered "in another space" where a fresh id was accepted | the owner's shortcut needs the channel in the op's own space (a never-seen id keeps it, §2.3's accepted create-only oracle); reach-first in `foreign_space` and `foreign_scope` | `reg_r7_owner_channel_op_on_a_foreign_spaces_channel_is_refused` |
+
+From the round-7 re-review (Kimi), answered in round 8:
+
+| Finding | Killed by | Case |
+| --- | --- | --- |
+| High 1 a post reference's hold also ran in restore replay | `perms::WriteDenial::hold(preserved, …)`, the one mode gate every hold path goes through; `target_hold` reads the mode itself; the reference-graph door passes a target that only holds; a §6.5 scan fails on an `unknown_parent` built elsewhere | `reg_r7_restore_replay_never_holds_post_reference`, `reg_r7_restore_replay_never_holds_a_send_destination`, `every_hold_site_answers_live_only` |
+| Medium 1 A.4 accepted a split whenever the reference made it | the pair rule is the server's own (`hidden == unknown`), named slots only (`PROBE_SKIPPED`, `A4_ACCEPTED_SPLITS`), every offered slot must run, and `Plant::SharedSplit` proves a shared split fails | `every_catalogue_kind_that_names_an_object_has_an_a4_probe`, `access_differential_catches_planted_leaks` |
+| Medium 2 `named_targets` omitted whole field families | `named_targets` now reports every id a write names (both `read.*` ids, special-op payload ids, nested array ids) and `write_targets` stays field-explicit; `reader_id_fields` drives the completeness test, with a read-with-both-ids and a special-op control | `every_catalogue_kind_that_names_an_object_has_an_a4_probe` |
+| (D-480, owner) a send into a hidden or never-seen destination channel was refused | the destination-channel hold, before the owner's shortcut and any reference read; `perms::destination_hidden` is the one predicate | `reg_r6_owner_send_to_foreign_and_unknown_channel_answer_alike` |
 
 ---
 
