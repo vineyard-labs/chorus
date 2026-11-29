@@ -1553,9 +1553,10 @@ fn reg_r7_restore_replay_never_holds_a_send_destination() {
 
 /// Review r7 (Kimi) high 1, `ACCESS.md` §2.2: EVERY hold site answers live-only. One op per hold
 /// path — the ones that hold in the live tests above and in the r6/r7 tables — judged live (a
-/// retryable `unknown_parent`) and as a preserved restore replay (never retryable: accepted, or a
-/// permanent refusal). Both sides answer alike, so a new hold path that forgets `WriteDenial::hold`
-/// fails here.
+/// retryable `unknown_parent`) and as a preserved restore replay, where the answer must equal the
+/// reference's own `Mode::Replay` answer exactly (review r8: a replay is not merely "not
+/// retryable"). Both sides answer alike, so a new hold path that forgets `WriteDenial::hold` fails
+/// here, and a replay that refuses or allows something the reference would not fails too.
 #[test]
 fn every_hold_site_answers_live_only() {
     let mut w = FixtureWorld::new("r7hv");
@@ -1835,12 +1836,27 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
     w.must_op(&b, "space.join", &sc2, Some(&sp2), json!({"account_id": b}));
     w.must_op(&b, "space.join", &sc2, Some(&sp2), json!({"account_id": a}));
     w.must_op(&b, "channel.create", &sc2, Some(&ch2), json!({"space_id": sp2, "kind": "text", "name": "there"}));
+    // a thread under another account's private aside in a channel Bravo may view: the reference
+    // door's channel reach fails on its ancestry alone (the aside), and root `view` passes, so this
+    // is the door's own `Channel` refusal and not the earlier channel-reach check
+    let ch_other = w.next_id(906);
+    let thread = w.next_id(907);
+    let sp = w.sp_shared.clone();
+    w.must_op(&a, "channel.create", &sc, Some(&ch_other), json!({"space_id": sp, "kind": "text", "name": "side"}));
+    w.must_op(
+        &a,
+        "channel.create",
+        &sc,
+        Some(&thread),
+        json!({"space_id": sp, "kind": "thread", "name": "t", "parent_message_id": aside}),
+    );
 
     // every op id and fresh entity id the rows name, allocated before `w` is borrowed by the rows
     let healthy = w.healthy_msg.clone();
     let reply_entity = w.next_id(961);
     let id_nudge = [w.next_id(950), w.next_id(950), w.next_id(950), w.next_id(950)];
     let id_channel = w.next_id(951);
+    let (id_thread, replay_thread) = (w.next_id(970), w.next_id(971));
     let id_delete = w.next_id(952);
     let id_reply = w.next_id(953);
     let id_speaker = w.next_id(954);
@@ -1931,6 +1947,14 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
             "bravo",
             replay_ids[4].clone(),
             make_op(id_channel.clone(), "channel.set", &sc, Some(&ch_secret), now, 1, 5, json!({"name": "x"})),
+            forbidden("you don't have the manage permission in this channel"),
+            None,
+        ),
+        (
+            "channel.set: a thread under another account's private parent",
+            "bravo",
+            replay_thread,
+            make_op(id_thread, "channel.set", &sc, Some(&thread), now, 1, 14, json!({"name": "x"})),
             forbidden("you don't have the manage permission in this channel"),
             None,
         ),
