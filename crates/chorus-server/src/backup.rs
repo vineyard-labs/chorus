@@ -1645,8 +1645,8 @@ impl Keeper {
 /// The one answer to "may rotation delete this doomed snapshot" (round 6 finding 1, D-466,
 /// docs/OPS.md §5 rule 1): only when a keeper NEWER than it is verified and passes the restore's own
 /// check now. Newer means both its name (the order retention ranks by) and its data
-/// ([`content_order`]) - a keeper named newer by a clock that ran ahead, holding older data, is not
-/// newer. A keeper older than the doomed copy replaces only copies older than itself, so it never
+/// ([`content_order`], strictly: equal order is not newer data) - a keeper named newer by a clock
+/// that ran ahead, holding older data, is not newer, and neither is one holding the same order. A keeper older than the doomed copy replaces only copies older than itself, so it never
 /// authorizes this one, whatever it passes. Because a deletion cannot be undone, the keeper is asked
 /// the restore's question one last time (`check_restorable`: the manifest checksum, every
 /// attachment's bytes, SQLite's integrity, the migration and the projection rebuild, D-443 (a)) and
@@ -1658,7 +1658,9 @@ fn may_delete(root: &Path, doomed: &Path, keepers: &mut [Keeper]) -> bool {
     let doomed_name = doomed.file_name();
     for keeper in keepers.iter_mut() {
         let newer_name = keeper.path.file_name() > doomed_name;
-        let newer_data = keeper.order.is_some_and(|order| order >= doomed_order);
+        // strictly newer: equal counters do not prove the keeper holds what the doomed copy holds
+        // (an attachment completes with no op), so equal data order never authorizes (round 7)
+        let newer_data = keeper.order.is_some_and(|order| order > doomed_order);
         if !newer_name || !newer_data {
             continue;
         }
@@ -1888,6 +1890,25 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, contents).unwrap();
         hash
+    }
+
+    /// Append one op to the live log (a `noop`, which the projection rebuild skips): the data a
+    /// later snapshot holds is then strictly newer than an earlier one's. Returns its seq.
+    fn advance_op_log(cfg: &Config) -> i64 {
+        let conn = db::open(&cfg.db_path()).unwrap();
+        let seq: i64 = conn.query_row("SELECT coalesce(max(seq), 0) + 1 FROM op", [], |row| row.get(0)).unwrap();
+        write_op(&conn, seq);
+        seq
+    }
+
+    /// Append the op `seq` to `conn`'s log (a `noop`).
+    fn write_op(conn: &Connection, seq: i64) {
+        conn.execute(
+            "INSERT INTO op(seq,id,scope,kind,payload,hlc,account_id,device_id,occurred_at,device_at,tz_offset_min,received_at)
+             VALUES (?1,?2,'account:owner','noop','{}','0:0:0','owner','owner',0,0,0,0)",
+            (seq, format!("op-{seq}-{:08x}", rand::random::<u32>())),
+        )
+        .unwrap();
     }
 
     /// A data directory whose database marks one attachment complete; returns the blob's hash.
@@ -2729,6 +2750,8 @@ mod tests {
             let mut conn = db::open(&clean.db_path()).unwrap();
             db::migrate(&mut conn).unwrap();
         }
+        // its data is strictly newer than the first's (round 7: equal order deletes nothing)
+        advance_op_log(&clean);
         let newer = create(&clean, None).unwrap();
         assert!(newer.is_dir());
         rotate(&clean).unwrap();
@@ -2884,8 +2907,10 @@ mod tests {
     /// Three snapshots for rotation's newer-keeper rule: `keep_daily = 1`, `keep_weekly = 2`, so
     /// A (Wednesday) is the daily keeper, B (the Tuesday before, same week) is doomed and C (the
     /// Tuesday of the week before) is the weekly keeper. B alone names one attachment; returns the
-    /// config, the three paths and that attachment's pool path.
-    fn keepers_around_a_doomed_snapshot(root: &Path) -> (Config, [PathBuf; 3], PathBuf) {
+    /// config, the three paths and that attachment's pool path. `a_newer` advances the op log before
+    /// A is taken, so A's data is strictly newer than B's; otherwise the two hold the same purge
+    /// generation and the same last op.
+    fn keepers_around_a_doomed_snapshot(root: &Path, a_newer: bool) -> (Config, [PathBuf; 3], PathBuf) {
         let mut cfg = empty_data_dir(root);
         cfg.backup.keep_daily = 1;
         cfg.backup.keep_weekly = 2;
@@ -2897,6 +2922,9 @@ mod tests {
         // the attachment leaves the live data without a purge, so A (taken after it) does not name it
         // and holds the same purge generation and op log as B
         db::open(&cfg.db_path()).unwrap().execute("DELETE FROM blob", []).unwrap();
+        if a_newer {
+            advance_op_log(&cfg);
+        }
         let a = create(&cfg, None).unwrap();
         let named = [
             backups.join("chorus-20260107-040000-0000000a"),
@@ -2923,7 +2951,7 @@ mod tests {
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
         let src = crate::private_fs::Tree(target.join(format!("backup-newer-keeper-{:016x}", rand::random::<u64>())));
         fs::create_dir(&src.0).unwrap();
-        let (cfg, [a, b, c], pooled) = keepers_around_a_doomed_snapshot(&src.0);
+        let (cfg, [a, b, c], pooled) = keepers_around_a_doomed_snapshot(&src.0, true);
         // A's database changes under an unchanged manifest: its marker still matches, its check fails
         let whole = fs::read(a.join(DATABASE_NAME)).unwrap();
         {
@@ -2947,6 +2975,36 @@ mod tests {
         rotate(&cfg).unwrap();
         assert!(!b.exists(), "a verified newer keeper replaces B");
         assert!(!pooled.exists(), "and B's attachment leaves the pool with it");
+        fs::remove_dir_all(cfg.backup_dir()).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// Round 7 item 1 (D-466): equal data order is not newer data. A and B hold the same purge
+    /// generation and the same last op, and B alone names an attachment, so A (whole, retained,
+    /// passing, named newer) does not contain everything B does: B and its attachment stay. Renaming
+    /// the keeper to a newer-looking name changes nothing - a name is never data.
+    #[test]
+    fn equal_content_order_does_not_authorize_snapshot_deletion() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-equal-order-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (cfg, [a, b, c], pooled) = keepers_around_a_doomed_snapshot(&src.0, false);
+        let work = src.0.join("work");
+        fs::create_dir(&work).unwrap();
+        assert!(check_restorable(&a, &work).is_ok(), "the fixture's A is whole and passes");
+
+        rotate(&cfg).unwrap();
+        assert!(b.join(MANIFEST_NAME).is_file(), "a keeper with equal data order deleted B");
+        assert!(pooled.is_file(), "reclaim took the attachment only B names");
+        assert!(a.join(MANIFEST_NAME).is_file() && c.join(MANIFEST_NAME).is_file());
+
+        // the keeper renamed to a newer-looking name (the same week as B, so B is still doomed)
+        let renamed = cfg.backup_dir().join("chorus-20260111-235959-0000000a");
+        fs::rename(&a, &renamed).unwrap();
+        assert!(is_verified(&renamed), "the renamed keeper still counts");
+        rotate(&cfg).unwrap();
+        assert!(b.join(MANIFEST_NAME).is_file(), "a keeper renamed newer, with equal data order, deleted B");
+        assert!(pooled.is_file(), "and reclaim took B's attachment");
         fs::remove_dir_all(cfg.backup_dir()).unwrap();
         fs::remove_dir_all(&src.0).unwrap();
     }
@@ -3003,6 +3061,7 @@ mod tests {
         let first = create(&cfg, None).unwrap();
         let older = root.join("chorus-20200101-040000-0000beef");
         fs::rename(&first, &older).unwrap();
+        advance_op_log(&cfg);
         create(&cfg, None).unwrap();
 
         let held = crate::private_fs::PoolLock::try_exclusive(&root).unwrap().expect("the pool is free");
@@ -3034,6 +3093,7 @@ mod tests {
         let first = create(&cfg, None).unwrap();
         let older = root.join("chorus-20200101-040000-0000beef");
         fs::rename(&first, &older).unwrap();
+        advance_op_log(&cfg);
         let newer = create(&cfg, None).unwrap();
 
         INTERRUPT_IN_ROTATION_DELETE.set(true);
@@ -3327,20 +3387,6 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
-    /// A real snapshot copied under another name, so rotation's checks (it verifies the newest
-    /// copy before deleting older ones) have genuine databases to look at.
-    fn copy_snapshot(from: &Path, to: &Path) {
-        fs::create_dir(to).unwrap();
-        for entry in fs::read_dir(from).unwrap().flatten() {
-            let target = to.join(entry.file_name());
-            if entry.path().is_dir() {
-                copy_snapshot(&entry.path(), &target);
-            } else {
-                fs::copy(entry.path(), target).unwrap();
-            }
-        }
-    }
-
     #[test]
     fn rotation_keeps_configured_daily_count_and_never_touches_blob_pool() {
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
@@ -3357,8 +3403,12 @@ mod tests {
         let stranger = root.join("chorus-notes");
         fs::create_dir(&stranger).unwrap();
         fs::write(stranger.join("manifest.json"), b"{}").unwrap();
+        // one snapshot a day, each holding newer data than the day before (round 7: a keeper with
+        // equal data order deletes nothing)
         for day in 1..=4 {
-            copy_snapshot(&good, &root.join(format!("chorus-202601{day:02}-040000-00000001")));
+            advance_op_log(&cfg);
+            let taken = create(&cfg, None).unwrap();
+            fs::rename(&taken, root.join(format!("chorus-202601{day:02}-040000-00000001"))).unwrap();
         }
         safe_remove_snapshot(&root, &good).unwrap();
         rotate(&cfg).unwrap();
