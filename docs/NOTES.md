@@ -3545,8 +3545,9 @@ copy to rebuild; do it before a gate in a worktree that shares the target direct
 - **An owner shortcut is a claim about where the target is (again).** `channel.*` was behind the same
   owner skip `read.*` had in rounds 5–6: with `foreign_space` now reach-first, an owner could delete
   a channel in another space, and a fresh channel id was accepted while a hidden one was named. The
-  skip needs `channel_space(entity) == Some(op space)` (except `channel.create`, whose entity is its
-  own new row).
+  skip now needs `channel_space(entity)` to be absent (an op that arrived before its create — the
+  offline create-then-set batch, §2.3's accepted create-only oracle) or the op's own space; a channel
+  in another space takes the target rules and nothing is written.
 - **Order matters for a referenced send.** `perms::pre_related_channel_denial` refuses a sender who
   cannot speak before judging `reply_to`/`forward_of_id`; the reference now asks the same `send`
   question (a new `Action::Speak` in G8) for a referenced `message.send`/`forward` before the

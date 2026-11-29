@@ -2480,12 +2480,14 @@ fn reg_r6_post_poll_close_private_and_unknown_answer_alike() {
 }
 
 /// Round 7, `ACCESS.md` §2.3 (found by the catalogue-derived probes): an owner's `channel.*` write
-/// naming a channel in another space answered "that channel is in another space" while a fresh
-/// channel id was accepted by the owner shortcut — both an existence oracle and a cross-space write.
-/// The owner's shortcut now holds only for a channel in the op's own space, and the view-first rule
-/// answers both halves as a channel id the log never saw.
+/// naming a channel in **another space** was accepted by the owner shortcut (a cross-space write:
+/// Delta's channel deleted, renamed or archived by Alpha), and answered "that channel is in another
+/// space" where a fresh channel id was accepted — an existence oracle. The owner's shortcut now
+/// accepts only a channel in the op's own space or one the log never saw (an op that arrived before
+/// its create, §2.3's accepted create-only oracle), and every other space's channel takes the target
+/// rules: one refusal, the reference's, and nothing is written.
 #[test]
-fn reg_r7_owner_channel_op_on_foreign_and_unknown_channel_answers_alike() {
+fn reg_r7_owner_channel_op_on_a_foreign_spaces_channel_is_refused() {
     let mut w = FixtureWorld::new("r7ch");
     let a = w.alpha.clone();
     let d = w.delta.clone();
@@ -2497,22 +2499,30 @@ fn reg_r7_owner_channel_op_on_foreign_and_unknown_channel_answers_alike() {
     w.must_op(&d, "space.join", &sc2, Some(&sp2), json!({"account_id": d}));
     let ch2 = w.next_id(891);
     w.must_op(&d, "channel.create", &sc2, Some(&ch2), json!({"space_id": sp2, "kind": "text", "name": "open"}));
-    let unknown_ch = w.next_id(892);
     let world = w.world();
     let now = w.now + 5;
     let manage_text =
         ("forbidden".to_string(), "you don't have the manage permission in this channel".to_string(), false);
-    for kind in ["channel.delete", "channel.set", "channel.archive"] {
-        let mut answer = |cid: &str, tag: u16| {
-            let payload = if kind == "channel.set" { json!({"name": "probe"}) } else { json!({}) };
-            let op = make_op(w.next_id(tag), kind, &sc, Some(cid), now, 14, 1, payload);
-            server_and_reference(&w, &world, &a, &op, now)
+    for kind in ["channel.delete", "channel.set", "channel.archive", "channel.set_permission"] {
+        let payload = match kind {
+            "channel.set" => json!({"name": "probe"}),
+            "channel.set_permission" => {
+                json!({"target_type": "role", "target_id": "member", "allow": ["view"], "deny": []})
+            }
+            _ => json!({}),
         };
-        let foreign = answer(&ch2, 893);
-        let never_seen = answer(&unknown_ch, 894);
-        assert_eq!(foreign, never_seen, "{kind}: a channel elsewhere must answer as a fresh channel id");
-        assert_eq!(never_seen, manage_text, "{kind}: the never-seen answer is the manage text");
+        let op = make_op(w.next_id(893), kind, &sc, Some(&ch2), now, 14, 1, payload);
+        let answer = server_and_reference(&w, &world, &a, &op, now);
+        assert_eq!(answer, manage_text, "{kind}: another space's channel is not the owner's to touch");
     }
+    // and the channel is still there, live
+    let alive: bool = db_op(&w.env, |conn| {
+        conn.query_row("SELECT deleted_at IS NULL AND archived_at IS NULL FROM channel WHERE id = ?1", [&ch2], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    });
+    assert!(alive, "another account's channel must be untouched by the refused ops");
 }
 
 /// Review r5 (Kimi) high 1, the other half of the fix: narrowing `owner_here` to

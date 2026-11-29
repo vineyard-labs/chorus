@@ -593,9 +593,15 @@ fn base_kind(kind: &str) -> &str {
     kind.split('@').next().unwrap_or(kind)
 }
 
-/// Whether this named slot is probed as a hidden-vs-unknown pair.
+/// Whether this named slot is probed as a hidden-vs-unknown pair. A `channel.*` op's entity is
+/// accepted for an id the log never saw — the device's create may still be on its way, which is
+/// how a create-then-set batch converges (§2.3's accepted create-only oracle, D-446) — while the
+/// same op on another space's channel is refused by the target rules; that pair is the oracle, and
+/// `reg_r7_owner_channel_op_on_a_foreign_spaces_channel_is_refused` pins the half that matters.
 fn probe_slot(kind: &str, field: &str) -> bool {
-    !PROBE_SKIPPED.iter().any(|(k, f, _)| *k == base_kind(kind) && *f == field)
+    let channel_early =
+        field == "entity" && base_kind(kind).starts_with("channel.") && base_kind(kind) != "channel.create";
+    !channel_early && !PROBE_SKIPPED.iter().any(|(k, f, _)| *k == base_kind(kind) && *f == field)
 }
 
 /// Set a named id in a probe payload (`quote.post_id` is nested).

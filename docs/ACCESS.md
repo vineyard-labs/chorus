@@ -227,8 +227,10 @@ Rows that depend on the target, all about the subject's own items, so they revea
 | erased, authored by another account | the never-seen row |
 
 **Accepted oracles** (D-446). *Create-only*: a `message.send`/`forward` naming an existing id whose
-message is hidden from the sender, or a `channel.create` naming an existing hidden channel's id, into
-a channel or space the sender may write, is refused while a fresh id is accepted. The check runs after
+message is hidden from the sender, a `channel.create` naming an existing hidden channel's id, or a
+`channel.*` op (set, archive, delete, restore, permission) sent by the space's owner naming another
+space's channel, into a channel or space the sender may write, is refused while a fresh id is
+accepted (a `channel.*` op on a channel the log never saw is how a create-then-set batch converges). The check runs after
 `view` on the **stored** channel (D3 r8), so the text is the generic permission text, but
 refused-versus-accepted still says the id exists. Closing it would mean accepting the op and
 dropping it, losing a device's words silently. The prober must already hold an 80-bit random id
@@ -1137,8 +1139,9 @@ threads `now` through `identity::policy`.
   owner to confirm.
 - **Send destinations and channel ops.** A `message.send`/`forward` destination the log never saw
   takes the send-permission text before the owner's shortcut (`perms::write_decision`), and an
-  owner's `channel.*` write names only a channel the server placed in the op's own space — otherwise
-  the target rules answer, so hidden and unknown are alike. `perms::foreign_space` and
+  owner's `channel.*` write reaches the target rules for a channel the server placed in another
+  space (the manage text, never a cross-space write), while a channel the log never saw keeps the
+  owner's shortcut so a create-then-set batch converges (§2.3's accepted create-only oracle). `perms::foreign_space` and
   `ingest::foreign_scope` apply the reach-first rule (a channel it cannot see is not named as "in
   another space"), and the reference gains `Action::Speak` (G8's channel `send`), asked for a
   referenced send before the reference is judged, matching the server's
@@ -1426,7 +1429,7 @@ From the round-6 re-review (Kimi), answered in round 7:
 | High 1 an owner split a hidden destination channel from an unknown one with `message.send`/`forward` | the send-permission answer for a destination the log never saw, before the owner's shortcut; A.4's derived channel probes | `reg_r6_owner_send_to_foreign_and_unknown_channel_answer_alike` |
 | High 2 a private post reference refused while a fresh id was accepted | post references are `Reference` targets in the reference; one account-scoped `unknown_parent` hold for both (`visibility::post_readable`, `perms::related_refusal_denial`); A.4's derived post probes | `reg_r6_private_and_unknown_post_references_answer_alike` |
 | High 3 `post.poll_close` checked authorship before readability | `can_act` before the author and scope checks, as vote and nudge already did | `reg_r6_post_poll_close_private_and_unknown_answer_alike` |
-| (found by the derived probes) an owner's `channel.*` write on another space's channel answered "in another space" while a fresh id was accepted | the owner's shortcut needs the channel in the op's own space; reach-first in `foreign_space` and `foreign_scope` | `reg_r7_owner_channel_op_on_foreign_and_unknown_channel_answers_alike` |
+| (found by the derived probes) an owner's `channel.*` write on another space's channel was accepted, and answered "in another space" where a fresh id was accepted | the owner's shortcut needs the channel in the op's own space (a never-seen id keeps it, §2.3's accepted create-only oracle); reach-first in `foreign_space` and `foreign_scope` | `reg_r7_owner_channel_op_on_a_foreign_spaces_channel_is_refused` |
 
 ---
 

@@ -721,7 +721,11 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     // new row, and a repeat create is refused by `foreign_space`'s structural guard.
     let owner_here = if o.kind.starts_with("channel.") && o.kind != "channel.create" {
         match o.entity() {
-            Some(id) => crate::ancestry::channel_space(conn, id)?.as_deref() == Some(space),
+            // A channel the log never saw is an op that arrived before its create: accepted, as
+            // before, so a device's create-then-set/delete batch converges whenever it lands
+            // (§2.3's accepted create-only oracle). A channel the server placed in *another* space
+            // is not the owner's to touch: the target rules below answer it.
+            Some(id) => crate::ancestry::channel_space(conn, id)?.is_none_or(|home| home == space),
             None => false,
         }
     } else {
