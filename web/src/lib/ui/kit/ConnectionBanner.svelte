@@ -6,8 +6,9 @@
   import { homeStatus } from '../../home';
   import Icon from '../Icon.svelte';
 
-  // restoreElsewhere: this tab may not sync while another tab's restore is unfinished (D-467)
-  let { status, restoreElsewhere = false }: { status: string; restoreElsewhere?: boolean } = $props();
+  // restoreElsewhere: this tab may not sync while another tab's restore is unfinished (D-467);
+  // notice: a line said once, such as an action only the syncing tab may do (D-468)
+  let { status, restoreElsewhere = false, notice = null }: { status: string; restoreElsewhere?: boolean; notice?: string | null } = $props();
 
   let failures = $state(0);
   let network = $state(typeof navigator === 'undefined' ? true : navigator.onLine);
@@ -36,7 +37,7 @@
     const t = setTimeout(() => (shown = k), 1500);
     return () => clearTimeout(t);
   });
-  const text = $derived(restoreElsewhere ? RESTORE_ELSEWHERE_TEXT : connectionText(shown, home));
+  const text = $derived(notice ?? (restoreElsewhere ? RESTORE_ELSEWHERE_TEXT : connectionText(shown, home)));
   // the strip is in the page's flow: tell the full-height screens (Chat) how much of the window it takes
   let strip: HTMLDivElement | undefined = $state();
   $effect(() => {

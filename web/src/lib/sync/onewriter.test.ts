@@ -1,0 +1,150 @@
+// One writer of the shared metadata, the syncing tab (D-468 B, SYNC §6.5), and a cancelled hold that
+// releases what waited on it (Astra r7 #8, #10). Two SyncClients of one browser with a fake Web
+// Locks manager, BroadcastChannel, socket, replica and storage.
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { DeviceRecord } from './persist';
+import { ONE_TAB_TEXT } from '../notices';
+
+vi.mock('./device', () => ({ renew: async (d: unknown) => d, apiBase: () => 'http://chorus.test/api/v1' }));
+const device = { device_id: 'd1', short_id: '0a', account_id: 'a1', is_admin: false, session: 's1', expires_at: 0, keys: {} } as unknown as DeviceRecord;
+/** Everything that reached the disk, the replica or the socket, tagged by replica (#1, #2, ...). */
+const log: string[] = [];
+let held: { id: string; entity_id: string; until: number }[] = [];
+let replicas = 0;
+vi.mock('./persist', () => ({
+  loadHead: async () => ({ device, meta: null, hlc: '', snapshot: null }),
+  saveDevice: async () => {},
+  loadOps: async () => [],
+  save: async (c: { removed?: string[] }, opsOnly: boolean) => {
+    log.push(`${opsOnly ? 'save-ops' : 'save-meta'}${c.removed?.length ? `:-${c.removed.join(',')}` : ''}`);
+  },
+  saveSnapshot: async () => {},
+  mergeJournal: () => [],
+}));
+vi.mock('./erase', () => ({ eraseKeptCopy: async () => {}, erasedHere: () => false, forgetErased() {}, forgetTab() {} }));
+vi.mock('./uploads', () => ({ flushUploads: async () => {}, stageBlob: async () => {} }));
+vi.mock('./blobs', () => ({ keepStorage: async () => {}, loadBlob: async () => null }));
+vi.mock('./keep', () => ({ keepEverything: async () => false, fillFiles: async () => {} }));
+vi.mock('./snapshot', () => ({ readSnapshot: () => null }));
+vi.mock('../core/pkg/chorus_wasm.js', () => ({
+  newId: () => 'id',
+  WebReplica: {
+    begin: () => {
+      const n = ++replicas;
+      let removed: string[] = [];
+      return {
+        addOps() {}, indexStep: () => true, adopt: () => true, setWindow() {}, disconnect() {}, free() {},
+        connect: () => '{"t":"hello"}',
+        onFrame: () => '[]', held: () => JSON.stringify(held),
+        tick: () => { log.push(`tick#${n}`); return '[{"t":"push","batch":"b2"}]'; },
+        takeChanges: () => { const r = removed; removed = []; return JSON.stringify({ ops: [], removed: r, hlc_last: '', meta: {} }); },
+        projection: () => '{"rows":{},"sets":{},"fronts":{},"opaque":0}', projectionDelta: () => '{"full":true}', projectionDigest: () => '',
+        absorb() {},
+        adoptLocal: () => '[]',
+        takeoverRefused: () => false,
+        dismissIssue: (id: string) => { log.push(`dismiss#${n}:${id}`); removed = [id]; return true; },
+        cancelHeld: (id: string) => { log.push(`cancel#${n}:${id}`); held = []; removed = [id]; return true; },
+      };
+    },
+  },
+}));
+
+class FakeSocket {
+  static OPEN = 1;
+  readyState = 0;
+  onopen: (() => void) | null = null;
+  onmessage: ((e: { data: string }) => void) | null = null;
+  onclose: (() => void) | null = null;
+  constructor() { setTimeout(() => { this.readyState = FakeSocket.OPEN; this.onopen?.(); }, 0); }
+  send(f: string) { if (JSON.parse(f).t === 'push') log.push(`sent:${JSON.parse(f).batch}`); }
+  close() { this.readyState = 3; }
+}
+
+/** The tabs' channel: what one posts, every other one hears (asynchronously, as browsers do). */
+class FakeBus {
+  static all: FakeBus[] = [];
+  onmessage: ((e: { data: unknown }) => void) | null = null;
+  constructor() { FakeBus.all.push(this); }
+  postMessage(data: unknown) {
+    const copy = JSON.parse(JSON.stringify(data));
+    for (const b of FakeBus.all) if (b !== this) setTimeout(() => b.onmessage?.({ data: copy }), 0);
+  }
+  close() { FakeBus.all = FakeBus.all.filter((b) => b !== this); }
+}
+
+/** One holder of the `chorus-sync` lock, a queue, `ifAvailable`. */
+class FakeLocks {
+  holder: object | null = null;
+  queue: (() => void)[] = [];
+  request(_name: string, a: unknown, b?: unknown): Promise<unknown> {
+    const opts = (typeof a === 'function' ? {} : a) as { ifAvailable?: boolean };
+    const cb = (typeof a === 'function' ? a : b) as (lock: object | null) => unknown;
+    if (opts.ifAvailable && this.holder) { cb(null); return Promise.resolve(); }
+    const grant = () => {
+      const me = {};
+      this.holder = me;
+      void Promise.resolve(cb({ name: 'chorus-sync' })).then(() => { if (this.holder === me) { this.holder = null; this.queue.shift()?.(); } });
+    };
+    if (this.holder) this.queue.push(grant);
+    else grant();
+    return Promise.resolve();
+  }
+}
+
+const { SyncClient } = await import('./client');
+const settle = () => vi.advanceTimersByTimeAsync(0);
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  log.length = 0;
+  held = [];
+  replicas = 0;
+  FakeBus.all = [];
+  vi.stubGlobal('WebSocket', FakeSocket);
+  vi.stubGlobal('BroadcastChannel', FakeBus);
+  vi.stubGlobal('navigator', { onLine: true, locks: new FakeLocks() });
+  vi.stubGlobal('location', { protocol: 'http:', host: 'chorus.test', reload() {} });
+  vi.stubGlobal('localStorage', { getItem: () => null, setItem() {}, removeItem() {} });
+  vi.stubGlobal('addEventListener', () => {});
+  vi.stubGlobal('document', { hidden: false, addEventListener() {} });
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+});
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+async function twoTabs() {
+  const leader = new SyncClient();
+  await leader.start();
+  await settle();
+  const follower = new SyncClient();
+  await follower.start();
+  await settle();
+  return { leader, follower };
+}
+
+describe('the syncing tab is the one writer of the shared metadata (r9 B)', () => {
+  it("a follower's dismissal is made and saved by the syncing tab (Astra r7 #8)", async () => {
+    const { follower } = await twoTabs();
+    log.length = 0;
+    const done = follower.dismissIssue('x');
+    await vi.advanceTimersByTimeAsync(100); // over the channel, the leader's save, and back
+    await expect(done).resolves.toBe(true);
+    expect(log).toContain('dismiss#1:x');
+    expect(log).not.toContain('dismiss#2:x');
+    expect(log).toContain('save-meta:-x');
+  });
+
+  it('with no syncing tab to reach, a follower refuses with the one-tab text and changes nothing', async () => {
+    const { leader, follower } = await twoTabs();
+    FakeBus.all = FakeBus.all.filter((b) => b !== (leader as unknown as { bus: FakeBus }).bus); // the leader is gone
+    log.length = 0;
+    const done = follower.dismissIssue('x');
+    const refused = expect(done).rejects.toThrow(ONE_TAB_TEXT);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await refused;
+    expect(log.filter((l) => l.startsWith('dismiss') || l.startsWith('save-meta'))).toEqual([]);
+  });
+});

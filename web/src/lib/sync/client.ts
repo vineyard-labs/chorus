@@ -5,7 +5,7 @@ import type { SwitchRow } from '../front.svelte';
 import { loadHead, loadOps, mergeJournal, save, saveDevice, saveSnapshot, type Changes, type DeviceRecord, type Head, type SignedOut, type Snapshot } from './persist';
 import { eraseKeptCopy, erasedHere, forgetErased, forgetTab } from './erase';
 import { apiBase, renew } from './device';
-import { slowDown } from '../notices';
+import { ONE_TAB_TEXT, slowDown } from '../notices';
 import { applyDelta, type Delta } from './delta';
 import { readSnapshot } from './snapshot';
 import { FrontHistoryCache, type NamedHistory } from '../front-history';
@@ -78,8 +78,13 @@ type BusMessage =
   | { t: 'status'; status: Status }
   | { t: 'ops'; ops: { id: string }[] }
   | { t: 'changed'; ops: { id: string }[]; removed: string[] }
+  | { t: 'ask'; req: string; act: 'dismiss' | 'cancel-held'; id: string }
+  | { t: 'answer'; req: string; ok: boolean }
   | { t: 'erased' }
   | { t: 'relinked' };
+
+/** How long a tab that doesn't sync waits for the syncing tab to answer an `ask` (D-468). */
+const ASK_WITHIN_MS = 5_000;
 
 /** Two sets of changes as one save: the later copy of an op wins, and the latest metadata. */
 /** Where ops not yet in IndexedDB wait when the page goes away (`pagehide` allows only
@@ -196,6 +201,11 @@ export class SyncClient {
   /** The sync lock came to this tab while a restore copy was listed: it doesn't sync, and the
    * connection strip says to finish in the other tab or reload this one (D-467, SYNC §6.5). */
   restoreElsewhere = false;
+  /** Said once on the connection strip, then gone: an action this tab could not do here. */
+  notice: string | null = null;
+  private noticeTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Asks this tab sent the syncing tab, by request id (D-468: one writer of the shared metadata). */
+  private asks = new Map<string, (ok: boolean) => void>();
   private bus: BroadcastChannel | null = null;
   /** Changes a save couldn't write (the browser's storage is full): tried again with the next
    * save, so nothing made here is lost while the tab is open (R29). */
@@ -428,6 +438,11 @@ export class SyncClient {
       void this.followSignedOut();
       return;
     }
+    if (m.t === 'answer') {
+      this.asks.get(m.req)?.(m.ok);
+      this.asks.delete(m.req);
+      return;
+    }
     if (!this.replica) return;
     if (m.t === 'typing-receive' && !this.leader) {
       this.typingOffset = m.offset;
@@ -447,6 +462,7 @@ export class SyncClient {
     if (this.leader) {
       if (m.t === 'typing-send') this.transmitTyping(m.frame);
       if (m.t === 'hello') this.bus?.postMessage({ t: 'status', status: this.status } satisfies BusMessage);
+      if (m.t === 'ask') void this.answer(m);
       if (m.t === 'ops' && m.ops.length) {
         this.sendAll(JSON.parse(this.replica.adoptLocal(JSON.stringify(m.ops), Date.now())) as unknown[]);
         this.changed();
@@ -701,15 +717,60 @@ export class SyncClient {
     return this.replica ? (JSON.parse(this.replica.syncIssues()) as SyncIssue[]) : [];
   }
 
-  /** Don't send a held message after all (slow mode, D-076); it's deleted from this device. */
-  cancelHeld(messageId: string): void {
-    const h = this.heldUntil[messageId];
-    if (h && this.replica?.cancelHeld(h.op)) this.changed();
+  /** Don't send a held message after all (slow mode, D-076); it's deleted from this device. A tab
+   * that doesn't sync asks the syncing tab, which owns the outbox (D-468). */
+  cancelHeld(messageId: string): Promise<boolean> {
+    return this.leader || !this.bus ? Promise.resolve(this.cancelHere(messageId)) : this.ask('cancel-held', messageId);
   }
 
-  /** Let go of a refused op once seen (deleted from this device too). */
-  dismissIssue(id: string): void {
-    if (this.replica?.dismissIssue(id)) this.changed();
+  private cancelHere(messageId: string): boolean {
+    const h = this.heldUntil[messageId];
+    if (!h || !this.replica?.cancelHeld(h.op)) return false;
+    this.changed();
+    return true;
+  }
+
+  /** Let go of a refused op once seen (deleted from this device too). A tab that doesn't sync asks
+   * the syncing tab, the one writer of the shared metadata (D-468, Astra r7 #8): a dismissal made
+   * only in this tab's memory would be back once it closed. */
+  dismissIssue(id: string): Promise<boolean> {
+    return this.leader || !this.bus ? Promise.resolve(this.dismissHere(id)) : this.ask('dismiss', id);
+  }
+
+  private dismissHere(id: string): boolean {
+    if (!this.replica?.dismissIssue(id)) return false;
+    this.changed();
+    return true;
+  }
+
+  /** Ask the syncing tab to do `act`; it answers once it has saved it. Nobody answering: refused,
+   * with the one-tab text on the connection strip, and nothing changed here. */
+  private ask(act: 'dismiss' | 'cancel-held', id: string): Promise<boolean> {
+    const req = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.asks.delete(req);
+        this.say(ONE_TAB_TEXT);
+        reject(new Error(ONE_TAB_TEXT));
+      }, ASK_WITHIN_MS);
+      this.asks.set(req, (ok) => { clearTimeout(timer); resolve(ok); });
+      this.bus!.postMessage({ t: 'ask', req, act, id } satisfies BusMessage);
+    });
+  }
+
+  /** The syncing tab does what another tab asked, saves it, then answers. */
+  private async answer(m: { req: string; act: 'dismiss' | 'cancel-held'; id: string }): Promise<void> {
+    const ok = m.act === 'dismiss' ? this.dismissHere(m.id) : this.cancelHere(m.id);
+    await this.saving;
+    this.bus?.postMessage({ t: 'answer', req: m.req, ok } satisfies BusMessage);
+  }
+
+  /** A line on the connection strip for a few seconds. */
+  private say(text: string): void {
+    this.notice = text;
+    if (this.noticeTimer) clearTimeout(this.noticeTimer);
+    this.noticeTimer = setTimeout(() => { this.notice = null; this.noticeTimer = null; this.emit(); }, 8_000);
+    this.emit();
   }
 
   /** Every version of an edited message or post, oldest first, from this device's ops (core
@@ -802,7 +863,7 @@ export class SyncClient {
    */
   recheckAll(onProgress: (checked: number, total: number) => void): Promise<void> {
     if (!this.replica || this.status !== 'live') return Promise.reject(new Error("Not connected to the server right now."));
-    if (!this.leader) return Promise.reject(new Error('Chorus syncs in another tab of this browser: use that one.'));
+    if (!this.leader) return Promise.reject(new Error(ONE_TAB_TEXT));
     const replica = this.replica;
     const frames = JSON.parse(replica.recheck()) as { scope: string }[];
     const waiting = new Set(frames.map((f) => f.scope));
