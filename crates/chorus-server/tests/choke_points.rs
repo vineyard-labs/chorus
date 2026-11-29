@@ -533,7 +533,9 @@ fn the_snapshot_verification_scan_catches_a_planted_partial_verifier() {
                    db::migrate(&mut conn).is_ok() && verify_rebuild(&copy).is_ok()\n}\n";
     let found = functions_in_the_sources(&[("other/verify.rs".to_string(), planted.to_string())]);
     assert!(
-        found.iter().any(|(_, name, body, literals)| name == "rotation_certifies" && verifies_a_snapshot(body, literals)),
+        found
+            .iter()
+            .any(|(_, name, body, literals)| name == "rotation_certifies" && verifies_a_snapshot(body, literals)),
         "the planted partial verifier was not recognised: {found:?}"
     );
     assert_eq!(
@@ -715,12 +717,7 @@ fn functions_in_the_sources(files: &[(String, String)]) -> Vec<(String, String, 
                 continue;
             };
             let end = block_end(&code, open);
-            found.push((
-                file.clone(),
-                name,
-                code[open..end].iter().collect(),
-                literals[open..end].iter().collect(),
-            ));
+            found.push((file.clone(), name, code[open..end].iter().collect(), literals[open..end].iter().collect()));
             i = end;
         }
     }
