@@ -49,6 +49,9 @@ enum Cmd {
         /// Snapshot parent directory (defaults to backup.dir).
         #[arg(long)]
         to: Option<PathBuf>,
+        /// Take a snapshot even when nothing changed since the newest verified copy.
+        #[arg(long)]
+        force: bool,
     },
     /// Verify a snapshot and restore it into a directory that does not exist yet.
     Restore {
@@ -326,7 +329,7 @@ fn main() -> anyhow::Result<()> {
             };
             println!("re-projected {n} ops in {:.1?}", t.elapsed());
         }
-        Cmd::Backup { to } => {
+        Cmd::Backup { to, force } => {
             // A snapshot of a database this build has not migrated would be one only a migrating
             // restore can read; the server migrates at start, so the operator starts it once and
             // backs up after (round 4 finding 2). One plain message, before anything is written.
@@ -335,6 +338,15 @@ fn main() -> anyhow::Result<()> {
             let pending = db::pending_migrations(&live)?;
             drop(live);
             anyhow::ensure!(pending == 0, "the database needs migrating first: start the server once, then back up");
+            // Nothing new since the newest verified copy on this database's branch: that copy is the
+            // backup and there is nothing new to keep (round 8, D-466). One plain line; --force makes
+            // one anyway.
+            let target = to.clone().unwrap_or_else(|| cfg.backup_dir());
+            if !force && let Some(last) = backup::unchanged_since_verified_copy(&cfg, &target) {
+                let at = backup::snapshot_time(&last).unwrap_or_default();
+                println!("Nothing changed since the last backup ({at}); no new copy made.");
+                return Ok(());
+            }
             let snapshot = backup::create(&cfg, to.as_deref())?;
             println!("{}", snapshot.display());
             if to.is_none() {

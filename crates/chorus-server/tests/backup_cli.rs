@@ -159,6 +159,39 @@ fn backup_and_restore_commands_verify_blobs_and_refuse_overwrite() {
     assert!(!inconsistent.exists());
 }
 
+/// Round 8 (r7 review finding 1, D-466): a manual backup with nothing new since the newest verified
+/// copy on the live database's branch makes no copy and says so in one plain line; `--force` makes
+/// one anyway.
+#[test]
+fn a_manual_backup_with_nothing_new_is_skipped_and_force_makes_one() {
+    let fixture = Fixture::new();
+    let first = fixture.run(&["backup"]);
+    assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+    let backups = fixture.root.join("backups");
+    let copies = || -> usize {
+        fs::read_dir(&backups)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("chorus-"))
+            .count()
+    };
+    assert_eq!(copies(), 1, "the first backup made no copy");
+
+    let again = fixture.run(&["backup"]);
+    assert!(again.status.success(), "a skip is not a failure: {}", String::from_utf8_lossy(&again.stderr));
+    let said = String::from_utf8_lossy(&again.stdout).into_owned();
+    assert!(said.contains("Nothing changed since the last backup ("), "{said}");
+    assert!(said.contains("); no new copy made."), "{said}");
+    assert_eq!(said.lines().count(), 1, "the skip is one plain line: {said:?}");
+    assert_eq!(copies(), 1, "a copy was made anyway: {said}");
+
+    let forced = fixture.run(&["backup", "--force"]);
+    assert!(forced.status.success(), "{}", String::from_utf8_lossy(&forced.stderr));
+    let printed = PathBuf::from(String::from_utf8(forced.stdout).unwrap().trim());
+    assert!(printed.join("manifest.json").is_file(), "{}", printed.display());
+    assert_eq!(copies(), 2, "--force made no copy");
+}
+
 /// Restore rebuilds the snapshot and compares it, but not what depends on when projections ran:
 /// daily totals (open intervals are cut at "now"), when review cards were made, and the read
 /// state's running parts, which rows from before migration 0004 don't have yet.
