@@ -564,17 +564,21 @@ an op this device makes is always newer than everything it already holds — two
 millisecond included. The outbox's own HLC sort (`relist_unsent`) is display order; nothing about
 safety relies on it.
 
-**A restore is never handed between tabs (D-467).** A tab asks for the sync lock *before* it reads
-the saved outbox; a tab that got it read only what was on disk while no other tab could change it,
-and syncs as a fresh start. A tab that did not get it follows. When the lock comes to it later (the
-syncing tab closed), it takes over only if neither the saved metadata nor its own memory lists a
-restore copy (`Replica::takeover_refused`): then it waits for its own saves, builds its replica
-again from what is saved, exactly as a reload does (below), and connects only after that. Otherwise
-the takeover is **refused**: the tab neither connects nor writes the shared metadata, lets the lock
-go, and its connection strip says *"Chorus is finishing a restore in another tab of this browser: use
-that one, or reload this tab if you closed it."* A reload is a fresh start. A takeover therefore
-never meets a demoted copy, which is what rounds 4 to 7 kept reconciling
-(`a_takeover_never_meets_a_restore_copy`).
+**Any tab may take over, a restore included (D-467, D-469).** A tab asks for the sync lock *before*
+it reads the saved outbox; a tab that got it read only what was on disk while no other tab could
+change it, and syncs as a fresh start. A tab that did not get it follows. When the lock comes to it
+later (the syncing tab closed), it waits for its own saves, builds its replica again from what is
+saved, exactly as a reload does (the one builder, below), and connects only after that. Restore
+copies on their way are no exception: D-467 refused that takeover, and since the takeover's build is
+the reload's (D-468) the owner lifted the refusal (D-469). The tab that takes over carries the
+restore on from what the last syncing tab saved, so it never meets a demoted copy from its own
+memory, which is what rounds 4 to 7 kept reconciling (`a_takeover_never_meets_a_restore_copy`).
+D-467's other rules still hold through the takeover: nothing local is deleted or swept while the
+window is open, and a cancelled op is never sent again. A tab from which the browser takes the lock
+while it is still open (another tab steals it) stops syncing and writing the shared metadata at
+once, and follows; if the lock comes back it takes over the same way. `web/src/lib/sync/restore-takeover.test.ts`
+takes over during a restore with the real core and compares the result with a cold start from the
+same saved state.
 
 **What is saved is the truth: one builder, one writer (D-468, ACCESS-core-deps r9).** Eight rounds
 patched the paths by which a tab's memory and the disk disagreed one at a time; these invariants
@@ -611,7 +615,8 @@ remove the paths.
   the device must not keep showing what only its own old copy says. It stays on the device (D-467
   rule 2: nothing local is deleted while the window is open) and shows again once confirmed
   (`a_held_restore_copy_of_another_account_is_not_readable_until_confirmed`). The device's own
-  account's copies stay shown.
+  account's copies stay shown. **Owner-confirmed (D-469, 2026-11-29):** this hiding is the intended
+  behaviour, not a regression to fix; reviewers need not raise it again.
 
 **What the person gave up stays given up, in every tab.** Cancelling a held op (D-076) or
 dismissing a refused one takes it out of both queues and leaves a tombstone in the saved outbox
@@ -622,7 +627,7 @@ A tab that missed the removal when the syncing tab closed builds its replica fro
 takeover, where the copy is gone and the tombstone filters any row a journal put back, instead of
 sending it again (`takeover_does_not_replay_what_was_given_up`: a cancelled or dismissed restore
 copy, metadata from an older build that still lists it, and a cancelled new op; the restore cases
-are refusals since D-467 and still send nothing).
+take over since D-469 and still send nothing).
 
 **Suspended accounts (D-167).** While an account is suspended the server refuses every op it pushes
 with `{"code":"suspended","retry":true,"retry_after_ms":30000}`: the held-op path above keeps the op
@@ -792,8 +797,8 @@ user action
    D-123); only the checks that depend on current state are skipped.
 4. Device pulls each scope from zero; ops it already holds are replaced by the server's copies.
    Until its last restore copy is answered it compares, repairs and sweeps nothing (§6.5,
-   D-467); then each scope gets one check from its cursor. A web tab does not take a restore over
-   from another (§6.5).
+   D-467); then each scope gets one check from its cursor. A web tab that takes over meanwhile
+   carries the restore on from what was saved (§6.5, D-469).
 5. Files: the restored server's blobs are as old as its backup, so a file uploaded since (for an
    op the device restores, or one still in its outbox) is gone. After a `welcome` with
    `reconcile: true` the device asks core which blobs those ops name (`restoring_blobs()`:

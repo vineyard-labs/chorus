@@ -379,17 +379,20 @@ in a toast.
     that one."* when no syncing tab answers (D-468).
   - **A tab asks for the lock before it reads the saved outbox** (D-467): one that gets it read
     the disk while no other tab could change it and syncs as a fresh start.
-  - **When the syncing tab closes,** the next one gets the lock and takes over, unless the saved
-    metadata or its own memory lists a restore copy (`takeoverRefused`). It waits for its own
-    saves, then builds its replica again from what is saved (`openSaved`, the one builder a cold
+  - **When the syncing tab closes,** the next one gets the lock and takes over, restore copies on
+    their way included (D-469; D-467 refused that until the takeover's build became the reload's).
+    It waits for its own saves, then builds its replica again from what is saved (`openSaved`, the one builder a cold
     start uses too, D-468), and only then counts as the syncing tab (connects, saves metadata), so
     an op the old leader made and never sent still goes out, one the person cancelled or dismissed
     there (a tombstone in the saved outbox) does not, a space the account lost there is not shown
     here, and a held op keeps its saved retry deadline (SYNC §6.5).
-  - **A restore is not handed over** (D-467): with a restore copy listed, the tab neither
-    connects nor saves metadata, lets the lock go, and its connection strip says *"Chorus is
-    finishing a restore in another tab of this browser: use that one, or reload this tab if you
-    closed it."* A reload is a fresh start.
+  - **A restore is handed over like the rest** (D-469): the tab that takes over carries it on from
+    what was saved, deletes and sweeps nothing until the last copy is answered (D-467 rule 2), and
+    never sends a cancelled copy. Another account's unconfirmed restore copy stays hidden there as
+    in any tab (D-468, owner-confirmed).
+  - **A tab that loses the lock while open** (the browser lets another tab steal it) stops
+    syncing and writing the shared metadata at once and follows; if the lock comes back it takes
+    over from what is saved.
   - **No Web Locks** (a plain-http address): every tab syncs, as before.
   - **The safety net under all of this is in core:** when a replica opens, any unconfirmed op
     that the saved metadata doesn't list goes back in the outbox (`relist_unsent`). Two writers

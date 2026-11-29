@@ -3449,3 +3449,16 @@ deliberately left these for it; each has a PROGRESS.md row under track I (I-D3a 
   closed), sharing `kept_chat_rule` with (d).
   `tests/fanout_agreement.rs` pins (a) against (b), whole and windowed. ACCESS.md slice 1 merges
   them into one.
+
+## Web Locks in tests: the request's promise settles when the holder lets go (2026-11-29, D-469)
+
+`navigator.locks.request(name, cb)` returns a promise that settles only once the lock is released
+(the promise `cb` returned settles), or rejects with `AbortError` when another context steals the
+lock. Since D-469 `SyncClient` relies on that: when the request that held the lock settles and the
+tab did not let go itself (`letLockGo`), the lock was taken from it while it is open, and it steps
+down (`lockGone`: stops syncing and writing the shared metadata, follows). A fake lock manager whose
+`request` resolves at once makes every tab step down right after it got the lock. The fakes in
+`web/src/lib/sync/*.test.ts` resolve the request only when its holder lets go;
+`restore-takeover.test.ts` adds `steal()`. Also there: a real-core web test can give each tab its
+own module instance (`vi.resetModules()` + `vi.doMock('./persist', ...)` + a fresh `import`), so
+each tab's disk writes are its own, while the globals (sockets, channel, locks) stay shared.
