@@ -2243,11 +2243,13 @@ ref={ref_ans:#?}",
     /// standing (the shared space's owner, its present member, a guest or outsider, a stranger) and
     /// every hold-eligible kind, two ops that differ only in their target id - a message the account
     /// may not see (hidden, or another account's erased message) and an id nobody has seen - must
-    /// get the same answer: code, text and retry. The one listed exception is §6.3's pre-1b pass for
-    /// a reply/forward naming an unarrived message (D-446), checked exactly. The three accepted
+    /// get the same answer: code, text and retry. The channel half is the same pair with a
+    /// channel-only `read.*` naming a channel (review r5 Kimi high 1): an existing channel the
+    /// account may not see and a fresh channel id. The one listed exception is §6.3's pre-1b pass
+    /// for a reply/forward naming an unarrived message (D-446), checked exactly. The three accepted
     /// oracles (create-only collisions, first scope) never arise: every created id here is fresh.
     fn check_hidden_unknown_oracle(&mut self, step_idx: usize) -> Result<(), TestCaseError> {
-        const KINDS: [&str; 19] = [
+        const KINDS: [&str; 21] = [
             "message.edit",
             "message.delete",
             "message.restore",
@@ -2268,6 +2270,9 @@ ref={ref_ans:#?}",
             // the same, sent in a space the actor owns while the target lies elsewhere
             "read.mark@own",
             "read.set@own",
+            // channel-only `read.*` in a space the actor owns, naming a channel instead of a message
+            "read.mark@ownch",
+            "read.set@ownch",
         ];
         let w = self.world_snapshot();
         let now = self.now;
@@ -2297,12 +2302,28 @@ ref={ref_ans:#?}",
                 .iter()
                 .find(|(owner, sc, _)| *owner == actor && sc != &hm.scope)
                 .map(|(_, sc, ch)| (sc.clone(), ch.clone()));
+            // the channel half (review r5 Kimi high 1): an existing channel this actor may not see —
+            // another account's private room, or a space it never joined. `self.channels` first, so
+            // a member of the shared space sees a channel-denied one if the seed has it.
+            let hidden_ch = self
+                .channels
+                .iter()
+                .map(|(c, _)| c)
+                .chain(self.owned_rooms.iter().map(|(_, _, c)| c))
+                .find(|c| !can(&w, &subj, Action::Exist, &Object::Channel((*c).clone()), now).is_allowed())
+                .cloned();
             for kind in KINDS {
                 n += 1;
-                if kind.ends_with("@own") && own_room.is_none() {
+                if (kind.ends_with("@own") || kind.ends_with("@ownch")) && own_room.is_none() {
+                    continue;
+                }
+                let channel_probe = kind.ends_with("@ownch");
+                if channel_probe && hidden_ch.is_none() {
                     continue;
                 }
                 let unknown = det_id(200, (step_idx as u64) * 1_000 + n);
+                // the unknown half of the channel pair is a fresh channel id, not a message id
+                let unknown_ch = det_id(201, (step_idx as u64) * 1_000 + n);
                 let build = |target: &str, tag: u64| -> Op {
                     let fresh = det_id(202, ((step_idx as u64) * 1_000 + n) * 2 + tag);
                     let (op_kind, scope, entity, payload) = match kind {
@@ -2369,6 +2390,17 @@ ref={ref_ans:#?}",
                                 json!({"channel_id": own_ch, "message_id": target, "reader_member_id": ""}),
                             )
                         }
+                        "read.mark@ownch" | "read.set@ownch" => {
+                            // channel-only (`no message_id`), sent in a space the actor owns, with
+                            // `target` as the channel: hidden and unknown must answer alike
+                            let (own_scope, _) = own_room.clone().unwrap_or_default();
+                            (
+                                kind.trim_end_matches("@ownch"),
+                                own_scope,
+                                Some(fresh),
+                                json!({"channel_id": target, "reader_member_id": ""}),
+                            )
+                        }
                         "poll.vote" => (
                             kind,
                             format!("account:{acct}"),
@@ -2385,8 +2417,13 @@ ref={ref_ans:#?}",
                     let id = det_id(210 + tag as u16, (step_idx as u64) * 1_000 + n);
                     make_op(id, op_kind, &scope, entity.as_deref(), now, (n % 60_000) as u16, 9, payload)
                 };
-                let op_h = build(&hm.id, 0);
-                let op_u = build(&unknown, 1);
+                let (t_h, t_u) = if channel_probe {
+                    (hidden_ch.as_deref().unwrap_or_default(), unknown_ch.as_str())
+                } else {
+                    (hm.id.as_str(), unknown.as_str())
+                };
+                let op_h = build(t_h, 0);
+                let op_u = build(t_u, 1);
                 let (ack_h, ack_u) = db_op(&self.env, |conn| {
                     let s = make_session(&acct, &dev, now, 0);
                     let h = with_savepoint(conn, "oracle_h", || {

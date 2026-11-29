@@ -2268,6 +2268,136 @@ fn foreign_public_read_mark_answers_as_unknown(tag: &str, owner_reads: bool) {
     }
 }
 
+/// Review r5 (Kimi) high 1, `ACCESS.md` 2.3/2.6: the round-5 owner fix still let a **channel-only**
+/// `read.set` (no `message_id`) split hidden from unknown. `owner_here` kept its `view` shortcut for
+/// a channel the log never saw, so a channel-only `read.set` naming a foreign public channel was
+/// refused with the view text while the same op naming a fresh channel id was accepted — an
+/// existence oracle for channels, open to every account (each owns a space). The channel is a write
+/// target (`access/reference/gates.rs`, `ChannelSubject`), so the reference refuses both alike.
+#[test]
+fn reg_r5_owner_channel_only_read_set_foreign_and_unknown_answer_alike() {
+    let mut w = FixtureWorld::new("r5k1");
+    let a = w.alpha.clone();
+    let d = w.delta.clone();
+    let sc = w.sc_shared.clone();
+    // a second shared space, owned by Delta, that Alpha (the op space's owner) never joins
+    let sp2 = w.next_id(840);
+    let sc2 = format!("space:{sp2}");
+    db_op(&w.env, |conn| ingest::grant(conn, &d, &sc2).unwrap());
+    w.must_op(&d, "space.create", &sc2, Some(&sp2), json!({"kind": "shared", "name": "Elsewhere"}));
+    w.must_op(&d, "space.join", &sc2, Some(&sp2), json!({"account_id": d}));
+    let ch2 = w.next_id(841);
+    w.must_op(&d, "channel.create", &sc2, Some(&ch2), json!({"space_id": sp2, "kind": "text", "name": "open"}));
+    let unknown = w.next_id(842);
+    let world = w.world();
+    let now = w.now + 5;
+    let view_text = ("forbidden".to_string(), "you don't have the view permission in this channel".to_string(), false);
+    for kind in ["read.mark", "read.set"] {
+        // fresh `read_state` entities either side: reusing one would hit §6.1's accepted
+        // first-scope oracle instead of the reach check under test
+        let foreign = {
+            let ent = w.next_id(843);
+            let op = make_op(
+                w.next_id(844),
+                kind,
+                &sc,
+                Some(ent.as_str()),
+                now,
+                6,
+                1,
+                json!({"channel_id": ch2, "reader_member_id": ""}),
+            );
+            server_and_reference(&w, &world, &a, &op, now)
+        };
+        let never_seen = {
+            let ent = w.next_id(845);
+            let op = make_op(
+                w.next_id(846),
+                kind,
+                &sc,
+                Some(ent.as_str()),
+                now,
+                7,
+                1,
+                json!({"channel_id": unknown, "reader_member_id": ""}),
+            );
+            server_and_reference(&w, &world, &a, &op, now)
+        };
+        assert_eq!(
+            foreign, never_seen,
+            "{kind}: a channel elsewhere must answer as a channel id the log never saw"
+        );
+        assert_eq!(never_seen, view_text, "{kind}: the never-seen answer is the view-first text");
+    }
+}
+
+/// Review r5 (Kimi) high 1, the other half of the fix: narrowing `owner_here` to
+/// `channel_space(...) == Some(space)` must not refuse a legitimate own read mark — the offline
+/// flow that creates a channel and marks it read. The batch loop (`app/sync.rs`) judges and
+/// projects each op before the next, so a channel created earlier in the same batch is already
+/// projected; so is one from an earlier batch.
+#[test]
+fn reg_r5_owner_read_mark_on_its_own_new_channel_still_passes() {
+    let mut w = FixtureWorld::new("r5k2");
+    let a = w.alpha.clone();
+    let sc = w.sc_shared.clone();
+    let sp = w.sp_shared.clone();
+    let dev = w.dev_for(&a).to_string();
+    let now = w.now + 5;
+
+    // earlier batch: create the channel, then mark a message in it read
+    let ch_old = w.next_id(850);
+    w.must_op(&a, "channel.create", &sc, Some(&ch_old), json!({"space_id": sp, "kind": "text", "name": "earlier"}));
+    let m_a1 = w.m_a1.clone();
+    let msg = w.next_id(851);
+    w.must_op(
+        &a,
+        "message.send",
+        &sc,
+        Some(&msg),
+        json!({"channel_id": ch_old, "authors": [m_a1], "text": "read this", "entities": [], "attachments": []}),
+    );
+    let ent = w.next_id(852);
+    w.must_op(
+        &a,
+        "read.mark",
+        &sc,
+        Some(&ent),
+        json!({"channel_id": ch_old, "message_id": msg, "reader_member_id": ""}),
+    );
+
+    // same batch: the channel.create is projected before the channel-only read.set is judged
+    let ch_new = w.next_id(853);
+    let create = make_op(
+        w.next_id(854),
+        "channel.create",
+        &sc,
+        Some(&ch_new),
+        now,
+        8,
+        1,
+        json!({"space_id": sp, "kind": "text", "name": "same batch"}),
+    );
+    let rs_ent = w.next_id(855);
+    let read = make_op(
+        w.next_id(856),
+        "read.set",
+        &sc,
+        Some(&rs_ent),
+        now,
+        9,
+        1,
+        json!({"channel_id": ch_new, "reader_member_id": ""}),
+    );
+    db_op(&w.env, |conn| {
+        let s = make_session(&a, &dev, now, 0);
+        let (ack, _) = ingest::accept(conn, &s, create.clone(), now, false).unwrap();
+        assert!(ack.error.is_none(), "channel.create: {:?}", ack.error);
+        let (ack, _) = ingest::accept(conn, &s, read.clone(), now, false).unwrap();
+        assert!(ack.error.is_none(), "same-batch read.set on its own new channel: {:?}", ack.error);
+    });
+}
+
 /// Review r4 (Astra) high 1, second half (`ACCESS.md` 2.3, 2.6): a live send into a thread whose
 /// parent message the log has never seen (the thread arrived first, in a restore replay) answers
 /// exactly as one into a thread under another account's aside: the permission text. It never says

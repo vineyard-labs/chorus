@@ -527,13 +527,15 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     // `read.*` requires `view` on both `payload.channel_id` and `message_id`'s stored channel, and
     // must fail on purged message targets even for the space owner.
     if o.kind.starts_with("read.") {
-        // The owner's `view` shortcut holds only inside its own space (review r4 Opus high 1):
-        // `foreign_space` lets an unreachable `read.*` target in another space through to here so
-        // that it answers as an unknown id, and every account owns a space (its internal one), so
-        // skipping `view` there would accept a hidden id while refusing an unknown one. A channel
-        // not projected yet keeps the shortcut, as before.
+        // The owner's `view` shortcut holds only for a channel the server already placed in the
+        // op's own space (review r4 Opus high 1, r5 Kimi high 1): `foreign_space` lets an
+        // unreachable `read.*` target in another space through to here so that it answers as an
+        // unknown id, and every account owns a space (its internal one). Skipping `view` for an id
+        // the server never saw would accept a hidden channel while refusing a never-seen one — a
+        // channel-only `read.*` is a write target in its own right (`access/reference/gates.rs`),
+        // so hidden and unknown must answer alike (`ACCESS.md` §2.3).
         let owner_here = |channel: &str| -> rusqlite::Result<bool> {
-            Ok(owner == author && crate::ancestry::channel_space(conn, channel)?.is_none_or(|home| home == space))
+            Ok(owner == author && crate::ancestry::channel_space(conn, channel)?.as_deref() == Some(space))
         };
         if let Some(cid) = str_of(&o.payload, "channel_id")
             && !owner_here(cid)?
