@@ -246,7 +246,6 @@ fn backup_refuses_a_database_whose_schema_is_not_current() {
     assert!(!fixture.root.join("backups").exists(), "a refused backup created or published something");
 }
 
-
 /// A snapshot that verifies but fails while it is applied reports a fixed category: neither text
 /// the snapshot's schema supplies nor the destination path reaches stderr (Astra R8-12).
 #[test]
