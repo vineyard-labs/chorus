@@ -937,11 +937,12 @@ earlier evaluation; what is remembered is only reading (Two authorities, below).
 - The **holders** H(m) of an epoch m on that chain, or on a path from it that the device is
   linking (L1), are computed along it, each epoch from the one before, p = the epoch m's `after`
   names. First m's **base**:
-  - for the anchor: its `members`; but if it was accepted by L2 or an ask and its own signature
-    is suspect now, only those of its `members` that p lists (in p's `members`, or as the
-    recipient of an account-addressed grant of p whose signature verifies, is not suspect and is
-    by an account in p's `members`; p's records are readable without its key), and only this
-    account if p's records are missing;
+  - for the anchor: this account (its person opened it, or its own account vouched for it) and
+    the anchor's `members`; but if it was accepted by L2 or an ask and its own signature is
+    suspect now, this account and only those of its `members` that p lists (in p's `members`, or
+    as the recipient of an account-addressed grant of p whose signature verifies, is not suspect
+    and is by an account in p's `members`; p's records are readable without its key), and this
+    account alone if p's records are missing;
   - for a later m whose signature counts on p: H(p) ∩ m's `members`, together with m's
     **joiners**, the accounts in m's `members` that p lists nowhere (neither in p's `members` nor
     as the recipient of any account-addressed grant of p);
@@ -988,15 +989,16 @@ writes, any successor it accepts, or any account it lists or marks as a holder. 
    and chains, not K's revocations; more records only raise a floor.
 2. "Counts on m" is a conjunction of conditions each of which can only turn false as K grows
    (not suspect; B ∈ H(m), by induction below; `e` ≥ the floor).
-3. Bases. The anchor's base under K′ is its `members`, or a subset of them when its signature
-   has become suspect. A later m's base is H(p) ∩ `members` with or without the joiners; under
+3. Bases. The anchor's base under K′ is this account and its `members`, or this account and a
+   subset of them when its signature has become suspect. A later m's base is H(p) ∩ `members` with or without the joiners; under
    K′ H(p) is smaller (induction along the chain from the anchor), and a step that counted under
    K and is suspect under K′ loses its joiners; a step that didn't count under K doesn't count
    under K′ (2), so it contributes H(p) ∩ `members` under both.
 4. H(m) is the least fixpoint of an operator monotone in its base and in the counting relation;
    both shrink from K to K′ (2, 3), so H_K′(m) ⊆ H_K(m). By induction along the chain, this holds
    for every m, and (2) then holds with the induction hypothesis.
-5. Every authority use is monotone in H and "counts": L1 accepts fewer paths; rule 2's recipients
+5. Every authority use is monotone in H and "counts" (this account's own place in the anchor
+   adds nothing: it holds that key already): L1 accepts fewer paths; rule 2's recipients
    are H(p) less removals; rule 3 serves only accounts in H; a due `leave` or `revoke`, Left out
    and a tainted head can only make a device write a successor with fewer accounts or seal
    nothing. Rules 1, 4 and 5 add only accounts a person chose on this device, which no signature
@@ -1025,8 +1027,9 @@ opens: n's `grants` entry, or a counting account-addressed grant) and one of the
 
 - **(L1) Link.** The device has a head (the newest live epoch it accepts) h, and there is a path
   h = x₀, x₁, …, x_k = n by `after` in which every step's signature counts on the epoch before
-  it, and this account is in H of every xᵢ, both computed now (Two authorities). The device may lack the keys of the xᵢ between:
-  `after`, `members`, `grants` and the signatures are readable without them. It accepts every xᵢ
+  it, and this account is in H of every xᵢ, both computed now (Two authorities). The device may
+  lack the keys of the xᵢ between: `after`, `members`, `grants` and the signatures are readable
+  without them. It accepts every xᵢ
   on the path whose key it holds.
 - **(L2) Own account.** A checkpoint of its own account that counts (Checkpoints, below) names n,
   and n is h or a descendant of h by `after`, or the device has no head and its account's
