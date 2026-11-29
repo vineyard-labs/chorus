@@ -1766,6 +1766,46 @@ fn a_purge_cannot_commit_between_the_checks_and_the_publication_of_a_backup() {
     assert_eq!(backup::generation(&w.c).unwrap(), 0);
 }
 
+/// Round 7 finding 4 (Astra R6-7, D-443): a purge used to give up the pool's exclusive claim when a
+/// backup held the shared one and forget the copy, with nothing left to retry it. It now waits (a
+/// run holds the claim only while it copies) and removes the purged bytes inside the purge itself,
+/// while an attachment no purge asks for keeps its pool copy.
+#[test]
+fn a_purge_waits_for_an_active_backup_before_forgetting_the_pool_copy() {
+    let mut w = world();
+    let body: &[u8] = b"zqxmblob the attached bytes";
+    let hash = format!("{:x}", Sha256::digest(body));
+    let shared_hash = format!("{:x}", Sha256::digest(b"zqxbshared bytes"));
+    let pool = w.scratch().join("wait-pool");
+    let mut cfg = w.cfg.clone();
+    cfg.backup.dir = Some(pool.clone());
+    // a snapshot holding both attachments, rotated away: only the pool copies are left
+    let snapshot = backup::create(&cfg, Some(&pool)).unwrap();
+    fs::remove_dir_all(&snapshot).unwrap();
+    let pooled = pool.join("blobs").join(&hash[..2]).join(&hash[2..4]).join(&hash);
+    let live_pooled = pool.join("blobs").join(&shared_hash[..2]).join(&shared_hash[2..4]).join(&shared_hash);
+    assert!(pooled.is_file() && live_pooled.is_file(), "the fixture has both copies in the pool");
+
+    // a backup is copying into the pool: its shared claim is held across the purge
+    let claim = backup::hold_pool_share(&cfg).unwrap();
+    let purge_cfg = cfg.clone();
+    let db_path = cfg.db_path();
+    let worker = std::thread::spawn(move || {
+        let mut c = Connection::open(&db_path).unwrap();
+        c.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+        purge::run(&purge_cfg, &mut c, &purge::Target::Message(M.into()), "test")
+    });
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    assert!(pooled.is_file(), "the purge took the pool while a backup still held it");
+    drop(claim);
+    worker.join().unwrap().unwrap();
+
+    assert!(!pooled.exists(), "the purge forgot the purged copy in the backup pool");
+    assert!(live_pooled.is_file(), "a live attachment's pool copy is never removed");
+    assert!(files_with(&w.data(), "zqxm").is_empty(), "the purged attachment's live copy is gone too");
+    assert!(!files_with(&w.data(), "zqxbshared").is_empty(), "the live attachment itself stays");
+}
+
 /// Astra R6-7 (D-443): the backup pool is a second copy of the bytes a purge erases. A pool entry
 /// no retained snapshot names leaves with the purge, as the live file does; one a retained
 /// snapshot names stays with that snapshot until it rotates out.

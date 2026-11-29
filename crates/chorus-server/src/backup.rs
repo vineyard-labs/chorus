@@ -303,10 +303,28 @@ fn prepare_private_root(root: &Path) -> anyhow::Result<()> {
     crate::private_fs::ensure_private_dir(&pool).map_err(redacted("the backup blob pool could not be made owner-only"))
 }
 
+/// A backup run's shared claim on a backup directory's pool, held until it is dropped. A purge's
+/// pool phase must wait for a run that holds it rather than forget a purged copy (round 7 finding
+/// 4); `tests/purge_stores.rs` holds one across a real purge.
+#[doc(hidden)]
+pub struct PoolShare {
+    _claim: crate::private_fs::PoolLock,
+}
+
+/// Hold the shared claim a backup run takes on the configured directory's pool until the value is
+/// dropped. A test hook, like [`before_publish`]: nothing in the server calls it.
+#[doc(hidden)]
+pub fn hold_pool_share(cfg: &Config) -> anyhow::Result<PoolShare> {
+    let pinned = crate::private_fs::pin_trusted_dir(&cfg.backup_dir())?;
+    Ok(PoolShare { _claim: crate::private_fs::PoolLock::share(pinned.path())? })
+}
+
 /// A purge removed a blob from live storage: its copy in the backup pool goes too, unless a retained
 /// snapshot names it (then that snapshot keeps its own copy, and the pool file leaves when the last
 /// snapshot naming it rotates out). Holding the pool exclusively means a running backup is never
-/// raced; a busy pool is left to the next rotation's reclaim (Astra R6-7, D-443).
+/// raced: a run holds the shared claim only while it copies, so the purge waits a bounded time for
+/// it and removes the file itself (round 7 finding 4); a pool still busy after that is left to the
+/// next rotation's reclaim, which now runs even when rotation deletes nothing (Astra R6-7, D-443).
 pub(crate) fn drop_purged_pool_blob(cfg: &Config, hash: &str) {
     (|| -> anyhow::Result<()> {
         let configured = cfg.backup_dir();
@@ -314,7 +332,10 @@ pub(crate) fn drop_purged_pool_blob(cfg: &Config, hash: &str) {
             return Ok(());
         }
         let pinned = crate::private_fs::pin_trusted_dir(&configured)?;
-        let Some(_claim) = crate::private_fs::PoolLock::try_exclusive(pinned.path())? else { return Ok(()) };
+        let Some(_claim) = exclusive_pool_claim(pinned.path())? else {
+            tracing::warn!("purge: a backup still holds the pool; the next rotation removes the copy");
+            return Ok(());
+        };
         if retained_hashes(pinned.path())?.contains(hash) {
             return Ok(());
         }
@@ -329,6 +350,25 @@ pub(crate) fn drop_purged_pool_blob(cfg: &Config, hash: &str) {
         Ok(())
     })()
     .ok();
+}
+
+/// How long a purge waits for a backup run to stop copying into the shared pool before it leaves the
+/// file to the next rotation's reclaim (round 7 finding 4).
+const POOL_WAIT: Duration = Duration::from_secs(2);
+
+/// The pool's exclusive claim, asked again for up to [`POOL_WAIT`]: a run copying into the pool holds
+/// the shared claim only for that copy, so the purge usually gets it in a moment.
+fn exclusive_pool_claim(root: &Path) -> std::io::Result<Option<crate::private_fs::PoolLock>> {
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(claim) = crate::private_fs::PoolLock::try_exclusive(root)? {
+            return Ok(Some(claim));
+        }
+        if started.elapsed() >= POOL_WAIT {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Every hash the retained snapshots' manifests name: what a pool file has to stay for.
@@ -2472,6 +2512,32 @@ mod tests {
         rotate(&cfg).unwrap();
         assert!(older.join(MANIFEST_NAME).is_file(), "the last restorable copy survives a copy no restore accepts");
         assert!(newer.join(MANIFEST_NAME).is_file(), "and the copy the restore refuses is kept, not reported as good");
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// Round 7 finding 4: the pool is reclaimed even when rotation has nothing older to delete, so a
+    /// purge's copy that could not leave while a run held the pool does not wait for an unrelated
+    /// deletion (the old rotation returned before reclaiming).
+    #[test]
+    fn rotation_reclaims_the_pool_when_it_deletes_no_snapshot() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-pool-idle-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (mut cfg, _) = data_with_one_attachment(&src.0);
+        cfg.backup.keep_daily = 7;
+        cfg.backup.keep_weekly = 7;
+        cfg.backup.keep_monthly = 7;
+        let root = cfg.backup_dir();
+        let snapshot = create(&cfg, None).unwrap();
+        let orphan = format!("{:x}", Sha256::digest(b"a purged attachment no retained snapshot names"));
+        let pooled = blob_path(&root.join(BLOB_POOL), &orphan).unwrap();
+        fs::create_dir_all(pooled.parent().unwrap()).unwrap();
+        fs::write(&pooled, b"purged bytes").unwrap();
+
+        rotate(&cfg).unwrap();
+        assert!(snapshot.join(MANIFEST_NAME).is_file(), "rotation had nothing older to delete");
+        assert!(!pooled.exists(), "the pool's unreferenced copy is reclaimed anyway");
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&src.0).unwrap();
     }
