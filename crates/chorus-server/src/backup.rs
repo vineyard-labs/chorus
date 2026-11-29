@@ -327,14 +327,19 @@ pub fn hold_pool_share(cfg: &Config) -> anyhow::Result<PoolShare> {
     Ok(PoolShare { _claim: crate::private_fs::PoolLock::share(pinned.path())? })
 }
 
-/// A purge removed a blob from live storage: its copy in the backup pool goes too, unless a retained
-/// snapshot names it (then that snapshot keeps its own copy, and the pool file leaves when the last
-/// snapshot naming it rotates out). Holding the pool exclusively means a running backup is never
-/// raced: a run holds the shared claim only while it copies, so the purge waits a bounded time for
-/// it and removes the file itself (round 7 finding 4). A pool still busy after that returns `false`:
-/// the caller keeps the hash in its durable pending record, and every later purge pass and every
-/// start retries it - never only a future successful backup (round 4 finding 1). `true` is "nothing
-/// is left to do": removed, already gone, not a Chorus pool, or still named by a retained snapshot.
+/// A purge removed a blob from live storage: its copy in the backup pool goes too, unless a
+/// complete snapshot names it (then that snapshot keeps its own copy, and the pool file leaves when
+/// the last snapshot naming it rotates out). Holding the pool exclusively means a running backup is
+/// never raced: a run holds the shared claim only while it copies, so the purge waits a bounded time
+/// for it and removes the file itself (round 7 finding 4). A pool still busy after that returns
+/// `false`: the caller keeps the hash in its durable queue, and every later purge pass and every
+/// start retries it - never only a future successful backup (round 4 finding 1).
+///
+/// Round 5 rule 1: whether a snapshot counts as good and whether its bytes are protected are
+/// different questions. The keep set is [`pool_references`] - every complete snapshot directory on
+/// disk, marked or not - so an older build's snapshot still awaiting its first check keeps its
+/// attachment. `true` is "nothing is left to do": removed, already gone, not a Chorus pool, or still
+/// named by a complete snapshot.
 pub(crate) fn drop_purged_pool_blob(cfg: &Config, hash: &str) -> bool {
     (|| -> anyhow::Result<bool> {
         let configured = cfg.backup_dir();
@@ -346,7 +351,7 @@ pub(crate) fn drop_purged_pool_blob(cfg: &Config, hash: &str) -> bool {
             tracing::warn!("purge: a backup still holds the pool; the copy stays in the pending work");
             return Ok(false);
         };
-        if retained_hashes(pinned.path())?.contains(hash) {
+        if pool_references(pinned.path())?.contains(hash) {
             return Ok(true);
         }
         let path = blob_path(&pinned.path().join(BLOB_POOL), hash)?;
@@ -382,26 +387,33 @@ fn exclusive_pool_claim(root: &Path) -> std::io::Result<Option<crate::private_fs
     }
 }
 
-/// Every hash the retained snapshots' manifests name: what a pool file has to stay for. Only a
-/// snapshot a restore has accepted retains a copy (round 4); one no restore would take is not a
-/// backup, and it must not pin bytes a purge erased.
-fn retained_hashes(root: &Path) -> anyhow::Result<HashSet<String>> {
-    let mut retained = HashSet::new();
-    for snapshot in snapshots(root)? {
+/// Every hash a complete snapshot directory on disk names: what a pool file has to stay for because
+/// a restore could still need it (round 5 rule 1, D-466). This answers the *protecting* question,
+/// not the *is it good* one: it reads every complete snapshot - verified, unverified, published by
+/// an older build, and one whose restore check failed - because a pool file one of them names is
+/// the only copy that snapshot has. The marker answers only whether a snapshot counts (health,
+/// scheduling, what rotation may delete); it never decides whether a snapshot's bytes may go.
+/// Rotation removes a snapshot directory, and only after a verified newer one exists, so a snapshot
+/// still listed here is one a restore can take. The one builder of the keep set: every caller below
+/// uses it and nothing re-derives it.
+fn pool_references(root: &Path) -> anyhow::Result<HashSet<String>> {
+    let mut referenced = HashSet::new();
+    for snapshot in snapshot_dirs(root) {
         let snapshot = Snapshot::open(&snapshot)?;
-        retained.extend(snapshot.manifest().blobs.iter().map(|blob| blob.hash.clone()));
+        referenced.extend(snapshot.manifest().blobs.iter().map(|blob| blob.hash.clone()));
     }
-    Ok(retained)
+    Ok(referenced)
 }
 
-/// Reclaim a marked backup directory's pool: remove a file no retained snapshot names, and the
+/// Reclaim a marked backup directory's pool: remove a file no complete snapshot names, and the
 /// `part-`/`bad-` files a run leaves beside one. Only a plain file named as the pool names them is
-/// touched, and only while no backup holds the pool (Astra R6-7).
+/// touched, and only while no backup holds the pool (Astra R6-7). The keep set is
+/// [`pool_references`]'s - every complete snapshot, whether or not its marker makes it count.
 fn reclaim_pool_in(root: &Path) -> anyhow::Result<usize> {
     let Some(_claim) = crate::private_fs::PoolLock::try_exclusive(root)? else { return Ok(0) };
-    // A manifest this code cannot read means the retained set is unknown: keep everything rather
+    // A manifest this code cannot read means the keep set is unknown: keep everything rather
     // than guess and delete a file a snapshot still needs.
-    let retained = retained_hashes(root)?;
+    let referenced = pool_references(root)?;
     let pool = root.join(BLOB_POOL);
     let mut removed = 0;
     // the pool's own layout: `blobs/<2 hex>/<2 hex>/<file>`
@@ -420,7 +432,7 @@ fn reclaim_pool_in(root: &Path) -> anyhow::Result<usize> {
                 if !plain {
                     continue;
                 }
-                let keeps = crate::blobs::valid_hash(&name) && retained.contains(&name);
+                let keeps = crate::blobs::valid_hash(&name) && referenced.contains(&name);
                 let temporary = name.contains(".part-") || name.contains(".bad-");
                 if !keeps && (temporary || crate::blobs::valid_hash(&name)) && fs::remove_file(&path).is_ok() {
                     removed += 1;
@@ -2655,6 +2667,42 @@ mod tests {
         let checked = fs::read(legacy.join(VERIFIED)).unwrap();
         rotate(&cfg).unwrap();
         assert_eq!(fs::read(legacy.join(VERIFIED)).unwrap(), checked, "the marker was not rewritten");
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// Round 5 rule 1 (D-466): rotation's upgrade pass checks a legacy snapshot once, but a check
+    /// that fails must not let the pool's reclaim delete what that complete snapshot's manifest
+    /// names - the directory is kept because it may be the only copy, and so are its attachments.
+    /// The keep set is every complete snapshot's manifest on disk, not only the ones a restore has
+    /// accepted.
+    #[test]
+    fn a_legacy_snapshot_whose_check_fails_keeps_its_pool_copy_through_rotation() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-legacy-fails-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (mut cfg, hash) = data_with_one_attachment(&src.0);
+        cfg.backup.keep_daily = 1;
+        cfg.backup.keep_weekly = 0;
+        cfg.backup.keep_monthly = 0;
+        let root = cfg.backup_dir();
+        let good = create(&cfg, None).unwrap();
+        let legacy = root.join("chorus-20200101-040000-0000beef");
+        fs::rename(&good, &legacy).unwrap();
+        // an older build's snapshot: no marker, and a database that no longer matches its manifest
+        fs::remove_file(legacy.join(VERIFIED)).unwrap();
+        {
+            let conn = db::open(&legacy.join(DATABASE_NAME)).unwrap();
+            conn.execute_batch("PRAGMA user_version = 7").unwrap();
+        }
+        let pooled = blob_path(&root.join(BLOB_POOL), &hash).unwrap();
+        assert!(pooled.is_file(), "the fixture has the attachment in the backup pool");
+
+        rotate(&cfg).unwrap();
+
+        assert!(legacy.join(MANIFEST_NAME).is_file(), "the complete legacy snapshot is kept");
+        assert!(!is_verified(&legacy), "the failing check marked nothing");
+        assert!(pooled.is_file(), "rotation's reclaim took the legacy snapshot's only attachment");
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&src.0).unwrap();
     }

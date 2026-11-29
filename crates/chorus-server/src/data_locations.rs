@@ -945,7 +945,11 @@ pub const FILES: &[Location] = &[
         path: Some(backups),
         shape: Shape::Named("blobs"),
         erase: FileErase::OutOfReach(
-            "the attachments the retained snapshots name, shared by all of them: one leaves when the last snapshot naming it rotates out (rotation reclaims the pool), and a purge removes a purged attachment's copy as it removes the live file (Astra R6-7); a snapshot that still names it keeps its copy",
+            "the attachments every complete snapshot's manifest names, shared by all of them - marked or not \
+             (round 5 rule 1): one leaves when the last snapshot naming it rotates out (rotation reclaims the \
+             pool), and a purge removes a purged attachment's copy as it removes the live file (Astra R6-7); a \
+             snapshot that still names it keeps its copy, and a copy a busy pool would not yield stays in the \
+             purge's durable queue (`server_meta.purge_pool_owed`) until the retry removes it",
         ),
         backup: InBackup::No("it is the backup"),
     },

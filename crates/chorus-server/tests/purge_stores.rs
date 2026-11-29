@@ -1908,6 +1908,36 @@ fn a_purge_removes_the_attachment_from_the_backup_pool() {
     assert!(files_with(&w.data(), "zqxmblob").is_empty(), "and the live copy is gone too");
 }
 
+/// Round 5 rule 1 (D-466): protecting a snapshot's bytes and judging whether a snapshot counts are
+/// different questions. A snapshot an older build published carries no marker yet; a purge before
+/// the first rotation must not take the attachment its manifest names out of the shared pool, or
+/// the upgrade path destroys a good old backup. The pool's keep set comes from every complete
+/// snapshot directory on disk, marked or not.
+#[test]
+fn a_legacy_snapshot_survives_a_purge_before_its_first_marker_rotation() {
+    let mut w = world();
+    let body: &[u8] = b"zqxmblob the attached bytes";
+    let hash = format!("{:x}", Sha256::digest(body));
+    let pool = w.scratch().join("legacy-pool");
+    let mut cfg = w.cfg.clone();
+    cfg.backup.dir = Some(pool.clone());
+    let snapshot = backup::create(&cfg, Some(&pool)).unwrap();
+    // what an older build left: a complete, published snapshot with no marker
+    fs::remove_file(snapshot.join("verified.json")).unwrap();
+    let pooled = pool.join("blobs").join(&hash[..2]).join(&hash[2..4]).join(&hash);
+    assert!(pooled.is_file(), "the fixture has the attachment in the backup pool");
+
+    purge::run(&cfg, &mut w.c, &purge::Target::Message(M.into()), "test").unwrap();
+
+    assert!(pooled.is_file(), "the purge took a legacy snapshot's only copy of the attachment");
+    assert!(files_with(&w.data(), "zqxmblob").is_empty(), "and the live copy is gone");
+    // the legacy copy still restores, so the pool entry was protecting a real backup
+    let work = w.scratch().join("legacy-work");
+    fs::create_dir(&work).unwrap();
+    backup::check_restorable(&snapshot, &work).unwrap();
+    assert!(backup::snapshots(&pool).unwrap().contains(&snapshot), "the restored legacy copy now counts");
+}
+
 /// Finding 11 (round 3): `create` used to copy every blob of a stale copy into the shared pool
 /// before noticing the purge, and nothing ever cleaned an unreferenced pool file up. The overlap is
 /// checked right after `VACUUM INTO` now, so no blob of a purged copy is copied at all.
