@@ -372,8 +372,9 @@ in a toast.
   - **The syncing tab** runs the socket and owns the shared metadata (cursors, outbox order,
     clock) in IndexedDB.
   - **Other tabs** stay fully usable. They save only the ops they make, send them over the
-    `chorus-sync` `BroadcastChannel` (the leader `adoptLocal`s and sends them), take in what the
-    leader saved (`absorb`), and show its status. They never write the shared metadata: a
+    `chorus-sync` `BroadcastChannel` (the leader `adoptLocal`s and sends them), build their
+    replica again from what is saved whenever the leader tells them it committed a change (a
+    commit count, never the change itself: D-481), and show its status. They never write the shared metadata: a
     dismissal from *Sync issues* or a held op's cancel goes to the syncing tab and is answered
     once it has saved it, or is refused with *"Chorus syncs in another tab of this browser: use
     that one."* when no syncing tab answers (D-468).

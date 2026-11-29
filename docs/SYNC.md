@@ -669,6 +669,20 @@ remove the paths.
   `crates/chorus-server/tests/fenced_writes_choke_point.rs`, which fails on an IndexedDB write
   outside `write`, on the shared state written with an open fence, or on a frame put on the socket
   outside the fenced path, each with a planted violation.
+- **A tab that doesn't sync derives from the disk, never from deltas (ACCESS-core-deps r12, D-481).**
+  Every save of the syncing tab that changes the shared state — ops, removals, or metadata alone (a
+  restore demotion, a refusal, a dismissal, the scope list, the account) — raises a commit count
+  in the same transaction (`kv` key `commit`), and the syncing tab tells the other tabs the new
+  count (`changed`, nothing else). A follower's replica is always what the one builder (`openSaved`,
+  D-468 A) makes of what is saved: when it hears of a count above the one it was built from, it
+  builds again (`rebuild`), one build at a time, going round once more if a newer count came
+  meanwhile. Nothing is applied to it from a message, so it can hold no state the read rule cannot
+  see (a confirmed copy the syncing tab demoted, a refusal it saved) and shows exactly what a cold
+  start from the same disk shows. Until a build is done it shows the last one. Tests:
+  `web/src/lib/sync/followers.test.ts` (`a_refused_restore_copy_of_another_account_is_not_shown_in_a_second_tab`;
+  `a_follower_equals_a_cold_start_after_every_commit`, random sequences of commits in either tab,
+  reconciles, refusals, dismissals and a lost space, compared with a cold start after each).
+  Guarded by `saved_state_choke_point.rs`, which fails on an `.absorb(` in the web client.
 
 **What the person gave up stays given up, in every tab.** Cancelling a held op (D-076) or
 dismissing a refused one takes it out of both queues and leaves a tombstone in the saved outbox

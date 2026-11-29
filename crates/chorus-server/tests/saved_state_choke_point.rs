@@ -14,7 +14,9 @@
 //!    field assigned wholesale outside `Replica::begin`;
 //! 2. the web builds or feeds a replica from the disk outside `openSaved` (`WebReplica.begin`,
 //!    `WebReplica.restore`, `new WebReplica`, `loadOps`), or calls a `reloadMeta`;
-//! 3. Android restores a replica in more than one place.
+//! 3. Android restores a replica in more than one place;
+//! 4. the web applies what another tab saved to a replica from a message (`.absorb(`): a tab that
+//!    doesn't sync builds again from what is saved whenever the syncing tab commits (D-481).
 //!
 //! `guard_catches_planted_duplicates` plants each kind of second builder and requires a violation.
 
@@ -214,6 +216,12 @@ fn scan_web(rel: &str, text: &str) -> Vec<String> {
             v.push(format!("{rel}:{}: `{name}` merges saved state into a replica a second way", line_of(&chars, p)));
         }
     }
+    for p in find_all(&code, ".absorb(") {
+        v.push(format!(
+            "{rel}:{}: `.absorb(` applies another tab's delta to a replica; a follower builds again from what is saved (D-481)",
+            line_of(&chars, p)
+        ));
+    }
     let allowed = if rel == WEB_CLIENT { ts_method(&code, "openSaved") } else { None };
     if rel == WEB_CLIENT && allowed.is_none() {
         v.push(format!("{rel}: `openSaved`, the one builder of a replica from what is saved, is missing"));
@@ -339,6 +347,14 @@ fn guard_catches_planted_duplicates() {
     let v =
         scan_web("web/src/lib/other.ts", "export function f(r: { reloadMeta(m: string): void }) { r.reloadMeta(''); }");
     assert!(v.iter().any(|m| m.contains("reloadMeta")), "{v:?}");
+    // web: a follower applying the syncing tab's delta instead of building again (D-481)
+    let planted = client.replacen(
+        "      if (!this.opening) this.rebuild();",
+        "      if (!this.opening) this.replica.absorb('[]', '[]');",
+        1,
+    );
+    let v = scan_web(WEB_CLIENT, &planted);
+    assert!(v.iter().any(|m| m.contains("`.absorb(`")), "{v:?}");
     // web: comments and strings are not code
     let v = scan_web("web/src/lib/other.ts", "// WebReplica.begin( in a comment\nconst s = 'loadOps(';\n");
     assert!(v.is_empty(), "{v:?}");

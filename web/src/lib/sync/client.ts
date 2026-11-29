@@ -68,8 +68,10 @@ export interface Interval {
 }
 
 /** Between the tabs of one browser (SYNC §6.1): `ops` a tab made, for the syncing tab to send;
- * `changed` what the syncing tab saved; its `status`, asked for with `hello`. A signed-out
- * browser's copy was `erased`, or the browser was `relinked` (D-152, D-153): every tab starts again. */
+ * `changed` that the syncing tab committed a change of the shared state (the new commit count: the
+ * other tabs build again from what is saved, D-481); its `status`, asked for with `hello`. A
+ * signed-out browser's copy was `erased`, or the browser was `relinked` (D-152, D-153): every tab
+ * starts again. */
 type BusMessage =
   | { t: 'typing-send'; frame: TypingInput }
   | { t: 'typing-receive'; frame: TypingFrame; offset: number }
@@ -77,7 +79,7 @@ type BusMessage =
   | { t: 'hello' }
   | { t: 'status'; status: Status }
   | { t: 'ops'; ops: { id: string }[] }
-  | { t: 'changed'; ops: { id: string }[]; removed: string[] }
+  | { t: 'changed'; commit: number }
   | { t: 'ask'; req: string; act: 'dismiss' | 'cancel-held'; id: string }
   | { t: 'answer'; req: string; ok: boolean; refused?: boolean }
   | { t: 'erased' }
@@ -219,8 +221,18 @@ export class SyncClient {
   private queued = false;
   /** The socket a `connecting` move opens, once its fence check passed: a later move supersedes. */
   private opens = 0;
-  /** A rebuild from what is saved after stepping down (`reopen`), which a takeover waits for. */
+  /** The rebuilds from what is saved while this tab doesn't sync (`rebuild`), which a takeover
+   * waits for. */
   private rebuilt: Promise<void> = Promise.resolve();
+  /** A rebuild is running: what is heard meanwhile makes it go round once more (`stale`). */
+  private rebuilding = false;
+  /** What this replica was built from is older than what is saved: build again. */
+  private stale = false;
+  /** The newest commit count the syncing tab told of (`changed`), and the one this tab's replica
+   * was built from (D-481: a tab that doesn't sync shows only what the one builder makes of the
+   * disk; nothing is applied to it from a delta). */
+  private heardCommit = 0;
+  private builtCommit = 0;
   /** Said once on the connection strip, then gone: an action this tab could not do here. */
   notice: string | null = null;
   private noticeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -340,6 +352,7 @@ export class SyncClient {
    * (the fence raised before the disk was read) is still this tab's. */
   private async openOps(p: Head, snapshot: Snapshot | null, first: Fence | null): Promise<void> {
     const { adopted } = await this.openSaved(p, snapshot && this.cached ? snapshot.digest : '', (r) => { this.replica = r; });
+    this.builtCommit = p.commit;
     this.opening = false;
     if (adopted) this.refresh(); // ops created while opening
     else {
@@ -350,7 +363,10 @@ export class SyncClient {
     performance.mark('chorus:restored');
     this.keepAll = await keepEverything();
     this.emit();
-    if (!(first && this.lead(first))) this.follow();
+    if (!(first && this.lead(first))) {
+      this.follow();
+      this.rebuild(); // what the syncing tab committed meanwhile
+    }
   }
 
   private get locks(): LockManager | undefined {
@@ -438,7 +454,7 @@ export class SyncClient {
     this.unsaved = null; // a change made while syncing is written under its fence or not at all
     if (this.status === 'connecting' || this.status === 'live' || this.status === 'renewing') this.move('offline');
     if (!had || !this.started || this.opening) return; // still opening: `openOps` follows at its end
-    if (led) this.reopen();
+    if (led) this.rebuild(true);
     this.follow();
   }
 
@@ -448,28 +464,44 @@ export class SyncClient {
     this.fence = null;
   }
 
-  /** Build this tab's replica again from what is saved, now that it no longer syncs. */
-  private reopen(): void {
+  /**
+   * Build this tab's replica again from what is saved (`openSaved`, the one builder, D-468), while it
+   * doesn't sync: after stepping down (`force`: what it held only in memory as the syncing tab was
+   * never written), and whenever the syncing tab told of a commit newer than the one this replica
+   * was built from (D-481). One build at a time; what is heard meanwhile makes it go round once
+   * more, so a burst of commits costs one or two builds. Until a build is done the tab shows the last
+   * one (a commit it has not heard of yet is not shown either).
+   */
+  private rebuild(force = false): void {
+    if (force || this.heardCommit > this.builtCommit) this.stale = true;
+    if (this.rebuilding || !this.stale) return;
+    this.rebuilding = true;
     this.rebuilt = this.rebuilt
       .then(async () => {
-        await this.saving.catch(() => {});
-        const old = this.replica;
-        if (!old || this.leader) return;
-        const p = await loadHead();
-        const { replica } = await this.openSaved(p, '');
-        if (this.leader || this.replica !== old) {
-          replica.free();
-          return;
+        while (this.stale && !this.leader && this.replica && !this.opening) {
+          this.stale = false;
+          await this.saving.catch(() => {});
+          const old = this.replica;
+          if (!old || this.leader) break;
+          const p = await loadHead();
+          const { replica } = await this.openSaved(p, '');
+          if (this.leader || this.replica !== old) {
+            replica.free();
+            continue;
+          }
+          // ops made here that are not on the disk: this tab's own, through the outbox rules
+          const unsaved = [...this.notSaved.values()];
+          if (unsaved.length) replica.adoptLocal(JSON.stringify(unsaved), Date.now());
+          this.replica = replica;
+          this.builtCommit = p.commit;
+          if (this.heardCommit > this.builtCommit) this.stale = true;
+          old.free();
+          this.refresh();
+          this.changed(); // as a tab that doesn't sync: its own ops to the disk and the syncing tab
         }
-        // ops made here that are not on the disk: this tab's own, through the outbox rules
-        const unsaved = [...this.notSaved.values()];
-        if (unsaved.length) replica.adoptLocal(JSON.stringify(unsaved), Date.now());
-        this.replica = replica;
-        old.free();
-        this.refresh();
-        this.changed(); // as a tab that doesn't sync: its own ops to the disk and the syncing tab
       })
-      .catch((e) => console.error('rebuilding the replica failed', e));
+      .catch((e) => console.error('rebuilding the replica failed', e))
+      .then(() => { this.rebuilding = false; });
   }
 
   /** Another tab syncs: follow it; when the lock comes here, take over (D-469). */
@@ -520,6 +552,7 @@ export class SyncClient {
     const unsaved = [...this.notSaved.values()];
     if (unsaved.length) replica.adoptLocal(JSON.stringify(unsaved), Date.now());
     this.replica = replica;
+    this.builtCommit = p.commit;
     old.free();
     this.refresh(); // the whole projection again
     this.lead(fence);
@@ -593,11 +626,11 @@ export class SyncClient {
       if (m.status !== 'live') this.clearTyping();
       this.emit();
     }
-    if (m.t === 'changed' && !this.opening) {
-      this.replica.absorb(JSON.stringify(m.ops), JSON.stringify(m.removed));
-      this.refresh();
-      this.watchHeld();
-      this.emit();
+    if (m.t === 'changed') {
+      // never applied from the message: built again from what is saved (D-481); while opening, once
+      // the open is done (`openOps`)
+      this.heardCommit = Math.max(this.heardCommit, m.commit);
+      if (!this.opening) this.rebuild();
     }
   }
 
@@ -1065,8 +1098,9 @@ export class SyncClient {
     const ws = this.ws;
     const done: Promise<Saved> = this.saving.then(async () => {
       const ch = fence ? mergeChanges(this.unsaved, fresh) : { ops: mergeChanges(this.unsaved, fresh).ops, hlc_last: '' };
+      let commit: number | null;
       try {
-        await save(ch, fence ?? OWN_OPS);
+        commit = await save(ch, fence ?? OWN_OPS);
       } catch (e) {
         if (e instanceof FenceLost) {
           this.lostFence(fence);
@@ -1090,10 +1124,12 @@ export class SyncClient {
         this.emit();
       }
       if (fence) this.send(ws, frames);
-      // the other tabs: the syncing one sends what this one made; the others show what it saved
+      // the other tabs: the syncing one sends what this one made; the others build again from what
+      // it committed, metadata-only changes included (D-481)
       if (this.bus) {
-        if (fence && (ch.ops.length || ch.removed?.length)) {
-          this.bus.postMessage({ t: 'changed', ops: ch.ops, removed: ch.removed ?? [] } satisfies BusMessage);
+        if (fence && commit !== null) {
+          this.builtCommit = commit;
+          this.bus.postMessage({ t: 'changed', commit } satisfies BusMessage);
         } else if (!fence && ch.ops.length) {
           this.bus.postMessage({ t: 'ops', ops: ch.ops } satisfies BusMessage);
         }

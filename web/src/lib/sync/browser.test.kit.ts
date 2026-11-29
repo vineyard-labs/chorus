@@ -45,6 +45,14 @@ export class FakeIdb {
   commits: Commit[] = [];
   private queue: Tx[] = [];
   private gates: { when: (r: Req) => boolean; open: Promise<void> }[] = [];
+  private failing: ((r: Req) => boolean)[] = [];
+
+  /** Every write `when` matches fails as a full disk does: the transaction aborts, nothing of it is
+   * committed. Until the returned function is called. */
+  fail(when: (r: Req) => boolean): () => void {
+    this.failing.push(when);
+    return () => { this.failing = this.failing.filter((x) => x !== when); };
+  }
 
   /** Hold back every request `when` matches until the returned function is called. */
   gate(when: (r: Req) => boolean): () => void {
@@ -155,7 +163,9 @@ export class FakeIdb {
   private request<T>(t: Tx, r: Req, run: () => T): Promise<T> {
     if (t.finished) return Promise.reject(Object.assign(new Error('the transaction is over'), { name: 'TransactionInactiveError' }));
     t.pending++;
-    return new Promise<T>((resolve, reject) => {
+    // a failed write is seen through the transaction (`done`), as in IndexedDB; a caller that
+    // doesn't await the request itself (`void store.put(…)`) leaves no unhandled rejection
+    const out = new Promise<T>((resolve, reject) => {
       // a held-back read is a slow page (the result comes late, the transaction is over); a
       // held-back write is a slow commit (the transaction stays open, and the ones after it wait)
       const held = this.gates.filter((g) => g.when(r)).map((g) => g.open);
@@ -166,6 +176,15 @@ export class FakeIdb {
         if (t.finished) {
           t.pending--;
           reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+          return;
+        }
+        if (!reading && this.failing.some((f) => f(r))) {
+          t.pending--;
+          const full = Object.assign(new Error('the disk is full'), { name: 'QuotaExceededError' });
+          t.finished = true;
+          t.reject(full);
+          this.finish(t);
+          reject(full);
           return;
         }
         let v: T;
@@ -179,6 +198,8 @@ export class FakeIdb {
       if (t.active) void go();
       else t.waiting.push(() => void go());
     });
+    out.catch(() => {});
+    return out;
   }
 
   private maybeCommit(t: Tx) {
@@ -269,12 +290,21 @@ export class FakeLocks {
     this.holder = 'other';
     if (h && h !== 'other') h.fail(Object.assign(new Error('stolen'), { name: 'AbortError' }));
   }
+  /** The browser takes the lock, but the tab that held it hears so only when `tell` is called (its
+   * request's promise rejects then): until then it still believes it holds it. */
+  stealQuietly(): () => void {
+    const h = this.holder;
+    this.holder = 'other';
+    return () => { if (h && h !== 'other') h.fail(Object.assign(new Error('stolen'), { name: 'AbortError' })); };
+  }
   letGo() { this.holder = null; this.next(); }
   private next() { this.queue.shift()?.(); }
 }
 
 export type Client = {
   start(): Promise<void>;
+  subscribe(fn: () => void): () => void;
+  subscribeProjection(fn: () => void): () => void;
   projection(): { rows: Record<string, Record<string, unknown>> } | null;
   syncIssues(): { id: string; payload: Record<string, unknown> }[];
   revisions(id: string): unknown[];
@@ -287,10 +317,18 @@ export type Client = {
 
 export const device = { device_id: 'd1', short_id: '0a', account_id: 'a1', is_admin: false, session: 's1', expires_at: 0, keys: {} };
 
+/** What a test may do around a tab's saves: `afterSave` runs once a save of the tab committed,
+ * before the tab's own code goes on (a continuation paused after `tx.done`). */
+export type Hooks = { afterSave?: (ch: { ops: { id: string }[] }) => Promise<void> | void };
+
 /** One tab of the browser that `idb` is the storage of. */
-export async function tab(name: string, idb: FakeIdb): Promise<Client> {
+export async function tab(name: string, idb: FakeIdb, hooks: Hooks = {}): Promise<Client> {
   vi.resetModules();
   vi.doMock('idb', () => ({ openDB: (n: string, v: number, o: never) => idb.open(name, n, v, o) }));
+  vi.doMock('./persist', async (original: () => Promise<Record<string, unknown>>) => {
+    const real = (await original()) as { save: (ch: { ops: { id: string }[] }, fence: unknown) => Promise<unknown> };
+    return { ...real, save: async (ch: { ops: { id: string }[] }, fence: unknown) => { const r = await real.save(ch, fence); await hooks.afterSave?.(ch); return r; } };
+  });
   vi.doMock('./device', () => ({ renew: async (d: unknown) => d, apiBase: () => 'http://chorus.test/api/v1' }));
   vi.doMock('./erase', () => ({ eraseKeptCopy: async () => {}, erasedHere: () => false, forgetErased() {}, forgetTab() {} }));
   vi.doMock('./uploads', () => ({ flushUploads: async () => {}, stageBlob: async () => {} }));
@@ -300,6 +338,34 @@ export async function tab(name: string, idb: FakeIdb): Promise<Client> {
   await loadCore(wasmBytes);
   const { SyncClient } = await import('./client');
   return new SyncClient() as unknown as Client;
+}
+
+/** The real `persist.ts` as the tab `name` of `idb`'s browser has it (a tab's own writes). */
+export async function persistOf(name: string, idb: FakeIdb): Promise<typeof import('./persist')> {
+  vi.resetModules();
+  vi.doMock('idb', () => ({ openDB: (n: string, v: number, o: never) => idb.open(name, n, v, o) }));
+  vi.doUnmock('./persist');
+  return import('./persist');
+}
+
+/** What the one builder (D-468) makes from what is saved in `idb` now: the messages shown and the
+ * Sync issues, as a cold start would show them. */
+export async function fromDisk(idb: FakeIdb): Promise<{ messages: string[]; issues: string[]; revisions: (entity: string) => unknown[] }> {
+  vi.resetModules();
+  const { loadCore } = await import('../core/index');
+  await loadCore(wasmBytes);
+  const { WebReplica } = await import('../core/pkg/chorus_wasm.js');
+  const meta = idb.read('kv', 'meta');
+  const r = WebReplica.begin('d1', 10, meta ? JSON.stringify(meta) : '', (idb.read('kv', 'hlc') as string | undefined) ?? '');
+  r.addOps(JSON.stringify(idb.keys('ops').map((k) => idb.read('ops', k))));
+  while (!r.indexStep(1_000_000)) { /* all of it */ }
+  r.adopt('');
+  const p = JSON.parse(r.projection()) as { rows: Record<string, Record<string, unknown>> };
+  return {
+    messages: Object.keys(p.rows.message ?? {}).sort(),
+    issues: (JSON.parse(r.syncIssues()) as { id: string }[]).map((i) => i.id).sort(),
+    revisions: (entity: string) => JSON.parse(r.revisions(entity)) as unknown[],
+  };
 }
 
 export const SPACE = 'space:0190a000-0000-7000-8000-00000000000a';
@@ -360,9 +426,11 @@ export function browser(): FakeLocks {
   return locks;
 }
 
+/** Let `n` turns pass. Each moves the fake clock by 1 ms: a 0 ms timer set while timers run (a
+ * message on the tabs' channel posted from a socket frame) is due 1 ms later under fake timers. */
 export const settle = async (n = 8) => {
   for (let i = 0; i < n; i++) {
-    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(1);
     await new Promise<void>((r) => realImmediate(r));
   }
 };

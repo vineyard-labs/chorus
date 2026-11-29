@@ -73,18 +73,30 @@ export interface Head {
   meta: unknown | null;
   hlc: string;
   snapshot: Snapshot | null;
+  /** How many changes of the shared state the syncing tabs committed (`save`): a tab that doesn't
+   * sync knows from it whether what it was built from is still the newest (SYNC §6.5). */
+  commit: number;
 }
+
+/**
+ * The commit count: raised by every save of the syncing tab that changed the shared state (ops,
+ * removals, metadata), in the same transaction. The syncing tab tells the others the new count
+ * (`changed`), and a tab that doesn't sync builds its replica again from what is saved whenever it
+ * hears of a count above the one it was built from (D-481).
+ */
+const COMMIT = 'commit';
 
 /** Everything but the ops: enough to show the app from a snapshot at once. */
 export async function loadHead(): Promise<Head> {
   const d = await db();
-  const [device, meta, hlc, snapshot] = await Promise.all([
+  const [device, meta, hlc, snapshot, commit] = await Promise.all([
     d.get('kv', 'device'),
     d.get('kv', 'meta'),
     d.get('kv', 'hlc'),
     d.get('kv', 'snapshot'),
+    d.get('kv', COMMIT),
   ]);
-  return { device: device ?? null, meta: meta ?? null, hlc: hlc ?? '', snapshot: snapshot ?? null };
+  return { device: device ?? null, meta: meta ?? null, hlc: hlc ?? '', snapshot: snapshot ?? null, commit: (commit as number | undefined) ?? 0 };
 }
 
 /** Up to `n` persisted ops with ids after `after`, in id order (a slice of the replica). */
@@ -172,25 +184,33 @@ export async function saveSnapshot(snapshot: Snapshot, fence: Fence): Promise<vo
 }
 
 /** Save `ch`. The syncing tab (`{ gen }`, or `no-web-locks`): its ops, removals, metadata and clock
- * in one transaction. A tab that doesn't sync (`own-ops`, SYNC §6.1): the ops it made, each only if
- * no copy is stored (another tab's copy is never replaced), and nothing of the shared metadata. */
-export async function save(ch: Changes, fence: Fence): Promise<void> {
+ * in one transaction, with the commit count raised when any of the first three changed (the new
+ * count is returned: the syncing tab tells the other tabs). A tab that doesn't sync (`own-ops`, SYNC
+ * §6.1): the ops it made, each only if no copy is stored (another tab's copy is never replaced), and
+ * nothing of the shared metadata (null). */
+export async function save(ch: Changes, fence: Fence): Promise<number | null> {
   if ('open' in fence && fence.open === 'own-ops') {
-    if (!ch.ops.length) return;
+    if (!ch.ops.length) return null;
     await write(['ops'], fence, async (tx) => {
       const ops = tx.objectStore('ops');
       await Promise.all(ch.ops.map(async (o) => { if ((await ops.get(o.id)) === undefined) await ops.put(o); }));
     });
-    return;
+    return null;
   }
-  await write(['ops', 'kv'], fence, (tx) => {
+  let commit: number | null = null;
+  await write(['ops', 'kv'], fence, async (tx) => {
     const ops = tx.objectStore('ops');
     for (const o of ch.ops) void ops.put(o);
     for (const id of ch.removed ?? []) void ops.delete(id);
     const kv = tx.objectStore('kv');
     if (ch.meta !== undefined) void kv.put(ch.meta, 'meta');
     void kv.put(ch.hlc_last, 'hlc');
+    if (ch.ops.length || ch.removed?.length || ch.meta !== undefined) {
+      commit = (((await kv.get(COMMIT)) as number | undefined) ?? 0) + 1;
+      await kv.put(commit, COMMIT);
+    }
   });
+  return commit;
 }
 
 export async function saveDevice(dev: DeviceRecord): Promise<void> {
