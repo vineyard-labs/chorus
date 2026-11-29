@@ -3524,6 +3524,21 @@ its own `chorus-core` with a newer mtime, this worktree's build reuses it: here 
 "cannot find `access` in `chorus_core`". Touching `crates/chorus-core/src/lib.rs` forces the local
 copy to rebuild; do it before a gate in a worktree that shares the target directory.
 
+## ACCESS-1a review round 5 (2026-11-29)
+
+- **An owner shortcut is a claim about where the target is.** `write_decision`'s owner skipped the
+  `read.*` view check because `foreign_space` used to refuse every target in another space; once
+  round 4 let an unreachable foreign target through (so it answers as unknown), the skip accepted it.
+  Every account owns its internal space, so this was an oracle open to all. The shortcut now holds
+  only for a channel in the op's own space. When a check is moved later, re-read the shortcuts that
+  assumed it ran first.
+- **Scans need a unit smaller than a file.** The round-4 choke points sit in files other rules allow
+  whole, so `access_choke_point.rs` now treats a `const` item like a function for its allow-lists
+  (`REFERENCE_KEYS`, `EXCLUDED_CHANNELS`). Core's `model::REVISE_IMMUTABLE_FIELDS` lists
+  `reply_to` and `forward_of_id` for another reason (create-only fields) and is allowed by name.
+- **Fan-out cost.** `queue` builds a message's sender once (per variant) and picks per recipient;
+  `process_due` still asks the same rule at delivery.
+
 ## ACCESS-1a review round 4 (2026-11-29)
 
 - **One reach question for `read.` targets.** `read.` is not hold-eligible, so 2.3's hidden-or-unknown

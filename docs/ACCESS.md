@@ -1081,6 +1081,21 @@ threads `now` through `identity::policy`.
   rule, and a thread whose parent row is absent (no D-463 tombstone) takes 2.3's permission text,
   never the deletion reason.
 
+**Round 5 (1a review r4, Opus).**
+
+- **Owners outside their own space.** The seed world gives Delta an internal space too (every
+  account owns one), and A.4 also probes `read.mark`/`read.set` sent in a space the actor owns at a
+  target in another space (with a fresh entity, so §6.1's accepted first-scope oracle does not
+  answer first). The owner's `view` shortcut holds only inside the op's own space.
+- **Staged principal.** "A device below its account's identity level" is checked by a direct
+  classifier control (the reference refuses it `upgrade_required`; a synthesized acceptance is no
+  entry's), not by the property run: `spec_strategy` keeps `identity_level: false` until the
+  server's version gate (D-178/D-185) exists, since today's ingest has no source for that refusal.
+- D-453's classifier asks G1 read standing (the account exists) of the author's own tombstones and
+  erased targets as of live rows (a tombstone may keep nothing that names its target, so the
+  standing is the author's own), and the `space.leave` skip is one function (`own_leave_unobserved`) pinned to its one op,
+  one account and one direction.
+
 **Seeds and shrinking.** The test builds its own `ProptestConfig`: `cases` from `ACCESS_CASES`
 (default 18), `rng_seed: RngSeed::Fixed(ACCESS_SEED)` (nightly passes a date seed and prints it),
 and `failure_persistence` pointing at the regression file (which stores the **pre-shrink** seed,
@@ -1313,7 +1328,7 @@ From the round-4 re-review (Astra):
 | --- | --- | --- |
 | r4-1 read marks reveal a message in another space | read-side reach rule before the space mismatch | `reg_r4f1_read_mark_on_a_foreign_spaces_public_message_answers_as_unknown` |
 | r4-1 a thread's absent parent told as deleted | deletion reason only with a purge tombstone | `reg_r4f1_thread_with_an_unarrived_parent_answers_as_unknown` |
-| r4-5 a withdrawn member name and avatar delivered | payload decided at delivery (`shown_sender`) | `withdrawn_member_names_are_redacted_at_delivery_not_at_enqueue` (+ A.5 sender/avatar comparison) |
+| r4-5 a withdrawn member name and avatar delivered | payload decided at delivery (`ShownSender`) | `withdrawn_member_names_are_redacted_at_delivery_not_at_enqueue` (+ A.5 sender/avatar comparison) |
 | r4-4 a device-standing or restore failure filed as D-454 | the op's own subject and mode in every classifier | `InitConfig.identity_level` and the replay negative controls |
 | r4-4 D-453 accepted any extra own sync | the decision's exact condition (`d453_explains`) | the same controls, D-453 entry |
 | r4-6 the page showed a row `one` hides | one G0 row-shape predicate | the damaged suite's page assertions |
@@ -1322,6 +1337,17 @@ From the round-4 re-review (Astra):
 | r4-7 an empty or leaking page compared equal | both-ways listing comparison | reader family 2, `PageShowsPrivate` / `PageOmitsVisible` |
 | r4 medium find missed the cutoff on an erased hop | occurrence time on the tombstone | core `find_hides_a_descendant_of_an_erased_parent_cleared_at_or_after_it` |
 | r4 medium two exclusion decisions in one module | `exclusion_on_chain` for fan-out and search | `one_exclusion_answer_serves_the_fanout_and_search` |
+
+From the round-4 re-review (Opus), answered in round 5:
+
+| Finding | Killed by | Case |
+| --- | --- | --- |
+| High 1 an owner's read mark on another space's public message accepted | the owner's `view` shortcut only inside the op's space | `reg_r4f1_owner_read_mark_on_a_foreign_spaces_public_message_answers_as_unknown`; A.4's `read.*@own` probes |
+| High 2 the round-4 choke points unscanned; search's own row-shape copy | three D-443 scans (reference keys, the mode list, the chain exclusion); search asks `message_row_shape_sql` | `access_choke_points_hold_across_server_and_core`, planted copies in `choke_point_catches_planted_bypasses_and_ignores_tests_and_comments` |
+| Low 1 the sender rebuilt per recipient at ingest | one sender per message, the per-recipient rule picks a variant | `a_message_builds_its_sender_once_whatever_its_recipient_count` |
+| Low 2 the identity-level control depended on a missing gate | the classifier asked directly | `access_differential_catches_planted_leaks` (control 1) |
+| Nit 3 D-453 for an own tombstone skipped the standing check | G1 read standing for every own op | `d453_never_explains_a_standing_refusal_of_an_own_tombstone` |
+| Nit 4 the `space.leave` skip unpinned | `own_leave_unobserved` | `the_own_leave_skip_is_one_op_to_one_account_one_way` |
 
 ---
 
