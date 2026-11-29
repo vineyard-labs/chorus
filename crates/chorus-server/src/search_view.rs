@@ -468,19 +468,24 @@ fn kept_chat_rule(
     Ok(included.iter().any(|m| front.contains(m)))
 }
 
+/// Search's message filter. Whether a row is well formed (an author, a known mode) is asked of
+/// `visibility::message_row_shape_sql`, as every reader does (D-443; 1a review r4 high 2); the
+/// `CASE` below only answers who may see each known mode, so a damaged row is never found here
+/// while the rest of the server treats it as damaged.
 pub fn message_sql(account: &str, channels: &str, front: &str, cutoffs: &str, token: &str) -> String {
     format!(
-        r#"m.deleted_at IS NULL AND m.account_id IS NOT NULL AND m.channel_id IN (SELECT value FROM json_each({channels}))
+        r#"m.deleted_at IS NULL AND {shape} AND m.channel_id IN (SELECT value FROM json_each({channels}))
       AND ({token}=0 OR m.account_id={account})
       AND NOT EXISTS(SELECT 1 FROM json_each({cutoffs}) h WHERE h.key=m.channel_id AND m.occurred_at<=h.value)
       AND {history}
-      AND CASE WHEN m.visibility IS NULL THEN 1 WHEN NOT json_valid(m.visibility) THEN 0 ELSE
+      AND CASE WHEN m.visibility IS NULL THEN 1 ELSE
         CASE json_extract(m.visibility,'$.mode') WHEN 'all' THEN 1
           WHEN 'system_only' THEN m.account_id={account}
           WHEN 'members' THEN CASE WHEN json_array_length({front})=0 THEN 0 ELSE
             m.account_id={account} AND json_type(m.visibility,'$.member_ids')='array'
             AND EXISTS(SELECT 1 FROM json_each(m.visibility,'$.member_ids') a WHERE a.type='text' AND a.value IN (SELECT value FROM json_each({front}))) END
           ELSE 0 END END"#,
+        shape = crate::visibility::message_row_shape_sql("m"),
         history = crate::visibility::history_sql(account, "m"),
     )
 }

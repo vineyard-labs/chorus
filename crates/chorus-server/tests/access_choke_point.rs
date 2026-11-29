@@ -47,10 +47,17 @@ enum MatchKind {
     CodePath(&'static str),
     /// Code line contains both whole words `a` and `b` in non-test executable Rust code.
     CodeLineBoth(&'static str, &'static str),
+    /// A string literal that is exactly `second`, with one that is exactly any of `first` starting
+    /// within `within` characters of it: a list of these field names (e.g. `["reply_to",
+    /// "forward_of_id"]`), not one field read on its own.
+    StringsNear { first: &'static [&'static str], second: &'static str, within: usize },
+    /// A string literal testing `json_extract(…, '$.mode') IN (…)`: a list of message modes.
+    ModeInList,
 }
 
-/// A hit allowed only inside one named function of one file (review r3 medium 2): the rest of the
-/// file is scanned as anywhere else, so a second copy of the rule in the same file still fails.
+/// A hit allowed only inside one named function (or `const` item) of one file (review r3 medium 2):
+/// the rest of the file is scanned as anywhere else, so a second copy of the rule in the same file
+/// still fails.
 #[derive(Clone, Copy)]
 struct FnAllow {
     file: &'static str,
@@ -503,6 +510,71 @@ const RULES: &[Rule] = &[
             },
         ],
     },
+    // D-443, 1a review r4 (Opus) high 2: the round-4 choke points. Which payload fields name a
+    // message an op refers to has one list, `chorus_core::op::REFERENCE_KEYS`; reference, server
+    // and harness iterate it.
+    Rule {
+        name: "message reference keys: only `op::REFERENCE_KEYS`",
+        fn_allow: &[
+            FnAllow {
+                file: "crates/chorus-core/src/op.rs",
+                func: "REFERENCE_KEYS",
+                reason: "the one list of reference fields",
+            },
+            FnAllow {
+                file: "crates/chorus-core/src/model.rs",
+                func: "REVISE_IMMUTABLE_FIELDS",
+                reason: "the fold's create-only fields (an edit never changes them), not an access reference list",
+            },
+        ],
+        patterns: &[MatchKind::StringsNear {
+            first: &["reply_to", "reply_to_id"],
+            second: "forward_of_id",
+            within: 80,
+        }],
+        allow: &[],
+    },
+    // Whether a stored message row is well formed (author, a known mode) is asked through
+    // `visibility::message_row_shape_sql`; a reader that lists the modes itself can keep a row
+    // the rest of the server treats as damaged once a mode is added or retired.
+    Rule {
+        name: "message row shape (the list of modes): only `visibility::message_row_shape_sql`",
+        fn_allow: &[FnAllow {
+            file: "crates/chorus-server/src/visibility.rs",
+            func: "message_row_shape_sql",
+            reason: "the one G0 shape rule for a stored message row",
+        }],
+        patterns: &[MatchKind::ModeInList],
+        allow: &[AllowEntry {
+            file: "crates/chorus-server/src/posts.rs",
+            reason: "journal post audience modes (`followers`, `buckets`), not message rows, until Slice 4 `access/journal.rs`",
+        }],
+    },
+    // Whether an exclusion lies on a chat's chain has one answer, `exclusion_on_chain`, for the
+    // fan-out shortcut and search. The identity rule above allows all of `identity_load.rs`, so
+    // this one names the function and the statement it reads.
+    Rule {
+        name: "exclusion on a chat's chain: only `identity_load::exclusion_on_chain`",
+        fn_allow: &[
+            FnAllow {
+                file: "crates/chorus-server/src/identity_load.rs",
+                func: "exclusion_on_chain",
+                reason: "the one answer",
+            },
+            FnAllow {
+                file: "crates/chorus-server/src/identity_load.rs",
+                func: "EXCLUDED_CHANNELS",
+                reason: "the statement `exclusion_on_chain` reads",
+            },
+            FnAllow {
+                file: "crates/chorus-server/src/identity_load.rs",
+                func: "statements",
+                reason: "the plan test's list of loader statements (not a decision)",
+            },
+        ],
+        patterns: &[MatchKind::CodeWord("EXCLUDED_CHANNELS"), MatchKind::StringSubstr("'chat_exclude:'")],
+        allow: &[],
+    },
 ];
 
 fn in_ranges(pos: usize, ranges: &[(usize, usize)]) -> bool {
@@ -600,6 +672,28 @@ fn kind_hits(src: &ParsedSource<'_>, kind: MatchKind) -> Vec<usize> {
                     || contains_sql_phrase(s, &["DELETE", "FROM", "scope_access"])
                     || contains_sql_phrase(s, &["UPDATE", "scope_access"]))
         }),
+        MatchKind::StringsNear { first, second, within } => {
+            let live: Vec<(usize, String)> = src
+                .lexed
+                .strings
+                .iter()
+                .filter(|&&(st, _)| !in_ranges(st, &src.test_ranges))
+                .map(|&(st, en)| (st, src.lexed.chars[st..en].iter().collect()))
+                .collect();
+            live.iter()
+                .filter(|(_, text)| text == second)
+                .filter(|(at, _)| {
+                    live.iter().any(|(other, t)| first.contains(&t.as_str()) && other.abs_diff(*at) <= within)
+                })
+                .map(|(at, _)| *at)
+                .collect()
+        }
+        MatchKind::ModeInList => lit_hits(&|s| {
+            s.match_indices("'$.mode')").any(|(at, m)| {
+                let rest = s[at + m.len()..].trim_start();
+                rest.get(..2).is_some_and(|w| w.eq_ignore_ascii_case("IN")) && rest[2..].trim_start().starts_with('(')
+            })
+        }),
         MatchKind::CodeWord(w) => keyword_at(&src.prod_chars, w),
         MatchKind::CodePath(p) => {
             if contains_path_in_code(&src.lexed.code, &src.test_ranges, p) {
@@ -622,9 +716,34 @@ fn kind_hits(src: &ParsedSource<'_>, kind: MatchKind) -> Vec<usize> {
     }
 }
 
-/// Every `fn name … { … }` in `code` as (from the `fn` keyword, past its closing brace, name).
+/// Every `fn name … { … }` in `code` as (from the `fn` keyword, past its closing brace, name),
+/// and every `const NAME … ;` item (to its `;` at brace depth 0), so a rule can allow one constant.
 fn fn_ranges(code: &[char]) -> Vec<(usize, usize, String)> {
     let mut out = Vec::new();
+    for at in keyword_at(code, "const") {
+        let before = code[..at].iter().rev().find(|c| !c.is_whitespace());
+        if matches!(before, Some('<' | ',')) {
+            continue; // a const generic parameter
+        }
+        let start = skip_ws(code, at + 5);
+        let name: String = code[start..].iter().take_while(|c| is_ident(**c)).collect();
+        if name.is_empty() || name == "fn" || name == "unsafe" || name == "async" {
+            continue; // `const fn`, `const { … }`
+        }
+        let mut depth = 0i64;
+        let Some(end) = (start..code.len()).find(|&i| {
+            match code[i] {
+                '{' | '(' | '[' => depth += 1,
+                '}' | ')' | ']' => depth -= 1,
+                ';' if depth == 0 => return true,
+                _ => {}
+            }
+            false
+        }) else {
+            continue;
+        };
+        out.push((at, end + 1, name));
+    }
     for at in keyword_at(code, "fn") {
         let start = skip_ws(code, at + 2);
         let name: String = code[start..].iter().take_while(|c| is_ident(**c)).collect();
@@ -810,6 +929,20 @@ fn choke_point_catches_planted_bypasses_and_ignores_tests_and_comments() {
             "crates/chorus-server/src/api_rogue_roster.rs",
             "fn q(c: &C, s: &str) -> Vec<Value> { crate::spaces::accounts_in(c, s).unwrap() }",
         ),
+        // 1a review r4 (Opus) high 2: a second list of reference keys, a reader listing the modes
+        // itself, and a third copy of the exclusion test inside the loader file the identity rule
+        // allows as a whole
+        ("crates/chorus-server/src/api_rogue_refs.rs", "const KEYS: [&str; 2] = [\"reply_to\", \"forward_of_id\"];"),
+        (
+            "crates/chorus-server/src/api_rogue_shape.rs",
+            "fn q() -> &'static str { \"SELECT 1 FROM message m WHERE json_extract(m.visibility, '$.mode') IN ('all', 'members')\" }",
+        ),
+        (
+            "crates/chorus-server/src/identity_load.rs",
+            "fn exclusion_on_chain() -> bool { true }
+             fn second_exclusion(c: &C) -> bool { c.prepare_cached(EXCLUDED_CHANNELS).is_ok() }
+             fn third_exclusion() -> &'static str { \"SELECT 1 FROM pref WHERE key >= 'chat_exclude:'\" }",
+        ),
         // Non-access / comment / test module mentions must NEVER falsely fail
         (
             "crates/chorus-server/src/innocent_clean.rs",
@@ -818,6 +951,7 @@ fn choke_point_catches_planted_bypasses_and_ignores_tests_and_comments() {
             pub fn non_access_count() -> &'static str { "SELECT count(*) FROM space_member" }
             pub fn list_meta() -> &'static str { "SELECT l.visibility FROM member_list l WHERE l.deleted_at IS NULL" }
             pub fn help_prose() -> &'static str { "Scope digests: filtered (per-op visibility)" }
+            pub fn one_field(p: &Value) -> Option<&str> { p.get("forward_of_id").and_then(Value::as_str) }
             #[cfg(test)]
             mod tests {
                 fn fixture() {
@@ -846,6 +980,10 @@ fn choke_point_catches_planted_bypasses_and_ignores_tests_and_comments() {
         "membership predicate (owner OR present member): only `perms::is_member`] pattern leaked outside allow-list in `crates/chorus-server/src/perms.rs` (fn `fallback_member`)",
         "from a role lookup: ask `perms::is_member`] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_role.rs`",
         "roster release: only `spaces::roster_for`] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_roster.rs`",
+        "reference keys: only `op::REFERENCE_KEYS`] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_refs.rs` (fn `KEYS`)",
+        "(the list of modes): only `visibility::message_row_shape_sql`] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_shape.rs`",
+        "chain: only `identity_load::exclusion_on_chain`] pattern leaked outside allow-list in `crates/chorus-server/src/identity_load.rs` (fn `second_exclusion`)",
+        "chain: only `identity_load::exclusion_on_chain`] pattern leaked outside allow-list in `crates/chorus-server/src/identity_load.rs` (fn `third_exclusion`)",
     ] {
         assert!(
             violations.iter().any(|v| v.contains(expected_file)),
