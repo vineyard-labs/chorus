@@ -550,7 +550,18 @@ takes seconds in wasm, so the app opens from the last projection it showed:
    `shown` is the core's `shownKey()`: a key of everything the one device-side read rule depends
    on besides the op copies (this account, the scope list, the restoring list, the refusals, the
    tombstones; SYNC §6.5).
-2. *Open.* `start()` reads only the head (device, meta, hlc, snapshot). Before parsing or showing
+2. *Open.* `start()` reads only the head (device, meta, hlc, snapshot, commit count), in ONE
+   IndexedDB transaction (`loadHead`), so the parts are one state of the disk. It reads the head
+   again, in one transaction, right before it shows anything, and checks the snapshot against the
+   metadata of that same read with no await between the read and the display: a change the
+   syncing tab committed while this tab got the lock, renewed its session or replayed its journal
+   is seen (`cold_start_does_not_show_snapshot_when_restore_or_scope_changes_after_head_read`,
+   `web/src/lib/sync/head.test.ts`). The tab listens to the other tabs before it reads anything: a
+   commit it hears while it opens is kept, never dropped. The snapshot on screen is checked against
+   the disk again at once and leaves the screen if it no longer holds, and once the ops are read the
+   build is thrown away and done again from the newer head until no newer commit was heard, so
+   nothing built from an older disk is shown (`a snapshot shown while the ops load is taken back
+   when a commit makes it stale`, same file). Before parsing or showing
    the saved projection, core's `projectionSnapshotCompatible` checks its versioned digest, and
    `snapshotShows(meta, shown)` checks that the saved metadata gives the same read-rule key
    (`readSnapshot`, the one reader of a saved snapshot). A snapshot taken before a restore demoted

@@ -263,14 +263,16 @@ export class SyncClient {
   async start(): Promise<void> {
     // open-time marks (CLIENTS.md §4.3: a 100k-op device opens in ≤ 2 s); web/perf measures them
     performance.mark('chorus:start');
+    // listening first: a commit the syncing tab tells of from here on is heard, never dropped, and
+    // applied once this tab has opened (SYNC §6.5)
+    this.listen();
     // the lock and a new generation first, then the disk (D-467, SYNC §6.5 fencing): a tab holding
     // the current generation reads what no other tab can change
     const first = await this.lockFirst();
-    const p = await loadHead();
+    const head = await loadHead();
     performance.mark('chorus:loaded');
-    this.device = p.device;
+    this.device = head.device;
     this.wasErased = erasedHere();
-    this.listen();
     if (!this.device) {
       this.letLockGo(); // enrolling starts again, and asks again
       this.status = 'no-device';
@@ -298,6 +300,10 @@ export class SyncClient {
     }
     // Open from the last projection shown, at once; read and index the ops behind it in slices
     // (CLIENTS.md §4.3). Without a snapshot (first start) the app waits for the ops, as before.
+    // The head the replica is built from is read again now, in one transaction, and the snapshot is
+    // checked against the metadata of that same read right before it is shown (no await between):
+    // a commit after the first read cannot slip past the check (Kimi r11 finding 3).
+    const p = await loadHead();
     this.opening = true;
     this.cached = readSnapshot(p.snapshot, p.meta);
     const snapshot = this.cached ? p.snapshot : null;
@@ -350,8 +356,35 @@ export class SyncClient {
 
   /** Open this tab's replica from what is saved, a slice at a time; then sync, if the grant `first`
    * (the fence raised before the disk was read) is still this tab's. */
+  /** A commit was heard while this tab opens from a snapshot: if the snapshot no longer holds
+   * against the metadata saved now (one read, checked as it lands), it leaves the screen at once. */
+  private async recheckSnapshot(): Promise<void> {
+    if (!this.cached) return;
+    const p = await loadHead();
+    if (this.opening && this.cached && !readSnapshot(p.snapshot, p.meta)) {
+      this.cached = null;
+      this.emit();
+    }
+  }
+
   private async openOps(p: Head, snapshot: Snapshot | null, first: Fence | null): Promise<void> {
-    const { adopted } = await this.openSaved(p, snapshot && this.cached ? snapshot.digest : '', (r) => { this.replica = r; });
+    let { replica, adopted } = await this.openSaved(p, snapshot && this.cached ? snapshot.digest : '', (r) => { this.replica = r; });
+    // the syncing tab committed while this tab opened: what was built is from an older disk (its
+    // metadata, some of its ops) and is not shown; build again from the newer head, until none came
+    while (this.heardCommit > p.commit) {
+      p = await loadHead();
+      if (this.cached && !readSnapshot(p.snapshot, p.meta)) {
+        this.cached = null; // the snapshot on screen no longer holds: nothing until the ops are in
+        this.emit();
+      }
+      const old = replica;
+      ({ replica, adopted } = await this.openSaved(p, snapshot && this.cached ? snapshot.digest : ''));
+      // ops made here while opening that are not on the disk yet: this tab's own
+      const unsaved = [...this.notSaved.values()];
+      if (unsaved.length) replica.adoptLocal(JSON.stringify(unsaved), Date.now());
+      this.replica = replica;
+      old.free();
+    }
     this.builtCommit = p.commit;
     this.opening = false;
     if (adopted) this.refresh(); // ops created while opening
@@ -595,6 +628,15 @@ export class SyncClient {
       this.asks.delete(m.req);
       return;
     }
+    if (m.t === 'changed') {
+      // never applied from the message: built again from what is saved (D-481). Before or while
+      // this tab opens it is kept (`heardCommit`) and acted on once the open is done (`openOps`);
+      // a snapshot on screen meanwhile is checked against the disk at once
+      this.heardCommit = Math.max(this.heardCommit, m.commit);
+      if (this.opening) void this.recheckSnapshot();
+      else if (this.replica && !this.leader) this.rebuild();
+      return;
+    }
     if (!this.replica) return;
     if (m.t === 'typing-receive' && !this.leader) {
       this.typingOffset = m.offset;
@@ -625,12 +667,6 @@ export class SyncClient {
       this.status = m.status;
       if (m.status !== 'live') this.clearTyping();
       this.emit();
-    }
-    if (m.t === 'changed') {
-      // never applied from the message: built again from what is saved (D-481); while opening, once
-      // the open is done (`openOps`)
-      this.heardCommit = Math.max(this.heardCommit, m.commit);
-      if (!this.opening) this.rebuild();
     }
   }
 

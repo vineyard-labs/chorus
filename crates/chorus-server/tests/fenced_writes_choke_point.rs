@@ -10,7 +10,8 @@
 //!    `idb` package, a `readwrite` transaction);
 //! 2. `persist.ts` writes outside its one helper: a `.put(` / `.delete(` / `.clear(` / `.add(` that
 //!    is not inside a `write(…)` call or the body of `function write`, or a `.transaction(` outside
-//!    `function write`, or exports its database handle;
+//!    `function write` and `function read` (one read-only transaction, the consistent head read),
+//!    or exports its database handle;
 //! 3. a `write(…)` call touches the shared sync state (the `meta`, `hlc` or `snapshot` keys, or a
 //!    removal from `ops`) with an open fence (`{ open: … }`) instead of the generation it was given;
 //! 4. the client puts a frame on the socket anywhere but `send` (the frames after a fenced save),
@@ -220,6 +221,19 @@ fn scan_persist(rel: &str, src: &str) -> Vec<String> {
     }) else {
         return vec![format!("{rel}: `function write`, the one fenced writer, is missing")];
     };
+    // the read-only transaction (`loadHead` reads in one): its body may not write
+    let reader = find_all(&code, "async function read<").first().map(|&at| {
+        let mut j = at;
+        while j < code.len() && code[j] != '{' {
+            j += 1;
+        }
+        (j, matching(&code, j))
+    });
+    if let Some((a, b)) = reader
+        && find_all(&raw[a..b], "'readonly'").is_empty()
+    {
+        v.push(format!("{rel}:{}: `function read` must open a `'readonly'` transaction", line_of(&chars, a)));
+    }
     let write_calls = calls(&code, "write");
     let inside = |p: usize| (p >= helper.0 && p < helper.1) || write_calls.iter().any(|(a, b)| p > *a && p < *b);
     for prim in [".put(", ".delete(", ".clear(", ".add("] {
@@ -230,7 +244,7 @@ fn scan_persist(rel: &str, src: &str) -> Vec<String> {
         }
     }
     for p in find_all(&code, ".transaction(") {
-        if !(p >= helper.0 && p < helper.1) {
+        if !(p >= helper.0 && p < helper.1) && !reader.is_some_and(|(a, b)| p >= a && p < b) {
             v.push(format!("{rel}:{}: a transaction outside `function write`", line_of(&chars, p)));
         }
     }
@@ -363,6 +377,18 @@ fn guard_catches_planted_unfenced_writes() {
         "{persist}\nexport async function sneak(): Promise<void> {{ const t = (await db()).transaction(['ops'], 'readwrite'); void t; }}\n"
     );
     assert!(scan(PERSIST, &planted).iter().any(|m| m.contains("a transaction outside")));
+    // the read-only transaction of the head read made a writer, or written through
+    let planted = persist.replacen("transaction(stores, 'readonly')", "transaction(stores, 'readwrite')", 1);
+    let v = scan(PERSIST, &planted);
+    assert!(v.iter().any(|m| m.contains("`'readonly'`")), "{v:?}");
+    let planted = persist.replacen(
+        "const [device, meta, hlc, snapshot, commit] = await Promise.all([",
+        "void kv.put(1, 'meta'); const [device, meta, hlc, snapshot, commit] = await Promise.all([",
+        1,
+    );
+    assert_ne!(planted, persist, "the head read is where the test plants");
+    let v = scan(PERSIST, &planted);
+    assert!(v.iter().any(|m| m.contains("`.put(` outside `write(…)`")), "{v:?}");
     // the shared metadata written with an open fence
     let planted = format!(
         "{persist}\nexport async function sneak(m: unknown): Promise<void> {{ await write(['kv'], {{ open: 'device' }}, (tx) => void tx.objectStore('kv').put(m, 'meta')); }}\n"

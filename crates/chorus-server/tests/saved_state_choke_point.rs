@@ -349,8 +349,8 @@ fn guard_catches_planted_duplicates() {
     assert!(v.iter().any(|m| m.contains("reloadMeta")), "{v:?}");
     // web: a follower applying the syncing tab's delta instead of building again (D-481)
     let planted = client.replacen(
-        "      if (!this.opening) this.rebuild();",
-        "      if (!this.opening) this.replica.absorb('[]', '[]');",
+        "      this.heardCommit = Math.max(this.heardCommit, m.commit);",
+        "      this.replica?.absorb('[]', '[]');",
         1,
     );
     let v = scan_web(WEB_CLIENT, &planted);

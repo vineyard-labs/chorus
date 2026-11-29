@@ -630,7 +630,15 @@ remove the paths.
   of this account, the scope list, the restoring list, the refusals and the tombstones), and
   `readSnapshot` checks it against the saved metadata before the first display (CLIENTS §4.3), so a
   snapshot taken before a restore demoted another account's copy, or before a space went, is
-  never shown while the ops are read; the builder then validates the rest (`adopt`). Tests:
+  never shown while the ops are read; the builder then validates the rest (`adopt`). **One
+  consistent head read (r12):** `loadHead` reads the device, the metadata, the clock, the snapshot
+  and the commit count in one IndexedDB transaction; a tab opening reads it again right before the
+  first display and checks the snapshot against the metadata of that same read, with nothing
+  awaited in between. A commit the syncing tab tells of before or while the tab opens is kept (the
+  tab listens before it reads): the snapshot on screen is checked against the disk at once, and a
+  build that started from an older head is done again from the newer one before anything of it is
+  shown (`web/src/lib/sync/head.test.ts`). What remains is the ordinary lag of any follower: a
+  commit that lands after the display's read is shown once the tab has heard of it. Tests:
   `a_refused_restore_copy_of_another_account_is_not_in_sync_issues` in core (`replica.rs`), on the
   web (`readrule.test.ts`, real core) and on Android (`RefusedRestoreCopyTest`, the phone's
   `CoreReplica`); `cold_start_does_not_show_stale_snapshot_during_restore_or_scope_revocation`

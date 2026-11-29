@@ -21,7 +21,8 @@ type Disk = { ops: Map<string, Op>; meta: Meta; hlc: string; gen?: number };
 const device = { device_id: 'd1', short_id: '0a', account_id: 'a1', is_admin: false, session: 's1', expires_at: 0, keys: {} };
 /** What reached a disk, tagged by the tab that wrote it. */
 const writes: { tab: string; meta: boolean; removed: string[]; ops: string[] }[] = [];
-/** Read by a tab's takeover (its second `loadHead`): a copy, for the cold start to open. */
+/** Read by a tab's takeover (its third `loadHead`: a start reads the head twice, SYNC §6.5): a copy,
+ * for the cold start to open. */
 let takenOverFrom: Disk | null = null;
 
 const copy = (d: Disk): Disk => ({ ops: new Map([...d.ops].map(([k, v]) => [k, structuredClone(v)])), meta: structuredClone(d.meta), hlc: d.hlc, gen: d.gen });
@@ -33,7 +34,7 @@ function persistFor(tab: string, disk: Disk) {
   let heads = 0;
   return {
     loadHead: async () => {
-      if (++heads === 2 && tab === 'B') takenOverFrom = copy(disk);
+      if (++heads === 3 && tab === 'B') takenOverFrom = copy(disk);
       return { device, meta: structuredClone(disk.meta), hlc: disk.hlc, snapshot: null };
     },
     saveDevice: async () => {},

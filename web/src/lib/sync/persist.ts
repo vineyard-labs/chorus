@@ -86,17 +86,32 @@ export interface Head {
  */
 const COMMIT = 'commit';
 
-/** Everything but the ops: enough to show the app from a snapshot at once. */
+type ReadTx = IDBPTransaction<unknown, string[], 'readonly'>;
+
+/** One read-only transaction: what `body` reads is one state of the disk (no write lands between
+ * two of its reads). The only other transaction in this file besides `write`'s. */
+async function read<T>(stores: string[], body: (tx: ReadTx) => Promise<T>): Promise<T> {
+  const tx = (await db()).transaction(stores, 'readonly') as unknown as ReadTx;
+  const out = await body(tx);
+  await tx.done;
+  return out;
+}
+
+/** Everything but the ops — the device, the metadata, the clock, the snapshot and the commit count —
+ * in ONE transaction, so they are one state of the disk (SYNC §6.5): enough to show the app from a
+ * snapshot at once, checked against the metadata read with it. */
 export async function loadHead(): Promise<Head> {
-  const d = await db();
-  const [device, meta, hlc, snapshot, commit] = await Promise.all([
-    d.get('kv', 'device'),
-    d.get('kv', 'meta'),
-    d.get('kv', 'hlc'),
-    d.get('kv', 'snapshot'),
-    d.get('kv', COMMIT),
-  ]);
-  return { device: device ?? null, meta: meta ?? null, hlc: hlc ?? '', snapshot: snapshot ?? null, commit: (commit as number | undefined) ?? 0 };
+  return read(['kv'], async (tx) => {
+    const kv = tx.objectStore('kv');
+    const [device, meta, hlc, snapshot, commit] = await Promise.all([
+      kv.get('device'),
+      kv.get('meta'),
+      kv.get('hlc'),
+      kv.get('snapshot'),
+      kv.get(COMMIT),
+    ]);
+    return { device: device ?? null, meta: meta ?? null, hlc: hlc ?? '', snapshot: snapshot ?? null, commit: (commit as number | undefined) ?? 0 };
+  });
 }
 
 /** Up to `n` persisted ops with ids after `after`, in id order (a slice of the replica). */
