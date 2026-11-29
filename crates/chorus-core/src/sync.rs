@@ -325,6 +325,8 @@ pub trait ClientStore {
     fn set_cursor(&mut self, scope: &str, seq: i64);
     fn scopes(&self) -> Vec<String>;
     fn set_scopes(&mut self, scopes: &[String]);
+    /// The account the server says this device syncs as (each `welcome`).
+    fn set_account(&mut self, _account: &str) {}
     /// Insert a server-confirmed op, replacing a local copy with the same id.
     fn put_remote(&mut self, op: Op);
     /// Mark an op confirmed with the server's stamp.
@@ -1215,6 +1217,7 @@ impl ClientEngine {
         match frame {
             Frame::Welcome { epoch, account_id, offset_ms, scopes, max_seq, reconcile, read_only, .. } => {
                 self.last_offset_ms = offset_ms;
+                store.set_account(&account_id);
                 self.account_id = Some(account_id);
                 self.read_only = read_only;
                 store.set_epoch(&epoch);
@@ -1428,6 +1431,10 @@ pub struct MemStore {
     /// over or a restart sends nothing before the server said it may (Astra r7 #10).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub held: BTreeMap<String, i64>,
+    /// The account this device syncs as (from the last `welcome`): who "another account" is when a
+    /// pending restore copy is kept off the screen ([`MemStore::shown`], D-468).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 fn de_dismissed_parents<'de, D: serde::Deserializer<'de>>(
@@ -1647,9 +1654,32 @@ impl MemStore {
         self.ops.values().filter(|o| o.seq.is_some())
     }
 
-    /// What the UI would project: confirmed + pending, minus rejected.
+    /// What the UI would project: confirmed + pending, minus rejected, minus another account's
+    /// restore copies the server has not taken yet ([`MemStore::shown`]).
     pub fn visible(&self) -> impl Iterator<Item = &Op> {
-        self.ops.values().filter(|o| !self.rejected.contains_key(&o.id))
+        self.ops.values().filter(|o| self.shows(o))
+    }
+
+    /// `id`'s copy if the UI may read it: the one answer every projection, revision list and search
+    /// of the replica asks ([`MemStore::visible`], the incremental projector's refresh).
+    pub fn shown(&self, id: &str) -> Option<&Op> {
+        self.ops.get(id).filter(|o| self.shows(o))
+    }
+
+    /// Hidden is not deleted (D-468, Astra r7 #6): a refused op is not shown, and neither is a
+    /// pending restore copy written by another account (or by an account this device cannot name
+    /// yet). The server may hold such a copy for good — the account is suspended, or may no longer
+    /// read that history — and no catch-up can tell, so the device must not keep showing what only
+    /// its own old copy says. It stays on the device (D-467 rule 2) and is shown again once the
+    /// server accepts it or sends its own copy.
+    fn shows(&self, o: &Op) -> bool {
+        if self.rejected.contains_key(&o.id) {
+            return false;
+        }
+        let foreign_restore = o.seq.is_none()
+            && self.is_restoring(&o.id)
+            && o.account_id.as_deref().is_some_and(|author| self.account.as_deref() != Some(author));
+        !foreign_restore
     }
 
     /// The one filter of a saved row on its way into a replica built from what is saved (r9 A: the
@@ -1730,6 +1760,16 @@ impl ClientStore for MemStore {
     fn set_scopes(&mut self, scopes: &[String]) {
         self.scopes = scopes.to_vec();
         self.meta_dirty = true;
+    }
+    fn set_account(&mut self, account: &str) {
+        if self.account.as_deref() == Some(account) {
+            return;
+        }
+        self.account = Some(account.into());
+        self.meta_dirty = true;
+        // who counts as "another account" changed: every restore copy may show differently
+        let ids: Vec<String> = self.restoring.iter().map(str::to_string).collect();
+        self.touched.extend(ids);
     }
     fn put_remote(&mut self, op: Op) {
         if self.rejected.remove(&op.id).is_some() | self.restoring.remove(&op.id) | self.dropped.remove(&op.id) {

@@ -297,7 +297,7 @@ impl Replica {
         });
         let end = at.saturating_add(n).min(ids.len());
         for id in &ids[*at..end] {
-            if let Some(o) = self.store.ops.get(id).filter(|o| !self.store.rejected.contains_key(&o.id)) {
+            if let Some(o) = self.store.shown(id) {
                 self.projector.index_op(o);
             }
         }
@@ -316,7 +316,7 @@ impl Replica {
         let fresh = self.store.take_touched();
         let ok = self.projector.adopt(snapshot, &fresh);
         let store = &self.store;
-        self.projector.sync_ids(fresh, |id| store.ops.get(id).filter(|o| !store.rejected.contains_key(&o.id)));
+        self.projector.sync_ids(fresh, |id| store.shown(id));
         ok
     }
 
@@ -560,7 +560,8 @@ impl Replica {
         Changes { ops, removed, meta: meta.then(|| self.store.clone_meta()), hlc_last: self.clock.last }
     }
 
-    /// What the UI shows: confirmed + pending ops, minus rejected ones. Equal to
+    /// What the UI shows ([`MemStore::shown`]): confirmed + pending ops, minus rejected ones and
+    /// another account's restore copies the server has not taken yet. Equal to
     /// `model::project(self.store.visible())`, kept up to date incrementally.
     pub fn projection(&mut self) -> &Projection {
         self.refresh();
@@ -576,7 +577,7 @@ impl Replica {
             return;
         }
         let store = &self.store;
-        self.projector.sync_ids(touched, |id| store.ops.get(id).filter(|o| !store.rejected.contains_key(&o.id)));
+        self.projector.sync_ids(touched, |id| store.shown(id));
     }
 
     /// What changed in [`Replica::projection`] since the last call (`full` the first time).
@@ -605,6 +606,7 @@ impl MemStore {
             restore_version: 0,
             dropped: self.dropped.clone(),
             held: self.held.clone(),
+            account: self.account.clone(),
         }
     }
 }
@@ -2055,5 +2057,64 @@ mod tests {
             assert!(early.is_empty(), "takeover {takeover}: sent before its time: {early:?}");
             assert_eq!(r9_pushed(&tab.tick(31_000)), vec![m.id.clone()], "takeover {takeover}: then once");
         }
+    }
+
+    /// Astra r7 #6 (r9 C): hidden is not deleted. U, written by another account, was lost by the
+    /// server's backup; this device restores it, and the server holds it (the account is suspended)
+    /// through every catch-up. While it is held U is not readable here — not in the projection, not
+    /// in its revisions — yet it stays on the device (D-467 rule 2), and once the server accepts it
+    /// it is shown again. The device's own message O stays readable throughout.
+    #[test]
+    fn a_held_restore_copy_of_another_account_is_not_readable_until_confirmed() {
+        let space = format!("space:{}", crate::id::new_id(1, [100; 10]));
+        let scopes = vec![space.clone()];
+        let mut tab = Replica::new("dev", 1);
+        let u = r9_stamped(tab.create(r9_send(&space, 101), &now(1000), [1; 10]).unwrap().0, 5, "b");
+        let o = r9_stamped(tab.create(r9_send(&space, 102), &now(1001), [2; 10]).unwrap().0, 6, "a");
+        for op in [&u, &o] {
+            tab.store.put_remote(op.clone());
+        }
+        tab.store.compact();
+        tab.store.set_epoch("e1");
+        tab.store.set_scopes(&scopes);
+        tab.take_changes();
+        assert!(r9_readable(&mut tab, &u) && r9_readable(&mut tab, &o));
+        tab.connect(r9_clock(), "tok");
+        let out = tab.on_frame(r9_welcome(&scopes, "e2", true), 2000);
+        let batch = out
+            .iter()
+            .find_map(|f| match f {
+                Frame::Push { batch, restore: true, .. } => Some(batch.clone()),
+                _ => None,
+            })
+            .expect("the restore copies go out");
+        let later = |id: &str| crate::sync::AckResult::later(id.into(), "suspended", "wait".into(), 30_000);
+        let own = crate::sync::AckResult {
+            id: o.id.clone(),
+            seq: Some(1),
+            occurred_at: Some(1000),
+            received_at: Some(1000),
+            account_id: Some("a".into()),
+            device_id: Some("dev".into()),
+            error: None,
+        };
+        tab.on_frame(Frame::Ack { batch, results: vec![later(&u.id), own] }, 2001);
+        for n in 0..3 {
+            tab.on_frame(
+                Frame::Caught { scope: space.clone(), to: 1, digest: crate::sync::Digest::of([o.id.as_str()]) },
+                2002 + n,
+            );
+        }
+        assert!(!r9_readable(&mut tab, &u), "U is readable while held");
+        assert!(r9_readable(&mut tab, &o), "the device's own O stays readable");
+        assert!(tab.store.ops.contains_key(&u.id), "U stays on the device");
+        assert!(!tab.take_changes().removed.contains(&u.id), "U is not deleted from the disk");
+        // the server takes U after all: shown again
+        let out = tab.tick(40_000);
+        let Some(Frame::Push { batch, .. }) = out.into_iter().find(|f| matches!(f, Frame::Push { .. })) else {
+            panic!("U goes again")
+        };
+        tab.on_frame(ack(&batch, std::slice::from_ref(&u.id), 2), 40_001);
+        assert!(r9_readable(&mut tab, &u), "U is readable once confirmed");
     }
 }

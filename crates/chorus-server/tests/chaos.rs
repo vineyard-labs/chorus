@@ -123,7 +123,7 @@ impl Dev {
             self.projector.sync(self.store.visible());
         } else {
             let store = &self.store;
-            self.projector.sync_ids(touched, |id| store.ops.get(id).filter(|o| !store.rejected.contains_key(&o.id)));
+            self.projector.sync_ids(touched, |id| store.shown(id));
         }
         self.projector.projection()
     }
