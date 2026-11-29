@@ -198,10 +198,12 @@ chorus-server migrate                   # run pending schema migrations (also au
   step only logs how many there are - nothing is deleted on the strength of a name.
 - Before the rename, the snapshot must pass the restore's own reader: a manifest within its bounds
   (64 MiB, 500,000 attachments) that lists exactly the attachments the copied database marks
-  complete. A snapshot the restore would refuse is not kept, the night records
-  `local nightly backup failed`, and rotation does not run, so the last good snapshot stays. (An
-  installation that outgrows the bound gets that alarm every night: raise the bound in the writer
-  and the reader together.)
+  complete, and its projections must rebuild from its op log to what the copy holds (the same
+  comparison a restore makes after it migrates its copy; a copy of an older schema is checked by the
+  restore that migrates it instead). A snapshot the restore would refuse is not kept, the night
+  records `local nightly backup failed`, and rotation does not run, so the last good snapshot stays.
+  (An installation that outgrows the bound gets that alarm every night: raise the bound in the
+  writer and the reader together.)
 - Chorus takes over a backup directory (`backup.dir`, or `backup --to <dir>`) only when it is new,
   empty, or already marked with `.chorus-backups`; it then writes the marker and makes the
   directory owner-only. A directory holding anything else, even only entries named the way Chorus
@@ -219,25 +221,31 @@ chorus-server migrate                   # run pending schema migrations (also au
   parent. The restore stages owner-only too and reports success only after the published tree and
   its parent directory are synced.
 - Rotation per `keep_*`. Only plain directories count as snapshots: a symlink or junction named
-  like one is ignored, never followed. Before it deletes anything, rotation runs the restore's own
-  database checks on the newest retained copy (manifest bounds and inventory, SQLite integrity, the
-  copy migrated, projections rebuilt from the op log and compared); a copy a restore would refuse
-  never displaces the last restorable one, and with no restorable copy in rotation, every copy
-  stays. After a snapshot rotates out, the backup pool reclaims attachments no retained snapshot
-  names (and a purge removes a purged attachment's pool copy): the pool holds no plaintext for good.
+  like one is ignored, never followed. Before it deletes anything, and only then, rotation asks the
+  restore's own question of the retained copies, newest first: `restore`'s check stages a copy of the
+  snapshot in a `chorus-restore-<id>/` scratch inside the backup directory and runs it end to end
+  (manifest bounds, the database checksum, every attachment's bytes, SQLite integrity, the migration,
+  the projection rebuild); a copy a restore would refuse never displaces the last restorable one, and
+  with no restorable copy in rotation, every copy stays. A check a crash leaves behind is removed by
+  the next backup once it is a day old. After a snapshot rotates out - and whether or not one did -
+  the backup pool reclaims attachments no retained snapshot names (and a purge waits for a copying
+  run before removing a purged attachment's pool copy): the pool holds no plaintext for good.
   **Pre-migration snapshots** (`pre-migrate-<ms>.db`, taken before every migration) are kept
   two-deep once a nightly snapshot on the current schema exists: they are a rollback aid, not an
   archive. They are written under `.unfinished-pre-migrate-<ms>.db` and renamed only once whole; an
-  interrupted one is removed a day later, never counted. A purge never writes them, so a snapshot
-  taken before it keeps a copy of its target until rotation removes it; the purge command says how
-  many predate it.
+  interrupted one is removed a day later, and the purge command counts it with the copies that
+  predate a purge. A purge never writes them, so a snapshot taken before it keeps a copy of its
+  target until rotation removes it; the purge command says how many snapshots, pre-migration copies
+  and leftover restore checks predate it.
 - Before every migration: automatic backup, refuse to migrate if it fails. A database migrated by
   another build (its `last_migration` name is not one of this binary's) is refused rather than
   silently skipped; the error says "a different build" and never the stored name, and a database
   that cannot be opened never names the configured path (fixed categories - the path is not for a
   log or a service's stderr).
 - `GET /admin/health` and Settings → Data show "Last backup: 04:00 today · 212 MB", and the purge
-  state (`purge.scrub_pending`, what work remains, the last failure).
+  state (`purge.scrub_pending`, what work remains, the last failure). "Last backup" names only a
+  snapshot the writer published, and the writer publishes one only after the checks above pass: a
+  snapshot a restore would refuse is never what the page calls a good backup.
 - Phone replica: the owner's Android holds the full account scope; after a restore, it
   reconciles anything newer than the backup (SYNC.md §7.3). While the restore window is open, an
   admin's *Your data* page shows "Restore in progress — N of M devices back" with a Close button
