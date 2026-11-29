@@ -3160,3 +3160,65 @@ fn a_round5_json_pool_queue_is_carried_into_rows() {
         c.query_row("SELECT value FROM server_meta WHERE key = 'purge_pool_owed'", [], |r| r.get(0)).ok();
     assert!(legacy.is_none(), "the round-5 list stays behind after it was carried over");
 }
+
+/// Round 6 item 3 (round 5 review finding 2): round 4's `Pending.pool` never shipped, so no record
+/// carries it; the records that can exist are the integration build's (`28188d4a`, which owes no
+/// pool rows at all) and none from the live server (its build writes no pending record; it holds no
+/// `purge_*` key). A record exactly as the integration build serializes it, with no queue row, must
+/// still be completed: the live file, its pool copy, the audit line and the record itself.
+#[test]
+fn a_pending_purge_the_integration_build_wrote_is_finished_with_its_pool_copy() {
+    let mut w = world();
+    let body: &[u8] = b"zqxmblob the attached bytes";
+    let hash = format!("{:x}", Sha256::digest(body));
+    let pool = w.scratch().join("integration-record-pool");
+    let mut cfg = w.cfg.clone();
+    cfg.backup.dir = Some(pool.clone());
+    // a snapshot holding the attachment, then rotated away: only the pool copy is left
+    let snapshot = backup::create(&cfg, Some(&pool)).unwrap();
+    fs::remove_dir_all(&snapshot).unwrap();
+    let pooled = pool.join("blobs").join(&hash[..2]).join(&hash[2..4]).join(&hash);
+    assert!(pooled.is_file(), "the fixture has the attachment in the backup pool");
+
+    // the integration build's commit, cut short before its file phase: the database is what that
+    // build leaves, and the record is rewritten below as that build serializes it
+    purge::crashes_after(1);
+    purge::run(&cfg, &mut w.c, &purge::Target::Message(M.into()), "integration build").unwrap_err();
+    let raw: String =
+        w.c.query_row("SELECT value FROM server_meta WHERE key = 'purge_pending'", [], |r| r.get(0)).unwrap();
+    let ours: Value = serde_json::from_str(&raw).unwrap();
+    // 28188d4a's `Pending`: these fields, in this order (`deleted` and `exports_done` default)
+    let fields = ["run", "at", "asked", "ids", "authors", "account", "blobs", "uploads", "deleted", "exports_done"];
+    let mut ours_fields: Vec<&str> = ours.as_object().unwrap().keys().map(String::as_str).collect();
+    ours_fields.sort_unstable();
+    let mut theirs_fields = fields.to_vec();
+    theirs_fields.sort_unstable();
+    assert_eq!(ours_fields, theirs_fields, "this build's record no longer has the integration build's shape");
+    let theirs = format!(
+        "{{\"run\":{},\"at\":{},\"asked\":{},\"ids\":{},\"authors\":{},\"account\":{},\"blobs\":{},\"uploads\":{},\
+         \"deleted\":[],\"exports_done\":false}}",
+        ours["run"],
+        ours["at"],
+        ours["asked"],
+        ours["ids"],
+        ours["authors"],
+        ours["account"],
+        ours["blobs"],
+        ours["uploads"]
+    );
+    assert!(ours["blobs"].as_array().unwrap().iter().any(|b| b == &json!(hash)), "the record re-checks the file");
+    exec(&w.c, "UPDATE server_meta SET value = ?1 WHERE key = 'purge_pending'", [theirs]);
+    // ... and the integration build queues no pool work
+    exec(&w.c, "DELETE FROM server_meta WHERE key > 'purge_pool_owed:' AND key < 'purge_pool_owed;'", []);
+    assert!(purge::pool_owed(&w.c).unwrap().is_empty());
+    assert!(!files_with(&w.data(), "zqxmblob").is_empty(), "the cut-short purge left the live file");
+
+    // this build's start finishes it
+    purge::finish_if_pending(&cfg, &w.c);
+    assert!(!purge::pending(&w.c).unwrap(), "the integration build's record was not finished");
+    assert!(files_with(&w.data(), "zqxmblob").is_empty(), "the live file outlived the finished purge");
+    assert!(!pooled.exists(), "the integration build's record left its attachment in the backup pool");
+    assert!(purge::pool_owed(&w.c).unwrap().is_empty(), "the queue was left owing work for nobody");
+    let log = fs::read_to_string(w.data().join("purge.log")).unwrap();
+    assert_eq!(log.lines().filter(|line| line.contains("integration build")).count(), 1, "{log}");
+}

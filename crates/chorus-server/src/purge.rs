@@ -541,6 +541,12 @@ fn save_pending(conn: &Connection, pending: &Pending) -> anyhow::Result<()> {
 /// retries (round 3 finding 4).
 fn finish_recorded(cfg: &Config, conn: &Connection, recorded: &Pending) -> anyhow::Result<()> {
     let mut pending = recorded.clone();
+    // A record from any build owes its pool copies: the integration build (28188d4a) and the round-5
+    // one wrote no row per hash, and a phase an earlier build finished may have deleted live files
+    // (`deleted`) whose pool copies nobody queued. Adding a row that is already there changes
+    // nothing, and a row for a copy no complete snapshot names is always safe to settle by an unlink
+    // (round 6 item 3).
+    owe_pool_copies(conn, pending.pool_candidates().into_iter().chain(pending.deleted.iter().cloned()))?;
     if !pending.exports_done {
         data_locations::erase_files(cfg, conn, &pending.authors)?;
         pending.exports_done = true;
