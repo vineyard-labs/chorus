@@ -1772,7 +1772,7 @@ fn a_purge_cannot_commit_between_the_checks_and_the_publication_of_a_backup() {
 /// while an attachment no purge asks for keeps its pool copy.
 #[test]
 fn a_purge_waits_for_an_active_backup_before_forgetting_the_pool_copy() {
-    let mut w = world();
+    let w = world();
     let body: &[u8] = b"zqxmblob the attached bytes";
     let hash = format!("{:x}", Sha256::digest(body));
     let shared_hash = format!("{:x}", Sha256::digest(b"zqxbshared bytes"));
