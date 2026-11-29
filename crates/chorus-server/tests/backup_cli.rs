@@ -212,14 +212,19 @@ fn restore_accepts_time_dependent_and_pre_0004_projections() {
 
 /// A snapshot taken by an older build (here: before migration 0004) restores with this one: the
 /// restored copy is migrated before it's verified. The snapshot itself stays as it was.
+///
+/// The `backup` command refuses a database this build has not migrated (round 4 finding 2), so the
+/// snapshot is published through the writer the server's own nightly step uses - an older build's
+/// copy is exactly what an upgrade meets.
 #[test]
 fn restore_migrates_a_snapshot_from_an_older_schema() {
     // Build the actual old schema. Lowering a current database's version would retain later
     // tables and would not exercise a real upgrade (new additive migrations expose this).
     let fixture = Fixture::at_schema(3);
-    let backup = fixture.run(&["backup"]);
-    assert!(backup.status.success(), "{}", String::from_utf8_lossy(&backup.stderr));
-    let snapshot = PathBuf::from(String::from_utf8(backup.stdout).unwrap().trim());
+    let mut cfg = chorus_server::config::Config::default();
+    cfg.server.data_dir = fixture.root.join("data");
+    cfg.backup.dir = Some(fixture.root.join("backups"));
+    let snapshot = chorus_server::backup::create(&cfg, None).unwrap();
     let into = fixture.root.join("restored");
     let restored = fixture.run(&["restore", "--from", &snapshot.to_string_lossy(), "--into", &into.to_string_lossy()]);
     assert!(restored.status.success(), "{}", String::from_utf8_lossy(&restored.stderr));
@@ -228,6 +233,19 @@ fn restore_migrates_a_snapshot_from_an_older_schema() {
     let old = Connection::open(snapshot.join("chorus.db")).unwrap();
     assert_eq!(db::schema_version(&old).unwrap(), 3, "the snapshot itself is untouched");
 }
+
+/// Round 4 finding 2: a manual backup of a database this build has not migrated is refused with one
+/// plain message - the server migrates at start - and nothing is created or published.
+#[test]
+fn backup_refuses_a_database_whose_schema_is_not_current() {
+    let fixture = Fixture::at_schema(3);
+    let backup = fixture.run(&["backup"]);
+    let said = String::from_utf8_lossy(&backup.stderr).into_owned();
+    assert!(!backup.status.success(), "an unmigrated database was backed up: {said}");
+    assert!(said.contains("start the server once"), "{said}");
+    assert!(!fixture.root.join("backups").exists(), "a refused backup created or published something");
+}
+
 
 /// A snapshot that verifies but fails while it is applied reports a fixed category: neither text
 /// the snapshot's schema supplies nor the destination path reaches stderr (Astra R8-12).

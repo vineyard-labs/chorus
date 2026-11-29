@@ -327,6 +327,14 @@ fn main() -> anyhow::Result<()> {
             println!("re-projected {n} ops in {:.1?}", t.elapsed());
         }
         Cmd::Backup { to } => {
+            // A snapshot of a database this build has not migrated would be one only a migrating
+            // restore can read; the server migrates at start, so the operator starts it once and
+            // backs up after (round 4 finding 2). One plain message, before anything is written.
+            anyhow::ensure!(cfg.db_path().is_file(), "the server database does not exist");
+            let live = db::open(&cfg.db_path())?;
+            let pending = db::pending_migrations(&live)?;
+            drop(live);
+            anyhow::ensure!(pending == 0, "the database needs migrating first: start the server once, then back up");
             let snapshot = backup::create(&cfg, to.as_deref())?;
             println!("{}", snapshot.display());
             if to.is_none() {

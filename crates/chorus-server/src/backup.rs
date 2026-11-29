@@ -61,6 +61,21 @@ pub(crate) const BLOB_POOL: &str = "blobs";
 const MANIFEST_NAME: &str = "manifest.json";
 const DATABASE_NAME: &str = "chorus.db";
 
+/// The marker a restore-checked snapshot carries: the SHA-256 of the exact manifest
+/// [`check_restorable`] accepted for it (round 4, D-443 (a)). It holds a digest and nothing else,
+/// so it is not user content and needs no data-location entry. [`write_marker`] is the only writer
+/// and [`is_verified`] the only reader.
+const VERIFIED: &str = "verified.json";
+
+/// A marker is one digest: anything larger is not one this code wrote.
+const MAX_MARKER_BYTES: u64 = 4096;
+
+/// What [`VERIFIED`] holds: the digest of the manifest the snapshot was checked for.
+#[derive(Serialize, Deserialize)]
+struct Verified {
+    manifest_sha256: String,
+}
+
 /// A finished snapshot directory, opened with the restore's manifest bounds.
 pub(crate) struct Snapshot {
     directory: PathBuf,
@@ -104,13 +119,6 @@ impl Snapshot {
             }
         }
         total.context("the snapshot's size total is too large")
-    }
-
-    /// The manifest names exactly the blobs the database marks complete (L1): the restore's own
-    /// inventory check, used before a snapshot is published so a broken manifest cannot become a
-    /// backup.
-    pub(crate) fn check_inventory(&mut self) -> anyhow::Result<()> {
-        check_inventory(&self.database_path(), &mut self.manifest.blobs)
     }
 }
 
@@ -719,14 +727,13 @@ fn take(
         file.write_all(&serde_json::to_vec_pretty(&manifest)?)?;
         file.sync_all()?;
         drop(file);
-        // Complete means the restore's own reader accepts it - the bounded manifest (its byte and
-        // blob limits) and the inventory against the copied database - and its projections rebuild
-        // to what the copy holds. A snapshot every restore would refuse is never published, so it
-        // can never be reported as a backup or rotate a good one away (Astra R2-1, round 7 finding
-        // 5).
-        Snapshot::open(&snapshot)
-            .and_then(|mut written| written.check_inventory())
-            .and_then(|()| projection_check(&database))
+        // Complete means the restore's own staged path accepts it, with no schema exception: the
+        // manifest bounds, the database checksum, every attachment's bytes, SQLite's integrity, the
+        // migration of its copy and the projection rebuild - the one answer to "would a restore take
+        // this", asked here before publication. It writes the marker every later reader trusts, so a
+        // snapshot every restore would refuse is never published, never reported as a backup and
+        // never rotates a good one away (round 4 finding 1, D-443 (a)).
+        check_restorable(&snapshot, root)
             .map_err(|error| anyhow::anyhow!("the snapshot would not restore, so it was not kept: {error}"))?;
         // The expensive syncs come first, then one short write reservation covers the final
         // comparison and the rename: a purge cannot commit in the gap between them (Astra R6-6).
@@ -1073,23 +1080,6 @@ fn verify_rebuild(database: &Path) -> anyhow::Result<()> {
     result
 }
 
-/// The writer's last check before publication: the projections a restore rebuilds from the op log
-/// must equal the copy's (round 7 finding 5). A copy of an older schema is not asked: restore
-/// migrates its own copy first, so on that schema the rebuild answers a different question (and
-/// rotation's full check, which migrates a copy, still guards every published copy before deletion).
-fn projection_check(database: &Path) -> anyhow::Result<()> {
-    let copy = open_immutable_readonly(database).map_err(redacted("the snapshot's database could not be opened"))?;
-    let version = db::schema_version(&copy).map_err(redacted("the snapshot's database could not be opened"))?;
-    drop(copy);
-    if version != db::MIGRATIONS.len() {
-        tracing::info!(
-            "the snapshot holds a database of an older schema; the restore that migrates it checks its projections"
-        );
-        return Ok(());
-    }
-    verify_rebuild(database)
-}
-
 /// Rebuild the copy and require every authoritative projection to equal the staged database's.
 /// `Some(table)` is a projection the rebuild did not reproduce; any other failure is reported as one
 /// fixed category, since SQLite's own text can quote what the snapshot's schema supplies.
@@ -1144,10 +1134,70 @@ pub fn restore(from: &Path, into: &Path) -> anyhow::Result<()> {
 
 /// Run every check [`restore`] runs, on a private staged copy made inside `work` (an existing
 /// directory), and publish nothing: the staged copy is removed again. A check that passes is a
-/// restore that would.
+/// restore that would - and it leaves the fact on disk: the marker names the exact manifest this
+/// check accepted, so a later reader needs no second answer to "would a restore take this one"
+/// (round 4, D-443 (a)). A check that fails writes no marker at all.
 pub fn check_restorable(from: &Path, work: &Path) -> anyhow::Result<()> {
     let work = crate::private_fs::pin_trusted_dir(work)?;
-    stage(from, work.path(), |_| Ok(())).map(drop)
+    stage(from, work.path(), |_| Ok(())).map(drop)?;
+    // A snapshot that already carries a marker for this exact manifest is checked again (rotation
+    // does before it deletes anything) but needs no second write.
+    if !is_verified(from) { write_marker(from)?; }
+    Ok(())
+}
+
+/// The digest of a snapshot's manifest as it is on disk right now: what a marker names.
+fn manifest_sha256(snapshot: &Path) -> anyhow::Result<String> {
+    Ok(digest(&snapshot.join(MANIFEST_NAME))?.0)
+}
+
+/// The writer's part file while a marker is replaced (a snapshot whose manifest changed after an
+/// earlier check). A reader never sees half a marker.
+const VERIFIED_PART: &str = ".verified-part-";
+
+/// The one writer of a snapshot's verified marker, called by [`check_restorable`] and by nothing
+/// else, and only after the restore's own staged path passed on this snapshot. It names the
+/// manifest's exact bytes, so any later change to the manifest (a re-digest after damage, an edit)
+/// no longer matches and the snapshot stops counting.
+fn write_marker(snapshot: &Path) -> anyhow::Result<()> {
+    let category = "the snapshot's verification marker could not be written";
+    let bytes =
+        serde_json::to_vec(&Verified { manifest_sha256: manifest_sha256(snapshot)? }).map_err(redacted(category))?;
+    let marker = snapshot.join(VERIFIED);
+    let part = snapshot.join(format!("{VERIFIED_PART}{:08x}", rand::random::<u32>()));
+    let mut file = crate::private_fs::create_private_file(&part).map_err(redacted(category))?;
+    let written = file.write_all(&bytes).and_then(|()| file.sync_all());
+    drop(file);
+    // one rename (it replaces a marker from an earlier manifest), so no reader sees half of one
+    if written.is_err() || fs::rename(&part, &marker).is_err() {
+        let _ = fs::remove_file(&part);
+        return Err(anyhow::anyhow!(category));
+    }
+    // a marker that does not read back as this snapshot's is not a pass
+    ensure!(is_verified(snapshot), "the snapshot's verification marker did not read back");
+    Ok(())
+}
+
+/// The one reader: the digest this snapshot's marker was written for, when a marker is there, is one
+/// this code wrote, and still names the manifest's exact bytes. `None` for no marker (a snapshot
+/// from before the marker existed, or one whose check never passed), a marker that is not the one
+/// this code writes, and a manifest that changed after the check.
+fn marker_digest(snapshot: &Path) -> Option<String> {
+    let path = snapshot.join(VERIFIED);
+    let metadata = path.symlink_metadata().ok()?;
+    if !metadata.file_type().is_file() || metadata.len() > MAX_MARKER_BYTES {
+        return None;
+    }
+    let marker: Verified = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+    (manifest_sha256(snapshot).ok()? == marker.manifest_sha256).then_some(marker.manifest_sha256)
+}
+
+/// Is this snapshot one a restore accepted? The one question eligibility, health, scheduling and
+/// rotation ask of a snapshot: a marker `check_restorable` wrote for exactly its manifest, and
+/// nothing else. A snapshot without a valid marker is never counted, never shown as the last good
+/// backup and never lets an older copy be deleted (round 4).
+pub(crate) fn is_verified(snapshot: &Path) -> bool {
+    marker_digest(snapshot).is_some()
 }
 
 fn restore_with_hook(
@@ -2154,12 +2204,19 @@ mod tests {
             names.sort();
             names
         };
+        // the check's own marker is the one thing it adds; there is one already (the writer's)
         let before = names();
         assert!(before.contains(&"chorus.db".to_string()) && before.contains(&"manifest.json".to_string()));
+        assert!(before.contains(&VERIFIED.to_string()), "the writer checked the snapshot it published");
         let work = root.0.join("work");
         fs::create_dir(&work).unwrap();
         check_restorable(&snapshot, &work).unwrap();
-        assert_eq!(names(), before, "the check reads the snapshot and writes nothing into it");
+        assert_eq!(names(), before, "the check reads the snapshot and writes nothing new into it");
+        assert!(
+            !names().iter().any(|name| name.ends_with("-wal") || name.ends_with("-shm")),
+            "the check leaves no SQLite sidecar: {:?}",
+            names()
+        );
         assert_eq!(fs::read_dir(&work).unwrap().count(), 0, "and leaves nothing in the work directory");
     }
 
@@ -2581,6 +2638,55 @@ mod tests {
         assert!(recorded.contains("local nightly backup failed"), "{recorded}");
         drop(conn);
         assert!(crate::health::latest_backup(&cfg).unwrap().is_none(), "health still reports no backup");
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// A data directory at the schema before this build's last migration, holding one projection row
+    /// its op log does not produce: what an installation that has not started this build yet looks
+    /// like when an operator runs a manual backup.
+    fn data_at_the_previous_schema_with_a_stray_projection(root: &Path) -> Config {
+        fs::create_dir_all(root).unwrap();
+        let mut cfg = Config::default();
+        cfg.server.data_dir = root.to_path_buf();
+        let previous = db::MIGRATIONS.len() - 1;
+        {
+            let conn = db::open(&cfg.db_path()).unwrap();
+            for (_, sql) in &db::MIGRATIONS[..previous] {
+                conn.execute_batch(sql).unwrap();
+            }
+            db::set_meta(&conn, "schema_version", &previous.to_string()).unwrap();
+            conn.execute(
+                "INSERT INTO pref(account_id,device_id,key,value,hlc) VALUES ('alice','','stray','true','1-0-0')",
+                [],
+            )
+            .unwrap();
+        }
+        cfg
+    }
+
+    /// Round 4 finding 2: publication has no schema exception. The copy an older database produces
+    /// is migrated and rebuilt by the restore's own check like any other, so a snapshot a restore
+    /// would refuse is never published - the old `projection_check` returned `Ok` for every older
+    /// schema and published one anyway.
+    #[test]
+    fn an_older_schema_snapshot_restore_rejects_is_not_published() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-old-schema-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let cfg = data_at_the_previous_schema_with_a_stray_projection(&src.0.join("data"));
+
+        let error = format!("{:#}", create(&cfg, None).unwrap_err());
+        assert!(error.contains("would not restore"), "{error}");
+        assert!(error.contains("projection mismatch"), "{error}");
+        // nothing was published under a final or an unfinished name
+        let left: Vec<String> = fs::read_dir(cfg.backup_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| is_snapshot_name(name) || is_unfinished_name(name))
+            .collect();
+        assert!(left.is_empty(), "a refused older-schema snapshot was published: {left:?}");
         fs::remove_dir_all(&src.0).unwrap();
     }
 
