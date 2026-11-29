@@ -1019,9 +1019,12 @@ impl World {
         self.server.start().await;
     }
 
-    /// Everyone online until nothing moves: no frames for a while and every outbox empty.
+    /// Everyone online until nothing moves: no frames for a while and every outbox empty. The
+    /// deadline allows for ACCESS.md §2.3's hold cap: a dependent op held with
+    /// `unknown_parent` is retried every 30 s and ends after five tries, so a run that hits one
+    /// needs about 150 s, not 90 (2026-11-29, a seed-1 thread create whose parent was hidden).
     async fn quiesce(&mut self) {
-        let end = Instant::now() + Duration::from_secs(90);
+        let end = Instant::now() + Duration::from_secs(240);
         loop {
             for d in 0..self.devs.len() {
                 self.connect(d).await;
@@ -1073,7 +1076,7 @@ impl World {
                         )
                     })
                     .collect();
-                panic!("seed {}: no quiescence after 90 s\n{}\n{}", self.seed, state.join("\n"), self.tail());
+                panic!("seed {}: no quiescence after 240 s\n{}\n{}", self.seed, state.join("\n"), self.tail());
             }
         }
     }

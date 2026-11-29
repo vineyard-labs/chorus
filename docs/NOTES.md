@@ -3524,15 +3524,16 @@ its own `chorus-core` with a newer mtime, this worktree's build reuses it: here 
 "cannot find `access` in `chorus_core`". Touching `crates/chorus-core/src/lib.rs` forces the local
 copy to rebuild; do it before a gate in a worktree that shares the target directory.
 
-## chaos: a 90 s quiescence timeout is a wall-clock flake (2026-11-29)
+## chaos: quiescence must allow for the hold cap (2026-11-29)
 
-- `chaos` waits for every outbox to drain with a fixed 90 s deadline (`quiesce`). On a loaded
-  machine it occasionally times out with one op left: a `channel.create` thread whose
-  `parent_message_id` is a message the sender may not see, which `perms::target_hold` answers with
-  `unknown_parent` (a retryable hold, §2.3) — the device retries it every 30 s, so whether 90 s is
-  enough depends on when the retry lands. It passes alone (3 of 4 runs, ~20 s) and failed twice in
-  a gate's parallel run of the whole workspace. Its failure message now prints each device's pending
-  ops (kind, scope, entity, payload) so the next sighting needs no re-run to diagnose.
+- `chaos` waits for every outbox to drain (`quiesce`). Its deadline was 90 s, but §2.3's hold cap
+  retries a dependent op held with `unknown_parent` every 30 s and ends it after five tries, so a
+  run that hits one needs about 150 s. Seed 1 does: a `channel.create` thread whose parent message
+  the sender cannot see (round 7's send-to-an-unknown-channel refusal can leave such a parent
+  unarrived in a permuted batch), which then waits the cap. The deadline is 240 s now, and the
+  failure message prints each device's pending ops (kind, scope, entity, payload) so a sighting
+  needs no re-run to diagnose. Round-7 report: the refusal itself is the brief's item 2a; the
+  alternative, holding both halves, is a §2.3 change for the owner.
 
 ## ACCESS-1a review round 7: A.4 probes are derived from the catalogue (2026-11-29)
 
