@@ -1096,6 +1096,17 @@ threads `now` through `identity::policy`.
   standing is the author's own), and the `space.leave` skip is one function (`own_leave_unobserved`) pinned to its one op,
   one account and one direction.
 
+**Round 6 (1a review r5, Kimi).**
+
+- **A channel, not only a message.** `owner_here` requires `channel_space(channel) == Some(space)`:
+  a channel-only `read.*` (no `message_id`) is a write target in its own right
+  (`access/reference/gates.rs`, `ChannelSubject`), so a channel the log never saw answered as the
+  owner's before while a foreign public channel took the view text. A.4 gains
+  `read.mark@ownch`/`read.set@ownch` — a channel the account may not see vs a fresh channel id —
+  and the offline flow the shortcut was there for stays green: the owner's read mark on a channel
+  created earlier in the same batch (the batch loop projects each op before the next) and in an
+  earlier batch (`reg_r5_owner_read_mark_on_its_own_new_channel_still_passes`).
+
 **Seeds and shrinking.** The test builds its own `ProptestConfig`: `cases` from `ACCESS_CASES`
 (default 18), `rng_seed: RngSeed::Fixed(ACCESS_SEED)` (nightly passes a date seed and prints it),
 and `failure_persistence` pointing at the regression file (which stores the **pre-shrink** seed,
@@ -1348,6 +1359,12 @@ From the round-4 re-review (Opus), answered in round 5:
 | Low 2 the identity-level control depended on a missing gate | the classifier asked directly | `access_differential_catches_planted_leaks` (control 1) |
 | Nit 3 D-453 for an own tombstone skipped the standing check | G1 read standing for every own op | `d453_never_explains_a_standing_refusal_of_an_own_tombstone` |
 | Nit 4 the `space.leave` skip unpinned | `own_leave_unobserved` | `the_own_leave_skip_is_one_op_to_one_account_one_way` |
+
+From the round-5 re-review (Kimi), answered in round 6:
+
+| Finding | Killed by | Case |
+| --- | --- | --- |
+| High 1 a channel-only `read.set` split hidden from unknown for an owner | the owner's `view` shortcut needs the channel projected in the op's own space; A.4's `read.*@ownch` probes | `reg_r5_owner_channel_only_read_set_foreign_and_unknown_answer_alike`, `reg_r5_owner_read_mark_on_its_own_new_channel_still_passes` |
 
 ---
 

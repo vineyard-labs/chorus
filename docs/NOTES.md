@@ -3524,6 +3524,15 @@ its own `chorus-core` with a newer mtime, this worktree's build reuses it: here 
 "cannot find `access` in `chorus_core`". Touching `crates/chorus-core/src/lib.rs` forces the local
 copy to rebuild; do it before a gate in a worktree that shares the target directory.
 
+## ACCESS-1a review round 6 (2026-11-29)
+
+- **A shortcut keyed on "not elsewhere" still says yes to nowhere.** The round-5 owner skip in
+  `read.*` asked `channel_space(..).is_none_or(..)`, so a channel the log never saw kept the owner's
+  `view`; a channel-only `read.set` then answered `ok` for a fresh channel id and the view text for
+  a foreign public one, an oracle. It now needs `channel_space(..) == Some(op space)`; the ordered
+  offline flow (create then mark read, same batch) still passes because the batch loop projects each
+  op before judging the next.
+
 ## ACCESS-1a review round 5 (2026-11-29)
 
 - **An owner shortcut is a claim about where the target is.** `write_decision`'s owner skipped the
