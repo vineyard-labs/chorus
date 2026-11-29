@@ -7,10 +7,17 @@
     python scripts/verify.py --changed  # only the stages what changed since main can affect (D-118)
     python scripts/verify.py --changed=REF  # the same, since REF
     python scripts/verify.py --release  # the Rust tests on the shipping profile (10-15 min after a change)
+    python scripts/verify.py --perf     # the Rust test stage runs ONLY the wall-clock budget tests,
+                                        # each alone and in series (merges and deploys; gate -Perf)
+
+The wall-clock budget tests (TIMING_TESTS) are skipped by every other run: their numbers hold only
+on a quiet machine, so another checkout compiling fails them without saying anything about the
+commit. Each name is checked against `cargo test -- --list` first, so a renamed test fails the run
+instead of silently leaving the list.
 
 It also runs scripts/api-check.py (docs/API.md documents every route).
 
-Run it in full, with --android, before a deploy (AGENTS.md).
+Run it in full, with --android, before a deploy, and with --perf too (AGENTS.md).
 
 Exits non-zero on the first failure and prints the command that failed, then what each step took.
 """
@@ -35,6 +42,33 @@ SCOPES = (
     ('tools/pluralspec-editor/', {'editor'}),
 )
 DOCS = {'AGENTS.md', 'CLAUDE.md', 'LICENSE', 'PRODUCT.md', 'PROGRESS.md', 'README.md'}
+
+# Wall-clock budget tests (SPEC §9): they hold only on a quiet machine, so the default run skips
+# them and --perf runs only them, one at a time. Each entry is a test function name and must match
+# exactly one test; `cargo test -- --list` is checked first so a rename fails instead of drifting.
+# Ratio-based scale tests (search_scale, activity_scale, authors_scale, notifier_scale) stay in the
+# default run: they assert shapes and relative cost, not an absolute number of milliseconds.
+TIMING_TESTS = (
+    # server: first-screen search, catch-up, settle, drain and blob-streaming budgets
+    'sparse_current_view_50k_first_screen_stays_within_budget',
+    'shared_space_catch_up_budget',
+    'sync_budgets',
+    'a_stalled_device_is_closed_at_its_queue_bound_and_catches_up_in_order',
+    'settle_waits_for_inbound_with_empty_outboxes',
+    'a_client_that_disappears_during_drain_is_torn_down',
+    'deep_chain_32_hot_paths_stay_bounded',
+    'the_identity_bench_meets_its_budgets',
+    'a_read_answers_while_a_large_upload_is_being_hashed',
+    'a_write_answers_while_a_large_upload_is_being_hashed',
+    'two_requests_for_one_upload_do_not_interleave',
+    'the_configured_timeout_is_the_one_every_transport_obeys',
+    # core: body, front-system and 10k-switch folds, 500-member resolve
+    'current_and_live_append_budgets',
+    'large_graph_budget',
+    'ten_thousand_own_switches',
+    'ten_thousand_followed_switches',
+    'resolve_500_members',
+)
 
 
 def stages_for(paths):
@@ -79,6 +113,52 @@ def run(cmd, cwd=ROOT, env=None):
         print(f'\n✗ failed: {" ".join(cmd)}', file=sys.stderr)
         timings()
         sys.exit(r.returncode)
+
+
+def cargo_test(profile, extra):
+    """One `cargo test --workspace` step in the chosen profile, with libtest arguments in `extra`."""
+    return ['cargo', 'test', '--workspace', '--profile', profile, '--', *extra]
+
+
+def listed_tests(profile):
+    """The test names cargo would run, so TIMING_TESTS is checked against the real names."""
+    cmd = ['cargo', 'test', '--workspace', '--profile', profile, '--', '--list']
+    print(f'\n▶ {" ".join(cmd)}  (checking TIMING_TESTS)', flush=True)
+    started = time.monotonic()
+    r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, encoding='utf-8', errors='replace')
+    TIMES.append((time.monotonic() - started, ' '.join(cmd)))
+    if r.returncode != 0:
+        print(r.stdout[-6000:], r.stderr[-4000:], file=sys.stderr)
+        print(f'\n✗ failed: {" ".join(cmd)}', file=sys.stderr)
+        timings()
+        sys.exit(r.returncode)
+    names = set()
+    for line in r.stdout.splitlines():
+        name, _, kind = line.partition(': ')
+        if kind.strip() in ('test', 'bench') and name.strip():
+            names.add(name.strip())
+    return names
+
+
+def timing_tests(profile):
+    """Fails on a stale or ambiguous TIMING_TESTS entry; returns the names to skip or to run."""
+    names = listed_tests(profile)
+    hits, stale = {}, []
+    for entry in TIMING_TESTS:
+        found = sorted(n for n in names if entry in n)
+        if not found:
+            stale.append(entry)
+        else:
+            hits[entry] = found
+    ambiguous = {e: f for e, f in hits.items() if len(f) > 1}
+    if stale or ambiguous:
+        for entry in stale:
+            print(f'\n✗ TIMING_TESTS names no test: {entry} (renamed or removed; update scripts/verify.py)', file=sys.stderr)
+        for entry, found in ambiguous.items():
+            print(f'\n✗ TIMING_TESTS matches more than one test: {entry} -> {found}; make it unique', file=sys.stderr)
+        timings()
+        sys.exit(1)
+    return [f for e in TIMING_TESTS for f in hits[e]]
 
 
 def bundle_budgets(dist):
@@ -132,6 +212,7 @@ def main():
         os.environ['CARGO_TARGET_DIR'] = roomy
     quick = '--quick' in sys.argv
     android = '--android' in sys.argv
+    perf = '--perf' in sys.argv
     stages = set(EVERYTHING)
     changed = next((a for a in sys.argv if a == '--changed' or a.startswith('--changed=')), None)
     if changed:
@@ -153,13 +234,21 @@ def main():
         run(['cargo', 'fmt', '--all', '--check'])
         run(['cargo', 'clippy', '--workspace', '--all-targets', '--', '-D', 'warnings'])
         if quick:
-            run(['cargo', 'test', '--workspace'], env={'CHORUS_SIM_SEEDS': '50', 'PROPTEST_CASES': '64'})
+            profile, env = 'dev', {'CHORUS_SIM_SEEDS': '50', 'PROPTEST_CASES': '64'}
         elif '--release' in sys.argv:
-            run(['cargo', 'test', '--workspace', '--release'])
+            profile, env = 'release', None
         else:
             # optimised: the convergence simulator and proptests are CPU-heavy, and speed budgets
             # only hold in optimised builds. Without release's link-time work (Cargo.toml, D-118).
-            run(['cargo', 'test', '--workspace', '--profile', 'gate'])
+            profile, env = 'gate', None
+        if perf:
+            # only the wall-clock budget tests, each alone and in series (merges and deploys)
+            for name in timing_tests(profile):
+                run(cargo_test(profile, ['--nocapture', name]), env=env)
+        else:
+            # the budget tests are skipped: they fail for another checkout's compile, not the commit
+            skip = [a for name in timing_tests(profile) for a in ('--skip', name)]
+            run(cargo_test(profile, skip), env=env)
     if 'wasm' in stages:
         run(['cargo', 'build', '-p', 'chorus-wasm', '--target', 'wasm32-unknown-unknown', '--profile', 'wasm'])
 
