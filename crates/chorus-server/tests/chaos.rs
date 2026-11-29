@@ -1048,12 +1048,27 @@ impl World {
                     .devs
                     .iter()
                     .map(|d| {
+                        let stuck = |restore| {
+                            d.store
+                                .pending(&BTreeSet::new(), usize::MAX, restore)
+                                .into_iter()
+                                .map(|o| {
+                                    format!(
+                                        "{} {} {} {:?}",
+                                        o.kind,
+                                        o.scope,
+                                        o.entity_id.unwrap_or_default(),
+                                        o.payload
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                        };
                         format!(
-                            "{}: connected {}, outbox {}, restoring {}, uploads due {:?}",
+                            "{}: connected {}, outbox {:?}, restoring {:?}, uploads due {:?}",
                             d.name,
                             d.conn.is_some(),
-                            d.store.pending(&BTreeSet::new(), usize::MAX, false).len(),
-                            d.store.pending(&BTreeSet::new(), usize::MAX, true).len(),
+                            stuck(false),
+                            stuck(true),
                             d.uploads_due
                         )
                     })

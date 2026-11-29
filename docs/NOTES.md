@@ -3524,6 +3524,16 @@ its own `chorus-core` with a newer mtime, this worktree's build reuses it: here 
 "cannot find `access` in `chorus_core`". Touching `crates/chorus-core/src/lib.rs` forces the local
 copy to rebuild; do it before a gate in a worktree that shares the target directory.
 
+## chaos: a 90 s quiescence timeout is a wall-clock flake (2026-11-29)
+
+- `chaos` waits for every outbox to drain with a fixed 90 s deadline (`quiesce`). On a loaded
+  machine it occasionally times out with one op left: a `channel.create` thread whose
+  `parent_message_id` is a message the sender may not see, which `perms::target_hold` answers with
+  `unknown_parent` (a retryable hold, §2.3) — the device retries it every 30 s, so whether 90 s is
+  enough depends on when the retry lands. It passes alone (3 of 4 runs, ~20 s) and failed twice in
+  a gate's parallel run of the whole workspace. Its failure message now prints each device's pending
+  ops (kind, scope, entity, payload) so the next sighting needs no re-run to diagnose.
+
 ## ACCESS-1a review round 7: A.4 probes are derived from the catalogue (2026-11-29)
 
 - **A hand list of probe kinds will always fall behind.** Every round found the next kind someone had
