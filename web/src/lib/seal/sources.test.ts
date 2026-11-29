@@ -497,17 +497,21 @@ const FILE_KEY_PATH = /['"`](?:file_key|avatar_key|banner_key)['"`]/g;
  * length — which the quoted-path pattern cannot see. The value is the member read itself
  * (`card.avatar_key`, `value?.avatar_key`, `node["avatar_key"]`) or a name it was bound to first: a
  * destructuring with or without a rename (`const { avatar_key: avatar } = card`) or an assignment
- * from the read. Naming the value is not the rule by itself, so the scan flags it only where it is
- * judged — decoded, its length read, or compared with the 32 bytes a file key decodes to. An
- * ordinary read forwarded elsewhere stays page code (laneB E1 fix-r4 F8, fix-r5 F7).
+ * from the read. A name bound one level inside another destructuring (`const { card: { avatar_key } }
+ * = op`) is followed too, and so is a name assigned from an expression that uses one of these
+ * (`const bytes = unb64(avatar_key)`), a few steps deep. Naming the value is not the rule by itself,
+ * so the scan flags it only where it is judged — decoded, its length read, or compared with the 32
+ * bytes a file key decodes to. An ordinary read forwarded elsewhere stays page code (laneB E1 fix-r4
+ * F8, fix-r5 F7, r5 review nit 6).
  *
- * Every pattern is bounded (`{0,300}` windows, no nested quantifier) because this runs over every
- * production source, the generated ones included.
+ * Every pattern is bounded (`{0,300}` windows; the one nested group's alternatives start with
+ * different characters, so it cannot backtrack) because this runs over every production source, the
+ * generated ones included.
  */
 const FILE_KEY_MEMBER =
   /\b([A-Za-z0-9_$]+)\s*(?:\?\.|\.)\s*(file_key|avatar_key|banner_key)\b|\b([A-Za-z0-9_$]+)\s*\[\s*['"`](file_key|avatar_key|banner_key)['"`]\s*\]/g;
-/** A destructuring's `{…}`: the names it binds. */
-const FILE_KEY_DESTRUCTURE = /(?:const|let|var)\s*\{([^}\n]{0,300})\}\s*=/g;
+/** A destructuring's `{…}`, one nested `{…}` included: the names it binds. */
+const FILE_KEY_DESTRUCTURE = /(?:const|let|var)\s*\{((?:[^{}\n]|\{[^{}\n]{0,300}\}){0,300})\}\s*=/g;
 /** A name a value is assigned to, and the value's own text. */
 const FILE_KEY_ASSIGNED = /(?:const|let|var)\s+([A-Za-z0-9_$]+)\s*=\s*([^;\n]{0,300})/g;
 /** A member read of a file-key name, inside a destructuring's braces or an assignment's value. */
@@ -540,8 +544,23 @@ function fileKeyRuleCopies(source: string): string[] {
   for (const match of code.matchAll(FILE_KEY_DESTRUCTURE)) {
     for (const name of match[1].matchAll(FILE_KEY_BOUND)) values.add(name[2] ?? name[1]);
   }
-  for (const match of code.matchAll(FILE_KEY_ASSIGNED)) {
+  const assigned = [...code.matchAll(FILE_KEY_ASSIGNED)];
+  for (const match of assigned) {
     if (FILE_KEY_READ.test(match[2])) values.add(match[1]);
+  }
+  // a name assigned from an expression that uses one of these (`const bytes = unb64(avatar_key)`)
+  // holds the value too: followed a few steps, so a decode into a new name is judged where it is
+  // judged (r5 review nit 6)
+  for (let step = 0; step < 3; step++) {
+    const before = values.size;
+    for (const match of assigned) {
+      if (values.has(match[1])) continue;
+      const uses = [...values].some((value) =>
+        new RegExp(`(?<![A-Za-z0-9_$.])${escapeRegex(value)}(?![A-Za-z0-9_$])`).test(match[2]),
+      );
+      if (uses) values.add(match[1]);
+    }
+    if (values.size === before) break;
   }
   for (const value of values) {
     // the rule is the decoded length compared with the key's size, however the value is spelled; a
@@ -606,6 +625,27 @@ describe('one answer to "may this value stand at this sealed path" (D-443, R10)'
     ).not.toEqual([]);
     // a forwarded alias is not the rule, however it is spelled
     expect(fileKeyRuleCopies('const { avatar_key: avatar } = card;\nrender(avatar);')).toEqual([]);
+  });
+
+  it('follows a decode into a new name, and a nested destructuring (laneB E1 r5 review nit 6)', () => {
+    for (const source of [
+      // decoded into a name of its own, then the length judged there
+      'const { avatar_key } = card;\nconst bytes = unb64(avatar_key);\nif (bytes.length !== 32) throw bad;',
+      'const avatar = card.avatar_key;\nconst raw = unb64(avatar as string);\nif (raw.length !== 32) throw bad;',
+      // the member destructured from inside another, kept or renamed
+      'const { card: { avatar_key } } = op;\nif (unb64(avatar_key).length !== 32) throw bad;',
+      'const { card: { avatar_key: avatar } } = op;\nconst raw = unb64(avatar);\nif (raw.length !== 32) throw bad;',
+    ]) {
+      expect(fileKeyRuleCopies(source), source).not.toEqual([]);
+    }
+    for (const source of [
+      // the same names forwarded, or decoded to be used: not the rule
+      'const { avatar_key } = card;\nconst bytes = unb64(avatar_key);\nuse(bytes);',
+      'const { card: { avatar_key } } = op;\nrender(avatar_key);',
+      'const { card: { name } } = op;\nif (name.length !== 32) throw bad;',
+    ]) {
+      expect(fileKeyRuleCopies(source), source).toEqual([]);
+    }
   });
 
   it('no production file under web/src names a sealed file-key path', () => {
