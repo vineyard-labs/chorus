@@ -2,7 +2,8 @@
 // SyncClient with a fake Web Locks manager, socket, replica and storage. Astra r7 #2: a tab that
 // read the disk while another tab synced must not send from that memory — not when the lock is
 // free at once, not while its takeover is still reading the disk (an `online` or focus event, a
-// local write) — and a tab with a restore copy listed does not take over at all.
+// local write) — and a tab with a restore copy listed does not take over at all. r9 A: a takeover
+// builds its replica again from what is saved (a second `begin`), as a reload does.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { whenLocked } from './lifecycle';
 import type { DeviceRecord } from './persist';
@@ -34,14 +35,14 @@ vi.mock('../core/pkg/chorus_wasm.js', () => ({
   newId: () => 'id',
   WebReplica: {
     begin: () => ({
-      addOps() {}, indexStep: () => true, adopt: () => true, setWindow() {}, disconnect() {},
+      ...(log.push('begin'), {}),
+      addOps() {}, indexStep: () => true, adopt: () => true, setWindow() {}, disconnect() {}, free() {},
       connect: () => { log.push('hello'); return '{"t":"hello"}'; },
       onFrame: () => '[]', held: () => '[]', tick: () => '[]',
       takeChanges: () => '{"ops":[],"hlc_last":"","meta":{}}',
       projection: () => '{"rows":{},"sets":{},"fronts":{},"opaque":0}', projectionDelta: () => '{"full":true}', projectionDigest: () => '',
       absorb: () => { log.push('absorb'); },
       adoptLocal: () => '[]',
-      reloadMeta: () => { log.push('reload-meta'); },
       takeoverRefused: (meta: string) => ((meta ? JSON.parse(meta) : {}).restoring ?? []).length > 0,
     }),
   },
@@ -138,8 +139,8 @@ describe('a tab that read the disk while another synced (Astra r7 #2)', () => {
     await followerTakingOver('before-claim');
     const hello = log.indexOf('hello');
     expect(hello).toBeGreaterThan(-1);
-    expect(log.indexOf('reload-meta')).toBeGreaterThan(-1);
-    expect(log.indexOf('reload-meta')).toBeLessThan(log.indexOf('socket'));
+    expect(log.filter((l) => l === 'begin')).toHaveLength(2); // the cold start, then the takeover's build
+    expect(log.lastIndexOf('begin')).toBeLessThan(log.indexOf('socket'));
   });
 
   it('opens no socket and saves no metadata while its takeover is still reading the disk', async () => {
@@ -164,8 +165,8 @@ describe('a tab that read the disk while another synced (Astra r7 #2)', () => {
     expect(log).not.toContain('save-meta');
     open();
     await settle();
-    expect(log.indexOf('reload-meta')).toBeGreaterThan(-1);
-    expect(log.indexOf('reload-meta')).toBeLessThan(log.indexOf('socket'));
+    expect(log.filter((l) => l === 'begin')).toHaveLength(2);
+    expect(log.lastIndexOf('begin')).toBeLessThan(log.indexOf('socket'));
   });
 });
 
@@ -179,7 +180,7 @@ describe('a restore is not handed over (D-467)', () => {
     expect(c.restoreElsewhere).toBe(true);
     expect(log).not.toContain('socket');
     expect(log).not.toContain('absorb');
-    expect(log).not.toContain('reload-meta');
+    expect(log.filter((l) => l === 'begin')).toHaveLength(1); // no takeover build
     expect(log).not.toContain('save-meta');
     expect(locks.holder).toBeNull();
   });
@@ -191,7 +192,7 @@ describe('a restore is not handed over (D-467)', () => {
     await settle();
     expect(c.restoreElsewhere).toBe(false);
     expect(log).toContain('socket');
-    expect(log).not.toContain('reload-meta');
+    expect(log.filter((l) => l === 'begin')).toHaveLength(1);
   });
 
   it('decides once it holds the lock: lead, take over, or refuse', () => {

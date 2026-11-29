@@ -248,23 +248,19 @@ impl WebReplica {
         wrap(self.0.adopt_local(ops_json, now as i64))
     }
 
-    /// The syncing tab's saved op copies and evicted ids (JSON arrays): this tab catches up.
+    /// The syncing tab's saved op copies and evicted ids (JSON arrays), as it broadcast them: this
+    /// tab catches up. Not a takeover: that builds a replica again from what is saved.
     pub fn absorb(&mut self, ops_json: &str, removed_json: &str) -> Result<(), JsError> {
         self.0.absorb(ops_json, removed_json).map_err(|m| JsError::new(&m))
     }
 
     /// The sync lock came to this tab after it read the disk: true when it may not take over,
     /// because the saved metadata (`meta_json`, `''` when none) or its memory lists a restore copy
-    /// (D-467, SYNC §6.5). Otherwise read the saved ops with `absorb`, then `reloadMeta`.
+    /// (D-467, SYNC §6.5). Otherwise build a replica again from what is saved (`begin`, `addOps`,
+    /// `adopt`), as a reload does (r9 A).
     #[wasm_bindgen(js_name = takeoverRefused)]
     pub fn takeover_refused(&self, meta_json: &str) -> Result<bool, JsError> {
         self.0.takeover_refused(meta_json).map_err(|m| JsError::new(&m))
-    }
-
-    /// This tab takes over syncing from what the last syncing tab saved.
-    #[wasm_bindgen(js_name = reloadMeta)]
-    pub fn reload_meta(&mut self, meta_json: &str, hlc_last: &str, now: f64) -> Result<(), JsError> {
-        self.0.reload_meta(meta_json, hlc_last, now as i64).map_err(|m| JsError::new(&m))
     }
 
     /// A windowed replica (SYNC §6.5): keep message-family ops written since `window` (epoch

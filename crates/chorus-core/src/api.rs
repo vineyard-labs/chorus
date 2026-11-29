@@ -592,7 +592,8 @@ impl JsonReplica {
         Ok(js(&self.0.adopt_local(ops, now)))
     }
 
-    /// The syncing tab's saved op copies (JSON array) and evicted ids (JSON array).
+    /// The syncing tab's saved op copies (JSON array) and evicted ids (JSON array), as it broadcast
+    /// them. Not a takeover: that builds the replica again from what is saved.
     pub fn absorb(&mut self, ops_json: &str, removed_json: &str) -> Result<(), String> {
         let ops = parse_ops(ops_json)?;
         let removed: Vec<String> = parse("removed ids", removed_json)?;
@@ -602,21 +603,12 @@ impl JsonReplica {
 
     /// Whether this tab, which read the disk before it held the sync lock, may not take over:
     /// the saved metadata (`meta_json`, empty when none was saved) or its memory lists a restore
-    /// copy still on its way (D-467, SYNC §6.5). If not refused, read the saved ops with `absorb`
-    /// and then `reload_meta`.
+    /// copy still on its way (D-467, SYNC §6.5). If not refused, build the replica again from what is
+    /// saved (`begin`, `add_ops`, `adopt`: r9 A), as a reload does.
     pub fn takeover_refused(&self, meta_json: &str) -> Result<bool, String> {
         let meta: Option<crate::sync::MemStore> =
             if meta_json.trim().is_empty() { None } else { Some(parse("meta", meta_json)?) };
         Ok(self.0.takeover_refused(meta.as_ref()))
-    }
-
-    /// Take over syncing from what the last syncing tab saved (`meta_json`, `hlc_last`: empty
-    /// strings when nothing was).
-    pub fn reload_meta(&mut self, meta_json: &str, hlc_last: &str, now: i64) -> Result<(), String> {
-        let meta = if meta_json.trim().is_empty() { None } else { Some(parse("meta", meta_json)?) };
-        let hlc = if hlc_last.is_empty() { None } else { Some(hlc_last.parse().map_err(|e| format!("{e}"))?) };
-        self.0.reload_meta(meta, hlc, now);
-        Ok(())
     }
 
     /// Keep only message-family ops written since `window` ms (SYNC §6.5); `None` = everything.

@@ -1646,6 +1646,38 @@ impl MemStore {
         self.ops.values().filter(|o| !self.rejected.contains_key(&o.id))
     }
 
+    /// The one filter of a saved row on its way into a replica built from what is saved (r9 A: the
+    /// builder is [`crate::replica::Replica::begin`], then `add_ops` for every row, then
+    /// `settle_saved`). The saved metadata is read first and is the truth; for each row:
+    /// - a row a saved tombstone names that the server never stamped was given up: it is not loaded
+    ///   and leaves the disk (`removed`) — a journal or a late write may have put it back;
+    /// - a server copy of a tombstoned op is newer than the tombstone: the tombstone goes, the copy
+    ///   stays (a tombstone names one op id and never removes a newer copy);
+    /// - a confirmed row or a restore copy of a scope the saved list no longer names is forgotten
+    ///   (the account lost it; [`ClientStore::forget`] semantics); the device's own unsent ops stay,
+    ///   to be refused with a reason. Without a saved scope list nothing is filtered by scope.
+    ///
+    /// True when `o` belongs in the replica.
+    pub(crate) fn admit_saved(&mut self, o: &Op) -> bool {
+        if self.dropped.contains(&o.id) {
+            if o.seq.is_none() {
+                self.removed.insert(o.id.clone());
+                return false;
+            }
+            self.dropped.remove(&o.id);
+            self.meta_dirty = true;
+        }
+        if !self.scopes.is_empty() && !self.scopes.contains(&o.scope) {
+            let restoring = self.restoring.remove(&o.id);
+            if restoring || o.seq.is_some() {
+                self.meta_dirty |= restoring;
+                self.removed.insert(o.id.clone());
+                return false;
+            }
+        }
+        true
+    }
+
     /// Whether `id` is on the restoring list: every "is this op being restored" question of the
     /// store goes through here, an index lookup ([`RestoreQueue::contains`]).
     pub(crate) fn is_restoring(&self, id: &str) -> bool {

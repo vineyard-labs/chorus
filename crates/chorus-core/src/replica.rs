@@ -106,30 +106,23 @@ impl Replica {
         }
     }
 
-    /// Rebuild from persisted metadata and ops.
+    /// Rebuild from persisted metadata and ops: [`Replica::begin`], every row through
+    /// [`Replica::add_ops`], then [`Replica::settle_saved`] — the one way a replica is built from
+    /// what is saved (r9 A), whether it is a cold start, a reload or a tab taking over.
     pub fn restore(device_id: &str, node: u32, meta: Option<MemStore>, ops: Vec<Op>, hlc_last: Option<Hlc>) -> Replica {
-        let mut store = meta.unwrap_or_default();
-        store.ops = crate::sort::map(ops.into_iter().map(|o| (o.id.clone(), o)));
-        store.dirty.clear();
-        store.meta_dirty = false;
-        let mut clock = match hlc_last {
-            Some(h) => HlcClock::resume(node, h),
-            None => HlcClock::new(node),
-        };
-        // A new op's HLC must be above everything this device already holds, or a merge can put a
-        // dependent before its parent (SYNC §6.1): a missing or stale `hlc_last` does not excuse the
-        // pending ops still in the store. The newest op's own clock is the best "now" to merge with.
-        if let Some(max) = store.ops.values().map(|o| o.hlc).max() {
-            clock.observe(max, max.pt);
-        }
-        let had_ops = !store.ops.is_empty();
-        let mut r =
-            Replica { engine: ClientEngine::new(device_id), store, clock, projector: Projector::new(), indexing: None };
-        if had_ops {
-            r.forget_dangling_restores();
-        }
-        r.relist_unsent();
+        let mut r = Replica::begin(device_id, node, meta, hlc_last);
+        r.add_ops(ops);
+        r.settle_saved();
         r
+    }
+
+    /// The end of building a replica from what is saved, once every saved row went through
+    /// [`Replica::add_ops`]: what needs all of them. A restoring id whose op is not held goes; ops
+    /// the saved outbox does not list go back in it; a retry deadline is kept only for an op still on
+    /// its way. Nothing of a previous tab's memory is added: what is saved is the truth (r9 A).
+    fn settle_saved(&mut self) {
+        self.forget_dangling_restores();
+        self.relist_unsent();
     }
 
     /// Unconfirmed ops of this device that the metadata doesn't list go back in the outbox, in
@@ -152,7 +145,7 @@ impl Replica {
         crate::sort::ord(&mut unsent);
         self.store.local_order.extend(unsent.into_iter().map(|(_, id)| id));
         // Show the outbox in the order the ops were made (by clock), not "whatever was listed, then
-        // the rest" - `reload_meta` appends this tab's ops after another tab's list. **Safety does
+        // the rest" - another tab's saved list need not name this tab's ops. **Safety does
         // not depend on this**: the engine holds a dependent behind the op that creates what it
         // names wherever it sits (`ClientEngine::fill_batch`); the order is for the person reading
         // the queue.
@@ -188,8 +181,9 @@ impl Replica {
     /// catches up, and ops it evicted leave (SYNC §6.1). Nothing here is saved again.
     pub fn absorb(&mut self, ops: Vec<Op>, removed: Vec<String>) {
         for o in ops {
-            // a confirmed copy never goes back to pending here: a broadcast, or the takeover's read
-            // of the disk, which never meets a demoted copy (D-467, [`Replica::takeover_refused`])
+            // a confirmed copy never goes back to pending here: a broadcast is older than what
+            // this tab may have heard since (a takeover does not come through here: it builds the
+            // replica again from what is saved, [`Replica::restore`])
             if let Some(mine) = self.store.ops.get(&o.id)
                 && mine.seq.is_some()
                 && o.seq.is_none()
@@ -210,10 +204,10 @@ impl Replica {
     /// Whether a tab that read the disk before it held the sync lock must not take over (D-467,
     /// SYNC §6.5): the saved metadata (`meta`) or this tab's memory lists a restore copy still on its
     /// way. A restore is never handed between tabs; the refused tab tells the person to finish in
-    /// the other tab or reload this one, a fresh start from the disk. So a takeover that goes ahead
-    /// never meets a demoted copy, and reads the saved ops as a broadcast ([`Replica::absorb`]).
-    /// Conservative on purpose: a saved id whose op the disk no longer holds (metadata of an older
-    /// build that cancelled it) refuses too; the fresh start drops it ([`Replica::adopt`]).
+    /// the other tab or reload this one. A takeover that goes ahead builds its replica again from
+    /// what is saved, as a reload does ([`Replica::begin`], r9 A). Conservative on purpose: a saved
+    /// id whose op the disk no longer holds (metadata of an older build that cancelled it) refuses
+    /// too; the fresh start drops it ([`Replica::settle_saved`]).
     pub fn takeover_refused(&self, meta: Option<&MemStore>) -> bool {
         self.store.restore_pending()
             || meta
@@ -248,62 +242,45 @@ impl Replica {
         self.store.ops.insert(o.id.clone(), o);
     }
 
-    /// This tab takes over syncing: the metadata as the last syncing tab saved it (cursors,
-    /// scopes, outbox, tombstones), plus anything of this tab's own that isn't listed there; the
-    /// clock goes past the saved one. Read the saved ops first ([`Replica::absorb`]), and only when
-    /// [`Replica::takeover_refused`] said no: then the saved restoring list holds nothing on its way.
-    pub fn reload_meta(&mut self, meta: Option<MemStore>, hlc_last: Option<crate::hlc::Hlc>, now: i64) {
-        if let Some(m) = meta {
-            let mine = std::mem::take(&mut self.store.local_order);
-            self.store.epoch = m.epoch;
-            self.store.cursors = m.cursors;
-            self.store.scopes = m.scopes;
-            self.store.local_order = m.local_order;
-            self.store.rejected = m.rejected;
-            self.store.restoring = m.restoring;
-            self.store.restore_version += 1;
-            // What the person gave up in the last syncing tab: this tab may still hold a copy (it
-            // missed the removal when that tab closed). It goes here as it went there (r7 O0).
-            self.store.dropped.extend(m.dropped);
-            let dropped: Vec<String> = self.store.dropped.iter().cloned().collect();
-            for id in dropped {
-                self.store.restoring.remove(&id);
-                if self.store.ops.remove(&id).is_some() {
-                    self.store.touched.insert(id.clone());
-                    self.store.removed.insert(id);
-                }
-            }
-            self.store.dismissed_parents.extend(m.dismissed_parents);
-            for id in mine {
-                if !self.store.local_order.contains(&id) {
-                    self.store.local_order.push(id);
-                }
-            }
-            let ops = &self.store.ops;
-            self.store.local_order.retain(|id| ops.get(id).is_some_and(|o| o.seq.is_none()));
-        }
-        if let Some(h) = hlc_last {
-            self.clock.observe(h, now.max(0) as u64);
-        }
-        self.relist_unsent();
-        self.store.meta_dirty = true;
-    }
-
     /// Open from a snapshot (CLIENTS.md §4.3): start with the persisted metadata only, feed the
     /// ops in slices ([`Replica::add_ops`]), index them a slice at a time
     /// ([`Replica::index_step`]), then [`Replica::adopt`] the snapshot the UI is already showing.
     /// Local ops can be created meanwhile; don't read the projection or sync until adopted.
+    ///
+    /// The start of the one builder of a replica from what is saved (r9 A): the saved metadata
+    /// first, every saved row through [`Replica::add_ops`], and the end in [`Replica::adopt`] (or
+    /// [`Replica::restore`], which is all three). A cold start, a reload and a tab taking over all
+    /// come this way; nothing else turns saved rows into a replica's state.
     pub fn begin(device_id: &str, node: u32, meta: Option<MemStore>, hlc_last: Option<Hlc>) -> Replica {
-        Replica::restore(device_id, node, meta, Vec::new(), hlc_last)
+        let mut store = meta.unwrap_or_default();
+        store.ops = Default::default();
+        store.dirty.clear();
+        store.touched.clear();
+        store.removed.clear();
+        store.meta_dirty = false;
+        let clock = match hlc_last {
+            Some(h) => HlcClock::resume(node, h),
+            None => HlcClock::new(node),
+        };
+        Replica { engine: ClientEngine::new(device_id), store, clock, projector: Projector::new(), indexing: None }
     }
 
-    /// Persisted ops (a slice of them). A copy this session already holds wins.
+    /// Persisted ops (a slice of them), each admitted against the saved metadata
+    /// ([`MemStore::admit_saved`]: saved tombstones, the saved scope list). A copy this session
+    /// already holds (made while opening) wins.
     pub fn add_ops(&mut self, ops: Vec<Op>) {
         for o in ops {
-            if self.store.restoring.contains(&o.id) && !self.store.ops.contains_key(&o.id) {
+            if self.store.ops.contains_key(&o.id) || !self.store.admit_saved(&o) {
+                continue;
+            }
+            // A new op's HLC must be above everything this device already holds, or a merge can put
+            // a dependent before its parent (SYNC §6.1): a missing or stale `hlc_last` does not
+            // excuse the pending ops on the disk.
+            self.clock.observe(o.hlc, o.hlc.pt);
+            if self.store.restoring.contains(&o.id) {
                 self.store.restore_version += 1;
             }
-            self.store.ops.entry(o.id.clone()).or_insert(o);
+            self.store.ops.insert(o.id.clone(), o);
         }
     }
 
@@ -330,8 +307,7 @@ impl Replica {
         while !self.index_step(usize::MAX) {}
         self.indexing = None;
         // ops created or changed while opening: the snapshot can't include them
-        self.forget_dangling_restores();
-        self.relist_unsent();
+        self.settle_saved();
         let fresh = self.store.take_touched();
         let ok = self.projector.adopt(snapshot, &fresh);
         let store = &self.store;
@@ -717,9 +693,9 @@ mod tests {
         assert_eq!(order, vec![parent.id.clone(), dependent.id.clone()], "by clock, the parent first");
     }
 
-    /// The second review of the ordering rule (A): safety cannot depend on the outbox order. Another
-    /// tab taking over syncing (`reload_meta` appends this tab's ops after the other's list) and a
-    /// tab adopting another's ops (`adopt_local` appends) can both leave `[dependent, parent]`. The
+    /// The second review of the ordering rule (A): safety cannot depend on the outbox order. An
+    /// outbox saved by an older build, two tabs in the same millisecond, and a tab adopting another's
+    /// ops (`adopt_local` appends) can all leave `[dependent, parent]`. The
     /// engine holds the dependent wherever it sits, so the parent goes first and the dependent after
     /// its ack - otherwise the server would refuse the dependent for good.
     #[test]
@@ -758,15 +734,11 @@ mod tests {
             }
         };
 
-        // (A1) this tab made the parent, another tab's metadata lists only the dependent
+        // (A1) the outbox lists the dependent first, whatever put it there
         let mut tab = Replica::new("dev", 9);
         let (parent, _) = tab.create(send(1), &now(1000), [4; 10]).unwrap();
         let (dependent, _) = tab.create(pin(2), &now(2000), [5; 10]).unwrap();
-        let mut changes = tab.take_changes();
-        let mut meta = changes.meta.take().expect("metadata");
-        meta.local_order = vec![dependent.id.clone()];
-        meta.meta_dirty = false;
-        tab.reload_meta(Some(meta), Some(changes.hlc_last), 3000);
+        tab.store.local_order = vec![dependent.id.clone(), parent.id.clone()];
         assert_eq!(tab.store.local_order, vec![dependent.id.clone(), parent.id.clone()], "the order under test");
         tab.engine.state = ClientState::Live;
         let frames = tab.engine.pump(&tab.store);
@@ -1206,9 +1178,8 @@ mod tests {
         let last = leader.take_changes();
         let mut store_ops = saved.ops;
         store_ops.extend(last.ops);
-        // the follower takes over: the saved metadata, the saved ops, its own clock past the saved one
-        follower.add_ops(store_ops);
-        follower.reload_meta(last.meta, Some(last.hlc_last), 5002);
+        // the follower takes over: built again from what is saved (r9 A), its clock past the saved one
+        let mut follower = Replica::restore("dev", 1, last.meta, store_ops, Some(last.hlc_last));
         assert!(follower.clock.last >= last.hlc_last);
         let hello = follower.connect(ClockReading { wall: 5002, mono: None, boot_id: None }, "tok");
         exchange(&mut follower, &mut server, vec![hello]);
@@ -1222,7 +1193,7 @@ mod tests {
     /// the new epoch, its demoted copy of message M and M's place on the restoring list, then closed
     /// before M reached the server. The follower still held M confirmed (old epoch): `absorb` keeps
     /// a confirmed copy over a pending one (a stale broadcast must not undo a confirmation), so after
-    /// `reload_meta` M was on the restoring list with an old `seq` - in neither queue - and with the
+    /// r6's `reload_meta` M was on the restoring list with an old `seq` - in neither queue - and with the
     /// epoch already new, the next welcome does not reconcile again. M was never restored, and a
     /// fresh reaction went out at once against a server without M. The saved outbox is the truth on
     /// takeover: M goes first, flagged restore, and the reaction only after M's ack.
@@ -1336,16 +1307,12 @@ mod tests {
     }
 
     /// What `web/src/lib/sync/client.ts` does when the lock comes to a tab that read the disk
-    /// before it held the lock (D-467): a takeover, unless a restore copy is listed — then the tab
-    /// is refused and the person reloads it, a fresh start from what is on disk.
+    /// before it held the lock (D-467, r9 A): refused while a restore copy is listed — the person
+    /// reloads it — and otherwise a takeover, which builds the replica again from what is saved, as
+    /// the reload does. Nothing of the old tab's memory is carried over: what it made is on the disk.
     fn take_over_or_reload(follower: Replica, disk: Vec<Op>, meta: MemStore, hlc: crate::hlc::Hlc) -> (Replica, bool) {
-        let mut follower = follower;
-        if follower.takeover_refused(Some(&meta)) {
-            return (Replica::restore("dev", 1, Some(meta), disk, Some(hlc)), true);
-        }
-        follower.absorb(disk, Vec::new());
-        follower.reload_meta(Some(meta), Some(hlc), 5002);
-        (follower, false)
+        let refused = follower.takeover_refused(Some(&meta));
+        (Replica::restore("dev", 1, Some(meta), disk, Some(hlc)), refused)
     }
 
     /// Astra r7 finding 1, both starting states. The leader reconciles with a restored server and
@@ -1621,25 +1588,9 @@ mod tests {
         assert!(pushed(&follower.tick(60_000)).is_empty(), "{how:?}: nor does a later tick");
     }
 
+    /// A tab taking over reads the dismissed parents the last syncing tab saved.
     #[test]
-    fn reload_meta_unions_dismissed_parents_with_the_tabs_own() {
-        let mut tab = Replica::new("dev", 1);
-        tab.store.dismissed_parents.insert(("channel".into(), "dismissed-locally".into()));
-        let mut persisted = crate::sync::MemStore::default();
-        persisted.dismissed_parents.insert(("message".into(), "dismissed-elsewhere".into()));
-        tab.reload_meta(Some(persisted), None, 1000);
-        assert_eq!(
-            tab.store.dismissed_parents,
-            std::collections::BTreeSet::from([
-                ("channel".to_string(), "dismissed-locally".to_string()),
-                ("message".to_string(), "dismissed-elsewhere".to_string()),
-            ]),
-            "a local dismissal must survive reloading the last syncing tab's metadata"
-        );
-    }
-
-    #[test]
-    fn reload_meta_preserves_dismissed_parents() {
+    fn a_takeover_preserves_dismissed_parents() {
         let acct = crate::id::new_id(1, [70; 10]);
         let acct_scope = format!("account:{acct}");
         let space = crate::id::new_id(2, [71; 10]);
@@ -1690,8 +1641,7 @@ mod tests {
         assert!(leader.dismiss_issue(&send.id));
         let changes = leader.take_changes();
 
-        let mut follower = Replica::new("dev", 1);
-        follower.reload_meta(changes.meta, Some(changes.hlc_last), 1003);
+        let mut follower = Replica::restore("dev", 1, changes.meta, Vec::new(), Some(changes.hlc_last));
         let (edit, _) = follower
             .create(
                 NewOp {
@@ -1709,7 +1659,7 @@ mod tests {
         assert_eq!(
             follower.store.parent_state(&edit.id),
             crate::sync::ParentState::Rejected,
-            "reload_meta must copy dismissed_parents so sibling edit sees Rejected"
+            "the saved dismissed_parents are read, so a sibling edit sees Rejected"
         );
     }
 
@@ -1873,5 +1823,190 @@ mod tests {
             crate::sync::ParentState::Confirmed,
             "cancelling held T1 on shared_id must NOT poison confirmed M1 sharing the same UUID"
         );
+    }
+
+    // ── r9: one builder of a tab's state from what is saved (SYNC §6.5) ─────────────────────────
+
+    fn r9_welcome(scopes: &[String], epoch: &str, reconcile: bool) -> Frame {
+        Frame::Welcome {
+            server_time: 5000,
+            epoch: epoch.into(),
+            account_id: "a".into(),
+            offset_ms: 0,
+            scopes: scopes.to_vec(),
+            max_seq: Default::default(),
+            reconcile,
+            core_min: String::new(),
+            read_only: None,
+        }
+    }
+
+    fn r9_clock() -> ClockReading {
+        ClockReading { wall: 5000, mono: None, boot_id: None }
+    }
+
+    fn r9_pushed(frames: &[Frame]) -> Vec<String> {
+        frames
+            .iter()
+            .flat_map(|f| match f {
+                Frame::Push { ops, .. } => ops.iter().map(|o| o.id.clone()).collect::<Vec<_>>(),
+                _ => vec![],
+            })
+            .collect()
+    }
+
+    fn r9_send(space: &str, n: u8) -> NewOp {
+        NewOp {
+            kind: "message.send".into(),
+            scope: space.into(),
+            entity_id: Some(crate::id::new_id(1, [n; 10])),
+            payload: json!({"channel_id": crate::id::new_id(1, [2; 10]), "text": "hi", "authors": []}),
+            member_id: None,
+            user_time: None,
+        }
+    }
+
+    fn r9_stamped(mut o: Op, seq: i64, account: &str) -> Op {
+        o.seq = Some(seq);
+        o.account_id = Some(account.into());
+        o.device_id = Some("dev".into());
+        o.received_at = Some(1000);
+        o.occurred_at = Some(1000);
+        o
+    }
+
+    fn r9_readable(tab: &mut Replica, o: &Op) -> bool {
+        let entity = o.entity().unwrap().to_string();
+        tab.projection().row("message", &entity).is_some_and(|m| m.exists) || !tab.revisions(&entity).is_empty()
+    }
+
+    /// The leader sends `o`, the server holds it (`code`, 30 s from `at`).
+    fn r9_hold(leader: &mut Replica, frames: Vec<Frame>, id: &str, code: &str, at: i64) {
+        let Some(Frame::Push { batch, .. }) = frames.into_iter().next() else { panic!("{id} goes out") };
+        let later = crate::sync::AckResult::later(id.into(), code, "wait".into(), 30_000);
+        leader.on_frame(Frame::Ack { batch, results: vec![later] }, at);
+    }
+
+    /// Astra r7 #3: the syncing tab heard the account lose a space, forgot it (confirmed history H, a
+    /// demoted copy D) and saved, then closed before this tab heard the removal. Taking over must
+    /// not keep the lost space readable: what is saved is the truth, and the scope list it names is
+    /// the current one. The tab's own fresh write F in that space stays, to be refused with a reason.
+    #[test]
+    fn a_takeover_forgets_a_scope_the_last_syncing_tab_lost() {
+        let account = format!("account:{}", crate::id::new_id(1, [60; 10]));
+        let space = format!("space:{}", crate::id::new_id(1, [61; 10]));
+        let scopes = vec![account.clone(), space.clone()];
+        let mut leader = Replica::new("dev", 1);
+        let h = r9_stamped(leader.create(r9_send(&space, 62), &now(1000), [1; 10]).unwrap().0, 7, "a");
+        let d = r9_stamped(leader.create(r9_send(&space, 63), &now(1001), [2; 10]).unwrap().0, 8, "a");
+        for o in [&h, &d] {
+            leader.store.put_remote(o.clone());
+        }
+        leader.store.compact();
+        leader.store.set_epoch("e1");
+        leader.store.set_scopes(&scopes);
+        let first = leader.take_changes();
+        let mut follower = Replica::restore("dev", 1, first.meta.clone(), first.ops.clone(), Some(first.hlc_last));
+        // the follower writes F in the space and hands it over
+        let (f, _) = follower.create(r9_send(&space, 64), &now(2000), [3; 10]).unwrap();
+        let handed = follower.take_changes();
+        leader.adopt_local(handed.ops.clone(), 2000);
+        // the leader reconciles (H and D demoted), then the account loses the space
+        leader.connect(r9_clock(), "tok");
+        leader.on_frame(r9_welcome(&scopes, "e2", true), 3000);
+        leader.on_frame(Frame::Scope { add: vec![], remove: vec![space.clone()] }, 3001);
+        let saved = leader.take_changes();
+        assert!(saved.removed.contains(&h.id) && saved.removed.contains(&d.id), "the leader forgot the space");
+        let disk: Vec<Op> = leader.store.ops.values().cloned().collect();
+        let (mut tab, refused) = take_over_or_reload(follower, disk, saved.meta.expect("saved"), saved.hlc_last);
+        assert!(!refused, "no restore copy is listed any more");
+        for (o, name) in [(&h, "H"), (&d, "D")] {
+            assert!(!tab.store.ops.contains_key(&o.id), "{name} is held after the takeover");
+            assert!(!r9_readable(&mut tab, o), "{name} is readable after the takeover");
+        }
+        assert!(tab.store.unaccepted(&f.id), "the tab's own fresh write stays on its way");
+        tab.connect(r9_clock(), "tok");
+        let out = tab.on_frame(r9_welcome(std::slice::from_ref(&account), "e2", false), 4000);
+        assert!(r9_pushed(&out).contains(&f.id), "F goes, to be answered: {out:?}");
+        for (o, name) in [(&h, "H"), (&d, "D")] {
+            assert!(!tab.store.ops.contains_key(&o.id), "{name} is held after the welcome");
+            assert!(!r9_readable(&mut tab, o), "{name} is readable after the welcome");
+            assert!(!r9_pushed(&out).contains(&o.id), "{name} is sent");
+        }
+    }
+
+    /// Astra r7 #7: this tab started from a saved cancellation of M (the tombstone is in its memory).
+    /// Since then the server sent M (another device restored it), and the syncing tab saved that
+    /// confirmed copy and cleared the tombstone. Taking over must keep the saved copy — an old
+    /// tombstone in memory never deletes a newer saved copy — and a second restore of the server
+    /// offers M exactly once.
+    #[test]
+    fn an_old_tombstone_never_deletes_a_newer_saved_copy() {
+        let space = format!("space:{}", crate::id::new_id(1, [70; 10]));
+        let scopes = vec![space.clone()];
+        let mut leader = Replica::new("dev", 1);
+        leader.connect(r9_clock(), "tok");
+        leader.on_frame(r9_welcome(&scopes, "e1", false), 1000);
+        let (m, frames) = leader.create(r9_send(&space, 71), &now(1000), [1; 10]).unwrap();
+        r9_hold(&mut leader, frames, &m.id, "slow_mode", 1000);
+        assert!(leader.cancel_held(&m.id));
+        let cancelled = leader.take_changes();
+        assert!(cancelled.meta.as_ref().is_some_and(|meta| meta.dropped.contains(&m.id)), "a saved tombstone");
+        let disk: Vec<Op> = leader.store.ops.values().cloned().collect();
+        let follower = Replica::restore("dev", 1, cancelled.meta.clone(), disk, Some(cancelled.hlc_last));
+        assert!(follower.store.dropped.contains(&m.id), "the follower started from the tombstone");
+        // the server sends M: another device restored it
+        let server_copy = r9_stamped(m.clone(), 9, "a");
+        leader.on_frame(Frame::Ops { scope: space.clone(), ops: vec![server_copy], to: 9 }, 2000);
+        let saved = leader.take_changes();
+        let meta = saved.meta.expect("the tombstone's removal is saved");
+        assert!(!meta.dropped.contains(&m.id));
+        let disk: Vec<Op> = leader.store.ops.values().cloned().collect();
+        assert!(disk.iter().any(|o| o.id == m.id && o.seq == Some(9)), "M is saved confirmed");
+        let (mut tab, refused) = take_over_or_reload(follower, disk, meta, saved.hlc_last);
+        assert!(!refused);
+        assert_eq!(tab.store.ops.get(&m.id).and_then(|o| o.seq), Some(9), "the saved copy is kept");
+        assert!(!tab.take_changes().removed.contains(&m.id), "and not deleted from the disk");
+        // a second restore of the server: M is offered, once
+        tab.connect(r9_clock(), "tok");
+        let mut sent = r9_pushed(&tab.on_frame(r9_welcome(&scopes, "e2", true), 3000));
+        sent.extend(r9_pushed(&tab.tick(4000)));
+        assert_eq!(sent.iter().filter(|id| **id == m.id).count(), 1, "M offered once: {sent:?}");
+    }
+
+    /// Astra r7 #9: the journal of the last page put an unstamped row of M back on the disk after the
+    /// person cancelled M (its tombstone is saved). A cold start — the web's sliced open and the
+    /// Android restore alike — applies the saved tombstones: M is not shown, not sent, and leaves
+    /// the disk.
+    #[test]
+    fn a_cold_start_never_shows_or_sends_a_row_its_tombstone_names() {
+        let space = format!("space:{}", crate::id::new_id(1, [80; 10]));
+        let scopes = vec![space.clone()];
+        let mut leader = Replica::new("dev", 1);
+        leader.connect(r9_clock(), "tok");
+        leader.on_frame(r9_welcome(&scopes, "e1", false), 1000);
+        let (m, frames) = leader.create(r9_send(&space, 81), &now(1000), [1; 10]).unwrap();
+        r9_hold(&mut leader, frames, &m.id, "slow_mode", 1000);
+        assert!(leader.cancel_held(&m.id));
+        let saved = leader.take_changes();
+        let mut disk: Vec<Op> = leader.store.ops.values().cloned().collect();
+        disk.push(m.clone()); // the journal's copy
+        for sliced in [true, false] {
+            let mut tab = if sliced {
+                let mut tab = Replica::begin("dev", 1, saved.meta.clone(), Some(saved.hlc_last));
+                tab.add_ops(disk.clone());
+                while !tab.index_step(100) {}
+                tab.adopt(None);
+                tab
+            } else {
+                Replica::restore("dev", 1, saved.meta.clone(), disk.clone(), Some(saved.hlc_last))
+            };
+            assert!(!tab.store.ops.contains_key(&m.id), "sliced {sliced}: M is held");
+            assert!(!r9_readable(&mut tab, &m), "sliced {sliced}: M is shown");
+            assert!(tab.take_changes().removed.contains(&m.id), "sliced {sliced}: M stays on the disk");
+            tab.connect(r9_clock(), "tok");
+            let out = tab.on_frame(r9_welcome(&scopes, "e1", false), 2000);
+            assert!(!r9_pushed(&out).contains(&m.id), "sliced {sliced}: M is sent");
+        }
     }
 }

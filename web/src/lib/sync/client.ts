@@ -2,7 +2,7 @@
 // Durable protocol logic is in chorus-core (WebReplica); ephemeral typing stays in TypeScript.
 import { WebReplica, newId } from '../core/pkg/chorus_wasm.js';
 import type { SwitchRow } from '../front.svelte';
-import { loadHead, loadOps, mergeJournal, save, saveDevice, saveSnapshot, type Changes, type DeviceRecord, type SignedOut, type Snapshot } from './persist';
+import { loadHead, loadOps, mergeJournal, save, saveDevice, saveSnapshot, type Changes, type DeviceRecord, type Head, type SignedOut, type Snapshot } from './persist';
 import { eraseKeptCopy, erasedHere, forgetErased, forgetTab } from './erase';
 import { apiBase, renew } from './device';
 import { slowDown } from '../notices';
@@ -255,7 +255,6 @@ export class SyncClient {
     }
     // Open from the last projection shown, at once; read and index the ops behind it in slices
     // (CLIENTS.md §4.3). Without a snapshot (first start) the app waits for the ops, as before.
-    this.replica = WebReplica.begin(this.device.device_id, nodeOf(this.device.short_id), p.meta ? JSON.stringify(p.meta) : '', p.hlc);
     this.opening = true;
     this.cached = readSnapshot(p.snapshot);
     const snapshot = this.cached ? p.snapshot : null;
@@ -269,7 +268,7 @@ export class SyncClient {
       if (!document.hidden) this.reconnectNow();
       else if (this.snapshotDirty) this.writeSnapshot();
     });
-    const opened = this.openOps(snapshot, first).catch((e) => console.error('opening the replica failed', e));
+    const opened = this.openOps(p, snapshot, first).catch((e) => console.error('opening the replica failed', e));
     if (!snapshot) await opened;
     this.emit();
   }
@@ -280,9 +279,18 @@ export class SyncClient {
     this.bus.onmessage = (e) => this.onBus(e.data as BusMessage);
   }
 
-  /** Read every persisted op into the core and index it, a slice at a time; then sync. */
-  private async openOps(snapshot: Snapshot | null, first: boolean): Promise<void> {
-    const replica = this.replica!;
+  /**
+   * The one way this tab builds a replica from what is saved (r9 A, SYNC §6.5): the saved metadata
+   * (`p`), every saved op read in slices and admitted against it by the core (its tombstones, its
+   * scope list, its retry deadlines), then indexed. A cold start and a takeover both come here;
+   * nothing of an older replica's memory is added. `begun` gets the replica as soon as it exists (a
+   * cold start shows it from the snapshot while the ops are read). Then `adopt(digest)`: true when
+   * the snapshot that digest names was taken as is.
+   */
+  private async openSaved(p: Head, digest: string, begun?: (r: WebReplica) => void): Promise<{ replica: WebReplica; adopted: boolean }> {
+    const dev = this.device!;
+    const replica = WebReplica.begin(dev.device_id, nodeOf(dev.short_id), p.meta ? JSON.stringify(p.meta) : '', p.hlc);
+    begun?.(replica);
     let after: string | undefined;
     for (;;) {
       const ops = await loadOps(after, OPS_PER_READ);
@@ -294,7 +302,12 @@ export class SyncClient {
     }
     performance.mark('chorus:ops-read');
     while (!replica.indexStep(OPS_PER_INDEX)) await yieldToUi();
-    const adopted = replica.adopt(snapshot && this.cached ? snapshot.digest : '');
+    return { replica, adopted: replica.adopt(digest) };
+  }
+
+  /** Open this tab's replica from what is saved, a slice at a time; then sync. */
+  private async openOps(p: Head, snapshot: Snapshot | null, first: boolean): Promise<void> {
+    const { adopted } = await this.openSaved(p, snapshot && this.cached ? snapshot.digest : '', (r) => { this.replica = r; });
     this.opening = false;
     if (adopted) this.refresh(); // ops created while opening
     else {
@@ -353,16 +366,18 @@ export class SyncClient {
 
   /**
    * The lock came to this tab after it read the disk. What the last syncing tab saved is the
-   * truth, ops it made and never sent and what the person gave up there included: read it all
-   * again first, and only then sync (`lead`). Until then no socket and no metadata saved. With a
-   * restore copy listed the tab doesn't take over at all: a restore isn't handed between tabs.
+   * truth, ops it made and never sent and what the person gave up there included: this tab builds
+   * its replica again from it (`openSaved`, as a reload does) once its own ops are on the disk, and
+   * only then syncs (`lead`). Until then no socket and no metadata saved. With a restore copy listed
+   * the tab doesn't take over at all: a restore isn't handed between tabs (D-467).
    */
   private async takeOver(): Promise<void> {
+    await this.saving.catch(() => {}); // what this tab made is on the disk before it is read
     const p = await loadHead();
-    const replica = this.replica;
-    if (!replica) return this.letLockGo();
+    const old = this.replica;
+    if (!old) return this.letLockGo();
     const meta = p.meta ? JSON.stringify(p.meta) : '';
-    if (whenLocked(false, () => replica.takeoverRefused(meta)) === 'refuse') {
+    if (whenLocked(false, () => old.takeoverRefused(meta)) === 'refuse') {
       this.waitingOps = null;
       this.restoreElsewhere = true;
       this.status = 'offline'; // nothing syncs here; the strip says why
@@ -370,17 +385,17 @@ export class SyncClient {
       this.emit();
       return;
     }
-    let after: string | undefined;
-    for (;;) {
-      const ops = await loadOps(after, OPS_PER_READ);
-      if (!ops.length) break;
-      replica.absorb(JSON.stringify(ops), '[]');
-      after = ops[ops.length - 1].id;
-      if (ops.length < OPS_PER_READ) break;
-      await yieldToUi();
+    const { replica } = await this.openSaved(p, '');
+    if (this.replica !== old) {
+      replica.free();
+      return this.letLockGo();
     }
-    if (this.replica !== replica) return this.letLockGo();
-    replica.reloadMeta(meta, p.hlc ?? '', Date.now());
+    // ops made here that a failed save kept off the disk: this tab's own, through the outbox rules
+    const unsaved = [...this.notSaved.values()];
+    if (unsaved.length) replica.adoptLocal(JSON.stringify(unsaved), Date.now());
+    this.replica = replica;
+    old.free();
+    this.refresh(); // the whole projection again
     this.lead();
   }
 
@@ -826,6 +841,8 @@ export class SyncClient {
     this.watchHeld();
     const fresh = JSON.parse(this.replica!.takeChanges()) as Changes;
     for (const o of fresh.ops) this.notSaved.set(o.id, o);
+    // made here while this tab gets ready to sync: they join the outbox it syncs from (`lead`)
+    if (this.waitingOps && !this.leader) this.waitingOps.push(...fresh.ops);
     const leader = this.leader;
     this.saving = this.saving
       .then(async () => {
