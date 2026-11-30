@@ -63,6 +63,20 @@ const OTHER_TABLE_ENTITY_FNS: &[(&str, &str, &str)] = &[
     ),
     // the home table of the entity an op touches, for the scope check
     ("crates/chorus-server/src/ingest.rs", "foreign_scope", "does this entity come from its own space"),
+    // the reference oracle's own copy of that scope check (same question; keyed by `spec.table` for
+    // every kind like the server's, so not `written_dep`), and the per-row index it reads: the first
+    // scope and the ops of each `(spec.table, entity)` (seen since the matcher reads the table
+    // through `op::validate` / `Known::Yes(spec)`, Astra r6 #5)
+    (
+        "crates/chorus-core/src/access/reference/gates.rs",
+        "check_foreign_scope",
+        "does this entity come from its own space",
+    ),
+    (
+        "crates/chorus-core/src/access/reference/world.rs",
+        "record_op_index",
+        "which scope and ops does each row have, for the scope check",
+    ),
     // a new op's payload value rules (`message_id` must be the op's entity, D3 r7)
     ("crates/chorus-core/src/op.rs", "payload_shape", "is this payload well formed"),
     // the element key a set op adds or removes
