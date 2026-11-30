@@ -264,7 +264,7 @@ pub fn import_account(
                 clashing += 1;
             }
             if o.scope != "server"
-                && (ingest::foreign_scope(conn, o)?.is_some()
+                && (ingest::foreign_scope(conn, &b.account, o, false)?.is_some()
                     || ingest::foreign_item(conn, &b.account, o)?.is_some()
                     || ingest::foreign_reference(conn, &b.account, o)?.is_some()
                     || ingest::foreign_speaker(conn, &b.account, o)?.is_some())

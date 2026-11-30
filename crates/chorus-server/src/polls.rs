@@ -6,9 +6,10 @@ use std::collections::HashMap;
 
 use chorus_core::op::Op;
 use chorus_core::poll::{self, Poll};
-use chorus_core::sync::AckResult;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
+
+use crate::perms::WriteDenial;
 
 /// A poll's parent and where its totals are published.
 struct Parent {
@@ -184,6 +185,11 @@ pub fn close_denied(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<O
         let (why, early) = missing_parent_reason(conn, author, id)?;
         return Ok(Some((why.into(), early)));
     };
+    // Readability first (round 7; the same rule vote and nudge use): a poll the caller cannot read
+    // answers as an unknown one, so authorship is never an existence oracle (`ACCESS.md` §2.3).
+    if !can_act(conn, author, id, &parent)? {
+        return Ok(Some(unreadable(&parent, author)));
+    }
     if parent.author != author {
         return Ok(Some(("only the poll's author can close it".into(), false)));
     }
@@ -197,28 +203,38 @@ pub fn close_denied(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<O
 /// Why a live `poll.nudge` is refused (D-136): it names our own live members, on an open poll our
 /// account can read, each not nudged here in the last 4 hours and within the account's hourly cap.
 /// The two limits say when to come back. A member who has voted isn't refused: the nudge just
-/// doesn't ring for them (`activity.rs`).
-pub fn nudge_denied(conn: &Connection, author: &str, o: &Op, now: i64) -> anyhow::Result<Option<AckResult>> {
+/// doesn't ring for them (`activity.rs`). Its `unknown_parent` hold goes through
+/// [`crate::perms::WriteDenial::hold`] and its permanent refusals through
+/// [`crate::perms::WriteDenial::live_if`] (`ACCESS.md` §2.2, site `PollNudge`), which read the mode:
+/// a restored nudge was judged when first written, so a poll closed since, a member archived since
+/// or a poll its author can no longer read must not refuse it (round 9, review r8 high 1).
+pub fn nudge_denied(
+    conn: &Connection,
+    author: &str,
+    o: &Op,
+    now: i64,
+    preserved: bool,
+) -> anyhow::Result<Option<WriteDenial>> {
     if o.kind != "poll.nudge" {
         return Ok(None);
     }
-    let refuse = |why: &str| Ok(Some(AckResult::err(o.id.clone(), "forbidden", why.into(), false)));
-    let later = |code: &str, why: &str, wait: i64| Ok(Some(AckResult::later(o.id.clone(), code, why.into(), wait)));
+    let refuse = |why: &str| WriteDenial::live_if(preserved, crate::perms::LiveSite::PollNudge, "forbidden", why);
+    let later = |code: &'static str, why: &str, wait: i64| WriteDenial::hold(preserved, code, why, wait);
     let id = o.entity().unwrap_or_default();
     let Some(parent) = parent(conn, id)? else {
-        return match missing_parent_reason(conn, author, id)? {
-            (why, true) => later("unknown_parent", why, 30_000),
+        return Ok(match missing_parent_reason(conn, author, id)? {
+            (why, true) => later(crate::perms::UNKNOWN_PARENT, why, 30_000),
             (why, false) => refuse(why),
-        };
+        });
     };
     if !can_act(conn, author, id, &parent)? {
-        return match unreadable(&parent, author) {
-            (why, true) => later("unknown_parent", &why, 30_000),
+        return Ok(match unreadable(&parent, author) {
+            (why, true) => later(crate::perms::UNKNOWN_PARENT, &why, 30_000),
             (why, false) => refuse(&why),
-        };
+        });
     }
     if closed(&parent, now) {
-        return refuse("this poll has closed");
+        return Ok(refuse("this poll has closed"));
     }
     let members = poll::nudged(o.payload.get("member_ids").unwrap_or(&Value::Null)).unwrap_or_default();
     let by = o.payload.get("by_member_id").and_then(Value::as_str);
@@ -227,7 +243,7 @@ pub fn nudge_denied(conn: &Connection, author: &str, o: &Op, now: i64) -> anyhow
     )?;
     for member in members.iter().map(String::as_str).chain(by) {
         if !own.query_row(params![member, author], |r| r.get::<_, bool>(0))? {
-            return refuse("a nudge is from and to your own members");
+            return Ok(refuse("a nudge is from and to your own members"));
         }
     }
     let mut last = conn
@@ -238,7 +254,7 @@ pub fn nudge_denied(conn: &Connection, author: &str, o: &Op, now: i64) -> anyhow
         wait = at.map_or(wait, |t| wait.max(t + poll::NUDGE_COOLDOWN_MS - now));
     }
     if wait > 0 {
-        return later("nudge_cooldown", "already nudged a little while ago", wait);
+        return Ok(later("nudge_cooldown", "already nudged a little while ago", wait));
     }
     const HOUR: i64 = 3_600_000;
     let recent: Vec<i64> = conn
@@ -249,7 +265,7 @@ pub fn nudge_denied(conn: &Connection, author: &str, o: &Op, now: i64) -> anyhow
     let over = (recent.len() + members.len()).saturating_sub(poll::NUDGES_PER_HOUR);
     if over > 0 {
         // when enough of the hour's nudges have aged out for this one to fit
-        return later("rate_limited", "too many nudges this hour", recent[over - 1] + HOUR - now);
+        return Ok(later("rate_limited", "too many nudges this hour", recent[over - 1] + HOUR - now));
     }
     Ok(None)
 }

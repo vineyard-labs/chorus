@@ -491,16 +491,6 @@ fn a_dependent_op_sent_before_its_parent_is_refused_until_the_parent_arrives() {
 
     let s = session(&a, 0);
     let unknown_message = new_id(2, [63; 10]);
-    let refused = |n: u8, kind: &str, entity: Option<String>, payload: Value| {
-        let mut o = op(n, kind, &sy, payload, NOW);
-        o.entity_id = entity.or(o.entity_id);
-        let (r, new) = ingest::accept(&c, &s, o, NOW, false).unwrap();
-        assert!(new.is_none(), "{kind} must not be stored while its parent is missing");
-        let e = r.error.unwrap_or_else(|| panic!("{kind} was accepted without its parent"));
-        assert_eq!(e.code, "forbidden", "{kind}: {e:?}");
-        assert!(!e.retry, "{kind}: the client would keep it forever, so it must not send it early: {e:?}");
-        assert_eq!(e.retry_after_ms, None, "{kind}");
-    };
     // a reaction to and a pin on a message that has not arrived are held for a member (§2.3)
     {
         let mut o = op(
@@ -535,8 +525,18 @@ fn a_dependent_op_sent_before_its_parent_is_refused_until_the_parent_arrives() {
         assert!(e.retry && e.code == "unknown_parent", "an early edit must wait for its send: {e:?}");
         assert!(new.is_none());
     }
-    // and a send into a channel the server has not seen (made offline on the same device)
-    refused(93, "message.send", None, json!({"channel_id": later_cy, "text": "first", "authors": []}));
+    // and a send into a channel the server has not seen (made offline on the same device): since
+    // D-480 it is the destination-channel hold — the text the device files at its hold cap — not a
+    // refusal, so an honest early send waits for its channel instead of being lost.
+    {
+        let mut o = op(93, "message.send", &sy, json!({"channel_id": later_cy, "text": "first", "authors": []}), NOW);
+        o.entity_id = Some(new_id(2, [64; 10]));
+        let (r, new) = ingest::accept(&c, &s, o, NOW, false).unwrap();
+        let e = r.error.expect("an early send is held");
+        assert!(e.retry && e.code == "unknown_parent", "a send before its channel waits for it: {e:?}");
+        assert_eq!(e.message, "you don't have the send permission in this channel");
+        assert!(new.is_none());
+    }
 
     // the parents arrive, and the same ops, sent again by id, are accepted — nothing is lost
     ingest::server_op(

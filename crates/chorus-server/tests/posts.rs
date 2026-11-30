@@ -466,8 +466,12 @@ fn post_reactions_require_an_owned_member_and_a_readable_existing_post() {
         occurred_at: None,
         received_at: None,
     };
+    // A post the reactor may not read takes the account-scoped `unknown_parent` hold, the same
+    // answer a post id the log never saw gets (round 7, ACCESS.md §2.3): an offline reaction waits
+    // for its target instead of being refused, and the text tells it nothing.
     let (private, _) = ingest::accept(&conn, &session, make(1, "private", "bob"), now, false).unwrap();
-    assert_eq!(private.error.unwrap().code, "forbidden");
+    let private = private.error.unwrap();
+    assert_eq!((private.code.as_str(), private.retry), ("unknown_parent", true));
     let (forged, _) = ingest::accept(&conn, &session, make(2, "server", "alice"), now, false).unwrap();
     assert_eq!(forged.error.unwrap().code, "forbidden");
     let (valid, _) = ingest::accept(&conn, &session, make(3, "server", "bob"), now, false).unwrap();
@@ -512,9 +516,12 @@ async fn cross_account_replies_require_a_readable_parent_and_reach_its_author() 
         occurred_at: None,
         received_at: None,
     };
+    // A private or deleted parent is one `unknown_parent` hold, exactly as a post id the log never
+    // saw (round 7, ACCESS.md §2.3): the reply waits, and neither answer says which it was.
     for (serial, target) in [(1, "private"), (2, "deleted")] {
         let (ack, _) = ingest::accept(&conn, &session, make(serial, target), now, false).unwrap();
-        assert_eq!(ack.error.unwrap().code, "forbidden");
+        let err = ack.error.unwrap();
+        assert_eq!((err.code.as_str(), err.retry), ("unknown_parent", true), "{target}");
     }
     let (ack, reply) = ingest::accept(&conn, &session, make(3, "server"), now, false).unwrap();
     assert!(ack.error.is_none(), "{:?}", ack.error);

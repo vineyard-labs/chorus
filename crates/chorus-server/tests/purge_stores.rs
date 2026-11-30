@@ -2348,6 +2348,8 @@ fn real_purge_of_public_thread_parent_enforces_d271_for_all_accounts_and_hides_r
         ),
         (chorus_server::perms::READ_ONLY.into(), RO_MSG.into()),
     );
+    // D-480: C may not see `t_sec`'s restricted channel, so the send is the destination-channel
+    // hold carrying the send text (the same answer a never-seen channel gets).
     assert_eq!(
         reject(
             C,
@@ -2355,7 +2357,7 @@ fn real_purge_of_public_thread_parent_enforces_d271_for_all_accounts_and_hides_r
             "0192f8c2-0000-7000-8000-000000000869",
             json!({"channel_id": t_sec, "authors": [mem_c], "text": "zqxccsec", "entities": []}),
         ),
-        ("forbidden".into(), "you don't have the send permission in this channel".into()),
+        ("unknown_parent".into(), "you don't have the send permission in this channel".into()),
     );
 }
 

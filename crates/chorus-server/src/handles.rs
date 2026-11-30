@@ -143,7 +143,7 @@ pub fn refused(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<Option
         "account.set" => {
             let Some(h) = o.payload.get("handle").filter(|h| !h.is_null()) else { return Ok(None) };
             let Some(h) = h.as_str().filter(|h| handles::valid_claim(h)) else {
-                return Ok(Some("a handle is 2–32 of a-z, 0-9 and _".into()));
+                return Ok(Some(handles::INVALID_CLAIM.into()));
             };
             Ok(taken(conn, h, author, None)?.then(|| format!("@{h} is taken")))
         }

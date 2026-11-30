@@ -3663,6 +3663,142 @@ its own `chorus-core` with a newer mtime, this worktree's build reuses it: here 
 "cannot find `access` in `chorus_core`". Touching `crates/chorus-core/src/lib.rs` forces the local
 copy to rebuild; do it before a gate in a worktree that shares the target directory.
 
+## chaos: quiescence must allow for the hold cap (2026-11-29)
+
+- `chaos` waits for every outbox to drain (`quiesce`). Its deadline was 90 s, but §2.3's hold cap
+  retries a dependent op held with `unknown_parent` every 30 s and ends it after five tries, so a
+  run that hits one needs about 150 s. Seed 1 does: a `channel.create` thread whose parent message
+  the sender cannot see (round 7's send-to-an-unknown-channel refusal can leave such a parent
+  unarrived in a permuted batch), which then waits the cap. The deadline is 240 s now, and the
+  failure message prints each device's pending ops (kind, scope, entity, payload) so a sighting
+  needs no re-run to diagnose. Round-7 report: the refusal itself is the brief's item 2a; the
+  alternative, holding both halves, is a §2.3 change for the owner.
+
+## ACCESS-1a review round 7: A.4 probes are derived from the catalogue (2026-11-29)
+
+- **A hand list of probe kinds will always fall behind.** Every round found the next kind someone had
+  not listed, so A.4 now asks `chorus_core::access::reference::named_targets(&op)` — the same
+  construction `write_targets` builds the gates' targets from — which objects each write names, and
+  probes every (kind, field) it reports against an existing-but-hidden object and a fresh id, for
+  each author role the world offers. A new catalogue kind that names an object fails
+  `every_catalogue_kind_that_names_an_object_has_an_a4_probe` until it has a probe. When adding a
+  payload field that carries another object's id, add it to `named_targets` and to the probe
+  template; the coverage test also checks every `spec.fields` `*_id`/`*_ids` against
+  `NOT_NAMED_FIELDS`.
+- **Post references were never targets in the reference.** `post.create`'s `reply_to`/`repost_of`/
+  `quote.post_id`, `highlight.add`'s `post_id`, `post.react` and post reactions were absent from
+  `write_targets`, so the reference allowed what the server refused and the server refused what it
+  let through. They are `Reference` targets now, and both sides answer one account-scoped
+  `unknown_parent` hold for a hidden and an unarrived post. That turns an honest offline quote or
+  highlight of a not-yet-arrived post from a permanent refusal into a wait — the round-7 brief asked
+  for it, and it is in the report for the owner to confirm.
+- **An owner shortcut is a claim about where the target is (again).** `channel.*` was behind the same
+  owner skip `read.*` had in rounds 5–6: with `foreign_space` now reach-first, an owner could delete
+  a channel in another space, and a fresh channel id was accepted while a hidden one was named. The
+  skip now needs `channel_space(entity)` to be absent (an op that arrived before its create — the
+  offline create-then-set batch, §2.3's accepted create-only oracle) or the op's own space; a channel
+  in another space takes the target rules and nothing is written.
+- **Order matters for a referenced send.** `perms::pre_related_channel_denial` refuses a sender who
+  cannot speak before judging `reply_to`/`forward_of_id`; the reference now asks the same `send`
+  question (a new `Action::Speak` in G8) for a referenced `message.send`/`forward` before the
+  references, so a non-speaker cannot learn anything from a reference in either.
+
+## ACCESS-1a review round 8: holds are live-only, and the pair rule is the server's own (2026-11-30)
+
+- **A hold added after the fact forgets the mode.** Round 7's post-reference hold was built in
+  `related_refusal_denial` without reading `preserved`, so a restore replay of a preserved quote,
+  reply, repost, highlight or post reaction to a post not yet restored was held and could be filed
+  by the device's cap — the never-lose-user-data path regressed. Every hold now comes from
+  `perms::WriteDenial::hold(preserved, …)` (the only way to build a retryable denial), `target_hold`
+  reads the mode itself, and a §6.5 scan fails on an `unknown_parent` literal anywhere else. When
+  adding a hold path, go through that constructor; a `Mode::Replay` table test over every hold site
+  (`every_hold_site_answers_live_only`) catches one that does not.
+- **"Hidden" must be asked with the action the rule asks.** A.4 chose its hidden half with
+  `Action::Fetch` for every kind, but a direct write target is judged with `Exist` (§2.9): another
+  account's aside is hidden to `Fetch` and visible to `Exist`, so pairing it with a fresh id reported
+  a split both server and reference make, and the strict rule then flagged real code for it. The
+  probe now uses `Fetch` only for references and poll targets.
+- **A split both implementations share is still a leak.** The pair check used to continue whenever
+  the reference split the same way; it now asserts `hidden == unknown` on the server alone and only
+  lets a *named* slot differ (the D-446 first-scope list, the pre-1b reply/forward drift, or a half
+  explained by `d454_guest_or_history_drift` on its exact condition). The `Plant::SharedSplit`
+  control plants the same wrong answer on both sides and must fail.
+- **`named_targets` is only as good as the reader survey beside it.** `KindSpec.fields` is empty for
+  `Special`/`SetAdd` kinds, so a completeness test over it could not see a missing `account_id`, a
+  permission `target_id` or an array id. `reader_id_fields(kind)` lists the payload ids the readers
+  actually read and `named_targets` reports them (including `read.*`'s both ids and
+  `attachments[].blob`/`authors[]`/`member_ids[]`); `write_targets` stays field-explicit so an
+  extraction-only field never becomes a gate target. Keep the two tables in step when a reader starts
+  reading a new id.
+
+## ACCESS-1a review round 11: a restored emoji whose name is taken (D-485, 2026-11-30)
+
+- **A rename only the server's projection knows never reaches a client.** Web and Android project
+  the op log themselves (`chorus_core::projector`), each row from its own ops in HLC order, and know
+  nothing of the server's arrival order, so a projection-only rename would leave both emoji named
+  `:tada:` in every picker. The projection still renames when it writes the row (the store and a
+  rebuild never hold two live emoji with one name), and ingest writes that name back as a
+  server-authored `emoji.set`, a derived op returned with the ack. Its clock must beat every op on
+  the emoji, not just the server's last clock: the restored op's clock is the device's, and a set
+  that loses the name field (LWW) would bring the collision back on every replica.
+- **A test world's clock is not real time.** The access fixtures advance `w.now` by 100 ms per op,
+  so an op pushed after a replay at `w.now + 600` can carry an *older* clock than the server's
+  derived op and lose LWW; set `w.now` past the replay before pushing the "later" op.
+
+## ACCESS-1a review round 10: a refusal names its class where it is built (2026-11-30)
+
+- **A list of "every site" kept by hand misses sites; a type that every refusal must name does
+  not.** `perms::WriteDenial` is sealed and takes a `StandingSite` or a `LiveSite`, both generated
+  from one `refusal_sites!` list that the replay table iterates, so a new refusal cannot be added
+  without a class and a row. Two traps found on the way: the live code's "hidden equals unknown"
+  suppressions (`channel_lacks_view`, `read_target_reachable`) must not run in a replay, where the
+  reach check that followed them is skipped; and a cargo build can keep a stale `chorus-core` when a
+  checkout's sources are older than the artifacts (a saved wip commit): touch the changed files or
+  the server's tests judge an old reference.
+
+## ACCESS-1a review round 9: the refusal of a skipped gate is skipped too (2026-11-30)
+
+- **A gate that a replay skips also loses its refusal.** Round 8 made holds live-only but left
+  permanent denials of G2–G4/G6–G8 running in a restore replay: `polls::nudge_denied`'s closed-poll
+  and own-member branches (and its unreadable / no-such-poll / erased-poll ones) refused a preserved
+  nudge the server had already accepted, and `visibility::related_write_refusal`'s channel, item,
+  reference and post branches refused a preserved write because a target it had seen before is now
+  out of reach. A restore replay now answers through one place: `perms::WriteDenial::live(preserved,
+  …)` for a live-only permanent refusal (with `hold` for a retryable one), the reference-graph door
+  returns before its reach checks, and `perms::replay_refusal` asks only §2.2's G5 pair — the
+  same-space rule (`foreign_space`) and a send's reference to another account's non-public message
+  (the reference's `refer_private`) — which live mode already asked inside `write_decision`.
+  When adding a permanent refusal, decide which side of §2.2 it is on; the table tests compare a
+  replay with `judge_write(..., Mode::Replay)` exactly, not just "not retryable".
+- **An implicit field is still a target.** `post.react.target_id` is the post being reacted to, not
+  the author's own reaction row, so it belongs in A.4's pairs; the round-8 skip hid a whole target
+  family from the derived probes. A `PROBE_SKIPPED` entry now needs a reason that names the op's own
+  entity or first-scope row, not a field whose id is something else.
+
+## ACCESS-1a review round 6 (2026-11-29)
+
+- **A shortcut keyed on "not elsewhere" still says yes to nowhere.** The round-5 owner skip in
+  `read.*` asked `channel_space(..).is_none_or(..)`, so a channel the log never saw kept the owner's
+  `view`; a channel-only `read.set` then answered `ok` for a fresh channel id and the view text for
+  a foreign public one, an oracle. It now needs `channel_space(..) == Some(op space)`; the ordered
+  offline flow (create then mark read, same batch) still passes because the batch loop projects each
+  op before judging the next.
+
+## ACCESS-1a review round 5 (2026-11-29)
+
+- **An owner shortcut is a claim about where the target is.** `write_decision`'s owner skipped the
+  `read.*` view check because `foreign_space` used to refuse every target in another space; once
+  round 4 let an unreachable foreign target through (so it answers as unknown), the skip accepted it.
+  Every account owns its internal space, so this was an oracle open to all. The shortcut now holds
+  only for a channel in the op's own space. When a check is moved later, re-read the shortcuts that
+  assumed it ran first.
+- **Scans need a unit smaller than a file.** The round-4 choke points sit in files other rules allow
+  whole, so `access_choke_point.rs` now treats a `const` item like a function for its allow-lists
+  (`REFERENCE_KEYS`, `EXCLUDED_CHANNELS`). Core's `model::REVISE_IMMUTABLE_FIELDS` lists
+  `reply_to` and `forward_of_id` for another reason (create-only fields) and is allowed by name.
+- **Fan-out cost.** `queue` builds a message's sender once (per variant) and picks per recipient;
+  `process_due` still asks the same rule at delivery.
+
 ## ACCESS-1a review round 4 (2026-11-29)
 
 - **One reach question for `read.` targets.** `read.` is not hold-eligible, so 2.3's hidden-or-unknown

@@ -68,6 +68,25 @@ class CustomEmojiTest {
         assertFalse(names.getJSONObject("emoji").has("old_one"))
     }
 
+    /** D-485: a restored emoji whose name a live one took comes back renamed by the server's `emoji.set`; the
+     * picker, the suggestions and the names the core resolves `:name:` with show both, each under its own name. */
+    @Test fun aRestoredEmojiRenamedByTheServerShowsUnderItsNewName() {
+        val live = u(0x705); val restored = u(0x706)
+        val renamed = D132Ops.model(ops + listOf(
+            create(live, "tada"),
+            // made before the backup (an older clock), received after the live one
+            Spec("emoji.create", "server", restored, JSONObject().put("name", "tada").put("aliases", JSONArray())
+                .put("blob_hash", "c".repeat(64)).put("is_animated", false), at = 1_000L),
+            Spec("emoji.set", "server", restored, JSONObject().put("name", "tada_2")),
+        ))
+        assertEquals("tada", renamed.emojiById.getValue(live).name)
+        assertEquals("tada_2", renamed.emojiById.getValue(restored).name)
+        assertEquals(listOf(":tada:", ":tada_2:"), CustomEmojis.matches(renamed.customEmoji, "tada").map { it.token })
+        val names = CustomEmojis.names(renamed.customEmoji)
+        assertEquals(live, names.getString("tada"))
+        assertEquals(restored, names.getString("tada_2"))
+    }
+
     @Test fun aNameWinsAnAliasCollision() {
         val a = CustomEmoji("a", "one", listOf("two"), "Custom", hash, false, false)
         val b = CustomEmoji("b", "two", emptyList(), "Custom", hash, false, false)

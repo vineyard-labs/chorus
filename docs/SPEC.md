@@ -273,6 +273,10 @@ custom order.
   aliases. Typing `:ka` autocompletes.
 - Deleting an emoji is a tombstone like everything else: old messages keep rendering it (greyed in
   the picker under "Retired"); restorable from Trash.
+- A `:name:` in a message, post or bio is resolved to the emoji's id when it is written, so it keeps
+  drawing that emoji after a rename. A server restore can bring back an emoji whose name a live one
+  took meanwhile: it is kept and renamed to the first free `name_2`, `name_3`, … (the one the server
+  received first keeps the name); an admin can rename either (D-485).
 - Offline: the emoji set syncs to every device (it's small), so rendering and the picker work
   offline; new uploads queue like attachments.
 

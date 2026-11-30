@@ -1254,6 +1254,22 @@ fn equal_clock_case(kind: &str, flip: bool, low_first: bool) {
             }
         }
         _ => {
+            // The post exists: since round 7 a highlight naming a post the server has not seen is
+            // held (`unknown_parent`) instead of passing, exactly like a hidden one.
+            seen.push(
+                ingest::server_op(
+                    &c,
+                    &account,
+                    "post.create",
+                    &acct_scope,
+                    Some(&post),
+                    json!({"kind": "note", "authors": [pm], "text": "x", "entities": [],
+                           "visibility": {"mode": "private"}}),
+                    T,
+                )
+                .unwrap()
+                .op,
+            );
             seen.push(
                 ingest::server_op(
                     &c,
@@ -1334,6 +1350,22 @@ fn out_of_order_add(kind: &str, write_first: bool) -> String {
         .unwrap()
         .op,
     ];
+    // A highlight needs its post to exist: since round 7 one naming a post the server has not seen
+    // is the same `unknown_parent` hold as a hidden one, so the projection tests create it first.
+    ops.push(
+        ingest::server_op(
+            &c,
+            &account,
+            "post.create",
+            &acct_scope,
+            Some(&post),
+            json!({"kind": "note", "authors": [pm], "text": "x", "entities": [],
+                   "visibility": {"mode": "private"}}),
+            T,
+        )
+        .unwrap()
+        .op,
+    );
     // One id and one clock for the add, one for the write: the same in both orders and both runs.
     let (add_id, write_id) = (new_id(T as u64 + 91, [3; 10]), new_id(T as u64 + 92, [4; 10]));
     let (add_hlc, write_hlc) = (Hlc::new((T + 100) as u64, 0, 1), Hlc::new((T + 200) as u64, 0, 1));

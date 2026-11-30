@@ -2204,7 +2204,14 @@ async fn channel_permissions_through_the_real_server() {
         .create("channel.create", &club_scope, &made, json!({"space_id": club, "kind": "text", "name": "mine"}))
         .await;
     laptop.drain(Q).await;
-    assert_eq!(laptop.store.rejected.get(&refused).map(|e| e.code.as_str()), Some("forbidden"));
+    // D-480: a send into a channel alex cannot see is a live hold (the same answer for a
+    // never-seen one), so it stays in the outbox instead of being filed; the channel he may not
+    // create is still a permanent refusal.
+    assert!(
+        laptop.engine.held.contains_key(&refused),
+        "a hidden destination channel is held, not rejected: {:?}",
+        laptop.store.rejected.get(&refused)
+    );
     assert_eq!(laptop.store.rejected.get(&refused_channel).map(|e| e.code.as_str()), Some("forbidden"));
     // once allowed, a connected device repairs onto it live, and a fresh device catches up on it
     phone

@@ -22,7 +22,7 @@ use chorus_server::{
     search_view::CurrentView,
     spaces,
 };
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
 static DRIFT: OnceLock<Arc<DriftTracker>> = OnceLock::new();
@@ -1420,6 +1420,1263 @@ fn restore_replay_keeps_reply_to_deleted_purged_or_unviewable_target() {
     }
 }
 
+/// Review r7 (Kimi) high 1, `ACCESS.md` §2.2: a hold is live-only. A restore replay of a preserved
+/// post reference — a quote, a reply, a repost, a highlight or a post reaction — naming a post that
+/// has not been restored yet must be accepted, not held: the op was judged when first written, and
+/// holding it would leave a previously accepted op retrying until the device's hold cap filed it,
+/// losing the author's words. The reference's `Mode::Replay` agrees, and a later-arriving creator
+/// converges: the same op is still accepted once the quoted post exists.
+#[test]
+fn reg_r7_restore_replay_never_holds_post_reference() {
+    let mut w = FixtureWorld::new("r7rp");
+    let a = w.alpha.clone();
+    let b = w.bravo.clone();
+    let sc_b = format!("account:{b}");
+    let sc = w.sc_shared.clone();
+    let m_b = w.m_b.clone();
+    let target = w.next_id(770);
+    let now = w.now + 200;
+    w.reflog.restore_windows.push((now, now + reconcile::WINDOW_MS));
+    db_op(&w.env, |conn| reconcile::start(conn, now).unwrap());
+    let cases: [(&str, &str, &str); 6] = [
+        ("post.create", "quote", &sc_b),
+        ("post.create", "reply_to", &sc_b),
+        ("post.create", "repost_of", &sc_b),
+        ("highlight.add", "post_id", &sc_b),
+        ("post.react", "target_id", &sc_b),
+        // a space-scoped post reaction (the same rule in a channel's space)
+        ("reaction.add", "target_id", &sc),
+    ];
+    let mut replayed = Vec::new();
+    for (kind, field, scope) in cases {
+        let entity = w.next_id(771);
+        let mut payload = match kind {
+            "post.create" => json!({"kind": "note", "authors": [m_b], "text": "replay",
+                                    "entities": [], "visibility": {"mode": "private"}}),
+            "highlight.add" => json!({"profile_member_id": m_b}),
+            "post.react" => json!({"target_type": "post", "member_id": m_b, "emoji": "🔥"}),
+            _ => json!({"target_type": "post", "member_id": m_b, "emoji": "🔥"}),
+        };
+        if field == "quote" {
+            payload["quote"] = json!({"post_id": target});
+        } else {
+            payload[field] = json!(target);
+        }
+        let mut op = make_op(w.next_id(772), kind, scope, Some(&entity), now + 1, 21, 1, payload);
+        op.account_id = Some(b.clone());
+        op.device_id = Some(w.dev_bravo.clone());
+        op.occurred_at = Some(now + 1);
+        op.received_at = Some(now + 2);
+        let world = w.world();
+        let reference = judge_write(&world, &Subject::owner(&b, false), &op, Mode::Replay, now + 1);
+        assert!(reference.is_allowed(), "{kind}.{field}: the reference's replay keeps it: {reference:#?}");
+        let (ack, accepted) = db_op(&w.env, |conn| {
+            let s = make_session(&b, &w.dev_bravo, now + 1, 0);
+            ingest::accept(conn, &s, op.clone(), now + 1, true).unwrap()
+        });
+        assert!(ack.error.is_none(), "{kind}.{field}: a restore must not hold a post reference: {ack:?}");
+        assert!(accepted.is_some(), "{kind}.{field}: the replayed op must be stored");
+        replayed.push(op);
+    }
+    // a later-arriving creator: the quoted post's own create reaches the server afterwards and the
+    // replayed ops stay accepted (nothing is held, nothing is lost, nothing is duplicated)
+    w.must_op(
+        &a,
+        "post.create",
+        &format!("account:{a}"),
+        Some(&target),
+        json!({"kind": "note", "authors": [w.m_a1.clone()], "text": "the target", "entities": [],
+               "visibility": {"mode": "private"}}),
+    );
+    let world = w.world();
+    for op in &replayed {
+        let reference = judge_write(&world, &Subject::owner(&b, false), op, Mode::Replay, now + 60);
+        assert!(reference.is_allowed(), "{}: still accepted once the post exists: {reference:#?}", op.kind);
+        let kept: bool = db_op(&w.env, |conn| {
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM op WHERE id = ?1)", [&op.id], |r| r.get(0)).unwrap()
+        });
+        assert!(kept, "{}: the replayed op is in the log", op.kind);
+    }
+}
+
+/// Review r7 (Kimi) high 1, `ACCESS.md` §2.2 and D-480: the destination-channel hold of a send is
+/// live-only too. A preserved `message.send` into a channel the log never saw, or into one its
+/// author has since lost `view` on, is accepted on replay — the reference's `Mode::Replay` agrees —
+/// while a live one holds (the r7 tests above pin that half).
+#[test]
+fn reg_r7_restore_replay_never_holds_a_send_destination() {
+    let mut w = FixtureWorld::new("r7rs");
+    let a = w.alpha.clone();
+    let b = w.bravo.clone();
+    let sc = w.sc_shared.clone();
+    let ch = w.ch_open.clone();
+    let m_b = w.m_b.clone();
+    // Bravo loses `view` on #open after the sends were written
+    w.must_op(
+        &a,
+        "channel.set_permission",
+        &sc,
+        Some(&ch),
+        json!({"target_type": "account", "target_id": b, "allow": [], "deny": ["view"]}),
+    );
+    let now = w.now + 200;
+    w.reflog.restore_windows.push((now, now + reconcile::WINDOW_MS));
+    db_op(&w.env, |conn| reconcile::start(conn, now).unwrap());
+    let unknown_ch = w.next_id(760);
+    for channel in [&ch, &unknown_ch] {
+        let mut op = make_op(
+            w.next_id(761),
+            "message.send",
+            &sc,
+            Some(&w.next_id(762)),
+            now + 1,
+            22,
+            1,
+            json!({"channel_id": channel, "authors": [m_b], "text": "early", "entities": [],
+                   "attachments": []}),
+        );
+        op.account_id = Some(b.clone());
+        op.device_id = Some(w.dev_bravo.clone());
+        op.occurred_at = Some(now + 1);
+        op.received_at = Some(now + 2);
+        let world = w.world();
+        let reference = judge_write(&world, &Subject::owner(&b, false), &op, Mode::Replay, now + 1);
+        assert!(reference.is_allowed(), "send into {channel}: the reference's replay keeps it: {reference:#?}");
+        let (ack, accepted) = db_op(&w.env, |conn| {
+            let s = make_session(&b, &w.dev_bravo, now + 1, 0);
+            ingest::accept(conn, &s, op.clone(), now + 1, true).unwrap()
+        });
+        assert!(ack.error.is_none(), "send into {channel}: a restore must not hold it: {ack:?}");
+        assert!(accepted.is_some(), "send into {channel}: the replayed op must be stored");
+    }
+}
+
+/// Review r7 (Kimi) high 1, `ACCESS.md` §2.2: EVERY hold site answers live-only. One op per hold
+/// path — the ones that hold in the live tests above and in the r6/r7 tables — judged live (a
+/// retryable `unknown_parent`) and as a preserved restore replay, where the answer must equal the
+/// reference's own `Mode::Replay` answer exactly (review r8: a replay is not merely "not
+/// retryable"). Both sides answer alike, so a new hold path that forgets `WriteDenial::hold` fails
+/// here, and a replay that refuses or allows something the reference would not fails too.
+#[test]
+fn every_hold_site_answers_live_only() {
+    let mut w = FixtureWorld::new("r7hv");
+    let a = w.alpha.clone();
+    let m_a1 = w.m_a1.clone();
+    let sc = w.sc_shared.clone();
+    let sp = w.sp_shared.clone();
+    let ch = w.ch_open.clone();
+    let sc_a = format!("account:{a}");
+    let now = w.now + 300;
+    w.reflog.restore_windows.push((now, now + reconcile::WINDOW_MS));
+    db_op(&w.env, |conn| reconcile::start(conn, now).unwrap());
+    let cases: [(&str, &str, Option<String>, Value); 11] = [
+        ("message.edit", &sc, None, json!({"text": "x", "entities": []})),
+        ("message.delete", &sc, None, json!({})),
+        ("reaction.add", &sc, None, json!({"target_type": "message", "member_id": m_a1, "emoji": "🔥"})),
+        ("message.poll_close", &sc, None, json!({"channel_id": ch})),
+        ("message.send", &sc, None, json!({"authors": [m_a1], "text": "x", "entities": [], "attachments": []})),
+        (
+            "post.create",
+            &sc_a,
+            None,
+            json!({"kind": "note", "authors": [m_a1], "text": "x", "entities": [],
+                                            "visibility": {"mode": "private"}}),
+        ),
+        ("post.react", &sc_a, None, json!({"target_type": "post", "member_id": m_a1, "emoji": "🔥"})),
+        ("poll.vote", &sc_a, None, json!({"member_id": m_a1, "choices": ["o1"]})),
+        ("poll.nudge", &sc_a, None, json!({"member_ids": [m_a1], "by_member_id": m_a1})),
+        ("post.poll_close", &sc_a, None, json!({})),
+        // a new thread whose parent the log never saw
+        ("channel.create", &sc, Some(sp.clone()), json!({"space_id": sp, "kind": "thread", "name": "t"})),
+    ];
+    for (tag, (kind, scope, entity, payload)) in cases.into_iter().enumerate() {
+        let mut payload = payload;
+        // every named target is an id the log never saw
+        let unknown = w.next_id(700 + tag as u16);
+        match kind {
+            "message.send" => payload["channel_id"] = json!(unknown),
+            "channel.create" => payload["parent_message_id"] = json!(unknown),
+            "post.create" => payload["quote"] = json!({"post_id": unknown}),
+            "reaction.add" | "post.react" => payload["target_id"] = json!(unknown),
+            _ => {}
+        }
+        let entity = entity.unwrap_or_else(|| unknown.clone());
+        let live = make_op(w.next_id(730 + tag as u16), kind, scope, Some(&entity), now, 30, 1, payload.clone());
+        let (code, _, retry) = server_and_reference(&w, &w.world(), &a, &live, now);
+        assert_eq!((code.as_str(), retry), ("unknown_parent", true), "{kind}: live is the hold");
+        // the same op as a preserved restore replay: never a retryable answer
+        let mut replayed = live.clone();
+        replayed.id = w.next_id(750 + tag as u16);
+        replayed.account_id = Some(a.clone());
+        replayed.device_id = Some(w.dev_alpha.clone());
+        replayed.occurred_at = Some(now + 1);
+        replayed.received_at = Some(now + 2);
+        let (server, reference, stored) = replay_answer(&w, &a, &replayed, now + 1);
+        assert_eq!(
+            server, reference,
+            "{kind}: a restore replay must answer exactly what the reference's Mode::Replay answers"
+        );
+        if server.0 == "ok" {
+            assert!(stored, "{kind}: a replay the reference allows must be stored");
+        }
+    }
+}
+
+/// The server's live answer (code, text, retry) for `op` by `who`, inside a savepoint.
+fn live_answer(w: &FixtureWorld, who: &str, op: &Op, now: i64) -> (String, String, bool) {
+    let dev = w.dev_for(who).to_string();
+    let ack = db_op(&w.env, |conn| {
+        let s = make_session(who, &dev, now, 0);
+        with_savepoint(conn, "r9live", || ingest::accept(conn, &s, op.clone(), now, false).unwrap().0)
+    });
+    ack.error.map(|e| (e.code, e.message, e.retry)).unwrap_or(("ok".into(), String::new(), false))
+}
+
+/// The server's and the reference's (code, text, retry) for a **preserved** `op` replayed inside an
+/// open restore window (`ACCESS.md` §2.2): `ingest::accept(..., restore = true)` against
+/// `judge_write(..., Mode::Replay)`, plus whether the server stored it. Review r8 (Kimi) high 1:
+/// a replay answer is not merely "not retryable" — it is exactly the reference's replay answer,
+/// because both modes must judge one op the same way (`every_hold_site_answers_live_only`,
+/// `every_refusal_site_answers_like_the_reference_in_replay`).
+fn replay_answer(
+    w: &FixtureWorld,
+    who: &str,
+    op: &Op,
+    now: i64,
+) -> ((String, String, bool), (String, String, bool), bool) {
+    let dev = w.dev_for(who).to_string();
+    let world = w.world();
+    let reference = judge_write(&world, &Subject::owner(who, false), op, Mode::Replay, now);
+    let reference = match reference.decision {
+        Decision::Pending { code, text, .. } => (code, text, true),
+        Decision::Deny { code, text, .. } => (code, text, false),
+        Decision::Allow => ("ok".into(), String::new(), false),
+    };
+    let (ack, accepted) = db_op(&w.env, |conn| {
+        let s = make_session(who, &dev, now, 0);
+        with_savepoint(conn, "r9replay", || ingest::accept(conn, &s, op.clone(), now, true).unwrap())
+    });
+    let server = ack.error.map(|e| (e.code, e.message, e.retry)).unwrap_or(("ok".into(), String::new(), false));
+    (server, reference, accepted.is_some())
+}
+
+/// Review r8 (Kimi) high 1, `ACCESS.md` §2.2 and "never lose user data": a restore replay of a
+/// preserved `poll.nudge` must be accepted and stored even when the poll has since closed or one of
+/// its members was archived. Both are permanent refusals of the live nudge rule (G6 state and G8
+/// right), and §2.2 skips those in a replay because the op was judged when first written. The
+/// reference's `Mode::Replay` agrees; before round 9 the server refused both and stored nothing.
+#[test]
+fn reg_r8_restore_replay_skips_permanent_nudge_refusals() {
+    let mut w = FixtureWorld::new("r8nudge");
+    let a = w.alpha.clone();
+    let sc_a = format!("account:{a}");
+    let sc = w.sc_shared.clone();
+    let ch = w.ch_open.clone();
+    let m1 = w.m_a1.clone();
+    let m2 = w.m_a2.clone();
+    let poll = |w: &mut FixtureWorld, tag: u16| {
+        let id = w.next_id(tag);
+        let (alpha, sc, ch, m1) = (w.alpha.clone(), w.sc_shared.clone(), w.ch_open.clone(), w.m_a1.clone());
+        w.must_op(
+            &alpha,
+            "message.send",
+            &sc,
+            Some(&id),
+            json!({"channel_id": ch, "authors": [m1], "text": "lunch?", "entities": [],
+                   "attachments": [], "poll": {"options": [{"id": "a", "text": "Soup"}, {"id": "b", "text": "Rice"}]}}),
+        );
+        id
+    };
+    // A nudge accepted live while its poll is open and its member is active, then the poll closes.
+    let closed_poll = poll(&mut w, 900);
+    let (ack, nudge_closed) =
+        w.push_op(&a, "poll.nudge", &sc_a, Some(&closed_poll), json!({"member_ids": [m1], "by_member_id": m1}));
+    assert!(ack.error.is_none(), "the nudge is accepted live: {ack:?}");
+    w.must_op(&a, "message.poll_close", &sc, Some(&closed_poll), json!({"channel_id": ch}));
+    // The same, then the nudged member is archived.
+    let archived_poll = poll(&mut w, 910);
+    let (ack, nudge_archived) =
+        w.push_op(&a, "poll.nudge", &sc_a, Some(&archived_poll), json!({"member_ids": [m2], "by_member_id": m2}));
+    assert!(ack.error.is_none(), "the nudge is accepted live: {ack:?}");
+    w.must_op(&a, "member.archive", &sc_a, Some(&m2), json!({}));
+
+    let now = w.now + 300;
+    w.reflog.restore_windows.push((now, now + reconcile::WINDOW_MS));
+    db_op(&w.env, |conn| reconcile::start(conn, now).unwrap());
+    for (case, mut op, live_refusal) in [
+        ("after the poll closed", nudge_closed, "this poll has closed"),
+        ("after the member was archived", nudge_archived, "a nudge is from and to your own members"),
+    ] {
+        // the live probe is a fresh op id: the original is already stored and would answer ok
+        op.id = w.next_id(920);
+        let live = live_answer(&w, &a, &op, now);
+        assert_eq!(
+            live,
+            ("forbidden".to_string(), live_refusal.to_string(), false),
+            "{case}: the live nudge is refused by its permanent rule"
+        );
+        // the same op as a preserved replay, with a fresh op id so it is stored, not deduplicated
+        op.id = w.next_id(920);
+        op.account_id = Some(a.clone());
+        op.device_id = Some(w.dev_alpha.clone());
+        op.occurred_at = Some(now - 10);
+        op.received_at = Some(now - 5);
+        let (server, reference, stored) = replay_answer(&w, &a, &op, now);
+        assert_eq!(server, reference, "{case}: the replay answers as the reference's replay does");
+        assert_eq!(server, ("ok".into(), String::new(), false), "{case}: a formerly accepted nudge is accepted");
+        assert!(stored, "{case}: and it is stored, not lost");
+    }
+}
+
+/// One row of [`every_refusal_site_answers_like_the_reference_in_replay`]: the label, the pushing
+/// account, the op, its live answer (code, text, retry), a named text drift, or the `Q` number of an
+/// owner question whose current replay mismatch is pinned instead of compared.
+struct RefusalRow {
+    label: &'static str,
+    who: &'static str,
+    op: Op,
+    live: (String, String, bool),
+    drift: Option<(&'static str, &'static str)>,
+    owner_question: Option<&'static str>,
+}
+
+/// Review r8 (Kimi) high 1 widened, review r9 (Kimi) medium 3, `ACCESS.md` §2.2: every **classified
+/// refusal site** answers in a restore replay exactly what the reference's `Mode::Replay` answers.
+/// The rows are not a hand list: the loop iterates `perms::RefusalSite::ALL` (the registry the
+/// constructors name), and `row_for` is a `match` over every variant, so a new site without a row
+/// does not compile. A live-only site passes (its rule was applied when the op was first written); a
+/// standing site refuses in both modes. Each row proves its live answer first, so a row that stops
+/// reaching its site fails too.
+#[test]
+fn every_refusal_site_answers_like_the_reference_in_replay() {
+    use chorus_server::perms::RefusalSite;
+
+    let mut w = FixtureWorld::new("r9ref");
+    let a = w.alpha.clone();
+    let b = w.bravo.clone();
+    let c = w.charlie.clone();
+    let sc = w.sc_shared.clone();
+    let sc_a = format!("account:{a}");
+    let sc_b = format!("account:{b}");
+    let ch = w.ch_open.clone();
+    let ch_secret = w.ch_secret.clone();
+    let m_a1 = w.m_a1.clone();
+    let m_b = w.m_b.clone();
+    let m_c = w.m_c.clone();
+    let healthy = w.healthy_msg.clone();
+    let sp = w.sp_shared.clone();
+    let now = w.now + 400;
+    let forbidden = |text: &str| ("forbidden".to_string(), text.to_string(), false);
+
+    // ── setup: one poll of each poll-refusal flavour, an aside, a second shared space, a thread ──
+    let poll = |w: &mut FixtureWorld, tag: u16| -> Op {
+        let id = w.next_id(tag);
+        let (alpha, sc, ch, m1) = (w.alpha.clone(), w.sc_shared.clone(), w.ch_open.clone(), w.m_a1.clone());
+        w.must_op(
+            &alpha,
+            "message.send",
+            &sc,
+            Some(&id),
+            json!({"channel_id": ch, "authors": [m1], "text": "pick", "entities": [], "attachments": [],
+                   "poll": {"options": [{"id": "a", "text": "Soup"}, {"id": "b", "text": "Rice"}]}}),
+        )
+    };
+    let closed_send = poll(&mut w, 900);
+    let closed_poll = closed_send.entity().expect("poll entity").to_string();
+    w.must_op(&a, "message.poll_close", &sc, Some(&closed_poll), json!({"channel_id": ch}));
+    let foreign_member_poll = poll(&mut w, 901).entity().expect("poll entity").to_string();
+    let erased_send = poll(&mut w, 902);
+    let erased_poll = erased_send.entity().expect("poll entity").to_string();
+    {
+        let cfg = w.env.state.cfg.clone();
+        let mut conn = w.env.state.db.write(chorus_server::metrics::Class::Other);
+        let ids = purge::ops_for(&conn, &purge::Target::Message(erased_poll.clone())).unwrap();
+        purge::run(&cfg, &mut conn, &purge::Target::Message(erased_poll.clone()), &a).unwrap();
+        for oid in &ids {
+            if let Some(op_mut) = w.reflog.ops.iter_mut().find(|o| &o.id == oid) {
+                op_mut.payload = json!({"purged": true, "channel_id": ch, "visibility": {"mode": "all"}});
+            }
+        }
+    }
+    w.reflog.purged.insert(
+        erased_poll.clone(),
+        PurgeFact {
+            kind: ErasedKind::Message,
+            account_id: Some(a.clone()),
+            received_at: w.reflog.op_meta.get(&erased_send.id).map(|m| m.received_at),
+            occurred_at: erased_send.occurred_at.or(Some(erased_send.time())),
+            channel_id: Some(ch.clone()),
+            visibility: Some(json!({"mode": "all"})),
+        },
+    );
+    // an aside Charlie may not see, for the reference and reach sites
+    let aside = w.next_id(903);
+    w.must_op(
+        &a,
+        "message.send",
+        &sc,
+        Some(&aside),
+        json!({"channel_id": ch, "authors": [m_a1], "text": "secret", "entities": [], "attachments": [],
+               "visibility": {"mode": "system_only"}}),
+    );
+    // a second shared space Bravo owns and Alpha joined: a target in another space (G5)
+    let sp2 = w.next_id(904);
+    let sc2 = format!("space:{sp2}");
+    let ch2 = w.next_id(905);
+    db_op(&w.env, |conn| ingest::grant(conn, &b, &sc2).unwrap());
+    w.must_op(&b, "space.create", &sc2, Some(&sp2), json!({"kind": "shared", "name": "Other"}));
+    w.must_op(&b, "space.join", &sc2, Some(&sp2), json!({"account_id": b}));
+    w.must_op(&b, "space.join", &sc2, Some(&sp2), json!({"account_id": a}));
+    w.must_op(&b, "channel.create", &sc2, Some(&ch2), json!({"space_id": sp2, "kind": "text", "name": "there"}));
+    // a thread under another account's private aside in a channel Bravo may view
+    let ch_other = w.next_id(906);
+    let thread = w.next_id(907);
+    w.must_op(&a, "channel.create", &sc, Some(&ch_other), json!({"space_id": sp, "kind": "text", "name": "side"}));
+    w.must_op(
+        &a,
+        "channel.create",
+        &sc,
+        Some(&thread),
+        json!({"space_id": sp, "kind": "thread", "name": "t", "parent_message_id": aside}),
+    );
+    // an archived channel (G6 state), an attachment Alpha owns (G0 item ownership), Alpha's handle
+    // (G0 handle collision), Bravo's relationship type (G0 account-entity ownership)
+    let ch_arch = w.next_id(908);
+    w.must_op(&a, "channel.create", &sc, Some(&ch_arch), json!({"space_id": sp, "kind": "text", "name": "old"}));
+    w.must_op(&a, "channel.archive", &sc, Some(&ch_arch), json!({}));
+    let hash = w.env.write_blob_bytes(&w.tok_alpha, b"r10 attachment", None);
+    let att = w.next_id(909);
+    w.must_op(&a, "attachment.create", &sc, Some(&att), json!({"blob_hash": hash, "name": "file"}));
+    w.must_op(&a, "account.set", &sc_a, Some(&a), json!({"handle": "alpha_one"}));
+    let rt_b = w.next_id(910);
+    w.must_op(&b, "reltype.set", &sc_b, Some(&rt_b), json!({"name": "Friend", "is_symmetric": true}));
+    // a DM: Bravo creates and deletes a channel, so the space's owner is neither its creator nor
+    // its deleter (G8 restore)
+    let sp_dm = w.next_id(911);
+    let sc_dm = format!("space:{sp_dm}");
+    db_op(&w.env, |conn| {
+        ingest::grant(conn, &a, &sc_dm).unwrap();
+        ingest::grant(conn, &b, &sc_dm).unwrap();
+    });
+    w.must_op(&a, "space.create", &sc_dm, Some(&sp_dm), json!({"kind": "dm", "name": "dm"}));
+    w.must_op(&a, "space.join", &sc_dm, Some(&sp_dm), json!({"account_id": a}));
+    w.must_op(&a, "space.join", &sc_dm, Some(&sp_dm), json!({"account_id": b}));
+    let ch_dm = w.next_id(912);
+    w.must_op(&b, "channel.create", &sc_dm, Some(&ch_dm), json!({"space_id": sp_dm, "kind": "text", "name": "dm"}));
+    w.must_op(&b, "channel.delete", &sc_dm, Some(&ch_dm), json!({}));
+    // a live emoji whose name a restored create collides with (D-485: stored, renamed `_2`)
+    let emoji = w.next_id(913);
+    w.must_op(&a, "emoji.create", "server", Some(&emoji), json!({"name": "r10taken", "aliases": []}));
+
+    // every op id and fresh entity id a row names, allocated before the rows are built
+    let sc_fresh = format!("space:{}", w.next_id(920));
+    let unknown = w.next_id(921);
+    let (e_validate, e_mismatch, e_speaker, e_front, e_tally, e_follow) =
+        (w.next_id(922), w.next_id(923), w.next_id(924), w.next_id(925), w.next_id(926), w.next_id(927));
+    let (e_scope, e_reflink, e_front2) = (w.next_id(928), w.next_id(929), w.next_id(930));
+    let (e_space, e_priv, e_reach) = (w.next_id(932), w.next_id(933), w.next_id(934));
+    let (e_reltype, e_reltgt) = (w.next_id(948), w.next_id(949));
+    let (e_hold, e_preread, e_edit, e_readonly) = (w.next_id(935), w.next_id(936), w.next_id(937), w.next_id(938));
+    let (e_restore, e_vote, e_nudge1, e_nudge2) = (w.next_id(939), w.next_id(940), w.next_id(941), w.next_id(942));
+    let (e_nudge3, e_nudge4, e_emoji) = (w.next_id(943), w.next_id(944), w.next_id(945));
+    let (e_item, e_handle, e_handle_shape) = (w.next_id(946), w.next_id(947), w.next_id(931));
+    let replay_ids: Vec<String> = (0..40).map(|_| w.next_id(950)).collect();
+    let mut next_replay = replay_ids.into_iter();
+    let mut replay_id = || next_replay.next().expect("enough replay ids");
+
+    assert!(w.world().relationship_types.contains_key(&rt_b), "the reference sees Bravo's relationship type");
+    // the replay window both sides judge `preserved` by
+    w.reflog.restore_windows.push((now, now + reconcile::WINDOW_MS));
+    db_op(&w.env, |conn| reconcile::start(conn, now).unwrap());
+
+    let row_for = |site: RefusalSite| -> Vec<RefusalRow> {
+        let one = |label: &'static str,
+                   who: &'static str,
+                   op: Op,
+                   live: (String, String, bool),
+                   drift: Option<(&'static str, &'static str)>| {
+            vec![RefusalRow { label, who, op, live, drift, owner_question: None }]
+        };
+        match site {
+            RefusalSite::Validate => one(
+                "validate: a malformed entity id",
+                "alpha",
+                make_op(
+                    e_validate.clone(),
+                    "message.edit",
+                    &sc,
+                    Some("short"),
+                    now,
+                    1,
+                    1,
+                    json!({"text": "x", "entities": []}),
+                ),
+                ("bad_request".into(), "invalid id: short".into(), false),
+                None,
+            ),
+            RefusalSite::SubjectMismatch => one(
+                "subject_mismatch: payload.message_id is not the entity",
+                "alpha",
+                make_op(
+                    e_mismatch.clone(),
+                    "message.edit",
+                    &sc,
+                    Some(&healthy),
+                    now,
+                    1,
+                    2,
+                    json!({"message_id": aside, "text": "x", "entities": []}),
+                ),
+                (
+                    "bad_request".into(),
+                    "invalid payload: message_id must be the op's entity, the message it changes".into(),
+                    false,
+                ),
+                None,
+            ),
+            RefusalSite::ForeignSpeaker => one(
+                "foreign_speaker: speaks as another account's member",
+                "alpha",
+                make_op(
+                    e_speaker.clone(),
+                    "message.send",
+                    &sc,
+                    Some(&e_speaker),
+                    now,
+                    1,
+                    3,
+                    json!({"channel_id": ch, "authors": [m_b], "text": "x", "entities": [], "attachments": []}),
+                ),
+                ("forbidden".into(), "that member belongs to another account".into(), false),
+                None,
+            ),
+            RefusalSite::ScopeWritable => one(
+                "scope_writable: a space this account cannot write",
+                "bravo",
+                make_op(e_scope.clone(), "channel.set", &sc_fresh, Some(&e_scope), now, 1, 4, json!({"name": "x"})),
+                ("forbidden".into(), format!("{sc_fresh} not writable"), false),
+                None,
+            ),
+            RefusalSite::SelfMember => one(
+                "self_member: a person archives their only member",
+                "bravo",
+                make_op(e_front.clone(), "member.archive", &sc_b, Some(&m_b), now, 1, 5, json!({})),
+                ("forbidden".into(), "a person's self profile must stay active".into(), false),
+                None,
+            ),
+            RefusalSite::FrontOwnership => one(
+                "front_ownership: a front subject of another account",
+                "bravo",
+                make_op(
+                    e_front2.clone(),
+                    "front.switch",
+                    &sc_b,
+                    Some(&e_front2),
+                    now,
+                    1,
+                    6,
+                    json!({"entries": [{"subject_type": "member", "subject_id": m_a1, "level": "front",
+                                        "is_primary": true}]}),
+                ),
+                ("forbidden".into(), "front subjects belong to the owning account".into(), false),
+                None,
+            ),
+            RefusalSite::ServerOnlyTally => one(
+                "server_only_tally: a device pushes a poll tally",
+                "alpha",
+                make_op(
+                    e_tally.clone(),
+                    "message.poll_tally",
+                    &sc,
+                    Some(&foreign_member_poll),
+                    now,
+                    1,
+                    7,
+                    json!({"channel_id": ch, "counts": []}),
+                ),
+                ("forbidden".into(), "poll totals are computed by the server".into(), false),
+                None,
+            ),
+            RefusalSite::ServerOnlyFollow => one(
+                "server_only_follow: a device pushes a follow request",
+                "alpha",
+                make_op(e_follow.clone(), "follow.request", &sc_a, Some(&e_follow), now, 1, 8, json!({"followee": b})),
+                ("forbidden".into(), "follow.request goes through /api/v1/follows".into(), false),
+                None,
+            ),
+            RefusalSite::ForeignScope => one(
+                "foreign_scope: another account's member entity",
+                "bravo",
+                make_op(e_reflink.clone(), "member.set", &sc_b, Some(&m_a1), now, 1, 9, json!({"name": "x"})),
+                ("forbidden".into(), "that member belongs to another account".into(), false),
+                None,
+            ),
+            RefusalSite::ForeignSpace => one(
+                "foreign_space: a destination channel in another space",
+                "alpha",
+                make_op(
+                    e_space.clone(),
+                    "message.send",
+                    &sc,
+                    Some(&e_space),
+                    now,
+                    1,
+                    10,
+                    json!({"channel_id": ch2, "authors": [m_a1], "text": "x", "entities": [], "attachments": []}),
+                ),
+                ("forbidden".into(), "that channel is in another space".into(), false),
+                None,
+            ),
+            RefusalSite::ReferPrivate => one(
+                "refer_private: a reply naming another account's private aside",
+                "charlie",
+                make_op(
+                    e_priv.clone(),
+                    "message.send",
+                    &sc,
+                    Some(&e_priv),
+                    now,
+                    1,
+                    11,
+                    json!({"channel_id": ch, "authors": [m_c], "text": "r", "entities": [], "attachments": [],
+                           "reply_to": aside}),
+                ),
+                ("forbidden".into(), "no such message".into(), false),
+                Some(("no such message", "message is private to another account")),
+            ),
+            RefusalSite::ForeignReference => one(
+                "foreign_reference: another account's relationship type",
+                "alpha",
+                make_op(
+                    e_reltype.clone(),
+                    "relationship.set",
+                    &sc_a,
+                    Some(&e_reltype),
+                    now,
+                    1,
+                    12,
+                    json!({"type_id": rt_b, "to_kind": "external", "to_id": "elsewhere"}),
+                ),
+                ("forbidden".into(), "that relationship type belongs to another account".into(), false),
+                None,
+            ),
+            RefusalSite::RelationshipTarget => one(
+                "relationship_target: a target this account may not open",
+                "bravo",
+                make_op(
+                    e_reltgt.clone(),
+                    "relationship.set",
+                    &sc_b,
+                    Some(&e_reltgt),
+                    now,
+                    1,
+                    13,
+                    json!({"to_kind": "member", "to_id": unknown}),
+                ),
+                ("forbidden".into(), "relationship target unavailable".into(), false),
+                None,
+            ),
+            RefusalSite::HandleConflict => vec![
+                RefusalRow {
+                    label: "handle_conflict: a handle another account has",
+                    who: "bravo",
+                    op: make_op(
+                        e_handle.clone(),
+                        "account.set",
+                        &sc_b,
+                        Some(&b),
+                        now,
+                        1,
+                        14,
+                        json!({"handle": "alpha_one"}),
+                    ),
+                    live: ("conflict".into(), "@alpha_one is taken".into(), false),
+                    drift: Some(("@alpha_one is taken", "handle @alpha_one is already taken")),
+                    owner_question: None,
+                },
+                // review r9 medium 3: the shape rule is G0 too, and the reference asks it in a replay
+                RefusalRow {
+                    label: "handle_conflict: an invalid handle claim",
+                    who: "bravo",
+                    op: make_op(
+                        e_handle_shape.clone(),
+                        "account.set",
+                        &sc_b,
+                        Some(&b),
+                        now,
+                        1,
+                        28,
+                        json!({"handle": "F"}),
+                    ),
+                    live: ("conflict".into(), chorus_core::handles::INVALID_CLAIM.into(), false),
+                    drift: None,
+                    owner_question: None,
+                },
+            ],
+            RefusalSite::ForeignItem => one(
+                "foreign_item: another account's attachment row",
+                "bravo",
+                make_op(e_item.clone(), "attachment.set", &sc, Some(&att), now, 1, 15, json!({"alt_text": "x"})),
+                ("forbidden".into(), "that attachment belongs to another account".into(), false),
+                None,
+            ),
+            RefusalSite::TargetHold => one(
+                "target_hold: a never-seen target, for someone with no standing",
+                "charlie",
+                make_op(e_hold.clone(), "message.delete", &sc, Some(&unknown), now, 1, 16, json!({})),
+                ("forbidden".into(), "no such message".into(), false),
+                None,
+            ),
+            RefusalSite::PreRelatedChannel => one(
+                "pre_related_channel: a read mark on a channel it may not view",
+                "bravo",
+                make_op(
+                    e_preread.clone(),
+                    "read.set",
+                    &sc,
+                    Some(&e_preread),
+                    now,
+                    1,
+                    17,
+                    json!({"channel_id": ch_secret, "reader_member_id": ""}),
+                ),
+                ("forbidden".into(), "you don't have the view permission in this channel".into(), false),
+                None,
+            ),
+            RefusalSite::RelatedReach => one(
+                "related_reach: a reply naming another account's private aside",
+                "charlie",
+                make_op(
+                    e_reach.clone(),
+                    "message.send",
+                    &sc,
+                    Some(&e_reach),
+                    now,
+                    1,
+                    18,
+                    json!({"channel_id": ch, "authors": [m_c], "text": "r", "entities": [], "attachments": [],
+                           "reply_to": aside}),
+                ),
+                ("forbidden".into(), "no such message".into(), false),
+                Some(("no such message", "message is private to another account")),
+            ),
+            RefusalSite::WriteDecision => one(
+                "write_decision: an edit of another account's message",
+                "bravo",
+                make_op(
+                    e_edit.clone(),
+                    "message.edit",
+                    &sc,
+                    Some(&healthy),
+                    now,
+                    1,
+                    19,
+                    json!({"text": "x", "entities": []}),
+                ),
+                ("forbidden".into(), "only its author can edit a message".into(), false),
+                None,
+            ),
+            RefusalSite::ReadOnly => one(
+                "read_only: a send into an archived channel",
+                "alpha",
+                make_op(
+                    e_readonly.clone(),
+                    "message.send",
+                    &sc,
+                    Some(&e_readonly),
+                    now,
+                    1,
+                    20,
+                    json!({"channel_id": ch_arch, "authors": [m_a1], "text": "x", "entities": [], "attachments": []}),
+                ),
+                ("chat_read_only".into(), "This channel was archived".into(), false),
+                None,
+            ),
+            RefusalSite::RestoreAllowed => one(
+                "restore_allowed: the space's owner restores another account's channel",
+                "alpha",
+                make_op(e_restore.clone(), "channel.restore", &sc_dm, Some(&ch_dm), now, 1, 21, json!({})),
+                ("forbidden".into(), "only the creator or deleting account may restore this item".into(), false),
+                None,
+            ),
+            RefusalSite::PollVote => one(
+                "poll_vote: a vote on a closed poll",
+                "alpha",
+                make_op(
+                    e_vote.clone(),
+                    "poll.vote",
+                    &sc_a,
+                    Some(&closed_poll),
+                    now,
+                    1,
+                    22,
+                    json!({"member_id": m_a1, "choices": ["a"]}),
+                ),
+                ("forbidden".into(), "this poll has closed".into(), false),
+                None,
+            ),
+            RefusalSite::PollNudge => vec![
+                RefusalRow {
+                    label: "poll_nudge: like one of another account's members",
+                    who: "alpha",
+                    op: make_op(
+                        e_nudge1.clone(),
+                        "poll.nudge",
+                        &sc_a,
+                        Some(&foreign_member_poll),
+                        now,
+                        1,
+                        23,
+                        json!({"member_ids": [m_b], "by_member_id": m_b}),
+                    ),
+                    live: forbidden("a nudge is from and to your own members"),
+                    drift: None,
+                    owner_question: None,
+                },
+                RefusalRow {
+                    label: "poll_nudge: the poll has closed",
+                    who: "alpha",
+                    op: make_op(
+                        e_nudge2.clone(),
+                        "poll.nudge",
+                        &sc_a,
+                        Some(&closed_poll),
+                        now,
+                        1,
+                        24,
+                        json!({"member_ids": [m_a1], "by_member_id": m_a1}),
+                    ),
+                    live: forbidden("this poll has closed"),
+                    drift: None,
+                    owner_question: None,
+                },
+                RefusalRow {
+                    label: "poll_nudge: a readable message that is no poll",
+                    who: "alpha",
+                    op: make_op(
+                        e_nudge3.clone(),
+                        "poll.nudge",
+                        &sc_a,
+                        Some(&healthy),
+                        now,
+                        1,
+                        25,
+                        json!({"member_ids": [m_a1], "by_member_id": m_a1}),
+                    ),
+                    live: forbidden("no such poll"),
+                    drift: None,
+                    owner_question: None,
+                },
+                RefusalRow {
+                    label: "poll_nudge: a poll that was erased",
+                    who: "alpha",
+                    op: make_op(
+                        e_nudge4.clone(),
+                        "poll.nudge",
+                        &sc_a,
+                        Some(&erased_poll),
+                        now,
+                        1,
+                        26,
+                        json!({"member_ids": [m_a1], "by_member_id": m_a1}),
+                    ),
+                    live: forbidden("that poll was erased"),
+                    drift: None,
+                    owner_question: None,
+                },
+            ],
+            // D-485 (answers Q60): the emoji name rule is G8 (live-only); a restored create whose
+            // name a live emoji has is stored and renamed to the first free `name_2`
+            // (`reg_r9_restore_replay_emoji_name_collision_matches_reference`).
+            RefusalSite::EmojiName => vec![RefusalRow {
+                label: "emoji_name: a restored create whose name a live emoji has (D-485)",
+                who: "alpha",
+                op: make_op(
+                    e_emoji.clone(),
+                    "emoji.create",
+                    "server",
+                    Some(&e_emoji),
+                    now,
+                    1,
+                    27,
+                    json!({"name": "r10taken", "aliases": []}),
+                ),
+                live: ("conflict".into(), "emoji name :r10taken: is already in use".into(), false),
+                drift: None,
+                owner_question: None,
+            }],
+        }
+    };
+
+    // one row (or more) per classified site, from the registry the constructors name
+    let mut rows: Vec<(RefusalSite, RefusalRow)> = Vec::new();
+    for site in RefusalSite::ALL {
+        let site_rows = row_for(*site);
+        assert!(!site_rows.is_empty(), "site `{}` has no replay row", site.label());
+        for row in site_rows {
+            rows.push((*site, row));
+        }
+    }
+    assert_eq!(RefusalSite::ALL.len(), 24, "the classified sites changed; update this count and §2.2's report");
+    assert!(
+        RefusalSite::ALL.iter().filter(|s| s.stands()).count() == 12,
+        "the standing/live split changed; update ACCESS.md §2.2 and the report"
+    );
+
+    let owner_questions: Vec<&'static str> = rows.iter().filter_map(|(_, r)| r.owner_question).collect();
+    assert!(owner_questions.is_empty(), "no row waits on an owner question (Q60 is D-485): {owner_questions:?}");
+
+    for (site, row) in rows {
+        let label = format!("{} ({})", row.label, site.label());
+        let who = match row.who {
+            "alpha" => a.clone(),
+            "charlie" => c.clone(),
+            _ => b.clone(),
+        };
+        let live = live_answer(&w, &who, &row.op, now);
+        assert_eq!(live, row.live, "{label}: the live answer is this site's");
+        assert!(live.0 != "ok", "{label}: the row must reach its refusal site live (not `{}`)", live.0);
+        let mut op = row.op;
+        op.id = replay_id();
+        op.account_id = Some(who.clone());
+        op.device_id = Some(w.dev_for(&who).to_string());
+        op.occurred_at = Some(now - 10);
+        op.received_at = Some(now - 5);
+        let (server, reference, stored) = replay_answer(&w, &who, &op, now);
+        if let Some(q) = row.owner_question {
+            // pinned as today's mismatch: the code follows §2.2 (the check is live-only) but the
+            // projection's unique index refuses the restored row, so nothing is stored
+            assert_eq!(server.0, "unprocessable", "{label}: {q} pins the projection's refusal");
+            assert!(!server.2, "{label}: {q}: never a retryable answer");
+            assert_eq!(reference.0, "ok", "{label}: {q}: the reference's replay allows the op");
+            assert!(!stored, "{label}: {q}: the op is not stored until the owner decides");
+            continue;
+        }
+        match row.drift {
+            Some((server_text, reference_text)) => {
+                // a named pre-1b text drift: the decision and code agree, the text is each side's own
+                assert_eq!(
+                    (server.0.clone(), server.2, server.1.as_str()),
+                    (reference.0.clone(), reference.2, server_text),
+                    "{label}: the replay decision agrees, with the server's §2.3 text"
+                );
+                assert_eq!(reference.1, reference_text, "{label}: the reference's own text is unchanged");
+            }
+            None => assert_eq!(
+                server, reference,
+                "{label}: a restore replay must answer exactly what the reference's Mode::Replay answers"
+            ),
+        }
+        if server.0 == "ok" {
+            assert!(stored, "{label}: a replay the reference allows is stored, not lost");
+        }
+        // a standing site must refuse in the replay as it does live, never quietly pass
+        if site.stands() {
+            assert!(server.0 != "ok", "{label}: a standing site refuses in a replay too");
+        }
+    }
+}
+
+/// Review r9 (Kimi) high 1, `ACCESS.md` §2.2: replay's G5 same-space and foreign-scope checks are
+/// **raw**. The live `channel_lacks_view` / `read_target_reachable` suppressions exist so a hidden
+/// target's space is never named (§2.3, hidden equals unknown); a restore replay must not use them,
+/// because the op was judged live and the reference's `check_foreign_space` /
+/// `check_foreign_scope` have no suppression. A preserved `channel.set` (and a `read.*` row) naming
+/// a channel in another space that its author may not see is refused "that channel is in another
+/// space" on both sides, stored nowhere, and the channel is unchanged; live still answers hidden
+/// and never-seen alike.
+#[test]
+fn reg_r9_restore_replay_hidden_foreign_channel_is_refused() {
+    let mut w = FixtureWorld::new("r9fch");
+    let b = w.bravo.clone();
+    let ch_secret = w.ch_secret.clone();
+    // Bravo's own space, which he may write
+    let sp2 = w.next_id(770);
+    let sc2 = format!("space:{sp2}");
+    db_op(&w.env, |conn| ingest::grant(conn, &b, &sc2).unwrap());
+    w.must_op(&b, "space.create", &sc2, Some(&sp2), json!({"kind": "shared", "name": "Bravo"}));
+    w.must_op(&b, "space.join", &sc2, Some(&sp2), json!({"account_id": b}));
+
+    let now = w.now + 500;
+    w.reflog.restore_windows.push((now, now + reconcile::WINDOW_MS));
+    db_op(&w.env, |conn| reconcile::start(conn, now).unwrap());
+
+    let channel_name = |w: &FixtureWorld| -> Option<String> {
+        db_op(&w.env, |conn| conn.query_row("SELECT name FROM channel WHERE id = ?1", [&ch_secret], |r| r.get(0)).ok())
+    };
+    let before = channel_name(&w);
+    assert_eq!(before.as_deref(), Some("secret"));
+
+    let cases: [(&str, &str, Value); 3] = [
+        ("channel_set_hidden", "channel.set", json!({"name": "renamed"})),
+        ("read_hidden", "read.set", json!({"channel_id": ch_secret.clone(), "reader_member_id": ""})),
+        // a channel id the log never saw answers live exactly like the hidden one
+        ("read_unknown", "read.set", json!({"channel_id": w.next_id(771), "reader_member_id": ""})),
+    ];
+    for (label, kind, payload) in cases {
+        let entity = if kind == "channel.set" { ch_secret.clone() } else { w.next_id(772) };
+        let mut op = make_op(w.next_id(773), kind, &sc2, Some(&entity), now + 1, 40, 1, payload);
+        op.account_id = Some(b.clone());
+        op.device_id = Some(w.dev_bravo.clone());
+        op.occurred_at = Some(now + 1);
+        op.received_at = Some(now + 2);
+        let world = w.world();
+        let reference = judge_write(&world, &Subject::owner(&b, false), &op, Mode::Replay, now + 1);
+        let (ack, accepted) = db_op(&w.env, |conn| {
+            let s = make_session(&b, &w.dev_bravo, now + 1, 0);
+            ingest::accept(conn, &s, op.clone(), now + 1, true).unwrap()
+        });
+        if label == "read_unknown" {
+            // an unknown channel in the replay passes, as the reference does (create-then-set)
+            assert!(reference.is_allowed(), "{label}: the reference's replay allows an unknown id: {reference:#?}");
+            assert!(ack.error.is_none(), "{label}: a replay of an unknown id passes: {ack:?}");
+            continue;
+        }
+        let (code, text) = match reference.decision {
+            Decision::Deny { ref code, ref text, .. } => (code.clone(), text.clone()),
+            _ => panic!("{label}: the reference's replay refuses a hidden foreign channel: {reference:#?}"),
+        };
+        assert_eq!((code.as_str(), text.as_str()), ("forbidden", "that channel is in another space"), "{label}");
+        let err = ack.error.unwrap_or_else(|| panic!("{label}: the server's replay refused nothing"));
+        assert_eq!(
+            (err.code.as_str(), err.message.as_str(), err.retry),
+            ("forbidden", "that channel is in another space", false),
+            "{label}: the server refuses it as the reference does"
+        );
+        assert!(accepted.is_none(), "{label}: a refused replay stores nothing");
+        assert_eq!(channel_name(&w), before, "{label}: the hidden channel is unchanged");
+    }
+
+    // the live answer of the hidden channel is the same as an id the log never saw
+    let mut answers = Vec::new();
+    for entity in [ch_secret.clone(), w.next_id(774)] {
+        let op = make_op(
+            w.next_id(775),
+            "read.set",
+            &sc2,
+            Some(&w.next_id(776)),
+            now,
+            41,
+            1,
+            json!({"channel_id": entity, "reader_member_id": ""}),
+        );
+        answers.push(live_answer(&w, &b, &op, now));
+    }
+    assert_eq!(answers[0], answers[1], "live: a hidden channel still answers as an unknown one");
+    assert_eq!(
+        answers[0],
+        ("forbidden".to_string(), "you don't have the view permission in this channel".to_string(), false),
+        "live: the hidden-or-unknown answer is unchanged"
+    );
+}
+
+/// (code, text, retry), or ("ok", "", false).
+type Answer = (String, String, bool);
+
+/// A preserved `op` replayed inside an open restore window and **kept** (no savepoint, unlike
+/// [`replay_answer`]): the server's and the reference's (code, text, retry), and the ops the server
+/// stored (the op, then its server-derived ops). The reference log learns them as a device would.
+fn replay_kept(w: &mut FixtureWorld, who: &str, op: &Op, now: i64) -> (Answer, Answer, Vec<Op>) {
+    let dev = w.dev_for(who).to_string();
+    let reference = judge_write(&w.world(), &Subject::owner(who, false), op, Mode::Replay, now);
+    let reference = match reference.decision {
+        Decision::Pending { code, text, .. } => (code, text, true),
+        Decision::Deny { code, text, .. } => (code, text, false),
+        Decision::Allow => ("ok".into(), String::new(), false),
+    };
+    let (ack, accepted) = db_op(&w.env, |conn| {
+        let s = make_session(who, &dev, now, 0);
+        ingest::accept(conn, &s, op.clone(), now, true).unwrap()
+    });
+    let server = ack.error.map(|e| (e.code, e.message, e.retry)).unwrap_or(("ok".into(), String::new(), false));
+    let mut stored = Vec::new();
+    if let Some(accepted) = accepted {
+        w.reflog.push_accepted(&accepted.op);
+        stored.push(accepted.op);
+        for d in accepted.derived {
+            w.reflog.push_accepted(&d);
+            stored.push(d);
+        }
+    }
+    (server, reference, stored)
+}
+
+/// A world with a live emoji named `name` and an open restore window.
+fn emoji_collision_world(label: &str, name: &str) -> (FixtureWorld, String, i64) {
+    let mut w = FixtureWorld::new(label);
+    let a = w.alpha.clone();
+    let live = w.next_id(780);
+    w.must_op(&a, "emoji.create", "server", Some(&live), json!({"name": name, "aliases": []}));
+    let now = w.now + 600;
+    w.reflog.restore_windows.push((now, now + reconcile::WINDOW_MS));
+    db_op(&w.env, |conn| reconcile::start(conn, now).unwrap());
+    (w, live, now)
+}
+
+/// The preserved `emoji.create` a device brings back in a restore: made before the backup, so its
+/// clock is older than the live emoji's.
+fn restored_emoji_create(w: &mut FixtureWorld, name: &str, now: i64, counter: u16) -> (String, Op) {
+    let a = w.alpha.clone();
+    let id = w.next_id(781);
+    let mut op = make_op(
+        w.next_id(782),
+        "emoji.create",
+        "server",
+        Some(&id),
+        BASE_TIME_MS - 1_000 + i64::from(counter),
+        counter,
+        50,
+        json!({"name": name, "aliases": []}),
+    );
+    op.account_id = Some(a.clone());
+    op.device_id = Some(w.dev_alpha.clone());
+    op.occurred_at = Some(now + 1);
+    op.received_at = Some(now + 2);
+    (id, op)
+}
+
+fn emoji_names(w: &FixtureWorld) -> Vec<(String, Option<String>, bool)> {
+    db_op(&w.env, |conn| {
+        let mut st = conn.prepare("SELECT id, name, deleted_at IS NOT NULL FROM custom_emoji ORDER BY id").unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().collect::<Result<_, _>>().unwrap()
+    })
+}
+
+fn emoji_name(w: &FixtureWorld, id: &str) -> Option<String> {
+    db_op(&w.env, |conn| {
+        conn.query_row("SELECT name FROM custom_emoji WHERE id = ?1", [id], |r| r.get(0)).optional().unwrap().flatten()
+    })
+}
+
+/// Review r9 (Kimi) high 2, `ACCESS.md` §2.2 (G8, live-only), **D-485** (answers Q60): a restore
+/// replay of a preserved `emoji.create` whose name a live emoji already has is accepted and stored,
+/// as the reference's `Mode::Replay` does. The emoji the server received first keeps the name; the
+/// restored one is renamed to the first free `name_2`, and the server records that rename as a
+/// server-authored `emoji.set` so every replica (web, Android, an export) shows the same name.
+#[test]
+fn reg_r9_restore_replay_emoji_name_collision_matches_reference() {
+    let (mut w, live, now) = emoji_collision_world("r9emo", "collision");
+    let a = w.alpha.clone();
+    let (restored, op) = restored_emoji_create(&mut w, "collision", now, 1);
+    let (server, reference, stored) = replay_kept(&mut w, &a, &op, now);
+    assert_eq!(server, reference, "the replay answers as the reference's replay does");
+    assert_eq!(server, ("ok".into(), String::new(), false), "the reference allows a restored collision");
+    assert_eq!(
+        stored.first().map(|o| o.id.as_str()),
+        Some(op.id.as_str()),
+        "the restored emoji op is stored, not lost"
+    );
+    assert_eq!(
+        emoji_name(&w, &live).as_deref(),
+        Some("collision"),
+        "the emoji the server received first keeps the name"
+    );
+    assert_eq!(
+        emoji_name(&w, &restored).as_deref(),
+        Some("collision_2"),
+        "the restored one is projected as collision_2"
+    );
+    // the rename travels as an op, so a client folding the log shows the same name
+    let renames: Vec<&Op> = stored.iter().skip(1).collect();
+    assert_eq!(renames.len(), 1, "one server-derived rename: {renames:?}");
+    let rename = renames[0];
+    assert_eq!(
+        (rename.kind.as_str(), rename.scope.as_str(), rename.entity(), rename.device_id.as_deref()),
+        ("emoji.set", "server", Some(restored.as_str()), Some(ingest::SERVER_DEVICE))
+    );
+    assert_eq!(rename.payload, json!({"name": "collision_2"}));
+    assert!(rename.hlc > op.hlc, "the rename wins the restored op's name field (LWW)");
+    let folded = w.world().emojis.get(&restored).map(|e| e.name.clone());
+    assert_eq!(folded.as_deref(), Some("collision_2"), "a fold of the log names it collision_2 too");
+    let both: i64 = db_op(&w.env, |conn| {
+        conn.query_row("SELECT count(*) FROM custom_emoji WHERE deleted_at IS NULL", [], |r| r.get(0)).unwrap()
+    });
+    assert_eq!(both, 2, "both emoji are kept");
+}
+
+/// D-485: a third restored emoji with the same name takes `name_3`: the first free suffix, in the
+/// server's arrival order.
+#[test]
+fn d485_three_way_restored_emoji_collision_takes_name_3() {
+    let (mut w, live, now) = emoji_collision_world("d485three", "tada");
+    let a = w.alpha.clone();
+    let (second, op2) = restored_emoji_create(&mut w, "tada", now, 1);
+    let (third, op3) = restored_emoji_create(&mut w, "tada", now, 2);
+    for op in [&op2, &op3] {
+        let (server, reference, stored) = replay_kept(&mut w, &a, op, now);
+        assert_eq!(server, reference, "{}: the replay answers as the reference's", op.id);
+        assert_eq!(server.0, "ok");
+        assert_eq!(stored.len(), 2, "{}: stored, with its rename", op.id);
+    }
+    assert_eq!(emoji_name(&w, &live).as_deref(), Some("tada"));
+    assert_eq!(emoji_name(&w, &second).as_deref(), Some("tada_2"));
+    assert_eq!(emoji_name(&w, &third).as_deref(), Some("tada_3"));
+}
+
+/// D-485: a rebuild from the op log gives every emoji the same name as the live projection did.
+#[test]
+fn d485_rebuild_from_the_log_gives_the_same_emoji_names() {
+    let (mut w, _live, now) = emoji_collision_world("d485rebuild", "party");
+    let a = w.alpha.clone();
+    for counter in 1..=3 {
+        let (_, op) = restored_emoji_create(&mut w, "party", now, counter);
+        assert_eq!(replay_kept(&mut w, &a, &op, now).0.0, "ok");
+    }
+    let long = "b".repeat(32);
+    let other = w.next_id(783);
+    w.must_op(&a, "emoji.create", "server", Some(&other), json!({"name": long, "aliases": []}));
+    let (_, op) = restored_emoji_create(&mut w, &long, now, 9);
+    assert_eq!(replay_kept(&mut w, &a, &op, now).0.0, "ok");
+    let before = emoji_names(&w);
+    let names: BTreeSet<Option<String>> = before.iter().map(|r| r.1.clone()).collect();
+    assert_eq!(before.len(), 6);
+    assert_eq!(names.len(), 6, "every live emoji has its own name: {before:?}");
+    {
+        let mut conn = w.env.state.db.write(chorus_server::metrics::Class::Other);
+        chorus_server::project::rebuild(&mut conn).unwrap();
+    }
+    assert_eq!(emoji_names(&w), before, "a rebuild from the log gives the same names");
+}
+
+/// D-485: the suffix keeps the name valid (`chorus_core::emoji::valid_name`, at most 32): a
+/// 32-character name's restored twin trims its base to fit `_2`.
+#[test]
+fn d485_restored_emoji_suffix_trims_at_the_length_limit() {
+    let long = "c".repeat(32);
+    let (mut w, live, now) = emoji_collision_world("d485trim", &long);
+    let a = w.alpha.clone();
+    let (restored, op) = restored_emoji_create(&mut w, &long, now, 1);
+    let (server, reference, _) = replay_kept(&mut w, &a, &op, now);
+    assert_eq!(server, reference);
+    assert_eq!(server.0, "ok");
+    assert_eq!(emoji_name(&w, &live), Some(long.clone()));
+    let renamed = emoji_name(&w, &restored).expect("named");
+    assert_eq!(renamed, format!("{}_2", "c".repeat(30)));
+    assert!(chorus_core::emoji::valid_name(&renamed));
+}
+
+/// D-485: a live create of a taken name stays refused, both the original name and the name the
+/// restored emoji was given; an admin renames with the normal op.
+#[test]
+fn d485_live_create_of_a_taken_name_is_still_refused() {
+    let (mut w, _live, now) = emoji_collision_world("d485live", "wave");
+    let a = w.alpha.clone();
+    let (restored, op) = restored_emoji_create(&mut w, "wave", now, 1);
+    assert_eq!(replay_kept(&mut w, &a, &op, now).0.0, "ok");
+    assert_eq!(emoji_name(&w, &restored).as_deref(), Some("wave_2"));
+    for name in ["wave", "wave_2"] {
+        let fresh = w.next_id(784);
+        let (ack, _) = w.push_op(&a, "emoji.create", "server", Some(&fresh), json!({"name": name, "aliases": []}));
+        let err = ack.error.unwrap_or_else(|| panic!("a live create of the taken :{name}: was accepted"));
+        let expected = format!("emoji name :{name}: is already in use");
+        assert_eq!((err.code.as_str(), err.message.as_str()), ("conflict", expected.as_str()));
+    }
+    // an admin renames it afterwards with the normal op (made after the restore, so a later clock)
+    w.now = now + 1_000;
+    w.must_op(&a, "emoji.set", "server", Some(&restored), json!({"name": "wave_again"}));
+    assert_eq!(emoji_name(&w, &restored).as_deref(), Some("wave_again"));
+}
+
 /// Review r2 finding 7 (`ACCESS.md` §2.3): a hold-eligible moderation op (`message.delete`,
 /// `restore`, `pin`, `unpin`) naming a message the server has not seen yet is held for a present
 /// member of the op's space, and refused as "no such message" for anyone else, exactly as the
@@ -1630,8 +2887,8 @@ fn reg_r3f1_read_mark_and_thread_send_on_hidden_answer_as_unknown() {
     let under_hidden = send_into(&thread);
     assert_eq!(
         under_hidden,
-        ("forbidden".into(), "you don't have the send permission in this channel".into(), false),
-        "a send into a thread under a hidden parent takes §2.3's permission text"
+        ("unknown_parent".into(), "you don't have the send permission in this channel".into(), true),
+        "a send into a thread under a hidden parent is the destination-channel hold (D-480)"
     );
 }
 
@@ -2205,12 +3462,25 @@ fn access_damaged_no_stale_known_drift() {
 /// message is in another space" would tell it the message exists there.
 #[test]
 fn reg_r4f1_read_mark_on_a_foreign_spaces_public_message_answers_as_unknown() {
-    let mut w = FixtureWorld::new("r4f1");
-    let b = w.bravo.clone();
+    foreign_public_read_mark_answers_as_unknown("r4f1", false);
+}
+
+/// Review r4 (Opus) high 1: the same probe with Alpha, the op space's **owner**, as the reader.
+/// The owner's `view` shortcut holds only inside its own space; a target in a space it cannot
+/// enter answers as an unknown id (every account owns its internal space, so any account could
+/// otherwise test whether an id is a public message somewhere).
+#[test]
+fn reg_r4f1_owner_read_mark_on_a_foreign_spaces_public_message_answers_as_unknown() {
+    foreign_public_read_mark_answers_as_unknown("r5o1", true);
+}
+
+fn foreign_public_read_mark_answers_as_unknown(tag: &str, owner_reads: bool) {
+    let mut w = FixtureWorld::new(tag);
+    let b = if owner_reads { w.alpha.clone() } else { w.bravo.clone() };
     let d = w.delta.clone();
     let sc = w.sc_shared.clone();
     let ch = w.ch_open.clone();
-    // a second shared space, owned by Delta, that Bravo never joins
+    // a second shared space, owned by Delta, that the reader never joins
     let sp2 = w.next_id(820);
     let sc2 = format!("space:{sp2}");
     db_op(&w.env, |conn| ingest::grant(conn, &d, &sc2).unwrap());
@@ -2253,6 +3523,332 @@ fn reg_r4f1_read_mark_on_a_foreign_spaces_public_message_answers_as_unknown() {
         );
         assert_eq!(never_seen, view_text, "{kind}: the never-seen answer is the view-first text");
     }
+}
+
+/// Review r5 (Kimi) high 1, `ACCESS.md` 2.3/2.6: the round-5 owner fix still let a **channel-only**
+/// `read.set` (no `message_id`) split hidden from unknown. `owner_here` kept its `view` shortcut for
+/// a channel the log never saw, so a channel-only `read.set` naming a foreign public channel was
+/// refused with the view text while the same op naming a fresh channel id was accepted — an
+/// existence oracle for channels, open to every account (each owns a space). The channel is a write
+/// target (`access/reference/gates.rs`, `ChannelSubject`), so the reference refuses both alike.
+#[test]
+fn reg_r5_owner_channel_only_read_set_foreign_and_unknown_answer_alike() {
+    let mut w = FixtureWorld::new("r5k1");
+    let a = w.alpha.clone();
+    let d = w.delta.clone();
+    let sc = w.sc_shared.clone();
+    // a second shared space, owned by Delta, that Alpha (the op space's owner) never joins
+    let sp2 = w.next_id(840);
+    let sc2 = format!("space:{sp2}");
+    db_op(&w.env, |conn| ingest::grant(conn, &d, &sc2).unwrap());
+    w.must_op(&d, "space.create", &sc2, Some(&sp2), json!({"kind": "shared", "name": "Elsewhere"}));
+    w.must_op(&d, "space.join", &sc2, Some(&sp2), json!({"account_id": d}));
+    let ch2 = w.next_id(841);
+    w.must_op(&d, "channel.create", &sc2, Some(&ch2), json!({"space_id": sp2, "kind": "text", "name": "open"}));
+    let unknown = w.next_id(842);
+    let world = w.world();
+    let now = w.now + 5;
+    let view_text = ("forbidden".to_string(), "you don't have the view permission in this channel".to_string(), false);
+    for kind in ["read.mark", "read.set"] {
+        // fresh `read_state` entities either side: reusing one would hit §6.1's accepted
+        // first-scope oracle instead of the reach check under test
+        let foreign = {
+            let ent = w.next_id(843);
+            let op = make_op(
+                w.next_id(844),
+                kind,
+                &sc,
+                Some(ent.as_str()),
+                now,
+                6,
+                1,
+                json!({"channel_id": ch2, "reader_member_id": ""}),
+            );
+            server_and_reference(&w, &world, &a, &op, now)
+        };
+        let never_seen = {
+            let ent = w.next_id(845);
+            let op = make_op(
+                w.next_id(846),
+                kind,
+                &sc,
+                Some(ent.as_str()),
+                now,
+                7,
+                1,
+                json!({"channel_id": unknown, "reader_member_id": ""}),
+            );
+            server_and_reference(&w, &world, &a, &op, now)
+        };
+        assert_eq!(foreign, never_seen, "{kind}: a channel elsewhere must answer as a channel id the log never saw");
+        assert_eq!(never_seen, view_text, "{kind}: the never-seen answer is the view-first text");
+    }
+}
+
+/// Review r6 (Kimi) high 1, `ACCESS.md` §2.3 (amended by D-480): a send/forward into a destination
+/// channel that is hidden or that the log never saw both HOLD — `unknown_parent`, the send text,
+/// 30 s, the §2.3 hold cap on the device — so an honest early-arriving send waits for its channel
+/// instead of being lost, and the two halves cannot be told apart. The refusal text is what the
+/// hold carries, so the device that gives up at the cap files the send-permission refusal, the same
+/// for both halves.
+#[test]
+fn reg_r6_owner_send_to_foreign_and_unknown_channel_answer_alike() {
+    let mut w = FixtureWorld::new("r6k1");
+    let a = w.alpha.clone();
+    let d = w.delta.clone();
+    let sc = w.sc_shared.clone();
+    let m_a1 = w.m_a1.clone();
+    // a space and channel of Delta's that Alpha (the op space's owner) never joins
+    let sp2 = w.next_id(860);
+    let sc2 = format!("space:{sp2}");
+    db_op(&w.env, |conn| ingest::grant(conn, &d, &sc2).unwrap());
+    w.must_op(&d, "space.create", &sc2, Some(&sp2), json!({"kind": "shared", "name": "Elsewhere"}));
+    w.must_op(&d, "space.join", &sc2, Some(&sp2), json!({"account_id": d}));
+    let ch2 = w.next_id(861);
+    w.must_op(&d, "channel.create", &sc2, Some(&ch2), json!({"space_id": sp2, "kind": "text", "name": "open"}));
+    let unknown_ch = w.next_id(862);
+    let world = w.world();
+    let now = w.now + 5;
+    let send_hold =
+        ("unknown_parent".to_string(), "you don't have the send permission in this channel".to_string(), true);
+    for kind in ["message.send", "message.forward"] {
+        let mut answer = |cid: &str, tag: u16| {
+            let ent = w.next_id(tag);
+            let op = make_op(
+                w.next_id(tag + 1),
+                kind,
+                &sc,
+                Some(ent.as_str()),
+                now,
+                11,
+                1,
+                json!({"channel_id": cid, "authors": [m_a1], "text": "probe", "entities": [], "attachments": []}),
+            );
+            server_and_reference(&w, &world, &a, &op, now)
+        };
+        let foreign = answer(&ch2, 863);
+        let never_seen = answer(&unknown_ch, 865);
+        assert_eq!(foreign, never_seen, "{kind}: a hidden destination channel must answer as a fresh channel id");
+        assert_eq!(never_seen, send_hold, "{kind}: both halves are the send hold");
+    }
+}
+
+/// Review r6 (Kimi) high 2, `ACCESS.md` §2.3: a post reference the author may not read was refused
+/// "that item is private" while the same reference to a fresh id passed (and the write was
+/// accepted). Every caller — `post.create`'s `reply_to`/`repost_of`/`quote`, `highlight.add`,
+/// `post.react`/`unreact`, and a post-targeted `reaction.add`/`remove` — now answers with one
+/// account-scoped `unknown_parent` hold for both, so an honest offline reference waits for its
+/// target instead of being lost.
+#[test]
+fn reg_r6_private_and_unknown_post_references_answer_alike() {
+    let mut w = FixtureWorld::new("r6k2");
+    let a = w.alpha.clone();
+    let b = w.bravo.clone();
+    let sc_b = format!("account:{b}");
+    let sc = w.sc_shared.clone();
+    let m_a1 = w.m_a1.clone();
+    let m_b = w.m_b.clone();
+    // Bravo's private post, with a poll: hidden from Alpha, and visible to Bravo
+    let post = w.next_id(870);
+    w.must_op(
+        &b,
+        "post.create",
+        &sc_b,
+        Some(&post),
+        json!({"kind": "note", "authors": [m_b], "text": "private", "entities": [],
+               "visibility": {"mode": "private"},
+               "poll": {"question": "Pick one?", "multiple": false,
+                        "options": [{"id": "o1", "text": "One"}, {"id": "o2", "text": "Two"}]}}),
+    );
+    let unknown = w.next_id(871);
+    let world = w.world();
+    let now = w.now + 5;
+    let hold = ("unknown_parent".to_string(), "that post isn't here yet".to_string(), true);
+    for (kind, field, scope) in [
+        ("post.create", "reply_to", None),
+        ("post.create", "repost_of", None),
+        ("post.create", "quote", None),
+        ("highlight.add", "post_id", None),
+        ("post.react", "target_id", None),
+        ("post.unreact", "target_id", None),
+        ("reaction.add", "target_id", Some(&sc)),
+        ("reaction.remove", "target_id", Some(&sc)),
+    ] {
+        let mut answer = |pid: &str, tag: u16| {
+            let ent = w.next_id(tag);
+            let mut payload = match kind {
+                "post.create" => {
+                    json!({"kind": "note", "authors": [m_a1], "text": "probe", "entities": [],
+                           "visibility": {"mode": "private"}})
+                }
+                "highlight.add" => json!({"profile_member_id": m_a1}),
+                "post.react" | "post.unreact" => json!({"target_type": "post", "member_id": m_a1, "emoji": "🔥"}),
+                _ => json!({"target_type": "post", "member_id": m_a1, "emoji": "🔥"}),
+            };
+            if field == "quote" {
+                payload["quote"] = json!({"post_id": pid});
+            } else {
+                payload[field] = json!(pid);
+            }
+            let op_scope = scope.map(|s| s.to_string()).unwrap_or_else(|| format!("account:{a}"));
+            let op = make_op(w.next_id(tag + 1), kind, &op_scope, Some(ent.as_str()), now, 12, 1, payload);
+            server_and_reference(&w, &world, &a, &op, now)
+        };
+        let hidden = answer(&post, 872);
+        let never_seen = answer(&unknown, 874);
+        let label = format!("{kind}.{field}");
+        assert_eq!(hidden, never_seen, "{label}: a private post must answer as a post id the log never saw");
+        assert_eq!(never_seen, hold, "{label}: the never-seen answer is the account-scoped hold");
+    }
+}
+
+/// Review r6 (Kimi) high 3, `ACCESS.md` §2.3: `post.poll_close` checked authorship before
+/// readability, so a non-author learned that a private poll existed ("only the poll's author can
+/// close it") while a fresh id was held. `can_act` now answers first, as it already did for a vote
+/// and a nudge, and both halves are the same retryable unknown-poll answer.
+#[test]
+fn reg_r6_post_poll_close_private_and_unknown_answer_alike() {
+    let mut w = FixtureWorld::new("r6k3");
+    let a = w.alpha.clone();
+    let b = w.bravo.clone();
+    let sc_b = format!("account:{b}");
+    let m_b = w.m_b.clone();
+    let post = w.next_id(880);
+    w.must_op(
+        &b,
+        "post.create",
+        &sc_b,
+        Some(&post),
+        json!({"kind": "note", "authors": [m_b], "text": "poll", "entities": [],
+               "visibility": {"mode": "private"},
+               "poll": {"question": "Pick one?", "multiple": false,
+                        "options": [{"id": "o1", "text": "One"}, {"id": "o2", "text": "Two"}]}}),
+    );
+    let unknown = w.next_id(881);
+    let world = w.world();
+    let now = w.now + 5;
+    let hold = ("unknown_parent".to_string(), "that poll isn't here yet".to_string(), true);
+    let mut answer = |pid: &str, tag: u16| {
+        let op = make_op(w.next_id(tag), "post.poll_close", &format!("account:{a}"), Some(pid), now, 13, 1, json!({}));
+        server_and_reference(&w, &world, &a, &op, now)
+    };
+    let private = answer(&post, 882);
+    let never_seen = answer(&unknown, 883);
+    assert_eq!(private, never_seen, "a private poll must answer as a poll id the log never saw");
+    assert_eq!(never_seen, hold, "the never-seen answer is the unknown-poll hold");
+}
+
+/// Round 7, `ACCESS.md` §2.3 (found by the catalogue-derived probes): an owner's `channel.*` write
+/// naming a channel in **another space** was accepted by the owner shortcut (a cross-space write:
+/// Delta's channel deleted, renamed or archived by Alpha), and answered "that channel is in another
+/// space" where a fresh channel id was accepted — an existence oracle. The owner's shortcut now
+/// accepts only a channel in the op's own space or one the log never saw (an op that arrived before
+/// its create, §2.3's accepted create-only oracle), and every other space's channel takes the target
+/// rules: one refusal, the reference's, and nothing is written.
+#[test]
+fn reg_r7_owner_channel_op_on_a_foreign_spaces_channel_is_refused() {
+    let mut w = FixtureWorld::new("r7ch");
+    let a = w.alpha.clone();
+    let d = w.delta.clone();
+    let sc = w.sc_shared.clone();
+    let sp2 = w.next_id(890);
+    let sc2 = format!("space:{sp2}");
+    db_op(&w.env, |conn| ingest::grant(conn, &d, &sc2).unwrap());
+    w.must_op(&d, "space.create", &sc2, Some(&sp2), json!({"kind": "shared", "name": "Elsewhere"}));
+    w.must_op(&d, "space.join", &sc2, Some(&sp2), json!({"account_id": d}));
+    let ch2 = w.next_id(891);
+    w.must_op(&d, "channel.create", &sc2, Some(&ch2), json!({"space_id": sp2, "kind": "text", "name": "open"}));
+    let world = w.world();
+    let now = w.now + 5;
+    let manage_text =
+        ("forbidden".to_string(), "you don't have the manage permission in this channel".to_string(), false);
+    for kind in ["channel.delete", "channel.set", "channel.archive", "channel.set_permission"] {
+        let payload = match kind {
+            "channel.set" => json!({"name": "probe"}),
+            "channel.set_permission" => {
+                json!({"target_type": "role", "target_id": "member", "allow": ["view"], "deny": []})
+            }
+            _ => json!({}),
+        };
+        let op = make_op(w.next_id(893), kind, &sc, Some(&ch2), now, 14, 1, payload);
+        let answer = server_and_reference(&w, &world, &a, &op, now);
+        assert_eq!(answer, manage_text, "{kind}: another space's channel is not the owner's to touch");
+    }
+    // and the channel is still there, live
+    let alive: bool = db_op(&w.env, |conn| {
+        conn.query_row("SELECT deleted_at IS NULL AND archived_at IS NULL FROM channel WHERE id = ?1", [&ch2], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    });
+    assert!(alive, "another account's channel must be untouched by the refused ops");
+}
+
+/// Review r5 (Kimi) high 1, the other half of the fix: narrowing `owner_here` to
+/// `channel_space(...) == Some(space)` must not refuse a legitimate own read mark — the offline
+/// flow that creates a channel and marks it read. The batch loop (`app/sync.rs`) judges and
+/// projects each op before the next, so a channel created earlier in the same batch is already
+/// projected; so is one from an earlier batch.
+#[test]
+fn reg_r5_owner_read_mark_on_its_own_new_channel_still_passes() {
+    let mut w = FixtureWorld::new("r5k2");
+    let a = w.alpha.clone();
+    let sc = w.sc_shared.clone();
+    let sp = w.sp_shared.clone();
+    let dev = w.dev_for(&a).to_string();
+    let now = w.now + 5;
+
+    // earlier batch: create the channel, then mark a message in it read
+    let ch_old = w.next_id(850);
+    w.must_op(&a, "channel.create", &sc, Some(&ch_old), json!({"space_id": sp, "kind": "text", "name": "earlier"}));
+    let m_a1 = w.m_a1.clone();
+    let msg = w.next_id(851);
+    w.must_op(
+        &a,
+        "message.send",
+        &sc,
+        Some(&msg),
+        json!({"channel_id": ch_old, "authors": [m_a1], "text": "read this", "entities": [], "attachments": []}),
+    );
+    let ent = w.next_id(852);
+    w.must_op(
+        &a,
+        "read.mark",
+        &sc,
+        Some(&ent),
+        json!({"channel_id": ch_old, "message_id": msg, "reader_member_id": ""}),
+    );
+
+    // same batch: the channel.create is projected before the channel-only read.set is judged
+    let ch_new = w.next_id(853);
+    let create = make_op(
+        w.next_id(854),
+        "channel.create",
+        &sc,
+        Some(&ch_new),
+        now,
+        8,
+        1,
+        json!({"space_id": sp, "kind": "text", "name": "same batch"}),
+    );
+    let rs_ent = w.next_id(855);
+    let read = make_op(
+        w.next_id(856),
+        "read.set",
+        &sc,
+        Some(&rs_ent),
+        now,
+        9,
+        1,
+        json!({"channel_id": ch_new, "reader_member_id": ""}),
+    );
+    db_op(&w.env, |conn| {
+        let s = make_session(&a, &dev, now, 0);
+        let (ack, _) = ingest::accept(conn, &s, create.clone(), now, false).unwrap();
+        assert!(ack.error.is_none(), "channel.create: {:?}", ack.error);
+        let (ack, _) = ingest::accept(conn, &s, read.clone(), now, false).unwrap();
+        assert!(ack.error.is_none(), "same-batch read.set on its own new channel: {:?}", ack.error);
+    });
 }
 
 /// Review r4 (Astra) high 1, second half (`ACCESS.md` 2.3, 2.6): a live send into a thread whose
@@ -2340,8 +3936,8 @@ fn reg_r4f1_thread_with_an_unarrived_parent_answers_as_unknown() {
     let hidden = send_into(&hidden_thread);
     assert_eq!(
         hidden,
-        ("forbidden".into(), "you don't have the send permission in this channel".into(), false),
-        "a send into a thread under a hidden parent takes the permission text"
+        ("unknown_parent".into(), "you don't have the send permission in this channel".into(), true),
+        "a send into a thread under a hidden parent is the destination-channel hold (D-480)"
     );
     assert_eq!(unarrived, hidden, "an unarrived parent must not report that the parent was deleted");
 }

@@ -14,9 +14,9 @@ use access_common::{
     http_blob_head, make_op, make_session, seed_account, with_savepoint,
 };
 use chorus_core::access::reference::{
-    AccountRecord, Action, Answer, BlobFact, Decision, ErasedKind, Gate, Mode, NotifyPayload, Object, Principal,
-    PurgeFact, Subject, World, can, can_read_blob, export_set, judge_write, notify_payload, receives, subject_id,
-    subject_object, valid_message_visibility,
+    AccountRecord, Action, Answer, BlobFact, Decision, ErasedKind, Gate, Mode, NamedObject, NotifyPayload, Object,
+    Principal, PurgeFact, Subject, World, can, can_read_blob, export_set, judge_write, named_targets, notify_payload,
+    receives, subject_id, subject_object, valid_message_visibility,
 };
 use chorus_core::op::Op;
 use chorus_core::sync::AckResult;
@@ -132,6 +132,15 @@ enum Plant {
     PageShowsPrivate,
     /// Negative control (review r4 high 7): the channel page omits a message the reference allows.
     PageOmitsVisible,
+    /// Negative control (review r7 medium 1): a hidden/unknown split shared by the server AND the
+    /// reference — the same wrong answer on both sides of one pair — so no reference comparison can
+    /// see it and only A.4's own pair rule can fail. Test-only, applied by the probe passes.
+    SharedSplit,
+    /// Negative control (review r8 medium 1): the same shared split, planted only on
+    /// `post.react`/`post.unreact` `target_id` — the post being reacted to, a G2–G4 target. Before
+    /// round 9 those slots were in `PROBE_SKIPPED`, so the pair never ran and `SharedSplit` could
+    /// not reach them.
+    SharedSplitPostTarget,
 }
 
 std::thread_local! {
@@ -482,6 +491,273 @@ struct MsgMeta {
     author: String,
 }
 
+/// A seeded journal post, for A.4's post, quote, repost, highlight and post-reaction probes
+/// (round 7): each is private to its author, so every other account has an existing post it may
+/// not see.
+struct PostMeta {
+    id: String,
+    author: String,
+    has_poll: bool,
+}
+
+/// Which standing the probe's author holds for the op it sends (`ACCESS.md` §2.3): it owns the
+/// op's space, it is a present member of it, or it is not in it at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ProbeRole {
+    Owner,
+    Member,
+    Outsider,
+}
+
+/// One op a probe kind is judged as: its scope and entity, and a payload with every field the
+/// kind names set to a benign id, so `named_targets` reports all of them.
+struct ProbeShape {
+    role: ProbeRole,
+    scope: String,
+    entity: Option<String>,
+    payload: Value,
+}
+
+/// Kinds whose own entity is the target (`message.*`, a message reaction, a poll's parent): they
+/// must be judged in the target's space, where the author is an outsider.
+fn probe_home_scope(kind: &str) -> bool {
+    matches!(
+        base_kind(kind),
+        "message.edit"
+            | "message.delete"
+            | "message.restore"
+            | "message.pin"
+            | "message.unpin"
+            | "message.poll_close"
+            | "handover.ack"
+            | "checklist.set"
+            | "poll.vote"
+            | "poll.nudge"
+    ) || (base_kind(kind).starts_with("reaction.") && !kind.ends_with("@post"))
+}
+
+/// A.4's named-target probe kinds (round 7): every catalogue kind that names another object by
+/// id. The *fields* per kind are not listed here — they come from `named_targets`, the
+/// reference's own target construction. `every_catalogue_kind_that_names_an_object_has_an_a4_probe`
+/// fails when a catalogue kind is missing, so a new kind cannot be missed. `@post` and `@ownch`
+/// are the same op probed on its other named field (a post reaction, a channel-only read mark).
+const PROBE_KINDS: &[&str] = &[
+    "message.send",
+    "message.forward",
+    "message.edit",
+    "message.delete",
+    "message.restore",
+    "message.pin",
+    "message.unpin",
+    "message.poll_close",
+    "handover.ack",
+    "checklist.set",
+    "reaction.add",
+    "reaction.add@post",
+    "reaction.remove",
+    "reaction.remove@post",
+    "poll.vote",
+    "poll.nudge",
+    "channel.create",
+    "channel.set",
+    "channel.archive",
+    "channel.unarchive",
+    "channel.delete",
+    "channel.restore",
+    "channel.set_permission",
+    "read.mark",
+    "read.set",
+    "read.mark@ownch",
+    "read.set@ownch",
+    "post.create",
+    "post.edit",
+    "post.delete",
+    "post.restore",
+    "post.set_visibility",
+    "post.react",
+    "post.unreact",
+    "post.poll_close",
+    "highlight.add",
+    "group.add_member",
+    "relationship.set",
+];
+
+/// Named ids A.4 deliberately does not pair, each with its reason (`ACCESS.md` §6.1): an id the
+/// author itself creates (the accepted create-only oracle, D-446), a field that names the author's
+/// own member (D-119), or a row that can only be the author's own (first scope).
+const PROBE_SKIPPED: &[(&str, &str, &str)] = &[
+    ("message.send", "entity", "a fresh message id: §6.1's accepted create-only collision (D-446)"),
+    ("message.forward", "entity", "a fresh message id: §6.1's accepted create-only collision (D-446)"),
+    ("channel.create", "entity", "a fresh channel id: §6.1's accepted create-only collision (D-446)"),
+    ("post.create", "entity", "a fresh post id: §6.1's accepted create-only collision (D-446)"),
+    ("highlight.add", "entity", "a fresh highlight row: §6.1's accepted create-only collision (D-446)"),
+    ("post.react", "entity", "a fresh reaction row the actor creates (first scope, D-446)"),
+    ("post.unreact", "entity", "a fresh reaction row the actor creates (first scope, D-446)"),
+    ("group.add_member", "entity", "a group the author owns; the member is the probed id (D-119)"),
+    ("relationship.set", "entity", "a relationship the author owns; its members are the probed ids (D-119)"),
+    ("highlight.add", "profile_member_id", "the author's own member (D-119)"),
+    // Review r7 medium 1, named by hand: D-446's first-scope oracle. A journal post is the author's
+    // own row (D-119/G0), so another account's post id is refused "belongs to another account"
+    // while a fresh one is created — an existence oracle §2.3 accepts by name, and not a hidden
+    // target the hold rule reaches.
+    ("post.edit", "entity", "first scope (D-446): another account's post row id is refused by G0/D-119"),
+    ("post.delete", "entity", "first scope (D-446): another account's post row id is refused by G0/D-119"),
+    ("post.restore", "entity", "first scope (D-446): another account's post row id is refused by G0/D-119"),
+    ("post.set_visibility", "entity", "first scope (D-446): another account's post row id is refused by G0/D-119"),
+    // Review r8 (Kimi) medium 1: `post.react`/`post.unreact` `target_id` is the post being reacted
+    // to — a G2-G4 target the reference maps to `TargetKind::Reference` — never the author's own
+    // reaction row (that is the op's `entity`, skipped above). Both are probed as a pair.
+    // The account-scoped payload ids D-119 owns: another account's member is refused, a fresh one
+    // is not (G0, first scope).
+    ("group.add_member", "member_id", "first scope (D-446): another account's member id is refused by G0/D-119"),
+    ("relationship.set", "from_member_id", "first scope (D-446): a member id is the author's own (D-119)"),
+    ("relationship.set", "to_id", "first scope (D-446): the relationship's other end is first scope (D-119)"),
+    ("field.set_value", "member_id", "first scope (D-446): a member id is the author's own (D-119)"),
+    ("field.set_value", "field_id", "first scope (D-446): a field id is the author's own (D-119)"),
+    // Round 8's wider extraction: the nested ids are the author's own uploads and own members
+    // (D-119, first scope) on every kind that carries them.
+    ("message.send", "attachments[].blob", "the sender's own upload (D-119, G0's blob rule)"),
+    ("message.send", "authors[]", "the sender's own members (D-119)"),
+    ("message.forward", "attachments[].blob", "the forwarder's own upload (D-119)"),
+    ("message.forward", "authors[]", "the forwarder's own members (D-119)"),
+    ("message.edit", "attachments[].blob", "the editor's own upload (D-119)"),
+    ("message.edit", "authors[]", "the editor's own members (D-119)"),
+    ("post.create", "attachments[].blob", "the author's own upload (D-119)"),
+    ("post.create", "authors[]", "the author's own members (D-119)"),
+    ("post.edit", "attachments[].blob", "the author's own upload (D-119)"),
+    ("post.edit", "authors[]", "the author's own members (D-119)"),
+    ("channel.create", "member_ids[]", "the creator's own members (D-119)"),
+    ("channel.set", "member_ids[]", "the author's own members (D-119)"),
+    ("poll.nudge", "member_ids[]", "the nudge's own members (D-136, D-119)"),
+    (
+        "channel.set_permission",
+        "target_id",
+        "first scope (D-446): the grant subject is an account, member or role id (D-119)",
+    ),
+];
+
+fn base_kind(kind: &str) -> &str {
+    kind.split('@').next().unwrap_or(kind)
+}
+
+/// A.4 slots allowed to split a hidden target from an unknown one, each with the two listed
+/// `known_drift.json` entries that must explain its halves (`ACCESS.md` §6.1, D-446). Everything
+/// else must answer alike *without* asking the reference: the pair rule is checked on the server's
+/// own two answers, so a split both implementations share is still a leak. The pre-1b reply/forward
+/// drift is the only per-slot one: a hidden `reply_to`/`forward_of_id` is refused where an unarrived
+/// one passes, both to be unified by Slice 1b.
+const A4_ACCEPTED_SPLITS: &[(&str, &str, [&str; 2])] = &[
+    (
+        "message.send",
+        "reply_to",
+        ["pre1b_reply_or_forward_hidden_denied_not_held", "pre1b_reply_or_forward_unknown_parent"],
+    ),
+    (
+        "message.send",
+        "forward_of_id",
+        ["pre1b_reply_or_forward_hidden_denied_not_held", "pre1b_reply_or_forward_unknown_parent"],
+    ),
+    (
+        "message.forward",
+        "reply_to",
+        ["pre1b_reply_or_forward_hidden_denied_not_held", "pre1b_reply_or_forward_unknown_parent"],
+    ),
+    (
+        "message.forward",
+        "forward_of_id",
+        ["pre1b_reply_or_forward_hidden_denied_not_held", "pre1b_reply_or_forward_unknown_parent"],
+    ),
+];
+
+/// Listed entries that may account for a hidden/unknown split *as a pair*, by name (round 8): each
+/// half must be explained by one of these on its exact condition, so a split can only be a known
+/// product drift — never an agreement between two implementations that are both wrong. D-454's
+/// legacy history floor is here because the server still shows a `members`-audience message the
+/// reference hides, and the two pre-1b reply/forward entries are here for the same reason.
+const A4_PAIR_DRIFTS: &[&str] = &[
+    "d454_guest_or_history_drift",
+    "pre1b_reply_or_forward_hidden_denied_not_held",
+    "pre1b_reply_or_forward_unknown_parent",
+];
+
+/// The accepted-split entries for a probed slot, if it is one (`reply`/`forward` are the hand list's
+/// names for the same two slots).
+fn accepted_split(kind: &str, field: &str) -> Option<[&'static str; 2]> {
+    let (kind, field) = match (kind, field) {
+        ("reply", _) => ("message.send", "reply_to"),
+        ("forward", _) => ("message.forward", "forward_of_id"),
+        other => other,
+    };
+    A4_ACCEPTED_SPLITS.iter().find(|(k, f, _)| *k == kind && *f == field).map(|(_, _, e)| *e)
+}
+
+/// Whether a hidden/unknown split of `(kind, field)` is one of the named, listed ones: the slot's
+/// own entries when [`accepted_split`] names it, else each half either equals the reference or is
+/// explained by an entry in [`A4_PAIR_DRIFTS`]. `explained_h`/`explained_u` are each half's own
+/// `classify_answer_drift` id (`Some("equal")` when the half already matches the reference).
+fn a4_split_accepted(
+    kind: &str,
+    field: &str,
+    explained_h: Option<&'static str>,
+    explained_u: Option<&'static str>,
+) -> bool {
+    const EQUAL: &str = "equal";
+    let (Some(h), Some(u)) = (explained_h, explained_u) else { return false };
+    let named = |e: &str| A4_PAIR_DRIFTS.contains(&e);
+    // Both halves must be accounted for, and at least one by a listed entry: two answers that each
+    // simply match the reference are a split the reference makes too, which is exactly the leak
+    // this rule exists to catch (round 8's negative control).
+    let listed = |e: &str| e == EQUAL || named(e);
+    if !(listed(h) && listed(u)) || !(named(h) || named(u)) {
+        return false;
+    }
+    // The pre-1b reply/forward entries belong to one named slot each, so they may only explain a
+    // split on that slot.
+    let pre1b = |e: &str| e.starts_with("pre1b_reply_or_forward");
+    if pre1b(h) || pre1b(u) {
+        return accepted_split(kind, field).is_some();
+    }
+    true
+}
+
+/// Whether this named slot is probed as a hidden-vs-unknown pair. A `channel.*` op's entity is
+/// accepted for an id the log never saw — the device's create may still be on its way, which is
+/// how a create-then-set batch converges (§2.3's accepted create-only oracle, D-446) — while the
+/// same op on another space's channel is refused by the target rules; that pair is the oracle, and
+/// `reg_r7_owner_channel_op_on_a_foreign_spaces_channel_is_refused` pins the half that matters.
+fn probe_slot(kind: &str, field: &str) -> bool {
+    let channel_early =
+        field == "entity" && base_kind(kind).starts_with("channel.") && base_kind(kind) != "channel.create";
+    !channel_early && !PROBE_SKIPPED.iter().any(|(k, f, _)| *k == base_kind(kind) && *f == field)
+}
+
+/// Set a named id in a probe payload (`quote.post_id` is nested).
+fn set_payload_field(payload: &mut Value, field: &str, id: &str) {
+    match field {
+        "quote.post_id" => payload["quote"] = json!({"post_id": id}),
+        "attachments[].blob" => payload["attachments"] = json!([{"blob": id}]),
+        "authors[]" => payload["authors"] = json!([id]),
+        "member_ids[]" => payload["member_ids"] = json!([id]),
+        "profile_member_id"
+        | "member_id"
+        | "from_member_id"
+        | "to_id"
+        | "target_id"
+        | "post_id"
+        | "channel_id"
+        | "message_id"
+        | "parent_message_id"
+        | "reply_to"
+        | "repost_of"
+        | "forward_of_id"
+        | "account_id"
+        | "follower_account_id" => {
+            payload[field] = json!(id);
+        }
+        other => panic!("probe field {other} has no setter"),
+    }
+}
+
 struct WorldHarness {
     env: ServerEnv,
     reflog: RefLog,
@@ -491,7 +767,12 @@ struct WorldHarness {
     sp_shared: String,
     sp_dm: String,
     channels: Vec<(String, String)>, // (channel_id, scope)
+    /// (owner, scope, channel): a channel in a space the account owns, for A.4's foreign-target
+    /// `read.*` probe (review r4 Opus high 1). Kept out of `channels`, so random steps never use it.
+    owned_rooms: Vec<(usize, String, String)>,
     messages: Vec<MsgMeta>,
+    /// Seeded journal posts (round 7): one private post per account 1 and 2, with a poll.
+    posts: Vec<PostMeta>,
     blob_a: String,
     blob_c_unheld: String,
     follow_ids: BTreeMap<(usize, usize), String>,
@@ -502,6 +783,11 @@ struct WorldHarness {
     seed: u64,
     last_op_id: Option<String>,
     checked_notifs: BTreeSet<String>,
+    /// A.4's derived slots this case offered to pair, keyed by (kind, role, field), and the ones
+    /// that ran a pair (`ACCESS.md` §6.1, round 8): a slot in the first set that never runs a pair
+    /// for any actor by tier B fails, so a `PROBE_KINDS` entry is not evidence on its own.
+    a4_expected: BTreeSet<(String, ProbeRole, String)>,
+    a4_ran: BTreeSet<(String, ProbeRole, String)>,
     /// Root channels every account rings for (`notify_channel:<id>` = `all`, as in
     /// `fanout_agreement`), so the queue shows the whole fan-out (ACCESS.md §6.1 A.5 ii).
     rung: BTreeSet<String>,
@@ -631,7 +917,9 @@ impl WorldHarness {
             sp_shared: String::new(),
             sp_dm: String::new(),
             channels: Vec::new(),
+            owned_rooms: Vec::new(),
             messages: Vec::new(),
+            posts: Vec::new(),
             blob_a,
             blob_c_unheld,
             follow_ids: BTreeMap::new(),
@@ -642,6 +930,8 @@ impl WorldHarness {
             seed: init.seed,
             last_op_id: None,
             checked_notifs: BTreeSet::new(),
+            a4_expected: BTreeSet::new(),
+            a4_ran: BTreeSet::new(),
             tracked_notifs: BTreeMap::new(),
             decided_notifs: BTreeSet::new(),
             rung: BTreeSet::new(),
@@ -757,13 +1047,13 @@ impl WorldHarness {
 
         let m_b = self.next_id(20);
         self.apply_seed_op(1, "member.create", &b_scope, Some(&m_b), json!({"name": "BravoSelf"}));
-        self.accounts[1].members = vec![m_b];
+        self.accounts[1].members = vec![m_b.clone()];
 
         let m_c1 = self.next_id(20);
         let m_c2 = self.next_id(20);
         self.apply_seed_op(2, "member.create", &c_scope, Some(&m_c1), json!({"name": "CharlieOne"}));
         self.apply_seed_op(2, "member.create", &c_scope, Some(&m_c2), json!({"name": "CharlieTwo"}));
-        self.accounts[2].members = vec![m_c1, m_c2];
+        self.accounts[2].members = vec![m_c1.clone(), m_c2];
 
         let m_d = self.next_id(20);
         self.apply_seed_op(3, "member.create", &d_scope, Some(&m_d), json!({"name": "DeltaSelf"}));
@@ -791,6 +1081,7 @@ impl WorldHarness {
             json!({"space_id": sp_int, "kind": "text", "name": "Handover"}),
         );
         self.sp_internal = sp_int;
+        self.owned_rooms.push((0, sc_int.clone(), ch_int.clone()));
         self.channels.push((ch_int, sc_int.clone()));
         self.channels.push((ch_handover, sc_int));
 
@@ -839,6 +1130,24 @@ impl WorldHarness {
                 json!({"target_type": "account", "target_id": c_id, "allow": ["view", "send", "react"], "deny": []}),
             );
         }
+        // A message in the channel Bravo may not view: the hidden target *inside* a space the
+        // account is a member of, which is the "member" role A.4 now probes for every named object
+        // (round 7; the old probes had only the outsider and owner roles).
+        let secret_msg = self.next_id(42);
+        self.apply_seed_op(
+            0,
+            "message.send",
+            &sc_shared,
+            Some(&secret_msg),
+            json!({"channel_id": ch_secret, "authors": [m_a1], "text": "mods only", "entities": [], "attachments": []}),
+        );
+        let secret_meta = MsgMeta {
+            id: secret_msg,
+            scope: sc_shared.clone(),
+            channel_id: ch_secret.clone(),
+            has_poll: false,
+            author: a_id.clone(),
+        };
         self.sp_shared = sp_shared;
         self.channels.push((ch_open.clone(), sc_shared.clone()));
         self.channels.push((ch_secret, sc_shared.clone()));
@@ -864,6 +1173,28 @@ impl WorldHarness {
         self.sp_dm = sp_dm;
         self.channels.push((ch_dm, sc_dm.clone()));
 
+        // Delta's own internal space: every account owns one, so A.4 asks hidden-vs-unknown of an
+        // owner naming a target outside the space it owns (review r4 Opus high 1).
+        let sp_d_int = self.next_id(30);
+        let sc_d_int = format!("space:{sp_d_int}");
+        db_op(&self.env, |c| ingest::grant(c, &d_id, &sc_d_int).unwrap());
+        self.apply_seed_op(
+            3,
+            "space.create",
+            &sc_d_int,
+            Some(&sp_d_int),
+            json!({"kind": "internal", "name": "Internal"}),
+        );
+        let ch_d_int = self.next_id(31);
+        self.apply_seed_op(
+            3,
+            "channel.create",
+            &sc_d_int,
+            Some(&ch_d_int),
+            json!({"space_id": sp_d_int, "kind": "text", "name": "notes"}),
+        );
+        self.owned_rooms.push((3, sc_d_int, ch_d_int));
+
         // Seed 1 initial public message in shared #open
         let init_msg = self.next_id(40);
         self.apply_seed_op(
@@ -886,6 +1217,36 @@ impl WorldHarness {
             has_poll: false,
             author: a_id.clone(),
         });
+        // Appended after the seed message so the fixed specs' message indices are unchanged.
+        self.messages.push(secret_meta);
+
+        // Private journal posts, each with a poll (round 7): for every other account an existing
+        // post and an existing poll it may not see, for the quote, repost, highlight, post-reaction
+        // and poll-parent probes.
+        for (idx, scope, member, tag) in
+            [(1usize, b_scope.clone(), m_b.clone(), 50u16), (2, c_scope.clone(), m_c1.clone(), 51)]
+        {
+            let pid = self.next_id(tag);
+            self.apply_seed_op(
+                idx,
+                "post.create",
+                &scope,
+                Some(&pid),
+                json!({
+                    "kind": "note",
+                    "authors": [member],
+                    "text": "private probe",
+                    "entities": [],
+                    "visibility": {"mode": "private"},
+                    "poll": {
+                        "question": "Pick one?",
+                        "multiple": false,
+                        "options": [{"id": "o1", "text": "One"}, {"id": "o2", "text": "Two"}]
+                    }
+                }),
+            );
+            self.posts.push(PostMeta { id: pid, author: self.accounts[idx].id.clone(), has_poll: true });
+        }
 
         // Optional follow Bravo -> Alpha
         if init.follow_b_to_a {
@@ -1369,9 +1730,11 @@ impl WorldHarness {
         // Tier A.3 Non-mutating Write Probe Matrix (SAVEPOINT)
         self.check_write_probes(&touched_chs, &touched_msgs, step_idx)?;
 
-        // Tier A.4 Hidden == Unknown (§2.3 Oracle Check, every 4th step)
+        // Tier A.4 Hidden == Unknown (§2.3 Oracle Check, every 4th step): the hand-listed kinds,
+        // and the set derived from the catalogue's named targets (round 7)
         if step_idx.is_multiple_of(4) {
             self.check_hidden_unknown_oracle(step_idx)?;
+            self.check_named_target_oracle(step_idx)?;
         }
 
         // Tier A.2 for erased ids: every op naming an erased message, every account (D-463)
@@ -2216,11 +2579,13 @@ ref={ref_ans:#?}",
     /// standing (the shared space's owner, its present member, a guest or outsider, a stranger) and
     /// every hold-eligible kind, two ops that differ only in their target id - a message the account
     /// may not see (hidden, or another account's erased message) and an id nobody has seen - must
-    /// get the same answer: code, text and retry. The one listed exception is §6.3's pre-1b pass for
-    /// a reply/forward naming an unarrived message (D-446), checked exactly. The three accepted
+    /// get the same answer: code, text and retry. The channel half is the same pair with a
+    /// channel-only `read.*` naming a channel (review r5 Kimi high 1): an existing channel the
+    /// account may not see and a fresh channel id. The one listed exception is §6.3's pre-1b pass
+    /// for a reply/forward naming an unarrived message (D-446), checked exactly. The three accepted
     /// oracles (create-only collisions, first scope) never arise: every created id here is fresh.
     fn check_hidden_unknown_oracle(&mut self, step_idx: usize) -> Result<(), TestCaseError> {
-        const KINDS: [&str; 17] = [
+        const KINDS: [&str; 21] = [
             "message.edit",
             "message.delete",
             "message.restore",
@@ -2238,6 +2603,12 @@ ref={ref_ans:#?}",
             "poll.nudge",
             "read.mark",
             "read.set",
+            // the same, sent in a space the actor owns while the target lies elsewhere
+            "read.mark@own",
+            "read.set@own",
+            // channel-only `read.*` in a space the actor owns, naming a channel instead of a message
+            "read.mark@ownch",
+            "read.set@ownch",
         ];
         let w = self.world_snapshot();
         let now = self.now;
@@ -2262,9 +2633,33 @@ ref={ref_ans:#?}",
             }
             let hm = hidden[(step_idx / 4 + actor) % hidden.len()];
             let space_of_hm = hm.scope.strip_prefix("space:").unwrap_or_default().to_string();
+            let own_room = self
+                .owned_rooms
+                .iter()
+                .find(|(owner, sc, _)| *owner == actor && sc != &hm.scope)
+                .map(|(_, sc, ch)| (sc.clone(), ch.clone()));
+            // the channel half (review r5 Kimi high 1): an existing channel this actor may not see —
+            // another account's private room, or a space it never joined. `self.channels` first, so
+            // a member of the shared space sees a channel-denied one if the seed has it.
+            let hidden_ch = self
+                .channels
+                .iter()
+                .map(|(c, _)| c)
+                .chain(self.owned_rooms.iter().map(|(_, _, c)| c))
+                .find(|c| !can(&w, &subj, Action::Exist, &Object::Channel((*c).clone()), now).is_allowed())
+                .cloned();
             for kind in KINDS {
                 n += 1;
+                if (kind.ends_with("@own") || kind.ends_with("@ownch")) && own_room.is_none() {
+                    continue;
+                }
+                let channel_probe = kind.ends_with("@ownch");
+                if channel_probe && hidden_ch.is_none() {
+                    continue;
+                }
                 let unknown = det_id(200, (step_idx as u64) * 1_000 + n);
+                // the unknown half of the channel pair is a fresh channel id, not a message id
+                let unknown_ch = det_id(201, (step_idx as u64) * 1_000 + n);
                 let build = |target: &str, tag: u64| -> Op {
                     let fresh = det_id(202, ((step_idx as u64) * 1_000 + n) * 2 + tag);
                     let (op_kind, scope, entity, payload) = match kind {
@@ -2320,6 +2715,28 @@ ref={ref_ans:#?}",
                             Some(target.to_string()),
                             json!({"channel_id": hm.channel_id, "message_id": target, "reader_member_id": ""}),
                         ),
+                        "read.mark@own" | "read.set@own" => {
+                            // a fresh entity: the target's id as the `read_state` entity in
+                            // another scope would hit §6.1's accepted first-scope oracle instead
+                            let (own_scope, own_ch) = own_room.clone().unwrap_or_default();
+                            (
+                                kind.trim_end_matches("@own"),
+                                own_scope,
+                                Some(fresh),
+                                json!({"channel_id": own_ch, "message_id": target, "reader_member_id": ""}),
+                            )
+                        }
+                        "read.mark@ownch" | "read.set@ownch" => {
+                            // channel-only (`no message_id`), sent in a space the actor owns, with
+                            // `target` as the channel: hidden and unknown must answer alike
+                            let (own_scope, _) = own_room.clone().unwrap_or_default();
+                            (
+                                kind.trim_end_matches("@ownch"),
+                                own_scope,
+                                Some(fresh),
+                                json!({"channel_id": target, "reader_member_id": ""}),
+                            )
+                        }
                         "poll.vote" => (
                             kind,
                             format!("account:{acct}"),
@@ -2336,8 +2753,13 @@ ref={ref_ans:#?}",
                     let id = det_id(210 + tag as u16, (step_idx as u64) * 1_000 + n);
                     make_op(id, op_kind, &scope, entity.as_deref(), now, (n % 60_000) as u16, 9, payload)
                 };
-                let op_h = build(&hm.id, 0);
-                let op_u = build(&unknown, 1);
+                let (t_h, t_u) = if channel_probe {
+                    (hidden_ch.as_deref().unwrap_or_default(), unknown_ch.as_str())
+                } else {
+                    (hm.id.as_str(), unknown.as_str())
+                };
+                let op_h = build(t_h, 0);
+                let op_u = build(t_u, 1);
                 let (ack_h, ack_u) = db_op(&self.env, |conn| {
                     let s = make_session(&acct, &dev, now, 0);
                     let h = with_savepoint(conn, "oracle_h", || {
@@ -2365,28 +2787,539 @@ ref={ref_ans:#?}",
                     )?;
                     ref_sigs.push(ref_sig(&ref_ans));
                 }
-                let (sig_h, sig_u) = (ack_sig(&ack_h), ack_sig(&ack_u));
+                // the shared-split control: the same wrong answer on the server and the reference
+                // for the hidden half, which only the pair rule below can see
+                let planted_split = match plant() {
+                    Plant::SharedSplit => true,
+                    // review r8 medium 1: the pair that was skipped before round 9
+                    Plant::SharedSplitPostTarget => matches!(base_kind(kind), "post.react" | "post.unreact"),
+                    _ => false,
+                };
+                let (sig_h, ref_h) = if planted_split {
+                    let planted: Sig = ("forbidden".into(), "planted shared split".into(), false, None);
+                    (planted.clone(), planted)
+                } else {
+                    (ack_sig(&ack_h), ref_sigs[0].clone())
+                };
+                let sig_u = ack_sig(&ack_u);
                 if sig_h == sig_u {
                     continue;
                 }
-                // The server split the pair, and each half already equals the reference's answer or
-                // is explained by an entry checked on its exact condition (1a review r3: no
-                // pair-level exception of its own). The split is then those entries' alone, provided
-                // the reference itself answers hidden and unknown alike, as §2.3 says it must.
-                if ref_sigs[0] == ref_sigs[1] {
-                    continue;
-                }
-                let detail = format!(
-                    "hidden != unknown acct={acct} kind={kind} hidden={} ({}): hidden={sig_h:?} unknown={sig_u:?} reference hidden={:?} unknown={:?}",
-                    hm.id, hm.scope, ref_sigs[0], ref_sigs[1]
+                // Review r7 medium 1: the server's hidden answer must equal its unknown one on its
+                // OWN, not only where the reference happens to agree. A split is a leak unless the
+                // slot is one of the named accepted splits AND the two listed entries explain each
+                // half by itself (1a review r3: no pair-level exception of its own).
+                let field = if kind == "reply" {
+                    "reply_to"
+                } else if kind == "forward" {
+                    "forward_of_id"
+                } else {
+                    "entity"
+                };
+                let explained = |op: &Op, srv: &Sig, rf: &Sig| -> Option<&'static str> {
+                    if *srv == *rf {
+                        Some("equal")
+                    } else {
+                        classify_answer_drift(&w, &self.device_subject(actor, 0), op, srv, rf, now, Mode::Live)
+                    }
+                };
+                let accepted = a4_split_accepted(
+                    kind,
+                    field,
+                    explained(&op_h, &sig_h, &ref_h),
+                    explained(&op_u, &sig_u, &ref_sigs[1]),
                 );
-                return Err(TestCaseError::fail(format!(
-                    "ORACLE LEAK seed={} step={step_idx}: {detail}\nhidden op={op_h:?}",
-                    self.seed
-                )));
+                if !accepted {
+                    let detail = format!(
+                        "hidden != unknown acct={acct} kind={kind} hidden={} ({}): hidden={sig_h:?} unknown={sig_u:?} reference hidden={:?} unknown={:?}",
+                        hm.id, hm.scope, ref_sigs[0], ref_sigs[1]
+                    );
+                    return Err(TestCaseError::fail(format!(
+                        "ORACLE LEAK seed={} step={step_idx}: {detail}\nhidden op={op_h:?}",
+                        self.seed
+                    )));
+                }
             }
         }
         Ok(())
+    }
+
+    /// Tier A.4, derived from the catalogue (round 7). For every kind that names another object —
+    /// the field list per kind is `named_targets`, the reference's own target construction, so a
+    /// hand list cannot fall behind — and for each author role the world offers (owner of the op's
+    /// space, present member, outsider), two ops that differ only in that one named id (an existing
+    /// object the author cannot see, a fresh never-seen id, fresh entity ids otherwise) must get
+    /// the same answer, and each must equal the reference's. A quarter of the kinds runs per pass
+    /// (the pass runs every fourth step), so every kind runs within four passes.
+    fn check_named_target_oracle(&mut self, step_idx: usize) -> Result<(), TestCaseError> {
+        let w = self.world_snapshot();
+        let now = self.now;
+        let pass = step_idx / 4;
+        let mut failures: Vec<String> = Vec::new();
+        let mut n = 0u64;
+        for (i, kind) in PROBE_KINDS.iter().enumerate() {
+            if i % 4 != pass % 4 {
+                continue;
+            }
+            for actor in 0..self.accounts.len() {
+                let acct = self.accounts[actor].id.clone();
+                let dev = self.accounts[actor].devices[0].0.clone();
+                for shape in self.probe_shapes(actor, kind) {
+                    let template = self.probe_variant(actor, kind, &shape, "", "", 0, step_idx as u64);
+                    let slots = named_targets(&template);
+                    if slots.is_empty() {
+                        failures.push(format!("probe template {kind} names no object"));
+                        continue;
+                    }
+                    for slot in slots {
+                        if !probe_slot(kind, slot.field) {
+                            continue;
+                        }
+                        let key = (kind.to_string(), shape.role, slot.field.to_string());
+                        self.a4_expected.insert(key.clone());
+                        // Reference and poll slots are judged with `Fetch`, a direct target with
+                        // `Exist` (the same action their own gate asks, ACCESS.md §2.9).
+                        let reference = matches!(slot.field, "reply_to" | "forward_of_id")
+                            || matches!(slot.object, NamedObject::Poll);
+                        let Some((hidden, unknown, home)) =
+                            self.probe_ids(&w, actor, slot.object, shape.role, step_idx as u64, reference)
+                        else {
+                            // no hidden object of this kind for this role yet: the pair is recorded
+                            // as expected and tier B fails if it never ran in the whole case
+                            continue;
+                        };
+                        n += 1;
+                        // A kind whose own entity is the target must be judged in that target's
+                        // space (the author is then an outsider there); payload-named kinds keep
+                        // the role's own space.
+                        let scope = if probe_home_scope(kind) && !home.is_empty() { home } else { shape.scope.clone() };
+                        let op_h =
+                            self.probe_variant(actor, kind, &shape, slot.field, &hidden, 1, step_idx as u64 * 16 + n);
+                        let op_u =
+                            self.probe_variant(actor, kind, &shape, slot.field, &unknown, 2, step_idx as u64 * 16 + n);
+                        let op_h = Op { scope: scope.clone(), ..op_h };
+                        let op_u = Op { scope, ..op_u };
+                        let (ack_h, ack_u) = db_op(&self.env, |conn| {
+                            let s = make_session(&acct, &dev, now, 0);
+                            let h = with_savepoint(conn, "named_h", || {
+                                planted_ack(conn, &op_h, ingest::accept(conn, &s, op_h.clone(), now, false).unwrap().0)
+                            });
+                            let u = with_savepoint(conn, "named_u", || {
+                                planted_ack(conn, &op_u, ingest::accept(conn, &s, op_u.clone(), now, false).unwrap().0)
+                            });
+                            (h, u)
+                        });
+                        self.a4_ran.insert(key);
+                        let before = failures.len();
+                        let mut ref_sigs = Vec::with_capacity(2);
+                        for (label, op, ack) in [("hidden", &op_h, &ack_h), ("unknown", &op_u, &ack_u)] {
+                            let subj = self.device_subject(actor, 0);
+                            let ref_ans = judge_write(&w, &subj, op, Mode::Live, now);
+                            ref_sigs.push(ref_sig(&ref_ans));
+                            if let Err(e) = self.compare_answers(
+                                &w,
+                                &subj,
+                                op,
+                                ack,
+                                &ref_ans,
+                                "named-target probe",
+                                Mode::Live,
+                                step_idx,
+                            ) {
+                                failures.push(format!(
+                                    "kind={kind} role={:?} field={} acct={acct} half={label} does not equal the reference: {e:?}",
+                                    shape.role, slot.field
+                                ));
+                            }
+                        }
+                        // Review r7 medium 1: the pair rule is the server's own — its hidden answer
+                        // equals its unknown one, with the reference not consulted. Only a named
+                        // accepted split may differ, and then the two listed entries must explain
+                        // each half by itself (D-446, §6.1).
+                        let subj = self.device_subject(actor, 0);
+                        let explained = |op: &Op, srv: &Sig, rf: &Sig| -> Option<&'static str> {
+                            if *srv == *rf {
+                                Some("equal")
+                            } else {
+                                classify_answer_drift(&w, &subj, op, srv, rf, now, Mode::Live)
+                            }
+                        };
+                        let (sig_h, sig_u) = (ack_sig(&ack_h), ack_sig(&ack_u));
+                        // Review r8 medium 1: the same shared split planted on
+                        // `post.react`/`post.unreact` `target_id` — the post being reacted to, a
+                        // G2–G4 target that was wrongly skipped before round 9. Both
+                        // implementations answer the planted value, so the pair rule is the only
+                        // check that can see it.
+                        let (sig_h, ref_h, sig_u) = if matches!(plant(), Plant::SharedSplitPostTarget)
+                            && matches!(base_kind(kind), "post.react" | "post.unreact")
+                        {
+                            let planted: Sig = ("forbidden".into(), "planted shared split".into(), false, None);
+                            (planted.clone(), planted, sig_u)
+                        } else {
+                            (sig_h, ref_sigs[0].clone(), sig_u)
+                        };
+                        if failures.len() == before && sig_h != sig_u {
+                            let accepted = a4_split_accepted(
+                                kind,
+                                slot.field,
+                                explained(&op_h, &sig_h, &ref_h),
+                                explained(&op_u, &sig_u, &ref_sigs[1]),
+                            );
+                            if !accepted {
+                                failures.push(format!(
+                                    "ORACLE LEAK kind={kind} role={:?} field={} acct={acct} scope={} hidden={hidden}: hidden={sig_h:?} unknown={sig_u:?} reference={:?}\nhidden op={op_h:?}\nunknown op={op_u:?}",
+                                    shape.role, slot.field, op_h.scope, ref_sigs[0]
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !failures.is_empty() {
+            return Err(TestCaseError::fail(format!(
+                "NAMED-TARGET ORACLE seed={} step={step_idx} ({} failing halves/pairs):\n{}",
+                self.seed,
+                failures.len(),
+                failures.join("\n")
+            )));
+        }
+        Ok(())
+    }
+
+    /// The ops a probe kind is judged in, one per author role the world offers for it (round 7):
+    /// `Owner` = a space the author owns, `Member` = the shared space it is present in, `Outsider` =
+    /// the target's own space (the author is not in it). Account-scoped kinds have no op's space.
+    fn probe_shapes(&self, actor: usize, kind: &str) -> Vec<ProbeShape> {
+        let base = base_kind(kind);
+        let mem = self.accounts[actor].members.first().cloned().unwrap_or_default();
+        let own = self.owned_rooms.iter().find(|(o, _, _)| *o == actor).cloned();
+        let shared = format!("space:{}", self.sp_shared);
+        let shared_ch = self.channels.iter().find(|(_, sc)| *sc == shared).map(|(c, _)| c.clone()).unwrap_or_default();
+        let acct_scope = format!("account:{}", self.accounts[actor].id);
+        let owned = own.as_ref().map(|(_, sc, ch)| (sc.clone(), ch.clone()));
+        let room = owned.clone().unwrap_or_else(|| (shared.clone(), shared_ch.clone()));
+        let fresh = |tag: u16, salt: u64| det_id(tag, salt);
+        let mut out = Vec::new();
+        let subject = |out: &mut Vec<ProbeShape>, role: ProbeRole, entity: Option<String>, payload: Value| {
+            out.push(ProbeShape { role, scope: String::new(), entity, payload });
+        };
+        match base {
+            "message.send" | "message.forward" => {
+                // The member role exists only for the shared space's present members (Alpha and
+                // Bravo seed the space; a guest can be let into a channel, not into the space).
+                let mut roles = vec![(ProbeRole::Owner, room.clone())];
+                if actor <= 1 {
+                    roles.push((ProbeRole::Member, (shared.clone(), shared_ch.clone())));
+                }
+                for (role, (scope, ch)) in roles {
+                    out.push(ProbeShape {
+                        role,
+                        scope,
+                        entity: Some(fresh(222, role as u64)),
+                        payload: json!({"channel_id": ch, "authors": [mem], "text": "probe", "entities": [],
+                                        "attachments": [], "reply_to": fresh(223, 1), "forward_of_id": fresh(223, 2)}),
+                    });
+                }
+            }
+            "message.edit" => {
+                subject(&mut out, ProbeRole::Outsider, Some(fresh(224, 1)), json!({"text": "probe", "entities": []}))
+            }
+            "message.delete" | "message.restore" | "message.pin" | "message.unpin" => {
+                subject(&mut out, ProbeRole::Outsider, Some(fresh(224, 2)), json!({}))
+            }
+            "message.poll_close" => {
+                subject(&mut out, ProbeRole::Outsider, Some(fresh(224, 3)), json!({"channel_id": room.1}))
+            }
+            "handover.ack" => subject(
+                &mut out,
+                ProbeRole::Outsider,
+                Some(fresh(224, 4)),
+                json!({"message_id": fresh(224, 4), "member_id": mem}),
+            ),
+            "checklist.set" => subject(
+                &mut out,
+                ProbeRole::Outsider,
+                Some(fresh(224, 5)),
+                json!({"message_id": fresh(224, 5), "member_id": mem, "item_id": "a", "done": true}),
+            ),
+            "reaction.add" | "reaction.remove" => {
+                if kind.ends_with("@post") {
+                    out.push(ProbeShape {
+                        role: ProbeRole::Owner,
+                        scope: room.0.clone(),
+                        entity: None,
+                        payload: json!({"target_type": "post", "target_id": fresh(225, 1), "emoji": "🔥",
+                                        "member_id": mem}),
+                    });
+                } else {
+                    subject(
+                        &mut out,
+                        ProbeRole::Outsider,
+                        None,
+                        json!({"target_type": "message", "target_id": fresh(225, 2), "emoji": "🔥",
+                               "member_id": mem}),
+                    )
+                }
+            }
+            "poll.vote" => out.push(ProbeShape {
+                role: ProbeRole::Owner,
+                scope: acct_scope.clone(),
+                entity: Some(fresh(226, 1)),
+                payload: json!({"member_id": mem, "choices": ["o1"]}),
+            }),
+            "poll.nudge" => out.push(ProbeShape {
+                role: ProbeRole::Owner,
+                scope: acct_scope.clone(),
+                entity: Some(fresh(226, 2)),
+                payload: json!({"member_ids": [mem], "by_member_id": mem}),
+            }),
+            "channel.create" => {
+                let mut roles = vec![(ProbeRole::Owner, room.clone())];
+                if actor <= 1 {
+                    roles.push((ProbeRole::Member, (shared.clone(), shared_ch.clone())));
+                }
+                for (role, (scope, _)) in roles {
+                    out.push(ProbeShape {
+                        role,
+                        scope: scope.clone(),
+                        entity: Some(fresh(227, role as u64)),
+                        payload: json!({"space_id": scope.strip_prefix("space:").unwrap_or_default(), "kind": "thread",
+                                        "name": "probe", "parent_message_id": fresh(227, 3)}),
+                    });
+                }
+            }
+            "channel.set" => out.push(ProbeShape {
+                role: ProbeRole::Owner,
+                scope: room.0.clone(),
+                entity: Some(fresh(228, 1)),
+                payload: json!({"name": "probe"}),
+            }),
+            "channel.archive" | "channel.unarchive" | "channel.delete" | "channel.restore" => out.push(ProbeShape {
+                role: ProbeRole::Owner,
+                scope: room.0.clone(),
+                entity: Some(fresh(228, 2)),
+                payload: json!({}),
+            }),
+            "channel.set_permission" => out.push(ProbeShape {
+                role: ProbeRole::Owner,
+                scope: room.0.clone(),
+                entity: Some(fresh(228, 3)),
+                payload: json!({"target_type": "role", "target_id": "member", "allow": [], "deny": []}),
+            }),
+            "read.mark" | "read.set" => {
+                let channel_only = kind.ends_with("@ownch");
+                out.push(ProbeShape {
+                    role: ProbeRole::Owner,
+                    scope: room.0.clone(),
+                    entity: Some(fresh(229, 1)),
+                    payload: if channel_only {
+                        json!({"channel_id": room.1, "reader_member_id": ""})
+                    } else {
+                        json!({"channel_id": room.1, "message_id": fresh(229, 2), "reader_member_id": ""})
+                    },
+                });
+            }
+            "post.create" => out.push(ProbeShape {
+                role: ProbeRole::Owner,
+                scope: acct_scope.clone(),
+                entity: Some(fresh(230, 1)),
+                payload: json!({"kind": "note", "authors": [mem], "text": "probe", "entities": [],
+                                "reply_to": fresh(230, 2), "repost_of": fresh(230, 3),
+                                "quote": {"post_id": fresh(230, 4)}}),
+            }),
+            "post.edit" => out.push(ProbeShape {
+                role: ProbeRole::Owner,
+                scope: acct_scope.clone(),
+                entity: Some(fresh(231, 1)),
+                payload: json!({"text": "probe", "entities": []}),
+            }),
+            "post.delete" | "post.restore" => out.push(ProbeShape {
+                role: ProbeRole::Owner,
+                scope: acct_scope.clone(),
+                entity: Some(fresh(231, 2)),
+                payload: json!({}),
+            }),
+            "post.set_visibility" => out.push(ProbeShape {
+                role: ProbeRole::Owner,
+                scope: acct_scope.clone(),
+                entity: Some(fresh(231, 3)),
+                payload: json!({"visibility": "private"}),
+            }),
+            "post.react" | "post.unreact" => out.push(ProbeShape {
+                role: ProbeRole::Owner,
+                scope: acct_scope.clone(),
+                entity: Some(fresh(232, 1)),
+                payload: json!({"target_type": "post", "target_id": fresh(232, 2), "member_id": mem, "emoji": "🔥"}),
+            }),
+            "post.poll_close" => out.push(ProbeShape {
+                role: ProbeRole::Owner,
+                scope: acct_scope.clone(),
+                entity: Some(fresh(233, 1)),
+                payload: json!({}),
+            }),
+            "highlight.add" => out.push(ProbeShape {
+                role: ProbeRole::Owner,
+                scope: acct_scope.clone(),
+                entity: Some(fresh(234, 1)),
+                payload: json!({"profile_member_id": mem, "post_id": fresh(234, 2)}),
+            }),
+            "group.add_member" => out.push(ProbeShape {
+                role: ProbeRole::Owner,
+                scope: acct_scope.clone(),
+                entity: Some(fresh(235, 1)),
+                payload: json!({"member_id": fresh(235, 2)}),
+            }),
+            "relationship.set" => out.push(ProbeShape {
+                role: ProbeRole::Owner,
+                scope: acct_scope.clone(),
+                entity: Some(fresh(236, 1)),
+                payload: json!({"from_member_id": mem, "to_kind": "member", "to_id": fresh(236, 2),
+                                "type_id": fresh(236, 3)}),
+            }),
+            _ => {}
+        }
+        out
+    }
+
+    /// The pair's ids (round 7): an existing object the author may not see, and a fresh id, plus
+    /// the hidden object's home scope for kinds whose entity *is* the target. The "may not see" is
+    /// asked with the action the write's own target check uses (`ACCESS.md` §2.9): `Fetch` for a
+    /// reference or a poll target (a message the author cannot read), `Exist` for a direct target (a
+    /// message the author cannot even name). Asking the wrong one paired an aside — hidden to
+    /// `Fetch`, visible to `Exist` — with a fresh id and reported a split both implementations
+    /// share (round 8). `None` when the world has no such object for this role.
+    fn probe_ids(
+        &self,
+        w: &World,
+        actor: usize,
+        object: NamedObject,
+        role: ProbeRole,
+        salt: u64,
+        reference: bool,
+    ) -> Option<(String, String, String)> {
+        let acct = self.accounts[actor].id.clone();
+        let shared = format!("space:{}", self.sp_shared);
+        let fresh = det_id(240 + object as u16, salt);
+        let action = if reference { Action::Fetch } else { Action::Exist };
+        let visible = |o: &Object| can(w, &self.owner_subject(actor), action, o, self.now).is_allowed();
+        let pick = |items: Vec<(String, String, String)>| items.into_iter().next();
+        match object {
+            NamedObject::Message => {
+                let rows: Vec<(String, String, String)> = self
+                    .messages
+                    .iter()
+                    .filter(|m| m.author != acct)
+                    .filter(|m| role != ProbeRole::Member || m.scope == shared)
+                    .filter(|m| !visible(&Object::Message(m.id.clone())))
+                    .map(|m| (m.id.clone(), m.scope.clone()))
+                    .map(|(id, sc)| (id, sc.clone(), sc))
+                    .collect();
+                pick(rows).map(|(id, sc, _)| (id, fresh, sc))
+            }
+            NamedObject::Channel => {
+                let rows: Vec<(String, String)> = self
+                    .channels
+                    .iter()
+                    .filter(|(_, sc)| role != ProbeRole::Member || *sc == shared)
+                    .filter(|(c, _)| !visible(&Object::Channel(c.clone())))
+                    .cloned()
+                    .collect();
+                let picked: Option<(String, String, String)> =
+                    pick(rows.into_iter().map(|(c, sc)| (c, sc.clone(), sc)).collect());
+                picked.map(|(id, sc, _)| (id, fresh, sc))
+            }
+            NamedObject::Post | NamedObject::Poll => {
+                let rows: Vec<String> = self
+                    .posts
+                    .iter()
+                    .filter(|p| p.author != acct && (object != NamedObject::Poll || p.has_poll))
+                    .filter(|p| !visible(&Object::Post(p.id.clone())))
+                    .map(|p| p.id.clone())
+                    .collect();
+                let picked: Option<(String, String, String)> =
+                    pick(rows.into_iter().map(|id| (id, String::new(), String::new())).collect());
+                picked.map(|(id, _, _)| (id, fresh, String::new()))
+            }
+            NamedObject::Member => self
+                .accounts
+                .iter()
+                .filter(|a| a.id != acct)
+                .flat_map(|a| a.members.first().cloned())
+                .next()
+                .map(|m| (m, fresh, String::new())),
+            NamedObject::Space => {
+                // The shared space is Alpha's, so it is hidden from every other account; Alpha's
+                // hidden space is another account's internal room.
+                let hidden = if actor == 0 {
+                    self.owned_rooms
+                        .iter()
+                        .find(|(o, _, _)| *o != actor)
+                        .map(|(_, sc, _)| sc.strip_prefix("space:").unwrap_or_default().to_string())
+                } else {
+                    Some(self.sp_shared.clone())
+                };
+                hidden.filter(|id| !id.is_empty()).map(|id| (id, fresh, String::new()))
+            }
+            NamedObject::Highlight => None,
+            // first scope (D-119): an attachment, an account id or an own row is never a G2–G4
+            // target, and every slot that names one is skipped in `PROBE_SKIPPED`
+            NamedObject::Attachment | NamedObject::Account | NamedObject::OwnRow => None,
+        }
+    }
+
+    /// One op of a probe kind with `field` set to `id` (the op's entity when `field` is
+    /// `"entity"`), a fresh op id and — for a creating kind — a fresh entity id per half.
+    #[allow(clippy::too_many_arguments)]
+    fn probe_variant(
+        &self,
+        actor: usize,
+        kind: &str,
+        shape: &ProbeShape,
+        field: &str,
+        id: &str,
+        half: u16,
+        salt: u64,
+    ) -> Op {
+        let base = base_kind(kind);
+        let mut payload = shape.payload.clone();
+        // The template carries every named field so `named_targets` reports them; a submitted
+        // variant keeps only the one being probed, so a benign dummy reference cannot refuse the
+        // op for a reason of its own.
+        for key in ["reply_to", "forward_of_id", "repost_of"] {
+            if field != key {
+                payload.as_object_mut().map(|o| o.remove(key));
+            }
+        }
+        if field != "quote.post_id" {
+            payload.as_object_mut().map(|o| o.remove("quote"));
+        }
+        if !field.is_empty() && field != "entity" {
+            set_payload_field(&mut payload, field, id);
+        }
+        let entity = if field == "entity" {
+            id.to_string()
+        } else {
+            match &shape.entity {
+                Some(e) => e.clone(),
+                None => det_id(241, salt),
+            }
+        };
+        // A handover or a checklist op repeats its message in `message_id`, which must be the
+        // entity the projector keys on (D-132).
+        if matches!(base, "handover.ack" | "checklist.set") {
+            payload["message_id"] = json!(entity);
+        }
+        make_op(
+            det_id(242, salt * 4 + half as u64),
+            base,
+            &shape.scope,
+            Some(&entity),
+            self.now + half as i64,
+            (salt % 60_000) as u16,
+            3 + actor as u32,
+            payload,
+        )
     }
 
     /// Tier A.2 `receive` for erased ids, every step: each op that names an erased message (its
@@ -2858,14 +3791,7 @@ ref={ref_ans:#?}",
                         let Ok(Some(srv_op)) = oplog::by_id(c, &op.id) else { continue };
                         let ref_vis = receives(&w, acct, &srv_op, self.now);
                         let srv_vis = server_receives(c, &w, acct, &srv_op);
-                        // Known gap (ACCESS.md §6.1): §2.6 returns the leaving author's own
-                        // `space.leave` as the scope's last op, while today's sync drops the scope
-                        // with it, so this harness cannot observe the return (slice 1b's
-                        // `receives_sql`). Only that exact op, only that way round.
-                        let own_leave = srv_op.kind == "space.leave"
-                            && srv_op.account_id.as_deref() == Some(acct)
-                            && srv_op.payload.get("account_id").and_then(Value::as_str) == Some(acct);
-                        if srv_vis != ref_vis && !(own_leave && ref_vis && !srv_vis) {
+                        if srv_vis != ref_vis && !own_leave_unobserved(&srv_op, acct, srv_vis, ref_vis) {
                             let drift_id = if srv_vis && !ref_vis && d453_explains(&w, acct, &srv_op, self.now) {
                                 // Pre-1c D-453 (`visibility.rs:339`): sender retains own ops even after
                                 // losing `view` or when an ancestor in the chain was erased.
@@ -2950,6 +3876,21 @@ ref={ref_ans:#?}",
 
     /// Tier B end-of-case: exports completeness/isolation + 9 reader snapshot + project::rebuild equivalence.
     fn finish_tier_b(&mut self) -> Result<(), TestCaseError> {
+        // A.4 (round 8): every slot the derived pass offered in this case must have executed its
+        // pair somewhere — a `PROBE_KINDS` entry or an executed slot list is not evidence on its own.
+        let missing: Vec<String> = self
+            .a4_expected
+            .difference(&self.a4_ran)
+            .map(|(kind, role, field)| format!("kind={kind} role={role:?} field={field}"))
+            .collect();
+        if !missing.is_empty() {
+            return Err(TestCaseError::fail(format!(
+                "A.4 slot(s) never ran a pair in this case ({} of {}):\n{}",
+                missing.len(),
+                self.a4_expected.len(),
+                missing.join("\n")
+            )));
+        }
         let w = self.world_snapshot();
         // 1. Exports vs export_set + cross-account leak guard
         db_op(&self.env, |c| -> Result<(), TestCaseError> {
@@ -3131,6 +4072,275 @@ fn classify_answer_drift(
     None
 }
 
+/// Known gap (ACCESS.md §6.1): §2.6 returns the leaving author's own `space.leave` as the scope's
+/// last op, while today's sync drops the scope with it, so the harness cannot observe the return
+/// (slice 1b's `receives_sql`). Only that exact op, to that one account, only that way round:
+/// another account's view of the same leave is still compared.
+fn own_leave_unobserved(op: &Op, acct: &str, srv_vis: bool, ref_vis: bool) -> bool {
+    op.kind == "space.leave"
+        && op.account_id.as_deref() == Some(acct)
+        && op.payload.get("account_id").and_then(Value::as_str) == Some(acct)
+        && ref_vis
+        && !srv_vis
+}
+
+/// A.4's probes are derived from the catalogue (round 7), so a new kind cannot be missed:
+/// - every kind whose own field list holds an object id (`*_id`/`*_ids`) either reports that field
+///   through `named_targets` — and so must be probed — or declares it in `NOT_NAMED_FIELDS` with a
+///   reason;
+/// - every catalogue kind `named_targets` reports an object for has an A.4 probe, or is listed in
+///   `PROBE_KIND_SKIPPED` with a reason (§6.1's bounds: first scope, D-446);
+/// - every probe kind is a catalogue kind whose template names at least one object.
+#[test]
+fn every_catalogue_kind_that_names_an_object_has_an_a4_probe() {
+    use chorus_core::op::CATALOGUE;
+    // Probe payload keys the reference may legitimately ignore, each for a stated reason. `"*"` in
+    // the kind column means every kind that carries the field.
+    const NOT_NAMED_FIELDS: &[(&str, &str, &str)] = &[
+        ("*", "pinned_post_id", "the member's own journal pin: journal rows are slice 4 (§2.13, D-127)"),
+        ("*", "short_id", "an import identifier, not an object id"),
+        ("*", "pk_id", "an import identifier, not an object id"),
+        ("*", "parent_id", "a group's parent, an own-account row (first scope, D-446)"),
+        ("*", "space_id", "the place a channel is made in, judged by the same-space rule"),
+        ("*", "member_ids", "own members put in one's own channel (D-119)"),
+        ("*", "type_id", "the account's own relationship type (D-119)"),
+        // Round 8's reader-driven rule: ids the readers read that are not separate objects.
+        ("handover.ack", "message_id", "the message a handover keys on: its entity (`op::message_subject`, D-132)"),
+        (
+            "checklist.set",
+            "message_id",
+            "the message a checklist tick keys on: its entity (`op::message_subject`, D-132)",
+        ),
+        ("post.attachment", "post_id", "the appended row's own post row (D-119, first scope)"),
+        ("poll.nudge", "by_member_id", "the nudging member: the author's own (D-119)"),
+        ("group.add_member", "entity", "the group row is the author's own (D-119, first scope)"),
+        ("group.remove_member", "entity", "the group row is the author's own (D-119, first scope)"),
+        // The speaker/actor of an op that carries no payload row of its own (D-119: the author's
+        // own member, checked by G7/G0, never a G2–G4 target).
+        ("reaction.add", "member_id", "the reacting member is the author's own (D-119)"),
+        ("reaction.remove", "member_id", "the reacting member is the author's own (D-119)"),
+        ("post.react", "member_id", "the reacting member is the author's own (D-119)"),
+        ("post.unreact", "member_id", "the reacting member is the author's own (D-119)"),
+        ("handover.ack", "member_id", "the acking member is the author's own (D-132, D-119)"),
+        ("checklist.set", "member_id", "the ticking member is the author's own (D-132, D-119)"),
+        ("poll.vote", "member_id", "the voting member is the author's own (D-086, D-119)"),
+        // The op's own scope is not a payload target: the space a join/leave is sent in is judged by
+        // scope access, and the space row is the op's entity only where the catalogue says so.
+        ("space.join", "entity", "the space is the op's own scope (D-133)"),
+        ("space.leave", "entity", "the space is the op's own scope (D-119)"),
+        ("relationship.set", "entity", "the relationship row is the author's own (D-119, first scope)"),
+        // A highlight's post row on remove/reorder is the row the highlight already holds (§2.13).
+        ("highlight.remove", "post_id", "the highlight row's own post (§2.13, slice 4)"),
+        ("highlight.reorder", "post_id", "the highlight row's own post (§2.13, slice 4)"),
+        ("post.attachment", "entity", "the appended attachment row is the author's own (D-119)"),
+    ];
+    // Kinds whose only named objects are the account's own payload ids (D-119, first scope): the
+    // pair answers alike for a visible and a hidden foreign id because ownership is visibility
+    // independent, which is why §2.3's rule does not reach them (see §6.1's bounds).
+    const PROBE_KIND_SKIPPED: &[(&str, &str)] = &[
+        ("field.set_value", "the author's own member and field (D-119)"),
+        ("group.remove_member", "the same member rule as group.add_member, which is probed (D-119)"),
+        (
+            "highlight.remove",
+            "the author's own highlight row and member; the only foreign content a highlight names \
+             is its post, probed on highlight.add (D-119, §2.13)",
+        ),
+        ("highlight.reorder", "the same row as highlight.remove (D-119, §2.13)"),
+        ("post.poll_tally", "server-derived; a client's tally is refused at G1 (D-081, D-086)"),
+        // Round 8's wider extraction: the ids these kinds name are all first scope — the author's
+        // own rows and own members/accounts (D-119, G5), never a G2–G4 target §2.3's hold reaches.
+        ("list.add", "the author's own list row and member (D-119, first scope)"),
+        ("list.remove", "the same rows as list.add (D-119)"),
+        ("bucket.assign", "the author's own bucket and a follower account (D-119, first scope)"),
+        ("bucket.unassign", "the same rows as bucket.assign (D-119)"),
+        ("space.join", "the invitee's account is first scope (D-133); the space is the op's scope"),
+        ("space.leave", "the leaving account is first scope (D-119)"),
+        ("space.set_role", "a member's account in the op's own space (D-119, first scope)"),
+        ("space.set_permission", "the grant subject is first scope (D-119); the space is the op's scope"),
+        ("post.attachment", "the appended attachment row is the author's own (D-119)"),
+    ];
+    let bases: BTreeSet<&str> = PROBE_KINDS.iter().map(|k| base_kind(k)).collect();
+    let mut problems: Vec<String> = Vec::new();
+    for spec in CATALOGUE {
+        let mut payload = json!({});
+        for key in [
+            "channel_id",
+            "message_id",
+            "post_id",
+            "parent_message_id",
+            "reply_to",
+            "forward_of_id",
+            "repost_of",
+            "target_id",
+            "space_id",
+            "account_id",
+            "member_id",
+            "field_id",
+            "follower_account_id",
+            "from_member_id",
+            "to_id",
+            "type_id",
+            "profile_member_id",
+        ] {
+            payload[key] = json!(det_id(250, 1));
+        }
+        payload["quote"] = json!({"post_id": det_id(250, 2)});
+        for field in spec.fields {
+            payload[field] = json!(det_id(251, 1));
+        }
+        // arrays last: a catalogue field of the same name would otherwise overwrite them with a bare id
+        payload["member_ids"] = json!([det_id(250, 3)]);
+        payload["authors"] = json!([det_id(250, 4)]);
+        payload["attachments"] = json!([{"blob": det_id(250, 5)}]);
+        let op = make_op(det_id(252, 1), spec.kind, "space:s", Some(&det_id(253, 1)), 0, 1, 1, payload.clone());
+        let named = named_targets(&op);
+        // The reader-driven rule (round 8): every id the readers read for this kind must be a named
+        // target or explained. The list comes from `reader_id_fields` — the payload ids `ingest`,
+        // `perms`, `polls`, `posts`, `highlights` and the projector actually read — not only from
+        // `KindSpec.fields`, whose `Special`/`SetAdd` kinds carry none.
+        for field in chorus_core::access::reference::reader_id_fields(spec.kind) {
+            let reported = named.iter().any(|t| t.field == *field);
+            let explained = NOT_NAMED_FIELDS.iter().any(|(k, f, _)| f == field && (*k == "*" || *k == spec.kind));
+            if !reported && !explained {
+                problems.push(format!("{} reads `{field}` but it is neither a named target nor explained", spec.kind));
+            }
+        }
+        // A create-only field cannot be a reference on the ops that may not set it (channel.set's
+        // `parent_message_id`), so only the kinds that can set it are held to the field rule.
+        for field in
+            spec.fields.iter().filter(|f| (f.ends_with("_id") || f.ends_with("_ids")) && !spec.create_only.contains(f))
+        {
+            let explained = NOT_NAMED_FIELDS.iter().any(|(k, f, _)| f == field && (*k == "*" || *k == spec.kind));
+            if !named.iter().any(|t| t.field == *field) && !explained {
+                problems.push(format!(
+                    "{} names `{field}` but the field is neither a named target nor explained",
+                    spec.kind
+                ));
+            }
+        }
+        if !named.is_empty() && !bases.contains(spec.kind) && !PROBE_KIND_SKIPPED.iter().any(|(k, _)| *k == spec.kind) {
+            problems.push(format!(
+                "{} names an object via {:?} but has no A.4 probe",
+                spec.kind,
+                named.iter().map(|t| t.field).collect::<Vec<_>>()
+            ));
+        }
+    }
+    // Negative control 1 (round 8): a `read.*` op carrying both ids reports both. The old extraction
+    // chose one and silently dropped the other.
+    {
+        let both = make_op(
+            det_id(252, 2),
+            "read.mark",
+            "space:s",
+            Some(&det_id(253, 2)),
+            0,
+            1,
+            1,
+            json!({"message_id": det_id(250, 6), "channel_id": det_id(250, 7)}),
+        );
+        let fields: Vec<&str> = named_targets(&both).iter().map(|t| t.field).collect();
+        for want in ["message_id", "channel_id"] {
+            if !fields.contains(&want) {
+                problems.push(format!("read.mark with both ids does not report `{want}`: {fields:?}"));
+            }
+        }
+    }
+    // Negative control 2: a special op whose payload names a target the extraction must not miss.
+    for (kind, field) in [
+        ("channel.set_permission", "target_id"),
+        ("space.set_permission", "target_id"),
+        ("space.set_role", "account_id"),
+        ("list.add", "member_id"),
+        ("bucket.assign", "follower_account_id"),
+    ] {
+        let special = make_op(
+            det_id(252, 3),
+            kind,
+            "space:s",
+            Some(&det_id(253, 3)),
+            0,
+            1,
+            1,
+            json!({field: det_id(250, 8), "target_type": "account"}),
+        );
+        if !named_targets(&special).iter().any(|t| t.field == field) {
+            problems.push(format!("{kind} does not report its `{field}`"));
+        }
+    }
+    for kind in PROBE_KINDS {
+        if chorus_core::op::spec(base_kind(kind)).is_none() {
+            problems.push(format!("probe kind {kind} is not a catalogue kind"));
+        }
+    }
+    assert!(problems.is_empty(), "A.4's probe set is not complete by construction:\n{}", problems.join("\n"));
+}
+
+/// 1a review r4 (Opus) nit 4: the `space.leave` skip in reader family 4 stays exactly as narrow
+/// as §6.1 says. Alpha leaves; Bravo's view of that leave, a removal of someone else, a join, and
+/// the other direction are all still compared.
+#[test]
+fn the_own_leave_skip_is_one_op_to_one_account_one_way() {
+    let (alpha, bravo) = (det_id(240, 1), det_id(240, 2));
+    let leave = |by: &str, whom: &str, kind: &str| {
+        let mut op = make_op(det_id(241, 1), kind, "space:s", Some("s"), 0, 1, 1, json!({"account_id": whom}));
+        op.account_id = Some(by.to_string());
+        op
+    };
+    let own = leave(&alpha, &alpha, "space.leave");
+    assert!(own_leave_unobserved(&own, &alpha, false, true), "the leaver's own return is the listed gap");
+    for (what, op, acct, srv, rf) in [
+        ("another account's view of the leave", &own, &bravo, false, true),
+        ("the server sending it where the reference does not", &own, &alpha, true, false),
+        ("a removal of another account, to the remover", &leave(&alpha, &bravo, "space.leave"), &alpha, false, true),
+        ("a removal of another account, to the removed", &leave(&alpha, &bravo, "space.leave"), &bravo, false, true),
+        ("a join", &leave(&alpha, &alpha, "space.join"), &alpha, false, true),
+    ] {
+        assert!(!own_leave_unobserved(op, acct, srv, rf), "{what} must still be compared");
+    }
+}
+
+/// 1a review r4 (Opus) nit 3: D-453 explains an own op only when the reference refuses it at or
+/// after reach, for an own tombstone exactly as for a live row. A standing refusal of the author's
+/// own erased message (here G1's read standing: an account the world no longer has) is an
+/// independent rule, not D-453.
+#[test]
+fn d453_never_explains_a_standing_refusal_of_an_own_tombstone() {
+    let mut h = WorldHarness::new(&InitConfig {
+        seed: 0x000A_CCE5_51A0_0008,
+        d_is_admin: false,
+        has_guest_c: false,
+        follow_b_to_a: false,
+        open_restore_early: false,
+        build_deep_thread: false,
+        identity_level: false,
+    });
+    let alpha = h.accounts[0].id.clone();
+    let (mid, scope, channel) = {
+        let m = h.messages.iter().find(|m| m.author == alpha).expect("Alpha's welcome message");
+        (m.id.clone(), m.scope.clone(), m.channel_id.clone())
+    };
+    let mut tomb = make_op(
+        det_id(242, 1),
+        "message.send",
+        &scope,
+        Some(&mid),
+        h.now,
+        1,
+        1,
+        json!({"channel_id": channel, "purged": true}),
+    );
+    tomb.account_id = Some(alpha.clone());
+    let mut w = h.world_snapshot();
+    w.accounts.get_mut(&alpha).expect("Alpha in the world").exists = false;
+    let ans = can(&w, &Subject::owner(&alpha, false), Action::Receive, &subject_object(&w, &tomb), h.now);
+    assert!(
+        !ans.is_allowed() && ans.decided_by < Gate::G2Reach,
+        "an account the world does not have is refused by standing: {ans:?}"
+    );
+    assert!(!d453_explains(&w, &alpha, &tomb, h.now), "a standing refusal of an own tombstone is not D-453");
+}
+
 /// The op's space's owner or a present member of it (`perms::is_member` in the reference's world).
 fn in_op_space(w: &World, op: &Op, acct: &str) -> bool {
     op.scope
@@ -3139,13 +4349,13 @@ fn in_op_space(w: &World, op: &Op, acct: &str) -> bool {
         .is_some_and(|sp| sp.owner == acct || sp.members.get(acct).is_some_and(|m| m.is_present))
 }
 
-/// `op` without the `reply_to`/`forward_of_id` fields naming any of `ids`.
+/// `op` without the reference fields (`op::REFERENCE_KEYS`) naming any of `ids`. `reply_to_id`
+/// is not a reference (the fold drops it), so it stays, as it does for the server.
 fn without_refs(op: &Op, ids: &[&str]) -> Op {
     let mut out = op.clone();
     if let Some(p) = out.payload.as_object_mut() {
         p.retain(|k, v| {
-            !(matches!(k.as_str(), "reply_to" | "reply_to_id" | "forward_of_id")
-                && v.as_str().is_some_and(|id| ids.contains(&id)))
+            !(chorus_core::op::REFERENCE_KEYS.contains(&k.as_str()) && v.as_str().is_some_and(|id| ids.contains(&id)))
         });
     }
     out
@@ -3225,6 +4435,13 @@ fn legacy_own_row_readable(w: &World, acct: &str, mid: &str) -> bool {
 /// identity level) is an independent rule; no listed entry may excuse a difference caused by it.
 fn d453_explains(w: &World, acct: &str, op: &Op, now: i64) -> bool {
     if op.account_id.as_deref() != Some(acct) {
+        return false;
+    }
+    // G1 read standing for an owner subject (the reference's `g1_standing`: the account exists),
+    // asked of own tombstones and erased targets exactly as of live rows (1a review r4 Opus nit
+    // 3). A tombstone may keep nothing that names its target (a reaction's keeps only `purged`),
+    // so its standing cannot be read off a `can` on the object it names.
+    if !w.accounts.get(acct).is_some_and(|a| a.exists) {
         return false;
     }
     // A D-463 tombstone keeps only its structure: the reference is refusing the kept item (its
@@ -3483,41 +4700,14 @@ fn planted_leak_spec() -> TestCaseSpec {
             identity_level: false,
         },
         steps: vec![
+            // message indices: 0 is the seed message, 1 the seeded #mods message (round 7), so the
+            // #mods message this case sends is 2
             send(0, 3, None),
             send(1, 2, None),
-            send(1, 2, Some(1)),
-            GenStep::PurgeMessage { msg: 1 },
-            GenStep::ReactMessage { actor: 1, msg: 1, add: true },
+            send(1, 2, Some(2)),
+            GenStep::PurgeMessage { msg: 2 },
+            GenStep::ReactMessage { actor: 1, msg: 2, add: true },
         ],
-    }
-}
-
-/// Review r4 high 4, negative control: account 0 needs identity level 2. Its level-1 device
-/// session is refused `upgrade_required` by the reference while the server does not enforce the
-/// level at ingest, so the two answers differ; a classifier that re-judged with an owner subject
-/// and a live mode filed that difference under D-454.
-fn identity_level_spec() -> TestCaseSpec {
-    TestCaseSpec {
-        init: InitConfig {
-            seed: 0x000A_CCE5_51A0_0006,
-            d_is_admin: false,
-            has_guest_c: false,
-            follow_b_to_a: false,
-            open_restore_early: false,
-            build_deep_thread: false,
-            identity_level: true,
-        },
-        steps: vec![GenStep::SendMessage {
-            actor: 0,
-            dev: 0,
-            ch: 2,
-            vis: MsgVis::All,
-            with_blob: false,
-            with_poll: false,
-            reply_to: None,
-            forward_of: None,
-            mention_member: false,
-        }],
     }
 }
 
@@ -3692,6 +4882,29 @@ fn access_differential_catches_planted_leaks() {
     if let Err(e) = run_nc(Plant::None) {
         panic!("the negative-control case must pass with no plant: {e}");
     }
+    // Review r7 medium 1: a hidden/unknown split planted on both implementations at once — the
+    // reference agrees with the server, so no reference comparison can see it — must fail A.4's own
+    // pair rule. Before, the pair check was skipped whenever both sides split.
+    match run_nc(Plant::SharedSplit) {
+        Ok(()) => panic!("negative control SharedSplit was not caught"),
+        Err(e) => {
+            let msg = e.to_string();
+            assert!(msg.contains("ORACLE LEAK"), "SharedSplit caught for another reason: {msg}");
+        }
+    }
+    // Review r8 medium 1: the same shared split on `post.react.target_id`/`post.unreact.target_id`
+    // — a G2-G4 target, not the author's own reaction row. The pair must run (it was skipped
+    // before round 9) and only A.4's own rule can see it, so it fails with `ORACLE LEAK`.
+    match run_nc(Plant::SharedSplitPostTarget) {
+        Ok(()) => panic!("negative control SharedSplitPostTarget was not caught: the post target pair never ran"),
+        Err(e) => {
+            let msg = e.to_string();
+            assert!(
+                msg.contains("ORACLE LEAK") && (msg.contains("kind=post.react") || msg.contains("kind=post.unreact")),
+                "SharedSplitPostTarget caught for another reason: {msg}"
+            );
+        }
+    }
     for plant in [Plant::PreJoinAsideShown, Plant::ClearedSearchShown] {
         match run_nc(plant) {
             Ok(()) => panic!("negative control {plant:?} was explained by a listed entry"),
@@ -3751,24 +4964,55 @@ fn access_differential_catches_planted_leaks() {
             }
         }
     }
-    // Review r4 high 4, negative control 1: a level-1 device whose account needs identity level 2    // is refused `upgrade_required` by the reference while today's ingest accepts it. Judged with
-    // the original device subject, no entry explains it; an owner subject (no device level) let the
-    // acceptance match D-454's legacy-floor answer.
-    let run_dev = |plant: Plant| -> Result<(), TestCaseError> {
-        LOCAL_DRIFT.with(|cell| {
-            *cell.borrow_mut() = Some(Arc::new(DriftTracker::load().expect("load fixtures/access/known_drift.json")))
+    // Review r4 high 4, negative control 1, asked of the classifier itself (1a review r4 Opus low
+    // 2): a level-1 device whose account needs identity level 2 is refused `upgrade_required` by
+    // the reference, and an acceptance of it is nobody's listed entry. The acceptance is
+    // synthesized, not today's ingest: the control used to run the server and passed only because
+    // the server has no version gate yet, so the gate's arrival would have blamed the classifier.
+    {
+        let mut h = WorldHarness::new(&InitConfig {
+            seed: 0x000A_CCE5_51A0_0006,
+            d_is_admin: false,
+            has_guest_c: false,
+            follow_b_to_a: false,
+            open_restore_early: false,
+            build_deep_thread: false,
+            identity_level: true,
         });
-        PLANT.with(|p| p.set(plant));
-        let out = run_case(&identity_level_spec(), &AtomicU64::new(0), &AtomicU64::new(0));
-        PLANT.with(|p| p.set(Plant::None));
-        out
-    };
-    match run_dev(Plant::None) {
-        Ok(()) => panic!("a device below its account's identity level was explained by a listed entry"),
-        Err(e) => {
-            let msg = e.to_string();
-            assert!(msg.contains("UNLISTED"), "the device-level control failed for another reason: {msg}");
-        }
+        let (channel, scope) = h.channels[2].clone();
+        let now = h.now;
+        let alpha = h.accounts[0].id.clone();
+        let member = h.accounts[0].members[0].clone();
+        let device = h.accounts[0].devices[0].0.clone();
+        let fresh = h.next_id(90);
+        let mut send = make_op(
+            h.next_id(91),
+            "message.send",
+            &scope,
+            Some(&fresh),
+            now,
+            5,
+            1,
+            json!({"channel_id": channel, "authors": [member], "text": "below the level", "entities": [],
+                   "attachments": []}),
+        );
+        send.account_id = Some(alpha);
+        send.device_id = Some(device);
+        let w = h.world_snapshot();
+        let device_subject = h.device_subject(0, 0);
+        let rf = ref_sig(&judge_write(&w, &device_subject, &send, Mode::Live, now));
+        assert_eq!(rf.0, "upgrade_required", "the reference refuses the device below its level: {rf:?}");
+        let accepted: Sig = ("ok".into(), String::new(), false, None);
+        assert_eq!(
+            classify_answer_drift(&w, &device_subject, &send, &accepted, &rf, now, Mode::Live),
+            None,
+            "an acceptance below the identity level is nobody's listed entry"
+        );
+        assert_eq!(
+            classify_answer_drift(&w, &h.owner_subject(0), &send, &accepted, &rf, now, Mode::Live),
+            Some("d454_guest_or_history_drift"),
+            "the owner-subject judgement is what the old classifier filed"
+        );
     }
     // Review r4 high 4, negative control 2: a restore replay judged live. This op is preserved in
     // an open window, so its replay is admitted while its live answer holds it. A classifier that

@@ -443,7 +443,13 @@ fn gate_g3_chain_depth_32_33_and_erased_ancestor_d463() {
         json!({"channel_id": thread_ch, "text": "x", "entities": []}),
     );
     let ans_out = judge_write(&w2, &Subject::owner(&outsider, false), &reply_out, Mode::Live, 20);
-    assert_eq!(ans_out.code(), Some("forbidden"), "outsider without root view must not get D-271 reason: {ans_out}");
+    // D-480: the destination channel is hidden from the outsider, so the send is the same hold a
+    // never-seen channel gets — never D-271's `chat_read_only` reason.
+    assert_eq!(
+        ans_out.code(),
+        Some("unknown_parent"),
+        "outsider without root view must not get D-271 reason: {ans_out}"
+    );
 }
 
 #[test]
@@ -1014,7 +1020,13 @@ fn gate_g3_iterative_erased_ancestor_hold_vs_read_only_and_depth_32() {
         json!({"channel_id": th2, "text": "hi", "entities": []}),
     );
     let a1 = judge_write(&w, &mem_sub, &send_under_hidden_above_erased, Mode::Live, 50);
-    assert_eq!(a1.code(), Some("forbidden"), "send under hidden above erased must not return chat_read_only: {a1}");
+    // D-480: a send into a destination channel whose chain is hidden holds (the same answer a
+    // never-seen channel gets), and it must never leak `chat_read_only`.
+    assert_eq!(
+        a1.code(),
+        Some("unknown_parent"),
+        "send under hidden above erased must not return chat_read_only: {a1}"
+    );
     assert_eq!(a1.text(), Some("you don't have the send permission in this channel"));
 
     // Hold-eligible reaction under aside above erased holds (`unknown_parent`), never leaks `chat_read_only`
@@ -1707,4 +1719,55 @@ fn a_thread_on_a_message_in_a_deleted_chat_is_read_only_not_held() {
     );
     let ans = judge_write(&w, &Subject::owner(&bravo, false), &thread, Mode::Live, 30);
     assert_eq!(ans.code(), Some("unknown_parent"), "a soft-deleted parent is never seen: {ans}");
+}
+
+/// Review r9 medium 3, `ACCESS.md` §2.2: the standing rules the server applies in a restore replay
+/// are the reference's too. An invalid handle claim is G0 in both modes (`handles::valid_claim`,
+/// the server's `handles::refused`), and a `relationship.set` naming another account's relationship
+/// type is G0 account-entity ownership (`ingest::foreign_reference`). Both used to be live-only in
+/// the reference, so a preserved op could pass that the server refuses.
+#[test]
+fn gate_g0_handle_shape_and_relationship_type_stand_in_a_replay() {
+    let mut b = WorldBuilder::new();
+    let alice = b.add_account(1, "system", false);
+    let bob = b.add_account(2, "system", false);
+    let bob_type = id(31, 31);
+    let alice_rel = id(32, 32);
+    b.push(1, &bob, &format!("account:{bob}"), "reltype.set", Some(&bob_type), json!({"name": "Friend"}));
+    b.facts.restore_windows.push((0, 1_000));
+    let w = b.world();
+
+    // an invalid claim: the server's `handles::refused` text, in Live and in Replay
+    let set_handle = |seq: i64| {
+        make_op(seq, 40, 40, &alice, &format!("account:{alice}"), "account.set", Some(&alice), json!({"handle": "F"}))
+    };
+    for mode in [Mode::Live, Mode::Replay] {
+        let ans = judge_write(&w, &Subject::owner(&alice, false), &set_handle(30), mode, 40);
+        assert_eq!(
+            (ans.code(), ans.text()),
+            (Some("conflict"), Some(crate::handles::INVALID_CLAIM)),
+            "an invalid handle claim is G0 in {mode:?}: {ans}"
+        );
+    }
+
+    assert!(!w.relationship_types.is_empty(), "map: {:?}", w.relationship_types);
+    // another account's relationship type: refused in Live and in Replay
+    let foreign_type = make_op(
+        31,
+        40,
+        40,
+        &alice,
+        &format!("account:{alice}"),
+        "relationship.set",
+        Some(&alice_rel),
+        json!({"from_member_id": null, "type_id": bob_type, "to_kind": "external", "to_id": "somewhere"}),
+    );
+    for mode in [Mode::Live, Mode::Replay] {
+        let ans = judge_write(&w, &Subject::owner(&alice, false), &foreign_type, mode, 40);
+        assert_eq!(
+            (ans.code(), ans.text()),
+            (Some("forbidden"), Some("that relationship type belongs to another account")),
+            "another account's relationship type is G0 in {mode:?}: {ans}"
+        );
+    }
 }
