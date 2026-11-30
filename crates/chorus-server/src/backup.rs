@@ -1779,33 +1779,58 @@ fn content_order(snapshot: &Path) -> Option<(i64, i64)> {
 }
 
 /// A retained snapshot rotation may cite to delete an older one. Its restore check runs at most
-/// once per rotation, and only when a deletion is about to depend on it (Astra R6-3).
+/// once per rotation, and only when a deletion is about to depend on it (Astra R6-3); the attachment
+/// names in its manifest are read at most once, and only when an equal-data deletion depends on them
+/// (round 9, D-484).
 struct Keeper {
     path: PathBuf,
     branch: Option<String>,
     order: Option<(i64, i64)>,
     passed: Option<bool>,
+    blobs: Option<Option<HashSet<String>>>,
 }
 
 impl Keeper {
     fn new(path: PathBuf) -> Keeper {
         let branch = snapshot_branch(&path);
         let order = content_order(&path);
-        Keeper { path, branch, order, passed: None }
+        Keeper { path, branch, order, passed: None, blobs: None }
+    }
+
+    /// Does this keeper's manifest name every attachment in `wanted`? The names are read once and
+    /// only when an equal-data deletion asks (round 9, D-484). An attachment set nothing is asked
+    /// about is covered; a manifest that cannot be read covers nothing.
+    fn names_every(&mut self, wanted: &HashSet<String>) -> bool {
+        if wanted.is_empty() {
+            return true;
+        }
+        if self.blobs.is_none() {
+            self.blobs = Some(
+                read_bounded_manifest(&self.path)
+                    .ok()
+                    .map(|manifest| manifest.blobs.into_iter().map(|blob| blob.hash).collect()),
+            );
+        }
+        match self.blobs.as_ref() {
+            Some(Some(names)) => wanted.iter().all(|hash| names.contains(hash)),
+            _ => false,
+        }
     }
 }
 
 /// The one answer to "may rotation delete this doomed snapshot" (round 6 finding 1, D-466,
-/// docs/OPS.md §5 rule 1): only when a keeper NEWER than it is verified and passes the restore's own
-/// check now. Newer means both its name (the order retention ranks by) and its data
-/// ([`content_order`], strictly: equal order is not newer data) - a keeper named newer by a clock
-/// that ran ahead, holding older data, is not newer, and neither is one holding the same order. A keeper older than the doomed copy replaces only copies older than itself, so it never
+/// docs/OPS.md §5 rule 1): only when a keeper newer than it in retention's order is verified and
+/// passes the restore's own check now. Newer means its name (the order retention ranks by) and
+/// either strictly newer data ([`content_order`]) or - round 9, D-484 - the same data order with a
+/// manifest that names every attachment the doomed copy names, so nothing unique is lost. A keeper
+/// named newer by a clock that ran ahead, holding older data, is not newer and authorizes nothing.
+/// A keeper older than the doomed copy replaces only copies older than itself, so it never
 /// authorizes this one, whatever it passes. Because a deletion cannot be undone, the keeper is asked
 /// the restore's question one last time (`check_restorable`: the manifest checksum, every
 /// attachment's bytes, SQLite's integrity, the migration and the projection rebuild, D-443 (a)) and
 /// must still be a complete, verified snapshot at the moment of the answer: damage to a published
 /// copy that left its manifest untouched must not cost the older copy (round 7 findings 1-2, round
-/// 4). A doomed copy whose data order cannot be read is kept.
+/// 4). A doomed copy whose data order or manifest cannot be read is kept.
 ///
 /// Both copies must be on the live database's branch (round 7 item 2): a restore starts a new line
 /// of history, so a copy taken after it can outrank, by its counters, a copy holding data the
@@ -1816,16 +1841,24 @@ fn may_delete(root: &Path, doomed: &Path, live: &str, keepers: &mut [Keeper]) ->
     if !on_branch(doomed, live) {
         return false;
     }
+    // the pool attachments the doomed copy names: an equal-data keeper must name every one of them,
+    // or the deletion would lose the only backup copy of what it does not (round 9, D-484)
+    let doomed_blobs: HashSet<String> = match read_bounded_manifest(doomed) {
+        Ok(manifest) => manifest.blobs.into_iter().map(|blob| blob.hash).collect(),
+        Err(_) => return false,
+    };
     let doomed_name = doomed.file_name();
     for keeper in keepers.iter_mut() {
         if keeper.branch.as_deref() != Some(live) {
             continue;
         }
         let newer_name = keeper.path.file_name() > doomed_name;
-        // strictly newer: equal counters do not prove the keeper holds what the doomed copy holds
-        // (an attachment completes with no op), so equal data order never authorizes (round 7)
+        // strictly newer data is enough, as it always was; equal data order is enough only when the
+        // keeper names every attachment the doomed copy names (round 9, D-484): equal counters do
+        // not prove equal attachment sets (an attachment completes with no op)
         let newer_data = keeper.order.is_some_and(|order| order > doomed_order);
-        if !newer_name || !newer_data {
+        let same_data_covered = keeper.order == Some(doomed_order) && keeper.names_every(&doomed_blobs);
+        if !newer_name || !(newer_data || same_data_covered) {
             continue;
         }
         let passed = *keeper
@@ -3173,6 +3206,156 @@ mod tests {
         fs::remove_dir_all(&src.0).unwrap();
     }
 
+    /// Three snapshots for rotation's round-9 superset rule (D-484): A (Wednesday) is the daily
+    /// keeper, B (the Tuesday before, same week) is doomed and C (the Tuesday of the week before) is
+    /// the weekly keeper. A and B hold the same data order - no op is written between them - and
+    /// both name the same attachment; C, taken before the attachment, names nothing. Returns the
+    /// config, the three paths and that attachment's pool path.
+    fn equal_order_keepers(root: &Path) -> (Config, [PathBuf; 3], PathBuf) {
+        let mut cfg = empty_data_dir(root);
+        cfg.backup.keep_daily = 1;
+        cfg.backup.keep_weekly = 2;
+        cfg.backup.keep_monthly = 0;
+        let backups = cfg.backup_dir();
+        let c = create(&cfg, None).unwrap();
+        let hash = add_attachment(&cfg);
+        let b = create(&cfg, None).unwrap();
+        let a = create(&cfg, None).unwrap();
+        let named = [
+            backups.join("chorus-20260107-040000-0000000a"),
+            backups.join("chorus-20260106-040000-0000000b"),
+            backups.join("chorus-20251230-040000-0000000c"),
+        ];
+        for (from, to) in [a, b, c].iter().zip(&named) {
+            fs::rename(from, to).unwrap();
+        }
+        let pooled = blob_path(&backups.join(BLOB_POOL), &hash).unwrap();
+        assert!(pooled.is_file(), "the fixture has the attachment in the pool");
+        let names = |snapshot: &Path| read_bounded_manifest(snapshot).unwrap().blobs.iter().any(|b| b.hash == hash);
+        assert!(names(&named[0]) && names(&named[1]) && !names(&named[2]), "A and B name the attachment");
+        assert_eq!(content_order(&named[0]), content_order(&named[1]), "A and B hold the same data order");
+        (cfg, named, pooled)
+    }
+
+    /// D-484: a doomed copy may go when a retained, verified copy with the same data order names
+    /// every attachment it names - nothing unique is lost. B is doomed; A (same data, both name the
+    /// attachment) replaces it. C, which names nothing, could not have.
+    #[test]
+    fn an_equal_order_keeper_that_names_every_attachment_deletes_the_doomed_copy() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-superset-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (cfg, [a, b, c], pooled) = equal_order_keepers(&src.0);
+        rotate(&cfg).unwrap();
+        assert!(!b.exists(), "a keeper with equal data order and every attachment deleted nothing");
+        assert!(a.join(MANIFEST_NAME).is_file() && c.join(MANIFEST_NAME).is_file(), "both keepers stay");
+        assert!(pooled.is_file(), "reclaim took the attachment that A still names");
+        fs::remove_dir_all(cfg.backup_dir()).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// D-484: a copy on another branch never authorizes a deletion, even when it holds the same data
+    /// order and names every attachment the doomed copy names. Only the live branch's copies are
+    /// compared; a copy of the same data on the live branch then does delete the doomed one, so the
+    /// branch - not the attachment set - is what kept it.
+    #[test]
+    fn a_copy_on_another_branch_never_authorizes_deleting_by_its_attachments() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-superset-branch-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (mut cfg, hash) = data_with_one_attachment(&src.0);
+        cfg.backup.keep_daily = 1;
+        cfg.backup.keep_weekly = 0;
+        cfg.backup.keep_monthly = 0;
+        let root = cfg.backup_dir();
+        let doomed = rename_night(&root, create(&cfg, None).unwrap(), "20260106", "0000000b");
+        let other = "0123456789abcdef0123456789abcdef";
+        {
+            let conn = db::open(&cfg.db_path()).unwrap();
+            db::set_meta(&conn, BRANCH_ID, other).unwrap();
+        }
+        let keeper = rename_night(&root, create(&cfg, None).unwrap(), "20260107", "0000000a");
+        {
+            let conn = db::open(&cfg.db_path()).unwrap();
+            db::set_meta(&conn, BRANCH_ID, LEGACY_BRANCH).unwrap();
+        }
+        let pooled = blob_path(&root.join(BLOB_POOL), &hash).unwrap();
+        assert_eq!(snapshot_branch(&keeper).as_deref(), Some(other), "the fixture's keeper is on another branch");
+        assert_eq!(content_order(&keeper), content_order(&doomed), "the fixture's copies hold the same data");
+        assert!(pooled.is_file(), "the fixture's attachment is in the pool");
+
+        rotate(&cfg).unwrap();
+        assert!(doomed.join(MANIFEST_NAME).is_file(), "a copy on another branch authorized deleting it");
+        assert!(pooled.is_file(), "reclaim took the attachment the doomed copy names");
+        assert_eq!(kept_from_before_a_restore(&cfg), 1, "the other branch's copy stays for the owner");
+
+        let same = rename_night(&root, create(&cfg, None).unwrap(), "20260108", "0000000a");
+        assert_eq!(snapshot_branch(&same).as_deref(), Some(LEGACY_BRANCH));
+        rotate(&cfg).unwrap();
+        assert!(!doomed.exists(), "a live-branch keeper with the same data deleted nothing");
+        assert!(same.join(MANIFEST_NAME).is_file() && keeper.join(MANIFEST_NAME).is_file(), "both keepers stay");
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// D-484: an unverified K never deletes. A healthy copy rotation has not checked gets its marker
+    /// from the upgrade pass, so the fixture is one whose check fails: its database changed under an
+    /// unchanged manifest, and its marker is gone. It stays unverified and B stays - until the same
+    /// copy is whole again and the next rotation marks it.
+    #[test]
+    fn an_unverified_keeper_never_deletes() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-superset-unverified-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (cfg, [a, b, c], pooled) = equal_order_keepers(&src.0);
+        let whole = fs::read(a.join(DATABASE_NAME)).unwrap();
+        fs::remove_file(a.join(VERIFIED)).unwrap();
+        {
+            let conn = db::open(&a.join(DATABASE_NAME)).unwrap();
+            conn.execute_batch("PRAGMA user_version = 7").unwrap();
+        }
+
+        rotate(&cfg).unwrap();
+        assert!(!is_verified(&a), "a copy whose restore check failed was marked anyway");
+        assert!(b.join(MANIFEST_NAME).is_file(), "an unverified keeper deleted a copy");
+        assert!(pooled.is_file(), "reclaim took the attachment the doomed copy names");
+
+        // the control: whole again, the next rotation checks and marks it, and then it may replace B
+        fs::write(a.join(DATABASE_NAME), &whole).unwrap();
+        rotate(&cfg).unwrap();
+        assert!(is_verified(&a), "the next rotation did not mark the whole copy");
+        assert!(!b.exists(), "a verified equal-order keeper with every attachment deleted nothing");
+        assert!(c.join(MANIFEST_NAME).is_file(), "the weekly keeper stays");
+        fs::remove_dir_all(cfg.backup_dir()).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// D-484: a future-dated K is judged by its data, not its name. The keeper's name sorts into
+    /// 2027 (a clock that ran ahead), its data order equals the doomed copy's and it names the same
+    /// attachment: the deletion is safe because nothing unique is lost, not because of the name.
+    /// (`a_keeper_named_newer_by_a_skewed_clock_does_not_delete_newer_data` is the other side: a
+    /// future name over older data decides nothing.)
+    #[test]
+    fn a_future_dated_keeper_is_judged_by_its_data_not_its_name() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-superset-future-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (mut cfg, _) = data_with_one_attachment(&src.0);
+        cfg.backup.keep_daily = 1;
+        cfg.backup.keep_weekly = 0;
+        cfg.backup.keep_monthly = 0;
+        let root = cfg.backup_dir();
+        let doomed = rename_night(&root, create(&cfg, None).unwrap(), "20260106", "0000000b");
+        let keeper = rename_night(&root, create(&cfg, None).unwrap(), "20270106", "0000000a");
+        assert_eq!(content_order(&keeper), content_order(&doomed), "the fixture's copies hold the same data");
+
+        rotate(&cfg).unwrap();
+        assert!(!doomed.exists(), "a future-dated keeper with the same data deleted nothing");
+        assert!(keeper.join(MANIFEST_NAME).is_file(), "the keeper stays");
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
     /// One nightly step, as the server's loop runs it.
     fn night(cfg: &Config) -> Option<PathBuf> {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -3216,6 +3399,36 @@ mod tests {
             "the new copy does not hold data newer than the first night's"
         );
         assert_eq!(snapshot_dirs(&root), vec![taken], "the older copy should have rotated out (keep_daily = 1)");
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// D-484: every night takes a copy, so an idle server is bounded by rotation, not by a skip.
+    /// With `keep_daily = 1`, four idle nights leave one copy: each night's copy holds the same data
+    /// order and names the same attachment as the night before's, so the older one may go.
+    #[test]
+    fn idle_nightlies_keep_a_bounded_number_of_copies() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-idle-bounded-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (mut cfg, _) = data_with_one_attachment(&src.0);
+        cfg.backup.time = "00:00".into();
+        cfg.backup.keep_daily = 1;
+        cfg.backup.keep_weekly = 0;
+        cfg.backup.keep_monthly = 0;
+        let root = cfg.backup_dir();
+
+        let first = night(&cfg).expect("the first night takes a copy");
+        let mut held = rename_night(&root, first, "20260101", "0000000a");
+        let mut held_order = content_order(&held).unwrap();
+        for day in ["20260102", "20260103", "20260104"] {
+            let taken = night(&cfg).expect("an idle night takes a copy (D-484)");
+            assert!(taken.join(VERIFIED).is_file(), "the night's copy was not verified");
+            assert_eq!(content_order(&taken), Some(held_order), "an idle night copied other data");
+            assert_eq!(snapshot_dirs(&root), vec![taken.clone()], "the idle nights grew past one copy");
+            held = rename_night(&root, taken, day, "0000000a");
+            held_order = content_order(&held).unwrap();
+        }
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&src.0).unwrap();
     }
