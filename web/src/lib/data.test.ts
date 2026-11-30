@@ -42,6 +42,14 @@ describe('data helpers', () => {
     } }, sets: {}, fronts: {}, opaque: 0 } as unknown as Projection;
     expect(customEmojis(p).map((e) => [e.name, e.deleted])).toEqual([['old', true], ['wave', false]]);
   });
+  it('shows a restored emoji the server renamed under its new name (D-485)', () => {
+    // the server's `emoji.set {name: "tada_2"}` is folded into the restored emoji's row like any rename
+    const p = { rows: { custom_emoji: {
+      live: { exists: true, fields: { name: 'tada', aliases: [], blob_hash: 'one' } },
+      restored: { exists: true, fields: { name: 'tada_2', aliases: [], blob_hash: 'two' } },
+    } }, sets: {}, fronts: {}, opaque: 0 } as unknown as Projection;
+    expect(customEmojis(p).filter((e) => !e.deleted).map((e) => [e.id, e.name])).toEqual([['live', 'tada'], ['restored', 'tada_2']]);
+  });
   it('fuzzy prefers direct substrings', () => {
     expect(fuzzy('ka', 'Kai')).toBe(0);
     expect(fuzzy('ki', 'Kai')).toBeGreaterThanOrEqual(100);

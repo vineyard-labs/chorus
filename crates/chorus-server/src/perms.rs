@@ -638,8 +638,8 @@ mod denial {
             PollVote,
             // A live poll nudge rule (`polls::nudge_denied`): G6–G8.
             PollNudge,
-            // A custom emoji name another live emoji has: G8. Owner question Q60: the projection's
-            // unique index cannot yet store a restored collision, so a replay is still refused there.
+            // A custom emoji name another live emoji has: G8. A restored collision is stored and
+            // renamed to the first free `name_2` (D-485, `project::emoji_name_in_force`).
             EmojiName,
         }
     }

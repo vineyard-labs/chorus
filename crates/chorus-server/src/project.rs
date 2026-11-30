@@ -357,6 +357,15 @@ fn prepare(cols: &[String], table: &str, id: &str, ops: Vec<Op>) -> anyhow::Resu
 fn write(conn: &Connection, p: &Prepared) -> anyhow::Result<()> {
     let Prepared { table, id, fields, names, values, fresh, first_scope, revisions, message_rows } = p;
     let (table, id, fresh) = (table.as_str(), id.as_str(), *fresh);
+    let renamed;
+    let values = if table == "custom_emoji"
+        && let Some(v) = emoji_name_in_force(conn, id, names, values)?
+    {
+        renamed = v;
+        &renamed
+    } else {
+        values
+    };
     let old_thread_parent = if table == "channel" { thread_parent(conn, id)? } else { None };
     match table {
         // one row per account, keyed by it
@@ -406,6 +415,60 @@ fn write(conn: &Connection, p: &Prepared) -> anyhow::Result<()> {
         _ => {}
     }
     Ok(())
+}
+
+thread_local! {
+    /// D-485: emoji renamed by [`emoji_name_in_force`] since the last [`take_emoji_renames`]
+    /// (never during a rebuild), as (id, name).
+    static EMOJI_RENAMES: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// D-485 (answers Q60): two live emoji never share a name (`custom_emoji_name`), but the name rule
+/// is G8 and live-only (`ACCESS.md` §2.2), so a restore replay may bring back an emoji whose name a
+/// live one took meanwhile. The projection stores it under the first free `name_2`, `name_3`, …
+/// ([`chorus_core::emoji::suffixed`]): the row the server received first keeps the name, because
+/// rows are written in the log's order. Outside a rebuild the rename is reported
+/// ([`take_emoji_renames`]) and ingest records it as a server `emoji.set` in the same transaction,
+/// so every replica that folds the log (web, Android, an export, a rebuild) has the same name.
+/// `None`: the row keeps the name it folded to.
+fn emoji_name_in_force(
+    conn: &Connection,
+    id: &str,
+    names: &[String],
+    values: &[Sql],
+) -> anyhow::Result<Option<Vec<Sql>>> {
+    let Some(at) = names.iter().position(|n| n == "name") else { return Ok(None) };
+    let Sql::Text(name) = &values[at] else { return Ok(None) };
+    let deleted = match names.iter().position(|n| n == "deleted_at") {
+        Some(i) => !matches!(values[i], Sql::Null),
+        None => conn
+            .prepare_cached("SELECT deleted_at IS NOT NULL FROM custom_emoji WHERE id = ?1")?
+            .query_row([id], |r| r.get::<_, bool>(0))
+            .optional()?
+            .unwrap_or(false),
+    };
+    if deleted {
+        return Ok(None); // a retired name is not held (the unique index is over live rows)
+    }
+    let held: std::collections::HashSet<String> = conn
+        .prepare_cached("SELECT name FROM custom_emoji WHERE deleted_at IS NULL AND name IS NOT NULL AND id <> ?1")?
+        .query_map([id], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    if !held.contains(name) {
+        return Ok(None);
+    }
+    let free = chorus_core::emoji::suffixed(name, |n| held.contains(n));
+    if !REBUILDING.with(std::cell::Cell::get) {
+        EMOJI_RENAMES.with(|r| r.borrow_mut().push((id.to_string(), free.clone())));
+    }
+    let mut out = values.to_vec();
+    out[at] = Sql::Text(free);
+    Ok(Some(out))
+}
+
+/// D-485: the emoji the projection renamed since the last call ([`emoji_name_in_force`]).
+pub(crate) fn take_emoji_renames() -> Vec<(String, String)> {
+    EMOJI_RENAMES.with(|r| std::mem::take(&mut *r.borrow_mut()))
 }
 
 /// `message_revision` / `post_revision`: every version of an edited item (DATA_MODEL §3,

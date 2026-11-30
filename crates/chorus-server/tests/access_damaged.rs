@@ -22,7 +22,7 @@ use chorus_server::{
     search_view::CurrentView,
     spaces,
 };
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
 static DRIFT: OnceLock<Arc<DriftTracker>> = OnceLock::new();
@@ -1864,7 +1864,7 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
     let ch_dm = w.next_id(912);
     w.must_op(&b, "channel.create", &sc_dm, Some(&ch_dm), json!({"space_id": sp_dm, "kind": "text", "name": "dm"}));
     w.must_op(&b, "channel.delete", &sc_dm, Some(&ch_dm), json!({}));
-    // a live emoji whose name a restored create would collide with (the Q60 owner question)
+    // a live emoji whose name a restored create collides with (D-485: stored, renamed `_2`)
     let emoji = w.next_id(913);
     w.must_op(&a, "emoji.create", "server", Some(&emoji), json!({"name": "r10taken", "aliases": []}));
 
@@ -2285,12 +2285,11 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
                     owner_question: None,
                 },
             ],
-            // Q60: the emoji name rule is G8 (live-only), but the projection's unique index cannot
-            // store a restored collision, so a replay still refuses (`unprocessable`). The row pins
-            // that mismatch; `reg_r9_restore_replay_emoji_name_collision_matches_reference` is the
-            // acceptance test for the owner's answer.
+            // D-485 (answers Q60): the emoji name rule is G8 (live-only); a restored create whose
+            // name a live emoji has is stored and renamed to the first free `name_2`
+            // (`reg_r9_restore_replay_emoji_name_collision_matches_reference`).
             RefusalSite::EmojiName => vec![RefusalRow {
-                label: "emoji_name: a restored create whose name a live emoji has (Q60)",
+                label: "emoji_name: a restored create whose name a live emoji has (D-485)",
                 who: "alpha",
                 op: make_op(
                     e_emoji.clone(),
@@ -2304,7 +2303,7 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
                 ),
                 live: ("conflict".into(), "emoji name :r10taken: is already in use".into(), false),
                 drift: None,
-                owner_question: Some("Q60"),
+                owner_question: None,
             }],
         }
     };
@@ -2325,7 +2324,7 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
     );
 
     let owner_questions: Vec<&'static str> = rows.iter().filter_map(|(_, r)| r.owner_question).collect();
-    assert_eq!(owner_questions, vec!["Q60"], "only the emoji collision is an owner question");
+    assert!(owner_questions.is_empty(), "no row waits on an owner question (Q60 is D-485): {owner_questions:?}");
 
     for (site, row) in rows {
         let label = format!("{} ({})", row.label, site.label());
@@ -2471,49 +2470,211 @@ fn reg_r9_restore_replay_hidden_foreign_channel_is_refused() {
     );
 }
 
-/// Review r9 (Kimi) high 2, `ACCESS.md` §2.2 (G8, live-only): a restore replay of a preserved
-/// `emoji.create` whose name a live emoji already has must be accepted and stored, as the
-/// reference's `Mode::Replay` does. **Owner question Q60** (docs/OPEN_QUESTIONS.md): the ingest
-/// pre-check is live-only now, but the projection's `custom_emoji_name` unique index still refuses
-/// the restored row (`unprocessable`), so keeping the op needs a rule for two emoji with one name.
-/// The recommended answer — a `live` column, the unique index on `(name) WHERE live = 1`, and a
-/// restored collision stored and shown as not live — changes nothing people see today; if the owner
-/// wants the restored emoji listed under a disambiguated name instead, that is the other option.
-/// This test is the acceptance test: it is `#[ignore]`d until Q60 is answered, and `[EmojiName]` in
-/// `every_refusal_site_answers_like_the_reference_in_replay` pins today's mismatch.
-#[test]
-#[ignore = "Q60: a restored emoji whose name is taken needs an owner decision before it can be stored"]
-fn reg_r9_restore_replay_emoji_name_collision_matches_reference() {
-    let mut w = FixtureWorld::new("r9emo");
+/// (code, text, retry), or ("ok", "", false).
+type Answer = (String, String, bool);
+
+/// A preserved `op` replayed inside an open restore window and **kept** (no savepoint, unlike
+/// [`replay_answer`]): the server's and the reference's (code, text, retry), and the ops the server
+/// stored (the op, then its server-derived ops). The reference log learns them as a device would.
+fn replay_kept(w: &mut FixtureWorld, who: &str, op: &Op, now: i64) -> (Answer, Answer, Vec<Op>) {
+    let dev = w.dev_for(who).to_string();
+    let reference = judge_write(&w.world(), &Subject::owner(who, false), op, Mode::Replay, now);
+    let reference = match reference.decision {
+        Decision::Pending { code, text, .. } => (code, text, true),
+        Decision::Deny { code, text, .. } => (code, text, false),
+        Decision::Allow => ("ok".into(), String::new(), false),
+    };
+    let (ack, accepted) = db_op(&w.env, |conn| {
+        let s = make_session(who, &dev, now, 0);
+        ingest::accept(conn, &s, op.clone(), now, true).unwrap()
+    });
+    let server = ack.error.map(|e| (e.code, e.message, e.retry)).unwrap_or(("ok".into(), String::new(), false));
+    let mut stored = Vec::new();
+    if let Some(accepted) = accepted {
+        w.reflog.push_accepted(&accepted.op);
+        stored.push(accepted.op);
+        for d in accepted.derived {
+            w.reflog.push_accepted(&d);
+            stored.push(d);
+        }
+    }
+    (server, reference, stored)
+}
+
+/// A world with a live emoji named `name` and an open restore window.
+fn emoji_collision_world(label: &str, name: &str) -> (FixtureWorld, String, i64) {
+    let mut w = FixtureWorld::new(label);
     let a = w.alpha.clone();
     let live = w.next_id(780);
-    w.must_op(&a, "emoji.create", "server", Some(&live), json!({"name": "collision", "aliases": []}));
+    w.must_op(&a, "emoji.create", "server", Some(&live), json!({"name": name, "aliases": []}));
     let now = w.now + 600;
     w.reflog.restore_windows.push((now, now + reconcile::WINDOW_MS));
     db_op(&w.env, |conn| reconcile::start(conn, now).unwrap());
-    let restored = w.next_id(781);
+    (w, live, now)
+}
+
+/// The preserved `emoji.create` a device brings back in a restore: made before the backup, so its
+/// clock is older than the live emoji's.
+fn restored_emoji_create(w: &mut FixtureWorld, name: &str, now: i64, counter: u16) -> (String, Op) {
+    let a = w.alpha.clone();
+    let id = w.next_id(781);
     let mut op = make_op(
         w.next_id(782),
         "emoji.create",
         "server",
-        Some(&restored),
-        now + 1,
+        Some(&id),
+        BASE_TIME_MS - 1_000 + i64::from(counter),
+        counter,
         50,
-        1,
-        json!({"name": "collision", "aliases": []}),
+        json!({"name": name, "aliases": []}),
     );
     op.account_id = Some(a.clone());
     op.device_id = Some(w.dev_alpha.clone());
     op.occurred_at = Some(now + 1);
     op.received_at = Some(now + 2);
-    let (server, reference, stored) = replay_answer(&w, &a, &op, now);
+    (id, op)
+}
+
+fn emoji_names(w: &FixtureWorld) -> Vec<(String, Option<String>, bool)> {
+    db_op(&w.env, |conn| {
+        let mut st = conn.prepare("SELECT id, name, deleted_at IS NOT NULL FROM custom_emoji ORDER BY id").unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().collect::<Result<_, _>>().unwrap()
+    })
+}
+
+fn emoji_name(w: &FixtureWorld, id: &str) -> Option<String> {
+    db_op(&w.env, |conn| {
+        conn.query_row("SELECT name FROM custom_emoji WHERE id = ?1", [id], |r| r.get(0)).optional().unwrap().flatten()
+    })
+}
+
+/// Review r9 (Kimi) high 2, `ACCESS.md` §2.2 (G8, live-only), **D-485** (answers Q60): a restore
+/// replay of a preserved `emoji.create` whose name a live emoji already has is accepted and stored,
+/// as the reference's `Mode::Replay` does. The emoji the server received first keeps the name; the
+/// restored one is renamed to the first free `name_2`, and the server records that rename as a
+/// server-authored `emoji.set` so every replica (web, Android, an export) shows the same name.
+#[test]
+fn reg_r9_restore_replay_emoji_name_collision_matches_reference() {
+    let (mut w, live, now) = emoji_collision_world("r9emo", "collision");
+    let a = w.alpha.clone();
+    let (restored, op) = restored_emoji_create(&mut w, "collision", now, 1);
+    let (server, reference, stored) = replay_kept(&mut w, &a, &op, now);
     assert_eq!(server, reference, "the replay answers as the reference's replay does");
     assert_eq!(server, ("ok".into(), String::new(), false), "the reference allows a restored collision");
-    assert!(stored, "the restored emoji op is stored, not lost");
-    let rows: i64 = db_op(&w.env, |conn| {
-        conn.query_row("SELECT count(*) FROM custom_emoji WHERE name = 'collision'", [], |r| r.get(0)).unwrap()
+    assert_eq!(
+        stored.first().map(|o| o.id.as_str()),
+        Some(op.id.as_str()),
+        "the restored emoji op is stored, not lost"
+    );
+    assert_eq!(
+        emoji_name(&w, &live).as_deref(),
+        Some("collision"),
+        "the emoji the server received first keeps the name"
+    );
+    assert_eq!(
+        emoji_name(&w, &restored).as_deref(),
+        Some("collision_2"),
+        "the restored one is projected as collision_2"
+    );
+    // the rename travels as an op, so a client folding the log shows the same name
+    let renames: Vec<&Op> = stored.iter().skip(1).collect();
+    assert_eq!(renames.len(), 1, "one server-derived rename: {renames:?}");
+    let rename = renames[0];
+    assert_eq!(
+        (rename.kind.as_str(), rename.scope.as_str(), rename.entity(), rename.device_id.as_deref()),
+        ("emoji.set", "server", Some(restored.as_str()), Some(ingest::SERVER_DEVICE))
+    );
+    assert_eq!(rename.payload, json!({"name": "collision_2"}));
+    assert!(rename.hlc > op.hlc, "the rename wins the restored op's name field (LWW)");
+    let folded = w.world().emojis.get(&restored).map(|e| e.name.clone());
+    assert_eq!(folded.as_deref(), Some("collision_2"), "a fold of the log names it collision_2 too");
+    let both: i64 = db_op(&w.env, |conn| {
+        conn.query_row("SELECT count(*) FROM custom_emoji WHERE deleted_at IS NULL", [], |r| r.get(0)).unwrap()
     });
-    assert_eq!(rows, 2, "both emoji are kept");
+    assert_eq!(both, 2, "both emoji are kept");
+}
+
+/// D-485: a third restored emoji with the same name takes `name_3`: the first free suffix, in the
+/// server's arrival order.
+#[test]
+fn d485_three_way_restored_emoji_collision_takes_name_3() {
+    let (mut w, live, now) = emoji_collision_world("d485three", "tada");
+    let a = w.alpha.clone();
+    let (second, op2) = restored_emoji_create(&mut w, "tada", now, 1);
+    let (third, op3) = restored_emoji_create(&mut w, "tada", now, 2);
+    for op in [&op2, &op3] {
+        let (server, reference, stored) = replay_kept(&mut w, &a, op, now);
+        assert_eq!(server, reference, "{}: the replay answers as the reference's", op.id);
+        assert_eq!(server.0, "ok");
+        assert_eq!(stored.len(), 2, "{}: stored, with its rename", op.id);
+    }
+    assert_eq!(emoji_name(&w, &live).as_deref(), Some("tada"));
+    assert_eq!(emoji_name(&w, &second).as_deref(), Some("tada_2"));
+    assert_eq!(emoji_name(&w, &third).as_deref(), Some("tada_3"));
+}
+
+/// D-485: a rebuild from the op log gives every emoji the same name as the live projection did.
+#[test]
+fn d485_rebuild_from_the_log_gives_the_same_emoji_names() {
+    let (mut w, _live, now) = emoji_collision_world("d485rebuild", "party");
+    let a = w.alpha.clone();
+    for counter in 1..=3 {
+        let (_, op) = restored_emoji_create(&mut w, "party", now, counter);
+        assert_eq!(replay_kept(&mut w, &a, &op, now).0.0, "ok");
+    }
+    let long = "b".repeat(32);
+    let other = w.next_id(783);
+    w.must_op(&a, "emoji.create", "server", Some(&other), json!({"name": long, "aliases": []}));
+    let (_, op) = restored_emoji_create(&mut w, &long, now, 9);
+    assert_eq!(replay_kept(&mut w, &a, &op, now).0.0, "ok");
+    let before = emoji_names(&w);
+    let names: BTreeSet<Option<String>> = before.iter().map(|r| r.1.clone()).collect();
+    assert_eq!(before.len(), 6);
+    assert_eq!(names.len(), 6, "every live emoji has its own name: {before:?}");
+    {
+        let mut conn = w.env.state.db.write(chorus_server::metrics::Class::Other);
+        chorus_server::project::rebuild(&mut conn).unwrap();
+    }
+    assert_eq!(emoji_names(&w), before, "a rebuild from the log gives the same names");
+}
+
+/// D-485: the suffix keeps the name valid (`chorus_core::emoji::valid_name`, at most 32): a
+/// 32-character name's restored twin trims its base to fit `_2`.
+#[test]
+fn d485_restored_emoji_suffix_trims_at_the_length_limit() {
+    let long = "c".repeat(32);
+    let (mut w, live, now) = emoji_collision_world("d485trim", &long);
+    let a = w.alpha.clone();
+    let (restored, op) = restored_emoji_create(&mut w, &long, now, 1);
+    let (server, reference, _) = replay_kept(&mut w, &a, &op, now);
+    assert_eq!(server, reference);
+    assert_eq!(server.0, "ok");
+    assert_eq!(emoji_name(&w, &live), Some(long.clone()));
+    let renamed = emoji_name(&w, &restored).expect("named");
+    assert_eq!(renamed, format!("{}_2", "c".repeat(30)));
+    assert!(chorus_core::emoji::valid_name(&renamed));
+}
+
+/// D-485: a live create of a taken name stays refused, both the original name and the name the
+/// restored emoji was given; an admin renames with the normal op.
+#[test]
+fn d485_live_create_of_a_taken_name_is_still_refused() {
+    let (mut w, _live, now) = emoji_collision_world("d485live", "wave");
+    let a = w.alpha.clone();
+    let (restored, op) = restored_emoji_create(&mut w, "wave", now, 1);
+    assert_eq!(replay_kept(&mut w, &a, &op, now).0.0, "ok");
+    assert_eq!(emoji_name(&w, &restored).as_deref(), Some("wave_2"));
+    for name in ["wave", "wave_2"] {
+        let fresh = w.next_id(784);
+        let (ack, _) = w.push_op(&a, "emoji.create", "server", Some(&fresh), json!({"name": name, "aliases": []}));
+        let err = ack.error.unwrap_or_else(|| panic!("a live create of the taken :{name}: was accepted"));
+        let expected = format!("emoji name :{name}: is already in use");
+        assert_eq!((err.code.as_str(), err.message.as_str()), ("conflict", expected.as_str()));
+    }
+    // an admin renames it afterwards with the normal op (made after the restore, so a later clock)
+    w.now = now + 1_000;
+    w.must_op(&a, "emoji.set", "server", Some(&restored), json!({"name": "wave_again"}));
+    assert_eq!(emoji_name(&w, &restored).as_deref(), Some("wave_again"));
 }
 
 /// Review r2 finding 7 (`ACCESS.md` §2.3): a hold-eligible moderation op (`message.delete`,

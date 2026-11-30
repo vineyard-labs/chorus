@@ -366,10 +366,9 @@ fn accept_op(
     }
     // The SQL partial unique index is the last line of defense. Return a normal rejected ack
     // before inserting the op so concurrent admin edits cannot abort the ingest transaction.
-    // `ACCESS.md` §2.2: this is G8, so a restore replay does not ask it — but the projection's
-    // unique index still refuses a colliding restored name (`unprocessable`, nothing stored). How a
-    // restored emoji whose name a live one took meanwhile is kept and shown is owner question Q60
-    // (docs/OPEN_QUESTIONS.md); until it is answered the replay cannot keep the op.
+    // `ACCESS.md` §2.2: this is G8, so a restore replay does not ask it. A restored emoji whose name
+    // a live one took meanwhile is stored under the first free `name_2`, `name_3`, … and the server
+    // records the rename (D-485, `project::emoji_name_in_force`, `emoji_renamed`).
     if !preserved && matches!(o.kind.as_str(), "emoji.create" | "emoji.set" | "emoji.restore") {
         let candidate = if let Some(name) = o.payload.get("name").and_then(serde_json::Value::as_str) {
             Some(name.to_string())
@@ -454,7 +453,14 @@ fn store_and_project(
 ) -> anyhow::Result<Vec<Op>> {
     let seq = oplog::insert(conn, o, suspect, preserved)?;
     o.seq = Some(seq);
+    project::take_emoji_renames();
     project::after_insert(conn, o)?;
+    // D-485: a restored emoji whose name a live one holds was stored under the first free `name_2`;
+    // the rename goes into the log as the server's own op, so every replica folds the same name
+    let mut derived = Vec::new();
+    for (id, name) in project::take_emoji_renames() {
+        derived.push(emoji_renamed(conn, o, &id, &name, now)?);
+    }
     // follower notifications are queued from live ingest only (never from a rebuild or a restore)
     if !preserved
         && o.kind.starts_with("front.")
@@ -518,9 +524,9 @@ fn store_and_project(
     }
     if !preserved {
         crate::activity::on_op(conn, o, now)?;
-        return Ok(crate::polls::after_op(conn, o, now)?.into_iter().collect());
+        derived.extend(crate::polls::after_op(conn, o, now)?);
     }
-    Ok(Vec::new())
+    Ok(derived)
 }
 
 /// A message or attachment belongs to the account that created it: another account can't
@@ -845,6 +851,30 @@ fn make_op(
         occurred_at: None,
         received_at: None,
     })
+}
+
+/// D-485: the server's `emoji.set` recording the name the projection gave emoji `id` when `cause`
+/// (a restore replay) brought it back under a name a live emoji holds. Attributed like the cause,
+/// from the server's device; its clock is after every op on the emoji, so it wins the name field
+/// on every replica (a restored op's clock is older than the live emoji's, or even ahead of now).
+/// Derived, not judged: the name is free by construction and the cause was accepted.
+fn emoji_renamed(conn: &Connection, cause: &Op, id: &str, name: &str, now: i64) -> anyhow::Result<Op> {
+    let mut o = make_op(conn, "emoji.set", "server", Some(id), serde_json::json!({"name": name}), now, None)?;
+    let latest = oplog::for_entity(conn, id)?.iter().map(|e| e.hlc).max();
+    if let Some(latest) = latest.filter(|h| *h >= o.hlc) {
+        let h = HlcClock::resume(SERVER_NODE, latest).tick(now as u64);
+        db::set_meta(conn, "hlc_last", &h.to_string())?;
+        o.hlc = h;
+    }
+    op::validate_new(&o)?;
+    o.account_id = cause.account_id.clone();
+    o.device_id = Some(SERVER_DEVICE.into());
+    o.occurred_at = Some(now);
+    o.received_at = Some(now);
+    o.seq = Some(oplog::insert(conn, &o, false, false)?);
+    project::after_insert(conn, &o)?;
+    anyhow::ensure!(project::take_emoji_renames().is_empty(), "emoji {id}: the recorded name {name} is not free");
+    Ok(o)
 }
 
 /// Counts computed from authoritative parent/vote rows only. No client path calls this.
