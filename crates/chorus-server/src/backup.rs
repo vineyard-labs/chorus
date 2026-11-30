@@ -1841,11 +1841,17 @@ fn may_delete(root: &Path, doomed: &Path, live: &str, keepers: &mut [Keeper]) ->
     if !on_branch(doomed, live) {
         return false;
     }
-    // the pool attachments the doomed copy names: an equal-data keeper must name every one of them,
-    // or the deletion would lose the only backup copy of what it does not (round 9, D-484)
-    let doomed_blobs: HashSet<String> = match read_bounded_manifest(doomed) {
-        Ok(manifest) => manifest.blobs.into_iter().map(|blob| blob.hash).collect(),
-        Err(_) => return false,
+    // The doomed copy's attachment names are needed only when a keeper with the same data order is
+    // there to be asked (round 9, D-484): read them once, and only then. A manifest that cannot be
+    // read proves nothing is lost, so the copy stays.
+    let same_order = keepers.iter().any(|k| k.branch.as_deref() == Some(live) && k.order == Some(doomed_order));
+    let doomed_blobs: Option<HashSet<String>> = if same_order {
+        match read_bounded_manifest(doomed) {
+            Ok(manifest) => Some(manifest.blobs.into_iter().map(|blob| blob.hash).collect()),
+            Err(_) => return false,
+        }
+    } else {
+        None
     };
     let doomed_name = doomed.file_name();
     for keeper in keepers.iter_mut() {
@@ -1857,7 +1863,8 @@ fn may_delete(root: &Path, doomed: &Path, live: &str, keepers: &mut [Keeper]) ->
         // keeper names every attachment the doomed copy names (round 9, D-484): equal counters do
         // not prove equal attachment sets (an attachment completes with no op)
         let newer_data = keeper.order.is_some_and(|order| order > doomed_order);
-        let same_data_covered = keeper.order == Some(doomed_order) && keeper.names_every(&doomed_blobs);
+        let same_data_covered =
+            keeper.order == Some(doomed_order) && doomed_blobs.as_ref().is_some_and(|blobs| keeper.names_every(blobs));
         if !newer_name || !(newer_data || same_data_covered) {
             continue;
         }
@@ -3261,7 +3268,8 @@ mod tests {
     #[test]
     fn a_copy_on_another_branch_never_authorizes_deleting_by_its_attachments() {
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let src = crate::private_fs::Tree(target.join(format!("backup-superset-branch-{:016x}", rand::random::<u64>())));
+        let src =
+            crate::private_fs::Tree(target.join(format!("backup-superset-branch-{:016x}", rand::random::<u64>())));
         fs::create_dir(&src.0).unwrap();
         let (mut cfg, hash) = data_with_one_attachment(&src.0);
         cfg.backup.keep_daily = 1;
@@ -3305,7 +3313,8 @@ mod tests {
     #[test]
     fn an_unverified_keeper_never_deletes() {
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let src = crate::private_fs::Tree(target.join(format!("backup-superset-unverified-{:016x}", rand::random::<u64>())));
+        let src =
+            crate::private_fs::Tree(target.join(format!("backup-superset-unverified-{:016x}", rand::random::<u64>())));
         fs::create_dir(&src.0).unwrap();
         let (cfg, [a, b, c], pooled) = equal_order_keepers(&src.0);
         let whole = fs::read(a.join(DATABASE_NAME)).unwrap();
@@ -3338,7 +3347,8 @@ mod tests {
     #[test]
     fn a_future_dated_keeper_is_judged_by_its_data_not_its_name() {
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let src = crate::private_fs::Tree(target.join(format!("backup-superset-future-{:016x}", rand::random::<u64>())));
+        let src =
+            crate::private_fs::Tree(target.join(format!("backup-superset-future-{:016x}", rand::random::<u64>())));
         fs::create_dir(&src.0).unwrap();
         let (mut cfg, _) = data_with_one_attachment(&src.0);
         cfg.backup.keep_daily = 1;
