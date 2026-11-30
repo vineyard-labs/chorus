@@ -1778,6 +1778,13 @@ fn content_order(snapshot: &Path) -> Option<(i64, i64)> {
     Some((generation, last_op))
 }
 
+/// The clock stamp in a snapshot's name (`YYYYMMDD-HHMMSS`, after `chorus-`): two copies with the
+/// same stamp were published within one clock second, and their names do not order them - only the
+/// random hex differs - so neither is newer by it. `None` when the name is not a snapshot's.
+fn snapshot_stamp(path: &Path) -> Option<&str> {
+    path.file_name()?.to_str()?.strip_prefix("chorus-")?.get(..15)
+}
+
 /// A retained snapshot rotation may cite to delete an older one. Its restore check runs at most
 /// once per rotation, and only when a deletion is about to depend on it (Astra R6-3); the attachment
 /// names in its manifest are read at most once, and only when an equal-data deletion depends on them
@@ -1822,7 +1829,9 @@ impl Keeper {
 /// docs/OPS.md §5 rule 1): only when a keeper newer than it in retention's order is verified and
 /// passes the restore's own check now. Newer means its name (the order retention ranks by) and
 /// either strictly newer data ([`content_order`]) or - round 9, D-484 - the same data order with a
-/// manifest that names every attachment the doomed copy names, so nothing unique is lost. A keeper
+/// manifest that names every attachment the doomed copy names, so nothing unique is lost. Two copies
+/// published in the same clock second are not ordered by their names, so the equal-data rule treats
+/// them as a tie and neither lets the other go: a later night's copy has a later stamp. A keeper
 /// named newer by a clock that ran ahead, holding older data, is not newer and authorizes nothing.
 /// A keeper older than the doomed copy replaces only copies older than itself, so it never
 /// authorizes this one, whatever it passes. Because a deletion cannot be undone, the keeper is asked
@@ -1854,6 +1863,7 @@ fn may_delete(root: &Path, doomed: &Path, live: &str, keepers: &mut [Keeper]) ->
         None
     };
     let doomed_name = doomed.file_name();
+    let doomed_stamp = snapshot_stamp(doomed);
     for keeper in keepers.iter_mut() {
         if keeper.branch.as_deref() != Some(live) {
             continue;
@@ -1861,10 +1871,14 @@ fn may_delete(root: &Path, doomed: &Path, live: &str, keepers: &mut [Keeper]) ->
         let newer_name = keeper.path.file_name() > doomed_name;
         // strictly newer data is enough, as it always was; equal data order is enough only when the
         // keeper names every attachment the doomed copy names (round 9, D-484): equal counters do
-        // not prove equal attachment sets (an attachment completes with no op)
+        // not prove equal attachment sets (an attachment completes with no op). Two copies published
+        // in the same clock second are not ordered by their names - only the random hex differs - so
+        // they are a tie and neither lets the other go; a later night's copy has a later stamp.
         let newer_data = keeper.order.is_some_and(|order| order > doomed_order);
-        let same_data_covered =
-            keeper.order == Some(doomed_order) && doomed_blobs.as_ref().is_some_and(|blobs| keeper.names_every(blobs));
+        let same_stamp = snapshot_stamp(&keeper.path) == doomed_stamp;
+        let same_data_covered = !same_stamp
+            && keeper.order == Some(doomed_order)
+            && doomed_blobs.as_ref().is_some_and(|blobs| keeper.names_every(blobs));
         if !newer_name || !(newer_data || same_data_covered) {
             continue;
         }
@@ -3362,6 +3376,40 @@ mod tests {
         rotate(&cfg).unwrap();
         assert!(!doomed.exists(), "a future-dated keeper with the same data deleted nothing");
         assert!(keeper.join(MANIFEST_NAME).is_file(), "the keeper stays");
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// D-484: two copies published within one clock second are not ordered by their names - only the
+    /// random hex differs - so the equal-data rule treats them as a tie: neither replaces the other,
+    /// whatever their hex order (retention keeps the higher name and dooms the other). A copy with a
+    /// later stamp and the same data does replace both.
+    #[test]
+    fn a_copy_published_in_the_same_second_is_not_replaced() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src =
+            crate::private_fs::Tree(target.join(format!("backup-superset-same-second-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (mut cfg, _) = data_with_one_attachment(&src.0);
+        cfg.backup.keep_daily = 1;
+        cfg.backup.keep_weekly = 0;
+        cfg.backup.keep_monthly = 0;
+        let root = cfg.backup_dir();
+        let higher = rename_night(&root, create(&cfg, None).unwrap(), "20260106", "ffffffff");
+        let lower = rename_night(&root, create(&cfg, None).unwrap(), "20260106", "00000000");
+        assert_eq!(snapshot_stamp(&higher), snapshot_stamp(&lower), "the fixture's copies share a stamp");
+        assert_eq!(content_order(&higher), content_order(&lower), "the fixture's copies hold the same data");
+
+        rotate(&cfg).unwrap();
+        assert!(
+            higher.join(MANIFEST_NAME).is_file() && lower.join(MANIFEST_NAME).is_file(),
+            "a same-second copy was treated as newer data"
+        );
+
+        let later = rename_night(&root, create(&cfg, None).unwrap(), "20260107", "00000000");
+        rotate(&cfg).unwrap();
+        assert!(!lower.exists() && !higher.exists(), "a copy with a later stamp did not replace the same-second ones");
+        assert_eq!(snapshot_dirs(&root), vec![later]);
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&src.0).unwrap();
     }

@@ -1,0 +1,13 @@
+    #[tokio::test]
+    async fn extreme_offsite_intervals_do_not_overflow() {
+        let root = super::super::Tree(temp("interval"));
+        let mut cfg = Config::default();
+        cfg.server.data_dir = root.0.clone();
+        cfg.offsite.check_days = i64::MAX;
+        State { last_check_at: Some(0), ..State::default() }.write(&cfg).unwrap();
+        assert!(!check_due(&cfg, i64::MAX).await);
+        cfg.offsite.check_days = 30;
+        State { last_check_at: Some(i64::MIN), ..State::default() }.write(&cfg).unwrap();
+        assert!(check_due(&cfg, i64::MAX).await);
+    }
+

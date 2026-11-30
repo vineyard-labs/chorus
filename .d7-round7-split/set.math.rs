@@ -1,0 +1,553 @@
+//! The backup set as bytes: a minimal ustar tar of `snapshot/manifest.json`, `snapshot/chorus.db`
+//! and every blob the snapshot's manifest lists (from the shared `blobs/` pool beside it).
+//!
+//! A tar rather than a custom container so a restore is possible without this program: `age -d`
+//! and `tar -xf` on any machine the owner has. Only what we write is read back (regular files,
+//! names under 100 or split into the prefix field, sizes below 8 GiB), and a path that would
+//! escape the destination is refused.
+
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, ensure};
+use serde::Deserialize;
+
+const BLOCK: usize = 512;
+
+/// The local snapshot manifest's fields offsite needs (the rest of it belongs to `backup.rs`).
+#[derive(Debug, Deserialize)]
+pub struct LocalManifest {
+    pub created_at_ms: i64,
+    pub database_sha256: String,
+    pub blobs: Vec<LocalBlob>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LocalBlob {
+    pub hash: String,
+    pub size: u64,
+}
+
+/// A finished local snapshot and the blob pool beside it.
+pub struct Set {
+    /// The snapshot directory (`chorus-YYYYMMDD-HHMMSS-xxxxxxxx`).
+    pub directory: PathBuf,
+    /// Its own manifest.
+    pub manifest: LocalManifest,
+    /// The shared blob pool (`<backup.dir>/blobs`), a sibling of the snapshot.
+    pub blobs: PathBuf,
+}
+
+impl Set {
+    pub fn open(snapshot: &Path) -> anyhow::Result<Set> {
+        ensure!(snapshot.is_dir(), "the backup snapshot is not a directory: {}", snapshot.display());
+        let bytes = std::fs::read(snapshot.join("manifest.json"))
+            .with_context(|| format!("reading {}", snapshot.join("manifest.json").display()))?;
+        let manifest: LocalManifest =
+            serde_json::from_slice(&bytes).context("the snapshot manifest is not the expected JSON")?;
+        ensure!(snapshot.join("chorus.db").is_file(), "the snapshot has no chorus.db");
+        let blobs = snapshot.parent().unwrap_or_else(|| Path::new(".")).join("blobs");
+        Ok(Set { directory: snapshot.to_path_buf(), manifest, blobs })
+    }
+
+    /// The snapshot's own id: the random suffix of `chorus-YYYYMMDD-HHMMSS-xxxxxxxx`.
+    pub fn backup_id(&self) -> String {
+        let name = self.directory.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        name.rsplit('-').next().unwrap_or_default().to_string()
+    }
+
+    /// Bytes of the database and of the blobs it lists (from the manifest's sizes).
+    pub fn totals(&self) -> anyhow::Result<(u64, u64)> {
+        let blobs = self
+            .manifest
+            .blobs
+            .iter()
+            .try_fold(0u64, |total, blob| total.checked_add(blob.size))
+            .context("the total blob size in the snapshot manifest is out of range")?;
+        Ok((std::fs::metadata(self.directory.join("chorus.db")).map(|m| m.len()).unwrap_or(0), blobs))
+    }
+
+    /// Every file in the set, as (tar name, path on disk, expected size), in a fixed order, **one at
+    /// a time**: the caller gets an iterator that builds and checks one path per step, so a
+    /// 100,000-blob set costs one entry here, not a `Vec` of 100,000 names and paths.
+    pub fn entries(&self) -> impl Iterator<Item = anyhow::Result<(String, PathBuf, u64)>> + '_ {
+        let directory = &self.directory;
+        let fixed = ["manifest.json", "chorus.db"].into_iter().map(move |name| {
+            let path = directory.join(name);
+            let size = std::fs::metadata(&path).with_context(|| format!("reading {}", path.display()))?.len();
+            Ok((format!("snapshot/{name}"), path, size))
+        });
+        let blobs = &self.blobs;
+        let listed = self.manifest.blobs.iter().map(move |blob| {
+            ensure!(crate::blobs::valid_hash(&blob.hash), "invalid blob hash in the snapshot manifest");
+            let path = crate::blobs::sharded(blobs, &blob.hash);
+            let size = std::fs::metadata(&path)
+                .with_context(|| format!("the snapshot's manifest lists a missing blob: {}", blob.hash))?
+                .len();
+            ensure!(size == blob.size, "blob {} is {} bytes, the manifest says {}", blob.hash, size, blob.size);
+            // the same sharded layout `backup::restore` looks for under `<into>/blobs`
+            let name = crate::blobs::sharded(Path::new("blobs"), &blob.hash).to_string_lossy().replace('\\', "/");
+            Ok((name, path, size))
+        });
+        fixed.chain(listed)
+    }
+}
+
+/// Write the set as a tar stream; returns the number of bytes written. Walks the set with
+/// [`Set::entries`], so one blob is opened and copied at a time.
+pub fn write_tar(set: &Set, out: &mut dyn Write) -> anyhow::Result<u64> {
+    let mut written = 0u64;
+    for entry in set.entries() {
+        let (name, path, size) = entry?;
+        written += header(out, &name, size)?;
+        let mut file = File::open(&path).with_context(|| format!("reading {}", path.display()))?;
+        let copied = std::io::copy(&mut file, out)?;
+        ensure!(copied == size, "{} changed size while it was being backed up", path.display());
+        written += copied;
+        written += pad(out, copied)?;
+    }
+    // two zero blocks end the archive
+    out.write_all(&[0u8; BLOCK * 2])?;
+    written += (BLOCK * 2) as u64;
+    Ok(written)
+}
+
+/// One ustar header, then the file's data follows. `name` must be a relative path.
+fn header(out: &mut dyn Write, name: &str, size: u64) -> anyhow::Result<u64> {
+    ensure!(!name.is_empty() && !name.starts_with('/'), "a tar name must be relative: {name}");
+    ensure!(!name.contains('\\') && !name.contains(':'), "a tar name has a Windows separator or drive: {name}");
+    ensure!(!name.split('/').any(|part| part == ".."), "a tar name must not climb: {name}");
+    ensure!(size < 8 * 1024 * 1024 * 1024, "a tar entry is limited to 8 GiB");
+    let mut block = [0u8; BLOCK];
+    let (prefix, leaf) = split_name(name);
+    put(&mut block[0..100], leaf.as_bytes());
+    put(&mut block[100..108], b"0000644\0");
+    put(&mut block[108..116], b"0000000\0");
+    put(&mut block[116..124], b"0000000\0");
+    put(&mut block[124..136], format!("{size:011o}\0").as_bytes());
+    put(&mut block[136..148], b"00000000000\0");
+    block[156] = b'0'; // a regular file
+    put(&mut block[257..263], b"ustar\0");
+    put(&mut block[263..265], b"00");
+    put(&mut block[345..345 + prefix.len()], prefix.as_bytes());
+    // the checksum is computed with its own field filled with spaces
+    for byte in &mut block[148..156] {
+        *byte = b' ';
+    }
+    let sum: u32 = block.iter().map(|b| u32::from(*b)).sum();
+    put(&mut block[148..156], format!("{sum:06o}\0 ").as_bytes());
+    out.write_all(&block)?;
+    Ok(BLOCK as u64)
+}
+
+fn put(field: &mut [u8], value: &[u8]) {
+    let n = value.len().min(field.len());
+    field[..n].copy_from_slice(&value[..n]);
+}
+
+fn pad(out: &mut dyn Write, written: u64) -> anyhow::Result<u64> {
+    let remainder = (written % BLOCK as u64) as usize;
+    if remainder == 0 {
+        return Ok(0);
+    }
+    let filler = vec![0u8; BLOCK - remainder];
+    out.write_all(&filler)?;
+    Ok(filler.len() as u64)
+}
+
+/// ustar's 255-byte name: a 100-byte leaf and a 155-byte prefix.
+fn split_name(name: &str) -> (String, String) {
+    if name.len() <= 100 {
+        return (String::new(), name.to_string());
+    }
+    // split at a '/' so the leaf fits; the prefix then holds the rest
+    let mut split = None;
+    for (index, byte) in name.bytes().enumerate() {
+        if byte == b'/' && index <= 155 && name.len() - index - 1 <= 100 {
+            split = Some(index);
+        }
+    }
+    match split {
+        Some(index) => (name[..index].to_string(), name[index + 1..].to_string()),
+        None => (String::new(), name.to_string()),
+    }
+}
+
+/// The only entry names a format-1 set contains: the snapshot's two files and one blob per sharded
+/// path. Checked as a whole string before any path is built, so a member can never name a path
+/// outside the destination (Windows `..\x`, `C:\x`, `\\server\share`, or a slash path with `..`).
+pub fn allowed_name(name: &str) -> bool {
+    if name == "snapshot/manifest.json" || name == "snapshot/chorus.db" {
+        return true;
+    }
+    if !name.is_ascii() || name.contains('\\') || name.contains(':') {
+        return false;
+    }
+    let parts: Vec<&str> = name.split('/').collect();
+    if parts.len() != 4 || parts[0] != "blobs" {
+        return false;
+    }
+    let hash = parts[3];
+    parts[1].len() == 2
+        && parts[2].len() == 2
+        && hash.len() == 64
+        && hash.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        && &hash[..2] == parts[1]
+        && &hash[2..4] == parts[2]
+}
+
+/// Unpack a tar stream into `into`, a directory this function creates (so it must not exist yet).
+/// Only the names [`allowed_name`] accepts are written, each once. Returns the entry names.
+pub fn read_tar(input: impl Read, into: &Path) -> anyhow::Result<Vec<String>> {
+    ensure!(!into.exists(), "the restore destination already exists: {}", into.display());
+    std::fs::create_dir(into).with_context(|| format!("creating the restore directory {}", into.display()))?;
+    read_tar_into(input, into)
+}
+
+/// Unpack into a directory the caller created exclusively; it must be empty. Used by the owner's
+/// restore, which owns the directory and must never write into someone else's.
+pub fn read_tar_into(input: impl Read, into: &Path) -> anyhow::Result<Vec<String>> {
+    read_tar_recording(input, into, |_, _| Ok(()))
+}
+
+pub(super) fn read_tar_recording(
+    mut input: impl Read,
+    into: &Path,
+    mut created: impl FnMut(&Path, Option<&File>) -> anyhow::Result<()>,
+) -> anyhow::Result<Vec<String>> {
+    ensure!(into.is_dir(), "the restore directory is not a directory: {}", into.display());
+    ensure!(std::fs::read_dir(into)?.next().is_none(), "the restore directory is not empty: {}", into.display());
+    let mut names = Vec::new();
+    let mut directories = std::collections::HashSet::new();
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        let mut block = [0u8; BLOCK];
+        if !read_exact(&mut input, &mut block)? {
+            break;
+        }
+        if block.iter().all(|b| *b == 0) {
+            break;
+        }
+        let leaf = field(&block[0..100]);
+        let prefix = field(&block[345..500]);
+        let name = if prefix.is_empty() { leaf } else { format!("{prefix}/{leaf}") };
+        ensure!(allowed_name(&name), "a tar entry has a name this restore does not accept: {name:?}");
+        ensure!(seen.insert(name.clone()), "a tar entry is a duplicate: {name}");
+        let size = octal(&block[124..136]).context("a tar entry has a bad size")?;
+        let kind = block[156];
+        ensure!(kind == b'0' || kind == 0, "a tar entry is not a regular file: {name}");
+        let relative = Path::new(&name);
+        let mut directory = into.to_path_buf();
+        for part in relative.parent().into_iter().flat_map(Path::components) {
+            directory.push(part);
+            if directories.insert(directory.clone()) {
+                std::fs::create_dir(&directory)?;
+                created(&directory, None)?;
+            }
+        }
+        let path = into.join(relative);
+        let mut file = File::create_new(&path).with_context(|| format!("writing {}", path.display()))?;
+        created(&path, Some(&file))?;
+        let mut left = size;
+        let mut chunk = vec![0u8; 64 * 1024];
+        while left > 0 {
+            let want = left.min(chunk.len() as u64) as usize;
+            read_exact_or_fail(&mut input, &mut chunk[..want])?;
+            file.write_all(&chunk[..want])?;
+            left -= want as u64;
+        }
+        file.sync_all()?;
+        // the data is padded to a block boundary
+        let remainder = (size % BLOCK as u64) as usize;
+        if remainder != 0 {
+            let mut skip = vec![0u8; BLOCK - remainder];
+            read_exact_or_fail(&mut input, &mut skip)?;
+        }
+        names.push(name);
+    }
+    Ok(names)
+}
+
+fn field(bytes: &[u8]) -> String {
+    let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).trim().to_string()
+}
+
+fn octal(bytes: &[u8]) -> Option<u64> {
+    let text = field(bytes);
+    if text.is_empty() {
+        return Some(0);
+    }
+    let digits = text.trim_start_matches('0');
+    if digits.is_empty() {
+        return Some(0);
+    }
+    u64::from_str_radix(digits, 8).ok()
+}
+
+/// `true` when a whole block was read, `false` at a clean end of input.
+fn read_exact(input: &mut impl Read, block: &mut [u8; BLOCK]) -> anyhow::Result<bool> {
+    let mut filled = 0;
+    while filled < BLOCK {
+        let n = input.read(&mut block[filled..])?;
+        if n == 0 {
+            if filled == 0 {
+                return Ok(false);
+            }
+            anyhow::bail!("the archive ends in the middle of a header");
+        }
+        filled += n;
+    }
+    Ok(true)
+}
+
+fn read_exact_or_fail(input: &mut impl Read, bytes: &mut [u8]) -> anyhow::Result<()> {
+    let mut filled = 0;
+    while filled < bytes.len() {
+        let n = input.read(&mut bytes[filled..])?;
+        if n == 0 {
+            anyhow::bail!("the archive ends in the middle of a file");
+        }
+        filled += n;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let root = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        root.join(format!("offsite-set-{name}-{:016x}", rand::random::<u64>()))
+    }
+
+    #[test]
+    fn a_manifest_whose_blob_sizes_overflow_is_refused_without_panicking() {
+        let directory = temp("overflow");
+        let manifest = serde_json::from_str(&format!(
+            "{{\"created_at_ms\":0,\"database_sha256\":\"\",\"blobs\":[{{\"hash\":\"a\",\"size\":{}}},{{\"hash\":\"b\",\"size\":1}}]}}",
+            u64::MAX
+        )).unwrap();
+        let set = Set { directory, manifest, blobs: PathBuf::new() };
+        assert!(set.totals().is_err());
+    }
+
+    #[test]
+    fn a_set_round_trips_through_the_tar_and_keeps_only_relative_names() {
+        let root = temp("roundtrip");
+        let snapshot = root.join("chorus-20261117-040000-00c0ffee");
+        let blobs = root.join("blobs");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::create_dir_all(blobs.join("ab").join("ab")).unwrap();
+        std::fs::write(snapshot.join("chorus.db"), b"database bytes").unwrap();
+        let hash = "ab".repeat(32);
+        std::fs::write(blobs.join("ab").join("ab").join(&hash), b"a blob").unwrap();
+        std::fs::write(
+            snapshot.join("manifest.json"),
+            format!(
+                "{{\"format\":1,\"created_at_ms\":1763000000000,\"database_sha256\":\"x\",\
+                  \"blobs\":[{{\"hash\":\"{hash}\",\"size\":6}}]}}"
+            ),
+        )
+        .unwrap();
+        let set = Set::open(&snapshot).unwrap();
+        assert_eq!(set.backup_id(), "00c0ffee");
+        assert_eq!(set.totals().unwrap(), (14, 6));
+        let mut tar = Vec::new();
+        let written = write_tar(&set, &mut tar).unwrap();
+        assert_eq!(written as usize, tar.len());
+        let into = root.join("unpacked");
+        let names = read_tar(&tar[..], &into).unwrap();
+        assert_eq!(
+            names,
+            vec!["snapshot/manifest.json".to_string(), "snapshot/chorus.db".to_string(), format!("blobs/ab/ab/{hash}")]
+        );
+        assert_eq!(std::fs::read(into.join("snapshot/chorus.db")).unwrap(), b"database bytes");
+        assert_eq!(std::fs::read(into.join("blobs/ab/ab").join(&hash)).unwrap(), b"a blob");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A ustar header built here, exactly as a hostile archive would carry it: no validation.
+    fn raw_header(name: &str, size: u64) -> [u8; BLOCK] {
+        let mut block = [0u8; BLOCK];
+        put(&mut block[0..100], name.as_bytes());
+        put(&mut block[100..108], b"0000644\0");
+        put(&mut block[108..116], b"0000000\0");
+        put(&mut block[116..124], b"0000000\0");
+        put(&mut block[124..136], format!("{size:011o}\0").as_bytes());
+        put(&mut block[136..148], b"00000000000\0");
+        block[156] = b'0';
+        put(&mut block[257..263], b"ustar\0");
+        put(&mut block[263..265], b"00");
+        for byte in &mut block[148..156] {
+            *byte = b' ';
+        }
+        let sum: u32 = block.iter().map(|b| u32::from(*b)).sum();
+        put(&mut block[148..156], format!("{sum:06o}\0 ").as_bytes());
+        block
+    }
+
+    fn raw_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut tar = Vec::new();
+        for (name, data) in entries {
+            tar.extend_from_slice(&raw_header(name, data.len() as u64));
+            tar.extend_from_slice(data);
+            let remainder = data.len() % BLOCK;
+            if remainder != 0 {
+                tar.extend(std::iter::repeat_n(0u8, BLOCK - remainder));
+            }
+        }
+        tar.extend_from_slice(&[0u8; BLOCK * 2]);
+        tar
+    }
+
+    #[test]
+    fn only_the_names_the_writer_produces_are_unpacked() {
+        assert!(allowed_name("snapshot/manifest.json"));
+        assert!(allowed_name("snapshot/chorus.db"));
+        let hash = "ab".repeat(32);
+        assert!(allowed_name(&format!("blobs/ab/ab/{hash}")));
+        assert!(!allowed_name(&format!("blobs/AB/ab/{hash}")));
+        assert!(!allowed_name(&format!("blobs/ab/ab/{}", hash.to_uppercase())));
+        assert!(!allowed_name(&format!("blobs/ac/ab/{hash}")));
+        assert!(!allowed_name("notes.txt"));
+        assert!(!allowed_name("snapshot/other.json"));
+    }
+
+    #[test]
+    fn a_hostile_archive_member_is_refused_before_any_path_is_built() {
+        // Every shape a Windows or Unix path parser could interpret: backslashes, drive and UNC
+        // prefixes, absolute paths, traversal, an unknown name and a duplicate.
+        let cases: [&[u8]; 7] = [
+            b"..\\outside.txt",
+            b"C:\\outside.txt",
+            b"C:outside.txt",
+            b"\\\\server\\share\\outside.txt",
+            b"/absolute.txt",
+            b"../outside.txt",
+            b"notes.txt",
+        ];
+        for name in cases {
+            let name = std::str::from_utf8(name).unwrap();
+            let root = temp("hostile");
+            std::fs::create_dir_all(&root).unwrap();
+            let sentinel = root.join("sentinel.txt");
+            std::fs::write(&sentinel, b"untouched").unwrap();
+            let tar = raw_tar(&[(name, b"payload")]);
+            let into = root.join("into");
+            let error = read_tar(&tar[..], &into).unwrap_err();
+            assert!(format!("{error:#}").contains("does not accept"), "{name}: {error:#}");
+            assert_eq!(std::fs::read(&sentinel).unwrap(), b"untouched");
+            assert!(!root.join("outside.txt").exists(), "{name} escaped");
+            assert!(!into.join("outside.txt").exists());
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+        // the same entry twice is refused, too
+        let root = temp("duplicate");
+        std::fs::create_dir_all(&root).unwrap();
+        let tar = raw_tar(&[("snapshot/chorus.db", b"one"), ("snapshot/chorus.db", b"two")]);
+        let error = read_tar(&tar[..], &root.join("into")).unwrap_err();
+        assert!(format!("{error:#}").contains("duplicate"), "{error:#}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_name_that_climbs_out_is_refused_by_the_writer_too() {
+        let mut tar = Vec::new();
+        header(&mut tar, "../escape", 0).unwrap_err();
+        header(&mut tar, "/absolute", 0).unwrap_err();
+        header(&mut tar, "..\\escape", 0).unwrap_err();
+        header(&mut tar, "C:escape", 0).unwrap_err();
+    }
+
+    #[test]
+    fn a_truncated_archive_is_an_error_not_a_short_file() {
+        let root = temp("truncated");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut tar = Vec::new();
+        header(&mut tar, "snapshot/chorus.db", 2000).unwrap();
+        tar.extend_from_slice(&[7u8; 100]); // 100 bytes of a 2000-byte file
+        let into = root.join("into");
+        assert!(read_tar(&tar[..], &into).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The set's files are produced one at a time: a blob that disappears after the iterator is
+    /// made is seen by a later step, not by the call that made the iterator. (A `Vec` built up
+    /// front would have stat'ed - and so checked - every blob before the first entry is read, and
+    /// would hold 100k paths for a 100k-blob set.)
+    #[test]
+    fn entries_builds_one_path_at_a_time() {
+        let root = temp("lazy");
+        let snapshot = root.join("chorus-20261117-040000-00c0ffee");
+        let blobs = root.join("blobs");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("chorus.db"), b"db").unwrap();
+        let hashes = ["ab".repeat(32), "cd".repeat(32)];
+        for hash in &hashes {
+            let path = blobs.join(&hash[..2]).join(&hash[2..4]);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join(hash), b"x").unwrap();
+        }
+        std::fs::write(
+            snapshot.join("manifest.json"),
+            format!(
+                "{{\"format\":1,\"created_at_ms\":0,\"database_sha256\":\"x\",\"blobs\":[\
+                 {{\"hash\":\"{}\",\"size\":1}},{{\"hash\":\"{}\",\"size\":1}}]}}",
+                hashes[0], hashes[1]
+            ),
+        )
+        .unwrap();
+        let set = Set::open(&snapshot).unwrap();
+        let mut entries = set.entries();
+        // the two files that always come first
+        assert_eq!(entries.next().unwrap().unwrap().0, "snapshot/manifest.json");
+        assert_eq!(entries.next().unwrap().unwrap().0, "snapshot/chorus.db");
+        // remove the first blob after the iterator was made, before it is asked for it
+        std::fs::remove_file(blobs.join(&hashes[0][..2]).join(&hashes[0][2..4]).join(&hashes[0])).unwrap();
+        let rest: Vec<_> = entries.collect();
+        assert_eq!(rest.len(), 2, "one entry per blob");
+        assert!(rest[0].is_err(), "the removed blob is an error at its step: {:?}", rest[0]);
+        assert!(rest[1].is_ok(), "the next blob is unaffected");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn long_names_use_the_prefix_field() {
+        let leaf = "x".repeat(90);
+        let name = format!("{}/{leaf}", "directory/".repeat(8).trim_end_matches('/'));
+        assert!(name.len() > 100);
+        let (prefix, leaf) = split_name(&name);
+        assert!(prefix.len() <= 155 && leaf.len() <= 100);
+        assert_eq!(format!("{prefix}/{leaf}"), name);
+    }
+
+    #[test]
+    fn a_hundred_thousand_blobs_stay_within_the_documented_manifest_bound() {
+        // The manifest is held in memory (the JSON is parsed whole): about 120 bytes per blob - a
+        // 64-character hash, a size and the punctuation - so 100,000 blobs is roughly 12 MB. This
+        // pins that count; `entries()` is where each path is built, one at a time.
+        let root = temp("blobs-100k");
+        let snapshot = root.join("chorus-20261117-040000-00c0ffee");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("chorus.db"), b"db").unwrap();
+        let mut blobs = String::new();
+        for i in 0..100_000u32 {
+            let hash = format!("{i:064x}");
+            if i > 0 {
+                blobs.push(',');
+            }
+            blobs.push_str(&format!("{{\"hash\":\"{hash}\",\"size\":1}}"));
+        }
+        std::fs::write(
+            snapshot.join("manifest.json"),
+            format!("{{\"format\":1,\"created_at_ms\":0,\"database_sha256\":\"x\",\"blobs\":[{blobs}]}}"),
+        )
+        .unwrap();
+        let set = Set::open(&snapshot).unwrap();
+        assert_eq!(set.manifest.blobs.len(), 100_000);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
