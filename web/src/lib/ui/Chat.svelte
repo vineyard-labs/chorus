@@ -1600,7 +1600,7 @@
           {emojiById}
           {cwAutoExpand}
           heldUntil={held[m.id]?.until}
-          oncancelheld={() => sync.cancelHeld(m.id)}
+          oncancelheld={() => void sync.cancelHeld(m.id).catch(() => {})}
           onreact={(emoji, on) => react(m, emoji, on)}
           reactors={ownSenders} fronting={frontingIds} onreactas={(emoji, change) => reactAs(m, emoji, change)}
           onjump={(t) => showMessage(t, m.id)}
@@ -1632,7 +1632,7 @@
             <span class="why">Not sent: {issue.message}</span>
             <span class="text">{typeof issue.payload.text === 'string' ? issue.payload.text : ''}</span>
             <button onclick={() => void navigator.clipboard?.writeText(String(issue.payload.text ?? ''))}>Copy text</button>
-            <button onclick={() => sync.dismissIssue(issue.id)}>Dismiss</button>
+            <button onclick={() => void sync.dismissIssue(issue.id).catch(() => {})}>Dismiss</button>
           </li>
         {/each}
       </ul>

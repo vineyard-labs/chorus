@@ -6,7 +6,8 @@
   import { homeStatus } from '../../home';
   import Icon from '../Icon.svelte';
 
-  let { status }: { status: string } = $props();
+  // notice: a line said once, such as an action only the syncing tab may do (D-468)
+  let { status, notice = null }: { status: string; notice?: string | null } = $props();
 
   let failures = $state(0);
   let network = $state(typeof navigator === 'undefined' ? true : navigator.onLine);
@@ -35,7 +36,7 @@
     const t = setTimeout(() => (shown = k), 1500);
     return () => clearTimeout(t);
   });
-  const text = $derived(connectionText(shown, home));
+  const text = $derived(notice ?? connectionText(shown, home));
   // the strip is in the page's flow: tell the full-height screens (Chat) how much of the window it takes
   let strip: HTMLDivElement | undefined = $state();
   $effect(() => {

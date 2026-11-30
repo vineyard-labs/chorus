@@ -247,17 +247,43 @@ impl Device {
             if let Frame::Error { message, .. } = &f {
                 panic!("server error: {message}");
             }
+            // a repair is the engine's transition (`ClientEngine::repairs`), one pull from zero each;
+            // every other pull is an ordinary one, whatever its cursor (a scope this device holds
+            // nothing of is pulled from zero without being repaired)
+            let repairs = self.engine.repairs;
             let out = self.engine.on_frame(&mut self.store, f);
-            counts.pulls += out.iter().filter(|f| matches!(f, Frame::Pull { .. })).count();
+            let repaired = (self.engine.repairs - repairs) as usize;
+            let pulls = out.iter().filter(|f| matches!(f, Frame::Pull { .. })).count();
+            let from_zero: Vec<&str> = out
+                .iter()
+                .filter_map(|f| match f {
+                    Frame::Pull { scope, after: 0 } => Some(scope.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert!(from_zero.len() >= repaired, "a repair pulls from zero: {out:?}");
+            counts.pulls += repaired;
+            counts.checks += pulls - repaired;
+            // which of them were the repairs: the scopes the engine is repairing now
+            let repairing = self.engine.repairing();
+            counts
+                .zero_checks
+                .extend(from_zero.into_iter().filter(|sc| !repairing.iter().any(|r| r == sc)).map(str::to_string));
             self.send(out).await;
         }
     }
 }
 
-#[derive(Default, Debug, Clone, Copy)]
+#[derive(Default, Debug, Clone)]
 struct Counts {
-    /// Far end of the socket asking for a scope from zero: one repair round trip each.
+    /// Repair pulls: one round trip each, counted by the engine's repair transition
+    /// (`ClientEngine::repairs`), not by the cursor a pull carries.
     pulls: usize,
+    /// Every other pull: a scope checked again (a closing restore window, D-467), a scope added, a
+    /// recheck. Counted whatever its cursor.
+    checks: usize,
+    /// The scopes of those `checks` that went from cursor zero (a scope this device holds nothing of).
+    zero_checks: Vec<String>,
     /// Scope catch-ups that ended with the server's digest.
     caught: usize,
     /// Scopes the server took away (the reset the repair must not need).
@@ -357,6 +383,7 @@ async fn bad_token_is_refused() {
         app: String::new(),
         outbox: 0,
         window: None,
+        fence: None,
     };
     ws.send(Message::Text(serde_json::to_string(&hello).unwrap().into())).await.unwrap();
     let Some(Ok(Message::Text(t))) = ws.next().await else { panic!("no reply") };
@@ -3929,6 +3956,61 @@ fn held_in(device: &Device, scope: &str) -> Vec<String> {
     ids
 }
 
+/// Astra r6 finding 3: "outbox empty" — what tells the operator a device is back after a restore
+/// (SYNC §7.3, `reconcile-status`) — counts the restore copies too. A device with the new epoch
+/// saved and its restore copies not yet accepted, and no new writes, reconnects: its hello must
+/// not say the outbox is empty, and the server must not mark it back until the copies are answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_with_restore_copies_pending_is_not_back() {
+    let s = start().await;
+    let sys = enrol(&s, auth::InviteKind::System, None, 161, "lark").await;
+    let device_id = sys["device_id"].as_str().unwrap().to_string();
+    let mut phone = Device::new(&sys, 161);
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    let acct = phone.scope("account:");
+    phone.create("member.create", &acct, &new_id(1, [162; 10]), json!({"name": "Wren"})).await;
+    phone.create("member.create", &acct, &new_id(1, [163; 10]), json!({"name": "Ash"})).await;
+    phone.drain(Q).await;
+    assert!(phone.store.confirmed().filter(|o| o.scope == acct).count() >= 2);
+    let back = |s: &Server| -> Option<String> {
+        let conn = s.state.db.lock().unwrap();
+        db::meta(&conn, &format!("reconciled:{device_id}")).unwrap()
+    };
+    {
+        let conn = s.state.db.lock().unwrap();
+        chorus_server::reconcile::start(&conn, chorus_server::now_ms()).unwrap();
+    }
+    // the device has been through a reconcile welcome: its ops are restore copies, none answered
+    phone.disconnect();
+    phone.store.demote_for_restore(&acct);
+    assert!(phone.store.pending(&Default::default(), usize::MAX, false).is_empty(), "no new writes");
+    let copies = phone.store.restoring.len();
+    assert!(copies >= 2, "restore copies wait to be accepted");
+
+    // it says hello and goes before the welcome is processed (no push leaves)
+    let clock = ClockReading { wall: chorus_server::now_ms(), mono: None, boot_id: None };
+    let Frame::Hello { outbox, .. } = phone.engine.on_connect(&mut phone.store, clock, &phone.token) else {
+        panic!("a hello")
+    };
+    phone.engine.on_disconnect();
+    assert_eq!(outbox, copies, "the hello counts the restore copies");
+    phone.connect(&s).await;
+    tokio::time::sleep(Q).await;
+    phone.disconnect();
+    assert_eq!(back(&s), None, "not back while its restore copies are unanswered");
+
+    // the copies are pushed and answered; the next hello is empty and the device is back
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    assert!(phone.store.restoring.is_empty(), "every restore copy was answered");
+    assert_eq!(back(&s), None, "the hello of this connection still counted them");
+    phone.disconnect();
+    phone.connect(&s).await;
+    phone.drain(Q).await;
+    assert!(back(&s).is_some(), "back once a hello says nothing is left");
+}
+
 /// G3b step 1 (D-164: no behaviour a client can see changes): a reconnecting device that already
 /// holds confirmed ops its account may no longer see — one through a view denial, the rest through
 /// the history rule after a rejoin — is cleaned up by the existing digest repair of the paged
@@ -4073,7 +4155,7 @@ async fn a_hidden_confirmed_op_is_evicted_by_the_digest_repair() {
     laptop.disconnect();
     laptop.store.demote_for_restore(&scope);
     assert!(laptop.store.pending(&Default::default(), usize::MAX, true).len() > 1, "the scope is queued for restore");
-    let copies: Vec<String> = laptop.store.restoring.clone();
+    let copies: Vec<String> = laptop.store.restoring.to_vec();
     tokio::time::sleep(Duration::from_millis(5)).await;
     phone
         .create(
@@ -4084,9 +4166,26 @@ async fn a_hidden_confirmed_op_is_evicted_by_the_digest_repair() {
         )
         .await;
     phone.drain(Q).await;
+    let repairs = laptop.engine.repairs;
     laptop.connect(&s).await;
     let counts = laptop.drain_counted(Q * 2).await;
-    assert_eq!(counts.pulls, 1, "one repair round trip with the restore copies queued: {counts:?}");
+    // D-467: nothing is compared while the copies are pending; when the last is answered each scope
+    // gets one check, and the scope whose digest differs (a copy acked by id that the account no
+    // longer sees) one repair. Repairs are the engine's (`ClientEngine::repairs`); every other pull,
+    // whatever its cursor, is an ordinary one.
+    let new_repairs = laptop.engine.repairs - repairs;
+    assert_eq!(new_repairs, 1, "one repair, after the restore window closed: {counts:?}");
+    assert_eq!(counts.pulls as u64, new_repairs, "every repair pull is one the engine recorded: {counts:?}");
+    // Astra r7 #11 / Kimi r8–r10 finding 5, the empty visible scope: the `server` scope holds nothing
+    // this account sees (on this test server, nothing at all), so its cursor is zero and its check
+    // when the window closed was a pull from zero. It is an ordinary check, not a repair.
+    assert!(visible_ops(&s.state, &friend_id, "server").is_empty(), "the server scope shows this account nothing");
+    assert_eq!(laptop.store.cursor("server"), 0);
+    assert_eq!(counts.zero_checks, vec!["server".to_string()], "one ordinary check from cursor zero: {counts:?}");
+    println!(
+        "repairs: {new_repairs}, repair pulls: {}, ordinary pulls: {} (from cursor zero: {:?})",
+        counts.pulls, counts.checks, counts.zero_checks
+    );
     assert!(laptop.store.restoring.is_empty(), "every restore copy was re-sent and answered");
     // The sweep keeps what the account may still see, and never silently drops a copy the server
     // does not have: a copy it no longer shows goes only after the server acknowledged it.
@@ -5593,4 +5692,73 @@ async fn thread_sharing_parent_message_id_ws_held_and_rejected_cases() {
     phone.drain(Q).await;
     assert_eq!(phone.store.parent_state(&pin_m2), ParentState::Confirmed);
     assert!(phone.store.confirmed().any(|o| o.id == pin_m2), "M2 pin must confirm after T2 rejection");
+}
+
+/// A raw sync socket whose hello carries `fence` (a web tab's lock generation, D-481), read up to
+/// its Welcome; `Err(code)` when the hello is refused.
+async fn fenced_socket(s: &Server, token: &str, device: &str, fence: u64) -> Result<Ws, String> {
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/api/v1/sync", s.base)).await.unwrap();
+    let clock = ClockReading { wall: chorus_server::now_ms(), mono: None, boot_id: None };
+    let hello = ClientEngine::new(device).on_connect(&mut MemStore::default(), clock, token);
+    // as JSON, so the field is the wire's and not this build's struct
+    let mut hello = serde_json::to_value(&hello).unwrap();
+    hello["fence"] = json!(fence);
+    ws.send(Message::Text(hello.to_string().into())).await.unwrap();
+    loop {
+        match next_frame(&mut ws).await {
+            Some(Frame::Welcome { .. }) => return Ok(ws),
+            Some(Frame::Error { code, .. }) => return Err(code),
+            Some(_) => {}
+            None => return Err("closed".into()),
+        }
+    }
+}
+
+/// D-481 (SYNC §6.5 fencing, server side): a web tab's `hello` carries its lock generation; the
+/// server keeps the newest it has seen per device, and refuses every push from, and closes, a
+/// socket of an older one (`stale_tab`, never shown to people), and a hello from an older one. A
+/// check in the browser cannot close the gap between the check and the socket write; this does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_from_an_older_tab_generation_is_refused() {
+    let s = start().await;
+    let a = enrol(&s, auth::InviteKind::System, None, 1, "stars").await;
+    let (token, device) = (a["session"].as_str().unwrap(), a["device_id"].as_str().unwrap());
+    let scope = format!("account:{}", a["account_id"].as_str().unwrap());
+    let mut maker = Device::new(&a, 1);
+    let mut old = fenced_socket(&s, token, device, 1).await.expect("the first tab signs in");
+    let mut new = fenced_socket(&s, token, device, 2).await.expect("the tab that took the lock signs in");
+    // the old tab pushes what it captured before the lock went: refused and closed, nothing stored
+    let op = maker.op("member.create", &scope, &new_id(1, [41; 10]), json!({"name": "Kai"}));
+    let push = Frame::Push { batch: "stale".into(), ops: vec![op.clone()], restore: false };
+    let _ = old.send(Message::Text(serde_json::to_string(&push).unwrap().into())).await;
+    let mut said = None;
+    while let Some(f) = next_frame(&mut old).await {
+        match f {
+            Frame::Error { code, .. } => said = Some(code),
+            Frame::Ack { results, .. } => panic!("an older generation's push was answered: {results:?}"),
+            _ => {}
+        }
+    }
+    assert_eq!(said.as_deref(), Some("stale_tab"), "the old tab is told why, and closed");
+    let stored: i64 = {
+        let c = s.state.db.lock().unwrap();
+        c.query_row("SELECT count(*) FROM op WHERE id = ?1", [&op.id], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(stored, 0, "nothing of the older generation's push is stored");
+    // a hello from the older generation is refused too
+    assert_eq!(fenced_socket(&s, token, device, 1).await.err().as_deref(), Some("stale_tab"));
+    // the newest generation pushes as usual
+    let push = Frame::Push { batch: "current".into(), ops: vec![op.clone()], restore: false };
+    new.send(Message::Text(serde_json::to_string(&push).unwrap().into())).await.unwrap();
+    let accepted = loop {
+        match next_frame(&mut new).await {
+            Some(Frame::Ack { results, .. }) => break results.iter().any(|r| r.id == op.id && r.seq.is_some()),
+            Some(_) => {}
+            None => panic!("the current tab's socket closed"),
+        }
+    };
+    assert!(accepted, "the current generation's push is stored");
+    // and a hello without a generation (Android, an older web build) is not fenced
+    let _plain = signed_socket(&s, token, device).await;
+    s.state.shutdown();
 }

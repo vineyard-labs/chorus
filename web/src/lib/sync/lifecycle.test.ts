@@ -14,12 +14,17 @@ const disk: { device: DeviceRecord | null } = { device };
 const erase = vi.fn(async () => { disk.device = null; });
 vi.mock('./erase', () => ({ eraseKeptCopy: () => erase(), erasedHere: () => false, forgetErased() {}, forgetTab() {} }));
 vi.mock('./persist', () => ({
-  loadHead: async () => ({ device: disk.device, meta: null, hlc: '', snapshot: null }),
+  loadHead: async () => ({ device: disk.device, meta: null, hlc: '', snapshot: null, commit: 0 }),
+  loadCommit: async () => 0,
+  onBehalf: () => ({ owner: 'device', store: '' }),
   saveDevice: async (d: DeviceRecord) => { disk.device = d; },
   loadOps: async () => [],
   save: async () => {},
   saveSnapshot: async () => {},
   mergeJournal: () => [],
+  claimGeneration: async () => ({ gen: 1, token: 't1' }),
+  fenceHolds: async () => true,
+  FenceLost: class FenceLost extends Error {},
 }));
 vi.mock('./uploads', () => ({ flushUploads: async () => {}, stageBlob: async () => {} }));
 vi.mock('./blobs', () => ({ keepStorage: async () => {}, loadBlob: async () => null }));
@@ -30,10 +35,10 @@ vi.mock('../core/pkg/chorus_wasm.js', () => ({
   newId: () => 'id',
   WebReplica: {
     begin: () => ({
-      addOps() {}, indexStep: () => true, adopt: () => true, setWindow() {}, disconnect() {},
+      addOps() {}, indexStep: () => true, adopt: () => true, setWindow() {}, setFence() {}, disconnect() {},
       connect: (_clock: string, session: string) => { sessions.push(session); return '{"t":"hello"}'; },
       onFrame: () => '[]', held: () => '[]', takeChanges: () => '{"ops":[],"hlc_last":""}',
-      projection: () => '{"rows":{},"sets":{},"fronts":{},"opaque":0}', projectionDelta: () => '{"full":true}', projectionDigest: () => '',
+      projection: () => '{"rows":{},"sets":{},"fronts":{},"opaque":0}', projectionDelta: () => '{"full":true}', projectionDigest: () => '', shownKey: () => '',
     }),
   },
 }));

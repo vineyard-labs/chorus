@@ -527,6 +527,22 @@ pub fn projection_snapshot_compatible(digest_json: &str) -> bool {
     crate::projector::ProjectionDigest::parse_current(digest_json).is_some()
 }
 
+/// Whether a saved UI projection taken under `key` ([`JsonReplica::shown_key`]) may be shown with
+/// the saved metadata `meta_json`, before any op is read: false when what the read rule depends on
+/// changed since (a restore demoted another account's copies, a scope went, a refusal came), or
+/// the metadata cannot be read (SYNC §6.5).
+pub fn snapshot_shows(meta_json: &str, key: &str) -> bool {
+    let meta: crate::sync::MemStore = if meta_json.trim().is_empty() {
+        Default::default()
+    } else {
+        match serde_json::from_str(meta_json) {
+            Ok(m) => m,
+            Err(_) => return false,
+        }
+    };
+    !key.is_empty() && meta.shown_key() == key
+}
+
 fn rand10(bytes: &[u8]) -> Result<[u8; 10], String> {
     bytes.get(..10).and_then(|b| b.try_into().ok()).ok_or_else(|| "need 10 random bytes".to_string())
 }
@@ -592,7 +608,8 @@ impl JsonReplica {
         Ok(js(&self.0.adopt_local(ops, now)))
     }
 
-    /// The syncing tab's saved op copies (JSON array) and evicted ids (JSON array).
+    /// The syncing tab's saved op copies (JSON array) and evicted ids (JSON array), as it broadcast
+    /// them. Not a takeover: that builds the replica again from what is saved.
     pub fn absorb(&mut self, ops_json: &str, removed_json: &str) -> Result<(), String> {
         let ops = parse_ops(ops_json)?;
         let removed: Vec<String> = parse("removed ids", removed_json)?;
@@ -600,18 +617,14 @@ impl JsonReplica {
         Ok(())
     }
 
-    /// Take over syncing from what the last syncing tab saved (`meta_json`, `hlc_last`: empty
-    /// strings when nothing was).
-    pub fn reload_meta(&mut self, meta_json: &str, hlc_last: &str, now: i64) -> Result<(), String> {
-        let meta = if meta_json.trim().is_empty() { None } else { Some(parse("meta", meta_json)?) };
-        let hlc = if hlc_last.is_empty() { None } else { Some(hlc_last.parse().map_err(|e| format!("{e}"))?) };
-        self.0.reload_meta(meta, hlc, now);
-        Ok(())
-    }
-
     /// Keep only message-family ops written since `window` ms (SYNC §6.5); `None` = everything.
     pub fn set_window(&mut self, window: Option<i64>) {
         self.0.set_window(window);
+    }
+
+    /// The web tab's lock generation for the next hello (D-481); `None`: not fenced.
+    pub fn set_fence(&mut self, fence: Option<u64>) {
+        self.0.set_fence(fence);
     }
 
     pub fn connect(&mut self, clock_json: &str, token: &str) -> Result<String, String> {
@@ -630,7 +643,7 @@ impl JsonReplica {
     }
 
     /// Frames to send to check every scope again (JSON array; empty unless live).
-    pub fn recheck(&self) -> String {
+    pub fn recheck(&mut self) -> String {
         js(&self.0.recheck())
     }
 
@@ -685,8 +698,19 @@ impl JsonReplica {
         self.0.pending_count() as u64
     }
 
+    /// Nothing left before a background socket may close (D-467; `Replica::settled`).
+    pub fn settled(&self) -> bool {
+        self.0.settled()
+    }
+
+    /// The refusals *Sync issues* may show, by op id (JSON object; the device-side read rule).
     pub fn rejected(&self) -> String {
-        js(&self.0.store.rejected)
+        js(&self.0.refusals())
+    }
+
+    /// The key a cold-start snapshot is saved with ([`crate::replica::Replica::shown_key`]).
+    pub fn shown_key(&self) -> String {
+        self.0.shown_key()
     }
 
     /// Refused ops with why (JSON array of `{id, kind, scope, entity_id, member_id, payload, at,

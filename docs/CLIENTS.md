@@ -202,6 +202,11 @@ android/
   and store threads alike: status, the current socket (numbered), backoff and a renewal in flight
   can't disagree, a frame or close from a socket that is no longer current changes nothing, and
   "caught up" is reported only while the socket that delivered the frame is still the live one.
+- "Caught up" is core's `Replica::settled()` (nothing of the engine's own due: catch-up, check,
+  repair, a check waiting for a restore window, a restore copy, held ones included) with a new
+  outbox holding only held ops. A background sync work keeps its socket until then, so it never
+  closes before the check the last restore ack asks for, the repair that check starts, or its
+  sweep (D-467; SYNC §6.5).
 - **Signed out (D-148, D-152, D-153).** When the socket answers `unauthenticated`, `Chorus` renews
   the session. The device is signed out for good when the server answers `signed_out` (403 from
   `/auth/session`, with `at` and `wipe_at`), a bare `forbidden` (an older server, or a device it no
@@ -367,11 +372,60 @@ in a toast.
   - **The syncing tab** runs the socket and owns the shared metadata (cursors, outbox order,
     clock) in IndexedDB.
   - **Other tabs** stay fully usable. They save only the ops they make, send them over the
-    `chorus-sync` `BroadcastChannel` (the leader `adoptLocal`s and sends them), take in what the
-    leader saved (`absorb`), and show its status.
-  - **When the syncing tab closes,** the next one gets the lock and takes over. It reads the
-    saved ops and metadata again (`reloadMeta`) first, so an op the old leader made and never
-    sent still goes out.
+    `chorus-sync` `BroadcastChannel` (the leader `adoptLocal`s and sends them), build their
+    replica again from what is saved whenever the leader tells them it committed a change (a
+    commit count, never the change itself: D-481), and show its status. They never write the shared metadata: a
+    dismissal from *Sync issues* or a held op's cancel goes to the syncing tab and is answered
+    once it has saved it, or is refused with *"Chorus syncs in another tab of this browser: use
+    that one."* when no syncing tab answers (D-468).
+  - **A displayed replica is one commit** (Kimi r12 finding 1). A build reads the head (device,
+    metadata, clock, snapshot, commit count: one transaction) and then the ops in slices, which are
+    other transactions, so the syncing tab can commit in between: ops of the newer commit under the
+    older metadata (another account's restore copy, committed with the `restoring` entry that hides
+    it, would read as an ordinary copy). Every build (`openSaved`) therefore reads the commit count
+    again after its last slice, and a build whose count moved, or that is older than a commit the
+    tab heard of, is **discarded before it is installed** — never shown and then marked stale — and
+    built again from the newer head; until then the tab shows its last build, itself one commit.
+    Nothing is read from a build still being made: while a tab opens, *Sync issues* and edit
+    history wait for it as the projection does. Cost: a build that a commit overtakes is thrown
+    away (one more build per overtaking commit). Test:
+    `a_follower_never_publishes_a_mixed_head_and_op_slice_build` (`followers.test.ts`: a commit
+    with a foreign restore copy lands between a follower's head read and its slices, the follower
+    hearing of it while building or late; no frame ever shows the copy).
+  - **A tab asks for the lock before it reads the saved outbox** (D-467): one that gets it read
+    the disk while no other tab could change it and syncs as a fresh start.
+  - **When the syncing tab closes,** the next one gets the lock and takes over, restore copies on
+    their way included (D-469; D-467 refused that until the takeover's build became the reload's).
+    It waits for its own saves, then builds its replica again from what is saved (`openSaved`, the one builder a cold
+    start uses too, D-468), and only then counts as the syncing tab (connects, saves metadata), so
+    an op the old leader made and never sent still goes out, one the person cancelled or dismissed
+    there (a tombstone in the saved outbox) does not, a space the account lost there is not shown
+    here, and a held op keeps its saved retry deadline (SYNC §6.5).
+  - **A restore is handed over like the rest** (D-469): the tab that takes over carries it on from
+    what was saved, deletes and sweeps nothing until the last copy is answered (D-467 rule 2), and
+    never sends a cancelled copy. Another account's unconfirmed restore copy stays hidden there as
+    in any tab (D-468, owner-confirmed).
+  - **A tab that loses the lock while open** (the browser lets another tab steal it) stops
+    syncing and writing the shared metadata at once and follows; if the lock comes back it takes
+    over from what is saved.
+  - **Fencing** (SYNC §6.5): the syncing tab is whoever holds the current *lock grant* (a
+    growing counter and a fresh random token per grant, kept in IndexedDB), which a tab claims as
+    soon as the lock is granted to it, before it reads anything. Erasing a signed-out copy keeps
+    the record and moves it on, with a new name for the copy of the database, so nothing any tab
+    queued before the erase is written into what a new enrolment saves — the device record, device
+    settings and staged uploads included: each is written for the copy the tab opened and the
+    device or account it began for, and refused once a wipe or a new enrolment moved them
+    (`onBehalf`; only claiming the grant and the wipe itself are unchecked). Every write of the shared state is one transaction that checks it first (`write` in
+    `persist.ts`, the only code that writes IndexedDB), the socket opens only after a check, and
+    frames leave only after the save before them committed under it. A tab whose generation is no
+    longer current — its lock was taken while it opened, or while a slow save ran — therefore
+    writes and sends nothing, steps down, builds again from what is saved and follows. A dismissal
+    or cancel done for another tab is answered only once its fenced save committed; otherwise that
+    tab gets the one-tab refusal. Every socket write goes through one `sendFenced`, which reads the
+    grant again right before it writes; nothing goes after a failed save. The hello says the
+    tab's generation (`fence`), and the server refuses an older one's hello and pushes and closes
+    its socket (`stale_tab`, never shown; D-481), so a write that left a stale tab after its last
+    check still lands nowhere.
   - **No Web Locks** (a plain-http address): every tab syncs, as before.
   - **The safety net under all of this is in core:** when a replica opens, any unconfirmed op
     that the saved metadata doesn't list goes back in the outbox (`relist_unsent`). Two writers
@@ -509,15 +563,36 @@ search over posts and switches from the replica.
 **Opening a big replica** (R18, D-070: a 100k-op device opens in ≤ 2 s). Projecting 100k ops
 takes seconds in wasm, so the app opens from the last projection it showed:
 
-1. *Snapshot.* The client saves `kv.snapshot = {projection (JSON text), digest, at}` 10 s after
+1. *Snapshot.* The client saves `kv.snapshot = {projection (JSON text), digest, shown, at}` 10 s after
    the last change and whenever the page is hidden, chained after the op writes. `digest` is the
    core's `projectionDigest()`: `{version, ops}`. `ops` is a `Digest` over each projected op's id
    and server stamp, kept incrementally by the projector, so it names exactly the op copies the
    projection came from. `version` identifies the projection shape and semantics, independently
    of the network sync digest. Bump `projector::PROJECTION_VERSION` when adding recognized kinds
    or changing projection behavior/shape; equal operations alone do not make an old UI cache valid.
-2. *Open.* `start()` reads only the head (device, meta, hlc, snapshot). Before parsing or showing
-   the saved projection, core's `projectionSnapshotCompatible` checks its versioned digest.
+   `shown` is the core's `shownKey()`: a key of everything the one device-side read rule depends
+   on besides the op copies (this account, the scope list, the restoring list, the refusals, the
+   tombstones; SYNC §6.5).
+2. *Open.* `start()` reads only the head (device, meta, hlc, snapshot, commit count), in ONE
+   IndexedDB transaction (`loadHead`), so the parts are one state of the disk. It reads the head
+   again, in one transaction, right before it shows anything, and checks the snapshot against the
+   metadata of that same read with no await between the read and the display: a change the
+   syncing tab committed while this tab got the lock, renewed its session or replayed its journal
+   is seen (`cold_start_does_not_show_snapshot_when_restore_or_scope_changes_after_head_read`,
+   `web/src/lib/sync/head.test.ts`). The tab listens to the other tabs before it reads anything: a
+   commit it hears while it opens is kept, never dropped. The snapshot on screen is checked against
+   the disk again at once and leaves the screen if it no longer holds, and once the ops are read the
+   build is thrown away and done again from the newer head until no newer commit was heard, so
+   nothing built from an older disk is shown (`a snapshot shown while the ops load is taken back
+   when a commit makes it stale`, same file). Before parsing or showing
+   the saved projection, core's `projectionSnapshotCompatible` checks its versioned digest, and
+   `snapshotShows(meta, shown)` checks that the saved metadata gives the same read-rule key
+   (`readSnapshot`, the one reader of a saved snapshot). A snapshot taken before a restore demoted
+   another account's copies, a space went or a refusal came — the page was closed before the
+   snapshot was written again — is not shown at all, not even until the ops are read: the app
+   waits for the ops, as on a first start (`cold_start_does_not_show_stale_snapshot_during_restore_or_scope_revocation`,
+   `web/src/lib/sync/readrule.test.ts`). A snapshot saved before the key existed is not shown
+   either (one slower start after the update).
    Unversioned, malformed or future-version caches rebuild from the retained ops; invalid JSON
    or missing top-level projection sections also rebuild. A compatible snapshot mounts at once.
    The core replica starts empty (`WebReplica.begin`).

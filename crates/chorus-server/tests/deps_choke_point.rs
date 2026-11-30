@@ -13,7 +13,11 @@
 //!    rather than open-coding `op::spec(..).table` + `op.entity()`.
 //! 4. No function anywhere in `crates/` derives that pair by hand: it must call
 //!    `sync::created_dep` (the send rule, upsert-only `set`s included) or `sync::stored_dep` (the
-//!    server's same-batch hold, `op::creates` only).
+//!    server's same-batch hold, `op::creates` only). The table counts as read through `op::spec`,
+//!    `op::validate` or `Known::Yes(spec)`.
+//! 5. `sync::stored_dep` and `sync::written_dep` are wrappers, not exemptions: `stored_dep` must call
+//!    `created_dep`, `written_dep` must call `stored_dep` for its created half, and neither may read
+//!    a spec's table itself.
 
 mod common;
 
@@ -29,9 +33,17 @@ const LOAD_TEST: &str = "crates/chorus-server/tests/load.rs";
 const CORE_SYNC: &str = "crates/chorus-core/src/sync.rs";
 const CORE_REPLICA: &str = "crates/chorus-core/src/replica.rs";
 
-/// The one place a created `(table, entity)` pair is built (D-443): `sync::created_dep`, and its
-/// thin `op::creates`-only wrapper `sync::stored_dep` for the server's same-batch hold.
-const CREATED_PAIR_FNS: &[(&str, &str)] = &[(CORE_SYNC, "created_dep"), (CORE_SYNC, "stored_dep")];
+/// The one place a created `(table, entity)` pair is built (D-443): `sync::created_dep`. Its
+/// `op::creates`-only wrapper `sync::stored_dep` (the server's same-batch hold) is not exempt: it is
+/// scanned like any other function and must delegate ([`DELEGATES`], Astra r6 #5).
+const CREATED_PAIR_FNS: &[(&str, &str)] = &[(CORE_SYNC, "created_dep")];
+
+/// Functions that answer the created-pair question only by calling the choke point: each must call
+/// the named function, and must not read a projection table from a spec itself (`op::spec`,
+/// `op::validate`). `written_dep` is allowed `entity_table` for the row an edit or delete names
+/// ([`OTHER_TABLE_ENTITY_FNS`]); its created half is `stored_dep`, never a copy.
+const DELEGATES: &[(&str, &str, &str)] =
+    &[(CORE_SYNC, "stored_dep", "created_dep"), (CORE_SYNC, "written_dep", "stored_dep")];
 
 /// Functions that read a projection table and an entity id but answer a different question, so they
 /// are not a second answer to "which `(table, entity)` does this op create". Each entry has to say
@@ -55,6 +67,11 @@ const OTHER_TABLE_ENTITY_FNS: &[(&str, &str, &str)] = &[
     ("crates/chorus-core/src/op.rs", "payload_shape", "is this payload well formed"),
     // the element key a set op adds or removes
     ("crates/chorus-server/src/project.rs", "element_set", "which element does this set op name"),
+    // the projectors: what an op does to the row it writes (seen once the matcher read the table
+    // through `op::validate` / `Known::Yes(spec)` too, Astra r6 #5)
+    ("crates/chorus-core/src/model.rs", "apply_op", "what does this op do to the client projection"),
+    ("crates/chorus-server/src/project.rs", "project_insert", "what does this op do to the server projection"),
+    ("crates/chorus-server/src/project.rs", "prepare_single", "which columns does a rebuild write for a lone create"),
 ];
 
 const FORBIDDEN_SYNC_IDENTS: &[&str] = &["names_entity", "payload_names"];
@@ -198,13 +215,43 @@ fn scan_hand_rolled_created_pair(rel: &str, lexed: &Lexed, excluded: &[(usize, u
             continue;
         }
         let body = &lexed.code[start..end];
-        let reads_table = (calls(body, "spec") && contains(body, ".table")) || calls(body, "entity_table");
+        let reads_table = reads_spec_table(body) || calls(body, "entity_table");
         if reads_table && (contains(body, ".entity()") || contains(body, ".entity_id")) {
             let line = line_of(&lexed.chars, start);
             violations.push(format!(
                 "{rel}:{line}: `{name}` derives a created `(table, entity)` pair by hand; \
                  use `chorus_core::sync::created_dep` (send rule) or `stored_dep` (same-batch hold)"
             ));
+        }
+    }
+}
+
+/// Whether `body` reads a projection table off an op spec: `.table` together with a spec from
+/// `op::spec(..)`, `op::validate(..)` or a `Known::Yes(spec)` pattern.
+fn reads_spec_table(body: &[char]) -> bool {
+    contains(body, ".table") && (calls(body, "spec") || calls(body, "validate") || contains(body, "Known::Yes"))
+}
+
+/// [`DELEGATES`]: a wrapper of the choke point that stops calling it, or reads a spec's table
+/// itself, is a second answer.
+fn scan_delegates(rel: &str, lexed: &Lexed, excluded: &[(usize, usize)], violations: &mut Vec<String>) {
+    for (name, start, end) in fn_ranges(&lexed.code) {
+        if in_ranges(excluded, start) {
+            continue;
+        }
+        for (_, _, to) in DELEGATES.iter().filter(|(f, n, _)| *f == rel && *n == name) {
+            let body = &lexed.code[start..end];
+            let line = line_of(&lexed.chars, start);
+            if !calls(body, to) || reads_spec_table(body) {
+                let what = if name == "written_dep" {
+                    "its created half to `stored_dep`".to_string()
+                } else {
+                    format!("to `{to}`")
+                };
+                violations.push(format!(
+                    "{rel}:{line}: `{name}` must delegate {what}, never derive the created pair itself (D-443)"
+                ));
+            }
         }
     }
 }
@@ -295,6 +342,7 @@ fn scan_source(rel: &str, full: &str) -> Vec<String> {
 
     scan_action_create_append(&rel_norm, &lexed, &excluded, &mut violations);
     scan_hand_rolled_created_pair(&rel_norm, &lexed, &excluded, &mut violations);
+    scan_delegates(&rel_norm, &lexed, &excluded, &mut violations);
 
     if rel_norm == SERVER_SYNC {
         for ident in FORBIDDEN_SYNC_IDENTS {
@@ -489,6 +537,32 @@ fn guard_catches_planted_violations_and_ignores_tests_and_comments() {
             "fn made(o: &Op) -> Option<(&'static str, String)> { if !op::creates(o) { return None } let s = op::spec(&o.kind)?; Some((s.table, o.entity_id.clone()?)) }",
             "derives a created `(table, entity)` pair by hand",
         ),
+        // Astra r6 #5: `stored_dep` is the choke point's wrapper, not a second copy of it. Its
+        // old open-coded body (`op::creates` + `op::spec(..).table` + `op.entity()`) is flagged ...
+        (
+            CORE_SYNC,
+            "pub fn stored_dep(op: &Op) -> Option<Dep> { if !op::creates(op) { return None; }              let table = op::spec(&op.kind)?.table; let id = op.entity().filter(|id| !id.is_empty())?;              Some(Dep { table, id: id.to_string() }) }",
+            "derives a created `(table, entity)` pair by hand",
+        ),
+        // ... and so is a wrapper that stops delegating, whatever it answers instead.
+        (
+            CORE_SYNC,
+            "pub fn stored_dep(op: &Op) -> Option<Dep> { if op::creates(op) { other(op) } else { None } }",
+            "`stored_dep` must delegate to `created_dep`",
+        ),
+        // `written_dep`'s created half delegates to `stored_dep`; a hand-rolled one is flagged even
+        // though the function is allowed to read `entity_table` for its edit half.
+        (
+            CORE_SYNC,
+            "pub(crate) fn written_dep(op: &Op) -> Option<Dep> { if op::creates(op) {              return Some(Dep { table: op::spec(&op.kind)?.table, id: op.entity()?.to_string() }); }              let id = op.entity()?; Some(Dep { table: entity_table(op)?, id: id.to_string() }) }",
+            "`written_dep` must delegate its created half to `stored_dep`",
+        ),
+        // The table read through `op::validate` and `Known::Yes(spec)`, the other common spelling.
+        (
+            "crates/chorus-server/src/project.rs",
+            "fn made(o: &Op) -> Option<(&'static str, String)> { if !op::creates(o) { return None; }              let Ok(Known::Yes(spec)) = op::validate(o) else { return None };              Some((spec.table, o.entity()?.to_string())) }",
+            "derives a created `(table, entity)` pair by hand",
+        ),
     ] {
         let found = scan_source(rel, snippet);
         assert!(
@@ -532,6 +606,16 @@ fn guard_catches_planted_violations_and_ignores_tests_and_comments() {
             CORE_SYNC,
             "pub fn created_dep(op: &Op) -> Option<Dep> { let table = op::spec(&op.kind)?.table; \
              let id = op.entity().filter(|id| !id.is_empty())?; Some(Dep { table, id: id.to_string() }) }"
+        )
+        .is_empty()
+    );
+    // The real wrapper shapes pass: `stored_dep` delegates, `written_dep` delegates its created
+    // half and reads `entity_table` only for the row an edit or delete names.
+    assert!(
+        scan_source(
+            CORE_SYNC,
+            "pub fn stored_dep(op: &Op) -> Option<Dep> { if op::creates(op) { created_dep(op) } else { None } }
+             pub(crate) fn written_dep(op: &Op) -> Option<Dep> { if op::creates(op) { return stored_dep(op); }              let id = op.entity().filter(|id| !id.is_empty())?; Some(Dep { table: entity_table(op)?, id: id.to_string() }) }"
         )
         .is_empty()
     );

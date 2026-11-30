@@ -157,6 +157,73 @@ fn send(queue: &queue::Queue, f: Frame) {
     queue.frame(f);
 }
 
+// ─── web-tab fencing (D-481, SYNC §6.5) ─────────────────────────────────────────
+//
+// A web tab's hello carries its lock generation (`fence`). A check in the browser cannot close the
+// gap between the check and the socket write, so the server keeps the newest generation each device
+// has said and refuses an older one: its hello, every push it sends afterwards, and its socket
+// (closed with `stale_tab`, which the tab never shows; it steps down and builds again). A hello
+// without one (Android, an older web build, a browser without Web Locks) is not fenced.
+
+const STALE_TAB: &str = "stale_tab";
+const STALE_TAB_MESSAGE: &str = "another tab of this browser syncs now";
+
+/// Admit a hello saying generation `fence` for `device`, or refuse it (older than the newest said).
+/// A newer one closes the device's sockets of older ones.
+fn fence_admit(s: &AppState, device: &str, fence: u64) -> bool {
+    let mut sockets = s.sockets();
+    let d = sockets.fences.entry(device.to_string()).or_default();
+    if fence < d.newest {
+        return false;
+    }
+    d.newest = fence;
+    for (_, said, close) in &d.sockets {
+        if *said < fence {
+            close.notify_one();
+        }
+    }
+    true
+}
+
+/// Whether generation `fence` is still the newest `device` has said: asked before every push.
+fn fence_current(s: &AppState, device: &str, fence: u64) -> bool {
+    s.sockets().fences.get(device).is_none_or(|d| fence >= d.newest)
+}
+
+/// A signed-in socket whose hello said a generation: listed for its device, so a newer hello closes
+/// it; dropping it takes it off the list.
+struct Fenced {
+    s: AppState,
+    device: String,
+    id: u64,
+}
+
+impl Fenced {
+    fn add(s: &AppState, device: &str, fence: u64, close: Arc<tokio::sync::Notify>) -> Fenced {
+        let mut sockets = s.sockets();
+        sockets.next_id += 1;
+        let id = sockets.next_id;
+        sockets.fences.entry(device.to_string()).or_default().sockets.push((id, fence, close));
+        Fenced { s: s.clone(), device: device.to_string(), id }
+    }
+}
+
+impl Drop for Fenced {
+    fn drop(&mut self) {
+        if let Some(d) = self.s.sockets().fences.get_mut(&self.device) {
+            d.sockets.retain(|(id, ..)| *id != self.id);
+        }
+    }
+}
+
+/// A socket's fencing: the generation its hello said, its listing, and how a newer one closes it.
+#[derive(Default)]
+struct TabFence {
+    said: Option<u64>,
+    listed: Option<Fenced>,
+    stale: Arc<tokio::sync::Notify>,
+}
+
 enum SocketStep {
     Continue,
     /// The socket has another segment of a catch-up to do; the work lane is released between
@@ -259,6 +326,8 @@ struct SocketSession {
     signed: Option<Signed>,
     me: Option<ingest::Session>,
     window: Option<i64>,
+    /// A web tab's lock generation (D-481).
+    tab: TabFence,
     close: Arc<tokio::sync::Notify>,
     /// Set by `run_socket` when the client closes or the connection dies, so a catch-up in flight
     /// stops at its next page instead of running to the end for nobody.
@@ -279,6 +348,7 @@ impl SocketSession {
             signed: None,
             me: None,
             window: None,
+            tab: TabFence::default(),
             close: Arc::new(tokio::sync::Notify::new()),
             gone,
             catchup: None,
@@ -304,9 +374,9 @@ impl SocketSession {
             return Ok(SocketStep::Close);
         }
         match (&self.me, frame) {
-            (None, Frame::Hello { token, epoch, cursors, clock, outbox, window, .. }) => {
+            (None, Frame::Hello { token, epoch, cursors, clock, outbox, window, fence, .. }) => {
                 self.window = window;
-                let h = HelloIn { epoch, cursors, clock, outbox, window };
+                let h = HelloIn { epoch, cursors, clock, outbox, window, fence };
                 match hello_start(s, queue, &token, &h, &self.gone) {
                     Ok(HelloStart::Ready(session, catchup)) => {
                         if self.gone.load(Acquire) {
@@ -317,6 +387,16 @@ impl SocketSession {
                         }
                         self.unsigned = None;
                         self.signed = Some(Signed::add(s, &session.account_id, self.close.clone()));
+                        if let Some(said) = fence {
+                            // listed first, checked after: a newer hello that came in between
+                            // either closes this socket or is seen here
+                            self.tab.said = Some(said);
+                            self.tab.listed = Some(Fenced::add(s, &session.device_id, said, self.tab.stale.clone()));
+                            if !fence_current(s, &session.device_id, said) {
+                                send(queue, Frame::Error { code: STALE_TAB.into(), message: STALE_TAB_MESSAGE.into() });
+                                return Ok(SocketStep::Close);
+                            }
+                        }
                         self.me = Some(session);
                         self.catchup = catchup;
                         if self.catchup.is_some() {
@@ -343,6 +423,13 @@ impl SocketSession {
                 Ok(SocketStep::Close)
             }
             (Some(sess), Frame::Push { batch, ops, restore }) => {
+                // a push from a tab whose generation is no longer the newest is not stored
+                if let Some(said) = self.tab.said
+                    && !fence_current(s, &sess.device_id, said)
+                {
+                    send(queue, Frame::Error { code: STALE_TAB.into(), message: STALE_TAB_MESSAGE.into() });
+                    return Ok(SocketStep::Close);
+                }
                 push(s, queue, sess, batch, ops, restore)?;
                 Ok(SocketStep::Continue)
             }
@@ -628,6 +715,11 @@ async fn run_socket(s: AppState, socket: WebSocket, unsigned: Unsigned) {
             } else {
                 tokio::select! {
                     n = stream.next() => n,
+                    // a newer tab of this browser said hello (D-481): this one no longer syncs
+                    () = session.tab.stale.notified() => {
+                        send(&queue, Frame::Error { code: STALE_TAB.into(), message: STALE_TAB_MESSAGE.into() });
+                        break;
+                    }
                     // a newer socket of this account went over its limit: this one is the oldest
                     () = session.close.notified() => {
                         let message = "too many open connections for this account; closing the oldest".into();
@@ -1140,6 +1232,8 @@ struct HelloIn {
     clock: chorus_core::sync::ClockReading,
     outbox: usize,
     window: Option<i64>,
+    /// A web tab's lock generation (D-481).
+    fence: Option<u64>,
 }
 
 fn hello_start(
@@ -1154,6 +1248,14 @@ fn hello_start(
     let offset = now - h.clock.wall;
     let conn = s.db.write(Class::Catchup);
     let who = auth::authenticate(&conn, token, now, s.session_ttl())?;
+    // An older web tab of this browser than one that already said hello (D-481): refused before
+    // anything else, and never shown to the person (the tab steps down and builds again).
+    if let Some(fence) = h.fence
+        && !fence_admit(s, &who.device_id, fence)
+    {
+        drop(conn);
+        return Ok(HelloStart::Refused { code: STALE_TAB, message: STALE_TAB_MESSAGE.into() });
+    }
     // A device closed for not keeping up waits its cooldown out before another catch-up is
     // admitted (A5): its reconnect must not take the one Catch-up lane straight away. The check is
     // here, before the scopes, the digest and any session, and it costs only the authentication.
@@ -2304,6 +2406,7 @@ mod tests {
                 signed: None,
                 me: Some(socket_session),
                 window: None,
+                tab: TabFence::default(),
                 close: Arc::new(tokio::sync::Notify::new()),
                 gone: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 catchup: None,
@@ -3002,6 +3105,7 @@ mod tests {
                 sample: ClockSample { server_time: 0, mono: None, boot_id: None, offset_ms: 0 },
             }),
             window: None,
+            tab: TabFence::default(),
             close: Arc::new(tokio::sync::Notify::new()),
             gone: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             catchup: Some(super::paged::Catchup::new(&id(1), None, None, BTreeMap::new(), scopes, &epoch)),

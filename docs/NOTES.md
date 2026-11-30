@@ -536,7 +536,8 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   `a_held_op_is_counted_by_reason` (a suspended account pushes one op over the socket: held by
   `suspended`, `result="held"` grew, `rejected` did not).
 
-- Order-independent dependent ops (second review of the ordering rule, A and B): the outbox order
+- Order-independent dependent ops (second review of the ordering rule, A and B; `reload_meta` was
+  removed in ACCESS-core-deps r9, D-468, a takeover now builds from what is saved): the outbox order
   can be wrong without a restart — `reload_meta` appends this tab's ops after another tab's list,
   `adopt_local` appends another tab's op, and `relist_unsent` returns before its sort when nothing
   is unlisted — and its HLC sort was not creation order across tabs anyway (`absorb` did not
@@ -3687,3 +3688,35 @@ copy to rebuild; do it before a gate in a worktree that shares the target direct
 - **Budget.** With the wider A.3/A.4 probes, the notification sets and tier B's full matrices, the
   default 40 cases take ~82 s in `--profile gate` and the 12 debug cases ~45-49 s on the shared
   machine (round 2: 54 s / 30 s). The count stays 40 (Astra: meets §6.2's floor).
+
+## Web Locks in tests: the request's promise settles when the holder lets go (2026-11-29, D-469)
+
+`navigator.locks.request(name, cb)` returns a promise that settles only once the lock is released
+(the promise `cb` returned settles), or rejects with `AbortError` when another context steals the
+lock. Since D-469 `SyncClient` relies on that: when the request that held the lock settles and the
+tab did not let go itself (`letLockGo`), the lock was taken from it while it is open, and it steps
+down (`lockGone`: stops syncing and writing the shared metadata, follows). A fake lock manager whose
+`request` resolves at once makes every tab step down right after it got the lock. The fakes in
+`web/src/lib/sync/*.test.ts` resolve the request only when its holder lets go;
+`restore-takeover.test.ts` adds `steal()`. Also there: a real-core web test can give each tab its
+own module instance (`vi.resetModules()` + `vi.doMock('./persist', ...)` + a fresh `import`), so
+each tab's disk writes are its own, while the globals (sockets, channel, locks) stay shared.
+
+## A fake IndexedDB for fencing tests (2026-11-29, ACCESS-core-deps r11)
+
+`web/src/lib/sync/browser.test.kit.ts` runs the real `persist.ts` over a fake of the `idb` package
+(`vi.doMock('idb', ...)`), shared by the tabs of one test browser. Three traps, all found the hard
+way:
+- **Commit on a real turn, not a fake timer.** IndexedDB commits a transaction once a turn of the
+  event loop passes with no request left on it. With `vi.useFakeTimers()`, a fake that commits on
+  `setTimeout` never commits under a plain `await tab.start()`; the kit captures the real
+  `setImmediate` at import and commits on it, and `settle()` waits for real turns as well as fake
+  timers.
+- **Hold back a read as a slow page, a write as a slow commit.** Transactions run one after another
+  in the order they were made (that order is what the fencing relies on). A held-back *read* that
+  kept its transaction open would block every later write of every tab, which no browser does:
+  a paused `loadHead` is the page awaiting, not a stuck transaction. So `gate` delivers a read's
+  result late while its transaction completes, and keeps a held-back write's transaction open
+  (later ones wait, as they would behind a slow commit).
+- **Name the kit `*.test.kit.ts`.** Vitest runs `*.test.ts` only, and the source scans skip
+  `.test.` files, so a helper with that name is neither a test suite nor scanned as app code.

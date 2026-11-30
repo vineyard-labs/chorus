@@ -1,5 +1,5 @@
 // IndexedDB persistence for the replica (write-behind; docs/CLIENTS.md §4).
-import { openDB, type IDBPDatabase } from 'idb';
+import { openDB, type IDBPDatabase, type IDBPTransaction } from 'idb';
 
 export interface DeviceRecord {
   device_id: string;
@@ -63,6 +63,8 @@ export interface Snapshot {
   projection: string;
   /** the core's `projectionDigest()` when it was taken */
   digest: string;
+  /** the core's `shownKey()` when it was taken: what the read rule depended on (SYNC §6.5) */
+  shown?: string;
   at: number;
 }
 
@@ -71,18 +73,92 @@ export interface Head {
   meta: unknown | null;
   hlc: string;
   snapshot: Snapshot | null;
+  /** How many changes of the shared state the syncing tabs committed (`save`): a tab that doesn't
+   * sync knows from it whether what it was built from is still the newest (SYNC §6.5). */
+  commit: number;
+  /** Which copy of the database this is (the grant's `store`, renewed by a wipe): a tab's own-ops
+   * fence carries the one it opened. */
+  store: string;
 }
 
-/** Everything but the ops: enough to show the app from a snapshot at once. */
+/**
+ * The commit count: raised by every save of the syncing tab that changed the shared state (ops,
+ * removals, metadata), in the same transaction. The syncing tab tells the others the new count
+ * (`changed`), and a tab that doesn't sync builds its replica again from what is saved whenever it
+ * hears of a count above the one it was built from (D-481).
+ */
+const COMMIT = 'commit';
+
+type ReadTx = IDBPTransaction<unknown, string[], 'readonly'>;
+
+/** One read-only transaction: what `body` reads is one state of the disk (no write lands between
+ * two of its reads). The only other transaction in this file besides `write`'s. */
+async function read<T>(stores: string[], body: (tx: ReadTx) => Promise<T>): Promise<T> {
+  const tx = (await db()).transaction(stores, 'readonly') as unknown as ReadTx;
+  const out = await body(tx);
+  await tx.done;
+  return out;
+}
+
+/** Everything but the ops — the device, the metadata, the clock, the snapshot and the commit count —
+ * in ONE transaction, so they are one state of the disk (SYNC §6.5): enough to show the app from a
+ * snapshot at once, checked against the metadata read with it. */
 export async function loadHead(): Promise<Head> {
-  const d = await db();
-  const [device, meta, hlc, snapshot] = await Promise.all([
-    d.get('kv', 'device'),
-    d.get('kv', 'meta'),
-    d.get('kv', 'hlc'),
-    d.get('kv', 'snapshot'),
-  ]);
-  return { device: device ?? null, meta: meta ?? null, hlc: hlc ?? '', snapshot: snapshot ?? null };
+  const head = await read(['kv'], async (tx) => {
+    const kv = tx.objectStore('kv');
+    const [device, meta, hlc, snapshot, commit, grant] = await Promise.all([
+      kv.get('device'),
+      kv.get('meta'),
+      kv.get('hlc'),
+      kv.get('snapshot'),
+      kv.get(COMMIT),
+      kv.get(GRANT),
+    ]);
+    return {
+      device: device ?? null,
+      meta: meta ?? null,
+      hlc: hlc ?? '',
+      snapshot: snapshot ?? null,
+      commit: (commit as number | undefined) ?? 0,
+      store: (grant as Grant | undefined)?.store ?? '',
+    };
+  });
+  opened ??= head.store;
+  return head;
+}
+
+/** The copy of the database this tab opened: the `store` of its first head read (a tab is one
+ * instance of this module). Every write this tab makes on behalf of the account — the device record,
+ * a device setting, a staged upload — carries it (`onBehalf`), and is refused once a wipe renewed the
+ * store, whatever the write waited on meanwhile (Kimi r12 finding 2). */
+let opened: string | null = null;
+
+/** Never a stored `store`: what a write on behalf of the account carries in a tab that has not read
+ * the head yet (it is refused). */
+const UNOPENED = 'unopened';
+
+/** A write on behalf of the account this tab opened, made now or once what it waits on is done (a
+ * renewal's round trip, a file being hashed): `device`, the record of the device `device` only;
+ * `setting`, this device's setting; `upload`, a file staged for `account`. Its transaction aborts
+ * (`FenceLost`) unless the database is still the copy the tab opened and, when named, the stored
+ * device is still `device` and belongs to `account`: a wipe and a new enrolment both move them. */
+export function onBehalf(what: 'device' | 'setting' | 'upload', of: { device?: string; account?: string } = {}): Fence {
+  return { owner: what, store: opened ?? UNOPENED, ...of };
+}
+
+/** The fence of an enrolment: it saves a new device record into the copy that is there when it
+ * starts (after the erasure that made room for it, if any), and is refused if another wipe lands
+ * before it is saved. */
+export async function enrolling(): Promise<Fence> {
+  const grant = await read(['kv'], async (tx) => (await tx.objectStore('kv').get(GRANT)) as Grant | undefined);
+  return { owner: 'enrol', store: grant?.store ?? '' };
+}
+
+/** The commit count now. A build reads the head and its op slices in separate transactions, so it
+ * reads this again after the last slice: a build whose slices are of a later commit than its head is
+ * discarded, never installed (CLIENTS §4: a displayed replica is one commit). */
+export async function loadCommit(): Promise<number> {
+  return read(['kv'], async (tx) => ((await tx.objectStore('kv').get(COMMIT)) as number | undefined) ?? 0);
 }
 
 /** Up to `n` persisted ops with ids after `after`, in id order (a slice of the replica). */
@@ -96,46 +172,173 @@ export async function deviceSetting<T>(key: string): Promise<T | undefined> {
   return (await db()).get('kv', `setting:${key}`);
 }
 
-export async function saveDeviceSetting(key: string, value: unknown): Promise<void> {
-  await (await db()).put('kv', value, `setting:${key}`);
+/**
+ * The lock grant (SYNC §6.5 fencing, CLIENTS §4.1), kept with the metadata it guards: `gen`, a
+ * counter that only grows (the order: the server keeps the newest it has seen, D-481), `token`, a
+ * fresh random 128-bit value per grant (what the fence compares), and `store`, a random value that
+ * names this copy of the database and changes only when it is wiped. The syncing tab is whoever
+ * holds the CURRENT grant. A tab the Web Lock is granted to claims a new one (`claimGeneration`)
+ * before it reads anything; every write of the shared sync state checks it first (`write`). A wipe
+ * clears everything else but never this record: it claims a new grant and a new `store` itself, so
+ * no write fenced before the wipe — the syncing tab's, or another tab's own ops — can land after it,
+ * whatever generation a later enrolment's first tab gets (Kimi r11 finding 4).
+ */
+const GRANT = 'lock_grant';
+/** Before the grant record: the bare counter (read once, when the next grant is claimed). */
+const LEGACY_GENERATION = 'lock_generation';
+
+interface Grant {
+  gen: number;
+  token: string;
+  store: string;
 }
 
-export async function saveSnapshot(snapshot: Snapshot): Promise<void> {
-  await (await db()).put('kv', snapshot, 'snapshot');
+/** A fresh random 128-bit value, as hex. */
+function random128(): string {
+  return [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-/** `opsOnly`: a tab that doesn't sync (another tab of this browser does, SYNC §6.1) saves the
- * ops it makes and nothing of the shared metadata, which the syncing tab owns. */
-export async function save(ch: Changes, opsOnly = false): Promise<void> {
-  if (opsOnly) {
-    if (!ch.ops.length) return;
-    const tx = (await db()).transaction('ops', 'readwrite');
-    for (const o of ch.ops) void tx.store.put(o);
-    await tx.done;
-    return;
+/** Who writes. `{ gen, token }`: the syncing tab, with the grant it claimed; the transaction aborts
+ * unless that is still the stored one. `{ open, store }`: a tab that doesn't sync writing the ops it
+ * made (`own-ops`: added, never over a stored copy), or every tab of a browser without Web Locks
+ * (`no-web-locks`: all of them sync, as before) — aborted unless the database is still the copy the
+ * tab opened (`store`, renewed by a wipe). `{ owner, store }`: a write on behalf of the account
+ * (`onBehalf`: the device record, a setting, an upload; `enrolling`: a new device record), aborted
+ * unless the database is still that copy and the stored device the one named. `{ open }`: only the
+ * two writes that move the fence itself, `claim` (the grant) and `wipe`; no store is written with an
+ * open fence (Kimi r12 finding 2). */
+export type Fence =
+  | { gen: number; token: string }
+  | { open: 'own-ops' | 'no-web-locks'; store: string }
+  | { owner: 'device' | 'setting' | 'upload' | 'enrol'; store: string; device?: string; account?: string }
+  | { open: 'claim' | 'wipe' };
+
+/** A fenced write found that another tab claimed the lock, or the database was wiped: nothing of
+ * it was written. */
+export class FenceLost extends Error {
+  constructor() {
+    super('another tab of this browser syncs now');
+    this.name = 'FenceLost';
   }
-  if (!ch.ops.length && !ch.removed?.length && ch.meta === undefined) {
-    const d = await db();
-    await d.put('kv', ch.hlc_last, 'hlc');
-    return;
-  }
+}
+
+type WriteTx = IDBPTransaction<unknown, string[], 'readwrite'>;
+
+/** The two writes that move the fence itself: ordered by IndexedDB, checked by nothing else. */
+const unfenced = (fence: Fence): boolean => 'open' in fence && (fence.open === 'claim' || fence.open === 'wipe');
+
+/** Whether the stored grant (and, for a write on behalf of the account, the stored device) still
+ * admits `fence`. Every fence but `claim` and `wipe` is checked; those two never come here. */
+function admits(grant: Grant | undefined, dev: DeviceRecord | undefined, fence: Fence): boolean {
+  if ('gen' in fence) return grant?.gen === fence.gen && grant.token === fence.token;
+  if (!('store' in fence) || (grant?.store ?? '') !== fence.store) return false;
+  if (!('owner' in fence)) return true;
+  if (fence.device !== undefined && dev?.device_id !== fence.device) return false;
+  return fence.account === undefined || dev?.account_id === fence.account;
+}
+
+const namesDevice = (fence: Fence): boolean => 'owner' in fence && (fence.device !== undefined || fence.account !== undefined);
+
+/**
+ * THE one way anything in `web/src/lib/sync/` writes IndexedDB (a source scan holds every other
+ * write to it: `fenced_writes_choke_point.rs`). One transaction. With a fence that carries a grant
+ * or a store, the stored grant is read first, and the whole transaction aborts (throwing
+ * `FenceLost`) unless it admits the fence. IndexedDB runs transactions over the same store one after
+ * another in the order they were made, so a tab that claimed the grant reads only after every write
+ * fenced with the old one has committed, and every such write made after that fails.
+ */
+async function write(stores: string[], fence: Fence, body: (tx: WriteTx) => void | Promise<void>): Promise<void> {
   const d = await db();
-  const tx = d.transaction(['ops', 'kv'], 'readwrite');
-  const ops = tx.objectStore('ops');
-  for (const o of ch.ops) void ops.put(o);
-  for (const id of ch.removed ?? []) void ops.delete(id);
-  const kv = tx.objectStore('kv');
-  if (ch.meta !== undefined) void kv.put(ch.meta, 'meta');
-  void kv.put(ch.hlc_last, 'hlc');
+  const fenced = !unfenced(fence);
+  const scope = fenced && !stores.includes('kv') ? [...stores, 'kv'] : stores;
+  const tx = d.transaction(scope, 'readwrite') as unknown as WriteTx;
+  if (fenced) {
+    const kv = tx.objectStore('kv');
+    const grant = (await kv.get(GRANT)) as Grant | undefined;
+    const dev = namesDevice(fence) ? ((await kv.get('device')) as DeviceRecord | undefined) : undefined;
+    if (!admits(grant, dev, fence)) {
+      tx.abort();
+      await tx.done.catch(() => {});
+      throw new FenceLost();
+    }
+  }
+  await body(tx);
   await tx.done;
 }
 
-export async function saveDevice(dev: DeviceRecord): Promise<void> {
-  await (await db()).put('kv', dev, 'device');
+/** Claim a new grant (the Web Lock was just granted to this tab): the fence it gives. */
+export async function claimGeneration(): Promise<{ gen: number; token: string }> {
+  let grant!: Grant;
+  await write(['kv'], { open: 'claim' }, async (tx) => {
+    const kv = tx.objectStore('kv');
+    const old = (await kv.get(GRANT)) as Grant | undefined;
+    const gen = old?.gen ?? (((await kv.get(LEGACY_GENERATION)) as number | undefined) ?? 0);
+    grant = { gen: gen + 1, token: random128(), store: old?.store ?? '' };
+    await kv.put(grant, GRANT);
+  });
+  return { gen: grant.gen, token: grant.token };
 }
 
-export async function queueBlob(upload: BlobUpload): Promise<void> {
-  await (await db()).put('blob_uploads', upload);
+/** Whether `fence` still holds: a read, right before a socket write (`sendFenced`) or opening one,
+ * or before a file goes into the offline cache (which is not IndexedDB). */
+export async function fenceHolds(fence: Fence): Promise<boolean> {
+  if (unfenced(fence)) return true;
+  return read(['kv'], async (tx) => {
+    const kv = tx.objectStore('kv');
+    const grant = (await kv.get(GRANT)) as Grant | undefined;
+    const dev = namesDevice(fence) ? ((await kv.get('device')) as DeviceRecord | undefined) : undefined;
+    return admits(grant, dev, fence);
+  });
+}
+
+/** This device's setting `key`, in the copy this tab opened (`onBehalf('setting')`). */
+export async function saveDeviceSetting(key: string, value: unknown, fence: Fence): Promise<void> {
+  await write(['kv'], fence, (tx) => void tx.objectStore('kv').put(value, `setting:${key}`));
+}
+
+export async function saveSnapshot(snapshot: Snapshot, fence: Fence): Promise<void> {
+  await write(['kv'], fence, (tx) => void tx.objectStore('kv').put(snapshot, 'snapshot'));
+}
+
+/** Save `ch`. The syncing tab (`{ gen }`, or `no-web-locks`): its ops, removals, metadata and clock
+ * in one transaction, with the commit count raised when any of the first three changed (the new
+ * count is returned: the syncing tab tells the other tabs). A tab that doesn't sync (`own-ops`, SYNC
+ * §6.1): the ops it made, each only if no copy is stored (another tab's copy is never replaced), and
+ * nothing of the shared metadata (null). */
+export async function save(ch: Changes, fence: Fence): Promise<number | null> {
+  if ('open' in fence && fence.open === 'own-ops') {
+    if (!ch.ops.length) return null;
+    await write(['ops'], fence, async (tx) => {
+      const ops = tx.objectStore('ops');
+      await Promise.all(ch.ops.map(async (o) => { if ((await ops.get(o.id)) === undefined) await ops.put(o); }));
+    });
+    return null;
+  }
+  let commit: number | null = null;
+  await write(['ops', 'kv'], fence, async (tx) => {
+    const ops = tx.objectStore('ops');
+    for (const o of ch.ops) void ops.put(o);
+    for (const id of ch.removed ?? []) void ops.delete(id);
+    const kv = tx.objectStore('kv');
+    if (ch.meta !== undefined) void kv.put(ch.meta, 'meta');
+    void kv.put(ch.hlc_last, 'hlc');
+    if (ch.ops.length || ch.removed?.length || ch.meta !== undefined) {
+      commit = (((await kv.get(COMMIT)) as number | undefined) ?? 0) + 1;
+      await kv.put(commit, COMMIT);
+    }
+  });
+  return commit;
+}
+
+/** The device record: a renewal or a sign-out of the device it names (`onBehalf('device', {
+ * device })`), or an enrolment (`enrolling`). */
+export async function saveDevice(dev: DeviceRecord, fence: Fence): Promise<void> {
+  await write(['kv'], fence, (tx) => void tx.objectStore('kv').put(dev, 'device'));
+}
+
+/** A file staged for its account (`onBehalf('upload', { account })`, taken when staging began). */
+export async function queueBlob(upload: BlobUpload, fence: Fence): Promise<void> {
+  await write(['blob_uploads'], fence, (tx) => void tx.objectStore('blob_uploads').put(upload));
 }
 
 export async function pendingBlobs(): Promise<BlobUpload[]> {
@@ -146,29 +349,26 @@ export async function pendingBlob(hash: string): Promise<Blob | undefined> {
   return ((await db()).get('blob_uploads', hash) as Promise<BlobUpload | undefined>).then((r) => r?.blob);
 }
 
-export async function uploadedBlob(hash: string): Promise<void> {
-  await (await db()).delete('blob_uploads', hash);
+export async function uploadedBlob(hash: string, fence: Fence): Promise<void> {
+  await write(['blob_uploads'], fence, (tx) => void tx.objectStore('blob_uploads').delete(hash));
 }
 
 /** The server refused this upload for good (a quota, a suspension, a bad hash): keep the bytes and
  * the reason, so Sync issues can show it and the uploader stops retrying it every ten seconds. */
-export async function blockBlob(hash: string, code: string, message: string, at: number): Promise<void> {
-  const d = await db();
-  const upload = (await d.get('blob_uploads', hash)) as BlobUpload | undefined;
-  if (!upload) return;
-  await d.put('blob_uploads', { ...upload, blocked: { code, message, at } });
+export async function blockBlob(hash: string, code: string, message: string, at: number, fence: Fence): Promise<void> {
+  await write(['blob_uploads'], fence, async (tx) => {
+    const store = tx.objectStore('blob_uploads');
+    const upload = (await store.get(hash)) as BlobUpload | undefined;
+    if (upload) await store.put({ ...upload, blocked: { code, message, at } });
+  });
 }
 
 /** Clear that refusal: the next flush tries this upload again (the person's Retry). */
-export async function retryBlob(hash: string): Promise<void> {
-  const d = await db();
-  const upload = (await d.get('blob_uploads', hash)) as BlobUpload | undefined;
-  if (!upload) return;
-  await d.put('blob_uploads', {
-    hash: upload.hash,
-    blob: upload.blob,
-    mime: upload.mime,
-    account_id: upload.account_id,
+export async function retryBlob(hash: string, fence: Fence): Promise<void> {
+  await write(['blob_uploads'], fence, async (tx) => {
+    const store = tx.objectStore('blob_uploads');
+    const upload = (await store.get(hash)) as BlobUpload | undefined;
+    if (upload) await store.put({ hash: upload.hash, blob: upload.blob, mime: upload.mime, account_id: upload.account_id });
   });
 }
 
@@ -177,11 +377,19 @@ export async function blockedBlobs(): Promise<BlobUpload[]> {
   return ((await pendingBlobs()) as BlobUpload[]).filter((u) => u.blocked);
 }
 
-/** Every store of this browser's copy. Only `erase.ts` calls it (D-152). */
+/** Every store of this browser's copy. Only `erase.ts` calls it (D-152). The grant record stays and
+ * moves on — a new generation, a new token and a new `store` — and the commit count keeps growing:
+ * every write fenced before the wipe, queued anywhere, is refused after it (Kimi r11 finding 4). */
 export async function wipe(): Promise<void> {
-  const d = await db();
-  const tx = d.transaction(['ops', 'kv', 'blob_uploads'], 'readwrite');
-  await Promise.all([tx.objectStore('ops').clear(), tx.objectStore('kv').clear(), tx.objectStore('blob_uploads').clear(), tx.done]);
+  await write(['ops', 'kv', 'blob_uploads'], { open: 'wipe' }, async (tx) => {
+    const kv = tx.objectStore('kv');
+    const old = (await kv.get(GRANT)) as Grant | undefined;
+    const gen = old?.gen ?? (((await kv.get(LEGACY_GENERATION)) as number | undefined) ?? 0);
+    const commit = ((await kv.get(COMMIT)) as number | undefined) ?? 0;
+    await Promise.all([tx.objectStore('ops').clear(), kv.clear(), tx.objectStore('blob_uploads').clear()]);
+    await kv.put({ gen: gen + 1, token: random128(), store: random128() } satisfies Grant, GRANT);
+    await kv.put(commit + 1, COMMIT);
+  });
 }
 
 /** The unsaved-ops journal with `ops` added (tabs of one browser share it): by op id, `ops`' copy

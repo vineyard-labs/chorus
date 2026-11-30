@@ -602,15 +602,20 @@ code and text. Shared with server only: data types, `op` (validation, `message_s
     waiting"), and `hard` grows with each chosen batch, so a dependent always waits one round trip per
     level (`a_dependent_never_rides_in_the_same_batch_as_what_it_names`, P-3). A walk cut short by
     `PUMP_SCAN` is never taken for a cycle: only a full scan with no `hard` blocker sends the earliest
-    op of a synthetic cycle, so the pump cannot deadlock and the outbox order cannot decide a chain
-    (`a_scan_cut_short_by_the_bound_is_not_a_cycle`, `a_cycle_of_two_pending_ops_does_not_deadlock`).
+    member of a synthetic cycle (following "waits for" links, never a dependent of it), so the pump
+    cannot deadlock and the outbox order cannot decide a chain
+    (`a_scan_cut_short_by_the_bound_is_not_a_cycle`, `a_cycle_of_two_pending_ops_does_not_deadlock`,
+    `a_cycle_behind_a_long_head_sends_a_member_of_the_cycle`). A walk cut short with nothing in
+    flight is resumed in the same pump, so the pump never goes idle with no event to wake it
+    (`a_welcome_sends_a_creator_behind_a_long_blocked_head`).
     Creating entities are classified only by `op::creates` (+ `op::set_upserts` for upsert-only tables,
     through `op::creates_for_send`), never by a payload walk, and the `(table, entity)` pair they make
     is built in exactly one place, `sync::created_dep` (`sync::stored_dep` is its `op::creates`-only
-    wrapper), so the pump and `parent_state` agree: `pending_creates` walks the new outbox, the pump
-    keeps the pair of every restore copy it pushed (in flight or held) in `restore_creates`, so a
-    large restore is classified once per batch instead of once per op per pump
-    (`a_large_restore_is_classified_once_not_once_per_pump`), and a refused upsert-only parent reads
+    wrapper), so the pump and `parent_state` agree: `pending_creates` walks the new outbox every
+    pump, `restoring_creates` is indexed once per connection (`ClientEngine`'s `Creators`, checked
+    against `ClientStore::unaccepted` on every hit), so a large restore is classified once
+    (`a_large_restore_is_classified_once_not_once_per_pump`) and restore copies obey the rule among
+    themselves (`a_restoring_reaction_waits_across_a_batch_boundary`), and a refused upsert-only parent reads
     `Rejected` at once (`an_upsert_only_parent_holds_and_reads_rejected_like_a_create`,
     `a_held_restore_copy_holds_a_new_op_that_names_it`). Keying by `(table, entity)` means a thread
     sharing its parent message's UUID never collides. Rejected/dismissed ops leave `in_flight`/`held`

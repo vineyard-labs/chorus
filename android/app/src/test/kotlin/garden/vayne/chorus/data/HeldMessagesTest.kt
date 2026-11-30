@@ -17,7 +17,15 @@ class HeldMessagesTest {
     }
 
     @Test fun heldOpsDoNotKeepTheBackgroundSocketLeaseOpen() {
-        assertTrue(HeldMessages.caughtUp(2UL, 2))
-        assertFalse(HeldMessages.caughtUp(3UL, 2))
+        assertTrue(HeldMessages.caughtUp(true, 2UL, 2))
+        assertFalse(HeldMessages.caughtUp(true, 3UL, 2))
+    }
+
+    /** D-467 rule 3 (Astra r7 #5): core's `settled()` decides, not a count of caught scopes. The
+     *  last restore ack asks for a check (and maybe a repair and its sweep): until core says
+     *  settled the lease stays, even when every op left is held, a held restore copy included. */
+    @Test fun anUnsettledEngineKeepsTheLeaseEvenWithOnlyHeldOpsLeft() {
+        assertFalse(HeldMessages.caughtUp(false, 0UL, 0))
+        assertFalse(HeldMessages.caughtUp(false, 1UL, 1))
     }
 }

@@ -20,6 +20,12 @@ pub fn projection_snapshot_compatible(digest_json: &str) -> bool {
     api::projection_snapshot_compatible(digest_json)
 }
 
+/// Whether a cold-start snapshot saved under `key` may be shown with the saved metadata (SYNC §6.5).
+#[wasm_bindgen(js_name = snapshotShows)]
+pub fn snapshot_shows(meta_json: &str, key: &str) -> bool {
+    api::snapshot_shows(meta_json, key)
+}
+
 #[wasm_bindgen(js_name = memberHandles)]
 pub fn member_handles(input_json: &str) -> Result<String, JsError> {
     wrap(api::member_handles(input_json))
@@ -238,6 +244,12 @@ impl WebReplica {
         self.0.projection_digest()
     }
 
+    /// The key a cold-start snapshot is saved with: what the read rule depends on (SYNC §6.5).
+    #[wasm_bindgen(js_name = shownKey)]
+    pub fn shown_key(&self) -> String {
+        self.0.shown_key()
+    }
+
     pub fn create(&mut self, new_op_json: &str, device_now_json: &str, random: &[u8]) -> Result<String, JsError> {
         wrap(self.0.create(new_op_json, device_now_json, random))
     }
@@ -248,15 +260,10 @@ impl WebReplica {
         wrap(self.0.adopt_local(ops_json, now as i64))
     }
 
-    /// The syncing tab's saved op copies and evicted ids (JSON arrays): this tab catches up.
+    /// The syncing tab's saved op copies and evicted ids (JSON arrays), as it broadcast them: this
+    /// tab catches up. Not a takeover: that builds a replica again from what is saved.
     pub fn absorb(&mut self, ops_json: &str, removed_json: &str) -> Result<(), JsError> {
         self.0.absorb(ops_json, removed_json).map_err(|m| JsError::new(&m))
-    }
-
-    /// This tab takes over syncing from what the last syncing tab saved.
-    #[wasm_bindgen(js_name = reloadMeta)]
-    pub fn reload_meta(&mut self, meta_json: &str, hlc_last: &str, now: f64) -> Result<(), JsError> {
-        self.0.reload_meta(meta_json, hlc_last, now as i64).map_err(|m| JsError::new(&m))
     }
 
     /// A windowed replica (SYNC §6.5): keep message-family ops written since `window` (epoch
@@ -264,6 +271,13 @@ impl WebReplica {
     #[wasm_bindgen(js_name = setWindow)]
     pub fn set_window(&mut self, window: Option<f64>) {
         self.0.set_window(window.map(|w| w as i64));
+    }
+
+    /// The tab's lock generation, said in the next hello (D-481): the server refuses pushes from an
+    /// older one (`stale_tab`). `undefined`: not fenced (no Web Locks).
+    #[wasm_bindgen(js_name = setFence)]
+    pub fn set_fence(&mut self, fence: Option<f64>) {
+        self.0.set_fence(fence.filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64));
     }
 
     pub fn connect(&mut self, clock_json: &str, token: &str) -> Result<String, JsError> {
@@ -280,7 +294,7 @@ impl WebReplica {
     }
 
     /// "Sync everything now": frames asking for every scope again (empty unless live).
-    pub fn recheck(&self) -> String {
+    pub fn recheck(&mut self) -> String {
         self.0.recheck()
     }
 

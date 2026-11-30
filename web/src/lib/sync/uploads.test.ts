@@ -31,6 +31,8 @@ vi.mock('./persist', () => ({
     if (u) delete u.blocked;
   },
   blockedBlobs: async () => store.uploads.filter((u) => u.blocked),
+  onBehalf: () => ({ owner: 'upload', store: '' }),
+  fenceHolds: async () => true,
 }));
 vi.mock('./blobs', () => ({ keepBlob: async () => {} }));
 vi.mock('./device', () => ({ apiBase: () => 'http://server/api/v1' }));
@@ -86,7 +88,7 @@ describe('uploads the server refuses for good', () => {
     await flushUploads(device);
     expect(answers).toHaveLength(0); // nothing was asked of the server
 
-    await persist.retryBlob(one.hash);
+    await persist.retryBlob(one.hash, persist.onBehalf('upload'));
     answers.push(new Response(null, { status: 404 }), new Response(null, { status: 201 }));
     await flushUploads(device);
     expect(one.blocked).toBeUndefined();
