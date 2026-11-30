@@ -238,7 +238,7 @@ channel of another space is refused "in another space", as the reference's
 | `RestoreAllowed` | live | `restore::allowed` (D-053) | `g8_right_write` |
 | `PollVote` | live | `polls::vote_denied`/`close_denied` | `g8_right_write` |
 | `PollNudge` | live | `polls::nudge_denied` | `g8_right_write` |
-| `EmojiName` | live | the emoji name pre-check | `g8_right_write` (emoji name); **Q60**: the projection's unique index still refuses a restored collision (`unprocessable`), pinned until the owner answers |
+| `EmojiName` | live | the emoji name pre-check | `g8_right_write` (emoji name); a replayed collision is stored and renamed to the first free `name_2` (D-485) |
 
 Not refusals, and outside the registry: the holds (`WriteDenial::hold`, `blob_pending`, `slow_mode`,
 all live-only), the D-167 suspension hold (a device push of a suspended account waits, in both
@@ -1282,8 +1282,20 @@ reasons).
   still answers a hidden channel exactly like a never-seen one.
 - **The emoji name rule is live-only (G8)**, but the projection's unique index cannot store two live
   emoji with one name, so a replayed collision is still refused at the projection. How the restored
-  one is kept and shown is owner question Q60; `reg_r9_restore_replay_emoji_name_collision_matches_reference`
-  is its acceptance test (ignored until then) and the table's `EmojiName` row pins today's answer.
+  one is kept and shown is owner question Q60 (answered in round 11: D-485).
+
+**Round 11 (D-485, answers Q60).** A restore replay of a custom emoji whose name a live emoji took
+meanwhile is accepted (the reference's `Mode::Replay` answer) and stored under the first free
+`name_2`, `name_3`, … (`chorus_core::emoji::suffixed`, trimmed to stay a valid name). The emoji the
+server received first keeps the name: the projection writes rows in the log's order and gives a row
+whose name another live row holds the free name (`project::emoji_name_in_force`), and ingest records
+the rename in the same transaction as a server-authored `emoji.set {name}`, a derived op, so web,
+Android, an export and a rebuild all fold the same name. The `EmojiName` row now compares equal
+(no owner question is left in the table); a live create of a taken name, the new name included, is
+still refused `conflict`. Messages are unaffected: a `:name:` in a message carries the emoji id it
+was written with (D-054), so it keeps drawing that emoji under whatever name it has now. Cases:
+`reg_r9_restore_replay_emoji_name_collision_matches_reference` (un-ignored), `d485_*` in
+`access_damaged.rs`, core `emoji::tests`, and the client pickers (`CustomEmojiTest`, `data.test.ts`).
 
 **Seeds and shrinking.** The test builds its own `ProptestConfig`: `cases` from `ACCESS_CASES`
 (default 18), `rng_seed: RngSeed::Fixed(ACCESS_SEED)` (nightly passes a date seed and prints it),
@@ -1580,7 +1592,7 @@ From the round-9 re-review (Kimi), answered in round 10:
 | --- | --- | --- |
 | Medium 3 "every refusal site" was a hand list, and missed standing G0 rules | the `refusal_sites!` registry and the sealed `WriteDenial`: every refusal names `StandingSite`/`LiveSite` where it is built, a §6.5 scan fails on any other construction or a bare refusal ack, and the replay table iterates `RefusalSite::ALL` through an exhaustive `match`; the reference gained the handle-shape and relationship-type rules | `every_refusal_site_answers_like_the_reference_in_replay`, `choke_point_catches_planted_bypasses_and_ignores_tests_and_comments`, `gate_g0_handle_shape_and_relationship_type_stand_in_a_replay` |
 | High 1 replay wrote into a hidden channel of another space | the replay's G5 checks are raw: `foreign_scope`/`foreign_space` take the mode and keep their reach suppressions live-only | `reg_r9_restore_replay_hidden_foreign_channel_is_refused` |
-| High 2 the emoji name collision was a permanent replay refusal | the pre-check is live-only (G8); the projection's unique index still refuses the restored row, so the answer waits on owner question Q60 and is pinned | `reg_r9_restore_replay_emoji_name_collision_matches_reference` (ignored until Q60), the table's `EmojiName` row |
+| High 2 the emoji name collision was a permanent replay refusal | the pre-check is live-only (G8); round 11 (D-485, answering Q60) stores the restored emoji under the first free `name_2` and records the rename as a server `emoji.set` | `reg_r9_restore_replay_emoji_name_collision_matches_reference`, `d485_*`, the table's `EmojiName` row |
 
 ---
 

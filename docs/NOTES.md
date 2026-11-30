@@ -3592,6 +3592,20 @@ copy to rebuild; do it before a gate in a worktree that shares the target direct
   extraction-only field never becomes a gate target. Keep the two tables in step when a reader starts
   reading a new id.
 
+## ACCESS-1a review round 11: a restored emoji whose name is taken (D-485, 2026-11-30)
+
+- **A rename only the server's projection knows never reaches a client.** Web and Android project
+  the op log themselves (`chorus_core::projector`), each row from its own ops in HLC order, and know
+  nothing of the server's arrival order, so a projection-only rename would leave both emoji named
+  `:tada:` in every picker. The projection still renames when it writes the row (the store and a
+  rebuild never hold two live emoji with one name), and ingest writes that name back as a
+  server-authored `emoji.set`, a derived op returned with the ack. Its clock must beat every op on
+  the emoji, not just the server's last clock: the restored op's clock is the device's, and a set
+  that loses the name field (LWW) would bring the collision back on every replica.
+- **A test world's clock is not real time.** The access fixtures advance `w.now` by 100 ms per op,
+  so an op pushed after a replay at `w.now + 600` can carry an *older* clock than the server's
+  derived op and lose LWW; set `w.now` past the replay before pushing the "later" op.
+
 ## ACCESS-1a review round 10: a refusal names its class where it is built (2026-11-30)
 
 - **A list of "every site" kept by hand misses sites; a type that every refusal must name does

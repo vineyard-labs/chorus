@@ -9,9 +9,9 @@ All questions from the 2026-09-23 spec round are answered (D-045 to D-054). Q14 
 
 | # | Question | Default until answered |
 | --- | --- | --- |
-| Q60 | **ACCESS-1a r10:** A restore replay can bring back an emoji whose name another live emoji took meanwhile (a backup taken before emoji A was made, restored, then emoji B made with the same name before A's device comes back). `ACCESS.md` §2.2 says the name rule is live-only and the reference accepts A, but two live emoji cannot share a name. Recommendation: keep A stored but without a usable name (hidden from the picker; `:name:` keeps meaning B) until an admin renames it, shown in the emoji settings as "name taken". Other option: show A under a disambiguated name (e.g. `:name_2:`). | **Refused as today**: the replayed op is not stored (the restore report names it, `unprocessable`); live creation of a taken name stays refused. |
 | Q46 | **D-442 (D3 r8):** Threads nest at most 32 levels under a root channel (creating deeper is refused with `"Threads can't nest deeper than 32 levels"`; any pre-existing chain deeper than the cap fails closed and is logged once). Keep 32 or change the cap? | **32 levels** (refuse deeper on `channel.create`; fail closed if pre-existing). |
 
+Q60 (a restored emoji whose name a live one took) was answered 2026-11-30: stored and renamed to the first free `name_2`; the one the server received first keeps the name (D-485).
 Q18 (past-history corrections while following) was answered 2026-10-25: keep following (D-083).
 Q19 (additional-front follower access) was answered 2026-10-25: explicit grants are required (D-084).
 Q24 (a friend's member count) was answered 2026-11-08: only what is shared (D-138).
