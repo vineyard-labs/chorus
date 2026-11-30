@@ -264,7 +264,9 @@ Four questions a local backup answers, kept apart (round 5, D-466):
   never lets an older copy be deleted. A snapshot published before the marker existed (an upgrade)
   is checked once by the next rotation, which writes it: an upgrade neither hides a good old backup
   nor deletes one. The marker does not protect bytes: the pool's keep set is every complete
-  snapshot's manifest, marked or not (rule 1 above).
+  snapshot's manifest, marked or not (rule 1 above). The nightly and `chorus-server backup` always
+  take a copy, even when nothing changed since the last one (D-484): an idle server is bounded by
+  rotation below, not by a skip.
 - Chorus takes over a backup directory (`backup.dir`, or `backup --to <dir>`) only when it is new,
   empty, or already marked with `.chorus-backups`; it then writes the marker and makes the
   directory owner-only. A directory holding anything else, even only entries named the way Chorus
@@ -298,7 +300,9 @@ Four questions a local backup answers, kept apart (round 5, D-466):
   (manifest bounds, the database checksum, every attachment's bytes, SQLite integrity, the migration,
   the projection rebuild). A copy a restore would refuse never displaces the last restorable one, a
   doomed copy with no passing keeper newer than it stays (rule 1), and with no restorable copy in
-  rotation, every copy stays. A check a crash leaves behind is removed by
+  rotation, every copy stays. An older copy also goes when a retained, verified copy with the same
+  data order names every attachment it names: equal data is enough only when nothing unique is lost
+  (D-484). A check a crash leaves behind is removed by
   the next backup once it is a day old. After a snapshot rotates out - and whether or not one did -
   the backup pool reclaims attachments no complete snapshot's manifest names (rule 1 above; and a
   purge waits for a copying run before removing a purged attachment's pool copy; one that a run
