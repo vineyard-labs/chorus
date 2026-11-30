@@ -7,13 +7,14 @@
     python scripts/verify.py --changed  # only the stages what changed since main can affect (D-118)
     python scripts/verify.py --changed=REF  # the same, since REF
     python scripts/verify.py --release  # the Rust tests on the shipping profile (10-15 min after a change)
-    python scripts/verify.py --perf     # the Rust test stage runs ONLY the wall-clock budget tests,
+    python scripts/verify.py --perf     # the Rust test stage runs ONLY the budget and load-sensitive tests,
                                         # each alone and in series (merges and deploys; gate -Perf)
 
 The wall-clock budget tests (TIMING_TESTS) are skipped by every other run: their numbers hold only
 on a quiet machine, so another checkout compiling fails them without saying anything about the
 commit. Each name is checked against `cargo test -- --list` first, so a renamed test fails the run
-instead of silently leaving the list.
+instead of silently leaving the list. The load-sensitive tests (LOAD_SENSITIVE_TESTS) are treated
+the same way: skipped by default, run by --perf alone, under the same name check.
 
 It also runs scripts/api-check.py (docs/API.md documents every route).
 
@@ -70,6 +71,18 @@ TIMING_TESTS = (
     'resolve_500_members',
 )
 
+# Load-sensitive tests: no millisecond budget of their own, but a fixed wall-clock wait inside them
+# that a machine busy with another checkout's compile outruns, so they fail for the load, not the
+# commit (each passes alone). Skipped by default and run by --perf alone, like TIMING_TESTS, under
+# the same name check (an entry must match exactly one test).
+LOAD_SENSITIVE_TESTS = (
+    # tests/chaos.rs `chaos`: the world's setup settles for a fixed time, then asserts
+    # "A's other device has the ack"
+    'chaos',
+    # blobs.rs `blobs::tests`: the sweep cursor under a page of in-flight uploads (full-gate-only)
+    'a_page_of_uploads_in_flight_does_not_reset_the_sweep',
+)
+
 
 def stages_for(paths):
     stages = set()
@@ -121,9 +134,9 @@ def cargo_test(profile, extra):
 
 
 def listed_tests(profile):
-    """The test names cargo would run, so TIMING_TESTS is checked against the real names."""
+    """The test names cargo would run, so both test lists are checked against the real names."""
     cmd = ['cargo', 'test', '--workspace', '--profile', profile, '--', '--list']
-    print(f'\n▶ {" ".join(cmd)}  (checking TIMING_TESTS)', flush=True)
+    print(f'\n▶ {" ".join(cmd)}  (checking TIMING_TESTS, LOAD_SENSITIVE_TESTS)', flush=True)
     started = time.monotonic()
     r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, encoding='utf-8', errors='replace')
     TIMES.append((time.monotonic() - started, ' '.join(cmd)))
@@ -141,10 +154,11 @@ def listed_tests(profile):
 
 
 def timing_tests(profile):
-    """Fails on a stale or ambiguous TIMING_TESTS entry; returns the names to skip or to run."""
+    """Fails on a stale or ambiguous TIMING_TESTS or LOAD_SENSITIVE_TESTS entry; returns the names to
+    skip or to run (the budget tests first, then the load-sensitive ones)."""
     names = listed_tests(profile)
     hits, stale = {}, []
-    for entry in TIMING_TESTS:
+    for entry in (*TIMING_TESTS, *LOAD_SENSITIVE_TESTS):
         found = sorted(n for n in names if entry in n)
         if not found:
             stale.append(entry)
@@ -153,12 +167,17 @@ def timing_tests(profile):
     ambiguous = {e: f for e, f in hits.items() if len(f) > 1}
     if stale or ambiguous:
         for entry in stale:
-            print(f'\n✗ TIMING_TESTS names no test: {entry} (renamed or removed; update scripts/verify.py)', file=sys.stderr)
+            print(f'\n✗ {list_of(entry)} names no test: {entry} (renamed or removed; update scripts/verify.py)', file=sys.stderr)
         for entry, found in ambiguous.items():
-            print(f'\n✗ TIMING_TESTS matches more than one test: {entry} -> {found}; make it unique', file=sys.stderr)
+            print(f'\n✗ {list_of(entry)} matches more than one test: {entry} -> {found}; make it unique', file=sys.stderr)
         timings()
         sys.exit(1)
-    return [f for e in TIMING_TESTS for f in hits[e]]
+    return [f for e in (*TIMING_TESTS, *LOAD_SENSITIVE_TESTS) for f in hits[e]]
+
+
+def list_of(entry):
+    """Which list an entry belongs to, for the stale/ambiguous message."""
+    return 'TIMING_TESTS' if entry in TIMING_TESTS else 'LOAD_SENSITIVE_TESTS'
 
 
 def bundle_budgets(dist):
@@ -242,11 +261,11 @@ def main():
             # only hold in optimised builds. Without release's link-time work (Cargo.toml, D-118).
             profile, env = 'gate', None
         if perf:
-            # only the wall-clock budget tests, each alone and in series (merges and deploys)
+            # only the budget and load-sensitive tests, each alone and in series (merges, deploys)
             for name in timing_tests(profile):
                 run(cargo_test(profile, ['--nocapture', name]), env=env)
         else:
-            # the budget tests are skipped: they fail for another checkout's compile, not the commit
+            # both lists are skipped: they fail for another checkout's compile, not the commit
             skip = [a for name in timing_tests(profile) for a in ('--skip', name)]
             run(cargo_test(profile, skip), env=env)
     if 'wasm' in stages:

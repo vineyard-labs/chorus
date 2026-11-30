@@ -140,6 +140,12 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   (`search_scale`, `activity_scale`, `authors_scale`, `notifier_scale`) stay in the default run:
   they assert shapes and relative cost, not an absolute number of milliseconds; the web
   `search.test.ts` 16 ms tests also stay (vitest has no exclusion the test honours).
+- Load-sensitive tests are named once in `scripts/verify.py` `LOAD_SENSITIVE_TESTS` and handled
+  like `TIMING_TESTS` (skipped by default, run by `--perf` alone, the same name check): tests with
+  no millisecond budget but a fixed wall-clock wait a loaded machine outruns, each passing alone.
+  Today: `chaos` (`tests/chaos.rs`; its setup asserts "A's other device has the ack" after a
+  fixed settle, the flake core-deps r7 and r13 gates hit) and
+  `blobs::tests::a_page_of_uploads_in_flight_does_not_reset_the_sweep` (full-gate-only).
 - `F:\DunBuild\chorus-gate.ps1` now touches `crates/chorus-core/src/lib.rs` (mtime only) and
   removes `chorus-acc-diff-*` directories older than 2 h in the env's `CARGO_TARGET_DIR` before
   verify (the differential test leaves them; they filled F: on 2026-11-28), and logs both.
