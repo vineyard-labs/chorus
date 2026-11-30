@@ -123,9 +123,7 @@ chorus-server account resume <account>                     # write again (both a
 chorus-server account quota <account> <MiB>|none           # stored-file quota; `none` = config default,
                                                            # 0 = no limit for this account
 chorus-server account show <account>                       # suspension, quota, bytes and files used, the log
-chorus-server backup [--to path] [--force]  # online backup (VACUUM INTO: no free pages, D-457) + blob
-                                        # manifest; with nothing new since the newest verified copy it
-                                        # prints one line and makes none; --force makes one anyway
+chorus-server backup [--to path]        # online backup (VACUUM INTO: no free pages, D-457) + blob manifest
 chorus-server restore --from <snapshot> --into <new dir>   # verifies, bumps epoch (SYNC.md §7.3)
 chorus-server rebuild [--in-place]      # rebuild all projections from the op log, server stopped: built in a
                                         # fresh file (no journal), checked, swapped in (R19); --in-place: the old way
@@ -266,11 +264,7 @@ Four questions a local backup answers, kept apart (round 5, D-466):
   never lets an older copy be deleted. A snapshot published before the marker existed (an upgrade)
   is checked once by the next rotation, which writes it: an upgrade neither hides a good old backup
   nor deletes one. The marker does not protect bytes: the pool's keep set is every complete
-  snapshot's manifest, marked or not (rule 1 above). A night with nothing new since the newest
-  verified copy on the live database's branch - the same purge generation, last op and branch - takes
-  no copy: that older copy is the night's backup, so "already taken today" counts it and an idle
-  server keeps one copy of its data, not one per night; `chorus-server backup` says so in one plain
-  line and `--force` takes one anyway.
+  snapshot's manifest, marked or not (rule 1 above).
 - Chorus takes over a backup directory (`backup.dir`, or `backup --to <dir>`) only when it is new,
   empty, or already marked with `.chorus-backups`; it then writes the marker and makes the
   directory owner-only. A directory holding anything else, even only entries named the way Chorus

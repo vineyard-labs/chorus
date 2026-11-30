@@ -1646,17 +1646,13 @@ fn ineligible_snapshot_dirs(root: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Is this night backed up? A finished snapshot of `date` (`YYYYMMDD`) that a restore has accepted,
-/// or nothing new since the newest verified copy on the live database's branch (round 8): a night
-/// with no new data is covered by the copy the last one took, so no second copy is made and the
-/// schedule does not try every minute. Only a verified snapshot counts - an interrupted attempt, or
-/// one damaged after publication, is taken again (Astra R2-3, round 4) - and a night with new data
-/// is taken as it always was. What the nightly schedule asks.
-fn has_snapshot_for(cfg: &Config, root: &Path, date: &str) -> anyhow::Result<bool> {
+/// Is there a finished snapshot of `date` (`YYYYMMDD`) in `root` that a restore has accepted? What
+/// the nightly schedule asks: only a verified snapshot counts, so an interrupted attempt, or one
+/// damaged after publication, is taken again (Astra R2-3, round 4). Every night takes a copy
+/// (D-484), so nothing new is not a reason to take none.
+fn has_snapshot_for(root: &Path, date: &str) -> anyhow::Result<bool> {
     let prefix = format!("chorus-{date}");
-    let today =
-        snapshots(root)?.iter().any(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&prefix)));
-    Ok(today || unchanged_since_verified_copy(cfg, root).is_some())
+    Ok(snapshots(root)?.iter().any(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&prefix))))
 }
 
 /// Keep the newest snapshot for each day, Monday-based week and month up to each configured count.
@@ -1768,68 +1764,18 @@ pub(crate) fn kept_from_before_a_restore(cfg: &Config) -> usize {
     snapshots(&cfg.backup_dir()).map(|found| found.iter().filter(|path| !on_branch(path, &live)).count()).unwrap_or(0)
 }
 
-/// Where a database's data sits along its branch's history: the purge counter it holds, then the
-/// last op its log holds. A purge raises the counter in its transaction, and between purges the op
-/// log only grows, so a copy taken later is never lower in this order. `None` is not an option here:
-/// a database that cannot be read is the caller's answer ([`unchanged_since_verified_copy`] takes
-/// none; [`may_delete`] deletes nothing).
-fn data_order(conn: &Connection) -> anyhow::Result<(i64, i64)> {
-    let generation = generation(conn)?;
-    let last_op: i64 = conn.query_row("SELECT coalesce(max(seq), 0) FROM op", [], |row| row.get(0))?;
-    Ok((generation, last_op))
-}
-
 /// Where a snapshot's data sits along its branch's history: the purge counter it holds, then the
-/// last op its log holds (see [`data_order`]). A name is the local clock at the time it was taken,
-/// and a clock that ran ahead makes an older copy's name sort newer (round 6 item 1). Across a
-/// restore it says nothing: compare it only between copies on one branch ([`on_branch`], round 7
-/// item 2). `None` when the copy's database cannot be read.
+/// last op its log holds. A purge raises the counter in its transaction, and between purges the op
+/// log only grows, so on one branch a copy taken later is never lower in this order - whatever its
+/// name says. Across a restore it says nothing: compare it only between copies on one branch
+/// ([`on_branch`], round 7 item 2).
+/// A name is the local clock at the time it was taken, and a clock that ran ahead makes an older
+/// copy's name sort newer (round 6 item 1). `None` when the copy's database cannot be read.
 fn content_order(snapshot: &Path) -> Option<(i64, i64)> {
     let database = open_immutable_readonly(&snapshot.join(DATABASE_NAME)).ok()?;
-    data_order(&database).ok()
-}
-
-/// The one answer to "is there nothing new to keep since the newest copy a restore accepted" (round
-/// 8, D-466, docs/OPS.md §5): the newest complete snapshot on the live database's branch, when it
-/// carries the marker `check_restorable` wrote and its data order ([`content_order`]: purge
-/// generation, then last op) equals the live database's. That copy holds exactly the data a new
-/// snapshot would, so the nightly and `chorus-server backup` make none - an idle server no longer
-/// keeps one full database copy per night.
-///
-/// The newest copy on the branch decides, marked or not: a copy the restore has not accepted never
-/// stands in for a backup, so the night takes one as it always did. A copy whose branch cannot be
-/// read is not known to be on the live branch (it is never deleted and never stands in for a
-/// backup). Nothing is ever deleted by this answer: rotation's rule that equal data order never
-/// authorizes a deletion is untouched, and this only decides whether to take a copy. Equal order is
-/// not proof of equal attachment sets (an attachment completes with no op), but an attachment a
-/// message names arrives with that message's op, so nothing a restore would need can appear without
-/// moving the last op. `None` when the live database or its branch cannot be read, or when the
-/// newest copy on the branch holds other data.
-pub fn unchanged_since_verified_copy(cfg: &Config, root: &Path) -> Option<PathBuf> {
-    let live = Connection::open_with_flags(cfg.db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
-    let order = data_order(&live).ok()?;
-    let live_branch = branch(&live).ok()?;
-    // `snapshot_dirs` is newest first - the order retention ranks by.
-    for path in snapshot_dirs(root) {
-        if !on_branch(&path, &live_branch) {
-            continue;
-        }
-        return (snapshot_is_eligible(&path) && content_order(&path) == Some(order)).then_some(path);
-    }
-    None
-}
-
-/// The local time a snapshot was published, from its name (`chorus-<YYYYMMDD>-<HHMMSS>-<hex>`), as
-/// `YYYY-MM-DD HH:MM`: what `chorus-server backup` prints when it skips one. `None` for a name that
-/// is not a snapshot's.
-pub fn snapshot_time(snapshot: &Path) -> Option<String> {
-    let name = snapshot.file_name()?.to_string_lossy().into_owned();
-    if !is_snapshot_name(&name) {
-        return None;
-    }
-    let date = name.get(7..15)?;
-    let time = name.get(16..22)?;
-    Some(format!("{}-{}-{} {}:{}", date.get(..4)?, date.get(4..6)?, date.get(6..8)?, time.get(..2)?, time.get(2..4)?))
+    let generation = generation(&database).ok()?;
+    let last_op: i64 = database.query_row("SELECT coalesce(max(seq), 0) FROM op", [], |row| row.get(0)).ok()?;
+    Some((generation, last_op))
 }
 
 /// A retained snapshot rotation may cite to delete an older one. Its restore check runs at most
@@ -1928,7 +1874,7 @@ pub async fn run_local_nightly_step(cfg: &Config) -> Option<PathBuf> {
                 "ignored snapshot directories that are not complete backups (an older build's interrupted write)"
             );
         }
-        if time >= task_cfg.backup.time && !has_snapshot_for(&task_cfg, &task_cfg.backup_dir(), &stamp[..8])? {
+        if time >= task_cfg.backup.time && !has_snapshot_for(&task_cfg.backup_dir(), &stamp[..8])? {
             let snapshot = create(&task_cfg, None)?;
             rotate(&task_cfg)?;
             // a nightly snapshot on the current schema exists: the pre-migration databases are a
@@ -2815,9 +2761,6 @@ mod tests {
         let good = create(&cfg, None).unwrap();
         let older = root.join("chorus-20200101-040000-0000beef");
         fs::rename(&good, &older).unwrap();
-        // a write since that copy: tonight is still to do (round 8: an idle night would be covered
-        // by the older verified copy instead)
-        advance_op_log(&cfg);
 
         // what the previous writer's interruption leaves: its final name, an empty manifest
         let (stamp, _) = local_stamp().unwrap();
@@ -2827,7 +2770,7 @@ mod tests {
         fs::write(legacy.join(DATABASE_NAME), b"half a database").unwrap();
 
         assert_eq!(snapshots(&root).unwrap(), vec![older.clone()], "the half-written one is not listed");
-        assert!(!has_snapshot_for(&cfg, &root, &stamp[..8]).unwrap(), "today is not counted as done");
+        assert!(!has_snapshot_for(&root, &stamp[..8]).unwrap(), "today is not counted as done");
         rotate(&cfg).unwrap();
         assert!(legacy.is_dir(), "a name alone never deletes anything");
         assert!(older.join(MANIFEST_NAME).is_file(), "and it took no retention slot ahead of the good copy");
@@ -2853,9 +2796,6 @@ mod tests {
         let good = create(&cfg, None).unwrap();
         let older = root.join("chorus-20200101-040000-0000beef");
         fs::rename(&good, &older).unwrap();
-        // a write since that copy: tonight is still to do (round 8: an idle night would be covered
-        // by the older verified copy instead)
-        advance_op_log(&cfg);
 
         INTERRUPT_IN_MANIFEST.set(true);
         let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| create(&cfg, None)));
@@ -2864,7 +2804,7 @@ mod tests {
 
         assert_eq!(snapshots(&root).unwrap(), vec![older.clone()], "the unfinished attempt is not listed");
         let (stamp, _) = local_stamp().unwrap();
-        assert!(!has_snapshot_for(&cfg, &root, &stamp[..8]).unwrap(), "the night is not counted as done");
+        assert!(!has_snapshot_for(&root, &stamp[..8]).unwrap(), "the night is not counted as done");
         rotate(&cfg).unwrap();
         assert!(older.join(MANIFEST_NAME).is_file(), "rotation kept the good snapshot");
         let (nightly, _, _) = snapshots_before_purge(&cfg);
@@ -3041,7 +2981,7 @@ mod tests {
         );
         // ... and the night is not counted as done, so the nightly step takes another backup
         let (stamp, _) = local_stamp().unwrap();
-        assert!(!has_snapshot_for(&cfg, &root, &stamp[..8]).unwrap(), "the damaged copy counted the night as done");
+        assert!(!has_snapshot_for(&root, &stamp[..8]).unwrap(), "the damaged copy counted the night as done");
 
         rotate(&cfg).unwrap();
         assert!(older.join(MANIFEST_NAME).is_file(), "the last restorable copy survives");
@@ -3077,7 +3017,7 @@ mod tests {
         assert!(snapshots(&root).unwrap().is_empty(), "an unmarked snapshot is not listed yet");
         assert!(crate::health::latest_backup(&cfg).unwrap().is_none(), "nor reported as a good backup");
         let (stamp, _) = local_stamp().unwrap();
-        assert!(!has_snapshot_for(&cfg, &root, &stamp[..8]).unwrap(), "nor counted as a backup");
+        assert!(!has_snapshot_for(&root, &stamp[..8]).unwrap(), "nor counted as a backup");
 
         rotate(&cfg).unwrap();
         assert!(is_verified(&legacy), "rotation checked the old copy once and marked it");
@@ -3248,15 +3188,14 @@ mod tests {
         named
     }
 
-    /// Round 8 (r7 review finding 1, D-466): an idle server keeps no more copies than the data it
-    /// has. A night whose live data order (purge generation, last op) and branch equal the newest
-    /// verified copy's takes none - that copy is the night's backup - so N idle nights leave one
-    /// snapshot, and a write between nights makes the next one. Equal data order still never
-    /// authorizes a deletion (the A/B/C control is `equal_content_order_does_not_authorize_snapshot_deletion`).
+    /// D-484: the nightly always takes a copy, and the copy after a write holds that write. The
+    /// night no longer compares the live data with an older copy and decides to take none (round
+    /// 8's skip is gone); rotation bounds the copies by the retention schedule instead
+    /// (`idle_nightlies_keep_a_bounded_number_of_copies`).
     #[test]
-    fn idle_nightlies_are_bounded_without_weakening_equal_order_deletion() {
+    fn a_write_between_nights_is_in_the_next_nights_copy() {
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let src = crate::private_fs::Tree(target.join(format!("backup-idle-nights-{:016x}", rand::random::<u64>())));
+        let src = crate::private_fs::Tree(target.join(format!("backup-night-write-{:016x}", rand::random::<u64>())));
         fs::create_dir(&src.0).unwrap();
         let (mut cfg, _) = data_with_one_attachment(&src.0);
         cfg.backup.time = "00:00".into();
@@ -3265,138 +3204,18 @@ mod tests {
         cfg.backup.keep_monthly = 0;
         let root = cfg.backup_dir();
 
-        let first = night(&cfg).expect("the first night takes a snapshot");
-        let mut held = rename_night(&root, first, "20260101", "0000000a");
-        for day in ["20260102", "20260103", "20260104"] {
-            held = rename_night(&root, held, day, "0000000a");
-            assert!(night(&cfg).is_none(), "an idle night took a second copy of data it already had");
-            assert_eq!(snapshot_dirs(&root), vec![held.clone()], "the idle nights grew past one copy");
-        }
+        let first = night(&cfg).expect("the first night takes a copy");
+        let held = rename_night(&root, first, "20260110", "0000000a");
+        let before = content_order(&held).unwrap();
         let written = advance_op_log(&cfg);
-        let taken = night(&cfg).expect("a night after a write takes a snapshot");
+        let taken = night(&cfg).expect("a night after a write takes a copy (D-484)");
         assert!(taken.join(VERIFIED).is_file(), "the new copy was not verified");
         assert_eq!(content_order(&taken).unwrap().1, written, "the new copy does not hold the write");
+        assert!(
+            content_order(&taken).unwrap() > before,
+            "the new copy does not hold data newer than the first night's"
+        );
         assert_eq!(snapshot_dirs(&root), vec![taken], "the older copy should have rotated out (keep_daily = 1)");
-        fs::remove_dir_all(&root).unwrap();
-        fs::remove_dir_all(&src.0).unwrap();
-    }
-
-    /// Round 8: a write between nights is new data, so the next night takes a snapshot even though
-    /// the last one covered the night before.
-    #[test]
-    fn a_write_between_idle_nights_takes_a_snapshot() {
-        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let src = crate::private_fs::Tree(target.join(format!("backup-idle-write-{:016x}", rand::random::<u64>())));
-        fs::create_dir(&src.0).unwrap();
-        let (mut cfg, _) = data_with_one_attachment(&src.0);
-        cfg.backup.time = "00:00".into();
-        cfg.backup.keep_daily = 1;
-        cfg.backup.keep_weekly = 0;
-        cfg.backup.keep_monthly = 0;
-        let root = cfg.backup_dir();
-
-        let first = night(&cfg).unwrap();
-        let held = rename_night(&root, first, "20260110", "0000000a");
-        assert!(night(&cfg).is_none(), "an idle night took a second copy of data it already had");
-        assert_eq!(snapshot_dirs(&root).len(), 1);
-        let before = content_order(&held).unwrap();
-        let written = advance_op_log(&cfg);
-        let taken = night(&cfg).expect("a night after a write takes a snapshot");
-        assert!(taken.join(VERIFIED).is_file(), "the new copy was not verified");
-        assert_eq!(content_order(&taken).unwrap().1, written);
-        assert!(content_order(&taken).unwrap() > before, "the new copy does not hold data newer than the old one");
-        fs::remove_dir_all(&root).unwrap();
-        fs::remove_dir_all(&src.0).unwrap();
-    }
-
-    /// Round 8: the copy a night is compared with must be one a restore accepted. A copy of the
-    /// same data whose marker is gone never stands in for a backup.
-    #[test]
-    fn an_unverified_newest_copy_does_not_suppress_a_snapshot() {
-        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let src = crate::private_fs::Tree(target.join(format!("backup-idle-unmarked-{:016x}", rand::random::<u64>())));
-        fs::create_dir(&src.0).unwrap();
-        let (mut cfg, _) = data_with_one_attachment(&src.0);
-        cfg.backup.time = "00:00".into();
-        cfg.backup.keep_daily = 1;
-        cfg.backup.keep_weekly = 0;
-        cfg.backup.keep_monthly = 0;
-        let root = cfg.backup_dir();
-
-        let older = night(&cfg).unwrap();
-        let _older = rename_night(&root, older, "20260110", "0000000a");
-        let newest = create(&cfg, None).unwrap();
-        let newest = rename_night(&root, newest, "20260111", "0000000b");
-        assert!(night(&cfg).is_none(), "a verified copy of the same data did not cover the night");
-        assert_eq!(snapshot_dirs(&root).len(), 2);
-        fs::remove_file(newest.join(VERIFIED)).unwrap();
-        let taken = night(&cfg).expect("an unmarked newest copy suppressed the night");
-        assert_eq!(snapshot_dirs(&root).len(), 3, "the night made no copy over an unmarked one");
-        assert!(taken.join(VERIFIED).is_file(), "the copy the night took is verified");
-        fs::remove_dir_all(&root).unwrap();
-        fs::remove_dir_all(&src.0).unwrap();
-    }
-
-    /// Round 8: a copy on another branch of history never stands in for a backup of the live
-    /// branch. With only the branch from before a restore left, the night takes a snapshot.
-    #[test]
-    fn a_copy_on_another_branch_does_not_suppress_a_snapshot() {
-        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let src = crate::private_fs::Tree(target.join(format!("backup-idle-branch-{:016x}", rand::random::<u64>())));
-        fs::create_dir(&src.0).unwrap();
-        let (mut cfg, _) = data_with_one_attachment(&src.0);
-        cfg.backup.time = "00:00".into();
-        cfg.backup.keep_daily = 1;
-        cfg.backup.keep_weekly = 0;
-        cfg.backup.keep_monthly = 0;
-        let root = cfg.backup_dir();
-
-        let legacy = create(&cfg, None).unwrap();
-        let _legacy = rename_night(&root, legacy, "20260110", "0000000a");
-        // a restore starts a new branch: it writes the branch into the restored database before
-        // any server opens it
-        let live = "0123456789abcdef0123456789abcdef";
-        db::set_meta(&db::open(&cfg.db_path()).unwrap(), BRANCH_ID, live).unwrap();
-        let same = create(&cfg, None).unwrap();
-        let same = rename_night(&root, same, "20260111", "0000000b");
-        assert_eq!(snapshot_branch(&same).as_deref(), Some(live), "the fixture's copy is on the new branch");
-        assert!(night(&cfg).is_none(), "the live branch's verified copy did not cover the night");
-        assert_eq!(snapshot_dirs(&root).len(), 2);
-        fs::remove_dir_all(&same).unwrap();
-        let taken = night(&cfg).expect("a copy on another branch suppressed the night");
-        assert_eq!(snapshot_branch(&taken).as_deref(), Some(live), "the night took a copy on another branch");
-        assert_eq!(snapshot_dirs(&root).len(), 2);
-        fs::remove_dir_all(&root).unwrap();
-        fs::remove_dir_all(&src.0).unwrap();
-    }
-
-    /// Round 8: a purge raises the purge generation in its transaction, so the next night holds
-    /// data the last copy does not and is taken.
-    #[test]
-    fn a_purge_between_idle_nights_takes_a_snapshot() {
-        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let src = crate::private_fs::Tree(target.join(format!("backup-idle-purge-{:016x}", rand::random::<u64>())));
-        fs::create_dir(&src.0).unwrap();
-        let (mut cfg, _) = data_with_one_attachment(&src.0);
-        cfg.backup.time = "00:00".into();
-        cfg.backup.keep_daily = 1;
-        cfg.backup.keep_weekly = 0;
-        cfg.backup.keep_monthly = 0;
-        let root = cfg.backup_dir();
-
-        let first = night(&cfg).unwrap();
-        let held = rename_night(&root, first, "20260110", "0000000a");
-        assert!(night(&cfg).is_none(), "an idle night took a second copy of data it already had");
-        assert_eq!(snapshot_dirs(&root).len(), 1);
-        let before = content_order(&held).unwrap();
-        {
-            let conn = db::open(&cfg.db_path()).unwrap();
-            db::set_meta(&conn, "purge_generation", "1").unwrap();
-        }
-        let taken = night(&cfg).expect("a purge takes a snapshot");
-        assert!(taken.join(VERIFIED).is_file(), "the new copy was not verified");
-        assert_eq!(content_order(&taken).unwrap().0, 1);
-        assert!(content_order(&taken).unwrap() > before, "the new copy does not hold data newer than the old one");
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&src.0).unwrap();
     }
@@ -3837,7 +3656,7 @@ mod tests {
             .collect();
         assert!(!names.iter().any(|name| is_snapshot_name(name) || is_unfinished_name(name)), "{names:?}");
         let (stamp, _) = local_stamp().unwrap();
-        assert!(!has_snapshot_for(&cfg, &root, &stamp[..8]).unwrap(), "the night is not counted as backed up");
+        assert!(!has_snapshot_for(&root, &stamp[..8]).unwrap(), "the night is not counted as backed up");
         assert!(crate::health::latest_backup(&cfg).unwrap().is_none(), "health reports no backup");
 
         // the nightly step records the failure, and health still reports no backup
