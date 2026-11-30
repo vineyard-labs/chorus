@@ -2450,6 +2450,15 @@ fn check_account_entity_refs(w: &World, author: &str, op: &Op) -> Option<String>
                 return Some("that member belongs to another account".into());
             }
         }
+        // a relationship's type is one of the author's own (D-119; the server's
+        // `ingest::foreign_reference`, review r9 medium 3)
+        "relationship.set" => {
+            if let Some(t) = p("type_id")
+                && w.relationship_types.get(t).is_some_and(|owner| owner != author)
+            {
+                return Some("that relationship type belongs to another account".into());
+            }
+        }
         "message.send" | "message.forward" | "post.create" => {
             for aid in
                 op.payload.get("attachments").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
@@ -2552,6 +2561,11 @@ fn check_handle_conflict(w: &World, author: &str, op: &Op) -> Option<String> {
     if op.kind == "account.set"
         && let Some(raw) = op.payload.get("handle").and_then(Value::as_str)
     {
+        // the server's `handles::refused` shape rule (`handles::valid_claim`), so a preserved
+        // invalid claim is refused in a replay too (review r9 medium 3)
+        if !handles::valid_claim(raw) {
+            return Some("a handle is 2-32 of a-z, 0-9 and _".into());
+        }
         let h = handles::normalize_claim(raw);
         let taken_by_acc = w.accounts.values().any(|a| a.id != author && a.handle.as_deref() == Some(h.as_str()));
         let taken_by_mem = w.members.values().any(|m| !m.deleted && m.handles.iter().any(|c| c == &h));

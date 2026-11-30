@@ -610,6 +610,45 @@ const RULES: &[Rule] = &[
             },
         ],
     },
+    // ACCESS.md §2.2 (review r9 medium 3): a write refusal declares its gate class **at the
+    // construction site** — `WriteDenial::standing` (G0/G1/G5, asked again in a restore replay) or
+    // `WriteDenial::live` (a skipped rule) — and a refined `WriteDenial { … }` literal or one of the
+    // old unclassified constructors would let a site be added without a class. The registry in
+    // `perms` feeds the replay table test, which needs a row per site, so a new site cannot be
+    // missed by a hand list (the r9 medium's cause).
+    Rule {
+        name: "a write refusal declares its class: only `perms::WriteDenial::standing|live`",
+        fn_allow: &[],
+        patterns: &[
+            MatchKind::CodePath("WriteDenial::forbidden"),
+            MatchKind::CodePath("WriteDenial::read_only"),
+            MatchKind::CodePath("WriteDenial::with_code"),
+            MatchKind::CodePath("WriteDenial {"),
+        ],
+        allow: &[AllowEntry {
+            file: "crates/chorus-server/src/perms.rs",
+            reason: "the type definition itself; every literal is built by `standing`/`live`/`live_if`/`hold` beside it",
+        }],
+    },
+    // A refusal ack on the write path is built from a classified denial, in one place: a bare
+    // `AckResult::err` in `ingest` would be a refusal with no gate class (review r9 medium 3).
+    Rule {
+        name: "a refusal ack on the write path: only `ingest::denial_ack`",
+        fn_allow: &[FnAllow {
+            file: "crates/chorus-server/src/ingest.rs",
+            func: "denial_ack",
+            reason: "the one place a `WriteDenial` becomes an ack (hold or refusal)",
+        }, FnAllow {
+            file: "crates/chorus-server/src/ingest.rs",
+            func: "unprocessable",
+            reason: "a projection failure, not an access decision (§2.2); the op and its error are named",
+        }],
+        patterns: &[MatchKind::CodePath("AckResult::err")],
+        allow: &[AllowEntry {
+            file: "crates/chorus-core/src/sync.rs",
+            reason: "the convergence simulator's `MemServer` builds its own acks from core rules, not from `perms`",
+        }],
+    },
 ];
 
 fn in_ranges(pos: usize, ranges: &[(usize, usize)]) -> bool {
@@ -639,10 +678,11 @@ fn contains_sql_phrase(hay: &str, words: &[&str]) -> bool {
     tokens.windows(words.len()).any(|win| win.iter().zip(words).all(|(a, b)| a.eq_ignore_ascii_case(b)))
 }
 
-fn contains_path_in_code(code: &[char], test_ranges: &[(usize, usize)], pat: &str) -> bool {
+fn path_positions(code: &[char], test_ranges: &[(usize, usize)], pat: &str) -> Vec<usize> {
+    let mut out = Vec::new();
     let pw: Vec<char> = pat.chars().collect();
     if pw.is_empty() || code.len() < pw.len() {
-        return false;
+        return out;
     }
     let last_ident = pw.last().is_some_and(|c| is_ident(*c));
     for i in 0..=code.len() - pw.len() {
@@ -653,10 +693,10 @@ fn contains_path_in_code(code: &[char], test_ranges: &[(usize, usize)], pat: &st
             && (i == 0 || !is_ident(code[i - 1]))
             && (!last_ident || i + pw.len() == code.len() || !is_ident(code[i + pw.len()]))
         {
-            return true;
+            out.push(i);
         }
     }
-    false
+    out
 }
 
 fn prod_code_chars(lexed: &Lexed, test_ranges: &[(usize, usize)]) -> Vec<char> {
@@ -730,13 +770,7 @@ fn kind_hits(src: &ParsedSource<'_>, kind: MatchKind) -> Vec<usize> {
             })
         }),
         MatchKind::CodeWord(w) => keyword_at(&src.prod_chars, w),
-        MatchKind::CodePath(p) => {
-            if contains_path_in_code(&src.lexed.code, &src.test_ranges, p) {
-                vec![0]
-            } else {
-                Vec::new()
-            }
-        }
+        MatchKind::CodePath(p) => path_positions(&src.lexed.code, &src.test_ranges, p),
         MatchKind::CodeLineBoth(a, b) => {
             let mut out = Vec::new();
             let mut at = 0;
@@ -935,7 +969,19 @@ fn choke_point_catches_planted_bypasses_and_ignores_tests_and_comments() {
             "crates/chorus-server/src/api_rogue_scope.rs",
             "fn q() -> &'static str { \"INSERT INTO scope_access(account_id, scope) VALUES (?1, ?2)\" }",
         ),
-        ("crates/chorus-server/src/api_rogue_subj.rs", "fn q(o: &Op) { let _ = chorus_core::op::message_subject(o); }"),
+        (
+            "crates/chorus-server/src/api_rogue_subj.rs",
+            "fn q(o: &Op) { let _ = chorus_core::op::message_subject(o); }",
+        ),
+        // r9 medium 3: an unclassified refusal and a refusal ack with no gate class
+        (
+            "crates/chorus-server/src/api_rogue_refusal.rs",
+            "fn q(o: &Op) -> AckResult { AckResult::err(o.id.clone(), \"forbidden\", \"no\".into(), false) }",
+        ),
+        (
+            "crates/chorus-server/src/api_rogue_denial.rs",
+            "fn q() -> WriteDenial { WriteDenial { code: \"forbidden\", message: String::new(), retry_after_ms: None } }",
+        ),
         ("crates/chorus-server/src/api_rogue_aud.rs", "fn q() -> &'static str { \"SELECT 1 FROM bucket_assignment\" }"),
         // A fourth copy of "member of the space" inside files the wider `space_member` rule allows.
         (
@@ -1019,6 +1065,8 @@ fn choke_point_catches_planted_bypasses_and_ignores_tests_and_comments() {
         "(the list of modes): only `visibility::message_row_shape_sql`] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_shape.rs`",
         "chain: only `identity_load::exclusion_on_chain`] pattern leaked outside allow-list in `crates/chorus-server/src/identity_load.rs` (fn `second_exclusion`)",
         "chain: only `identity_load::exclusion_on_chain`] pattern leaked outside allow-list in `crates/chorus-server/src/identity_load.rs` (fn `third_exclusion`)",
+        "declares its class: only `perms::WriteDenial::standing|live`] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_denial.rs`",
+        "refusal ack on the write path: only `ingest::denial_ack`] pattern leaked outside allow-list in `crates/chorus-server/src/api_rogue_refusal.rs`",
     ] {
         assert!(
             violations.iter().any(|v| v.contains(expected_file)),

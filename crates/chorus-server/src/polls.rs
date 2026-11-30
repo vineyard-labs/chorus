@@ -218,7 +218,7 @@ pub fn nudge_denied(
     if o.kind != "poll.nudge" {
         return Ok(None);
     }
-    let refuse = |why: &str| WriteDenial::live(preserved, "forbidden", why);
+    let refuse = |why: &str| WriteDenial::live_if(preserved, crate::perms::RefusalSite::PollNudge, "forbidden", why);
     let later = |code: &'static str, why: &str, wait: i64| WriteDenial::hold(preserved, code, why, wait);
     let id = o.entity().unwrap_or_default();
     let Some(parent) = parent(conn, id)? else {

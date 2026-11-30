@@ -357,6 +357,8 @@ pub struct World {
     pub member_groups: BTreeMap<String, MemberGroupRecord>,
     pub states: BTreeMap<String, bool>,
     pub fields: BTreeMap<String, String>,
+    /// A relationship type id → the account that owns it (D-119, as `fields`).
+    pub relationship_types: BTreeMap<String, String>,
     pub relationships: BTreeMap<String, ProfileRelationshipRecord>,
     pub prefs: BTreeMap<(String, String, String), PrefEntry>,
     pub read_marks: BTreeMap<(String, String), ReadMarkRecord>,
@@ -715,6 +717,17 @@ impl World {
                     .unwrap_or("")
                     .to_string();
                 self.fields.insert(id.clone(), acct);
+            }
+        }
+        for (id, row) in proj.rows.get("relationship_type").into_iter().flatten() {
+            if row.exists {
+                let acct = self
+                    .entity_first_scope
+                    .get(&("relationship_type".into(), id.clone()))
+                    .and_then(|s| s.strip_prefix("account:"))
+                    .unwrap_or("")
+                    .to_string();
+                self.relationship_types.insert(id.clone(), acct);
             }
         }
         for (id, row) in proj.rows.get("custom_emoji").into_iter().flatten() {

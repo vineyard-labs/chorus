@@ -108,6 +108,20 @@ fn denial_ack(o: &Op, denial: crate::perms::WriteDenial) -> AckResult {
     }
 }
 
+/// A refusal: the ack [`denial_ack`] builds, with nothing stored. Every refusal `accept` returns is
+/// built here from a [`crate::perms::WriteDenial`] whose construction named its gate class, so the
+/// §6.5 scan can fail on a bare `AckResult::err` on the write path (`ACCESS.md` §2.2).
+fn refused(o: &Op, denial: crate::perms::WriteDenial) -> (AckResult, Option<Accepted>) {
+    (denial_ack(o, denial), None)
+}
+
+/// The op is well formed and allowed, but the projection cannot apply it (a damaged stored row, a
+/// constraint a stored shape violates). Not an access decision, so no gate class: the restore
+/// report names the op and the error. §6.5 allows this one ack constructor by name.
+fn unprocessable(o: &Op, e: &anyhow::Error) -> AckResult {
+    AckResult::err(o.id.clone(), "unprocessable", format!("{} can't be applied: {e:#}", o.kind), false)
+}
+
 fn accept_op(
     conn: &Connection,
     s: &Session,
@@ -149,23 +163,43 @@ fn accept_op(
     let restoring = restore && restore_open(conn, now)?;
     let checked = if restoring { op::validate(&o) } else { op::validate_new(&o) };
     if let Err(e) = checked {
-        return Ok((AckResult::err(o.id, e.code(), e.to_string(), false), None));
+        return Ok(refused(
+            &o,
+            crate::perms::WriteDenial::standing_with_code(
+                crate::perms::RefusalSite::Validate,
+                e.code(),
+                e.to_string(),
+            ),
+        ));
     }
     let preserved = restoring && o.account_id.is_some() && o.occurred_at.is_some();
     if !preserved && let Some(why) = op::subject_mismatch(&o) {
-        return Ok((AckResult::err(o.id, "bad_request", format!("invalid payload: {why}"), false), None));
+        return Ok(refused(
+            &o,
+            crate::perms::WriteDenial::live(
+                crate::perms::RefusalSite::SubjectMismatch,
+                "bad_request",
+                format!("invalid payload: {why}"),
+            ),
+        ));
     }
     let author = if preserved { o.account_id.clone().unwrap_or_default() } else { s.account_id.clone() };
     // speaking as someone else's member (impersonation): G0 reads it from the payload alone, so it
     // comes before G1's scope check (ACCESS.md §2.1, as the reference orders it)
     if let Some(why) = foreign_speaker(conn, &author, &o)? {
-        return Ok((AckResult::err(o.id, "forbidden", why, false), None));
+        return Ok(refused(&o, crate::perms::WriteDenial::standing(crate::perms::RefusalSite::ForeignSpeaker, why)));
     }
     let allowed = Scope::parse(&o.scope).is_some()
         && can_write(conn, &author, &o.scope)?
         && can_access(conn, &s.account_id, &o.scope)?;
     if !allowed {
-        return Ok((AckResult::err(o.id, "forbidden", format!("{} not writable", o.scope), false), None));
+        return Ok(refused(
+            &o,
+            crate::perms::WriteDenial::standing(
+                crate::perms::RefusalSite::ScopeWritable,
+                format!("{} not writable", o.scope),
+            ),
+        ));
     }
     // D-003: a person's only member is their writing identity, never an archivable/deletable
     // system member. Check account kind even if this op arrives before the member projection.
@@ -173,10 +207,17 @@ fn accept_op(
         && matches!(o.kind.as_str(), "member.archive" | "member.delete")
         && conn.query_row("SELECT kind = 'person' FROM account WHERE id = ?1", [&author], |r| r.get::<_, bool>(0))?
     {
-        return Ok((AckResult::err(o.id, "forbidden", "a person's self profile must stay active".into(), false), None));
+        return Ok(refused(
+            &o,
+            crate::perms::WriteDenial::live(
+                crate::perms::RefusalSite::SelfMember,
+                "forbidden",
+                "a person's self profile must stay active",
+            ),
+        ));
     }
     if let Some(why) = crate::fronts::write_denied(conn, &author, &o)? {
-        return Ok((AckResult::err(o.id, "forbidden", why, false), None));
+        return Ok(refused(&o, crate::perms::WriteDenial::standing(crate::perms::RefusalSite::FrontOwnership, why)));
     }
     // Poll totals are derived by the server from account-private votes (D-086); a device that
     // pushed one could publish made-up totals. Refused before any target check so a tally can
@@ -186,7 +227,13 @@ fn accept_op(
         && s.device_id != SERVER_DEVICE
         && !(preserved && o.device_id.as_deref() == Some(SERVER_DEVICE))
     {
-        return Ok((AckResult::err(o.id, "forbidden", "poll totals are computed by the server".into(), false), None));
+        return Ok(refused(
+            &o,
+            crate::perms::WriteDenial::standing(
+                crate::perms::RefusalSite::ServerOnlyTally,
+                "poll totals are computed by the server",
+            ),
+        ));
     }
     // ACCESS.md §2.3: a hold-eligible write naming a message its author may not see, another
     // account's erased message or an id never seen gets one answer, before anything else reads the
@@ -200,7 +247,10 @@ fn accept_op(
     // related-write rule, so a caller without permission in the target chat cannot probe
     // `reply_to`/`forward_of_id` or aside existence/ownership inside a hidden channel.
     if !preserved && let Some(why) = crate::perms::pre_related_channel_denial(conn, &author, &o)? {
-        return Ok((AckResult::err(o.id, "forbidden", why, false), None));
+        return Ok(refused(
+            &o,
+            crate::perms::WriteDenial::live(crate::perms::RefusalSite::PreRelatedChannel, "forbidden", why),
+        ));
     }
     if let Some(refusal) = crate::visibility::related_write_refusal(conn, &author, &o, preserved)? {
         // the typed answer reads §2.2's mode itself: a post hold passes a restore replay
@@ -209,11 +259,11 @@ fn accept_op(
         }
     }
     // another scope's entity, or a payload naming another account's member, field or file
-    if let Some(why) = foreign_scope(conn, &author, &o)? {
-        return Ok((AckResult::err(o.id, "forbidden", why, false), None));
+    if let Some(why) = foreign_scope(conn, &author, &o, preserved)? {
+        return Ok(refused(&o, crate::perms::WriteDenial::standing(crate::perms::RefusalSite::ForeignScope, why)));
     }
     if let Some(why) = foreign_reference(conn, &author, &o)? {
-        return Ok((AckResult::err(o.id, "forbidden", why, false), None));
+        return Ok(refused(&o, crate::perms::WriteDenial::standing(crate::perms::RefusalSite::ForeignReference, why)));
     }
     // a file someone else stored: the device holds the op until it has uploaded the bytes itself
     if !preserved && let Some(why) = unproven_blob(conn, &author, &o)? {
@@ -232,14 +282,23 @@ fn accept_op(
         && !defer_message_owner
         && let Some(why) = foreign_item(conn, &author, &o)?
     {
-        return Ok((AckResult::err(o.id, "forbidden", why, false), None));
+        return Ok(refused(&o, crate::perms::WriteDenial::live(crate::perms::RefusalSite::ForeignItem, "forbidden", why)));
     }
     if !crate::profiles::relationship_write_allowed(conn, &author, &o)? {
-        return Ok((AckResult::err(o.id, "forbidden", "relationship target unavailable".into(), false), None));
+        return Ok(refused(
+            &o,
+            crate::perms::WriteDenial::standing(
+                crate::perms::RefusalSite::RelationshipTarget,
+                "relationship target unavailable",
+            ),
+        ));
     }
     // a handle another account or member already has (D-126)
     if let Some(why) = crate::handles::refused(conn, &author, &o)? {
-        return Ok((AckResult::err(o.id, "conflict", why, false), None));
+        return Ok(refused(
+            &o,
+            crate::perms::WriteDenial::standing_with_code(crate::perms::RefusalSite::HandleConflict, "conflict", why),
+        ));
     }
     // channel permissions, read-only, speaker policy, and early-edit holds (perms.rs, D-047, D-271)
     if !preserved && let Some(denial) = crate::perms::write_decision(conn, &author, &o)? {
@@ -260,25 +319,33 @@ fn accept_op(
     // (follows.rs); a client forging one could make someone else receive its switches.
     let server_authored = s.device_id == SERVER_DEVICE || (preserved && o.device_id.as_deref() == Some(SERVER_DEVICE));
     if matches!(o.kind.as_str(), "follow.request" | "follow.set_prefs") && !server_authored {
-        return Ok((
-            AckResult::err(o.id, "forbidden", format!("{} goes through /api/v1/follows", o.kind), false),
-            None,
+        return Ok(refused(
+            &o,
+            crate::perms::WriteDenial::standing(
+                crate::perms::RefusalSite::ServerOnlyFollow,
+                format!("{} goes through /api/v1/follows", o.kind),
+            ),
         ));
     }
     // a vote must be one of the author's members, on a poll its account can read (D-081)
     if let Some((why, early)) = match crate::polls::vote_denied(conn, &author, &o, now)? {
         None => crate::polls::close_denied(conn, &author, &o)?,
-        refused => refused,
+        other => other,
     } {
         // §2.3: a poll the server hasn't seen yet holds live and passes a restore replay (§2.2);
-        // every other poll refusal is this rule's (G8), so a replay does not answer it either.
+        // every other poll refusal is this rule's (G6–G8), so a replay does not answer it either.
         if early {
             if let Some(denial) = crate::perms::WriteDenial::hold(preserved, crate::perms::UNKNOWN_PARENT, why, 30_000)
             {
                 return Ok((denial_ack(&o, denial), None));
             }
-        } else if !preserved {
-            return Ok((AckResult::err(o.id, "forbidden", why, false), None));
+        } else if let Some(denial) = crate::perms::WriteDenial::live_if(
+            preserved,
+            crate::perms::RefusalSite::PollVote,
+            "forbidden",
+            why,
+        ) {
+            return Ok((denial_ack(&o, denial), None));
         }
     }
     // a nudge names our own members on an open poll, and not too often (D-136)
@@ -290,20 +357,23 @@ fn accept_op(
     if !preserved && o.kind.ends_with(".restore") {
         let related = oplog::for_entity(conn, o.entity().unwrap_or_default())?;
         if !restore::allowed(&o.kind, &o.scope, o.entity().unwrap_or_default(), &author, related.iter()) {
-            return Ok((
-                AckResult::err(
-                    o.id,
+            return Ok(refused(
+                &o,
+                crate::perms::WriteDenial::live(
+                    crate::perms::RefusalSite::RestoreAllowed,
                     "forbidden",
-                    "only the creator or deleting account may restore this item".into(),
-                    false,
+                    "only the creator or deleting account may restore this item",
                 ),
-                None,
             ));
         }
     }
     // The SQL partial unique index is the last line of defense. Return a normal rejected ack
     // before inserting the op so concurrent admin edits cannot abort the ingest transaction.
-    if matches!(o.kind.as_str(), "emoji.create" | "emoji.set" | "emoji.restore") {
+    // `ACCESS.md` §2.2: this is G8, so a restore replay does not ask it — but the projection's
+    // unique index still refuses a colliding restored name (`unprocessable`). Whether a restored
+    // collision should be stored under a disambiguated display is Q60 (owner question); until it is
+    // answered the replay cannot keep the op.
+    if !preserved && matches!(o.kind.as_str(), "emoji.create" | "emoji.set" | "emoji.restore") {
         let candidate = if let Some(name) = o.payload.get("name").and_then(serde_json::Value::as_str) {
             Some(name.to_string())
         } else if o.kind == "emoji.restore" {
@@ -324,9 +394,13 @@ fn accept_op(
                 o.entity().unwrap_or_default(),
                 rows.iter().map(|r| (r.0.as_str(), r.1.as_str(), r.2)),
             ) {
-                return Ok((
-                    AckResult::err(o.id, "conflict", format!("emoji name :{name}: is already in use"), false),
-                    None,
+                return Ok(refused(
+                    &o,
+                    crate::perms::WriteDenial::live(
+                        crate::perms::RefusalSite::EmojiName,
+                        "conflict",
+                        format!("emoji name :{name}: is already in use"),
+                    ),
                 ));
             }
         }
@@ -365,7 +439,7 @@ fn accept_op(
         Err(e) if !is_transient(&e) => {
             conn.execute_batch("ROLLBACK TO accept_op; RELEASE accept_op")?;
             tracing::warn!(op = %o.id, kind = %o.kind, error = %format!("{e:#}"), "ingest: op refused, the projection can't apply it");
-            Ok((AckResult::err(o.id, "unprocessable", format!("{} can't be applied: {e:#}", o.kind), false), None))
+            Ok((unprocessable(&o, &e), None))
         }
         Err(e) => {
             conn.execute_batch("ROLLBACK TO accept_op; RELEASE accept_op")?;
@@ -522,7 +596,17 @@ fn kinds_writing(table: &str) -> &'static str {
 /// entity id into its row, so an op on it from any other scope — one the author can write,
 /// such as their own account — would change someone else's member, bucket, feed or follow.
 /// An entity the server hasn't seen yet passes (made offline, still on its way).
-pub(crate) fn foreign_scope(conn: &Connection, author: &str, o: &Op) -> anyhow::Result<Option<String>> {
+///
+/// The channel reach suppression is **live-only**: a channel in another space the author may not
+/// see answers as an id the log never saw, through the later `view` rule. A restore replay asks the
+/// rule raw, as the reference's `check_foreign_scope` does, so a replayed op cannot write into a
+/// hidden foreign channel (review r9 high 1).
+pub(crate) fn foreign_scope(
+    conn: &Connection,
+    author: &str,
+    o: &Op,
+    replay: bool,
+) -> anyhow::Result<Option<String>> {
     let Some(spec) = op::spec(&o.kind) else { return Ok(None) };
     // an account's and a system's row is keyed by the account id itself
     if matches!(o.kind.as_str(), "account.set" | "system.set") {
@@ -544,9 +628,10 @@ pub(crate) fn foreign_scope(conn: &Connection, author: &str, o: &Op) -> anyhow::
         // `channel.*` (round 7): a channel in another space the author may not see answers as an id
         // the log never saw, through the later `view` rule. Only a channel it can see is named as
         // being elsewhere; otherwise "in another space" tells it that channel exists
-        // (`ACCESS.md` §2.3).
+        // (`ACCESS.md` §2.3). A restore replay asks it raw (review r9 high 1).
         let Some(home) = crate::ancestry::channel_space(conn, id)? else { return Ok(None) };
         if home != o.scope.strip_prefix("space:").unwrap_or("")
+            && !replay
             && crate::perms::channel_lacks_view(conn, author, &home, id)?
         {
             return Ok(None);
