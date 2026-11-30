@@ -412,7 +412,10 @@ in a toast.
     growing counter and a fresh random token per grant, kept in IndexedDB), which a tab claims as
     soon as the lock is granted to it, before it reads anything. Erasing a signed-out copy keeps
     the record and moves it on, with a new name for the copy of the database, so nothing any tab
-    queued before the erase is written into what a new enrolment saves. Every write of the shared state is one transaction that checks it first (`write` in
+    queued before the erase is written into what a new enrolment saves — the device record, device
+    settings and staged uploads included: each is written for the copy the tab opened and the
+    device or account it began for, and refused once a wipe or a new enrolment moved them
+    (`onBehalf`; only claiming the grant and the wipe itself are unchecked). Every write of the shared state is one transaction that checks it first (`write` in
     `persist.ts`, the only code that writes IndexedDB), the socket opens only after a check, and
     frames leave only after the save before them committed under it. A tab whose generation is no
     longer current — its lock was taken while it opened, or while a slow save ran — therefore

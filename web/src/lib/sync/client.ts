@@ -2,7 +2,7 @@
 // Durable protocol logic is in chorus-core (WebReplica); ephemeral typing stays in TypeScript.
 import { WebReplica, newId } from '../core/pkg/chorus_wasm.js';
 import type { SwitchRow } from '../front.svelte';
-import { claimGeneration, fenceHolds, FenceLost, loadCommit, loadHead, loadOps, mergeJournal, save, saveDevice, saveSnapshot, type Changes, type DeviceRecord, type Fence, type Head, type SignedOut, type Snapshot } from './persist';
+import { claimGeneration, fenceHolds, FenceLost, loadCommit, loadHead, loadOps, mergeJournal, onBehalf, save, saveDevice, saveSnapshot, type Changes, type DeviceRecord, type Fence, type Head, type SignedOut, type Snapshot } from './persist';
 import { eraseKeptCopy, erasedHere, forgetErased, forgetTab } from './erase';
 import { apiBase, renew } from './device';
 import { ONE_TAB_TEXT, slowDown } from '../notices';
@@ -798,7 +798,7 @@ export class SyncClient {
   private async keepSignedOut(out: { at: number | null; wipe_at: number | null }): Promise<void> {
     this.device = { ...this.device!, signed_out: { ...out, offset: this.typingOffset } };
     try {
-      await saveDevice(this.device);
+      await saveDevice(this.device, onBehalf('device', { device: this.device.device_id }));
     } catch (e) {
       console.warn('remembering the sign-out failed', e); // the next start asks the server again
     }

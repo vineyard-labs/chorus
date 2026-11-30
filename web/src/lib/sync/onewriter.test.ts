@@ -14,6 +14,7 @@ let replicas = 0;
 vi.mock('./persist', () => ({
   loadHead: async () => ({ device, meta: null, hlc: '', snapshot: null, commit: 0 }),
   loadCommit: async () => 0,
+  onBehalf: () => ({ owner: 'device', store: '' }),
   saveDevice: async () => {},
   loadOps: async () => [],
   save: async (c: { removed?: string[] }, fence: { open?: string }) => {

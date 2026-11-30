@@ -20,6 +20,7 @@ vi.mock('./persist', () => ({
     return { device, meta: disk.meta, hlc: '', snapshot: null, commit: 0 };
   },
   loadCommit: async () => 0,
+  onBehalf: () => ({ owner: 'device', store: '' }),
   saveDevice: async () => {},
   loadOps: async () => [],
   save: async (_c: unknown, fence: { open?: string }) => { log.push(fence.open === 'own-ops' ? 'save-ops' : 'save-meta'); },

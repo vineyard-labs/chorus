@@ -661,7 +661,19 @@ remove the paths.
   new `store` — so a write fenced before the wipe and still queued in any tab (the syncing tab's
   save, or another tab's own ops, whose fence carries the `store` it opened) is refused after it,
   whatever generation a later enrolment's first tab gets
-  (`wipe_then_reenrol_does_not_admit_old_fenced_save`, `fencing.test.ts`).
+  (`wipe_then_reenrol_does_not_admit_old_fenced_save`, `fencing.test.ts`). **Every IndexedDB write
+  is fenced (r13, Kimi r12 finding 2):** a write on behalf of the account — the device record a
+  renewal or a sign-out saves, a device setting, a staged upload and what the uploader writes back
+  — carries the copy of the database the tab opened (`store` of its first head read) and, where it
+  matters, the device or account it was for, taken when the work began (`onBehalf`); its
+  transaction aborts unless the copy is still that one and the stored device still that device of
+  that account. An enrolment carries the copy that is there when it starts (`enrolling`). Only the
+  two writes that move the fence itself, `claim` and `wipe`, are unchecked. So a renewal, a file
+  being hashed or a setting begun before another tab erased the copy (or a new device enrolled)
+  writes nothing after it: `eraseKept` need not wait for them, the fence cancels them
+  (`wipe_then_reenrol_does_not_admit_old_renewal`, `wipe_does_not_admit_a_pre_wipe_blob_stage`,
+  `owned.test.ts`). The offline file cache is not IndexedDB: the uploader reads the fence right
+  before it keeps a file there, which leaves a window of one cache write.
   Every write the syncing tab makes to the shared state — ops, removals, tombstones, the outbox and
   the rest of the metadata, the clock, the snapshot — is one transaction that first reads the
   stored generation and aborts unless it is the tab's own (`write` in `persist.ts`, the one way

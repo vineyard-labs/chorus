@@ -14,6 +14,9 @@
 //!    or exports its database handle;
 //! 3. a `write(…)` call touches the shared sync state (the `meta`, `hlc` or `snapshot` keys, or a
 //!    removal from `ops`) with an open fence (`{ open: … }`) instead of the generation it was given;
+//!    or ANY store is written with an open fence other than `claim` and `wipe`, the two writes that
+//!    move the fence itself, or an open fence is named for a store anywhere in the file (Kimi r12
+//!    finding 2: the device record, settings and uploads carry the copy and device they are for);
 //! 4. the client puts a frame on the socket anywhere but `sendFenced`, the one fenced send (D-481:
 //!    the hello, pushes, pings and typing alike), or `sendFenced` stops re-reading the fence right
 //!    before the write (`fenceHolds`, the one thing it awaits, before the socket write), or a
@@ -249,6 +252,19 @@ fn scan_persist(rel: &str, src: &str) -> Vec<String> {
             v.push(format!("{rel}:{}: a transaction outside `function write`", line_of(&chars, p)));
         }
     }
+    // the exemption itself: an open fence named for a store (the r11 `{ open: 'device' | 'setting' |
+    // 'upload' }`) anywhere in the file, the `Fence` type included
+    for p in find_all(&raw, "open:") {
+        let end = (p..raw.len()).find(|&k| raw[k] == '}' || raw[k] == ';' || raw[k] == ')').unwrap_or(raw.len());
+        let span: String = raw[p..end].iter().collect();
+        if ["'device'", "'setting'", "'upload'", "'enrol'"].iter().any(|k| span.contains(k)) {
+            v.push(format!(
+                "{rel}:{}: an open fence for a store (`{}`): it must carry its copy",
+                line_of(&chars, p),
+                span.trim()
+            ));
+        }
+    }
     for pat in ["export function db", "export async function db", "export { db"] {
         for p in find_all(&code, pat) {
             v.push(format!(
@@ -265,6 +281,16 @@ fn scan_persist(rel: &str, src: &str) -> Vec<String> {
         let fence = text(&raw, a[1]);
         let body = text(&raw, a[2]);
         let stores = text(&raw, a[0]);
+        // no store is written with an open fence but the two writes that move the fence itself (r12
+        // finding 2): the device record, settings and uploads carry the copy and device they are for
+        let open = fence.trim_start().starts_with('{') && fence.contains("open:");
+        if open && !["'claim'", "'wipe'"].iter().any(|k| fence.contains(k)) {
+            v.push(format!(
+                "{rel}:{}: an unfenced store: a write with the open fence `{}`",
+                line_of(&chars, call.0),
+                fence.trim()
+            ));
+        }
         let shared = ["'meta'", "'hlc'", "'snapshot'"].iter().any(|k| body.contains(k))
             || (stores.contains("'ops'") && body.contains(".delete("));
         if shared && fence.trim_start().starts_with('{') {
@@ -414,6 +440,25 @@ fn guard_catches_planted_unfenced_writes() {
     );
     let v = scan(PERSIST, &planted);
     assert!(v.iter().any(|m| m.contains("open fence")), "{v:?}");
+    // a device, setting or upload store written with an open fence (r12 finding 2), and the
+    // exemption brought back in the `Fence` type
+    let planted = format!(
+        "{persist}\nexport async function sneak(u: BlobUpload): Promise<void> {{ await write(['blob_uploads'], {{ open: 'upload' }}, (tx) => void tx.objectStore('blob_uploads').put(u)); }}\n"
+    );
+    let v = scan(PERSIST, &planted);
+    assert!(v.iter().any(|m| m.contains("an unfenced store")), "{v:?}");
+    let planted = persist.replacen("| { open: 'claim' | 'wipe' };", "| { open: 'claim' | 'device' | 'wipe' };", 1);
+    assert_ne!(planted, persist, "the `Fence` type is where the test plants");
+    let v = scan(PERSIST, &planted);
+    assert!(v.iter().any(|m| m.contains("an open fence for a store")), "{v:?}");
+    let planted = persist.replacen(
+        "await write(['kv'], fence, (tx) => void tx.objectStore('kv').put(dev, 'device'));",
+        "await write(['kv'], { open: 'device' }, (tx) => void tx.objectStore('kv').put(dev, 'device'));",
+        1,
+    );
+    assert_ne!(planted, persist, "the device record is where the test plants");
+    let v = scan(PERSIST, &planted);
+    assert!(v.iter().any(|m| m.contains("an unfenced store")), "{v:?}");
     // a removal from the ops store with an open fence
     let planted = format!(
         "{persist}\nexport async function sneak(id: string): Promise<void> {{ await write(['ops'], {{ open: 'own-ops' }}, (tx) => void tx.objectStore('ops').delete(id)); }}\n"

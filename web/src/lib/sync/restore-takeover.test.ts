@@ -38,6 +38,7 @@ function persistFor(tab: string, disk: Disk) {
       return { device, meta: structuredClone(disk.meta), hlc: disk.hlc, snapshot: null, commit: 0 };
     },
     loadCommit: async () => 0,
+    onBehalf: () => ({ owner: 'device', store: '' }),
     saveDevice: async () => {},
     loadOps: async (after: string | undefined, n: number) =>
       [...disk.ops.keys()].sort().filter((id) => after === undefined || id > after).slice(0, n).map((id) => structuredClone(disk.ops.get(id)!)),

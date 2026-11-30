@@ -16,6 +16,7 @@ vi.mock('./erase', () => ({ eraseKeptCopy: () => erase(), erasedHere: () => fals
 vi.mock('./persist', () => ({
   loadHead: async () => ({ device: disk.device, meta: null, hlc: '', snapshot: null, commit: 0 }),
   loadCommit: async () => 0,
+  onBehalf: () => ({ owner: 'device', store: '' }),
   saveDevice: async (d: DeviceRecord) => { disk.device = d; },
   loadOps: async () => [],
   save: async () => {},

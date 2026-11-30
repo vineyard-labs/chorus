@@ -132,7 +132,7 @@ describe('a fence that survives a wipe (r11 finding 4)', () => {
     const w = await persistOf('W', idb);
     void w.wipe();
     await settle();
-    void w.saveDevice({ ...device, device_id: 'd9', short_id: '0b', account_id: 'a9', session: 's9', keys: {} as CryptoKeyPair });
+    void w.enrolling().then((fence) => w.saveDevice({ ...device, device_id: 'd9', short_id: '0b', account_id: 'a9', session: 's9', keys: {} as CryptoKeyPair }, fence));
     await settle();
     const c = await tab('C', idb);
     void c.start();
