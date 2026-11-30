@@ -198,7 +198,7 @@ UI4, UI5, UI8, UI9, UI10, UI11a–c, UI12a–d, UI13.
 - [~] M8.1 Push plumbing — FCM is the default and live (D-096); UnifiedPush/ntfy works when picked; D-096 step 3 parked (above).
 - [~] M8.2 Rule resolution — core + server scheduler done; delivery via M8.1.
 - [~] M8.4 Chat notifications + inline reply — done; inline reply device-checked with a debug push; real-push device check pending.
-- [~] M12.2 Disclosure card, screenshots, README, publish — published at github.com/vaynealtapascine/Chorus; push main after each commit.
+- [~] M12.2 Disclosure card, screenshots, README, publish — published at github.com/vineyard-labs/chorus; push main after each commit.
 - [~] M12.3 In-app APK updates + silent OTA (D-060) — working on the owner's phone; first update after an `adb install` needs "Install unknown apps" (NOTES §Android).
 - [ ] M13.5 Chorus Home Android: pinned self-signed certificate from `#pin=` invites; mDNS rediscovery (paused until the owner's designs).
 - [~] M14.4 PluralSpec owner decisions — D10 (enums vs vocabularies) and D13 (chat scope) still proposed (`spec/DESIGN_NOTES.md`).
