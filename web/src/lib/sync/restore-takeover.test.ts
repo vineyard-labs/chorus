@@ -35,8 +35,9 @@ function persistFor(tab: string, disk: Disk) {
   return {
     loadHead: async () => {
       if (++heads === 3 && tab === 'B') takenOverFrom = copy(disk);
-      return { device, meta: structuredClone(disk.meta), hlc: disk.hlc, snapshot: null };
+      return { device, meta: structuredClone(disk.meta), hlc: disk.hlc, snapshot: null, commit: 0 };
     },
+    loadCommit: async () => 0,
     saveDevice: async () => {},
     loadOps: async (after: string | undefined, n: number) =>
       [...disk.ops.keys()].sort().filter((id) => after === undefined || id > after).slice(0, n).map((id) => structuredClone(disk.ops.get(id)!)),

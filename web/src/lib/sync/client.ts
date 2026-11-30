@@ -2,7 +2,7 @@
 // Durable protocol logic is in chorus-core (WebReplica); ephemeral typing stays in TypeScript.
 import { WebReplica, newId } from '../core/pkg/chorus_wasm.js';
 import type { SwitchRow } from '../front.svelte';
-import { claimGeneration, fenceHolds, FenceLost, loadHead, loadOps, mergeJournal, save, saveDevice, saveSnapshot, type Changes, type DeviceRecord, type Fence, type Head, type SignedOut, type Snapshot } from './persist';
+import { claimGeneration, fenceHolds, FenceLost, loadCommit, loadHead, loadOps, mergeJournal, save, saveDevice, saveSnapshot, type Changes, type DeviceRecord, type Fence, type Head, type SignedOut, type Snapshot } from './persist';
 import { eraseKeptCopy, erasedHere, forgetErased, forgetTab } from './erase';
 import { apiBase, renew } from './device';
 import { ONE_TAB_TEXT, slowDown } from '../notices';
@@ -348,8 +348,14 @@ export class SyncClient {
    * nothing of an older replica's memory is added. `begun` gets the replica as soon as it exists (a
    * cold start shows it from the snapshot while the ops are read). Then `adopt(digest)`: true when
    * the snapshot that digest names was taken as is.
+   *
+   * The head and the slices are separate transactions, so the syncing tab may commit between them:
+   * the commit count is read again after the last slice, and `current` is false when it moved. Such a
+   * build is of two commits (ops newer than the metadata that admits them: a foreign restore copy
+   * committed with the `restoring` entry that hides it would be readable) and every caller discards
+   * it before it is installed (CLIENTS §4: a displayed replica is one commit, Kimi r12 finding 1).
    */
-  private async openSaved(p: Head, digest: string, begun?: (r: WebReplica) => void): Promise<{ replica: WebReplica; adopted: boolean }> {
+  private async openSaved(p: Head, digest: string, begun?: (r: WebReplica) => void): Promise<{ replica: WebReplica; adopted: boolean; current: boolean }> {
     const dev = this.device!;
     const replica = WebReplica.begin(dev.device_id, nodeOf(dev.short_id), p.meta ? JSON.stringify(p.meta) : '', p.hlc);
     begun?.(replica);
@@ -362,9 +368,10 @@ export class SyncClient {
       if (ops.length < OPS_PER_READ) break;
       await yieldToUi();
     }
+    const current = (await loadCommit()) === p.commit;
     performance.mark('chorus:ops-read');
     while (!replica.indexStep(OPS_PER_INDEX)) await yieldToUi();
-    return { replica, adopted: replica.adopt(digest) };
+    return { replica, adopted: replica.adopt(digest), current };
   }
 
   /** Open this tab's replica from what is saved, a slice at a time; then sync, if the grant `first`
@@ -381,17 +388,18 @@ export class SyncClient {
   }
 
   private async openOps(p: Head, snapshot: Snapshot | null, first: Fence | null): Promise<void> {
-    let { replica, adopted } = await this.openSaved(p, snapshot && this.cached ? snapshot.digest : '', (r) => { this.replica = r; });
+    let { replica, adopted, current } = await this.openSaved(p, snapshot && this.cached ? snapshot.digest : '', (r) => { this.replica = r; });
     // the syncing tab committed while this tab opened: what was built is from an older disk (its
-    // metadata, some of its ops) and is not shown; build again from the newer head, until none came
-    while (this.heardCommit > p.commit) {
+    // metadata, some of its ops) and is not shown; build again from the newer head, until a build is
+    // of one commit and none newer was heard (the disk is read again, whatever the bus says)
+    while (!current || this.heardCommit > p.commit) {
       p = await loadHead();
       if (this.cached && !readSnapshot(p.snapshot, p.meta)) {
         this.cached = null; // the snapshot on screen no longer holds: nothing until the ops are in
         this.emit();
       }
       const old = replica;
-      ({ replica, adopted } = await this.openSaved(p, snapshot && this.cached ? snapshot.digest : ''));
+      ({ replica, adopted, current } = await this.openSaved(p, snapshot && this.cached ? snapshot.digest : ''));
       // ops made here while opening that are not on the disk yet: this tab's own
       const unsaved = [...this.notSaved.values()];
       if (unsaved.length) replica.adoptLocal(JSON.stringify(unsaved), Date.now());
@@ -531,9 +539,16 @@ export class SyncClient {
           const old = this.replica;
           if (!old || this.leader) break;
           const p = await loadHead();
-          const { replica } = await this.openSaved(p, '');
+          const { replica, current } = await this.openSaved(p, '');
           if (this.leader || this.replica !== old) {
             replica.free();
+            continue;
+          }
+          // of two commits, or older than one heard of: discarded before it is installed (never shown,
+          // then marked stale); the tab keeps showing its last build and builds again
+          if (!current || this.heardCommit > p.commit) {
+            replica.free();
+            this.stale = true;
             continue;
           }
           // ops made here that are not on the disk: this tab's own, through the outbox rules
@@ -541,7 +556,6 @@ export class SyncClient {
           if (unsaved.length) replica.adoptLocal(JSON.stringify(unsaved), Date.now());
           this.replica = replica;
           this.builtCommit = p.commit;
-          if (this.heardCommit > this.builtCommit) this.stale = true;
           old.free();
           this.refresh();
           this.changed(); // as a tab that doesn't sync: its own ops to the disk and the syncing tab
@@ -586,10 +600,19 @@ export class SyncClient {
   private async takeOver(mine: () => void, fence: Fence): Promise<void> {
     await this.rebuilt;
     await this.saving.catch(() => {}); // what this tab made is on the disk before it is read
-    const p = await loadHead();
     const old = this.replica;
     if (!old) return this.letLockGo();
-    const { replica } = await this.openSaved(p, '');
+    // one commit, like every build (a wipe, or a write queued under the last grant, may land between
+    // the head and the slices)
+    let p: Head;
+    let replica: WebReplica;
+    for (;;) {
+      p = await loadHead();
+      const built = await this.openSaved(p, '');
+      replica = built.replica;
+      if (built.current || this.release !== mine || this.fence !== fence) break;
+      replica.free();
+    }
     if (this.release !== mine || this.fence !== fence) return replica.free(); // the lock went meanwhile
     if (this.replica !== old) {
       replica.free();
@@ -919,7 +942,8 @@ export class SyncClient {
 
   /** Ops the server refused, with why, oldest first (SYNC §7 "Sync issues"). */
   syncIssues(): SyncIssue[] {
-    return this.replica ? (JSON.parse(this.replica.syncIssues()) as SyncIssue[]) : [];
+    // nothing is read from a build still being made (CLIENTS §4: what is shown is one commit)
+    return this.replica && !this.opening ? (JSON.parse(this.replica.syncIssues()) as SyncIssue[]) : [];
   }
 
   /** Don't send a held message after all (slow mode, D-076); it's deleted from this device. A tab
@@ -1011,7 +1035,7 @@ export class SyncClient {
   /** Every version of an edited message or post, oldest first, from this device's ops (core
    * `revisions`, the same rule as `GET /messages/{id}/revisions`). */
   revisions(id: string): Revision[] {
-    return this.replica ? (JSON.parse(this.replica.revisions(id)) as Revision[]) : [];
+    return this.replica && !this.opening ? (JSON.parse(this.replica.revisions(id)) as Revision[]) : [];
   }
 
   /** Explicit offline history read; never part of `projection()` or the composer path. */

@@ -17,8 +17,9 @@ vi.mock('./persist', () => ({
   loadHead: async () => {
     if (disk.gate) await disk.gate;
     log.push('read-head');
-    return { device, meta: disk.meta, hlc: '', snapshot: null };
+    return { device, meta: disk.meta, hlc: '', snapshot: null, commit: 0 };
   },
+  loadCommit: async () => 0,
   saveDevice: async () => {},
   loadOps: async () => [],
   save: async (_c: unknown, fence: { open?: string }) => { log.push(fence.open === 'own-ops' ? 'save-ops' : 'save-meta'); },

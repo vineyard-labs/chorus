@@ -125,6 +125,13 @@ export async function loadHead(): Promise<Head> {
   });
 }
 
+/** The commit count now. A build reads the head and its op slices in separate transactions, so it
+ * reads this again after the last slice: a build whose slices are of a later commit than its head is
+ * discarded, never installed (CLIENTS §4: a displayed replica is one commit). */
+export async function loadCommit(): Promise<number> {
+  return read(['kv'], async (tx) => ((await tx.objectStore('kv').get(COMMIT)) as number | undefined) ?? 0);
+}
+
 /** Up to `n` persisted ops with ids after `after`, in id order (a slice of the replica). */
 export async function loadOps(after: string | undefined, n: number): Promise<{ id: string }[]> {
   const range = after === undefined ? undefined : IDBKeyRange.lowerBound(after, true);

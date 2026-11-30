@@ -5,7 +5,7 @@
 // what it shows is always what a cold start from the same disk shows (Kimi r11 finding 1). The real
 // core, the real persist.ts over a fake IndexedDB, two tabs of one browser (browser.test.kit.ts).
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { browser, FakeSocket, fromDisk, seededBrowser, settle, SPACE, CHANNEL, tab, welcome, type Client, type Op } from './browser.test.kit';
+import { browser, FakeBus, FakeSocket, fromDisk, persistOf, seededBrowser, settle, SPACE, CHANNEL, tab, welcome, type Client, type Op, type Req } from './browser.test.kit';
 
 beforeEach(() => {
   vi.useFakeTimers({ now: 1_800_000_000_000 });
@@ -115,5 +115,67 @@ describe('a tab that does not sync shows what is saved (finding 1)', () => {
       expect({ step, messages: messages(b) }).toEqual({ step, messages: cold.messages });
       expect({ step, issues: issues(b) }).toEqual({ step, issues: cold.issues });
     }
+  });
+});
+
+// A displayed replica is one commit (CLIENTS §4, Kimi r12 finding 1): a build reads the head (the
+// metadata) and the op slices in separate transactions, so the syncing tab can commit in between. Its
+// ops would then be newer than its metadata: a foreign restore copy X committed with the `restoring`
+// entry that hides it is, under the older metadata, an ordinary readable copy. Such a build is
+// discarded before it is installed — whether the tab heard of the commit while building or hears of
+// it late — and the next build, from the newer head, is the one shown.
+describe('a follower never installs a build of two commits (r12 finding 1)', () => {
+  it.each(['heard while building', 'heard late'] as const)('a_follower_never_publishes_a_mixed_head_and_op_slice_build: %s', async (when) => {
+    const { idb, m } = await seededBrowser();
+    const m3 = m[2];
+    const a = await tab('A', idb);
+    await a.start();
+    await settle();
+    const b = await tab('B', idb);
+    await b.start();
+    await settle();
+    FakeSocket.all[0].frame(welcome('e1', false));
+    await settle(20);
+    // X: another account's copy being restored, new to the disk (no server seq yet)
+    const x: Op = { ...m3, id: '0190a000-0000-7000-8000-0000000000d9', entity_id: '0190a000-0000-7000-8000-0000000000e9', seq: null };
+    const seen: string[] = [];
+    const look = () => {
+      if (Object.keys(b.projection()?.rows.message ?? {}).includes(x.entity_id!)) seen.push('projection');
+      if (b.revisions(x.entity_id!).length) seen.push('revisions');
+      if (JSON.stringify(b.syncIssues()).includes(x.id)) seen.push('issues');
+    };
+    b.subscribe(look);
+    b.subscribeProjection(look);
+    // B's next head read is slow: its values are read now, and come late
+    let armed = true;
+    const release = idb.gate((r: Req) => r.tab === 'B' && r.kind === 'get' && r.key === 'meta' && armed && !(armed = false));
+    // A commits (C): B hears it and starts a rebuild, its head read held
+    a.create('message.send', SPACE, '0190a000-0000-7000-8000-0000000000e8', { channel_id: CHANNEL, text: 'c', authors: [] });
+    await settle(20);
+    expect(armed).toBe(false);
+    // meanwhile A commits C+1: X, with the restoring entry that hides it, under A's grant
+    const grant = idb.read('kv', 'lock_grant') as { gen: number; token: string };
+    const meta = idb.read('kv', 'meta') as { restoring: string[] };
+    const persist = await persistOf('A', idb);
+    const commit = await persist.save({ ops: [x], meta: { ...meta, restoring: [...meta.restoring, x.id] }, hlc_last: idb.read('kv', 'hlc') as string }, { gen: grant.gen, token: grant.token });
+    expect(commit).not.toBeNull();
+    const tell = () => new FakeBus().postMessage({ t: 'changed', commit });
+    if (when === 'heard while building') tell();
+    await settle(5);
+    // B's head (C) arrives; its op slices are read now (C+1, X among them)
+    release();
+    await settle(40);
+    if (when === 'heard late') {
+      look();
+      tell();
+      await settle(40);
+    }
+    look();
+    expect(seen).toEqual([]);
+    // what B ends with is a cold start of the newer disk: X hidden, kept
+    const cold = await fromDisk(idb);
+    expect(messages(b)).toEqual(cold.messages);
+    expect(messages(b)).not.toContain(x.entity_id);
+    expect(idb.read('ops', x.id)).toBeDefined();
   });
 });

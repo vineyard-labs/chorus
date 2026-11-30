@@ -14,7 +14,8 @@ const disk: { device: DeviceRecord | null } = { device };
 const erase = vi.fn(async () => { disk.device = null; });
 vi.mock('./erase', () => ({ eraseKeptCopy: () => erase(), erasedHere: () => false, forgetErased() {}, forgetTab() {} }));
 vi.mock('./persist', () => ({
-  loadHead: async () => ({ device: disk.device, meta: null, hlc: '', snapshot: null }),
+  loadHead: async () => ({ device: disk.device, meta: null, hlc: '', snapshot: null, commit: 0 }),
+  loadCommit: async () => 0,
   saveDevice: async (d: DeviceRecord) => { disk.device = d; },
   loadOps: async () => [],
   save: async () => {},

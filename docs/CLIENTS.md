@@ -378,6 +378,20 @@ in a toast.
     dismissal from *Sync issues* or a held op's cancel goes to the syncing tab and is answered
     once it has saved it, or is refused with *"Chorus syncs in another tab of this browser: use
     that one."* when no syncing tab answers (D-468).
+  - **A displayed replica is one commit** (Kimi r12 finding 1). A build reads the head (device,
+    metadata, clock, snapshot, commit count: one transaction) and then the ops in slices, which are
+    other transactions, so the syncing tab can commit in between: ops of the newer commit under the
+    older metadata (another account's restore copy, committed with the `restoring` entry that hides
+    it, would read as an ordinary copy). Every build (`openSaved`) therefore reads the commit count
+    again after its last slice, and a build whose count moved, or that is older than a commit the
+    tab heard of, is **discarded before it is installed** — never shown and then marked stale — and
+    built again from the newer head; until then the tab shows its last build, itself one commit.
+    Nothing is read from a build still being made: while a tab opens, *Sync issues* and edit
+    history wait for it as the projection does. Cost: a build that a commit overtakes is thrown
+    away (one more build per overtaking commit). Test:
+    `a_follower_never_publishes_a_mixed_head_and_op_slice_build` (`followers.test.ts`: a commit
+    with a foreign restore copy lands between a follower's head read and its slices, the follower
+    hearing of it while building or late; no frame ever shows the copy).
   - **A tab asks for the lock before it reads the saved outbox** (D-467): one that gets it read
     the disk while no other tab could change it and syncs as a fresh start.
   - **When the syncing tab closes,** the next one gets the lock and takes over, restore copies on

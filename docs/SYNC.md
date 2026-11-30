@@ -721,7 +721,11 @@ remove the paths.
   builds again (`rebuild`), one build at a time, going round once more if a newer count came
   meanwhile. Nothing is applied to it from a message, so it can hold no state the read rule cannot
   see (a confirmed copy the syncing tab demoted, a refusal it saved) and shows exactly what a cold
-  start from the same disk shows. Until a build is done it shows the last one. Tests:
+  start from the same disk shows. Until a build is done it shows the last one. **A build is one
+  commit (r13):** the head and the op slices are separate transactions, so every build reads the
+  commit count again after its last slice and is discarded, before it is installed, when the count
+  moved or a newer commit was heard (CLIENTS §4: a displayed replica is one commit;
+  `a_follower_never_publishes_a_mixed_head_and_op_slice_build`). Tests:
   `web/src/lib/sync/followers.test.ts` (`a_refused_restore_copy_of_another_account_is_not_shown_in_a_second_tab`;
   `a_follower_equals_a_cold_start_after_every_commit`, random sequences of commits in either tab,
   reconciles, refusals, dismissals and a lost space, compared with a cold start after each).
