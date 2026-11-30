@@ -685,11 +685,16 @@ remove the paths.
   without `fence` (Android, one process; an older web build) is not fenced
   (`a_push_from_an_older_tab_generation_is_refused`, `sync_e2e`). **What remains:** a push that
   reached the server before the new tab's hello is an ordinary push that raced whatever the new tab
-  does next. If the new tab cancels that op (a held message, D-076), the server already has it:
-  its copy reaches the new tab, ends the tombstone, and the message stays sent, for everyone and in
-  this browser too. Turning that cancel into an ordinary delete of a sent message would change what
-  people see (it would show, then show as deleted), so it waits for the owner (Q58); until then
-  the message stays sent. `lead()` takes the
+  does next. **If the new tab cancels that op (a held message, D-076), the cancel becomes a delete
+  (owner, D-482):** the server already has the message, so once its copy reaches the syncing tab the
+  cancel is an ordinary `message.delete` of it, sent by that tab. Others may briefly see the message,
+  then see it deleted, as after any delete; this browser shows it deleted. The intent is saved with
+  the cancel's tombstone, under the fence (`cancelled` in the metadata), and the delete op is made in
+  the same change that clears it, with an id derived from the cancelled op's: a reload or a takeover
+  between the cancel and the copy, or between the delete and its ack, sends one delete, and the
+  server keeps one. Only an op the person cancelled is ever deleted (core
+  `a_cancel_that_raced_a_sent_copy_deletes_it_once`; web
+  `a_cancel_that_raced_a_fenced_out_send_deletes_it_once`, `sendfence.test.ts`). `lead()` takes the
   generation and refuses without it. A fence that fails writes nothing, sends nothing, and the tab
   steps down (`stepDown`, the one way a tab stops syncing): it closes its socket, builds its replica
   again from what is saved (what it held only in memory was never written) and follows. IndexedDB

@@ -48,6 +48,8 @@ const ENGINE: &[&str] = &[
     "import",
     "drop_local_op",
     "cancel_held",
+    // a cancel that raced a sent copy becomes a delete op in the outbox (D-482): it shows nothing
+    "delete_cancelled_sends",
     "dismiss_issue",
 ];
 

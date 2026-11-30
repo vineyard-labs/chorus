@@ -41,6 +41,18 @@ pub struct SyncIssue {
     pub message: String,
 }
 
+/// The id of the `message.delete` a cancel of `sent` becomes (D-482): a UUIDv7 at the cancelled
+/// op's own time, its random part derived from that op's id, so every tab and every rebuild that
+/// makes it makes the same op (the server keeps one). `now` only when the id carries no time.
+fn cancel_delete_id(sent: &str, now: i64) -> String {
+    use sha2::{Digest as _, Sha256};
+    let ms = crate::id::id_time_ms(sent).unwrap_or(now.max(0) as u64);
+    let h = Sha256::digest(format!("chorus/D-482/cancelled/{sent}").as_bytes());
+    let mut random = [0u8; 10];
+    random.copy_from_slice(&h[..10]);
+    crate::id::new_id(ms, random)
+}
+
 pub struct Replica {
     pub engine: ClientEngine,
     pub store: MemStore,
@@ -407,7 +419,12 @@ impl Replica {
             }
         }
         self.engine.now = now;
-        self.engine.on_frame(&mut self.store, frame)
+        let mut out = self.engine.on_frame(&mut self.store, frame);
+        // only the syncing tab hears frames: it alone turns a raced cancel into a delete (D-482)
+        if self.delete_cancelled_sends(now) {
+            out.extend(self.engine.pump(&self.store));
+        }
+        out
     }
 
     /// Time passing (D-076): send held ops whose wait is over. Call it at the earliest `until` of
@@ -458,12 +475,70 @@ impl Replica {
 
     /// Cancel a held op before it goes out (D-076): it's dropped here and never sent. Only held
     /// ops can be cancelled; one already sent may be on the server.
+    ///
+    /// A cancelled message (`message.send`) is also remembered as cancelled (D-482, saved with its
+    /// tombstone): if another tab of this browser sent it in the same instant, the server's copy
+    /// turns the cancel into a delete ([`Replica::delete_cancelled_sends`]).
     pub fn cancel_held(&mut self, id: &str) -> bool {
         if self.engine.held.remove(id).is_none() || self.store.ops.get(id).is_none_or(|o| o.seq.is_some()) {
             return false;
         }
+        if self.store.ops.get(id).is_some_and(|o| o.kind == "message.send" && o.entity_id.is_some()) {
+            self.store.cancelled.insert(id.into());
+        }
         self.drop_local_op(id);
         true
+    }
+
+    /// D-482: every cancelled message whose server copy this replica now holds (another tab sent it
+    /// before the cancel could stop it) becomes one ordinary `message.delete` of that message,
+    /// written as the acting member of the copy. The entry goes in the same change as the delete op
+    /// is made (one save, under the syncing tab's fence), and the delete's id is derived from the
+    /// cancelled op's, so a reload, a takeover or a second tab making it again makes the same op —
+    /// the server keeps one. Only an op the person cancelled is ever deleted. An entry whose op is
+    /// gone with its tombstone (the account lost the space) is forgotten. True when one was made.
+    fn delete_cancelled_sends(&mut self, now: i64) -> bool {
+        let store = &self.store;
+        let gone: Vec<String> = store
+            .cancelled
+            .iter()
+            .filter(|id| !store.dropped.contains(*id) && !store.ops.contains_key(*id))
+            .cloned()
+            .collect();
+        let due: Vec<Op> = store
+            .cancelled
+            .iter()
+            .filter_map(|id| store.ops.get(id))
+            .filter(|o| o.seq.is_some() && o.kind == "message.send" && o.entity_id.is_some())
+            .cloned()
+            .collect();
+        for id in gone {
+            self.store.cancelled.remove(&id);
+            self.store.meta_dirty = true;
+        }
+        let mut made = false;
+        for sent in due {
+            self.store.cancelled.remove(&sent.id);
+            self.store.meta_dirty = true;
+            let id = cancel_delete_id(&sent.id, now);
+            if self.store.ops.contains_key(&id) {
+                continue;
+            }
+            let n = NewOp {
+                kind: "message.delete".into(),
+                scope: sent.scope.clone(),
+                entity_id: sent.entity_id.clone(),
+                payload: Value::Object(Default::default()),
+                member_id: sent.member_id.clone(),
+                user_time: None,
+            };
+            let d = DeviceNow { now, tz_offset_min: sent.tz_offset_min, mono: None, boot_id: None };
+            match self.local_op(id, n, &d) {
+                Ok(_) => made = true,
+                Err(e) => debug_assert!(false, "a cancel's delete is a valid op: {e:?}"),
+            }
+        }
+        made
     }
 
     /// Frames asking for every scope again (see [`ClientEngine::recheck`]).
@@ -607,6 +682,7 @@ impl MemStore {
             dismissed_parents: self.dismissed_parents.clone(),
             restore_version: 0,
             dropped: self.dropped.clone(),
+            cancelled: self.cancelled.clone(),
             held: self.held.clone(),
             account: self.account.clone(),
         }
@@ -2017,6 +2093,92 @@ mod tests {
             tab.connect(r9_clock(), "tok");
             let out = tab.on_frame(r9_welcome(&scopes, "e1", false), 2000);
             assert!(!r9_pushed(&out).contains(&m.id), "sliced {sliced}: M is sent");
+        }
+    }
+
+    /// The `message.delete` ops `frames` push, by the message they delete.
+    fn d482_deletes(frames: &[Frame]) -> Vec<(String, String)> {
+        frames
+            .iter()
+            .flat_map(|f| match f {
+                Frame::Push { ops, .. } => ops
+                    .iter()
+                    .filter(|o| o.kind == "message.delete")
+                    .map(|o| (o.id.clone(), o.entity_id.clone().unwrap_or_default()))
+                    .collect::<Vec<_>>(),
+                _ => vec![],
+            })
+            .collect()
+    }
+
+    /// D-482 (answers Q58): a tab that lost the lock sent held M in the very instant the new syncing
+    /// tab cancelled it. The cancel is saved (the intent, with the tombstone); once the server's copy
+    /// of M reaches the syncing tab, the cancel becomes one ordinary `message.delete` of M — in the
+    /// same save that clears the intent, so a reload or a takeover between the cancel and the copy,
+    /// or between the delete and its ack, sends exactly one delete. A copy heard again, a restore of
+    /// the server, and a message the person did not cancel bring no other delete.
+    #[test]
+    fn a_cancel_that_raced_a_sent_copy_deletes_it_once() {
+        let space = format!("space:{}", crate::id::new_id(1, [100; 10]));
+        let scopes = vec![space.clone()];
+        for reload in [None, Some("after the cancel"), Some("after the delete")] {
+            let mut leader = Replica::new("dev", 1);
+            leader.connect(r9_clock(), "tok");
+            leader.on_frame(r9_welcome(&scopes, "e1", false), 1000);
+            let (m, frames) = leader.create(r9_send(&space, 101), &now(1000), [1; 10]).unwrap();
+            let (other, other_frames) = leader.create(r9_send(&space, 102), &now(1000), [2; 10]).unwrap();
+            r9_hold(&mut leader, frames, &m.id, "slow_mode", 1000);
+            r9_hold(&mut leader, other_frames, &other.id, "slow_mode", 1000);
+            assert!(leader.cancel_held(&m.id), "{reload:?}: M cancelled");
+            let mut saved = leader.take_changes();
+            let mut disk: Vec<Op> = leader.store.ops.values().cloned().collect();
+            if reload == Some("after the cancel") {
+                leader = Replica::restore("dev", 1, saved.meta.clone(), disk.clone(), Some(saved.hlc_last));
+                leader.connect(r9_clock(), "tok");
+                leader.on_frame(r9_welcome(&scopes, "e1", false), 1500);
+            }
+            // the server's copy of M (the other tab's send got there) and of the uncancelled other
+            let copy = r9_stamped(m.clone(), 9, "a");
+            let out = leader.on_frame(Frame::Ops { scope: space.clone(), ops: vec![copy.clone()], to: 9 }, 2000);
+            let mut deletes = d482_deletes(&out);
+            assert_eq!(
+                deletes.iter().map(|(_, e)| e.as_str()).collect::<Vec<_>>(),
+                vec![m.entity().unwrap()],
+                "{reload:?}: one delete of M: {out:?}"
+            );
+            let entity = m.entity().unwrap().to_string();
+            assert!(
+                leader.projection().row("message", &entity).is_some_and(|r| r
+                    .fields
+                    .get("deleted_at")
+                    .is_some_and(|v| !v.is_null())
+                    || !r.exists),
+                "{reload:?}: M is shown deleted"
+            );
+            saved = leader.take_changes();
+            assert!(saved.ops.iter().any(|o| o.kind == "message.delete"), "{reload:?}: the delete is saved");
+            assert!(
+                saved.meta.as_ref().is_some_and(|meta| serde_json::to_value(meta).unwrap().get("cancelled").is_none()),
+                "{reload:?}: the intent is gone with it"
+            );
+            disk = leader.store.ops.values().cloned().collect();
+            if reload == Some("after the delete") {
+                leader = Replica::restore("dev", 1, saved.meta.clone(), disk.clone(), Some(saved.hlc_last));
+                leader.connect(r9_clock(), "tok");
+                deletes.extend(d482_deletes(&leader.on_frame(r9_welcome(&scopes, "e1", false), 2500)));
+            }
+            // the copy again, the other message's copy, time passing, a restore of the server
+            let other_copy = r9_stamped(other.clone(), 10, "a");
+            deletes.extend(d482_deletes(
+                &leader
+                    .on_frame(Frame::Ops { scope: space.clone(), ops: vec![copy.clone(), other_copy], to: 10 }, 3000),
+            ));
+            deletes.extend(d482_deletes(&leader.tick(60_000)));
+            deletes.extend(d482_deletes(&leader.on_frame(r9_welcome(&scopes, "e2", true), 61_000)));
+            deletes.extend(d482_deletes(&leader.tick(120_000)));
+            let ids: std::collections::BTreeSet<&str> = deletes.iter().map(|(id, _)| id.as_str()).collect();
+            assert_eq!(ids.len(), 1, "{reload:?}: one delete op, never a second: {deletes:?}");
+            assert!(deletes.iter().all(|(_, e)| *e == entity), "{reload:?}: only M is deleted: {deletes:?}");
         }
     }
 

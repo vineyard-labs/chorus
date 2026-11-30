@@ -9,9 +9,9 @@ All questions from the 2026-09-23 spec round are answered (D-045 to D-054). Q14 
 
 | # | Question | Default until answered |
 | --- | --- | --- |
-| Q58 | **D-481 (ACCESS-core-deps r12):** A held message (slow mode) can reach the server from a browser tab that lost the sync lock in the very instant another tab took over, and the new tab can still offer *Cancel* for it. Today the cancel cannot undo it: the server's copy comes back and the message stays sent, for everyone and in this browser too. Should that cancel instead delete the sent message (others would see it arrive, then shown as deleted, like any delete)? The window is a few milliseconds around a lock handover, so it should be rare. | **It stays sent** (what happens today; nothing new is built). Implementer's recommendation: delete it, because that honours what the person asked for, and the person who cancelled sees it as deleted rather than sent. |
 | Q46 | **D-442 (D3 r8):** Threads nest at most 32 levels under a root channel (creating deeper is refused with `"Threads can't nest deeper than 32 levels"`; any pre-existing chain deeper than the cap fails closed and is logged once). Keep 32 or change the cap? | **32 levels** (refuse deeper on `channel.create`; fail closed if pre-existing). |
 
+Q58 (a cancel that raced a send from a tab that lost the lock) was answered 2026-11-30: the cancel becomes a delete of the sent message (D-482).
 Q18 (past-history corrections while following) was answered 2026-10-25: keep following (D-083).
 Q19 (additional-front follower access) was answered 2026-10-25: explicit grants are required (D-084).
 Q24 (a friend's member count) was answered 2026-11-08: only what is shared (D-138).

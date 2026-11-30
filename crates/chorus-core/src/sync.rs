@@ -1434,6 +1434,13 @@ pub struct MemStore {
     /// holds in memory ([`MemStore::wants`]); one goes when a server copy of its op arrives.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub dropped: BTreeSet<String>,
+    /// D-482: the held `message.send` ops the person cancelled (a subset of the tombstones), saved
+    /// with them under the same fence. A tab that lost the lock may have sent one in the same
+    /// instant; when the server's copy of it reaches the syncing tab, the cancel becomes one ordinary
+    /// `message.delete` of that message ([`crate::replica::Replica::on_frame`]), made in the same
+    /// save that clears the entry, so a reload or a takeover in between sends it exactly once.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub cancelled: BTreeSet<String>,
     /// Retry deadlines of held ops (D-076): op id -> device time (ms) it may go again. The engine's
     /// own map ([`ClientEngine::held`]) is the live one; the replica saves it here with the outbox
     /// and the one builder of a replica from what is saved reads it back (D-468), so a tab taking
