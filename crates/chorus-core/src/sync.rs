@@ -518,9 +518,11 @@ pub fn deps(op: &Op) -> BTreeSet<Dep> {
     // must fall through to the next key (or `own`), never short-circuit on `Some("")`.
     let p_str = |key: &str| op.payload.get(key).and_then(serde_json::Value::as_str).filter(|s| !s.is_empty());
     add(&mut out, "message", p_str("parent_message_id"));
-    let reply_table = if op.kind.starts_with("post.") { "post" } else { "message" };
-    add(&mut out, reply_table, p_str("reply_to"));
-    add(&mut out, "message", p_str("forward_of_id"));
+    // the message-reference fields come from their one list (D-443); a post's `reply_to` names a post
+    for key in op::REFERENCE_KEYS {
+        let table = if key == "reply_to" && op.kind.starts_with("post.") { "post" } else { "message" };
+        add(&mut out, table, p_str(key));
+    }
     add(&mut out, "channel", p_str("channel_id"));
     add_array(&mut out, "attachment", "attachments");
     match op.kind.as_str() {
