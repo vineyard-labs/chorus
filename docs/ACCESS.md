@@ -199,6 +199,51 @@ whatever G2–G4 say, plus the blobs it uploaded or holds; never another account
   (`perms::WriteDenial::live`, `perms::replay_refusal`) — while a refusal that stands in both modes
   (G0, G1, G5) stands. Replay is a named mode of `judge_write`.
 
+**The two refusal classes (round 10).** Every refusal the server builds on the write path names its
+class where it is built: `WriteDenial::standing(StandingSite::…)` (G0, G1 or G5: asked in live
+*and* in a replay) or `WriteDenial::live(LiveSite::…)` / `live_if(preserved, LiveSite::…)` (a rule
+a replay skips). The site enums are the registry: one `refusal_sites!` list in `perms` declares each
+site once with its class, `WriteDenial` is sealed (a private field) so nothing else can build one,
+ingest turns a denial into an ack in one place (`ingest::denial_ack`), and a §6.5 scan fails on an
+unclassified constructor, a `WriteDenial { … }` literal or a bare `AckResult::err` anywhere else.
+`every_refusal_site_answers_like_the_reference_in_replay` iterates `RefusalSite::ALL` through an
+exhaustive `match`, so a new site without a replay row does not compile. In a replay the G5 checks
+are **raw**: the live suppressions that answer a hidden target's space as unknown
+(`channel_lacks_view`, `read_target_reachable`) stay live-only, so a replayed write into a hidden
+channel of another space is refused "in another space", as the reference's
+`check_foreign_space`/`check_foreign_scope` refuse it.
+
+| Site | Class | Server rule | Reference rule |
+| --- | --- | --- | --- |
+| `Validate` | standing G0 | `op::validate` (`validate_new` live) | `g0_write_shape` `validate` |
+| `ForeignSpeaker` | standing G0 | `ingest::foreign_speaker` | `check_foreign_speaker` |
+| `FrontOwnership` | standing G0 | `fronts::write_denied` | `check_front_write_ownership` |
+| `RelationshipTarget` | standing G0 | `profiles::relationship_write_allowed` | `check_relationship_target` |
+| `HandleConflict` | standing G0 | `handles::refused` (collision and `valid_claim`) | `check_handle_conflict` (both, since round 10; one text, `handles::INVALID_CLAIM`) |
+| `ForeignReference` | standing G0 | `ingest::foreign_reference` | `check_account_entity_refs` (relationship `type_id` since round 10) |
+| `ScopeWritable` | standing G1 | `can_write`/`can_access` | `g1_write_standing` |
+| `ServerOnlyFollow` | standing G1 | `follow.request`/`set_prefs` from a device | `g1_write_standing` |
+| `ServerOnlyTally` | standing G1 | a poll tally from a device | `g1_write_standing` |
+| `ForeignScope` | standing G5 | `ingest::foreign_scope` (raw in a replay) | `check_foreign_scope` |
+| `ForeignSpace` | standing G5 | `perms::foreign_space` via `replay_refusal` (raw in a replay) | `g5_replay_checks` `check_foreign_space` |
+| `ReferPrivate` | standing G5 | `perms::replay_refusal` | `g5_replay_checks` `refer_private` |
+| `SubjectMismatch` | live | `op::subject_mismatch` | `g0_write_shape`, `!preserved` |
+| `SelfMember` | live | D-003 self member | `d003_self_member`, `!preserved` |
+| `ForeignItem` | live | `ingest::foreign_item` | `check_foreign_item_owner`, `!preserved` |
+| `TargetHold` | live | `perms::target_hold`'s permanent half | `apply_hold_rule` (G2–G4) |
+| `PreRelatedChannel` | live | `perms::pre_related_channel_denial` | `g2_to_g4_write_targets` |
+| `RelatedReach` | live | `visibility::related_write_refusal` | `g2_to_g4_write_targets` |
+| `WriteDecision` | live | `perms::write_decision` (bar its G5 pair) | G4, `g6_state_write`, `g7_identity_write`, `g8_right_write` |
+| `ReadOnly` | live | `perms::read_only` (D-271) | `g6_state_write` |
+| `RestoreAllowed` | live | `restore::allowed` (D-053) | `g8_right_write` |
+| `PollVote` | live | `polls::vote_denied`/`close_denied` | `g8_right_write` |
+| `PollNudge` | live | `polls::nudge_denied` | `g8_right_write` |
+| `EmojiName` | live | the emoji name pre-check | `g8_right_write` (emoji name); **Q60**: the projection's unique index still refuses a restored collision (`unprocessable`), pinned until the owner answers |
+
+Not refusals, and outside the registry: the holds (`WriteDenial::hold`, `blob_pending`, `slow_mode`,
+all live-only), the D-167 suspension hold (a device push of a suspended account waits, in both
+modes), and `ingest::unprocessable` (the projection could not apply an op the gates allowed).
+
 ### 2.3 The hold rule: one answer for hidden and unknown
 
 A write names **targets**: the message or poll it changes, the channel it writes into with that
@@ -1218,6 +1263,28 @@ reasons).
   `Plant::SharedSplitPostTarget` negative control plants the same wrong hidden/unknown split in
   server and reference on exactly that slot and must fail with `ORACLE LEAK`.
 
+**Round 10 (1a review r9, Kimi).** The refusal classes are declared where a refusal is built:
+
+- **Every refusal names its class.** `WriteDenial::standing(StandingSite::…)` or
+  `WriteDenial::live(LiveSite::…)`; the struct is sealed, the old `forbidden`/`read_only`/`with_code`
+  constructors are gone, and the §6.5 scan fails on them, on a literal and on a bare
+  `AckResult::err` (planted bypasses for both). 24 sites: 12 standing (G0 6, G1 3, G5 3), 12 live
+  (§2.2's table). The replay table iterates the registry (one row per site at least; the handle
+  site has two, the nudge four) and compares each with `judge_write(..., Mode::Replay)` exactly.
+- **The reference gained two standing G0 rules the server already had**: a handle claim's shape
+  (`handles::valid_claim`, one text `handles::INVALID_CLAIM`) and relationship-type ownership
+  (`check_account_entity_refs`, the world's `relationship_types`). A preserved invalid claim or a
+  `relationship.set` naming another account's type is refused on both sides in a replay.
+- **Replay's G5 checks are raw.** `ingest::foreign_scope` and `perms::foreign_space` take the mode;
+  their `channel_lacks_view`/`read_target_reachable` suppressions are live-only, so a preserved
+  `channel.set` or `read.*` naming a hidden channel of another space is refused "that channel is in
+  another space" on both sides (`reg_r9_restore_replay_hidden_foreign_channel_is_refused`); live
+  still answers a hidden channel exactly like a never-seen one.
+- **The emoji name rule is live-only (G8)**, but the projection's unique index cannot store two live
+  emoji with one name, so a replayed collision is still refused at the projection. How the restored
+  one is kept and shown is owner question Q60; `reg_r9_restore_replay_emoji_name_collision_matches_reference`
+  is its acceptance test (ignored until then) and the table's `EmojiName` row pins today's answer.
+
 **Seeds and shrinking.** The test builds its own `ProptestConfig`: `cases` from `ACCESS_CASES`
 (default 18), `rng_seed: RngSeed::Fixed(ACCESS_SEED)` (nightly passes a date seed and prints it),
 and `failure_persistence` pointing at the regression file (which stores the **pre-shrink** seed,
@@ -1506,6 +1573,14 @@ From the round-8 re-review (Kimi), answered in round 9:
 | --- | --- | --- |
 | High 1 restore replay permanently refused previously accepted poll nudges | every permanent refusal of a skipped gate answers through `perms::WriteDenial::live(preserved, …)` (the nudge's closed-poll, own-member, unreadable and no-such/erased-poll branches), and the reference-graph door returns before its reach refusals in a replay; `perms::replay_refusal` asks only §2.2's G5 pair (`foreign_space`, a send's private reference); the table compares the replay answer with the reference's `Mode::Replay` exactly | `reg_r8_restore_replay_skips_permanent_nudge_refusals`, `every_refusal_site_answers_like_the_reference_in_replay` |
 | Medium 1 A.4 skipped `post.react`/`post.unreact` `target_id` as first scope | the post being reacted to is a G2–G4 target: both `PROBE_SKIPPED` rows are gone, the pair runs, and `Plant::SharedSplitPostTarget` requires `ORACLE LEAK` on that slot | `access_differential_catches_planted_leaks` |
+
+From the round-9 re-review (Kimi), answered in round 10:
+
+| Finding | Killed by | Case |
+| --- | --- | --- |
+| Medium 3 "every refusal site" was a hand list, and missed standing G0 rules | the `refusal_sites!` registry and the sealed `WriteDenial`: every refusal names `StandingSite`/`LiveSite` where it is built, a §6.5 scan fails on any other construction or a bare refusal ack, and the replay table iterates `RefusalSite::ALL` through an exhaustive `match`; the reference gained the handle-shape and relationship-type rules | `every_refusal_site_answers_like_the_reference_in_replay`, `choke_point_catches_planted_bypasses_and_ignores_tests_and_comments`, `gate_g0_handle_shape_and_relationship_type_stand_in_a_replay` |
+| High 1 replay wrote into a hidden channel of another space | the replay's G5 checks are raw: `foreign_scope`/`foreign_space` take the mode and keep their reach suppressions live-only | `reg_r9_restore_replay_hidden_foreign_channel_is_refused` |
+| High 2 the emoji name collision was a permanent replay refusal | the pre-check is live-only (G8); the projection's unique index still refuses the restored row, so the answer waits on owner question Q60 and is pinned | `reg_r9_restore_replay_emoji_name_collision_matches_reference` (ignored until Q60), the table's `EmojiName` row |
 
 ---
 

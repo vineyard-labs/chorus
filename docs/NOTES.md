@@ -3592,6 +3592,17 @@ copy to rebuild; do it before a gate in a worktree that shares the target direct
   extraction-only field never becomes a gate target. Keep the two tables in step when a reader starts
   reading a new id.
 
+## ACCESS-1a review round 10: a refusal names its class where it is built (2026-11-30)
+
+- **A list of "every site" kept by hand misses sites; a type that every refusal must name does
+  not.** `perms::WriteDenial` is sealed and takes a `StandingSite` or a `LiveSite`, both generated
+  from one `refusal_sites!` list that the replay table iterates, so a new refusal cannot be added
+  without a class and a row. Two traps found on the way: the live code's "hidden equals unknown"
+  suppressions (`channel_lacks_view`, `read_target_reachable`) must not run in a replay, where the
+  reach check that followed them is skipped; and a cargo build can keep a stale `chorus-core` when a
+  checkout's sources are older than the artifacts (a saved wip commit): touch the changed files or
+  the server's tests judge an old reference.
+
 ## ACCESS-1a review round 9: the refusal of a skipped gate is skipped too (2026-11-30)
 
 - **A gate that a replay skips also loses its refusal.** Round 8 made holds live-only but left
