@@ -1879,12 +1879,12 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
     let (e_hold, e_preread, e_edit, e_readonly) = (w.next_id(935), w.next_id(936), w.next_id(937), w.next_id(938));
     let (e_restore, e_vote, e_nudge1, e_nudge2) = (w.next_id(939), w.next_id(940), w.next_id(941), w.next_id(942));
     let (e_nudge3, e_nudge4, e_emoji) = (w.next_id(943), w.next_id(944), w.next_id(945));
-    let (e_item, e_handle) = (w.next_id(946), w.next_id(947));
+    let (e_item, e_handle, e_handle_shape) = (w.next_id(946), w.next_id(947), w.next_id(931));
     let replay_ids: Vec<String> = (0..40).map(|_| w.next_id(950)).collect();
     let mut next_replay = replay_ids.into_iter();
     let mut replay_id = || next_replay.next().expect("enough replay ids");
 
-    assert!(w.world().relationship_types.contains_key(&rt_b), "debug: reltype map {:?}", w.world().relationship_types);
+    assert!(w.world().relationship_types.contains_key(&rt_b), "the reference sees Bravo's relationship type");
     // the replay window both sides judge `preserved` by
     w.reflog.restore_windows.push((now, now + reconcile::WINDOW_MS));
     db_op(&w.env, |conn| reconcile::start(conn, now).unwrap());
@@ -1894,13 +1894,23 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
                    who: &'static str,
                    op: Op,
                    live: (String, String, bool),
-                   drift: Option<(&'static str, &'static str)>
-                   | vec![RefusalRow { label, who, op, live, drift, owner_question: None }];
+                   drift: Option<(&'static str, &'static str)>| {
+            vec![RefusalRow { label, who, op, live, drift, owner_question: None }]
+        };
         match site {
             RefusalSite::Validate => one(
                 "validate: a malformed entity id",
                 "alpha",
-                make_op(e_validate.clone(), "message.edit", &sc, Some("short"), now, 1, 1, json!({"text": "x", "entities": []})),
+                make_op(
+                    e_validate.clone(),
+                    "message.edit",
+                    &sc,
+                    Some("short"),
+                    now,
+                    1,
+                    1,
+                    json!({"text": "x", "entities": []}),
+                ),
                 ("bad_request".into(), "invalid id: short".into(), false),
                 None,
             ),
@@ -2066,13 +2076,43 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
                 ("forbidden".into(), "relationship target unavailable".into(), false),
                 None,
             ),
-            RefusalSite::HandleConflict => one(
-                "handle_conflict: a handle another account has",
-                "bravo",
-                make_op(e_handle.clone(), "account.set", &sc_b, Some(&b), now, 1, 14, json!({"handle": "alpha_one"})),
-                ("conflict".into(), "@alpha_one is taken".into(), false),
-                Some(("@alpha_one is taken", "handle @alpha_one is already taken")),
-            ),
+            RefusalSite::HandleConflict => vec![
+                RefusalRow {
+                    label: "handle_conflict: a handle another account has",
+                    who: "bravo",
+                    op: make_op(
+                        e_handle.clone(),
+                        "account.set",
+                        &sc_b,
+                        Some(&b),
+                        now,
+                        1,
+                        14,
+                        json!({"handle": "alpha_one"}),
+                    ),
+                    live: ("conflict".into(), "@alpha_one is taken".into(), false),
+                    drift: Some(("@alpha_one is taken", "handle @alpha_one is already taken")),
+                    owner_question: None,
+                },
+                // review r9 medium 3: the shape rule is G0 too, and the reference asks it in a replay
+                RefusalRow {
+                    label: "handle_conflict: an invalid handle claim",
+                    who: "bravo",
+                    op: make_op(
+                        e_handle_shape.clone(),
+                        "account.set",
+                        &sc_b,
+                        Some(&b),
+                        now,
+                        1,
+                        28,
+                        json!({"handle": "F"}),
+                    ),
+                    live: ("conflict".into(), chorus_core::handles::INVALID_CLAIM.into(), false),
+                    drift: None,
+                    owner_question: None,
+                },
+            ],
             RefusalSite::ForeignItem => one(
                 "foreign_item: another account's attachment row",
                 "bravo",
@@ -2296,11 +2336,7 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
         };
         let live = live_answer(&w, &who, &row.op, now);
         assert_eq!(live, row.live, "{label}: the live answer is this site's");
-        assert!(
-            live.0 != "ok",
-            "{label}: the row must reach its refusal site live (not `{}`)",
-            live.0
-        );
+        assert!(live.0 != "ok", "{label}: the row must reach its refusal site live (not `{}`)", live.0);
         let mut op = row.op;
         op.id = replay_id();
         op.account_id = Some(who.clone());
@@ -2308,11 +2344,6 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
         op.occurred_at = Some(now - 10);
         op.received_at = Some(now - 5);
         let (server, reference, stored) = replay_answer(&w, &who, &op, now);
-        if site == RefusalSite::ForeignReference {
-            let ww = w.world();
-            let ans = judge_write(&ww, &Subject::owner(&who, false), &op, Mode::Replay, now);
-            eprintln!("DEBUG reltype: payload={:?} ans={:#?}", op.payload, ans);
-        }
         if let Some(q) = row.owner_question {
             // pinned as today's mismatch: the code follows §2.2 (the check is live-only) but the
             // projection's unique index refuses the restored row, so nothing is stored
@@ -2358,9 +2389,7 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
 #[test]
 fn reg_r9_restore_replay_hidden_foreign_channel_is_refused() {
     let mut w = FixtureWorld::new("r9fch");
-    let a = w.alpha.clone();
     let b = w.bravo.clone();
-    let sc = w.sc_shared.clone();
     let ch_secret = w.ch_secret.clone();
     // Bravo's own space, which he may write
     let sp2 = w.next_id(770);
@@ -2374,9 +2403,7 @@ fn reg_r9_restore_replay_hidden_foreign_channel_is_refused() {
     db_op(&w.env, |conn| reconcile::start(conn, now).unwrap());
 
     let channel_name = |w: &FixtureWorld| -> Option<String> {
-        db_op(&w.env, |conn| {
-            conn.query_row("SELECT name FROM channel WHERE id = ?1", [&ch_secret], |r| r.get(0)).ok()
-        })
+        db_op(&w.env, |conn| conn.query_row("SELECT name FROM channel WHERE id = ?1", [&ch_secret], |r| r.get(0)).ok())
     };
     let before = channel_name(&w);
     assert_eq!(before.as_deref(), Some("secret"));

@@ -166,7 +166,7 @@ fn accept_op(
         return Ok(refused(
             &o,
             crate::perms::WriteDenial::standing_with_code(
-                crate::perms::RefusalSite::Validate,
+                crate::perms::StandingSite::Validate,
                 e.code(),
                 e.to_string(),
             ),
@@ -177,7 +177,7 @@ fn accept_op(
         return Ok(refused(
             &o,
             crate::perms::WriteDenial::live(
-                crate::perms::RefusalSite::SubjectMismatch,
+                crate::perms::LiveSite::SubjectMismatch,
                 "bad_request",
                 format!("invalid payload: {why}"),
             ),
@@ -187,7 +187,7 @@ fn accept_op(
     // speaking as someone else's member (impersonation): G0 reads it from the payload alone, so it
     // comes before G1's scope check (ACCESS.md §2.1, as the reference orders it)
     if let Some(why) = foreign_speaker(conn, &author, &o)? {
-        return Ok(refused(&o, crate::perms::WriteDenial::standing(crate::perms::RefusalSite::ForeignSpeaker, why)));
+        return Ok(refused(&o, crate::perms::WriteDenial::standing(crate::perms::StandingSite::ForeignSpeaker, why)));
     }
     let allowed = Scope::parse(&o.scope).is_some()
         && can_write(conn, &author, &o.scope)?
@@ -196,7 +196,7 @@ fn accept_op(
         return Ok(refused(
             &o,
             crate::perms::WriteDenial::standing(
-                crate::perms::RefusalSite::ScopeWritable,
+                crate::perms::StandingSite::ScopeWritable,
                 format!("{} not writable", o.scope),
             ),
         ));
@@ -210,14 +210,14 @@ fn accept_op(
         return Ok(refused(
             &o,
             crate::perms::WriteDenial::live(
-                crate::perms::RefusalSite::SelfMember,
+                crate::perms::LiveSite::SelfMember,
                 "forbidden",
                 "a person's self profile must stay active",
             ),
         ));
     }
     if let Some(why) = crate::fronts::write_denied(conn, &author, &o)? {
-        return Ok(refused(&o, crate::perms::WriteDenial::standing(crate::perms::RefusalSite::FrontOwnership, why)));
+        return Ok(refused(&o, crate::perms::WriteDenial::standing(crate::perms::StandingSite::FrontOwnership, why)));
     }
     // Poll totals are derived by the server from account-private votes (D-086); a device that
     // pushed one could publish made-up totals. Refused before any target check so a tally can
@@ -230,7 +230,7 @@ fn accept_op(
         return Ok(refused(
             &o,
             crate::perms::WriteDenial::standing(
-                crate::perms::RefusalSite::ServerOnlyTally,
+                crate::perms::StandingSite::ServerOnlyTally,
                 "poll totals are computed by the server",
             ),
         ));
@@ -249,7 +249,7 @@ fn accept_op(
     if !preserved && let Some(why) = crate::perms::pre_related_channel_denial(conn, &author, &o)? {
         return Ok(refused(
             &o,
-            crate::perms::WriteDenial::live(crate::perms::RefusalSite::PreRelatedChannel, "forbidden", why),
+            crate::perms::WriteDenial::live(crate::perms::LiveSite::PreRelatedChannel, "forbidden", why),
         ));
     }
     if let Some(refusal) = crate::visibility::related_write_refusal(conn, &author, &o, preserved)? {
@@ -260,10 +260,10 @@ fn accept_op(
     }
     // another scope's entity, or a payload naming another account's member, field or file
     if let Some(why) = foreign_scope(conn, &author, &o, preserved)? {
-        return Ok(refused(&o, crate::perms::WriteDenial::standing(crate::perms::RefusalSite::ForeignScope, why)));
+        return Ok(refused(&o, crate::perms::WriteDenial::standing(crate::perms::StandingSite::ForeignScope, why)));
     }
     if let Some(why) = foreign_reference(conn, &author, &o)? {
-        return Ok(refused(&o, crate::perms::WriteDenial::standing(crate::perms::RefusalSite::ForeignReference, why)));
+        return Ok(refused(&o, crate::perms::WriteDenial::standing(crate::perms::StandingSite::ForeignReference, why)));
     }
     // a file someone else stored: the device holds the op until it has uploaded the bytes itself
     if !preserved && let Some(why) = unproven_blob(conn, &author, &o)? {
@@ -282,13 +282,13 @@ fn accept_op(
         && !defer_message_owner
         && let Some(why) = foreign_item(conn, &author, &o)?
     {
-        return Ok(refused(&o, crate::perms::WriteDenial::live(crate::perms::RefusalSite::ForeignItem, "forbidden", why)));
+        return Ok(refused(&o, crate::perms::WriteDenial::live(crate::perms::LiveSite::ForeignItem, "forbidden", why)));
     }
     if !crate::profiles::relationship_write_allowed(conn, &author, &o)? {
         return Ok(refused(
             &o,
             crate::perms::WriteDenial::standing(
-                crate::perms::RefusalSite::RelationshipTarget,
+                crate::perms::StandingSite::RelationshipTarget,
                 "relationship target unavailable",
             ),
         ));
@@ -297,7 +297,7 @@ fn accept_op(
     if let Some(why) = crate::handles::refused(conn, &author, &o)? {
         return Ok(refused(
             &o,
-            crate::perms::WriteDenial::standing_with_code(crate::perms::RefusalSite::HandleConflict, "conflict", why),
+            crate::perms::WriteDenial::standing_with_code(crate::perms::StandingSite::HandleConflict, "conflict", why),
         ));
     }
     // channel permissions, read-only, speaker policy, and early-edit holds (perms.rs, D-047, D-271)
@@ -322,7 +322,7 @@ fn accept_op(
         return Ok(refused(
             &o,
             crate::perms::WriteDenial::standing(
-                crate::perms::RefusalSite::ServerOnlyFollow,
+                crate::perms::StandingSite::ServerOnlyFollow,
                 format!("{} goes through /api/v1/follows", o.kind),
             ),
         ));
@@ -339,12 +339,9 @@ fn accept_op(
             {
                 return Ok((denial_ack(&o, denial), None));
             }
-        } else if let Some(denial) = crate::perms::WriteDenial::live_if(
-            preserved,
-            crate::perms::RefusalSite::PollVote,
-            "forbidden",
-            why,
-        ) {
+        } else if let Some(denial) =
+            crate::perms::WriteDenial::live_if(preserved, crate::perms::LiveSite::PollVote, "forbidden", why)
+        {
             return Ok((denial_ack(&o, denial), None));
         }
     }
@@ -360,7 +357,7 @@ fn accept_op(
             return Ok(refused(
                 &o,
                 crate::perms::WriteDenial::live(
-                    crate::perms::RefusalSite::RestoreAllowed,
+                    crate::perms::LiveSite::RestoreAllowed,
                     "forbidden",
                     "only the creator or deleting account may restore this item",
                 ),
@@ -370,9 +367,9 @@ fn accept_op(
     // The SQL partial unique index is the last line of defense. Return a normal rejected ack
     // before inserting the op so concurrent admin edits cannot abort the ingest transaction.
     // `ACCESS.md` §2.2: this is G8, so a restore replay does not ask it — but the projection's
-    // unique index still refuses a colliding restored name (`unprocessable`). Whether a restored
-    // collision should be stored under a disambiguated display is Q60 (owner question); until it is
-    // answered the replay cannot keep the op.
+    // unique index still refuses a colliding restored name (`unprocessable`, nothing stored). How a
+    // restored emoji whose name a live one took meanwhile is kept and shown is owner question Q60
+    // (docs/OPEN_QUESTIONS.md); until it is answered the replay cannot keep the op.
     if !preserved && matches!(o.kind.as_str(), "emoji.create" | "emoji.set" | "emoji.restore") {
         let candidate = if let Some(name) = o.payload.get("name").and_then(serde_json::Value::as_str) {
             Some(name.to_string())
@@ -397,7 +394,7 @@ fn accept_op(
                 return Ok(refused(
                     &o,
                     crate::perms::WriteDenial::live(
-                        crate::perms::RefusalSite::EmojiName,
+                        crate::perms::LiveSite::EmojiName,
                         "conflict",
                         format!("emoji name :{name}: is already in use"),
                     ),
@@ -601,12 +598,7 @@ fn kinds_writing(table: &str) -> &'static str {
 /// see answers as an id the log never saw, through the later `view` rule. A restore replay asks the
 /// rule raw, as the reference's `check_foreign_scope` does, so a replayed op cannot write into a
 /// hidden foreign channel (review r9 high 1).
-pub(crate) fn foreign_scope(
-    conn: &Connection,
-    author: &str,
-    o: &Op,
-    replay: bool,
-) -> anyhow::Result<Option<String>> {
+pub(crate) fn foreign_scope(conn: &Connection, author: &str, o: &Op, replay: bool) -> anyhow::Result<Option<String>> {
     let Some(spec) = op::spec(&o.kind) else { return Ok(None) };
     // an account's and a system's row is keyed by the account id itself
     if matches!(o.kind.as_str(), "account.set" | "system.set") {

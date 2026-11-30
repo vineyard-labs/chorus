@@ -611,11 +611,13 @@ const RULES: &[Rule] = &[
         ],
     },
     // ACCESS.md §2.2 (review r9 medium 3): a write refusal declares its gate class **at the
-    // construction site** — `WriteDenial::standing` (G0/G1/G5, asked again in a restore replay) or
-    // `WriteDenial::live` (a skipped rule) — and a refined `WriteDenial { … }` literal or one of the
-    // old unclassified constructors would let a site be added without a class. The registry in
-    // `perms` feeds the replay table test, which needs a row per site, so a new site cannot be
-    // missed by a hand list (the r9 medium's cause).
+    // construction site** — `WriteDenial::standing(StandingSite::…)` (G0/G1/G5, asked again in a
+    // restore replay) or `WriteDenial::live(LiveSite::…)` (a rule a replay skips). Inside `perms`
+    // the struct is sealed (a private field in `perms::denial`), so a literal does not compile there;
+    // anywhere else this scan fails on a `WriteDenial { … }` literal or one of the old unclassified
+    // constructors. The site registry (`perms::RefusalSite::ALL`) feeds the replay table test,
+    // which needs a row per site, so a new site cannot be missed by a hand list (the r9 medium's
+    // cause).
     Rule {
         name: "a write refusal declares its class: only `perms::WriteDenial::standing|live`",
         fn_allow: &[],
@@ -627,22 +629,25 @@ const RULES: &[Rule] = &[
         ],
         allow: &[AllowEntry {
             file: "crates/chorus-server/src/perms.rs",
-            reason: "the type definition itself; every literal is built by `standing`/`live`/`live_if`/`hold` beside it",
+            reason: "the type definition and its return types; a literal is sealed to `perms::denial`'s constructors",
         }],
     },
     // A refusal ack on the write path is built from a classified denial, in one place: a bare
     // `AckResult::err` in `ingest` would be a refusal with no gate class (review r9 medium 3).
     Rule {
         name: "a refusal ack on the write path: only `ingest::denial_ack`",
-        fn_allow: &[FnAllow {
-            file: "crates/chorus-server/src/ingest.rs",
-            func: "denial_ack",
-            reason: "the one place a `WriteDenial` becomes an ack (hold or refusal)",
-        }, FnAllow {
-            file: "crates/chorus-server/src/ingest.rs",
-            func: "unprocessable",
-            reason: "a projection failure, not an access decision (§2.2); the op and its error are named",
-        }],
+        fn_allow: &[
+            FnAllow {
+                file: "crates/chorus-server/src/ingest.rs",
+                func: "denial_ack",
+                reason: "the one place a `WriteDenial` becomes an ack (hold or refusal)",
+            },
+            FnAllow {
+                file: "crates/chorus-server/src/ingest.rs",
+                func: "unprocessable",
+                reason: "a projection failure, not an access decision (§2.2); the op and its error are named",
+            },
+        ],
         patterns: &[MatchKind::CodePath("AckResult::err")],
         allow: &[AllowEntry {
             file: "crates/chorus-core/src/sync.rs",
@@ -969,10 +974,7 @@ fn choke_point_catches_planted_bypasses_and_ignores_tests_and_comments() {
             "crates/chorus-server/src/api_rogue_scope.rs",
             "fn q() -> &'static str { \"INSERT INTO scope_access(account_id, scope) VALUES (?1, ?2)\" }",
         ),
-        (
-            "crates/chorus-server/src/api_rogue_subj.rs",
-            "fn q(o: &Op) { let _ = chorus_core::op::message_subject(o); }",
-        ),
+        ("crates/chorus-server/src/api_rogue_subj.rs", "fn q(o: &Op) { let _ = chorus_core::op::message_subject(o); }"),
         // r9 medium 3: an unclassified refusal and a refusal ack with no gate class
         (
             "crates/chorus-server/src/api_rogue_refusal.rs",

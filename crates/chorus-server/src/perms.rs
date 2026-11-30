@@ -312,10 +312,10 @@ pub(crate) fn related_refusal_denial(
         return Ok(if member {
             WriteDenial::hold(preserved, "unknown_parent", "that post isn't here yet", 30_000)
         } else {
-            Some(WriteDenial::live(RefusalSite::TargetHold, "forbidden", "no such message"))
+            Some(WriteDenial::live(LiveSite::RelatedReach, "forbidden", "no such message"))
         });
     }
-    Ok(Some(WriteDenial::live(RefusalSite::RelatedReach, "forbidden", related_refusal_text(o, refusal))))
+    Ok(Some(WriteDenial::live(LiveSite::RelatedReach, "forbidden", related_refusal_text(o, refusal))))
 }
 
 /// Whether a `message.send`/`message.forward`'s destination channel is outside its author's view —
@@ -405,11 +405,15 @@ pub fn target_hold(conn: &Connection, author: &str, o: &Op, preserved: bool) -> 
             };
             WriteDenial::hold(preserved, "unknown_parent", text, 30_000)
         } else {
-            Some(WriteDenial::live(RefusalSite::TargetHold, "forbidden", "no such message"))
+            Some(WriteDenial::live(LiveSite::TargetHold, "forbidden", "no such message"))
         })
     };
     if let Some(told) = crate::visibility::erased_target_told(conn, author, id)? {
-        return Ok(if told { Some(WriteDenial::live(RefusalSite::TargetHold, "forbidden", erased_target_text(o, true))) } else { never_seen()? });
+        return Ok(if told {
+            Some(WriteDenial::live(LiveSite::TargetHold, "forbidden", erased_target_text(o, true)))
+        } else {
+            never_seen()?
+        });
     }
     // §2.3: an id never seen takes the same answer for everyone of a standing, the space's owner
     // included (review r3 high 3: §6.3 stages only `reply_to`/`forward_of_id` for slice 1b).
@@ -423,10 +427,11 @@ pub fn target_hold(conn: &Connection, author: &str, o: &Op, preserved: bool) -> 
         return Ok(None);
     }
     if sender.as_deref() == Some(author) {
-        return Ok(Some(WriteDenial::live(RefusalSite::TargetHold, "forbidden", format!(
-            "you don't have the {} permission in this channel",
-            perm_label(o)
-        ))));
+        return Ok(Some(WriteDenial::live(
+            LiveSite::TargetHold,
+            "forbidden",
+            format!("you don't have the {} permission in this channel", perm_label(o)),
+        )));
     }
     Ok(never_seen()?)
 }
@@ -469,165 +474,233 @@ fn message_target(o: &Op) -> Option<&str> {
     chorus_core::op::message_subject(o)
 }
 
-/// Refusal or retryable hold returned by [`write_decision`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WriteDenial {
-    pub code: &'static str,
-    pub message: String,
-    pub retry_after_ms: Option<i64>,
-}
+pub use denial::{Gate, LiveSite, RefusalClass, RefusalSite, StandingSite, WriteDenial};
 
-/// The gate whose refusal a [`RefusalSite`] is (`ACCESS.md` §2.2): G0 shape and ownership, G1
-/// standing and G5's same-space and reference checks are asked again in a restore replay; a site
-/// elsewhere in the gate order is live-only.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Gate {
-    G0,
-    G1,
-    G5,
-}
+/// `WriteDenial` and its constructors, sealed in their own module (`ACCESS.md` §2.2, review r9
+/// medium 3): the private `sealed` field means no code outside this module — the rest of
+/// `perms` included — can build a denial with a struct literal, so every refusal goes through
+/// [`WriteDenial::standing`], [`WriteDenial::live`] / [`WriteDenial::live_if`] or
+/// [`WriteDenial::hold`] and names its class. The §6.5 scan fails on the old unclassified
+/// constructors and on a literal anywhere else.
+mod denial {
+    /// Refusal or retryable hold returned by [`super::write_decision`].
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct WriteDenial {
+        pub code: &'static str,
+        pub message: String,
+        pub retry_after_ms: Option<i64>,
+        sealed: Seal,
+    }
 
-/// Whether a site's refusal stands in both modes (`Standing`) or only in live mode (`Live`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum RefusalClass {
-    Standing(Gate),
-    Live,
-}
+    /// The seal: private to this module, so a `WriteDenial` literal compiles only here
+    /// (`#[non_exhaustive]` would not stop the rest of the crate).
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Seal;
 
-/// Every refusal site on the write path that `ingest` can reach, declared once. Each
-/// [`WriteDenial::standing`]/[`WriteDenial::live`] call names one, so a refusal cannot be built
-/// without saying whether a restore replay answers it too. The differential table test iterates
-/// [`REFUSAL_SITES`] and needs a row for every variant (an exhaustive `match` in `access_damaged`),
-/// so a new site without a replay row does not compile (review r9 medium 3).
-macro_rules! refusal_sites {
-    ($( $variant:ident => $class:expr ),+ $(,)?) => {
+    /// The gate whose refusal a [`RefusalSite`] is (`ACCESS.md` §2.2): G0 shape and ownership, G1
+    /// standing and G5's same-space and reference checks are asked again in a restore replay; a site
+    /// elsewhere in the gate order is live-only.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum Gate {
+        G0,
+        G1,
+        G5,
+    }
+
+    /// Whether a site's refusal stands in both modes (`Standing`) or only in live mode (`Live`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum RefusalClass {
+        Standing(Gate),
+        Live,
+    }
+
+    /// Every refusal site on the write path that `ingest` can reach, declared once with its class
+    /// (`ACCESS.md` §2.2). The macro makes three enums from one list: [`StandingSite`] (the only
+    /// argument [`WriteDenial::standing`] takes), [`LiveSite`] (the only argument [`WriteDenial::live`]
+    /// takes) and [`RefusalSite`], the registry of both. A refusal therefore cannot be built without
+    /// naming its class, and a class mismatch is a type error, not a runtime check. The differential
+    /// table test iterates [`RefusalSite::ALL`] and needs a row for every variant (an exhaustive
+    /// `match` in `access_damaged`), so a new site without a replay row does not compile (review r9
+    /// medium 3); the §6.5 scan fails on a refusal built any other way.
+    macro_rules! refusal_sites {
+    (
+        standing { $( $s:ident => $gate:ident ),+ $(,)? }
+        live { $( $l:ident ),+ $(,)? }
+    ) => {
+        /// A refusal site that stands in **both** modes (G0, G1, G5).
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub enum StandingSite {
+            $($s),+
+        }
+
+        impl StandingSite {
+            /// The gate this site's refusal belongs to.
+            pub const fn gate(self) -> Gate {
+                match self {
+                    $(StandingSite::$s => Gate::$gate),+
+                }
+            }
+        }
+
+        /// A refusal site a restore replay skips (G2–G4, G6–G8, or a G0 rule the reference also
+        /// asks only live).
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub enum LiveSite {
+            $($l),+
+        }
+
+        /// Every classified site, standing and live: the registry the table test iterates.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub enum RefusalSite {
-            $($variant),+
+            $($s,)+
+            $($l),+
         }
 
         impl RefusalSite {
             /// Every site, in declaration order: the table test's input.
-            pub const ALL: &'static [RefusalSite] = &[$(RefusalSite::$variant),+];
+            pub const ALL: &'static [RefusalSite] = &[$(RefusalSite::$s,)+ $(RefusalSite::$l),+];
 
             /// `ACCESS.md` §2.2's class of this site.
             pub const fn class(self) -> RefusalClass {
                 match self {
-                    $(RefusalSite::$variant => $class),+
+                    $(RefusalSite::$s => RefusalClass::Standing(Gate::$gate),)+
+                    $(RefusalSite::$l => RefusalClass::Live),+
                 }
             }
 
-            /// The site's name, as the scan and the report spell it.
+            /// The site's name, as the table test and the report spell it.
             pub const fn label(self) -> &'static str {
                 match self {
-                    $(RefusalSite::$variant => stringify!($variant)),+
+                    $(RefusalSite::$s => stringify!($s),)+
+                    $(RefusalSite::$l => stringify!($l)),+
                 }
             }
         }
     };
 }
 
-refusal_sites! {
-    // ── G0 shape and ownership: asked in live AND in a restore replay (§2.2) ──
-    // `op::validate` (`validate_new` live, `validate` in a replay).
-    Validate => RefusalClass::Standing(Gate::G0),
-    // A speaker of another account (D-119; `ingest::foreign_speaker`).
-    ForeignSpeaker => RefusalClass::Standing(Gate::G0),
-    // Another account's front subject (`fronts::write_denied`).
-    FrontOwnership => RefusalClass::Standing(Gate::G0),
-    // A relationship's target this account may not open (`profiles::relationship_write_allowed`).
-    RelationshipTarget => RefusalClass::Standing(Gate::G0),
-    // A handle another account has, or an invalid claim (`handles::refused`).
-    HandleConflict => RefusalClass::Standing(Gate::G0),
-    // A payload id of another account's member, field, attachment or relationship type
-    // (`ingest::foreign_reference`; §2.2's account-entity ownership).
-    ForeignReference => RefusalClass::Standing(Gate::G0),
-    // ── G1 standing: asked in both modes ──
-    // The op's scope is not writable/accessible to this session (D-167; `ingest::can_write`).
-    ScopeWritable => RefusalClass::Standing(Gate::G1),
-    // A server-only follow kind pushed by a device (`follow.request`, `follow.set_prefs`).
-    ServerOnlyFollow => RefusalClass::Standing(Gate::G1),
-    // A server-only poll tally pushed by a device (`message.poll_tally`, `post.poll_tally`).
-    ServerOnlyTally => RefusalClass::Standing(Gate::G1),
-    // ── G5 ownership: asked in both modes ──
-    // An entity first written in another scope (`ingest::foreign_scope`).
-    ForeignScope => RefusalClass::Standing(Gate::G5),
-    // The op's channel/message belongs to another space (`perms::foreign_space`).
-    ForeignSpace => RefusalClass::Standing(Gate::G5),
-    // A send/forward's `reply_to`/`forward_of_id` names another account's private message
-    // (`perms::replay_refusal`; the reference's `refer_private`).
-    ReferPrivate => RefusalClass::Standing(Gate::G5),
+    refusal_sites! {
+        standing {
+            // ── G0 shape and ownership: asked in live AND in a restore replay (§2.2) ──
+            // `op::validate` (`validate_new` live, `validate` in a replay).
+            Validate => G0,
+            // A speaker of another account (D-119; `ingest::foreign_speaker`).
+            ForeignSpeaker => G0,
+            // Another account's front subject (`fronts::write_denied`).
+            FrontOwnership => G0,
+            // A relationship's target this account may not open (`profiles::relationship_write_allowed`).
+            RelationshipTarget => G0,
+            // A handle another account has, or an invalid claim (`handles::refused`; the reference's
+            // `check_handle_conflict` asks `handles::valid_claim` too since round 10).
+            HandleConflict => G0,
+            // A payload id of another account's member, field, attachment or relationship type
+            // (`ingest::foreign_reference`; the reference's `check_account_entity_refs`).
+            ForeignReference => G0,
+            // ── G1 standing: asked in both modes ──
+            // The op's scope is not writable/accessible to this session (D-167; `ingest::can_write`).
+            ScopeWritable => G1,
+            // A server-only follow kind pushed by a device (`follow.request`, `follow.set_prefs`).
+            ServerOnlyFollow => G1,
+            // A server-only poll tally pushed by a device (`message.poll_tally`, `post.poll_tally`).
+            ServerOnlyTally => G1,
+            // ── G5 ownership: asked in both modes, raw in a replay (no reach suppression) ──
+            // An entity first written in another scope (`ingest::foreign_scope`).
+            ForeignScope => G5,
+            // The op's channel/message belongs to another space (`perms::foreign_space`).
+            ForeignSpace => G5,
+            // A send/forward's `reply_to`/`forward_of_id` names another account's private message
+            // (`perms::replay_refusal`; the reference's `refer_private`).
+            ReferPrivate => G5,
+        }
+        live {
+            // ── live-only: a rule §2.2 skips in a restore replay ──
+            // A payload id that disagrees with the op's subject (D-123): G0, but not asked in a replay.
+            SubjectMismatch,
+            // A person's self profile must stay active (D-003): not asked in a replay, as in the reference.
+            SelfMember,
+            // A message/post/attachment/relationship owned by another account (`ingest::foreign_item`):
+            // G0, but the reference also skips it in a replay.
+            ForeignItem,
+            // `ACCESS.md` §2.3's hold rule's permanent half (`perms::target_hold`).
+            TargetHold,
+            // Early channel reach before the reference door (`perms::pre_related_channel_denial`): G2.
+            PreRelatedChannel,
+            // The reference-graph door's reach refusals (`visibility::related_write_refusal`): G2–G4.
+            RelatedReach,
+            // `perms::write_decision`'s own rules (channel `view`, erasure, authorship, poll close,
+            // thread depth, sharing, special channels): G4, G6–G8.
+            WriteDecision,
+            // A chat's state, deleted/archived/erased (`perms::read_only`): G6 (D-271).
+            ReadOnly,
+            // Only the creator or deleting account restores an item (D-053): G8.
+            RestoreAllowed,
+            // A live poll vote/close rule (`polls::vote_denied`, `polls::close_denied`): G6–G8.
+            PollVote,
+            // A live poll nudge rule (`polls::nudge_denied`): G6–G8.
+            PollNudge,
+            // A custom emoji name another live emoji has: G8. Owner question Q60: the projection's
+            // unique index cannot yet store a restored collision, so a replay is still refused there.
+            EmojiName,
+        }
+    }
 
-    // ── live-only: a rule §2.2 skips in a restore replay ──
-    // A payload id that disagrees with the op's subject (D-123): G0, but not asked in a replay.
-    SubjectMismatch => RefusalClass::Live,
-    // A person's self profile must stay active (D-003): not asked in a replay, as in the reference.
-    SelfMember => RefusalClass::Live,
-    // A message/post/attachment/relationship owned by another account (`ingest::foreign_item`):
-    // G0, but the reference also skips it in a replay.
-    ForeignItem => RefusalClass::Live,
-    // `ACCESS.md` §2.3's hold rule's permanent half (`perms::target_hold`).
-    TargetHold => RefusalClass::Live,
-    // Early channel reach before the reference door (`perms::pre_related_channel_denial`): G2.
-    PreRelatedChannel => RefusalClass::Live,
-    // The reference-graph door's reach refusals (`visibility::related_write_refusal`): G2–G4.
-    RelatedReach => RefusalClass::Live,
-    // `perms::write_decision`'s own rules (channel `view`, erasure, authorship, poll close,
-    // thread depth, sharing, special channels): G4, G6–G8.
-    WriteDecision => RefusalClass::Live,
-    // A chat's state, deleted/archived/erased (`perms::read_only`): G6 (D-271).
-    ReadOnly => RefusalClass::Live,
-    // Only the creator or deleting account restores an item (D-053): G8.
-    RestoreAllowed => RefusalClass::Live,
-    // A live poll vote/close rule (`polls::vote_denied`, `polls::close_denied`): G6–G8.
-    PollVote => RefusalClass::Live,
-    // A live poll nudge rule (`polls::nudge_denied`): G6–G8.
-    PollNudge => RefusalClass::Live,
-    // A custom emoji name another live emoji has: G8 (owner question Q60: the projection's
-    // unique index cannot yet store a restored collision, so this site still refuses in a replay).
-    EmojiName => RefusalClass::Live,
-}
+    impl RefusalSite {
+        /// Whether this site's refusal is asked again in a restore replay (§2.2).
+        pub const fn stands(self) -> bool {
+            matches!(self.class(), RefusalClass::Standing(_))
+        }
+    }
 
-impl RefusalSite {
-    /// Whether this site's refusal is asked again in a restore replay (§2.2).
-    pub const fn stands(self) -> bool {
-        matches!(self.class(), RefusalClass::Standing(_))
-    }
-}
-
-impl WriteDenial {
-    /// A permanent refusal that stands in **both** modes: G0 shape/ownership, G1 standing, G5's
-    /// same-space and reference checks (§2.2). The gate is the site's, so the two can never drift.
-    pub fn standing(site: RefusalSite, message: impl Into<String>) -> Self {
-        Self::standing_with_code(site, "forbidden", message)
-    }
-    /// [`Self::standing`] with the ack code of the rule (e.g. `bad_request`, `conflict`).
-    pub fn standing_with_code(site: RefusalSite, code: &'static str, message: impl Into<String>) -> Self {
-        assert!(site.stands(), "refusal site `{}` is live-only, not standing", site.label());
-        Self { code, message: message.into(), retry_after_ms: None }
-    }
-    /// A **permanent refusal a restore replay skips**: a rule that judges reach (G2–G4), the
-    /// chat's state (G6), the speakers (G7) or the action's right (G8) was applied when the op was
-    /// first written, and re-deciding it now would lose the op (review r8 high 1). Callers on the
-    /// live-only path use this; a caller that reads the mode itself uses [`Self::live_if`].
-    pub fn live(site: RefusalSite, code: &'static str, message: impl Into<String>) -> Self {
-        assert!(!site.stands(), "refusal site `{}` stands in a replay; build it with `standing`", site.label());
-        Self { code, message: message.into(), retry_after_ms: None }
-    }
-    /// [`Self::live`] for a rule that is asked in both modes and must answer somewhere else in a
-    /// replay: `None` when `preserved` (the replay passes this rule).
-    pub fn live_if(preserved: bool, site: RefusalSite, code: &'static str, message: impl Into<String>) -> Option<Self> {
-        (!preserved).then(|| Self::live(site, code, message))
-    }
-    /// A retryable hold — `ACCESS.md` §2.2's **one place** the live/replay distinction is made for
-    /// one: a live judgement gets the hold (the device retries after `wait`), while a restore
-    /// replay (`preserved`) passes it, because the op was judged when first written and refusing it
-    /// now would lose data. Every hold path in the server answers through here — the post
-    /// references, D-480's send destination channel, `target_hold`, `write_decision` and the polls
-    /// — and `every_hold_answers_through_the_one_mode_gate` scans the sources for a hold built
-    /// elsewhere.
-    pub fn hold(preserved: bool, code: &'static str, message: impl Into<String>, retry_after_ms: i64) -> Option<Self> {
-        (!preserved).then(|| Self { code, message: message.into(), retry_after_ms: Some(retry_after_ms) })
+    impl WriteDenial {
+        /// A permanent refusal that stands in **both** modes: G0 shape/ownership, G1 standing, G5's
+        /// same-space and reference checks (§2.2). The site's type carries its gate, so the two
+        /// cannot drift.
+        pub fn standing(site: StandingSite, message: impl Into<String>) -> Self {
+            Self::standing_with_code(site, "forbidden", message)
+        }
+        /// [`Self::standing`] with the ack code of the rule (e.g. `bad_request`, `conflict`).
+        pub fn standing_with_code(site: StandingSite, code: &'static str, message: impl Into<String>) -> Self {
+            let _ = site;
+            Self { code, message: message.into(), retry_after_ms: None, sealed: Seal }
+        }
+        /// A **permanent refusal a restore replay skips**: a rule that judges reach (G2–G4), the
+        /// chat's state (G6), the speakers (G7) or the action's right (G8) was applied when the op was
+        /// first written, and re-deciding it now would lose the op (review r8 high 1). Callers on the
+        /// live-only path use this; a caller that reads the mode itself uses [`Self::live_if`].
+        pub fn live(site: LiveSite, code: &'static str, message: impl Into<String>) -> Self {
+            let _ = site;
+            Self { code, message: message.into(), retry_after_ms: None, sealed: Seal }
+        }
+        /// [`Self::live`] for a caller that is reached in both modes: `None` when `preserved` (the
+        /// replay passes this rule).
+        pub fn live_if(
+            preserved: bool,
+            site: LiveSite,
+            code: &'static str,
+            message: impl Into<String>,
+        ) -> Option<Self> {
+            (!preserved).then(|| Self::live(site, code, message))
+        }
+        /// A retryable hold — `ACCESS.md` §2.2's **one place** the live/replay distinction is made for
+        /// one: a live judgement gets the hold (the device retries after `wait`), while a restore
+        /// replay (`preserved`) passes it, because the op was judged when first written and refusing it
+        /// now would lose data. Every hold path in the server answers through here — the post
+        /// references, D-480's send destination channel, `target_hold`, `write_decision` and the polls
+        /// — and `every_hold_answers_through_the_one_mode_gate` scans the sources for a hold built
+        /// elsewhere.
+        pub fn hold(
+            preserved: bool,
+            code: &'static str,
+            message: impl Into<String>,
+            retry_after_ms: i64,
+        ) -> Option<Self> {
+            (!preserved).then(|| Self {
+                code,
+                message: message.into(),
+                retry_after_ms: Some(retry_after_ms),
+                sealed: Seal,
+            })
+        }
     }
 }
 
@@ -677,7 +750,7 @@ pub(crate) fn replay_refusal(
                 crate::visibility::message_public_sql("?1")
             );
             if conn.prepare_cached(&sql)?.query_row(params![id, author], |r| r.get::<_, bool>(0))? {
-                return Ok(Some(WriteDenial::standing(RefusalSite::ReferPrivate, "no such message")));
+                return Ok(Some(WriteDenial::standing(StandingSite::ReferPrivate, "no such message")));
             }
         }
     }
@@ -724,10 +797,11 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
         && let Some(channel) = view_channel
         && channel_lacks_view(conn, author, space, &channel)?
     {
-        return Ok(Some(WriteDenial::live(RefusalSite::TargetHold, "forbidden", format!(
-            "you don't have the {} permission in this channel",
-            perm_label(o)
-        ))));
+        return Ok(Some(WriteDenial::live(
+            LiveSite::WriteDecision,
+            "forbidden",
+            format!("you don't have the {} permission in this channel", perm_label(o)),
+        )));
     }
     // A purged message has a structural tombstone but nothing mutable or pinnable (D-453, D-463):
     // refuse every `message.*` and `reaction.*` op naming one, after `view` and before the
@@ -742,7 +816,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
         && !id.is_empty()
         && let Some(told) = crate::visibility::erased_target_told(conn, author, id)?
     {
-        return Ok(Some(WriteDenial::live(RefusalSite::WriteDecision, "forbidden", erased_target_text(o, told))));
+        return Ok(Some(WriteDenial::live(LiveSite::WriteDecision, "forbidden", erased_target_text(o, told))));
     }
     // A distinct-op-id `message.send` / `message.forward` targeting an already-projected message
     // is always refused (D3 r8 / Opus 4 & Hydrogen 1), checked AFTER channel `view` (Opus 5):
@@ -752,14 +826,22 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
         && let Some((stored_channel, stored_owner)) = message_channel(conn, id)?
     {
         if stored_owner.as_deref().is_some_and(|sender| sender != author) {
-            return Ok(Some(WriteDenial::live(RefusalSite::WriteDecision, "forbidden", "that message belongs to another account")));
+            return Ok(Some(WriteDenial::live(
+                LiveSite::WriteDecision,
+                "forbidden",
+                "that message belongs to another account",
+            )));
         }
         if let Some(claimed) = str_of(&o.payload, "channel_id")
             && claimed != stored_channel
         {
-            return Ok(Some(WriteDenial::live(RefusalSite::WriteDecision, "forbidden", "a message's channel cannot be changed")));
+            return Ok(Some(WriteDenial::live(
+                LiveSite::WriteDecision,
+                "forbidden",
+                "a message's channel cannot be changed",
+            )));
         }
-        return Ok(Some(WriteDenial::live(RefusalSite::WriteDecision, "forbidden", "that message already exists")));
+        return Ok(Some(WriteDenial::live(LiveSite::WriteDecision, "forbidden", "that message already exists")));
     }
     // Only a message's author edits it, whoever they are to the space: `manage` moderates
     // (delete, restore, pin), it doesn't put words in someone else's mouth (D-073).
@@ -771,7 +853,11 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     {
         match message_channel(conn, id)? {
             Some((_, Some(sender))) if sender != author => {
-                return Ok(Some(WriteDenial::live(RefusalSite::WriteDecision, "forbidden", "only its author can edit a message")));
+                return Ok(Some(WriteDenial::live(
+                    LiveSite::WriteDecision,
+                    "forbidden",
+                    "only its author can edit a message",
+                )));
             }
             Some(_) => {}
             // (an erased message keeps its D-463 tombstone, so `message_channel` is `Some` for it;
@@ -780,7 +866,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
                 return Ok(if is_member(conn, author, space)? {
                     WriteDenial::hold(false, "unknown_parent", "that message isn't here yet", 30_000)
                 } else {
-                    Some(WriteDenial::live(RefusalSite::WriteDecision, "forbidden", "no such message"))
+                    Some(WriteDenial::live(LiveSite::WriteDecision, "forbidden", "no such message"))
                 });
             }
         }
@@ -802,7 +888,11 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
             && !owner_here(cid)?
             && !can(conn, author, cid, "view")?
         {
-            return Ok(Some(WriteDenial::live(RefusalSite::WriteDecision, "forbidden", "you don't have the view permission in this channel")));
+            return Ok(Some(WriteDenial::live(
+                LiveSite::WriteDecision,
+                "forbidden",
+                "you don't have the view permission in this channel",
+            )));
         }
         // `read.*` is not hold-eligible, so `ACCESS.md` §2.3's never-seen answer for it is the
         // view-first text, for everyone (the owner too): an id the server never saw and another
@@ -811,13 +901,17 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
         const NEVER_SEEN: &str = "you don't have the view permission in this channel";
         if let Some(id) = message_target(o) {
             let Some((msg_ch, _)) = message_channel(conn, id)? else {
-                return Ok(Some(WriteDenial::live(RefusalSite::WriteDecision, "forbidden", NEVER_SEEN)));
+                return Ok(Some(WriteDenial::live(LiveSite::WriteDecision, "forbidden", NEVER_SEEN)));
             };
             if !owner_here(&msg_ch)? && !can(conn, author, &msg_ch, "view")? {
-                return Ok(Some(WriteDenial::live(RefusalSite::WriteDecision, "forbidden", NEVER_SEEN)));
+                return Ok(Some(WriteDenial::live(LiveSite::WriteDecision, "forbidden", NEVER_SEEN)));
             }
             if let Some(told) = crate::visibility::erased_target_told(conn, author, id)? {
-                return Ok(Some(WriteDenial::live(RefusalSite::WriteDecision, "forbidden", if told { "that message was erased" } else { NEVER_SEEN })));
+                return Ok(Some(WriteDenial::live(
+                    LiveSite::WriteDecision,
+                    "forbidden",
+                    if told { "that message was erased" } else { NEVER_SEEN },
+                )));
             }
         }
     }
@@ -828,7 +922,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
             if let Some(mid) = str_of(&o.payload, key)
                 && crate::visibility::erased_target_told(conn, author, mid)? == Some(true)
             {
-                return Ok(Some(WriteDenial::live(RefusalSite::WriteDecision, "forbidden", "that message was erased")));
+                return Ok(Some(WriteDenial::live(LiveSite::WriteDecision, "forbidden", "that message was erased")));
             }
         }
     }
@@ -838,10 +932,18 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
         && let Some((stored_ch, stored_owner)) = message_channel(conn, id)?
     {
         if stored_owner.as_deref() != Some(author) {
-            return Ok(Some(WriteDenial::live(RefusalSite::WriteDecision, "forbidden", "only the poll's author can close it")));
+            return Ok(Some(WriteDenial::live(
+                LiveSite::WriteDecision,
+                "forbidden",
+                "only the poll's author can close it",
+            )));
         }
         if !stored_ch.is_empty() && str_of(&o.payload, "channel_id") != Some(stored_ch.as_str()) {
-            return Ok(Some(WriteDenial::live(RefusalSite::WriteDecision, "forbidden", "a poll closes where it was posted")));
+            return Ok(Some(WriteDenial::live(
+                LiveSite::WriteDecision,
+                "forbidden",
+                "a poll closes where it was posted",
+            )));
         }
     }
     // G4/target liveness before G6: creating a thread requires a non-deleted, non-erased parent
@@ -859,14 +961,20 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
         let is_space_member = || is_member(conn, author, space);
         match deleted {
             Some(false) => {}
-            Some(true) => return Ok(Some(WriteDenial::live(RefusalSite::WriteDecision, "forbidden", missing_text(is_space_member()?)))),
+            Some(true) => {
+                return Ok(Some(WriteDenial::live(
+                    LiveSite::WriteDecision,
+                    "forbidden",
+                    missing_text(is_space_member()?),
+                )));
+            }
             None => {
                 if let Some(told) = crate::visibility::erased_target_told(conn, author, parent)? {
                     let text = if told { "that message was erased" } else { missing_text(is_space_member()?) };
-                    return Ok(Some(WriteDenial::live(RefusalSite::WriteDecision, "forbidden", text)));
+                    return Ok(Some(WriteDenial::live(LiveSite::WriteDecision, "forbidden", text)));
                 }
                 if !is_space_member()? {
-                    return Ok(Some(WriteDenial::live(RefusalSite::WriteDecision, "forbidden", "no such message")));
+                    return Ok(Some(WriteDenial::live(LiveSite::WriteDecision, "forbidden", "no such message")));
                 }
             }
         }
@@ -882,18 +990,18 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
     if !matches!(kind.as_deref(), None | Some("internal"))
         && let Some(why) = private_chat(conn, author, o, space, kind.as_deref())?
     {
-        return Ok(Some(WriteDenial::live(RefusalSite::WriteDecision, "forbidden", why)));
+        return Ok(Some(WriteDenial::live(LiveSite::WriteDecision, "forbidden", why)));
     }
     // Handover and Notes (D-132): the owner's alone, one live of each, never shared out
     if let Some(why) = special_denied(conn, author, o, space, &owner, kind.as_deref())? {
-        return Ok(Some(WriteDenial::live(RefusalSite::WriteDecision, "forbidden", why)));
+        return Ok(Some(WriteDenial::live(LiveSite::WriteDecision, "forbidden", why)));
     }
     // what an account shares in a space is its own business, and only shared spaces have it (D-133)
     if o.kind == "space.set_sharing" {
         return Ok(if kind.as_deref() != Some("shared") {
-            Some(WriteDenial::live(RefusalSite::WriteDecision, "forbidden", "only shared spaces have sharing settings"))
+            Some(WriteDenial::live(LiveSite::WriteDecision, "forbidden", "only shared spaces have sharing settings"))
         } else if !is_member(conn, author, space)? {
-            Some(WriteDenial::live(RefusalSite::WriteDecision, "forbidden", "only the space's members can do that"))
+            Some(WriteDenial::live(LiveSite::WriteDecision, "forbidden", "only the space's members can do that"))
         } else {
             None
         });
@@ -909,17 +1017,21 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
             && !parent_ch.is_empty()
             && !can(conn, author, &parent_ch, "view")?
         {
-            return Ok(Some(WriteDenial::live(RefusalSite::WriteDecision, "forbidden", "you don't have the thread permission in this channel")));
+            return Ok(Some(WriteDenial::live(
+                LiveSite::WriteDecision,
+                "forbidden",
+                "you don't have the thread permission in this channel",
+            )));
         }
         // D-271/D-463: a purged parent (or a chain through one) is erased: no new child thread,
         // for anyone. After the view check, so a hidden channel never discloses the parent's state.
         match crate::ancestry::check_new_thread_depth(conn, parent)? {
             Err(crate::ancestry::NewThreadRefusal::ParentErased) => {
-                return Ok(Some(WriteDenial::live(RefusalSite::ReadOnly, READ_ONLY, PARENT_ERASED)));
+                return Ok(Some(WriteDenial::live(LiveSite::ReadOnly, READ_ONLY, PARENT_ERASED)));
             }
             Err(crate::ancestry::NewThreadRefusal::TooDeep) => {
                 return Ok(Some(WriteDenial::live(
-                    RefusalSite::WriteDecision,
+                    LiveSite::WriteDecision,
                     crate::ancestry::TOO_DEEP_CODE,
                     crate::ancestry::TOO_DEEP_MESSAGE,
                 )));
@@ -934,7 +1046,11 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
         && let Some(id) = o.entity()
         && !chorus_core::restore::allowed(&o.kind, &o.scope, id, author, crate::oplog::for_entity(conn, id)?.iter())
     {
-        return Ok(Some(WriteDenial::live(RefusalSite::WriteDecision, "forbidden", "only the creator or deleting account may restore this item")));
+        return Ok(Some(WriteDenial::live(
+            LiveSite::WriteDecision,
+            "forbidden",
+            "only the creator or deleting account may restore this item",
+        )));
     }
     // The owner's shortcut holds only for a target the server placed in the op's own space (round
     // 7; the same rule r5/r6 applied to `read.*`): a `channel.*` op naming another space's channel
@@ -969,9 +1085,17 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
         && role.as_deref() != Some("admin")
     {
         return Ok(if !can_space(conn, author, space, "invite")? {
-            Some(WriteDenial::live(RefusalSite::WriteDecision, "forbidden", "you don't have the invite permission in this space"))
+            Some(WriteDenial::live(
+                LiveSite::WriteDecision,
+                "forbidden",
+                "you don't have the invite permission in this space",
+            ))
         } else if !crate::spaces::connected(conn, author, invitee)? {
-            Some(WriteDenial::live(RefusalSite::WriteDecision, "forbidden", "you can only add people you follow or who follow you"))
+            Some(WriteDenial::live(
+                LiveSite::WriteDecision,
+                "forbidden",
+                "you can only add people you follow or who follow you",
+            ))
         } else {
             None
         });
@@ -989,7 +1113,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
         if member {
             WriteDenial::hold(false, "unknown_parent", "that message isn't here yet", 30_000)
         } else {
-            Some(WriteDenial::live(RefusalSite::WriteDecision, "forbidden", "no such message"))
+            Some(WriteDenial::live(LiveSite::WriteDecision, "forbidden", "no such message"))
         }
     };
     let p = &o.payload;
@@ -1046,7 +1170,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
         }
         _ if k.starts_with("reaction.") => {
             let Some(id) = message_target(o) else {
-                return Ok(Some(WriteDenial::live(RefusalSite::WriteDecision, "forbidden", "no such message")));
+                return Ok(Some(WriteDenial::live(LiveSite::WriteDecision, "forbidden", "no such message")));
             };
             match message_channel(conn, id)? {
                 Some((channel, _)) => need(Some(&channel), "react")?,
@@ -1066,7 +1190,7 @@ pub fn write_decision(conn: &Connection, author: &str, o: &Op) -> anyhow::Result
         _ if k.starts_with("attachment.") => None,
         _ => (!member).then(|| "only the space's members can do that".into()),
     };
-    Ok(msg.map(|m| WriteDenial::live(RefusalSite::WriteDecision, "forbidden", m)))
+    Ok(msg.map(|m| WriteDenial::live(LiveSite::WriteDecision, "forbidden", m)))
 }
 
 /// A channel's role (D-132), if it has one.
@@ -1488,28 +1612,30 @@ pub fn read_only(conn: &Connection, o: &Op) -> anyhow::Result<Option<WriteDenial
         return Ok(None);
     }
     if space_deleted {
-        return Ok(Some(WriteDenial::live(RefusalSite::ReadOnly, READ_ONLY, SPACE_DELETED)));
+        return Ok(Some(WriteDenial::live(LiveSite::ReadOnly, READ_ONLY, SPACE_DELETED)));
     }
     for step in outcome.hops() {
         if step.channel.deleted {
-            return Ok(Some(WriteDenial::live(RefusalSite::ReadOnly, READ_ONLY, DELETED)));
+            return Ok(Some(WriteDenial::live(LiveSite::ReadOnly, READ_ONLY, DELETED)));
         }
         if check_archived && step.channel.archived {
-            return Ok(Some(WriteDenial::live(RefusalSite::ReadOnly, READ_ONLY, ARCHIVED)));
+            return Ok(Some(WriteDenial::live(LiveSite::ReadOnly, READ_ONLY, ARCHIVED)));
         }
     }
     // D-271/D-463: a purged parent keeps its thread's structure for reading, never for writing.
     if outcome.has_purged_parent() {
-        return Ok(Some(WriteDenial::live(RefusalSite::ReadOnly, READ_ONLY, PARENT_ERASED)));
+        return Ok(Some(WriteDenial::live(LiveSite::ReadOnly, READ_ONLY, PARENT_ERASED)));
     }
     match outcome {
         crate::ancestry::WalkOutcome::Root { space_id, .. } if space_id == space => Ok(None),
         // An absent parent row is the never-seen answer, not the deleted one (review r4 high 1):
         // only `has_purged_parent` above proves erasure.
-        crate::ancestry::WalkOutcome::MissingParentMessage { .. } => {
-            Ok(Some(WriteDenial::live(RefusalSite::WriteDecision, "forbidden", format!("you don't have the {} permission in this channel", perm_label(o)))))
-        }
-        _ => Ok(Some(WriteDenial::live(RefusalSite::ReadOnly, READ_ONLY, GONE))),
+        crate::ancestry::WalkOutcome::MissingParentMessage { .. } => Ok(Some(WriteDenial::live(
+            LiveSite::ReadOnly,
+            "forbidden",
+            format!("you don't have the {} permission in this channel", perm_label(o)),
+        ))),
+        _ => Ok(Some(WriteDenial::live(LiveSite::ReadOnly, READ_ONLY, GONE))),
     }
 }
 
@@ -1528,7 +1654,7 @@ fn refusal(dm: bool) -> String {
 /// `ACCESS.md` §2.2's one construction of the same-space refusal (G5): both `write_decision` and
 /// `replay_refusal` answer through it, so the class is declared once.
 fn foreign_space_denial(elsewhere: &str) -> WriteDenial {
-    WriteDenial::standing(RefusalSite::ForeignSpace, format!("that {elsewhere} is in another space"))
+    WriteDenial::standing(StandingSite::ForeignSpace, format!("that {elsewhere} is in another space"))
 }
 
 /// What `o` refers to in a space other than `space` ("channel" or "message"), if anything, that

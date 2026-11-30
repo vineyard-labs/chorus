@@ -2559,13 +2559,14 @@ fn check_relationship_target(w: &World, author: &str, op: &Op) -> Option<String>
 
 fn check_handle_conflict(w: &World, author: &str, op: &Op) -> Option<String> {
     if op.kind == "account.set"
-        && let Some(raw) = op.payload.get("handle").and_then(Value::as_str)
+        && let Some(given) = op.payload.get("handle").filter(|h| !h.is_null())
     {
-        // the server's `handles::refused` shape rule (`handles::valid_claim`), so a preserved
-        // invalid claim is refused in a replay too (review r9 medium 3)
-        if !handles::valid_claim(raw) {
-            return Some("a handle is 2-32 of a-z, 0-9 and _".into());
-        }
+        // the server's `handles::refused` shape rule (`handles::valid_claim`, any non-null value
+        // that is not a valid claim), so a preserved invalid claim is refused in a replay too
+        // (review r9 medium 3; G0 stands in both modes)
+        let Some(raw) = given.as_str().filter(|h| handles::valid_claim(h)) else {
+            return Some(handles::INVALID_CLAIM.into());
+        };
         let h = handles::normalize_claim(raw);
         let taken_by_acc = w.accounts.values().any(|a| a.id != author && a.handle.as_deref() == Some(h.as_str()));
         let taken_by_mem = w.members.values().any(|m| !m.deleted && m.handles.iter().any(|c| c == &h));
