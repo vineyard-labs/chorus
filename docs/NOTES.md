@@ -131,6 +131,27 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   `finally`. A `cargo fmt`/`cargo test` started outside the lock can hang on another gate's package
   cache lock - format with the toolchain's `rustfmt.exe` directly when that happens.
 
+## Agent tooling (2026-11-29, DeepSeek, REVISIT wave 11)
+
+- Wall-clock budget tests are named once in `scripts/verify.py` `TIMING_TESTS`. Every other run
+  skips them (one `--skip` per name) and `--perf` runs only them, one at a time; both check the
+  names against `cargo test -- --list`, so a renamed test fails the run instead of drifting out of
+  the list. Merges and deploys run `--perf` (gate `-Perf`). Ratio-based scale tests
+  (`search_scale`, `activity_scale`, `authors_scale`, `notifier_scale`) stay in the default run:
+  they assert shapes and relative cost, not an absolute number of milliseconds; the web
+  `search.test.ts` 16 ms tests also stay (vitest has no exclusion the test honours).
+- `F:\DunBuild\chorus-gate.ps1` now touches `crates/chorus-core/src/lib.rs` (mtime only) and
+  removes `chorus-acc-diff-*` directories older than 2 h in the env's `CARGO_TARGET_DIR` before
+  verify (the differential test leaves them; they filled F: on 2026-11-28), and logs both.
+- **Shared-target trap** (what the `lib.rs` touch is for): two worktrees on one
+  `CARGO_TARGET_DIR` can reuse the other's `chorus-core` build through a path-dependency
+  fingerprint ("cannot find access/identity", "no profiles in the root", another tree's test exe).
+  Touch that `lib.rs` or `cargo clean -p chorus-core --profile gate` before a gate; give a
+  long-lived worktree its own target.
+- `F:\DunBuild\save-wip.ps1 -Worktree <path> -Lane <name> -CoAuthor <who>` saves a stopped lane's
+  dirty tree as one `wip:` commit by explicit path (ignored files are never staged; refuses `main`,
+  the integration branch, or a half-finished merge/rebase) and prints the hash.
+
 ## Fixtures and the shared core
 
 - `CHORUS_FIXTURES_BLESS=1 cargo test -p chorus-core --test fixtures` rewrites *every* fixture file
