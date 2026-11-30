@@ -175,16 +175,21 @@ fn a_manual_backup_with_nothing_new_still_takes_a_copy() {
             .count()
     };
     assert_eq!(copies(), 1, "the first backup made no copy");
+    let first = PathBuf::from(String::from_utf8(first.stdout).unwrap().trim());
 
+    // The new copy holds the same data and names every attachment the first does, so rotation may
+    // let the first go (D-484's superset rule) - or keep both, when the two were published in the
+    // same clock second. Either way the copy it printed is a new one, and it is still there.
     let again = fixture.run(&["backup"]);
     assert!(again.status.success(), "{}", String::from_utf8_lossy(&again.stderr));
     let printed = PathBuf::from(String::from_utf8(again.stdout).unwrap().trim());
+    assert_ne!(printed, first, "the second backup printed the first one's copy");
     assert!(
         printed.join("manifest.json").is_file(),
-        "the second backup printed no snapshot path: {}",
+        "the second backup's copy is gone after its rotation: {}",
         printed.display()
     );
-    assert_eq!(copies(), 2, "a backup with nothing new made no copy");
+    assert!((1..=2).contains(&copies()), "a backup with nothing new left {} copies", copies());
 }
 
 /// Restore rebuilds the snapshot and compares it, but not what depends on when projections ran:
