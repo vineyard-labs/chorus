@@ -271,7 +271,7 @@ class.
 ### 2.2 Ops
 
 A member profile part with a missing or null override inherits the profile's
-`visibility` (D-260), subject to the existing profile visibility gate and authenticated audience
+`visibility` (D-486), subject to the existing profile visibility gate and authenticated audience
 state (§4.11). The full-name exception follows D-126.
 
 Legend: **plain** fields first, then *sealed (rule)*, then what the server reads today and what
@@ -2120,7 +2120,7 @@ root's carry (below); otherwise the part has no authority and new wider values f
 `P`. So an older-root op that isn't carried gives nothing, but keeps its merge position: it can
 make its part private, never wider. A `field_visibility` entry that no authenticated op has set,
 or whose winner sets it to null, has no audience of its own: it takes the `visibility` part's
-decision, as D-260 says (§2.2), and so is never wider than that part.
+decision, as D-486 says (§2.2), and so is never wider than that part.
 
 **A refused write is redone, never renewed.** The server stores nothing it refuses. It refuses
 an authenticated op whose `e` is not its current applied root, an addition whose `since` is not
