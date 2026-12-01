@@ -906,12 +906,16 @@ A join (or guest `view` grant with channel account-override `history`) of an acc
 verified exchange key starts no epoch: the inviting device grants it the epochs it is entitled
 to (D-160, D-454). Every successor lists, in `members`, the holders
 of the epoch before that the writer keeps (below) and any joiner; `grants` holds one wrap per
-listed account whose exchange key the writer has verified (§4.7). A listed account with no such
-key gets no wrap yet and is served later by any holder.
+listed account that has a verified current exchange key (§4.7: an account whose `reset` is not
+accepted yet or whose chain has an unverified break has none, because its old key is retired and
+the new one is not accepted — wrap to neither). A listed account with no verified current
+exchange key gets no wrap yet and is served later via rule 3 once verified or accepted.
 
 **Which exchange key a wrap goes to** (the one rule, for an epoch's `grants` and for an
 account-addressed `key.space_grant` alike). The writer addresses each wrap to the exchange key
-of the recipient's newest root it has verified (§4.7). The server refuses the record if any
+of the recipient's newest verified root on its accepted chain (§4.7), and writes no wrap while the
+recipient has no verified current exchange key (including an unaccepted `reset` or broken chain).
+The server refuses the record if any
 account wrap in it is addressed to another key than the exchange key of the recipient's current
 applied root (`stale_key`); the writer syncs, verifies the newer root and writes the record
 again. A device that receives a record never refuses it, nor ignores it, for another account's
@@ -1164,8 +1168,11 @@ permission to decide whether to accept a key. A device writes keys to an account
    what counted on it earlier), less every account the server shows as not a participant and every
    account a removal on this device names: the server's participant set only removes;
 3. an account in H(m) of an epoch m the device accepts, listed in m's `members`, that has no
-   wrap of m and now has a verified exchange key (any holder device allowed to grant there,
-   `keys::due`), and every later epoch that lists it and holds it in H;
+   wrap of m and now has a verified current exchange key — OR a participant entitled to epoch m
+   (in H(m) or holding it from before a reset) whose newest wrap of m addresses an exchange key
+   from before an accepted `reset`, which counts as having no usable wrap of m (any holder device
+   allowed to grant there, `keys::due`, re-granting to the reset exchange key), and every later
+   epoch that lists it or that it holds in H;
 4. older epochs to an account its person invited with `history` or gave `history` (space-level
    `history` for a member, or channel account-override `history` for a guest, D-454; it keeps
    that intent locally until the account has a verified exchange key; if the device is lost
@@ -1178,14 +1185,17 @@ space without a holder's action gets nothing, and the operator alone can make no
 can give its keys to anyone, as it can show anyone what it reads: the server's permissions keep
 honest participants' devices within their roles, which encryption does not enforce (§1.3).
 
-**Older epochs are for reading.** A device opens a grant of a live epoch older than its head, or
-of a history epoch, when the grant's signature is by an account in H of the device's head and
-counts on the head (both now), or is by the account the person accepted at this space's ask and
-is not suspect. A key-addressed grant
-(an older epoch wrapped under a newer one, `key:<kid>`) needs no signature: only holders of the
-newer one can make it. Older epochs are never sealed under and give their holders no authority
-to write an epoch or a grant. So a newcomer never verifies a chain from epoch 1, and never needs
-another account's signing keys from before its reset (§4.7).
+**Older epochs are for reading.** For any older live epoch `x` on `head`'s `after` chain (walking
+backward from `head`, verifying at each step `x_next` that `kid(opened SK_x) == x_next.after`),
+the device opens any wrap of `x` to this account (`x.grants`, an entitled account-addressed
+`key.space_grant`, or a key-addressed `key:<kid>` grant under an accepted epoch), even if `x`'s
+writer or granter later rotated or left. For a history epoch (or any other grant of an older
+epoch), a device opens a `key.space_grant` when its signature is by an account in H of the
+device's head and counts on the head (both now), or is by the account the person accepted at this
+space's ask and is not suspect, or when it is key-addressed (`key:<kid>`) under an epoch the
+device accepts (only holders of the newer epoch can make it). Older epochs are never sealed under
+and give their holders no authority to write an epoch or a grant. So a newcomer never verifies a
+chain from epoch 1, and never needs another account's signing keys from before its reset (§4.7).
 
 **Checkpoints.** A checkpoint is `key.sealed {scope, device, epoch, kid, root, at, mac}` in the
 account scope (§4.8), one per (scope, device), last writer wins: this device's head of the
@@ -1328,7 +1338,9 @@ epoch before (one that the epoch before's `members` lists or an applied account-
 of it names) is a participant now (`conflict`: a `leave` a rejoin overtook in flight; a successor
 with another reason may leave a participant out, which only narrows), or whose `grants` names an
 account outside `members` or a key that isn't that account's current applied root's exchange key
-(`stale_key`, "Which exchange key a wrap goes to"); a `key.space_grant` whose author is not a
+(`stale_key`, "Which exchange key a wrap goes to"; an account in `members` with no verified
+current exchange key — including an unaccepted `reset` or broken chain — is omitted from
+`grants` and served later via rule 3); a `key.space_grant` whose author is not a
 present member (or the owner in an internal space) for account-addressed grants, or not a
 participant for its own `card:<space>` key-addressed grant (`forbidden`), outside the recipient's
 entitlement (participant with `scope_access`, plus D-160 for present members, D-454 for guests:
@@ -1411,8 +1423,11 @@ new messages until a person gives it keys.
   signed by B's old root; device D of A counts G, then verifies B's revoking root, then writes
   the due `revoke` successor E2: `members` {A, B}, no wrap to C, and C's devices show Left out;
   the same with G evaluated after the root (G never counts); `revoked_grant_reset`: as
-  `revoked_grant` with B's `reset` shown instead, before and after A's person accepts it: the
-  same E2; `revoked_grant_removed`: as `revoked_grant` with B then removed from the space: the
+  `revoked_grant` with B's `reset` shown instead — **before** A's person accepts the `reset`, E2
+  (`members` {A, B}) omits C and wraps only to A (no wrap to B while B has no verified current
+  exchange key); **after** A accepts B's `reset`, B gets wrapped to its reset exchange key (in E2
+  if written after acceptance, or via rule 3 if E2 was already written before acceptance, as well as
+  entitled older epochs); `revoked_grant_removed`: as `revoked_grant` with B then removed from the space: the
   `leave` successor lists A only, no wrap to C; `misled_writer`: honest A′ wrote E2 listing C
   while it counted G, D (which verified B's root) takes C out of H(E2) because E1 lists C in G,
   and with G withheld from D takes C as a joiner (the stated freshness limit); a new device `D_new`
@@ -2843,8 +2858,10 @@ on it.
    grants (stage 2) and space epochs (stage 3) are due from the root as at setup.
 4. Other accounts see the reset (no `chain`, so "@a started over with new keys", §4.7); once
    their people accept it, their devices grant their audience keys and space epochs again, by
-   the usual rules, so A gets its shared chats back as far as `history` allows and reads its
-   friends' content again (stages 2 and 3). An old device of A's still running never adopts the
+   the usual rules (including rule 3 in §4.4: co-holders re-grant entitled space epochs whose
+   newest wrap to A addressed a pre-reset exchange key), so A gets its shared chats back as far as
+   `history` allows and reads its friends' content again (stages 2 and 3). An old device of A's
+   still running never adopts the
    reset root; it lists "This account may have been started over on another device" under Sync
    issues until the sign-out of step 3 reaches it (§4.2).
 5. A's old ciphertext stays stored (never deleted), shown to A as "Sealed with keys this account
