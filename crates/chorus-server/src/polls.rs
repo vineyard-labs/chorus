@@ -65,38 +65,43 @@ fn can_read(conn: &Connection, account: &str, id: &str, parent: &Parent) -> anyh
 }
 
 /// Whether `account` may read message (`is_message`) or post `id` now, poll or not.
+///
+/// For a message written by `account` itself, the author is exempt from the message's own audience
+/// and the join-history floor, never from root `view` and the thread chain (review r3 high 2;
+/// Wave 11 Hydrogen Finding 4): a member who lost `view` on the channel cannot read it here either.
 fn readable(conn: &Connection, account: &str, id: &str, is_message: bool) -> anyhow::Result<bool> {
-    let sql = if is_message {
-        format!(
-            "SELECT EXISTS(SELECT 1 FROM message m JOIN channel c ON c.id = m.channel_id
-               WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL AND {}
-                 AND EXISTS (SELECT 1 FROM scope_access sa WHERE sa.account_id = ?2 AND sa.scope = 'space:'||c.space_id)
-                 AND ((m.account_id = ?2 AND {}) OR {}))",
-            crate::visibility::message_row_shape_sql("m"),
-            crate::visibility::live_channel_sql("m.channel_id"),
-            crate::visibility::visible_message_sql("?2")
-        )
-    } else {
-        format!(
-            "SELECT EXISTS(SELECT 1 FROM post p WHERE p.id = ?1 AND p.deleted_at IS NULL AND {})",
-            crate::posts::readable_sql("?2")
-        )
-    };
+    if is_message {
+        let row: Option<(String, Option<String>)> = conn
+            .prepare_cached(&format!(
+                "SELECT m.channel_id, m.account_id FROM message m JOIN channel c ON c.id = m.channel_id
+                   WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL AND {}
+                     AND EXISTS (SELECT 1 FROM scope_access sa WHERE sa.account_id = ?2 AND sa.scope = 'space:'||c.space_id)
+                     AND ((m.account_id = ?2 AND {}) OR {})",
+                crate::visibility::message_row_shape_sql("m"),
+                crate::visibility::live_channel_sql("m.channel_id"),
+                crate::visibility::visible_message_sql("?2")
+            ))?
+            .query_row(params![id, account], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        return match row {
+            Some((channel, Some(owner))) if owner == account => {
+                Ok(crate::visibility::channel_visible(conn, account, &channel)?)
+            }
+            Some(_) => Ok(true),
+            None => Ok(false),
+        };
+    }
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM post p WHERE p.id = ?1 AND p.deleted_at IS NULL AND {})",
+        crate::posts::readable_sql("?2")
+    );
     Ok(conn.prepare_cached(&sql)?.query_row(params![id, account], |r| r.get(0))?)
 }
 
-/// Whether `account` may vote or nudge on the poll now: it may read the parent, and, when it
-/// wrote the parent itself, still holds root `view` with the whole thread chain visible (review r3
-/// high 2). The author is exempt from its own message's audience and the history window, never
-/// from the channel: a member who lost `view` cannot keep voting on the poll it published.
+/// Whether `account` may vote or nudge on the poll now: delegates directly to [`can_read`] /
+/// [`readable`], which enforces `visibility::channel_visible` for the author's own messages too.
 fn can_act(conn: &Connection, account: &str, id: &str, parent: &Parent) -> anyhow::Result<bool> {
-    if !can_read(conn, account, id, parent)? {
-        return Ok(false);
-    }
-    match parent.channel.as_deref() {
-        Some(channel) if parent.author == account => Ok(crate::visibility::channel_visible(conn, account, channel)?),
-        _ => Ok(true),
-    }
+    can_read(conn, account, id, parent)
 }
 
 /// A poll the caller cannot read answers as an unknown one (`ACCESS.md` §2.3: `poll.*` is
@@ -115,26 +120,35 @@ fn closed(parent: &Parent, now: i64) -> bool {
 }
 
 /// Why `parent(conn, id)` returned `None`: permanent `"no such poll"` when a message or post the
-/// caller can read has no poll, permanent `"that poll was erased"` when its creating op was
-/// purged and `author` may be told (D-443, round 6 finding 3), or retryable
+/// caller can read has no poll, permanent `"you don't have the view permission in this channel"`
+/// when it is the caller's own message in a healthy channel they can no longer view (G2 before G8,
+/// matching [`unreadable`] and the reference), permanent `"that poll was erased"` when its creating
+/// op was purged and `author` may be told (D-443, round 6 finding 3), or retryable
 /// `"that poll isn't here yet"` otherwise: a target that has not arrived yet, and, the same answer,
-/// any row the caller cannot read (`ACCESS.md` §2.3; review r2 finding 4). `poll.*` is
+/// any row another caller cannot read (`ACCESS.md` §2.3; review r2 finding 4). `poll.*` is
 /// `account:`-scoped, so a stranger can send it: a permanent refusal for a row it cannot read
 /// would tell it the id is a message or post somewhere. Who is told a poll was erased is
 /// `visibility::erased_target_told` alone (its author only, as for every other write; review r2
 /// finding 5), so the text is not an existence or author oracle.
 fn missing_parent_reason(conn: &Connection, author: &str, id: &str) -> anyhow::Result<(&'static str, bool)> {
-    // a damaged message row is no row at all (D-446 G0; review r3 high 6)
-    let row: Option<bool> = conn
+    // a damaged message or channel row is no row at all (D-446 G0; review r3 high 6, r4 high 6)
+    let row: Option<(bool, Option<String>)> = conn
         .prepare_cached(&format!(
-            "SELECT 1 FROM message m WHERE m.id = ?1 AND {} UNION ALL SELECT 0 FROM post WHERE id = ?1 LIMIT 1",
+            "SELECT 1, m.account_id FROM message m JOIN channel c ON c.id = m.channel_id
+               WHERE m.id = ?1 AND c.space_id IS NOT NULL AND c.space_id <> '' AND {}
+             UNION ALL
+             SELECT 0, p.account_id FROM post p WHERE p.id = ?1
+             LIMIT 1",
             crate::visibility::message_row_shape_sql("m")
         ))?
-        .query_row([id], |r| r.get(0))
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
-    if let Some(is_message) = row {
+    if let Some((is_message, row_author)) = row {
         if readable(conn, author, id, is_message)? {
             return Ok(("no such poll", false));
+        }
+        if is_message && row_author.as_deref() == Some(author) {
+            return Ok(("you don't have the view permission in this channel", false));
         }
         return Ok(("that poll isn't here yet", true));
     }

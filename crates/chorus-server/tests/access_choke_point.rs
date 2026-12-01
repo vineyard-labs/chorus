@@ -515,14 +515,10 @@ const RULES: &[Rule] = &[
                 file: "crates/chorus-server/src/notifier.rs",
                 reason: "`ceiling_for` reads `bucket_assignment` for follow ceilings",
             },
-            AllowEntry {
-                file: "crates/chorus-server/src/ingest.rs",
-                reason: "`home_table` scope-check mapping for `bucket_assignment` ops",
-            },
             AllowEntry { file: "crates/chorus-server/src/project.rs", reason: "projector table name / `TABLES` list" },
             AllowEntry {
                 file: "crates/chorus-core/src/op.rs",
-                reason: "op kind catalogue `bucket.assign` / `bucket.unassign`",
+                reason: "op kind catalogue `bucket.assign` / `bucket.unassign` and `op::home_table`",
             },
             AllowEntry {
                 file: "crates/chorus-core/src/access/reference/world.rs",

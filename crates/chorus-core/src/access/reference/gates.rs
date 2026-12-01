@@ -120,7 +120,7 @@ pub(crate) fn eval_write(w: &World, s: &Subject, op: &Op, mode: Mode, now: i64) 
 fn eval_write_replay(w: &World, author: &str, op: &Op, trace: &mut Vec<TraceStep>) -> Answer {
     // §2.2 Restore replay skips holds, create-only, authorship, and G6-G8.
     // Re-runs G5 same-space and reference checks (`foreign_scope`, `foreign_reference`, `related_write_allowed`).
-    if let Err((code, text)) = g5_replay_checks(w, author, op, trace) {
+    if let Err((code, text)) = g5_replay_checks(w, author, op, true, trace) {
         return Answer::deny(Gate::G5Ownership, code, text, false, trace.clone());
     }
     trace.push(TraceStep {
@@ -293,11 +293,19 @@ fn g0_write_shape(
     if let Some(why) = check_front_write_ownership(w, author, op) {
         return record_write_fail(trace, Gate::G0Shape, "front_ownership", "forbidden", why);
     }
-    // Defer `message` / `channel` entity foreign-scope check to G5 when op is in an existing space (§2.4, §2.9)
+    // Defer `message` / `channel` entity foreign-scope check to G5 when op is in an existing space (§2.4, §2.9),
+    // and skip `post.poll_close` in Live mode so readability/hold and poll-close ownership answer first
+    // without leaking private/purged post existence (A.4, §2.3).
     let defer_space_entity = op.scope.starts_with("space:")
-        && (op.kind.starts_with("message.") || op.kind.starts_with("channel."))
+        && (op.kind.starts_with("message.")
+            || op.kind.starts_with("channel.")
+            || matches!(op.kind.as_str(), "handover.ack" | "checklist.set"))
         && w.spaces.contains_key(op.scope.strip_prefix("space:").unwrap_or(""));
-    if !defer_space_entity && let Some(why) = check_foreign_scope(w, op) {
+    let defer_post_poll_close = !preserved && op.kind == "post.poll_close";
+    if !defer_space_entity
+        && !defer_post_poll_close
+        && let Some(why) = check_foreign_scope(w, op)
+    {
         return record_write_fail(trace, Gate::G0Shape, "foreign_scope", "forbidden", why);
     }
     if let Some(why) = check_account_entity_refs(w, author, op) {
@@ -1534,17 +1542,19 @@ fn apply_hold_rule(
     // Check own-target rows (§2.3) first: own items never leak others' existence
     let target_id = match target_obj {
         Object::Message(id) | Object::Poll(id) | Object::Erased(id) | Object::Unknown(id) => Some(id.as_str()),
+        Object::Post(id) if op.kind == "post.poll_close" => Some(id.as_str()),
         _ => None,
     };
     if let Some(tid) = target_id {
         if let Some(er) = w.erased.get(tid)
             && er.account_id.as_deref() == Some(s.account.as_str())
         {
-            let text = if matches!(op.kind.as_str(), "poll.vote" | "poll.nudge" | "message.poll_close") {
-                "that poll was erased"
-            } else {
-                "that message was erased"
-            };
+            let text =
+                if matches!(op.kind.as_str(), "poll.vote" | "poll.nudge" | "message.poll_close" | "post.poll_close") {
+                    "that poll was erased"
+                } else {
+                    "that message was erased"
+                };
             trace.push(TraceStep {
                 gate: Gate::G4Item,
                 passed: false,
@@ -1673,7 +1683,7 @@ fn g5_ownership(
     _now: i64,
     trace: &mut Vec<TraceStep>,
 ) -> Result<(), (&'static str, String)> {
-    g5_replay_checks(w, author, op, trace)?;
+    g5_replay_checks(w, author, op, false, trace)?;
     let k = op.kind.as_str();
     let p = &op.payload;
 
@@ -1709,18 +1719,6 @@ fn g5_ownership(
             "forbidden",
             "that message already exists".into(),
         );
-    }
-    if k == "channel.create"
-        && let Some(id) = op.entity()
-        && let Some(ch) = w.channels.get(id)
-    {
-        let mut msg = "that channel already exists";
-        if ch.space_id.as_deref() != op.scope.strip_prefix("space:") {
-            msg = "a channel's space cannot be changed";
-        } else if ch.kind.as_deref() != p.get("kind").and_then(Value::as_str) {
-            msg = "a channel's kind cannot be changed";
-        }
-        return record_write_fail(trace, Gate::G5Ownership, "create_only_channel_id", "forbidden", msg.into());
     }
 
     // Only author edits (D-073)
@@ -1821,6 +1819,20 @@ fn g5_ownership(
             );
         }
     }
+    if k == "post.poll_close"
+        && let Some(pid) = op.entity()
+        && let Some(post) = w.posts.get(pid)
+        && post.poll.is_some()
+        && post.account_id != author
+    {
+        return record_write_fail(
+            trace,
+            Gate::G5Ownership,
+            "poll_close_author",
+            "forbidden",
+            "only the poll's author can close it".into(),
+        );
+    }
 
     trace.push(TraceStep {
         gate: Gate::G5Ownership,
@@ -1835,9 +1847,12 @@ fn g5_replay_checks(
     w: &World,
     author: &str,
     op: &Op,
+    replay: bool,
     trace: &mut Vec<TraceStep>,
 ) -> Result<(), (&'static str, String)> {
-    if let Some(why) = check_foreign_scope(w, op) {
+    if (replay || op.kind != "post.poll_close")
+        && let Some(why) = check_foreign_scope(w, op)
+    {
         return record_write_fail(trace, Gate::G5Ownership, "foreign_scope", "forbidden", why);
     }
     if let Some(space) = op.scope.strip_prefix("space:")
@@ -2113,6 +2128,13 @@ fn g8_right_write(
         return Ok(());
     }
 
+    if k == "post.poll_close" {
+        if !op.entity().and_then(|id| w.posts.get(id)).is_some_and(|p| p.poll.is_some()) {
+            return record_write_fail(trace, Gate::G8Right, "poll_missing", "forbidden", "no such poll".into());
+        }
+        return Ok(());
+    }
+
     let Some(space_id) = op.scope.strip_prefix("space:") else { return Ok(()) };
     let Some(sp) = w.spaces.get(space_id) else { return Ok(()) };
     let check_poll_present = |trace: &mut Vec<TraceStep>| -> Result<(), (&'static str, String)> {
@@ -2330,21 +2352,16 @@ fn check_front_write_ownership(w: &World, author: &str, op: &Op) -> Option<Strin
 
 fn check_foreign_scope(w: &World, op: &Op) -> Option<String> {
     let Known::Yes(spec) = op::validate(op).ok()? else { return None };
+    let table = op::home_table(spec)?;
     if matches!(op.kind.as_str(), "account.set" | "system.set") {
         return (op.scope.strip_prefix("account:") != op.entity())
-            .then(|| format!("that {} belongs to another account", spec.table));
-    }
-    // A vote or nudge names its poll, and each lives in its voter's own account (D-086): the same
-    // poll id in another account's scope is every voter's, never a first-scope collision (the
-    // server's `home_table` has no row for them either; review r2 finding 2).
-    if matches!(op.kind.as_str(), "poll.vote" | "poll.nudge") {
-        return None;
+            .then(|| format!("that {table} belongs to another account"));
     }
     let id = op.entity()?;
-    let existing_scope = w.entity_first_scope.get(&(spec.table.to_string(), id.to_string()))?;
+    let existing_scope = w.entity_first_scope.get(&(table.to_string(), id.to_string()))?;
     if existing_scope != &op.scope {
         let whose = if op.scope.starts_with("space:") { "is in another space" } else { "belongs to another account" };
-        return Some(format!("that {} {whose}", spec.table));
+        return Some(format!("that {table} {whose}"));
     }
     None
 }
@@ -2368,15 +2385,36 @@ fn check_foreign_space(w: &World, op: &Op, space: &str) -> Option<&'static str> 
             .flatten()
             .is_some_and(|s| s != space)
     };
-    if k == "channel.create"
-        && (p.get("space_id").and_then(Value::as_str).is_some_and(|s| !s.is_empty() && s != space)
-            || check_msg(p.get("parent_message_id").and_then(Value::as_str)))
-    {
-        return Some(if p.get("space_id").and_then(Value::as_str).is_some_and(|s| s != space) {
-            "channel"
-        } else {
-            "message"
-        });
+    if k == "channel.create" {
+        if p.get("space_id").and_then(Value::as_str).is_some_and(|s| !s.is_empty() && s != space) {
+            return Some("channel");
+        }
+        if let Some(id) = op.entity()
+            && let Some(ch) = w.channels.get(id)
+        {
+            if ch.space_id.as_deref().is_some_and(|home| home != space) {
+                return Some("channel");
+            }
+            // Match `perms::foreign_space` (StandingSite::ForeignSpace): all four create-only
+            // structural fields on an existing channel are immutable in both Live and Replay, while
+            // matching repeated creates remain valid.
+            for (key, before) in [
+                ("space_id", ch.space_id.as_deref()),
+                ("kind", ch.kind.as_deref()),
+                ("parent_message_id", ch.parent_message_id.as_deref()),
+                ("special", ch.special.as_deref()),
+            ] {
+                if let Some(after) = p.get(key)
+                    && after.as_str() != before
+                {
+                    return Some("channel (its structural fields are create-only)");
+                }
+            }
+        }
+        if check_msg(p.get("parent_message_id").and_then(Value::as_str)) {
+            return Some("message");
+        }
+        return None;
     }
     if k.starts_with("channel.") && check_ch(op.entity()) {
         return Some("channel");
@@ -2460,7 +2498,7 @@ fn check_account_entity_refs(w: &World, author: &str, op: &Op) -> Option<String>
                 return Some("that relationship type belongs to another account".into());
             }
         }
-        "message.send" | "message.forward" | "post.create" => {
+        "message.send" | "message.edit" | "message.forward" | "post.create" | "post.edit" => {
             for aid in
                 op.payload.get("attachments").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
             {

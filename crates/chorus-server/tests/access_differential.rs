@@ -244,6 +244,7 @@ enum MsgVis {
 enum PollOpKind {
     Vote,
     Close,
+    PostClose,
     Nudge,
 }
 
@@ -400,7 +401,16 @@ fn step_strategy() -> impl Strategy<Value = GenStep> {
         1 => (any::<u8>(), any::<u8>(), any::<bool>()).prop_map(|(actor, msg, pin)| GenStep::PinOrUnpinMessage { actor, msg, pin }),
         2 => (any::<u8>(), any::<u8>()).prop_map(|(actor, msg)| GenStep::CreateThread { actor, msg }),
         2 => (any::<u8>(), any::<u8>(), any::<bool>()).prop_map(|(actor, msg, add)| GenStep::ReactMessage { actor, msg, add }),
-        2 => (any::<u8>(), any::<u8>(), prop_oneof![Just(PollOpKind::Vote), Just(PollOpKind::Close), Just(PollOpKind::Nudge)])
+        2 => (
+            any::<u8>(),
+            any::<u8>(),
+            prop_oneof![
+                Just(PollOpKind::Vote),
+                Just(PollOpKind::Close),
+                Just(PollOpKind::PostClose),
+                Just(PollOpKind::Nudge)
+            ],
+        )
             .prop_map(|(actor, msg, action)| GenStep::PollAction { actor, msg, action }),
         3 => (any::<u8>(), prop::option::of(any::<u8>()), any::<u8>(), any::<u8>(), any::<bool>())
             .prop_map(|(actor, on_channel, target_role_or_acc, perm_bit, allow)| GenStep::SetPermission {
@@ -1247,6 +1257,44 @@ impl WorldHarness {
             );
             self.posts.push(PostMeta { id: pid, author: self.accounts[idx].id.clone(), has_poll: true });
         }
+        // Server-visible Alpha posts (one with a poll, one without) so `GenStep::PollAction` with
+        // `post.poll_close` exercises author-only close and non-poll post refusal alongside
+        // private-post holds (Wave 11 Hydrogen Finding 2).
+        let pub_poll_pid = self.next_id(52);
+        self.apply_seed_op(
+            0,
+            "post.create",
+            &a_scope,
+            Some(&pub_poll_pid),
+            json!({
+                "kind": "note",
+                "authors": [m_a1.clone()],
+                "text": "public poll",
+                "entities": [],
+                "visibility": {"mode": "server"},
+                "poll": {
+                    "question": "Pick one?",
+                    "multiple": false,
+                    "options": [{"id": "o1", "text": "One"}, {"id": "o2", "text": "Two"}]
+                }
+            }),
+        );
+        self.posts.push(PostMeta { id: pub_poll_pid, author: a_id.clone(), has_poll: true });
+        let pub_nonpoll_pid = self.next_id(53);
+        self.apply_seed_op(
+            0,
+            "post.create",
+            &a_scope,
+            Some(&pub_nonpoll_pid),
+            json!({
+                "kind": "note",
+                "authors": [m_a1.clone()],
+                "text": "public plain post",
+                "entities": [],
+                "visibility": {"mode": "server"}
+            }),
+        );
+        self.posts.push(PostMeta { id: pub_nonpoll_pid, author: a_id.clone(), has_poll: false });
 
         // Optional follow Bravo -> Alpha
         if init.follow_b_to_a {
@@ -1912,6 +1960,17 @@ impl WorldHarness {
                 Some((a, 0, op, false, None, None))
             }
             GenStep::PollAction { actor, msg, action } => {
+                let a = (*actor as usize) % self.accounts.len();
+                let acct_scope = format!("account:{}", self.accounts[a].id);
+                if matches!(action, PollOpKind::PostClose) {
+                    if self.posts.is_empty() {
+                        return None;
+                    }
+                    let post = &self.posts[(*msg as usize) % self.posts.len()];
+                    let pid = post.id.clone();
+                    let op = self.next_op(a, 0, "post.poll_close", &acct_scope, Some(&pid), json!({}));
+                    return Some((a, 0, op, false, None, None));
+                }
                 let polls: Vec<&MsgMeta> = self.messages.iter().filter(|m| m.has_poll).collect();
                 let target = if !polls.is_empty() {
                     polls[(*msg as usize) % polls.len()]
@@ -1920,8 +1979,6 @@ impl WorldHarness {
                 } else {
                     return None;
                 };
-                let a = (*actor as usize) % self.accounts.len();
-                let acct_scope = format!("account:{}", self.accounts[a].id);
                 let mem = self.accounts[a].members[0].clone();
                 let mid = target.id.clone();
                 let mscope = target.scope.clone();
@@ -1946,6 +2003,7 @@ impl WorldHarness {
                         Some(&mid),
                         json!({"member_ids": [self.accounts[0].members[0]], "by_member": mem}),
                     ),
+                    PollOpKind::PostClose => unreachable!(),
                 };
                 Some((a, 0, op, false, None, None))
             }

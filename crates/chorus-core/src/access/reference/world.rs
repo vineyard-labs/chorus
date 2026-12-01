@@ -551,6 +551,11 @@ impl World {
             self.seen_ops.insert(o.id.clone(), o.clone());
             if super::is_purged_op(o) {
                 if let Some(eid) = o.entity() {
+                    if let Some(table) = op::spec(&o.kind).and_then(op::home_table) {
+                        self.entity_first_scope
+                            .entry((table.to_string(), eid.to_string()))
+                            .or_insert_with(|| o.scope.clone());
+                    }
                     let kind = infer_erased_kind(&o.kind);
                     let entry = self.erased.entry(eid.to_string()).or_insert_with(|| ErasedRecord {
                         id: eid.to_string(),
@@ -575,9 +580,11 @@ impl World {
             }
             let Ok(op::Known::Yes(spec)) = op::validate(o) else { continue };
             if let Some(eid) = o.entity() {
-                self.entity_first_scope
-                    .entry((spec.table.to_string(), eid.to_string()))
-                    .or_insert_with(|| o.scope.clone());
+                if let Some(table) = op::home_table(spec) {
+                    self.entity_first_scope
+                        .entry((table.to_string(), eid.to_string()))
+                        .or_insert_with(|| o.scope.clone());
+                }
                 self.entity_ops.entry((spec.table.to_string(), eid.to_string())).or_default().push(o.clone());
             }
         }
