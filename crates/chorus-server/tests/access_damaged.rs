@@ -4353,3 +4353,83 @@ fn edit_with_foreign_attachment_refused_in_live_and_replay() {
         assert!(!stored, "{label} replay must not be stored");
     }
 }
+
+/// Wave 11 Hydrogen Finding 4: when the author of a live non-poll message `M` loses `view` on its
+/// shared channel, `poll.vote` and `poll.nudge` on `M` must answer with the G2 channel `view`
+/// refusal (`"you don't have the view permission in this channel"`), NOT `"no such poll"` and NOT
+/// `"that poll isn't here yet"`. Non-authors who cannot see `M` still get the `unknown_parent`
+/// hold (`"that poll isn't here yet"`, A.4 parity).
+#[test]
+fn own_non_poll_message_without_view_answers_view_before_no_such_poll() {
+    let mut w = FixtureWorld::new("r12f4");
+    let a = w.alpha.clone();
+    let b = w.bravo.clone();
+    let c = w.charlie.clone();
+    let sc = w.sc_shared.clone();
+    let ch = w.ch_open.clone();
+    let m_b = w.m_b.clone();
+    let m_c = w.m_c.clone();
+
+    // Bravo sends a regular (non-poll) message M in shared channel `ch_open`.
+    let msg = w.next_id(995);
+    w.must_op(
+        &b,
+        "message.send",
+        &sc,
+        Some(&msg),
+        json!({"channel_id": ch, "authors": [m_b], "text": "plain message", "entities": [], "attachments": []}),
+    );
+
+    // Alpha denies `view` on `ch_open` to both Bravo (author) and Charlie (non-author).
+    for target in [&b, &c] {
+        w.must_op(
+            &a,
+            "channel.set_permission",
+            &sc,
+            Some(&ch),
+            json!({"target_type": "account", "target_id": target, "allow": [], "deny": ["view"]}),
+        );
+    }
+
+    let world = w.world();
+    let now = w.now + 50;
+    let sc_b = format!("account:{b}");
+    let sc_c = format!("account:{c}");
+
+    // Author (Bravo): both poll.vote and poll.nudge return the G2 `view` refusal (matches reference).
+    let view_refused =
+        ("forbidden".to_string(), "you don't have the view permission in this channel".to_string(), false);
+    let vote_b =
+        make_op(w.next_id(996), "poll.vote", &sc_b, Some(&msg), now, 1, 1, json!({"member_id": m_b, "choices": ["a"]}));
+    assert_eq!(server_and_reference(&w, &world, &b, &vote_b, now), view_refused, "author vote without view");
+
+    let nudge_b = make_op(
+        w.next_id(997),
+        "poll.nudge",
+        &sc_b,
+        Some(&msg),
+        now,
+        1,
+        2,
+        json!({"member_ids": [m_b], "by_member_id": m_b}),
+    );
+    assert_eq!(server_and_reference(&w, &world, &b, &nudge_b, now), view_refused, "author nudge without view");
+
+    // Non-author (Charlie) who also cannot view `ch_open`: still gets retryable `unknown_parent` hold (A.4).
+    let held = ("unknown_parent".to_string(), "that poll isn't here yet".to_string(), true);
+    let vote_c =
+        make_op(w.next_id(998), "poll.vote", &sc_c, Some(&msg), now, 1, 3, json!({"member_id": m_c, "choices": ["a"]}));
+    assert_eq!(server_and_reference(&w, &world, &c, &vote_c, now), held, "non-author vote without view");
+
+    let nudge_c = make_op(
+        w.next_id(999),
+        "poll.nudge",
+        &sc_c,
+        Some(&msg),
+        now,
+        1,
+        4,
+        json!({"member_ids": [m_c], "by_member_id": m_c}),
+    );
+    assert_eq!(server_and_reference(&w, &world, &c, &nudge_c, now), held, "non-author nudge without view");
+}
