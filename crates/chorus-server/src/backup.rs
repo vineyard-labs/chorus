@@ -1879,12 +1879,15 @@ fn rotate_in(root: &Path, cfg: &Config) -> anyhow::Result<usize> {
     }
     // Each doomed copy is asked separately, newest first: a keeper replaces only copies older than
     // it (round 6 finding 1), so a failing newest keeper and a passing older one leave every doomed
-    // copy between them in place.
+    // copy between them in place. Any doomed copy that survives is still retained on disk and
+    // newer than subsequent doomed copies, so promote it into `keepers` (round 9/10 finding 4) so
+    // stale future-dated keepers cannot block all older nights from retiring.
     let mut keepers: Vec<Keeper> = kept.into_iter().map(Keeper::new).collect();
     let mut held = 0;
     for path in doomed {
         if !remove_doomed(root, &path, &live, &mut keepers)? {
             held += 1;
+            keepers.push(Keeper::new(path));
         }
     }
     if held > 0 {
@@ -3733,6 +3736,41 @@ mod tests {
             assert_eq!(snapshot_dirs(&root), vec![taken.clone()], "the idle nights grew past one copy");
             held = rename_night(&root, taken, day, "0000000a");
             held_order = content_order(&held).unwrap();
+        }
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// Round 9/10 finding 4: when a future-dated stale copy occupies the single retained slot and
+    /// therefore refuses to authorize deleting newer doomed snapshots, surviving doomed copies
+    /// must be promoted into `keepers` so the newest healthy one replaces older doomed nights
+    /// instead of letting every subsequent night pile up forever.
+    #[test]
+    fn a_future_dated_stale_keeper_does_not_cause_unbounded_nightly_growth() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-future-growth-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let mut cfg = empty_data_dir(&src.0);
+        cfg.backup.time = "00:00".into();
+        cfg.backup.keep_daily = 1;
+        cfg.backup.keep_weekly = 0;
+        cfg.backup.keep_monthly = 0;
+        let root = cfg.backup_dir();
+
+        // Future-dated copy lacking the later attachment: takes the one retained slot in `kept`,
+        // yet can never replace copies that name the attachment.
+        let future_stale = rename_night(&root, create(&cfg, None).unwrap(), "20270106", "0000000a");
+        let _hash = add_attachment(&cfg);
+
+        for day in ["20260101", "20260102", "20260103", "20260104"] {
+            std::thread::sleep(Duration::from_millis(2));
+            let taken = night(&cfg).expect("the night takes a copy");
+            assert_eq!(
+                snapshot_dirs(&root),
+                vec![future_stale.clone(), taken.clone()],
+                "the surviving newer copy must replace older doomed nights instead of growing unboundedly"
+            );
+            rename_night(&root, taken, day, "0000000a");
         }
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&src.0).unwrap();
