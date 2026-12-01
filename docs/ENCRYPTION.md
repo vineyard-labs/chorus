@@ -898,9 +898,9 @@ A new live epoch (a **successor**) is due when:
 
 | Reason | When | Written by |
 | --- | --- | --- |
-| `leave` | an account that holds the current epoch (below: its holders as this device computes them now) is no longer a participant (it left without keeping a channel `view` override, was removed, or lost its last `view` override in any space) | any holder device allowed to write epochs there (the owner in an internal space; a present member in a shared space or DM — non-owner guests are exempt and wait for the owner or a member): after a random 0–30 s wait once it learns of it, and at the latest before its next sealed write in the space |
+| `leave` | an account that holds the current epoch (below: its holders as this device computes them now) is no longer a participant (it left without keeping a channel `view` override, was removed, or lost its last `view` override in any space) | any holder device allowed to write epochs there (the owner in an internal space; a present member in a shared space or DM — non-owner guests are exempt and wait for the owner or a member): after a random 0–30 s wait once it learns of it, or immediately (skipping the wait) when `pending_seal` writes or held outbox ops are waiting; meanwhile no device of the space seals or pushes under that head |
 | `join` | the person invites an account without `history`, or an account without a verified exchange key with or without `history`, or gives a guest `view` (without channel account-override `history`, or without a verified exchange key; D-454) | the inviting device (or owner/channel manager), after the membership or permission change lands |
-| `revoke` | a holder account's newest verified root is a revoking change (§4.2) above that account's floor for the current epoch (below); or the current epoch is **tainted** on this device: an account with a wrap of it (its entry in `grants`, or any account-addressed grant of it, counted or not) is not one of its holders now, because a signature its holding rested on became suspect (Two authorities, below — an unaccepted `reset` of another account never taints a head or halts sealing in a space where this account cannot write a `revoke` successor) | the account itself right after its root batch is applied (§5.6 step 3) when allowed to write epochs there (non-owner guests in an internal space, and guests in a shared space, are exempt and wait for the owner or a present member to write it); any other holder device allowed to write epochs there, as for `leave` |
+| `revoke` | a holder account's newest verified root is a revoking change (§4.2) above that account's floor for the current epoch (below); or the current epoch is **tainted** on this device: an account with a wrap of it (its entry in `grants`, or any account-addressed grant of it, counted or not) is not one of its holders now, because a signature its holding rested on became suspect (Two authorities, below — an unaccepted `reset` of another account never taints a head or halts sealing in a space where this account cannot write a `revoke` successor) | the account itself right after its root batch is applied (§5.6 step 3) when allowed to write epochs there (non-owner guests in an internal space, and guests in a shared space, are exempt and wait for the owner or a present member to write it); any other holder device allowed to write epochs there, as for `leave` (skipping the 0–30 s wait when writes wait, and halting writes/pushes under that head meanwhile) |
 
 A join (or guest `view` grant with channel account-override `history`) of an account that has a
 verified exchange key starts no epoch: the inviting device grants it the epochs it is entitled
@@ -996,12 +996,16 @@ decides only from what counts now.
   an older epoch it opens, and which signer an ask names. A record that counted when the device
   first evaluated it, and whose signature is suspect now, confers no successor-writing, granting
   or recipient authority, though what it let the device read stays readable.
-- **A tainted head.** When K grows so that the head is tainted (the `revoke` row of the table
-  above; never from an unaccepted `reset` of another account in a space where this account cannot
-  write a `revoke` successor), a `revoke` successor of the head is due, written as that row says,
-  and until one is applied the device seals nothing new under the head: messages wait in
-  `pending_seal`. Its `members` are H(head) less every account not a participant, so the accounts
-  whose holding rested on a suspect signature get nothing new.
+- **No new writes while `leave` or `revoke` is due.** Whenever a `leave` or `revoke` successor is
+  due on the device's head (whether from a removal, a revoking root change above floor, or K
+  growing so that the head is tainted — still excluding an unaccepted `reset` of another account in
+  a space where this account cannot write a `revoke` successor), until that successor is applied
+  and adopted the device seals nothing new under the head (messages, edits, and attachments wait
+  in `pending_seal`) and holds back queued outbox pushes for that space rather than sending them
+  under the doomed epoch. An epoch-writing holder device pushes the due `leave` or `revoke`
+  successor immediately (skipping the 0–30 s wait whenever writes or held outbox ops wait; §4.8);
+  for a tainted head, the `revoke` successor's `members` are H(head) less every account not a
+  participant, so accounts whose holding rested on a suspect signature get nothing new.
 
 **Invariant: access only narrows across a revocation.** If K ⊆ K′ are what one device has
 verified at two moments, adding verified revoking roots, shown resets and wraps with grants held
@@ -1225,10 +1229,13 @@ epochs and root changes:
    and, if a full sync doesn't bring it, lists "This chat's keys are incomplete on this device"
    and offers the ask. A signature that doesn't count, or two successors of one epoch: Sync
    issues and the ask;
-4. reseals from plaintext each outbox op the server refuses `stale_key` under the new head
-   (§8.2), files included (Files, below);
-5. writes the successors now due on its head (a `revoke` or `leave` it learned), each alone,
-   after the random wait.
+4. (before pushing or resealing space outbox ops) writes the successors now due on its head (a
+   `revoke` or `leave` it learned), each alone if it may write epochs there — skipping the 0–30 s
+   random wait whenever `pending_seal` or held outbox ops wait — waits for `applied` and adopts
+   it (a non-writing guest holds writes until an epoch-writing holder applies the successor and it
+   links it);
+5. reseals from plaintext and pushes `pending_seal` and each held or `stale_key` outbox op under
+   that resulting head (§8.2), files included (`Files`, below).
 
 It reads every message sealed under an epoch it holds; messages under epochs its account didn't
 hold stay locked ("Can't be read yet") for good, which is correct.
@@ -1411,8 +1418,10 @@ new messages until a person gives it keys.
   and with G withheld from D takes C as a joiner (the stated freshness limit); a new device `D_new`
   starting via L2 or Forget on E3 (written by A′ over suspect E2′ or E1+G) traces back along held
   `after` predecessors to E1 and drops C rather than laundering C into E4; `tainted_head`:
-  D's head is tainted by the root, so D seals nothing under it until a `revoke` successor is
-  applied and its messages wait in `pending_seal`; `epoch1_suspect_anchor`: an epoch-1 anchor
+  D's head is tainted by the root (or has any due `leave` or `revoke` successor), so D seals nothing
+  new (messages, edits, and attachments wait in `pending_seal`) and holds space outbox pushes until
+  a `revoke`/`leave` successor is applied, skipping the 0–30 s wait whenever writes wait;
+  `epoch1_suspect_anchor`: an epoch-1 anchor
   (`after: null`) accepted via L2 or Ask whose creator B rotated later (`rev_B = 2`) keeps
   `this account ∪ E1.members` (never collapsing to `{this account}` or kicking B/C out);
   `missing_p_suspect_anchor`: a later anchor (`after != null`) with suspect signature and missing
@@ -1422,7 +1431,9 @@ new messages until a person gives it keys.
   internal space shown an unaccepted `reset` of B does not taint its head or halt sealing.
 - `space_catchup.json` (D-475): offline across four epochs and two member root changes; a missing
   middle record; a stale outbox message and its attachment remade under the new epoch with a new
-  `F`.
+  `F`; offline catch-up with a due `leave` or `revoke` on the new head skips the 0–30 s wait,
+  writes and awaits `applied` on the successor (step 4) before resealing or pushing held outbox
+  ops (step 5).
 - `mac.json` `sealed` with `device` and a null epoch (D-472).
 - `keys/carry.json` `carry_sealed_ref` (D-472 r2): a root batch whose carry names one
   `key.sealed` written under the previous root, with its authority object (`"auth":null`) and the
@@ -1762,7 +1773,8 @@ widens an audience, adds a wrap to a post or grants an older space epoch on its 
 a person's action on one device, which writes them in the same push (§4.11). Fixtures: `fixtures/keys/`.
 
 **Epochs go alone.** A device that makes a new epoch (`key.root`, `key.audience`,
-`key.space_epoch`) waits a random 0–30 s, pushes the epoch record with nothing that depends on
+`key.space_epoch`) waits a random 0–30 s (skipping the wait when space writes or held outbox ops
+wait, §4.4), pushes the epoch record with nothing that depends on
 it, and writes nothing sealed or wrapped under the new key until the server acknowledges the
 record `applied`. On `conflict` it forgets its key, adopts the winner and reseals anything
 pending. A winning epoch carries in the same op what every holder needs to adopt it, so it
@@ -2678,7 +2690,8 @@ once per sign-out.
    channel `view` override and `scope_access`): the server stops sending at once; any device of a
    holder that may write epochs there (the owner in an internal space; any remaining present member
    in a shared space/DM — non-owner internal-space guests and shared-space guests are exempt)
-   writes a `leave` successor after the random wait, or before its next sealed write, granted to
+   writes a `leave` successor after the random wait (skipping the wait when writes wait; nothing
+   new is sealed or pushed under the old head meanwhile), granted to
    the holders it keeps; each participant account starts a new epoch of its space card key and
    reseals its cards. A rejoin cancels a leave not yet applied: the server refuses (`conflict`) a
    `leave` that leaves out no account absent now, and a device whose `leave` lost a race writes one
@@ -2708,7 +2721,8 @@ once per sign-out.
    participates in is rotated by the account itself when it may write epochs there (step 3), and
    otherwise (or if its own rotation hasn't landed yet) by any holder allowed to write epochs there
    (owner in an internal space; any present member in a shared space/DM — non-owner guests are
-   exempt), after the random wait or before its next sealed write there, if none exists yet (§4.4).
+   exempt), after the random wait (skipping the wait when writes wait; nothing new is sealed or
+   pushed under the old head meanwhile), if none exists yet (§4.4).
    The server keeps one successor per epoch (§4.8), so these never fork.
 5. D3 learns it was signed out at renewal and erases its copy, keys included, at `wipe_at`
    (D-152). The root's part needs no finishing: step 2's op is complete by itself. If D1 stops
