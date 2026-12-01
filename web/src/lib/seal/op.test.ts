@@ -421,4 +421,120 @@ describe('openOp: the page opens a whole op (§8.3)', () => {
       expect(result, label).toEqual({ ok: false, failures: [['text', code]] });
     }
   });
+
+  it('refuses non-word and null feed.set operands alone and beside a locked sibling (r7 finding 4)', async () => {
+    const key = await spaceKey();
+    const other = await importSecret(new Uint8Array(32).fill(0x99));
+    const nonce = new Uint8Array(12).fill(0x4b);
+
+    // single feed.set sealing 123 or null
+    const singleOp = {
+      kind: 'feed.set',
+      scope: 'account:acc',
+      entity_id: 'feed1',
+      account_id: 'acc',
+      payload: {
+        name: 'Therapy',
+        visibility: { mode: 'private' },
+        query_ast: { op: 'text', value: 'coping' },
+      },
+    };
+    const singlePlan = await sealOpPlan(singleOp, null);
+    const singleAd = (path: string): Bytes => unb64(singlePlan.slots.find((s) => s.path === path)!.ad);
+    for (const [label, bad] of [
+      ['number 123', 123],
+      ['null', null],
+    ] as const) {
+      const payload = {
+        ...singleOp.payload,
+        name: await seal({ key, nonce, ad: singleAd('name'), value: 'Therapy' }),
+        query_ast: { op: 'text', value: await seal({ key, nonce, ad: singleAd('query_ast.value'), value: bad }) },
+      };
+      const res = await openOp({
+        op: JSON.stringify({ ...singleOp, payload }),
+        keys: { 'audience:visibility': [key] },
+      });
+      expect(res, `single ${label}`).toEqual({ ok: false, failures: [['query_ast.value', 'bad_input']] });
+    }
+
+    // mixed feed.set with locked sibling (`args.1.value` sealed under `other`)
+    const pairOp = {
+      kind: 'feed.set',
+      scope: 'account:acc',
+      entity_id: 'feed2',
+      account_id: 'acc',
+      payload: {
+        name: 'Therapy',
+        visibility: { mode: 'private' },
+        query_ast: {
+          op: 'and',
+          args: [
+            { op: 'text', value: 'coping' },
+            { op: 'tag', value: 'calm' },
+          ],
+        },
+      },
+    };
+    const pairPlan = await sealOpPlan(pairOp, null);
+    const pairAd = (path: string): Bytes => unb64(pairPlan.slots.find((s) => s.path === path)!.ad);
+    const lockedSibling = await seal({ key: other, nonce, ad: pairAd('query_ast.args.1.value'), value: 'calm' });
+    const sealedName = await seal({ key, nonce, ad: pairAd('name'), value: 'Therapy' });
+
+    // control: valid string beside locked sibling opens with `locked`
+    const okPayload = {
+      ...pairOp.payload,
+      name: sealedName,
+      query_ast: {
+        op: 'and',
+        args: [
+          { op: 'text', value: await seal({ key, nonce, ad: pairAd('query_ast.args.0.value'), value: 'coping' }) },
+          { op: 'tag', value: lockedSibling },
+        ],
+      },
+    };
+    const okRes = await openOp({
+      op: JSON.stringify({ ...pairOp, payload: okPayload }),
+      keys: { 'audience:visibility': [key] },
+    });
+    expect(okRes).toEqual({
+      ok: true,
+      op: {
+        ...pairOp,
+        payload: {
+          ...pairOp.payload,
+          query_ast: {
+            op: 'and',
+            args: [
+              { op: 'text', value: 'coping' },
+              { op: 'tag', value: null },
+            ],
+          },
+        },
+      },
+      locked: ['query_ast.args.1.value'],
+    });
+
+    // 123 or null beside locked sibling fails at `query_ast.args.0.value`
+    for (const [label, bad] of [
+      ['number 123', 123],
+      ['null', null],
+    ] as const) {
+      const badPayload = {
+        ...pairOp.payload,
+        name: sealedName,
+        query_ast: {
+          op: 'and',
+          args: [
+            { op: 'text', value: await seal({ key, nonce, ad: pairAd('query_ast.args.0.value'), value: bad }) },
+            { op: 'tag', value: lockedSibling },
+          ],
+        },
+      };
+      const res = await openOp({
+        op: JSON.stringify({ ...pairOp, payload: badPayload }),
+        keys: { 'audience:visibility': [key] },
+      });
+      expect(res, `mixed ${label}`).toEqual({ ok: false, failures: [['query_ast.args.0.value', 'bad_input']] });
+    }
+  });
 });

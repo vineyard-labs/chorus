@@ -102,14 +102,25 @@ fn held(rule: KeyRule, value: &Value) -> Held<'_> {
     }
 }
 
+/// Whether `path` names a sealed `feed.set` query operand (`query_ast...value` or
+/// `query_ast...from.name`), which `classes::classify`'s `walk_query_node` requires to be a JSON
+/// string. No other op kind has a sealed path under `query_ast.`, and plain `feed.set` operands
+/// (`flag`/`kind`/`has`) are never in `classified.sealed`.
+fn is_feed_word_path(path: &str) -> bool {
+    path.starts_with("query_ast.") && (path.ends_with(".value") || path.ends_with(".from.name"))
+}
+
 /// The one plain-value acceptance rule for a value standing at a sealed `path` under `rule`
-/// (§3.1, §3.4, §3.5, §3.6; laneB E1 r7 findings 2 & 5, D-443): shared by [`accept`]
+/// (§3.1, §3.4, §3.5, §3.6; laneB E1 r7 findings 2, 4 & 5, D-443): shared by [`accept`]
 /// (`Reader::Plain`), [`value_problem`] (for the page's opener via `api::seal_op_value_problem`),
 /// and [`opened_failures`].
 fn plain_value_problem(rule: KeyRule, path: &str, value: &Value) -> Option<(&'static str, Option<&'static str>)> {
     match held(rule, value) {
         Held::Plain(v) if file_key_problem(path, v) => {
             Some(("bad_input", Some("a file key is the base64url of 32 bytes")))
+        }
+        Held::Plain(v) if is_feed_word_path(path) && !v.is_string() => {
+            Some(("bad_input", Some("a feed query operand must be a word")))
         }
         Held::Plain(_) => None,
         Held::Envelope(..) => Some((
@@ -987,13 +998,40 @@ pub fn open_finish(
     }
     // the refill's own output is a plaintext record a writer plans again: judged as one, so an opened
     // value that looks sealed (which a plan would keep as an envelope, not seal as content), a file
-    // key that is not `b64(F)` for 32 bytes (§3.6, Astra A3) or a refilled record past a limit is
-    // refused, never returned (laneB E1 fix-r6 item 2, fix-r7 item 1). A `null` is not judged: it is
-    // absent, the refill of a locked or newer field (§8.3, §3.1; fix-r2 F1)
+    // key that is not `b64(F)` for 32 bytes (§3.6, Astra A3), a non-word `feed.set` operand (r7
+    // finding 4) or a refilled record past a limit is refused, never returned. Do not skip
+    // `classes::classify` via `Some(classified)` on the refilled output; only when a locked/newer
+    // `feed.set` leaf was refilled as `null` do we classify a scratch copy replacing ONLY those
+    // `null` leaves with `""`, so non-word siblings are still refused while locked/newer `null`
+    // refills stay accepted (§8.3, §3.1).
     {
         let output = OpParts { payload: &out, ..op };
-        let plain =
-            accept(Reader::Plain, output, Bind::Measure(created), Some(classified)).map_err(|f| f.error(kind))?;
+        let feed_nulls: Vec<&str> = if kind == "feed.set" {
+            opened
+                .iter()
+                .filter(|(path, value)| value.is_null() && is_feed_word_path(path))
+                .map(|(path, _)| path.as_str())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let scratch_classified = if feed_nulls.is_empty() {
+            None
+        } else {
+            let mut scratch = out.clone();
+            let scratch_index = IdIndex::new(&scratch);
+            for path in feed_nulls {
+                let segments = classified
+                    .segments(path)
+                    .ok_or_else(|| format!("{kind}: the sealed path {path} has no segments"))?;
+                if !set(&mut scratch, segments, Value::String(String::new()), &scratch_index) {
+                    return Err(format!("{kind}: {path} is not in the payload"));
+                }
+            }
+            Some(classes::classify(kind, &scratch).map_err(|e| format!("{kind}: bad_input ({e})"))?)
+        };
+        let plain = accept(Reader::Plain, output, Bind::Measure(created), scratch_classified.as_ref())
+            .map_err(|f| f.error(kind))?;
         if let Some(failure) = plain.failures.iter().min_by(|a, b| a.path.cmp(&b.path)) {
             return Err(failure.error(kind));
         }
@@ -1062,32 +1100,37 @@ fn opened_failures(
     let Ok(classified) = classes::classify(op.kind, op.payload) else { return Vec::new() };
     let mut out = op.payload.clone();
     let index = IdIndex::new(&out);
-    let mut null_failures: Vec<(String, &'static str)> = Vec::new();
+    let mut failures: Vec<(String, &'static str)> = Vec::new();
+    let mut clean_paths: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for (path, value) in opened {
-        // `present` skips `Value::Null` (absent or locked/newer slots), so an opened `null` value
-        // (e.g. a sealed `file_key` decrypting to `null`, §3.6) must still be judged by the single
-        // plain-value rule (laneB E1 r7 finding 2)
-        if value.is_null()
-            && let Some(code) = value_problem(path, value)
-        {
-            null_failures.push((path.clone(), code));
+        // Judge every opened value by the single plain-value rule first (catching decrypted `null`
+        // file keys, looks-sealed plaintexts, and non-word/null `feed.set` operands at their own
+        // path, laneB E1 r7 findings 2, 4 & 5); failed slots keep their original envelope in `out`
+        // so the full `accept(..., None)` below still inspects clean siblings.
+        if let Some(code) = value_problem(path, value) {
+            failures.push((path.clone(), code));
+            continue;
         }
         if let Some(segments) = classified.segments(path) {
             set(&mut out, segments, value.clone(), &index);
+            clean_paths.insert(path.as_str());
         }
     }
-    let paths: std::collections::BTreeSet<&str> = opened.iter().map(|(path, _)| path.as_str()).collect();
-    let mut failures: Vec<(String, &'static str)> =
-        match accept(Reader::Plain, OpParts { payload: &out, ..op }, Bind::Measure(created), Some(&classified)) {
-            Ok(verdict) => verdict
-                .failures
-                .into_iter()
-                .filter(|failure| paths.contains(failure.path.as_str()))
-                .map(|failure| (failure.path, failure.code))
-                .collect(),
-            Err(_) => Vec::new(),
-        };
-    failures.extend(null_failures);
+    // Unopened/locked/newer slots still hold their original envelopes (which `walk_query_node`
+    // accepts via `looks_sealed`), so passing `None` enforces full `classes::classify` on opened
+    // values, and any whole-record `Err(f)` is propagated rather than dropped (laneB E1 r7 finding 4).
+    match accept(Reader::Plain, OpParts { payload: &out, ..op }, Bind::Measure(created), None) {
+        Ok(verdict) => {
+            failures.extend(
+                verdict
+                    .failures
+                    .into_iter()
+                    .filter(|failure| clean_paths.contains(failure.path.as_str()))
+                    .map(|failure| (failure.path, failure.code)),
+            );
+        }
+        Err(failure) => failures.push((failure.path, failure.code)),
+    }
     failures
 }
 
@@ -3680,6 +3723,170 @@ mod open_tests {
             serde_json::from_str(&crate::api::seal_op_open_plan(&finished_json, "").unwrap()).unwrap();
         assert_eq!(api_open["failures"], json!([]));
         assert_eq!(api_open["slots"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn open_finish_refuses_non_word_feed_operand() {
+        // laneB E1 r7 finding 4: `open_finish` and `open` must not reuse the sealed classification
+        // to skip `classes::classify` / `walk_query_node` on refilled `feed.set` operands.
+        let single_sealed = json!({
+            "name": envelope(KID, [1; 12], 16),
+            "visibility": {"mode": "private"},
+            "query_ast": {"op": "text", "value": envelope(KID, [2; 12], 16)},
+        });
+        let op_single = parts("feed.set", &single_sealed);
+        // control: string operand refills cleanly
+        let ok = open_finish(
+            op_single,
+            None,
+            &[("name".into(), json!("Therapy")), ("query_ast.value".into(), json!("coping"))],
+        )
+        .unwrap();
+        assert_eq!(ok["query_ast"]["value"], json!("coping"));
+        // non-word operand (123) refused by `open_finish`
+        assert!(
+            open_finish(op_single, None, &[("name".into(), json!("Therapy")), ("query_ast.value".into(), json!(123))],)
+                .is_err()
+        );
+
+        // `from.name` operand must also be a word
+        let from_sealed = json!({
+            "name": envelope(KID, [1; 12], 16),
+            "visibility": {"mode": "private"},
+            "query_ast": {"op": "from", "from": {"type": "name", "name": envelope(KID, [2; 12], 16)}},
+        });
+        assert!(
+            open_finish(
+                parts("feed.set", &from_sealed),
+                None,
+                &[("name".into(), json!("From")), ("query_ast.from.name".into(), json!(123))],
+            )
+            .is_err()
+        );
+
+        // mixed locked sibling (`null` refill) + valid word passes; `null` + non-word (123) fails
+        let pair_sealed = json!({
+            "name": envelope(KID, [1; 12], 16),
+            "visibility": {"mode": "private"},
+            "query_ast": {
+                "op": "and",
+                "args": [
+                    {"op": "text", "value": envelope(KID, [2; 12], 16)},
+                    {"op": "tag", "value": envelope(KID, [3; 12], 16)},
+                ],
+            },
+        });
+        let op_pair = parts("feed.set", &pair_sealed);
+        let ok_locked = open_finish(
+            op_pair,
+            None,
+            &[
+                ("name".into(), json!("Therapy")),
+                ("query_ast.args.0.value".into(), json!("coping")),
+                ("query_ast.args.1.value".into(), Value::Null),
+            ],
+        )
+        .unwrap();
+        assert_eq!(ok_locked["query_ast"]["args"][0]["value"], json!("coping"));
+        assert_eq!(ok_locked["query_ast"]["args"][1]["value"], Value::Null);
+        assert!(
+            open_finish(
+                op_pair,
+                None,
+                &[
+                    ("name".into(), json!("Therapy")),
+                    ("query_ast.args.0.value".into(), json!(123)),
+                    ("query_ast.args.1.value".into(), Value::Null),
+                ],
+            )
+            .is_err()
+        );
+
+        #[cfg(feature = "seal")]
+        {
+            let key = [0x11; 32];
+            let other = [0x99; 32];
+            let resolve = |_: KeyRule, _: Option<&'static str>, _: &[[u8; 16]]| vec![key];
+
+            // single feed.set sealing 123 and sealing null
+            let plain_single = json!({
+                "name": "Therapy",
+                "visibility": {"mode": "private"},
+                "query_ast": {"op": "text", "value": "coping"},
+            });
+            let planned = plan(parts("feed.set", &plain_single), None).unwrap();
+            for bad_bytes in [b"123".as_slice(), b"null".as_slice()] {
+                let envs: Vec<(String, Value)> = planned
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .map(|(i, slot)| {
+                        let plain = if slot.path == "query_ast.value" { bad_bytes } else { &slot.canonical };
+                        let env = cipher::seal_k(&key, &[i as u8 + 1; 12], &slot.ad, plain).unwrap();
+                        (slot.path.clone(), env.to_value())
+                    })
+                    .collect();
+                let sealed = finish(parts("feed.set", &plain_single), None, &planned.input, &envs).unwrap();
+                assert_eq!(
+                    open(parts("feed.set", &sealed), None, resolve).unwrap_err(),
+                    vec![("query_ast.value".to_string(), "bad_input")],
+                    "plain {:?}",
+                    std::str::from_utf8(bad_bytes)
+                );
+            }
+
+            // mixed feed.set with a locked sibling (`args.1.value` under `other`)
+            let plain_pair = json!({
+                "name": "Therapy",
+                "visibility": {"mode": "private"},
+                "query_ast": {
+                    "op": "and",
+                    "args": [
+                        {"op": "text", "value": "coping"},
+                        {"op": "tag", "value": "calm"},
+                    ],
+                },
+            });
+            let planned = plan(parts("feed.set", &plain_pair), None).unwrap();
+            // control: valid string beside locked sibling opens cleanly
+            let control_envs: Vec<(String, Value)> = planned
+                .slots
+                .iter()
+                .enumerate()
+                .map(|(i, slot)| {
+                    let k = if slot.path == "query_ast.args.1.value" { &other } else { &key };
+                    let env = cipher::seal_k(k, &[i as u8 + 1; 12], &slot.ad, &slot.canonical).unwrap();
+                    (slot.path.clone(), env.to_value())
+                })
+                .collect();
+            let control_sealed = finish(parts("feed.set", &plain_pair), None, &planned.input, &control_envs).unwrap();
+            let opened = open(parts("feed.set", &control_sealed), None, resolve).unwrap();
+            assert_eq!(opened.locked, vec!["query_ast.args.1.value".to_string()]);
+            assert_eq!(opened.op["query_ast"]["args"][0]["value"], json!("coping"));
+            assert_eq!(opened.op["query_ast"]["args"][1]["value"], Value::Null);
+
+            // 123 or null beside locked sibling fails at `query_ast.args.0.value`
+            for bad_bytes in [b"123".as_slice(), b"null".as_slice()] {
+                let envs: Vec<(String, Value)> = planned
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .map(|(i, slot)| {
+                        let k = if slot.path == "query_ast.args.1.value" { &other } else { &key };
+                        let plain = if slot.path == "query_ast.args.0.value" { bad_bytes } else { &slot.canonical };
+                        let env = cipher::seal_k(k, &[i as u8 + 1; 12], &slot.ad, plain).unwrap();
+                        (slot.path.clone(), env.to_value())
+                    })
+                    .collect();
+                let sealed = finish(parts("feed.set", &plain_pair), None, &planned.input, &envs).unwrap();
+                assert_eq!(
+                    open(parts("feed.set", &sealed), None, resolve).unwrap_err(),
+                    vec![("query_ast.args.0.value".to_string(), "bad_input")],
+                    "locked sibling with plain {:?}",
+                    std::str::from_utf8(bad_bytes)
+                );
+            }
+        }
     }
 
     /// This file's production text: the test modules cut out, comments dropped, line endings
