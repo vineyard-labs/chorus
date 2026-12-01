@@ -1542,17 +1542,19 @@ fn apply_hold_rule(
     // Check own-target rows (§2.3) first: own items never leak others' existence
     let target_id = match target_obj {
         Object::Message(id) | Object::Poll(id) | Object::Erased(id) | Object::Unknown(id) => Some(id.as_str()),
+        Object::Post(id) if op.kind == "post.poll_close" => Some(id.as_str()),
         _ => None,
     };
     if let Some(tid) = target_id {
         if let Some(er) = w.erased.get(tid)
             && er.account_id.as_deref() == Some(s.account.as_str())
         {
-            let text = if matches!(op.kind.as_str(), "poll.vote" | "poll.nudge" | "message.poll_close") {
-                "that poll was erased"
-            } else {
-                "that message was erased"
-            };
+            let text =
+                if matches!(op.kind.as_str(), "poll.vote" | "poll.nudge" | "message.poll_close" | "post.poll_close") {
+                    "that poll was erased"
+                } else {
+                    "that message was erased"
+                };
             trace.push(TraceStep {
                 gate: Gate::G4Item,
                 passed: false,
@@ -1828,6 +1830,20 @@ fn g5_ownership(
                 "a poll closes where it was posted".into(),
             );
         }
+    }
+    if k == "post.poll_close"
+        && let Some(pid) = op.entity()
+        && let Some(post) = w.posts.get(pid)
+        && post.poll.is_some()
+        && post.account_id != author
+    {
+        return record_write_fail(
+            trace,
+            Gate::G5Ownership,
+            "poll_close_author",
+            "forbidden",
+            "only the poll's author can close it".into(),
+        );
     }
 
     trace.push(TraceStep {
@@ -2119,6 +2135,13 @@ fn g8_right_write(
                     format!("emoji name :{name}: is already in use"),
                 );
             }
+        }
+        return Ok(());
+    }
+
+    if k == "post.poll_close" {
+        if !op.entity().and_then(|id| w.posts.get(id)).is_some_and(|p| p.poll.is_some()) {
+            return record_write_fail(trace, Gate::G8Right, "poll_missing", "forbidden", "no such poll".into());
         }
         return Ok(());
     }

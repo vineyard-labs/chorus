@@ -4161,3 +4161,113 @@ fn cross_account_group_add_member_and_post_poll_close_replay_refused_by_both() {
     });
     assert_eq!(open_close, None, "open post poll must remain open after refused cross-account replay");
 }
+
+/// Wave 11 Hydrogen Finding 2: reference Live `post.poll_close` must match the server on:
+/// 1. Bravo closing Alpha's readable public post poll -> `("forbidden", "only the poll's author can close it", false)`
+/// 2. Alpha (and Bravo) closing Alpha's readable non-poll post -> `("forbidden", "no such poll", false)`
+/// 3. Alpha closing Alpha's own erased post -> `("forbidden", "that poll was erased", false)`
+#[test]
+fn live_post_poll_close_author_nonpoll_and_erased_match_reference() {
+    let mut w = FixtureWorld::new("r12f2");
+    let a = w.alpha.clone();
+    let b = w.bravo.clone();
+    let sc_a = format!("account:{a}");
+    let sc_b = format!("account:{b}");
+    let m_a1 = w.m_a1.clone();
+
+    let poll_def = json!({
+        "question": "Pick one?",
+        "multiple": false,
+        "options": [{"id": "o1", "text": "One"}, {"id": "o2", "text": "Two"}]
+    });
+
+    // 1. Alpha's server-visible post poll (readable by Bravo).
+    let p_poll = w.next_id(980);
+    w.must_op(
+        &a,
+        "post.create",
+        &sc_a,
+        Some(&p_poll),
+        json!({"kind": "note", "authors": [m_a1], "text": "public poll", "entities": [],
+               "visibility": {"mode": "server"}, "poll": poll_def}),
+    );
+
+    // 2. Alpha's server-visible non-poll post (readable by Alpha and Bravo).
+    let p_nonpoll = w.next_id(981);
+    w.must_op(
+        &a,
+        "post.create",
+        &sc_a,
+        Some(&p_nonpoll),
+        json!({"kind": "note", "authors": [m_a1], "text": "just a post", "entities": [],
+               "visibility": {"mode": "server"}}),
+    );
+
+    // 3. Alpha's own erased post.
+    let p_erased = w.next_id(982);
+    let p_erased_op = w.must_op(
+        &a,
+        "post.create",
+        &sc_a,
+        Some(&p_erased),
+        json!({"kind": "note", "authors": [m_a1], "text": "soon erased", "entities": [],
+               "visibility": {"mode": "server"}, "poll": poll_def}),
+    );
+    {
+        let cfg = w.env.state.cfg.clone();
+        let mut conn = w.env.state.db.write(chorus_server::metrics::Class::Other);
+        let ids = purge::ops_for(&conn, &purge::Target::Op(p_erased_op.id.clone())).unwrap();
+        purge::run(&cfg, &mut conn, &purge::Target::Op(p_erased_op.id.clone()), &a).unwrap();
+        for oid in &ids {
+            if let Some(op_mut) = w.reflog.ops.iter_mut().find(|o| &o.id == oid) {
+                op_mut.payload = json!({"purged": true});
+            }
+        }
+    }
+    w.reflog.purged.insert(
+        p_erased.clone(),
+        PurgeFact {
+            kind: ErasedKind::Post,
+            account_id: Some(a.clone()),
+            received_at: w.reflog.op_meta.get(&p_erased_op.id).map(|m| m.received_at),
+            occurred_at: p_erased_op.occurred_at.or(Some(p_erased_op.time())),
+            channel_id: None,
+            visibility: Some(json!({"mode": "server"})),
+        },
+    );
+
+    let world = w.world();
+    let now = w.now + 50;
+
+    // Case 1: Bravo tries live `post.poll_close` on Alpha's readable post poll.
+    let op_foreign = make_op(w.next_id(983), "post.poll_close", &sc_b, Some(&p_poll), now, 1, 1, json!({}));
+    assert_eq!(
+        server_and_reference(&w, &world, &b, &op_foreign, now),
+        ("forbidden".into(), "only the poll's author can close it".into(), false),
+        "Bravo closing Alpha's readable post poll"
+    );
+
+    // Case 2a: Alpha tries live `post.poll_close` on Alpha's own non-poll post.
+    let op_nonpoll_own = make_op(w.next_id(984), "post.poll_close", &sc_a, Some(&p_nonpoll), now, 1, 2, json!({}));
+    assert_eq!(
+        server_and_reference(&w, &world, &a, &op_nonpoll_own, now),
+        ("forbidden".into(), "no such poll".into(), false),
+        "Alpha closing own non-poll post"
+    );
+
+    // Case 2b: Bravo tries live `post.poll_close` on Alpha's readable non-poll post.
+    let op_nonpoll_foreign = make_op(w.next_id(985), "post.poll_close", &sc_b, Some(&p_nonpoll), now, 1, 3, json!({}));
+    assert_eq!(
+        server_and_reference(&w, &world, &b, &op_nonpoll_foreign, now),
+        ("forbidden".into(), "no such poll".into(), false),
+        "Bravo closing Alpha's readable non-poll post"
+    );
+
+    // Case 3: Alpha tries live `post.poll_close` on Alpha's own erased post.
+    let op_erased = make_op(w.next_id(986), "post.poll_close", &sc_a, Some(&p_erased), now, 1, 4, json!({}));
+    assert_eq!(
+        server_and_reference(&w, &world, &a, &op_erased, now),
+        ("forbidden".into(), "that poll was erased".into(), false),
+        "Alpha closing own erased post"
+    );
+}
