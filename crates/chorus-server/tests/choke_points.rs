@@ -696,8 +696,11 @@ const MIGRATE_ALLOWED: &[(&str, &str)] = &[
 const INTEGRITY_ALLOWED: &[(&str, &str)] = &[("backup.rs", "stage"), ("main.rs", "main")];
 
 /// The (file, function) pairs that may write or read a snapshot's verified marker: the one writer
-/// `check_restorable` calls after its staged path passed, and the one reader.
-const MARKER_ALLOWED: &[(&str, &str)] = &[("backup.rs", "write_marker"), ("backup.rs", "marker_digest")];
+/// `check_restorable` calls after its staged path passed, the one reader (`marker_digest`), and
+/// `pool_references` (which checks marker presence only to fail closed if a marked snapshot's
+/// manifest cannot be parsed or read).
+const MARKER_ALLOWED: &[(&str, &str)] =
+    &[("backup.rs", "write_marker"), ("backup.rs", "marker_digest"), ("backup.rs", "pool_references")];
 
 /// Every function that matches `matches` and is not one of the allowed pairs, as `file: fn name`.
 fn offenders(

@@ -464,12 +464,38 @@ fn exclusive_pool_claim(root: &Path) -> std::io::Result<Option<crate::private_fs
 /// Rotation removes a snapshot directory, and only after a verified newer one exists, so a snapshot
 /// still listed here is one a restore can take. The one builder of the keep set: every caller below
 /// uses it and nothing re-derives it.
+///
+/// Fails closed on any directory-read error, on any I/O error opening or reading `manifest.json`
+/// (other than `NotFound` on an unmarked directory), on any manifest exceeding `manifest_limits`, or
+/// on *any* error when `VERIFIED` exists. Only an unmarked directory whose `manifest.json` is absent
+/// or truncated/unparseable JSON is skipped (an older build's interrupted write).
 fn pool_references(root: &Path) -> anyhow::Result<HashSet<String>> {
     POOL_WORK.with(|counts| counts.set((counts.get().0, counts.get().1 + 1)));
     let mut referenced = HashSet::new();
-    for snapshot in snapshot_dirs(root) {
-        let snapshot = Snapshot::open(&snapshot)?;
-        referenced.extend(snapshot.manifest().blobs.iter().map(|blob| blob.hash.clone()));
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !is_snapshot_name(name) {
+            continue;
+        }
+        let snapshot = entry.path();
+        match fs::symlink_metadata(&snapshot) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        }
+        let has_marker = match snapshot.join(VERIFIED).symlink_metadata() {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        match read_manifest_status(&snapshot) {
+            Ok((manifest, _)) => referenced.extend(manifest.blobs.into_iter().map(|blob| blob.hash)),
+            Err(ManifestError::NotFound(_) | ManifestError::Invalid(_)) if !has_marker => continue,
+            Err(error) => return Err(error.into_anyhow()),
+        }
     }
     Ok(referenced)
 }
@@ -1045,6 +1071,8 @@ thread_local! {
     /// The blob bound of the manifest being parsed on this thread (set by [`read_bounded_manifest`]
     /// around its parse, which is synchronous).
     static BLOB_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_INNER_MANIFEST_BLOBS) };
+    /// Set to `true` when [`read_checked_blobs`] refuses a manifest for exceeding `BLOB_LIMIT`.
+    static BLOB_LIMIT_EXCEEDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[derive(Deserialize)]
@@ -1064,6 +1092,7 @@ fn read_checked_blobs<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Ve
             let limit = BLOB_LIMIT.get();
             while let Some(blob) = sequence.next_element()? {
                 if blobs.len() == limit {
+                    BLOB_LIMIT_EXCEEDED.set(true);
                     return Err(serde::de::Error::custom("too many blobs in the snapshot manifest"));
                 }
                 blobs.push(blob);
@@ -1074,23 +1103,63 @@ fn read_checked_blobs<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Ve
     decoder.deserialize_seq(BlobVisitor)
 }
 
-fn read_manifest_and_digest(snapshot: &Path) -> anyhow::Result<(Manifest, String)> {
-    let file = File::open(snapshot.join("manifest.json")).context("the snapshot has no manifest.json")?;
+enum ManifestError {
+    NotFound(std::io::Error),
+    Io(std::io::Error),
+    TooLarge(anyhow::Error),
+    Invalid(anyhow::Error),
+}
+
+impl ManifestError {
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            ManifestError::NotFound(error) => anyhow::Error::new(error).context("the snapshot has no manifest.json"),
+            ManifestError::Io(error) => anyhow::Error::new(error),
+            ManifestError::TooLarge(error) | ManifestError::Invalid(error) => error,
+        }
+    }
+}
+
+fn read_manifest_status(snapshot: &Path) -> Result<(Manifest, String), ManifestError> {
+    let file = match File::open(snapshot.join(MANIFEST_NAME)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ManifestError::NotFound(error));
+        }
+        Err(error) => return Err(ManifestError::Io(error)),
+    };
     let oversize = "the snapshot manifest exceeds the byte limit";
     let (max_bytes, max_blobs) = manifest_limits(snapshot);
-    ensure!(file.metadata()?.len() <= max_bytes, "{oversize}");
+    let len = file.metadata().map_err(ManifestError::Io)?.len();
+    if len > max_bytes {
+        return Err(ManifestError::TooLarge(anyhow::anyhow!("{oversize}")));
+    }
     // One read of the bytes, the digest of exactly those bytes, and the parse of the same bytes:
     // a caller that certifies the result never re-reads a manifest that may have changed since
     // (round 5 rule 3).
     let mut bytes = Vec::new();
-    std::io::BufReader::new(file).take(max_bytes + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64 <= max_bytes, "{oversize}");
+    std::io::BufReader::new(file).take(max_bytes + 1).read_to_end(&mut bytes).map_err(ManifestError::Io)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(ManifestError::TooLarge(anyhow::anyhow!("{oversize}")));
+    }
     let digest = format!("{:x}", Sha256::digest(&bytes));
     BLOB_LIMIT.set(max_blobs);
+    BLOB_LIMIT_EXCEEDED.set(false);
     let parsed: Result<Manifest<CheckedBlobs>, _> = serde_json::from_slice(&bytes);
     BLOB_LIMIT.set(MAX_INNER_MANIFEST_BLOBS);
-    let manifest = parsed.map_err(redacted("the snapshot manifest is not the expected JSON"))?;
-    ensure!(manifest.format == 1, "unsupported snapshot manifest format");
+    let exceeded = BLOB_LIMIT_EXCEEDED.replace(false);
+    let manifest = match parsed {
+        Ok(manifest) => manifest,
+        Err(error) if exceeded => {
+            return Err(ManifestError::TooLarge(redacted("the snapshot manifest is not the expected JSON")(error)));
+        }
+        Err(error) => {
+            return Err(ManifestError::Invalid(redacted("the snapshot manifest is not the expected JSON")(error)));
+        }
+    };
+    if manifest.format != 1 {
+        return Err(ManifestError::Invalid(anyhow::anyhow!("unsupported snapshot manifest format")));
+    }
     Ok((
         Manifest {
             format: manifest.format,
@@ -1101,6 +1170,10 @@ fn read_manifest_and_digest(snapshot: &Path) -> anyhow::Result<(Manifest, String
         },
         digest,
     ))
+}
+
+fn read_manifest_and_digest(snapshot: &Path) -> anyhow::Result<(Manifest, String)> {
+    read_manifest_status(snapshot).map_err(ManifestError::into_anyhow)
 }
 
 fn read_bounded_manifest(snapshot: &Path) -> anyhow::Result<Manifest> {
@@ -4505,5 +4578,107 @@ mod tests {
         fs::write(raw_snap.join("manifest.json"), serde_json::to_vec(&raw_manifest).unwrap()).unwrap();
         let mut none: Vec<BlobEntry> = Vec::new();
         check_inventory(&raw_db, &mut none).unwrap();
+    }
+
+    /// D7 r9 Finding 1: an unreadable `manifest.json` (or `read_dir` error) must fail
+    /// `pool_references` closed, never silently omit the snapshot from the keep set and let pool
+    /// reclaim or purge delete its blobs. Also verifies that a verified snapshot whose manifest
+    /// is corrupt fails closed, while an unmarked half-written directory is still ignored.
+    #[test]
+    fn an_unreadable_snapshot_manifest_fails_pool_reclaim_closed() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src =
+            crate::private_fs::Tree(target.join(format!("backup-unreadable-manifest-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (cfg, hash) = data_with_one_attachment(&src.0);
+        let root = cfg.backup_dir();
+        let snapshot = create(&cfg, None).unwrap();
+        let pooled = blob_path(&root.join(BLOB_POOL), &hash).unwrap();
+        assert!(pooled.is_file(), "the fixture has the attachment in the pool");
+
+        let manifest = snapshot.join(MANIFEST_NAME);
+        #[cfg(windows)]
+        let lock_guard = {
+            use std::os::windows::fs::OpenOptionsExt;
+            Some(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(&manifest)
+                    .expect("hold manifest.json exclusively on Windows"),
+            )
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&manifest, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+
+        let can_lock_manifest = cfg!(windows) || File::open(&manifest).is_err();
+        let refs_res = pool_references(&root);
+        let reclaim_res = reclaim_pool(&cfg);
+        let blob_stayed = pooled.is_file();
+
+        #[cfg(windows)]
+        drop(lock_guard);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&manifest, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        if can_lock_manifest {
+            assert!(refs_res.is_err(), "pool_references must fail closed on unreadable manifest: {refs_res:?}");
+            assert!(reclaim_res.is_err(), "reclaim_pool must fail closed on unreadable manifest: {reclaim_res:?}");
+            assert!(blob_stayed, "pool blob must stay when manifest cannot be read");
+        }
+
+        // An unmarked directory with truncated JSON is ignored, while one exceeding manifest_limits
+        // or a VERIFIED snapshot with corrupt JSON fails closed.
+        let unmarked = root.join("chorus-20200102-040000-0000dead");
+        fs::create_dir(&unmarked).unwrap();
+        fs::write(unmarked.join(MANIFEST_NAME), b"").unwrap();
+        assert!(pool_references(&root).unwrap().contains(&hash));
+
+        let saved_manifest = fs::read(&manifest).unwrap();
+        fs::write(unmarked.join(MANIFEST_NAME), &saved_manifest).unwrap();
+        struct UnmarkedLimits(PathBuf);
+        impl Drop for UnmarkedLimits {
+            fn drop(&mut self) {
+                TEST_LIMITS.lock().unwrap().retain(|(p, _)| p != &self.0);
+            }
+        }
+        let _limit_guard = UnmarkedLimits(unmarked.clone());
+        for limits in [(saved_manifest.len() as u64 - 1, MAX_INNER_MANIFEST_BLOBS), (MAX_INNER_MANIFEST_BYTES, 0)] {
+            {
+                let mut all = TEST_LIMITS.lock().unwrap();
+                all.retain(|(p, _)| p != &unmarked);
+                all.push((unmarked.clone(), limits));
+            }
+            assert!(
+                pool_references(&root).is_err(),
+                "manifest exceeding manifest_limits {limits:?} must fail pool_references closed"
+            );
+        }
+        drop(_limit_guard);
+        fs::remove_dir_all(&unmarked).unwrap();
+        assert!(pool_references(&src.0.join("absent-backup-root")).is_err(), "read_dir error must fail closed");
+
+        fs::write(&manifest, b"{truncated").unwrap();
+        assert!(snapshot.join(VERIFIED).is_file());
+        let corrupt_verified_res = pool_references(&root);
+        fs::write(&manifest, &saved_manifest).unwrap();
+        assert!(
+            corrupt_verified_res.is_err(),
+            "a verified snapshot with corrupt manifest must fail closed: {corrupt_verified_res:?}"
+        );
+
+        assert_eq!(reclaim_pool(&cfg).unwrap(), 0);
+        assert!(pooled.is_file(), "the snapshot still names the attachment");
+        let work = src.0.join("work");
+        fs::create_dir(&work).unwrap();
+        check_restorable(&snapshot, &work).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
     }
 }
