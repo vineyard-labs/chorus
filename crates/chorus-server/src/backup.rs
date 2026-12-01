@@ -1423,7 +1423,17 @@ pub fn check_restorable(from: &Path, work: &Path) -> anyhow::Result<()> {
     let work = crate::private_fs::pin_trusted_dir(work)?;
     // the digest of the exact manifest bytes the staged path just accepted; the marker names that,
     // never a manifest re-read later (round 5 rule 3)
-    let (scratch, checked, _) = stage(from, work.path(), |_| Ok(()))?;
+    let (scratch, checked, _) = match stage(from, work.path(), |_| Ok(())) {
+        Ok(staged) => staged,
+        Err(StageFailure::Defect(error)) => {
+            // Round 9/10 finding 3: when staging proves the snapshot itself is defective, clear
+            // any stale verified marker so rotation, health, and scheduling stop trusting it. Host
+            // or work-dir infrastructure failures leave an otherwise valid marker untouched.
+            let _ = clear_marker(from);
+            return Err(error);
+        }
+        Err(StageFailure::Infra(error)) => return Err(error),
+    };
     drop(scratch);
     #[cfg(test)]
     AFTER_STAGE.with(|hook| {
@@ -1431,10 +1441,15 @@ pub fn check_restorable(from: &Path, work: &Path) -> anyhow::Result<()> {
             armed(from);
         }
     });
-    // A snapshot that already carries a marker for this exact manifest is checked again (rotation
-    // does before it deletes anything) but needs no second write.
-    if !is_verified(from) {
-        write_marker(from, &checked)?;
+    // A snapshot that already carries a marker for this exact `checked` manifest digest is checked
+    // again (rotation does before it deletes anything) and needs no second write. If `manifest.json`
+    // and/or `verified.json` changed after staging, fail and clear any uncertified marker (round
+    // 9/10 finding 9).
+    if marker_digest(from).as_deref() != Some(checked.as_str()) {
+        if let Err(error) = write_marker(from, &checked) {
+            let _ = clear_marker(from);
+            return Err(error);
+        }
     }
     Ok(())
 }
@@ -1471,6 +1486,16 @@ fn write_marker(snapshot: &Path, checked: &str) -> anyhow::Result<()> {
     // a marker that does not read back as this snapshot's is not a pass
     ensure!(is_verified(snapshot), "the snapshot's verification marker did not read back");
     Ok(())
+}
+
+/// The one clearer of a snapshot's verified marker, called only by [`check_restorable`] when a
+/// snapshot fails verification or its manifest changes after staging (round 9/10 findings 3 & 9).
+fn clear_marker(snapshot: &Path) -> std::io::Result<()> {
+    match fs::remove_file(snapshot.join(VERIFIED)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// The one reader: the digest this snapshot's marker was written for, when a marker is there, is one
@@ -1514,7 +1539,7 @@ fn restore_with_hook(
     let target = parent.join(into.file_name().context("restore destination has no name")?);
     ensure!(target.symlink_metadata().is_err(), "restore destination already exists");
 
-    let (scratch, _, restored) = stage(from, &parent, &sync_dir)?;
+    let (scratch, _, restored) = stage(from, &parent, &sync_dir).map_err(StageFailure::into_anyhow)?;
     before_publish();
     let result = scratch.publish(&target).and_then(|()| {
         sync_dir(&parent).map_err(|_| {
@@ -1536,20 +1561,54 @@ fn restore_with_hook(
 /// certify that answer without re-reading the manifest (round 5 rule 3). The staged database starts
 /// a new history branch (round 7 item 2): it names a fresh random branch and the one the snapshot
 /// was on, before any server opens it.
+enum StageFailure {
+    Defect(anyhow::Error),
+    Infra(anyhow::Error),
+}
+
+impl StageFailure {
+    fn infra<E: Into<anyhow::Error>>(error: E) -> Self {
+        Self::Infra(error.into())
+    }
+
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::Defect(error) | Self::Infra(error) => error,
+        }
+    }
+}
+
 fn stage(
     from: &Path,
     parent: &Path,
     sync_dir: impl Fn(&Path) -> std::io::Result<()>,
-) -> anyhow::Result<(crate::private_fs::Scratch, String, Restored)> {
-    ensure!(from.is_dir(), "backup directory does not exist");
+) -> Result<(crate::private_fs::Scratch, String, Restored), StageFailure> {
+    if !from.is_dir() {
+        return Err(StageFailure::Infra(anyhow::anyhow!("backup directory does not exist")));
+    }
     // what an interrupted restore or check left here (Astra R2-7)
     crate::private_fs::sweep_abandoned(parent, crate::private_fs::RESTORE_SCRATCH, crate::private_fs::ABANDONED_AFTER);
     let scratch_name = crate::private_fs::scratch_name(crate::private_fs::RESTORE_SCRATCH);
     let mut scratch = crate::private_fs::Scratch::acquire(parent, &scratch_name)
-        .context("creating private restore staging directory")?;
-    let staging = scratch.create_tree()?;
-    let (manifest, checked) = read_manifest_and_digest(from)?;
-    let result = (|| -> anyhow::Result<Restored> {
+        .context("creating private restore staging directory")
+        .map_err(StageFailure::Infra)?;
+    let staging = scratch.create_tree().map_err(StageFailure::Infra)?;
+    let (manifest, checked) = read_manifest_status(from).map_err(|error| match error {
+        ManifestError::NotFound(_) | ManifestError::TooLarge(_) | ManifestError::Invalid(_) => {
+            StageFailure::Defect(error.into_anyhow())
+        }
+        ManifestError::Io(_) => StageFailure::Infra(error.into_anyhow()),
+    })?;
+    let map_copy_err = |error: anyhow::Error| {
+        if error.chain().any(|cause| {
+            cause.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+        }) {
+            StageFailure::Defect(error)
+        } else {
+            StageFailure::Infra(error)
+        }
+    };
+    let result = (|| -> Result<Restored, StageFailure> {
         let database = staging.join(DATABASE_NAME);
         // back what the backup took (data_locations), each to its place in the new data
         // directory: the database first (the blobs to copy are the ones its copy names)
@@ -1559,33 +1618,40 @@ fn stage(
             match loc.backup {
                 InBackup::Database => {
                     {
-                        let mut dst = crate::private_fs::create_private_file(&database)?;
-                        scratch.record_entry(&database, Some(&dst))?;
-                        let (hash, _) = copy_hashed(&from.join(DATABASE_NAME), &mut dst)?;
-                        ensure!(hash == manifest.database_sha256, "database checksum mismatch");
+                        let mut dst = crate::private_fs::create_private_file(&database).map_err(StageFailure::infra)?;
+                        scratch.record_entry(&database, Some(&dst)).map_err(StageFailure::Infra)?;
+                        let (hash, _) = copy_hashed(&from.join(DATABASE_NAME), &mut dst).map_err(map_copy_err)?;
+                        if hash != manifest.database_sha256 {
+                            return Err(StageFailure::Defect(anyhow::anyhow!("database checksum mismatch")));
+                        }
                     }
                     // The copy being applied must list exactly the blobs its database marks
                     // complete: a manifest that lost an entry would otherwise publish a database
                     // pointing at an absent attachment.
-                    check_inventory(&database, &mut blobs)?;
+                    check_inventory(&database, &mut blobs).map_err(StageFailure::Defect)?;
                 }
                 InBackup::Blobs => {
                     for entry in &blobs {
-                        let source = blob_path(&from.parent().unwrap_or(from).join(BLOB_POOL), &entry.hash)?;
-                        let target_blob = blob_path(&staging.join(BLOB_POOL), &entry.hash)?;
-                        let relative = target_blob.strip_prefix(&staging)?;
+                        let source = blob_path(&from.parent().unwrap_or(from).join(BLOB_POOL), &entry.hash)
+                            .map_err(StageFailure::Defect)?;
+                        let target_blob =
+                            blob_path(&staging.join(BLOB_POOL), &entry.hash).map_err(StageFailure::Defect)?;
+                        let relative = target_blob.strip_prefix(&staging).map_err(|e| StageFailure::Infra(e.into()))?;
                         let mut dir = staging.clone();
                         for part in relative.parent().into_iter().flat_map(Path::components) {
                             dir.push(part);
                             if created_dirs.insert(dir.clone()) {
-                                crate::private_fs::create_private_dir(&dir)?;
-                                scratch.record_entry(&dir, None)?;
+                                crate::private_fs::create_private_dir(&dir).map_err(StageFailure::infra)?;
+                                scratch.record_entry(&dir, None).map_err(StageFailure::Infra)?;
                             }
                         }
-                        let mut dst = crate::private_fs::create_private_file(&target_blob)?;
-                        scratch.record_entry(&target_blob, Some(&dst))?;
-                        let (hash, size) = copy_hashed(&source, &mut dst)?;
-                        ensure!(hash == entry.hash && size == entry.size, "backup blob mismatch");
+                        let mut dst =
+                            crate::private_fs::create_private_file(&target_blob).map_err(StageFailure::infra)?;
+                        scratch.record_entry(&target_blob, Some(&dst)).map_err(StageFailure::Infra)?;
+                        let (hash, size) = copy_hashed(&source, &mut dst).map_err(map_copy_err)?;
+                        if hash != entry.hash || size != entry.size {
+                            return Err(StageFailure::Defect(anyhow::anyhow!("backup blob mismatch")));
+                        }
                     }
                 }
                 InBackup::No(_) => {}
@@ -1594,16 +1660,22 @@ fn stage(
         let restored = {
             // Fixed categories from here on: SQLite's text can quote what the snapshot's schema
             // supplies, and the open helper names the staging path (Astra R8-12).
-            let mut conn = db::open(&database).map_err(redacted("the snapshot's database could not be opened"))?;
+            let mut conn = db::open(&database)
+                .map_err(redacted("the snapshot's database could not be opened"))
+                .map_err(StageFailure::Defect)?;
             let integrity: String = conn
                 .query_row("PRAGMA integrity_check", [], |r| r.get(0))
-                .map_err(redacted("the snapshot's database could not be checked"))?;
-            ensure!(integrity == "ok", "SQLite integrity check failed");
+                .map_err(redacted("the snapshot's database could not be checked"))
+                .map_err(StageFailure::Defect)?;
+            if integrity != "ok" {
+                return Err(StageFailure::Defect(anyhow::anyhow!("SQLite integrity check failed")));
+            }
             // a snapshot from an older build: bring the copy (never the snapshot) to this schema
             // first, so the rebuild below and the server that opens it agree on the tables
             db::migrate(&mut conn)
-                .map_err(redacted("the snapshot's database could not be migrated to this version"))?;
-            verify_rebuild(&database)?;
+                .map_err(redacted("the snapshot's database could not be migrated to this version"))
+                .map_err(StageFailure::Defect)?;
+            verify_rebuild(&database).map_err(StageFailure::Defect)?;
             (|| -> anyhow::Result<Restored> {
                 let epoch = db::meta(&conn, "epoch")?.and_then(|s| s.parse::<u64>().ok()).unwrap_or(1) + 1;
                 db::set_meta(&conn, "epoch", &epoch.to_string())?;
@@ -1615,7 +1687,8 @@ fn stage(
                 crate::reconcile::start(&conn, crate::now_ms())?;
                 Ok(restored)
             })()
-            .map_err(redacted("the restored database could not be prepared for serving"))?
+            .map_err(redacted("the restored database could not be prepared for serving"))
+            .map_err(StageFailure::Defect)?
         };
         // Every directory entry this run made is on disk before the tree is published, and the
         // publication before success is reported, so a power loss after "restored" cannot lose part
@@ -1623,7 +1696,9 @@ fn stage(
         let mut dirs: Vec<PathBuf> = created_dirs.into_iter().collect();
         dirs.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
         for dir in dirs.iter().chain(std::iter::once(&staging)) {
-            sync_dir(dir).map_err(redacted("the restored tree could not be made durable"))?;
+            sync_dir(dir)
+                .map_err(redacted("the restored tree could not be made durable"))
+                .map_err(StageFailure::Infra)?;
         }
         Ok(restored)
     })();
@@ -3258,10 +3333,10 @@ mod tests {
         assert!(is_verified(&a) && is_verified(&b) && is_verified(&c));
         let work = src.0.join("work");
         fs::create_dir(&work).unwrap();
-        assert!(check_restorable(&a, &work).is_err(), "the fixture's A fails the restore check");
         assert!(check_restorable(&c, &work).is_ok(), "and C passes it");
 
         rotate(&cfg).unwrap();
+        assert!(!is_verified(&a), "rotation must clear a stale verified marker when A fails restore");
         assert!(b.join(MANIFEST_NAME).is_file(), "C, older than B, authorized deleting B");
         assert!(pooled.is_file(), "reclaim took the attachment only B names");
         assert!(a.join(MANIFEST_NAME).is_file() && c.join(MANIFEST_NAME).is_file(), "both keepers stay");
@@ -3269,6 +3344,7 @@ mod tests {
         // the control: once a keeper newer than B passes, B goes, and its attachment with it
         fs::write(a.join(DATABASE_NAME), &whole).unwrap();
         assert!(check_restorable(&a, &work).is_ok(), "A is whole again");
+        assert!(is_verified(&a), "check_restorable re-marks the repaired copy");
         rotate(&cfg).unwrap();
         assert!(!b.exists(), "a verified newer keeper replaces B");
         assert!(!pooled.exists(), "and B's attachment leaves the pool with it");
@@ -4028,6 +4104,38 @@ mod tests {
         fs::remove_dir_all(&src.0).unwrap();
     }
 
+    /// Round 9/10 finding 9: if a writer swaps BOTH `manifest.json` (M1) AND `verified.json`
+    /// (digest(M1)) between staging M0 and writing the marker, `check_restorable` must compare the
+    /// marker's digest against the `checked` digest it staged (M0) rather than settling for any
+    /// self-consistent marker on disk, fail the check, and remove the swapped marker.
+    #[test]
+    fn check_refuses_and_clears_a_manifest_and_marker_swapped_after_staging() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-swap-both-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (cfg, _) = data_with_one_attachment(&src.0);
+        let root = cfg.backup_dir();
+        let snapshot = create(&cfg, None).unwrap();
+        let mut swapped = read_bounded_manifest(&snapshot).unwrap();
+        swapped.created_at_ms += 1;
+        let swapped_bytes = serde_json::to_vec_pretty(&swapped).unwrap();
+        let swapped_digest = format!("{:x}", Sha256::digest(&swapped_bytes));
+        let swapped_marker = serde_json::to_vec(&Verified { manifest_sha256: swapped_digest }).unwrap();
+        let work = src.0.join("work");
+        fs::create_dir(&work).unwrap();
+        after_stage(Some(Box::new(move |from: &Path| {
+            fs::write(from.join(MANIFEST_NAME), &swapped_bytes).unwrap();
+            fs::write(from.join(VERIFIED), &swapped_marker).unwrap();
+        })));
+        let error = format!("{:#}", check_restorable(&snapshot, &work).unwrap_err());
+        after_stage(None);
+        assert!(error.contains("changed after the restore check read it"), "{error}");
+        assert!(!is_verified(&snapshot), "a swapped marker for an unstaged manifest must not survive");
+        assert!(!snapshot.join(VERIFIED).exists(), "the swapped marker file itself must be removed");
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
     /// Round 7 finding 1: rotation asks the restore's own question, checksum included. A newer copy
     /// whose `chorus.db` no longer matches its manifest is not one a restore accepts, so it never
     /// displaces the older restorable copy - rotation's partial verifier used to certify it and
@@ -4045,6 +4153,7 @@ mod tests {
         let good = create(&cfg, None).unwrap();
         let older = root.join("chorus-20200101-040000-0000beef");
         fs::rename(&good, &older).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
 
         let newer = create(&cfg, None).unwrap();
         // the finding's B: the copy's database changes without its manifest changing, and stays a
@@ -4057,9 +4166,16 @@ mod tests {
         fs::create_dir(&work).unwrap();
         let refused = check_restorable(&newer, &work).unwrap_err();
         assert!(format!("{refused:#}").contains("database checksum mismatch"), "{refused:#}");
+        assert!(!is_verified(&newer), "a snapshot that fails the checksum check must lose its stale marker");
         check_restorable(&older, &work).unwrap();
 
         rotate(&cfg).unwrap();
+        assert!(!is_verified(&newer), "rotation must keep the damaged snapshot unverified");
+        assert_eq!(
+            crate::health::latest_backup(&cfg).unwrap().unwrap()["at"],
+            Snapshot::open(&older).unwrap().manifest().created_at_ms,
+            "health must fall back to the verified older snapshot instead of the unverified newer one"
+        );
         assert!(older.join(MANIFEST_NAME).is_file(), "the last restorable copy survives a copy no restore accepts");
         assert!(newer.join(MANIFEST_NAME).is_file(), "and the copy the restore refuses is kept, not reported as good");
         fs::remove_dir_all(&root).unwrap();
@@ -4204,6 +4320,7 @@ mod tests {
         let good = create(&cfg, None).unwrap();
         let older = root.join("chorus-20200101-040000-0000beef");
         fs::rename(&good, &older).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
         let hash = add_attachment(&cfg);
         let newer = create(&cfg, None).unwrap();
         let pooled = blob_path(&root.join(BLOB_POOL), &hash).unwrap();
@@ -4214,14 +4331,28 @@ mod tests {
         fs::remove_file(&pooled).unwrap();
         let refused = check_restorable(&newer, &work).unwrap_err();
         assert!(format!("{refused:#}").contains("opening backup file"), "{refused:#}");
+        assert!(!is_verified(&newer), "a snapshot missing a pool blob must lose its stale marker");
         rotate(&cfg).unwrap();
+        assert!(!is_verified(&newer));
+        assert_eq!(
+            crate::health::latest_backup(&cfg).unwrap().unwrap()["at"],
+            Snapshot::open(&older).unwrap().manifest().created_at_ms,
+            "health must fall back to the verified older snapshot when the newer one lost a pool blob"
+        );
         assert!(older.join(MANIFEST_NAME).is_file(), "a missing pool copy never displaces the last restorable copy");
         assert!(newer.join(MANIFEST_NAME).is_file(), "and the incomplete copy is kept, not reported as good");
 
         fs::write(&pooled, b"not the bytes the manifest names").unwrap();
         let refused = check_restorable(&newer, &work).unwrap_err();
         assert!(format!("{refused:#}").contains("backup blob mismatch"), "{refused:#}");
+        assert!(!is_verified(&newer), "a snapshot with a corrupt pool blob must lose its stale marker");
         rotate(&cfg).unwrap();
+        assert!(!is_verified(&newer));
+        assert_eq!(
+            crate::health::latest_backup(&cfg).unwrap().unwrap()["at"],
+            Snapshot::open(&older).unwrap().manifest().created_at_ms,
+            "health must fall back to the verified older snapshot when the newer one has wrong pool bytes"
+        );
         assert!(
             older.join(MANIFEST_NAME).is_file(),
             "changed pool bytes never displace the last restorable copy either"

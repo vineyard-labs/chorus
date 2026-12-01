@@ -695,12 +695,16 @@ const MIGRATE_ALLOWED: &[(&str, &str)] = &[
 /// the operator's `chorus-server check`, which checks the live database (not a snapshot).
 const INTEGRITY_ALLOWED: &[(&str, &str)] = &[("backup.rs", "stage"), ("main.rs", "main")];
 
-/// The (file, function) pairs that may write or read a snapshot's verified marker: the one writer
-/// `check_restorable` calls after its staged path passed, the one reader (`marker_digest`), and
-/// `pool_references` (which checks marker presence only to fail closed if a marked snapshot's
-/// manifest cannot be parsed or read).
-const MARKER_ALLOWED: &[(&str, &str)] =
-    &[("backup.rs", "write_marker"), ("backup.rs", "marker_digest"), ("backup.rs", "pool_references")];
+/// The (file, function) pairs that may write, clear, or read a snapshot's verified marker: the one
+/// writer (`write_marker`) and one clearer (`clear_marker`) `check_restorable` calls, the one
+/// reader (`marker_digest`), and `pool_references` (which checks marker presence only to fail
+/// closed if a marked snapshot's manifest cannot be parsed or read).
+const MARKER_ALLOWED: &[(&str, &str)] = &[
+    ("backup.rs", "write_marker"),
+    ("backup.rs", "clear_marker"),
+    ("backup.rs", "marker_digest"),
+    ("backup.rs", "pool_references"),
+];
 
 /// Every function that matches `matches` and is not one of the allowed pairs, as `file: fn name`.
 fn offenders(
