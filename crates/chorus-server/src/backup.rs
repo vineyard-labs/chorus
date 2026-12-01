@@ -1867,34 +1867,37 @@ struct Keeper {
     branch: Option<String>,
     order: Option<(i64, i64)>,
     passed: Option<bool>,
-    blobs: Option<Option<HashSet<String>>>,
+    manifest: Option<Option<(i64, HashSet<String>)>>,
 }
 
 impl Keeper {
     fn new(path: PathBuf) -> Keeper {
         let branch = snapshot_branch(&path);
         let order = content_order(&path);
-        Keeper { path, branch, order, passed: None, blobs: None }
+        Keeper { path, branch, order, passed: None, manifest: None }
     }
 
-    /// Does this keeper's manifest name every attachment in `wanted`? The names are read once and
-    /// only when an equal-data deletion asks (round 9, D-484). An attachment set nothing is asked
-    /// about is covered; a manifest that cannot be read covers nothing.
-    fn names_every(&mut self, wanted: &HashSet<String>) -> bool {
-        if wanted.is_empty() {
-            return true;
+    /// Lazily reads this keeper's manifest once to cache `(created_at_ms, blob hashes)`.
+    /// A manifest that cannot be read returns `None` and authorizes no equal-data deletion.
+    fn manifest_meta(&mut self) -> Option<&(i64, HashSet<String>)> {
+        if self.manifest.is_none() {
+            self.manifest =
+                Some(read_bounded_manifest(&self.path).ok().map(|manifest| {
+                    (manifest.created_at_ms, manifest.blobs.into_iter().map(|blob| blob.hash).collect())
+                }));
         }
-        if self.blobs.is_none() {
-            self.blobs = Some(
-                read_bounded_manifest(&self.path)
-                    .ok()
-                    .map(|manifest| manifest.blobs.into_iter().map(|blob| blob.hash).collect()),
-            );
-        }
-        match self.blobs.as_ref() {
-            Some(Some(names)) => wanted.iter().all(|hash| names.contains(hash)),
-            _ => false,
-        }
+        self.manifest.as_ref().and_then(|meta| meta.as_ref())
+    }
+
+    /// Does this keeper's manifest show a non-future UTC `created_at_ms` strictly after
+    /// `doomed_created_at_ms` and name every attachment in `wanted`? (round 9/10, D-484).
+    fn covers_equal_order(&mut self, doomed_created_at_ms: i64, wanted: &HashSet<String>, now: i64) -> bool {
+        let Some((created_at_ms, names)) = self.manifest_meta() else {
+            return false;
+        };
+        *created_at_ms > doomed_created_at_ms
+            && *created_at_ms <= now
+            && (wanted.is_empty() || wanted.iter().all(|hash| names.contains(hash)))
     }
 }
 
@@ -1927,14 +1930,15 @@ fn may_delete(root: &Path, doomed: &Path, live: &str, keepers: &mut [Keeper]) ->
     // there to be asked (round 9, D-484): read them once, and only then. A manifest that cannot be
     // read proves nothing is lost, so the copy stays.
     let same_order = keepers.iter().any(|k| k.branch.as_deref() == Some(live) && k.order == Some(doomed_order));
-    let doomed_blobs: Option<HashSet<String>> = if same_order {
+    let doomed_meta: Option<(i64, HashSet<String>)> = if same_order {
         match read_bounded_manifest(doomed) {
-            Ok(manifest) => Some(manifest.blobs.into_iter().map(|blob| blob.hash).collect()),
+            Ok(manifest) => Some((manifest.created_at_ms, manifest.blobs.into_iter().map(|blob| blob.hash).collect())),
             Err(_) => return false,
         }
     } else {
         None
     };
+    let now = now_ms();
     let doomed_name = doomed.file_name();
     let doomed_stamp = snapshot_stamp(doomed);
     for keeper in keepers.iter_mut() {
@@ -1943,15 +1947,17 @@ fn may_delete(root: &Path, doomed: &Path, live: &str, keepers: &mut [Keeper]) ->
         }
         let newer_name = keeper.path.file_name() > doomed_name;
         // strictly newer data is enough, as it always was; equal data order is enough only when the
-        // keeper names every attachment the doomed copy names (round 9, D-484): equal counters do
-        // not prove equal attachment sets (an attachment completes with no op). Two copies published
-        // in the same clock second are not ordered by their names - only the random hex differs - so
-        // they are a tie and neither lets the other go; a later night's copy has a later stamp.
+        // keeper names every attachment the doomed copy names (round 9, D-484) and was published
+        // strictly later in UTC time (and not in the future relative to the current UTC clock), so
+        // DST fallbacks and skewed clocks cannot mistake an older copy for a newer one. Two copies
+        // published in the same clock second are not ordered by their names - only the random hex
+        // differs - so they are a tie and neither lets the other go; a later night's copy has a
+        // later stamp.
         let newer_data = keeper.order.is_some_and(|order| order > doomed_order);
         let same_stamp = snapshot_stamp(&keeper.path) == doomed_stamp;
         let same_data_covered = !same_stamp
             && keeper.order == Some(doomed_order)
-            && doomed_blobs.as_ref().is_some_and(|blobs| keeper.names_every(blobs));
+            && doomed_meta.as_ref().is_some_and(|(doomed_at, blobs)| keeper.covers_equal_order(*doomed_at, blobs, now));
         if !newer_name || !(newer_data || same_data_covered) {
             continue;
         }
@@ -3483,6 +3489,98 @@ mod tests {
         rotate(&cfg).unwrap();
         assert!(!lower.exists() && !higher.exists(), "a copy with a later stamp did not replace the same-second ones");
         assert_eq!(snapshot_dirs(&root), vec![later]);
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// Round 9/10 finding 2a: across a DST fallback, a copy taken *earlier* in UTC can have a
+    /// lexicographically higher local directory name than a copy taken *later* in UTC. If the later
+    /// copy only added non-op writes (e.g. a registered `device` row), `content_order` and the
+    /// attachment set match, so equal-data deletion must also verify UTC `created_at_ms` is strictly
+    /// newer rather than trusting the local directory sort order.
+    #[test]
+    fn a_dst_fallback_older_copy_does_not_delete_a_newer_copy_with_non_op_writes() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(
+            target.join(format!("backup-superset-dst-fallback-{:016x}", rand::random::<u64>())),
+        );
+        fs::create_dir(&src.0).unwrap();
+        let (mut cfg, _) = data_with_one_attachment(&src.0);
+        cfg.backup.keep_daily = 1;
+        cfg.backup.keep_weekly = 0;
+        cfg.backup.keep_monthly = 0;
+        {
+            let conn = db::open(&cfg.db_path()).unwrap();
+            conn.execute("INSERT INTO account (id, kind, created_at) VALUES ('acc-1', 'system', 1000)", []).unwrap();
+        }
+        let root = cfg.backup_dir();
+        let older = root.join("chorus-20260405-021000-0000000b");
+        fs::rename(create(&cfg, None).unwrap(), &older).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        {
+            let conn = db::open(&cfg.db_path()).unwrap();
+            conn.execute(
+                "INSERT INTO device (id, account_id, short_id, name, platform, public_key, created_at) \
+                 VALUES ('dev-1', 'acc-1', 'd1', 'Phone', 'android', 'pk', 2000)",
+                [],
+            )
+            .unwrap();
+        }
+        let newer = root.join("chorus-20260405-012000-0000000a");
+        fs::rename(create(&cfg, None).unwrap(), &newer).unwrap();
+        assert!(older.file_name() > newer.file_name(), "DST fallback makes the older copy sort higher by local name");
+        assert_ne!(snapshot_stamp(&older), snapshot_stamp(&newer));
+        assert_eq!(content_order(&older), content_order(&newer));
+        assert!(
+            read_bounded_manifest(&newer).unwrap().created_at_ms > read_bounded_manifest(&older).unwrap().created_at_ms
+        );
+
+        rotate(&cfg).unwrap();
+        assert!(
+            newer.join(MANIFEST_NAME).is_file(),
+            "an older DST-pre-fallback copy must not delete a newer copy holding non-op writes"
+        );
+        assert!(older.join(MANIFEST_NAME).is_file(), "the keeper stays");
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// Round 9/10 finding 2b: a verified copy whose manifest `created_at_ms` is in the future
+    /// (skewed clock jumped ahead) must not delete an equal-data present copy; `same_data_covered`
+    /// requires `keeper.created_at_ms <= now_ms()`.
+    #[test]
+    fn a_future_clock_created_at_copy_does_not_delete_equal_data_present_copy() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src =
+            crate::private_fs::Tree(target.join(format!("backup-superset-future-utc-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (mut cfg, _) = data_with_one_attachment(&src.0);
+        cfg.backup.keep_daily = 1;
+        cfg.backup.keep_weekly = 0;
+        cfg.backup.keep_monthly = 0;
+        let root = cfg.backup_dir();
+        let present = rename_night(&root, create(&cfg, None).unwrap(), "20260106", "0000000b");
+        let future = rename_night(&root, create(&cfg, None).unwrap(), "20270106", "0000000a");
+
+        let mut future_manifest = read_bounded_manifest(&future).unwrap();
+        future_manifest.created_at_ms = now_ms() + 3_600_000;
+        fs::write(future.join(MANIFEST_NAME), serde_json::to_vec_pretty(&future_manifest).unwrap()).unwrap();
+        fs::remove_file(future.join(VERIFIED)).unwrap();
+        let work = src.0.join("work");
+        fs::create_dir(&work).unwrap();
+        check_restorable(&future, &work).unwrap();
+
+        assert!(future.file_name() > present.file_name());
+        assert_eq!(content_order(&future), content_order(&present));
+        assert!(is_verified(&future));
+        assert!(read_bounded_manifest(&future).unwrap().created_at_ms > now_ms());
+
+        rotate(&cfg).unwrap();
+        assert!(
+            present.join(MANIFEST_NAME).is_file(),
+            "a future-clock copy must not delete an equal-data present copy"
+        );
+        assert!(future.join(MANIFEST_NAME).is_file(), "the keeper stays");
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&src.0).unwrap();
     }

@@ -302,7 +302,10 @@ Four questions a local backup answers, kept apart (round 5, D-466):
   doomed copy with no passing keeper newer than it stays (rule 1), and with no restorable copy in
   rotation, every copy stays. An older copy also goes when a retained, verified copy with the same
   data order names every attachment it names: equal data is enough only when nothing unique is lost
-  (D-484); two copies published in the same clock second are a tie and neither replaces the other. A check a crash leaves behind is removed by
+  (D-484); two copies published in the same clock second are a tie and neither replaces the other.
+  Equal-data deletion also requires the keeper's UTC `created_at_ms` to be strictly newer than the
+  doomed copy's and not in the future, so a DST fallback or jumped clock cannot make an older or
+  future-clock copy replace a newer one. A check a crash leaves behind is removed by
   the next backup once it is a day old. After a snapshot rotates out - and whether or not one did -
   the backup pool reclaims attachments no complete snapshot's manifest names (rule 1 above; and a
   purge waits for a copying run before removing a purged attachment's pool copy; one that a run
