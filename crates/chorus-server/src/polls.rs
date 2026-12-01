@@ -131,11 +131,10 @@ fn closed(parent: &Parent, now: i64) -> bool {
 /// `visibility::erased_target_told` alone (its author only, as for every other write; review r2
 /// finding 5), so the text is not an existence or author oracle.
 fn missing_parent_reason(conn: &Connection, author: &str, id: &str) -> anyhow::Result<(&'static str, bool)> {
-    // a damaged message or channel row is no row at all (D-446 G0; review r3 high 6, r4 high 6)
+    // a damaged message row is no row at all (D-446 G0; review r3 high 6)
     let row: Option<(bool, Option<String>)> = conn
         .prepare_cached(&format!(
-            "SELECT 1, m.account_id FROM message m JOIN channel c ON c.id = m.channel_id
-               WHERE m.id = ?1 AND c.space_id IS NOT NULL AND c.space_id <> '' AND {}
+            "SELECT 1, m.account_id FROM message m WHERE m.id = ?1 AND {}
              UNION ALL
              SELECT 0, p.account_id FROM post p WHERE p.id = ?1
              LIMIT 1",
@@ -148,7 +147,19 @@ fn missing_parent_reason(conn: &Connection, author: &str, id: &str) -> anyhow::R
             return Ok(("no such poll", false));
         }
         if is_message && row_author.as_deref() == Some(author) {
-            return Ok(("you don't have the view permission in this channel", false));
+            // A damaged parent channel (NULL/missing space_id, review r4 high 6) fails closed as
+            // unknown via the D-443 channel/space choke points; a healthy channel the author can no
+            // longer view answers with G2's `view` refusal before G8's `"no such poll"`.
+            let channel: Option<String> = conn
+                .prepare_cached(&format!("SELECT {}", crate::visibility::message_channel_sql("?1")))?
+                .query_row([id], |r| r.get(0))
+                .optional()?
+                .flatten();
+            if let Some(cid) = channel.filter(|s| !s.is_empty())
+                && crate::ancestry::channel_space(conn, &cid)?.is_some()
+            {
+                return Ok(("you don't have the view permission in this channel", false));
+            }
         }
         return Ok(("that poll isn't here yet", true));
     }
