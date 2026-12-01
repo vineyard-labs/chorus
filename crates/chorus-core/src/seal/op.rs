@@ -143,11 +143,14 @@ pub fn value_problem(path: &str, value: &Value) -> Option<&'static str> {
 /// path, measured from lengths before any AD is built (laneB E1 Astra A2, documented as D-465).
 pub const MAX_PLAN_AD_BYTES: usize = 8 * 1024 * 1024;
 
-/// One limit to apply to a record: its payload, or one field's §3.3 binding with the AD the
-/// record's earlier fields already bind.
+/// One limit to apply to a record: its payload, a plaintext slot's room for its envelope, or one
+/// field's §3.3 binding with the AD the record's earlier fields already bind.
 enum Limit<'m> {
     /// The payload as the reader sees it, sealed fields included.
     Payload(&'m Value),
+    /// A plaintext slot's container depth (`1 + segments.len()`, counting the outer op and payload),
+    /// which must leave room for a `w` envelope within [`OP_DEPTH`] (b3-r3 A2, r7 finding 3).
+    SlotDepth { position: usize },
     /// One field's binding — its coordinates, the record's shared bound values and the field's own,
     /// measured by reference — and the running AD total of the record.
     Binding {
@@ -168,25 +171,78 @@ struct Exceeded {
     reason: &'static str,
 }
 
+/// Whether `root` nests more than `max_depth` JSON containers (objects/arrays), walked iteratively
+/// so deeply nested payloads never overflow the call stack.
+fn exceeds_depth(root: &Value, max_depth: usize) -> bool {
+    let mut stack: Vec<(&Value, usize)> = vec![(root, 0)];
+    while let Some((value, depth)) = stack.pop() {
+        match value {
+            Value::Array(items) => {
+                if depth >= max_depth {
+                    return true;
+                }
+                for item in items {
+                    if item.is_array() || item.is_object() {
+                        stack.push((item, depth + 1));
+                    }
+                }
+            }
+            Value::Object(map) => {
+                if depth >= max_depth {
+                    return true;
+                }
+                for item in map.values() {
+                    if item.is_array() || item.is_object() {
+                        stack.push((item, depth + 1));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Every limit a reader or the server applies to a record, and the only place one is applied
-/// (laneB E1 fix-r6, D-443): the 256 KiB payload the server accepts (the same
-/// [`crate::op::MAX_PAYLOAD_BYTES`] and the same canonical JSON text `op::validate` measures, §8.3),
-/// the 65 535 bytes one `lp` value holds and the 65 535 bound pairs one AD holds (§3.3, §4.9, asked
-/// of [`ad::ad_len`], the predicate `ad::ad` asks too), the 65 535 bytes of AD a `w` envelope's
-/// wraps can bind (§3.5's `lp(context)`), and the 8 MiB of AD one op's sealed fields
-/// bind together ([`MAX_PLAN_AD_BYTES`], D-465). [`accept`] calls it over the whole record as the
-/// reader sees it — already-sealed fields included — for the writer's input and output and for
-/// every reader, so no writer can return a record a reader refuses for its size. Checked
-/// arithmetic throughout: a 32-bit build refuses rather than wrapping.
+/// (laneB E1 fix-r6, r7 finding 3, D-443): the [`OP_DEPTH`] nesting bound (payload container depth
+/// `<= OP_DEPTH - 1`, matching `api::class_op` with its outer op wrapper, and each planned slot
+/// leaving room for a `w` envelope of [`ENVELOPE_DEPTH`] containers), the 256 KiB payload the
+/// server accepts (the same [`crate::op::MAX_PAYLOAD_BYTES`] and the same canonical JSON text
+/// `op::validate` measures, §8.3), the 65 535 bytes one `lp` value holds and the 65 535 bound pairs
+/// one AD holds (§3.3, §4.9, asked of [`ad::ad_len`], the predicate `ad::ad` asks too), the 65 535
+/// bytes of AD a `w` envelope's wraps can bind (§3.5's `lp(context)`), and the 8 MiB of AD one op's
+/// sealed fields bind together ([`MAX_PLAN_AD_BYTES`], D-465). [`accept`] calls it over the whole
+/// record as the reader sees it — already-sealed fields included — for the writer's input and
+/// output and for every reader, so no writer can return a record a reader refuses for its size or
+/// depth. Checked arithmetic throughout: a 32-bit build refuses rather than wrapping.
 fn limits(limit: Limit<'_>) -> Result<(), Exceeded> {
     match limit {
         Limit::Payload(payload) => {
+            // outer `op` is 1 container, matching `api::class_op`'s `parse_bounded(..., OP_DEPTH)`;
+            // checked before `serde_json::to_vec` or `classes::classify` (laneB E1 r7 finding 3)
+            if exceeds_depth(payload, OP_DEPTH - 1) {
+                return Err(Exceeded {
+                    code: "bad_input",
+                    record: true,
+                    reason: "the payload nests deeper than the op depth limit",
+                });
+            }
             let size = serde_json::to_vec(payload).map_or(usize::MAX, |text| text.len());
             if size > crate::op::MAX_PAYLOAD_BYTES {
                 return Err(Exceeded {
                     code: "bad_input",
                     record: true,
                     reason: "the payload is past the 256 KiB the server accepts",
+                });
+            }
+            Ok(())
+        }
+        Limit::SlotDepth { position } => {
+            if position.saturating_add(ENVELOPE_DEPTH) > OP_DEPTH {
+                return Err(Exceeded {
+                    code: "bad_input",
+                    record: false,
+                    reason: "no room for its envelope within the op depth limit",
                 });
             }
             Ok(())
@@ -519,6 +575,13 @@ fn accept<'a, 'c>(
                 }
             }
         };
+        if matches!(reader, Reader::Writer | Reader::Plain) && matches!(value, Accepted::Seal(_)) {
+            let position = 1 + classified.segments(&path).map_or(0, <[_]>::len);
+            if let Err(e) = limits(Limit::SlotDepth { position }) {
+                failures.push(Failure::at(&path, e.code, Some(e.reason.to_string())));
+                continue;
+            }
+        }
         // §3.3's binding of a field that carries (or will carry) an envelope, measured against the
         // record's limits over every such field — plaintext and already sealed alike — because the
         // reader binds all of them once the writer is done (laneB E1 fix-r5 finding 2). The field's
@@ -647,14 +710,11 @@ fn plan_from(input: Reader, op: OpParts<'_>, created: Option<classes::Created<'_
     for field in fields {
         let Accepted::Seal(value) = field.value else { continue };
         let path = field.path;
-        // the writer's acceptance measured every field's binding, or refused the record above
+        // the writer's acceptance measured every field's binding and slot depth, or refused the
+        // record above
         let Some(Binding { coordinates, extra }) = field.binding else {
             return Err(format!("{kind}: {path}: bad_input (no binding)"));
         };
-        let position = 1 + classified.segments(&path).map_or(0, <[_]>::len);
-        if position + ENVELOPE_DEPTH > OP_DEPTH {
-            return Err(format!("{kind}: {path}: bad_input (no room for its envelope within {OP_DEPTH})"));
-        }
         // §3.6's file-key rule is the writer's acceptance (`accept`), so no slot leaves `plan` that
         // the writer's own reader rejects (fix-r4 F1, fix-r7 item 1). §3.4: a fraction, an integer outside ±(2^53 - 1) or nesting past the limit has no text
         // every platform reproduces, so it can never be a sealed value: the same check the
@@ -3518,6 +3578,108 @@ mod open_tests {
         .to_string();
         let api_err = crate::api::seal_op_finish(&msg_json, "", &msg_slots_json).unwrap_err();
         assert_eq!(api_err, "bad_input");
+    }
+
+    #[test]
+    fn finish_refuses_op_past_op_depth() {
+        // laneB E1 r7 finding 3: `limits` must enforce `OP_DEPTH` (payload depth <= OP_DEPTH - 1,
+        // and slot room `position + ENVELOPE_DEPTH <= OP_DEPTH`) so direct `finish` /
+        // `api::seal_op_finish` cannot emit an op deeper than `OP_DEPTH` (135) that every JSON
+        // reader refuses, and a too-deep payload is refused before `classes::classify`.
+        let deep_feed = |nots: usize| -> (Value, String) {
+            let mut node = json!({"op": "tag", "value": "deep"});
+            for _ in 0..nots {
+                node = json!({"op": "not", "arg": node});
+            }
+            let path = format!("query_ast.{}value", "arg.".repeat(nots));
+            (json!({"name": "Deep", "visibility": {"mode": "private"}, "query_ast": node}), path)
+        };
+        let w_env = |nonce: [u8; 12]| -> Value {
+            let ct = pad::padded_len(16) as usize + envelope::TAG_LEN;
+            envelope::Envelope { nonce, ct: vec![0x7a; ct], sealer: envelope::Sealer::Wraps(vec![(KID, [0x42; 60])]) }
+                .to_value()
+        };
+        let env_name = envelope(KID, [1; 12], 16);
+        let env_deep = w_env([2; 12]);
+
+        // 130 `not` nodes around `tag` -> plain op depth 133; adding a 3-container `w` envelope
+        // reaches depth 136 > OP_DEPTH (135), so `plan`, `finish` and `api::seal_op_finish` refuse.
+        let (too_deep, deep_path) = deep_feed(130);
+        let deep_op = parts("feed.set", &too_deep);
+        assert!(plan(deep_op, None).is_err());
+        let input = plan_input(deep_op, None);
+        let slots = vec![("name".to_string(), env_name.clone()), (deep_path.clone(), env_deep.clone())];
+        assert!(finish(deep_op, None, &input, &slots).is_err());
+        let deep_op_json = json!({
+            "kind": "feed.set", "scope": "space:s1", "entity_id": "msg1",
+            "account_id": "acc", "id": "op_1", "payload": too_deep,
+        })
+        .to_string();
+        let deep_slots_json = json!({
+            "input": crate::seal::enc::b64(&input),
+            "slots": [
+                {"path": "name", "envelope": env_name},
+                {"path": deep_path, "envelope": env_deep},
+            ],
+        })
+        .to_string();
+        assert_eq!(crate::api::seal_op_finish(&deep_op_json, "", &deep_slots_json).unwrap_err(), "bad_input");
+
+        // An already-wrapped 130-`not` payload (payload container depth 135 > OP_DEPTH - 1) is
+        // refused by `limits` BEFORE `classes::classify` runs.
+        let mut wrapped_deep = json!({"op": "tag", "value": env_deep});
+        for _ in 0..130 {
+            wrapped_deep = json!({"op": "not", "arg": wrapped_deep});
+        }
+        let wrapped_deep_payload =
+            json!({"name": env_name, "visibility": {"mode": "private"}, "query_ast": wrapped_deep});
+        #[cfg(feature = "seal")]
+        classes::tests_counter::reset();
+        assert_eq!(check("feed.set", &wrapped_deep_payload), vec![(String::new(), "bad_input")]);
+        #[cfg(feature = "seal")]
+        assert_eq!(classes::tests_counter::get(), 0, "depth cap must refuse before classify");
+        #[cfg(feature = "seal")]
+        classes::tests_counter::reset();
+        assert_eq!(
+            open_plan(parts("feed.set", &wrapped_deep_payload), None).failures,
+            vec![(String::new(), "bad_input")]
+        );
+        #[cfg(feature = "seal")]
+        assert_eq!(classes::tests_counter::get(), 0, "open_plan depth cap must refuse before classify");
+
+        // Control: 129 `not` nodes + 3-container `w` envelope has total op depth 135 == OP_DEPTH
+        // and passes `plan`, `finish`, `api::seal_op_finish`, `check`, and `open_plan`.
+        let (at_limit, ok_path) = deep_feed(129);
+        let ok_op = parts("feed.set", &at_limit);
+        let planned = plan(ok_op, None).unwrap();
+        assert_eq!(planned.slots.len(), 2);
+        let ok_slots = vec![("name".to_string(), env_name.clone()), (ok_path.clone(), env_deep.clone())];
+        let finished = finish(ok_op, None, &planned.input, &ok_slots).unwrap();
+        assert!(check("feed.set", &finished).is_empty(), "{:?}", check("feed.set", &finished));
+        let opened = open_plan(parts("feed.set", &finished), None);
+        assert!(opened.failures.is_empty(), "{:?}", opened.failures);
+        assert_eq!(opened.slots.len(), 2);
+
+        let ok_op_json = json!({
+            "kind": "feed.set", "scope": "space:s1", "entity_id": "msg1",
+            "account_id": "acc", "id": "op_1", "payload": at_limit,
+        })
+        .to_string();
+        let ok_slots_json = json!({
+            "input": crate::seal::enc::b64(&planned.input),
+            "slots": [
+                {"path": "name", "envelope": env_name},
+                {"path": ok_path, "envelope": env_deep},
+            ],
+        })
+        .to_string();
+        let finished_json = crate::api::seal_op_finish(&ok_op_json, "", &ok_slots_json).unwrap();
+        let checked: Value = serde_json::from_str(&crate::api::seal_op_check(&finished_json).unwrap()).unwrap();
+        assert_eq!(checked["ok"], json!(true));
+        let api_open: Value =
+            serde_json::from_str(&crate::api::seal_op_open_plan(&finished_json, "").unwrap()).unwrap();
+        assert_eq!(api_open["failures"], json!([]));
+        assert_eq!(api_open["slots"].as_array().unwrap().len(), 2);
     }
 
     /// This file's production text: the test modules cut out, comments dropped, line endings
