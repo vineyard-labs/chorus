@@ -853,8 +853,9 @@ fn split_call_args(b: &[char], arg_start: usize, arg_end: usize) -> Vec<(usize, 
     let mut args = Vec::new();
     let (mut parens, mut brackets, mut braces) = (0i32, 0i32, 0i32);
     let mut start = arg_start;
-    for k in arg_start..arg_end {
-        match b[k] {
+    for (offset, ch) in b[arg_start..arg_end].iter().enumerate() {
+        let k = arg_start + offset;
+        match ch {
             '(' => parens += 1,
             ')' => parens -= 1,
             '[' => brackets += 1,

@@ -5441,7 +5441,9 @@ mod tests {
         fs::remove_dir_all(&src.0).unwrap();
     }
 
-    fn lock_snapshot_subentry(snapshot: &Path) -> Box<dyn FnOnce(&Path)> {
+    type RestoreSnapshotAcl = Box<dyn FnOnce(&Path) + Send>;
+
+    fn lock_snapshot_subentry(snapshot: &Path) -> RestoreSnapshotAcl {
         let lock_dir = snapshot.join("locked-sub");
         fs::create_dir(&lock_dir).unwrap();
         let locked = lock_dir.join("hold");
@@ -5470,7 +5472,7 @@ mod tests {
 
     fn assert_leftover_abandoned_and_sweep(
         root: &Path,
-        restore_acl: &std::sync::Mutex<Option<Box<dyn FnOnce(&Path)>>>,
+        restore_acl: &std::sync::Mutex<Option<RestoreSnapshotAcl>>,
         msg: &str,
     ) {
         let unfinished: Vec<PathBuf> = fs::read_dir(root)
@@ -5502,7 +5504,7 @@ mod tests {
 
         // Case 1: `sync_dir` fails after publication rename, undo renames back to `.unfinished-*`,
         // and `remove_named` fails because an entry inside the directory cannot be deleted.
-        let restore_acl: std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnOnce(&Path)>>>> =
+        let restore_acl: std::sync::Arc<std::sync::Mutex<Option<RestoreSnapshotAcl>>> =
             std::sync::Arc::new(std::sync::Mutex::new(None));
         let slot = restore_acl.clone();
         let err = take_with_sync_dir(&cfg, pinned.path(), &|file| file.sync_all(), &|dir| {
@@ -5526,7 +5528,7 @@ mod tests {
         // Case 2: generic pre-publish `Err` (sync_file failure) when `remove_named` fails.
         // Clear Case 1's pooled blob so `copy_blobs` writes a new pool file and invokes `sync_file`.
         let _ = fs::remove_dir_all(pinned.path().join(BLOB_POOL));
-        let restore_acl2: std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnOnce(&Path)>>>> =
+        let restore_acl2: std::sync::Arc<std::sync::Mutex<Option<RestoreSnapshotAcl>>> =
             std::sync::Arc::new(std::sync::Mutex::new(None));
         let slot2 = restore_acl2.clone();
         let root_for_hook = pinned.path().to_path_buf();
