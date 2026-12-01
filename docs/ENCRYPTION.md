@@ -1276,10 +1276,17 @@ writes them); the owner's devices accept epoch 1 by L3 or L2, and a guest's devi
 ("@owner added you to #channel"). A guest holds the key of the whole internal space, and the
 operator can hand it the other channels' ciphertext (§1.1).
 
-**Space card keys** are stage 2's (§4.5): each member account's `CK(A, s, m)` is wrapped under
-the current space epoch by a key-addressed `key.space_grant` its own device writes once it
-accepts that epoch; a `leave` or `revoke` successor starts a new card key epoch, a `join` needs
-only a new wrap.
+**Space card keys** are stage 2's (§4.5): each participant account's `CK(A, s, m)` is wrapped under
+the space's **current** live epoch by a key-addressed `key.space_grant` (`to: "key:<epoch kid>"`)
+its own device writes once it accepts that epoch. A starts a new `card:<space id>` epoch
+`CK(A, s, m+1)` on every own root change and whenever an applied space successor has `reason`
+`leave` or `revoke` OR (regardless of `reason`) omits any holder of an epoch under which
+`CK(A, s, m)` was wrapped or raises any holder's wrap root (§4.5). While a `leave` or `revoke`
+successor is due on `head` (or A's root rotated with a space `revoke` due), A stops sealing space
+cards (`card.set {space_id}` waits) and never wraps a root-rotated `CK(A, s, m+1)` under an epoch
+with a due `revoke`, waiting until the new space epoch is applied and wrapped before resealing its
+cards there. A pure addition (`join` keeping every prior holder with unchanged roots) needs only
+a new wrap of `CK(A, s, m)` under that new live epoch.
 
 **Files.** A message's attachments are sealed under the message's own rule (the epoch, or `P`
 for an aside or members-only message), with the file key `F` inside the attachment's sealed
@@ -1346,7 +1353,14 @@ participant for its own `card:<space>` key-addressed grant (`forbidden`), outsid
 entitlement (participant with `scope_access`, plus D-160 for present members, D-454 for guests:
 `let_in_at` floor unless channel account-override `history`, and `min(member_floor, let_in_at)`
 per Q54 when a prior guest joins without space `history`), signed as above, or addressed to a key
-that isn't the recipient's current applied root's exchange key (`stale_key`); a `key.sealed`
+that isn't the recipient's current applied root's exchange key (`stale_key`), or, for
+key-addressed grants (`to = key:<target_kid>`), when `<target_kid>` is not the space's
+**current live** applied epoch (`stale_key`: not an obsolete epoch or a history epoch), when
+`kid` is the author's `card:<space>` key and either `to` is `account:...` (forbidden;
+`card:<space>` may only wrap to `key:<current live epoch>`) or `kid` is not the author's current
+applied `card:<space>` epoch (`stale_key`), or when `kid` is an older space epoch and any account
+in `<target_kid>` (`members` or an applied account-addressed grant of it) is not entitled to
+`kid` (`forbidden`); a `key.sealed`
 whose scope is not a space the account participates in or participated in (`bad_input`), whose
 `device` isn't the op's device, or whose epoch isn't an applied live epoch of the space with that
 kid (`bad_input`). A first epoch only from the account the server's rule allows (§9.2).
@@ -1554,11 +1568,16 @@ released identity mapping, never merely because someone starts or stops fronting
   A reader shows a name from the first it can open: the space card, the audience card, the
   profile view, the post's `author_cards`.
 - **Space cards** (stage 3; `space_id` set) are sealed under A's card key for that space,
-  `CK(A, s, m)` (`family: "card:<space id>"`), wrapped under the space's current epoch with a
-  `key.space_grant` A writes in the space. New epoch when a participant leaves the space or a
-  participant account has a revoking change (§4.2; a space epoch with reason `leave` or
-  `revoke` written by an epoch-writing holder); then A reseals its cards there. A join without
-  `history` needs only a new wrap.
+  `CK(A, s, m)` (`family: "card:<space id>"`), wrapped under the space's **current** live epoch
+  with a key-addressed `key.space_grant` (`to: "key:<epoch kid>"`) A writes in the space. A starts
+  a new `card:<space id>` epoch `CK(A, s, m+1)` on every own root change and whenever an applied
+  space successor has `reason` `leave` or `revoke` OR (regardless of `reason`) omits any holder of
+  an epoch under which `CK(A, s, m)` was wrapped or raises any holder's wrap root (§4.4); from the
+  moment a device knows a `leave` or `revoke` successor is due on `head` (or A has rotated its root
+  while a space `revoke` is due), it seals no space cards under `CK(A, s, m)` and never wraps a
+  root-rotated `CK(A, s, m+1)` under an epoch with a due `revoke`, waiting until the new space
+  epoch is applied and wrapped, then reseals its cards there. A pure addition (`join` keeping every
+  prior holder with unchanged roots) needs only a new wrap of the current card key.
 - **Delivery** (server, plain rules, never fronting): account R receives A's audience card for X
   iff R may open X's profile (`profiles::Viewer`), or X is announced to R (R follows A, X's
   `notify_policy.announce` reaches R, R's ceiling doesn't hide X), or R can read a post X wrote, a
@@ -1763,9 +1782,9 @@ checks use plain fields only; MACs and signatures are checked by devices (§4.11
 | `key.grant` (account) | `{kid, to, c}`; `to` = `account:<id>/<exchange kid>` or `key:<kid>` | `kid\|to` | `kid` is the author's applied audience or card epoch; an account recipient is effective in that family now (§4.3: an accepted follow for `followers`, `following` and `friends`, both directions for `friends`, an admitted follower for a bucket) and `to` names the exchange key of the recipient's current applied root, else `stale_key`; a key recipient is a current epoch of one of the author's families other than `open`, for a card epoch. Delivered to the recipient account as a `key` view. |
 | `key.share` (account) | `{rid, to, x, c}` | `rid\|x` | The recipient follows or is followed by the author; `x` ≤ holders. Delivered to the holder as a `key` view. |
 | `key.sealed` (account) | A device's checkpoint of a sealed space (§4.4): `{scope, device, epoch, kid, root, at, mac}`; `device` = the writing device's id; `epoch` and `kid` = that device's head of the space (the newest live epoch it accepts), both null after "Forget this chat's keys on this device"; `root` = the kid of the root whose `Kmac` makes `mac`; `at` = the writing device's HLC (information only); `mac` (`sealed`) | scope\|device (last written wins; devices read every one in the log) | A space the account participates or participated in; `device` the op's own device; `epoch` and `kid` both null, or an applied live epoch of the space whose kid is `kid`; `root` an applied root of the account; `mac` 43 characters; else `bad_input`. |
-| `card.set` (account) | Ordinary `{space_id?, of_type, of_id, card, color?, avatar_blob?}`; heir selector `{space_id?, of_type: "member", of_id, variant: "heir", selector_id, read_from, read_until?, written_from?, written_until?, as_ids, source, card}`, with no `color` or `avatar_blob` (§4.5). `card` is a Card envelope (for a selector, of an array with one ordinary member card per `as_ids` entry, in order) or null to evict. Carries op `auth` (§4.11). All selector structure is plain; source is server-only. | ordinary `space\|type\|id`; selector `space\|member\|id\|heir\|selector_id` | Own subject; space participation for a space card; selector only for member, with no `color` or `avatar_blob`; own selector id, own as_ids (1–32 ordered distinct ids) and source remaps; finite integer millisecond bounds and valid intervals; `auth` present with `auth.e` the current applied root, else `stale_key`; an audience card's envelope `k` the current card epoch. At every release recompute all applicable mappings, exact ordered as_ids and source, withholding a disagreement. Delivery is limited by ordinary card eligibility and the released identity revision. |
+| `card.set` (account) | Ordinary `{space_id?, of_type, of_id, card, color?, avatar_blob?}`; heir selector `{space_id?, of_type: "member", of_id, variant: "heir", selector_id, read_from, read_until?, written_from?, written_until?, as_ids, source, card}`, with no `color` or `avatar_blob` (§4.5). `card` is a Card envelope (for a selector, of an array with one ordinary member card per `as_ids` entry, in order) or null to evict. Carries op `auth` (§4.11). All selector structure is plain; source is server-only. | ordinary `space\|type\|id`; selector `space\|member\|id\|heir\|selector_id` | Own subject; space participation for a space card; selector only for member, with no `color` or `avatar_blob`; own selector id, own as_ids (1–32 ordered distinct ids) and source remaps; finite integer millisecond bounds and valid intervals; `auth` present with `auth.e` the current applied root, else `stale_key`; an audience or space card's envelope `k` is the current applied epoch of the account's `card` or `card:<space>` family, else `stale_key`. At every release recompute all applicable mappings, exact ordered as_ids and source, withholding a disagreement. Delivery is limited by ordinary card eligibility and the released identity revision. |
 | `key.space_epoch` (space) | `{epoch, kid, reason, covers?, after, members, grants, at, sig}`; `reason` ∈ `start`, `leave`, `join`, `revoke` (a participant account's revoking change, §4.2), `history`; `covers` = `{from, until}` received-time range, history epochs only (§9.4); `after` = the kid of the live epoch it succeeds, null only for the space's first; for a history epoch, the current live epoch; `members` = the account ids it is for, sorted; `grants` = a wrap list (§4.9) of `[to, c]`, one per member account with an exchange key, `to` = `account:<id>/<exchange kid>`, `c` the ECIES wrap of the space-epoch row of §4.9; `at` = the writing device's HLC; `sig` by the writing account (`space-epoch`) | epoch | Author may write epochs in this space (owner in an internal space; present member in a shared space or DM — never a guest) and `sig.by` is the author; `sig.e` is the author's current applied root epoch, else `stale_key`; `epoch` = latest + 1, else `conflict`; `after` is the kid of the space's current live epoch (null only when it has none), and for a live epoch, that epoch has no live successor yet, else `conflict` (these two are availability rules: devices hold the chain by §4.11); `members` are current participants (§4.4: present members or active channel-override guests; participants during `covers`, for history epochs); a `leave` leaves out of the epoch before at least one account (listed in its `members` or named by an applied account-addressed grant of it) that is not a participant now, else `conflict` (§4.4 "Own epochs"); each `grants` entry names an account in `members` and the exchange key of that account's current applied root, else `stale_key` (§4.4 "Which exchange key a wrap goes to"), at most one per account, `c` 167 characters. Delivered to every participant. |
-| `key.space_grant` (space) | `{kid, to, c, at, sig?}`; `at` = the writing device's HLC; `sig` by the granting account on an account-addressed grant (`space-grant`) | `kid\|to` | `kid` is an applied epoch of this space, or the author's own `card:<space>` key; for an account-addressed grant, the author may grant in this space (owner in an internal space, present member in a shared space or DM — never a guest), the recipient is a participant in the space and is entitled to that epoch (§4.4, D-160/D-454/Q54), `to` names the exchange key of the recipient's current applied root, and `sig.by` is the author and `sig.e` the author's current applied root epoch, else `stale_key`; for a key-addressed grant of the author's own `card:<space>` key, the author is any participant and `to` names a key recipient (an epoch of this space). Delivered to every participant, account-addressed ones too: the other participants need the signed record to know who holds an epoch (§4.11), and `c` opens only for its recipient. |
+| `key.space_grant` (space) | `{kid, to, c, at, sig?}`; `at` = the writing device's HLC; `sig` by the granting account on an account-addressed grant (`space-grant`) | `kid\|to` | `kid` is an applied epoch of this space, or the author's own applied `card:<space>` key; for an account-addressed grant (`to = account:...`), `kid` is an applied space epoch (never `card:<space>`, else `bad_input`), the author may grant in this space (owner in an internal space, present member in a shared space or DM — never a guest), the recipient is a participant in the space and is entitled to that epoch (§4.4, D-160/D-454/Q54), `to` names the exchange key of the recipient's current applied root, and `sig.by` is the author and `sig.e` the author's current applied root epoch, else `stale_key`; for a key-addressed grant (`to = key:<target_kid>`), `<target_kid>` is the space's **current live** applied epoch (never an obsolete or history epoch, else `stale_key`), and either `kid` is the author's **current** applied `card:<space>` epoch (any participant may write its own; obsolete `card:<space>` is `stale_key`) or `kid` is an applied older epoch of this space and every account in `<target_kid>` (`members` or an applied account-addressed grant of it) is entitled to `kid` (D-160/D-454, else `forbidden`). Delivered to every participant, account-addressed ones too: the other participants need the signed record to know who holds an epoch (§4.11), and `c` opens only for its recipient. |
 
 Server tables (projections, rebuilt from the log; one migration): `key_root`, `key_wrap`,
 `key_device`, `key_recovery`, `key_token`, `key_audience`, `key_carry`, `key_grant`, `key_share`,
@@ -3147,7 +3166,7 @@ lists an attachment not sealed under one of the item keys in its `keys` (an atta
 written before the post that lists it, and may name an item key the server has not yet seen, so
 its key is checked when that post arrives, never when the attachment does), and a `post.set_visibility` whose `based_on` is not the op deciding the post's visibility now,
 or whose HLC is not later than that op's (§4.6). Family epochs and grants require the current applied root; current epoch/key checks include
-empty, open and card families. Card selectors are checked again at each identity release, not
+empty, open and card families. For sealed spaces (stage 3 draft): envelopes on space cards (`card.set` with `space_id` set) and `key.space_grant` with `kid` a `card:<space>` epoch require the author's current applied `card:<space>` epoch (`stale_key` otherwise; never `to = account:...`); key-addressed `key.space_grant` (`to = key:<target_kid>`) requires `<target_kid>` to be the space's current live applied epoch (`stale_key` otherwise), and when `kid` is an older space epoch requires every account in `<target_kid>` to be entitled to `kid` (D-160/D-454). Card selectors are checked again at each identity release, not
 merely at ingest. The server never sends a whole audience record, carry or another recipient's
 account grant in a follower's key view. From an account's first `key.audience` the server adds
 `seal2` (a build that makes and checks stage 2's `auth`, carries, family epochs and acceptances)
@@ -3555,7 +3574,13 @@ second copy of the same protocol:
   generic avatar; co-member account card delivered with member names off and no member card;
   removal from the last eligible relationship evicts its audience card and rotates as above,
   without evicting a still-entitled space card; name/avatar edits and epoch changes rewrite
-  account cards. `keys/views.json` and `crypto/push.json` include no plain account name or avatar;
+  account cards. Stage 3 space card checks (`due/*.json`): space card envelopes and `card:<space>`
+  grants require the current `card:<space>` and current live space epochs (`stale_key` otherwise),
+  reject account-addressed `card:<space>` grants and unentitled older-epoch `to = key:<kid>`
+  wraps, rotate `CK(A, s, m+1)` on own root changes and on any successor omitting a wrapped
+  holder or raising a holder's wrap root regardless of `reason`, and hold space cards and
+  root-rotated `CK(A, s, m+1)` wraps while a `leave` or `revoke` is due. `keys/views.json` and
+  `crypto/push.json` include no plain account name or avatar;
   an unopened/missing card renders `@handle` and a generic avatar on every client.
 - `keys/views.json`: exact filtered canonical JSON for normal/open families, no membership or
   other recipient's grant. `crypto/push.json`: ordinary/selector cards, post keys and copied
@@ -3632,7 +3657,11 @@ below remain unreviewed and do not determine E4 behavior.
   lazy successors after a participant's revoking change, internal-space first guest
   (`channel.set_permission` before `start`, `keys::due` `start` recovery) and subsequent guests
   (with and without channel-override `history` / `let_in_at`), non-owner guests exempt from writing
-  `revoke`/`leave` successors, card keys for spaces, forged joins and grants giving no space
+  `revoke`/`leave` successors, card keys for spaces (rotating `CK(A, s, m+1)` on own root change or
+  any successor omitting a wrapped holder or raising a wrap root regardless of `reason`, holding
+  space cards and root-rotated `CK` wraps while `leave`/`revoke` is due, `stale_key` on old
+  `card:<space>` envelopes or obsolete `to = key:<kid>` targets, rejecting `card:<space>` to
+  `account:...` and unentitled older-epoch key wraps), forged joins and grants giving no space
   authority. Account carry, redo and post cases are in the stage 2 files above; there are no mass
   account restatement vectors.
 - `chain.json`: other accounts' root chains accepted and refused (§4.7): a genuine signing key
