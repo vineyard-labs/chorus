@@ -4147,20 +4147,27 @@ mod open_tests {
                             break;
                         }
                     }
-                    // scan forward to either `;` (statement/use/decl) or `{ ... }` (mod/fn/block)
+                    // scan forward to either `;` (statement/use/decl) or `{ ... }` (mod/fn/block),
+                    // ignoring `;` inside `[T; N]` in function signatures
                     let mut item_end = k;
+                    let mut sig_depth = 0usize;
                     while item_end < bytes.len() {
                         if let Some(end) = skip_rust_literal(&no_comments, item_end) {
                             item_end = end;
                             continue;
                         }
-                        if bytes[item_end] == b';' {
-                            item_end += 1;
-                            break;
-                        }
-                        if bytes[item_end] == b'{' {
-                            item_end += item_len(&no_comments[item_end..]);
-                            break;
+                        match bytes[item_end] {
+                            b'(' | b'[' => sig_depth += 1,
+                            b')' | b']' => sig_depth = sig_depth.saturating_sub(1),
+                            b';' if sig_depth == 0 => {
+                                item_end += 1;
+                                break;
+                            }
+                            b'{' if sig_depth == 0 => {
+                                item_end += item_len(&no_comments[item_end..]);
+                                break;
+                            }
+                            _ => {}
                         }
                         item_end += 1;
                     }
@@ -4289,7 +4296,7 @@ mod open_tests {
     }
 
     /// The innermost function enclosing byte offset `at` in `spans`, if any.
-    fn enclosing_fn<'a>(spans: &'a [(String, std::ops::Range<usize>)], at: usize) -> Option<&'a str> {
+    fn enclosing_fn(spans: &[(String, std::ops::Range<usize>)], at: usize) -> Option<&str> {
         spans.iter().filter(|(_, r)| r.contains(&at)).min_by_key(|(_, r)| r.len()).map(|(n, _)| n.as_str())
     }
 
@@ -4369,8 +4376,10 @@ mod open_tests {
             .is_empty()
         );
         assert!(
-            !production_source("/* OP_DEPTH */ // OP_DEPTH\n#[cfg(test)]\nmod t { const X: usize = OP_DEPTH; }\n")
-                .contains("OP_DEPTH")
+            !production_source(
+                "/* OP_DEPTH */ // OP_DEPTH\n#[cfg(test)]\nmod t { const X: usize = OP_DEPTH; }\n#[cfg(test)]\nfn f(_: &[u8; 32]) { let _ = OP_DEPTH; }\n"
+            )
+            .contains("OP_DEPTH")
         );
 
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
