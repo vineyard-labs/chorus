@@ -1558,11 +1558,11 @@ pub fn check_restorable(from: &Path, work: &Path) -> anyhow::Result<()> {
     // again (rotation does before it deletes anything) and needs no second write. If `manifest.json`
     // and/or `verified.json` changed after staging, fail and clear any uncertified marker (round
     // 9/10 finding 9).
-    if marker_digest(from).as_deref() != Some(checked.as_str()) {
-        if let Err(error) = write_marker(from, &checked) {
-            let _ = clear_marker(from);
-            return Err(error);
-        }
+    if marker_digest(from).as_deref() != Some(checked.as_str())
+        && let Err(error) = write_marker(from, &checked)
+    {
+        let _ = clear_marker(from);
+        return Err(error);
     }
     Ok(())
 }
