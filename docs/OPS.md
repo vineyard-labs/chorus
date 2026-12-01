@@ -181,10 +181,15 @@ chorus-server migrate                   # run pending schema migrations (also au
 Four questions a local backup answers, kept apart (round 5, D-466):
 
 1. **What may be deleted from the pool** and **does this snapshot count** are different questions.
-   The keep set is built from *every complete snapshot directory on disk* - checked, unchecked, an
-   older build's, and one whose check failed alike: a pool file any of them names is kept. The
-   `verified.json` marker answers only the second question (health, the nightly's "already taken
-   today", which older copy rotation may delete). One function, `pool_references`, builds the keep
+   The keep set is built from *every snapshot directory on disk* - checked, unchecked, an older
+   build's, and one whose check failed alike: a pool file any of them names is kept.
+   `pool_references` fails closed on directory-read errors, oversized manifests, manifest I/O errors
+   (other than `NotFound` on an unmarked directory), or *any* manifest error when `verified.json`
+   is present (only an unmarked directory whose `manifest.json` is absent or truncated/unparseable
+   JSON is skipped as an incomplete older write). The `verified.json` marker answers the second
+   question (eligibility), and health ("Last backup"), the nightly's "already taken today", and
+   rotation all scope to the **live database's branch** (failing closed to none if the live branch
+   cannot be read). One function, `pool_references`, builds the keep
    set; the purge's pool removal and rotation's reclaim use it and nothing else. A snapshot
    directory is deleted only by rotation, and only after a verified copy **newer than it** exists:
    one function, `may_delete(doomed, keepers)`, answers it, and it is the only way to
@@ -211,9 +216,16 @@ Four questions a local backup answers, kept apart (round 5, D-466):
    `purge_pool_owed:<hash>` per owed hash (round 6), never part of a purge record a later purge
    replaces. A purge adds the copies it may owe in its commit transaction, and finishing a record
    from an older build adds that record's rows too. A new purge never overwrites or clears a row.
-   A row leaves only when its unlink returned ok/not-found under the pool's exclusive claim, when a
-   complete snapshot names the hash (no unlink is owed), or when the purge's file phase found the
-   live bytes stay. One retry handles a **bounded batch** (256 rows) under one exclusive claim and
+   A row leaves only when its canonical `<hash>` unlink (when unreferenced) and any `{hash}.part-*`
+   / `{hash}.bad-*` sibling cleanup under the pool's exclusive claim succeed (even when a snapshot
+   still names `<hash>`, keeping the canonical copy while sweeping stranded siblings — and staying
+   queued if another run holds the pool while siblings exist or if a shard read or sibling unlink
+   fails), when a complete snapshot names `<hash>` with no stranded siblings, or when the purge's
+   file phase found the live bytes stay. Because config always specifies a backup directory
+   (`backup.dir` or `<data_dir>/backups`), an absent or unreadable backup directory (e.g., an
+   unmounted path) fails closed and keeps owed rows queued; rows settle without opening a pool only
+   when the configured directory itself exists and is readable with neither `.chorus-backups` nor
+   `blobs/`. One retry handles a **bounded batch** (256 rows) under one exclusive claim and
    one keep set. Every start, every purge pass and the CLI run one batch, and the nightly loop's
    background pass continues every minute from the rows left (up to 10 s of batches), never
    replacing them. A large backlog therefore never holds up the start. A round-5 JSON list under
@@ -258,10 +270,11 @@ Four questions a local backup answers, kept apart (round 5, D-466):
   message - start the server once, then back up - because the server migrates at start.
 - **A backup counts once it has been restore-checked.** A passing check leaves `verified.json` inside
   the snapshot: a digest of the exact `manifest.json` it accepted, and nothing else. "Last backup" in
-  the page and in `/admin/health`, the nightly's "already taken today" and rotation's retention
-  counts all read that marker and nothing else, so a snapshot damaged after publication - a
-  re-digested or edited manifest no longer matches its marker - is never shown as a good backup and
-  never lets an older copy be deleted. A snapshot published before the marker existed (an upgrade)
+  Settings → Data and in `/admin/health`, the nightly's "already taken today", and rotation's
+  retention counts all read `verified.json` scoped to the **live database's branch** (failing
+  closed to none if the live branch cannot be read), so a snapshot damaged after publication, a
+  damaged snapshot whose marker was cleared, or a pre-restore copy on another branch never satisfies
+  today's nightly check, appears as "Last backup", or lets an older copy be deleted. A snapshot published before the marker existed (an upgrade)
   is checked once by the next rotation, which writes it: an upgrade neither hides a good old backup
   nor deletes one. The marker does not protect bytes: the pool's keep set is every complete
   snapshot's manifest, marked or not (rule 1 above). The nightly and `chorus-server backup` always
@@ -294,11 +307,18 @@ Four questions a local backup answers, kept apart (round 5, D-466):
   like one is ignored, never followed. Only a snapshot with the marker above takes a retention slot:
   one a restore would refuse is never counted, reported or deleted, and never lets an older copy go.
   Before it deletes anything, and only then, rotation asks the restore's own question once more of
-  the retained copy it is about to keep - deletion cannot be undone, and a database damaged in place
-  leaves its manifest and marker untouched: `restore`'s check stages a copy of the
-  snapshot in a `chorus-restore-<id>/` scratch inside the backup directory and runs it end to end
-  (manifest bounds, the database checksum, every attachment's bytes, SQLite integrity, the migration,
-  the projection rebuild). A copy a restore would refuse never displaces the last restorable one, a
+  the retained copy it is about to keep — deletion cannot be undone. `check_restorable` stages a
+  copy of the snapshot in a `chorus-restore-<id>/` scratch inside the backup directory and runs
+  restore's check end to end (manifest bounds, database checksum, every attachment's bytes, SQLite
+  integrity, migration, and projection rebuild). When a snapshot fails data verification while its
+  `manifest.json` stays intact (database checksum mismatch, missing or changed pool blob,
+  attachment inventory mismatch, `integrity_check` failure, or SQLite corruption),
+  `check_restorable` clears `verified.json` so the damaged copy can no longer count in health,
+  scheduling, or rotation. By contrast, manifest-level defects (`NotFound`, invalid JSON, oversized
+  manifest — where the marker digest already rejects the snapshot) and post-checksum infrastructure
+  or resource failures (disk full, I/O error, `CANTOPEN`/`BUSY`/`NOMEM`, failed rebuild staging or
+  sync) leave `verified.json` intact so transient outages do not un-verify good snapshots and
+  `pool_references` continues failing closed on the marked directory. A copy a restore would refuse never displaces the last restorable one, a
   doomed copy with no passing keeper newer than it stays (rule 1), and with no restorable copy in
   rotation, every copy stays. An older copy also goes when a retained, verified copy with the same
   data order names every attachment it names: equal data is enough only when nothing unique is lost
@@ -308,10 +328,11 @@ Four questions a local backup answers, kept apart (round 5, D-466):
   future-clock copy replace a newer one. A check a crash leaves behind is removed by
   the next backup once it is a day old. After a snapshot rotates out - and whether or not one did -
   the backup pool reclaims attachments no complete snapshot's manifest names (rule 1 above; and a
-  purge waits for a copying run before removing a purged attachment's pool copy; one that a run
-  holds past that wait stays in the purge's own durable queue, which every later purge pass, every
-  start and the nightly loop's background pass retry in bounded batches): the pool holds no
-  plaintext for good.
+  purge waits for a copying run before removing a purged attachment's unreferenced pool copy and
+  any `<hash>.part-*`/`<hash>.bad-*` siblings — removing stranded siblings even when a snapshot still
+  names `<hash>`; work blocked by an active run or I/O error stays in the purge's own durable queue,
+  which every later purge pass, every start and the nightly loop's background pass retry in bounded
+  batches): the pool holds no plaintext for good.
   **Pre-migration snapshots** (`pre-migrate-<ms>.db`, taken before every migration) are kept
   two-deep once a nightly snapshot on the current schema exists: they are a rollback aid, not an
   archive. They are written under `.unfinished-pre-migrate-<ms>.db` and renamed only once whole; an
@@ -326,9 +347,10 @@ Four questions a local backup answers, kept apart (round 5, D-466):
   log or a service's stderr).
 - `GET /admin/health` and Settings → Data show "Last backup: 04:00 today · 212 MB", the copies from
   before a restore that rotation keeps (rule 1; one line, only when there are any), and the purge
-  state (`purge.scrub_pending`, what work remains, the last failure). "Last backup" names only a
-  snapshot the writer published, and the writer publishes one only after the checks above pass: a
-  snapshot a restore would refuse is never what the page calls a good backup.
+  state (`purge.scrub_pending`, what work remains, the last failure). "Last backup" names only the
+  newest verified snapshot on the **live database's branch** (whose `verified.json` stays intact
+  after restore-verification): an unverified snapshot, one damaged in place whose marker was
+  cleared, or a pre-restore copy on another branch is never shown as "Last backup".
 - Phone replica: the owner's Android holds the full account scope; after a restore, it
   reconciles anything newer than the backup (SYNC.md §7.3). While the restore window is open, an
   admin's *Your data* page shows "Restore in progress — N of M devices back" with a Close button
