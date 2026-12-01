@@ -835,33 +835,133 @@ fn the_layout_scan_catches_a_planted_copy_of_the_layout() {
 /// `remove_doomed`, which asks `may_delete` first (round 6 finding 1, D-466).
 const SNAPSHOT_DELETE_ALLOWED: &[(&str, &str)] = &[("backup.rs", "remove_doomed")];
 
+fn find_matching_paren(b: &[char], after_open: usize) -> Option<usize> {
+    let mut depth = 1i32;
+    let mut j = after_open;
+    while j < b.len() && depth > 0 {
+        match b[j] {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        j += 1;
+    }
+    (depth == 0).then_some(j)
+}
+
+fn split_call_args(b: &[char], arg_start: usize, arg_end: usize) -> Vec<(usize, usize)> {
+    let mut args = Vec::new();
+    let (mut parens, mut brackets, mut braces) = (0i32, 0i32, 0i32);
+    let mut start = arg_start;
+    for k in arg_start..arg_end {
+        match b[k] {
+            '(' => parens += 1,
+            ')' => parens -= 1,
+            '[' => brackets += 1,
+            ']' => brackets -= 1,
+            '{' => braces += 1,
+            '}' => braces -= 1,
+            ',' if parens == 0 && brackets == 0 && braces == 0 => {
+                args.push((start, k));
+                start = k + 1;
+            }
+            _ => {}
+        }
+    }
+    args.push((start, arg_end));
+    args
+}
+
+/// True when the last `let prefix = ...;` in `b[..call_start]` binds `prefix` directly to a
+/// `format!("{UNFINISHED}...")` expression with no trailing transform (and ignoring string-literal
+/// decoys, since `b` has string contents blanked).
+fn is_unfinished_prefix_binding(b: &[char], l: &[char], call_start: usize) -> bool {
+    let let_tok: Vec<char> = "let".chars().collect();
+    let prefix_tok: Vec<char> = "prefix".chars().collect();
+    let mut last_rhs: Option<(usize, usize)> = None;
+    let mut i = 0;
+    while i + let_tok.len() <= call_start {
+        let starts_ident = i == 0 || !is_ident(b[i - 1]);
+        if starts_ident
+            && b[i..i + let_tok.len()] == let_tok[..]
+            && i + let_tok.len() < call_start
+            && b[i + let_tok.len()].is_ascii_whitespace()
+        {
+            let mut p = i + let_tok.len();
+            while p < call_start && b[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if p + prefix_tok.len() <= call_start
+                && b[p..p + prefix_tok.len()] == prefix_tok[..]
+                && (p + prefix_tok.len() == call_start || !is_ident(b[p + prefix_tok.len()]))
+            {
+                let mut q = p + prefix_tok.len();
+                while q < call_start && b[q].is_ascii_whitespace() {
+                    q += 1;
+                }
+                if q < call_start && b[q] == '=' && b.get(q + 1) != Some(&'=') {
+                    let rhs_start = q + 1;
+                    let mut semi = rhs_start;
+                    while semi < call_start && b[semi] != ';' {
+                        semi += 1;
+                    }
+                    last_rhs = Some((rhs_start, semi));
+                }
+            }
+        }
+        i += 1;
+    }
+    let Some((rhs_start, stmt_end)) = last_rhs else {
+        return false;
+    };
+    let compact: String = l[rhs_start..stmt_end].iter().filter(|c| !c.is_ascii_whitespace()).collect();
+    if !compact.starts_with("format!(\"{UNFINISHED}") {
+        return false;
+    }
+    // Verify `format!(...)` is the whole RHS expression, with only whitespace before `;`.
+    let mut k = rhs_start;
+    while k < stmt_end && b[k] != '(' {
+        k += 1;
+    }
+    let Some(close_end) = find_matching_paren(b, k + 1) else {
+        return false;
+    };
+    close_end <= stmt_end && b[close_end..stmt_end].iter().all(|c| c.is_ascii_whitespace())
+}
+
+fn is_allowed_scratch_prefix_arg(b: &[char], l: &[char], call_start: usize, arg_span: (usize, usize)) -> bool {
+    let raw: String = l[arg_span.0..arg_span.1].iter().collect();
+    let trimmed = raw.trim();
+    match trimmed {
+        "UNFINISHED"
+        | "\".unfinished-\""
+        | "RESTORE_SCRATCH"
+        | "private_fs::RESTORE_SCRATCH"
+        | "crate::private_fs::RESTORE_SCRATCH"
+        | "\"chorus-restore-\"" => true,
+        "&prefix" => is_unfinished_prefix_binding(b, l, call_start),
+        _ => false,
+    }
+}
+
 fn remove_named_deletes_published(body: &str, literals: &str) -> bool {
     let b: Vec<char> = body.chars().collect();
     let l: Vec<char> = literals.chars().collect();
-    if b.len() != l.len() {
-        return false;
-    }
+    assert_eq!(b.len(), l.len(), "remove_named_deletes_published requires aligned body and literals");
     let needle: Vec<char> = "remove_named(".chars().collect();
     let mut i = 0;
     while i + needle.len() <= b.len() {
         let starts_ident = i == 0 || !is_ident(b[i - 1]);
         if starts_ident && b[i..i + needle.len()] == needle[..] {
             let arg_start = i + needle.len();
-            let mut depth = 1i32;
-            let mut j = arg_start;
-            while j < b.len() && depth > 0 {
-                match b[j] {
-                    '(' => depth += 1,
-                    ')' => depth -= 1,
-                    _ => {}
-                }
-                j += 1;
-            }
-            let slice: String = l[arg_start..j].iter().collect();
-            if slice.contains("\"chorus-\"") {
+            let Some(close_end) = find_matching_paren(&b, arg_start) else {
+                return true;
+            };
+            let args = split_call_args(&b, arg_start, close_end - 1);
+            if args.len() != 3 || !is_allowed_scratch_prefix_arg(&b, &l, i, args[2]) {
                 return true;
             }
-            i = j;
+            i = close_end;
             continue;
         }
         i += 1;
@@ -934,5 +1034,64 @@ fn a_snapshot_is_deleted_only_after_may_delete_says_so() {
         offenders(&functions_in_the_sources(&planted_raw), &[("backup.rs", "remove_named")], |body, _| body
             .contains("remove_dir_all(")),
         vec!["backup.rs: fn undo_raw".to_string()]
+    );
+}
+
+/// D7 r10 Finding 8: `remove_named_deletes_published` must allow only known scratch-prefix calls
+/// (`UNFINISHED`, `RESTORE_SCRATCH`, or `&prefix` bound from `format!("{UNFINISHED}...")` right
+/// before the call) and flag every other `remove_named` prefix form (empty, truncated `chorus-`,
+/// `const`, unrelated `let`, shadowing `let prefix`, or string-literal decoys).
+#[test]
+fn the_snapshot_deletion_scan_rejects_remove_named_prefix_bypasses() {
+    let bypasses = [(
+        "backup.rs".to_string(),
+        concat!(
+            "fn empty_prefix(root: &Path, p: &Path) { let _ = remove_named(root, p, \"\"); }\n",
+            "fn date_prefix(root: &Path, p: &Path) { let _ = remove_named(root, p, \"chorus-2026\"); }\n",
+            "fn const_prefix(root: &Path, p: &Path) { const P: &str = \"chorus-\"; let _ = remove_named(root, p, P); }\n",
+            "fn wrong_let(root: &Path, p: &Path) { let prefix = \"chorus-\"; let _ = remove_named(root, p, &prefix); }\n",
+            "fn shadowed_let(root: &Path, p: &Path) {\n",
+            "    let prefix = format!(\"{UNFINISHED}chorus-\");\n",
+            "    let prefix = \"chorus-\";\n",
+            "    let _ = remove_named(root, p, &prefix);\n",
+            "}\n",
+            "fn decoy_string(root: &Path, p: &Path) {\n",
+            "    let _decoy = \"let prefix = format!(\\\"{UNFINISHED}\\\")\";\n",
+            "    let prefix = \"chorus-\";\n",
+            "    let _ = remove_named(root, p, &prefix);\n",
+            "}\n",
+        )
+        .to_string(),
+    )];
+    assert_eq!(
+        offenders(&functions_in_the_sources(&bypasses), SNAPSHOT_DELETE_ALLOWED, deletes_a_snapshot),
+        vec![
+            "backup.rs: fn const_prefix",
+            "backup.rs: fn date_prefix",
+            "backup.rs: fn decoy_string",
+            "backup.rs: fn empty_prefix",
+            "backup.rs: fn shadowed_let",
+            "backup.rs: fn wrong_let",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>()
+    );
+
+    let allowed = [(
+        "backup.rs".to_string(),
+        concat!(
+            "fn sweep_ok(root: &Path, p: &Path) {\n",
+            "    let prefix = format!(\"{UNFINISHED}chorus-\");\n",
+            "    let _ = remove_named(root, p, &prefix);\n",
+            "}\n",
+            "fn unfinished_ok(root: &Path, p: &Path) { let _ = remove_named(root, p, UNFINISHED); }\n",
+            "fn restore_ok(root: &Path, p: &Path) { let _ = remove_named(root, p, RESTORE_SCRATCH); }\n",
+        )
+        .to_string(),
+    )];
+    assert!(
+        offenders(&functions_in_the_sources(&allowed), SNAPSHOT_DELETE_ALLOWED, deletes_a_snapshot).is_empty(),
+        "legitimate scratch-prefix calls must be allowed"
     );
 }

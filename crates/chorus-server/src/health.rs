@@ -185,4 +185,67 @@ mod tests {
         // the flat number and the data volume come from the same `statvfs`
         assert_eq!(disk["disk_free_bytes"], disk["disk"]["volumes"]["data"]["free_bytes"]);
     }
+
+    /// D7 r10 Finding 9: `latest_backup` must inspect snapshot branches lazily via
+    /// `backup::live_branch_snapshots` and stop on the newest verified live-branch snapshot rather
+    /// than reading manifests and opening SQLite on every older historical snapshot.
+    #[test]
+    fn health_latest_backup_checks_branch_lazily_until_first_live_match() {
+        let target =
+            std::env::var_os("CARGO_TARGET_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = crate::private_fs::Tree(target.join(format!("health-lazy-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&root.0).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.server.data_dir = root.0.join("data");
+        cfg.backup.dir = Some(root.0.join("backups"));
+        fs::create_dir_all(&cfg.server.data_dir).unwrap();
+        {
+            let mut conn = crate::db::open(&cfg.db_path()).unwrap();
+            crate::db::migrate(&mut conn).unwrap();
+        }
+        let backups = cfg.backup_dir();
+
+        // One verified snapshot on a separate branch with a newer directory stamp.
+        let mut other_cfg = Config::default();
+        other_cfg.server.data_dir = root.0.join("other-data");
+        other_cfg.backup.dir = Some(backups.clone());
+        fs::create_dir_all(&other_cfg.server.data_dir).unwrap();
+        {
+            let mut conn = crate::db::open(&other_cfg.db_path()).unwrap();
+            crate::db::migrate(&mut conn).unwrap();
+            crate::db::set_meta(&conn, "branch_id", "other-branch").unwrap();
+        }
+        let other_snap = crate::backup::create(&other_cfg, None).unwrap();
+        let other_dest = backups.join("chorus-20990101-000000-00000001");
+        fs::rename(&other_snap, &other_dest).unwrap();
+
+        // Three verified snapshots on the live branch; cloning the live copy with distinct date
+        // names and verifying each gives deterministic newest-first order without sleeping.
+        let live_seed = crate::backup::create(&cfg, None).unwrap();
+        for name in ["chorus-20250101-000000-00000001", "chorus-20250102-000000-00000001"] {
+            let dir = backups.join(name);
+            fs::create_dir(&dir).unwrap();
+            fs::copy(live_seed.join("chorus.db"), dir.join("chorus.db")).unwrap();
+            fs::copy(live_seed.join("manifest.json"), dir.join("manifest.json")).unwrap();
+            crate::backup::check_restorable(&dir, &backups).unwrap();
+        }
+        let newest_live = backups.join("chorus-20250103-000000-00000001");
+        fs::rename(&live_seed, &newest_live).unwrap();
+        let expected_snap = crate::backup::Snapshot::open(&newest_live).unwrap();
+        let expected = json!({
+            "at": expected_snap.manifest().created_at_ms,
+            "size_bytes": expected_snap.content_bytes().unwrap(),
+        });
+
+        crate::backup::take_branch_read_count();
+        let got = latest_backup(&cfg).unwrap();
+        let branch_reads = crate::backup::take_branch_read_count();
+
+        assert_eq!(got, Some(expected));
+        assert_eq!(
+            branch_reads, 2,
+            "latest_backup must stop after checking the newer other-branch snapshot and the first live-branch match"
+        );
+    }
 }

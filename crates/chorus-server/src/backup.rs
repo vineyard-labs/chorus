@@ -795,9 +795,29 @@ fn live_branch(cfg: &Config) -> Option<String> {
 /// names one) must agree with. `None` when either cannot be read or they disagree - a copy whose
 /// line of history is not known is never deleted and never authorizes a deletion.
 fn snapshot_branch(snapshot: &Path) -> Option<String> {
+    record_branch_read();
     let named = read_bounded_manifest(snapshot).ok()?.branch_id;
     let held = branch(&open_immutable_readonly(&snapshot.join(DATABASE_NAME)).ok()?).ok()?;
     named.is_none_or(|named| named == held).then_some(held)
+}
+
+#[cfg(test)]
+thread_local! {
+    static BRANCH_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn record_branch_read() {
+    BRANCH_READS.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(not(test))]
+fn record_branch_read() {}
+
+/// Tests only: number of `snapshot_branch` checks run on this thread since the previous call.
+#[cfg(test)]
+pub(crate) fn take_branch_read_count() -> usize {
+    BRANCH_READS.with(|count| count.replace(0))
 }
 
 /// The one answer to "is this snapshot on the live database's branch" (round 7 item 2): rotation's
@@ -1990,13 +2010,17 @@ pub fn snapshots(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
 }
 
 /// Verified snapshots in `cfg`'s backup directory that belong to the live database's branch,
-/// newest first (round 9/10 finding 5). Fails closed to empty if the live database's branch cannot
-/// be read, so pre-restore snapshots never suppress tonight's backup or appear as latest in health.
-pub(crate) fn live_branch_snapshots(cfg: &Config) -> anyhow::Result<Vec<PathBuf>> {
-    let Some(live) = live_branch(cfg) else {
-        return Ok(Vec::new());
+/// newest first (round 9/10 finding 5, evaluated lazily so callers such as `health::latest_backup`
+/// stop on the first match without opening SQLite on older copies). Fails closed to empty if the
+/// live database's branch cannot be read, so pre-restore snapshots never suppress tonight's backup
+/// or appear as latest in health.
+pub(crate) fn live_branch_snapshots(cfg: &Config) -> anyhow::Result<impl Iterator<Item = PathBuf>> {
+    let live = live_branch(cfg);
+    let list = match live.as_ref() {
+        Some(_) => snapshots(&cfg.backup_dir())?,
+        None => Vec::new(),
     };
-    Ok(snapshots(&cfg.backup_dir())?.into_iter().filter(|path| on_branch(path, &live)).collect())
+    Ok(list.into_iter().filter(move |path| live.as_deref().is_some_and(|branch| on_branch(path, branch))))
 }
 
 /// The names under `root` that look like a published snapshot but are not complete ones: what an
@@ -2024,9 +2048,7 @@ fn ineligible_snapshot_dirs(root: &Path) -> Vec<String> {
 /// Every night takes a copy (D-484), so nothing new is not a reason to take none.
 fn has_snapshot_for(cfg: &Config, date: &str) -> anyhow::Result<bool> {
     let prefix = format!("chorus-{date}");
-    Ok(live_branch_snapshots(cfg)?
-        .iter()
-        .any(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&prefix))))
+    Ok(live_branch_snapshots(cfg)?.any(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&prefix))))
 }
 
 /// Keep the newest snapshot for each day, Monday-based week and month up to each configured count.
