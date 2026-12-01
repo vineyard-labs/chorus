@@ -123,6 +123,43 @@ impl PoolLock {
         Ok(Self(file))
     }
 
+    /// Try once to join the runs copying into the pool without blocking. Returns `Ok(None)` when an
+    /// exclusive holder owns the pool right now, and propagates non-contention I/O errors immediately.
+    pub(crate) fn try_share(root: &Path) -> std::io::Result<Option<Self>> {
+        #[cfg(windows)]
+        {
+            match open_pool_lock(root, true, true) {
+                Ok(file) => Ok(Some(Self(file))),
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        || matches!(error.raw_os_error(), Some(32 | 33)) =>
+                {
+                    Ok(None)
+                }
+                Err(error) => Err(error),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let file = open_pool_lock(root, true, true)?;
+            #[cfg(unix)]
+            {
+                use rustix::fs::{FlockOperation, flock};
+                match flock(&file, FlockOperation::NonBlockingLockShared) {
+                    Ok(()) => Ok(Some(Self(file))),
+                    Err(err) => {
+                        let io = std::io::Error::from(err);
+                        if io.kind() == std::io::ErrorKind::WouldBlock { Ok(None) } else { Err(io) }
+                    }
+                }
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                Ok(Some(Self(file)))
+            }
+        }
+    }
+
     /// The reclaimer's claim: `None` while any run holds the pool, which is not a failure (the next
     /// rotation asks again).
     pub(crate) fn try_exclusive(root: &Path) -> std::io::Result<Option<Self>> {

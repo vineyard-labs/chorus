@@ -522,6 +522,21 @@ fn exclusive_pool_claim(root: &Path) -> std::io::Result<Option<crate::private_fs
     }
 }
 
+/// The pool's shared claim, asked again for up to [`POOL_WAIT`] while an exclusive holder
+/// (rotation, reclaim, or a purge's pool step) briefly owns the pool.
+fn share_pool_claim(root: &Path) -> std::io::Result<crate::private_fs::PoolLock> {
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(claim) = crate::private_fs::PoolLock::try_share(root)? {
+            return Ok(claim);
+        }
+        if started.elapsed() >= POOL_WAIT {
+            return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "the backup pool is busy"));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Every hash a complete snapshot directory on disk names: what a pool file has to stay for because
 /// a restore could still need it (round 5 rule 1, D-466). This answers the *protecting* question,
 /// not the *is it good* one: it reads every complete snapshot - verified, unverified, published by
@@ -928,34 +943,28 @@ fn create_with(
     ensure!(cfg.db_path().is_file(), "the server database does not exist");
     let pinned = private_root(&to.map(Path::to_path_buf).unwrap_or_else(|| cfg.backup_dir()))?;
     let root = pinned.path().to_path_buf();
-    // a run copying into the shared pool is visible to the reclaimer, which then leaves it alone
-    // (Astra R6-7)
-    let mut pool_claim = Some(crate::private_fs::PoolLock::share(&root).map_err(redacted("the backup pool is busy"))?);
+    // A run copying into the shared pool holds the shared claim continuously across its attempt(s)
+    // so the reclaimer cannot run in between a discarded attempt and its retry; only after the run
+    // drops its shared claim does it reclaim blobs a discarded attempt wrote (round 10 finding 3).
+    let pool_claim = share_pool_claim(&root).map_err(redacted("the backup pool is busy"))?;
     sweep_unfinished(&root);
     let mut discarded = false;
+    let mut outcome = Err(anyhow::anyhow!("a purge kept committing while the backup was taken; no snapshot was kept"));
     for attempt in 0..2 {
-        if pool_claim.is_none() {
-            pool_claim = Some(crate::private_fs::PoolLock::share(&root).map_err(redacted("the backup pool is busy"))?);
-        }
         match take(cfg, &root, &sync_file) {
-            Ok(Some(snapshot)) => return Ok(snapshot),
+            Ok(Some(snapshot)) => {
+                outcome = Ok(snapshot);
+                break;
+            }
             Ok(None) => {
-                // a purge committed while the copy was made: nothing of it was published, so drop
-                // the shared pool claim and reclaim any blobs that discarded attempt placed into the
-                // shared pool (round 9/10 finding 7), then retry once.
                 discarded = true;
-                drop(pool_claim.take());
-                let _ = reclaim_pool_in(&root);
                 if attempt == 0 {
                     tracing::warn!("a purge committed while the backup was taken; taking the snapshot again");
                 }
             }
             Err(error) => {
-                drop(pool_claim.take());
-                if discarded {
-                    let _ = reclaim_pool_in(&root);
-                }
-                return Err(error);
+                outcome = Err(error);
+                break;
             }
         }
     }
@@ -963,7 +972,7 @@ fn create_with(
     if discarded {
         let _ = reclaim_pool_in(&root);
     }
-    anyhow::bail!("a purge kept committing while the backup was taken; no snapshot was kept")
+    outcome
 }
 
 /// What a snapshot is built under (`.unfinished-chorus-<stamp>-<rand>`) inside the backup
@@ -1021,6 +1030,15 @@ fn take(
     cfg: &Config,
     root: &Path,
     sync_file: &impl Fn(&File) -> std::io::Result<()>,
+) -> anyhow::Result<Option<PathBuf>> {
+    take_with_sync_dir(cfg, root, sync_file, &crate::private_fs::sync_dir)
+}
+
+fn take_with_sync_dir(
+    cfg: &Config,
+    root: &Path,
+    sync_file: &impl Fn(&File) -> std::io::Result<()>,
+    sync_root: &impl Fn(&Path) -> std::io::Result<()>,
 ) -> anyhow::Result<Option<PathBuf>> {
     let (stamp, _) = local_stamp()?;
     let name = format!("chorus-{stamp}-{:08x}", rand::random::<u32>());
@@ -1125,12 +1143,12 @@ fn take(
         if published.symlink_metadata().is_ok() || fs::rename(&snapshot, &published).is_err() {
             anyhow::bail!("the snapshot could not be published");
         }
-        if crate::private_fs::sync_dir(root).is_err() {
+        if sync_root(root).is_err() {
             // Undo this run's publication by moving back to its unfinished scratch name and marking
-            // it as an interrupted attempt before unlinking via `UNFINISHED` (round 9/10 finding 8).
+            // it as an interrupted attempt before the cleanup arm below tries `remove_named`
+            // (round 10 finding 7).
             if fs::rename(&published, &snapshot).is_ok() {
                 let _ = crate::private_fs::RunLock::hold(&snapshot.join(crate::private_fs::SCRATCH_MARKER));
-                let _ = remove_named(root, &snapshot, UNFINISHED);
             }
             anyhow::bail!("the snapshot could not be made durable");
         }
@@ -1140,15 +1158,23 @@ fn take(
     match result {
         Ok(Some(snapshot)) => Ok(Some(snapshot)),
         Ok(None) => {
-            release_snapshot_marker(&mut lock, &snapshot);
-            let _ = remove_named(root, &snapshot, UNFINISHED);
+            discard_unfinished_snapshot(&mut lock, root, &snapshot);
             Ok(None)
         }
         Err(error) => {
-            release_snapshot_marker(&mut lock, &snapshot);
-            let _ = remove_named(root, &snapshot, UNFINISHED);
+            discard_unfinished_snapshot(&mut lock, root, &snapshot);
             Err(error)
         }
+    }
+}
+
+/// Release any open scratch-marker handle without unlinking `SCRATCH_MARKER`, then delete the
+/// `.unfinished-*` directory. If `remove_named` fails, ensure `SCRATCH_MARKER` remains on disk
+/// (unheld) so `sweep_unfinished` can clean up the leftover directory on a later run.
+fn discard_unfinished_snapshot(lock: &mut Option<crate::private_fs::RunLock>, root: &Path, snapshot: &Path) {
+    *lock = None;
+    if remove_named(root, snapshot, UNFINISHED).is_err() && snapshot.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        let _ = crate::private_fs::RunLock::hold(&snapshot.join(crate::private_fs::SCRATCH_MARKER));
     }
 }
 
@@ -5291,6 +5317,192 @@ mod tests {
         fs::write(snapshot.join(MANIFEST_NAME), &saved_manifest).unwrap();
         check_restorable(&snapshot, &work).unwrap();
         assert!(is_verified(&snapshot));
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// D7 r10 Finding 3a: when attempt 0 is discarded because a purge committed mid-copy,
+    /// `create_with` must keep its shared pool claim across the retry and reclaim the pool only
+    /// after the retry finishes, so a concurrent rotation cannot steal the lock in between and
+    /// fail attempt 1 with `"the backup pool is busy"`.
+    #[test]
+    fn create_keeps_shared_pool_claim_across_retry_and_reclaims_after_attempt_finishes() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-retry-claim-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (cfg, hash) = data_with_one_attachment(&src.0);
+        let root = cfg.backup_dir();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hook_calls = calls.clone();
+        let hook_hash = hash.clone();
+        let seen_during_attempt_1 = std::sync::Arc::new(std::sync::Mutex::new(None::<(usize, usize)>));
+        let seen_slot = seen_during_attempt_1.clone();
+
+        after_db_copy(Some(Box::new(move |live: &Path| {
+            let n = hook_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                let c = Connection::open(live).unwrap();
+                c.execute("DELETE FROM blob WHERE hash = ?1", [&hook_hash]).unwrap();
+                db::set_meta(&c, "purge_generation", "1").unwrap();
+            } else {
+                *seen_slot.lock().unwrap() = Some(take_pool_work_counts());
+            }
+        })));
+        take_pool_work_counts();
+        let snapshot = create(&cfg, None).unwrap();
+        after_db_copy(None);
+        let after = take_pool_work_counts();
+
+        assert!(snapshot.is_dir());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2, "must run two attempts");
+        assert_eq!(
+            *seen_during_attempt_1.lock().unwrap(),
+            Some((0, 0)),
+            "create_with must not drop the shared claim and run reclaim_pool_in before attempt 1"
+        );
+        assert_eq!(after, (0, 1), "reclaim runs once after attempt 1 finishes and drops the shared claim");
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// D7 r10 Finding 3b: `create` waits briefly for a concurrent exclusive pool holder instead of
+    /// failing immediately with `"the backup pool is busy"`.
+    #[test]
+    fn create_retries_briefly_when_pool_is_held_exclusively() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-pool-wait-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (cfg, _) = data_with_one_attachment(&src.0);
+        let root = cfg.backup_dir();
+        let pinned = private_root(&root).unwrap();
+        let exclusive = crate::private_fs::PoolLock::try_exclusive(pinned.path()).unwrap().expect("pool free");
+        drop(pinned);
+
+        let bg_cfg = cfg.clone();
+        let handle = std::thread::spawn(move || create(&bg_cfg, None));
+        std::thread::sleep(Duration::from_millis(150));
+        drop(exclusive);
+
+        let snapshot = handle.join().unwrap().expect("create must wait briefly for exclusive pool claim");
+        assert!(snapshot.is_dir());
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    fn lock_snapshot_subentry(snapshot: &Path) -> Box<dyn FnOnce(&Path)> {
+        let lock_dir = snapshot.join("locked-sub");
+        fs::create_dir(&lock_dir).unwrap();
+        let locked = lock_dir.join("hold");
+        fs::write(&locked, b"hold").unwrap();
+        #[cfg(windows)]
+        {
+            let user = crate::private_fs::windows::tests::current_user_sid();
+            crate::private_fs::windows::tests::set_dacl(&locked, "D:P");
+            crate::private_fs::windows::tests::set_dacl(&lock_dir, "D:P");
+            Box::new(move |current_snapshot: &Path| {
+                let current_dir = current_snapshot.join("locked-sub");
+                let current_locked = current_dir.join("hold");
+                crate::private_fs::windows::tests::set_dacl(&current_dir, &format!("D:P(A;OICI;FA;;;{user})"));
+                crate::private_fs::windows::tests::set_dacl(&current_locked, &format!("D:P(A;;FA;;;{user})"));
+            })
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&lock_dir, fs::Permissions::from_mode(0o500)).unwrap();
+            Box::new(move |current_snapshot: &Path| {
+                let _ = fs::set_permissions(current_snapshot.join("locked-sub"), fs::Permissions::from_mode(0o700));
+            })
+        }
+    }
+
+    fn assert_leftover_abandoned_and_sweep(
+        root: &Path,
+        restore_acl: &std::sync::Mutex<Option<Box<dyn FnOnce(&Path)>>>,
+        msg: &str,
+    ) {
+        let unfinished: Vec<PathBuf> = fs::read_dir(root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.file_name().is_some_and(|n| is_unfinished_name(&n.to_string_lossy())))
+            .collect();
+        assert_eq!(unfinished.len(), 1, "expected leftover unfinished dir: {unfinished:?}");
+        assert!(crate::private_fs::RunLock::abandoned(&unfinished[0].join(crate::private_fs::SCRATCH_MARKER)), "{msg}");
+        if let Some(restore) = restore_acl.lock().unwrap().take() {
+            restore(&unfinished[0]);
+        }
+        sweep_unfinished_older(root, Duration::ZERO);
+        assert!(!unfinished[0].exists(), "sweep_unfinished must clean up the leftover directory");
+    }
+
+    /// D7 r10 Finding 7: when `take`'s cleanup fails to unlink `.unfinished-chorus-*` (including on
+    /// the `sync_dir` undo path after renaming a published snapshot back), it must preserve
+    /// `SCRATCH_MARKER` (unheld) so `sweep_unfinished` can clean up the leftover copy later.
+    #[test]
+    fn take_err_and_sync_undo_preserve_scratch_marker_when_remove_named_fails() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-undo-marker-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (cfg, _) = data_with_one_attachment(&src.0);
+        let root = cfg.backup_dir();
+        let pinned = private_root(&root).unwrap();
+
+        // Case 1: `sync_dir` fails after publication rename, undo renames back to `.unfinished-*`,
+        // and `remove_named` fails because an entry inside the directory cannot be deleted.
+        let restore_acl: std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnOnce(&Path)>>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let slot = restore_acl.clone();
+        let err = take_with_sync_dir(&cfg, pinned.path(), &|file| file.sync_all(), &|dir| {
+            let published = fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| p.file_name().is_some_and(|n| is_snapshot_name(&n.to_string_lossy())))
+                .expect("published snapshot must exist before sync_dir");
+            *slot.lock().unwrap() = Some(lock_snapshot_subentry(&published));
+            Err(std::io::Error::other("injected sync_dir failure"))
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("could not be made durable"), "{err:#}");
+        assert_leftover_abandoned_and_sweep(
+            pinned.path(),
+            &restore_acl,
+            "sync_dir undo must leave SCRATCH_MARKER intact and unheld when remove_named fails",
+        );
+
+        // Case 2: generic pre-publish `Err` (sync_file failure) when `remove_named` fails.
+        // Clear Case 1's pooled blob so `copy_blobs` writes a new pool file and invokes `sync_file`.
+        let _ = fs::remove_dir_all(pinned.path().join(BLOB_POOL));
+        let restore_acl2: std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnOnce(&Path)>>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let slot2 = restore_acl2.clone();
+        let root_for_hook = pinned.path().to_path_buf();
+        after_db_copy(Some(Box::new(move |_| {
+            let dir = fs::read_dir(&root_for_hook)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| p.file_name().is_some_and(|n| is_unfinished_name(&n.to_string_lossy())))
+                .expect("unfinished snapshot dir must exist after db copy");
+            *slot2.lock().unwrap() = Some(lock_snapshot_subentry(&dir));
+        })));
+        let err2 = take_with_sync_dir(
+            &cfg,
+            pinned.path(),
+            &|_| Err(std::io::Error::other("injected sync_file failure")),
+            &crate::private_fs::sync_dir,
+        )
+        .unwrap_err();
+        after_db_copy(None);
+        assert!(format!("{err2:#}").contains("injected sync_file failure"), "{err2:#}");
+        assert_leftover_abandoned_and_sweep(
+            pinned.path(),
+            &restore_acl2,
+            "take Err cleanup must leave SCRATCH_MARKER intact and unheld when remove_named fails",
+        );
+
+        drop(pinned);
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&src.0).unwrap();
     }
