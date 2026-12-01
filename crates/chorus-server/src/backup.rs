@@ -890,6 +890,10 @@ thread_local! {
     /// Tests only: run after [`stage`] has read and verified a snapshot and before its answer can be
     /// certified - the exact window a second writer could swap the manifest in (round 5 rule 3).
     static AFTER_STAGE: std::cell::RefCell<Option<AfterStage>> = const { std::cell::RefCell::new(None) };
+    /// Tests only: run inside [`stage`] immediately before `verify_rebuild(&database)`, receiving
+    /// the staged database path so tests can inject an environment error such as a pre-created
+    /// `chorus.verify.db`.
+    static BEFORE_VERIFY_REBUILD: std::cell::RefCell<Option<AfterStage>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Arm (or disarm with `None`) what [`check_restorable`] runs between [`stage`]'s answer and the
@@ -897,6 +901,12 @@ thread_local! {
 #[cfg(test)]
 fn after_stage(f: Option<AfterStage>) {
     AFTER_STAGE.with(|hook| *hook.borrow_mut() = f);
+}
+
+/// Arm (or disarm with `None`) what [`stage`] runs immediately before `verify_rebuild`.
+#[cfg(test)]
+fn before_verify_rebuild(f: Option<AfterStage>) {
+    BEFORE_VERIFY_REBUILD.with(|hook| *hook.borrow_mut() = f);
 }
 
 /// Create one self-describing snapshot directory inside `to` (or configured `backup.dir`).
@@ -1539,13 +1549,16 @@ pub fn check_restorable(from: &Path, work: &Path) -> anyhow::Result<()> {
     let (scratch, checked, _) = match stage(from, work.path(), |_| Ok(())) {
         Ok(staged) => staged,
         Err(StageFailure::Defect(error)) => {
-            // Round 9/10 finding 3: when staging proves the snapshot itself is defective, clear
-            // any stale verified marker so rotation, health, and scheduling stop trusting it. Host
-            // or work-dir infrastructure failures leave an otherwise valid marker untouched.
+            // Round 9/10 finding 3: when staging proves the snapshot's data is defective while its
+            // manifest is intact (checksum, inventory, blob, or SQLite integrity), clear any stale
+            // verified marker so rotation, health, and scheduling stop trusting it. Manifest-level
+            // failures (where `marker_digest` already returns `None` and preserving `verified.json`
+            // keeps `pool_references` fail-closed) and post-checksum infra/resource failures leave
+            // `verified.json` untouched.
             let _ = clear_marker(from);
             return Err(error);
         }
-        Err(StageFailure::Infra(error)) => return Err(error),
+        Err(StageFailure::ManifestDefect(error) | StageFailure::Infra(error)) => return Err(error),
     };
     drop(scratch);
     #[cfg(test)]
@@ -1675,7 +1688,13 @@ fn restore_with_hook(
 /// a new history branch (round 7 item 2): it names a fresh random branch and the one the snapshot
 /// was on, before any server opens it.
 enum StageFailure {
+    /// A snapshot defect that leaves `manifest.json` intact (`verified.json` must be cleared).
     Defect(anyhow::Error),
+    /// A manifest-level defect (`NotFound`, `TooLarge`, `Invalid`): `marker_digest` already returns
+    /// `None` without touching `verified.json`, and keeping `verified.json` preserves fail-closed
+    /// `pool_references` behavior during the same pass.
+    ManifestDefect(anyhow::Error),
+    /// An environment, work-dir, or post-checksum resource failure (leave `verified.json` untouched).
     Infra(anyhow::Error),
 }
 
@@ -1684,9 +1703,22 @@ impl StageFailure {
         Self::Infra(error.into())
     }
 
+    fn post_checksum_sqlite<E: Into<anyhow::Error>>(category: &'static str, error: E) -> Self {
+        let error: anyhow::Error = error.into();
+        let corrupt = error.chain().any(|cause| {
+            cause.downcast_ref::<rusqlite::Error>().is_some_and(|sql| {
+                matches!(
+                    sql.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+                )
+            })
+        });
+        if corrupt { Self::Defect(anyhow::anyhow!(category)) } else { Self::Infra(anyhow::anyhow!(category)) }
+    }
+
     fn into_anyhow(self) -> anyhow::Error {
         match self {
-            Self::Defect(error) | Self::Infra(error) => error,
+            Self::Defect(error) | Self::ManifestDefect(error) | Self::Infra(error) => error,
         }
     }
 }
@@ -1708,7 +1740,7 @@ fn stage(
     let staging = scratch.create_tree().map_err(StageFailure::Infra)?;
     let (manifest, checked) = read_manifest_status(from).map_err(|error| match error {
         ManifestError::NotFound(_) | ManifestError::TooLarge(_) | ManifestError::Invalid(_) => {
-            StageFailure::Defect(error.into_anyhow())
+            StageFailure::ManifestDefect(error.into_anyhow())
         }
         ManifestError::Io(_) => StageFailure::Infra(error.into_anyhow()),
     })?;
@@ -1772,23 +1804,35 @@ fn stage(
         }
         let restored = {
             // Fixed categories from here on: SQLite's text can quote what the snapshot's schema
-            // supplies, and the open helper names the staging path (Astra R8-12).
-            let mut conn = db::open(&database)
-                .map_err(redacted("the snapshot's database could not be opened"))
-                .map_err(StageFailure::Defect)?;
-            let integrity: String = conn
-                .query_row("PRAGMA integrity_check", [], |r| r.get(0))
-                .map_err(redacted("the snapshot's database could not be checked"))
-                .map_err(StageFailure::Defect)?;
+            // supplies, and the open helper names the staging path (Astra R8-12). Once
+            // `database_sha256`, blobs, and inventory all matched the certified manifest, only
+            // corruption (`integrity != "ok"` or `SQLITE_CORRUPT`/`NOTADB`) counts as a snapshot
+            // defect; resource/environment failures (`SQLITE_FULL`, `IOERR`, `CANTOPEN`, `BUSY`,
+            // `NOMEM`, staging `verify.db` collisions, prepare/sync errors) classify as `Infra`.
+            let mut conn = db::open(&database).map_err(|error| {
+                StageFailure::post_checksum_sqlite("the snapshot's database could not be opened", error)
+            })?;
+            let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).map_err(|error| {
+                StageFailure::post_checksum_sqlite("the snapshot's database could not be checked", error)
+            })?;
             if integrity != "ok" {
                 return Err(StageFailure::Defect(anyhow::anyhow!("SQLite integrity check failed")));
             }
             // a snapshot from an older build: bring the copy (never the snapshot) to this schema
             // first, so the rebuild below and the server that opens it agree on the tables
-            db::migrate(&mut conn)
-                .map_err(redacted("the snapshot's database could not be migrated to this version"))
-                .map_err(StageFailure::Defect)?;
-            verify_rebuild(&database).map_err(StageFailure::Defect)?;
+            db::migrate(&mut conn).map_err(|error| {
+                StageFailure::post_checksum_sqlite(
+                    "the snapshot's database could not be migrated to this version",
+                    error,
+                )
+            })?;
+            #[cfg(test)]
+            BEFORE_VERIFY_REBUILD.with(|hook| {
+                if let Some(armed) = hook.borrow().as_ref() {
+                    armed(&database);
+                }
+            });
+            verify_rebuild(&database).map_err(StageFailure::Infra)?;
             (|| -> anyhow::Result<Restored> {
                 let epoch = db::meta(&conn, "epoch")?.and_then(|s| s.parse::<u64>().ok()).unwrap_or(1) + 1;
                 db::set_meta(&conn, "epoch", &epoch.to_string())?;
@@ -1801,7 +1845,7 @@ fn stage(
                 Ok(restored)
             })()
             .map_err(redacted("the restored database could not be prepared for serving"))
-            .map_err(StageFailure::Defect)?
+            .map_err(StageFailure::Infra)?
         };
         // Every directory entry this run made is on disk before the tree is published, and the
         // publication before success is reported, so a power loss after "restored" cannot lose part
@@ -5143,6 +5187,110 @@ mod tests {
         let work = src.0.join("work");
         fs::create_dir(&work).unwrap();
         check_restorable(&snapshot, &work).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// D7 r10 Finding 1: once `stage` has verified `manifest.database_sha256`, every blob, and the
+    /// attachment inventory, a post-checksum environment/resource failure (such as `verify_rebuild`
+    /// failing when `chorus.verify.db` already exists or on disk exhaustion) must classify as
+    /// `StageFailure::Infra` and preserve `verified.json`, so health and nightly scheduling keep
+    /// trusting an otherwise certified snapshot.
+    #[test]
+    fn post_checksum_rebuild_infra_failure_keeps_verified_marker() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-rebuild-infra-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (mut cfg, _) = data_with_one_attachment(&src.0);
+        cfg.backup.keep_daily = 1;
+        cfg.backup.keep_weekly = 0;
+        cfg.backup.keep_monthly = 0;
+        let root = cfg.backup_dir();
+        let older = rename_night(&root, create(&cfg, None).unwrap(), "20200101", "0000beef");
+        advance_op_log(&cfg);
+        let newer = create(&cfg, None).unwrap();
+        assert!(newer.join(VERIFIED).is_file());
+        assert!(is_verified(&newer));
+
+        let work = src.0.join("work");
+        fs::create_dir(&work).unwrap();
+        before_verify_rebuild(Some(Box::new(|database: &Path| {
+            fs::write(database.with_extension("verify.db"), b"preexisting staging conflict").unwrap();
+        })));
+        let err = check_restorable(&newer, &work).unwrap_err();
+        assert!(format!("{err:#}").contains("the rebuild verification copy failed"), "{err:#}");
+        assert!(
+            newer.join(VERIFIED).is_file() && is_verified(&newer),
+            "post-checksum infra failure in check_restorable must keep verified.json"
+        );
+        assert_eq!(
+            crate::health::latest_backup(&cfg).unwrap().unwrap()["at"],
+            Snapshot::open(&newer).unwrap().manifest().created_at_ms
+        );
+
+        rotate(&cfg).unwrap();
+        before_verify_rebuild(None);
+        assert!(older.join(MANIFEST_NAME).is_file(), "doomed copy stays when keeper check fails");
+        assert!(
+            newer.join(VERIFIED).is_file() && is_verified(&newer),
+            "rotation hitting post-checksum infra error must keep verified.json on keeper"
+        );
+        assert_eq!(
+            crate::health::latest_backup(&cfg).unwrap().unwrap()["at"],
+            Snapshot::open(&newer).unwrap().manifest().created_at_ms
+        );
+
+        check_restorable(&newer, &work).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// D7 r10 Finding 2: a missing, invalid, or oversized `manifest.json` encountered by
+    /// `check_restorable` must NOT delete `verified.json`; `marker_digest` already marks the
+    /// snapshot unverified, and leaving `verified.json` intact keeps `pool_references` fail-closed
+    /// so pool reclaim cannot delete its blobs during the same rotation pass.
+    #[test]
+    fn manifest_failure_in_check_restorable_preserves_verified_marker_for_pool_references() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src =
+            crate::private_fs::Tree(target.join(format!("backup-manifest-keep-marker-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (cfg, hash) = data_with_one_attachment(&src.0);
+        let root = cfg.backup_dir();
+        let snapshot = create(&cfg, None).unwrap();
+        let pooled = blob_path(&root.join(BLOB_POOL), &hash).unwrap();
+        assert!(pooled.is_file());
+        let saved_manifest = fs::read(snapshot.join(MANIFEST_NAME)).unwrap();
+        let work = src.0.join("work");
+        fs::create_dir(&work).unwrap();
+
+        // Case 1: invalid manifest JSON before check_restorable
+        fs::write(snapshot.join(MANIFEST_NAME), b"{truncated").unwrap();
+        assert!(check_restorable(&snapshot, &work).is_err());
+        assert!(!is_verified(&snapshot), "changed/corrupt manifest must not count as verified");
+        assert!(
+            snapshot.join(VERIFIED).is_file(),
+            "manifest-level failure must leave verified.json so pool_references stays fail-closed"
+        );
+        assert!(pool_references(&root).is_err(), "pool_references must fail closed while marker stays");
+        assert!(reclaim_pool(&cfg).is_err(), "reclaim_pool must fail closed");
+        assert!(pooled.is_file(), "pool blob must not be reclaimed");
+
+        // Case 2: missing manifest.json before check_restorable
+        fs::remove_file(snapshot.join(MANIFEST_NAME)).unwrap();
+        assert!(check_restorable(&snapshot, &work).is_err());
+        assert!(!is_verified(&snapshot), "missing manifest must not count as verified");
+        assert!(
+            snapshot.join(VERIFIED).is_file(),
+            "missing manifest must leave verified.json so pool_references stays fail-closed"
+        );
+        assert!(pool_references(&root).is_err(), "pool_references must fail closed on missing manifest with marker");
+        assert!(reclaim_pool(&cfg).is_err());
+        assert!(pooled.is_file(), "pool blob must survive missing manifest");
+
+        fs::write(snapshot.join(MANIFEST_NAME), &saved_manifest).unwrap();
+        check_restorable(&snapshot, &work).unwrap();
+        assert!(is_verified(&snapshot));
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&src.0).unwrap();
     }
