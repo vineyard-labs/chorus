@@ -51,7 +51,7 @@ pub enum KeyRule {
     Private,
     /// The key of an audience identified by this field. A member's missing or null
     /// `field_visibility.<part>` override inherits `visibility` from authenticated profile state.
-    /// The full name defaults to private (D-126, D-260).
+    /// The full name defaults to private (D-126, D-486).
     Audience(&'static str),
     /// **S**, the space's current epoch key (the author's **P** for an aside or a members-only
     /// message).
@@ -87,7 +87,7 @@ impl KeyRule {
     }
 }
 
-/// The audience a member profile part is sealed for (D-260, D-101, D-126), from the member's
+/// The audience a member profile part is sealed for (D-486, D-101, D-126), from the member's
 /// authenticated profile state (`visibility` and `field_visibility`, as `member.create`/`member.set`
 /// carry them). `part` is the part key: `name`, `pronouns`, `description`, `birthday`, `banner`.
 ///
@@ -170,7 +170,7 @@ pub const SEALED: &[(&str, &str, KeyRule)] = {
         ("system.set", "description", Private),
         ("system.set", "description_entities", Private),
         ("system.set", "terminology", Private),
-        // ENCRYPTION 2.2: member parts use the same audiences as profiles.rs (D-260).
+        // ENCRYPTION 2.2: member parts use the same audiences as profiles.rs (D-486).
         // The catalogue gains avatar_key and banner_key when E1 wires up sealing.
         ("member.create", "name", Audience("field_visibility.name")),
         ("member.create", "display_name", Audience("visibility")),

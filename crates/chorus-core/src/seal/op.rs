@@ -126,7 +126,7 @@ fn plain_value_problem(rule: KeyRule, path: &str, value: &Value) -> Option<(&'st
         Held::Envelope(..) => Some((
             "bad_input",
             Some(
-                "a plaintext record holds no envelope: a reseal starts from plaintext, since a writer                          without keys cannot vouch for an envelope already sealed (§8.2)",
+                "a plaintext record holds no envelope: a reseal starts from plaintext, since a writer without keys cannot vouch for an envelope already sealed (§8.2)",
             ),
         )),
         Held::Newer(_) => {
@@ -1145,20 +1145,8 @@ pub fn check(kind: &str, payload: &Value) -> Vec<(String, &'static str)> {
     server_failures(accept(Reader::Server, op, Bind::Skip, None))
 }
 
-/// [`check`] for a payload that is already classified: test builds only, for the regression that
-/// hands [`accept`] a classification the payload does not match. A sealed path the payload cannot
-/// resolve is `bad_input`, never a silent pass. The verdict is [`accept`]'s — the same one the writer and the
-/// readers ask — with the server's own answers: `must_seal` for a plaintext field,
-/// `newer_version` for an envelope of a later version (§8.2 refuses it as a new write), and the
-/// parse, form or `bad_size` code otherwise; a payload past the server's cap is one `bad_input`.
-#[cfg(all(test, feature = "seal"))]
-fn check_classified(kind: &str, classified: &classes::Classified, payload: &Value) -> Vec<(String, &'static str)> {
-    let op = OpParts { kind, scope: None, entity_id: None, account_id: None, event_id: None, payload };
-    server_failures(accept(Reader::Server, op, Bind::Skip, Some(classified)))
-}
-
 /// The server's answer to its verdict: a whole-record refusal as one `(path, code)` (an empty
-/// path), else every field's failure sorted by path. Shared by [`check`] and [`check_classified`].
+/// path), else every field's failure sorted by path.
 fn server_failures(verdict: Result<Verdict<'_, '_>, Failure>) -> Vec<(String, &'static str)> {
     let verdict = match verdict {
         Ok(verdict) => verdict,
@@ -2559,6 +2547,13 @@ mod tests {
         assert!(plan(parts("message.forward", "space:s1", Some("msg2"), &snapshot), None).is_err());
     }
 
+    /// [`check`] for a payload that is already classified: test-only helper for the regression
+    /// that hands [`accept`] a classification the payload does not match.
+    fn check_classified(kind: &str, classified: &classes::Classified, payload: &Value) -> Vec<(String, &'static str)> {
+        let op = OpParts { kind, scope: None, entity_id: None, account_id: None, event_id: None, payload };
+        server_failures(accept(Reader::Server, op, Bind::Skip, Some(classified)))
+    }
+
     /// A classified sealed path the payload cannot resolve is `bad_input` in `open` and `check`,
     /// never a skip (a skip is how a sealed value would go out in the clear). `plan`, by contrast,
     /// leaves out only a sealed path whose value is absent: a `null`.
@@ -3889,57 +3884,350 @@ mod open_tests {
         }
     }
 
-    /// This file's production text: the test modules cut out, comments dropped, line endings
-    /// normalised, so a marker is code, never a word in a doc comment.
-    fn production_source(source: &str) -> String {
-        let source = source.replace("\r\n", "\n");
-        let cut = source.find("#[cfg(all(test, feature = \"seal\"))]\nmod tests {").expect("the test module");
-        let mut text = source[..cut].to_string();
-        if let Some(start) = text.find("pub(crate) mod tests_counter {") {
-            let end = start + item_len(&text[start..]);
-            text.replace_range(start..end, "");
+    /// Strip `//` and nested `/* ... */` comments from Rust source while respecting strings,
+    /// raw strings, byte strings, and char literals so markers inside comments never trigger scans
+    /// and braces inside strings never desync item spans.
+    fn strip_rust_comments(source: &str) -> String {
+        let bytes = source.as_bytes();
+        let mut out = String::with_capacity(source.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            // line comment
+            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            // nested block comment
+            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                let mut depth = 1usize;
+                i += 2;
+                while i < bytes.len() && depth > 0 {
+                    if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        if bytes[i] == b'\n' {
+                            out.push('\n');
+                        }
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            // raw string: r"...", r#"..."#, br"...", br#"..."#
+            let raw_prefix = if bytes[i] == b'b' && i + 1 < bytes.len() && bytes[i + 1] == b'r' {
+                Some(2usize)
+            } else if bytes[i] == b'r' {
+                Some(1usize)
+            } else {
+                None
+            };
+            if let Some(plen) = raw_prefix
+                && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+            {
+                let mut j = i + plen;
+                while j < bytes.len() && bytes[j] == b'#' {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'"' {
+                    let hashes = j - (i + plen);
+                    let start = i;
+                    j += 1;
+                    while j < bytes.len() {
+                        if bytes[j] == b'"'
+                            && j + 1 + hashes <= bytes.len()
+                            && bytes[j + 1..j + 1 + hashes].iter().all(|&b| b == b'#')
+                        {
+                            j += 1 + hashes;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    out.push_str(&source[start..j]);
+                    i = j;
+                    continue;
+                }
+            }
+            // normal or byte string literal
+            let str_start = if bytes[i] == b'"' {
+                Some(i)
+            } else if bytes[i] == b'b'
+                && i + 1 < bytes.len()
+                && bytes[i + 1] == b'"'
+                && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+            {
+                Some(i + 1)
+            } else {
+                None
+            };
+            if let Some(q) = str_start {
+                let mut j = q + 1;
+                while j < bytes.len() {
+                    if bytes[j] == b'\\' {
+                        j = (j + 2).min(bytes.len());
+                    } else if bytes[j] == b'"' {
+                        j += 1;
+                        break;
+                    } else {
+                        j += 1;
+                    }
+                }
+                out.push_str(&source[i..j]);
+                i = j;
+                continue;
+            }
+            // char or byte-char literal (distinguished from lifetime `'a`)
+            if bytes[i] == b'\'' {
+                let next = i + 1;
+                if next < bytes.len() && bytes[next] == b'\\' {
+                    let mut j = next + 2;
+                    while j < bytes.len() && bytes[j] != b'\'' {
+                        j += 1;
+                    }
+                    if j < bytes.len() {
+                        j += 1;
+                    }
+                    out.push_str(&source[i..j]);
+                    i = j;
+                    continue;
+                }
+                if let Some(ch) = source[next..].chars().next() {
+                    let after = next + ch.len_utf8();
+                    if after < bytes.len() && bytes[after] == b'\'' {
+                        out.push_str(&source[i..after + 1]);
+                        i = after + 1;
+                        continue;
+                    }
+                }
+            }
+            let ch = source[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
         }
-        text.lines()
-            .filter(|line| !line.trim_start().starts_with("//"))
-            .map(|line| line.split(" // ").next().unwrap_or(line))
-            .collect::<Vec<_>>()
-            .join("\n")
+        out
     }
 
-    /// The length of the item starting at `text`, through the brace that closes its first `{`.
+    /// Skip past a string, raw string, or char literal starting at `i` in `text`, returning the
+    /// index just after it, or `None` if `i` does not start a literal.
+    fn skip_rust_literal(text: &str, i: usize) -> Option<usize> {
+        let bytes = text.as_bytes();
+        let raw_prefix = if bytes[i] == b'b' && i + 1 < bytes.len() && bytes[i + 1] == b'r' {
+            Some(2usize)
+        } else if bytes[i] == b'r' {
+            Some(1usize)
+        } else {
+            None
+        };
+        if let Some(plen) = raw_prefix
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            let mut j = i + plen;
+            while j < bytes.len() && bytes[j] == b'#' {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'"' {
+                let hashes = j - (i + plen);
+                j += 1;
+                while j < bytes.len() {
+                    if bytes[j] == b'"'
+                        && j + 1 + hashes <= bytes.len()
+                        && bytes[j + 1..j + 1 + hashes].iter().all(|&b| b == b'#')
+                    {
+                        return Some(j + 1 + hashes);
+                    }
+                    j += 1;
+                }
+                return Some(bytes.len());
+            }
+        }
+        if bytes[i] == b'"' {
+            let mut j = i + 1;
+            while j < bytes.len() {
+                if bytes[j] == b'\\' {
+                    j = (j + 2).min(bytes.len());
+                } else if bytes[j] == b'"' {
+                    return Some(j + 1);
+                } else {
+                    j += 1;
+                }
+            }
+            return Some(bytes.len());
+        }
+        if bytes[i] == b'\'' {
+            let next = i + 1;
+            if next < bytes.len() && bytes[next] == b'\\' {
+                let mut j = next + 2;
+                while j < bytes.len() && bytes[j] != b'\'' {
+                    j += 1;
+                }
+                return Some((j + 1).min(bytes.len()));
+            }
+            if let Some(ch) = text[next..].chars().next() {
+                let after = next + ch.len_utf8();
+                if after < bytes.len() && bytes[after] == b'\'' {
+                    return Some(after + 1);
+                }
+            }
+        }
+        None
+    }
+
+    /// Whether a `#[cfg(...)]` predicate references `test` as a standalone word.
+    fn is_test_cfg(attr: &str) -> bool {
+        let bytes = attr.as_bytes();
+        for (at, _) in attr.match_indices("test") {
+            let before_ok = at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_');
+            let end = at + 4;
+            let after_ok = end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A `.rs` file's production code: line endings normalised, comments stripped, and every
+    /// `#[cfg(test)]` / `#[cfg(all(test, ...))]` module, function, or statement removed cleanly.
+    fn production_source(source: &str) -> String {
+        let no_comments = strip_rust_comments(&source.replace("\r\n", "\n"));
+        let bytes = no_comments.as_bytes();
+        let mut out = String::with_capacity(no_comments.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if let Some(end) = skip_rust_literal(&no_comments, i) {
+                out.push_str(&no_comments[i..end]);
+                i = end;
+                continue;
+            }
+            if no_comments[i..].starts_with("#[cfg(") {
+                // find closing `]` of the attribute
+                let mut j = i + 2;
+                let mut bdepth = 1usize;
+                while j < bytes.len() && bdepth > 0 {
+                    if let Some(end) = skip_rust_literal(&no_comments, j) {
+                        j = end;
+                        continue;
+                    }
+                    match bytes[j] {
+                        b'[' => bdepth += 1,
+                        b']' => bdepth -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                let attr = &no_comments[i..j];
+                if is_test_cfg(attr) {
+                    // skip whitespace and any stacked attributes on the same test item
+                    let mut k = j;
+                    loop {
+                        while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                            k += 1;
+                        }
+                        if k + 1 < bytes.len() && bytes[k] == b'#' && bytes[k + 1] == b'[' {
+                            k += 2;
+                            let mut d = 1usize;
+                            while k < bytes.len() && d > 0 {
+                                if let Some(end) = skip_rust_literal(&no_comments, k) {
+                                    k = end;
+                                    continue;
+                                }
+                                match bytes[k] {
+                                    b'[' => d += 1,
+                                    b']' => d -= 1,
+                                    _ => {}
+                                }
+                                k += 1;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    // scan forward to either `;` (statement/use/decl) or `{ ... }` (mod/fn/block)
+                    let mut item_end = k;
+                    while item_end < bytes.len() {
+                        if let Some(end) = skip_rust_literal(&no_comments, item_end) {
+                            item_end = end;
+                            continue;
+                        }
+                        if bytes[item_end] == b';' {
+                            item_end += 1;
+                            break;
+                        }
+                        if bytes[item_end] == b'{' {
+                            item_end += item_len(&no_comments[item_end..]);
+                            break;
+                        }
+                        item_end += 1;
+                    }
+                    for b in &bytes[i..item_end] {
+                        if *b == b'\n' {
+                            out.push('\n');
+                        }
+                    }
+                    i = item_end;
+                    continue;
+                }
+            }
+            let ch = no_comments[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    }
+
+    /// The length of the item starting at `text`, through the brace that closes its first `{`,
+    /// ignoring braces inside string or char literals.
     fn item_len(text: &str) -> usize {
-        let open = text.find('{').expect("a body");
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
         let mut depth = 0usize;
-        for (i, c) in text[open..].char_indices() {
-            match c {
-                '{' => depth += 1,
-                '}' => {
+        while i < bytes.len() {
+            if let Some(end) = skip_rust_literal(text, i) {
+                i = end;
+                continue;
+            }
+            match bytes[i] {
+                b'{' => depth += 1,
+                b'}' if depth > 0 => {
                     depth -= 1;
                     if depth == 0 {
-                        return open + i + 1;
+                        return i + 1;
                     }
                 }
                 _ => {}
             }
+            i += 1;
         }
         panic!("an unclosed item");
     }
 
-    /// The length of the call starting at `text`, through the parenthesis that closes its first `(`.
+    /// The length of the call starting at `text`, through the parenthesis that closes its first
+    /// `(`, ignoring parentheses inside string or char literals.
     fn item_len_parens(text: &str) -> usize {
-        let open = text.find('(').expect("a call");
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
         let mut depth = 0usize;
-        for (i, c) in text[open..].char_indices() {
-            match c {
-                '(' => depth += 1,
-                ')' => {
+        while i < bytes.len() {
+            if let Some(end) = skip_rust_literal(text, i) {
+                i = end;
+                continue;
+            }
+            match bytes[i] {
+                b'(' => depth += 1,
+                b')' if depth > 0 => {
                     depth -= 1;
                     if depth == 0 {
-                        return open + i + 1;
+                        return i + 1;
                     }
                 }
                 _ => {}
             }
+            i += 1;
         }
         panic!("an unclosed call");
     }
@@ -3954,43 +4242,247 @@ mod open_tests {
         start..start + item_len(&text[start..])
     }
 
+    /// All `(fn_name, span)` ranges of functions in `text`, in source order.
+    fn fn_spans(text: &str) -> Vec<(String, std::ops::Range<usize>)> {
+        let bytes = text.as_bytes();
+        let mut spans = Vec::new();
+        for (at, _) in text.match_indices("fn ") {
+            if at > 0 && (bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_') {
+                continue;
+            }
+            let rest = &text[at + 3..];
+            let name_len = rest.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
+            if name_len == 0 {
+                continue;
+            }
+            let after = rest[name_len..].trim_start();
+            if !(after.starts_with('(') || after.starts_with('<')) {
+                continue;
+            }
+            // skip trait method signatures ending in `;` before `{`, ignoring `;` inside `[T; N]`
+            let mut j = at + 3 + name_len;
+            let mut sig_depth = 0usize;
+            let mut has_body = false;
+            while j < bytes.len() {
+                if let Some(end) = skip_rust_literal(text, j) {
+                    j = end;
+                    continue;
+                }
+                match bytes[j] {
+                    b'(' | b'[' => sig_depth += 1,
+                    b')' | b']' => sig_depth = sig_depth.saturating_sub(1),
+                    b'{' if sig_depth == 0 => {
+                        has_body = true;
+                        break;
+                    }
+                    b';' if sig_depth == 0 => break,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if has_body {
+                let end = at + item_len(&text[at..]);
+                spans.push((rest[..name_len].to_string(), at..end));
+            }
+        }
+        spans
+    }
+
+    /// The innermost function enclosing byte offset `at` in `spans`, if any.
+    fn enclosing_fn<'a>(spans: &'a [(String, std::ops::Range<usize>)], at: usize) -> Option<&'a str> {
+        spans.iter().filter(|(_, r)| r.contains(&at)).min_by_key(|(_, r)| r.len()).map(|(n, _)| n.as_str())
+    }
+
+    /// Every standalone `accept(...)` call in `text` (not `fn accept(` or `.accept(`) whose
+    /// enclosing `(rel_path, fn_name)` is not in `skip_allowed` and whose call text does not
+    /// explicitly pass `Bind::Measure(`.
+    fn unmeasured_accept_calls(rel_path: &str, text: &str, skip_allowed: &[(&str, &str)]) -> Vec<String> {
+        let bytes = text.as_bytes();
+        let spans = fn_spans(text);
+        let mut offenders = Vec::new();
+        for (at, _) in text.match_indices("accept(") {
+            if at > 0 && (bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_' || bytes[at - 1] == b'.') {
+                continue;
+            }
+            if text[..at].ends_with("fn ") {
+                continue;
+            }
+            let call = &text[at..at + item_len_parens(&text[at..])];
+            let function = enclosing_fn(&spans, at).unwrap_or_default();
+            if !skip_allowed.contains(&(rel_path, function)) && !call.contains("Bind::Measure(") {
+                offenders.push(format!("{rel_path}::{function}: {call}"));
+            }
+        }
+        offenders
+    }
+
+    /// Collect all `.rs` files under `dirs` relative to workspace `root`, sorted by normalised path.
+    fn collect_rs_files(root: &std::path::Path, dirs: &[&str]) -> Vec<(String, String)> {
+        fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+            let mut entries: Vec<_> = std::fs::read_dir(dir)
+                .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()))
+                .map(|r| r.unwrap().path())
+                .collect();
+            entries.sort();
+            for path in entries {
+                if path.is_dir() {
+                    walk(root, &path, out);
+                } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                    let rel = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                    let raw = std::fs::read_to_string(&path).unwrap();
+                    out.push((rel, raw));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for d in dirs {
+            walk(root, &root.join(d), &mut out);
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
     #[test]
     fn acceptance_and_limits_are_one_function_each() {
-        // laneB E1 fix-r6 item 1 (D-443): rounds 2-5 each found a writer path returning a record
-        // its reader refuses, because the reader's acceptance was composed separately in each
-        // consumer and the record limits lived in three places. Every limit is `limits`'s, every
-        // state-to-answer decision is `accept`'s, and every consumer calls `accept`.
-        let text = production_source(include_str!("op.rs"));
-        let span = |name: &str| fn_span(&text, name);
-        let outside = |allowed: &[std::ops::Range<usize>], marker: &str| -> Vec<String> {
-            text.match_indices(marker)
-                .filter(|(at, _)| !allowed.iter().any(|r| r.contains(at)))
-                .map(|(at, _)| text[..at].lines().last().unwrap_or_default().to_string() + marker)
-                .filter(|line| !line.trim_start().starts_with("pub const MAX_PLAN_AD_BYTES"))
-                .collect()
-        };
-        let limits = span("limits");
-        for marker in
-            ["MAX_PAYLOAD_BYTES", "MAX_PLAN_AD_BYTES", "ad_len(", "u16::MAX", "65_535", "65535", "serde_json::to_vec("]
-        {
-            let stray = outside(std::slice::from_ref(&limits), marker);
+        // laneB E1 fix-r6 item 1, r7 finding 6 (D-443): walk every production `.rs` file across
+        // `chorus-core`, `chorus-wasm`, and `chorus-ffi` (stripping `#[cfg(...test...)]` items and
+        // comments). Every limit is `limits`'s, every state-to-answer decision is `accept`'s, and
+        // every production `accept(` call outside `skip_allowed` explicitly passes `Bind::Measure(`.
+
+        // Self-test: indirect `Bind::Skip` (e.g. via a local variable) is caught because every
+        // non-exempt call must explicitly pass `Bind::Measure(`.
+        assert!(
+            !unmeasured_accept_calls(
+                "op.rs",
+                "fn sneak() { let b = Bind::Skip; accept(Reader::Writer, op, b, None); }",
+                &[],
+            )
+            .is_empty(),
+            "indirect Bind::Skip must be caught"
+        );
+        assert!(
+            unmeasured_accept_calls(
+                "op.rs",
+                "fn ok() { accept(Reader::Writer, op, Bind::Measure(created), None); }",
+                &[],
+            )
+            .is_empty()
+        );
+        assert!(
+            !production_source("/* OP_DEPTH */ // OP_DEPTH\n#[cfg(test)]\nmod t { const X: usize = OP_DEPTH; }\n")
+                .contains("OP_DEPTH")
+        );
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let raw_files =
+            collect_rs_files(&root, &["crates/chorus-core/src", "crates/chorus-wasm/src", "crates/chorus-ffi/src"]);
+        assert!(raw_files.len() >= 30, "expected >= 30 Rust source files, found {}", raw_files.len());
+        let prod_files: Vec<(String, String)> =
+            raw_files.iter().map(|(rel, raw)| (rel.clone(), production_source(raw))).collect();
+
+        let op_rel = "crates/chorus-core/src/seal/op.rs";
+        let op_raw = &raw_files.iter().find(|(r, _)| r == op_rel).expect("op.rs").1;
+        let op_text = &prod_files.iter().find(|(r, _)| r == op_rel).expect("op.rs").1;
+        assert!(
+            prod_files.iter().any(|(r, _)| r == "crates/chorus-wasm/src/lib.rs")
+                && prod_files.iter().any(|(r, _)| r == "crates/chorus-ffi/src/lib.rs")
+                && prod_files.iter().any(|(r, _)| r == "crates/chorus-core/src/api.rs"),
+            "cross-crate walk must cover core, wasm, and ffi"
+        );
+        // `check_classified` is test-only and must live inside `mod tests`, not production items
+        let op_norm = op_raw.replace("\r\n", "\n");
+        let op_before_tests = op_norm.split("#[cfg(all(test, feature = \"seal\"))]\nmod tests {").next().unwrap_or("");
+        assert!(
+            !op_before_tests.contains("fn check_classified("),
+            "test-only `check_classified` must live inside `mod tests`"
+        );
+        // Finding 7: no accidental multi-space line-wrap gap in error reason
+        assert!(!op_text.contains("since a writer  "), "collapse stray spaces in Reader::Plain error reason");
+        // Merge-prep D-486: no stale `D-260` comments left in `crates/chorus-core/src/seal/`
+        for (rel, raw) in &raw_files {
+            if rel.starts_with("crates/chorus-core/src/seal/") && rel != op_rel {
+                assert!(!raw.contains("D-260"), "{rel} still references D-260 (should be D-486)");
+            }
+        }
+        assert!(!op_before_tests.contains("D-260"), "{op_rel} still references D-260 (should be D-486)");
+
+        let op_span = |name: &str| fn_span(op_text, name);
+        let limits = op_span("limits");
+        for marker in [
+            "MAX_PAYLOAD_BYTES",
+            "MAX_PLAN_AD_BYTES",
+            "OP_DEPTH",
+            "ENVELOPE_DEPTH",
+            "OP_WRAPPER_DEPTH",
+            "ad_len(",
+            "u16::MAX",
+            "65_535",
+            "65535",
+            "serde_json::to_vec(",
+        ] {
+            let mut stray = Vec::new();
+            for (rel, text) in &prod_files {
+                let spans = fn_spans(text);
+                for (at, _) in text.match_indices(marker) {
+                    let line = text[..at].lines().last().unwrap_or_default().to_string() + marker;
+                    let trimmed = line.trim_start();
+                    let func = enclosing_fn(&spans, at).unwrap_or("");
+                    let ok = match (rel.as_str(), marker) {
+                        (r, _) if r == op_rel && limits.contains(&at) => true,
+                        (r, "MAX_PLAN_AD_BYTES")
+                            if r == op_rel && trimmed.starts_with("pub const MAX_PLAN_AD_BYTES") =>
+                        {
+                            true
+                        }
+                        (r, "OP_WRAPPER_DEPTH")
+                            if r == op_rel
+                                && (trimmed.starts_with("pub const OP_WRAPPER_DEPTH")
+                                    || trimmed.starts_with("pub const OP_DEPTH")) =>
+                        {
+                            true
+                        }
+                        (r, "OP_DEPTH") if r == op_rel && trimmed.starts_with("pub const OP_DEPTH") => true,
+                        (r, "ENVELOPE_DEPTH") if r == op_rel && trimmed.starts_with("const ENVELOPE_DEPTH") => true,
+                        ("crates/chorus-core/src/api.rs", "OP_WRAPPER_DEPTH" | "OP_DEPTH")
+                            if matches!(func, "class_op" | "created_op")
+                                || trimmed.starts_with("use crate::seal::op::OP_WRAPPER_DEPTH") =>
+                        {
+                            true
+                        }
+                        ("crates/chorus-core/src/op.rs", "MAX_PAYLOAD_BYTES")
+                            if func == "validate" || trimmed.starts_with("pub const MAX_PAYLOAD_BYTES") =>
+                        {
+                            true
+                        }
+                        ("crates/chorus-core/src/op.rs", "serde_json::to_vec(") if func == "validate" => true,
+                        ("crates/chorus-core/src/front_effective.rs", "serde_json::to_vec(") if func == "fold" => true,
+                        ("crates/chorus-core/src/front_history.rs", "serde_json::to_vec(") if func == "interval_id" => {
+                            true
+                        }
+                        ("crates/chorus-core/src/seal/ad.rs", "ad_len(") if func == "ad" => true,
+                        _ => false,
+                    };
+                    if !ok {
+                        stray.push(format!("{rel}::{func}: {trimmed}"));
+                    }
+                }
+            }
             assert!(stray.is_empty(), "the limit `{marker}` is applied outside `limits`: {stray:?}");
         }
-        for marker in ["MAX_PAYLOAD_BYTES", "MAX_PLAN_AD_BYTES", "ad_len("] {
-            assert!(text[limits.clone()].contains(marker), "`limits` does not apply `{marker}`");
+        for marker in ["MAX_PAYLOAD_BYTES", "MAX_PLAN_AD_BYTES", "OP_DEPTH", "ENVELOPE_DEPTH", "ad_len("] {
+            assert!(op_text[limits.clone()].contains(marker), "`limits` does not apply `{marker}`");
         }
-        // `file_key_problem` is §3.6's rule; `value_problem` is that rule exposed whole to the page's
-        // opener (`api::seal_op_value_problem`), which opens with WebCrypto and has no record to ask
-        // `accept` about (fix-r7 item 1)
-        let allowed = [
-            span("accept"),
-            span("held"),
+
+        // Acceptance decision markers across all production files.
+        let op_allowed = [
+            op_span("accept"),
+            op_span("held"),
             limits,
-            span("plain_envelopes"),
-            span("envelope_form_problem"),
-            span("file_key_problem"),
-            span("plain_value_problem"),
-            span("value_problem"),
+            op_span("plain_envelopes"),
+            op_span("envelope_form_problem"),
+            op_span("file_key_problem"),
+            op_span("plain_value_problem"),
+            op_span("value_problem"),
         ];
         for marker in [
             "held(",
@@ -4000,41 +4492,72 @@ mod open_tests {
             "envelope_form_problem(",
             "is_padded_len(",
             "file_key_problem(",
+            "plain_value_problem(",
         ] {
-            let stray = outside(&allowed, marker);
+            let mut stray = Vec::new();
+            for (rel, text) in &prod_files {
+                let bytes = text.as_bytes();
+                let spans = fn_spans(text);
+                for (at, _) in text.match_indices(marker) {
+                    // ignore method calls (`.held(`), identifier suffixes (`cancel_held(`), and
+                    // unrelated `fn held(` method definitions (e.g. `Replica::held`)
+                    if marker.ends_with('(')
+                        && (text[..at].ends_with("fn ")
+                            || (at > 0
+                                && (bytes[at - 1].is_ascii_alphanumeric()
+                                    || bytes[at - 1] == b'_'
+                                    || bytes[at - 1] == b'.')))
+                    {
+                        continue;
+                    }
+                    let func = enclosing_fn(&spans, at).unwrap_or("");
+                    let ok = match (rel.as_str(), marker) {
+                        (r, _) if r == op_rel && op_allowed.iter().any(|r| r.contains(&at)) => true,
+                        ("crates/chorus-core/src/seal/cipher.rs", "held(") if func == "open" => true,
+                        ("crates/chorus-core/src/seal/pad.rs", "is_padded_len(") if func == "is_padded_len" => true,
+                        ("crates/chorus-core/src/seal/file.rs", "is_padded_len(") if func == "parse" => true,
+                        ("crates/chorus-core/src/api.rs", "is_padded_len(")
+                        | ("crates/chorus-wasm/src/lib.rs", "is_padded_len(")
+                        | ("crates/chorus-ffi/src/lib.rs", "is_padded_len(")
+                            if func == "seal_is_padded_len" =>
+                        {
+                            true
+                        }
+                        _ => false,
+                    };
+                    if !ok {
+                        let line = text[..at].lines().last().unwrap_or_default().trim_start();
+                        stray.push(format!("{rel}::{func}: {line}{marker}"));
+                    }
+                }
+            }
             assert!(stray.is_empty(), "an acceptance decision (`{marker}`) is made outside `accept`: {stray:?}");
         }
-        assert!(text[span("accept")].contains("file_key_problem("), "`accept` does not apply §3.6's file-key rule");
-        for consumer in ["plan_from", "finish", "open_plan", "open_finish", "check", "check_classified"] {
-            assert!(text[span(consumer)].contains("accept("), "`{consumer}` does not ask `accept`");
+        assert!(
+            op_text[op_span("accept")].contains("file_key_problem("),
+            "`accept` does not apply §3.6's file-key rule"
+        );
+        for consumer in ["plan_from", "finish", "open_plan", "open_finish", "opened_failures", "check"] {
+            assert!(op_text[op_span(consumer)].contains("accept("), "`{consumer}` does not ask `accept`");
         }
-        // every call of `accept` measures §3.3's bindings, but the server's keyless pre-check, which
-        // has no coordinates to measure with (fix-r7 item 2: the refill skipped them, so it
-        // returned records a writer refuses); the allow-list is by (file, function)
-        let skip_allowed: &[(&str, &str)] = &[("op.rs", "check"), ("op.rs", "check_classified")];
-        let mut skipping = Vec::new();
-        for (at, _) in text.match_indices("accept(") {
-            if text[..at].ends_with("fn ") {
-                continue;
-            }
-            let call = &text[at..at + item_len_parens(&text[at..])];
-            let function = text[..at].rfind("\nfn ").max(text[..at].rfind("\npub fn ")).map(|start| {
-                let sig = text[start..].trim_start_matches('\n').trim_start_matches("pub ").trim_start_matches("fn ");
-                sig.split(['(', '<']).next().unwrap_or_default().to_string()
-            });
-            let function = function.unwrap_or_default();
-            if call.contains("Bind::Skip") && !skip_allowed.contains(&("op.rs", function.as_str())) {
-                skipping.push(function);
-            }
+        // every production `accept(` call across all crates must explicitly pass `Bind::Measure(`,
+        // except the server's keyless `check` which has no coordinates to measure with (r7 finding 6)
+        let skip_allowed: &[(&str, &str)] = &[(op_rel, "check")];
+        let mut unmeasured = Vec::new();
+        for (rel, text) in &prod_files {
+            unmeasured.extend(unmeasured_accept_calls(rel, text, skip_allowed));
         }
-        assert!(skipping.is_empty(), "a writer exit or reader asks `accept` without measuring: {skipping:?}");
+        assert!(
+            unmeasured.is_empty(),
+            "a writer exit or reader calls `accept` without `Bind::Measure(`: {unmeasured:?}"
+        );
         // both writer entries are `plan_from` with their input reader (fix-r6 item 3)
         for entry in ["plan", "reseal"] {
-            assert!(text[span(entry)].contains("plan_from("), "`{entry}` does not go through `plan_from`");
+            assert!(op_text[op_span(entry)].contains("plan_from("), "`{entry}` does not go through `plan_from`");
         }
         // the AD builder asks the same per-value predicate the limits ask
-        let ad_source = include_str!("ad.rs").replace("\r\n", "\n");
-        let ad_fn = fn_span(&ad_source, "ad");
-        assert!(ad_source[ad_fn].contains("ad_len("), "`ad::ad` builds without asking `ad_len`");
+        let ad_text = &prod_files.iter().find(|(r, _)| r == "crates/chorus-core/src/seal/ad.rs").expect("ad.rs").1;
+        let ad_fn = fn_span(ad_text, "ad");
+        assert!(ad_text[ad_fn].contains("ad_len("), "`ad::ad` builds without asking `ad_len`");
     }
 }

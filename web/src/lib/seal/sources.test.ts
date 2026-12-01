@@ -14,9 +14,6 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 const dir = fileURLToPath(new URL('.', import.meta.url));
-const PRODUCTION = readdirSync(dir)
-  .filter((f) => f.endsWith('.ts') && !f.endsWith('.test.ts') && f !== 'raw.ts')
-  .sort();
 
 /**
  * The calls that export a private key: any `exportKey` whose format is not the public `spki` or
@@ -224,15 +221,29 @@ function extractablePrivateCalls(source: string): string[] {
   return offenders;
 }
 
-/** Every production source under `web/src/` (`.ts` and `.svelte`, tests excluded), with its text. */
-function productionSources(): { path: string; source: string }[] {
+/**
+ * Every production source under `web/src/` (`.ts` and `.svelte`), excluding tests (`*.test.ts`),
+ * ambient declarations (`*.d.ts`), generated wasm bindings (`web/src/lib/core/pkg`), and the
+ * test-only vector adapter (`web/src/lib/seal/raw.ts`, unless `includeRaw` is set).
+ */
+function productionSources(options: { includeRaw?: boolean } = {}): { path: string; source: string }[] {
   const src = fileURLToPath(new URL('../../', import.meta.url)); // web/src/
+  const pkgDir = resolve(dir, '../core/pkg');
+  const rawFile = resolve(dir, 'raw.ts');
   const files: { path: string; source: string }[] = [];
   const walk = (at: string): void => {
     for (const entry of readdirSync(at, { withFileTypes: true })) {
       const path = join(at, entry.name);
-      if (entry.isDirectory()) walk(path);
-      else if (/\.(ts|svelte)$/.test(entry.name) && !entry.name.endsWith('.test.ts')) {
+      const resolved = resolve(path);
+      if (entry.isDirectory()) {
+        if (resolved === pkgDir) continue;
+        walk(path);
+      } else if (
+        /\.(ts|svelte)$/.test(entry.name) &&
+        !entry.name.endsWith('.test.ts') &&
+        !entry.name.endsWith('.d.ts') &&
+        (options.includeRaw || resolved !== rawFile)
+      ) {
         files.push({ path, source: readFileSync(path, 'utf8') });
       }
     }
@@ -243,16 +254,14 @@ function productionSources(): { path: string; source: string }[] {
 
 describe('no production file exports a private key (§4.10)', () => {
   it('names exactly one exception, the vector adapter', () => {
-    const offenders = productionSources()
+    const offenders = productionSources({ includeRaw: true })
       .filter((f) => exportKeyCalls(f.source).length > 0)
       .map((f) => resolve(f.path));
     expect(offenders).toEqual([resolve(dir, 'raw.ts')]);
   });
 
   it('imports no private key extractable outside the adapter', () => {
-    const allowed = new Set([resolve(dir, 'raw.ts')]);
     const offenders = productionSources()
-      .filter((f) => !allowed.has(resolve(f.path)))
       .flatMap((f) => extractablePrivateCalls(f.source).map((call) => `${f.path}: ${call}`));
     expect(offenders).toEqual([]);
   });
@@ -314,11 +323,16 @@ describe('no production file exports a private key (§4.10)', () => {
   it('covers the whole module, not an empty file list', () => {
     // a moved or renamed file must not make the two checks above pass over nothing
     const all = productionSources();
-    expect(PRODUCTION).toContain('crypto.ts');
-    expect(PRODUCTION).toContain('device.ts');
-    expect(PRODUCTION).toContain('envelope.ts');
-    expect(PRODUCTION.length).toBeGreaterThanOrEqual(10);
+    expect(all.some((f) => f.path.endsWith(join('seal', 'crypto.ts')))).toBe(true);
+    expect(all.some((f) => f.path.endsWith(join('seal', 'device.ts')))).toBe(true);
+    expect(all.some((f) => f.path.endsWith(join('seal', 'envelope.ts')))).toBe(true);
+    expect(all.filter((f) => f.path.includes(join('lib', 'seal'))).length).toBeGreaterThanOrEqual(10);
     expect(all.some((f) => f.path.endsWith(join('sync', 'device.ts')))).toBe(true);
+    // recursive web/src walk excludes tests, ambient declarations, generated wasm bindings, and raw.ts (r7 finding 6)
+    expect(all.some((f) => f.path.endsWith('.test.ts'))).toBe(false);
+    expect(all.some((f) => f.path.endsWith('.d.ts'))).toBe(false);
+    expect(all.some((f) => resolve(f.path).startsWith(resolve(dir, '../core/pkg')))).toBe(false);
+    expect(all.some((f) => resolve(f.path) === resolve(dir, 'raw.ts'))).toBe(false);
   });
 });
 
@@ -361,8 +375,8 @@ describe('the handle internals stay inside the module', () => {
   }
 
   it('names no raw AES entry point any more (the raw helpers are gone)', () => {
-    for (const file of PRODUCTION) {
-      expect(readFileSync(dir + file, 'utf8'), file).not.toMatch(/aes(Seal|Open)Raw|importAesKey/);
+    for (const file of productionSources()) {
+      expect(file.source, file.path).not.toMatch(/aes(Seal|Open)Raw|importAesKey/);
     }
   });
 
