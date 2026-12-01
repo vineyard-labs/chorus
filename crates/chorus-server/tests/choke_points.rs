@@ -671,12 +671,9 @@ fn the_snapshot_scan_catches_a_renamed_verifier_a_rebuild_comparison_and_a_secon
     assert!(offenders(&functions_in_the_sources(&real), MARKER_ALLOWED, touches_a_marker).is_empty());
 }
 
-/// The (file, function) pairs that may verify a snapshot: restore's own staging path, the rebuild
-/// comparison it calls, and the writer that publishes what the check accepted. A pair, so no other
-/// module can answer with a function of the same name. `take` calls no primitive itself; it is
-/// listed because the publication path must not be flagged.
-const VERIFY_ALLOWED: &[(&str, &str)] =
-    &[("backup.rs", "stage"), ("backup.rs", "verify_rebuild"), ("backup.rs", "take")];
+/// The (file, function) pairs that may verify a snapshot: restore's own staging path and the rebuild
+/// comparison it calls. A pair, so no other module can answer with a function of the same name.
+const VERIFY_ALLOWED: &[(&str, &str)] = &[("backup.rs", "stage"), ("backup.rs", "verify_rebuild")];
 
 /// The (file, function) pairs that may migrate a database: the snapshot's staged copy (`stage`), and
 /// the genuine non-snapshot migrators - the live file at start, an export copy, a rebuild target and
@@ -838,15 +835,52 @@ fn the_layout_scan_catches_a_planted_copy_of_the_layout() {
 /// `remove_doomed`, which asks `may_delete` first (round 6 finding 1, D-466).
 const SNAPSHOT_DELETE_ALLOWED: &[(&str, &str)] = &[("backup.rs", "remove_doomed")];
 
-/// A function that deletes a published snapshot directory.
-fn deletes_a_snapshot(body: &str, _literals: &str) -> bool {
-    body.contains("safe_remove_snapshot(")
+fn remove_named_deletes_published(body: &str, literals: &str) -> bool {
+    let b: Vec<char> = body.chars().collect();
+    let l: Vec<char> = literals.chars().collect();
+    if b.len() != l.len() {
+        return false;
+    }
+    let needle: Vec<char> = "remove_named(".chars().collect();
+    let mut i = 0;
+    while i + needle.len() <= b.len() {
+        let starts_ident = i == 0 || !is_ident(b[i - 1]);
+        if starts_ident && b[i..i + needle.len()] == needle[..] {
+            let arg_start = i + needle.len();
+            let mut depth = 1i32;
+            let mut j = arg_start;
+            while j < b.len() && depth > 0 {
+                match b[j] {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            let slice: String = l[arg_start..j].iter().collect();
+            if slice.contains("\"chorus-\"") {
+                return true;
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// A function that deletes a published snapshot directory or bypasses [`safe_remove_snapshot`] via
+/// `remove_named(..., "chorus-...")`.
+fn deletes_a_snapshot(body: &str, literals: &str) -> bool {
+    body.contains("safe_remove_snapshot(") || remove_named_deletes_published(body, literals)
 }
 
 /// Round 6 finding 1 (D-466): "may this snapshot be deleted" has one answer, `backup::may_delete`
 /// (a verified keeper newer than it passes the restore's check), and the one way to delete a
 /// published snapshot directory goes through it: `safe_remove_snapshot` has no production caller but
-/// `remove_doomed`, and `remove_doomed` asks `may_delete` before it.
+/// `remove_doomed`, `remove_doomed` asks `may_delete` before it, no function calls
+/// `remove_named(..., "chorus-...")` outside `SNAPSHOT_DELETE_ALLOWED`, and `backup.rs` only calls
+/// `remove_dir_all` inside `remove_named`.
 #[test]
 fn a_snapshot_is_deleted_only_after_may_delete_says_so() {
     let files = production_sources(&source_root());
@@ -865,7 +899,16 @@ fn a_snapshot_is_deleted_only_after_may_delete_says_so() {
         "a published snapshot is deleted without backup::may_delete (route it through remove_doomed):\n{}",
         violations.join("\n")
     );
-    // the scan is not vacuous: a second deleter, in backup.rs or elsewhere, is caught
+    let backup_fns: Vec<_> = found.iter().filter(|(f, _, _, _)| f == "backup.rs").cloned().collect();
+    let raw_deletes =
+        offenders(&backup_fns, &[("backup.rs", "remove_named")], |body, _| body.contains("remove_dir_all("));
+    assert!(
+        raw_deletes.is_empty(),
+        "backup.rs deletes a directory directly with remove_dir_all instead of remove_named:\n{}",
+        raw_deletes.join("\n")
+    );
+    // the scan is not vacuous: a second deleter (or a `remove_named(..., "chorus-")`/raw
+    // `remove_dir_all` bypass) is caught
     let planted = [(
         "backup.rs".to_string(),
         "fn prune(root: &Path, old: &Path) {\n    safe_remove_snapshot(root, old).unwrap();\n}\n".to_string(),
@@ -873,5 +916,23 @@ fn a_snapshot_is_deleted_only_after_may_delete_says_so() {
     assert_eq!(
         offenders(&functions_in_the_sources(&planted), SNAPSHOT_DELETE_ALLOWED, deletes_a_snapshot),
         vec!["backup.rs: fn prune".to_string()]
+    );
+    let planted_named = [(
+        "backup.rs".to_string(),
+        "fn undo(root: &Path, published: &Path) {\n    remove_named(root, published, \"chorus-\").unwrap();\n}\n"
+            .to_string(),
+    )];
+    assert_eq!(
+        offenders(&functions_in_the_sources(&planted_named), SNAPSHOT_DELETE_ALLOWED, deletes_a_snapshot),
+        vec!["backup.rs: fn undo".to_string()]
+    );
+    let planted_raw = [(
+        "backup.rs".to_string(),
+        "fn undo_raw(published: &Path) {\n    fs::remove_dir_all(published).unwrap();\n}\n".to_string(),
+    )];
+    assert_eq!(
+        offenders(&functions_in_the_sources(&planted_raw), &[("backup.rs", "remove_named")], |body, _| body
+            .contains("remove_dir_all(")),
+        vec!["backup.rs: fn undo_raw".to_string()]
     );
 }

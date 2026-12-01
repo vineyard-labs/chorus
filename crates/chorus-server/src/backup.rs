@@ -632,7 +632,8 @@ fn copy_blobs(
     new_dirs: &mut HashSet<PathBuf>,
     sync_file: &impl Fn(&File) -> std::io::Result<()>,
 ) -> anyhow::Result<Vec<BlobEntry>> {
-    let copied = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let copied = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(redacted("the snapshot's database could not be opened"))?;
     let mut stmt = snapshot_blobs(&copied)?;
     let rows = stmt.query_map([], |r| Ok(BlobEntry { hash: r.get(0)?, size: r.get::<_, i64>(1)? as u64 }))?;
     let mut blobs = Vec::new();
@@ -809,7 +810,8 @@ fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
 /// Is `copy` (a database copy) as new as `live`? False when a purge committed while the copy was
 /// being made, so the copy may hold rows the purge erased: it must not be published (M1).
 pub fn copy_is_current(copy: &Path, live: &Connection) -> anyhow::Result<bool> {
-    let copied = Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let copied = Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(redacted("the snapshot's database could not be opened"))?;
     Ok(generation(&copied)? == generation(live)?)
 }
 
@@ -1049,7 +1051,8 @@ fn take(
                     }
                     database_sha256 = digest(&database)?.0;
                     // the branch the copy is on, read from the copy itself (round 7 item 2)
-                    let copy = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                    let copy = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                        .map_err(redacted("the snapshot's database could not be opened"))?;
                     branch_id = Some(branch(&copy)?);
                 }
                 InBackup::Blobs => {
@@ -1113,9 +1116,12 @@ fn take(
             anyhow::bail!("the snapshot could not be published");
         }
         if crate::private_fs::sync_dir(root).is_err() {
-            // this run's own publication, undone before anything was reported: not a rotation, so
-            // not [`safe_remove_snapshot`], whose only caller is rotation's [`remove_doomed`]
-            remove_named(root, &published, "chorus-")?;
+            // Undo this run's publication by moving back to its unfinished scratch name and marking
+            // it as an interrupted attempt before unlinking via `UNFINISHED` (round 9/10 finding 8).
+            if fs::rename(&published, &snapshot).is_ok() {
+                let _ = crate::private_fs::RunLock::hold(&snapshot.join(crate::private_fs::SCRATCH_MARKER));
+                let _ = remove_named(root, &snapshot, UNFINISHED);
+            }
             anyhow::bail!("the snapshot could not be made durable");
         }
         drop(reservation);
@@ -2932,6 +2938,32 @@ mod tests {
         assert!(!error.contains(path_marker), "{error}");
         fs::write(snapshot.join("chorus.db"), original_database).unwrap();
         check_restorable(&snapshot, &work).unwrap();
+    }
+
+    /// Round 9/10 finding 10: internal read-only SQLite opens of copied/staged backup databases
+    /// (`copy_blobs` and `copy_is_current`, as well as `take`) must redact raw SQLite/path errors
+    /// with `"the snapshot's database could not be opened"`.
+    #[test]
+    fn copy_blobs_and_copy_is_current_open_errors_omit_paths_and_sqlite_details() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let path_marker = "synthetic-open-error-marker";
+        let root = crate::private_fs::Tree(
+            target.join(format!("backup-open-err-{path_marker}-{:016x}", rand::random::<u64>())),
+        );
+        fs::create_dir(&root.0).unwrap();
+        let cfg = empty_data_dir(&root.0);
+        let missing_db = root.0.join(format!("{path_marker}-missing.db"));
+        let live = db::open(&cfg.db_path()).unwrap();
+
+        let current_err = format!("{:#}", copy_is_current(&missing_db, &live).unwrap_err());
+        assert!(!current_err.contains(path_marker), "{current_err}");
+        assert_eq!(current_err, "the snapshot's database could not be opened");
+
+        let mut new_dirs = HashSet::new();
+        let blobs_err =
+            format!("{:#}", copy_blobs(&cfg, &cfg.backup_dir(), &missing_db, &mut new_dirs, &|_| Ok(())).unwrap_err());
+        assert!(!blobs_err.contains(path_marker), "{blobs_err}");
+        assert_eq!(blobs_err, "the snapshot's database could not be opened");
     }
 
     #[test]
