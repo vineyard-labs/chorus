@@ -1720,18 +1720,6 @@ fn g5_ownership(
             "that message already exists".into(),
         );
     }
-    if k == "channel.create"
-        && let Some(id) = op.entity()
-        && let Some(ch) = w.channels.get(id)
-    {
-        let mut msg = "that channel already exists";
-        if ch.space_id.as_deref() != op.scope.strip_prefix("space:") {
-            msg = "a channel's space cannot be changed";
-        } else if ch.kind.as_deref() != p.get("kind").and_then(Value::as_str) {
-            msg = "a channel's kind cannot be changed";
-        }
-        return record_write_fail(trace, Gate::G5Ownership, "create_only_channel_id", "forbidden", msg.into());
-    }
 
     // Only author edits (D-073)
     if k == "message.edit"
@@ -2396,15 +2384,36 @@ fn check_foreign_space(w: &World, op: &Op, space: &str) -> Option<&'static str> 
             .flatten()
             .is_some_and(|s| s != space)
     };
-    if k == "channel.create"
-        && (p.get("space_id").and_then(Value::as_str).is_some_and(|s| !s.is_empty() && s != space)
-            || check_msg(p.get("parent_message_id").and_then(Value::as_str)))
-    {
-        return Some(if p.get("space_id").and_then(Value::as_str).is_some_and(|s| s != space) {
-            "channel"
-        } else {
-            "message"
-        });
+    if k == "channel.create" {
+        if p.get("space_id").and_then(Value::as_str).is_some_and(|s| !s.is_empty() && s != space) {
+            return Some("channel");
+        }
+        if let Some(id) = op.entity()
+            && let Some(ch) = w.channels.get(id)
+        {
+            if ch.space_id.as_deref().is_some_and(|home| home != space) {
+                return Some("channel");
+            }
+            // Match `perms::foreign_space` (StandingSite::ForeignSpace): all four create-only
+            // structural fields on an existing channel are immutable in both Live and Replay, while
+            // matching repeated creates remain valid.
+            for (key, before) in [
+                ("space_id", ch.space_id.as_deref()),
+                ("kind", ch.kind.as_deref()),
+                ("parent_message_id", ch.parent_message_id.as_deref()),
+                ("special", ch.special.as_deref()),
+            ] {
+                if let Some(after) = p.get(key)
+                    && after.as_str() != before
+                {
+                    return Some("channel (its structural fields are create-only)");
+                }
+            }
+        }
+        if check_msg(p.get("parent_message_id").and_then(Value::as_str)) {
+            return Some("message");
+        }
+        return None;
     }
     if k.starts_with("channel.") && check_ch(op.entity()) {
         return Some("channel");

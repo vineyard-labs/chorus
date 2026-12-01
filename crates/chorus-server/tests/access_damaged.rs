@@ -4433,3 +4433,86 @@ fn own_non_poll_message_without_view_answers_view_before_no_such_poll() {
     );
     assert_eq!(server_and_reference(&w, &world, &c, &nudge_c, now), held, "non-author nudge without view");
 }
+
+/// Wave 11 Hydrogen Finding 5: `channel.create` on an existing channel must check all four
+/// create-only structural fields (`space_id`, `kind`, `parent_message_id`, `special`) identically
+/// in both server (`perms::foreign_space`, `StandingSite::ForeignSpace`) and reference
+/// (`check_foreign_space`), in both Replay and Live, while keeping matching repeated creates valid.
+#[test]
+fn channel_create_structural_override_matches_reference_in_replay() {
+    let mut w = FixtureWorld::new("r12f5");
+    let a = w.alpha.clone();
+    let sc = w.sc_shared.clone();
+    let sp = w.sp_shared.clone();
+    let ch_open = w.ch_open.clone();
+    let m_a1 = w.m_a1.clone();
+
+    let ch_c = w.next_id(1010);
+    w.must_op(&a, "channel.create", &sc, Some(&ch_c), json!({"space_id": sp, "kind": "text", "name": "target"}));
+    let msg_m = w.next_id(1011);
+    w.must_op(
+        &a,
+        "message.send",
+        &sc,
+        Some(&msg_m),
+        json!({"channel_id": ch_open, "authors": [m_a1], "text": "parent", "entities": [], "attachments": []}),
+    );
+
+    let now = w.now + 200;
+    w.reflog.restore_windows.push((now, now + reconcile::WINDOW_MS));
+    db_op(&w.env, |conn| reconcile::start(conn, now).unwrap());
+    let world = w.world();
+
+    let create_only_refused = (
+        "forbidden".to_string(),
+        "that channel (its structural fields are create-only) is in another space".to_string(),
+        false,
+    );
+
+    // 1-3: Mutating kind, parent_message_id, or special must be refused by both in Replay and Live.
+    for (label, payload, tag) in [
+        (
+            "mutate kind+parent",
+            json!({"space_id": sp, "kind": "thread", "name": "target", "parent_message_id": msg_m}),
+            1012u16,
+        ),
+        (
+            "mutate parent_message_id",
+            json!({"space_id": sp, "kind": "text", "name": "target", "parent_message_id": msg_m}),
+            1013u16,
+        ),
+        ("mutate special", json!({"space_id": sp, "kind": "text", "name": "target", "special": "notes"}), 1014u16),
+    ] {
+        // Replay mode
+        let mut rep_op =
+            make_op(w.next_id(tag), "channel.create", &sc, Some(&ch_c), now - 10, 1, tag.into(), payload.clone());
+        rep_op.account_id = Some(a.clone());
+        rep_op.device_id = Some(w.dev_alpha.clone());
+        rep_op.occurred_at = Some(now - 10);
+        rep_op.received_at = Some(now - 5);
+        let (srv_rep, ref_rep, stored) = replay_answer(&w, &a, &rep_op, now);
+        assert_eq!(srv_rep, create_only_refused, "{label} replay server");
+        assert_eq!(ref_rep, create_only_refused, "{label} replay reference");
+        assert!(!stored, "{label} replay must not be stored");
+
+        // Live mode
+        let live_op = make_op(w.next_id(tag + 10), "channel.create", &sc, Some(&ch_c), now, 2, tag.into(), payload);
+        assert_eq!(server_and_reference(&w, &world, &a, &live_op, now), create_only_refused, "{label} live");
+    }
+
+    // 4: A matching repeated `channel.create` (same structural fields) remains valid in both modes.
+    let ok = ("ok".to_string(), String::new(), false);
+    let matching = json!({"space_id": sp, "kind": "text", "name": "renamed"});
+    let mut rep_match = make_op(w.next_id(1030), "channel.create", &sc, Some(&ch_c), now - 10, 3, 1, matching.clone());
+    rep_match.account_id = Some(a.clone());
+    rep_match.device_id = Some(w.dev_alpha.clone());
+    rep_match.occurred_at = Some(now - 10);
+    rep_match.received_at = Some(now - 5);
+    let (srv_rep, ref_rep, stored) = replay_answer(&w, &a, &rep_match, now);
+    assert_eq!(srv_rep, ok, "matching repeat replay server");
+    assert_eq!(ref_rep, ok, "matching repeat replay reference");
+    assert!(stored, "matching repeat replay must be stored");
+
+    let live_match = make_op(w.next_id(1031), "channel.create", &sc, Some(&ch_c), now, 4, 1, matching);
+    assert_eq!(server_and_reference(&w, &world, &a, &live_match, now), ok, "matching repeat live");
+}
