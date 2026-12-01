@@ -294,16 +294,20 @@ fn g0_write_shape(
         return record_write_fail(trace, Gate::G0Shape, "front_ownership", "forbidden", why);
     }
     // Defer `message` / `channel` entity foreign-scope check to G5 when op is in an existing space (§2.4, §2.9),
-    // and skip `post.poll_close` in Live mode so readability/hold and poll-close ownership answer first
-    // without leaking private/purged post existence (A.4, §2.3).
+    // skip `post.poll_close` in Live mode so readability/hold and poll-close ownership answer first
+    // without leaking private/purged post existence (A.4, §2.3), and defer server-only kinds so G1
+    // refuses client pushes before any target lookup (no Live existence oracle).
     let defer_space_entity = op.scope.starts_with("space:")
         && (op.kind.starts_with("message.")
             || op.kind.starts_with("channel.")
             || matches!(op.kind.as_str(), "handover.ack" | "checklist.set"))
         && w.spaces.contains_key(op.scope.strip_prefix("space:").unwrap_or(""));
     let defer_post_poll_close = !preserved && op.kind == "post.poll_close";
+    let defer_server_only =
+        matches!(op.kind.as_str(), "message.poll_tally" | "post.poll_tally" | "follow.request" | "follow.set_prefs");
     if !defer_space_entity
         && !defer_post_poll_close
+        && !defer_server_only
         && let Some(why) = check_foreign_scope(w, op)
     {
         return record_write_fail(trace, Gate::G0Shape, "foreign_scope", "forbidden", why);
@@ -2351,6 +2355,28 @@ fn check_front_write_ownership(w: &World, author: &str, op: &Op) -> Option<Strin
 
 fn check_foreign_scope(w: &World, op: &Op) -> Option<String> {
     let Known::Yes(spec) = op::validate(op).ok()? else { return None };
+    // A follower's prefs live in the *follower's* scope (D-066), not the follow's first scope
+    // (the target's account). Check that scope matches the follow's `follower_account_id` when
+    // known, through the single `op::follow_prefs_scope_ok` choke point (D-443).
+    if op.kind == "follow.set_prefs" {
+        let id = op.entity()?;
+        let follower =
+            w.follows.get(id).map(|f| f.follower_account_id.as_str()).filter(|f| !f.is_empty()).or_else(|| {
+                w.entity_ops.get(&("follow".to_string(), id.to_string())).and_then(|ops| {
+                    ops.iter().find(|o| o.kind == "follow.request").and_then(|o| {
+                        o.payload
+                            .get("follower_account_id")
+                            .and_then(Value::as_str)
+                            .or(o.account_id.as_deref())
+                            .or_else(|| o.scope.strip_prefix("account:"))
+                            .filter(|f| !f.is_empty())
+                    })
+                })
+            });
+        return follower
+            .filter(|f| !op::follow_prefs_scope_ok(&op.scope, f))
+            .map(|_| "that follow belongs to another account".to_string());
+    }
     let table = op::home_table(spec)?;
     if matches!(op.kind.as_str(), "account.set" | "system.set") {
         return (op.scope.strip_prefix("account:") != op.entity())

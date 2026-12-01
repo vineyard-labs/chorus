@@ -4162,6 +4162,273 @@ fn cross_account_group_add_member_and_post_poll_close_replay_refused_by_both() {
     assert_eq!(open_close, None, "open post poll must remain open after refused cross-account replay");
 }
 
+/// Wave 11 Opus p5 Finding H1: forged `SERVER_DEVICE` preserved restore-replays of
+/// `post.poll_tally`, `message.poll_tally`, and `follow.set_prefs` targeting another account's
+/// post poll, another space's message poll, or another account's follow must be refused by BOTH
+/// server and reference, leaving `poll_tally` and `follow.prefs` untouched. Live client pushes of
+/// those kinds still refuse at G1 before target lookup (zero Live existence oracle).
+#[test]
+fn forged_server_device_poll_tally_and_follow_prefs_replay_refused_by_both() {
+    let mut w = FixtureWorld::new("r13h1");
+    let a = w.alpha.clone();
+    let b = w.bravo.clone();
+    let c = w.charlie.clone();
+    let sc_a = format!("account:{a}");
+    let sc_b = format!("account:{b}");
+    let sc_c = format!("account:{c}");
+    let sc_shared = w.sc_shared.clone();
+    let ch_open = w.ch_open.clone();
+    let m_a1 = w.m_a1.clone();
+
+    // Bravo's own space `sp2` (Bravo can write `space:sp2`, targeting Alpha's message poll in `sp_shared`).
+    let sp2 = w.next_id(1040);
+    let sc2 = format!("space:{sp2}");
+    let ch2 = w.next_id(1041);
+    db_op(&w.env, |conn| ingest::grant(conn, &b, &sc2).unwrap());
+    w.must_op(&b, "space.create", &sc2, Some(&sp2), json!({"kind": "shared", "name": "BravoSpace"}));
+    w.must_op(&b, "space.join", &sc2, Some(&sp2), json!({"account_id": b}));
+    w.must_op(&b, "channel.create", &sc2, Some(&ch2), json!({"space_id": sp2, "kind": "text", "name": "gen"}));
+
+    let poll_def = json!({
+        "question": "Pick one?",
+        "multiple": false,
+        "options": [{"id": "o1", "text": "One"}, {"id": "o2", "text": "Two"}]
+    });
+
+    // (a) Alpha's post poll with one real vote so `poll_tally` exists.
+    let p_poll = w.next_id(1042);
+    w.must_op(
+        &a,
+        "post.create",
+        &sc_a,
+        Some(&p_poll),
+        json!({"kind": "note", "authors": [m_a1], "text": "post poll", "entities": [],
+               "visibility": {"mode": "server"}, "poll": poll_def}),
+    );
+    w.must_op(&a, "poll.vote", &sc_a, Some(&p_poll), json!({"member_id": m_a1, "choices": ["o1"]}));
+    let initial_post_tally: (String, i64) = db_op(&w.env, |conn| {
+        conn.query_row("SELECT counts, voters FROM poll_tally WHERE poll_id = ?1", [&p_poll], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap()
+    });
+    assert_eq!(initial_post_tally.1, 1, "post poll has initial voter count 1");
+
+    // (b) Alpha's message poll in `sc_shared` with one real vote so `poll_tally` exists.
+    let m_poll = w.next_id(1043);
+    w.must_op(
+        &a,
+        "message.send",
+        &sc_shared,
+        Some(&m_poll),
+        json!({"channel_id": ch_open, "authors": [m_a1], "text": "msg poll", "entities": [],
+               "attachments": [], "poll": poll_def}),
+    );
+    w.must_op(&a, "poll.vote", &sc_a, Some(&m_poll), json!({"member_id": m_a1, "choices": ["o1"]}));
+    let initial_msg_tally: (String, i64) = db_op(&w.env, |conn| {
+        conn.query_row("SELECT counts, voters FROM poll_tally WHERE poll_id = ?1", [&m_poll], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap()
+    });
+    assert_eq!(initial_msg_tally.1, 1, "message poll has initial voter count 1");
+
+    // (c) Alpha -> Charlie's follow with Alpha's legitimate initial prefs.
+    let f1 = w.next_id(1044);
+    w.now += 100;
+    let req_now = w.now;
+    let req_op = make_op(
+        w.next_id(1045),
+        "follow.request",
+        &sc_c,
+        Some(&f1),
+        req_now,
+        1,
+        1,
+        json!({"follower_account_id": a, "target_account_id": c}),
+    );
+    let (ack, accepted) = db_op(&w.env, |conn| {
+        let s = make_session(&c, ingest::SERVER_DEVICE, req_now, 0);
+        ingest::accept(conn, &s, req_op.clone(), req_now, false).unwrap()
+    });
+    assert!(ack.error.is_none(), "follow.request seed failed: {ack:?}");
+    w.reflog.push_accepted(&accepted.expect("follow.request accepted").op);
+
+    w.now += 100;
+    let prefs_now = w.now;
+    let init_prefs_op = make_op(
+        w.next_id(1046),
+        "follow.set_prefs",
+        &sc_a,
+        Some(&f1),
+        prefs_now,
+        2,
+        1,
+        json!({"prefs": {"mute": false}}),
+    );
+    let (ack, accepted) = db_op(&w.env, |conn| {
+        let s = make_session(&a, ingest::SERVER_DEVICE, prefs_now, 0);
+        ingest::accept(conn, &s, init_prefs_op.clone(), prefs_now, false).unwrap()
+    });
+    assert!(ack.error.is_none(), "initial follow.set_prefs seed failed: {ack:?}");
+    w.reflog.push_accepted(&accepted.expect("initial follow.set_prefs accepted").op);
+    let initial_follow_prefs: String =
+        db_op(&w.env, |conn| conn.query_row("SELECT prefs FROM follow WHERE id = ?1", [&f1], |r| r.get(0)).unwrap());
+    assert_eq!(serde_json::from_str::<Value>(&initial_follow_prefs).unwrap(), json!({"mute": false}));
+
+    // Open a restore window so Bravo can push forged `SERVER_DEVICE` preserved ops with a future HLC.
+    let now = w.now + 300;
+    let future = now + 100_000;
+    w.reflog.restore_windows.push((now, now + reconcile::WINDOW_MS));
+    db_op(&w.env, |conn| reconcile::start(conn, now).unwrap());
+    let world = w.world();
+
+    let cases: [(&str, Op, &str); 3] = [
+        (
+            "forged_post_poll_tally",
+            {
+                let mut op = make_op(
+                    w.next_id(1047),
+                    "post.poll_tally",
+                    &sc_b,
+                    Some(&p_poll),
+                    future,
+                    10,
+                    1,
+                    json!({"counts": {"o1": 9999, "o2": 0}, "voters": 9999}),
+                );
+                op.account_id = Some(b.clone());
+                op.device_id = Some(ingest::SERVER_DEVICE.into());
+                op.occurred_at = Some(future);
+                op.received_at = Some(future);
+                op
+            },
+            "that post belongs to another account",
+        ),
+        (
+            "forged_message_poll_tally",
+            {
+                let mut op = make_op(
+                    w.next_id(1048),
+                    "message.poll_tally",
+                    &sc2,
+                    Some(&m_poll),
+                    future,
+                    11,
+                    2,
+                    json!({"channel_id": ch2, "counts": {"o1": 9999, "o2": 0}, "voters": 9999}),
+                );
+                op.account_id = Some(b.clone());
+                op.device_id = Some(ingest::SERVER_DEVICE.into());
+                op.occurred_at = Some(future);
+                op.received_at = Some(future);
+                op
+            },
+            "that message is in another space",
+        ),
+        (
+            "forged_follow_set_prefs",
+            {
+                let mut op = make_op(
+                    w.next_id(1049),
+                    "follow.set_prefs",
+                    &sc_b,
+                    Some(&f1),
+                    future,
+                    12,
+                    3,
+                    json!({"prefs": {"mute": true}}),
+                );
+                op.account_id = Some(b.clone());
+                op.device_id = Some(ingest::SERVER_DEVICE.into());
+                op.occurred_at = Some(future);
+                op.received_at = Some(future);
+                op
+            },
+            "that follow belongs to another account",
+        ),
+    ];
+
+    for (label, op, expected_msg) in cases {
+        let expected = ("forbidden".to_string(), expected_msg.to_string(), false);
+        let ref_dec = judge_write(&world, &Subject::owner(&b, false), &op, Mode::Replay, now);
+        let ref_ans = match ref_dec.decision {
+            Decision::Pending { code, text, .. } => (code, text, true),
+            Decision::Deny { code, text, .. } => (code, text, false),
+            Decision::Allow => ("ok".into(), String::new(), false),
+        };
+        let (ack, accepted) = db_op(&w.env, |conn| {
+            let s = make_session(&b, &w.dev_bravo, now, 0);
+            ingest::accept(conn, &s, op.clone(), now, true).unwrap()
+        });
+        let srv_ans = ack.error.map(|e| (e.code, e.message, e.retry)).unwrap_or(("ok".into(), String::new(), false));
+        assert_eq!(srv_ans, expected, "{label}: server must refuse forged SERVER_DEVICE replay");
+        assert_eq!(ref_ans, expected, "{label}: reference must refuse forged SERVER_DEVICE replay");
+        assert!(accepted.is_none(), "{label}: refused forged replay must not be stored");
+    }
+
+    // Confirm neither `poll_tally` nor `follow.prefs` was overwritten.
+    let post_tally_after: (String, i64) = db_op(&w.env, |conn| {
+        conn.query_row("SELECT counts, voters FROM poll_tally WHERE poll_id = ?1", [&p_poll], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap()
+    });
+    assert_eq!(post_tally_after, initial_post_tally, "post poll_tally must remain untouched");
+
+    let msg_tally_after: (String, i64) = db_op(&w.env, |conn| {
+        conn.query_row("SELECT counts, voters FROM poll_tally WHERE poll_id = ?1", [&m_poll], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap()
+    });
+    assert_eq!(msg_tally_after, initial_msg_tally, "message poll_tally must remain untouched");
+
+    let follow_prefs_after: String =
+        db_op(&w.env, |conn| conn.query_row("SELECT prefs FROM follow WHERE id = ?1", [&f1], |r| r.get(0)).unwrap());
+    assert_eq!(follow_prefs_after, initial_follow_prefs, "follow.prefs must remain untouched");
+
+    // Live non-oracle check: a regular device pushing any of these targeting a foreign entity
+    // is refused at G1 before target lookup (same refusal as for an unknown entity).
+    let live_post_tally = make_op(
+        w.next_id(1050),
+        "post.poll_tally",
+        &sc_b,
+        Some(&p_poll),
+        now,
+        20,
+        1,
+        json!({"counts": {"o1": 1}, "voters": 1}),
+    );
+    assert_eq!(
+        server_and_reference(&w, &world, &b, &live_post_tally, now),
+        ("forbidden".into(), "poll totals are computed by the server".into(), false),
+        "live post.poll_tally from device must refuse at G1 without existence oracle"
+    );
+    let live_msg_tally = make_op(
+        w.next_id(1051),
+        "message.poll_tally",
+        &sc2,
+        Some(&m_poll),
+        now,
+        21,
+        2,
+        json!({"channel_id": ch2, "counts": {"o1": 1}, "voters": 1}),
+    );
+    assert_eq!(
+        server_and_reference(&w, &world, &b, &live_msg_tally, now),
+        ("forbidden".into(), "poll totals are computed by the server".into(), false),
+        "live message.poll_tally from device must refuse at G1 without existence oracle"
+    );
+    let live_follow_prefs =
+        make_op(w.next_id(1052), "follow.set_prefs", &sc_b, Some(&f1), now, 22, 3, json!({"prefs": {"mute": true}}));
+    assert_eq!(
+        server_and_reference(&w, &world, &b, &live_follow_prefs, now),
+        ("forbidden".into(), "follow.set_prefs goes through /api/v1/follows".into(), false),
+        "live follow.set_prefs from device must refuse at G1 without existence oracle"
+    );
+}
+
 /// Wave 11 Hydrogen Finding 2: reference Live `post.poll_close` must match the server on:
 /// 1. Bravo closing Alpha's readable public post poll -> `("forbidden", "only the poll's author can close it", false)`
 /// 2. Alpha (and Bravo) closing Alpha's readable non-poll post -> `("forbidden", "no such poll", false)`
