@@ -712,6 +712,11 @@ pub fn finish(
     // the clone's own id index, built before the first write (F3; see `open_finish`)
     let out_index = IdIndex::new(&out);
     for (path, envelope) in sealed {
+        // `present` skips `Value::Null`, so a `null` slot would otherwise vanish from `Reader::Sent`
+        // and silently wipe the planned field (laneB E1 r7 finding 1)
+        if envelope.is_null() {
+            return Err(format!("{kind}: {path}: must_seal (a planned slot cannot be null)"));
+        }
         let segments =
             classified.segments(path).ok_or_else(|| format!("{kind}: the sealed path {path} has no segments"))?;
         if !set(&mut out, segments, envelope.clone(), &out_index) {
@@ -725,6 +730,9 @@ pub fn finish(
         let sent = accept(Reader::Sent, output, Bind::Measure(created), Some(classified)).map_err(|f| f.error(kind))?;
         if let Some(failure) = sent.failures.first() {
             return Err(failure.error(kind));
+        }
+        if sent.fields.len() != verdict.fields.len() {
+            return Err(format!("{kind}: bad_input (a planned slot disappeared on finish)"));
         }
     }
     Ok(out)
@@ -3244,6 +3252,95 @@ mod open_tests {
         assert_eq!(open_plan(parts("message.send", &hostile), None).failures, vec![(String::new(), "bad_input")]);
         let err = open_finish(parts("message.send", &hostile), None, &small_refill).unwrap_err();
         assert!(err.contains("associated data"), "{err}");
+    }
+
+    #[test]
+    fn finish_refuses_null_in_planned_slots() {
+        // laneB E1 r7 finding 1: `finish` must refuse `Value::Null` in any planned slot rather than
+        // wiping the field to `null` (which `present` skips on `Reader::Sent`, returning a record
+        // that erases plaintext or — on `feed.set` — that every reader refuses).
+        let feed = json!({
+            "name": "Therapy",
+            "visibility": {"mode": "private"},
+            "query_ast": {"op": "text", "value": "coping"},
+        });
+        let feed_op = parts("feed.set", &feed);
+        let feed_planned = plan(feed_op, None).unwrap();
+        let feed_paths: Vec<&str> = feed_planned.slots.iter().map(|s| s.path.as_str()).collect();
+        assert_eq!(feed_paths, vec!["name", "query_ast.value"]);
+        let env_name = envelope(KID, [1; 12], 16);
+        let env_word = envelope(KID, [2; 12], 16);
+        // control: both slots sealed with valid envelopes
+        let good_feed = finish(
+            feed_op,
+            None,
+            &feed_planned.input,
+            &[("name".into(), env_name.clone()), ("query_ast.value".into(), env_word.clone())],
+        )
+        .unwrap();
+        assert!(check("feed.set", &good_feed).is_empty());
+        // bug: null in `query_ast.value` must be refused by both `op::finish` and `api::seal_op_finish`
+        let err = finish(
+            feed_op,
+            None,
+            &feed_planned.input,
+            &[("name".into(), env_name.clone()), ("query_ast.value".into(), Value::Null)],
+        )
+        .unwrap_err();
+        assert!(err.contains("query_ast.value") && err.contains("must_seal"), "{err}");
+        let feed_json = json!({
+            "kind": "feed.set", "scope": "space:s1", "entity_id": "msg1",
+            "account_id": "acc", "id": "op_1", "payload": feed,
+        })
+        .to_string();
+        let feed_slots_json = json!({
+            "input": crate::seal::enc::b64(&feed_planned.input),
+            "slots": [
+                {"path": "name", "envelope": env_name},
+                {"path": "query_ast.value", "envelope": Value::Null},
+            ],
+        })
+        .to_string();
+        let api_err = crate::api::seal_op_finish(&feed_json, "", &feed_slots_json).unwrap_err();
+        assert_eq!(api_err, "bad_input");
+
+        // message.send: null in `text` must be refused rather than silently erasing plaintext
+        let msg = json!({"channel_id": "ch1", "authors": ["m1"], "text": "hi", "entities": []});
+        let msg_op = parts("message.send", &msg);
+        let msg_planned = plan(msg_op, None).unwrap();
+        let env_entities = envelope(KID, [3; 12], 16);
+        let env_text = envelope(KID, [4; 12], 16);
+        let good_msg = finish(
+            msg_op,
+            None,
+            &msg_planned.input,
+            &[("entities".into(), env_entities.clone()), ("text".into(), env_text)],
+        )
+        .unwrap();
+        assert!(check("message.send", &good_msg).is_empty());
+        let err = finish(
+            msg_op,
+            None,
+            &msg_planned.input,
+            &[("entities".into(), env_entities.clone()), ("text".into(), Value::Null)],
+        )
+        .unwrap_err();
+        assert!(err.contains("text") && err.contains("must_seal"), "{err}");
+        let msg_json = json!({
+            "kind": "message.send", "scope": "space:s1", "entity_id": "msg1",
+            "account_id": "acc", "id": "op_1", "payload": msg,
+        })
+        .to_string();
+        let msg_slots_json = json!({
+            "input": crate::seal::enc::b64(&msg_planned.input),
+            "slots": [
+                {"path": "entities", "envelope": env_entities},
+                {"path": "text", "envelope": Value::Null},
+            ],
+        })
+        .to_string();
+        let api_err = crate::api::seal_op_finish(&msg_json, "", &msg_slots_json).unwrap_err();
+        assert_eq!(api_err, "bad_input");
     }
 
     /// This file's production text: the test modules cut out, comments dropped, line endings
