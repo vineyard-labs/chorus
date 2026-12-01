@@ -886,7 +886,9 @@ its active guests (accounts with a `channel_permission` account override allowin
 channel of the space, mirrored in `scope_access`), in **both** internal and shared spaces; a
 member who leaves a shared space via `space.leave` while keeping a channel `view` override stays
 a participant as an active guest. A space gets its first epoch (`reason: start`): a DM when both
-accounts are sealed, from either side; a shared space created by a sealed account among sealed
+accounts are sealed, written only by the device whose person created the sealed DM (`POST /spaces
+{kind: "dm"}`) or explicitly confirmed sealing an existing plain DM (other devices do not
+auto-start it); a shared space created by a sealed account among sealed
 accounts, from the creating device at creation; an existing shared space, from its owner's device
 after the person has seen the list (§9.2, point 21); an internal space, from its owner's device
 once its first `channel.set_permission` giving a guest `view` lands (Internal spaces, below — if
@@ -979,8 +981,9 @@ earlier evaluation; what is remembered is only reading (Two authorities, below).
 
   Then H(m) is the least set that contains `m`'s base and is closed under: account Y is a holder
   if an account-addressed `key.space_grant` of m to Y carries a signature that counts on m. The
-  device computes it as a fixpoint, never in an order of `at`; in a DM it is cut to the two
-  accounts whatever a grant says.
+  device computes it as a fixpoint, never in an order of `at`; in a DM it is cut to `{A, B}` (the
+  DM's two accounts — so once a `leave` successor omits an account after `space.leave`, H stays
+  only the remaining account) whatever a grant says.
 - B's signature **counts on** live epoch m when it verifies, B ∈ H(m), its `e` ≥ `floor_B(m)` and
   it is not suspect (`e` ≥ `rev_B`). In a DM, B must also be one of the DM's two accounts; in an
   internal space, B must be the space's owner (Internal spaces).
@@ -1075,16 +1078,18 @@ opens: n's `grants` entry, or a counting account-addressed grant) and one of the
   without them. It accepts every xᵢ
   on the path whose key it holds.
 - **(L2) Own account.** A checkpoint of its own account that counts (Checkpoints, below) names n,
-  and n is h or a descendant of h by `after`, or the device has no head and its account's
+  and n is h or a descendant of h by `after` (never switching away once h is on one branch of a
+  fork), or the device has no head and its account's
   counting checkpoints lie on one chain whose furthest epoch is n. The device's account vouched
   for n through its root; L2 needs no signature to count. Accepting n by L2 makes n the device's
   current anchor (and advances `head` to n).
 - **(L3) Creator.** The device wrote n as the space's first epoch and the server applied it.
   Accepting n by L3 makes n the device's current anchor.
-- **(L4) DM it started.** The space is a DM, the device holds a pending start of it (its own
-  epoch 1 written or refused `conflict`), and n is the applied epoch 1 whose `members` are exactly
-  the two accounts and whose signature by the other account verifies. Accepting n by L4 makes n
-  the device's current anchor.
+- **(L4) DM it started.** The space is a DM, this device's person initiated the DM (`POST /spaces
+  {kind: "dm"}`) or explicitly confirmed sealing an existing plain DM and holds a pending start of
+  it (its own epoch 1 written or refused `conflict`), and n is the applied epoch 1 whose `members`
+  are exactly the two accounts and whose signature by the other account verifies and is **not
+  suspect** (`e ≥ rev_B`). Accepting n by L4 makes n the device's current anchor.
 - **(A) Ask.** Otherwise, n is shown to the person, and opening it makes n the device's current
   anchor and head.
 
@@ -1109,23 +1114,29 @@ was sent; ask them before you open it". The offered n is the newest live epoch, 
 server names as current, that this account holds by a verifying signature; any other candidate
 is listed in Sync issues. Until the person opens it, nothing in S is opened, sealed or
 checkpointed on that device, and messages wait in `pending_seal`; "Not now" leaves the chat
-locked. In a DM the only signer that can be shown is the other account. The device remembers,
+locked. In a DM the only valid ask signer is the other account (any third account fails checks
+and goes to Sync issues). The device remembers,
 per space, the account the person accepted at the ask (for older epochs, below).
 
 A device never moves its head to an epoch that does not descend from it, except by an ask the
 person opens or by "Forget this chat's keys on this device" (below).
 
 **Two successors of one epoch.** The server keeps one live successor per epoch (§4.8), so two
-that both verify mean a dishonest server or a signed-out key (§4.7 "What remains"). A device
-shown two live successors of one epoch, on its chain or on a path it is linking, whose
-signatures both count, follows neither by L1 and seals under neither by itself: it keeps its
-head, lists the chat in Sync issues ("This chat's keys split in two") and asks, the ask
-offering each branch with its signer. If its head is already on one branch (it accepted it
-before it was shown the other), it stays there and still reports and asks. Only its own
-account's counting checkpoint on one branch (L2) or the person at the ask picks a branch. No
-kid order, no later epoch built on a branch (the key that signed the branch can sign its
-continuation too) and no server order picks one. This is the only fork rule (D-470 r2): the
-lower-kid choice of D-246 and D-255 is withdrawn.
+that both verify mean a dishonest server or a signed-out key (§4.7 "What remains"). Whenever a
+device is shown two live successors of **any** epoch on its chain (its head or any ancestor back
+to epoch 1 / its anchor) or on a path it is linking whose signatures both **verify** (even if one
+later became suspect), it follows neither by L1 and **stops sealing** in the space until the fork
+is resolved (messages, edits, attachments, checkpoints and card writes wait in `pending_seal`): it
+keeps its head, lists the chat in Sync issues ("This chat's keys split in two") and asks, the ask
+offering each branch with its signer. If its head is already on one branch (it accepted it before
+it was shown the other), it stays there (reading stays sticky), still **stops sealing**, and still
+reports and asks. While the device has **no head on either branch** (its head is null, or at or
+before the forked epoch and untouched on either branch), its own account's counting checkpoint on
+one branch (L2) or the person at the ask picks a branch; once its head is already on one branch, a
+counting checkpoint on the other branch is a conflict to report, never a branch switch (only Forget
+or opening the ask resolves it). No kid order, no later epoch built on a branch (the key that
+signed the branch can sign its continuation too) and no server order picks one. This is the only
+fork rule (D-470 r2): the lower-kid choice of D-246 and D-255 is withdrawn.
 
 **Own epochs are accepted once applied.** A device that writes an epoch pushes it alone (§4.8
 "Epochs go alone": its `grants` in the same record; space epochs are not part of stage 2's
@@ -1216,7 +1227,8 @@ A device's head and its account's counting checkpoints:
   `after` chain (each an ancestor or a descendant of each other), at the furthest; otherwise it
   lists "Your devices disagree about this chat's keys" in Sync issues and asks;
 - with a head, it moves forward to a counting checkpoint further along its own chain (L2), and
-  takes one outside its chain as a conflict to report, never a reason to move;
+  takes one on the other branch of a fork or outside its chain as a conflict to report, never a
+  reason to move (L2 picks a branch only while the device has no head on either branch);
 - the server's order of a checkpoint and a join decides nothing: a checkpoint from before a
   leave names an epoch the account stopped holding, so the path forward fails L1's holding
   condition and the device asks.
@@ -1232,13 +1244,15 @@ epochs and root changes:
 1. adopts its own account's newest root (§4.2), then verifies every member account's new roots
    it is shown (§4.7). A signature whose signer's chain it can't verify yet waits; it does not
    fail;
-2. reads the space's live epochs after h in `after` order and links them (L1), opening each wrap
-   to its account and accepting each it holds; then moves to its account's furthest counting
-   checkpoint on its chain if that is further (L2);
+2. scans all live epochs of S branching from h or any ancestor on the device's chain (to catch any
+   two verifying successors of an ancestor as well as forks after h), reads live epochs after h
+   in `after` order, and links them (L1), opening each wrap to its account and accepting each it
+   holds; then moves to its account's furthest counting checkpoint on its chain if that is further
+   (L2, never switching away from a branch head is already on);
 3. stops at the first step that fails. A missing record: it repairs (digest repair, SYNC §4)
    and, if a full sync doesn't bring it, lists "This chat's keys are incomplete on this device"
-   and offers the ask. A signature that doesn't count, or two successors of one epoch: Sync
-   issues and the ask;
+   and offers the ask. A signature that doesn't count, or two verifying successors of h or any
+   ancestor on its chain: Sync issues, stops sealing, and the ask;
 4. (before pushing or resealing space outbox ops) writes the successors now due on its head (a
    `revoke` or `leave` it learned), each alone if it may write epochs there — skipping the 0–30 s
    random wait whenever `pending_seal` or held outbox ops wait — waits for `applied` and adopts
@@ -1250,10 +1264,15 @@ epochs and root changes:
 It reads every message sealed under an epoch it holds; messages under epochs its account didn't
 hold stay locked ("Can't be read yet") for good, which is correct.
 
-**DMs.** Holders are the DM's two accounts, whatever a grant or `members` says. Epoch 1 is
-written by either side once both are sealed; the device that started it takes the other side's
-winning epoch 1 by L4, and the other account's devices ask ("@x started a chat with you").
-Successors are only `revoke` (either account's revoking change). There are no joins or leaves.
+**DMs.** Holders are capped to `{A, B}` (the DM's two accounts — after one leaves via
+`space.leave`, a `leave` successor drops it and H holds only the remaining account) whatever a
+grant or `members` says. Epoch 1 (`start`) is written only by the device whose person created the
+sealed DM (`POST /spaces {kind: "dm"}`) or explicitly confirmed sealing an existing plain DM once
+both accounts are sealed; that starting device takes the other side's non-suspect winning epoch 1
+by L4, and non-starting devices wait and ask ("@x started a chat with you"). There are no joins in
+a DM; successors are `revoke` (a current holder's revoking change, `members` = `{A, B} ∩
+participants`) and `leave` (if one side runs `space.leave`, written by the remaining present
+account with `members` naming only itself).
 
 **Internal spaces** (open point 5: the default stays). An internal space that has never had a
 guest has no epochs and seals under the owning account's `P` (§2.1, stage 1). When the owner's
@@ -1340,7 +1359,7 @@ whose author is not a present member (or the owner in an internal space) (`forbi
 or whose `after` isn't the current live epoch's kid or already has a live successor
 (`conflict`), whose `members` names an account that is not a participant (present member or
 active guest with a `channel_permission` account `view` override / `scope_access`) or, in a DM,
-other than its two accounts, whose `reason` is `leave` while every account it leaves out of the
+other than `{A, B} ∩ participants` (so `[A]` after B leaves via `space.leave`), whose `reason` is `leave` while every account it leaves out of the
 epoch before (one that the epoch before's `members` lists or an applied account-addressed grant
 of it names) is a participant now (`conflict`: a `leave` a rejoin overtook in flight; a successor
 with another reason may leave a participant out, which only narrows), or whose `grants` names an
@@ -1394,16 +1413,23 @@ new messages until a person gives it keys.
   `revoked_fork`: B's old root signs a successor E2′ of E1 listing a new account C, the device
   accepts it before verifying B's revoking root, then verifies it: E2′ stays readable, nothing
   new is sealed under it, H(E2′) = {A, B}, a successor of E2′ signed by C is not linked (an ask);
+  if instead the device was on E2 and is also shown E2′ branching from ancestor E1 (even after
+  E2′ turned suspect), both verifying successors trigger the fork rule (halts sealing, Sync issues,
+  and ask);
   `floor_raise`: a second, uncounted wrap to B at a higher root raises B's floor and so refuses a
   signature it would otherwise count;
   holders as a fixpoint with grants whose `at` order is the reverse of their reach; a leave then
-  a rejoin giving an ask, not a link; a DM grant to a third account giving nothing; an
-  internal-space successor signed by a guest refused.
-- `space_link.json` `fork_no_checkpoint` (D-470 r2): head h, two successors x and y of h whose
-  signatures both count, no checkpoint: the head stays h, nothing is sealed under x or y,
+  a rejoin giving an ask, not a link; a DM grant to a third account giving nothing; a DM
+  `space.leave` by B triggering `leave` epoch E2 with `members: [A]` and later `revoke` naming `[A]`;
+  an internal-space successor signed by a guest refused.
+- `space_link.json` `fork_no_checkpoint` (D-470 r2): head h, two verifying successors x and y of h
+  (or of an ancestor on the chain, even if one later turns suspect), no checkpoint: the head stays
+  h, nothing is sealed under h, x or y,
   the chat is in Sync issues and the ask offers both; x with the lower kid is not taken; a later
   epoch built on x changes nothing; a counting checkpoint of the account naming x then moves the
-  head to x (L2); a device whose head was already x stays on x and reports y.
+  head to x (L2) while the device has no head on either branch; a device whose head was already on
+  x stays on x, stops sealing, reports y, asks, and treats a counting checkpoint on y as a
+  conflict (not a branch switch).
 - `space_link.json` `stale_recipient_key` (D-474 r2): a writer one root behind on B addresses B's
   wrap of E2 to B's older exchange key: the server refuses `stale_key`, the writer verifies B's
   newer root and writes E2 again; the first E2 shown anyway (the operator): another member's
@@ -1413,7 +1439,9 @@ new messages until a person gives it keys.
   `revoke` due.
 - `space_ask.json` (D-470): each ask case and its text; the signer shown when the joiner is
   reached by a grant from another holder; the revoking-change warning; nothing opened or sealed
-  before opening; L4 for a DM's starting device.
+  before opening; L4 (requiring non-suspect signature) only for a DM's initiating/confirming
+  device, while the other account's device holds no pending start and asks ("@x started a chat with
+  you").
 - `space_checkpoint.json` (D-472): per-device rows, last writer wins; a null checkpoint; on one
   chain the furthest taken; two chains an ask; a checkpoint under an older root counted only
   through the carry with its digest; one by a revoked device, and one written under the old root
@@ -1783,7 +1811,7 @@ checks use plain fields only; MACs and signatures are checked by devices (§4.11
 | `key.share` (account) | `{rid, to, x, c}` | `rid\|x` | The recipient follows or is followed by the author; `x` ≤ holders. Delivered to the holder as a `key` view. |
 | `key.sealed` (account) | A device's checkpoint of a sealed space (§4.4): `{scope, device, epoch, kid, root, at, mac}`; `device` = the writing device's id; `epoch` and `kid` = that device's head of the space (the newest live epoch it accepts), both null after "Forget this chat's keys on this device"; `root` = the kid of the root whose `Kmac` makes `mac`; `at` = the writing device's HLC (information only); `mac` (`sealed`) | scope\|device (last written wins; devices read every one in the log) | A space the account participates or participated in; `device` the op's own device; `epoch` and `kid` both null, or an applied live epoch of the space whose kid is `kid`; `root` an applied root of the account; `mac` 43 characters; else `bad_input`. |
 | `card.set` (account) | Ordinary `{space_id?, of_type, of_id, card, color?, avatar_blob?}`; heir selector `{space_id?, of_type: "member", of_id, variant: "heir", selector_id, read_from, read_until?, written_from?, written_until?, as_ids, source, card}`, with no `color` or `avatar_blob` (§4.5). `card` is a Card envelope (for a selector, of an array with one ordinary member card per `as_ids` entry, in order) or null to evict. Carries op `auth` (§4.11). All selector structure is plain; source is server-only. | ordinary `space\|type\|id`; selector `space\|member\|id\|heir\|selector_id` | Own subject; space participation for a space card; selector only for member, with no `color` or `avatar_blob`; own selector id, own as_ids (1–32 ordered distinct ids) and source remaps; finite integer millisecond bounds and valid intervals; `auth` present with `auth.e` the current applied root, else `stale_key`; an audience or space card's envelope `k` is the current applied epoch of the account's `card` or `card:<space>` family, else `stale_key`. At every release recompute all applicable mappings, exact ordered as_ids and source, withholding a disagreement. Delivery is limited by ordinary card eligibility and the released identity revision. |
-| `key.space_epoch` (space) | `{epoch, kid, reason, covers?, after, members, grants, at, sig}`; `reason` ∈ `start`, `leave`, `join`, `revoke` (a participant account's revoking change, §4.2), `history`; `covers` = `{from, until}` received-time range, history epochs only (§9.4); `after` = the kid of the live epoch it succeeds, null only for the space's first; for a history epoch, the current live epoch; `members` = the account ids it is for, sorted; `grants` = a wrap list (§4.9) of `[to, c]`, one per member account with an exchange key, `to` = `account:<id>/<exchange kid>`, `c` the ECIES wrap of the space-epoch row of §4.9; `at` = the writing device's HLC; `sig` by the writing account (`space-epoch`) | epoch | Author may write epochs in this space (owner in an internal space; present member in a shared space or DM — never a guest) and `sig.by` is the author; `sig.e` is the author's current applied root epoch, else `stale_key`; `epoch` = latest + 1, else `conflict`; `after` is the kid of the space's current live epoch (null only when it has none), and for a live epoch, that epoch has no live successor yet, else `conflict` (these two are availability rules: devices hold the chain by §4.11); `members` are current participants (§4.4: present members or active channel-override guests; participants during `covers`, for history epochs); a `leave` leaves out of the epoch before at least one account (listed in its `members` or named by an applied account-addressed grant of it) that is not a participant now, else `conflict` (§4.4 "Own epochs"); each `grants` entry names an account in `members` and the exchange key of that account's current applied root, else `stale_key` (§4.4 "Which exchange key a wrap goes to"), at most one per account, `c` 167 characters. Delivered to every participant. |
+| `key.space_epoch` (space) | `{epoch, kid, reason, covers?, after, members, grants, at, sig}`; `reason` ∈ `start`, `leave`, `join`, `revoke` (a participant account's revoking change, §4.2), `history`; `covers` = `{from, until}` received-time range, history epochs only (§9.4); `after` = the kid of the live epoch it succeeds, null only for the space's first; for a history epoch, the current live epoch; `members` = the account ids it is for, sorted; `grants` = a wrap list (§4.9) of `[to, c]`, one per member account with an exchange key, `to` = `account:<id>/<exchange kid>`, `c` the ECIES wrap of the space-epoch row of §4.9; `at` = the writing device's HLC; `sig` by the writing account (`space-epoch`) | epoch | Author may write epochs in this space (owner in an internal space; present member in a shared space or DM — never a guest) and `sig.by` is the author; `sig.e` is the author's current applied root epoch, else `stale_key`; `epoch` = latest + 1, else `conflict`; `after` is the kid of the space's current live epoch (null only when it has none), and for a live epoch, that epoch has no live successor yet, else `conflict` (these two are availability rules: devices hold the chain by §4.11); `members` are current participants (§4.4: present members or active channel-override guests — in a DM, `{A, B} ∩ participants`, so `[A]` after B leaves via `space.leave`; participants during `covers`, for history epochs); a `leave` leaves out of the epoch before at least one account (listed in its `members` or named by an applied account-addressed grant of it) that is not a participant now, else `conflict` (§4.4 "Own epochs"); each `grants` entry names an account in `members` and the exchange key of that account's current applied root, else `stale_key` (§4.4 "Which exchange key a wrap goes to"), at most one per account, `c` 167 characters. Delivered to every participant. |
 | `key.space_grant` (space) | `{kid, to, c, at, sig?}`; `at` = the writing device's HLC; `sig` by the granting account on an account-addressed grant (`space-grant`) | `kid\|to` | `kid` is an applied epoch of this space, or the author's own applied `card:<space>` key; for an account-addressed grant (`to = account:...`), `kid` is an applied space epoch (never `card:<space>`, else `bad_input`), the author may grant in this space (owner in an internal space, present member in a shared space or DM — never a guest), the recipient is a participant in the space and is entitled to that epoch (§4.4, D-160/D-454/Q54), `to` names the exchange key of the recipient's current applied root, and `sig.by` is the author and `sig.e` the author's current applied root epoch, else `stale_key`; for a key-addressed grant (`to = key:<target_kid>`), `<target_kid>` is the space's **current live** applied epoch (never an obsolete or history epoch, else `stale_key`), and either `kid` is the author's **current** applied `card:<space>` epoch (any participant may write its own; obsolete `card:<space>` is `stale_key`) or `kid` is an applied older epoch of this space and every account in `<target_kid>` (`members` or an applied account-addressed grant of it) is entitled to `kid` (D-160/D-454, else `forbidden`). Delivered to every participant, account-addressed ones too: the other participants need the signed record to know who holds an epoch (§4.11), and `c` opens only for its recipient. |
 
 Server tables (projections, rebuilt from the log; one migration): `key_root`, `key_wrap`,
@@ -2597,9 +2625,10 @@ once per sign-out.
 6. Everything else setup writes belongs to later stages and comes after the root: the `open`
    audience, the families that have members (their records list the followers and bucket
    members the server shows now, §4.11), the card key and grants, the first authenticated
-   audiences and the cards (stage 2); DMs whose other side is sealed (stage 3, §9.2). If D stops
-   before any of it, all of it is due again from the root on any device that holds it
-   (`keys::due`); none of it is needed to read or write the account's private data.
+   audiences and the cards (stage 2); existing plain DMs whose other side is sealed offer a
+   sealing prompt upon explicit confirmation (never auto-started silently; stage 3, §9.2). If D
+   stops before any of it, stage 2's audiences and cards are due again from the root on any device
+   that holds it (`keys::due`); none of it is needed to read or write the account's private data.
 7. The account's other devices that already have `seal1` draw a code (§4.9), publish its
    `approve` tag with their seal key (`PUT /devices/seal-key` may be called again to add or
    replace the tag), and show "Approve this device on your other device" and the 16 characters.
@@ -3232,8 +3261,11 @@ membership and key-id checks against an adversarial server.
   granted yet) see "Sealed: set up encryption to read this".
 - **When a chat seals.** Who may write the first epoch is a server rule (the owner, or either
   side of a DM); what a device trusts is its own account's checkpoint, or the person's opening of
-  the ask and its signer's signature (§4.4). A DM seals (epoch 1 written by
-  either side) once both accounts are sealed. A shared space that a sealed account creates with
+  the ask and its signer's signature (§4.4). A DM seals once both accounts are sealed: when
+  created new (`POST /spaces {kind: "dm"}`), the creator's device holds the pending `start` and
+  writes epoch 1; for an existing plain DM, either side's device writes epoch 1 only upon explicit
+  person confirmation to seal it (never auto-started silently). A shared space that a sealed
+  account creates with
   sealed accounts is sealed at creation by the creating device, granted to the accounts the
   person picked. An existing shared space is sealed by its owner: when every participant account
   (present members and any active guests) is sealed, the owner's devices offer "Everyone here has
