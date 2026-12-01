@@ -1143,20 +1143,21 @@ fork rule (D-470 r2): the lower-kid choice of D-246 and D-255 is withdrawn.
 batches) and does not accept it, seal under it, checkpoint it, grant it or wrap a card key under
 it until the server acknowledges it `applied`. Messages written meanwhile, and every message
 written before a chat's first epoch is applied, wait in `pending_seal` (§3.7), never sent plain.
-Refused `conflict` (a second successor of one epoch, a number taken, or a `leave` that nothing
-absent is left out of, below), the device forgets the key, syncs, follows the winner by L1, and
-then writes again on top only what is due there now:
+Refused `conflict` (a second successor of one epoch, a number taken, `members` naming an account
+not a participant, or a `leave` that nothing absent is left out of, below), the device forgets
+the key, syncs, follows the winner by L1, and then writes again on top only what is due there
+now:
 
-- a `join` is the person's intent, so it stands: if the joiner is still present and not a
+- a `join` is the person's intent, so it stands: if the joiner is still a participant and not a
   holder of the winner, a `join` successor of the winner (or, with `history` and a verified key,
   grants);
 - a `leave` or `revoke` is nobody's intent, only a state, so nothing is redone from memory: the
   device recomputes on the winner, from the successor table under K now, whether a `leave` is
-  due (a holder of the winner that is not a present member now) or a `revoke` (a holder above
+  due (a holder of the winner that is not a participant now) or a `revoke` (a holder above
   its floor, or a tainted winner), and writes only that, listing every holder it keeps. A rejoin
-  cancels a leave: an account the lost `leave` excluded that is present again (the winner was its
-  `join`, or it was invited again while the `leave` waited) is not absent, so no `leave` is due
-  for it, and one that is still a holder stays listed;
+  cancels a leave: an account the lost `leave` excluded that is a participant again (the winner
+  was its `join`, or it was invited again while the `leave` waited) is not absent, so no `leave`
+  is due for it, and one that is still a holder stays listed;
 - a `start`: nothing; a DM's device takes the winning epoch 1 by L4, any other by an ask.
 
 This terminates: each redo is a successor of the newest epoch the device follows, a `leave` or
@@ -1172,9 +1173,11 @@ permission to decide whether to accept a key. A device writes keys to an account
 1. a joiner its own person chose (invite, or give a guest `view`). The choice stands until the
    joiner holds the current epoch on this device or is no longer a participant: an inviting device
    that sees the joiner, still a participant, left out of a successor applied after its invitation
-   (a `leave` written before the invitation reached its writer, below) grants it that successor,
-   signed, as the same choice; it keeps the choice locally across a restart, as for `history`
-   (rule 4);
+   (a `leave` written before the invitation reached its writer, below): if the invitation had
+   `history` (and the joiner has a verified current exchange key), it grants the joiner that
+   successor, signed; if the invitation was **without `history`**, it never grants that earlier
+   successor and instead writes a `join` successor on top of the winner; it keeps the choice
+   locally across a restart, as for `history` (rule 4);
 2. the holders of the epoch before, H as this device computes it now (Two authorities: never
    what counted on it earlier), less every account the server shows as not a participant and every
    account a removal on this device names: the server's participant set only removes;
@@ -1189,7 +1192,8 @@ permission to decide whether to accept a key. A device writes keys to an account
    that intent locally until the account has a verified exchange key; if the device is lost
    first, the person gives `history` again);
 5. "Give keys": a person's choice on a participant that holds no current epoch (Left out,
-   below; point 28).
+   below; point 28); persisted locally across restarts and concurrent epochs until the recipient
+   holds the current epoch on this device or ceases to be a participant.
 
 Never because the server lists an account as a participant. So an account the server adds to a
 space without a holder's action gets nothing, and the operator alone can make no holder. A holder
@@ -1334,8 +1338,10 @@ issues. Holder devices mark, in the member list (or guest list), a participant t
 of the current epoch (as each computes it now), "Can't read new messages", and a person allowed
 to grant there — the owner in an internal space, or a member whose role has `invite` in a shared
 space (the server's rule, used here only to decide where the control is shown) — can choose
-"Give keys" (point 28): a grant of the current epoch signed by that device, after a screen naming
-the account and whether its fingerprint was compared. No device re-adds anyone on its own: it
+"Give keys" (point 28): after a screen naming the account and whether its fingerprint was compared,
+the device signs and pushes a grant of the current epoch (persisting that "Give keys" intent
+locally across restarts and concurrent epochs until the recipient holds the current epoch on this
+device or leaves the space, rule 5). No device re-adds anyone on its own: it
 can't tell a writer who didn't count a grant from one who saw a removal the device hasn't.
 
 **What the server learns.** Plain (§1.2, §7): who holds which epoch and when; why each epoch
@@ -1467,13 +1473,16 @@ new messages until a person gives it keys.
   `leave_wins_join_loses`: the reverse, D2 writes its `join` again on the winner;
   `rejoin_in_flight`: B is invited again with `history` while D1's `leave` excluding only B waits,
   the server refuses it `conflict`, D1 recomputes and writes nothing; `rejoin_in_flight_two`:
-  D1's `leave` excludes B and an absent X and is applied after B's rejoin, so B is left out, and
-  the inviting device grants B the new epoch (rule 1); `leave_terminates`: B leaves, rejoins and
+  D1's `leave` excludes B and an absent X and is applied after B's rejoin, so B is left out; if B
+  was invited with `history`, the inviting device grants B the new epoch (rule 1), and if B was
+  invited without `history`, the inviting device writes a `join` successor on top of D1's `leave`
+  rather than granting D1's epoch; `leave_terminates`: B leaves, rejoins and
   leaves again during three races, each device writing at most one successor per epoch it
   follows and the chain ending with B excluded.
 - `space_due.json` (D-474): rules 1 to 5; a server-written join with no holder action giving
-  nothing; a keyless joiner served by another holder once its key verifies; `history` intent kept
-  across a restart. The review's sequence and its variants (D-473 r2, "access only narrows"):
+  nothing; a keyless joiner served by another holder once its key verifies; `history` intent and
+  "Give keys" intent (rule 5) kept across restarts and concurrent epochs until held or left. The
+  review's sequence and its variants (D-473 r2, "access only narrows"):
   `revoked_grant`: E1 held by A and B; the operator makes account C present; a grant G of E1 to C
   signed by B's old root; device D of A counts G, then verifies B's revoking root, then writes
   the due `revoke` successor E2: `members` {A, B}, no wrap to C, and C's devices show Left out;
@@ -1826,7 +1835,7 @@ checks use plain fields only; MACs and signatures are checked by devices (§4.11
 | `key.share` (account) | `{rid, to, x, c}` | `rid\|x` | The recipient follows or is followed by the author; `x` ≤ holders. Delivered to the holder as a `key` view. |
 | `key.sealed` (account) | A device's checkpoint of a sealed space (§4.4): `{scope, device, epoch, kid, root, at, mac}`; `device` = the writing device's id; `epoch` and `kid` = that device's head of the space (the newest live epoch it accepts), both null after "Forget this chat's keys on this device"; `root` = the kid of the root whose `Kmac` makes `mac`; `at` = the writing device's HLC (information only); `mac` (`sealed`) | scope\|device (log reduction per `(scope, device)` filters counting ops and keeps greatest by `(root_epoch, op.hlc, op.id)`, ignoring null winners; devices read every one in the log) | A space the account participates or participated in; `device` the op's own device; `epoch` and `kid` both null, or an applied live epoch of the space whose kid is `kid`; `root` is the account's current applied root, else `stale_key` (unknown `root` is `bad_input`); `mac` 43 characters; else `bad_input`. |
 | `card.set` (account) | Ordinary `{space_id?, of_type, of_id, card, color?, avatar_blob?}`; heir selector `{space_id?, of_type: "member", of_id, variant: "heir", selector_id, read_from, read_until?, written_from?, written_until?, as_ids, source, card}`, with no `color` or `avatar_blob` (§4.5). `card` is a Card envelope (for a selector, of an array with one ordinary member card per `as_ids` entry, in order) or null to evict. Carries op `auth` (§4.11). All selector structure is plain; source is server-only. | ordinary `space\|type\|id`; selector `space\|member\|id\|heir\|selector_id` | Own subject; space participation for a space card; selector only for member, with no `color` or `avatar_blob`; own selector id, own as_ids (1–32 ordered distinct ids) and source remaps; finite integer millisecond bounds and valid intervals; `auth` present with `auth.e` the current applied root, else `stale_key`; an audience or space card's envelope `k` is the current applied epoch of the account's `card` or `card:<space>` family, else `stale_key`. At every release recompute all applicable mappings, exact ordered as_ids and source, withholding a disagreement. Delivery is limited by ordinary card eligibility and the released identity revision. |
-| `key.space_epoch` (space) | `{epoch, kid, reason, covers?, after, members, grants, at, sig}`; `reason` ∈ `start`, `leave`, `join`, `revoke` (a participant account's revoking change, §4.2), `history`; `covers` = `{from, until}` received-time range, history epochs only (§9.4); `after` = the kid of the live epoch it succeeds, null only for the space's first; for a history epoch, the current live epoch; `members` = the account ids it is for, sorted; `grants` = a wrap list (§4.9) of `[to, c]`, one per member account with an exchange key, `to` = `account:<id>/<exchange kid>`, `c` the ECIES wrap of the space-epoch row of §4.9; `at` = the writing device's HLC; `sig` by the writing account (`space-epoch`) | epoch | Author may write epochs in this space (owner in an internal space; present member in a shared space or DM — never a guest) and `sig.by` is the author; `sig.e` is the author's current applied root epoch, else `stale_key`; `epoch` = latest + 1, else `conflict`; `after` is the kid of the space's current live epoch (null only when it has none), and for a live epoch, that epoch has no live successor yet, else `conflict` (these two are availability rules: devices hold the chain by §4.11); `members` are current participants (§4.4: present members or active channel-override guests — in a DM, `{A, B} ∩ participants`, so `[A]` after B leaves via `space.leave`; participants during `covers`, for history epochs); a `leave` leaves out of the epoch before at least one account (listed in its `members` or named by an applied account-addressed grant of it) that is not a participant now, else `conflict` (§4.4 "Own epochs"); each `grants` entry names an account in `members` and the exchange key of that account's current applied root, else `stale_key` (§4.4 "Which exchange key a wrap goes to"), at most one per account, `c` 167 characters. Delivered to every participant. |
+| `key.space_epoch` (space) | `{epoch, kid, reason, covers?, after, members, grants, at, sig}`; `reason` ∈ `start`, `leave`, `join`, `revoke` (a participant account's revoking change, §4.2), `history`; `covers` = `{from, until}` received-time range, history epochs only (§9.4); `after` = the kid of the live epoch it succeeds, null only for the space's first; for a history epoch, the current live epoch; `members` = the account ids it is for, sorted; `grants` = a wrap list (§4.9) of `[to, c]`, one per member account with an exchange key, `to` = `account:<id>/<exchange kid>`, `c` the ECIES wrap of the space-epoch row of §4.9; `at` = the writing device's HLC; `sig` by the writing account (`space-epoch`) | epoch | Author may write epochs in this space (owner in an internal space; present member in a shared space or DM — never a guest) and `sig.by` is the author; `sig.e` is the author's current applied root epoch, else `stale_key`; `epoch` = latest + 1, else `conflict`; `after` is the kid of the space's current live epoch (null only when it has none), and for a live epoch, that epoch has no live successor yet, else `conflict` (these two are availability rules: devices hold the chain by §4.11); `members` are current participants (§4.4: present members or active channel-override guests — in a DM, `{A, B} ∩ participants`, so `[A]` after B leaves via `space.leave`; participants during `covers`, for history epochs), else `conflict`; a `leave` leaves out of the epoch before at least one account (listed in its `members` or named by an applied account-addressed grant of it) that is not a participant now, else `conflict` (§4.4 "Own epochs"); each `grants` entry names an account in `members` and the exchange key of that account's current applied root, else `stale_key` (§4.4 "Which exchange key a wrap goes to"), at most one per account, `c` 167 characters. Delivered to every participant. |
 | `key.space_grant` (space) | `{kid, to, c, at, sig?}`; `at` = the writing device's HLC; `sig` by the granting account on an account-addressed grant (`space-grant`) | `kid\|to` | `kid` is an applied epoch of this space, or the author's own applied `card:<space>` key; for an account-addressed grant (`to = account:...`), `kid` is an applied space epoch (never `card:<space>`, else `bad_input`), the author may grant in this space (owner in an internal space, present member in a shared space or DM — never a guest), the recipient is a participant in the space and is entitled to that epoch (§4.4, D-160/D-454/Q54), `to` names the exchange key of the recipient's current applied root, and `sig.by` is the author and `sig.e` the author's current applied root epoch, else `stale_key`; for a key-addressed grant (`to = key:<target_kid>`), `<target_kid>` is the space's **current live** applied epoch (never an obsolete or history epoch, else `stale_key`), and either `kid` is the author's **current** applied `card:<space>` epoch (any participant may write its own; obsolete `card:<space>` is `stale_key`) or `kid` is an applied older epoch of this space and every account in `<target_kid>` (`members` or an applied account-addressed grant of it) is entitled to `kid` (D-160/D-454, else `forbidden`). Delivered to every participant, account-addressed ones too: the other participants need the signed record to know who holds an epoch (§4.11), and `c` opens only for its recipient. |
 
 Server tables (projections, rebuilt from the log; one migration): `key_root`, `key_wrap`,
@@ -2779,7 +2788,9 @@ once per sign-out.
    reseals its cards. A rejoin cancels a leave not yet applied: the server refuses (`conflict`) a
    `leave` that leaves out no account absent now, and a device whose `leave` lost a race writes one
    again only if one is still due on the winner (§4.4 "Own epochs"). An inviting device whose
-   joiner is left out of a `leave` applied after the invitation grants it the new epoch (§4.4 rule 1).
+   joiner (invited with `history`) is left out of a `leave` applied after the invitation grants it
+   the new epoch (§4.4 rule 1); for a joiner invited without `history`, it writes a `join`
+   successor on top of that `leave` instead.
 5. `history` given later (or channel-override `history` later toggled on for a guest per D-454):
    the device of the person who gave it (or owner for an internal space) grants the older epochs
    it holds and that the recipient is entitled to.
