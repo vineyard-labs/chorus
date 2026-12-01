@@ -1108,9 +1108,11 @@ wrote the `space.join`. The screen says, by case:
 - for a device that had a head: "Your device couldn't follow this chat's key changes. @x gave you
   the current keys.";
 
-each with whether @x's fingerprint was compared (§4.7), and, when x's signature is by an epoch
-below a revoking change of x this device has verified, "@x has signed a device out since this
-was sent; ask them before you open it". The offered n is the newest live epoch, on the chain the
+each with whether @x's fingerprint was compared (§4.7), and, when x's signature is suspect
+(`e < rev_x`: below a revoking change of x this device has verified, or below a `reset` of x this
+device has been shown, accepted or not), "@x has signed a device out since this was sent; ask them
+before you open it" (or, for a shown `reset`, "@x started over with new keys since this was
+sent; ask them before you open it"). The offered n is the newest live epoch, on the chain the
 server names as current, that this account holds by a verifying signature; any other candidate
 is listed in Sync issues. Until the person opens it, nothing in S is opened, sealed or
 checkpointed on that device, and messages wait in `pending_seal`; "Not now" leaves the chat
@@ -1322,9 +1324,11 @@ a new wrap of `CK(A, s, m)` under that new live epoch.
 **Files.** A message's attachments are sealed under the message's own rule (the epoch, or `P`
 for an aside or members-only message), with the file key `F` inside the attachment's sealed
 fields and the blob under keys derived from `F` (§3.6). The device seals the attachment under
-the epoch it will seal the message under. If the message is refused `stale_key`, the device
-makes a new attachment (new id, new `F`, the blob encrypted and uploaded again) under the new
-epoch and writes the message from plaintext listing it: `F` is never reused across epochs, since
+the epoch it will seal the message under. If a message (`message.send` or a queued `message.edit`)
+is refused `stale_key`, the device makes each attachment anew (new id, new `F`, the blob
+encrypted and uploaded again) under the new epoch and writes or reseals the message (or
+`message.edit`) from plaintext with the new attachment ids so its bound `attachments` AD (§3.3)
+matches: `F` is never reused across epochs, since
 the first attachment record was already stored and delivered to the old epoch's holders. A
 quote or forward into another space seals its copied attachment fields at the destination
 (§3.3); the blob and `F` stay the same, so the destination's holders can open it, which is what
@@ -1835,8 +1839,8 @@ checks use plain fields only; MACs and signatures are checked by devices (§4.11
 | `key.share` (account) | `{rid, to, x, c}` | `rid\|x` | The recipient follows or is followed by the author; `x` ≤ holders. Delivered to the holder as a `key` view. |
 | `key.sealed` (account) | A device's checkpoint of a sealed space (§4.4): `{scope, device, epoch, kid, root, at, mac}`; `device` = the writing device's id; `epoch` and `kid` = that device's head of the space (the newest live epoch it accepts), both null after "Forget this chat's keys on this device"; `root` = the kid of the root whose `Kmac` makes `mac`; `at` = the writing device's HLC (information only); `mac` (`sealed`) | scope\|device (log reduction per `(scope, device)` filters counting ops and keeps greatest by `(root_epoch, op.hlc, op.id)`, ignoring null winners; devices read every one in the log) | A space the account participates or participated in; `device` the op's own device; `epoch` and `kid` both null, or an applied live epoch of the space whose kid is `kid`; `root` is the account's current applied root, else `stale_key` (unknown `root` is `bad_input`); `mac` 43 characters; else `bad_input`. |
 | `card.set` (account) | Ordinary `{space_id?, of_type, of_id, card, color?, avatar_blob?}`; heir selector `{space_id?, of_type: "member", of_id, variant: "heir", selector_id, read_from, read_until?, written_from?, written_until?, as_ids, source, card}`, with no `color` or `avatar_blob` (§4.5). `card` is a Card envelope (for a selector, of an array with one ordinary member card per `as_ids` entry, in order) or null to evict. Carries op `auth` (§4.11). All selector structure is plain; source is server-only. | ordinary `space\|type\|id`; selector `space\|member\|id\|heir\|selector_id` | Own subject; space participation for a space card; selector only for member, with no `color` or `avatar_blob`; own selector id, own as_ids (1–32 ordered distinct ids) and source remaps; finite integer millisecond bounds and valid intervals; `auth` present with `auth.e` the current applied root, else `stale_key`; an audience or space card's envelope `k` is the current applied epoch of the account's `card` or `card:<space>` family, else `stale_key`. At every release recompute all applicable mappings, exact ordered as_ids and source, withholding a disagreement. Delivery is limited by ordinary card eligibility and the released identity revision. |
-| `key.space_epoch` (space) | `{epoch, kid, reason, covers?, after, members, grants, at, sig}`; `reason` ∈ `start`, `leave`, `join`, `revoke` (a participant account's revoking change, §4.2), `history`; `covers` = `{from, until}` received-time range, history epochs only (§9.4); `after` = the kid of the live epoch it succeeds, null only for the space's first; for a history epoch, the current live epoch; `members` = the account ids it is for, sorted; `grants` = a wrap list (§4.9) of `[to, c]`, one per member account with an exchange key, `to` = `account:<id>/<exchange kid>`, `c` the ECIES wrap of the space-epoch row of §4.9; `at` = the writing device's HLC; `sig` by the writing account (`space-epoch`) | epoch | Author may write epochs in this space (owner in an internal space; present member in a shared space or DM — never a guest) and `sig.by` is the author; `sig.e` is the author's current applied root epoch, else `stale_key`; `epoch` = latest + 1, else `conflict`; `after` is the kid of the space's current live epoch (null only when it has none), and for a live epoch, that epoch has no live successor yet, else `conflict` (these two are availability rules: devices hold the chain by §4.11); `members` are current participants (§4.4: present members or active channel-override guests — in a DM, `{A, B} ∩ participants`, so `[A]` after B leaves via `space.leave`; participants during `covers`, for history epochs), else `conflict`; a `leave` leaves out of the epoch before at least one account (listed in its `members` or named by an applied account-addressed grant of it) that is not a participant now, else `conflict` (§4.4 "Own epochs"); each `grants` entry names an account in `members` and the exchange key of that account's current applied root, else `stale_key` (§4.4 "Which exchange key a wrap goes to"), at most one per account, `c` 167 characters. Delivered to every participant. |
-| `key.space_grant` (space) | `{kid, to, c, at, sig?}`; `at` = the writing device's HLC; `sig` by the granting account on an account-addressed grant (`space-grant`) | `kid\|to` | `kid` is an applied epoch of this space, or the author's own applied `card:<space>` key; for an account-addressed grant (`to = account:...`), `kid` is an applied space epoch (never `card:<space>`, else `bad_input`), the author may grant in this space (owner in an internal space, present member in a shared space or DM — never a guest), the recipient is a participant in the space and is entitled to that epoch (§4.4, D-160/D-454/Q54), `to` names the exchange key of the recipient's current applied root, and `sig.by` is the author and `sig.e` the author's current applied root epoch, else `stale_key`; for a key-addressed grant (`to = key:<target_kid>`), `<target_kid>` is the space's **current live** applied epoch (never an obsolete or history epoch, else `stale_key`), and either `kid` is the author's **current** applied `card:<space>` epoch (any participant may write its own; obsolete `card:<space>` is `stale_key`) or `kid` is an applied older epoch of this space and every account in `<target_kid>` (`members` or an applied account-addressed grant of it) is entitled to `kid` (D-160/D-454, else `forbidden`). Delivered to every participant, account-addressed ones too: the other participants need the signed record to know who holds an epoch (§4.11), and `c` opens only for its recipient. |
+| `key.space_epoch` (space) | `{epoch, kid, reason, covers?, after, members, grants, at, sig}`; `reason` ∈ `start`, `leave`, `join`, `revoke` (a participant account's revoking change, §4.2), `history`; `covers` = `{from, until}` received-time range, history epochs only (§9.4); `after` = the kid of the live epoch it succeeds, null only for the space's first; for a history epoch, the current live epoch; `members` = the account ids it is for, sorted; `grants` = a wrap list (§4.9) of `[to, c]`, one per member account with an exchange key, `to` = `account:<id>/<exchange kid>`, `c` the ECIES wrap of the space-epoch row of §4.9; `at` = the writing device's HLC; `sig` by the writing account (`space-epoch`) | epoch | Author may write epochs in this space (owner in an internal space; present member in a shared space or DM — never a guest) and `sig.by` is the author; `sig.s` 86 characters and `sig.e` is the author's current applied root epoch, else `stale_key`; `kid` 22 characters; `at` a valid 26-character HLC; `reason = "start"` if and only if `after` is null (`else bad_input`); `covers` present if and only if `reason = "history"` with integers `0 ≤ from ≤ until < 2⁵³` (`else bad_input`); `epoch` = latest + 1, else `conflict`; `after` is the kid of the space's current live epoch (null only when it has none), and for a live epoch (`reason != "history"`), that epoch has no live successor yet, else `conflict` (these two are availability rules: devices hold the chain by §4.11); `members` are sorted distinct valid account ids (unsorted/duplicate `bad_input`), every id a current participant (§4.4: present members or active channel-override guests — in a DM, `{A, B} ∩ participants`, so `[A]` after B leaves via `space.leave`; `start` with "Seal now" omitting keyless participants or other non-`leave` reasons leaving a participant out only narrows; participants during `covers`, for history epochs), else `conflict`; a `leave` leaves out of the epoch before at least one account (listed in its `members` or named by an applied account-addressed grant of it) that is not a participant now, else `conflict` (§4.4 "Own epochs"); each `grants` entry names an account in `members` and the exchange key of that account's current applied root, else `stale_key` (§4.4 "Which exchange key a wrap goes to"), at most one per account, `c` 167 characters; else `bad_input`. Delivered to every participant. |
+| `key.space_grant` (space) | `{kid, to, c, at, sig?}`; `at` = the writing device's HLC; `sig` by the granting account on an account-addressed grant (`space-grant`) | `kid\|to` | `at` a valid 26-character HLC; `kid` is an applied epoch of this space, or the author's own applied `card:<space>` key; `sig` is present if and only if `to = account:...` (`sig.s` 86 characters when present, absent for `to = key:...`, else `bad_input`); `c` is 167 characters when `to = account:...` and 80 characters when `to = key:...` (`else bad_input`); for an account-addressed grant (`to = account:...`), `kid` is an applied space epoch (never `card:<space>`, else `bad_input`), the author may grant in this space (owner in an internal space, present member in a shared space or DM — never a guest), the recipient is a participant in the space and is entitled to that epoch (§4.4, D-160/D-454/Q54), `to` names the exchange key of the recipient's current applied root, and `sig.by` is the author and `sig.e` the author's current applied root epoch, else `stale_key`; for a key-addressed grant (`to = key:<target_kid>`), `<target_kid>` is the space's **current live** applied epoch (never an obsolete or history epoch, else `stale_key`), and either `kid` is the author's **current** applied `card:<space>` epoch (any participant may write its own; obsolete `card:<space>` is `stale_key`) or `kid` is an applied older epoch of this space and every account in `<target_kid>` (`members` or an applied account-addressed grant of it) is entitled to `kid` (D-160/D-454, else `forbidden`). Delivered to every participant, account-addressed ones too: the other participants need the signed record to know who holds an epoch (§4.11), and `c` opens only for its recipient. |
 
 Server tables (projections, rebuilt from the log; one migration): `key_root`, `key_wrap`,
 `key_device`, `key_recovery`, `key_token`, `key_audience`, `key_carry`, `key_grant`, `key_share`,
@@ -3301,7 +3305,9 @@ membership and key-id checks against an adversarial server.
   person picked. An existing shared space is sealed by its owner: when every participant account
   (present members and any active guests) is sealed, the owner's devices offer "Everyone here has
   set up encryption. Seal this chat?" with the list of accounts that will hold its keys; Seal now
-  is there earlier too, and locks out who hasn't set up. Admins can't seal (agent's proposal,
+  is there earlier too: `start.members` omits any keyless participants (`grants` wraps only to
+  verified exchange keys), locking those keyless participants out until they set up encryption and
+  a permitted holder uses "Give keys" (D-479). Admins can't seal (agent's proposal,
   D-222). Until it is sealed the header says "Not sealed yet: waiting for @owner" or "waiting for
   @b". Once sealed, a plain participant can't read new messages and its pushes there are refused
   `must_seal` (its device says to set up encryption). An internal space seals with its account,
@@ -3902,15 +3908,25 @@ D-329 current exchange keys, a member's root change and fingerprint scope. E0c r
 acceptances signed again, and D-334 the `seal2` capability. Earlier decisions are amended in
 place.
 
-E0d (2026-11-29, stage 3 draft, not signed off) records D-470 link or ask, D-471 own epochs
-accepted once applied, D-472 per-device checkpoints carried by `key.carry`, D-473 counting
-signatures (floor, newest revoking root; reading sticky, authority recomputed, so access only
-narrows across a revocation, r2), D-474 who grants and rotates, D-475 catching up and
-withholding, D-476 the `seal3` gate, D-477 internal spaces with guests and D-478 files in
-spaces; it amends D-245, D-255 and D-256 and stage 2's carry test (D-324). For the other docs:
-DATA_MODEL (`key.sealed` per device, row key `scope|device`), API (`bad_input` on a checkpoint,
-the space refusals of §4.4), SYNC (repair of a missing space epoch), CLIENTS (asks, Forget, Left
-out, Give keys).
+E0d (2026-11-29; revision 2 2026-11-30; revision 3 2026-12-01, stage 3 draft ready for Opus +
+Astra review) records D-470 link or ask (DM starter-only L4 non-suspect; ancestor fork freeze &
+scan; Ask warning on shown reset, r2/r3), D-471 own epochs accepted once applied (history-only rule 1
+& `members` conflict, r2/r3), D-472 per-device checkpoints carried by `key.carry` (`root_epoch`
+reduction order, current-root `stale_key`, `keys::due` re-checkpoint & `key.carry` trigger, r3),
+D-473 counting signatures (floor, newest revoking root; reading sticky, authority recomputed;
+L2/Ask anchors tracing held `after` predecessors, missing-`p` repair, internal-space non-owner
+guest unaccepted-reset exemption, DM `{A, B}` cap & `space.leave`, r2/r3), D-474 who grants and
+rotates (space participants & guest exemptions, halted writes while `leave`/`revoke` due, reset
+re-grants & unaccepted-reset `grants` omission, `card:<space>` rotation & current-live `to = key:<kid>`
+validation, persistent Give keys, §4.8 checks & Seal now keyless lockout, r2/r3), D-475 catching
+up and withholding (due successors before outbox reseal, r3), D-476 the `seal3` gate, D-477
+internal spaces with guests (`channel.set_permission` first, `keys::due` `start` recovery, D-454
+`let_in_at`/override `history`, r3), D-478 files in spaces (`message.edit` `attachments` AD update,
+r3), D-479 owner answers Q55–Q57, and D-483 owner answer Q59; it amends D-245, D-255 and D-256 and
+stage 2's carry test (D-324), and renumbers Lane E's collided D-260 to D-486. For the other docs:
+DATA_MODEL (`key.sealed` per device, row key `scope|device`), API (`bad_input` and `stale_key` on
+a checkpoint, `key.space_epoch`/`key.space_grant` validation and the space refusals of §4.4/§4.8),
+SYNC (repair of a missing space epoch), CLIENTS (asks, Forget, Left out, Give keys).
 
 E0c round 2 adds to the other docs: SYNC §2 and §6.2, a push batch the server applies whole or
 refuses whole (§4.11's key changes), and `auth = {e, m}`; API, `POST /follows` with `auth: {e,
