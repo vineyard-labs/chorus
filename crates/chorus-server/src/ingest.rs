@@ -552,41 +552,13 @@ pub(crate) fn foreign_item(conn: &Connection, author: &str, o: &Op) -> anyhow::R
     Ok(owner.flatten().filter(|a| a != author).map(|_| format!("that {table} belongs to another account")))
 }
 
-/// The row an op writes into, for the rule that an entity lives in the scope it was made in.
-/// Element sets keyed by the entity id belong to their parent row (a bucket's assignments are
-/// the bucket's); sets keyed by the payload alone (reactions, highlights) have no such row.
-fn home_table(spec: &op::KindSpec) -> Option<&'static str> {
-    use op::Action::*;
-    match spec.action {
-        Create | Set | Delete | Restore | Archive | Unarchive | Append | Revise => Some(spec.table),
-        SetAdd | SetRemove => match spec.table {
-            "group_membership" => Some("member_group"),
-            "member_list_item" => Some("member_list"),
-            "bucket_assignment" => Some("bucket"),
-            "space_member" => Some("space"),
-            _ => None,
-        },
-        // a follower's prefs are the one op on a follow kept in the follower's scope (D-066)
-        Special => match spec.kind {
-            "follow.request" | "follow.accept" | "follow.set_ceiling" | "follow.end" => Some("follow"),
-            "message.pin" | "message.unpin" => Some("message"),
-            // D-132: an ack or tick lives with its handover message
-            "handover.ack" | "checklist.set" => Some("message"),
-            "space.set_role" | "space.set_roles" | "space.set_permission" | "space.set_sharing" => Some("space"),
-            "channel.set_permission" => Some("channel"),
-            _ => None,
-        },
-        Front | NamedFront | Admin => None, // fronts.rs: only in the owning account's scope
-    }
-}
-
-/// The catalogue kinds that write `table`'s rows (see [`home_table`]), as an SQL list.
+/// The catalogue kinds that write `table`'s rows (see [`op::home_table`]), as an SQL list.
 fn kinds_writing(table: &str) -> &'static str {
     static LISTS: std::sync::OnceLock<std::collections::HashMap<&'static str, String>> = std::sync::OnceLock::new();
     let lists = LISTS.get_or_init(|| {
         let mut m: std::collections::HashMap<&'static str, Vec<String>> = Default::default();
         for s in op::CATALOGUE {
-            if let Some(t) = home_table(s) {
+            if let Some(t) = op::home_table(s) {
                 m.entry(t).or_default().push(format!("'{}'", s.kind));
             }
         }
@@ -600,18 +572,25 @@ fn kinds_writing(table: &str) -> &'static str {
 /// such as their own account — would change someone else's member, bucket, feed or follow.
 /// An entity the server hasn't seen yet passes (made offline, still on its way).
 ///
-/// The channel reach suppression is **live-only**: a channel in another space the author may not
-/// see answers as an id the log never saw, through the later `view` rule. A restore replay asks the
-/// rule raw, as the reference's `check_foreign_scope` does, so a replayed op cannot write into a
-/// hidden foreign channel (review r9 high 1).
+/// The channel reach suppression and live `post.poll_close` deferral are **live-only**: a channel
+/// in another space the author may not see answers as an id the log never saw through the later
+/// `view` rule, and a live `post.poll_close` goes through readability/hold first (`polls.rs`) so
+/// private/purged posts never leak existence (`ACCESS.md` §2.3). A restore replay asks the rule
+/// raw, as the reference's `check_foreign_scope` does, so a replayed op cannot write into a hidden
+/// foreign channel (review r9 high 1) or overwrite another account's `poll_close`.
 pub(crate) fn foreign_scope(conn: &Connection, author: &str, o: &Op, replay: bool) -> anyhow::Result<Option<String>> {
     let Some(spec) = op::spec(&o.kind) else { return Ok(None) };
+    let Some(table) = op::home_table(spec) else { return Ok(None) };
     // an account's and a system's row is keyed by the account id itself
     if matches!(o.kind.as_str(), "account.set" | "system.set") {
-        return Ok((o.scope.strip_prefix("account:") != o.entity())
-            .then(|| format!("{} belongs to another account", spec.table)));
+        return Ok(
+            (o.scope.strip_prefix("account:") != o.entity()).then(|| format!("{table} belongs to another account"))
+        );
     }
-    let (Some(table), Some(id)) = (home_table(spec), o.entity()) else { return Ok(None) };
+    if !replay && o.kind == "post.poll_close" {
+        return Ok(None);
+    }
+    let Some(id) = o.entity() else { return Ok(None) };
     let other: Option<String> = conn
         .prepare_cached(&format!(
             "SELECT scope FROM op WHERE entity_id = ?1 AND scope <> ?2 AND status = 'applied'

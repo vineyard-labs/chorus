@@ -12,8 +12,8 @@ use access_common::{
     make_session, seed_account, with_savepoint,
 };
 use chorus_core::access::reference::{
-    AccountRecord, Action, BlobFact, Decision, ErasedKind, Mode, Object, PurgeFact, Subject, World, can, judge_write,
-    notify_payload,
+    AccountRecord, Action, BlobFact, Decision, ErasedKind, Mode, Object, Principal, PurgeFact, Subject, World, can,
+    judge_write, notify_payload,
 };
 use chorus_core::op::Op;
 use chorus_server::{
@@ -3940,4 +3940,224 @@ fn reg_r4f1_thread_with_an_unarrived_parent_answers_as_unknown() {
         "a send into a thread under a hidden parent is the destination-channel hold (D-480)"
     );
     assert_eq!(unarrived, hidden, "an unarrived parent must not report that the parent was deleted");
+}
+
+/// Wave 11 Hydrogen Finding 1 (D-066): `follow.set_prefs` lives in the follower's own scope while
+/// naming a follow entity first written in the target's scope. Both server and reference must
+/// route first-scope lookup through `chorus_core::op::home_table`, which returns `None` for
+/// `follow.set_prefs`, so Live (`ServerDevice`) and Replay both allow it.
+#[test]
+fn follow_set_prefs_matches_reference_in_live_and_replay() {
+    let mut w = FixtureWorld::new("r12f1fp");
+    let a = w.alpha.clone();
+    let b = w.bravo.clone();
+    let sc_a = format!("account:{a}");
+    let sc_b = format!("account:{b}");
+    let f1 = w.next_id(960);
+
+    // Seed `follow.request` in target's scope (`account:bravo`) via SERVER_DEVICE.
+    w.now += 100;
+    let req_now = w.now;
+    let req_op = make_op(
+        w.next_id(961),
+        "follow.request",
+        &sc_b,
+        Some(&f1),
+        req_now,
+        1,
+        1,
+        json!({"follower_account_id": a, "target_account_id": b}),
+    );
+    let (ack, accepted) = db_op(&w.env, |conn| {
+        let s = make_session(&b, ingest::SERVER_DEVICE, req_now, 0);
+        ingest::accept(conn, &s, req_op.clone(), req_now, false).unwrap()
+    });
+    assert!(ack.error.is_none(), "follow.request seed failed: {ack:?}");
+    let accepted = accepted.expect("follow.request accepted");
+    w.reflog.push_accepted(&accepted.op);
+
+    let now = w.now + 200;
+    w.reflog.restore_windows.push((now, now + reconcile::WINDOW_MS));
+    db_op(&w.env, |conn| reconcile::start(conn, now).unwrap());
+
+    let world = w.world();
+    let prefs_live =
+        make_op(w.next_id(962), "follow.set_prefs", &sc_a, Some(&f1), now, 2, 1, json!({"prefs": {"mute": true}}));
+
+    // Live mode with ServerDevice: both server and reference must Allow.
+    let ref_live = judge_write(
+        &world,
+        &Subject { account: a.clone(), principal: Principal::ServerDevice, is_admin: false },
+        &prefs_live,
+        Mode::Live,
+        now,
+    );
+    let ref_live = match ref_live.decision {
+        Decision::Pending { code, text, .. } => (code, text, true),
+        Decision::Deny { code, text, .. } => (code, text, false),
+        Decision::Allow => ("ok".into(), String::new(), false),
+    };
+    let srv_live = db_op(&w.env, |conn| {
+        let s = make_session(&a, ingest::SERVER_DEVICE, now, 0);
+        with_savepoint(conn, "r12f1_live", || ingest::accept(conn, &s, prefs_live.clone(), now, false).unwrap().0)
+    });
+    let srv_live = srv_live.error.map(|e| (e.code, e.message, e.retry)).unwrap_or(("ok".into(), String::new(), false));
+    assert_eq!(srv_live, ("ok".into(), String::new(), false), "server live follow.set_prefs must allow");
+    assert_eq!(ref_live, srv_live, "reference live follow.set_prefs must match server");
+
+    // Replay mode with preserved SERVER_DEVICE op: both server and reference must Allow and store.
+    let mut prefs_replay =
+        make_op(w.next_id(963), "follow.set_prefs", &sc_a, Some(&f1), now - 10, 3, 1, json!({"prefs": {"mute": true}}));
+    prefs_replay.account_id = Some(a.clone());
+    prefs_replay.device_id = Some(ingest::SERVER_DEVICE.into());
+    prefs_replay.occurred_at = Some(now - 10);
+    prefs_replay.received_at = Some(now - 5);
+    let (srv_rep, ref_rep, stored) = replay_answer(&w, &a, &prefs_replay, now);
+    assert_eq!(srv_rep, ("ok".into(), String::new(), false), "server replay follow.set_prefs must allow");
+    assert_eq!(ref_rep, srv_rep, "reference replay follow.set_prefs must match server");
+    assert!(stored, "replayed follow.set_prefs must be stored");
+}
+
+/// Wave 11 Hydrogen Finding 1 (D-443): routing first-scope lookup through `op::home_table` closes
+/// both replay gaps:
+/// - Reference Replay refuses Bravo's cross-account `group.add_member` targeting Alpha's group
+///   (`"that member_group belongs to another account"`), matching the server.
+/// - Both server and reference Replay refuse Bravo's cross-account `post.poll_close` targeting
+///   Alpha's open, closed, or purged post (`"that post belongs to another account"`), and
+///   `poll_close.closed_at` is never created or overwritten by an earlier timestamp.
+#[test]
+fn cross_account_group_add_member_and_post_poll_close_replay_refused_by_both() {
+    let mut w = FixtureWorld::new("r12f1xg");
+    let a = w.alpha.clone();
+    let b = w.bravo.clone();
+    let sc_a = format!("account:{a}");
+    let sc_b = format!("account:{b}");
+    let m_a1 = w.m_a1.clone();
+    let m_b = w.m_b.clone();
+
+    // Seed Alpha's group G (no `group.add_member` op yet).
+    let g = w.next_id(970);
+    w.must_op(&a, "group.create", &sc_a, Some(&g), json!({"name": "AlphaGroup", "kind": "group"}));
+
+    // Seed Alpha's open, closed, and purged post polls.
+    let poll_def = json!({
+        "question": "Pick one?",
+        "multiple": false,
+        "options": [{"id": "o1", "text": "One"}, {"id": "o2", "text": "Two"}]
+    });
+    let p_open = w.next_id(971);
+    w.must_op(
+        &a,
+        "post.create",
+        &sc_a,
+        Some(&p_open),
+        json!({"kind": "note", "authors": [m_a1], "text": "open poll", "entities": [],
+               "visibility": {"mode": "public"}, "poll": poll_def}),
+    );
+
+    let p_closed = w.next_id(972);
+    w.must_op(
+        &a,
+        "post.create",
+        &sc_a,
+        Some(&p_closed),
+        json!({"kind": "note", "authors": [m_a1], "text": "closed poll", "entities": [],
+               "visibility": {"mode": "public"}, "poll": poll_def}),
+    );
+    w.must_op(&a, "post.poll_close", &sc_a, Some(&p_closed), json!({}));
+    let initial_closed_at: i64 = db_op(&w.env, |conn| {
+        conn.query_row("SELECT closed_at FROM poll_close WHERE poll_id = ?1", [&p_closed], |r| r.get(0)).unwrap()
+    });
+
+    let p_purged = w.next_id(973);
+    let p_purged_op = w.must_op(
+        &a,
+        "post.create",
+        &sc_a,
+        Some(&p_purged),
+        json!({"kind": "note", "authors": [m_a1], "text": "purged poll", "entities": [],
+               "visibility": {"mode": "public"}, "poll": poll_def}),
+    );
+    {
+        let cfg = w.env.state.cfg.clone();
+        let mut conn = w.env.state.db.write(chorus_server::metrics::Class::Other);
+        let ids = purge::ops_for(&conn, &purge::Target::Op(p_purged_op.id.clone())).unwrap();
+        purge::run(&cfg, &mut conn, &purge::Target::Op(p_purged_op.id.clone()), &a).unwrap();
+        for oid in &ids {
+            if let Some(op_mut) = w.reflog.ops.iter_mut().find(|o| &o.id == oid) {
+                op_mut.payload = json!({"purged": true});
+            }
+        }
+    }
+    w.reflog.purged.insert(
+        p_purged.clone(),
+        PurgeFact {
+            kind: ErasedKind::Post,
+            account_id: Some(a.clone()),
+            received_at: w.reflog.op_meta.get(&p_purged_op.id).map(|m| m.received_at),
+            occurred_at: p_purged_op.occurred_at.or(Some(p_purged_op.time())),
+            channel_id: None,
+            visibility: Some(json!({"mode": "public"})),
+        },
+    );
+
+    let now = w.now + 300;
+    w.reflog.restore_windows.push((now, now + reconcile::WINDOW_MS));
+    db_op(&w.env, |conn| reconcile::start(conn, now).unwrap());
+
+    // 1. Bravo replays preserved `group.add_member` on Alpha's group G.
+    let mut grp_op =
+        make_op(w.next_id(974), "group.add_member", &sc_b, Some(&g), now - 10, 5, 1, json!({"member_id": m_b}));
+    grp_op.account_id = Some(b.clone());
+    grp_op.device_id = Some(w.dev_bravo.clone());
+    grp_op.occurred_at = Some(now - 10);
+    grp_op.received_at = Some(now - 5);
+    let (srv_grp, ref_grp, grp_stored) = replay_answer(&w, &b, &grp_op, now);
+    let expected_grp = ("forbidden".to_string(), "that member_group belongs to another account".to_string(), false);
+    assert_eq!(srv_grp, expected_grp, "server must refuse cross-account group.add_member replay");
+    assert_eq!(ref_grp, expected_grp, "reference must refuse cross-account group.add_member replay");
+    assert!(!grp_stored, "refused group.add_member must not be stored");
+
+    // 2. Bravo replays preserved `post.poll_close` with an earlier timestamp on open, closed, and purged posts.
+    let expected_post = ("forbidden".to_string(), "that post belongs to another account".to_string(), false);
+    let earlier = initial_closed_at - 10_000;
+    for (label, pid, tag) in [("open", &p_open, 975u16), ("closed", &p_closed, 976u16), ("purged", &p_purged, 977u16)] {
+        let mut close_op =
+            make_op(w.next_id(tag), "post.poll_close", &sc_b, Some(pid), earlier, 6, tag.into(), json!({}));
+        close_op.account_id = Some(b.clone());
+        close_op.device_id = Some(w.dev_bravo.clone());
+        close_op.occurred_at = Some(earlier);
+        close_op.received_at = Some(earlier + 1);
+
+        let world = w.world();
+        let ref_dec = judge_write(&world, &Subject::owner(&b, false), &close_op, Mode::Replay, now);
+        let ref_ans = match ref_dec.decision {
+            Decision::Pending { code, text, .. } => (code, text, true),
+            Decision::Deny { code, text, .. } => (code, text, false),
+            Decision::Allow => ("ok".into(), String::new(), false),
+        };
+        let (ack, accepted) = db_op(&w.env, |conn| {
+            let s = make_session(&b, &w.dev_bravo, now, 0);
+            ingest::accept(conn, &s, close_op.clone(), now, true).unwrap()
+        });
+        let srv_ans = ack.error.map(|e| (e.code, e.message, e.retry)).unwrap_or(("ok".into(), String::new(), false));
+        assert_eq!(srv_ans, expected_post, "{label}: server must refuse cross-account post.poll_close replay");
+        assert_eq!(ref_ans, expected_post, "{label}: reference must refuse cross-account post.poll_close replay");
+        assert!(accepted.is_none(), "{label}: refused cross-account post.poll_close must not be stored");
+    }
+
+    // Verify `poll_close.closed_at` was untouched on closed post and not created on open post.
+    let closed_at_after: i64 = db_op(&w.env, |conn| {
+        conn.query_row("SELECT closed_at FROM poll_close WHERE poll_id = ?1", [&p_closed], |r| r.get(0)).unwrap()
+    });
+    assert_eq!(
+        closed_at_after, initial_closed_at,
+        "poll_close.closed_at must never be overwritten by cross-account replay"
+    );
+    let open_close: Option<i64> = db_op(&w.env, |conn| {
+        conn.query_row("SELECT closed_at FROM poll_close WHERE poll_id = ?1", [&p_open], |r| r.get(0))
+            .optional()
+            .unwrap()
+    });
+    assert_eq!(open_close, None, "open post poll must remain open after refused cross-account replay");
 }

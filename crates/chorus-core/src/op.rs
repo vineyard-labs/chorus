@@ -465,6 +465,39 @@ pub fn spec(kind: &str) -> Option<&'static KindSpec> {
     CATALOGUE.iter().find(|k| k.kind == kind)
 }
 
+/// The row an op writes into, for the rule that an entity lives in the scope it was made in
+/// (SYNC.md §3, D-443). Element sets keyed by the entity id belong to their parent row (a bucket's
+/// assignments are the bucket's); sets keyed by the payload alone (reactions, highlights) have no
+/// such row. `follow.set_prefs` (D-066) and `poll.vote` / `poll.nudge` (D-086) return `None`
+/// because they live in the acting account's own scope while naming a follow or poll from another
+/// scope.
+pub fn home_table(spec: &KindSpec) -> Option<&'static str> {
+    use Action::*;
+    match spec.action {
+        Create | Set | Delete | Restore | Archive | Unarchive | Append | Revise => Some(spec.table),
+        SetAdd | SetRemove => match spec.table {
+            "group_membership" => Some("member_group"),
+            "member_list_item" => Some("member_list"),
+            "bucket_assignment" => Some("bucket"),
+            "space_member" => Some("space"),
+            _ => None,
+        },
+        // a follower's prefs are the one op on a follow kept in the follower's scope (D-066);
+        // poll votes and nudges live in the voter's own scope (D-086).
+        Special => match spec.kind {
+            "follow.request" | "follow.accept" | "follow.set_ceiling" | "follow.end" => Some("follow"),
+            "message.pin" | "message.unpin" | "handover.ack" | "checklist.set" | "message.poll_close" => {
+                Some("message")
+            }
+            "post.poll_close" => Some("post"),
+            "space.set_role" | "space.set_roles" | "space.set_permission" | "space.set_sharing" => Some("space"),
+            "channel.set_permission" => Some("channel"),
+            _ => None,
+        },
+        Front | NamedFront | Admin => None, // fronts.rs: only in the owning account's scope
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum OpError {
     #[error("invalid id: {0}")]

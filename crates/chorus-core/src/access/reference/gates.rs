@@ -120,7 +120,7 @@ pub(crate) fn eval_write(w: &World, s: &Subject, op: &Op, mode: Mode, now: i64) 
 fn eval_write_replay(w: &World, author: &str, op: &Op, trace: &mut Vec<TraceStep>) -> Answer {
     // §2.2 Restore replay skips holds, create-only, authorship, and G6-G8.
     // Re-runs G5 same-space and reference checks (`foreign_scope`, `foreign_reference`, `related_write_allowed`).
-    if let Err((code, text)) = g5_replay_checks(w, author, op, trace) {
+    if let Err((code, text)) = g5_replay_checks(w, author, op, true, trace) {
         return Answer::deny(Gate::G5Ownership, code, text, false, trace.clone());
     }
     trace.push(TraceStep {
@@ -293,11 +293,19 @@ fn g0_write_shape(
     if let Some(why) = check_front_write_ownership(w, author, op) {
         return record_write_fail(trace, Gate::G0Shape, "front_ownership", "forbidden", why);
     }
-    // Defer `message` / `channel` entity foreign-scope check to G5 when op is in an existing space (§2.4, §2.9)
+    // Defer `message` / `channel` entity foreign-scope check to G5 when op is in an existing space (§2.4, §2.9),
+    // and skip `post.poll_close` in Live mode so readability/hold and poll-close ownership answer first
+    // without leaking private/purged post existence (A.4, §2.3).
     let defer_space_entity = op.scope.starts_with("space:")
-        && (op.kind.starts_with("message.") || op.kind.starts_with("channel."))
+        && (op.kind.starts_with("message.")
+            || op.kind.starts_with("channel.")
+            || matches!(op.kind.as_str(), "handover.ack" | "checklist.set"))
         && w.spaces.contains_key(op.scope.strip_prefix("space:").unwrap_or(""));
-    if !defer_space_entity && let Some(why) = check_foreign_scope(w, op) {
+    let defer_post_poll_close = !preserved && op.kind == "post.poll_close";
+    if !defer_space_entity
+        && !defer_post_poll_close
+        && let Some(why) = check_foreign_scope(w, op)
+    {
         return record_write_fail(trace, Gate::G0Shape, "foreign_scope", "forbidden", why);
     }
     if let Some(why) = check_account_entity_refs(w, author, op) {
@@ -1673,7 +1681,7 @@ fn g5_ownership(
     _now: i64,
     trace: &mut Vec<TraceStep>,
 ) -> Result<(), (&'static str, String)> {
-    g5_replay_checks(w, author, op, trace)?;
+    g5_replay_checks(w, author, op, false, trace)?;
     let k = op.kind.as_str();
     let p = &op.payload;
 
@@ -1835,9 +1843,12 @@ fn g5_replay_checks(
     w: &World,
     author: &str,
     op: &Op,
+    replay: bool,
     trace: &mut Vec<TraceStep>,
 ) -> Result<(), (&'static str, String)> {
-    if let Some(why) = check_foreign_scope(w, op) {
+    if (replay || op.kind != "post.poll_close")
+        && let Some(why) = check_foreign_scope(w, op)
+    {
         return record_write_fail(trace, Gate::G5Ownership, "foreign_scope", "forbidden", why);
     }
     if let Some(space) = op.scope.strip_prefix("space:")
@@ -2329,21 +2340,16 @@ fn check_front_write_ownership(w: &World, author: &str, op: &Op) -> Option<Strin
 
 fn check_foreign_scope(w: &World, op: &Op) -> Option<String> {
     let Known::Yes(spec) = op::validate(op).ok()? else { return None };
+    let table = op::home_table(spec)?;
     if matches!(op.kind.as_str(), "account.set" | "system.set") {
         return (op.scope.strip_prefix("account:") != op.entity())
-            .then(|| format!("that {} belongs to another account", spec.table));
-    }
-    // A vote or nudge names its poll, and each lives in its voter's own account (D-086): the same
-    // poll id in another account's scope is every voter's, never a first-scope collision (the
-    // server's `home_table` has no row for them either; review r2 finding 2).
-    if matches!(op.kind.as_str(), "poll.vote" | "poll.nudge") {
-        return None;
+            .then(|| format!("that {table} belongs to another account"));
     }
     let id = op.entity()?;
-    let existing_scope = w.entity_first_scope.get(&(spec.table.to_string(), id.to_string()))?;
+    let existing_scope = w.entity_first_scope.get(&(table.to_string(), id.to_string()))?;
     if existing_scope != &op.scope {
         let whose = if op.scope.starts_with("space:") { "is in another space" } else { "belongs to another account" };
-        return Some(format!("that {} {whose}", spec.table));
+        return Some(format!("that {table} {whose}"));
     }
     None
 }
