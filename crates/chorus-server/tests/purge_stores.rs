@@ -3396,3 +3396,86 @@ fn a_pending_purge_the_integration_build_wrote_is_finished_with_its_pool_copy() 
     let log = fs::read_to_string(w.data().join("purge.log")).unwrap();
     assert_eq!(log.lines().filter(|line| line.contains("integration build")).count(), 1, "{log}");
 }
+
+/// D7 r10 Finding 5: `Config` always configures a backup directory (`backup.dir` or
+/// `<data_dir>/backups`). When that configured directory does not exist (for example an unmounted
+/// backup drive or missing path), purge must fail closed and leave `purge_pool_owed` queued rather
+/// than settling as if backups were disabled; an existing, readable directory without
+/// `.chorus-backups` or `blobs/` still settles.
+#[test]
+fn an_absent_configured_backup_dir_keeps_purge_pool_owed_while_an_empty_existing_dir_settles() {
+    let mut w = world();
+    let hash = format!("{:x}", Sha256::digest(b"zqxmblob the attached bytes"));
+    let missing = w.scratch().join("unmounted-backups").join("nested");
+    assert!(!missing.exists());
+
+    let mut cfg = w.cfg.clone();
+    cfg.backup.dir = Some(missing);
+    purge::run(&cfg, &mut w.c, &purge::Target::Message(M.into()), "missing backup root").unwrap();
+    assert_eq!(
+        purge::pool_owed(&w.c).unwrap(),
+        vec![hash.clone()],
+        "an absent configured backup directory must keep purge_pool_owed queued"
+    );
+
+    purge::finish_if_pending(&cfg, &w.c);
+    assert_eq!(
+        purge::pool_owed(&w.c).unwrap(),
+        vec![hash],
+        "retries must continue keeping purge_pool_owed queued while the configured dir stays absent"
+    );
+
+    // An existing, readable empty backup root with no `.chorus-backups` marker and no `blobs/` dir
+    // means no backups were ever written there and settles normally.
+    let empty_existing = w.scratch().join("fresh-empty-backups");
+    fs::create_dir(&empty_existing).unwrap();
+    cfg.backup.dir = Some(empty_existing);
+    purge::finish_if_pending(&cfg, &w.c);
+    assert!(
+        purge::pool_owed(&w.c).unwrap().is_empty(),
+        "an existing empty backup directory without marker or pool settles owed rows"
+    );
+}
+
+/// D7 r10 Finding 6: even when an existing snapshot still names `<hash>`, purge must remove any
+/// `{hash}.part-*` or `{hash}.bad-*` siblings (or keep the hash queued while the pool claim is
+/// held by another run so retry cleans them once the claim drops) without deleting `<hash>`.
+#[test]
+fn a_purge_removes_bad_and_part_pool_siblings_even_when_a_snapshot_names_the_hash() {
+    let mut w = world();
+    let hash = format!("{:x}", Sha256::digest(b"zqxmblob the attached bytes"));
+    let pool = w.scratch().join("referenced-siblings-pool");
+    let mut cfg = w.cfg.clone();
+    cfg.backup.dir = Some(pool.clone());
+
+    let snapshot = backup::create(&cfg, Some(&pool)).unwrap();
+    assert!(backup::snapshots(&pool).unwrap().contains(&snapshot));
+    let shard = pool.join("blobs").join(&hash[..2]).join(&hash[2..4]);
+    let pooled = shard.join(&hash);
+    assert!(pooled.is_file());
+
+    let part_sibling = shard.join(format!("{hash}.part-leftover"));
+    let bad_sibling = shard.join(format!("{hash}.bad-1"));
+    fs::write(&part_sibling, b"part bytes").unwrap();
+    fs::write(&bad_sibling, b"bad bytes").unwrap();
+
+    // While another writer holds a shared claim, siblings stay untouched AND the hash stays queued
+    // so retry sweeps the siblings once the claim releases.
+    let claim = backup::hold_pool_share(&cfg).unwrap();
+    purge::run(&cfg, &mut w.c, &purge::Target::Message(M.into()), "referenced siblings").unwrap();
+    assert!(pooled.is_file(), "canonical pool file referenced by snapshot must remain");
+    assert!(part_sibling.is_file(), "shared pool claim must prevent unlinking .part- siblings");
+    assert!(bad_sibling.is_file(), "shared pool claim must prevent unlinking .bad- siblings");
+    assert_eq!(
+        purge::pool_owed(&w.c).unwrap(),
+        vec![hash],
+        "hash must stay queued while siblings exist and claim could not be taken"
+    );
+
+    drop(claim);
+    purge::finish_if_pending(&cfg, &w.c);
+    assert!(pooled.is_file(), "canonical pool file referenced by snapshot must still remain after sibling sweep");
+    assert!(!part_sibling.exists(), ".part- sibling must be removed even when snapshot names the hash");
+    assert!(!bad_sibling.exists(), ".bad- sibling must be removed even when snapshot names the hash");
+    assert!(purge::pool_owed(&w.c).unwrap().is_empty(), "queue must settle once siblings are removed");
+}

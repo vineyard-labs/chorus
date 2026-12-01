@@ -379,7 +379,10 @@ pub(crate) fn drop_purged_pool_blobs(cfg: &Config, hashes: &[String]) -> Vec<Str
     let configured = cfg.backup_dir();
     let marked = match configured.join(MARKER).symlink_metadata() {
         Ok(meta) if meta.is_file() => true,
-        Ok(_) => false,
+        Ok(_) => {
+            tracing::warn!("purge: the backup pool marker is not a plain file; its owed copies stay queued");
+            return settled;
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => {
             tracing::warn!(error = %error, "purge: the backup pool marker could not be checked; its owed copies stay queued");
@@ -387,17 +390,24 @@ pub(crate) fn drop_purged_pool_blobs(cfg: &Config, hashes: &[String]) -> Vec<Str
         }
     };
     if !marked {
-        match configured.join(BLOB_POOL).symlink_metadata() {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                // Only settle without opening the pool when both the Chorus backup marker and the
-                // pool directory are genuinely absent (`NotFound`), never on transient errors such
-                // as `PermissionDenied` (round 9/10 finding 6).
+        // Config always configures a backup directory (`backup.dir` or `<data_dir>/backups`).
+        // Settle without opening a pool only when that directory itself exists and is readable with
+        // neither `.chorus-backups` nor `blobs/`. Missing or unreadable roots fail closed so
+        // `purge_pool_owed` stays queued (round 10 finding 5).
+        match (fs::read_dir(&configured), configured.join(BLOB_POOL).symlink_metadata()) {
+            (Ok(_), Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 settled.extend(valid);
             }
-            Ok(_) => {
+            (_, Ok(_)) => {
                 tracing::warn!("purge: the backup pool exists without its marker; its owed copies stay queued");
             }
-            Err(error) => {
+            (Err(error), Err(_)) => {
+                tracing::warn!(
+                    error = %error,
+                    "purge: the configured backup directory is unavailable; its owed copies stay queued"
+                );
+            }
+            (_, Err(error)) => {
                 tracing::warn!(error = %error, "purge: the backup pool could not be checked; its owed copies stay queued");
             }
         }
@@ -411,55 +421,27 @@ pub(crate) fn drop_purged_pool_blobs(cfg: &Config, hashes: &[String]) -> Vec<Str
         let pool = pinned.path().join(BLOB_POOL);
         let (mut removed, mut stuck) = (0usize, 0usize);
         for hash in valid {
-            if referenced.contains(&hash) {
-                settled.push(hash);
-                continue;
-            }
-            if claim.is_none() {
-                stuck += 1;
-                continue;
-            }
-            // Finding 7 (round 9/10): remove both the canonical pool blob and any plain
-            // `{hash}.part-*` or `{hash}.bad-*` siblings left by interrupted/quarantined copies of
-            // this hash, staying un-settled (`stuck`) if any unlink or directory read fails.
+            let is_referenced = referenced.contains(&hash);
             let target = blob_path(&pool, &hash)?;
-            let mut hash_removed = false;
-            let mut hash_stuck = false;
-            match fs::remove_file(&target) {
-                Ok(()) => hash_removed = true,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => hash_stuck = true,
-            }
-            if let Some(shard) = target.parent() {
-                let part_prefix = format!("{hash}.part-");
-                let bad_prefix = format!("{hash}.bad-");
-                match fs::read_dir(shard) {
-                    Ok(entries) => {
-                        for entry in entries {
-                            let Ok(entry) = entry else {
-                                hash_stuck = true;
-                                break;
-                            };
-                            let name = entry.file_name().to_string_lossy().into_owned();
-                            if !name.starts_with(&part_prefix) && !name.starts_with(&bad_prefix) {
-                                continue;
-                            }
-                            let sibling = entry.path();
-                            match sibling.symlink_metadata() {
-                                Ok(meta) if meta.file_type().is_file() => match fs::remove_file(&sibling) {
-                                    Ok(()) => hash_removed = true,
-                                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                                    Err(_) => hash_stuck = true,
-                                },
-                                Ok(_) => {}
-                                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                                Err(_) => hash_stuck = true,
-                            }
-                        }
+            let (mut hash_removed, mut hash_stuck) = (false, false);
+            if claim.is_some() {
+                if !is_referenced {
+                    match fs::remove_file(&target) {
+                        Ok(()) => hash_removed = true,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(_) => hash_stuck = true,
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(_) => hash_stuck = true,
                 }
+                let (sib_removed, sib_stuck) = sweep_or_check_pool_siblings(&target, &hash, true);
+                hash_removed |= sib_removed;
+                hash_stuck |= sib_stuck;
+            } else if !is_referenced {
+                hash_stuck = true;
+            } else {
+                // Referenced hash with another writer holding the pool: settle if there are no
+                // stranded `.part-`/`.bad-` siblings, otherwise stay queued so retry removes them.
+                let (_, sib_stuck) = sweep_or_check_pool_siblings(&target, &hash, false);
+                hash_stuck |= sib_stuck;
             }
             if hash_removed {
                 removed += 1;
@@ -486,6 +468,54 @@ pub(crate) fn drop_purged_pool_blobs(cfg: &Config, hashes: &[String]) -> Vec<Str
         tracing::warn!(error = %error, "purge: the backup pool could not be read; its owed copies stay queued");
     }
     settled
+}
+
+fn is_hash_sibling_name(name: &str, hash: &str) -> bool {
+    name.strip_prefix(hash).is_some_and(|rest| rest.starts_with(".part-") || rest.starts_with(".bad-"))
+}
+
+/// Check or remove `{hash}.part-*` and `{hash}.bad-*` plain-file siblings next to `target`.
+/// Returns `(removed_any, stuck)`. When `remove` is false, finding any plain sibling marks `stuck`
+/// without unlinking so a caller holding no exclusive pool claim leaves retries queued.
+fn sweep_or_check_pool_siblings(target: &Path, hash: &str, remove: bool) -> (bool, bool) {
+    let Some(shard) = target.parent() else {
+        return (false, false);
+    };
+    let (mut removed, mut stuck) = (false, false);
+    match fs::read_dir(shard) {
+        Ok(entries) => {
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    stuck = true;
+                    break;
+                };
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !is_hash_sibling_name(&name, hash) {
+                    continue;
+                }
+                let sibling = entry.path();
+                match sibling.symlink_metadata() {
+                    Ok(meta) if meta.file_type().is_file() => {
+                        if !remove {
+                            stuck = true;
+                            break;
+                        }
+                        match fs::remove_file(&sibling) {
+                            Ok(()) => removed = true,
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(_) => stuck = true,
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => stuck = true,
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => stuck = true,
+    }
+    (removed, stuck)
 }
 
 thread_local! {
