@@ -4271,3 +4271,85 @@ fn live_post_poll_close_author_nonpoll_and_erased_match_reference() {
         "Alpha closing own erased post"
     );
 }
+
+/// Wave 11 Hydrogen Finding 3: `check_account_entity_refs` must cover `message.edit` and
+/// `post.edit` for foreign `attachments`, matching `ingest::foreign_reference` in both Live and
+/// Replay.
+#[test]
+fn edit_with_foreign_attachment_refused_in_live_and_replay() {
+    let mut w = FixtureWorld::new("r12f3");
+    let a = w.alpha.clone();
+    let b = w.bravo.clone();
+    let sc = w.sc_shared.clone();
+    let sc_a = format!("account:{a}");
+    let ch = w.ch_open.clone();
+    let m_a1 = w.m_a1.clone();
+
+    // Bravo uploads a file and creates an attachment Bravo owns.
+    let hash_b = w.env.write_blob_bytes(&w.tok_bravo, b"r12 bravo file", None);
+    let att_b = w.next_id(990);
+    w.must_op(&b, "attachment.create", &sc, Some(&att_b), json!({"blob_hash": hash_b, "name": "bravo.bin"}));
+
+    // Alpha creates a message and a post to edit.
+    let msg_a = w.next_id(991);
+    w.must_op(
+        &a,
+        "message.send",
+        &sc,
+        Some(&msg_a),
+        json!({"channel_id": ch, "authors": [m_a1], "text": "hello", "entities": [], "attachments": []}),
+    );
+    let post_a = w.next_id(992);
+    w.must_op(
+        &a,
+        "post.create",
+        &sc_a,
+        Some(&post_a),
+        json!({"kind": "note", "authors": [m_a1], "text": "hello post", "entities": [],
+               "visibility": {"mode": "server"}}),
+    );
+
+    let now = w.now + 200;
+    w.reflog.restore_windows.push((now, now + reconcile::WINDOW_MS));
+    db_op(&w.env, |conn| reconcile::start(conn, now).unwrap());
+    let world = w.world();
+    let expected = ("forbidden".to_string(), "that attachment belongs to another account".to_string(), false);
+
+    for (label, kind, scope, entity, tag) in [
+        ("message.edit", "message.edit", sc.as_str(), msg_a.as_str(), 993u16),
+        ("post.edit", "post.edit", sc_a.as_str(), post_a.as_str(), 994u16),
+    ] {
+        // Live mode
+        let live_op = make_op(
+            w.next_id(tag),
+            kind,
+            scope,
+            Some(entity),
+            now,
+            1,
+            tag.into(),
+            json!({"text": "edited", "entities": [], "attachments": [att_b]}),
+        );
+        assert_eq!(server_and_reference(&w, &world, &a, &live_op, now), expected, "{label} live");
+
+        // Replay mode
+        let mut rep_op = make_op(
+            w.next_id(tag + 10),
+            kind,
+            scope,
+            Some(entity),
+            now - 10,
+            2,
+            tag.into(),
+            json!({"text": "edited", "entities": [], "attachments": [att_b]}),
+        );
+        rep_op.account_id = Some(a.clone());
+        rep_op.device_id = Some(w.dev_alpha.clone());
+        rep_op.occurred_at = Some(now - 10);
+        rep_op.received_at = Some(now - 5);
+        let (srv, ref_ans, stored) = replay_answer(&w, &a, &rep_op, now);
+        assert_eq!(srv, expected, "{label} replay server");
+        assert_eq!(ref_ans, expected, "{label} replay reference");
+        assert!(!stored, "{label} replay must not be stored");
+    }
+}

@@ -2488,7 +2488,7 @@ fn check_account_entity_refs(w: &World, author: &str, op: &Op) -> Option<String>
                 return Some("that relationship type belongs to another account".into());
             }
         }
-        "message.send" | "message.forward" | "post.create" => {
+        "message.send" | "message.edit" | "message.forward" | "post.create" | "post.edit" => {
             for aid in
                 op.payload.get("attachments").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
             {
