@@ -2150,6 +2150,61 @@ fn a_backup_that_straddles_a_purge_copies_no_blob_of_it() {
     assert!(!leaked.exists(), "the stale copy's blob was left in the shared pool: {}", leaked.display());
 }
 
+/// Round 9/10 finding 7a: a purge that commits *while* a backup copies blobs into the shared pool
+/// causes `create_with` to discard the stale attempt and retry; `create_with` must drop its shared
+/// claim and reclaim unreferenced pool files after discarding so the retried backup never leaves the
+/// purged blob sitting in the pool.
+#[test]
+fn a_purge_during_blob_copy_does_not_leave_purged_bytes_in_a_backup_to_pool() {
+    let w = world();
+    let body: &[u8] = b"zqxmblob the attached bytes";
+    let hash = format!("{:x}", Sha256::digest(body));
+    let pool = w.scratch().join("during-blob-pool");
+    let hook_hash = hash.clone();
+    let once = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    backup::after_blob_copy(Some(Box::new(move |live: &Path| {
+        if once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let c = Connection::open(live).unwrap();
+        c.execute("DELETE FROM blob WHERE hash = ?1", [&hook_hash]).unwrap();
+        db::set_meta(&c, "purge_generation", "1").unwrap();
+    })));
+    let snapshot = backup::create(&w.cfg, Some(&pool)).unwrap();
+    backup::after_blob_copy(None);
+    assert!(snapshot.is_dir(), "the retried backup is published");
+    let leaked = pool.join("blobs").join(&hash[..2]).join(&hash[2..4]).join(&hash);
+    assert!(!leaked.exists(), "a discarded attempt's purged blob was left in the shared pool: {}", leaked.display());
+    assert!(files_with(&pool, "zqxmblob").is_empty(), "no purged blob bytes remain in the backup pool");
+}
+
+/// Round 9/10 finding 7b: purging a hash from the backup pool must also remove any `{hash}.part-*`
+/// and `{hash}.bad-*` sibling files in the same shard directory so quarantined or partial copies of
+/// purged attachments do not survive a purge.
+#[test]
+fn a_purge_removes_bad_and_part_pool_siblings_of_the_purged_hash() {
+    let mut w = world();
+    let body: &[u8] = b"zqxmblob the attached bytes";
+    let hash = format!("{:x}", Sha256::digest(body));
+    let pool = w.scratch().join("purge-siblings-pool");
+    let mut cfg = w.cfg.clone();
+    cfg.backup.dir = Some(pool.clone());
+    let snapshot = backup::create(&cfg, Some(&pool)).unwrap();
+    fs::remove_dir_all(&snapshot).unwrap();
+    let pooled = pool.join("blobs").join(&hash[..2]).join(&hash[2..4]).join(&hash);
+    let part = pooled.with_extension("part-deadbeef");
+    let bad = pooled.with_extension("bad-cafebabe");
+    fs::write(&part, b"zqxmblob partial bytes").unwrap();
+    fs::write(&bad, b"zqxmblob corrupt bytes").unwrap();
+    assert!(pooled.is_file() && part.is_file() && bad.is_file());
+
+    purge::run(&cfg, &mut w.c, &purge::Target::Message(M.into()), "test").unwrap();
+    assert!(!pooled.exists(), "canonical pool file must be removed");
+    assert!(!part.exists(), ".part-* sibling of purged hash must be removed");
+    assert!(!bad.exists(), ".bad-* sibling of purged hash must be removed");
+    assert!(files_with(&pool, "zqxmblob").is_empty(), "purged bytes stayed in pool siblings");
+}
+
 // ─── finding 7: no snapshot of what a purge is asked to erase ────────────────────────────────
 #[test]
 fn the_purge_cli_never_snapshots_what_it_is_asked_to_erase() {

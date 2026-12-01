@@ -419,13 +419,55 @@ pub(crate) fn drop_purged_pool_blobs(cfg: &Config, hashes: &[String]) -> Vec<Str
                 stuck += 1;
                 continue;
             }
-            match fs::remove_file(blob_path(&pool, &hash)?) {
-                Ok(()) => {
-                    removed += 1;
-                    settled.push(hash);
+            // Finding 7 (round 9/10): remove both the canonical pool blob and any plain
+            // `{hash}.part-*` or `{hash}.bad-*` siblings left by interrupted/quarantined copies of
+            // this hash, staying un-settled (`stuck`) if any unlink or directory read fails.
+            let target = blob_path(&pool, &hash)?;
+            let mut hash_removed = false;
+            let mut hash_stuck = false;
+            match fs::remove_file(&target) {
+                Ok(()) => hash_removed = true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => hash_stuck = true,
+            }
+            if let Some(shard) = target.parent() {
+                let part_prefix = format!("{hash}.part-");
+                let bad_prefix = format!("{hash}.bad-");
+                match fs::read_dir(shard) {
+                    Ok(entries) => {
+                        for entry in entries {
+                            let Ok(entry) = entry else {
+                                hash_stuck = true;
+                                break;
+                            };
+                            let name = entry.file_name().to_string_lossy().into_owned();
+                            if !name.starts_with(&part_prefix) && !name.starts_with(&bad_prefix) {
+                                continue;
+                            }
+                            let sibling = entry.path();
+                            match sibling.symlink_metadata() {
+                                Ok(meta) if meta.file_type().is_file() => match fs::remove_file(&sibling) {
+                                    Ok(()) => hash_removed = true,
+                                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                                    Err(_) => hash_stuck = true,
+                                },
+                                Ok(_) => {}
+                                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(_) => hash_stuck = true,
+                            }
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => hash_stuck = true,
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => settled.push(hash),
-                Err(_) => stuck += 1,
+            }
+            if hash_removed {
+                removed += 1;
+            }
+            if hash_stuck {
+                stuck += 1;
+            } else {
+                settled.push(hash);
             }
         }
         if removed > 0 {
@@ -789,6 +831,11 @@ thread_local! {
     /// exactly there. Unarmed it does nothing.
     static AFTER_DB_COPY: std::cell::RefCell<Option<AfterDbCopy>> =
         const { std::cell::RefCell::new(None) };
+    /// Tests only: what to do right after `copy_blobs` finishes copying attachments into the pool
+    /// and before the backup takes its publish reservation (round 9/10 finding 7). Unarmed it does
+    /// nothing.
+    static AFTER_BLOB_COPY: std::cell::RefCell<Option<AfterDbCopy>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -806,6 +853,13 @@ thread_local! {
 #[doc(hidden)]
 pub fn after_db_copy(f: Option<AfterDbCopy>) {
     AFTER_DB_COPY.with(|c| *c.borrow_mut() = f);
+}
+
+/// Arm (or disarm with `None`) what [`take`] runs right after copying blobs into the pool and
+/// before checking currentness for publication (round 9/10 finding 7's test).
+#[doc(hidden)]
+pub fn after_blob_copy(f: Option<AfterDbCopy>) {
+    AFTER_BLOB_COPY.with(|c| *c.borrow_mut() = f);
 }
 
 /// What [`take`] runs immediately before the publication rename (tests only): a stand-in for a
@@ -864,17 +918,38 @@ fn create_with(
     let root = pinned.path().to_path_buf();
     // a run copying into the shared pool is visible to the reclaimer, which then leaves it alone
     // (Astra R6-7)
-    let _pool_claim = crate::private_fs::PoolLock::share(&root).map_err(redacted("the backup pool is busy"))?;
+    let mut pool_claim = Some(crate::private_fs::PoolLock::share(&root).map_err(redacted("the backup pool is busy"))?);
     sweep_unfinished(&root);
+    let mut discarded = false;
     for attempt in 0..2 {
-        if let Some(snapshot) = take(cfg, &root, &sync_file)? {
-            return Ok(snapshot);
+        if pool_claim.is_none() {
+            pool_claim = Some(crate::private_fs::PoolLock::share(&root).map_err(redacted("the backup pool is busy"))?);
         }
-        // a purge committed while the copy was made: nothing of it was published; take it again
-        // once.
-        if attempt == 0 {
-            tracing::warn!("a purge committed while the backup was taken; taking the snapshot again");
+        match take(cfg, &root, &sync_file) {
+            Ok(Some(snapshot)) => return Ok(snapshot),
+            Ok(None) => {
+                // a purge committed while the copy was made: nothing of it was published, so drop
+                // the shared pool claim and reclaim any blobs that discarded attempt placed into the
+                // shared pool (round 9/10 finding 7), then retry once.
+                discarded = true;
+                drop(pool_claim.take());
+                let _ = reclaim_pool_in(&root);
+                if attempt == 0 {
+                    tracing::warn!("a purge committed while the backup was taken; taking the snapshot again");
+                }
+            }
+            Err(error) => {
+                drop(pool_claim.take());
+                if discarded {
+                    let _ = reclaim_pool_in(&root);
+                }
+                return Err(error);
+            }
         }
+    }
+    drop(pool_claim);
+    if discarded {
+        let _ = reclaim_pool_in(&root);
     }
     anyhow::bail!("a purge kept committing while the backup was taken; no snapshot was kept")
 }
@@ -977,7 +1052,14 @@ fn take(
                     let copy = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
                     branch_id = Some(branch(&copy)?);
                 }
-                InBackup::Blobs => blobs = copy_blobs(cfg, root, &database, &mut new_dirs, sync_file)?,
+                InBackup::Blobs => {
+                    blobs = copy_blobs(cfg, root, &database, &mut new_dirs, sync_file)?;
+                    AFTER_BLOB_COPY.with(|c| {
+                        if let Some(f) = c.borrow().as_ref() {
+                            f(&cfg.db_path());
+                        }
+                    });
+                }
                 InBackup::No(_) => {}
             }
         }
