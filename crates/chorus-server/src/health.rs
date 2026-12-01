@@ -15,7 +15,7 @@ use crate::{config::Config, db};
 /// idea of it.
 pub(crate) fn latest_backup(cfg: &Config) -> anyhow::Result<Option<Value>> {
     // Snapshot names start with their local stamp, so the listing is newest first.
-    for path in crate::backup::snapshots(&cfg.backup_dir())? {
+    for path in crate::backup::live_branch_snapshots(cfg)? {
         let Ok(snapshot) = crate::backup::Snapshot::open(&path) else { continue };
         let Ok(size) = snapshot.content_bytes() else { continue };
         return Ok(Some(json!({"at": snapshot.manifest().created_at_ms, "size_bytes": size})));

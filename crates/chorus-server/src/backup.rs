@@ -1776,6 +1776,16 @@ pub fn snapshots(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
     Ok(snapshot_dirs(root).into_iter().filter(|path| snapshot_is_eligible(path)).collect())
 }
 
+/// Verified snapshots in `cfg`'s backup directory that belong to the live database's branch,
+/// newest first (round 9/10 finding 5). Fails closed to empty if the live database's branch cannot
+/// be read, so pre-restore snapshots never suppress tonight's backup or appear as latest in health.
+pub(crate) fn live_branch_snapshots(cfg: &Config) -> anyhow::Result<Vec<PathBuf>> {
+    let Some(live) = live_branch(cfg) else {
+        return Ok(Vec::new());
+    };
+    Ok(snapshots(&cfg.backup_dir())?.into_iter().filter(|path| on_branch(path, &live)).collect())
+}
+
 /// The names under `root` that look like a published snapshot but are not complete ones: what an
 /// older build's interrupted write left under its final name. Only logged: nothing is deleted on
 /// the strength of a name (Astra R6-11). A snapshot that is complete but was made before the marker
@@ -1794,13 +1804,16 @@ fn ineligible_snapshot_dirs(root: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Is there a finished snapshot of `date` (`YYYYMMDD`) in `root` that a restore has accepted? What
-/// the nightly schedule asks: only a verified snapshot counts, so an interrupted attempt, or one
-/// damaged after publication, is taken again (Astra R2-3, round 4). Every night takes a copy
-/// (D-484), so nothing new is not a reason to take none.
-fn has_snapshot_for(root: &Path, date: &str) -> anyhow::Result<bool> {
+/// Is there a finished snapshot of `date` (`YYYYMMDD`) on the live database's branch that a
+/// restore has accepted? What the nightly schedule asks: only a verified live-branch snapshot
+/// counts, so an interrupted attempt, a copy damaged after publication, or a pre-restore copy on
+/// another branch is never mistaken for today's backup (Astra R2-3, round 4, round 9/10 finding 5).
+/// Every night takes a copy (D-484), so nothing new is not a reason to take none.
+fn has_snapshot_for(cfg: &Config, date: &str) -> anyhow::Result<bool> {
     let prefix = format!("chorus-{date}");
-    Ok(snapshots(root)?.iter().any(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&prefix))))
+    Ok(live_branch_snapshots(cfg)?
+        .iter()
+        .any(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&prefix))))
 }
 
 /// Keep the newest snapshot for each day, Monday-based week and month up to each configured count.
@@ -2085,7 +2098,7 @@ pub async fn run_local_nightly_step(cfg: &Config) -> Option<PathBuf> {
                 "ignored snapshot directories that are not complete backups (an older build's interrupted write)"
             );
         }
-        if time >= task_cfg.backup.time && !has_snapshot_for(&task_cfg.backup_dir(), &stamp[..8])? {
+        if time >= task_cfg.backup.time && !has_snapshot_for(&task_cfg, &stamp[..8])? {
             let snapshot = create(&task_cfg, None)?;
             rotate(&task_cfg)?;
             // a nightly snapshot on the current schema exists: the pre-migration databases are a
@@ -2981,7 +2994,7 @@ mod tests {
         fs::write(legacy.join(DATABASE_NAME), b"half a database").unwrap();
 
         assert_eq!(snapshots(&root).unwrap(), vec![older.clone()], "the half-written one is not listed");
-        assert!(!has_snapshot_for(&root, &stamp[..8]).unwrap(), "today is not counted as done");
+        assert!(!has_snapshot_for(&cfg, &stamp[..8]).unwrap(), "today is not counted as done");
         rotate(&cfg).unwrap();
         assert!(legacy.is_dir(), "a name alone never deletes anything");
         assert!(older.join(MANIFEST_NAME).is_file(), "and it took no retention slot ahead of the good copy");
@@ -3015,7 +3028,7 @@ mod tests {
 
         assert_eq!(snapshots(&root).unwrap(), vec![older.clone()], "the unfinished attempt is not listed");
         let (stamp, _) = local_stamp().unwrap();
-        assert!(!has_snapshot_for(&root, &stamp[..8]).unwrap(), "the night is not counted as done");
+        assert!(!has_snapshot_for(&cfg, &stamp[..8]).unwrap(), "the night is not counted as done");
         rotate(&cfg).unwrap();
         assert!(older.join(MANIFEST_NAME).is_file(), "rotation kept the good snapshot");
         let (nightly, _, _) = snapshots_before_purge(&cfg);
@@ -3192,7 +3205,7 @@ mod tests {
         );
         // ... and the night is not counted as done, so the nightly step takes another backup
         let (stamp, _) = local_stamp().unwrap();
-        assert!(!has_snapshot_for(&root, &stamp[..8]).unwrap(), "the damaged copy counted the night as done");
+        assert!(!has_snapshot_for(&cfg, &stamp[..8]).unwrap(), "the damaged copy counted the night as done");
 
         rotate(&cfg).unwrap();
         assert!(older.join(MANIFEST_NAME).is_file(), "the last restorable copy survives");
@@ -3228,7 +3241,7 @@ mod tests {
         assert!(snapshots(&root).unwrap().is_empty(), "an unmarked snapshot is not listed yet");
         assert!(crate::health::latest_backup(&cfg).unwrap().is_none(), "nor reported as a good backup");
         let (stamp, _) = local_stamp().unwrap();
-        assert!(!has_snapshot_for(&root, &stamp[..8]).unwrap(), "nor counted as a backup");
+        assert!(!has_snapshot_for(&cfg, &stamp[..8]).unwrap(), "nor counted as a backup");
 
         rotate(&cfg).unwrap();
         assert!(is_verified(&legacy), "rotation checked the old copy once and marked it");
@@ -4002,6 +4015,52 @@ mod tests {
         fs::remove_dir_all(&src.0).unwrap();
     }
 
+    /// Round 9/10 finding 5: a pre-restore snapshot from today belongs to another branch, so it must
+    /// neither suppress tonight's nightly backup for the newly restored branch nor be reported by
+    /// health as the restored branch's latest backup.
+    #[test]
+    fn a_pre_restore_snapshot_from_today_does_not_suppress_the_restored_branchs_backup_or_health() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src =
+            crate::private_fs::Tree(target.join(format!("backup-pre-restore-today-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let live = src.0.join("live");
+        fs::create_dir(&live).unwrap();
+        let (mut old_cfg, _) = data_with_one_attachment(&live);
+        old_cfg.backup.time = "00:00".into();
+        let backups = old_cfg.backup_dir();
+        let pre = create(&old_cfg, None).unwrap();
+        assert!(is_verified(&pre));
+
+        let restored = src.0.join("restored");
+        restore(&pre, &restored).unwrap();
+        let mut after_cfg = Config::default();
+        after_cfg.server.data_dir = restored;
+        after_cfg.backup = old_cfg.backup.clone();
+        after_cfg.backup.dir = Some(backups.clone());
+        assert_ne!(snapshot_branch(&pre), live_branch(&after_cfg));
+
+        assert!(
+            crate::health::latest_backup(&after_cfg).unwrap().is_none(),
+            "health must not report a pre-restore snapshot from another branch as the restored branch's latest backup"
+        );
+        let (stamp, _) = local_stamp().unwrap();
+        assert!(
+            !has_snapshot_for(&after_cfg, &stamp[..8]).unwrap(),
+            "a pre-restore snapshot from today must not count as today's backup on the restored branch"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+        let taken = night(&after_cfg)
+            .expect("a pre-restore snapshot from today must not suppress the restored branch's first nightly");
+        assert_eq!(snapshot_branch(&taken), live_branch(&after_cfg));
+        assert_eq!(
+            crate::health::latest_backup(&after_cfg).unwrap().unwrap()["at"],
+            Snapshot::open(&taken).unwrap().manifest().created_at_ms
+        );
+        fs::remove_dir_all(&backups).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
     /// Round 6 item 1 (clock skew): a keeper whose name is newer because the clock was wrong when it
     /// was taken, but whose data is older (a purge committed after it and before the doomed copy),
     /// is not newer than the doomed copy. The name alone never authorizes the deletion.
@@ -4252,7 +4311,7 @@ mod tests {
             .collect();
         assert!(!names.iter().any(|name| is_snapshot_name(name) || is_unfinished_name(name)), "{names:?}");
         let (stamp, _) = local_stamp().unwrap();
-        assert!(!has_snapshot_for(&root, &stamp[..8]).unwrap(), "the night is not counted as backed up");
+        assert!(!has_snapshot_for(&cfg, &stamp[..8]).unwrap(), "the night is not counted as backed up");
         assert!(crate::health::latest_backup(&cfg).unwrap().is_none(), "health reports no backup");
 
         // the nightly step records the failure, and health still reports no backup
