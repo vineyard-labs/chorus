@@ -204,10 +204,11 @@ export async function openOpPlanned(
       // ciphertext holds is kept as `-0` by `jsonWithNegativeZero` below
       const ad = i.own(unb64(slot.ad));
       const value = await open({ envelope: slot.envelope, keys: held as SealKey[], ad });
-      // §3.6: an authenticated file key (or a card's own avatar key) that is not 32 bytes fails at
-      // its path. Core answers the rule: the page keeps no copy of it (laneB E1 fix-r2 F6, D-443),
-      // and the value is written as `jsonWithNegativeZero` so a `-0` a legacy ciphertext holds still
-      // reaches core as itself.
+      // §3.1/§3.4/§3.5/§3.6: an opened value that cannot stand at its path (a file key or card
+      // avatar key that is not 32 bytes, or an opened plaintext shaped like an envelope) fails at
+      // its path with core's exact code. Core answers the rule: the page keeps no copy of it
+      // (laneB E1 fix-r2 F6, r7 findings 2 & 5, D-443), and the value is written as
+      // `jsonWithNegativeZero` so a `-0` a legacy ciphertext holds still reaches core as itself.
       const problem = await sealOpValueProblemJson(slot.path, jsonWithNegativeZero(value));
       if (problem !== '') failures.push([slot.path, problem]);
       else opened.push({ path: slot.path, value });
@@ -223,7 +224,14 @@ export async function openOpPlanned(
   // the refill needs every sealed path: a locked or newer field stays null, and the caller learns
   // which paths they are
   const nulls = [...locked, ...newer].map((path) => ({ path, value: null }));
-  const op = await sealOpOpenFinishJson(opJson, createdJson, jsonWithNegativeZero([...opened, ...nulls]));
+  let op: unknown;
+  try {
+    op = await sealOpOpenFinishJson(opJson, createdJson, jsonWithNegativeZero([...opened, ...nulls]));
+  } catch (e) {
+    if (!(e instanceof SealError)) throw e;
+    // match `op::open`'s whole-record refill refusal (`[("", code)]`) rather than throwing
+    return { ok: false, failures: [['', e.code]] };
+  }
   const result: { ok: true; op: unknown; locked?: string[]; newer?: string[] } = { ok: true, op };
   if (locked.length > 0) result.locked = locked;
   if (newer.length > 0) result.newer = newer;

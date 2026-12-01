@@ -1,0 +1,18 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"att_1\",\"kind\":\"attachment.create\",\"payload\":{\"alt_text\":{\"$s\":1,\"c\":\"pg0v2FxTQ-Kd2F6ZjBYBRYLvJ1Ij-6-f86ooihVUmudRVK02UgLwAtyzQg6J58SC\",\"k\":\"HKK2DcUd8pUQXF1eHiIZEQ\",\"n\":\"AQEBAQEBAQEBAQEB\"},\"blob_hash\":\"h1\",\"file_key\":{\"$s\":1,\"c\":\"HmH8lVbVBSzjmL2VIYDuCjLmrGSlHpFZDkof5MmQqllOwOqWUUKLj1ZYnT1GqJ--\",\"k\":\"HKK2DcUd8pUQXF1eHiIZEQ\",\"n\":\"AgICAgICAgICAgIC\"},\"filename\":{\"$s\":1,\"c\":\"r3F5N7uZhZG7-ny-ciK0ODvJlOVUhzNoHx7ZflB1gNGzBluwvOb2LV_mq5Ds7PtS\",\"k\":\"HKK2DcUd8pUQXF1eHiIZEQ\",\"n\":\"AwMDAwMDAwMDAwMD\"},\"is_spoiler\":false,\"mime\":{\"$s\":1,\"c\":\"894e7P_GJiP8BzqYLsE67_Y1w9Y5fYzAtMv4bLxhf7FF6uDWEoD2wmOEu86_ma0T\",\"k\":\"HKK2DcUd8pUQXF1eHiIZEQ\",\"n\":\"BAQEBAQEBAQEBAQE\"},\"size\":12,\"thumb_blob_hash\":\"h2\"},\"scope\":\"space:spc_lanterns\"}",
+    "",
+    "{\"attached\":[\"MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM\"]}"
+  ],
+  "description": "a sealed file_key that decrypts to null is refused at its path across Rust, Web, and Android (ENCRYPTION 3.6; laneB E1 r7 finding 2)",
+  "expect": {
+    "failures": [
+      [
+        "file_key",
+        "bad_input"
+      ]
+    ],
+    "ok": false
+  },
+  "fn": "seal_op_open"
+}

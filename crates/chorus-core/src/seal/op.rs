@@ -102,12 +102,38 @@ fn held(rule: KeyRule, value: &Value) -> Held<'_> {
     }
 }
 
-/// The file-key rule of §3.6 as one stable answer for a consumer outside core: why `value` cannot
-/// stand at `path` (a file key or a card's own `avatar_key` that is not `b64(F)` for 32 bytes), or
-/// `None` when it can. `api::seal_op_value_problem` is its only caller: the page asks core rather
-/// than keeping a second copy of the rule (laneB E1 fix-r2 F6, D-443).
+/// The one plain-value acceptance rule for a value standing at a sealed `path` under `rule`
+/// (§3.1, §3.4, §3.5, §3.6; laneB E1 r7 findings 2 & 5, D-443): shared by [`accept`]
+/// (`Reader::Plain`), [`value_problem`] (for the page's opener via `api::seal_op_value_problem`),
+/// and [`opened_failures`].
+fn plain_value_problem(rule: KeyRule, path: &str, value: &Value) -> Option<(&'static str, Option<&'static str>)> {
+    match held(rule, value) {
+        Held::Plain(v) if file_key_problem(path, v) => {
+            Some(("bad_input", Some("a file key is the base64url of 32 bytes")))
+        }
+        Held::Plain(_) => None,
+        Held::Envelope(..) => Some((
+            "bad_input",
+            Some(
+                "a plaintext record holds no envelope: a reseal starts from plaintext, since a writer                          without keys cannot vouch for an envelope already sealed (§8.2)",
+            ),
+        )),
+        Held::Newer(_) => {
+            Some(("bad_input", Some("the field's envelope is of a later version this build cannot rewrite")))
+        }
+        Held::Bad(code) => Some((code, None)),
+    }
+}
+
+/// The plain-value acceptance rule (§3.1, §3.4, §3.5, §3.6) as one stable answer for a consumer
+/// outside core: why `value` cannot stand at `path` (a file key or a card's own `avatar_key` that
+/// is not `b64(F)` for 32 bytes, or an opened value that looks like an envelope), or `None` when
+/// it can. `api::seal_op_value_problem` and [`opened_failures`] call this one rule so the page and
+/// Rust/Android never diverge (laneB E1 fix-r2 F6, r7 findings 2 & 5, D-443).
 pub fn value_problem(path: &str, value: &Value) -> Option<&'static str> {
-    file_key_problem(path, value).then_some("bad_input")
+    // `"card"` is the sole `KeyRule::Card` path in `classes::SEALED` / `SEALED_AHEAD`
+    let rule = if path == "card" { KeyRule::Card } else { KeyRule::Private };
+    plain_value_problem(rule, path, value).map(|(code, _)| code)
 }
 
 /// The most associated-data bytes one op's sealed fields may bind together. A message's every
@@ -449,48 +475,48 @@ fn accept<'a, 'c>(
     for sealed in presented {
         let path = sealed.path;
         // the state, and the code this reader answers for a plaintext field (the writer seals it)
-        let (value, plain_code) = match held(sealed.rule, sealed.value) {
-            // §3.6: a file key (or a card's own avatar key) is `b64(F)` for 32 bytes. A plaintext
-            // record holding another value is one its reader refuses once opened, so the writer's
-            // input and the refill's output refuse it here, the one place a record is accepted
-            // (laneB E1 r6 review finding 1, fix-r7 item 1)
-            Held::Plain(value)
-                if matches!(reader, Reader::Writer | Reader::Plain) && file_key_problem(&path, value) =>
-            {
-                failures.push(Failure::at(&path, "bad_input", Some("a file key is the base64url of 32 bytes".into())));
+        let (value, plain_code) = if reader == Reader::Plain {
+            if let Some((code, reason)) = plain_value_problem(sealed.rule, &path, sealed.value) {
+                failures.push(Failure::at(&path, code, reason.map(str::to_string)));
                 continue;
             }
-            Held::Plain(value) if matches!(reader, Reader::Writer | Reader::Plain) => (Accepted::Seal(value), None),
-            Held::Plain(value) => (Accepted::Seal(value), Some("must_seal")),
-            Held::Envelope(..) if reader == Reader::Plain => {
-                failures.push(Failure {
-                    path,
-                    code: "bad_input",
-                    reason: Some(
-                        "a plaintext record holds no envelope: a reseal starts from plaintext, since a writer                          without keys cannot vouch for an envelope already sealed (§8.2)"
-                            .into(),
-                    ),
-                });
-                continue;
-            }
-            Held::Envelope(parsed, value) => (Accepted::Open(parsed, value), None),
-            // §3.1: a later `$s` is "needs a newer Chorus" for a reader, a new write the server
-            // refuses, and a record a writer of this build cannot rewrite
-            Held::Newer(version) => {
-                match reader {
-                    Reader::Opener | Reader::Refill => newer.push((path, version)),
-                    Reader::Server => failures.push(Failure { path, code: "newer_version", reason: None }),
-                    Reader::Writer | Reader::Plain | Reader::Sent => failures.push(Failure {
-                        path,
-                        code: "bad_input",
-                        reason: Some("the field's envelope is of a later version this build cannot rewrite".into()),
-                    }),
+            (Accepted::Seal(sealed.value), None)
+        } else {
+            match held(sealed.rule, sealed.value) {
+                // §3.6: a file key (or a card's own avatar key) is `b64(F)` for 32 bytes. A plaintext
+                // record holding another value is one its reader refuses once opened, so the writer's
+                // input refuses it here, the one place a record is accepted
+                // (laneB E1 r6 review finding 1, fix-r7 item 1)
+                Held::Plain(value) if reader == Reader::Writer && file_key_problem(&path, value) => {
+                    failures.push(Failure::at(
+                        &path,
+                        "bad_input",
+                        Some("a file key is the base64url of 32 bytes".into()),
+                    ));
+                    continue;
                 }
-                continue;
-            }
-            Held::Bad(code) => {
-                failures.push(Failure { path, code, reason: None });
-                continue;
+                Held::Plain(value) if reader == Reader::Writer => (Accepted::Seal(value), None),
+                Held::Plain(value) => (Accepted::Seal(value), Some("must_seal")),
+                Held::Envelope(parsed, value) => (Accepted::Open(parsed, value), None),
+                // §3.1: a later `$s` is "needs a newer Chorus" for a reader, a new write the server
+                // refuses, and a record a writer of this build cannot rewrite
+                Held::Newer(version) => {
+                    match reader {
+                        Reader::Opener | Reader::Refill => newer.push((path, version)),
+                        Reader::Server => failures.push(Failure { path, code: "newer_version", reason: None }),
+                        Reader::Writer | Reader::Sent => failures.push(Failure {
+                            path,
+                            code: "bad_input",
+                            reason: Some("the field's envelope is of a later version this build cannot rewrite".into()),
+                        }),
+                        Reader::Plain => unreachable!("Reader::Plain handled above"),
+                    }
+                    continue;
+                }
+                Held::Bad(code) => {
+                    failures.push(Failure { path, code, reason: None });
+                    continue;
+                }
             }
         };
         // §3.3's binding of a field that carries (or will carry) an envelope, measured against the
@@ -976,21 +1002,33 @@ fn opened_failures(
     let Ok(classified) = classes::classify(op.kind, op.payload) else { return Vec::new() };
     let mut out = op.payload.clone();
     let index = IdIndex::new(&out);
+    let mut null_failures: Vec<(String, &'static str)> = Vec::new();
     for (path, value) in opened {
+        // `present` skips `Value::Null` (absent or locked/newer slots), so an opened `null` value
+        // (e.g. a sealed `file_key` decrypting to `null`, §3.6) must still be judged by the single
+        // plain-value rule (laneB E1 r7 finding 2)
+        if value.is_null()
+            && let Some(code) = value_problem(path, value)
+        {
+            null_failures.push((path.clone(), code));
+        }
         if let Some(segments) = classified.segments(path) {
             set(&mut out, segments, value.clone(), &index);
         }
     }
     let paths: std::collections::BTreeSet<&str> = opened.iter().map(|(path, _)| path.as_str()).collect();
-    match accept(Reader::Plain, OpParts { payload: &out, ..op }, Bind::Measure(created), Some(&classified)) {
-        Ok(verdict) => verdict
-            .failures
-            .into_iter()
-            .filter(|failure| paths.contains(failure.path.as_str()))
-            .map(|failure| (failure.path, failure.code))
-            .collect(),
-        Err(_) => Vec::new(),
-    }
+    let mut failures: Vec<(String, &'static str)> =
+        match accept(Reader::Plain, OpParts { payload: &out, ..op }, Bind::Measure(created), Some(&classified)) {
+            Ok(verdict) => verdict
+                .failures
+                .into_iter()
+                .filter(|failure| paths.contains(failure.path.as_str()))
+                .map(|failure| (failure.path, failure.code))
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+    failures.extend(null_failures);
+    failures
 }
 
 /// The server's keyless view of a sealed op (§8.2): every sealed path present holds a well-formed
@@ -2946,6 +2984,145 @@ mod tests {
             vec![("text".into(), "bad_input")]
         );
     }
+
+    #[test]
+    fn open_refuses_null_file_key() {
+        // laneB E1 r7 finding 2: a sealed file_key, avatar_key or banner_key decrypting to `null`
+        // must fail at its path with `bad_input` (ENCRYPTION.md §3.6), matching Web `openOp`.
+        let good_key = super::super::enc::b64(&[0x44; 32]);
+        let att = json!({
+            "blob_hash": "h1", "thumb_blob_hash": null, "size": 12,
+            "filename": "a.txt", "file_key": good_key,
+        });
+        let slots = plan(parts("attachment.create", "space:s1", Some("att1"), &att), None).unwrap();
+        let envelopes: Vec<(String, Value)> = slots
+            .iter()
+            .enumerate()
+            .map(|(i, slot)| {
+                let plain = if slot.path == "file_key" { b"null".as_slice() } else { &slot.canonical };
+                let env = cipher::seal_k(&KEY, &[i as u8 + 1; 12], &slot.ad, plain).unwrap();
+                (slot.path.clone(), env.to_value())
+            })
+            .collect();
+        let sealed = finish(
+            parts("attachment.create", "space:s1", Some("att1"), &att),
+            None,
+            &plan_input(parts("attachment.create", "space:s1", Some("att1"), &att), None),
+            &envelopes,
+        )
+        .unwrap();
+        assert_eq!(
+            open(parts("attachment.create", "space:s1", Some("att1"), &sealed), None, resolve_all).unwrap_err(),
+            vec![("file_key".into(), "bad_input")]
+        );
+
+        // avatar_key and banner_key on member.set must likewise refuse decrypted `null`
+        for field in ["avatar_key", "banner_key"] {
+            let member = json!({
+                "display_name": "Kai",
+                field: good_key,
+                "visibility": {"mode": "friends"},
+            });
+            let slots = plan(parts("member.set", "account:acc", Some("mem1"), &member), None).unwrap();
+            let envelopes: Vec<(String, Value)> = slots
+                .iter()
+                .enumerate()
+                .map(|(i, slot)| {
+                    let plain = if slot.path == field { b"null".as_slice() } else { &slot.canonical };
+                    let env = cipher::seal_k(&KEY, &[i as u8 + 1; 12], &slot.ad, plain).unwrap();
+                    (slot.path.clone(), env.to_value())
+                })
+                .collect();
+            let sealed = finish(
+                parts("member.set", "account:acc", Some("mem1"), &member),
+                None,
+                &plan_input(parts("member.set", "account:acc", Some("mem1"), &member), None),
+                &envelopes,
+            )
+            .unwrap();
+            assert_eq!(
+                open(parts("member.set", "account:acc", Some("mem1"), &sealed), None, resolve_all).unwrap_err(),
+                vec![(field.into(), "bad_input")],
+                "field {field}"
+            );
+        }
+    }
+
+    #[test]
+    fn value_problem_matches_plain_reader_on_looks_sealed() {
+        // laneB E1 r7 finding 5: `value_problem` (used by Web `openOp` via `seal_op_value_problem`)
+        // and `op::open` must answer the exact same failure code when a decrypted plaintext looks
+        // like an envelope (`{$s: 1}`, a valid v1 envelope, an unpadded envelope, `{$s: 2}`, or a
+        // `w` envelope at `card`).
+        let payload = json!({"channel_id":"ch1","authors":["m1"],"text":"hi","entities":[]});
+        let slots = plan(parts("message.send", "space:s1", Some("msg1"), &payload), None).unwrap();
+        let valid_v1 = cipher::seal_k(&KEY, &[9; 12], b"inner", br#""hi""#).unwrap().to_value();
+        let unpadded = envelope::Envelope {
+            nonce: [9; 12],
+            ct: vec![0x7a; 17 + envelope::TAG_LEN],
+            sealer: envelope::Sealer::Key([0x33; 16]),
+        }
+        .to_value();
+        let cases: &[(&str, Value, &str)] = &[
+            ("broken envelope", json!({"$s": 1}), "bad_envelope"),
+            ("valid v1 envelope", valid_v1, "bad_input"),
+            ("unpadded v1 envelope", unpadded, "bad_size"),
+            ("newer version envelope", json!({"$s": 2}), "bad_input"),
+        ];
+        for (label, inner, want) in cases {
+            assert_eq!(value_problem("text", inner), Some(*want), "{label}: value_problem");
+            let plain_bytes = serde_json::to_vec(inner).unwrap();
+            let envelopes: Vec<(String, Value)> = slots
+                .iter()
+                .enumerate()
+                .map(|(i, slot)| {
+                    let plain = if slot.path == "text" { plain_bytes.as_slice() } else { &slot.canonical };
+                    let env = cipher::seal_k(&KEY, &[i as u8 + 1; 12], &slot.ad, plain).unwrap();
+                    (slot.path.clone(), env.to_value())
+                })
+                .collect();
+            let sealed = finish(
+                parts("message.send", "space:s1", Some("msg1"), &payload),
+                None,
+                &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None),
+                &envelopes,
+            )
+            .unwrap();
+            assert_eq!(
+                open(parts("message.send", "space:s1", Some("msg1"), &sealed), None, resolve_all).unwrap_err(),
+                vec![("text".into(), *want)],
+                "{label}: op::open"
+            );
+        }
+
+        // a card path decrypting to a valid v1 `w` envelope violates KeyRule::Card -> `bad_envelope`
+        let card_w = cipher::seal_w(
+            &[0x55; 32],
+            &[8; 12],
+            &[cipher::Audience { key: &KEY, wrap_nonce: &[7; 12] }],
+            b"inner",
+            br#"{}"#,
+        )
+        .unwrap()
+        .to_value();
+        assert_eq!(value_problem("card", &card_w), Some("bad_envelope"));
+        let card_payload = json!({"card": {"display_name": "Kai"}});
+        let card_slots = plan(parts("card.set", "account:acc", Some("card1"), &card_payload), None).unwrap();
+        let card_env = cipher::seal_k(&KEY, &[1; 12], &card_slots[0].ad, &serde_json::to_vec(&card_w).unwrap())
+            .unwrap()
+            .to_value();
+        let card_sealed = finish(
+            parts("card.set", "account:acc", Some("card1"), &card_payload),
+            None,
+            &plan_input(parts("card.set", "account:acc", Some("card1"), &card_payload), None),
+            &[("card".into(), card_env)],
+        )
+        .unwrap();
+        assert_eq!(
+            open(parts("card.set", "account:acc", Some("card1"), &card_sealed), None, resolve_all).unwrap_err(),
+            vec![("card".into(), "bad_envelope")]
+        );
+    }
 }
 
 /// The keyless half of opening an op (§8.3): [`open_plan`] names every sealed path with the AD and
@@ -3443,6 +3620,7 @@ mod open_tests {
             span("plain_envelopes"),
             span("envelope_form_problem"),
             span("file_key_problem"),
+            span("plain_value_problem"),
             span("value_problem"),
         ];
         for marker in [

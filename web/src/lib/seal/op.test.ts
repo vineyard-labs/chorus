@@ -392,4 +392,33 @@ describe('openOp: the page opens a whole op (§8.3)', () => {
     parsed.payload.channel_id = 'ch2';
     expect(await pending).toEqual({ ok: true, op: (fixture.expect as { op: unknown }).op });
   });
+
+  it('returns { ok: false, failures } when an opened value looks sealed, matching core (r7 finding 5)', async () => {
+    const key = await spaceKey();
+    const op = {
+      kind: 'message.send',
+      scope: 'space:s1',
+      entity_id: 'm1',
+      account_id: 'acc',
+      payload: { channel_id: 'ch1', authors: ['m1'], text: 'hi', entities: [] },
+    };
+    const plan = await sealOpPlan(op, null);
+    const adOf = (path: string): Bytes => unb64(plan.slots.find((s) => s.path === path)!.ad);
+    const nonce = new Uint8Array(12).fill(0x5a);
+    const validInner = await seal({ key, nonce, ad: utf8('inner'), value: 'hi' });
+    const cases: [string, unknown, string][] = [
+      ['broken envelope {$s: 1}', { $s: 1 }, 'bad_envelope'],
+      ['valid v1 envelope', validInner, 'bad_input'],
+      ['newer version {$s: 2}', { $s: 2 }, 'bad_input'],
+    ];
+    for (const [label, inner, code] of cases) {
+      const payload = {
+        ...op.payload,
+        entities: await seal({ key, nonce, ad: adOf('entities'), value: [] }),
+        text: await seal({ key, nonce, ad: adOf('text'), value: inner }),
+      };
+      const result = await openOp({ op: JSON.stringify({ ...op, payload }), keys: { space: [key] } });
+      expect(result, label).toEqual({ ok: false, failures: [['text', code]] });
+    }
+  });
 });
