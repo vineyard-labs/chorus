@@ -5382,11 +5382,10 @@ mod tests {
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
         let src = crate::private_fs::Tree(target.join(format!("backup-retry-claim-{:016x}", rand::random::<u64>())));
         fs::create_dir(&src.0).unwrap();
-        let (cfg, hash) = data_with_one_attachment(&src.0);
+        let (cfg, _hash) = data_with_one_attachment(&src.0);
         let root = cfg.backup_dir();
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let hook_calls = calls.clone();
-        let hook_hash = hash.clone();
         let seen_during_attempt_1 = std::sync::Arc::new(std::sync::Mutex::new(None::<(usize, usize)>));
         let seen_slot = seen_during_attempt_1.clone();
 
@@ -5394,7 +5393,7 @@ mod tests {
             let n = hook_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if n == 0 {
                 let c = Connection::open(live).unwrap();
-                c.execute("DELETE FROM blob WHERE hash = ?1", [&hook_hash]).unwrap();
+                c.execute("DELETE FROM blob", []).unwrap();
                 db::set_meta(&c, "purge_generation", "1").unwrap();
             } else {
                 *seen_slot.lock().unwrap() = Some(take_pool_work_counts());
