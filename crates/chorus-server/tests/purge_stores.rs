@@ -1889,6 +1889,125 @@ fn the_pool_retry_never_removes_a_copy_a_verified_snapshot_names() {
     backup::check_restorable(&snapshot, &work).unwrap();
 }
 
+#[cfg(windows)]
+fn lock_dir_until_drop(path: &Path) -> Option<impl Drop> {
+    use windows_permissions::constants::{SeObjectType, SecurityInformation};
+    use windows_permissions::wrappers::SetNamedSecurityInfo;
+    use windows_permissions::{LocalBox, SecurityDescriptor};
+    use winsafe::{HACCESSTOKEN, TokenInfo, co};
+
+    struct RestoreAcl(PathBuf, PathBuf, String);
+    impl Drop for RestoreAcl {
+        fn drop(&mut self) {
+            let dir_sddl = format!("D:P(A;OICI;FA;;;{})", self.2);
+            let dir_acl = dir_sddl.parse::<LocalBox<SecurityDescriptor>>().unwrap();
+            let _ = SetNamedSecurityInfo(
+                self.0.as_os_str(),
+                SeObjectType::SE_FILE_OBJECT,
+                SecurityInformation::Dacl | SecurityInformation::ProtectedDacl,
+                None,
+                None,
+                dir_acl.dacl(),
+                None,
+            );
+            let file_sddl = format!("D:P(A;;FA;;;{})", self.2);
+            let file_acl = file_sddl.parse::<LocalBox<SecurityDescriptor>>().unwrap();
+            let _ = SetNamedSecurityInfo(
+                self.1.as_os_str(),
+                SeObjectType::SE_FILE_OBJECT,
+                SecurityInformation::Dacl | SecurityInformation::ProtectedDacl,
+                None,
+                None,
+                file_acl.dacl(),
+                None,
+            );
+        }
+    }
+
+    let token = HACCESSTOKEN::GetCurrentThreadEffectiveToken();
+    let TokenInfo::User(user) = token.GetTokenInformation(co::TOKEN_INFORMATION_CLASS::User).unwrap() else {
+        panic!("expected User token info");
+    };
+    let sid = winsafe::ConvertSidToStringSid(user.User.Sid().unwrap()).unwrap();
+    // An empty protected DACL (`D:P`) denies all data/attribute reads while keeping the owner's
+    // implicit WRITE_DAC right so `RestoreAcl::drop` can reliably restore access. Lock both the
+    // root directory (parent listing) and `.chorus-backups` (direct attribute read with Windows'
+    // default SeChangeNotifyPrivilege bypass).
+    let marker = path.join(".chorus-backups");
+    let empty_dacl = "D:P".parse::<LocalBox<SecurityDescriptor>>().unwrap();
+    for target in [&marker, path] {
+        SetNamedSecurityInfo(
+            target.as_os_str(),
+            SeObjectType::SE_FILE_OBJECT,
+            SecurityInformation::Dacl | SecurityInformation::ProtectedDacl,
+            None,
+            None,
+            empty_dacl.dacl(),
+            None,
+        )
+        .unwrap();
+    }
+    Some(RestoreAcl(path.to_path_buf(), marker, sid))
+}
+
+#[cfg(unix)]
+fn lock_dir_until_drop(path: &Path) -> Option<impl Drop> {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestoreMode(PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+    Some(RestoreMode(path.to_path_buf()))
+}
+
+/// Round 9/10 finding 6: a transient error inspecting `.chorus-backups` under the configured backup
+/// directory (for example `PermissionDenied` or an unreadable mount) must fail closed and leave
+/// `purge_pool_owed` queued instead of assuming there is no backup pool and clearing the owed work.
+#[test]
+fn a_transient_backup_root_error_does_not_clear_purge_pool_owed() {
+    let w = world();
+    let body: &[u8] = b"zqxmblob the attached bytes";
+    let hash = format!("{:x}", Sha256::digest(body));
+    let pool = w.scratch().join("transient-root-pool");
+    let mut cfg = w.cfg.clone();
+    cfg.backup.dir = Some(pool.clone());
+    let snapshot = backup::create(&cfg, Some(&pool)).unwrap();
+    fs::remove_dir_all(&snapshot).unwrap();
+    let pooled = pool.join("blobs").join(&hash[..2]).join(&hash[2..4]).join(&hash);
+    assert!(pooled.is_file());
+
+    let claim = backup::hold_pool_share(&cfg).unwrap();
+    let mut c = Connection::open(cfg.db_path()).unwrap();
+    c.busy_timeout(std::time::Duration::from_secs(10)).unwrap();
+    purge::run(&cfg, &mut c, &purge::Target::Message(M.into()), "test").unwrap();
+    drop(claim);
+    assert_eq!(purge::pool_owed(&c).unwrap(), vec![hash.clone()]);
+
+    let guard = lock_dir_until_drop(&pool);
+    assert_eq!(
+        pool.join(".chorus-backups").symlink_metadata().unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "fixture must make .chorus-backups stat return PermissionDenied"
+    );
+    purge::finish_if_pending(&cfg, &c);
+    assert_eq!(
+        purge::pool_owed(&c).unwrap(),
+        vec![hash.clone()],
+        "a transient backup root error must not clear purge_pool_owed"
+    );
+
+    drop(guard);
+    assert!(pooled.is_file(), "the purged pool blob is still on disk while root was inaccessible");
+    purge::finish_if_pending(&cfg, &c);
+    assert!(!pooled.exists(), "once the backup root is readable again, finish_if_pending removes the copy");
+    assert!(purge::pool_owed(&c).unwrap().is_empty());
+}
+
 /// Round 5 rule 2 (finding 2): owed pool work is one append-only durable queue, not part of a purge
 /// record a later purge replaces. Two purges of different targets while a run holds the pool each
 /// owe a copy; the second must not overwrite the first's retry, and one start then removes both.

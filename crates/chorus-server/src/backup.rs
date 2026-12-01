@@ -373,9 +373,34 @@ pub fn hold_pool_share(cfg: &Config) -> anyhow::Result<PoolShare> {
 pub(crate) fn drop_purged_pool_blobs(cfg: &Config, hashes: &[String]) -> Vec<String> {
     let (valid, mut settled): (Vec<String>, Vec<String>) =
         hashes.iter().cloned().partition(|hash| crate::blobs::valid_hash(hash));
+    if valid.is_empty() {
+        return settled;
+    }
     let configured = cfg.backup_dir();
-    if valid.is_empty() || !is_chorus_backup_dir(&configured) {
-        settled.extend(valid);
+    let marked = match configured.join(MARKER).symlink_metadata() {
+        Ok(meta) if meta.is_file() => true,
+        Ok(_) => false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            tracing::warn!(error = %error, "purge: the backup pool marker could not be checked; its owed copies stay queued");
+            return settled;
+        }
+    };
+    if !marked {
+        match configured.join(BLOB_POOL).symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Only settle without opening the pool when both the Chorus backup marker and the
+                // pool directory are genuinely absent (`NotFound`), never on transient errors such
+                // as `PermissionDenied` (round 9/10 finding 6).
+                settled.extend(valid);
+            }
+            Ok(_) => {
+                tracing::warn!("purge: the backup pool exists without its marker; its owed copies stay queued");
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, "purge: the backup pool could not be checked; its owed copies stay queued");
+            }
+        }
         return settled;
     }
     let outcome = (|| -> anyhow::Result<()> {
