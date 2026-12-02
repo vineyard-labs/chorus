@@ -825,8 +825,8 @@ pub fn seal_op_plan(op_json: &str, created_json: &str) -> Result<String, String>
 /// [`seal_op_plan`] for §8.2's `stale_key` retry: the same answer from the op's plaintext, and
 /// `bad_input` for an op that still holds an envelope (or a later-version field) at a sealed path.
 /// A writer without keys cannot vouch for an envelope already in the record, so a reseal starts
-/// from the device's pending plaintext or the op opened with its keys (`ops_reseal_*`; laneB E1
-/// fix-r6 item 3).
+/// from the device's pending plaintext or a complete open result. Before extracting the op from
+/// an open result, a retry caller must check that both `locked` and `newer` are empty.
 pub fn seal_op_reseal(op_json: &str, created_json: &str) -> Result<String, String> {
     plan_json(op_json, created_json, crate::seal::op::reseal)
 }
@@ -958,8 +958,8 @@ const OPEN_SLOTS_DEPTH: usize = 2 + envelope::MAX_DEPTH;
 /// Put each opened value back at its path: `[{"path","value"}]`, exactly the paths
 /// `seal_op_open_plan` returned for this op and creating op (`created_json`, as that call takes it).
 /// A list that does not cover those paths, a sealed path in the op that is not an envelope, a plain
-/// value shaped like an envelope and a refilled record a writer would refuse (a binding past a
-/// limit, a file key that is not 32 bytes) are `bad_input`. A value nests at most
+/// value shaped like an envelope, a wire binding past a limit or an invalid refill are
+/// `bad_input`. A value nests at most
 /// [`envelope::MAX_DEPTH`] containers (§3.4), as the opener reads one.
 pub fn seal_op_open_finish(op_json: &str, created_json: &str, slots_json: &str) -> Result<String, String> {
     let (o, payload) = op_and_payload(op_json)?;
@@ -1051,10 +1051,9 @@ pub fn seal_op_open(op_json: &str, created_json: &str, keys_json: &str) -> Resul
     }
 }
 
-/// The file-key rule of §3.6 for one value a caller holds: `""` when `value` (JSON text) can stand at
-/// `path`, else its failure code, today `bad_input`. It is [`crate::seal::op::value_problem`], the
-/// same function the writer's plan, the opener and the refill use, exposed so the page does not keep
-/// a second copy of the rule (laneB E1 fix-r2 F6, D-443).
+/// Validate an authenticated plaintext value at its sealed path. Returns `""` for a value that
+/// can stand at `path` and a failure code otherwise. The page calls the same
+/// [`crate::seal::op::value_problem`] as the native opener and split refill.
 pub fn seal_op_value_problem(path: &str, value_json: &str) -> Result<String, String> {
     let value = bounded_json(value_json, envelope::MAX_DEPTH)?;
     let code = crate::seal::op::value_problem(path, &value).unwrap_or_default();

@@ -22,10 +22,10 @@ History: this file and `docs/NOTES.md` were compacted on 2026-11-05. The full lo
 
 ## Now
 
-- **In progress:** G3
-- **Owner:** claude-fable-5.2 (lane A orchestrator; DeepSeek V4.1 Flash implements, Hydrogen reviews), 2026-11-16
-- **Next concrete step:** Read docs/handoff/revisit-lanes.md first, section 8a: five DeepSeek lanes run in parallel (D1 side work, G4 and offsite backups on t3/stream-blobs-parallel-pushes; D2 finishing G3b in this checkout; D3 identity core; D4 tests pinning identity call sites; D5 the 2 M-op seed). Codex did G3b steps 1 and 2 (f15d9fda, 08a1ef3a); three Hydrogen reviews of those and of G4 are running. Next for the orchestrator: triage each report against the code, merge D1 into this branch at a D2 commit boundary, add welcome.read_only, record age and hmac in Versions, tick G3 and G4. Acceptance for G3 on the VPS-shaped run: channel page p95 at most 150 ms during a catch-up, reconnect p95 at most 10 s, peak memory under 955 MB. Build env: F:/DunBuild/chorus-env-revisit.ps1; every gate through F:/DunBuild/chorus-gate.ps1.
-- **Notes:** Wave 8 built 2026-11-14/15: D-137, D-138 (D-159), D-133 (D-160), D-132 (D-162), custom emoji and the tablet panes on Android. Known follow-ups: a REST page from before a join is slow with history denied (a floor in messages::list would fix it); opaque member ids still reach other accounts with member names off (D-160); Android draws animated custom emoji as their first frame; chorus_core::emoji::valid_name is not in the FFI (Android has a regex copy). Before a gate or deploy from the main checkout: dot-source F:/DunBuild/chorus-env.ps1 first. Plan: docs/handoff/ui21-plan.md.
+- **In progress:** E1
+- **Owner:** GPT-6-sol (lane B, round 9), 2026-12-03
+- **Next concrete step:** Send the E1 round 9 commit for focused independent review and include it in the shared gate before integration.
+- **Notes:** Round 9 reader/refill, payload preflight and copied attachment bindings verified with targeted Rust, Web and Android checks. Evidence is in F:/DunBuild/revisit-scratch/e1-r9-sol-report.md. E1 remains open pending independent review and the shared gate.
 
 ### SEC1: what is done and what is left
 

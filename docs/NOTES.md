@@ -2488,3 +2488,13 @@ a 128-deep answer sits one container deeper in its file.
   before its refusal, against §8.3. `check` now asks `accept(Reader::Server, …, None)` directly, and
   `accept` applies the cap first; `check_classified` remains only for a test that passes a
   fabricated classification.
+
+### 2026-12-03: E1 round 9 copied attachment compatibility
+
+The review pin, `4b4ea132`, was outside `main`. A first-party source scan found E1 whole-op
+sealing in core, boundary wrappers and fixtures. The Web and Android snapshot callers still
+emitted plaintext copies. There was no evidence of persisted E1 copies using the previous
+id-addressed coordinates. E1 fixtures use the signed §2.2 decimal positions and §3.3 binding
+order. E3/E5 own acceptance, projection and emission. If persisted copies using the old
+coordinates are discovered, resolve compatibility before using the new coordinates on those
+records.

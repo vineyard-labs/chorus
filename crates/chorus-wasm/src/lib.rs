@@ -508,7 +508,8 @@ pub fn seal_op_plan(op_json: &str, created_json: &str) -> Result<String, JsError
 }
 
 /// What to seal when resealing an op after `stale_key` (§8.2): as `sealOpPlan`, from the op's
-/// plaintext only; an op that still holds an envelope is `bad_input`.
+/// plaintext only; an op that still holds an envelope is `bad_input`. An open result is a retry
+/// source only if its `locked` and `newer` lists are empty.
 #[wasm_bindgen(js_name = sealOpReseal)]
 pub fn seal_op_reseal(op_json: &str, created_json: &str) -> Result<String, JsError> {
     wrap(api::seal_op_reseal(op_json, created_json))

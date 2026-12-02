@@ -157,7 +157,7 @@ fn patterns(kind: &str) -> Vec<String> {
     out
 }
 
-/// The array parents whose elements the schema names by `id`: those with a `…*.id` sibling.
+/// Ordinary array parents with a `…*.id` sibling use ids. Copied attachments use positions.
 fn id_arrays(patterns: &[String]) -> BTreeSet<String> {
     let all: BTreeSet<&str> = patterns.iter().map(String::as_str).collect();
     let mut out = BTreeSet::new();
@@ -168,7 +168,7 @@ fn id_arrays(patterns: &[String]) -> BTreeSet<String> {
                 continue;
             }
             let parent = segments[..i].join(".");
-            if all.contains(format!("{parent}.*.id").as_str()) {
+            if !parent.ends_with(".attachments") && all.contains(format!("{parent}.*.id").as_str()) {
                 out.insert(parent);
             }
         }
@@ -278,6 +278,9 @@ fn is_bound_path(pattern: &str) -> bool {
     if TOP.contains(&pattern) || pattern == "quote.message_id" {
         return true;
     }
+    if let Some((_, field)) = pattern.split_once(".attachments.*.") {
+        return ["id", "account_id", "blob_hash", "thumb_blob_hash", "size"].contains(&field);
+    }
     ["quote.items.*.", "forward_snapshot.*."]
         .iter()
         .filter_map(|prefix| pattern.strip_prefix(prefix))
@@ -313,7 +316,8 @@ fn generic(kind: &str, picks: &[bool], vals: &[Value]) -> Value {
     for (i, pattern) in patterns.iter().enumerate() {
         // `…*.id` needs no value of its own: `insert` gives every element of an id-addressed array
         // its own id, which is what the path then classifies
-        if pattern.starts_with("query_ast") || pattern.ends_with(".*.id") || !picks[i % picks.len()] {
+        let generated_id = pattern.strip_suffix(".*.id").is_some_and(|parent| ids.contains(parent));
+        if pattern.starts_with("query_ast") || generated_id || !picks[i % picks.len()] {
             continue;
         }
         let value = if must_be_id(kind, pattern) {
@@ -469,10 +473,13 @@ fn created_for(kind: &str) -> Option<Value> {
 fn normalize_file_keys(kind: &str, payload: &Value) -> Value {
     let good = json!(enc::b64(&[0x77; 32]));
     let mut out = payload.clone();
-    if let Some(map) = out.as_object_mut() {
-        for key in ["file_key", "avatar_key", "banner_key"] {
-            if map.get(key).is_some_and(|v| !v.is_null()) {
-                map.insert(key.to_string(), good.clone());
+    if let Ok(classified) = chorus_core::seal::classes::classify(kind, payload) {
+        for (path, _) in &classified.sealed {
+            if matches!(path.rsplit('.').next(), Some("file_key" | "avatar_key" | "banner_key")) {
+                let segments = classified.segments(path).unwrap();
+                if get(payload, segments).is_some_and(|value| !value.is_null()) {
+                    put(&mut out, segments, good.clone());
+                }
             }
         }
     }
@@ -949,7 +956,7 @@ fn an_attacker_modified_op_is_refused() {
 fn the_generator_produces_sealed_paths() {
     let picks = vec![true; 40];
     let vals: Vec<Value> = (0..40).map(|i| json!(format!("v{i}"))).collect();
-    let payload = payload_for("message.send", &picks, &vals);
+    let payload = normalize_file_keys("message.send", &payload_for("message.send", &picks, &vals));
     let parts = OpParts {
         kind: "message.send",
         scope: Some("space:s1"),
@@ -1156,10 +1163,66 @@ fn the_json_finish_refills_the_opener_s_paths_and_nothing_else() {
     let deep =
         |depth: usize| json!([{"path": "entities", "value": nested_value(depth)}, {"path": "text", "value": "x"}]);
     assert!(api::seal_op_open_finish(&op.to_string(), "", &deep(limit).to_string()).is_ok());
+    let wire = parts_of("message.send", &sealed);
+    let typed = |depth| [("entities".into(), nested_value(depth)), ("text".into(), json!("x"))];
+    assert_eq!(open_finish(wire, None, &typed(limit)).unwrap()["entities"], nested_value(limit));
+    let error = open_finish(wire, None, &typed(limit + 1)).unwrap_err();
+    assert!(error.contains("entities: bad_input"), "{error}");
     assert_eq!(
         api::seal_op_open_finish(&op.to_string(), "", &deep(limit + 1).to_string()),
         Err("bad_input".to_string())
     );
+}
+
+#[test]
+fn a_retry_retains_a_deep_single_key_field_and_seals_its_sibling() {
+    fn read_json(text: &str) -> Value {
+        use serde::Deserialize;
+        let mut json = serde_json::Deserializer::from_str(text);
+        json.disable_recursion_limit();
+        Value::deserialize(&mut json).unwrap()
+    }
+
+    let fixture = read_json(include_str!("../../../fixtures/crypto/ops_open_deep_single_retry.json"));
+    let mut input = read_json(fixture["args"][0].as_str().unwrap());
+    let keys = fixture["args"][2].as_str().unwrap();
+    let mut payload = input["payload"].clone();
+    fn value_at_depth(payload: &mut Value) -> &mut Value {
+        let mut node = &mut payload["query_ast"];
+        for _ in 0..131 {
+            node = &mut node["arg"];
+        }
+        &mut node["value"]
+    }
+    payload["name"] = json!("Deep");
+    fn record(payload: &Value) -> OpParts<'_> {
+        OpParts {
+            kind: "feed.set",
+            scope: Some("account:acc"),
+            entity_id: Some("feed_1"),
+            account_id: Some("acc"),
+            event_id: None,
+            payload,
+        }
+    }
+    let mut new = payload.clone();
+    *value_at_depth(&mut new) = json!("boundary");
+    assert!(plan(record(&new), None).is_err(), "new slots reserve wrap headroom");
+    let planned = plan(record(&payload), None).unwrap();
+    assert_eq!(planned.slots.len(), 1);
+    assert_eq!(planned.slots[0].path, "name");
+    let peer = [0x22; 32];
+    let sibling = cipher::seal_k(&peer, &[0x52; 12], &planned.slots[0].ad, &planned.slots[0].canonical).unwrap();
+    let mut result = finish(record(&payload), None, &planned.input, &[("name".into(), sibling.to_value())]).unwrap();
+    assert_eq!(value_at_depth(&mut result), value_at_depth(&mut payload));
+    assert!(check("feed.set", &result).is_empty());
+    input["payload"] = result;
+    let opened = read_json(&api::seal_op_open(&input.to_string(), "", keys).unwrap());
+    assert_eq!(opened, fixture["expect"]);
+    let locked_fixture = read_json(include_str!("../../../fixtures/crypto/ops_open_deep_single_retry_locked.json"));
+    let opened =
+        read_json(&api::seal_op_open(&input.to_string(), "", locked_fixture["args"][2].as_str().unwrap()).unwrap());
+    assert_eq!(opened, locked_fixture["expect"]);
 }
 
 // ---- the writer cannot produce a record its own reader refuses (laneB E1 fix-r5) ----
@@ -1407,7 +1470,7 @@ fn bad_file_key(kind: &str, raw: &Value, good: &Value, report: &mut Report) {
         })
         .collect();
     let op = parts_of(kind, raw);
-    let finished = finish(op, creator, &plan_input(op, creator), &envelopes);
+    let finished = finish(op, creator, &plan_input(op, creator).unwrap(), &envelopes);
     if let Ok(out) = &finished {
         readers_accept(kind, out, creator, Form::K, raw);
     }
@@ -1582,7 +1645,7 @@ fn retry_opens(kind: &'static str, plain: &Value, seed: &mut Seed, near_cap: boo
     let mixed_op = parts_of(kind, &mixed);
     assert!(plan(mixed_op, creator).is_err(), "{kind}: a later version planned in a sealed record");
     assert!(
-        finish(mixed_op, creator, &plan_input(mixed_op, creator), &[]).is_err(),
+        finish(mixed_op, creator, &plan_input(mixed_op, creator).unwrap(), &[]).is_err(),
         "{kind}: a later version finished in a sealed record"
     );
     report.class("later version", false);
@@ -1720,6 +1783,15 @@ fn every_writer_success_opens_with_the_reader() {
             retry_opens(kind, &plain, &mut seed, round == 0, &mut report);
         }
     }
+    // Reserve both list shapes explicitly. The randomized catalogue draws need not choose a
+    // usable attachment list or quote with authors now that copied rows have their own bindings.
+    let bound_lists = json!({
+        "channel_id":"ch1",
+        "text":"a message",
+        "attachments":["att_one"],
+        "quote":{"items":[{"message_id":"m1","authors":["mem1"],"occurred_at":1,"text":"a quote"}]}
+    });
+    retry_opens("message.send", &bound_lists, &mut seed, false, &mut report);
     println!("kind: exercised / skipped");
     for (kind, (done, skipped)) in &report.kinds {
         println!("  {kind}: {done} / {skipped}");

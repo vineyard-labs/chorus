@@ -196,6 +196,11 @@ the web's `seal_op_open` goes through the page's own opener (`web/src/lib/seal/o
 keyless `seal_op_open_plan`/`seal_op_open_finish` feed and WebCrypto fills, so a vector's `fn` is
 dispatched by name and a file with no implementation fails the run — there is no pending list. The
 Android runner dispatches the keyless refill (`seal_op_open_finish`) as well as the whole-op opener.
+The round 9 copy vectors use an independent implementation of §3.3 framing, HKDF and AES-GCM.
+`ops_plan_copied_attachments` pins the decimal coordinates, the exact field binding order and
+the AD bytes. The open vectors use the same bytes and mutate one bound value at each copied
+location. The deep single-key retry vectors open the same wire record with and without its
+older field's key. The over-payload vector pins a single terminal failure in every reader.
 The service worker runs every file whose `fn` it implements (`seal_ad`, `seal_envelope_check`,
 `seal_open`, `seal_unwrap`), chosen by `fn`, not by file name. The Rust run skips `seal_op_open`
 without the `seal` feature; the keyless refill runs under the default features too. A `seal_ad`

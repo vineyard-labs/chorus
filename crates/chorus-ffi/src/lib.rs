@@ -355,7 +355,8 @@ pub fn seal_op_plan(op_json: String, created_json: String) -> Result<String, Cor
 }
 
 /// What to seal when resealing an op after `stale_key` (§8.2): as `seal_op_plan`, from the op's
-/// plaintext only; an op that still holds an envelope is `bad_input`.
+/// plaintext only; an op that still holds an envelope is `bad_input`. An open result is a retry
+/// source only if its `locked` and `newer` lists are empty.
 #[uniffi::export]
 pub fn seal_op_reseal(op_json: String, created_json: String) -> Result<String, CoreError> {
     wrap(api::seal_op_reseal(&op_json, &created_json))

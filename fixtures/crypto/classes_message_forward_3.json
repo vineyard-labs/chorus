@@ -1,6 +1,6 @@
 {
   "args": [
-    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"kind\":\"message.forward\",\"payload\":{\"authors\":[\"mem_kai\"],\"channel_id\":\"chg_notes\",\"entities\":[],\"forward_of_id\":\"msg_6\",\"forward_snapshot\":[],\"quote\":{\"items\":[{\"attachments\":[{\"alt_text\":\"\",\"blob_hash\":\"h13\",\"filename\":\"sketch.png\",\"id\":\"att_6\",\"is_spoiler\":false,\"mime\":\"image/png\",\"size\":64,\"thumb_blob_hash\":\"h14\"}],\"authors\":[\"mem_june\"],\"channel_name\":\"art\",\"entities\":[],\"length\":8,\"message_id\":\"msg_6\",\"occurred_at\":1790000000000,\"offset\":0,\"text\":\"a sketch\"}]},\"text\":\"Look\"},\"scope\":\"space:spc_lanterns\"}"
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"kind\":\"message.forward\",\"payload\":{\"authors\":[\"mem_kai\"],\"channel_id\":\"chg_notes\",\"entities\":[],\"forward_of_id\":\"msg_6\",\"forward_snapshot\":[],\"quote\":{\"attachments\":[{\"account_id\":\"acc_owner\",\"alt_text\":\"Top-level quote\",\"blob_hash\":\"top-hash\",\"duration_ms\":30,\"file_key\":\"c3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3M\",\"filename\":\"top.jpg\",\"height\":80,\"id\":\"top\",\"is_spoiler\":false,\"mime\":\"image/jpeg\",\"size\":456,\"waveform\":[1,2],\"width\":120}],\"items\":[{\"attachments\":[{\"alt_text\":\"\",\"blob_hash\":\"h13\",\"filename\":\"sketch.png\",\"id\":\"att_6\",\"is_spoiler\":false,\"mime\":\"image/png\",\"size\":64,\"thumb_blob_hash\":\"h14\"}],\"authors\":[\"mem_june\"],\"channel_name\":\"art\",\"entities\":[],\"length\":8,\"message_id\":\"msg_6\",\"occurred_at\":1790000000000,\"offset\":0,\"text\":\"a sketch\"}]},\"text\":\"Look\"},\"scope\":\"space:spc_lanterns\"}"
   ],
   "description": "one realistic message.forward op (variant 3), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
   "expect": {
@@ -8,11 +8,16 @@
       "authors",
       "channel_id",
       "forward_of_id",
-      "quote.items.0.attachments.att_6.blob_hash",
-      "quote.items.0.attachments.att_6.id",
-      "quote.items.0.attachments.att_6.is_spoiler",
-      "quote.items.0.attachments.att_6.size",
-      "quote.items.0.attachments.att_6.thumb_blob_hash",
+      "quote.attachments.0.account_id",
+      "quote.attachments.0.blob_hash",
+      "quote.attachments.0.id",
+      "quote.attachments.0.is_spoiler",
+      "quote.attachments.0.size",
+      "quote.items.0.attachments.0.blob_hash",
+      "quote.items.0.attachments.0.id",
+      "quote.items.0.attachments.0.is_spoiler",
+      "quote.items.0.attachments.0.size",
+      "quote.items.0.attachments.0.thumb_blob_hash",
       "quote.items.0.authors",
       "quote.items.0.length",
       "quote.items.0.message_id",
@@ -27,17 +32,57 @@
       },
       {
         "field": null,
-        "path": "quote.items.0.attachments.att_6.alt_text",
+        "path": "quote.attachments.0.alt_text",
         "rule": "space"
       },
       {
         "field": null,
-        "path": "quote.items.0.attachments.att_6.filename",
+        "path": "quote.attachments.0.duration_ms",
         "rule": "space"
       },
       {
         "field": null,
-        "path": "quote.items.0.attachments.att_6.mime",
+        "path": "quote.attachments.0.file_key",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "quote.attachments.0.filename",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "quote.attachments.0.height",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "quote.attachments.0.mime",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "quote.attachments.0.waveform",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "quote.attachments.0.width",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "quote.items.0.attachments.0.alt_text",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "quote.items.0.attachments.0.filename",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "quote.items.0.attachments.0.mime",
         "rule": "space"
       },
       {

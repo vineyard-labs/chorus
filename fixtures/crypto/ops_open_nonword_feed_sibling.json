@@ -1,0 +1,22 @@
+{
+  "args": [
+    "{\"account_id\":\"acc\",\"entity_id\":\"feed_1\",\"kind\":\"feed.set\",\"payload\":{\"name\":{\"$s\":1},\"query_ast\":{\"from\":{\"name\":{\"$s\":1,\"c\":\"o65IrmfAJOAXjLydi5-dvBVGMm2gS2nOrsynS6836kWlKPbUwtIXk47A8fdusaFw\",\"k\":\"Ep8iwQW6TeWFmBzL2jsBVg\",\"n\":\"U1NTU1NTU1NTU1NT\"},\"type\":\"list\"},\"op\":\"from\"},\"visibility\":{\"mode\":\"private\"}},\"scope\":\"account:acc\"}",
+    "",
+    "{\"audience:visibility\":[\"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI\"]}"
+  ],
+  "description": "An authenticated non-word sealed feed operand fails at its own path beside the malformed envelope on its sibling.",
+  "expect": {
+    "ok": false,
+    "failures": [
+      [
+        "name",
+        "bad_envelope"
+      ],
+      [
+        "query_ast.from.name",
+        "bad_input"
+      ]
+    ]
+  },
+  "fn": "seal_op_open"
+}

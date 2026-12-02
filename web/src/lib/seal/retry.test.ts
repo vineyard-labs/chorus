@@ -15,7 +15,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { loadCore } from '../core';
 import { unb64 } from './bytes';
 import { importSecret, openOp, seal, sealOpFinish, sealOpPlan, sealOpReseal } from './index';
-import type { SealKey, SealOpSlot } from './index';
+import type { OpenOpResult, SealKey, SealOpSlot } from './index';
 
 const dir = fileURLToPath(new URL('../../../../fixtures/crypto/', import.meta.url));
 interface Fixture {
@@ -143,6 +143,54 @@ describe('the writer never returns a record its own reader refuses (§3.1–§3.
     const op = await sealOpFinish(plain, null, { input: plan.input, slots: await sealSlots(plan.slots, key) });
     const opened = await openOp({ op: JSON.stringify(op), keys: { space: [key] } });
     expect(opened).toMatchObject({ ok: true, op: { payload: plain.payload } });
+  });
+
+  it('retains a boundary-depth single-key field while sealing a shallow sibling', async () => {
+    const full = fx('ops_open_deep_single_retry');
+    const partial = fx('ops_open_deep_single_retry_locked');
+    const input = JSON.parse(String(full.args[0])) as { payload: { name: unknown; query_ast: unknown } };
+    const retained = input.payload.query_ast;
+    input.payload.name = 'Deep';
+    const plan = await sealOpPlan(input, null);
+    expect(plan.slots.map(({ path }) => path)).toEqual(['name']);
+    const key = await spaceKey();
+    const oldKey = await importSecret(new Uint8Array(32).fill(0x11));
+    const op = await sealOpFinish(input, null, { input: plan.input, slots: await sealSlots(plan.slots, key) });
+    expect(op).toMatchObject({ payload: { query_ast: retained } });
+    const wire = JSON.stringify(op);
+    expect(await openOp({ op: wire, keys: { 'audience:visibility': [oldKey, key] } })).toEqual(full.expect);
+    expect(await openOp({ op: wire, keys: { 'audience:visibility': [key] } })).toEqual(partial.expect);
+  });
+
+  it('requires a complete open result before converting it to a stale-key retry', async () => {
+    // This example is the gate at the future outbox conversion. The primitive takes plaintext.
+    function retryInput(result: OpenOpResult): unknown {
+      if (!result.ok || result.locked?.length || result.newer?.length) throw new Error('Incomplete open');
+      return result.op;
+    }
+
+    const fixture = fx('ops_open_locked_banner_key');
+    const description = await importSecret(new Uint8Array(32).fill(0x66));
+    const keys = { 'audience:field_visibility.description': [description] };
+    const locked = await openOp({ op: String(fixture.args[0]), keys });
+    expect(locked).toEqual(fixture.expect);
+    expect(() => retryInput(locked)).toThrow('Incomplete open');
+
+    const wire = JSON.parse(String(fixture.args[0])) as { payload: { banner_key: unknown; banner_blob: unknown } };
+    wire.payload.banner_key = { $s: 2 };
+    const newer = await openOp({ op: JSON.stringify(wire), keys });
+    expect(newer).toMatchObject({ ok: true, newer: ['banner_key'] });
+    expect(() => retryInput(newer)).toThrow('Incomplete open');
+
+    wire.payload.banner_key = null;
+    wire.payload.banner_blob = null;
+    const complete = await openOp({ op: JSON.stringify(wire), keys });
+    const retry = await sealOpReseal(retryInput(complete), null);
+    expect(retry.slots.map(({ path }) => path)).toEqual(['description', 'description_entities']);
+    // The fixture's pending plaintext can legitimately clear its banner with null.
+    const pending = (fixture.expect as { op: typeof wire }).op;
+    pending.payload.banner_blob = null;
+    expect((await sealOpReseal(pending, null)).slots.map(({ path }) => path)).not.toContain('banner_key');
   });
 
   it('budgets a partly sealed retry over the whole record, and the reader agrees (D-465)', async () => {

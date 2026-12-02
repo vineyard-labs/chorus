@@ -250,7 +250,8 @@ key seals it). Every payload path of every kind in `CATALOGUE` is either listed 
 test walks `CATALOGUE`, the `FIELDS` lists and the payload fuzzers' generators and fails on a
 path in neither `SEALED` nor `PLAIN_PATHS`, so a new field must be classified. Paths are dotted;
 an array element is named by its `id` where the schema has one (`poll.options.<id>.text`), else
-by its index (`forward_snapshot.0.text`).
+by its index (`forward_snapshot.0.text`). Copied attachment rows always use their decimal
+positions (§2.2).
 
 `KeyRule` (§4 has the keys):
 
@@ -338,8 +339,8 @@ At `quote.attachments.<j>`, `quote.items.<i>.attachments.<j>` and
 `height`, `duration_ms`, `waveform` and `file_key` are sealed under the destination message's
 `Space` rule. A copying device opens and reseals those fields at the destination coordinates;
 it never pastes envelopes with the source attachment's AD. The ciphertext file itself may be
-shared with its copied file key. Each copied file-key envelope binds that copied row's account,
-hashes and size in addition to the enclosing snapshot's bindings (§3.3). Indices are decimal
+shared with its copied file key. Every sealed field in the copied row binds the row's id, account,
+hashes and size after the enclosing message and snapshot bindings (§3.3). Indices are decimal
 with no leading zeros. Omitted optional fields stay omitted; a schema-permitted null is not
 an envelope containing an invented value.
 
@@ -3180,11 +3181,14 @@ private kid, never by deriving it; for `attachment.create` either of those; an i
 audience families of the field's audience; the card key), and for new writes the **current**
 epoch of its family (`stale_key`, retry: the device reseals pending ops under current keys and
 sends again, so an offline device can't seal under an epoch a removed member holds). A reseal
-starts from the op's plaintext (the pending copy, or the op opened with the device's keys): a
-writer cannot tell without keys under which epoch or binding an envelope already in the op was
-sealed, so `seal::op::reseal` refuses an op that still holds one, while `seal::op::plan` keeps a
-well-formed envelope as it stands, which is right only for the `must_seal` retry of fields this
-device sealed for this same op. A
+starts from the op's plaintext. If the device uses an open result instead of its pending copy,
+both `locked` and `newer` must be empty before it takes that result's op into the outbox retry.
+The nulls at those paths are placeholders for unavailable plaintext. A null in the pending
+copy retains its ordinary meaning. The E3/E5 outbox integration checks completeness before
+calling the plaintext primitive. A writer cannot tell without keys under which epoch or binding
+an envelope already in the op was sealed, so `seal::op::reseal` refuses an op that still holds one,
+while `seal::op::plan` keeps a well-formed envelope as it stands, which is right only for the
+`must_seal` retry of fields this device sealed for this same op. A
 `post.attachment` can't be checked when it arrives (its post comes after), so the check is on the
 item that lists attachments: a message is refused (`must_seal`) unless each attachment it lists
 is sealed under the message's own rule (the epoch, or `P` for an aside or members-only message),

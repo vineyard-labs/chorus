@@ -35,7 +35,7 @@ fn envelope_form_problem(rule: KeyRule, env: &envelope::Envelope) -> Option<&'st
 /// Whether `path` names a sealed file key (§3.6): the record's `file_key`, `avatar_key` or
 /// `banner_key`, each carried as the JSON string `b64(F)` for 32 bytes of `F`.
 fn is_file_key_path(path: &str) -> bool {
-    matches!(path, "file_key" | "avatar_key" | "banner_key")
+    matches!(path.rsplit('.').next(), Some("file_key" | "avatar_key" | "banner_key"))
 }
 
 /// Whether `value` is a sealed file key: a JSON string that decodes to exactly 32 bytes (§3.6).
@@ -113,8 +113,11 @@ fn is_feed_word_path(path: &str) -> bool {
 /// The one plain-value acceptance rule for a value standing at a sealed `path` under `rule`
 /// (§3.1, §3.4, §3.5, §3.6; laneB E1 r7 findings 2, 4 & 5, D-443): shared by [`accept`]
 /// (`Reader::Plain`), [`value_problem`] (for the page's opener via `api::seal_op_value_problem`),
-/// and [`opened_failures`].
+/// and the split refill.
 fn plain_value_problem(rule: KeyRule, path: &str, value: &Value) -> Option<(&'static str, Option<&'static str>)> {
+    if let Err(e) = limits(Limit::ValueDepth(value)) {
+        return Some((e.code, Some(e.reason)));
+    }
     match held(rule, value) {
         Held::Plain(v) if file_key_problem(path, v) => {
             Some(("bad_input", Some("a file key is the base64url of 32 bytes")))
@@ -138,8 +141,8 @@ fn plain_value_problem(rule: KeyRule, path: &str, value: &Value) -> Option<(&'st
 
 /// The plain-value acceptance rule (§3.1, §3.4, §3.5, §3.6) as one stable answer for a consumer
 /// outside core: why `value` cannot stand at `path` (a file key or a card's own `avatar_key` that
-/// is not `b64(F)` for 32 bytes, or an opened value that looks like an envelope), or `None` when
-/// it can. `api::seal_op_value_problem` and [`opened_failures`] call this one rule so the page and
+/// is not `b64(F)` for 32 bytes, an opened value that looks like an envelope, or excessive
+/// nesting), or `None` when it can. `api::seal_op_value_problem` and the native opener call this rule so the page and
 /// Rust/Android never diverge (laneB E1 fix-r2 F6, r7 findings 2 & 5, D-443).
 pub fn value_problem(path: &str, value: &Value) -> Option<&'static str> {
     // `"card"` is the sole `KeyRule::Card` path in `classes::SEALED` / `SEALED_AHEAD`
@@ -159,6 +162,8 @@ pub const MAX_PLAN_AD_BYTES: usize = 8 * 1024 * 1024;
 enum Limit<'m> {
     /// The payload as the reader sees it, sealed fields included.
     Payload(&'m Value),
+    /// An authenticated or directly supplied plaintext value read into a sealed slot.
+    ValueDepth(&'m Value),
     /// A plaintext slot's container depth (`1 + segments.len()`, counting the outer op and payload),
     /// which must leave room for a `w` envelope within [`OP_DEPTH`] (b3-r3 A2, r7 finding 3).
     SlotDepth { position: usize },
@@ -167,7 +172,7 @@ enum Limit<'m> {
     Binding {
         coordinates: &'m OwnedCoordinates,
         shared: &'m [(String, String)],
-        extra: &'m [(String, String)],
+        extra: &'m classes::ExtraBounds,
         total: &'m mut usize,
         /// The field holds a `w` envelope, whose every wrap binds this AD as one `lp` value.
         wrapped: bool,
@@ -238,12 +243,23 @@ fn limits(limit: Limit<'_>) -> Result<(), Exceeded> {
                     reason: "the payload nests deeper than the op depth limit",
                 });
             }
-            let size = serde_json::to_vec(payload).map_or(usize::MAX, |text| text.len());
-            if size > crate::op::MAX_PAYLOAD_BYTES {
+            // Count the canonical bytes and stop at the cap without allocating a full copy.
+            let mut remaining = RemainingBytes(crate::op::MAX_PAYLOAD_BYTES);
+            if serde_json::to_writer(&mut remaining, payload).is_err() {
                 return Err(Exceeded {
                     code: "bad_input",
                     record: true,
                     reason: "the payload is past the 256 KiB the server accepts",
+                });
+            }
+            Ok(())
+        }
+        Limit::ValueDepth(value) => {
+            if exceeds_depth(value, envelope::MAX_DEPTH) {
+                return Err(Exceeded {
+                    code: "bad_input",
+                    record: false,
+                    reason: "the plaintext nests deeper than the value depth limit",
                 });
             }
             Ok(())
@@ -259,7 +275,8 @@ fn limits(limit: Limit<'_>) -> Result<(), Exceeded> {
             Ok(())
         }
         Limit::Binding { coordinates, shared, extra, total, wrapped } => {
-            let len = ad::ad_len(&coordinates.borrow(), &[shared, extra]).map_err(|e| Exceeded {
+            let [parent, row] = extra.groups();
+            let len = ad::ad_len(&coordinates.borrow(), &[shared, parent, row]).map_err(|e| Exceeded {
                 code: e.code(),
                 record: false,
                 reason: "a coordinate or bound value is past one lp, or the AD past 65 535 bound pairs",
@@ -287,6 +304,25 @@ fn limits(limit: Limit<'_>) -> Result<(), Exceeded> {
             }
         }
     }
+}
+
+/// A local byte counter for the canonical JSON serializer.
+struct RemainingBytes(usize);
+
+impl std::io::Write for RemainingBytes {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 =
+            self.0.checked_sub(bytes.len()).ok_or_else(|| std::io::Error::from(std::io::ErrorKind::FileTooLarge))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn payload_limit(payload: &Value) -> Result<(), Failure> {
+    limits(Limit::Payload(payload)).map_err(|e| Failure::at("", e.code, Some(e.reason.to_string())))
 }
 
 /// One slot's copy of the shared bound values, counted in test builds: the plan copies them for a
@@ -339,10 +375,21 @@ impl std::ops::Deref for Plan {
 /// a plan reads — the op's kind, scope, entity id, account id and event id (each marked present or
 /// absent), its payload as canonical JSON text, and the creating op's account and payload. Any
 /// change between the two calls (an attachment added, another creator, another row) is a different
-/// digest. Core's JSON maps are sorted, so the same op always has the same text. Public because a
-/// caller (or a test) may need the digest of an op it did not plan; it is a contract against
-/// finishing the wrong op, not a secret: what `finish` returns is still judged by [`accept`].
-pub fn plan_input(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> [u8; 32] {
+/// digest. Core's JSON maps are sorted, so the same op always has the same text. Both payloads
+/// must fit the depth and byte limits before the digest is computed. Callers finishing a plan
+/// normally use [`Plan::input`].
+pub fn plan_input(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Result<[u8; 32], String> {
+    payload_limit(op.payload).map_err(|failure| failure.error(op.kind))?;
+    if let Some(creator) = created {
+        payload_limit(creator.payload).map_err(|failure| failure.error(op.kind))?;
+    }
+    Ok(plan_input_digest(op, created))
+}
+
+/// Both payloads have passed the depth and size limits before entering this serializer.
+fn plan_input_digest(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> [u8; 32] {
+    #[cfg(test)]
+    tests_counter::note_plan_digest();
     use sha2::{Digest, Sha256};
     fn part(hash: &mut Sha256, text: Option<&str>) {
         match text {
@@ -415,31 +462,27 @@ fn present<'a>(
 /// Which reader judges a record. Every reader reads the same states ([`held`]) and applies the
 /// same [`limits`]; this names how it answers each state, in [`accept`] and nowhere else:
 ///
-/// | state | `Writer` | `Plain` | `Sent` | `Opener` | `Refill` | `Server` |
-/// | --- | --- | --- | --- | --- | --- | --- |
-/// | plaintext | seal it | seal it | `must_seal` | `must_seal` | `must_seal` | `must_seal` |
-/// | readable envelope | keep it | `bad_input` | keep it | open it | refill it | pass |
-/// | later version | `bad_input` | `bad_input` | `bad_input` | listed `newer` | listed `newer` | `newer_version` |
-/// | anything else | its code | its code | its code | its code | its code | its code |
+/// | state | `Writer` | `Plain` | `Sent` | `Opener` | `Server` |
+/// | --- | --- | --- | --- | --- | --- |
+/// | plaintext | seal it | seal it | `must_seal` | `must_seal` | `must_seal` |
+/// | readable envelope | keep it | `bad_input` | keep it | open or refill | pass |
+/// | later version | `bad_input` | `bad_input` | `bad_input` | listed `newer` | `newer_version` |
+/// | anything else | its code | its code | its code | its code | its code |
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Reader {
     /// The writer's input ([`plan`], [`finish`]): plaintext is what it seals. A later version is
     /// not this build's to rewrite, so the record is refused rather than sealed over (§3.1; laneB
     /// E1 fix-r5 finding 3).
     Writer,
-    /// A plaintext record: the refill's output ([`open_finish`]), which a device plans again, and a
-    /// reseal's input. Every sealed field is plaintext or absent; a value that looks
+    /// A reseal's plaintext input. Every sealed field is plaintext or absent; a value that looks
     /// sealed is refused, since a plan would keep it as an envelope rather than seal it as content.
     Plain,
     /// A record as the writer hands it over ([`finish`]'s output, [`plan`]'s predicted output):
     /// every sealed field holds an envelope this build reads.
     Sent,
-    /// [`open_plan`] (§8.3): a later version is "needs a newer Chorus", kept apart so a readable
-    /// sibling still opens (§3.1, A10).
+    /// The sealed input of [`open_plan`] and [`open_finish`] (§8.3). A later version is
+    /// "needs a newer Chorus", kept apart so a readable sibling still opens.
     Opener,
-    /// [`open_finish`]'s input: the opener's answers, without keys; its bindings are measured as
-    /// the opener measures them (fix-r7 item 2).
-    Refill,
     /// [`check`], the server's keyless view (§8.2): a later version is refused as a new write.
     Server,
 }
@@ -480,7 +523,7 @@ impl Failure {
 /// §3.3's associated data for one field, measured by [`limits`] but not built.
 struct Binding {
     coordinates: OwnedCoordinates,
-    extra: Vec<(String, String)>,
+    extra: classes::ExtraBounds,
 }
 
 /// What the reader goes on with at one sealed path: plaintext the writer seals, or an envelope it
@@ -516,16 +559,18 @@ struct Verdict<'a, 'c> {
 /// reader accepts: the payload cap first, then one classification, then each present sealed path
 /// read once ([`held`]) with its binding measured against the record's [`limits`], then the plain
 /// paths shaped like envelopes. `Err` refuses the whole record (an empty path); `classified` reuses
-/// a classification the caller already has.
+/// a classification the caller already has. The writer passes the same copy binding cache to its
+/// two acceptance passes because it replaces only sealed leaves.
 fn accept<'a, 'c>(
     reader: Reader,
     op: OpParts<'a>,
     bind: Bind<'_>,
     classified: Option<&'c classes::Classified>,
+    copies: &mut classes::CopyBindings,
 ) -> Result<Verdict<'a, 'c>, Failure> {
     let record = |code: &'static str, reason: String| Failure { path: String::new(), code, reason: Some(reason) };
     // F3: the payload cap first, so a hostile op's size never reaches classify or a per-field scan
-    limits(Limit::Payload(op.payload)).map_err(|e| record(e.code, e.reason.to_string()))?;
+    payload_limit(op.payload)?;
     let classified = match classified {
         Some(classified) => std::borrow::Cow::Borrowed(classified),
         None => std::borrow::Cow::Owned(classes::classify(op.kind, op.payload).map_err(|e| record("bad_input", e))?),
@@ -569,7 +614,7 @@ fn accept<'a, 'c>(
                 // refuses, and a record a writer of this build cannot rewrite
                 Held::Newer(version) => {
                     match reader {
-                        Reader::Opener | Reader::Refill => newer.push((path, version)),
+                        Reader::Opener => newer.push((path, version)),
                         Reader::Server => failures.push(Failure { path, code: "newer_version", reason: None }),
                         Reader::Writer | Reader::Sent => failures.push(Failure {
                             path,
@@ -605,7 +650,8 @@ fn accept<'a, 'c>(
                     Ok(coordinates) => coordinates,
                     Err(e) => break 'measure Err(Failure::at(&path, "bad_input", Some(e))),
                 };
-                let extra = match classes::bound_extra(op.kind, op.payload, &path, created) {
+                let segments = classified.segments(&path).expect("present resolved the sealed path");
+                let extra = match classes::bound_extra(op.kind, op.payload, &path, segments, created, copies) {
                     Ok(extra) => extra,
                     Err(e) => break 'measure Err(Failure::at(&path, "bad_input", Some(e))),
                 };
@@ -651,7 +697,7 @@ fn accept<'a, 'c>(
 
 /// The containers the op entry points (`api::seal_op_*`) allow around a sealed value, on top of the
 /// value's own [`envelope::MAX_DEPTH`]: the op object, the payload object and up to five within the
-/// payload (for example around `quote.items.<i>.attachments.<id>.filename`).
+/// payload (for example around `quote.items.<i>.attachments.<j>.filename`).
 pub const OP_WRAPPER_DEPTH: usize = 7;
 
 /// How deeply a whole op's JSON may nest where the op entry points read it.
@@ -699,7 +745,9 @@ pub fn plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Result<Pl
 /// already in the record: it may be sealed under the stale epoch or bind values the record no
 /// longer holds. So a record that still holds an envelope (or a later-version field) at any sealed
 /// path is refused with an error naming it, never planned around and resent; from plaintext it is
-/// exactly [`plan`], and [`finish`] takes its digest (laneB E1 fix-r6 item 3).
+/// exactly [`plan`], and [`finish`] takes its digest. Before using [`Opened::op`] for a retry,
+/// require both [`Opened::locked`] and [`Opened::newer`] to be empty. Their nulls are placeholders;
+/// null in pending plaintext remains an ordinary absent value.
 pub fn reseal(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Result<Plan, String> {
     plan_from(Reader::Plain, op, created)
 }
@@ -708,7 +756,11 @@ pub fn reseal(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Result<
 /// (`Writer` keeps an envelope already present, `Plain` refuses it).
 fn plan_from(input: Reader, op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Result<Plan, String> {
     let kind = op.kind;
-    let verdict = accept(input, op, Bind::Measure(created), None).map_err(|f| f.error(kind))?;
+    if let Some(creator) = created {
+        payload_limit(creator.payload).map_err(|failure| failure.error(kind))?;
+    }
+    let mut copies = classes::CopyBindings::default();
+    let verdict = accept(input, op, Bind::Measure(created), None, &mut copies).map_err(|f| f.error(kind))?;
     // the reader's own acceptance of this record: a value it cannot read is never sealed around
     // (laneB E1 Astra A4, fix-r5 findings 1 and 3)
     if let Some(failure) = verdict.failures.first() {
@@ -733,7 +785,7 @@ fn plan_from(input: Reader, op: OpParts<'_>, created: Option<classes::Created<'_
         let canonical =
             envelope::canonical_value(value).map_err(|e| format!("{kind}: {path}: {}", e.code()))?.into_bytes();
         let mut bound = copy_common(&common);
-        bound.extend(extra);
+        bound.extend(extra.groups().into_iter().flatten().cloned());
         let ad = ad::ad(&coordinates.borrow(), &bound).map_err(|e| format!("{kind}: {path}: {}", e.code()))?;
         slots.push(Slot { path, rule: field.rule, coordinates, bound, ad, canonical });
     }
@@ -748,12 +800,18 @@ fn plan_from(input: Reader, op: OpParts<'_>, created: Option<classes::Created<'_
             return Err(format!("{kind}: {} is not in the payload", slot.path));
         }
     }
-    let sent = accept(Reader::Sent, OpParts { payload: &predicted, ..op }, Bind::Measure(created), Some(&*classified))
-        .map_err(|f| f.error(kind))?;
+    let sent = accept(
+        Reader::Sent,
+        OpParts { payload: &predicted, ..op },
+        Bind::Measure(created),
+        Some(&*classified),
+        &mut copies,
+    )
+    .map_err(|f| f.error(kind))?;
     if let Some(failure) = sent.failures.first() {
         return Err(failure.error(kind));
     }
-    Ok(Plan { input: plan_input(op, created), slots })
+    Ok(Plan { input: plan_input_digest(op, created), slots })
 }
 
 /// Put each envelope at its path (a value in §3.1's form) and return the payload. Refuses a slot
@@ -778,10 +836,11 @@ pub fn finish(
     sealed: &[(String, Value)],
 ) -> Result<Value, String> {
     let kind = op.kind;
-    if plan_input(op, created) != *input {
+    if plan_input(op, created)? != *input {
         return Err(format!("{kind}: bad_input (the op or its creating op is not the one planned)"));
     }
-    let verdict = accept(Reader::Writer, op, Bind::Measure(created), None).map_err(|f| f.error(kind))?;
+    let mut copies = classes::CopyBindings::default();
+    let verdict = accept(Reader::Writer, op, Bind::Measure(created), None, &mut copies).map_err(|f| f.error(kind))?;
     if let Some(failure) = verdict.failures.first() {
         return Err(failure.error(kind));
     }
@@ -824,7 +883,8 @@ pub fn finish(
     // reads, none is left plaintext, and the record is within every limit
     {
         let output = OpParts { payload: &out, ..op };
-        let sent = accept(Reader::Sent, output, Bind::Measure(created), Some(classified)).map_err(|f| f.error(kind))?;
+        let sent = accept(Reader::Sent, output, Bind::Measure(created), Some(classified), &mut copies)
+            .map_err(|f| f.error(kind))?;
         if let Some(failure) = sent.failures.first() {
             return Err(failure.error(kind));
         }
@@ -889,13 +949,23 @@ pub struct Opened {
 /// that together bind more AD than plan accepts: D-465, §8.3). The verdict is [`accept`]'s, the
 /// same one [`plan`] asks, so a plan's success is this reader's success (laneB E1 fix-r5, fix-r6).
 pub fn open_plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> OpenPlan {
-    let refused = || OpenPlan { slots: Vec::new(), failures: vec![(String::new(), "bad_input")], newer: Vec::new() };
-    // A1: one classification for the whole op, and one set of shared bound values; A2: the AD
-    // expansion is measured before it is built and refused past the cap as one bad_input
-    let Ok(verdict) = accept(Reader::Opener, op, Bind::Measure(created), None) else {
-        return refused();
+    prepared_open(op, created).0
+}
+
+/// Keep the classification for native refill. A terminal refusal has no classification to use.
+fn prepared_open(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> (OpenPlan, Option<classes::Classified>) {
+    // The payload and AD caps refuse the whole record before the cipher or refill can run.
+    let mut copies = classes::CopyBindings::default();
+    let verdict = match accept(Reader::Opener, op, Bind::Measure(created), None, &mut copies) {
+        Ok(verdict) => verdict,
+        Err(failure) => {
+            return (
+                OpenPlan { slots: Vec::new(), failures: vec![(failure.path, failure.code)], newer: Vec::new() },
+                None,
+            );
+        }
     };
-    let Verdict { fields, failures, mut newer, common, .. } = verdict;
+    let Verdict { classified, fields, failures, mut newer, common, .. } = verdict;
     let mut failures: Vec<(String, &'static str)> = failures.into_iter().map(|f| (f.path, f.code)).collect();
     let mut slots = Vec::with_capacity(fields.len());
     for field in fields {
@@ -907,7 +977,7 @@ pub fn open_plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Open
         };
         // R4: the copy is made only once the limits have accepted this field
         let mut bound = copy_common(&common);
-        bound.extend(extra);
+        bound.extend(extra.groups().into_iter().flatten().cloned());
         let ad = match ad::ad(&coordinates.borrow(), &bound) {
             Ok(ad) => ad,
             Err(e) => {
@@ -934,7 +1004,7 @@ pub fn open_plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Open
     }
     crate::sort::by(&mut failures, |a, b| a.0.cmp(&b.0));
     crate::sort::by(&mut newer, |a, b| a.0.cmp(&b.0));
-    OpenPlan { slots, failures, newer }
+    (OpenPlan { slots, failures, newer }, Some(classified.into_owned()))
 }
 
 /// Put each opened value back at its path and return the payload (§8.3). Refuses a slot list that
@@ -943,21 +1013,20 @@ pub fn open_plan(op: OpParts<'_>, created: Option<classes::Created<'_>>) -> Open
 /// §3.1). Nothing is changed unless the whole list matches.
 ///
 /// `op` and `created` are the op as it arrived and the op that created its item, as [`open_plan`]
-/// took them: the refill measures every field's §3.3 binding against the record's limits on its
-/// input, as the opener does, and on its output, as a writer that plans it again will. A refilled
-/// record past the per-value `lp` limit or the 8 MiB AD total is refused, never returned (laneB E1
-/// r6 review finding 2, fix-r7 item 2).
+/// took them: the refill measures each wire field's §3.3 binding against the same limits as the
+/// opener. Replacing sealed leaves leaves these bindings intact. Each provided plaintext and the
+/// final payload have their own depth limits, independent of headroom for a future envelope.
 pub fn open_finish(
     op: OpParts<'_>,
     created: Option<classes::Created<'_>>,
     opened: &[(String, Value)],
 ) -> Result<Value, String> {
     let kind = op.kind;
-    let payload = op.payload;
     // F3: the refill boundary applies the same limits, before classify or any lookup; every sealed
     // path present must still hold an envelope this build reads, since an opened value belongs where
     // one was. A later version is not an error, but it is refilled as null only (R7)
-    let verdict = accept(Reader::Refill, op, Bind::Measure(created), None).map_err(|f| f.error(kind))?;
+    let mut copies = classes::CopyBindings::default();
+    let verdict = accept(Reader::Opener, op, Bind::Measure(created), None, &mut copies).map_err(|f| f.error(kind))?;
     // the first failure in path order, as `open_plan` sorts them (§8.3): a plain path holding an
     // envelope (`channel_id`) is named before the bindings it breaks
     if let Some(failure) = verdict.failures.iter().min_by(|a, b| a.path.cmp(&b.path)) {
@@ -979,63 +1048,40 @@ pub fn open_finish(
         // as `finish`: a length difference answers at once, a same-length one in one pass (F4)
         return Err(format!("{kind}: slots do not match the sealed paths"));
     }
-    let classified: &classes::Classified = &verdict.classified;
-    let mut out = payload.clone();
-    // the clone's own id index: a set replaces a leaf, which can give an array a new address, so the
-    // index is built over the value that is written (F3)
-    let out_index = IdIndex::new(&out);
     for (path, value) in opened {
-        // R7: a field whose envelope is a later version has no content this build can vouch for, so
-        // its refill is exactly null; anything else is the caller's error, not an opened value
-        if !value.is_null() && newer.contains(path.as_str()) {
+        if value.is_null() {
+            // The split protocol uses null for locked/newer fields. Cipher callers validate
+            // authenticated nulls before they add any of these placeholders.
+            continue;
+        }
+        if newer.contains(path.as_str()) {
             return Err(format!("{kind}: {path}: bad_input (a field of a newer version is refilled as null)"));
         }
-        let segments =
-            classified.segments(path).ok_or_else(|| format!("{kind}: the sealed path {path} has no segments"))?;
-        if !set(&mut out, segments, value.clone(), &out_index) {
-            return Err(format!("{kind}: {path} is not in the payload"));
+        if let Some(code) = value_problem(path, value) {
+            return Err(Failure::at(path, code, None).error(kind));
         }
     }
-    // the refill's own output is a plaintext record a writer plans again: judged as one, so an opened
-    // value that looks sealed (which a plan would keep as an envelope, not seal as content), a file
-    // key that is not `b64(F)` for 32 bytes (§3.6, Astra A3), a non-word `feed.set` operand (r7
-    // finding 4) or a refilled record past a limit is refused, never returned. Do not skip
-    // `classes::classify` via `Some(classified)` on the refilled output; only when a locked/newer
-    // `feed.set` leaf was refilled as `null` do we classify a scratch copy replacing ONLY those
-    // `null` leaves with `""`, so non-word siblings are still refused while locked/newer `null`
-    // refills stay accepted (§8.3, §3.1).
-    {
-        let output = OpParts { payload: &out, ..op };
-        let feed_nulls: Vec<&str> = if kind == "feed.set" {
-            opened
-                .iter()
-                .filter(|(path, value)| value.is_null() && is_feed_word_path(path))
-                .map(|(path, _)| path.as_str())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let scratch_classified = if feed_nulls.is_empty() {
-            None
-        } else {
-            let mut scratch = out.clone();
-            let scratch_index = IdIndex::new(&scratch);
-            for path in feed_nulls {
-                let segments = classified
-                    .segments(path)
-                    .ok_or_else(|| format!("{kind}: the sealed path {path} has no segments"))?;
-                if !set(&mut scratch, segments, Value::String(String::new()), &scratch_index) {
-                    return Err(format!("{kind}: {path} is not in the payload"));
-                }
-            }
-            Some(classes::classify(kind, &scratch).map_err(|e| format!("{kind}: bad_input ({e})"))?)
-        };
-        let plain = accept(Reader::Plain, output, Bind::Measure(created), scratch_classified.as_ref())
-            .map_err(|f| f.error(kind))?;
-        if let Some(failure) = plain.failures.iter().min_by(|a, b| a.path.cmp(&b.path)) {
-            return Err(failure.error(kind));
+    refill_payload(op, &verdict.classified, opened.iter().map(|(path, value)| (path.clone(), value.clone())))
+        .map_err(|failure| failure.error(kind))
+}
+
+/// Only the values at already classified sealed leaves change. Their shape is checked before
+/// refill, and the plain AD inputs stay the same. Envelope headroom applies to new writer slots;
+/// the reader checks the actual input wire depth, per-value plaintext depth and final payload.
+fn refill_payload(
+    op: OpParts<'_>,
+    classified: &classes::Classified,
+    values: impl IntoIterator<Item = (String, Value)>,
+) -> Result<Value, Failure> {
+    let mut out = op.payload.clone();
+    let index = IdIndex::new(&out);
+    for (path, value) in values {
+        let segments = classified.segments(&path).ok_or_else(|| Failure::at(&path, "bad_input", None))?;
+        if !set(&mut out, segments, value, &index) {
+            return Err(Failure::at(&path, "bad_input", None));
         }
     }
+    payload_limit(&out)?;
     Ok(out)
 }
 
@@ -1044,15 +1090,15 @@ pub fn open_finish(
 /// is reported as locked and a later-version field as newer; both leave their path `null` and never
 /// hide a sibling that opened. Any other failure — a tag that does not verify, bad padding, bad
 /// JSON, a plain value where an envelope belongs — fails the record as a whole, with nothing
-/// opened. The classification, the AD and the refill are [`open_plan`]'s and [`open_finish`]'s:
-/// this is the cipher loop between them (D-443).
+/// opened. The cipher runs between the shared open planning and refill (D-443).
 #[cfg(feature = "seal")]
 pub fn open(
     op: OpParts<'_>,
     created: Option<classes::Created<'_>>,
     resolve: impl Fn(KeyRule, Option<&'static str>, &[[u8; envelope::KID_LEN]]) -> Vec<[u8; 32]>,
 ) -> Result<Opened, Vec<(String, &'static str)>> {
-    let OpenPlan { slots, mut failures, newer } = open_plan(op, created);
+    let (OpenPlan { slots, mut failures, newer }, classified) = prepared_open(op, created);
+    let Some(classified) = classified else { return Err(failures) };
     let mut opened: Vec<(String, Value)> = Vec::with_capacity(slots.len());
     let mut locked: Vec<String> = Vec::new();
     for slot in slots {
@@ -1062,76 +1108,24 @@ pub fn open(
         let result = cipher::open(&slot.parsed, cipher::held_in(&keys), &slot.ad)
             .and_then(|plain| envelope::parse_bounded(&plain, envelope::MAX_DEPTH));
         match result {
-            Ok(value) => opened.push((slot.path, value)),
+            Ok(value) => match value_problem(&slot.path, &value) {
+                Some(code) => failures.push((slot.path, code)),
+                None => opened.push((slot.path, value)),
+            },
             // §8.3: a key the device does not hold yet leaves that field locked, not the record
             Err(Error::NoKey) => locked.push(slot.path),
             Err(e) => failures.push((slot.path, e.code())),
         }
     }
-    // a value that opened but cannot stand where it was sealed (§3.6: a file key that is not 32
-    // bytes) fails at its path beside every other failure: the opened values put in place, judged by
-    // the refill's own acceptance, never by a copy of its rule here (fix-r7 item 1)
-    failures.extend(opened_failures(op, created, &opened));
     if !failures.is_empty() {
         crate::sort::by(&mut failures, |a, b| a.0.cmp(&b.0));
         return Err(failures);
     }
-    // the refill needs every sealed path present: locked and newer values stay `null`, and the
-    // caller learns which paths they are from the answer
-    let newer_paths: Vec<String> = newer.iter().map(|(path, _)| path.clone()).collect();
-    let mut refill = opened;
-    for path in locked.iter().chain(newer_paths.iter()) {
-        refill.push((path.clone(), Value::Null));
-    }
-    let op = open_finish(op, created, &refill).map_err(|_| vec![(String::new(), "bad_input")])?;
-    Ok(Opened { op, locked, newer: newer_paths })
-}
-
-/// The paths among `opened` that the refill's acceptance refuses once each value is in place
-/// (`Reader::Plain`), with their codes: what [`open`] reports at a field's own path. The other
-/// sealed paths still hold their envelopes, so only the opened paths' answers are kept; a record
-/// the refill refuses whole is [`open_finish`]'s to answer.
-#[cfg(feature = "seal")]
-fn opened_failures(
-    op: OpParts<'_>,
-    created: Option<classes::Created<'_>>,
-    opened: &[(String, Value)],
-) -> Vec<(String, &'static str)> {
-    let Ok(classified) = classes::classify(op.kind, op.payload) else { return Vec::new() };
-    let mut out = op.payload.clone();
-    let index = IdIndex::new(&out);
-    let mut failures: Vec<(String, &'static str)> = Vec::new();
-    let mut clean_paths: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-    for (path, value) in opened {
-        // Judge every opened value by the single plain-value rule first (catching decrypted `null`
-        // file keys, looks-sealed plaintexts, and non-word/null `feed.set` operands at their own
-        // path, laneB E1 r7 findings 2, 4 & 5); failed slots keep their original envelope in `out`
-        // so the full `accept(..., None)` below still inspects clean siblings.
-        if let Some(code) = value_problem(path, value) {
-            failures.push((path.clone(), code));
-            continue;
-        }
-        if let Some(segments) = classified.segments(path) {
-            set(&mut out, segments, value.clone(), &index);
-            clean_paths.insert(path.as_str());
-        }
-    }
-    // Unopened/locked/newer slots still hold their original envelopes (which `walk_query_node`
-    // accepts via `looks_sealed`), so passing `None` enforces full `classes::classify` on opened
-    // values, and any whole-record `Err(f)` is propagated rather than dropped (laneB E1 r7 finding 4).
-    match accept(Reader::Plain, OpParts { payload: &out, ..op }, Bind::Measure(created), None) {
-        Ok(verdict) => {
-            failures.extend(
-                verdict
-                    .failures
-                    .into_iter()
-                    .filter(|failure| clean_paths.contains(failure.path.as_str()))
-                    .map(|failure| (failure.path, failure.code)),
-            );
-        }
-        Err(failure) => failures.push((failure.path, failure.code)),
-    }
-    failures
+    let newer: Vec<String> = newer.into_iter().map(|(path, _)| path).collect();
+    let nulls = locked.iter().chain(&newer).map(|path| (path.clone(), Value::Null));
+    let op = refill_payload(op, &classified, opened.into_iter().chain(nulls))
+        .map_err(|failure| vec![(failure.path, failure.code)])?;
+    Ok(Opened { op, locked, newer })
 }
 
 /// The server's keyless view of a sealed op (§8.2): every sealed path present holds a well-formed
@@ -1142,7 +1136,7 @@ fn opened_failures(
 /// and one that cannot be classified is one `bad_input`.
 pub fn check(kind: &str, payload: &Value) -> Vec<(String, &'static str)> {
     let op = OpParts { kind, scope: None, entity_id: None, account_id: None, event_id: None, payload };
-    server_failures(accept(Reader::Server, op, Bind::Skip, None))
+    server_failures(accept(Reader::Server, op, Bind::Skip, None, &mut classes::CopyBindings::default()))
 }
 
 /// The server's answer to its verdict: a whole-record refusal as one `(path, code)` (an empty
@@ -1182,6 +1176,7 @@ pub(crate) mod tests_counter {
         static ID_VISITS: Cell<usize> = const { Cell::new(0) };
         static COPIED_BYTES: Cell<usize> = const { Cell::new(0) };
         static PATH_COMPARES: Cell<usize> = const { Cell::new(0) };
+        static PLAN_DIGESTS: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(crate) fn note_id_visit() {
@@ -1192,6 +1187,15 @@ pub(crate) mod tests_counter {
     #[cfg(feature = "seal")]
     pub(crate) fn id_visits() -> usize {
         ID_VISITS.with(Cell::get)
+    }
+
+    pub(crate) fn note_plan_digest() {
+        PLAN_DIGESTS.with(|count| count.set(count.get() + 1));
+    }
+
+    #[cfg(feature = "seal")]
+    pub(crate) fn take_plan_digests() -> usize {
+        PLAN_DIGESTS.with(|count| count.replace(0))
     }
 
     /// One comparison of two path names in a slot-list match: the bound the mismatch diagnostics
@@ -1548,6 +1552,13 @@ mod tests {
         assert!(planned.slots.is_empty());
         assert_eq!(planned.failures, vec![(String::new(), "bad_input")]);
         assert_eq!(classes::tests_counter::get(), 0, "the cap is checked before the first classification");
+        let failures = open(parts("message.send", "space:s1", Some("m1"), &over), None, |_, _, _| {
+            panic!("a terminal refusal must not ask for keys")
+        })
+        .unwrap_err();
+        assert_eq!(failures, vec![(String::new(), "bad_input")]);
+        assert_eq!(classes::tests_counter::get(), 0, "the public opener must not classify a terminal refusal");
+
         // the server's keyless check too: §8.3 refuses the record before any field is read, so `check`
         // asks `accept` directly rather than classifying first (laneB E1 r6 review finding 3)
         assert_eq!(check("message.send", &over), vec![(String::new(), "bad_input")]);
@@ -1562,6 +1573,81 @@ mod tests {
             "text":"x".repeat(crate::op::MAX_PAYLOAD_BYTES - 500),"entities":[]});
         let planned = open_plan(parts("message.send", "space:s1", Some("m1"), &under), None);
         assert!(planned.failures.iter().all(|(_, code)| *code == "must_seal"), "{:?}", planned.failures);
+    }
+
+    #[test]
+    fn public_open_classifies_a_successful_record_once() {
+        let plain = quote_message(4, Vec::new());
+        let input = parts("message.send", "space:s1", Some("m1"), &plain);
+        let planned = plan(input, None).unwrap();
+        let sealed = finish(input, None, &planned.input, &seal_all(&planned)).unwrap();
+        classes::tests_counter::reset();
+        let opened = open(parts("message.send", "space:s1", Some("m1"), &sealed), None, resolve_all).unwrap();
+        assert_eq!(opened.op, plain);
+        assert_eq!(classes::tests_counter::get(), 1);
+    }
+
+    #[test]
+    fn copied_children_share_a_snapshot_binding_even_when_the_parent_is_invalid() {
+        for valid in [true, false] {
+            for rows in [1usize, 12] {
+                let attachments: Vec<_> = (0..rows)
+                    .map(|i| json!({"id": format!("a{i}"), "filename": any_envelope(), "mime": any_envelope()}))
+                    .collect();
+                let payload = json!({
+                    "channel_id": "ch1",
+                    "quote": {"items": [{
+                        "message_id": "m0",
+                        "authors": ["m".repeat(30_000)],
+                        "occurred_at": if valid { json!(1) } else { json!(true) },
+                        "text": any_envelope(),
+                        "attachments": attachments,
+                    }]},
+                });
+                classes::tests_counter::take_copy_parents();
+                let op = parts("message.send", "space:s1", Some("m1"), &payload);
+                let read = open_plan(op, None);
+                assert_eq!(classes::tests_counter::take_copy_parents(), 1, "{rows} copies, valid={valid}");
+                let fields = 2 * rows + 1;
+                assert_eq!(read.slots.len(), if valid { fields } else { 0 });
+                assert_eq!(read.failures.len(), if valid { 0 } else { fields });
+                if valid {
+                    let mut pending = payload.clone();
+                    pending["quote"]["items"][0]["text"] = json!("newly sealed");
+                    let retry = OpParts { payload: &pending, ..op };
+                    let planned = plan(retry, None).unwrap();
+                    assert_eq!(classes::tests_counter::take_copy_parents(), 1);
+                    assert!(finish(retry, None, &planned.input, &seal_all(&planned)).is_ok());
+                    assert_eq!(classes::tests_counter::take_copy_parents(), 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn finish_preflights_both_payloads_before_digest_serialization() {
+        let original = json!({"channel_id": "ch1", "authors": ["m1"]});
+        let edited = json!({"message_id": "m1", "text": "new"});
+        let creator = classes::Created { account_id: "acc", payload: &original };
+        let op = parts("message.edit", "space:s1", Some("m1"), &edited);
+        let planned = plan(op, Some(creator)).unwrap();
+        assert_eq!(plan_input(op, Some(creator)).unwrap(), planned.input);
+        let deep = (0..OP_DEPTH).fold(Value::Null, |value, _| Value::Array(vec![value]));
+        let large = json!({"text": "x".repeat(crate::op::MAX_PAYLOAD_BYTES)});
+        for rejected in [&deep, &large] {
+            tests_counter::take_plan_digests();
+            let changed_op = OpParts { payload: rejected, ..op };
+            let changed_creator = classes::Created { payload: rejected, ..creator };
+            for error in [
+                finish(changed_op, Some(creator), &planned.input, &[]).unwrap_err(),
+                finish(op, Some(changed_creator), &planned.input, &[]).unwrap_err(),
+            ] {
+                assert!(error.contains("payload"), "{error}");
+            }
+            assert_eq!(tests_counter::take_plan_digests(), 0);
+        }
+        assert!(finish(op, Some(creator), &planned.input, &seal_all(&planned)).is_ok());
+        assert_eq!(tests_counter::take_plan_digests(), 1);
     }
 
     #[test]
@@ -1669,7 +1755,7 @@ mod tests {
         let sealed = finish(
             parts("message.send", "space:s1", Some("m1"), &small),
             None,
-            &plan_input(parts("message.send", "space:s1", Some("m1"), &small), None),
+            &plan_input(parts("message.send", "space:s1", Some("m1"), &small), None).unwrap(),
             &seal_all(&slots),
         )
         .unwrap();
@@ -1690,7 +1776,7 @@ mod tests {
         let as_k = finish(
             parts("member.set", "account:acc", Some("mem1"), &payload),
             None,
-            &plan_input(parts("member.set", "account:acc", Some("mem1"), &payload), None),
+            &plan_input(parts("member.set", "account:acc", Some("mem1"), &payload), None).unwrap(),
             &seal_all(&slots),
         )
         .unwrap();
@@ -1709,7 +1795,7 @@ mod tests {
         let err = finish(
             parts("member.set", "account:acc", Some("mem1"), &payload),
             None,
-            &plan_input(parts("member.set", "account:acc", Some("mem1"), &payload), None),
+            &plan_input(parts("member.set", "account:acc", Some("mem1"), &payload), None).unwrap(),
             &wrapped,
         )
         .unwrap_err();
@@ -1853,7 +1939,7 @@ mod tests {
             "field_visibility":{"name":{"mode":"private"}},"visibility":{"mode":"friends"}});
         let record = parts("member.set", "account:acc", Some("mem1"), &payload);
         let slots = plan(record, None).unwrap();
-        let sealed = finish(record, None, &plan_input(record, None), &seal_all(&slots)).unwrap();
+        let sealed = finish(record, None, &plan_input(record, None).unwrap(), &seal_all(&slots)).unwrap();
         let read = |_: KeyRule, field: Option<&'static str>, _: &[[u8; 16]]| -> Vec<[u8; 32]> {
             if field == Some("visibility") { vec![KEY] } else { Vec::new() }
         };
@@ -1886,7 +1972,7 @@ mod tests {
         let sealed = finish(
             parts("member.set", "account:acc", Some("mem1"), &payload),
             None,
-            &plan_input(parts("member.set", "account:acc", Some("mem1"), &payload), None),
+            &plan_input(parts("member.set", "account:acc", Some("mem1"), &payload), None).unwrap(),
             &seal_all(&slots),
         )
         .unwrap();
@@ -1906,7 +1992,7 @@ mod tests {
         let mut later = finish(
             parts("attachment.create", "space:s1", Some("att1"), &file),
             None,
-            &plan_input(parts("attachment.create", "space:s1", Some("att1"), &file), None),
+            &plan_input(parts("attachment.create", "space:s1", Some("att1"), &file), None).unwrap(),
             &seal_all(&slots),
         )
         .unwrap();
@@ -1937,7 +2023,7 @@ mod tests {
         let err = finish(
             parts("card.set", "account:acc", Some("c1"), &plain),
             None,
-            &plan_input(parts("card.set", "account:acc", Some("c1"), &plain), None),
+            &plan_input(parts("card.set", "account:acc", Some("c1"), &plain), None).unwrap(),
             &[("card".to_string(), w)],
         )
         .unwrap_err();
@@ -1950,7 +2036,7 @@ mod tests {
         let err = finish(
             parts("card.set", "account:acc", Some("c1"), &wrapped),
             None,
-            &plan_input(parts("card.set", "account:acc", Some("c1"), &wrapped), None),
+            &plan_input(parts("card.set", "account:acc", Some("c1"), &wrapped), None).unwrap(),
             &[],
         )
         .unwrap_err();
@@ -1971,7 +2057,7 @@ mod tests {
         let sealed = finish(
             parts("attachment.create", "space:s1", Some("att1"), &good),
             None,
-            &plan_input(parts("attachment.create", "space:s1", Some("att1"), &good), None),
+            &plan_input(parts("attachment.create", "space:s1", Some("att1"), &good), None).unwrap(),
             &seal_all(&slots),
         )
         .unwrap();
@@ -2021,7 +2107,7 @@ mod tests {
                 (s.path.clone(), cipher::seal_k(&KEY, &[i as u8 + 1; 12], &s.ad, &canonical).unwrap().to_value())
             })
             .collect();
-        let err = finish(op, None, &plan_input(op, None), &envelopes).unwrap_err();
+        let err = finish(op, None, &plan_input(op, None).unwrap(), &envelopes).unwrap_err();
         assert!(err.contains("avatar_key") && err.contains("bad_input"), "{err}");
         // the same slots with the good key finish and open: only the key's value is refused
         let good_op = parts("member.set", "account:acc", Some("mem1"), &good);
@@ -2087,7 +2173,7 @@ mod tests {
         let finished = finish(
             parts("message.send", "space:s1", Some("m1"), &partly),
             None,
-            &plan_input(parts("message.send", "space:s1", Some("m1"), &partly), None),
+            &plan_input(parts("message.send", "space:s1", Some("m1"), &partly), None).unwrap(),
             &seal_all(&slots),
         )
         .unwrap();
@@ -2113,7 +2199,7 @@ mod tests {
         let err = finish(
             parts("message.send", "space:s1", Some("m1"), &payload),
             None,
-            &plan_input(parts("message.send", "space:s1", Some("m1"), &payload), None),
+            &plan_input(parts("message.send", "space:s1", Some("m1"), &payload), None).unwrap(),
             &[("entities".to_string(), any_envelope())],
         )
         .unwrap_err();
@@ -2144,7 +2230,7 @@ mod tests {
         let sealed = finish(
             parts("message.send", "space:s1", Some("msg1"), &payload),
             None,
-            &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None),
+            &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None).unwrap(),
             &seal_all(&slots),
         )
         .unwrap();
@@ -2171,7 +2257,7 @@ mod tests {
         let sealed = finish(
             parts("message.send", "space:s1", Some("msg1"), &payload),
             None,
-            &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None),
+            &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None).unwrap(),
             &seal_all(&slots),
         )
         .unwrap();
@@ -2189,7 +2275,7 @@ mod tests {
         let sealed = finish(
             parts("message.send", "space:s1", Some("msg1"), &payload),
             None,
-            &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None),
+            &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None).unwrap(),
             &seal_all(&slots),
         )
         .unwrap();
@@ -2206,7 +2292,7 @@ mod tests {
             finish(
                 parts("message.send", "space:s1", Some("msg1"), &payload),
                 None,
-                &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None),
+                &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None).unwrap(),
                 &sealed
             )
             .is_ok()
@@ -2216,7 +2302,7 @@ mod tests {
         let err = finish(
             parts("message.send", "space:s1", Some("msg1"), &payload),
             None,
-            &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None),
+            &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None).unwrap(),
             &short,
         )
         .unwrap_err();
@@ -2226,7 +2312,7 @@ mod tests {
         let err = finish(
             parts("message.send", "space:s1", Some("msg1"), &payload),
             None,
-            &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None),
+            &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None).unwrap(),
             &sealed,
         )
         .unwrap_err();
@@ -2237,7 +2323,7 @@ mod tests {
             finish(
                 parts("message.send", "space:s1", Some("msg1"), &payload),
                 None,
-                &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None),
+                &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None).unwrap(),
                 &twice
             )
             .unwrap_err()
@@ -2249,7 +2335,7 @@ mod tests {
             finish(
                 parts("message.send", "space:s1", Some("msg1"), &payload),
                 None,
-                &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None),
+                &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None).unwrap(),
                 &not
             )
             .is_err()
@@ -2271,7 +2357,7 @@ mod tests {
             finish(
                 parts("message.send", "space:s1", Some("m1"), &payload),
                 None,
-                &plan_input(parts("message.send", "space:s1", Some("m1"), &payload), None),
+                &plan_input(parts("message.send", "space:s1", Some("m1"), &payload), None).unwrap(),
                 &sealed
             )
             .is_ok()
@@ -2284,7 +2370,7 @@ mod tests {
             finish(
                 parts("message.send", "space:s1", Some("m1"), &payload),
                 None,
-                &plan_input(parts("message.send", "space:s1", Some("m1"), &payload), None),
+                &plan_input(parts("message.send", "space:s1", Some("m1"), &payload), None).unwrap(),
                 &renamed
             )
             .unwrap_err()
@@ -2301,7 +2387,7 @@ mod tests {
             finish(
                 parts("message.send", "space:s1", Some("m1"), &payload),
                 None,
-                &plan_input(parts("message.send", "space:s1", Some("m1"), &payload), None),
+                &plan_input(parts("message.send", "space:s1", Some("m1"), &payload), None).unwrap(),
                 &short
             )
             .unwrap_err()
@@ -2341,7 +2427,7 @@ mod tests {
         let mut sealed = finish(
             parts("message.send", "space:s1", Some("msg1"), &payload),
             None,
-            &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None),
+            &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None).unwrap(),
             &seal_all(&slots),
         )
         .unwrap();
@@ -2351,7 +2437,7 @@ mod tests {
         let mut unpadded = finish(
             parts("message.send", "space:s1", Some("msg1"), &payload),
             None,
-            &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None),
+            &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None).unwrap(),
             &seal_all(&slots),
         )
         .unwrap();
@@ -2363,7 +2449,7 @@ mod tests {
         let mut bad = finish(
             parts("message.send", "space:s1", Some("msg1"), &payload),
             None,
-            &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None),
+            &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None).unwrap(),
             &seal_all(&slots),
         )
         .unwrap();
@@ -2378,7 +2464,7 @@ mod tests {
         let sealed = finish(
             parts("message.send", "space:s1", Some("msg1"), &payload),
             None,
-            &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None),
+            &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None).unwrap(),
             &seal_all(&slots),
         )
         .unwrap();
@@ -2417,7 +2503,7 @@ mod tests {
         let sealed = finish(
             parts("pref.set", "account:acc", None, &payload),
             None,
-            &plan_input(parts("pref.set", "account:acc", None, &payload), None),
+            &plan_input(parts("pref.set", "account:acc", None, &payload), None).unwrap(),
             &[(slots[0].path.clone(), env.to_value())],
         )
         .unwrap();
@@ -2444,7 +2530,7 @@ mod tests {
         let sealed = finish(
             parts("message.edit", "space:s1", Some("msg1"), &edit),
             Some(creator),
-            &plan_input(parts("message.edit", "space:s1", Some("msg1"), &edit), Some(creator)),
+            &plan_input(parts("message.edit", "space:s1", Some("msg1"), &edit), Some(creator)).unwrap(),
             &seal_all(&slots),
         )
         .unwrap();
@@ -2468,7 +2554,8 @@ mod tests {
         let editor = parts("message.edit", "space:s1", Some("msg1"), &edit);
         let slots = plan(editor, Some(creator)).unwrap();
         assert_eq!(slots[0].bound[0], ("account".to_string(), "\"acc_creator\"".to_string()));
-        let sealed = finish(editor, Some(creator), &plan_input(editor, Some(creator)), &seal_all(&slots)).unwrap();
+        let sealed =
+            finish(editor, Some(creator), &plan_input(editor, Some(creator)).unwrap(), &seal_all(&slots)).unwrap();
         let sealed_parts = parts("message.edit", "space:s1", Some("msg1"), &sealed);
         let opened = open(sealed_parts, Some(creator), resolve_all).unwrap().op;
         assert_eq!(opened, edit);
@@ -2532,7 +2619,7 @@ mod tests {
             finish(
                 parts("message.send", "space:s1", Some("msg1"), &aliased),
                 None,
-                &plan_input(parts("message.send", "space:s1", Some("msg1"), &aliased), None),
+                &plan_input(parts("message.send", "space:s1", Some("msg1"), &aliased), None).unwrap(),
                 &[]
             )
             .is_err()
@@ -2551,7 +2638,7 @@ mod tests {
     /// that hands [`accept`] a classification the payload does not match.
     fn check_classified(kind: &str, classified: &classes::Classified, payload: &Value) -> Vec<(String, &'static str)> {
         let op = OpParts { kind, scope: None, entity_id: None, account_id: None, event_id: None, payload };
-        server_failures(accept(Reader::Server, op, Bind::Skip, Some(classified)))
+        server_failures(accept(Reader::Server, op, Bind::Skip, Some(classified), &mut classes::CopyBindings::default()))
     }
 
     /// A classified sealed path the payload cannot resolve is `bad_input` in `open` and `check`,
@@ -2602,7 +2689,7 @@ mod tests {
             finish(
                 parts("channel.create", "space:s1", Some("ch1"), &sealed),
                 None,
-                &plan_input(parts("channel.create", "space:s1", Some("ch1"), &sealed), None),
+                &plan_input(parts("channel.create", "space:s1", Some("ch1"), &sealed), None).unwrap(),
                 &[]
             )
             .unwrap(),
@@ -2616,7 +2703,7 @@ mod tests {
         let finished = finish(
             parts("channel.create", "space:s1", Some("ch1"), &plain),
             None,
-            &plan_input(parts("channel.create", "space:s1", Some("ch1"), &plain), None),
+            &plan_input(parts("channel.create", "space:s1", Some("ch1"), &plain), None).unwrap(),
             &seal_all(&slots),
         )
         .unwrap();
@@ -2705,7 +2792,7 @@ mod tests {
         let slots = plan(op, None).unwrap();
         let text = slots.iter().find(|s| s.path == "text").unwrap();
         assert_eq!(text.bound[0], ("account".to_string(), "\"acc\"".to_string()));
-        let sealed = finish(op, None, &plan_input(op, None), &seal_all(&slots)).unwrap();
+        let sealed = finish(op, None, &plan_input(op, None).unwrap(), &seal_all(&slots)).unwrap();
         let opened = open(
             OpParts {
                 kind: "message.send",
@@ -2794,7 +2881,7 @@ mod tests {
                 let sealed = finish(
                     parts(kind, "account:acc", Some("mem_kai"), &payload),
                     None,
-                    &plan_input(parts(kind, "account:acc", Some("mem_kai"), &payload), None),
+                    &plan_input(parts(kind, "account:acc", Some("mem_kai"), &payload), None).unwrap(),
                     &envelopes,
                 )
                 .unwrap();
@@ -2839,7 +2926,7 @@ mod tests {
         assert!(plan(op, None).unwrap_err().contains("creating op"));
         assert!(classes::bound_values_opt("message.edit", Some("acc"), &edit, "text", None).is_err());
         let slots = plan(op, Some(creator)).unwrap();
-        let sealed = finish(op, Some(creator), &plan_input(op, Some(creator)), &seal_all(&slots)).unwrap();
+        let sealed = finish(op, Some(creator), &plan_input(op, Some(creator)).unwrap(), &seal_all(&slots)).unwrap();
         let sealed_op = parts("message.edit", "space:s1", Some("msg1"), &sealed);
         assert_eq!(
             open(sealed_op, None, resolve_all).unwrap_err(),
@@ -2870,7 +2957,7 @@ mod tests {
         let sealed = finish(
             parts("message.send", "space:s1", Some("m1"), &payload),
             None,
-            &plan_input(parts("message.send", "space:s1", Some("m1"), &payload), None),
+            &plan_input(parts("message.send", "space:s1", Some("m1"), &payload), None).unwrap(),
             &seal_all(&slots),
         )
         .unwrap();
@@ -2922,7 +3009,7 @@ mod tests {
         let sealed = finish(
             parts("message.send", "space:s1", Some("msg1"), &honest),
             None,
-            &plan_input(parts("message.send", "space:s1", Some("msg1"), &honest), None),
+            &plan_input(parts("message.send", "space:s1", Some("msg1"), &honest), None).unwrap(),
             &seal_all(&slots),
         )
         .unwrap();
@@ -2988,7 +3075,7 @@ mod tests {
         let mut sealed = finish(
             parts("message.send", "space:s1", Some("m1"), &honest),
             None,
-            &plan_input(parts("message.send", "space:s1", Some("m1"), &honest), None),
+            &plan_input(parts("message.send", "space:s1", Some("m1"), &honest), None).unwrap(),
             &seal_all(&slots),
         )
         .unwrap();
@@ -3039,7 +3126,7 @@ mod tests {
                         let sealed = finish(
                             parts("message.send", "space:s1", Some("m1"), &payload),
                             None,
-                            &plan_input(parts("message.send", "space:s1", Some("m1"), &payload), None),
+                            &plan_input(parts("message.send", "space:s1", Some("m1"), &payload), None).unwrap(),
                             &seal_all(&slots),
                         )
                         .unwrap();
@@ -3073,7 +3160,7 @@ mod tests {
         let sealed = finish(
             parts("message.send", "space:s1", Some("msg1"), &payload),
             None,
-            &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None),
+            &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None).unwrap(),
             &envelopes,
         )
         .unwrap();
@@ -3105,7 +3192,7 @@ mod tests {
         let sealed = finish(
             parts("attachment.create", "space:s1", Some("att1"), &att),
             None,
-            &plan_input(parts("attachment.create", "space:s1", Some("att1"), &att), None),
+            &plan_input(parts("attachment.create", "space:s1", Some("att1"), &att), None).unwrap(),
             &envelopes,
         )
         .unwrap();
@@ -3134,7 +3221,7 @@ mod tests {
             let sealed = finish(
                 parts("member.set", "account:acc", Some("mem1"), &member),
                 None,
-                &plan_input(parts("member.set", "account:acc", Some("mem1"), &member), None),
+                &plan_input(parts("member.set", "account:acc", Some("mem1"), &member), None).unwrap(),
                 &envelopes,
             )
             .unwrap();
@@ -3182,7 +3269,7 @@ mod tests {
             let sealed = finish(
                 parts("message.send", "space:s1", Some("msg1"), &payload),
                 None,
-                &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None),
+                &plan_input(parts("message.send", "space:s1", Some("msg1"), &payload), None).unwrap(),
                 &envelopes,
             )
             .unwrap();
@@ -3212,7 +3299,7 @@ mod tests {
         let card_sealed = finish(
             parts("card.set", "account:acc", Some("card1"), &card_payload),
             None,
-            &plan_input(parts("card.set", "account:acc", Some("card1"), &card_payload), None),
+            &plan_input(parts("card.set", "account:acc", Some("card1"), &card_payload), None).unwrap(),
             &[("card".into(), card_env)],
         )
         .unwrap();
@@ -3476,10 +3563,8 @@ mod open_tests {
 
     #[test]
     fn the_refill_measures_every_binding_a_writer_measures() {
-        // laneB E1 r6 review finding 2: the refill judged its input and its output without
-        // measuring §3.3's bindings, so a sealed message whose `attachments` list is one byte past
-        // one `lp` value refilled into a record `plan` and `reseal` refuse `too_long`. It now takes
-        // the op's parts and the creating op, and measures both sides as the opener and writer do.
+        // The refill accepts the same sealed input and bindings as the opener. A sealed message
+        // whose `attachments` list is one byte past the `lp` limit must still fail `too_long`.
         let sealed_with = |extra: usize| {
             json!({"channel_id":"ch1","authors":["m1"],"attachments": attachment_ids(5_461, extra),
                    "text": envelope(KID, [1; 12], 32), "entities": envelope(KID, [2; 12], 32)})
@@ -3645,7 +3730,7 @@ mod open_tests {
         let (too_deep, deep_path) = deep_feed(130);
         let deep_op = parts("feed.set", &too_deep);
         assert!(plan(deep_op, None).is_err());
-        let input = plan_input(deep_op, None);
+        let input = plan_input(deep_op, None).unwrap();
         let slots = vec![("name".to_string(), env_name.clone()), (deep_path.clone(), env_deep.clone())];
         assert!(finish(deep_op, None, &input, &slots).is_err());
         let deep_op_json = json!({
@@ -3722,8 +3807,8 @@ mod open_tests {
 
     #[test]
     fn open_finish_refuses_non_word_feed_operand() {
-        // laneB E1 r7 finding 4: `open_finish` and `open` must not reuse the sealed classification
-        // to skip `classes::classify` / `walk_query_node` on refilled `feed.set` operands.
+        // The opened-value check enforces the word type at a classified sealed feed operand,
+        // including when a sibling comes back as a locked placeholder.
         let single_sealed = json!({
             "name": envelope(KID, [1; 12], 16),
             "visibility": {"mode": "private"},
@@ -4492,6 +4577,7 @@ mod open_tests {
             op_span("file_key_problem"),
             op_span("plain_value_problem"),
             op_span("value_problem"),
+            op_span("payload_limit"),
         ];
         for marker in [
             "held(",
@@ -4546,7 +4632,7 @@ mod open_tests {
             op_text[op_span("accept")].contains("file_key_problem("),
             "`accept` does not apply §3.6's file-key rule"
         );
-        for consumer in ["plan_from", "finish", "open_plan", "open_finish", "opened_failures", "check"] {
+        for consumer in ["plan_from", "finish", "prepared_open", "open_finish", "check"] {
             assert!(op_text[op_span(consumer)].contains("accept("), "`{consumer}` does not ask `accept`");
         }
         // every production `accept(` call across all crates must explicitly pass `Bind::Measure(`,

@@ -402,8 +402,9 @@ export async function sealOpPlan(op: unknown, created?: SealCreatedOp | null): P
  * What to seal when resealing an op after the server's `stale_key` (§8.2): `sealOpPlan` from the
  * op's plaintext only. A writer without keys cannot vouch for an envelope already in the op, so an
  * op that still holds one (or a later-version field) at a sealed path is `bad_input`, never planned
- * around and resent: reseal from the pending plaintext, or from the op opened with `openOp`
- * (laneB E1 fix-r6 item 3).
+ * around and resent. Use pending plaintext or extract the op from an `openOp` result only
+ * after checking that both `locked` and `newer` are empty. Each list identifies null placeholders
+ * for unavailable plaintext.
  */
 export async function sealOpReseal(op: unknown, created?: SealCreatedOp | null): Promise<SealOpPlan> {
   const opJson = opText(op);
@@ -486,8 +487,8 @@ export async function sealOpOpenPlan(opJson: string, createdJson: string): Promi
  * holds, which the caller writes out with `jsonWithNegativeZero` (§3.4). `sealOpOpenFinish` below
  * refuses `-0` instead: it takes values through `jsonText`, which only carries what a sealed
  * plaintext may hold. `createdJson` is the creating op's text, as `sealOpOpenPlanJson` takes it: the
- * refill measures every field's binding as the opener and the writer do, so a refilled record a
- * writer would refuse is `bad_input` (laneB E1 fix-r7 item 2).
+ * refill checks the sealed input's bindings as the opener does. Refilling a value has its own
+ * plaintext depth limit and does not reserve space for a future envelope.
  */
 export async function sealOpOpenFinishJson(opJson: string, createdJson: string, slotsJson: string): Promise<unknown> {
   const i = inputs();

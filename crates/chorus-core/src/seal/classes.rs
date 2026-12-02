@@ -14,8 +14,9 @@
 //!
 //! # Paths
 //!
-//! Dotted (`poll.options.a.text`). An array element is named by its `id` where the schema has one,
-//! else by its index; the tables use `*` for such a segment, so a pattern covers every element.
+//! Dotted (`poll.options.a.text`). Arrays ordinarily use element ids where available and indices
+//! otherwise. Copied attachments always use their decimal position (§2.2). The tables use `*`
+//! for such a segment, so a pattern covers every element.
 //! A path that is in the tables names a value: the whole value at that path is that class, and its
 //! contents are not looked at (`entities` is one sealed value, not a tree). Paths that are not in
 //! the tables are containers whose children are classified (`poll`, `quote`, `roles`).
@@ -38,6 +39,9 @@
 //! is recorded in [`SEALED_AHEAD`] so the coordinates of its `card` value can be pinned now.
 //!
 //! Nothing here is IO, clock or randomness: these are tables and pure functions.
+
+use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use serde_json::{Map, Value};
 
@@ -278,11 +282,23 @@ pub const SEALED: &[(&str, &str, KeyRule)] = {
         ("message.send", "quote.items.*.text", Space),
         ("message.send", "quote.items.*.entities", Space),
         ("message.send", "quote.items.*.channel_name", Space),
-        // not in ENCRYPTION §2.2: a quoted whole message carries copies of its attachment rows
-        // (web selection.ts `snapshot`), whose words are the same content as attachment.create's
+        // §2.2 copied attachments bind content to the destination message's coordinates.
+        ("message.send", "quote.attachments.*.filename", Space),
+        ("message.send", "quote.attachments.*.mime", Space),
+        ("message.send", "quote.attachments.*.alt_text", Space),
+        ("message.send", "quote.attachments.*.width", Space),
+        ("message.send", "quote.attachments.*.height", Space),
+        ("message.send", "quote.attachments.*.duration_ms", Space),
+        ("message.send", "quote.attachments.*.waveform", Space),
+        ("message.send", "quote.attachments.*.file_key", Space),
         ("message.send", "quote.items.*.attachments.*.filename", Space),
         ("message.send", "quote.items.*.attachments.*.mime", Space),
         ("message.send", "quote.items.*.attachments.*.alt_text", Space),
+        ("message.send", "quote.items.*.attachments.*.width", Space),
+        ("message.send", "quote.items.*.attachments.*.height", Space),
+        ("message.send", "quote.items.*.attachments.*.duration_ms", Space),
+        ("message.send", "quote.items.*.attachments.*.waveform", Space),
+        ("message.send", "quote.items.*.attachments.*.file_key", Space),
         // §2.2 message.forward: as message.send, plus the source snapshots
         ("message.forward", "text", Space),
         ("message.forward", "entities", Space),
@@ -296,16 +312,34 @@ pub const SEALED: &[(&str, &str, KeyRule)] = {
         ("message.forward", "quote.items.*.text", Space),
         ("message.forward", "quote.items.*.entities", Space),
         ("message.forward", "quote.items.*.channel_name", Space),
+        ("message.forward", "quote.attachments.*.filename", Space),
+        ("message.forward", "quote.attachments.*.mime", Space),
+        ("message.forward", "quote.attachments.*.alt_text", Space),
+        ("message.forward", "quote.attachments.*.width", Space),
+        ("message.forward", "quote.attachments.*.height", Space),
+        ("message.forward", "quote.attachments.*.duration_ms", Space),
+        ("message.forward", "quote.attachments.*.waveform", Space),
+        ("message.forward", "quote.attachments.*.file_key", Space),
         ("message.forward", "quote.items.*.attachments.*.filename", Space),
         ("message.forward", "quote.items.*.attachments.*.mime", Space),
         ("message.forward", "quote.items.*.attachments.*.alt_text", Space),
+        ("message.forward", "quote.items.*.attachments.*.width", Space),
+        ("message.forward", "quote.items.*.attachments.*.height", Space),
+        ("message.forward", "quote.items.*.attachments.*.duration_ms", Space),
+        ("message.forward", "quote.items.*.attachments.*.waveform", Space),
+        ("message.forward", "quote.items.*.attachments.*.file_key", Space),
         ("message.forward", "forward_snapshot.*.channel_name", Space),
         ("message.forward", "forward_snapshot.*.text", Space),
         ("message.forward", "forward_snapshot.*.entities", Space),
-        // not in ENCRYPTION §2.2, for the same reason as the quoted one above
+        // §2.2 copied attachments in a forward snapshot.
         ("message.forward", "forward_snapshot.*.attachments.*.filename", Space),
         ("message.forward", "forward_snapshot.*.attachments.*.mime", Space),
         ("message.forward", "forward_snapshot.*.attachments.*.alt_text", Space),
+        ("message.forward", "forward_snapshot.*.attachments.*.width", Space),
+        ("message.forward", "forward_snapshot.*.attachments.*.height", Space),
+        ("message.forward", "forward_snapshot.*.attachments.*.duration_ms", Space),
+        ("message.forward", "forward_snapshot.*.attachments.*.waveform", Space),
+        ("message.forward", "forward_snapshot.*.attachments.*.file_key", Space),
         // §2.2 message.edit: a revision keeps the same class as what it revises
         ("message.edit", "text", Space),
         ("message.edit", "entities", Space),
@@ -552,7 +586,14 @@ pub const PLAIN_PATHS: &[(&str, &str)] = &[
     ("message.send", "quote.items.*.offset"),
     ("message.send", "quote.items.*.length"),
     // not in ENCRYPTION §2.2: the attachment copies a quoted message carries
+    ("message.send", "quote.attachments.*.id"),
+    ("message.send", "quote.attachments.*.account_id"),
+    ("message.send", "quote.attachments.*.blob_hash"),
+    ("message.send", "quote.attachments.*.thumb_blob_hash"),
+    ("message.send", "quote.attachments.*.size"),
+    ("message.send", "quote.attachments.*.is_spoiler"),
     ("message.send", "quote.items.*.attachments.*.id"),
+    ("message.send", "quote.items.*.attachments.*.account_id"),
     ("message.send", "quote.items.*.attachments.*.blob_hash"),
     ("message.send", "quote.items.*.attachments.*.thumb_blob_hash"),
     ("message.send", "quote.items.*.attachments.*.size"),
@@ -577,7 +618,14 @@ pub const PLAIN_PATHS: &[(&str, &str)] = &[
     ("message.forward", "quote.items.*.occurred_at"),
     ("message.forward", "quote.items.*.offset"),
     ("message.forward", "quote.items.*.length"),
+    ("message.forward", "quote.attachments.*.id"),
+    ("message.forward", "quote.attachments.*.account_id"),
+    ("message.forward", "quote.attachments.*.blob_hash"),
+    ("message.forward", "quote.attachments.*.thumb_blob_hash"),
+    ("message.forward", "quote.attachments.*.size"),
+    ("message.forward", "quote.attachments.*.is_spoiler"),
     ("message.forward", "quote.items.*.attachments.*.id"),
+    ("message.forward", "quote.items.*.attachments.*.account_id"),
     ("message.forward", "quote.items.*.attachments.*.blob_hash"),
     ("message.forward", "quote.items.*.attachments.*.thumb_blob_hash"),
     ("message.forward", "quote.items.*.attachments.*.size"),
@@ -589,6 +637,7 @@ pub const PLAIN_PATHS: &[(&str, &str)] = &[
     ("message.forward", "forward_snapshot.*.offset"),
     ("message.forward", "forward_snapshot.*.length"),
     ("message.forward", "forward_snapshot.*.attachments.*.id"),
+    ("message.forward", "forward_snapshot.*.attachments.*.account_id"),
     ("message.forward", "forward_snapshot.*.attachments.*.blob_hash"),
     ("message.forward", "forward_snapshot.*.attachments.*.thumb_blob_hash"),
     ("message.forward", "forward_snapshot.*.attachments.*.size"),
@@ -894,10 +943,20 @@ pub(crate) mod tests_counter {
     thread_local! {
         static CLASSIFY_CALLS: Cell<usize> = const { Cell::new(0) };
         static ID_COMPARISONS: Cell<usize> = const { Cell::new(0) };
+        static COPY_PARENTS: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(crate) fn note() {
         CLASSIFY_CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(crate) fn note_copy_parent() {
+        COPY_PARENTS.with(|count| count.set(count.get() + 1));
+    }
+
+    #[cfg(feature = "seal")]
+    pub(crate) fn take_copy_parents() -> usize {
+        COPY_PARENTS.with(|count| count.replace(0))
     }
 
     pub(crate) fn note_id_comparison() {
@@ -1238,7 +1297,10 @@ impl Ord for ElementId<'_> {
 /// short ids in a payload well under the reader's cap, and the classifier pays that cost before any
 /// option text is authenticated (laneB E1 fix-r3 R5).
 fn walk_array(kind: &str, path: &Path, items: &[Value], prefs: PrefClass, out: &mut Classified) -> Result<(), String> {
-    let by_id = id_addressed(kind, path.text());
+    // A copied attachment carries an id but the signed copy shape addresses it by position.
+    let is_copy_array = copy_parent(&path.segments)
+        .is_some_and(|(_, tail)| matches!(tail, [Segment::Key(key)] if key == "attachments"));
+    let by_id = !is_copy_array && id_addressed(kind, path.text());
     let mut ids: std::collections::BTreeSet<ElementId> = std::collections::BTreeSet::new();
     for (index, child) in items.iter().enumerate() {
         let (key, segment) = if by_id {
@@ -1609,12 +1671,108 @@ fn judged(value: &Value, name: &str) -> Result<String, String> {
     super::ad::bound_text(value).map_err(|e| format!("the bound value {name}: {}", e.code()))
 }
 
-/// The index of an array whose elements are named by index (quotes and snapshots), from a path
-/// like `quote.items.2.text` or `forward_snapshot.0.attachments.a1.filename`.
-fn element_index<'a>(path: &'a str, array: &str) -> Option<&'a str> {
-    let rest = path.strip_prefix(array)?.strip_prefix('.')?;
-    let index = rest.split('.').next()?;
-    index.parse::<usize>().ok().map(|_| index)
+/// The parent of a copied row or an ordinary sealed field in that snapshot.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CopyParent {
+    Quote,
+    QuoteItem(usize),
+    Forward(usize),
+}
+
+/// The classifier's typed segments select the snapshot and attachment array. Numeric ids in
+/// unrelated arrays cannot be mistaken for decimal positions here.
+fn copy_parent(segments: &[Segment]) -> Option<(CopyParent, &[Segment])> {
+    use Segment::{Index, Key};
+
+    match segments {
+        [Key(quote), Key(items), Index(i), tail @ ..] if quote == "quote" && items == "items" => {
+            Some((CopyParent::QuoteItem(*i), tail))
+        }
+        [Key(forward), Index(i), tail @ ..] if forward == "forward_snapshot" => Some((CopyParent::Forward(*i), tail)),
+        [Key(quote), tail @ ..] if quote == "quote" => Some((CopyParent::Quote, tail)),
+        _ => None,
+    }
+}
+
+impl CopyParent {
+    fn prefix_and_row(self, payload: &Value) -> (String, &Value) {
+        match self {
+            Self::Quote => ("quote".into(), &payload["quote"]),
+            Self::QuoteItem(i) => (format!("quote.items.{i}"), &payload["quote"]["items"][i]),
+            Self::Forward(i) => (format!("forward_snapshot.{i}"), &payload["forward_snapshot"][i]),
+        }
+    }
+}
+
+/// Canonical encodings are kept by reference until the op's AD budget accepts a field.
+type BoundValues = Rc<[(String, String)]>;
+type BoundResult = Result<BoundValues, String>;
+
+#[derive(Default)]
+pub(super) struct ExtraBounds {
+    parent: Option<BoundValues>,
+    row: Option<BoundValues>,
+}
+
+impl ExtraBounds {
+    pub(super) fn groups(&self) -> [&[(String, String)]; 2] {
+        [self.parent.as_deref().unwrap_or_default(), self.row.as_deref().unwrap_or_default()]
+    }
+}
+
+/// Cache both successes and failures. The same snapshot authors can be bound by many attachment
+/// rows, and must be serialized once even if a later value in that snapshot is invalid.
+#[derive(Default)]
+pub(super) struct CopyBindings {
+    parents: BTreeMap<CopyParent, BoundResult>,
+    rows: BTreeMap<(CopyParent, usize), BoundResult>,
+}
+
+fn prefixed_bounds(row: &Value, prefix: &str, keys: &[&str]) -> BoundResult {
+    keys.iter().map(|key| Ok((format!("{prefix}.{key}"), bound_text(row, key)?))).collect::<Result<_, _>>()
+}
+
+impl CopyBindings {
+    fn for_path(&mut self, source: &Value, segments: &[Segment]) -> Result<ExtraBounds, String> {
+        use Segment::{Index, Key};
+
+        let Some((parent, tail)) = copy_parent(segments) else { return Ok(ExtraBounds::default()) };
+        let row_index = match tail {
+            [Key(attachments), Index(j), Key(_)] if attachments == "attachments" => Some(*j),
+            [Key(field)] if parent != CopyParent::Quote || matches!(field.as_str(), "text" | "entities") => None,
+            _ => return Ok(ExtraBounds::default()),
+        };
+        let (prefix, snapshot) = parent.prefix_and_row(source);
+        let shared = self
+            .parents
+            .entry(parent)
+            .or_insert_with(|| {
+                #[cfg(test)]
+                tests_counter::note_copy_parent();
+                let keys: &[&str] = match parent {
+                    CopyParent::Quote => &["message_id"],
+                    _ => &["message_id", "authors", "occurred_at"],
+                };
+                prefixed_bounds(snapshot, &prefix, keys)
+            })
+            .clone()?;
+        let row = match row_index {
+            Some(j) => Some(
+                self.rows
+                    .entry((parent, j))
+                    .or_insert_with(|| {
+                        prefixed_bounds(
+                            &snapshot["attachments"][j],
+                            &format!("{prefix}.attachments.{j}"),
+                            &["id", "account_id", "blob_hash", "thumb_blob_hash", "size"],
+                        )
+                    })
+                    .clone()?,
+            ),
+            None => None,
+        };
+        Ok(ExtraBounds { parent: Some(shared), row })
+    }
 }
 
 /// The table whose values a sealed path of `kind` binds (§3.3).
@@ -1672,56 +1830,27 @@ pub fn bound_common(
 }
 
 /// The plain values `path` adds to [`bound_common`]'s, in §3.3's order.
-pub fn bound_extra(
+pub(super) fn bound_extra(
     kind: &str,
     payload: &Value,
     path: &str,
+    segments: &[Segment],
     created: Option<Created<'_>>,
-) -> Result<Vec<(String, String)>, String> {
+    copies: &mut CopyBindings,
+) -> Result<ExtraBounds, String> {
     let source = binding_payload(kind, payload, created.as_ref())?;
     let table = bound_table(kind)?;
-    let mut bound = Vec::new();
-    match table {
-        "message" => {
-            if path == "quote.text" || path == "quote.entities" {
-                bound.push(("quote.message_id".into(), bound_text(&source["quote"], "message_id")?));
-            } else if path.starts_with("quote.items.") {
-                let index = element_index(path, "quote.items").ok_or_else(|| format!("{path} names no quote item"))?;
-                let quote = &source["quote"];
-                let item = quote["items"]
-                    .get(index.parse::<usize>().unwrap_or(usize::MAX))
-                    .ok_or_else(|| format!("{path} names no quote item"))?;
-                for key in ["message_id", "authors", "occurred_at"] {
-                    bound.push((format!("quote.items.{index}.{key}"), bound_text(item, key)?));
-                }
-            } else if path.starts_with("forward_snapshot.") {
-                let index =
-                    element_index(path, "forward_snapshot").ok_or_else(|| format!("{path} names no snapshot"))?;
-                let item = source["forward_snapshot"]
-                    .get(index.parse::<usize>().unwrap_or(usize::MAX))
-                    .ok_or_else(|| format!("{path} names no snapshot"))?;
-                for key in ["message_id", "authors", "occurred_at"] {
-                    bound.push((format!("forward_snapshot.{index}.{key}"), bound_text(item, key)?));
-                }
-            }
-        }
-        // §3.3 binds the blob only for the key field that came with it: a name set in an op without
-        // the avatar must not bind it, or a later avatar change (or the projected row's unchanged
-        // hash) would make the name unopenable
-        "member" => match path {
-            "avatar_key" => bound.push(("avatar_blob".into(), bound_text(source, "avatar_blob")?)),
-            "banner_key" => bound.push(("banner_blob".into(), bound_text(source, "banner_blob")?)),
-            _ => {}
-        },
-        "member_group" | "channel" => {
-            if path == "avatar_key" {
-                bound.push(("avatar_blob".into(), bound_text(source, "avatar_blob")?));
-            }
-        }
-        "card" => bound.push(("avatar_blob".into(), bound_text(source, "avatar_blob")?)),
-        _ => {}
+    if table == "message" {
+        return copies.for_path(source, segments);
     }
-    Ok(bound)
+    // An avatar or banner key binds only the blob in the same op.
+    let key = match (table, path) {
+        ("member" | "member_group" | "channel", "avatar_key") | ("card", _) => "avatar_blob",
+        ("member", "banner_key") => "banner_blob",
+        _ => return Ok(ExtraBounds::default()),
+    };
+    let bound = [(key.into(), bound_text(source, key)?)];
+    Ok(ExtraBounds { parent: Some(Rc::from(bound)), row: None })
 }
 
 /// The plain values a sealed value binds, in §3.3's order, as `(name, canonical JSON text)` pairs
@@ -1736,8 +1865,16 @@ pub fn bound_values_opt(
     path: &str,
     created: Option<Created<'_>>,
 ) -> Result<Vec<(String, String)>, String> {
-    let (_, mut bound) = bound_common(kind, account_id, payload, created)?;
-    bound.extend(bound_extra(kind, payload, path, created)?);
+    let (table, mut bound) = bound_common(kind, account_id, payload, created)?;
+    let classified;
+    let segments = if table == "message" && (path.starts_with("quote.") || path.starts_with("forward_snapshot.")) {
+        classified = classify(kind, payload)?;
+        classified.segments(path).ok_or_else(|| format!("{kind}: {path} is not in the payload"))?
+    } else {
+        &[]
+    };
+    let extra = bound_extra(kind, payload, path, segments, created, &mut CopyBindings::default())?;
+    bound.extend(extra.groups().into_iter().flatten().cloned());
     Ok(bound)
 }
 
@@ -1976,9 +2113,9 @@ mod tests {
             (
                 "message.send",
                 json!({"channel_id":"chg_general","authors":["mem_kai"],"text":"Look","entities":[],
-                "quote":{"items":[{"message_id":"msg_3","channel_name":"art","authors":["mem_june"],
+                "quote":{"attachments":[{"id":"top","blob_hash":"h","thumb_blob_hash":"t","size":10,"account_id":"acc_owner","width":100,"height":20,"duration_ms":30,"waveform":[1,2],"file_key":"key","is_spoiler":false,"filename":"top.jpg","mime":"image/jpeg","alt_text":"top"}],"items":[{"message_id":"msg_3","channel_name":"art","authors":["mem_june"],
                 "text":"a drawing","entities":[],"occurred_at":1790000000000i64,"offset":0,"length":9,
-                "attachments":[{"id":"att_2","blob_hash":"h5","thumb_blob_hash":"h6","filename":"drawing.png",
+                "attachments":[{"id":"att_2","account_id":"acc_owner","width":100,"height":20,"duration_ms":30,"waveform":[1,2],"file_key":"key","blob_hash":"h5","thumb_blob_hash":"h6","filename":"drawing.png",
                 "mime":"image/png","size":1024,"alt_text":"A sketch","is_spoiler":false}]}]}}),
             ),
             (
@@ -1989,7 +2126,7 @@ mod tests {
                 "mentions":[],"forward_of_id":"msg_4",
                 "forward_snapshot":[{"message_id":"msg_4","channel_name":"general","authors":["mem_june"],
                 "text":"a thought","entities":[],"occurred_at":1790000000000i64,"offset":0,"length":8,
-                "attachments":[{"id":"att_4","blob_hash":"h7","thumb_blob_hash":"h8","filename":"note.txt",
+                "attachments":[{"id":"att_4","account_id":"acc_owner","width":100,"height":20,"duration_ms":30,"waveform":[1,2],"file_key":"key","blob_hash":"h7","thumb_blob_hash":"h8","filename":"note.txt",
                 "mime":"text/plain","size":12,"alt_text":"","is_spoiler":true}]}]}),
             ),
             (
@@ -2008,9 +2145,9 @@ mod tests {
             (
                 "message.forward",
                 json!({"channel_id":"chg_notes","authors":["mem_kai"],"text":"Look","entities":[],
-                "quote":{"items":[{"message_id":"msg_6","channel_name":"art","authors":["mem_june"],
+                "quote":{"attachments":[{"id":"top","blob_hash":"h","thumb_blob_hash":"t","size":10,"account_id":"acc_owner","width":100,"height":20,"duration_ms":30,"waveform":[1,2],"file_key":"key","is_spoiler":false,"filename":"top.jpg","mime":"image/jpeg","alt_text":"top"}],"items":[{"message_id":"msg_6","channel_name":"art","authors":["mem_june"],
                 "text":"a sketch","entities":[],"occurred_at":1790000000000i64,"offset":0,"length":8,
-                "attachments":[{"id":"att_6","blob_hash":"h13","thumb_blob_hash":"h14","filename":"sketch.png",
+                "attachments":[{"id":"att_6","account_id":"acc_owner","width":100,"height":20,"duration_ms":30,"waveform":[1,2],"file_key":"key","blob_hash":"h13","thumb_blob_hash":"h14","filename":"sketch.png",
                 "mime":"image/png","size":64,"alt_text":"","is_spoiler":false}]}]},
                 "forward_of_id":"msg_6","forward_snapshot":[]}),
             ),
@@ -2357,18 +2494,18 @@ mod tests {
                 "forward_snapshot.0.channel_name",
                 "forward_snapshot.0.text",
                 "forward_snapshot.0.entities",
-                "forward_snapshot.0.attachments.a1.filename",
-                "forward_snapshot.0.attachments.a1.mime",
-                "forward_snapshot.0.attachments.a1.alt_text",
+                "forward_snapshot.0.attachments.0.filename",
+                "forward_snapshot.0.attachments.0.mime",
+                "forward_snapshot.0.attachments.0.alt_text",
             ],
             &[
                 "forward_snapshot.0.message_id",
                 "forward_snapshot.0.authors",
                 "forward_snapshot.0.occurred_at",
-                "forward_snapshot.0.attachments.a1.id",
-                "forward_snapshot.0.attachments.a1.blob_hash",
-                "forward_snapshot.0.attachments.a1.size",
-                "forward_snapshot.0.attachments.a1.is_spoiler",
+                "forward_snapshot.0.attachments.0.id",
+                "forward_snapshot.0.attachments.0.blob_hash",
+                "forward_snapshot.0.attachments.0.size",
+                "forward_snapshot.0.attachments.0.is_spoiler",
             ],
         );
         // a quote: its words, and the element index that names them (§3.3)
@@ -2403,18 +2540,15 @@ mod tests {
     }
 
     /// Which arrays §2.1 names by index and which by id is derived from the tables (`id_addressed`:
-    /// an array is id-addressed iff the tables list a `…*.id` entry for it), so a table edit could
+    /// ordinary arrays use a `…*.id` entry), so a table edit could
     /// silently switch one and change the AD paths. This pins the set the code relies on.
     #[test]
     fn the_array_addressing_set_is_pinned() {
-        // elements named by their `id`
+        // Ordinary arrays with a row id use that id.
         for (kind, array) in [
             ("message.send", "poll.options"),
             ("message.send", "handover.checklist"),
-            ("message.send", "quote.items.0.attachments"),
             ("message.forward", "poll.options"),
-            ("message.forward", "quote.items.0.attachments"),
-            ("message.forward", "forward_snapshot.0.attachments"),
             ("post.create", "poll.options"),
             ("space.set_roles", "roles"),
             ("space.create", "roles"),
@@ -2689,8 +2823,8 @@ mod tests {
             "quote.items.0.text",
             "quote.items.0.entities",
             "quote.items.0.channel_name",
-            "quote.items.0.attachments.a1.filename",
-            "quote.items.0.attachments.a1.mime",
+            "quote.items.0.attachments.0.filename",
+            "quote.items.0.attachments.0.mime",
         ] {
             assert!(c.sealed.iter().any(|(p, _)| p == path), "{path} is sealed");
         }
@@ -2698,8 +2832,8 @@ mod tests {
             "authors",
             "quote.items.0.message_id",
             "quote.items.0.authors",
-            "quote.items.0.attachments.a1.blob_hash",
-            "quote.items.0.attachments.a1.size",
+            "quote.items.0.attachments.0.blob_hash",
+            "quote.items.0.attachments.0.size",
         ] {
             assert!(c.plain.iter().any(|p| p == path), "{path} is plain");
         }
@@ -3362,7 +3496,8 @@ mod tests {
         let message = |authors: Value| json!({"channel_id":"ch1","authors":authors,"attachments":null,"text":"hi"});
         assert!(bound_values("message.send", Some("acc"), &message(json!(["m1"])), "text").is_ok());
         assert!(bound_values("message.send", Some("acc"), &message(json!([1])), "text").is_err());
-        let item = json!({"text":"hi","quote":{"items":[{"message_id":"m9","authors":["m3"],"occurred_at":-0.0}]}});
+        let item =
+            json!({"text":"hi","quote":{"items":[{"message_id":"m9","authors":["m3"],"occurred_at":-0.0,"text":"q"}]}});
         assert!(bound_values("message.send", Some("acc"), &item, "quote.items.0.text").is_err());
     }
 
@@ -3384,10 +3519,10 @@ mod tests {
                 ("attachments".to_string(), "[\"a1\"]".to_string()),
             ]
         );
-        let quoted = bound_values("message.send", Some("acc"), &message, "quote.text").unwrap();
+        let quoted = bound_values("message.forward", Some("acc"), &message, "quote.text").unwrap();
         assert_eq!(quoted.last().unwrap(), &("quote.message_id".to_string(), "\"m0\"".to_string()));
         assert_eq!(quoted.len(), 5);
-        let item = bound_values("message.send", Some("acc"), &message, "quote.items.0.text").unwrap();
+        let item = bound_values("message.forward", Some("acc"), &message, "quote.items.0.text").unwrap();
         assert_eq!(
             &item[4..],
             &[

@@ -9,11 +9,11 @@
       "authors",
       "channel_id",
       "forward_of_id",
-      "forward_snapshot.0.attachments.att_4.blob_hash",
-      "forward_snapshot.0.attachments.att_4.id",
-      "forward_snapshot.0.attachments.att_4.is_spoiler",
-      "forward_snapshot.0.attachments.att_4.size",
-      "forward_snapshot.0.attachments.att_4.thumb_blob_hash",
+      "forward_snapshot.0.attachments.0.blob_hash",
+      "forward_snapshot.0.attachments.0.id",
+      "forward_snapshot.0.attachments.0.is_spoiler",
+      "forward_snapshot.0.attachments.0.size",
+      "forward_snapshot.0.attachments.0.thumb_blob_hash",
       "forward_snapshot.0.authors",
       "forward_snapshot.0.length",
       "forward_snapshot.0.message_id",
@@ -38,17 +38,17 @@
       },
       {
         "field": null,
-        "path": "forward_snapshot.0.attachments.att_4.alt_text",
+        "path": "forward_snapshot.0.attachments.0.alt_text",
         "rule": "space"
       },
       {
         "field": null,
-        "path": "forward_snapshot.0.attachments.att_4.filename",
+        "path": "forward_snapshot.0.attachments.0.filename",
         "rule": "space"
       },
       {
         "field": null,
-        "path": "forward_snapshot.0.attachments.att_4.mime",
+        "path": "forward_snapshot.0.attachments.0.mime",
         "rule": "space"
       },
       {

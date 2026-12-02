@@ -191,6 +191,8 @@ export async function openOpPlanned(
   keys: Keys,
 ): Promise<OpenOpResult> {
   const failures: [string, string][] = plan.failures.map(([path, code]) => [path, code]);
+  // Core uses the empty path for a terminal plan refusal.
+  if (failures.some(([path]) => path === '')) return { ok: false, failures };
   const opened: { path: string; value: unknown }[] = [];
   // §8.3: a field whose key is not held yet, or whose envelope is newer, is reported beside the
   // values that opened; it must not hide them (laneB E1 Astra A10)
