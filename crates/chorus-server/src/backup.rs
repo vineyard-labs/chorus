@@ -1183,6 +1183,12 @@ thread_local! {
     /// Tests only: stop rotation dead (a panic) after it renamed a doomed snapshot to its unfinished
     /// name and before it removed it, the way a kill there would.
     static INTERRUPT_IN_ROTATION_DELETE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests only: stop `take_with_sync_dir` dead (a panic) right after releasing the scratch marker
+    /// handle and before renaming `.unfinished-*` to the published snapshot name.
+    static INTERRUPT_BEFORE_PUBLISH_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests only: override `UNFINISHED_AFTER` during `sweep_unfinished` so a real `create` call
+    /// sweeps aged unfinished directories deterministically without mocking clock time.
+    static TEST_UNFINISHED_AFTER: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
     /// Tests only: barrier hook run inside `take_with_sync_dir` after naming the snapshot and
     /// before copying the database.
     static BEFORE_DB_COPY: std::cell::RefCell<Option<AfterDbCopy>> = const { std::cell::RefCell::new(None) };
@@ -1364,7 +1370,11 @@ const UNFINISHED_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 /// name and the same rule (round 7 finding 3). Best effort: a failure here never stops a backup, and
 /// a directory Chorus cannot prove it made is never removed.
 fn sweep_unfinished(root: &Path) {
-    sweep_unfinished_older(root, UNFINISHED_AFTER);
+    #[cfg(test)]
+    let older_than = TEST_UNFINISHED_AFTER.get().unwrap_or(UNFINISHED_AFTER);
+    #[cfg(not(test))]
+    let older_than = UNFINISHED_AFTER;
+    sweep_unfinished_older(root, older_than);
 }
 
 fn sweep_unfinished_older(root: &Path, older_than: Duration) {
@@ -1537,11 +1547,15 @@ fn take_with_sync_dir(
                 f(&cfg.db_path());
             }
         });
-        // Publish with one rename, then make the backup directory's entry durable before the
-        // snapshot is reported, all before the reservation goes: the purge waits for the snapshot
-        // rather than the other way round. The attempt's marker goes first: what is published is a
-        // finished snapshot and carries no scratch marker.
-        release_snapshot_marker(&mut lock, &snapshot);
+        // Close the scratch marker handle (so Windows allows renaming the directory) while
+        // keeping the marker file on disk across the rename; a crash before the rename leaves an
+        // unfinished directory that `sweep_unfinished` cleans, and the marker is unlinked from the
+        // published directory only once the publish directory entry is durable (Astra D7 final M10).
+        lock = None;
+        #[cfg(test)]
+        if INTERRUPT_BEFORE_PUBLISH_RENAME.get() {
+            panic!("interrupted before publish rename (test)");
+        }
         if published.symlink_metadata().is_ok() || fs::rename(&snapshot, &published).is_err() {
             anyhow::bail!("the snapshot could not be published");
         }
@@ -1554,6 +1568,7 @@ fn take_with_sync_dir(
             }
             anyhow::bail!("the snapshot could not be made durable");
         }
+        let _ = fs::remove_file(published.join(crate::private_fs::SCRATCH_MARKER));
         drop(reservation);
         Ok(Some(published.clone()))
     })();
@@ -1578,14 +1593,6 @@ fn discard_unfinished_snapshot(lock: &mut Option<crate::private_fs::RunLock>, ro
     if remove_named(root, snapshot, UNFINISHED).is_err() && snapshot.symlink_metadata().is_ok_and(|m| m.is_dir()) {
         let _ = crate::private_fs::RunLock::hold(&snapshot.join(crate::private_fs::SCRATCH_MARKER));
     }
-}
-
-/// Drop the attempt's claim and its marker before the directory is renamed away or removed: the
-/// marker is inside the directory, and Windows cannot move or remove a directory containing a file
-/// this process still holds open.
-fn release_snapshot_marker(lock: &mut Option<crate::private_fs::RunLock>, snapshot: &Path) {
-    *lock = None;
-    let _ = fs::remove_file(snapshot.join(crate::private_fs::SCRATCH_MARKER));
 }
 
 /// Move a finished `part-` file to its pool name. A failed move removes the part: neither a stale
@@ -6559,6 +6566,52 @@ mod tests {
         }
 
         fs::remove_dir_all(&ro_root).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// Astra D7 final M10: crashing immediately after closing the scratch marker handle and before
+    /// renaming `.unfinished-*` to its published name must leave `SCRATCH_MARKER` on disk so a
+    /// later backup's `sweep_unfinished` removes the leftover plaintext copy cleanly.
+    #[test]
+    fn kill_between_marker_close_and_publish_rename_leaves_sweepable_unfinished_snapshot() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src =
+            crate::private_fs::Tree(target.join(format!("backup-pre-rename-kill-m10-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (cfg, _) = data_with_one_attachment(&src.0);
+        let root = cfg.backup_dir();
+        private_root(&root).unwrap();
+
+        INTERRUPT_BEFORE_PUBLISH_RENAME.set(true);
+        let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| create(&cfg, None)));
+        INTERRUPT_BEFORE_PUBLISH_RENAME.set(false);
+        assert!(killed.is_err(), "crash hook must abort right before publish rename");
+
+        let unfinished: Vec<PathBuf> = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.file_name().is_some_and(|n| is_unfinished_name(&n.to_string_lossy())))
+            .collect();
+        assert_eq!(unfinished.len(), 1, "expected one unfinished directory: {unfinished:?}");
+        assert!(
+            unfinished[0].join(crate::private_fs::SCRATCH_MARKER).is_file(),
+            "SCRATCH_MARKER must remain on disk across handle close until post-rename unlink"
+        );
+
+        std::thread::sleep(Duration::from_millis(20));
+        TEST_UNFINISHED_AFTER.set(Some(Duration::from_millis(10)));
+        let next = create(&cfg, None);
+        TEST_UNFINISHED_AFTER.set(None);
+        let published = next.unwrap();
+        assert!(!unfinished[0].exists(), "next backup sweep must remove orphaned unfinished snapshot");
+        assert!(
+            !published.join(crate::private_fs::SCRATCH_MARKER).exists(),
+            "published snapshot must unlink SCRATCH_MARKER after publish sync"
+        );
+        restore(&published, &src.0.join("restored")).unwrap();
+
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&src.0).unwrap();
     }
