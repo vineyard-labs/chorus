@@ -396,6 +396,14 @@ pub fn hold_pool_share(cfg: &Config) -> anyhow::Result<PoolShare> {
 /// different questions. The keep set is [`pool_references`] - every complete snapshot directory on
 /// disk, marked or not - so an older build's snapshot still awaiting its first check keeps its
 /// attachment.
+fn sync_pool_shard(dir: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(res) = SYNC_POOL_SHARD.with(|c| c.borrow().as_ref().map(|f| f(dir))) {
+        return res;
+    }
+    crate::private_fs::sync_dir(dir)
+}
+
 pub(crate) fn drop_purged_pool_blobs(cfg: &Config, hashes: &[String]) -> Vec<String> {
     let (valid, mut settled): (Vec<String>, Vec<String>) =
         hashes.iter().cloned().partition(|hash| crate::blobs::valid_hash(hash));
@@ -446,6 +454,7 @@ pub(crate) fn drop_purged_pool_blobs(cfg: &Config, hashes: &[String]) -> Vec<Str
         let referenced = pool_references(pinned.path())?;
         let pool = pinned.path().join(BLOB_POOL);
         let (mut removed, mut stuck) = (0usize, 0usize);
+        let mut pending_by_shard: std::collections::BTreeMap<PathBuf, Vec<String>> = std::collections::BTreeMap::new();
         for hash in valid {
             let is_referenced = referenced.contains(&hash);
             let target = blob_path(&pool, &hash)?;
@@ -474,8 +483,21 @@ pub(crate) fn drop_purged_pool_blobs(cfg: &Config, hashes: &[String]) -> Vec<Str
             }
             if hash_stuck {
                 stuck += 1;
+            } else if claim.is_some() {
+                // Always complete the shard directory sync barrier under the exclusive claim before
+                // acknowledging settlement, even when a retry sees the filename already absent
+                // (Astra D7 final H5). An absent shard dir (`NotFound`) has nothing to persist.
+                let shard = target.parent().expect("blob_path has two shard levels").to_path_buf();
+                pending_by_shard.entry(shard).or_default().push(hash);
             } else {
                 settled.push(hash);
+            }
+        }
+        for (shard, shard_hashes) in pending_by_shard {
+            match sync_pool_shard(&shard) {
+                Ok(()) => settled.extend(shard_hashes),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => settled.extend(shard_hashes),
+                Err(_) => stuck += shard_hashes.len(),
             }
         }
         if removed > 0 {
@@ -714,6 +736,7 @@ fn reclaim_pool_held(root: &Path, _claim: &crate::private_fs::PoolLock) -> anyho
             if !is_plain_dir(&second.path()) {
                 continue;
             }
+            let mut shard_removed = false;
             for entry in fs::read_dir(second.path()).into_iter().flatten().flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 let path = entry.path();
@@ -725,7 +748,11 @@ fn reclaim_pool_held(root: &Path, _claim: &crate::private_fs::PoolLock) -> anyho
                 let temporary = name.contains(".part-") || name.contains(".bad-");
                 if !keeps && (temporary || crate::blobs::valid_hash(&name)) && fs::remove_file(&path).is_ok() {
                     removed += 1;
+                    shard_removed = true;
                 }
+            }
+            if shard_removed {
+                crate::private_fs::sync_dir(&second.path())?;
             }
         }
     }
@@ -1093,6 +1120,10 @@ thread_local! {
     /// Tests only: run right after initial pool target inspection to simulate a concurrent shared
     /// writer publishing the canonical pool blob.
     static AFTER_TARGET_INSPECT: std::cell::RefCell<Option<AfterDbCopy>> = const { std::cell::RefCell::new(None) };
+    /// Tests only: intercept pool shard directory sync during `drop_purged_pool_blobs`.
+    #[allow(clippy::type_complexity)]
+    static SYNC_POOL_SHARD: std::cell::RefCell<Option<Box<dyn Fn(&Path) -> std::io::Result<()>>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Arm (or disarm with `None`) what [`take`] runs after the database copy and before it copies any
@@ -6212,6 +6243,67 @@ mod tests {
         assert!(bad_pool_siblings(&pool_blob, &hash).is_empty(), "raced concurrent publication became .bad-*");
         assert_eq!(digest(&pool_blob).unwrap(), (hash, b"attachment".len() as u64));
         restore(&snap, &src.0.join("restored")).unwrap();
+
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// Astra D7 final H5: purging a pool file (and retries seeing it already absent) must sync each
+    /// affected shard directory under the exclusive pool claim before settling `purge_pool_owed`.
+    #[test]
+    fn failing_shard_sync_keeps_purge_pool_owed_queued_across_retries_until_sync_succeeds() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-shard-sync-h5-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (cfg, hash) = data_with_one_attachment(&src.0);
+        let root = cfg.backup_dir();
+        let snap = create(&cfg, None).unwrap();
+        let pool_blob = blob_path(&root.join(BLOB_POOL), &hash).unwrap();
+        assert!(pool_blob.is_file());
+        // Remove the snapshot so `hash` is unreferenced in the pool.
+        fs::remove_dir_all(&snap).unwrap();
+
+        let conn = db::open(&cfg.db_path()).unwrap();
+        conn.execute("INSERT INTO server_meta(key, value) VALUES (?1, '0')", [format!("purge_pool_owed:{hash}")])
+            .unwrap();
+
+        // Pass 1: shard sync fails after unlinking `pool_blob`. Row MUST remain queued.
+        let sync_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_ref = sync_calls.clone();
+        SYNC_POOL_SHARD.with(|c| {
+            *c.borrow_mut() = Some(Box::new(move |_| {
+                calls_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(std::io::Error::other("injected shard sync EIO"))
+            }));
+        });
+        crate::purge::finish_if_pending(&cfg, &conn);
+        assert!(sync_calls.load(std::sync::atomic::Ordering::SeqCst) >= 1, "shard sync must run on pass 1");
+        assert_eq!(
+            crate::purge::pool_owed(&conn).unwrap(),
+            vec![hash.clone()],
+            "failed shard sync must keep hash queued in purge_pool_owed"
+        );
+
+        // Pass 2: file is already absent on disk (`NotFound`), shard sync STILL fails -> row MUST
+        // stay queued until durability barrier actually succeeds.
+        assert!(!pool_blob.exists());
+        let calls_before_pass2 = sync_calls.load(std::sync::atomic::Ordering::SeqCst);
+        crate::purge::finish_if_pending(&cfg, &conn);
+        assert!(
+            sync_calls.load(std::sync::atomic::Ordering::SeqCst) > calls_before_pass2,
+            "retry must still enforce shard sync durability barrier even when file is already absent"
+        );
+        assert_eq!(
+            crate::purge::pool_owed(&conn).unwrap(),
+            vec![hash.clone()],
+            "retry with failing shard sync must keep hash queued even when file is already absent"
+        );
+
+        // Pass 3: healthy shard sync succeeds -> row settles cleanly.
+        SYNC_POOL_SHARD.with(|c| *c.borrow_mut() = None);
+        crate::purge::finish_if_pending(&cfg, &conn);
+        assert!(crate::purge::pool_owed(&conn).unwrap().is_empty(), "queue must settle once shard sync succeeds");
+        drop(conn);
 
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&src.0).unwrap();
