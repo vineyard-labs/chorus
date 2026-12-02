@@ -423,7 +423,7 @@ fn step_strategy() -> impl Strategy<Value = GenStep> {
         1 => (any::<u8>(), prop::option::of(any::<bool>()), prop::option::of(any::<bool>()), prop::option::of(prop_oneof![Just(0i64), Just(5i64)]))
             .prop_map(|(actor, member_names, fronts, delay_min)| GenStep::SetSharing { actor, member_names, fronts, delay_min }),
         1 => (any::<u8>(), any::<u8>()).prop_map(|(actor, msg)| GenStep::ReadMark { actor, msg }),
-        1 => (any::<u8>(), any::<u8>(), 0u8..=2).prop_map(|(actor, ch, mode)| GenStep::Lifecycle { actor, ch, mode }),
+        1 => (any::<u8>(), any::<u8>(), 0u8..=3).prop_map(|(actor, ch, mode)| GenStep::Lifecycle { actor, ch, mode }),
         1 => (any::<u8>(), any::<u8>(), 0u8..=2).prop_map(|(follower, target, mode)| GenStep::FollowAction { follower, target, mode }),
         1 => any::<u8>().prop_map(|msg| GenStep::PurgeMessage { msg }),
         1 => any::<bool>().prop_map(|open| GenStep::RestoreToggle { open }),
@@ -1963,11 +1963,18 @@ impl WorldHarness {
                 let a = (*actor as usize) % self.accounts.len();
                 let acct_scope = format!("account:{}", self.accounts[a].id);
                 if matches!(action, PollOpKind::PostClose) {
-                    if self.posts.is_empty() {
+                    // Sample across both posts and messages (including message polls) to verify
+                    // kind-scoped `post.poll_close` lookup parity (Wave 11 Opus p5 M1).
+                    let total = self.posts.len() + self.messages.len();
+                    if total == 0 {
                         return None;
                     }
-                    let post = &self.posts[(*msg as usize) % self.posts.len()];
-                    let pid = post.id.clone();
+                    let idx = (*msg as usize) % total;
+                    let pid = if idx < self.posts.len() {
+                        self.posts[idx].id.clone()
+                    } else {
+                        self.messages[idx - self.posts.len()].id.clone()
+                    };
                     let op = self.next_op(a, 0, "post.poll_close", &acct_scope, Some(&pid), json!({}));
                     return Some((a, 0, op, false, None, None));
                 }
@@ -2133,12 +2140,29 @@ impl WorldHarness {
             GenStep::Lifecycle { actor, ch, mode } => {
                 let a = (*actor as usize) % self.accounts.len();
                 let (ch_id, scope) = self.channels[(*ch as usize) % self.channels.len()].clone();
-                let op = match mode % 3 {
+                let op = match mode % 4 {
                     0 => self.next_op(a, 0, "channel.archive", &scope, Some(&ch_id), json!({})),
                     1 => self.next_op(a, 0, "channel.delete", &scope, Some(&ch_id), json!({})),
-                    _ => {
+                    2 => {
                         let dm_id = self.sp_dm.clone();
                         self.next_op(a, 0, "space.delete", &format!("space:{dm_id}"), Some(&dm_id), json!({}))
+                    }
+                    _ => {
+                        // Soft-delete one of Alpha's public seeded posts (leaving indices 0..2
+                        // private A.4 probe posts untouched) to exercise M2 deleted-post polls.
+                        if self.posts.len() <= 2 {
+                            return None;
+                        }
+                        let pid = self.posts[2 + ((*ch as usize) % (self.posts.len() - 2))].id.clone();
+                        let sc_a = format!("account:{}", self.accounts[0].id);
+                        return Some((
+                            0,
+                            0,
+                            self.next_op(0, 0, "post.delete", &sc_a, Some(&pid), json!({})),
+                            false,
+                            None,
+                            None,
+                        ));
                     }
                 };
                 Some((a, 0, op, false, None, None))

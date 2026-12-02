@@ -223,15 +223,25 @@ fn accept_op(
     // pushed one could publish made-up totals. Refused before any target check so a tally can
     // never probe a message's existence, visibility or erasure (round 6 finding 2). A restore may
     // carry the server's own original tally op back with it.
-    if matches!(o.kind.as_str(), "message.poll_tally" | "post.poll_tally")
-        && s.device_id != SERVER_DEVICE
-        && !(preserved && o.device_id.as_deref() == Some(SERVER_DEVICE))
-    {
+    let server_authored = s.device_id == SERVER_DEVICE || (preserved && o.device_id.as_deref() == Some(SERVER_DEVICE));
+    if matches!(o.kind.as_str(), "message.poll_tally" | "post.poll_tally") && !server_authored {
         return Ok(refused(
             &o,
             crate::perms::WriteDenial::standing(
                 crate::perms::StandingSite::ServerOnlyTally,
                 "poll totals are computed by the server",
+            ),
+        ));
+    }
+    // Follow requests and a follower's prefs are written by the server on the follower's behalf
+    // (follows.rs); a client forging one could make someone else receive its switches. Refused
+    // before any target check so a device can never probe another account's follow ids.
+    if matches!(o.kind.as_str(), "follow.request" | "follow.set_prefs") && !server_authored {
+        return Ok(refused(
+            &o,
+            crate::perms::WriteDenial::standing(
+                crate::perms::StandingSite::ServerOnlyFollow,
+                format!("{} goes through /api/v1/follows", o.kind),
             ),
         ));
     }
@@ -314,18 +324,6 @@ fn accept_op(
     // slow mode (D-076): not refused, held: the device sends it again when the wait is over
     if !preserved && let Some((why, wait_ms)) = crate::perms::slow_mode(conn, &author, &o, now)? {
         return Ok((AckResult::later(o.id, "slow_mode", why, wait_ms), None));
-    }
-    // Follow requests and a follower's prefs are written by the server on the follower's behalf
-    // (follows.rs); a client forging one could make someone else receive its switches.
-    let server_authored = s.device_id == SERVER_DEVICE || (preserved && o.device_id.as_deref() == Some(SERVER_DEVICE));
-    if matches!(o.kind.as_str(), "follow.request" | "follow.set_prefs") && !server_authored {
-        return Ok(refused(
-            &o,
-            crate::perms::WriteDenial::standing(
-                crate::perms::StandingSite::ServerOnlyFollow,
-                format!("{} goes through /api/v1/follows", o.kind),
-            ),
-        ));
     }
     // a vote must be one of the author's members, on a poll its account can read (D-081)
     if let Some((why, early)) = match crate::polls::vote_denied(conn, &author, &o, now)? {
@@ -580,12 +578,42 @@ fn kinds_writing(table: &str) -> &'static str {
 /// foreign channel (review r9 high 1) or overwrite another account's `poll_close`.
 pub(crate) fn foreign_scope(conn: &Connection, author: &str, o: &Op, replay: bool) -> anyhow::Result<Option<String>> {
     let Some(spec) = op::spec(&o.kind) else { return Ok(None) };
+    // A follower's prefs live in the *follower's* scope (D-066), not the follow's first scope
+    // (the target's account). Check that scope matches the follow's `follower_account_id` when
+    // known, through the single `op::follow_prefs_scope_ok` choke point (D-443).
+    if o.kind == "follow.set_prefs" {
+        let Some(id) = o.entity() else { return Ok(None) };
+        let follower: Option<String> = conn
+            .prepare_cached("SELECT follower_account_id FROM follow WHERE id = ?1")?
+            .query_row([id], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten()
+            .filter(|f| !f.is_empty());
+        let follower = match follower {
+            Some(f) => Some(f),
+            None => conn
+                .prepare_cached(&format!(
+                    "SELECT COALESCE(json_extract(op.payload, '$.follower_account_id'), op.account_id)
+                     FROM op
+                     WHERE op.entity_id = ?1 AND op.kind = 'follow.request' AND op.status = 'applied'
+                       AND NOT {}
+                     ORDER BY op.hlc LIMIT 1",
+                    crate::data_locations::is_purged_sql("op")
+                ))?
+                .query_row([id], |r| r.get::<_, Option<String>>(0))
+                .optional()?
+                .flatten()
+                .filter(|f| !f.is_empty()),
+        };
+        return Ok(follower
+            .filter(|f| !op::follow_prefs_scope_ok(&o.scope, f))
+            .map(|_| "that follow belongs to another account".to_string()));
+    }
     let Some(table) = op::home_table(spec) else { return Ok(None) };
     // an account's and a system's row is keyed by the account id itself
     if matches!(o.kind.as_str(), "account.set" | "system.set") {
-        return Ok(
-            (o.scope.strip_prefix("account:") != o.entity()).then(|| format!("{table} belongs to another account"))
-        );
+        return Ok((o.scope.strip_prefix("account:") != o.entity())
+            .then(|| format!("that {table} belongs to another account")));
     }
     if !replay && o.kind == "post.poll_close" {
         return Ok(None);

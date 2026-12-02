@@ -15,8 +15,8 @@ use crate::access::reference::blob::{can_read_attachment, can_read_blob, may_nam
 use crate::access::reference::effects::{Effects, effects};
 use crate::access::reference::journal::{member_profile_open, member_profile_part, post_readable};
 use crate::access::reference::{
-    Action, Answer, ChannelRecord, ErasedRecord, Gate, HOLD_RETRY_MS, MAX_THREAD_DEPTH, Mode, Object, Principal,
-    READ_ONLY_CODE, SERVER_DEVICE, SpaceRecord, Subject, TOO_DEEP_CODE, TOO_DEEP_MESSAGE, TraceStep, World,
+    Action, Answer, ChannelRecord, ErasedKind, ErasedRecord, Gate, HOLD_RETRY_MS, MAX_THREAD_DEPTH, Mode, Object,
+    Principal, READ_ONLY_CODE, SERVER_DEVICE, SpaceRecord, Subject, TOO_DEEP_CODE, TOO_DEEP_MESSAGE, TraceStep, World,
     classify_channel, classify_message, subject_id, valid_message_visibility,
 };
 use crate::emoji;
@@ -294,16 +294,20 @@ fn g0_write_shape(
         return record_write_fail(trace, Gate::G0Shape, "front_ownership", "forbidden", why);
     }
     // Defer `message` / `channel` entity foreign-scope check to G5 when op is in an existing space (§2.4, §2.9),
-    // and skip `post.poll_close` in Live mode so readability/hold and poll-close ownership answer first
-    // without leaking private/purged post existence (A.4, §2.3).
+    // skip `post.poll_close` in Live mode so readability/hold and poll-close ownership answer first
+    // without leaking private/purged post existence (A.4, §2.3), and defer server-only kinds so G1
+    // refuses client pushes before any target lookup (no Live existence oracle).
     let defer_space_entity = op.scope.starts_with("space:")
         && (op.kind.starts_with("message.")
             || op.kind.starts_with("channel.")
             || matches!(op.kind.as_str(), "handover.ack" | "checklist.set"))
         && w.spaces.contains_key(op.scope.strip_prefix("space:").unwrap_or(""));
     let defer_post_poll_close = !preserved && op.kind == "post.poll_close";
+    let defer_server_only =
+        matches!(op.kind.as_str(), "message.poll_tally" | "post.poll_tally" | "follow.request" | "follow.set_prefs");
     if !defer_space_entity
         && !defer_post_poll_close
+        && !defer_server_only
         && let Some(why) = check_foreign_scope(w, op)
     {
         return record_write_fail(trace, Gate::G0Shape, "foreign_scope", "forbidden", why);
@@ -1539,41 +1543,48 @@ fn apply_hold_rule(
     target_kind: TargetKind,
     trace: &mut Vec<TraceStep>,
 ) -> Answer {
-    // Check own-target rows (§2.3) first: own items never leak others' existence
-    let target_id = match target_obj {
+    // Check own-target rows (§2.3) first: own items never leak others' existence.
+    // `Object::Post(id)` for `post.poll_close` enters ONLY the own-erased-post check and never
+    // falls into the `w.messages` own-message channel `view` branch (Wave 11 Opus p5 M1).
+    let erased_id = match target_obj {
         Object::Message(id) | Object::Poll(id) | Object::Erased(id) | Object::Unknown(id) => Some(id.as_str()),
         Object::Post(id) if op.kind == "post.poll_close" => Some(id.as_str()),
         _ => None,
     };
-    if let Some(tid) = target_id {
-        if let Some(er) = w.erased.get(tid)
-            && er.account_id.as_deref() == Some(s.account.as_str())
+    if let Some(tid) = erased_id
+        && let Some(er) = w.erased.get(tid)
+        && er.account_id.as_deref() == Some(s.account.as_str())
+        && (op.kind != "post.poll_close" || er.kind == ErasedKind::Post)
+    {
+        let text = if matches!(op.kind.as_str(), "poll.vote" | "poll.nudge" | "message.poll_close" | "post.poll_close")
         {
-            let text =
-                if matches!(op.kind.as_str(), "poll.vote" | "poll.nudge" | "message.poll_close" | "post.poll_close") {
-                    "that poll was erased"
-                } else {
-                    "that message was erased"
-                };
-            trace.push(TraceStep {
-                gate: Gate::G4Item,
-                passed: false,
-                rule: "erased_own_target".into(),
-                detail: text.into(),
-            });
-            return Answer::deny(Gate::G4Item, "forbidden", text, false, trace.clone());
-        }
-        if let Some(m) = w.messages.get(tid)
-            && m.account_id.as_deref() == Some(s.account.as_str())
-        {
-            return Answer::deny(
-                Gate::G2Reach,
-                "forbidden",
-                format!("you don't have the {} permission in this channel", perm_label_for_op(op)),
-                false,
-                trace.clone(),
-            );
-        }
+            "that poll was erased"
+        } else {
+            "that message was erased"
+        };
+        trace.push(TraceStep {
+            gate: Gate::G4Item,
+            passed: false,
+            rule: "erased_own_target".into(),
+            detail: text.into(),
+        });
+        return Answer::deny(Gate::G4Item, "forbidden", text, false, trace.clone());
+    }
+    let msg_target_id = match target_obj {
+        Object::Message(id) | Object::Poll(id) | Object::Erased(id) | Object::Unknown(id) => Some(id.as_str()),
+        _ => None,
+    };
+    if let Some(tid) = msg_target_id
+        && let Some(m) = w.messages.get(tid)
+        && m.account_id.as_deref() == Some(s.account.as_str())
+    {
+        return Answer::deny(
+            Gate::G2Reach,
+            "forbidden",
+            format!("you don't have the {} permission in this channel", perm_label_for_op(op)),
+            false,
+            trace.clone(),
+        );
     }
 
     // `ACCESS.md` §2.3 (D-480): a send/forward into a destination channel that is hidden or that
@@ -2352,6 +2363,28 @@ fn check_front_write_ownership(w: &World, author: &str, op: &Op) -> Option<Strin
 
 fn check_foreign_scope(w: &World, op: &Op) -> Option<String> {
     let Known::Yes(spec) = op::validate(op).ok()? else { return None };
+    // A follower's prefs live in the *follower's* scope (D-066), not the follow's first scope
+    // (the target's account). Check that scope matches the follow's `follower_account_id` when
+    // known, through the single `op::follow_prefs_scope_ok` choke point (D-443).
+    if op.kind == "follow.set_prefs" {
+        let id = op.entity()?;
+        let follower =
+            w.follows.get(id).map(|f| f.follower_account_id.as_str()).filter(|f| !f.is_empty()).or_else(|| {
+                w.entity_ops.get(&("follow".to_string(), id.to_string())).and_then(|ops| {
+                    ops.iter().find(|o| o.kind == "follow.request").and_then(|o| {
+                        o.payload
+                            .get("follower_account_id")
+                            .and_then(Value::as_str)
+                            .or(o.account_id.as_deref())
+                            .or_else(|| o.scope.strip_prefix("account:"))
+                            .filter(|f| !f.is_empty())
+                    })
+                })
+            });
+        return follower
+            .filter(|f| !op::follow_prefs_scope_ok(&op.scope, f))
+            .map(|_| "that follow belongs to another account".to_string());
+    }
     let table = op::home_table(spec)?;
     if matches!(op.kind.as_str(), "account.set" | "system.set") {
         return (op.scope.strip_prefix("account:") != op.entity())

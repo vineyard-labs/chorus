@@ -493,9 +493,10 @@ pub fn spec(kind: &str) -> Option<&'static KindSpec> {
 /// The row an op writes into, for the rule that an entity lives in the scope it was made in
 /// (SYNC.md §3, D-443). Element sets keyed by the entity id belong to their parent row (a bucket's
 /// assignments are the bucket's); sets keyed by the payload alone (reactions, highlights) have no
-/// such row. `follow.set_prefs` (D-066) and `poll.vote` / `poll.nudge` (D-086) return `None`
-/// because they live in the acting account's own scope while naming a follow or poll from another
-/// scope.
+/// such row. `follow.set_prefs` (D-066) returns `None` here because it lives in the *follower's*
+/// scope rather than the target's (checked via [`follow_prefs_scope_ok`]); `poll.vote` and
+/// `poll.nudge` (D-086) return `None` because they live in the voter's own scope. Derived poll
+/// tallies (`message.poll_tally`, `post.poll_tally`) always live in their parent's own scope.
 pub fn home_table(spec: &KindSpec) -> Option<&'static str> {
     use Action::*;
     match spec.action {
@@ -507,20 +508,28 @@ pub fn home_table(spec: &KindSpec) -> Option<&'static str> {
             "space_member" => Some("space"),
             _ => None,
         },
-        // a follower's prefs are the one op on a follow kept in the follower's scope (D-066);
-        // poll votes and nudges live in the voter's own scope (D-086).
+        // a follower's prefs are the one op on a follow kept in the follower's scope (D-066,
+        // checked by `follow_prefs_scope_ok`); poll votes and nudges live in the voter's own scope
+        // (D-086). Derived tallies always live in the parent message/post's scope.
         Special => match spec.kind {
             "follow.request" | "follow.accept" | "follow.set_ceiling" | "follow.end" => Some("follow"),
-            "message.pin" | "message.unpin" | "handover.ack" | "checklist.set" | "message.poll_close" => {
-                Some("message")
-            }
-            "post.poll_close" => Some("post"),
+            "message.pin" | "message.unpin" | "handover.ack" | "checklist.set" | "message.poll_close"
+            | "message.poll_tally" => Some("message"),
+            "post.poll_close" | "post.poll_tally" => Some("post"),
             "space.set_role" | "space.set_roles" | "space.set_permission" | "space.set_sharing" => Some("space"),
             "channel.set_permission" => Some("channel"),
             _ => None,
         },
         Front | NamedFront | Admin => None, // fronts.rs: only in the owning account's scope
     }
+}
+
+/// Whether a `follow.set_prefs` op's scope matches the follow's own follower account (D-066,
+/// D-443). Both the server (`ingest::foreign_scope`) and the reference evaluator
+/// (`gates::check_foreign_scope`) call this one helper so a forged replay in another account's
+/// scope cannot overwrite someone else's follow preferences.
+pub fn follow_prefs_scope_ok(scope: &str, follower_account: &str) -> bool {
+    !follower_account.is_empty() && scope.strip_prefix("account:") == Some(follower_account)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
