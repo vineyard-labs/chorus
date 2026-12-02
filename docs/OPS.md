@@ -338,7 +338,9 @@ Four questions a local backup answers, kept apart (round 5, D-466):
   any `<hash>.part-*`/`<hash>.bad-*` siblings — removing stranded siblings even when a snapshot still
   names `<hash>`; work blocked by an active run or I/O error stays in the purge's own durable queue,
   which every later purge pass, every start and the nightly loop's background pass retry in bounded
-  batches): the pool holds no plaintext for good.
+  batches): the pool holds no plaintext for good. If `purge.pool_owed` stays above zero, check the
+  backup directory for a `chorus-*` subdirectory containing `verified.json` without `manifest.json`
+  and remove it.
   **Pre-migration snapshots** (`pre-migrate-<ms>.db`, taken before every migration) are kept
   two-deep once a nightly snapshot on the current schema exists: they are a rollback aid, not an
   archive. They are written under `.unfinished-pre-migrate-<ms>.db` and renamed only once whole; an

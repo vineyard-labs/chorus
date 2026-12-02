@@ -675,18 +675,26 @@ fn exclusive_pool_claim(root: &Path) -> std::io::Result<Option<crate::private_fs
     }
 }
 
-/// The pool's shared claim, asked again for up to [`POOL_WAIT`] while an exclusive holder
-/// (rotation, reclaim, or a purge's pool step) briefly owns the pool.
+/// The pool's shared claim. On Unix this blocks cleanly on `flock(LockShared)` so a long
+/// exclusive rotation or reclaim does not time out a concurrent backup; on Windows, where a
+/// share-mode open cannot block, it retries [`PoolLock::try_share`] for up to [`POOL_WAIT`].
 fn share_pool_claim(root: &Path) -> std::io::Result<crate::private_fs::PoolLock> {
-    let started = std::time::Instant::now();
-    loop {
-        if let Some(claim) = crate::private_fs::PoolLock::try_share(root)? {
-            return Ok(claim);
+    #[cfg(unix)]
+    {
+        crate::private_fs::PoolLock::share(root)
+    }
+    #[cfg(not(unix))]
+    {
+        let started = std::time::Instant::now();
+        loop {
+            if let Some(claim) = crate::private_fs::PoolLock::try_share(root)? {
+                return Ok(claim);
+            }
+            if started.elapsed() >= POOL_WAIT {
+                return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "the backup pool is busy"));
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
-        if started.elapsed() >= POOL_WAIT {
-            return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "the backup pool is busy"));
-        }
-        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -6546,11 +6554,13 @@ mod tests {
             fs::set_permissions(&ro_snap, fs::Permissions::from_mode(0o555)).unwrap();
         }
         #[cfg(not(unix))]
-        {
-            let mut perms = fs::metadata(ro_snap.join(VERIFIED)).unwrap().permissions();
+        let orig_perms = {
+            let orig = fs::metadata(ro_snap.join(VERIFIED)).unwrap().permissions();
+            let mut perms = orig.clone();
             perms.set_readonly(true);
             fs::set_permissions(ro_snap.join(VERIFIED), perms).unwrap();
-        }
+            orig
+        };
         let ro_err = format!("{:#}", restore(&ro_snap, &src.0.join("ro-dest")).unwrap_err());
         assert!(!ro_err.to_ascii_lowercase().contains("permission"), "masked defect with permission err: {ro_err}");
         #[cfg(unix)]
@@ -6560,9 +6570,7 @@ mod tests {
         }
         #[cfg(not(unix))]
         if ro_snap.join(VERIFIED).exists() {
-            let mut perms = fs::metadata(ro_snap.join(VERIFIED)).unwrap().permissions();
-            perms.set_readonly(false);
-            let _ = fs::set_permissions(ro_snap.join(VERIFIED), perms);
+            let _ = fs::set_permissions(ro_snap.join(VERIFIED), orig_perms);
         }
 
         fs::remove_dir_all(&ro_root).unwrap();

@@ -158,6 +158,7 @@ impl PoolLock {
 
     /// Try once to join the runs copying into the pool without blocking. Returns `Ok(None)` when an
     /// exclusive holder owns the pool right now, and propagates non-contention I/O errors immediately.
+    #[cfg_attr(unix, allow(dead_code))]
     pub(crate) fn try_share(root: &Path) -> std::io::Result<Option<Self>> {
         #[cfg(windows)]
         {
