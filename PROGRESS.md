@@ -304,3 +304,4 @@ Newest last. Format: `YYYY-MM-DD agent — what happened (commit)`. Entries befo
 - 2026-12-03 GPT-6-sol — W11-ROLE Read the core role projection in the reference and verify equal-clock server and reference decisions in both arrival orders.
 
 - 2026-12-03 GPT-6-sol — W11-SNAPSHOT review follow-up: skip startup snapshots when Web Locks are unavailable and withdraw an opening snapshot synchronously on a newer commit notification. Both regressions passed with all 81 web sync tests and zero Svelte errors or warnings.
+- 2026-12-03 GPT-6-sol — ACCESS-1a scope-index guard: encapsulate the reference first-scope map and scan every raw field access; planted borrow and mutation cases fail the guard. The 5 guard, 53 access-damaged, and 6 differential tests passed.

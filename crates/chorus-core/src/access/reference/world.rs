@@ -342,7 +342,7 @@ pub struct World {
     pub seen_ops: BTreeMap<String, Op>,
     pub erased: BTreeMap<String, ErasedRecord>,
     pub accounts: BTreeMap<String, AccountRecord>,
-    pub entity_first_scope: BTreeMap<(String, String), String>,
+    entity_first_scope: BTreeMap<(String, String), String>,
     pub entity_ops: BTreeMap<(String, String), Vec<Op>>,
     pub spaces: BTreeMap<String, SpaceRecord>,
     pub channels: BTreeMap<String, ChannelRecord>,
@@ -546,15 +546,31 @@ impl World {
 }
 
 impl World {
+    /// Scope of the first op on this row. Callers with an op use its catalogue home table.
+    pub(super) fn first_scope(&self, table: &str, id: &str) -> Option<&str> {
+        self.entity_first_scope.get(&(table.to_string(), id.to_string())).map(String::as_str)
+    }
+
+    fn record_first_scope(&mut self, spec: &op::KindSpec, id: &str, scope: &str) {
+        if let Some(table) = op::home_table(spec) {
+            self.entity_first_scope.entry((table.to_string(), id.to_string())).or_insert_with(|| scope.to_string());
+        }
+    }
+
+    fn state_ids_in_account(&self, account: &str) -> impl Iterator<Item = &String> {
+        let scope = format!("account:{account}");
+        self.entity_first_scope
+            .iter()
+            .filter_map(move |((table, id), first)| (table == "custom_state" && *first == scope).then_some(id))
+    }
+
     fn record_op_index(&mut self, ordered: &[&Op], facts: &Facts) {
         for &o in ordered {
             self.seen_ops.insert(o.id.clone(), o.clone());
             if super::is_purged_op(o) {
                 if let Some(eid) = o.entity() {
-                    if let Some(table) = op::spec(&o.kind).and_then(op::home_table) {
-                        self.entity_first_scope
-                            .entry((table.to_string(), eid.to_string()))
-                            .or_insert_with(|| o.scope.clone());
+                    if let Some(spec) = op::spec(&o.kind) {
+                        self.record_first_scope(spec, eid, &o.scope);
                     }
                     let kind = infer_erased_kind(&o.kind);
                     let entry = self.erased.entry(eid.to_string()).or_insert_with(|| ErasedRecord {
@@ -580,11 +596,7 @@ impl World {
             }
             let Ok(op::Known::Yes(spec)) = op::validate(o) else { continue };
             if let Some(eid) = o.entity() {
-                if let Some(table) = op::home_table(spec) {
-                    self.entity_first_scope
-                        .entry((table.to_string(), eid.to_string()))
-                        .or_insert_with(|| o.scope.clone());
-                }
+                self.record_first_scope(spec, eid, &o.scope);
                 self.entity_ops.entry((spec.table.to_string(), eid.to_string())).or_default().push(o.clone());
             }
         }
@@ -633,8 +645,7 @@ impl World {
                 continue;
             }
             let account_id = self
-                .entity_first_scope
-                .get(&("member".into(), id.clone()))
+                .first_scope("member", id)
                 .and_then(|s| s.strip_prefix("account:"))
                 .map(str::to_string)
                 .or_else(|| row.fields.get("created_by_account_id").and_then(Value::as_str).map(str::to_string))
@@ -675,8 +686,7 @@ impl World {
                 continue;
             }
             let account_id = self
-                .entity_first_scope
-                .get(&("member_group".into(), id.clone()))
+                .first_scope("member_group", id)
                 .and_then(|s| s.strip_prefix("account:"))
                 .map(str::to_string)
                 .or_else(|| row.fields.get("created_by_account_id").and_then(Value::as_str).map(str::to_string))
@@ -718,8 +728,7 @@ impl World {
         for (id, row) in proj.rows.get("field_def").into_iter().flatten() {
             if row.exists {
                 let acct = self
-                    .entity_first_scope
-                    .get(&("field_def".into(), id.clone()))
+                    .first_scope("field_def", id)
                     .and_then(|s| s.strip_prefix("account:"))
                     .unwrap_or("")
                     .to_string();
@@ -729,8 +738,7 @@ impl World {
         for (id, row) in proj.rows.get("relationship_type").into_iter().flatten() {
             if row.exists {
                 let acct = self
-                    .entity_first_scope
-                    .get(&("relationship_type".into(), id.clone()))
+                    .first_scope("relationship_type", id)
                     .and_then(|s| s.strip_prefix("account:"))
                     .unwrap_or("")
                     .to_string();
@@ -1032,10 +1040,7 @@ impl World {
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .or_else(|| {
-                    self.entity_first_scope
-                        .get(&("attachment".into(), id.clone()))
-                        .and_then(|s| s.strip_prefix("account:"))
-                        .map(str::to_string)
+                    self.first_scope("attachment", id).and_then(|s| s.strip_prefix("account:")).map(str::to_string)
                 });
             self.attachments.insert(
                 id.clone(),
@@ -1079,12 +1084,8 @@ impl World {
             if !row.exists {
                 continue;
             }
-            let target = self
-                .entity_first_scope
-                .get(&("follow".into(), id.clone()))
-                .and_then(|s| s.strip_prefix("account:"))
-                .unwrap_or("")
-                .to_string();
+            let target =
+                self.first_scope("follow", id).and_then(|s| s.strip_prefix("account:")).unwrap_or("").to_string();
             self.follows.insert(
                 id.clone(),
                 FollowRecord {
@@ -1105,12 +1106,8 @@ impl World {
             if !row.exists {
                 continue;
             }
-            let account_id = self
-                .entity_first_scope
-                .get(&("bucket".into(), id.clone()))
-                .and_then(|s| s.strip_prefix("account:"))
-                .unwrap_or("")
-                .to_string();
+            let account_id =
+                self.first_scope("bucket", id).and_then(|s| s.strip_prefix("account:")).unwrap_or("").to_string();
             let mut members = BTreeSet::new();
             for (elem_key, &is_present) in bucket_sets.into_iter().flatten() {
                 if is_present
@@ -1175,12 +1172,8 @@ impl World {
             if !row.exists {
                 continue;
             }
-            let account_id = self
-                .entity_first_scope
-                .get(&("relationship".into(), id.clone()))
-                .and_then(|s| s.strip_prefix("account:"))
-                .unwrap_or("")
-                .to_string();
+            let account_id =
+                self.first_scope("relationship", id).and_then(|s| s.strip_prefix("account:")).unwrap_or("").to_string();
             self.relationships.insert(
                 id.clone(),
                 ProfileRelationshipRecord {
@@ -1342,10 +1335,8 @@ impl World {
                 })
                 .collect();
             let states: BTreeMap<String, State> = self
-                .entity_first_scope
-                .iter()
-                .filter(|((t, _), s)| t == "custom_state" && *s == &format!("account:{acct}"))
-                .filter_map(|((_, sid), _)| {
+                .state_ids_in_account(&acct)
+                .filter_map(|sid| {
                     self.states
                         .get(sid)
                         .map(|&deleted| (sid.clone(), State { id: sid.clone(), deleted, composition: Vec::new() }))

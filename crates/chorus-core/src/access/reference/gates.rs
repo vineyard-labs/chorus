@@ -2349,10 +2349,9 @@ fn check_front_write_ownership(w: &World, author: &str, op: &Op) -> Option<Strin
         let foreign = match st {
             SubjectType::Member => w.members.get(sid).is_some_and(|m| m.account_id != author),
             SubjectType::Group => w.member_groups.get(sid).is_some_and(|g| g.account_id != author),
-            SubjectType::State => w
-                .entity_first_scope
-                .get(&("custom_state".into(), sid.to_string()))
-                .is_some_and(|sc| sc != &format!("account:{author}")),
+            SubjectType::State => {
+                w.first_scope("custom_state", sid).is_some_and(|sc| sc != format!("account:{author}"))
+            }
         };
         if foreign {
             return Some("front subjects belong to the owning account".into());
@@ -2391,8 +2390,8 @@ fn check_foreign_scope(w: &World, op: &Op) -> Option<String> {
             .then(|| format!("that {table} belongs to another account"));
     }
     let id = op.entity()?;
-    let existing_scope = w.entity_first_scope.get(&(table.to_string(), id.to_string()))?;
-    if existing_scope != &op.scope {
+    let existing_scope = w.first_scope(table, id)?;
+    if existing_scope != op.scope {
         let whose = if op.scope.starts_with("space:") { "is in another space" } else { "belongs to another account" };
         return Some(format!("that {table} {whose}"));
     }
