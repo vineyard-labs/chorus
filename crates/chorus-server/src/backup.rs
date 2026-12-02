@@ -676,9 +676,62 @@ pub fn reclaim_pool(cfg: &Config) -> anyhow::Result<usize> {
     reclaim_pool_in(pinned.path())
 }
 
-/// The complete files the copied database names, into the shared pool under `root`. A pool entry/// that is already there with the right bytes is reused; one with the right name and the wrong bytes
-/// is set aside for inspection and copied again, so a power loss cannot wedge every later backup
-/// (M1). A new copy is written, hashed and synced in one pass, and only then given its name.
+fn inspect_pool_target(path: &Path) -> anyhow::Result<(String, u64)> {
+    #[cfg(test)]
+    if let Some(res) = INSPECT_POOL_TARGET.with(|c| c.borrow().as_ref().and_then(|f| f(path))) {
+        return res;
+    }
+    digest(path)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PoolTargetState {
+    Valid,
+    Missing,
+    Quarantine,
+}
+
+/// Inspect a canonical pool entry once before touching disk: transient I/O errors propagate without
+/// disturbing the entry, non-regular entries or proven digest mismatches are flagged for quarantine
+/// *after* the replacement copy is written, verified, and synced (Astra D7 final H3).
+fn classify_pool_target(target: &Path, expected_hash: &str, expected_size: u64) -> anyhow::Result<PoolTargetState> {
+    let state = match target.symlink_metadata() {
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                PoolTargetState::Quarantine
+            } else {
+                match inspect_pool_target(target) {
+                    Ok((hash, size)) if hash == expected_hash && size == expected_size => PoolTargetState::Valid,
+                    Ok(_) => PoolTargetState::Quarantine,
+                    Err(error)
+                        if error.chain().any(|cause| {
+                            cause
+                                .downcast_ref::<std::io::Error>()
+                                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                        }) =>
+                    {
+                        PoolTargetState::Missing
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => PoolTargetState::Missing,
+        Err(error) => return Err(error.into()),
+    };
+    #[cfg(test)]
+    AFTER_TARGET_INSPECT.with(|c| {
+        if let Some(f) = c.borrow().as_ref() {
+            f(target);
+        }
+    });
+    Ok(state)
+}
+
+/// The complete files the copied database names, into the shared pool under `root`. A pool entry
+/// that is already there with the right bytes is reused; one with the right name and the wrong bytes
+/// or a non-regular target is replaced only *after* a new copy is written, hashed, and synced in
+/// one pass, and inspection I/O errors propagate without moving the canonical entry (M1, Astra H3).
 fn copy_blobs(
     cfg: &Config,
     root: &Path,
@@ -697,29 +750,16 @@ fn copy_blobs(
         let target = blob_path(&root.join(BLOB_POOL), &entry.hash)?;
         let (actual_hash, actual_size) = digest(&source)?;
         ensure!(actual_hash == entry.hash && actual_size == entry.size, "source blob mismatch");
-        // A pool entry with the right name and the wrong bytes is what a power loss (or an older
-        // build) leaves. Keep it aside for inspection and write the good copy: one bad entry must
-        // not fail every later backup (M1).
-        // Only a regular file with the right digest is reused. `exists()` follows symlinks, so a
-        // link to a matching file would be copied by reference (and a dangling link skipped the
-        // quarantine); `symlink_metadata` refuses both (M1).
-        let reusable = target.symlink_metadata().is_ok_and(|meta| {
-            meta.file_type().is_file()
-                && matches!(digest(&target), Ok((hash, size)) if hash == entry.hash && size == entry.size)
-        });
-        if !reusable && target.symlink_metadata().is_ok() {
-            let aside = target.with_extension(format!("bad-{:08x}", rand::random::<u32>()));
-            fs::rename(&target, &aside)?;
-        }
-        if target.symlink_metadata().is_err() {
+        let state = classify_pool_target(&target, &entry.hash, entry.size)?;
+        if state != PoolTargetState::Valid {
             let shard = target.parent().unwrap();
             fs::create_dir_all(shard)?;
             new_dirs.insert(shard.to_path_buf());
             new_dirs.extend(shard.parent().map(Path::to_path_buf));
             let part = target.with_extension(format!("part-{:08x}", rand::random::<u32>()));
-            // One pass writes, hashes and syncs, and the name exists only after the data is on
-            // disk (M1): a crash can leave a `part-` file, never a short blob under its hash that
-            // every later backup then reads and refuses.
+            // One pass writes, hashes and syncs before touching `target` (M1, Astra H3): a crash or
+            // failed sync can leave `target` intact and cleans `part-`, never leaving a missing or
+            // quarantined canonical blob.
             let mut file = crate::private_fs::create_private_file(&part)?;
             let copied = copy_hashed_with(&source, &mut file, sync_file);
             drop(file);
@@ -733,6 +773,17 @@ fn copy_blobs(
             if copied_hash != entry.hash || copied_size != entry.size {
                 let _ = fs::remove_file(&part);
                 anyhow::bail!("blob changed during backup");
+            }
+            if state == PoolTargetState::Quarantine {
+                let aside = target.with_extension(format!("bad-{:08x}", rand::random::<u32>()));
+                match fs::rename(&target, &aside) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        let _ = fs::remove_file(&part);
+                        return Err(error.into());
+                    }
+                }
             }
             // A failed move must not leave the part file behind (M1).
             publish_pool_blob(&part, &target)?;
@@ -968,6 +1019,13 @@ thread_local! {
     static BEFORE_DB_COPY: std::cell::RefCell<Option<AfterDbCopy>> = const { std::cell::RefCell::new(None) };
     /// Tests only: barrier hook run inside `take_with_sync_dir` right before writing `manifest.json`.
     static BEFORE_MANIFEST: std::cell::RefCell<Option<AfterDbCopy>> = const { std::cell::RefCell::new(None) };
+    /// Tests only: intercept `inspect_pool_target` to inject transient I/O errors on a pool file.
+    #[allow(clippy::type_complexity)]
+    static INSPECT_POOL_TARGET: std::cell::RefCell<Option<Box<dyn Fn(&Path) -> Option<anyhow::Result<(String, u64)>>>>> =
+        const { std::cell::RefCell::new(None) };
+    /// Tests only: run right after initial pool target inspection to simulate a concurrent shared
+    /// writer publishing the canonical pool blob.
+    static AFTER_TARGET_INSPECT: std::cell::RefCell<Option<AfterDbCopy>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Arm (or disarm with `None`) what [`take`] runs after the database copy and before it copies any
@@ -5942,6 +6000,122 @@ mod tests {
         rotate(&cfg).unwrap();
         assert!(older.join(MANIFEST_NAME).is_file(), "legacy equal-order copy without capture order must stay");
         assert!(newer.join(MANIFEST_NAME).is_file(), "keeper must stay");
+
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    fn bad_pool_siblings(pool_blob: &Path, hash: &str) -> Vec<PathBuf> {
+        fs::read_dir(pool_blob.parent().unwrap())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.file_name().is_some_and(|n| is_hash_sibling_name(&n.to_string_lossy(), hash)))
+            .collect()
+    }
+
+    /// Astra D7 final H3: a transient I/O error reading an existing valid pool entry during backup
+    /// must propagate without renaming the canonical blob aside or breaking existing verified
+    /// snapshots, even when a replacement write/sync would also fail or reclaim runs next.
+    #[test]
+    fn transient_pool_read_error_preserves_canonical_blob_for_existing_snapshots() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-pool-ioerr-h3-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (cfg, hash) = data_with_one_attachment(&src.0);
+        let snap1 = create(&cfg, None).unwrap();
+        let pool_blob = blob_path(&cfg.backup_dir().join(BLOB_POOL), &hash).unwrap();
+        assert!(pool_blob.is_file());
+
+        // Inject a one-shot EIO when reading existing canonical pool blob H, paired with a failing
+        // replacement sync (as on a full backup volume).
+        let once = std::sync::atomic::AtomicBool::new(false);
+        INSPECT_POOL_TARGET.with(|c| {
+            *c.borrow_mut() = Some(Box::new(move |_| {
+                if !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    Some(Err(anyhow::Error::new(std::io::Error::other("injected transient EIO"))))
+                } else {
+                    None
+                }
+            }));
+        });
+        let err = create_with(&cfg, None, |_| Err(std::io::Error::other("injected full-volume sync error")));
+        INSPECT_POOL_TARGET.with(|c| *c.borrow_mut() = None);
+        assert!(err.is_err(), "transient inspection EIO or sync failure must fail the second backup");
+
+        // Reclaim runs on schedule/afterwards: the canonical blob must never have been moved to
+        // `.bad-*` where reclaim would delete the earlier snapshot's only copy.
+        let _ = reclaim_pool(&cfg);
+        assert!(pool_blob.is_file(), "canonical pool blob must remain in place after transient inspection I/O error");
+        assert!(
+            bad_pool_siblings(&pool_blob, &hash).is_empty(),
+            "transient read error must not quarantine valid pool blob"
+        );
+        let restored = src.0.join("restored-1");
+        restore(&snap1, &restored).unwrap();
+        assert_eq!(restored_blob_count(&restored).unwrap(), 1);
+
+        fs::remove_dir_all(cfg.backup_dir()).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// Astra D7 final H3: a proven mismatch in the pool must not remove or quarantine the existing
+    /// canonical entry until the replacement has been completely written, verified, and synced.
+    #[test]
+    fn corrupt_pool_blob_is_not_removed_before_replacement_sync_succeeds() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src =
+            crate::private_fs::Tree(target.join(format!("backup-pool-corrupt-h3-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (cfg, hash) = data_with_one_attachment(&src.0);
+        let root = cfg.backup_dir();
+        private_root(&root).unwrap();
+        let pool_blob = blob_path(&root.join(BLOB_POOL), &hash).unwrap();
+        fs::create_dir_all(pool_blob.parent().unwrap()).unwrap();
+        fs::write(&pool_blob, b"short").unwrap();
+
+        let err = create_with(&cfg, None, |_| Err(std::io::Error::other("injected full-volume sync failure")));
+        assert!(err.is_err());
+        assert!(pool_blob.is_file(), "existing canonical entry must remain untouched when replacement sync fails");
+        assert!(bad_pool_siblings(&pool_blob, &hash).is_empty(), "must not quarantine or create .part- leftovers");
+
+        // Once replacement succeeds, it atomically replaces the corrupt entry and restores cleanly.
+        let snap = create(&cfg, None).unwrap();
+        assert_eq!(digest(&pool_blob).unwrap(), (hash.clone(), b"attachment".len() as u64));
+        assert_eq!(bad_pool_siblings(&pool_blob, &hash).len(), 1);
+        restore(&snap, &src.0.join("restored")).unwrap();
+
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// Astra D7 final H3: a canonical pool blob published concurrently by another shared writer
+    /// between initial target inspection and publish must not be misclassified as corrupt or moved
+    /// to `.bad-*`.
+    #[test]
+    fn concurrent_shared_writer_publishing_pool_blob_is_not_quarantined_as_bad() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-pool-race-h3-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (cfg, hash) = data_with_one_attachment(&src.0);
+        let root = cfg.backup_dir();
+        private_root(&root).unwrap();
+        let pool_blob = blob_path(&root.join(BLOB_POOL), &hash).unwrap();
+        assert!(!pool_blob.exists());
+
+        AFTER_TARGET_INSPECT.with(|c| {
+            *c.borrow_mut() = Some(Box::new(|target_path| {
+                fs::create_dir_all(target_path.parent().unwrap()).unwrap();
+                fs::write(target_path, b"attachment").unwrap();
+            }));
+        });
+        let snap = create(&cfg, None).unwrap();
+        AFTER_TARGET_INSPECT.with(|c| *c.borrow_mut() = None);
+
+        assert!(bad_pool_siblings(&pool_blob, &hash).is_empty(), "raced concurrent publication became .bad-*");
+        assert_eq!(digest(&pool_blob).unwrap(), (hash, b"attachment".len() as u64));
+        restore(&snap, &src.0.join("restored")).unwrap();
 
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&src.0).unwrap();
