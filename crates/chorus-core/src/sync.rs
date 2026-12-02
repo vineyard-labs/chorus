@@ -5459,4 +5459,30 @@ mod tests {
         replica.store.add_local(edit_msg.clone());
         assert_eq!(replica.store.parent_state(&edit_msg.id), ParentState::Confirmed);
     }
+
+    /// Wave 11 Opus p5 Finding L1: `op::home_table` and `sync::entity_table` answer the same
+    /// "which parent row does this op's entity name" question for every catalogue kind that
+    /// belongs to a home table. Guard against drift across the entire `op::CATALOGUE`.
+    #[test]
+    fn home_table_matches_entity_table_across_entire_catalogue() {
+        assert!(!op::CATALOGUE.is_empty());
+        let entity = crate::id::new_id(730, [9; 10]);
+        for (i, spec) in op::CATALOGUE.iter().enumerate() {
+            let scope = match spec.scope {
+                op::ScopeKind::Account => format!("account:{entity}"),
+                op::ScopeKind::Space => format!("space:{entity}"),
+                op::ScopeKind::Server => "server".into(),
+            };
+            let op = local_op(730 + i as u64, spec.kind, &scope, Some(&entity), serde_json::json!({}));
+            if let Some(home) = op::home_table(spec) {
+                assert_eq!(
+                    entity_table(&op),
+                    Some(home),
+                    "kind `{}`: op::home_table={home:?} disagrees with sync::entity_table={:?}",
+                    spec.kind,
+                    entity_table(&op)
+                );
+            }
+        }
+    }
 }

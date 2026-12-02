@@ -21,6 +21,13 @@
 //! 6. `fn home_table` is defined only in `crates/chorus-core/src/op.rs`, and all first-scope table
 //!    consumers (`ingest.rs::kinds_writing`, `ingest.rs::foreign_scope`,
 //!    `gates.rs::check_foreign_scope`, `world.rs::record_op_index`) route through `op::home_table`.
+//! 7. Every `.entity_first_scope.entry(` / `.entity_first_scope.get(` access in
+//!    `crates/chorus-core/src` either lives in an explicit fixed-table reader
+//!    ([`FIXED_TABLE_FIRST_SCOPE_READERS`]) or calls `op::home_table` and never passes `.table` as
+//!    the key (Wave 11 Opus p5 L1).
+//! 8. `fn follow_prefs_scope_ok` is defined only in `crates/chorus-core/src/op.rs`, and both
+//!    `ingest.rs::foreign_scope` and `gates.rs::check_foreign_scope` call `op::follow_prefs_scope_ok`
+//!    for `follow.set_prefs` scope matching (Wave 11 Opus p5 H1/L1).
 
 mod common;
 
@@ -44,6 +51,40 @@ const HOME_TABLE_CALLERS: &[(&str, &str)] = &[
     ("crates/chorus-server/src/ingest.rs", "foreign_scope"),
     ("crates/chorus-core/src/access/reference/gates.rs", "check_foreign_scope"),
     ("crates/chorus-core/src/access/reference/world.rs", "record_op_index"),
+];
+
+/// Functions that answer `follow.set_prefs` scope matching (D-066, D-443): both server and
+/// reference must call `chorus_core::op::follow_prefs_scope_ok`.
+const FOLLOW_PREFS_SCOPE_CALLERS: &[(&str, &str)] = &[
+    ("crates/chorus-server/src/ingest.rs", "foreign_scope"),
+    ("crates/chorus-core/src/access/reference/gates.rs", "check_foreign_scope"),
+];
+
+/// Reference-evaluator functions that read `entity_first_scope` for one or more fixed literal
+/// table names (e.g. `"custom_state"`, `"member"`, `"follow"`) rather than deriving a table from
+/// an op's kind/spec. Any other function in `crates/chorus-core/src` that reads or writes
+/// `entity_first_scope` via `.get(` / `.entry(` must route through `op::home_table` (L1, D-443).
+const FIXED_TABLE_FIRST_SCOPE_READERS: &[(&str, &str, &str)] = &[
+    (
+        "crates/chorus-core/src/access/reference/gates.rs",
+        "check_front_write_ownership",
+        "reads fixed literal `custom_state` first scope for front subject ownership",
+    ),
+    (
+        "crates/chorus-core/src/access/reference/world.rs",
+        "load_accounts_and_identity_base",
+        "reads fixed literals `member`, `member_group`, `field_def`, `relationship_type` for account ownership",
+    ),
+    (
+        "crates/chorus-core/src/access/reference/world.rs",
+        "load_messages_and_attachments",
+        "reads fixed literal `attachment` fallback owner scope",
+    ),
+    (
+        "crates/chorus-core/src/access/reference/world.rs",
+        "load_social_and_posts",
+        "reads fixed literals `follow`, `bucket`, `relationship` for owning/target account",
+    ),
 ];
 
 /// The one place a created `(table, entity)` pair is built (D-443): `sync::created_dep`. Its
@@ -298,6 +339,117 @@ fn scan_home_table(rel: &str, lexed: &Lexed, excluded: &[(usize, usize)], violat
     }
 }
 
+/// Positions and argument-slice ranges of every `.entity_first_scope.entry(...)` or
+/// `.entity_first_scope.get(...)` call inside `body`, tolerant of whitespace/newlines between
+/// `.`, `entity_first_scope`, `.`, `entry`/`get`, and `(`.
+fn entity_first_scope_calls(body: &[char]) -> Vec<(usize, &'static str, (usize, usize))> {
+    let mut out = Vec::new();
+    for pos in keyword_at(body, "entity_first_scope") {
+        let mut back = pos;
+        while back > 0 && body[back - 1].is_whitespace() {
+            back -= 1;
+        }
+        if back == 0 || body[back - 1] != '.' {
+            continue;
+        }
+        let after_field = skip_ws(body, pos + "entity_first_scope".len());
+        if body.get(after_field) != Some(&'.') {
+            continue;
+        }
+        let method_start = skip_ws(body, after_field + 1);
+        let Some((method, after_method)) = ident_at(body, method_start) else { continue };
+        let method_kind = match method.as_str() {
+            "entry" => "entry",
+            "get" => "get",
+            _ => continue,
+        };
+        let open = skip_ws(body, after_method);
+        if body.get(open) != Some(&'(') {
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut i = open;
+        while i < body.len() {
+            match body[i] {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        out.push((pos, method_kind, (open + 1, i)));
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+/// D-443 (Wave 11 Opus p5 L1): any `.entity_first_scope.entry(` / `.entity_first_scope.get(`
+/// access in `crates/chorus-core/src` must either belong to an explicit fixed-table reader in
+/// [`FIXED_TABLE_FIRST_SCOPE_READERS`] or call `op::home_table`, and must never pass `.table`
+/// directly as its key.
+fn scan_entity_first_scope(rel: &str, lexed: &Lexed, excluded: &[(usize, usize)], violations: &mut Vec<String>) {
+    if !rel.starts_with("crates/chorus-core/src/") {
+        return;
+    }
+    for (name, start, end) in fn_ranges(&lexed.code) {
+        if in_ranges(excluded, start) {
+            continue;
+        }
+        let body = &lexed.code[start..end];
+        let calls_list = entity_first_scope_calls(body);
+        if calls_list.is_empty() {
+            continue;
+        }
+        let is_fixed_reader = FIXED_TABLE_FIRST_SCOPE_READERS.iter().any(|(f, n, _)| *f == rel && *n == name);
+        let has_home_table = has_call(body, &[], "op", "home_table");
+        if !is_fixed_reader && !has_home_table {
+            let line = line_of(&lexed.chars, start);
+            violations.push(format!(
+                "{rel}:{line}: `{name}` accesses `.entity_first_scope.entry/get` without calling `op::home_table` \
+                 (and is not an allow-listed fixed-table reader in `FIXED_TABLE_FIRST_SCOPE_READERS`, D-443)"
+            ));
+        }
+        for (rel_pos, method, (arg_start, arg_end)) in calls_list {
+            let arg = &body[arg_start..arg_end];
+            if contains(arg, ".table") {
+                let line = line_of(&lexed.chars, start + rel_pos);
+                violations.push(format!(
+                    "{rel}:{line}: `{name}` keys `.entity_first_scope.{method}(...)` with `.table`; \
+                     key `entity_first_scope` via `op::home_table` instead (D-443)"
+                ));
+            }
+        }
+    }
+}
+
+/// D-443 (Wave 11 Opus p5 H1/L1): `fn follow_prefs_scope_ok` lives only in
+/// `crates/chorus-core/src/op.rs`, and every caller in [`FOLLOW_PREFS_SCOPE_CALLERS`] must call
+/// `op::follow_prefs_scope_ok`.
+fn scan_follow_prefs_scope_ok(rel: &str, lexed: &Lexed, excluded: &[(usize, usize)], violations: &mut Vec<String>) {
+    for (name, start, end) in fn_ranges(&lexed.code) {
+        if in_ranges(excluded, start) {
+            continue;
+        }
+        let line = line_of(&lexed.chars, start);
+        if name == "follow_prefs_scope_ok" && rel != CORE_OP {
+            violations
+                .push(format!("{rel}:{line}: `fn follow_prefs_scope_ok` must be defined only in `{CORE_OP}` (D-443)"));
+        }
+        if FOLLOW_PREFS_SCOPE_CALLERS.iter().any(|(f, n)| *f == rel && *n == name) {
+            let body = &lexed.code[start..end];
+            if !has_call(body, &[], "op", "follow_prefs_scope_ok") {
+                violations.push(format!(
+                    "{rel}:{line}: `{name}` must call `op::follow_prefs_scope_ok` for `follow.set_prefs` scope matching (D-443)"
+                ));
+            }
+        }
+    }
+}
+
 fn scan_action_create_append(rel: &str, lexed: &Lexed, excluded: &[(usize, usize)], violations: &mut Vec<String>) {
     if ALLOWED_ACTION_CREATE_APPEND.contains(&rel) {
         return;
@@ -386,6 +538,8 @@ fn scan_source(rel: &str, full: &str) -> Vec<String> {
     scan_hand_rolled_created_pair(&rel_norm, &lexed, &excluded, &mut violations);
     scan_delegates(&rel_norm, &lexed, &excluded, &mut violations);
     scan_home_table(&rel_norm, &lexed, &excluded, &mut violations);
+    scan_entity_first_scope(&rel_norm, &lexed, &excluded, &mut violations);
+    scan_follow_prefs_scope_ok(&rel_norm, &lexed, &excluded, &mut violations);
 
     if rel_norm == SERVER_SYNC {
         for ident in FORBIDDEN_SYNC_IDENTS {
@@ -513,6 +667,52 @@ fn home_table_choke_point_is_only_in_core_op() {
         assert!(
             has_call(body, &[], "op", "home_table"),
             "`{rel}::{func}` must call `op::home_table` for first-scope table lookup (D-443)"
+        );
+    }
+}
+
+#[test]
+fn follow_prefs_scope_ok_and_entity_first_scope_guards_hold() {
+    let root = repo_root();
+    let op_text = std::fs::read_to_string(root.join(CORE_OP)).unwrap();
+    let op_lexed = lex(&op_text);
+    let op_excluded = test_module_ranges(&op_lexed.code);
+    let has_def = fn_ranges(&op_lexed.code)
+        .into_iter()
+        .any(|(name, start, _)| !in_ranges(&op_excluded, start) && name == "follow_prefs_scope_ok");
+    assert!(has_def, "`fn follow_prefs_scope_ok` must be defined in `{CORE_OP}`");
+
+    for &(rel, func) in FOLLOW_PREFS_SCOPE_CALLERS {
+        let text = std::fs::read_to_string(root.join(rel)).unwrap();
+        let lexed = lex(&text);
+        let excluded = test_module_ranges(&lexed.code);
+        let found =
+            fn_ranges(&lexed.code).into_iter().find(|(name, start, _)| !in_ranges(&excluded, *start) && name == func);
+        let Some((_, start, end)) = found else {
+            panic!("expected non-test function `{func}` in `{rel}`");
+        };
+        let body = &lexed.code[start..end];
+        assert!(
+            has_call(body, &[], "op", "follow_prefs_scope_ok"),
+            "`{rel}::{func}` must call `op::follow_prefs_scope_ok` for `follow.set_prefs` scope matching (D-443)"
+        );
+    }
+
+    // Stale-entry guard: every allow-listed fixed-table reader must still exist and access
+    // `.entity_first_scope.entry/get`.
+    for &(rel, func, _reason) in FIXED_TABLE_FIRST_SCOPE_READERS {
+        let text = std::fs::read_to_string(root.join(rel)).unwrap();
+        let lexed = lex(&text);
+        let excluded = test_module_ranges(&lexed.code);
+        let found =
+            fn_ranges(&lexed.code).into_iter().find(|(name, start, _)| !in_ranges(&excluded, *start) && name == func);
+        let Some((_, start, end)) = found else {
+            panic!("stale FIXED_TABLE_FIRST_SCOPE_READERS entry: `{func}` not found in `{rel}`");
+        };
+        let body = &lexed.code[start..end];
+        assert!(
+            !entity_first_scope_calls(body).is_empty(),
+            "stale FIXED_TABLE_FIRST_SCOPE_READERS entry: `{rel}::{func}` no longer accesses `.entity_first_scope.entry/get`"
         );
     }
 }
@@ -660,6 +860,40 @@ fn guard_catches_planted_violations_and_ignores_tests_and_comments() {
             "crates/chorus-core/src/access/reference/world.rs",
             "fn record_op_index(&mut self, o: &Op) { let Ok(op::Known::Yes(spec)) = op::validate(o) else { return }; let _ = (spec.table, o.entity()); }",
             "`record_op_index` must call `op::home_table`",
+        ),
+        // D-443 (Wave 11 Opus p5 L1): any unlisted core fn reading/writing `entity_first_scope`
+        // via `.get(` / `.entry(` without calling `op::home_table` is caught (including multiline).
+        (
+            "crates/chorus-core/src/access/reference/gates.rs",
+            "fn rogue_scope_check(w: &World, t: &str, id: &str) -> bool { w.entity_first_scope.get(&(t.into(), id.into())).is_some() }",
+            "accesses `.entity_first_scope.entry/get` without calling `op::home_table`",
+        ),
+        (
+            "crates/chorus-core/src/access/reference/world.rs",
+            "fn rogue_writer(&mut self, t: &str, id: &str) {\n    self\n        .entity_first_scope\n        .entry((t.into(), id.into()))\n        .or_default();\n}",
+            "accesses `.entity_first_scope.entry/get` without calling `op::home_table`",
+        ),
+        // Even when a fn calls `op::home_table`, keying `entity_first_scope` by `spec.table` is caught.
+        (
+            "crates/chorus-core/src/access/reference/world.rs",
+            "fn record_op_index(&mut self, spec: &KindSpec, id: &str) { let _ = op::home_table(spec); self.entity_first_scope.entry((spec.table.into(), id.into())); }",
+            "keys `.entity_first_scope.entry(...)` with `.table`",
+        ),
+        // D-443 (Wave 11 Opus p5 H1/L1): `fn follow_prefs_scope_ok` only in `op.rs`, called by both.
+        (
+            "crates/chorus-server/src/ingest.rs",
+            "fn follow_prefs_scope_ok(scope: &str, f: &str) -> bool { scope.strip_prefix(\"account:\") == Some(f) }",
+            "`fn follow_prefs_scope_ok` must be defined only in `crates/chorus-core/src/op.rs`",
+        ),
+        (
+            "crates/chorus-server/src/ingest.rs",
+            "pub(crate) fn foreign_scope(o: &Op) -> Option<String> { let s = op::spec(&o.kind)?; let _ = op::home_table(s); None }",
+            "`foreign_scope` must call `op::follow_prefs_scope_ok`",
+        ),
+        (
+            "crates/chorus-core/src/access/reference/gates.rs",
+            "fn check_foreign_scope(w: &World, op: &Op) -> Option<String> { let Known::Yes(spec) = op::validate(op).ok()? else { return None }; let _ = (w, op::home_table(spec)); None }",
+            "`check_foreign_scope` must call `op::follow_prefs_scope_ok`",
         ),
     ] {
         let found = scan_source(rel, snippet);
