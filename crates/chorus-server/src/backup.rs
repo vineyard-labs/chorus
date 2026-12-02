@@ -1199,6 +1199,10 @@ thread_local! {
     #[allow(clippy::type_complexity)]
     static SYNC_POOL_SHARD: std::cell::RefCell<Option<Box<dyn Fn(&Path) -> std::io::Result<()>>>> =
         const { std::cell::RefCell::new(None) };
+    /// Tests only: inject a SQLite failure during `check_inventory`'s query step after checksums pass.
+    #[allow(clippy::type_complexity)]
+    static CHECK_INVENTORY_STEP: std::cell::RefCell<Option<Box<dyn Fn() -> rusqlite::Result<()>>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Arm (or disarm with `None`) what [`take`] runs after the database copy and before it copies any
@@ -1838,23 +1842,51 @@ pub(crate) fn open_immutable_readonly(path: &Path) -> rusqlite::Result<Connectio
     Connection::open_with_flags(uri, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI)
 }
 
+fn classify_inventory_sqlite(error: rusqlite::Error) -> StageFailure {
+    let category = anyhow::anyhow!("could not read the restored database's blob inventory");
+    let defect = match error {
+        rusqlite::Error::SqliteFailure(inner, _) => matches!(
+            inner.code,
+            rusqlite::ErrorCode::DatabaseCorrupt
+                | rusqlite::ErrorCode::NotADatabase
+                | rusqlite::ErrorCode::Unknown
+                | rusqlite::ErrorCode::TypeMismatch
+                | rusqlite::ErrorCode::ConstraintViolation
+                | rusqlite::ErrorCode::SchemaChanged
+        ),
+        rusqlite::Error::InvalidColumnType(_, _, _)
+        | rusqlite::Error::IntegralValueOutOfRange(_, _)
+        | rusqlite::Error::FromSqlConversionFailure(_, _, _) => true,
+        _ => false,
+    };
+    if defect { StageFailure::Defect(category) } else { StageFailure::Infra(category) }
+}
+
 /// Compare a manifest's blob list with the blobs the database marks complete. Otherwise a manifest
 /// with a removed entry could verify, or apply, an incomplete restore. Both walks are sorted and
 /// stream one database row at a time; `blobs` is left sorted by hash.
-fn check_inventory(database: &Path, blobs: &mut [BlobEntry]) -> anyhow::Result<()> {
+fn check_inventory(database: &Path, blobs: &mut [BlobEntry]) -> Result<(), StageFailure> {
     blobs.sort_unstable_by(|a, b| a.hash.cmp(&b.hash));
-    let unreadable = |_| anyhow::anyhow!("could not read the restored database's blob inventory");
-    let database = open_immutable_readonly(database).map_err(unreadable)?;
-    let mut statement = snapshot_blobs(&database).map_err(unreadable)?;
-    let mut rows = statement.query([]).map_err(unreadable)?;
-    let mismatch = "the snapshot manifest's blob inventory differs from the complete blobs in its database";
-    for blob in blobs.iter() {
-        let row = rows.next().map_err(unreadable)?.context(mismatch)?;
-        let hash = row.get_ref(0).map_err(unreadable)?.as_str().map_err(|_| anyhow::anyhow!("{mismatch}"))?;
-        let size = u64::try_from(row.get::<_, i64>(1).map_err(unreadable)?).ok();
-        ensure!(hash == blob.hash && size == Some(blob.size), "{mismatch}");
+    let database = open_immutable_readonly(database).map_err(classify_inventory_sqlite)?;
+    let mut statement = snapshot_blobs(&database).map_err(classify_inventory_sqlite)?;
+    let mut rows = statement.query([]).map_err(classify_inventory_sqlite)?;
+    #[cfg(test)]
+    if let Some(res) = CHECK_INVENTORY_STEP.with(|c| c.borrow().as_ref().map(|f| f())) {
+        res.map_err(classify_inventory_sqlite)?;
     }
-    ensure!(rows.next().map_err(unreadable)?.is_none(), "{mismatch}");
+    let mismatch = "the snapshot manifest's blob inventory differs from the complete blobs in its database";
+    let mismatch_err = || StageFailure::Defect(anyhow::anyhow!("{mismatch}"));
+    for blob in blobs.iter() {
+        let row = rows.next().map_err(classify_inventory_sqlite)?.ok_or_else(mismatch_err)?;
+        let hash = row.get_ref(0).map_err(classify_inventory_sqlite)?.as_str().map_err(|_| mismatch_err())?;
+        let size = u64::try_from(row.get::<_, i64>(1).map_err(classify_inventory_sqlite)?).ok();
+        if hash != blob.hash || size != Some(blob.size) {
+            return Err(mismatch_err());
+        }
+    }
+    if rows.next().map_err(classify_inventory_sqlite)?.is_some() {
+        return Err(mismatch_err());
+    }
     Ok(())
 }
 
@@ -2113,6 +2145,7 @@ fn restore_with_hook(
 /// certify that answer without re-reading the manifest (round 5 rule 3). The staged database starts
 /// a new history branch (round 7 item 2): it names a fresh random branch and the one the snapshot
 /// was on, before any server opens it.
+#[derive(Debug)]
 enum StageFailure {
     /// A snapshot defect that leaves `manifest.json` intact (`verified.json` must be cleared).
     Defect(anyhow::Error),
@@ -2199,7 +2232,7 @@ fn stage(
                     // The copy being applied must list exactly the blobs its database marks
                     // complete: a manifest that lost an entry would otherwise publish a database
                     // pointing at an absent attachment.
-                    check_inventory(&database, &mut blobs).map_err(StageFailure::Defect)?;
+                    check_inventory(&database, &mut blobs)?;
                 }
                 InBackup::Blobs => {
                     for entry in &blobs {
@@ -6383,6 +6416,65 @@ mod tests {
         crate::purge::finish_if_pending(&cfg, &conn);
         assert!(crate::purge::pool_owed(&conn).unwrap().is_empty(), "queue must settle once shard sync succeeds");
         drop(conn);
+
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// Astra D7 final M8: a transient operational SQLite I/O error during `check_inventory` after
+    /// the database checksum passes must classify as `Infra` (redacted, preserving `verified.json`),
+    /// whereas a genuine manifest/inventory mismatch still clears `verified.json`.
+    #[test]
+    fn transient_inventory_sqlite_io_error_keeps_verified_marker_while_mismatch_clears_it() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-inv-ioerr-m8-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (cfg, _) = data_with_one_attachment(&src.0);
+        let root = cfg.backup_dir();
+        let snap = create(&cfg, None).unwrap();
+        assert!(snap.join(VERIFIED).is_file() && is_verified(&snap));
+        let work = src.0.join("work");
+        fs::create_dir(&work).unwrap();
+
+        CHECK_INVENTORY_STEP.with(|c| {
+            *c.borrow_mut() = Some(Box::new(|| {
+                Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error {
+                        code: rusqlite::ErrorCode::SystemIoFailure,
+                        extended_code: 266, // SQLITE_IOERR_READ
+                    },
+                    Some("simulated disk sector read failure".into()),
+                ))
+            }));
+        });
+        let err = check_restorable(&snap, &work).unwrap_err();
+        CHECK_INVENTORY_STEP.with(|c| *c.borrow_mut() = None);
+        let text = format!("{err:#}");
+        assert!(text.contains("could not read the restored database's blob inventory"), "{text}");
+        assert!(!text.contains("simulated disk sector"), "raw SQLite text leaked: {text}");
+        assert!(
+            snap.join(VERIFIED).is_file() && is_verified(&snap),
+            "transient SQLite IOERR during inventory query must preserve verified.json"
+        );
+        assert!(
+            crate::health::latest_backup(&cfg).unwrap().is_some(),
+            "health must continue reporting snapshot after transient inventory IOERR"
+        );
+        check_restorable(&snap, &work).unwrap();
+
+        // Genuine mismatch: omit the blob from `manifest.json` and stamp a matching `verified.json`
+        // for the tampered manifest -> check_restorable must fail AND clear `verified.json`.
+        let mut tampered = read_bounded_manifest(&snap).unwrap();
+        tampered.blobs.clear();
+        let bytes = serde_json::to_vec_pretty(&tampered).unwrap();
+        let digest_hex = format!("{:x}", Sha256::digest(&bytes));
+        fs::write(snap.join(MANIFEST_NAME), &bytes).unwrap();
+        fs::write(snap.join(VERIFIED), serde_json::to_vec(&Verified { manifest_sha256: digest_hex }).unwrap()).unwrap();
+        assert!(is_verified(&snap));
+
+        let defect = check_restorable(&snap, &work).unwrap_err();
+        assert!(format!("{defect:#}").contains("differs from the complete blobs"), "{defect:#}");
+        assert!(!snap.join(VERIFIED).exists(), "genuine inventory mismatch must clear verified.json");
 
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&src.0).unwrap();
