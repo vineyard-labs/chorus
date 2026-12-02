@@ -2178,6 +2178,91 @@ fn a_purge_during_blob_copy_does_not_leave_purged_bytes_in_a_backup_to_pool() {
     assert!(files_with(&pool, "zqxmblob").is_empty(), "no purged blob bytes remain in the backup pool");
 }
 
+/// Astra D7 final H4 (a): failing `--to` backup mid-copy after copying an earlier attachment
+/// must reclaim unreferenced pool files it published before returning the error, so purging that
+/// attachment later never leaves stranded plaintext in the alternate pool.
+#[test]
+fn an_alternate_destination_backup_that_fails_mid_copy_reclaims_copied_blobs() {
+    let mut w = world();
+    let hash1 = format!("{:x}", Sha256::digest(b"zqxmblob the attached bytes"));
+    let mut n = 0u64;
+    let (hash2, file2) = loop {
+        n += 1;
+        let body = format!("second-attachment-{n}");
+        let h = format!("{:x}", Sha256::digest(body.as_bytes()));
+        if h > hash1 {
+            let p = w.cfg.blob_dir().join(&h[..2]).join(&h[2..4]).join(&h);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, body.as_bytes()).unwrap();
+            exec(
+                &w.c,
+                "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete) VALUES (?1,?2,'text/plain',0,?3,?2,1)",
+                params![h, body.len() as i64, A],
+            );
+            break (h, p);
+        }
+    };
+    assert!(hash1 < hash2);
+    // Make the second attachment unreadable/missing so the first reaches the alternate pool first.
+    fs::remove_file(&file2).unwrap();
+
+    let alt_pool = w.scratch().join("failed-alt-pool");
+    let err = backup::create(&w.cfg, Some(&alt_pool)).unwrap_err();
+    assert!(!err.to_string().is_empty());
+
+    // Delete the second broken row so live purge of M can run, then purge M against default root.
+    exec(&w.c, "DELETE FROM blob WHERE hash = ?1", [&hash2]);
+    purge::run(&w.cfg, &mut w.c, &purge::Target::Message(M.into()), "test").unwrap();
+
+    let leaked = alt_pool.join("blobs").join(&hash1[..2]).join(&hash1[2..4]).join(&hash1);
+    assert!(!leaked.exists(), "failed alternate-destination backup left unreferenced blob: {}", leaked.display());
+    assert!(files_with(&alt_pool, "zqxmblob").is_empty(), "no purged bytes may remain in the alternate pool");
+}
+
+/// Astra D7 final H4 (b), extending `a_purge_during_blob_copy_does_not_leave_purged_bytes_in_a_backup_to_pool`:
+/// when another shared writer holds the alternate root across retry and cleanup, it must pick up
+/// the pending-reclaim flag when its shared claim releases so purged bytes do not stay stranded.
+#[test]
+fn a_contended_alternate_destination_reclaims_when_last_writer_leaves() {
+    let w = world();
+    let body: &[u8] = b"zqxmblob the attached bytes";
+    let hash = format!("{:x}", Sha256::digest(body));
+    let pool = w.scratch().join("contended-during-blob-pool");
+    let hook_hash = hash.clone();
+    let hook_pool = pool.clone();
+    let hook_cfg = w.cfg.clone();
+    let once = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let held_share: std::sync::Arc<std::sync::Mutex<Option<backup::PoolShare>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let held_clone = held_share.clone();
+
+    backup::after_blob_copy(Some(Box::new(move |live: &Path| {
+        if once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let mut contender_cfg = hook_cfg.clone();
+        contender_cfg.backup.dir = Some(hook_pool.clone());
+        *held_clone.lock().unwrap() = Some(backup::hold_pool_share(&contender_cfg).unwrap());
+        let c = Connection::open(live).unwrap();
+        c.execute("DELETE FROM blob WHERE hash = ?1", [&hook_hash]).unwrap();
+        db::set_meta(&c, "purge_generation", "1").unwrap();
+    })));
+    let snapshot = backup::create(&w.cfg, Some(&pool)).unwrap();
+    backup::after_blob_copy(None);
+    assert!(snapshot.is_dir(), "the retried backup is published");
+
+    // Once the contending shared writer releases its claim, pending reclaim runs cleanly.
+    drop(held_share.lock().unwrap().take());
+
+    let leaked = pool.join("blobs").join(&hash[..2]).join(&hash[2..4]).join(&hash);
+    assert!(
+        !leaked.exists(),
+        "contended alternate-destination retry left purged blob after last writer exited: {}",
+        leaked.display()
+    );
+    assert!(files_with(&pool, "zqxmblob").is_empty(), "no purged blob bytes remain in the alternate pool");
+}
+
 /// Round 9/10 finding 7b: purging a hash from the backup pool must also remove any `{hash}.part-*`
 /// and `{hash}.bad-*` sibling files in the same shard directory so quarantined or partial copies of
 /// purged attachments do not survive a purge.

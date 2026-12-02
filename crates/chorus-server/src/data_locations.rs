@@ -956,6 +956,15 @@ pub const FILES: &[Location] = &[
         backup: InBackup::No("made again when needed"),
     },
     Location {
+        name: "backup reclaim flag",
+        path: Some(backups),
+        shape: Shape::Named(crate::backup::RECLAIM_PENDING),
+        erase: FileErase::NoContent(
+            "an empty marker file recorded before releasing a shared pool claim after a failed or discarded backup attempt so a contended or next writer completes pool reclaim",
+        ),
+        backup: InBackup::No("cleared once an exclusive pool reclaim finishes"),
+    },
+    Location {
         name: "unfinished backup snapshots",
         path: Some(backups),
         shape: Shape::Named(".unfinished-chorus-"),

@@ -209,6 +209,11 @@ fn remove_named(root: &Path, snapshot: &Path, prefix: &str) -> anyhow::Result<()
 /// (Astra R2-8). It holds no content.
 pub(crate) const MARKER: &str = ".chorus-backups";
 
+/// Empty marker file recorded while a shared pool claim is still held whenever a backup attempt
+/// fails or is discarded after it could have published pool blobs, so the last exiting shared writer
+/// or next exclusive reclaim completes pool cleanup (Astra D7 final H4).
+pub(crate) const RECLAIM_PENDING: &str = ".chorus-reclaim-pending";
+
 /// What follows `chorus-` in a published snapshot's name: `YYYYMMDD-HHMMSS-` and 8 lowercase hex.
 /// Only a name of this shape is ever listed, rotated or deleted (Astra R6-4).
 pub(crate) fn is_stamp_suffix(rest: &str) -> bool {
@@ -349,7 +354,17 @@ fn prepare_private_root(root: &Path) -> anyhow::Result<()> {
 /// 4); `tests/purge_stores.rs` holds one across a real purge.
 #[doc(hidden)]
 pub struct PoolShare {
-    _claim: crate::private_fs::PoolLock,
+    root: PathBuf,
+    claim: Option<crate::private_fs::PoolLock>,
+}
+
+impl Drop for PoolShare {
+    fn drop(&mut self) {
+        self.claim = None;
+        if has_reclaim_pending(&self.root) {
+            let _ = reclaim_pool_in_status(&self.root);
+        }
+    }
 }
 
 /// Hold the shared claim a backup run takes on the configured directory's pool until the value is
@@ -357,7 +372,9 @@ pub struct PoolShare {
 #[doc(hidden)]
 pub fn hold_pool_share(cfg: &Config) -> anyhow::Result<PoolShare> {
     let pinned = crate::private_fs::pin_trusted_dir(&cfg.backup_dir())?;
-    Ok(PoolShare { _claim: crate::private_fs::PoolLock::share(pinned.path())? })
+    let root = pinned.path().to_path_buf();
+    let claim = crate::private_fs::PoolLock::share(&root)?;
+    Ok(PoolShare { root, claim: Some(claim) })
 }
 
 /// A purge removed blobs from live storage: their copies in the backup pool go too, unless a
@@ -621,13 +638,62 @@ fn pool_references(root: &Path) -> anyhow::Result<HashSet<String>> {
     Ok(referenced)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReclaimOutcome {
+    Completed(usize),
+    Busy,
+}
+
+fn has_reclaim_pending(root: &Path) -> bool {
+    root.join(RECLAIM_PENDING).symlink_metadata().is_ok_and(|meta| meta.file_type().is_file())
+}
+
+fn mark_reclaim_pending(root: &Path) -> anyhow::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+        options.mode(0o600);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options.open(root.join(RECLAIM_PENDING))?;
+    file.sync_all()?;
+    let _ = crate::private_fs::sync_dir(root);
+    Ok(())
+}
+
+fn clear_reclaim_pending(root: &Path) {
+    match fs::remove_file(root.join(RECLAIM_PENDING)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(_) => return,
+    }
+    let _ = crate::private_fs::sync_dir(root);
+}
+
+fn reclaim_pool_in_status(root: &Path) -> anyhow::Result<ReclaimOutcome> {
+    let Some(claim) = crate::private_fs::PoolLock::try_exclusive(root)? else {
+        return Ok(ReclaimOutcome::Busy);
+    };
+    let removed = reclaim_pool_held(root, &claim)?;
+    Ok(ReclaimOutcome::Completed(removed))
+}
+
 /// Reclaim a marked backup directory's pool: remove a file no complete snapshot names, and the
 /// `part-`/`bad-` files a run leaves beside one. Only a plain file named as the pool names them is
 /// touched, and only while no backup holds the pool (Astra R6-7). The keep set is
 /// [`pool_references`]'s - every complete snapshot, whether or not its marker makes it count.
 fn reclaim_pool_in(root: &Path) -> anyhow::Result<usize> {
-    let Some(claim) = crate::private_fs::PoolLock::try_exclusive(root)? else { return Ok(0) };
-    reclaim_pool_held(root, &claim)
+    Ok(match reclaim_pool_in_status(root)? {
+        ReclaimOutcome::Completed(removed) => removed,
+        ReclaimOutcome::Busy => 0,
+    })
 }
 
 /// [`reclaim_pool_in`] for a caller that already holds the pool's exclusive claim (rotation holds it
@@ -663,6 +729,7 @@ fn reclaim_pool_held(root: &Path, _claim: &crate::private_fs::PoolLock) -> anyho
             }
         }
     }
+    clear_reclaim_pending(root);
     Ok(removed)
 }
 
@@ -1111,7 +1178,7 @@ fn create_with(
     // drops its shared claim does it reclaim blobs a discarded attempt wrote (round 10 finding 3).
     let pool_claim = share_pool_claim(&root).map_err(redacted("the backup pool is busy"))?;
     sweep_unfinished(&root);
-    let mut discarded = false;
+    let mut may_have_published_blobs = false;
     let mut outcome = Err(anyhow::anyhow!("a purge kept committing while the backup was taken; no snapshot was kept"));
     for attempt in 0..2 {
         match take(cfg, &root, &sync_file) {
@@ -1120,20 +1187,46 @@ fn create_with(
                 break;
             }
             Ok(None) => {
-                discarded = true;
+                may_have_published_blobs = true;
                 if attempt == 0 {
                     tracing::warn!("a purge committed while the backup was taken; taking the snapshot again");
                 }
             }
             Err(error) => {
+                may_have_published_blobs = true;
                 outcome = Err(error);
                 break;
             }
         }
     }
+    // Persist `.chorus-reclaim-pending` before releasing our shared pool claim so a contending
+    // shared writer cannot drop its claim without seeing it (Astra D7 final H4).
+    let marked = if may_have_published_blobs { mark_reclaim_pending(&root) } else { Ok(()) };
     drop(pool_claim);
-    if discarded {
-        let _ = reclaim_pool_in(&root);
+    if may_have_published_blobs || has_reclaim_pending(&root) {
+        match reclaim_pool_in_status(&root) {
+            Ok(ReclaimOutcome::Completed(_)) => {}
+            Ok(ReclaimOutcome::Busy) => {
+                if let Err(error) = marked {
+                    if outcome.is_ok() {
+                        return Err(error);
+                    }
+                    tracing::warn!(error = %error, "could not record pending backup pool reclaim");
+                } else {
+                    tracing::warn!("backup pool reclaim deferred while another backup holds the pool");
+                }
+            }
+            Err(error) => {
+                if outcome.is_ok() {
+                    return Err(error);
+                }
+                tracing::warn!(error = %error, "backup pool reclaim failed after backup failure");
+            }
+        }
+    } else if let Err(error) = marked
+        && outcome.is_ok()
+    {
+        return Err(error);
     }
     outcome
 }
@@ -6070,14 +6163,17 @@ mod tests {
         fs::create_dir(&src.0).unwrap();
         let (cfg, hash) = data_with_one_attachment(&src.0);
         let root = cfg.backup_dir();
-        private_root(&root).unwrap();
+        let _prior = create(&cfg, None).unwrap();
         let pool_blob = blob_path(&root.join(BLOB_POOL), &hash).unwrap();
-        fs::create_dir_all(pool_blob.parent().unwrap()).unwrap();
         fs::write(&pool_blob, b"short").unwrap();
 
         let err = create_with(&cfg, None, |_| Err(std::io::Error::other("injected full-volume sync failure")));
         assert!(err.is_err());
-        assert!(pool_blob.is_file(), "existing canonical entry must remain untouched when replacement sync fails");
+        assert_eq!(
+            fs::read(&pool_blob).unwrap(),
+            b"short",
+            "existing canonical entry must remain untouched when replacement sync fails"
+        );
         assert!(bad_pool_siblings(&pool_blob, &hash).is_empty(), "must not quarantine or create .part- leftovers");
 
         // Once replacement succeeds, it atomically replaces the corrupt entry and restores cleanly.
