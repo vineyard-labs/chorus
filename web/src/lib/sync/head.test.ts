@@ -5,7 +5,7 @@
 // a snapshot the commit made stale is taken off the screen at once (Kimi r11 finding 3). The real
 // core, the real persist.ts over a fake IndexedDB, two tabs of one browser (browser.test.kit.ts).
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { browser, FakeBus, FakeSocket, fromDisk, seededBrowser, settle, SPACE, tab, welcome, type Client, type FakeIdb, type Op, type Req } from './browser.test.kit';
+import { browser, CHANNEL, FakeBus, FakeSocket, fromDisk, seededBrowser, settle, SPACE, tab, welcome, type Client, type FakeIdb, type Op, type Req } from './browser.test.kit';
 import type { Snapshot } from './persist';
 
 beforeEach(() => {
@@ -140,6 +140,53 @@ describe('a tab opening while the syncing tab commits (finding 3)', () => {
     expect(messages(b)).toEqual((await fromDisk(idb)).messages);
   });
 
+  it('unlocked tabs read durable ops and never publish a snapshot of a stale replica', async () => {
+    const { idb, m3, snapshot } = await syncingWithSnapshot();
+    vi.stubGlobal('navigator', { onLine: true });
+
+    const release = idb.gate((r) => r.tab === 'B' && r.kind === 'getAll' && r.store === 'ops');
+    const b = await tab('B', idb);
+    const opened = b.start();
+    await settle();
+    expect(idb.read('kv', 'commit')).toBe(snapshot.commit);
+    expect(b.projection()).toBeNull(); // even a matching cache needs single-writer mode
+    release();
+    await opened;
+    await settle();
+    const sb = FakeSocket.all.at(-1)!;
+    sb.frame(welcome('e1', false));
+    await settle();
+    expect(messages(b)).toContain(m3.entity_id);
+
+    const c = await tab('C', idb);
+    await c.start();
+    await settle();
+    const sc = FakeSocket.all.at(-1)!;
+    expect(sc).not.toBe(sb);
+    sc.frame(welcome('e1', false));
+    await settle();
+    await repairHistory(idb, sc, m3);
+    expect(idb.read('ops', m3.id)).toBeUndefined();
+    expect(messages(b)).toContain(m3.entity_id); // the unlocked tab still has its own replica
+
+    const before = idb.read('kv', 'commit') as number;
+    const newMessage = '0190a000-0000-7000-8000-0000000000e8';
+    b.create('message.send', SPACE, newMessage, { channel_id: CHANNEL, text: 'new', authors: [] });
+    await settle();
+    expect(idb.read('kv', 'commit')).toBeGreaterThan(before);
+    await vi.advanceTimersByTimeAsync(11_000);
+    await settle();
+    expect(idb.read('kv', 'snapshot')).toEqual(snapshot);
+
+    const d = await tab('D', idb);
+    const frames = watch(d);
+    await d.start();
+    await settle();
+    expectHidden(frames, m3);
+    expect(messages(d)).toContain(newMessage);
+    expect(messages(d)).toEqual((await fromDisk(idb)).messages);
+  });
+
   it('keeps the previous snapshot when the repair save fails', async () => {
     const { idb, m3, sa, snapshot } = await syncingWithSnapshot();
     const allowSave = idb.fail((r) => r.tab === 'A' && r.kind === 'delete' && r.store === 'ops' && r.key === m3.id);
@@ -186,7 +233,7 @@ describe('a tab opening while the syncing tab commits (finding 3)', () => {
     expect(delayed.map((event) => event.data)).toContainEqual({ t: 'changed', commit: replacement.commit });
     bus.onmessage = receive;
     for (const event of delayed) receive(event);
-    await settle();
+    // The notification already proves this snapshot is stale. Withdrawal must be synchronous.
     expect(b.projection()).toBeNull();
     expect(frames.length).toBeGreaterThan(0);
     expectHidden(frames, m3);

@@ -302,3 +302,5 @@ Newest last. Format: `YYYY-MM-DD agent — what happened (commit)`. Entries befo
 - 2026-12-03 GPT-6-sol — W11-FENCE Serialize the tab generation check with the writer and verify the queued push and existing takeover integration.
 - 2026-12-03 GPT-6-sol — W11-SNAPSHOT Bind browser snapshots to a successful state commit. Web static checks and 80 sync tests passed.
 - 2026-12-03 GPT-6-sol — W11-ROLE Read the core role projection in the reference and verify equal-clock server and reference decisions in both arrival orders.
+
+- 2026-12-03 GPT-6-sol — W11-SNAPSHOT review follow-up: skip startup snapshots when Web Locks are unavailable and withdraw an opening snapshot synchronously on a newer commit notification. Both regressions passed with all 81 web sync tests and zero Svelte errors or warnings.

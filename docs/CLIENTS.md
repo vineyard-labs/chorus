@@ -426,7 +426,9 @@ in a toast.
     tab's generation (`fence`), and the server refuses an older one's hello and pushes and closes
     its socket (`stale_tab`, never shown; D-481), so a write that left a stale tab after its last
     check still lands nowhere.
-  - **No Web Locks** (a plain-http address): every tab syncs, as before.
+  - **No Web Locks** (a plain-http address): every tab syncs, as before. Startup reads the saved
+    ops and skips the projection snapshot. A tab in this mode cannot attest that its in-memory
+    projection includes every change another writer committed.
   - **The safety net under all of this is in core:** when a replica opens, any unconfirmed op
     that the saved metadata doesn't list goes back in the outbox (`relist_unsent`). Two writers
     of the metadata can't lose an op.
@@ -584,8 +586,8 @@ takes seconds in wasm, so the app opens from the last projection it showed:
    is seen (`cold_start_does_not_show_snapshot_when_restore_or_scope_changes_after_head_read`,
    `web/src/lib/sync/head.test.ts`). The tab listens to the other tabs before it reads anything: a
    commit it hears while it opens is kept, never dropped. The snapshot on screen is checked against
-   the disk again at once using its own commit, even if a newer cache is already on disk. It leaves
-   the screen if it no longer holds. Once the ops are read the
+   the disk again using its own commit, even if a newer cache is already on disk. A notification
+   carrying a newer commit withdraws the snapshot immediately. Once the ops are read the
    build is thrown away and done again from the newer head until no newer commit was heard, so
    nothing built from an older disk is shown (`a snapshot shown while the ops load is taken back
    when a commit makes it stale`, same file). Before parsing or showing

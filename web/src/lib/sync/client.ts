@@ -321,7 +321,7 @@ export class SyncClient {
     // a commit after the first read cannot slip past the check (Kimi r11 finding 3).
     const p = await loadHead();
     this.opening = true;
-    this.cached = this.heardCommit <= p.commit ? readSnapshot(p.snapshot, p) : null;
+    this.cached = !isNoLocks(first) && this.heardCommit <= p.commit ? readSnapshot(p.snapshot, p) : null;
     this.openingSnapshot = this.cached ? p.snapshot : null;
     if (this.cached) {
       performance.mark('chorus:projected');
@@ -377,17 +377,10 @@ export class SyncClient {
     return { replica, adopted: replica.adopt(digest), current };
   }
 
-  /** A commit was heard while opening. Check the snapshot on screen against the head now saved. */
-  private async recheckSnapshot(): Promise<void> {
-    if (this.openingSnapshot) this.checkOpeningSnapshot(await loadHead());
-  }
-
-  private checkOpeningSnapshot(p: Head): void {
-    if (this.openingSnapshot && !readSnapshot(this.openingSnapshot, p)) {
-      this.openingSnapshot = null;
-      this.cached = null;
-      this.emit();
-    }
+  private clearOpeningSnapshot(): void {
+    this.openingSnapshot = null;
+    this.cached = null;
+    this.emit();
   }
 
   /** Index the saved ops, then sync if the grant raised before the read is still this tab's. */
@@ -398,7 +391,7 @@ export class SyncClient {
     // of one commit and none newer was heard (the disk is read again, whatever the bus says)
     while (!current || this.heardCommit > p.commit) {
       p = await loadHead();
-      this.checkOpeningSnapshot(p);
+      if (this.openingSnapshot && !readSnapshot(this.openingSnapshot, p)) this.clearOpeningSnapshot();
       const old = replica;
       ({ replica, adopted, current } = await this.openSaved(p, this.openingSnapshot?.digest ?? ''));
       // ops made here while opening that are not on the disk yet: this tab's own
@@ -670,10 +663,12 @@ export class SyncClient {
     if (m.t === 'changed') {
       // never applied from the message: built again from what is saved (D-481). Before or while
       // this tab opens it is kept (`heardCommit`) and acted on once the open is done (`openOps`);
-      // a snapshot on screen meanwhile is checked against the disk at once
+      // a newer commit is enough to withdraw a snapshot on screen before any disk read
       this.heardCommit = Math.max(this.heardCommit, m.commit);
-      if (this.opening) void this.recheckSnapshot();
-      else if (this.replica && !this.leader) this.rebuild();
+      if (this.opening) {
+        const shown = this.openingSnapshot?.commit;
+        if (shown !== undefined && shown < this.heardCommit) this.clearOpeningSnapshot();
+      } else if (this.replica && !this.leader) this.rebuild();
       return;
     }
     if (!this.replica) return;
@@ -910,7 +905,7 @@ export class SyncClient {
   /** Capture the projection and its source save together, before any later change. */
   private writeSnapshot(): void {
     const fence = this.fence;
-    if (!fence || !this.replica || this.opening || !this.leader || !this.projection()) return;
+    if (!fence || isNoLocks(fence) || !this.replica || this.opening || !this.leader || !this.projection()) return;
     this.refresh();
     const snapshot = { projection: JSON.stringify(this.cached), digest: this.replica.projectionDigest(), shown: this.replica.shownKey(), at: Date.now() };
     const source = this.snapshotSource;
