@@ -3395,6 +3395,45 @@ fn a_pool_backlog_drains_in_bounded_batches_under_one_claim_and_keep_set() {
     backup::check_restorable(&snapshot, &work).unwrap();
 }
 
+/// Astra D7 final M7: permanently failing pool unlinks at the head of `purge_pool_owed` must not
+/// starve later unreferenced hashes; the background drain advances a fair cursor past attempted
+/// keys and wraps cleanly while preserving the per-pass batch budget.
+#[test]
+fn permanently_blocked_head_hashes_do_not_starve_later_owed_pool_files() {
+    let w = world();
+    let pool = w.scratch().join("fair-cursor-pool");
+    let mut cfg = w.cfg.clone();
+    cfg.backup.dir = Some(pool.clone());
+    let _snapshot = backup::create(&cfg, Some(&pool)).unwrap();
+
+    let batch = purge::POOL_OWED_BATCH;
+    let c = Connection::open(cfg.db_path()).unwrap();
+    let mut blocked = Vec::with_capacity(batch);
+    for i in 0..batch {
+        let hash = format!("00{:062x}", i);
+        let target_as_dir = pool.join("blobs").join(&hash[..2]).join(&hash[2..4]).join(&hash);
+        fs::create_dir_all(&target_as_dir).unwrap();
+        exec(&c, "INSERT INTO server_meta(key, value) VALUES ('purge_pool_owed:' || ?1, '0')", [&hash]);
+        blocked.push((hash, target_as_dir));
+    }
+
+    let tail_hash = format!("ff{:062x}", 0);
+    let tail_file = pool.join("blobs").join(&tail_hash[..2]).join(&tail_hash[2..4]).join(&tail_hash);
+    fs::create_dir_all(tail_file.parent().unwrap()).unwrap();
+    fs::write(&tail_file, b"zqxblockedtail bytes").unwrap();
+    exec(&c, "INSERT INTO server_meta(key, value) VALUES ('purge_pool_owed:' || ?1, '0')", [&tail_hash]);
+
+    // Call background drain repeatedly: the tail file must be removed while all 256 failing
+    // head entries remain queued.
+    purge::drain_pool_owed(&cfg);
+    purge::drain_pool_owed(&cfg);
+
+    assert!(!tail_file.exists(), "256 permanently failing head entries starved reachable tail file");
+    let owed = purge::pool_owed(&c).unwrap();
+    let expected: Vec<String> = blocked.iter().map(|(h, _)| h.clone()).collect();
+    assert_eq!(owed, expected, "all 256 blocked hashes must remain queued while tail settled");
+}
+
 /// Round 6 item 2: the round-5 build's queue was one JSON list under `purge_pool_owed`. It was never
 /// deployed, but a test install may hold one: the first retry turns it into rows and finishes them.
 #[test]

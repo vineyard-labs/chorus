@@ -191,6 +191,10 @@ const POOL_OWED_END: &str = "purge_pool_owed;";
 /// rows (each row first, the old key last, so a crash in between converts again).
 const POOL_OWED_LEGACY: &str = "purge_pool_owed";
 
+/// Fair-retry cursor holding the last attempted hash from `purge_pool_owed:<hash>`. Strictly after
+/// `POOL_OWED_END` (`'_'` > `';'`) so it sits outside the owed-row key range (Astra D7 final M7).
+const POOL_OWED_CURSOR: &str = "purge_pool_owed_cursor";
+
 /// How many owed hashes one retry settles: what the start does before it serves, under one pool
 /// claim and one keep set; the nightly loop's background pass continues in batches of the same size
 /// (round 6 item 2). Public for the backlog test.
@@ -202,11 +206,24 @@ const POOL_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(10
 
 /// The first `limit` owed hashes, in key order (`None`: all of them).
 fn read_pool_owed(conn: &Connection, limit: Option<usize>) -> anyhow::Result<Vec<String>> {
+    read_pool_owed_after(conn, None, limit)
+}
+
+/// Up to `limit` owed hashes strictly after `after_hash` in key order (`None`: from the start).
+fn read_pool_owed_after(
+    conn: &Connection,
+    after_hash: Option<&str>,
+    limit: Option<usize>,
+) -> anyhow::Result<Vec<String>> {
+    let after_key = match after_hash {
+        Some(hash) if !hash.is_empty() => format!("{POOL_OWED}{hash}"),
+        _ => POOL_OWED.to_string(),
+    };
     let limit = limit.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
     let mut st = conn.prepare(
-        "SELECT substr(key, length(?1) + 1) FROM server_meta WHERE key > ?1 AND key < ?2 ORDER BY key LIMIT ?3",
+        "SELECT substr(key, length(?1) + 1) FROM server_meta WHERE key > ?2 AND key < ?3 ORDER BY key LIMIT ?4",
     )?;
-    Ok(st.query_map(params![POOL_OWED, POOL_OWED_END, limit], |r| r.get(0))?.collect::<Result<_, _>>()?)
+    Ok(st.query_map(params![POOL_OWED, after_key, POOL_OWED_END, limit], |r| r.get(0))?.collect::<Result<_, _>>()?)
 }
 
 /// Add the hashes this purge's commit may owe a pool removal for: every stored file the file phase
@@ -224,16 +241,41 @@ fn owe_pool_copies(conn: &Connection, hashes: impl IntoIterator<Item = String>) 
     Ok(())
 }
 
-/// Forget settled hashes, in one transaction, leaving every other row where it is.
+fn delete_owed_rows(tx: &Connection, hashes: &[String]) -> anyhow::Result<()> {
+    if !hashes.is_empty() {
+        let mut st = tx.prepare("DELETE FROM server_meta WHERE key = ?1 || ?2")?;
+        for hash in hashes {
+            st.execute(params![POOL_OWED, hash])?;
+        }
+    }
+    Ok(())
+}
+
+/// Forget settled hashes, in one transaction, leaving every other row and the cursor where they are.
 fn settle_pool_owed(conn: &Connection, hashes: &[String]) -> anyhow::Result<()> {
     if hashes.is_empty() {
         return Ok(());
     }
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    {
-        let mut st = tx.prepare("DELETE FROM server_meta WHERE key = ?1 || ?2")?;
-        for hash in hashes {
-            st.execute(params![POOL_OWED, hash])?;
+    delete_owed_rows(&tx, hashes)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Forget settled hashes and update [`POOL_OWED_CURSOR`] atomically in one transaction, leaving
+/// every other row where it is.
+fn settle_pool_owed_and_cursor(conn: &Connection, hashes: &[String], next_cursor: Option<&str>) -> anyhow::Result<()> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    delete_owed_rows(&tx, hashes)?;
+    match next_cursor {
+        Some(hash) => {
+            tx.execute(
+                "INSERT OR REPLACE INTO server_meta(key, value) VALUES (?1, ?2)",
+                params![POOL_OWED_CURSOR, hash],
+            )?;
+        }
+        None => {
+            tx.execute("DELETE FROM server_meta WHERE key = ?1", [POOL_OWED_CURSOR])?;
         }
     }
     tx.commit()?;
@@ -249,28 +291,44 @@ fn convert_legacy_pool_owed(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// One bounded batch of the queue (round 5 rule 2, round 6 item 2): at most [`POOL_OWED_BATCH`]
-/// rows, under one exclusive pool claim and one keep set
-/// ([`crate::backup::drop_purged_pool_blobs`]). A hash a complete snapshot names is settled without
-/// an unlink - the snapshot keeps its copy, and the file leaves with the last snapshot naming it;
-/// that holds whether or not a pending purge still names the hash, so the purge's content rule and
-/// the queue's agree. A row the batch could not settle (a busy pool, an unlink that failed) stays as
-/// it is for the next pass. Returns how many rows the batch settled.
-fn retry_pool_owed(cfg: &Config, conn: &Connection) -> anyhow::Result<usize> {
-    convert_legacy_pool_owed(conn)?;
-    let batch = read_pool_owed(conn, Some(POOL_OWED_BATCH))?;
-    if batch.is_empty() {
-        return Ok(0);
-    }
-    let settled = crate::backup::drop_purged_pool_blobs(cfg, &batch);
-    settle_pool_owed(conn, &settled)?;
-    Ok(settled.len())
+struct PoolBatchResult {
+    attempted: usize,
+    reached_end: bool,
 }
 
-/// The background pass the nightly loop runs every minute (round 6 item 2): what the start left of
-/// the queue, in batches of [`POOL_OWED_BATCH`], while each batch settles all of its rows and for at
-/// most [`POOL_DRAIN_BUDGET`]. It never replaces a row: one it cannot settle stays for the next
-/// minute. Best effort: a failure is logged and the next minute tries again.
+/// One bounded batch of the queue (round 5 rule 2, round 6 item 2, Astra M7): at most
+/// [`POOL_OWED_BATCH`] rows starting after [`POOL_OWED_CURSOR`], under one exclusive pool claim and
+/// one keep set ([`crate::backup::drop_purged_pool_blobs`]). Advances [`POOL_OWED_CURSOR`] past a
+/// full batch so permanently failing rows cannot starve later owed hashes, and clears it at the end
+/// of the queue so the next pass wraps cleanly.
+fn retry_pool_owed_pass(cfg: &Config, conn: &Connection, allow_wrap: bool) -> anyhow::Result<PoolBatchResult> {
+    convert_legacy_pool_owed(conn)?;
+    let cursor = crate::db::meta(conn, POOL_OWED_CURSOR)?;
+    let mut batch = read_pool_owed_after(conn, cursor.as_deref(), Some(POOL_OWED_BATCH))?;
+    if batch.is_empty() && cursor.is_some() {
+        conn.execute("DELETE FROM server_meta WHERE key = ?1", [POOL_OWED_CURSOR])?;
+        if allow_wrap {
+            batch = read_pool_owed_after(conn, None, Some(POOL_OWED_BATCH))?;
+        }
+    }
+    if batch.is_empty() {
+        return Ok(PoolBatchResult { attempted: 0, reached_end: true });
+    }
+    let settled = crate::backup::drop_purged_pool_blobs(cfg, &batch);
+    let reached_end = batch.len() < POOL_OWED_BATCH;
+    let next_cursor = if reached_end { None } else { batch.last().map(String::as_str) };
+    settle_pool_owed_and_cursor(conn, &settled, next_cursor)?;
+    Ok(PoolBatchResult { attempted: batch.len(), reached_end })
+}
+
+fn retry_pool_owed(cfg: &Config, conn: &Connection) -> anyhow::Result<usize> {
+    Ok(retry_pool_owed_pass(cfg, conn, true)?.attempted)
+}
+
+/// The background pass the nightly loop runs every minute (round 6 item 2, Astra M7): advances from
+/// [`POOL_OWED_CURSOR`] across batches of [`POOL_OWED_BATCH`] up to one full pass (wrapping at most
+/// once if starting mid-queue) and within [`POOL_DRAIN_BUDGET`]. Permanently failing rows stay
+/// queued without starving later entries.
 pub fn drain_pool_owed(cfg: &Config) {
     let outcome = (|| -> anyhow::Result<()> {
         if !cfg.db_path().is_file() {
@@ -278,7 +336,14 @@ pub fn drain_pool_owed(cfg: &Config) {
         }
         let conn = crate::db::open(&cfg.db_path())?;
         let started = std::time::Instant::now();
-        while retry_pool_owed(cfg, &conn)? == POOL_OWED_BATCH && started.elapsed() < POOL_DRAIN_BUDGET {}
+        let mut first = true;
+        loop {
+            let pass = retry_pool_owed_pass(cfg, &conn, first)?;
+            first = false;
+            if pass.attempted < POOL_OWED_BATCH || pass.reached_end || started.elapsed() >= POOL_DRAIN_BUDGET {
+                break;
+            }
+        }
         Ok(())
     })();
     if let Err(error) = outcome {

@@ -669,7 +669,9 @@ pub const TABLES: &[Table] = &[
                  keys are the durable queue of blob hashes whose copy in the backup pool a purge still owes a \
                  retry (round 5 rule 2, round 6: one row per hash, value the time it was queued): hashes only, \
                  append-only across purges, and only the retry that settles a hash removes its row, so no \
-                 purge's erase rule touches it; `branch_id` and `restored_from_branch` are random ids a \
+                 purge's erase rule touches it; `purge_pool_owed_cursor` tracks the last attempted hash so \
+                 failing head rows do not starve later queued hashes (Astra D7 final M7); `branch_id` and \
+                 `restored_from_branch` are random ids a \
                  restore writes (the history branch the database is on, and the one it was restored \
                  from: round 7 item 2, D-466)",
             ),
