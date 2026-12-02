@@ -404,7 +404,56 @@ fn sync_pool_shard(dir: &Path) -> std::io::Result<()> {
     crate::private_fs::sync_dir(dir)
 }
 
-pub(crate) fn drop_purged_pool_blobs(cfg: &Config, hashes: &[String]) -> Vec<String> {
+const INITIALIZED_POOL_PREFIX: &str = "backup_pool_initialized:";
+
+/// Compute a path-free `server_meta` key (`backup_pool_initialized:<sha256>`) identifying one
+/// backup root path after resolving relative components and normalizing separators.
+fn pool_identity_key(path: &Path) -> String {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut normalized = String::new();
+    for comp in abs.components() {
+        if !normalized.is_empty() && !normalized.ends_with('/') {
+            normalized.push('/');
+        }
+        let s = comp.as_os_str().to_string_lossy();
+        #[cfg(windows)]
+        normalized.push_str(&s.to_ascii_lowercase().replace('\\', "/"));
+        #[cfg(not(windows))]
+        normalized.push_str(&s);
+    }
+    format!("{INITIALIZED_POOL_PREFIX}{:x}", Sha256::digest(normalized.as_bytes()))
+}
+
+fn record_initialized_pool(conn: &Connection, requested: &Path, pinned: Option<&Path>) {
+    let _ = db::set_meta(conn, &pool_identity_key(requested), "1");
+    if let Some(pinned) = pinned {
+        let _ = db::set_meta(conn, &pool_identity_key(pinned), "1");
+    }
+}
+
+/// Record in `server_meta` if the configured backup directory already has a Chorus marker or blob
+/// pool on disk (for installations initialized before `backup_pool_initialized:` existed).
+pub(crate) fn backfill_initialized_pool(cfg: &Config, conn: &Connection) {
+    let configured = cfg.backup_dir();
+    if is_chorus_backup_dir(&configured) || configured.join(BLOB_POOL).symlink_metadata().is_ok() {
+        let canon = fs::canonicalize(&configured).ok();
+        record_initialized_pool(conn, &configured, canon.as_deref());
+    }
+}
+
+fn has_initialized_pool(conn: &Connection, configured: &Path) -> anyhow::Result<bool> {
+    if db::meta(conn, &pool_identity_key(configured))?.is_some() {
+        return Ok(true);
+    }
+    if let Ok(canon) = fs::canonicalize(configured)
+        && db::meta(conn, &pool_identity_key(&canon))?.is_some()
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+pub(crate) fn drop_purged_pool_blobs(cfg: &Config, conn: Option<&Connection>, hashes: &[String]) -> Vec<String> {
     let (valid, mut settled): (Vec<String>, Vec<String>) =
         hashes.iter().cloned().partition(|hash| crate::blobs::valid_hash(hash));
     if valid.is_empty() {
@@ -426,13 +475,36 @@ pub(crate) fn drop_purged_pool_blobs(cfg: &Config, hashes: &[String]) -> Vec<Str
     if !marked {
         // Config always configures a backup directory (`backup.dir` or `<data_dir>/backups`).
         // Settle without opening a pool only when that directory itself exists and is readable with
-        // neither `.chorus-backups` nor `blobs/`. Missing or unreadable roots fail closed so
-        // `purge_pool_owed` stays queued (round 10 finding 5).
+        // neither `.chorus-backups` nor `blobs/`, AND `server_meta` has no initialized pool on
+        // record for that configured path (Astra D7 final M6 / Opus r11 #2: an unmounted Linux
+        // mountpoint is empty and readable, so a previously initialized root must still fail closed).
         match (fs::read_dir(&configured), configured.join(BLOB_POOL).symlink_metadata()) {
             (Ok(_), Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                settled.extend(valid);
+                match conn.map(|c| has_initialized_pool(c, &configured)) {
+                    Some(Ok(false)) => settled.extend(valid),
+                    Some(Ok(true)) => {
+                        tracing::warn!(
+                            "purge: the configured backup directory's pool is unavailable despite an initialized pool on record; its owed copies stay queued"
+                        );
+                    }
+                    Some(Err(error)) => {
+                        tracing::warn!(
+                            error = %error,
+                            "purge: the backup pool initialization record could not be checked; its owed copies stay queued"
+                        );
+                    }
+                    None => {
+                        tracing::warn!(
+                            "purge: the backup pool initialization record is unavailable; its owed copies stay queued"
+                        );
+                    }
+                }
             }
             (_, Ok(_)) => {
+                if let Some(conn) = conn {
+                    let canon = fs::canonicalize(&configured).ok();
+                    record_initialized_pool(conn, &configured, canon.as_deref());
+                }
                 tracing::warn!("purge: the backup pool exists without its marker; its owed copies stay queued");
             }
             (Err(error), Err(_)) => {
@@ -449,6 +521,9 @@ pub(crate) fn drop_purged_pool_blobs(cfg: &Config, hashes: &[String]) -> Vec<Str
     }
     let outcome = (|| -> anyhow::Result<()> {
         let pinned = crate::private_fs::pin_trusted_dir(&configured)?;
+        if let Some(conn) = conn {
+            record_initialized_pool(conn, &configured, Some(pinned.path()));
+        }
         let claim = exclusive_pool_claim(pinned.path())?;
         // fail closed: a keep set this code cannot read settles nothing
         let referenced = pool_references(pinned.path())?;
@@ -1202,7 +1277,11 @@ fn create_with(
     sync_file: impl Fn(&File) -> std::io::Result<()>,
 ) -> anyhow::Result<PathBuf> {
     ensure!(cfg.db_path().is_file(), "the server database does not exist");
-    let pinned = private_root(&to.map(Path::to_path_buf).unwrap_or_else(|| cfg.backup_dir()))?;
+    let requested = to.map(Path::to_path_buf).unwrap_or_else(|| cfg.backup_dir());
+    let pinned = private_root(&requested)?;
+    if let Ok(conn) = db::open(&cfg.db_path()) {
+        record_initialized_pool(&conn, &requested, Some(pinned.path()));
+    }
     let root = pinned.path().to_path_buf();
     // A run copying into the shared pool holds the shared claim continuously across its attempt(s)
     // so the reclaimer cannot run in between a discarded attempt and its retry; only after the run

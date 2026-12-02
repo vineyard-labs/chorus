@@ -222,10 +222,13 @@ Four questions a local backup answers, kept apart (round 5, D-466):
    queued if another run holds the pool while siblings exist or if a shard read or sibling unlink
    fails), when a complete snapshot names `<hash>` with no stranded siblings, or when the purge's
    file phase found the live bytes stay. Because config always specifies a backup directory
-   (`backup.dir` or `<data_dir>/backups`), an absent or unreadable backup directory (e.g., an
-   unmounted path) fails closed and keeps owed rows queued; rows settle without opening a pool only
+   (`backup.dir` or `<data_dir>/backups`), an absent or unreadable backup directory (e.g., a missing
+   drive letter or unmounted parent path) fails closed and keeps owed rows queued; once a pool has
+   been initialized at that configured path (recorded in `server_meta.backup_pool_initialized:<hash>`),
+   an empty readable directory with neither `.chorus-backups` nor `blobs/` (such as an unmounted
+   Linux mountpoint) also fails closed until the pool returns. Rows settle without opening a pool only
    when the configured directory itself exists and is readable with neither `.chorus-backups` nor
-   `blobs/`. One retry handles a **bounded batch** (256 rows) under one exclusive claim and
+   `blobs/` and no initialized pool is on record for that path. One retry handles a **bounded batch** (256 rows) under one exclusive claim and
    one keep set. Every start, every purge pass and the CLI run one batch, and the nightly loop's
    background pass continues every minute from the rows left (up to 10 s of batches), never
    replacing them. A large backlog therefore never holds up the start. A round-5 JSON list under

@@ -3561,6 +3561,52 @@ fn an_absent_configured_backup_dir_keeps_purge_pool_owed_while_an_empty_existing
     );
 }
 
+/// Astra D7 final M6 + Opus r11 #2: once a backup pool has been initialized at a configured path,
+/// replacing that path with an empty readable directory (such as an unmounted Linux mountpoint)
+/// must fail closed and keep `purge_pool_owed` queued until the pool returns.
+#[test]
+fn an_initialized_pool_temporarily_unmounted_as_an_empty_dir_keeps_purge_pool_owed_queued() {
+    let mut w = world();
+    let hash = format!("{:x}", Sha256::digest(b"zqxmblob the attached bytes"));
+    let mountpoint = w.scratch().join("mountpoint-backups");
+    let parked_disk = w.scratch().join("mounted-disk-contents");
+    let mut cfg = w.cfg.clone();
+    cfg.backup.dir = Some(mountpoint.clone());
+
+    // Initialize and populate the backup pool at `mountpoint`, then rotate/drop the snapshot so `hash`
+    // exists only as an unreferenced file on the removable volume.
+    let snap = backup::create(&cfg, None).unwrap();
+    fs::remove_dir_all(&snap).unwrap();
+    let pooled = mountpoint.join("blobs").join(&hash[..2]).join(&hash[2..4]).join(&hash);
+    assert!(pooled.is_file());
+
+    // Simulate unmounting the disk: the configured path still exists as an empty, readable dir.
+    fs::rename(&mountpoint, &parked_disk).unwrap();
+    fs::create_dir(&mountpoint).unwrap();
+
+    purge::run(&cfg, &mut w.c, &purge::Target::Message(M.into()), "unmounted mountpoint").unwrap();
+    assert_eq!(
+        purge::pool_owed(&w.c).unwrap(),
+        vec![hash.clone()],
+        "an empty readable dir at an initialized pool path (unmounted mountpoint) must keep purge_pool_owed queued"
+    );
+
+    purge::drain_pool_owed(&cfg);
+    assert_eq!(
+        purge::pool_owed(&w.c).unwrap(),
+        vec![hash],
+        "drain_pool_owed must not settle owed work while initialized pool is unmounted"
+    );
+
+    // Remount the original volume at the same configured path and drain again: plaintext leaves and
+    // the queue settles cleanly.
+    fs::remove_dir(&mountpoint).unwrap();
+    fs::rename(&parked_disk, &mountpoint).unwrap();
+    purge::drain_pool_owed(&cfg);
+    assert!(!pooled.exists(), "remounted pool blob must be deleted once mountpoint returns");
+    assert!(purge::pool_owed(&w.c).unwrap().is_empty());
+}
+
 /// D7 r10 Finding 6: even when an existing snapshot still names `<hash>`, purge must remove any
 /// `{hash}.part-*` or `{hash}.bad-*` siblings (or keep the hash queued while the pool claim is
 /// held by another run so retry cleans them once the claim drops) without deleting `<hash>`.

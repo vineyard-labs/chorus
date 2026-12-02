@@ -314,7 +314,7 @@ fn retry_pool_owed_pass(cfg: &Config, conn: &Connection, allow_wrap: bool) -> an
     if batch.is_empty() {
         return Ok(PoolBatchResult { attempted: 0, reached_end: true });
     }
-    let settled = crate::backup::drop_purged_pool_blobs(cfg, &batch);
+    let settled = crate::backup::drop_purged_pool_blobs(cfg, Some(conn), &batch);
     let reached_end = batch.len() < POOL_OWED_BATCH;
     let next_cursor = if reached_end { None } else { batch.last().map(String::as_str) };
     settle_pool_owed_and_cursor(conn, &settled, next_cursor)?;

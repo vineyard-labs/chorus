@@ -112,6 +112,7 @@ pub fn open_and_migrate(cfg: &config::Config) -> anyhow::Result<Connection> {
         tracing::info!("backed up the database before migrating (a pre-migrate copy in the backup directory)");
     }
     db::migrate(&mut conn)?;
+    backup::backfill_initialized_pool(cfg, &conn);
     // a purge a stop cut short, or whose scrub didn't finish: before anything reads or copies the
     // file (D-457, D-462). A failure is logged and left for the next attempt: it never stops the
     // server from starting.
