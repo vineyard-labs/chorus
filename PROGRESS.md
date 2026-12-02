@@ -22,10 +22,13 @@ History: this file and `docs/NOTES.md` were compacted on 2026-11-05. The full lo
 
 ## Now
 
-- **In progress:** REVISIT wave 11 (the batched merge: core-deps, ACCESS-0, core-cap, ACCESS-1a)
-- **Owner:** claude-opus-5.5 (fox account; DeepSeek V4.1 Flash implements, Opus/Kimi review while Codex is out), 2026-11-29
-- **Next concrete step:** read F:/DunBuild/revisit-scratch/STATE.md (lanes, tips, env scripts, merge plan). Merge the core-deps r8 and ACCESS-1a r5 tips into t3/merge-wave11, gate it with F:/DunBuild/chorus-gate.ps1 -Perf, fast-forward t3/decisions-revisit-rearchitecture; then D7 (local backups only, D-466), then ACCESS-1b, then lane B E1 last.
+- **In progress:** W11-SNAPSHOT
+- **Owner:** GPT-6-sol, 2026-12-03
+- **Next concrete step:** Attach the verified snapshot provenance change and web regression tests.
 - **Notes:** Wave 8 built 2026-11-14/15: D-137, D-138 (D-159), D-133 (D-160), D-132 (D-162), custom emoji and the tablet panes on Android. Known follow-ups: a REST page from before a join is slow with history denied (a floor in messages::list would fix it); opaque member ids still reach other accounts with member names off (D-160); Android draws animated custom emoji as their first frame; chorus_core::emoji::valid_name is not in the FFI (Android has a regex copy). Before a gate or deploy from the main checkout: dot-source F:/DunBuild/chorus-env.ps1 first. Plan: docs/handoff/ui21-plan.md. Current orchestrator state, every lane and the merge plan live in F:/DunBuild/revisit-scratch/STATE.md (read with ORCHESTRATOR-README.md; ORCHESTRATOR-HANDOFF.md is the log).
+
+The three Wave 11 fixes and regression tests are in the Wave 11 worktree. The source diff and Rust
+formatting passed. Runtime verification and the commit await the shared gate.
 
 ### SEC1: what is done and what is left
 
@@ -140,6 +143,10 @@ Deployed 2026-11-06; the live-DB audit found nothing. Left: the
 - [ ] ACCESS-core-cap Pre-slice 3 blocker (closes I-D3f): `MAX_THREAD_DEPTH` (32) in core `chorus_core::identity::access::chat_at` and `exclusions`, conformance fixtures at 32 and 33, before slice 3 exports to clients.
 - [ ] ACCESS-3 Slice 3: scoped client exports (`access::can_channel`, `access::can_message`) through wasm/UniFFI, client fixtures, scan over `web/src` and `android/app/src`, replica adapter tests.
 - [ ] ACCESS-4 Slice 4: journal objects (`posts.rs`, `profiles.rs`, `feeds.rs`, `api_journal.rs`, `follows.rs`, `notifier.rs`, remaining blob paths) into `access::journal`.
+
+- [x] W11-FENCE Serialize socket push authorization with hello publication.
+- [~] W11-SNAPSHOT Tie the web fast-start snapshot to the save that produced it.
+- [ ] W11-ROLE Use the core projection for the reference world's role assignments.
 
 ### REVISIT — track F federation (R11)
 
@@ -292,3 +299,4 @@ Newest last. Format: `YYYY-MM-DD agent — what happened (commit)`. Entries befo
 - 2026-11-23 claude-opus-5.5 — ACCESS design round 3 (after the Opus re-review, 3 high): the thread root comes from structural ids a purge keeps (D-457 amended) with whole-subtree late fill; `fanout_identity_cache_gap` is a gating bench with `identity_cache` as its remedy in a new slice 0; hidden equals unknown across every write (world checks after view, account-scoped polls, accepted create-only oracle recorded); 1a runs through D3's entry points; Q49 written as the owner's literal rule. On merging D3, drop integration's OPEN_QUESTIONS Q47 row (D-452). Next: merge D3, slice 0, then slice 1a.
 - 2026-11-24 gemini-4-hydrogen — ACCESS design round 4 (after Opus round-3 re-review): exact slice-0 `identity_cache` spec (`config_seq`/`presence_seq` + `generation`, tx-snapshot checks, no rollback fill, IDENTITY §1.7 timed bounds, `Chats` per chain space after `SPACE_FOR_POLICY`, `DERIVED` + `data_locations`, `identity_cache_equals_cold_resolve_after_every_op`); 4a/4b reflected on D3 merge `f98d016b` and 4c moved into slice 0 with `excluded_on_chain`; wants moved after shortcut before resolve; §4.7 figures labelled measured vs estimated and load run gated on `1b ≤ 1a + 5%` with `access::*` timer; `ACCESS-core-deps` (`parent_state`/`pump`) board blocker before 1b ingest and `reply_to`/`forward_of_id` honesty in §6.3/D-446; A.5 wants split; Q54 filed for guest-who-joins; D-454 `history` override scoped to guest floor; A.4/1a step-budget & 1a entry-point visibility fixes; purged-parent `channel_id` from op row (D-463) + late thread cascade + pre-D-463 drift; `now` threaded in 1b; `refer` in G5 only; §2.11 targets fixed; all board rows added; nits resolved. Next: review findings 1–3, then slice 0 and slice 1a.
 - 2026-11-24 gemini-4-hydrogen — ACCESS design round 5 (after Neon round-4 review, all 5 findings): rollback-safe `identity_cache` LRU key (`generation` random 128-bit token + `(config_seq, config_op_id, presence_seq, presence_op_id)`) so `accept_op` and `Db::read()` fill cache safely (`no_cache_fill` guard only for A.3 dry runs); presence+config `[valid_from, valid_until)` bounds (`FRONT_LATER` incl. `'front.unretract'` / `front_interval`, historical configured calls bypass cache, `at1 < front_time < at2` test); `ACCESS-core-deps` `deps(op)` + `Rejected > Pending > Unknown > Confirmed` lattice + transitive `pump` closure + 3-op/multi-dep cases; `space.(chats_seq, chats_op_id)` storage, `backup::verify_rebuild` skip, `Db::read()` read-only `config`, `state.*`/`chat_exclude:` triggers, `0039`+ migration note, and `IDENTITY.md` §1.2/§3.3 reconciliation; exact 4c DM rules + `DmKept` bench shape + D-463 omitted-visibility `{"mode":"all"}` / `chorus-core` `TOMBSTONE_KEYS` + accurate `f98d016b` 4a wants-before-policy wording. Next: Neon sign-off, then slice 0 and slice 1a.
+- 2026-12-03 GPT-6-sol — W11-FENCE Serialize the tab generation check with the writer and verify the queued push and existing takeover integration.

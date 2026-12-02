@@ -15,12 +15,18 @@ pub(crate) mod test_hooks {
     pub(crate) struct Gate {
         open: Mutex<bool>,
         cv: std::sync::Condvar,
+        pub(crate) entered: tokio::sync::Notify,
     }
     impl Gate {
         pub(crate) fn new() -> std::sync::Arc<Gate> {
-            std::sync::Arc::new(Gate { open: Mutex::new(false), cv: std::sync::Condvar::new() })
+            std::sync::Arc::new(Gate {
+                open: Mutex::new(false),
+                cv: std::sync::Condvar::new(),
+                entered: tokio::sync::Notify::new(),
+            })
         }
         pub(crate) fn wait(&self) {
+            self.entered.notify_one();
             let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
             while !*open {
                 open = self.cv.wait(open).unwrap_or_else(|e| e.into_inner());
@@ -38,6 +44,8 @@ pub(crate) mod test_hooks {
     /// register-versus-teardown race). `REGISTER_HELD` tells the test the hold was reached.
     pub(crate) static HOLD_REGISTER: Mutex<Option<(String, std::sync::Arc<Gate>)>> = Mutex::new(None);
     pub(crate) static REGISTER_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// A push batch held immediately before it can acquire the database writer.
+    pub(crate) static HOLD_PUSH: Mutex<Option<(String, std::sync::Arc<Gate>)>> = Mutex::new(None);
     /// Typing work that actually reached the database (tests only: a frame for a socket that has
     /// gone must be dropped, never run).
     pub(crate) static TYPING_RAN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -185,7 +193,8 @@ fn fence_admit(s: &AppState, device: &str, fence: u64) -> bool {
     true
 }
 
-/// Whether generation `fence` is still the newest `device` has said: asked before every push.
+/// Whether generation `fence` is still current. A push must hold the database writer while
+/// checking and writing, so hello cannot advance the generation in between.
 fn fence_current(s: &AppState, device: &str, fence: u64) -> bool {
     s.sockets().fences.get(device).is_none_or(|d| fence >= d.newest)
 }
@@ -423,15 +432,7 @@ impl SocketSession {
                 Ok(SocketStep::Close)
             }
             (Some(sess), Frame::Push { batch, ops, restore }) => {
-                // a push from a tab whose generation is no longer the newest is not stored
-                if let Some(said) = self.tab.said
-                    && !fence_current(s, &sess.device_id, said)
-                {
-                    send(queue, Frame::Error { code: STALE_TAB.into(), message: STALE_TAB_MESSAGE.into() });
-                    return Ok(SocketStep::Close);
-                }
-                push(s, queue, sess, batch, ops, restore)?;
-                Ok(SocketStep::Continue)
+                push(s, queue, sess, batch, ops, restore, self.tab.said)
             }
             (Some(sess), Frame::Pull { scope, after }) => {
                 // A device still cooling down after a slow-consumer close is refused before the
@@ -1441,9 +1442,23 @@ fn push(
     batch: String,
     ops: Vec<Op>,
     restore: bool,
-) -> anyhow::Result<()> {
-    // A device still cooling down after a slow-consumer close has its pushes held with the existing
-    // retryable answer instead of paying the writer for an outbox it cannot use yet (A5).
+    fence: Option<u64>,
+) -> anyhow::Result<SocketStep> {
+    #[cfg(test)]
+    if let Some(gate) = test_hooks::held(&test_hooks::HOLD_PUSH, &batch) {
+        gate.wait();
+    }
+    // Keep the writer through commit and fan-out. Hello publishes its generation under the
+    // same writer, and fence_current releases the socket lock as soon as it reads the generation.
+    let fenced_writer = fence.map(|_| s.db.write(Class::Ingest));
+    if let Some(said) = fence
+        && !fence_current(s, &sess.device_id, said)
+    {
+        send(queue, Frame::Error { code: STALE_TAB.into(), message: STALE_TAB_MESSAGE.into() });
+        return Ok(SocketStep::Close);
+    }
+    // Cooldown holds the batch with a retryable answer (A5). Unfenced devices can skip the
+    // writer on this path.
     if let Some(left) = cooldown_left(s, &sess.device_id) {
         let message = cooldown_message(left);
         let results = ops
@@ -1451,13 +1466,13 @@ fn push(
             .map(|o| chorus_core::sync::AckResult::later(o.id.clone(), "rate_limited", message.clone(), left))
             .collect();
         send(queue, Frame::Ack { batch, results });
-        return Ok(());
+        return Ok(SocketStep::Continue);
     }
     let now = now_ms();
-    let mut conn = s.db.write(Class::Ingest);
+    let mut conn = fenced_writer.unwrap_or_else(|| s.db.write(Class::Ingest));
     if !auth::device_active(&conn, &sess.device_id) {
         send(queue, Frame::Error { code: "unauthenticated".into(), message: "this device was signed out".into() });
-        return Ok(());
+        return Ok(SocketStep::Continue);
     }
     // A batch larger than an honest client sends is refused before any work: the client's own
     // limit is `BATCH_OPS` (500), so `MAX_PUSH_OPS` (four times it) only catches abuse. An 8 MiB
@@ -1471,7 +1486,7 @@ fn push(
             .map(|o| chorus_core::sync::AckResult::later(o.id.clone(), "rate_limited", message.clone(), 5_000))
             .collect();
         send(queue, Frame::Ack { batch, results });
-        return Ok(());
+        return Ok(SocketStep::Continue);
     }
     let batch_started = std::time::Instant::now();
     let t = conn.transaction()?;
@@ -1522,10 +1537,10 @@ fn push(
     t.commit()?;
     crate::metrics::get().ingest_batch_seconds.since(batch_started);
     send(queue, Frame::Ack { batch, results });
-    if fresh.is_empty() {
-        return Ok(());
+    if !fresh.is_empty() {
+        fan_out(s, &conn, &fresh, Some(&sess.device_id))?;
     }
-    fan_out(s, &conn, &fresh, Some(&sess.device_id))
+    Ok(SocketStep::Continue)
 }
 
 /// The `(table, entity)` a creating op would make, for holding later dependents in the same batch
@@ -2054,7 +2069,7 @@ mod tests {
             })
             .collect();
         let count = ops.len();
-        push(s, &queue, &session, "b".into(), ops, false).unwrap();
+        push(s, &queue, &session, "b".into(), ops, false, None).unwrap();
         let counters = queue.counters();
         let (item, written) = rx.try_recv().expect("one ack").take(&counters);
         written();
@@ -2529,6 +2544,120 @@ mod tests {
             token,
         );
         serde_json::to_string(&hello).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_push_waiting_for_the_writer_is_fenced_by_a_newer_hello() {
+        fn take_frame(queue: &queue::Queue, rx: &mut mpsc::UnboundedReceiver<queue::Queued>) -> Frame {
+            let counters = queue.counters();
+            let (out, written) = rx.try_recv().expect("a queued frame").take(&counters);
+            written();
+            let Outgoing::Sync(frame) = out else { panic!("expected a sync frame") };
+            *frame
+        }
+
+        let (s, _, token, device) = socket_server().await;
+        let hello = |fence| {
+            let mut frame: serde_json::Value = serde_json::from_str(&hello_frame(&device, &token)).unwrap();
+            frame["fence"] = json!(fence);
+            frame["epoch"] = json!("old epoch"); // registers during hello, no paged catch-up
+            serde_json::from_value(frame).unwrap()
+        };
+        let new_session = || {
+            SocketSession::new(
+                Unsigned::take(&s, "fence-test".into()).unwrap(),
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            )
+        };
+        let (old_queue, mut old_rx) = queue::Queue::new(0, 0);
+        let mut old = new_session();
+        assert!(matches!(old.dispatch(&s, &old_queue, hello(1)).unwrap(), SocketStep::Continue));
+        assert!(matches!(take_frame(&old_queue, &mut old_rx), Frame::Welcome { .. }));
+        let account = old.me.as_ref().unwrap().account_id.clone();
+        let scope = format!("account:{account}");
+
+        // A separate device queue subscribed to this account's scope catches any live fan-out.
+        let (observer, mut observer_rx) = queue::Queue::new(0, 0);
+        register(
+            &s,
+            &s.db.write(Class::Other),
+            &observer,
+            &account,
+            &id(99),
+            vec![scope.clone()],
+            None,
+            &std::sync::atomic::AtomicBool::new(false),
+        );
+        let now = now_ms();
+        let member = new_id(now as u64, [99; 10]);
+        let op = Op {
+            id: new_id(now as u64, [100; 10]),
+            kind: "member.create".into(),
+            v: 1,
+            scope,
+            entity_id: Some(member.clone()),
+            hlc: chorus_core::hlc::Hlc::new(now as u64, 0, 1),
+            device_at: now,
+            tz_offset_min: 0,
+            mono: None,
+            boot_id: None,
+            time_source: TimeSource::Auto,
+            seen_seq: 0,
+            member_id: None,
+            payload: json!({"name": "Kai"}),
+            seq: None,
+            account_id: None,
+            device_id: None,
+            occurred_at: None,
+            received_at: None,
+        };
+        let push_frame = |batch: &str| Frame::Push { batch: batch.into(), ops: vec![op.clone()], restore: false };
+        const BATCH: &str = "waiting-for-writer-fence-test";
+        let gate = test_hooks::Gate::new();
+        *test_hooks::HOLD_PUSH.lock().unwrap() = Some((BATCH.into(), gate.clone()));
+        let waiting = {
+            let s = s.clone();
+            let queue = old_queue.clone();
+            let frame = push_frame(BATCH);
+            tokio::task::spawn_blocking(move || old.dispatch(&s, &queue, frame))
+        };
+        let entered = tokio::time::timeout(SETUP_WAIT, gate.entered.notified()).await;
+
+        let (new_queue, mut new_rx) = queue::Queue::new(0, 0);
+        let mut new = new_session();
+        let admitted = entered.as_ref().ok().map(|_| new.dispatch(&s, &new_queue, hello(2)));
+        gate.release();
+        *test_hooks::HOLD_PUSH.lock().unwrap() = None;
+
+        entered.expect("the old push reached the writer gate");
+        assert!(matches!(admitted.unwrap().unwrap(), SocketStep::Continue));
+        assert!(matches!(take_frame(&new_queue, &mut new_rx), Frame::Welcome { .. }));
+        assert!(matches!(waiting.await.unwrap().unwrap(), SocketStep::Close));
+        assert!(matches!(take_frame(&old_queue, &mut old_rx), Frame::Error { code, .. } if code == STALE_TAB));
+        assert!(old_rx.try_recv().is_err(), "no ack for the stale batch");
+        assert!(observer_rx.try_recv().is_err(), "no fan-out for the stale batch");
+        {
+            let conn = s.db.read(Class::Other);
+            let counts: (i64, i64) = conn
+                .query_row(
+                    "SELECT (SELECT count(*) FROM op WHERE id = ?1), (SELECT count(*) FROM member WHERE id = ?2)",
+                    rusqlite::params![op.id, member],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(counts, (0, 0), "no stored or projected row for the stale batch");
+        }
+
+        assert!(matches!(new.dispatch(&s, &new_queue, push_frame("current")).unwrap(), SocketStep::Continue));
+        assert!(matches!(
+            take_frame(&new_queue, &mut new_rx),
+            Frame::Ack { results, .. } if results.len() == 1 && results[0].id == op.id && results[0].seq.is_some()
+        ));
+        assert!(matches!(
+            take_frame(&observer, &mut observer_rx),
+            Frame::Ops { ops, .. } if ops.iter().any(|o| o.id == op.id)
+        ));
+        s.shutdown();
     }
 
     /// The bound on a setup wait. The property each test asserts is never this wait: the hello is

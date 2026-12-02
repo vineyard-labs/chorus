@@ -693,7 +693,9 @@ remove the paths.
   restart the first hello sets it, and every tab checks its grant before it opens a socket), and it
   refuses a hello from an older one, refuses every push from a socket whose hello said an older
   one, and closes such a socket as soon as a newer hello arrives, each with the error code
-  `stale_tab`. People never see it: the tab steps down and builds again from what is saved. A hello
+  `stale_tab`. Hello publishes its generation under the same database writer that each fenced
+  push holds while checking the generation and committing the batch. People never see the error:
+  the tab steps down and builds again from what is saved. A hello
   without `fence` (Android, one process; an older web build) is not fenced
   (`a_push_from_an_older_tab_generation_is_refused`, `sync_e2e`). **What remains:** a push that
   reached the server before the new tab's hello is an ordinary push that raced whatever the new tab
