@@ -272,12 +272,15 @@ Four questions a local backup answers, kept apart (round 5, D-466):
   the reader together.) A manual `backup` refuses a database this build has not migrated with one
   message - start the server once, then back up - because the server migrates at start.
 - **A backup counts once it has been restore-checked.** A passing check leaves `verified.json` inside
-  the snapshot: a digest of the exact `manifest.json` it accepted, and nothing else. "Last backup" in
+  the snapshot: a digest of the exact `manifest.json` it accepted, and nothing else. `verified.json`
+  records the **last successful restore check until damage is observed**: "Last backup" in
   Settings → Data and in `/admin/health`, the nightly's "already taken today", and rotation's
   retention counts all read `verified.json` scoped to the **live database's branch** (failing
-  closed to none if the live branch cannot be read), so a snapshot damaged after publication, a
-  damaged snapshot whose marker was cleared, or a pre-restore copy on another branch never satisfies
-  today's nightly check, appears as "Last backup", or lets an older copy be deleted. A snapshot published before the marker existed (an upgrade)
+  closed to none if the live branch cannot be read) rather than re-hashing every pooled file on
+  each poll. Whenever `check_restorable` or a `restore` on a writable snapshot detects data or
+  database damage while the manifest stays intact, it clears `verified.json` so a damaged snapshot
+  whose marker was cleared (or a pre-restore copy on another branch) never satisfies today's nightly
+  check, appears as "Last backup", or lets an older copy be deleted. A snapshot published before the marker existed (an upgrade)
   is checked once by the next rotation, which writes it: an upgrade neither hides a good old backup
   nor deletes one. The marker does not protect bytes: the pool's keep set is every complete
   snapshot's manifest, marked or not (rule 1 above). The nightly and `chorus-server backup` always
@@ -316,7 +319,7 @@ Four questions a local backup answers, kept apart (round 5, D-466):
   integrity, migration, and projection rebuild). When a snapshot fails data verification while its
   `manifest.json` stays intact (database checksum mismatch, missing or changed pool blob,
   attachment inventory mismatch, `integrity_check` failure, or SQLite corruption),
-  `check_restorable` clears `verified.json` so the damaged copy can no longer count in health,
+  `check_restorable` (and `restore` on a writable snapshot) clears `verified.json` so the damaged copy can no longer count in health,
   scheduling, or rotation. By contrast, manifest-level defects (`NotFound`, invalid JSON, oversized
   manifest — where the marker digest already rejects the snapshot) and post-checksum infrastructure
   or resource failures (disk full, I/O error, `CANTOPEN`/`BUSY`/`NOMEM`, failed rebuild staging or

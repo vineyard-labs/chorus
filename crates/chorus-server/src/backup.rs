@@ -2000,24 +2000,35 @@ pub fn restore(from: &Path, into: &Path) -> anyhow::Result<()> {
 /// restore that would - and it leaves the fact on disk: the marker names the exact manifest this
 /// check accepted, so a later reader needs no second answer to "would a restore take this one"
 /// (round 4, D-443 (a)). A check that fails writes no marker at all.
+/// Stage a snapshot and verify its contents, clearing any stale verified marker when staging
+/// proves the snapshot's payload or database is defective while its manifest remains intact
+/// (Astra D7 final M9). Read-only sources ignore marker-removal failures and still report the defect.
+fn stage_or_invalidate(
+    from: &Path,
+    parent: &Path,
+    sync_dir: impl Fn(&Path) -> std::io::Result<()>,
+) -> anyhow::Result<(crate::private_fs::Scratch, String, Restored)> {
+    match stage(from, parent, sync_dir) {
+        Ok(staged) => Ok(staged),
+        Err(StageFailure::Defect(error)) => {
+            // Round 9/10 finding 3 & Astra M9: when staging proves the snapshot's data is defective
+            // while its manifest is intact (checksum, inventory, blob, or SQLite integrity), clear
+            // any stale verified marker when writable so rotation, health, and scheduling stop
+            // trusting it. Manifest-level failures (`marker_digest` already returns `None` and
+            // keeping the marker keeps `pool_references` fail-closed) and post-checksum infra
+            // failures leave the marker untouched.
+            let _ = clear_marker(from);
+            Err(error)
+        }
+        Err(StageFailure::ManifestDefect(error) | StageFailure::Infra(error)) => Err(error),
+    }
+}
+
 pub fn check_restorable(from: &Path, work: &Path) -> anyhow::Result<()> {
     let work = crate::private_fs::pin_trusted_dir(work)?;
     // the digest of the exact manifest bytes the staged path just accepted; the marker names that,
     // never a manifest re-read later (round 5 rule 3)
-    let (scratch, checked, _) = match stage(from, work.path(), |_| Ok(())) {
-        Ok(staged) => staged,
-        Err(StageFailure::Defect(error)) => {
-            // Round 9/10 finding 3: when staging proves the snapshot's data is defective while its
-            // manifest is intact (checksum, inventory, blob, or SQLite integrity), clear any stale
-            // verified marker so rotation, health, and scheduling stop trusting it. Manifest-level
-            // failures (where `marker_digest` already returns `None` and preserving `verified.json`
-            // keeps `pool_references` fail-closed) and post-checksum infra/resource failures leave
-            // `verified.json` untouched.
-            let _ = clear_marker(from);
-            return Err(error);
-        }
-        Err(StageFailure::ManifestDefect(error) | StageFailure::Infra(error)) => return Err(error),
-    };
+    let (scratch, checked, _) = stage_or_invalidate(from, work.path(), |_| Ok(()))?;
     drop(scratch);
     #[cfg(test)]
     AFTER_STAGE.with(|hook| {
@@ -2072,8 +2083,8 @@ fn write_marker(snapshot: &Path, checked: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The one clearer of a snapshot's verified marker, called only by [`check_restorable`] when a
-/// snapshot fails verification or its manifest changes after staging (round 9/10 findings 3 & 9).
+/// The one clearer of a snapshot's verified marker, called when staging or post-staging checks
+/// find a proven snapshot defect or manifest swap (round 9/10 findings 3 & 9, Astra M9).
 fn clear_marker(snapshot: &Path) -> std::io::Result<()> {
     match fs::remove_file(snapshot.join(VERIFIED)) {
         Ok(()) => Ok(()),
@@ -2123,7 +2134,7 @@ fn restore_with_hook(
     let target = parent.join(into.file_name().context("restore destination has no name")?);
     ensure!(target.symlink_metadata().is_err(), "restore destination already exists");
 
-    let (scratch, _, restored) = stage(from, &parent, &sync_dir).map_err(StageFailure::into_anyhow)?;
+    let (scratch, _, restored) = stage_or_invalidate(from, &parent, &sync_dir)?;
     before_publish();
     let result = scratch.publish(&target).and_then(|()| {
         sync_dir(&parent).map_err(|_| {
@@ -2173,12 +2184,6 @@ impl StageFailure {
             })
         });
         if corrupt { Self::Defect(anyhow::anyhow!(category)) } else { Self::Infra(anyhow::anyhow!(category)) }
-    }
-
-    fn into_anyhow(self) -> anyhow::Error {
-        match self {
-            Self::Defect(error) | Self::ManifestDefect(error) | Self::Infra(error) => error,
-        }
     }
 }
 
@@ -6476,6 +6481,84 @@ mod tests {
         assert!(format!("{defect:#}").contains("differs from the complete blobs"), "{defect:#}");
         assert!(!snap.join(VERIFIED).exists(), "genuine inventory mismatch must clear verified.json");
 
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// Astra D7 final M9: a public `restore` that observes a proven snapshot defect on a writable
+    /// snapshot must clear `verified.json` via the shared `stage_or_invalidate` helper so health
+    /// stops trusting it and the nightly step creates a replacement, while a read-only source
+    /// preserves the underlying restore error even if removing `verified.json` is refused.
+    #[test]
+    fn public_restore_defect_clears_verified_marker_for_health_and_nightly() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src =
+            crate::private_fs::Tree(target.join(format!("backup-restore-inval-m9-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (mut cfg, hash) = data_with_one_attachment(&src.0);
+        cfg.backup.time = "00:00".into();
+        let root = cfg.backup_dir();
+        let snap = create(&cfg, None).unwrap();
+        assert!(snap.join(VERIFIED).is_file() && is_verified(&snap));
+        assert!(crate::health::latest_backup(&cfg).unwrap().is_some());
+
+        let pool_blob = blob_path(&root.join(BLOB_POOL), &hash).unwrap();
+        fs::remove_file(&pool_blob).unwrap();
+
+        let dest = src.0.join("fresh-restore");
+        let restore_err = restore(&snap, &dest).unwrap_err();
+        assert!(!dest.exists());
+        assert!(!snap.join(VERIFIED).exists(), "failed restore on damaged snapshot must clear verified.json");
+        assert!(!is_verified(&snap));
+        assert!(
+            crate::health::latest_backup(&cfg).unwrap().is_none(),
+            "health must stop reporting damaged snapshot after failed restore: {restore_err:#}"
+        );
+
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let replacement = runtime.block_on(run_local_nightly_step(&cfg));
+        assert!(
+            replacement.is_some(),
+            "nightly step must create a replacement once damaged snapshot was invalidated by restore"
+        );
+        let rep_path = replacement.unwrap();
+        assert_ne!(rep_path, snap);
+        assert!(is_verified(&rep_path));
+        assert!(crate::health::latest_backup(&cfg).unwrap().is_some());
+
+        // Read-only recovery source: `restore` must still return the staging defect cleanly even
+        // when removing `verified.json` fails due to read-only permissions.
+        let ro_root = src.0.join("readonly-src");
+        let mut ro_cfg = cfg.clone();
+        ro_cfg.backup.dir = Some(ro_root.clone());
+        let ro_snap = create(&ro_cfg, Some(&ro_root)).unwrap();
+        fs::remove_file(blob_path(&ro_root.join(BLOB_POOL), &hash).unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&ro_snap, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            let mut perms = fs::metadata(ro_snap.join(VERIFIED)).unwrap().permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(ro_snap.join(VERIFIED), perms).unwrap();
+        }
+        let ro_err = format!("{:#}", restore(&ro_snap, &src.0.join("ro-dest")).unwrap_err());
+        assert!(!ro_err.to_ascii_lowercase().contains("permission"), "masked defect with permission err: {ro_err}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&ro_snap, fs::Permissions::from_mode(0o700));
+        }
+        #[cfg(not(unix))]
+        if ro_snap.join(VERIFIED).exists() {
+            let mut perms = fs::metadata(ro_snap.join(VERIFIED)).unwrap().permissions();
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(ro_snap.join(VERIFIED), perms);
+        }
+
+        fs::remove_dir_all(&ro_root).unwrap();
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&src.0).unwrap();
     }
