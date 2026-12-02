@@ -612,9 +612,8 @@ pub(crate) fn foreign_scope(conn: &Connection, author: &str, o: &Op, replay: boo
     let Some(table) = op::home_table(spec) else { return Ok(None) };
     // an account's and a system's row is keyed by the account id itself
     if matches!(o.kind.as_str(), "account.set" | "system.set") {
-        return Ok(
-            (o.scope.strip_prefix("account:") != o.entity()).then(|| format!("{table} belongs to another account"))
-        );
+        return Ok((o.scope.strip_prefix("account:") != o.entity())
+            .then(|| format!("that {table} belongs to another account")));
     }
     if !replay && o.kind == "post.poll_close" {
         return Ok(None);

@@ -4946,3 +4946,41 @@ fn channel_create_structural_override_matches_reference_in_replay() {
     let live_match = make_op(w.next_id(1031), "channel.create", &sc, Some(&ch_c), now, 4, 1, matching);
     assert_eq!(server_and_reference(&w, &world, &a, &live_match, now), ok, "matching repeat live");
 }
+
+/// Wave 11 Opus p5 Finding L2: `account.set` and `system.set` naming another account's id must
+/// return `"that {table} belongs to another account"` on BOTH server (`ingest::foreign_scope`) and
+/// reference (`gates::check_foreign_scope`), in both Live and Replay.
+#[test]
+fn account_and_system_set_foreign_scope_text_matches_reference() {
+    let mut w = FixtureWorld::new("r13l2");
+    let a = w.alpha.clone();
+    let b = w.bravo.clone();
+    let sc_a = format!("account:{a}");
+
+    let now = w.now + 200;
+    w.reflog.restore_windows.push((now, now + reconcile::WINDOW_MS));
+    db_op(&w.env, |conn| reconcile::start(conn, now).unwrap());
+    let world = w.world();
+
+    for (kind, payload, expected_msg, tag) in [
+        ("account.set", json!({"display_name": "spoof"}), "that account belongs to another account", 1080u16),
+        ("system.set", json!({"name": "spoof"}), "that system belongs to another account", 1081u16),
+    ] {
+        let expected = ("forbidden".to_string(), expected_msg.to_string(), false);
+
+        // Live
+        let live_op = make_op(w.next_id(tag), kind, &sc_a, Some(&b), now, 1, tag.into(), payload.clone());
+        assert_eq!(server_and_reference(&w, &world, &a, &live_op, now), expected, "L2 {kind} live");
+
+        // Replay
+        let mut rep_op = make_op(w.next_id(tag + 10), kind, &sc_a, Some(&b), now - 10, 2, tag.into(), payload);
+        rep_op.account_id = Some(a.clone());
+        rep_op.device_id = Some(w.dev_alpha.clone());
+        rep_op.occurred_at = Some(now - 10);
+        rep_op.received_at = Some(now - 5);
+        let (srv_rep, ref_rep, stored) = replay_answer(&w, &a, &rep_op, now);
+        assert_eq!(srv_rep, expected, "L2 {kind} replay server");
+        assert_eq!(ref_rep, expected, "L2 {kind} replay reference");
+        assert!(!stored, "L2 {kind} replay must not be stored");
+    }
+}
