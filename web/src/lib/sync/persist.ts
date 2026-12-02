@@ -60,6 +60,8 @@ function db(): Promise<IDBPDatabase> {
 
 /** The last projection the UI showed and the op copies it came from (CLIENTS.md §4.3). */
 export interface Snapshot {
+  /** The durable state save this projection represents. Absent in older caches. */
+  commit?: number;
   projection: string;
   /** the core's `projectionDigest()` when it was taken */
   digest: string;
@@ -102,7 +104,7 @@ async function read<T>(stores: string[], body: (tx: ReadTx) => Promise<T>): Prom
 
 /** Everything but the ops — the device, the metadata, the clock, the snapshot and the commit count —
  * in ONE transaction, so they are one state of the disk (SYNC §6.5): enough to show the app from a
- * snapshot at once, checked against the metadata read with it. */
+ * snapshot at once, checked against the metadata and commit read with it. */
 export async function loadHead(): Promise<Head> {
   const head = await read(['kv'], async (tx) => {
     const kv = tx.objectStore('kv');
@@ -297,7 +299,11 @@ export async function saveDeviceSetting(key: string, value: unknown, fence: Fenc
 }
 
 export async function saveSnapshot(snapshot: Snapshot, fence: Fence): Promise<void> {
-  await write(['kv'], fence, (tx) => void tx.objectStore('kv').put(snapshot, 'snapshot'));
+  await write(['kv'], fence, async (tx) => {
+    const kv = tx.objectStore('kv');
+    const commit = ((await kv.get(COMMIT)) as number | undefined) ?? 0;
+    if (snapshot.commit === commit) await kv.put(snapshot, 'snapshot');
+  });
 }
 
 /** Save `ch`. The syncing tab (`{ gen }`, or `no-web-locks`): its ops, removals, metadata and clock

@@ -197,6 +197,9 @@ export class SyncClient {
   private saving: Promise<void> = Promise.resolve();
   /** ops are still being read and indexed (opening from a snapshot); no sync until done */
   private opening = false;
+  private openingSnapshot: Snapshot | null = null;
+  /** Resolves to the durable commit of the latest projection change, or null if it could not be saved. */
+  private snapshotSource: Promise<number | null> = Promise.resolve(null);
   private snapshotTimer: ReturnType<typeof setTimeout> | null = null;
   /** Wakes the replica when the soonest held op may go out (slow mode, D-076). */
   private heldTimer: ReturnType<typeof setTimeout> | null = null;
@@ -314,12 +317,12 @@ export class SyncClient {
     // Open from the last projection shown, at once; read and index the ops behind it in slices
     // (CLIENTS.md §4.3). Without a snapshot (first start) the app waits for the ops, as before.
     // The head the replica is built from is read again now, in one transaction, and the snapshot is
-    // checked against the metadata of that same read right before it is shown (no await between):
+    // checked against the metadata and commit of that read right before it is shown (no await between):
     // a commit after the first read cannot slip past the check (Kimi r11 finding 3).
     const p = await loadHead();
     this.opening = true;
-    this.cached = readSnapshot(p.snapshot, p.meta);
-    const snapshot = this.cached ? p.snapshot : null;
+    this.cached = this.heardCommit <= p.commit ? readSnapshot(p.snapshot, p) : null;
+    this.openingSnapshot = this.cached ? p.snapshot : null;
     if (this.cached) {
       performance.mark('chorus:projected');
     }
@@ -330,8 +333,8 @@ export class SyncClient {
       if (!document.hidden) this.reconnectNow();
       else if (this.snapshotDirty) this.writeSnapshot();
     });
-    const opened = this.openOps(p, snapshot, isNoLocks(first) ? this.fence : first).catch((e) => console.error('opening the replica failed', e));
-    if (!snapshot) await opened;
+    const opened = this.openOps(p, isNoLocks(first) ? this.fence : first).catch((e) => console.error('opening the replica failed', e));
+    if (!this.openingSnapshot) await opened;
     this.emit();
   }
 
@@ -374,32 +377,30 @@ export class SyncClient {
     return { replica, adopted: replica.adopt(digest), current };
   }
 
-  /** Open this tab's replica from what is saved, a slice at a time; then sync, if the grant `first`
-   * (the fence raised before the disk was read) is still this tab's. */
-  /** A commit was heard while this tab opens from a snapshot: if the snapshot no longer holds
-   * against the metadata saved now (one read, checked as it lands), it leaves the screen at once. */
+  /** A commit was heard while opening. Check the snapshot on screen against the head now saved. */
   private async recheckSnapshot(): Promise<void> {
-    if (!this.cached) return;
-    const p = await loadHead();
-    if (this.opening && this.cached && !readSnapshot(p.snapshot, p.meta)) {
+    if (this.openingSnapshot) this.checkOpeningSnapshot(await loadHead());
+  }
+
+  private checkOpeningSnapshot(p: Head): void {
+    if (this.openingSnapshot && !readSnapshot(this.openingSnapshot, p)) {
+      this.openingSnapshot = null;
       this.cached = null;
       this.emit();
     }
   }
 
-  private async openOps(p: Head, snapshot: Snapshot | null, first: Fence | null): Promise<void> {
-    let { replica, adopted, current } = await this.openSaved(p, snapshot && this.cached ? snapshot.digest : '', (r) => { this.replica = r; });
+  /** Index the saved ops, then sync if the grant raised before the read is still this tab's. */
+  private async openOps(p: Head, first: Fence | null): Promise<void> {
+    let { replica, adopted, current } = await this.openSaved(p, this.openingSnapshot?.digest ?? '', (r) => { this.replica = r; });
     // the syncing tab committed while this tab opened: what was built is from an older disk (its
     // metadata, some of its ops) and is not shown; build again from the newer head, until a build is
     // of one commit and none newer was heard (the disk is read again, whatever the bus says)
     while (!current || this.heardCommit > p.commit) {
       p = await loadHead();
-      if (this.cached && !readSnapshot(p.snapshot, p.meta)) {
-        this.cached = null; // the snapshot on screen no longer holds: nothing until the ops are in
-        this.emit();
-      }
+      this.checkOpeningSnapshot(p);
       const old = replica;
-      ({ replica, adopted, current } = await this.openSaved(p, snapshot && this.cached ? snapshot.digest : ''));
+      ({ replica, adopted, current } = await this.openSaved(p, this.openingSnapshot?.digest ?? ''));
       // ops made here while opening that are not on the disk yet: this tab's own
       const unsaved = [...this.notSaved.values()];
       if (unsaved.length) replica.adoptLocal(JSON.stringify(unsaved), Date.now());
@@ -408,6 +409,7 @@ export class SyncClient {
     }
     this.builtCommit = p.commit;
     this.opening = false;
+    this.openingSnapshot = null;
     if (adopted) this.refresh(); // ops created while opening
     else {
       this.cached = null; // the snapshot was stale: projection() computes it whole
@@ -820,6 +822,8 @@ export class SyncClient {
     if (this.heldTimer) clearTimeout(this.heldTimer);
     this.snapshotTimer = this.heldTimer = null;
     this.snapshotDirty = false;
+    this.openingSnapshot = null;
+    this.snapshotSource = Promise.resolve(null);
     this.replica = null;
     this.cached = null;
     this.emit();
@@ -903,16 +907,19 @@ export class SyncClient {
     this.snapshotTimer = setTimeout(() => this.writeSnapshot(), SNAPSHOT_AFTER_MS);
   }
 
-  /** Save what the UI shows, with the digest of the ops it came from (after those ops are saved). */
+  /** Capture the projection and its source save together, before any later change. */
   private writeSnapshot(): void {
-    if (!this.replica || this.opening || !this.leader || !this.projection()) return;
-    this.refresh();
-    const snapshot: Snapshot = { projection: JSON.stringify(this.cached), digest: this.replica.projectionDigest(), shown: this.replica.shownKey(), at: Date.now() };
-    this.snapshotDirty = false;
     const fence = this.fence;
-    if (!fence) return;
+    if (!fence || !this.replica || this.opening || !this.leader || !this.projection()) return;
+    this.refresh();
+    const snapshot = { projection: JSON.stringify(this.cached), digest: this.replica.projectionDigest(), shown: this.replica.shownKey(), at: Date.now() };
+    const source = this.snapshotSource;
+    this.snapshotDirty = false;
     this.saving = this.saving
-      .then(() => saveSnapshot(snapshot, fence))
+      .then(async () => {
+        const commit = await source;
+        if (commit !== null) await saveSnapshot({ ...snapshot, commit }, fence);
+      })
       .catch((e) => (e instanceof FenceLost ? this.lostFence(fence) : console.error('snapshot failed', e)));
   }
 
@@ -1170,7 +1177,7 @@ export class SyncClient {
     if (this.waitingOps && !this.leader) this.waitingOps.push(...fresh.ops);
     const fence = this.leader ? this.fence : null;
     const ws = this.ws;
-    const done: Promise<Saved> = this.saving.then(async () => {
+    const done: Promise<{ status: Saved; commit: number | null }> = this.saving.then(async () => {
       const ch = fence ? mergeChanges(this.unsaved, fresh) : { ops: mergeChanges(this.unsaved, fresh).ops, hlc_last: '' };
       let commit: number | null;
       try {
@@ -1178,7 +1185,7 @@ export class SyncClient {
       } catch (e) {
         if (e instanceof FenceLost) {
           this.lostFence(fence);
-          return 'fence';
+          return { status: 'fence', commit: null };
         }
         this.unsaved = ch;
         console.warn('saving on this device failed; trying again', e);
@@ -1192,7 +1199,7 @@ export class SyncClient {
           const held = this.unsentFrames?.ws === ws ? this.unsentFrames.frames : [];
           this.unsentFrames = { ws, frames: [...held, ...frames] };
         }
-        return 'failed';
+        return { status: 'failed', commit: null };
       }
       this.unsaved = null;
       for (const o of ch.ops) this.notSaved.delete(o.id);
@@ -1207,23 +1214,23 @@ export class SyncClient {
       }
       // the other tabs: the syncing one sends what this one made; the others build again from what
       // it committed, metadata-only changes included (D-481)
-      if (this.bus) {
-        if (fence && commit !== null) {
-          this.builtCommit = commit;
-          this.bus.postMessage({ t: 'changed', commit } satisfies BusMessage);
-        } else if (!fence && ch.ops.length) {
-          this.bus.postMessage({ t: 'ops', ops: ch.ops } satisfies BusMessage);
-        }
+      if (fence && commit !== null) {
+        this.builtCommit = commit;
+        this.bus?.postMessage({ t: 'changed', commit } satisfies BusMessage);
+      } else if (!fence && ch.ops.length) {
+        this.bus?.postMessage({ t: 'ops', ops: ch.ops } satisfies BusMessage);
       }
-      return 'saved';
+      // A clock-only save leaves the projection at the commit the replica already represented.
+      return { status: 'saved', commit: fence ? this.builtCommit : null };
     });
+    this.snapshotSource = done.then((r) => r.commit, () => null);
     this.saving = done.then(() => {}, (e) => console.error('persist failed', e));
     if (!this.opening) {
       this.snapshotDirty = true;
       this.scheduleSnapshot();
     }
     this.emit();
-    return done.catch(() => 'failed' as const);
+    return done.then((r) => r.status, () => 'failed');
   }
 
   /** Keep `heldUntil` current and wake at the soonest one to send it (D-076). */

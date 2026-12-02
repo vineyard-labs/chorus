@@ -15,11 +15,12 @@ const ops = JSON.stringify([{
   entity_id: '0192f8c2-0000-7000-8000-0000000000b1',
   hlc: '0000000003e8-0000-00000001', device_at: 1000, seq: 1, payload: { name: 'Kai' },
 }]);
+const head = { commit: 7, meta: null };
 
 function saved(): Snapshot {
   const replica = WebReplica.restore('dev', 1, '', ops, '');
   try {
-    return { projection: replica.projection(), digest: replica.projectionDigest(), shown: replica.shownKey(), at: 1000 };
+    return { commit: head.commit, projection: replica.projection(), digest: replica.projectionDigest(), shown: replica.shownKey(), at: 1000 };
   } finally {
     replica.free();
   }
@@ -28,7 +29,7 @@ function saved(): Snapshot {
 describe('saved projections through the actual wasm core', () => {
   it('shows a compatible snapshot and adopts its indexed operations', () => {
     const snapshot = saved();
-    expect(readSnapshot(snapshot, null)).toEqual(JSON.parse(snapshot.projection));
+    expect(readSnapshot(snapshot, head)).toEqual(JSON.parse(snapshot.projection));
     const opened = WebReplica.begin('dev', 1, '', '');
     try {
       opened.addOps(ops);
@@ -52,7 +53,7 @@ describe('saved projections through the actual wasm core', () => {
       JSON.stringify({ ...token, ops: { count: 1, xor: `aé${'a'.repeat(29)}` } }),
       '{bad json',
     ]) {
-      expect(readSnapshot({ ...snapshot, digest }, null)).toBeNull();
+      expect(readSnapshot({ ...snapshot, digest }, head)).toBeNull();
       const opened = WebReplica.begin('dev', 1, '', '');
       try {
         opened.addOps(ops);
@@ -68,21 +69,27 @@ describe('saved projections through the actual wasm core', () => {
   it('discards broken projection JSON before the first UI display', () => {
     const snapshot = saved();
     for (const projection of ['{broken', 'null', '[]', '{}', JSON.stringify({ rows: null, sets: {}, fronts: {}, opaque: 0 })]) {
-      expect(readSnapshot({ ...snapshot, projection }, null)).toBeNull();
+      expect(readSnapshot({ ...snapshot, projection }, head)).toBeNull();
     }
-    expect(readSnapshot(null, null)).toBeNull();
+    expect(readSnapshot(null, head)).toBeNull();
+  });
+
+  it('discards snapshots without the current commit even when the read rule still matches', () => {
+    const snapshot = saved();
+    expect(readSnapshot({ ...snapshot, commit: undefined }, { ...head, commit: 0 })).toBeNull();
+    expect(readSnapshot(snapshot, { ...head, commit: head.commit + 1 })).toBeNull();
   });
 
   it('is not shown when the saved metadata says the read rule changed since (SYNC §6.5)', () => {
     const snapshot = saved();
     // taken before the key existed
-    expect(readSnapshot({ ...snapshot, shown: undefined }, null)).toBeNull();
+    expect(readSnapshot({ ...snapshot, shown: undefined }, head)).toBeNull();
     // a restore listed a copy, a scope went, a refusal came, the account changed
     for (const meta of [{ restoring: ['0192f8c2-0000-7000-8000-000000000001'] }, { scopes: ['space:x'] },
       { rejected: { '0192f8c2-0000-7000-8000-000000000001': { code: 'forbidden', message: 'no', retry: false } } }, { account: 'a2' }]) {
-      expect(readSnapshot(snapshot, meta)).toBeNull();
+      expect(readSnapshot(snapshot, { ...head, meta })).toBeNull();
     }
     // metadata that cannot be read
-    expect(readSnapshot(snapshot, { scopes: 7 })).toBeNull();
+    expect(readSnapshot(snapshot, { ...head, meta: { scopes: 7 } })).toBeNull();
   });
 });

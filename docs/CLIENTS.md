@@ -563,8 +563,10 @@ search over posts and switches from the replica.
 **Opening a big replica** (R18, D-070: a 100k-op device opens in ≤ 2 s). Projecting 100k ops
 takes seconds in wasm, so the app opens from the last projection it showed:
 
-1. *Snapshot.* The client saves `kv.snapshot = {projection (JSON text), digest, shown, at}` 10 s after
-   the last change and whenever the page is hidden, chained after the op writes. `digest` is the
+1. *Snapshot.* The client saves `kv.snapshot = {projection (JSON text), digest, shown, at, commit}` 10 s
+   after the last change and whenever the page is hidden. It captures the projection and its source
+   save together, skips failed saves, and checks that the source commit still matches the head in
+   the same transaction that writes the snapshot. `digest` is the
    core's `projectionDigest()`: `{version, ops}`. `ops` is a `Digest` over each projected op's id
    and server stamp, kept incrementally by the projector, so it names exactly the op copies the
    projection came from. `version` identifies the projection shape and semantics, independently
@@ -576,12 +578,14 @@ takes seconds in wasm, so the app opens from the last projection it showed:
 2. *Open.* `start()` reads only the head (device, meta, hlc, snapshot, commit count), in ONE
    IndexedDB transaction (`loadHead`), so the parts are one state of the disk. It reads the head
    again, in one transaction, right before it shows anything, and checks the snapshot against the
-   metadata of that same read with no await between the read and the display: a change the
+   commit and metadata of that same read with no await between the read and the display. This
+   catches op removals even when a history repair leaves the read-rule key unchanged. A change the
    syncing tab committed while this tab got the lock, renewed its session or replayed its journal
    is seen (`cold_start_does_not_show_snapshot_when_restore_or_scope_changes_after_head_read`,
    `web/src/lib/sync/head.test.ts`). The tab listens to the other tabs before it reads anything: a
    commit it hears while it opens is kept, never dropped. The snapshot on screen is checked against
-   the disk again at once and leaves the screen if it no longer holds, and once the ops are read the
+   the disk again at once using its own commit, even if a newer cache is already on disk. It leaves
+   the screen if it no longer holds. Once the ops are read the
    build is thrown away and done again from the newer head until no newer commit was heard, so
    nothing built from an older disk is shown (`a snapshot shown while the ops load is taken back
    when a commit makes it stale`, same file). Before parsing or showing
@@ -591,8 +595,8 @@ takes seconds in wasm, so the app opens from the last projection it showed:
    another account's copies, a space went or a refusal came — the page was closed before the
    snapshot was written again — is not shown at all, not even until the ops are read: the app
    waits for the ops, as on a first start (`cold_start_does_not_show_stale_snapshot_during_restore_or_scope_revocation`,
-   `web/src/lib/sync/readrule.test.ts`). A snapshot saved before the key existed is not shown
-   either (one slower start after the update).
+   `web/src/lib/sync/readrule.test.ts`). Caches saved before the key or commit was recorded trigger
+   a rebuild (one slower start after the update).
    Unversioned, malformed or future-version caches rebuild from the retained ops; invalid JSON
    or missing top-level projection sections also rebuild. A compatible snapshot mounts at once.
    The core replica starts empty (`WebReplica.begin`).
