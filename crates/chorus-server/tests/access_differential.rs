@@ -4637,6 +4637,103 @@ fn classify_read_drift(
     "unclassified_read_drift"
 }
 
+#[test]
+fn equal_clock_space_roles_match_the_projector_and_send_access() {
+    for (small_role, large_role) in [("member", "read_only"), ("read_only", "member")] {
+        for small_first in [true, false] {
+            let mut h = WorldHarness::new(&InitConfig {
+                seed: ACCESS_SEED,
+                d_is_admin: false,
+                has_guest_c: false,
+                follow_b_to_a: false,
+                open_restore_early: false,
+                build_deep_thread: false,
+                identity_level: false,
+            });
+            let (channel, scope) = h.channels[2].clone();
+            let space = h.sp_shared.clone();
+            let owner = h.accounts[0].id.clone();
+            let owner_device = h.accounts[0].devices[0].0.clone();
+            let account = h.accounts[2].id.clone();
+            let device = h.accounts[2].devices[0].0.clone();
+            let author = h.accounts[2].members[0].clone();
+            let context = format!("smaller id assigns {small_role}, smaller first: {small_first}");
+
+            let other_member = h.accounts[1].id.clone();
+            assert_eq!(h.world_snapshot().spaces[&space].members[&other_member].role.as_deref(), Some("member"));
+            let mut assignment = |role: &str| {
+                h.next_op(0, 0, "space.set_role", &scope, Some(&space), json!({"account_id": account, "role": role}))
+            };
+            let small = assignment(small_role);
+            let mut large = assignment(large_role);
+            large.hlc = small.hlc;
+            assert!(small.id < large.id);
+            let assignments = if small_first { [small, large] } else { [large, small] };
+
+            for op in assignments {
+                let accepted = db_op(&h.env, |conn| {
+                    let session = make_session(&owner, &owner_device, h.now, 0);
+                    let (ack, accepted) = ingest::accept(conn, &session, op, h.now, false).unwrap();
+                    assert!(ack.error.is_none(), "{context}: pre-join assignment: {:?}", ack.error);
+                    accepted.unwrap()
+                });
+                h.record_accepted(&accepted);
+            }
+            let sql_member = |h: &WorldHarness| {
+                db_op(&h.env, |conn| {
+                    conn.query_row(
+                        "SELECT is_present, role, joined_at FROM space_member WHERE space_id = ?1 AND account_id = ?2",
+                        (&space, &account),
+                        |r| Ok((r.get::<_, bool>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<i64>>(2)?)),
+                    )
+                    .unwrap()
+                })
+            };
+            let (present, role, floor) = sql_member(&h);
+            assert_eq!((present, role.as_str(), floor), (false, small_role, None), "{context}: SQL before join");
+            let w = h.world_snapshot();
+            let reference = &w.spaces[&space].members[&account];
+            assert_eq!(
+                (reference.is_present, reference.role.as_deref(), reference.joined_at),
+                (false, Some(small_role), None),
+                "{context}: reference before join"
+            );
+
+            h.apply_seed_op(0, "space.join", &scope, Some(&space), json!({"account_id": account}));
+            let (present, role, floor) = sql_member(&h);
+            assert_eq!((present, role.as_str(), floor), (true, small_role, Some(h.now)), "{context}: SQL after join");
+            let w = h.world_snapshot();
+            let reference = &w.spaces[&space].members[&account];
+            assert_eq!(
+                (reference.is_present, reference.role.as_deref(), reference.joined_at),
+                (true, Some(small_role), floor),
+                "{context}: reference after join"
+            );
+
+            let message = h.next_id(42);
+            let mut send = h.next_op(
+                2,
+                0,
+                "message.send",
+                &scope,
+                Some(&message),
+                json!({"channel_id": channel, "authors": [author], "text": "role tie", "entities": [], "attachments": []}),
+            );
+            send.account_id = Some(account.clone());
+            send.device_id = Some(device.clone());
+            let reference = judge_write(&w, &h.device_subject(2, 0), &send, Mode::Live, h.now);
+            let (ack, accepted) = db_op(&h.env, |conn| {
+                let session = make_session(&account, &device, h.now, 0);
+                ingest::accept(conn, &session, send, h.now, false).unwrap()
+            });
+            let allow = small_role == "member";
+            assert_eq!(accepted.is_some(), allow, "{context}: ingest: {:?}", ack.error);
+            assert_eq!(matches!(&reference.decision, Decision::Allow), allow, "{context}: reference send");
+            assert_eq!(ack_sig(&ack), ref_sig(&reference), "{context}: send result");
+        }
+    }
+}
+
 fn run_case(spec: &TestCaseSpec, case_counter: &AtomicU64, step_counter: &AtomicU64) -> Result<(), TestCaseError> {
     let cid = case_counter.fetch_add(1, Ordering::Relaxed) + 1;
     let trace = std::env::var_os("ACCESS_TRACE").is_some();

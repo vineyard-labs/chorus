@@ -22,9 +22,9 @@ History: this file and `docs/NOTES.md` were compacted on 2026-11-05. The full lo
 
 ## Now
 
-- **In progress:** W11-ROLE
-- **Owner:** GPT-6-sol, 2026-12-03
-- **Next concrete step:** Attach the verified canonical role projection change and parity regression.
+- **In progress:** —
+- **Owner:** —
+- **Next concrete step:** Review and run the combined Android/performance gate for the three Wave 11 fixes; see the shared orchestration state for the separate restore-authentication decision and merge order.
 - **Notes:** Wave 8 built 2026-11-14/15: D-137, D-138 (D-159), D-133 (D-160), D-132 (D-162), custom emoji and the tablet panes on Android. Known follow-ups: a REST page from before a join is slow with history denied (a floor in messages::list would fix it); opaque member ids still reach other accounts with member names off (D-160); Android draws animated custom emoji as their first frame; chorus_core::emoji::valid_name is not in the FFI (Android has a regex copy). Before a gate or deploy from the main checkout: dot-source F:/DunBuild/chorus-env.ps1 first. Plan: docs/handoff/ui21-plan.md. Current orchestrator state, every lane and the merge plan live in F:/DunBuild/revisit-scratch/STATE.md (read with ORCHESTRATOR-README.md; ORCHESTRATOR-HANDOFF.md is the log).
 
 The three Wave 11 fixes and regression tests are in the Wave 11 worktree. The source diff and Rust
@@ -146,7 +146,7 @@ Deployed 2026-11-06; the live-DB audit found nothing. Left: the
 
 - [x] W11-FENCE Serialize socket push authorization with hello publication.
 - [x] W11-SNAPSHOT Tie the web fast-start snapshot to the save that produced it.
-- [~] W11-ROLE Use the core projection for the reference world's role assignments.
+- [x] W11-ROLE Use the core projection for the reference world's role assignments.
 
 ### REVISIT — track F federation (R11)
 
@@ -301,3 +301,4 @@ Newest last. Format: `YYYY-MM-DD agent — what happened (commit)`. Entries befo
 - 2026-11-24 gemini-4-hydrogen — ACCESS design round 5 (after Neon round-4 review, all 5 findings): rollback-safe `identity_cache` LRU key (`generation` random 128-bit token + `(config_seq, config_op_id, presence_seq, presence_op_id)`) so `accept_op` and `Db::read()` fill cache safely (`no_cache_fill` guard only for A.3 dry runs); presence+config `[valid_from, valid_until)` bounds (`FRONT_LATER` incl. `'front.unretract'` / `front_interval`, historical configured calls bypass cache, `at1 < front_time < at2` test); `ACCESS-core-deps` `deps(op)` + `Rejected > Pending > Unknown > Confirmed` lattice + transitive `pump` closure + 3-op/multi-dep cases; `space.(chats_seq, chats_op_id)` storage, `backup::verify_rebuild` skip, `Db::read()` read-only `config`, `state.*`/`chat_exclude:` triggers, `0039`+ migration note, and `IDENTITY.md` §1.2/§3.3 reconciliation; exact 4c DM rules + `DmKept` bench shape + D-463 omitted-visibility `{"mode":"all"}` / `chorus-core` `TOMBSTONE_KEYS` + accurate `f98d016b` 4a wants-before-policy wording. Next: Neon sign-off, then slice 0 and slice 1a.
 - 2026-12-03 GPT-6-sol — W11-FENCE Serialize the tab generation check with the writer and verify the queued push and existing takeover integration.
 - 2026-12-03 GPT-6-sol — W11-SNAPSHOT Bind browser snapshots to a successful state commit. Web static checks and 80 sync tests passed.
+- 2026-12-03 GPT-6-sol — W11-ROLE Read the core role projection in the reference and verify equal-clock server and reference decisions in both arrival orders.

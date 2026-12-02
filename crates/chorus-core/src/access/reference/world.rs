@@ -812,24 +812,14 @@ impl World {
                 },
             );
         }
-        // Space membership (`space.join` / `space.leave` / `space.set_role`) + `joined_at` (D-160 / project.rs:850)
+        // Join history uses server receipt times (D-160); roles come from the core projection.
         let mut join_leave_ops: BTreeMap<(String, String), Vec<&Op>> = BTreeMap::new();
-        let mut role_ops: BTreeMap<(String, String), (Hlc, Option<String>)> = BTreeMap::new();
         for &o in valid_ops {
             let Some(sid) = o.entity() else { continue };
             match o.kind.as_str() {
                 "space.join" | "space.leave" => {
                     if let Some(acct) = o.payload.get("account_id").and_then(Value::as_str) {
                         join_leave_ops.entry((sid.to_string(), acct.to_string())).or_default().push(o);
-                    }
-                }
-                "space.set_role" => {
-                    if let Some(acct) = o.payload.get("account_id").and_then(Value::as_str) {
-                        let role = o.payload.get("role").and_then(Value::as_str).map(str::to_string);
-                        let e = role_ops.entry((sid.to_string(), acct.to_string())).or_insert((o.hlc, None));
-                        if o.hlc >= e.0 {
-                            *e = (o.hlc, role);
-                        }
                     }
                 }
                 "space.set_permission" => {
@@ -898,18 +888,19 @@ impl World {
                         .min()
                 })
                 .flatten();
-            let role = role_ops
-                .remove(&(sid.clone(), acct.clone()))
-                .and_then(|(_, r)| r)
-                .or_else(|| is_present.then(|| "member".into()));
             if let Some(sp) = self.spaces.get_mut(&sid) {
+                let role = is_present.then(|| "member".into());
                 sp.members.insert(acct, SpaceMemberRecord { is_present, role, joined_at });
             }
         }
-        // Any role set without a join op still attaches if present later or preserves role
-        for ((sid, acct), (_, role)) in role_ops {
-            if let Some(sp) = self.spaces.get_mut(&sid) {
-                sp.members.insert(acct, SpaceMemberRecord { is_present: false, role, joined_at: None });
+        for (key, row) in proj.rows.get("space_member").into_iter().flatten() {
+            let Some((sid, acct)) = key.split_once('|') else { continue };
+            if let Some(sp) = self.spaces.get_mut(sid) {
+                // A role row can precede the join. Keep it without granting membership or a floor.
+                let member = sp.members.entry(acct.to_string()).or_default();
+                if let Some(role) = row.fields.get("role").and_then(Value::as_str) {
+                    member.role = Some(role.to_string());
+                }
             }
         }
     }
