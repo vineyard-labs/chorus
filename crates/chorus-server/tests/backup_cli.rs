@@ -29,6 +29,7 @@ impl Fixture {
         }
         db::set_meta(&conn, "schema_version", &version.to_string()).unwrap();
         db::set_meta(&conn, "epoch", "3").unwrap();
+        db::set_meta(&conn, "instance_id", "cli-fixture-instance").unwrap();
         conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('alice','person','alice',0)", []).unwrap();
         let body = b"immutable backup blob";
         let hash = format!("{:x}", Sha256::digest(body));
@@ -409,4 +410,118 @@ fn a_backup_whose_copy_fails_reports_no_schema_text() {
     assert!(!backup.status.success(), "the copy must fail");
     assert!(!stderr.contains(marker), "schema text reached stderr: {stderr}");
     assert!(stderr.contains("the database copy failed"), "{stderr}");
+}
+
+/// D7 r12 Astra H1: two ordinarily initialized installations (`open_and_migrate` / `migrate` assigns
+/// each its own `instance_id`) sharing one marked backup root must never rotate away each other's
+/// snapshots, even when B has a higher op sequence and takes a backup in a later clock second with
+/// `keep_daily = 1, keep_weekly = 0, keep_monthly = 0`.
+#[test]
+fn two_installations_sharing_a_backup_root_keep_both_snapshots_across_rotation() {
+    let target = env!("CARGO_TARGET_TMPDIR");
+    let root = PathBuf::from(target).join(format!("backup-cli-h1-{:016x}", rand::random::<u64>()));
+    let shared_backups = root.join("shared-backups");
+    let data_a = root.join("data-a");
+    let data_b = root.join("data-b");
+    fs::create_dir_all(&data_a).unwrap();
+    fs::create_dir_all(&data_b).unwrap();
+
+    let toml_a = root.join("a.toml");
+    let toml_b = root.join("b.toml");
+    fs::write(
+        &toml_a,
+        format!(
+            "[server]\ndata_dir = '{}'\n[backup]\ndir = '{}'\nkeep_daily = 1\nkeep_weekly = 0\nkeep_monthly = 0\n",
+            toml_path(&data_a),
+            toml_path(&shared_backups),
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &toml_b,
+        format!(
+            "[server]\ndata_dir = '{}'\n[backup]\ndir = '{}'\nkeep_daily = 1\nkeep_weekly = 0\nkeep_monthly = 0\n",
+            toml_path(&data_b),
+            toml_path(&shared_backups),
+        ),
+    )
+    .unwrap();
+
+    let run = |toml: &Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_chorus-server")).arg("--config").arg(toml).args(args).output().unwrap()
+    };
+
+    // Ordinarily initialize both installations via `migrate` (`open_and_migrate` sets `instance_id`).
+    for (toml, label) in [(&toml_a, "A"), (&toml_b, "B")] {
+        let out = run(toml, &["migrate"]);
+        assert!(out.status.success(), "migrate {label}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    // Give installation A a unique op and a unique attachment.
+    let body_a = b"installation A unique attachment";
+    let hash_a = format!("{:x}", Sha256::digest(body_a));
+    {
+        let blob_a = blob_path(&data_a.join("blobs"), &hash_a);
+        fs::create_dir_all(blob_a.parent().unwrap()).unwrap();
+        fs::write(&blob_a, body_a).unwrap();
+        let conn = db::open(&data_a.join("chorus.db")).unwrap();
+        conn.execute(
+            "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete)
+             VALUES (?1,?2,'text/plain',0,'alice',?2,1)",
+            params![hash_a, body_a.len() as i64],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO op(seq,id,scope,kind,payload,hlc,account_id,device_id,occurred_at,device_at,tz_offset_min,received_at)
+             VALUES (1,'op-a-1','account:alice','noop','{}','0:0:0','alice','alice',0,0,0,0)",
+            [],
+        )
+        .unwrap();
+    }
+
+    // Give installation B a strictly higher max op seq.
+    {
+        let conn = db::open(&data_b.join("chorus.db")).unwrap();
+        for seq in 1..=5 {
+            conn.execute(
+                "INSERT INTO op(seq,id,scope,kind,payload,hlc,account_id,device_id,occurred_at,device_at,tz_offset_min,received_at)
+                 VALUES (?1,?2,'account:bob','noop','{}','0:0:0','bob','bob',0,0,0,0)",
+                params![seq, format!("op-b-{seq}")],
+            )
+            .unwrap();
+        }
+    }
+
+    let backup_a = run(&toml_a, &["backup"]);
+    assert!(backup_a.status.success(), "backup A: {}", String::from_utf8_lossy(&backup_a.stderr));
+    let snap_a = PathBuf::from(String::from_utf8(backup_a.stdout).unwrap().trim());
+
+    // Take B's backup in a later clock second so B sorts newer by name and rotates.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let backup_b = run(&toml_b, &["backup"]);
+    assert!(backup_b.status.success(), "backup B: {}", String::from_utf8_lossy(&backup_b.stderr));
+    let snap_b = PathBuf::from(String::from_utf8(backup_b.stdout).unwrap().trim());
+
+    assert!(snap_a.join("manifest.json").is_file(), "B's rotation must not delete A's snapshot: {}", snap_a.display());
+    assert!(snap_b.join("manifest.json").is_file(), "B's snapshot must stay: {}", snap_b.display());
+
+    // Both snapshots must still restore cleanly with their own data and attachments.
+    let restored_a = root.join("restored-a");
+    let restored_b = root.join("restored-b");
+    for (toml, snap, dest, label) in [(&toml_a, &snap_a, &restored_a, "A"), (&toml_b, &snap_b, &restored_b, "B")] {
+        let out = run(toml, &["restore", "--from", &snap.to_string_lossy(), "--into", &dest.to_string_lossy()]);
+        assert!(out.status.success(), "restore {label}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    assert_eq!(fs::read(blob_path(&restored_a.join("blobs"), &hash_a)).unwrap(), body_a);
+    let conn_a = Connection::open(restored_a.join("chorus.db")).unwrap();
+    let count_a: i64 = conn_a.query_row("SELECT count(*) FROM op WHERE id = 'op-a-1'", [], |r| r.get(0)).unwrap();
+    assert_eq!(count_a, 1);
+    drop(conn_a);
+
+    let conn_b = Connection::open(restored_b.join("chorus.db")).unwrap();
+    let max_b: i64 = conn_b.query_row("SELECT coalesce(max(seq), 0) FROM op", [], |r| r.get(0)).unwrap();
+    assert_eq!(max_b, 5);
+    drop(conn_b);
+
+    let _ = fs::remove_dir_all(&root);
 }

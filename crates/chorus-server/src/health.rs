@@ -147,10 +147,7 @@ mod tests {
         let mut cfg = Config::default();
         cfg.server.data_dir = root.0.join("data");
         fs::create_dir_all(&cfg.server.data_dir).unwrap();
-        {
-            let mut conn = crate::db::open(&cfg.db_path()).unwrap();
-            crate::db::migrate(&mut conn).unwrap();
-        }
+        drop(crate::open_and_migrate(&cfg).unwrap());
         // a snapshot the writer published: the one a restore accepted, with its marker
         let good = crate::backup::create(&cfg, None).unwrap();
         let reported = crate::backup::Snapshot::open(&good).unwrap();
@@ -200,10 +197,7 @@ mod tests {
         cfg.server.data_dir = root.0.join("data");
         cfg.backup.dir = Some(root.0.join("backups"));
         fs::create_dir_all(&cfg.server.data_dir).unwrap();
-        {
-            let mut conn = crate::db::open(&cfg.db_path()).unwrap();
-            crate::db::migrate(&mut conn).unwrap();
-        }
+        drop(crate::open_and_migrate(&cfg).unwrap());
         let backups = cfg.backup_dir();
 
         // One verified snapshot on a separate branch with a newer directory stamp.
@@ -212,8 +206,7 @@ mod tests {
         other_cfg.backup.dir = Some(backups.clone());
         fs::create_dir_all(&other_cfg.server.data_dir).unwrap();
         {
-            let mut conn = crate::db::open(&other_cfg.db_path()).unwrap();
-            crate::db::migrate(&mut conn).unwrap();
+            let conn = crate::open_and_migrate(&other_cfg).unwrap();
             crate::db::set_meta(&conn, "branch_id", "other-branch").unwrap();
         }
         let other_snap = crate::backup::create(&other_cfg, None).unwrap();

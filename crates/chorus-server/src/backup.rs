@@ -30,6 +30,10 @@ pub(crate) struct Manifest<B = Vec<BlobEntry>> {
     /// older build wrote has none, and its snapshot is on the branch its database names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) branch_id: Option<String>,
+    /// The installation identity the snapshot's database belongs to (`server_meta.instance_id`). A
+    /// manifest an older build wrote has none, and its snapshot uses the id stored in its database.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) instance_id: Option<String>,
 }
 
 fn digest(path: &Path) -> anyhow::Result<(String, u64)> {
@@ -763,6 +767,8 @@ pub fn generation(conn: &Connection) -> anyhow::Result<i64> {
 // only along one line of history, so a restore starts a new line - a branch - and rotation compares
 // counters only between copies on the live database's branch.
 
+/// The `server_meta` key naming the installation identity (`lib.rs`).
+const INSTANCE_ID: &str = "instance_id";
 /// The `server_meta` key naming the branch a database is on: a random id a restore writes into the
 /// restored database before any server opens it.
 const BRANCH_ID: &str = "branch_id";
@@ -777,28 +783,60 @@ pub(crate) const LEGACY_BRANCH: &str = "legacy";
 /// from another branch stay.
 pub(crate) const RESTORES: &str = ".chorus-restores";
 
+/// The `(instance_id, branch_id)` pair that identifies one installation's active history line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Lineage {
+    instance_id: String,
+    branch_id: String,
+}
+
 /// The branch `conn`'s database is on.
 pub fn branch(conn: &Connection) -> anyhow::Result<String> {
     Ok(db::meta(conn, BRANCH_ID)?.unwrap_or_else(|| LEGACY_BRANCH.to_string()))
 }
 
-/// The branch the live database is on, read without writing; `None` when it cannot be read.
-fn live_branch(cfg: &Config) -> Option<String> {
+/// The installation id `conn`'s database carries; `None` when absent or empty.
+fn instance(conn: &Connection) -> anyhow::Result<Option<String>> {
+    Ok(db::meta(conn, INSTANCE_ID)?.filter(|id| !id.trim().is_empty()))
+}
+
+/// The `(instance_id, branch_id)` lineage the live database is on, read without writing; `None` when
+/// the database cannot be read or its `instance_id` cannot be established.
+fn live_lineage(cfg: &Config) -> Option<Lineage> {
     let path = cfg.db_path();
     if !path.is_file() {
         return None;
     }
-    branch(&Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?).ok()
+    let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let instance_id = instance(&conn).ok()??;
+    let branch_id = branch(&conn).ok()?;
+    Some(Lineage { instance_id, branch_id })
 }
 
-/// The branch a published snapshot is on: what its database names, which its manifest (when it
-/// names one) must agree with. `None` when either cannot be read or they disagree - a copy whose
-/// line of history is not known is never deleted and never authorizes a deletion.
-fn snapshot_branch(snapshot: &Path) -> Option<String> {
+#[cfg(test)]
+fn live_branch(cfg: &Config) -> Option<String> {
+    live_lineage(cfg).map(|lineage| lineage.branch_id)
+}
+
+/// The `(instance_id, branch_id)` lineage a published snapshot is on: what its database names,
+/// which its manifest (when it names either) must agree with. `None` when either cannot be read,
+/// `instance_id` cannot be established, or the manifest and database disagree - a copy whose
+/// installation and branch are not both known is never deleted automatically and never authorizes a
+/// deletion.
+fn snapshot_lineage(snapshot: &Path) -> Option<Lineage> {
     record_branch_read();
-    let named = read_bounded_manifest(snapshot).ok()?.branch_id;
-    let held = branch(&open_immutable_readonly(&snapshot.join(DATABASE_NAME)).ok()?).ok()?;
-    named.is_none_or(|named| named == held).then_some(held)
+    let manifest = read_bounded_manifest(snapshot).ok()?;
+    let db = open_immutable_readonly(&snapshot.join(DATABASE_NAME)).ok()?;
+    let held_instance = instance(&db).ok()??;
+    let held_branch = branch(&db).ok()?;
+    let instance_ok = manifest.instance_id.is_none_or(|named| named == held_instance);
+    let branch_ok = manifest.branch_id.is_none_or(|named| named == held_branch);
+    (instance_ok && branch_ok).then_some(Lineage { instance_id: held_instance, branch_id: held_branch })
+}
+
+#[cfg(test)]
+fn snapshot_branch(snapshot: &Path) -> Option<String> {
+    snapshot_lineage(snapshot).map(|lineage| lineage.branch_id)
 }
 
 #[cfg(test)]
@@ -814,18 +852,25 @@ fn record_branch_read() {
 #[cfg(not(test))]
 fn record_branch_read() {}
 
-/// Tests only: number of `snapshot_branch` checks run on this thread since the previous call.
+/// Tests only: number of `snapshot_lineage` checks run on this thread since the previous call.
 #[cfg(test)]
 pub(crate) fn take_branch_read_count() -> usize {
     BRANCH_READS.with(|count| count.replace(0))
 }
 
-/// The one answer to "is this snapshot on the live database's branch" (round 7 item 2): rotation's
-/// retention, its deletion rule and the count health shows all ask here. A snapshot on another
-/// branch - every copy taken before a restore, once the restored database is live - is never
-/// deleted automatically, only by the owner (docs/OPS.md §5).
-fn on_branch(snapshot: &Path, live: &str) -> bool {
-    snapshot_branch(snapshot).is_some_and(|branch| branch == live)
+/// The one answer to "is this snapshot on the live database's `(instance_id, branch_id)` lineage":
+/// health, scheduling, retention and deletion all ask here. A snapshot from another installation,
+/// from before a restore (another branch of this installation), or whose `instance_id` cannot be
+/// established is never deleted automatically (docs/OPS.md §5).
+fn on_lineage(snapshot: &Path, live: &Lineage) -> bool {
+    snapshot_lineage(snapshot).is_some_and(|lineage| lineage == *live)
+}
+
+/// Whether `snapshot` belongs to the same installation (`instance_id`) as `live` on a different
+/// history branch (a pre-restore backup kept for the owner).
+fn is_pre_restore_for(snapshot: &Path, live: &Lineage) -> bool {
+    snapshot_lineage(snapshot)
+        .is_some_and(|lineage| lineage.instance_id == live.instance_id && lineage.branch_id != live.branch_id)
 }
 
 /// What a restore wrote into the restored database: its new branch and the one it came from.
@@ -1108,6 +1153,7 @@ fn take_with_sync_dir(
         let database = snapshot.join(DATABASE_NAME);
         let mut database_sha256 = String::new();
         let mut branch_id = None;
+        let mut instance_id = None;
         let mut blobs = Vec::new();
         let mut new_dirs = HashSet::new();
         for loc in data_locations::FILES {
@@ -1128,10 +1174,11 @@ fn take_with_sync_dir(
                         return Ok(None);
                     }
                     database_sha256 = digest(&database)?.0;
-                    // the branch the copy is on, read from the copy itself (round 7 item 2)
+                    // the branch and installation identity the copy carries, read from the copy itself
                     let copy = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)
                         .map_err(redacted("the snapshot's database could not be opened"))?;
                     branch_id = Some(branch(&copy)?);
+                    instance_id = instance(&copy)?;
                 }
                 InBackup::Blobs => {
                     blobs = copy_blobs(cfg, root, &database, &mut new_dirs, sync_file)?;
@@ -1144,7 +1191,7 @@ fn take_with_sync_dir(
                 InBackup::No(_) => {}
             }
         }
-        let manifest = Manifest { format: 1, created_at_ms: now_ms(), database_sha256, blobs, branch_id };
+        let manifest = Manifest { format: 1, created_at_ms: now_ms(), database_sha256, blobs, branch_id, instance_id };
         // Owner-only, like the database: a copy of every hash and size is a plaintext record of what
         // the system holds (D-424).
         let mut file = crate::private_fs::create_private_file(&snapshot.join(MANIFEST_NAME))?;
@@ -1366,6 +1413,7 @@ fn read_manifest_status(snapshot: &Path) -> Result<(Manifest, String), ManifestE
             database_sha256: manifest.database_sha256,
             blobs: manifest.blobs.0,
             branch_id: manifest.branch_id,
+            instance_id: manifest.instance_id,
         },
         digest,
     ))
@@ -2009,18 +2057,19 @@ pub fn snapshots(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
     Ok(snapshot_dirs(root).into_iter().filter(|path| snapshot_is_eligible(path)).collect())
 }
 
-/// Verified snapshots in `cfg`'s backup directory that belong to the live database's branch,
-/// newest first (round 9/10 finding 5, evaluated lazily so callers such as `health::latest_backup`
-/// stop on the first match without opening SQLite on older copies). Fails closed to empty if the
-/// live database's branch cannot be read, so pre-restore snapshots never suppress tonight's backup
-/// or appear as latest in health.
+/// Verified snapshots in `cfg`'s backup directory that belong to the live database's
+/// `(instance_id, branch_id)` lineage, newest first (round 9/10 finding 5, evaluated lazily so
+/// callers such as `health::latest_backup` stop on the first match without opening SQLite on older
+/// copies). Fails closed to empty if the live database's lineage cannot be established, so
+/// pre-restore or foreign-installation snapshots never suppress tonight's backup or appear as latest
+/// in health.
 pub(crate) fn live_branch_snapshots(cfg: &Config) -> anyhow::Result<impl Iterator<Item = PathBuf>> {
-    let live = live_branch(cfg);
+    let live = live_lineage(cfg);
     let list = match live.as_ref() {
         Some(_) => snapshots(&cfg.backup_dir())?,
         None => Vec::new(),
     };
-    Ok(list.into_iter().filter(move |path| live.as_deref().is_some_and(|branch| on_branch(path, branch))))
+    Ok(list.into_iter().filter(move |path| live.as_ref().is_some_and(|lineage| on_lineage(path, lineage))))
 }
 
 /// The names under `root` that look like a published snapshot but are not complete ones: what an
@@ -2088,10 +2137,10 @@ fn rotate_in(root: &Path, cfg: &Config) -> anyhow::Result<usize> {
             let _ = check_restorable(&path, root);
         }
     }
-    // Counters order copies along one line of history only: retention ranks, and deletion
-    // compares, the copies on the live database's branch (round 7 item 2). A live database whose
-    // branch cannot be read leaves every copy in place.
-    let Some(live) = live_branch(cfg) else {
+    // Counters order copies along one installation and history branch only: retention ranks, and
+    // deletion compares, copies matching the live database's `(instance_id, branch_id)` lineage. A
+    // live database whose lineage cannot be established leaves every copy in place.
+    let Some(live) = live_lineage(cfg) else {
         tracing::warn!("the live database could not be read; rotation kept every copy this time");
         reclaim_pool_logged(root, &claim);
         return Ok(0);
@@ -2103,9 +2152,15 @@ fn rotate_in(root: &Path, cfg: &Config) -> anyhow::Result<usize> {
     let mut doomed: Vec<PathBuf> = Vec::new();
     let mut other_branch = 0;
     for path in snapshots(root)? {
-        // a copy on another branch takes no retention slot and is never doomed: the owner removes it
-        if !on_branch(&path, &live) {
-            other_branch += 1;
+        // A copy from another installation, another branch of this installation, or without an
+        // established `instance_id` takes no retention slot and is never deleted automatically.
+        let Some(lineage) = snapshot_lineage(&path) else {
+            continue;
+        };
+        if lineage != live {
+            if lineage.instance_id == live.instance_id {
+                other_branch += 1;
+            }
             continue;
         }
         let name = path.file_name().unwrap().to_string_lossy();
@@ -2154,13 +2209,15 @@ fn rotate_in(root: &Path, cfg: &Config) -> anyhow::Result<usize> {
     Ok(other_branch)
 }
 
-/// How many backups from before a restore exist: the snapshots a restore has accepted that are on
-/// another branch than the live database's ([`on_branch`]), which rotation keeps until the owner
-/// removes them (round 7 item 3). What health shows; 0 when the live database or the backup
+/// How many backups from before a restore exist: the snapshots a restore has accepted that belong
+/// to this installation on another branch than the live database's, which rotation keeps until the
+/// owner removes them (round 7 item 3). What health shows; 0 when the live database or the backup
 /// directory cannot be read.
 pub(crate) fn kept_from_before_a_restore(cfg: &Config) -> usize {
-    let Some(live) = live_branch(cfg) else { return 0 };
-    snapshots(&cfg.backup_dir()).map(|found| found.iter().filter(|path| !on_branch(path, &live)).count()).unwrap_or(0)
+    let Some(live) = live_lineage(cfg) else { return 0 };
+    snapshots(&cfg.backup_dir())
+        .map(|found| found.iter().filter(|path| is_pre_restore_for(path, &live)).count())
+        .unwrap_or(0)
 }
 
 /// Where a snapshot's data sits along its branch's history: the purge counter it holds, then the
@@ -2190,7 +2247,7 @@ fn snapshot_stamp(path: &Path) -> Option<&str> {
 /// (round 9, D-484).
 struct Keeper {
     path: PathBuf,
-    branch: Option<String>,
+    lineage: Option<Lineage>,
     order: Option<(i64, i64)>,
     passed: Option<bool>,
     manifest: Option<Option<(i64, HashSet<String>)>>,
@@ -2198,9 +2255,9 @@ struct Keeper {
 
 impl Keeper {
     fn new(path: PathBuf) -> Keeper {
-        let branch = snapshot_branch(&path);
+        let lineage = snapshot_lineage(&path);
         let order = content_order(&path);
-        Keeper { path, branch, order, passed: None, manifest: None }
+        Keeper { path, lineage, order, passed: None, manifest: None }
     }
 
     /// Lazily reads this keeper's manifest once to cache `(created_at_ms, blob hashes)`.
@@ -2247,15 +2304,15 @@ impl Keeper {
 /// of history, so a copy taken after it can outrank, by its counters, a copy holding data the
 /// restore rolled back. A copy on another branch is never deleted here - only by the owner - and a
 /// keeper on another branch never authorizes a deletion.
-fn may_delete(root: &Path, doomed: &Path, live: &str, keepers: &mut [Keeper]) -> bool {
+fn may_delete(root: &Path, doomed: &Path, live: &Lineage, keepers: &mut [Keeper]) -> bool {
     let Some(doomed_order) = content_order(doomed) else { return false };
-    if !on_branch(doomed, live) {
+    if !on_lineage(doomed, live) {
         return false;
     }
     // The doomed copy's attachment names are needed only when a keeper with the same data order is
     // there to be asked (round 9, D-484): read them once, and only then. A manifest that cannot be
     // read proves nothing is lost, so the copy stays.
-    let same_order = keepers.iter().any(|k| k.branch.as_deref() == Some(live) && k.order == Some(doomed_order));
+    let same_order = keepers.iter().any(|k| k.lineage.as_ref() == Some(live) && k.order == Some(doomed_order));
     let doomed_meta: Option<(i64, HashSet<String>)> = if same_order {
         match read_bounded_manifest(doomed) {
             Ok(manifest) => Some((manifest.created_at_ms, manifest.blobs.into_iter().map(|blob| blob.hash).collect())),
@@ -2268,7 +2325,7 @@ fn may_delete(root: &Path, doomed: &Path, live: &str, keepers: &mut [Keeper]) ->
     let doomed_name = doomed.file_name();
     let doomed_stamp = snapshot_stamp(doomed);
     for keeper in keepers.iter_mut() {
-        if keeper.branch.as_deref() != Some(live) {
+        if keeper.lineage.as_ref() != Some(live) {
             continue;
         }
         let newer_name = keeper.path.file_name() > doomed_name;
@@ -2299,7 +2356,7 @@ fn may_delete(root: &Path, doomed: &Path, live: &str, keepers: &mut [Keeper]) ->
 
 /// Rotation's one way to delete a snapshot: [`may_delete`], then [`safe_remove_snapshot`]. `false`
 /// when the copy stays.
-fn remove_doomed(root: &Path, doomed: &Path, live: &str, keepers: &mut [Keeper]) -> anyhow::Result<bool> {
+fn remove_doomed(root: &Path, doomed: &Path, live: &Lineage, keepers: &mut [Keeper]) -> anyhow::Result<bool> {
     if !may_delete(root, doomed, live, keepers) {
         return Ok(false);
     }
@@ -2488,13 +2545,12 @@ mod tests {
         (cfg, snapshot)
     }
 
-    /// A data directory a backup can be taken from, on this build's schema.
+    /// A data directory a backup can be taken from, on this build's schema (ordinarily
+    /// initialized via `open_and_migrate`, so `instance_id` is present).
     fn empty_data_dir(root: &Path) -> Config {
         let mut cfg = Config::default();
         cfg.server.data_dir = root.to_path_buf();
-        let mut conn = db::open(&cfg.db_path()).unwrap();
-        db::migrate(&mut conn).unwrap();
-        drop(conn);
+        drop(crate::open_and_migrate(&cfg).unwrap());
         cfg
     }
 
@@ -3389,21 +3445,12 @@ mod tests {
 
         // the attachment is not in the next snapshot's database; rotation drops the one that named
         // it, and with it the pool's only reference
-        let mut clean = Config::default();
-        clean.server.data_dir = src.0.join("clean");
-        clean.backup.dir = Some(root.clone());
-        clean.backup.keep_daily = 1;
-        clean.backup.keep_weekly = 0;
-        clean.backup.keep_monthly = 0;
-        {
-            let mut conn = db::open(&clean.db_path()).unwrap();
-            db::migrate(&mut conn).unwrap();
-        }
+        db::open(&cfg.db_path()).unwrap().execute("DELETE FROM blob", []).unwrap();
         // its data is strictly newer than the first's (round 7: equal order deletes nothing)
-        advance_op_log(&clean);
-        let newer = create(&clean, None).unwrap();
+        advance_op_log(&cfg);
+        let newer = create(&cfg, None).unwrap();
         assert!(newer.is_dir());
-        rotate(&clean).unwrap();
+        rotate(&cfg).unwrap();
         assert!(!first.exists(), "the older snapshot rotated out");
         assert!(!blob.exists(), "its attachment left the shared pool with it");
         assert!(foreign.is_file());
@@ -5051,6 +5098,7 @@ mod tests {
             database_sha256: digest(&database).unwrap().0,
             blobs: Vec::<BlobEntry>::new(),
             branch_id: None,
+            instance_id: None,
         };
         fs::write(snapshot.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
         // The inventory check the restore runs opens this path by the same URI.
@@ -5136,6 +5184,7 @@ mod tests {
             database_sha256: digest(&backslash_db).unwrap().0,
             blobs: Vec::<BlobEntry>::new(),
             branch_id: None,
+            instance_id: None,
         };
         fs::write(backslash_snap.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
         // If `\` were rewritten to `/`, SQLite would open `a/b/snapshot/chorus.db` (1 blob) and
@@ -5161,6 +5210,7 @@ mod tests {
             database_sha256: digest(&raw_db).unwrap().0,
             blobs: Vec::<BlobEntry>::new(),
             branch_id: None,
+            instance_id: None,
         };
         fs::write(raw_snap.join("manifest.json"), serde_json::to_vec(&raw_manifest).unwrap()).unwrap();
         let mut none: Vec<BlobEntry> = Vec::new();
@@ -5556,6 +5606,88 @@ mod tests {
         );
 
         drop(pinned);
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// D7 r12 Astra H1: snapshots whose installation `instance_id` cannot be established (absent in
+    /// `server_meta` or disagreeing with the manifest) are excluded from automatic deletion, and
+    /// two distinct installations on `legacy` branch sharing a backup root never rotate each other
+    /// away or count each other as `backups_before_restore`.
+    #[test]
+    fn missing_instance_id_and_foreign_installations_are_excluded_from_rotation() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-h1-lineage-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let root = src.0.join("shared-backups");
+
+        let mut cfg_a = empty_data_dir(&src.0.join("data-a"));
+        cfg_a.backup.dir = Some(root.clone());
+        cfg_a.backup.keep_daily = 1;
+        cfg_a.backup.keep_weekly = 0;
+        cfg_a.backup.keep_monthly = 0;
+        let hash_a = add_attachment(&cfg_a);
+        let snap_a = rename_night(&root, create(&cfg_a, None).unwrap(), "20260101", "0000000a");
+        assert_eq!(read_bounded_manifest(&snap_a).unwrap().branch_id.as_deref(), Some(LEGACY_BRANCH));
+
+        // Snapshot whose `instance_id` cannot be established (neither DB nor manifest names one).
+        let mut cfg_unknown = Config::default();
+        cfg_unknown.server.data_dir = src.0.join("data-unknown");
+        cfg_unknown.backup.dir = Some(root.clone());
+        {
+            let mut conn = db::open(&cfg_unknown.db_path()).unwrap();
+            db::migrate(&mut conn).unwrap();
+        }
+        let snap_unknown = rename_night(&root, create(&cfg_unknown, None).unwrap(), "20260102", "0000000b");
+        assert!(snapshot_lineage(&snap_unknown).is_none());
+
+        // Second ordinarily initialized installation with a strictly higher op seq in a later day.
+        let mut cfg_b = empty_data_dir(&src.0.join("data-b"));
+        cfg_b.backup.dir = Some(root.clone());
+        cfg_b.backup.keep_daily = 1;
+        cfg_b.backup.keep_weekly = 0;
+        cfg_b.backup.keep_monthly = 0;
+        advance_op_log(&cfg_b);
+        advance_op_log(&cfg_b);
+        let snap_b = rename_night(&root, create(&cfg_b, None).unwrap(), "20260103", "0000000c");
+
+        // Before B rotates: B's health / scheduling must not see A's or unknown snapshots.
+        assert!(
+            crate::health::latest_backup(&cfg_b)
+                .unwrap()
+                .is_some_and(|v| v["at"] == Snapshot::open(&snap_b).unwrap().manifest().created_at_ms)
+        );
+        assert_eq!(kept_from_before_a_restore(&cfg_b), 0, "foreign installations are not pre-restore copies");
+
+        assert_eq!(rotate_in(&root, &cfg_b).unwrap(), 0);
+        assert!(snap_a.join(MANIFEST_NAME).is_file(), "installation A's snapshot must survive B's rotation");
+        assert!(snap_unknown.join(MANIFEST_NAME).is_file(), "unknown-instance snapshot must not be deleted");
+        assert!(snap_b.join(MANIFEST_NAME).is_file());
+        assert!(blob_path(&root.join(BLOB_POOL), &hash_a).unwrap().is_file());
+
+        // Even if the manifest is missing `instance_id` while `chorus.db` carries `B`'s `instance_id`
+        // (an older build's manifest), B still recognizes and rotates its own older snapshot.
+        let mut older_b_manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(snap_b.join(MANIFEST_NAME)).unwrap()).unwrap();
+        older_b_manifest.as_object_mut().unwrap().remove("instance_id");
+        fs::write(snap_b.join(MANIFEST_NAME), serde_json::to_vec_pretty(&older_b_manifest).unwrap()).unwrap();
+        fs::remove_file(snap_b.join(VERIFIED)).unwrap();
+        let work = src.0.join("work");
+        fs::create_dir(&work).unwrap();
+        check_restorable(&snap_b, &work).unwrap();
+
+        advance_op_log(&cfg_b);
+        let snap_b2 = rename_night(&root, create(&cfg_b, None).unwrap(), "20260104", "0000000d");
+        rotate(&cfg_b).unwrap();
+        assert!(!snap_b.exists(), "B's older snapshot (even with pre-r12 manifest) rotates out under newer B2");
+        assert!(snap_b2.join(MANIFEST_NAME).is_file());
+        assert!(snap_a.join(MANIFEST_NAME).is_file());
+        assert!(snap_unknown.join(MANIFEST_NAME).is_file());
+
+        // Both A and B still restore cleanly.
+        restore(&snap_a, &src.0.join("restored-a")).unwrap();
+        restore(&snap_b2, &src.0.join("restored-b")).unwrap();
+
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&src.0).unwrap();
     }
