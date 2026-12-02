@@ -15,8 +15,8 @@ use crate::access::reference::blob::{can_read_attachment, can_read_blob, may_nam
 use crate::access::reference::effects::{Effects, effects};
 use crate::access::reference::journal::{member_profile_open, member_profile_part, post_readable};
 use crate::access::reference::{
-    Action, Answer, ChannelRecord, ErasedRecord, Gate, HOLD_RETRY_MS, MAX_THREAD_DEPTH, Mode, Object, Principal,
-    READ_ONLY_CODE, SERVER_DEVICE, SpaceRecord, Subject, TOO_DEEP_CODE, TOO_DEEP_MESSAGE, TraceStep, World,
+    Action, Answer, ChannelRecord, ErasedKind, ErasedRecord, Gate, HOLD_RETRY_MS, MAX_THREAD_DEPTH, Mode, Object,
+    Principal, READ_ONLY_CODE, SERVER_DEVICE, SpaceRecord, Subject, TOO_DEEP_CODE, TOO_DEEP_MESSAGE, TraceStep, World,
     classify_channel, classify_message, subject_id, valid_message_visibility,
 };
 use crate::emoji;
@@ -1543,41 +1543,48 @@ fn apply_hold_rule(
     target_kind: TargetKind,
     trace: &mut Vec<TraceStep>,
 ) -> Answer {
-    // Check own-target rows (§2.3) first: own items never leak others' existence
-    let target_id = match target_obj {
+    // Check own-target rows (§2.3) first: own items never leak others' existence.
+    // `Object::Post(id)` for `post.poll_close` enters ONLY the own-erased-post check and never
+    // falls into the `w.messages` own-message channel `view` branch (Wave 11 Opus p5 M1).
+    let erased_id = match target_obj {
         Object::Message(id) | Object::Poll(id) | Object::Erased(id) | Object::Unknown(id) => Some(id.as_str()),
         Object::Post(id) if op.kind == "post.poll_close" => Some(id.as_str()),
         _ => None,
     };
-    if let Some(tid) = target_id {
-        if let Some(er) = w.erased.get(tid)
-            && er.account_id.as_deref() == Some(s.account.as_str())
+    if let Some(tid) = erased_id
+        && let Some(er) = w.erased.get(tid)
+        && er.account_id.as_deref() == Some(s.account.as_str())
+        && (op.kind != "post.poll_close" || er.kind == ErasedKind::Post)
+    {
+        let text = if matches!(op.kind.as_str(), "poll.vote" | "poll.nudge" | "message.poll_close" | "post.poll_close")
         {
-            let text =
-                if matches!(op.kind.as_str(), "poll.vote" | "poll.nudge" | "message.poll_close" | "post.poll_close") {
-                    "that poll was erased"
-                } else {
-                    "that message was erased"
-                };
-            trace.push(TraceStep {
-                gate: Gate::G4Item,
-                passed: false,
-                rule: "erased_own_target".into(),
-                detail: text.into(),
-            });
-            return Answer::deny(Gate::G4Item, "forbidden", text, false, trace.clone());
-        }
-        if let Some(m) = w.messages.get(tid)
-            && m.account_id.as_deref() == Some(s.account.as_str())
-        {
-            return Answer::deny(
-                Gate::G2Reach,
-                "forbidden",
-                format!("you don't have the {} permission in this channel", perm_label_for_op(op)),
-                false,
-                trace.clone(),
-            );
-        }
+            "that poll was erased"
+        } else {
+            "that message was erased"
+        };
+        trace.push(TraceStep {
+            gate: Gate::G4Item,
+            passed: false,
+            rule: "erased_own_target".into(),
+            detail: text.into(),
+        });
+        return Answer::deny(Gate::G4Item, "forbidden", text, false, trace.clone());
+    }
+    let msg_target_id = match target_obj {
+        Object::Message(id) | Object::Poll(id) | Object::Erased(id) | Object::Unknown(id) => Some(id.as_str()),
+        _ => None,
+    };
+    if let Some(tid) = msg_target_id
+        && let Some(m) = w.messages.get(tid)
+        && m.account_id.as_deref() == Some(s.account.as_str())
+    {
+        return Answer::deny(
+            Gate::G2Reach,
+            "forbidden",
+            format!("you don't have the {} permission in this channel", perm_label_for_op(op)),
+            false,
+            trace.clone(),
+        );
     }
 
     // `ACCESS.md` §2.3 (D-480): a send/forward into a destination channel that is hidden or that

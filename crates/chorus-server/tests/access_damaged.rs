@@ -4539,6 +4539,169 @@ fn live_post_poll_close_author_nonpoll_and_erased_match_reference() {
     );
 }
 
+/// Wave 11 Opus p5 Finding M1: Live `post.poll_close` searches ONLY `post` rows (and erased
+/// posts) on both server and reference, so naming any `message` id (author's own message poll,
+/// author's own non-poll message, another account's readable message poll, or author's own erased
+/// message) answers with the retryable `("unknown_parent", "that poll isn't here yet", true)` hold
+/// on BOTH sides — never the message channel `view` refusal or `"a poll closes where it was posted"`.
+#[test]
+fn live_post_poll_close_naming_message_id_matches_reference() {
+    let mut w = FixtureWorld::new("r13m1");
+    let a = w.alpha.clone();
+    let b = w.bravo.clone();
+    let sc = w.sc_shared.clone();
+    let ch = w.ch_open.clone();
+    let sc_b = format!("account:{b}");
+    let m_a1 = w.m_a1.clone();
+    let m_b = w.m_b.clone();
+
+    let poll_def = json!({
+        "question": "Pick one?",
+        "multiple": false,
+        "options": [{"id": "o1", "text": "One"}, {"id": "o2", "text": "Two"}]
+    });
+
+    // 1. Bravo's own message poll in readable shared channel `ch_open`.
+    let m_bravo_poll = w.next_id(1060);
+    w.must_op(
+        &b,
+        "message.send",
+        &sc,
+        Some(&m_bravo_poll),
+        json!({"channel_id": ch, "authors": [m_b], "text": "bravo msg poll", "entities": [],
+               "attachments": [], "poll": poll_def}),
+    );
+
+    // 2. Bravo's own non-poll message in readable shared channel `ch_open`.
+    let m_bravo_plain = w.next_id(1061);
+    w.must_op(
+        &b,
+        "message.send",
+        &sc,
+        Some(&m_bravo_plain),
+        json!({"channel_id": ch, "authors": [m_b], "text": "bravo plain msg", "entities": [],
+               "attachments": []}),
+    );
+
+    // 3. Alpha's readable message poll in shared channel `ch_open` (Bravo is not the author).
+    let m_alpha_poll = w.next_id(1062);
+    w.must_op(
+        &a,
+        "message.send",
+        &sc,
+        Some(&m_alpha_poll),
+        json!({"channel_id": ch, "authors": [m_a1], "text": "alpha msg poll", "entities": [],
+               "attachments": [], "poll": poll_def}),
+    );
+
+    // 4. Bravo's own erased message poll.
+    let m_bravo_erased = w.next_id(1063);
+    let m_erased_op = w.must_op(
+        &b,
+        "message.send",
+        &sc,
+        Some(&m_bravo_erased),
+        json!({"channel_id": ch, "authors": [m_b], "text": "erased msg poll", "entities": [],
+               "attachments": [], "poll": poll_def}),
+    );
+    {
+        let cfg = w.env.state.cfg.clone();
+        let mut conn = w.env.state.db.write(chorus_server::metrics::Class::Other);
+        let ids = purge::ops_for(&conn, &purge::Target::Message(m_bravo_erased.clone())).unwrap();
+        purge::run(&cfg, &mut conn, &purge::Target::Message(m_bravo_erased.clone()), &a).unwrap();
+        for oid in &ids {
+            if let Some(op_mut) = w.reflog.ops.iter_mut().find(|o| &o.id == oid) {
+                op_mut.payload = json!({"purged": true, "channel_id": ch, "visibility": {"mode": "all"}});
+            }
+        }
+    }
+    w.reflog.purged.insert(
+        m_bravo_erased.clone(),
+        PurgeFact {
+            kind: ErasedKind::Message,
+            account_id: Some(b.clone()),
+            received_at: w.reflog.op_meta.get(&m_erased_op.id).map(|m| m.received_at),
+            occurred_at: m_erased_op.occurred_at.or(Some(m_erased_op.time())),
+            channel_id: Some(ch.clone()),
+            visibility: Some(json!({"mode": "all"})),
+        },
+    );
+
+    let world = w.world();
+    let now = w.now + 50;
+    let held = ("unknown_parent".to_string(), "that poll isn't here yet".to_string(), true);
+
+    for (label, target, tag) in [
+        ("author own message poll", &m_bravo_poll, 1064u16),
+        ("author own non-poll message", &m_bravo_plain, 1065u16),
+        ("non-author readable message poll", &m_alpha_poll, 1066u16),
+        ("author own erased message", &m_bravo_erased, 1067u16),
+    ] {
+        let op = make_op(w.next_id(tag), "post.poll_close", &sc_b, Some(target), now, 1, tag.into(), json!({}));
+        assert_eq!(server_and_reference(&w, &world, &b, &op, now), held, "M1: {label}");
+    }
+}
+
+/// Wave 11 Opus p5 Finding M2: when an author soft-deletes their own post poll (`post.delete`),
+/// Live `post.poll_close`, `poll.vote`, and `poll.nudge` by the author must return the retryable
+/// `("unknown_parent", "that poll isn't here yet", true)` hold on BOTH server and reference —
+/// never the channel-scoped `"you don't have the view permission in this channel"` refusal.
+#[test]
+fn own_soft_deleted_post_poll_returns_unknown_parent_on_both() {
+    let mut w = FixtureWorld::new("r13m2");
+    let a = w.alpha.clone();
+    let sc_a = format!("account:{a}");
+    let m_a1 = w.m_a1.clone();
+
+    let poll_def = json!({
+        "question": "Pick one?",
+        "multiple": false,
+        "options": [{"id": "o1", "text": "One"}, {"id": "o2", "text": "Two"}]
+    });
+
+    let p_del = w.next_id(1070);
+    w.must_op(
+        &a,
+        "post.create",
+        &sc_a,
+        Some(&p_del),
+        json!({"kind": "note", "authors": [m_a1], "text": "soon deleted", "entities": [],
+               "visibility": {"mode": "server"}, "poll": poll_def}),
+    );
+    w.must_op(&a, "post.delete", &sc_a, Some(&p_del), json!({}));
+
+    let world = w.world();
+    let now = w.now + 50;
+    let held = ("unknown_parent".to_string(), "that poll isn't here yet".to_string(), true);
+
+    let close_op = make_op(w.next_id(1071), "post.poll_close", &sc_a, Some(&p_del), now, 1, 1, json!({}));
+    assert_eq!(server_and_reference(&w, &world, &a, &close_op, now), held, "M2: post.poll_close on own deleted post");
+
+    let vote_op = make_op(
+        w.next_id(1072),
+        "poll.vote",
+        &sc_a,
+        Some(&p_del),
+        now,
+        1,
+        2,
+        json!({"member_id": m_a1, "choices": ["o1"]}),
+    );
+    assert_eq!(server_and_reference(&w, &world, &a, &vote_op, now), held, "M2: poll.vote on own deleted post");
+
+    let nudge_op = make_op(
+        w.next_id(1073),
+        "poll.nudge",
+        &sc_a,
+        Some(&p_del),
+        now,
+        1,
+        3,
+        json!({"member_ids": [m_a1], "by_member_id": m_a1}),
+    );
+    assert_eq!(server_and_reference(&w, &world, &a, &nudge_op, now), held, "M2: poll.nudge on own deleted post");
+}
+
 /// Wave 11 Hydrogen Finding 3: `check_account_entity_refs` must cover `message.edit` and
 /// `post.edit` for foreign `attachments`, matching `ingest::foreign_reference` in both Live and
 /// Replay.

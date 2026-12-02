@@ -591,19 +591,21 @@ pub fn related_write_refusal(
     Ok(None)
 }
 
-/// `ACCESS.md` §2.3's erased rows, answered once for every write (D-443; review r2 finding 5):
-/// `None` when `id` is not an erased message or post; `Some(true)` when it is one and `author`'s
-/// account wrote it, the only caller told "that message/poll was erased"; `Some(false)` for another
-/// account's erased target, which takes the never-seen answer, so the text is never an author,
-/// existence or erasure oracle. The author comes from the D-463 structural tombstone (a legacy
-/// bare tombstone has none, so nobody is told) or, for a post, from its purged `post.create`.
-pub fn erased_target_told(conn: &Connection, author: &str, id: &str) -> rusqlite::Result<Option<bool>> {
-    if message_erased(conn, id)? {
-        let own: bool = conn
-            .prepare_cached(&format!("SELECT coalesce({} = ?2, 0)", message_account_sql("?1")))?
-            .query_row(params![id, author], |r| r.get(0))?;
-        return Ok(Some(own));
+/// Erased-message half of [`erased_target_told`]: `None` when `id` is not an erased message,
+/// `Some(true)` when `author` wrote it, `Some(false)` for another account's erased message.
+pub fn erased_message_told(conn: &Connection, author: &str, id: &str) -> rusqlite::Result<Option<bool>> {
+    if !message_erased(conn, id)? {
+        return Ok(None);
     }
+    let own: bool = conn
+        .prepare_cached(&format!("SELECT coalesce({} = ?2, 0)", message_account_sql("?1")))?
+        .query_row(params![id, author], |r| r.get(0))?;
+    Ok(Some(own))
+}
+
+/// Erased-post half of [`erased_target_told`]: `None` when `id` is not an erased post,
+/// `Some(true)` when `author` wrote it, `Some(false)` for another account's erased post.
+pub fn erased_post_told(conn: &Connection, author: &str, id: &str) -> rusqlite::Result<Option<bool>> {
     conn.prepare_cached(&format!(
         "SELECT max(account_id = ?2) FROM op
           WHERE entity_id = ?1 AND kind = 'post.create' AND {}
@@ -611,6 +613,19 @@ pub fn erased_target_told(conn: &Connection, author: &str, id: &str) -> rusqlite
         crate::data_locations::is_purged_sql("op")
     ))?
     .query_row(params![id, author], |r| r.get::<_, Option<bool>>(0))
+}
+
+/// `ACCESS.md` §2.3's erased rows, answered once for every write (D-443; review r2 finding 5):
+/// `None` when `id` is not an erased message or post; `Some(true)` when it is one and `author`'s
+/// account wrote it, the only caller told "that message/poll was erased"; `Some(false)` for another
+/// account's erased target, which takes the never-seen answer, so the text is never an author,
+/// existence or erasure oracle. The author comes from the D-463 structural tombstone (a legacy
+/// bare tombstone has none, so nobody is told) or, for a post, from its purged `post.create`.
+pub fn erased_target_told(conn: &Connection, author: &str, id: &str) -> rusqlite::Result<Option<bool>> {
+    if let Some(told) = erased_message_told(conn, author, id)? {
+        return Ok(Some(told));
+    }
+    erased_post_told(conn, author, id)
 }
 
 /// What the sync rule needs to know about the things an op points at, for one account.
