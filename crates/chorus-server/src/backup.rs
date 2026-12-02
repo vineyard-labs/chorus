@@ -34,6 +34,11 @@ pub(crate) struct Manifest<B = Vec<BlobEntry>> {
     /// manifest an older build wrote has none, and its snapshot uses the id stored in its database.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) instance_id: Option<String>,
+    /// UTC milliseconds recorded immediately after database capture completes inside `CaptureLock`.
+    /// Equal-counter rotation deletes a doomed copy only when both manifests prove capture order
+    /// via this field (Astra D7 final H2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) captured_at_ms: Option<i64>,
 }
 
 fn digest(path: &Path) -> anyhow::Result<(String, u64)> {
@@ -958,6 +963,11 @@ thread_local! {
     /// Tests only: stop rotation dead (a panic) after it renamed a doomed snapshot to its unfinished
     /// name and before it removed it, the way a kill there would.
     static INTERRUPT_IN_ROTATION_DELETE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests only: barrier hook run inside `take_with_sync_dir` after naming the snapshot and
+    /// before copying the database.
+    static BEFORE_DB_COPY: std::cell::RefCell<Option<AfterDbCopy>> = const { std::cell::RefCell::new(None) };
+    /// Tests only: barrier hook run inside `take_with_sync_dir` right before writing `manifest.json`.
+    static BEFORE_MANIFEST: std::cell::RefCell<Option<AfterDbCopy>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Arm (or disarm with `None`) what [`take`] runs after the database copy and before it copies any
@@ -1135,6 +1145,10 @@ fn take_with_sync_dir(
     sync_file: &impl Fn(&File) -> std::io::Result<()>,
     sync_root: &impl Fn(&Path) -> std::io::Result<()>,
 ) -> anyhow::Result<Option<PathBuf>> {
+    // Serialize naming, database copy, and capture-time sampling across concurrent writers to this
+    // root so SQLite read-snapshot order always matches capture timestamps, while leaving slow blob
+    // verification outside the critical section (Astra D7 final H2).
+    let mut capture_lock = Some(crate::private_fs::CaptureLock::acquire(root).context("locking snapshot capture")?);
     let (stamp, _) = local_stamp()?;
     let name = format!("chorus-{stamp}-{:08x}", rand::random::<u32>());
     let published = root.join(&name);
@@ -1154,11 +1168,18 @@ fn take_with_sync_dir(
         let mut database_sha256 = String::new();
         let mut branch_id = None;
         let mut instance_id = None;
+        let mut captured_at_ms = None;
         let mut blobs = Vec::new();
         let mut new_dirs = HashSet::new();
         for loc in data_locations::FILES {
             match loc.backup {
                 InBackup::Database => {
+                    #[cfg(test)]
+                    BEFORE_DB_COPY.with(|c| {
+                        if let Some(f) = c.borrow().as_ref() {
+                            f(&cfg.db_path());
+                        }
+                    });
                     let source =
                         db::open(&cfg.db_path()).map_err(redacted("the server database could not be opened"))?;
                     db::backup_to(&source, &database).map_err(redacted("the database copy failed"))?;
@@ -1179,8 +1200,11 @@ fn take_with_sync_dir(
                         .map_err(redacted("the snapshot's database could not be opened"))?;
                     branch_id = Some(branch(&copy)?);
                     instance_id = instance(&copy)?;
+                    captured_at_ms = Some(now_ms());
+                    capture_lock = None;
                 }
                 InBackup::Blobs => {
+                    capture_lock = None;
                     blobs = copy_blobs(cfg, root, &database, &mut new_dirs, sync_file)?;
                     AFTER_BLOB_COPY.with(|c| {
                         if let Some(f) = c.borrow().as_ref() {
@@ -1191,7 +1215,23 @@ fn take_with_sync_dir(
                 InBackup::No(_) => {}
             }
         }
-        let manifest = Manifest { format: 1, created_at_ms: now_ms(), database_sha256, blobs, branch_id, instance_id };
+        let captured_at_ms = captured_at_ms.unwrap_or_else(now_ms);
+        capture_lock = None;
+        #[cfg(test)]
+        BEFORE_MANIFEST.with(|c| {
+            if let Some(f) = c.borrow().as_ref() {
+                f(&cfg.db_path());
+            }
+        });
+        let manifest = Manifest {
+            format: 1,
+            created_at_ms: captured_at_ms,
+            database_sha256,
+            blobs,
+            branch_id,
+            instance_id,
+            captured_at_ms: Some(captured_at_ms),
+        };
         // Owner-only, like the database: a copy of every hash and size is a plaintext record of what
         // the system holds (D-424).
         let mut file = crate::private_fs::create_private_file(&snapshot.join(MANIFEST_NAME))?;
@@ -1414,6 +1454,7 @@ fn read_manifest_status(snapshot: &Path) -> Result<(Manifest, String), ManifestE
             blobs: manifest.blobs.0,
             branch_id: manifest.branch_id,
             instance_id: manifest.instance_id,
+            captured_at_ms: manifest.captured_at_ms,
         },
         digest,
     ))
@@ -2241,6 +2282,12 @@ fn snapshot_stamp(path: &Path) -> Option<&str> {
     path.file_name()?.to_str()?.strip_prefix("chorus-")?.get(..15)
 }
 
+struct EqualOrderMeta {
+    created_at_ms: i64,
+    captured_at_ms: Option<i64>,
+    blobs: HashSet<String>,
+}
+
 /// A retained snapshot rotation may cite to delete an older one. Its restore check runs at most
 /// once per rotation, and only when a deletion is about to depend on it (Astra R6-3); the attachment
 /// names in its manifest are read at most once, and only when an equal-data deletion depends on them
@@ -2250,7 +2297,7 @@ struct Keeper {
     lineage: Option<Lineage>,
     order: Option<(i64, i64)>,
     passed: Option<bool>,
-    manifest: Option<Option<(i64, HashSet<String>)>>,
+    manifest: Option<Option<EqualOrderMeta>>,
 }
 
 impl Keeper {
@@ -2260,27 +2307,34 @@ impl Keeper {
         Keeper { path, lineage, order, passed: None, manifest: None }
     }
 
-    /// Lazily reads this keeper's manifest once to cache `(created_at_ms, blob hashes)`.
+    /// Lazily reads this keeper's manifest once to cache timestamps and blob hashes.
     /// A manifest that cannot be read returns `None` and authorizes no equal-data deletion.
-    fn manifest_meta(&mut self) -> Option<&(i64, HashSet<String>)> {
+    fn manifest_meta(&mut self) -> Option<&EqualOrderMeta> {
         if self.manifest.is_none() {
-            self.manifest =
-                Some(read_bounded_manifest(&self.path).ok().map(|manifest| {
-                    (manifest.created_at_ms, manifest.blobs.into_iter().map(|blob| blob.hash).collect())
-                }));
+            self.manifest = Some(read_bounded_manifest(&self.path).ok().map(|manifest| EqualOrderMeta {
+                created_at_ms: manifest.created_at_ms,
+                captured_at_ms: manifest.captured_at_ms,
+                blobs: manifest.blobs.into_iter().map(|blob| blob.hash).collect(),
+            }));
         }
         self.manifest.as_ref().and_then(|meta| meta.as_ref())
     }
 
-    /// Does this keeper's manifest show a non-future UTC `created_at_ms` strictly after
-    /// `doomed_created_at_ms` and name every attachment in `wanted`? (round 9/10, D-484).
-    fn covers_equal_order(&mut self, doomed_created_at_ms: i64, wanted: &HashSet<String>, now: i64) -> bool {
-        let Some((created_at_ms, names)) = self.manifest_meta() else {
+    /// Does this keeper's manifest show a non-future capture strictly after `doomed`'s and name
+    /// every attachment in `doomed`? Both manifests must carry `captured_at_ms` so legacy or
+    /// unordered equal-counter copies are never assumed newer (round 9/10, D-484, Astra H2).
+    fn covers_equal_order(&mut self, doomed: &EqualOrderMeta, now: i64) -> bool {
+        let Some(keeper) = self.manifest_meta() else {
             return false;
         };
-        *created_at_ms > doomed_created_at_ms
-            && *created_at_ms <= now
-            && (wanted.is_empty() || wanted.iter().all(|hash| names.contains(hash)))
+        let Some((keeper_captured_at, doomed_captured_at)) = keeper.captured_at_ms.zip(doomed.captured_at_ms) else {
+            return false;
+        };
+        keeper.created_at_ms > doomed.created_at_ms
+            && keeper.created_at_ms <= now
+            && keeper_captured_at > doomed_captured_at
+            && keeper_captured_at <= now
+            && (doomed.blobs.is_empty() || doomed.blobs.iter().all(|hash| keeper.blobs.contains(hash)))
     }
 }
 
@@ -2313,9 +2367,13 @@ fn may_delete(root: &Path, doomed: &Path, live: &Lineage, keepers: &mut [Keeper]
     // there to be asked (round 9, D-484): read them once, and only then. A manifest that cannot be
     // read proves nothing is lost, so the copy stays.
     let same_order = keepers.iter().any(|k| k.lineage.as_ref() == Some(live) && k.order == Some(doomed_order));
-    let doomed_meta: Option<(i64, HashSet<String>)> = if same_order {
+    let doomed_meta: Option<EqualOrderMeta> = if same_order {
         match read_bounded_manifest(doomed) {
-            Ok(manifest) => Some((manifest.created_at_ms, manifest.blobs.into_iter().map(|blob| blob.hash).collect())),
+            Ok(manifest) => Some(EqualOrderMeta {
+                created_at_ms: manifest.created_at_ms,
+                captured_at_ms: manifest.captured_at_ms,
+                blobs: manifest.blobs.into_iter().map(|blob| blob.hash).collect(),
+            }),
             Err(_) => return false,
         }
     } else {
@@ -2330,17 +2388,17 @@ fn may_delete(root: &Path, doomed: &Path, live: &Lineage, keepers: &mut [Keeper]
         }
         let newer_name = keeper.path.file_name() > doomed_name;
         // strictly newer data is enough, as it always was; equal data order is enough only when the
-        // keeper names every attachment the doomed copy names (round 9, D-484) and was published
-        // strictly later in UTC time (and not in the future relative to the current UTC clock), so
-        // DST fallbacks and skewed clocks cannot mistake an older copy for a newer one. Two copies
-        // published in the same clock second are not ordered by their names - only the random hex
-        // differs - so they are a tie and neither lets the other go; a later night's copy has a
-        // later stamp.
+        // keeper names every attachment the doomed copy names (round 9, D-484) and was captured and
+        // published strictly later in UTC time (and not in the future relative to the current UTC
+        // clock), so DST fallbacks, skewed clocks, and overlapping writers cannot mistake an older
+        // capture for a newer one. Two copies published in the same clock second are not ordered by
+        // their names - only the random hex differs - so they are a tie and neither lets the other
+        // go; a later night's copy has a later stamp.
         let newer_data = keeper.order.is_some_and(|order| order > doomed_order);
         let same_stamp = snapshot_stamp(&keeper.path) == doomed_stamp;
         let same_data_covered = !same_stamp
             && keeper.order == Some(doomed_order)
-            && doomed_meta.as_ref().is_some_and(|(doomed_at, blobs)| keeper.covers_equal_order(*doomed_at, blobs, now));
+            && doomed_meta.as_ref().is_some_and(|meta| keeper.covers_equal_order(meta, now));
         if !newer_name || !(newer_data || same_data_covered) {
             continue;
         }
@@ -5099,6 +5157,7 @@ mod tests {
             blobs: Vec::<BlobEntry>::new(),
             branch_id: None,
             instance_id: None,
+            captured_at_ms: None,
         };
         fs::write(snapshot.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
         // The inventory check the restore runs opens this path by the same URI.
@@ -5185,6 +5244,7 @@ mod tests {
             blobs: Vec::<BlobEntry>::new(),
             branch_id: None,
             instance_id: None,
+            captured_at_ms: None,
         };
         fs::write(backslash_snap.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
         // If `\` were rewritten to `/`, SQLite would open `a/b/snapshot/chorus.db` (1 blob) and
@@ -5211,6 +5271,7 @@ mod tests {
             blobs: Vec::<BlobEntry>::new(),
             branch_id: None,
             instance_id: None,
+            captured_at_ms: None,
         };
         fs::write(raw_snap.join("manifest.json"), serde_json::to_vec(&raw_manifest).unwrap()).unwrap();
         let mut none: Vec<BlobEntry> = Vec::new();
@@ -5687,6 +5748,200 @@ mod tests {
         // Both A and B still restore cleanly.
         restore(&snap_a, &src.0.join("restored-a")).unwrap();
         restore(&snap_b2, &src.0.join("restored-b")).unwrap();
+
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    fn restored_quota(snapshot: &Path, work_root: &Path, label: &str) -> Option<u64> {
+        let into = work_root.join(label);
+        restore(snapshot, &into).unwrap();
+        let mut cfg = Config::default();
+        cfg.server.data_dir = into;
+        let conn = db::open(&cfg.db_path()).unwrap();
+        crate::accounts::status(&conn, "owner").unwrap().and_then(|s| s.quota_bytes)
+    }
+
+    fn published_snapshots_in(root: &Path) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = fs::read_dir(root)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                let name = e.file_name();
+                is_snapshot_name(&name.to_string_lossy()).then_some(p)
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Astra D7 final H2: overlapping writers to the same backup root must serialize capture
+    /// (naming + database image + capture timestamp) so a slower-starting or interleaved writer
+    /// cannot outrank a newer quota change with an older SQLite read snapshot.
+    #[test]
+    fn overlapping_writers_preserve_newer_account_quota() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-overlap-h2-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (mut cfg, _) = data_with_one_attachment(&src.0);
+        cfg.backup.keep_daily = 1;
+        cfg.backup.keep_weekly = 0;
+        cfg.backup.keep_monthly = 0;
+        {
+            let conn = db::open(&cfg.db_path()).unwrap();
+            crate::accounts::set_quota(&conn, "owner", Some(100), 1_000).unwrap();
+        }
+        // Mark and initialize pool first so both threads contend strictly on snapshot capture.
+        drop(create(&cfg, None).unwrap());
+        for snap in published_snapshots_in(&cfg.backup_dir()) {
+            fs::remove_dir_all(snap).unwrap();
+        }
+
+        let (a_ready_tx, a_ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (a_go_tx, a_go_rx) = std::sync::mpsc::channel::<()>();
+        let (b_ready_tx, b_ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (b_go_tx, b_go_rx) = std::sync::mpsc::channel::<()>();
+
+        let cfg_a = cfg.clone();
+        let a_handle = std::thread::spawn(move || {
+            let a_go_rx = std::sync::Mutex::new(a_go_rx);
+            BEFORE_DB_COPY.with(|c| {
+                *c.borrow_mut() = Some(Box::new(move |_| {
+                    let _ = a_ready_tx.send(());
+                    let _ = a_go_rx.lock().unwrap().recv();
+                }));
+            });
+            let res = create(&cfg_a, None);
+            BEFORE_DB_COPY.with(|c| *c.borrow_mut() = None);
+            res
+        });
+
+        a_ready_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+
+        let cfg_b = cfg.clone();
+        let b_handle = std::thread::spawn(move || {
+            let b_go_rx = std::sync::Mutex::new(b_go_rx);
+            BEFORE_MANIFEST.with(|c| {
+                *c.borrow_mut() = Some(Box::new(move |_| {
+                    let _ = b_ready_tx.send(());
+                    let _ = b_go_rx.lock().unwrap().recv();
+                }));
+            });
+            let res = create(&cfg_b, None);
+            BEFORE_MANIFEST.with(|c| *c.borrow_mut() = None);
+            res
+        });
+
+        // In RED (unserialized), B finishes its DB copy in the later second and pauses before
+        // manifest.json with quota=100; in GREEN, B blocks on CaptureLock until A finishes DB capture.
+        let _ = b_ready_rx.recv_timeout(Duration::from_millis(1500));
+
+        {
+            let conn = db::open(&cfg.db_path()).unwrap();
+            crate::accounts::set_quota(&conn, "owner", Some(200), 2_000).unwrap();
+        }
+        a_go_tx.send(()).unwrap();
+        let snap_a = a_handle.join().unwrap().unwrap();
+        b_go_tx.send(()).unwrap();
+        let snap_b = b_handle.join().unwrap().unwrap();
+        assert!(snap_a.is_dir() && snap_b.is_dir());
+
+        rotate(&cfg).unwrap();
+        let surviving = published_snapshots_in(&cfg.backup_dir());
+        assert!(!surviving.is_empty());
+        for (idx, snap) in surviving.iter().enumerate() {
+            let q = restored_quota(snap, &src.0, &format!("restored-{idx}"));
+            assert_eq!(q, Some(200), "surviving snapshot {snap:?} reverted account quota to stale value {q:?}");
+        }
+
+        fs::remove_dir_all(cfg.backup_dir()).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// Astra D7 final H2: blob verification (`InBackup::Blobs`) stays outside the capture lock so a
+    /// slow writer in blob verification never blocks a second writer, and a slow writer cannot
+    /// delete the fresher capture.
+    #[test]
+    fn slow_blob_copy_does_not_block_capture_lock_or_delete_newer_quota() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-blob-out-h2-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (mut cfg, _) = data_with_one_attachment(&src.0);
+        cfg.backup.keep_daily = 1;
+        cfg.backup.keep_weekly = 0;
+        cfg.backup.keep_monthly = 0;
+        {
+            let conn = db::open(&cfg.db_path()).unwrap();
+            crate::accounts::set_quota(&conn, "owner", Some(100), 1_000).unwrap();
+        }
+
+        let (a_blob_tx, a_blob_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (a_go_tx, a_go_rx) = std::sync::mpsc::channel::<()>();
+        let cfg_a = cfg.clone();
+        let a_handle = std::thread::spawn(move || {
+            let a_go_rx = std::sync::Mutex::new(a_go_rx);
+            after_blob_copy(Some(Box::new(move |_| {
+                let _ = a_blob_tx.send(());
+                let _ = a_go_rx.lock().unwrap().recv();
+            })));
+            let res = create(&cfg_a, None);
+            after_blob_copy(None);
+            res
+        });
+
+        a_blob_rx.recv().unwrap();
+        {
+            let conn = db::open(&cfg.db_path()).unwrap();
+            crate::accounts::set_quota(&conn, "owner", Some(200), 2_000).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(1100));
+        // B must complete immediately without blocking on A's AFTER_BLOB_COPY pause.
+        let snap_b = create(&cfg, None).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        a_go_tx.send(()).unwrap();
+        let snap_a = a_handle.join().unwrap().unwrap();
+        assert_ne!(snap_a, snap_b);
+
+        rotate(&cfg).unwrap();
+        assert!(snap_b.join(MANIFEST_NAME).is_file(), "newer capture B must survive");
+        assert!(!snap_a.exists(), "newer capture B must delete older stale capture A");
+        assert_eq!(restored_quota(&snap_b, &src.0, "restored-b"), Some(200));
+
+        fs::remove_dir_all(cfg.backup_dir()).unwrap();
+        fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// Astra D7 final H2: legacy equal-counter snapshots missing `captured_at_ms` cannot prove
+    /// database capture order, so rotation retains both safely.
+    #[test]
+    fn legacy_equal_order_snapshots_without_captured_at_ms_keep_both() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let src = crate::private_fs::Tree(target.join(format!("backup-legacy-cap-h2-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&src.0).unwrap();
+        let (mut cfg, _) = data_with_one_attachment(&src.0);
+        cfg.backup.keep_daily = 1;
+        cfg.backup.keep_weekly = 0;
+        cfg.backup.keep_monthly = 0;
+        let root = cfg.backup_dir();
+        let older = rename_night(&root, create(&cfg, None).unwrap(), "20260106", "0000000b");
+        std::thread::sleep(Duration::from_millis(20));
+        let newer = rename_night(&root, create(&cfg, None).unwrap(), "20260107", "0000000a");
+        let work = src.0.join("work");
+        fs::create_dir(&work).unwrap();
+        for snap in [&older, &newer] {
+            let mut val: serde_json::Value =
+                serde_json::from_slice(&fs::read(snap.join(MANIFEST_NAME)).unwrap()).unwrap();
+            val.as_object_mut().unwrap().remove("captured_at_ms");
+            fs::write(snap.join(MANIFEST_NAME), serde_json::to_vec_pretty(&val).unwrap()).unwrap();
+            fs::remove_file(snap.join(VERIFIED)).unwrap();
+            check_restorable(snap, &work).unwrap();
+        }
+
+        rotate(&cfg).unwrap();
+        assert!(older.join(MANIFEST_NAME).is_file(), "legacy equal-order copy without capture order must stay");
+        assert!(newer.join(MANIFEST_NAME).is_file(), "keeper must stay");
 
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&src.0).unwrap();

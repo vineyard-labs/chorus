@@ -109,6 +109,39 @@ fn try_lock_exclusive(_file: &File) -> bool {
 /// to use it (Astra R6-7).
 pub(crate) const POOL_LOCK: &str = ".chorus-pool";
 
+/// The file that serializes snapshot capture (naming, copying the database, and recording capture
+/// order) across overlapping writers to the same backup root while leaving blob verification outside
+/// the critical section (Astra D7 final H2).
+pub(crate) const CAPTURE_LOCK: &str = ".chorus-capture";
+
+/// Exclusive advisory claim held across snapshot naming, SQLite capture, and capture-time sampling.
+pub(crate) struct CaptureLock(#[allow(dead_code)] File);
+
+impl CaptureLock {
+    /// Acquire the capture lock for `root`, blocking until any concurrent database capture finishes.
+    pub(crate) fn acquire(root: &Path) -> std::io::Result<Self> {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+            options.mode(0o600);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(0x0000_0003).custom_flags(0x0020_0000);
+        }
+        let file = options.open(root.join(CAPTURE_LOCK))?;
+        #[cfg(unix)]
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive).map_err(std::io::Error::from)?;
+        #[cfg(not(unix))]
+        file.lock()?;
+        Ok(Self(file))
+    }
+}
+
 /// A claim on a backup directory's pool. Several backups may run at once (shared); the reclaim of
 /// unreferenced pool files runs only when none does (exclusive), so it never removes a file a run is
 /// copying or has just published.

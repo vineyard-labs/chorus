@@ -947,6 +947,15 @@ pub const FILES: &[Location] = &[
         backup: InBackup::No("made again when needed"),
     },
     Location {
+        name: "backup capture lock",
+        path: Some(backups),
+        shape: Shape::Named(crate::private_fs::CAPTURE_LOCK),
+        erase: FileErase::NoContent(
+            "an empty lock file: serializes snapshot naming and database capture across overlapping backup writers",
+        ),
+        backup: InBackup::No("made again when needed"),
+    },
+    Location {
         name: "unfinished backup snapshots",
         path: Some(backups),
         shape: Shape::Named(".unfinished-chorus-"),
