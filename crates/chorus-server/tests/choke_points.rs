@@ -537,6 +537,19 @@ fn a_snapshot_is_verified_through_the_restore_path_only() {
          snapshot then counts without the restore's check):\n{}",
         violations.join("\n")
     );
+    // D7 r12 Astra L11: only `check_restorable` may invoke `write_marker` directly
+    for (file, name) in WRITE_MARKER_ALLOWED {
+        assert!(
+            found.iter().any(|(f, n, body, literals)| f == file && n == name && writes_a_marker(body, literals)),
+            "the scan did not find {file}: fn {name} calling write_marker"
+        );
+    }
+    let write_violations = offenders(&found, WRITE_MARKER_ALLOWED, writes_a_marker);
+    assert!(
+        write_violations.is_empty(),
+        "write_marker is called outside backup::check_restorable:\n{}",
+        write_violations.join("\n")
+    );
 }
 
 /// The scan above is not vacuous: the verifier this round deleted, planted in another module, is
@@ -660,6 +673,18 @@ fn the_snapshot_scan_catches_a_renamed_verifier_a_rebuild_comparison_and_a_secon
         vec!["other/verify.rs: fn trust".to_string()]
     );
 
+    // D7 r12 Astra L11: calling `write_marker` directly skips verification without naming VERIFIED
+    let direct_writer = [(
+        "backup.rs".to_string(),
+        "fn certify_blind(snapshot: &Path, checked: &str) {\n    \
+         write_marker(snapshot, checked).unwrap();\n}\n"
+            .to_string(),
+    )];
+    assert_eq!(
+        offenders(&functions_in_the_sources(&direct_writer), WRITE_MARKER_ALLOWED, writes_a_marker),
+        vec!["backup.rs: fn certify_blind".to_string()]
+    );
+
     // the real writer and reader are not offenders
     let real = [(
         "backup.rs".to_string(),
@@ -702,6 +727,9 @@ const MARKER_ALLOWED: &[(&str, &str)] = &[
     ("backup.rs", "marker_digest"),
     ("backup.rs", "pool_references"),
 ];
+
+/// Only `backup::check_restorable` may invoke `write_marker` after passing all restore checks.
+const WRITE_MARKER_ALLOWED: &[(&str, &str)] = &[("backup.rs", "check_restorable")];
 
 /// Every function that matches `matches` and is not one of the allowed pairs, as `file: fn name`.
 fn offenders(
@@ -746,6 +774,24 @@ fn migrates_a_database(body: &str, _literals: &str) -> bool {
 /// never names the constant (round 5 rule 4).
 fn touches_a_marker(body: &str, literals: &str) -> bool {
     body.contains("VERIFIED") || literals.contains("verified.json") || literals.contains(".verified-part-")
+}
+
+/// True when a function directly calls `write_marker(...)`.
+fn writes_a_marker(body: &str, _literals: &str) -> bool {
+    let b: Vec<char> = body.chars().collect();
+    let needle: Vec<char> = "write_marker".chars().collect();
+    let mut i = 0;
+    while i + needle.len() < b.len() {
+        let starts_ident = i == 0 || !is_ident(b[i - 1]);
+        if starts_ident && b[i..i + needle.len()] == needle[..] {
+            let j = skip_ws(&b, i + needle.len());
+            if j < b.len() && b[j] == '(' {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Every function with a body in these (production) sources, as `(file, name, code, literals)`: the
@@ -930,7 +976,156 @@ fn is_unfinished_prefix_binding(b: &[char], l: &[char], call_start: usize) -> bo
     close_end <= stmt_end && b[close_end..stmt_end].iter().all(|c| c.is_ascii_whitespace())
 }
 
+fn contains_word(haystack: &[char], word: &str) -> bool {
+    let needle: Vec<char> = word.chars().collect();
+    let mut i = 0;
+    while i + needle.len() <= haystack.len() {
+        let starts = i == 0 || !is_ident(haystack[i - 1]);
+        let ends = i + needle.len() == haystack.len() || !is_ident(haystack[i + needle.len()]);
+        if starts && ends && haystack[i..i + needle.len()] == needle[..] {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// True when `code` declares `const UNFINISHED` or `static UNFINISHED`.
+fn unfinished_definitions_in_code(code: &[char]) -> usize {
+    let unfinished: Vec<char> = "UNFINISHED".chars().collect();
+    let mut count = 0;
+    for kw in ["const", "static"] {
+        let kw_chars: Vec<char> = kw.chars().collect();
+        let mut i = 0;
+        while i + kw_chars.len() <= code.len() {
+            let starts = i == 0 || !is_ident(code[i - 1]);
+            if starts
+                && code[i..i + kw_chars.len()] == kw_chars[..]
+                && i + kw_chars.len() < code.len()
+                && code[i + kw_chars.len()].is_ascii_whitespace()
+            {
+                let p = skip_ws(code, i + kw_chars.len());
+                if p + unfinished.len() <= code.len()
+                    && code[p..p + unfinished.len()] == unfinished[..]
+                    && (p + unfinished.len() == code.len() || !is_ident(code[p + unfinished.len()]))
+                {
+                    count += 1;
+                }
+            }
+            i += 1;
+        }
+    }
+    count
+}
+
+/// Reject any `const UNFINISHED` or `static UNFINISHED` outside the single definition in
+/// `backup.rs`.
+fn unfinished_definition_violations(files: &[(String, String)]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (file, source) in files {
+        let (code, _) = lex_comments_and_literals(source);
+        let count = unfinished_definitions_in_code(&code);
+        let allowed = usize::from(file == "backup.rs");
+        if count > allowed {
+            out.push(format!("{file}: {count} definitions of const/static UNFINISHED (expected at most {allowed})"));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// True when `b` declares a typed or closure parameter named `prefix` (`|...|` binding `prefix`, or
+/// `prefix:` parameter/pattern annotation).
+fn has_prefix_param_shadow(b: &[char]) -> bool {
+    let prefix: Vec<char> = "prefix".chars().collect();
+    // Typed parameter or pattern: `prefix:` (single `:`, not `::`).
+    let mut i = 0;
+    while i + prefix.len() < b.len() {
+        let starts = i == 0 || !is_ident(b[i - 1]);
+        if starts && b[i..i + prefix.len()] == prefix[..] {
+            let after = skip_ws(b, i + prefix.len());
+            if after < b.len() && b[after] == ':' && b.get(after + 1) != Some(&':') {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    // Closure parameter list `|...|` (ignoring logical `||` and bitwise `|=`) containing `prefix`.
+    let mut k = 0;
+    while k < b.len() {
+        if b[k] == '|' && b.get(k + 1) != Some(&'|') && b.get(k + 1) != Some(&'=') {
+            let mut m = k + 1;
+            while m < b.len() && !matches!(b[m], '|' | ';' | '{' | '}') {
+                m += 1;
+            }
+            if m < b.len() && b[m] == '|' && contains_word(&b[k + 1..m], "prefix") {
+                return true;
+            }
+            k = m + 1;
+            continue;
+        }
+        k += 1;
+    }
+    false
+}
+
+/// Reject any top-level/member function whose parameter list binds `prefix` (`fn f(..., prefix: ...)`)
+/// and whose body invokes `remove_named(`.
+fn fn_sig_prefix_shadow_violations(files: &[(String, String)]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (file, source) in files {
+        let (code, _) = lex_comments_and_literals(source);
+        let mut i = 0;
+        while i < code.len() {
+            if !starts_keyword_at(&code, i, "fn") {
+                i += 1;
+                continue;
+            }
+            let mut j = skip_ws(&code, i + 2);
+            let start = j;
+            while j < code.len() && is_ident(code[j]) {
+                j += 1;
+            }
+            if start == j {
+                i += 2;
+                continue;
+            }
+            let name: String = code[start..j].iter().collect();
+            let mut depth = 0i32;
+            let mut open = None;
+            while j < code.len() {
+                match code[j] {
+                    '(' | '[' => depth += 1,
+                    ')' | ']' => depth -= 1,
+                    ';' if depth == 0 => break,
+                    '{' if depth == 0 => {
+                        open = Some(j);
+                        break;
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            let Some(open) = open else {
+                i += 2;
+                continue;
+            };
+            let end = block_end(&code, open);
+            let body: String = code[open..end].iter().collect();
+            if body.contains("remove_named(") && contains_word(&code[start..open], "prefix") {
+                out.push(format!("{file}: fn {name}"));
+            }
+            i = end;
+        }
+    }
+    out.sort();
+    out
+}
+
 fn is_allowed_scratch_prefix_arg(b: &[char], l: &[char], call_start: usize, arg_span: (usize, usize)) -> bool {
+    if unfinished_definitions_in_code(b) > 0 || has_prefix_param_shadow(b) {
+        return false;
+    }
     let raw: String = l[arg_span.0..arg_span.1].iter().collect();
     let trimmed = raw.trim();
     match trimmed {
@@ -1008,6 +1203,18 @@ fn a_snapshot_is_deleted_only_after_may_delete_says_so() {
         "backup.rs deletes a directory directly with remove_dir_all instead of remove_named:\n{}",
         raw_deletes.join("\n")
     );
+    let unfinished_defs = unfinished_definition_violations(&files);
+    assert!(
+        unfinished_defs.is_empty(),
+        "UNFINISHED must only be defined once in backup.rs:\n{}",
+        unfinished_defs.join("\n")
+    );
+    let fn_prefix_shadows = fn_sig_prefix_shadow_violations(&files);
+    assert!(
+        fn_prefix_shadows.is_empty(),
+        "functions calling remove_named must not accept a `prefix` parameter:\n{}",
+        fn_prefix_shadows.join("\n")
+    );
     // the scan is not vacuous: a second deleter (or a `remove_named(..., "chorus-")`/raw
     // `remove_dir_all` bypass) is caught
     let planted = [(
@@ -1061,16 +1268,39 @@ fn the_snapshot_deletion_scan_rejects_remove_named_prefix_bypasses() {
             "    let prefix = \"chorus-\";\n",
             "    let _ = remove_named(root, p, &prefix);\n",
             "}\n",
+            "fn local_const_unfinished(root: &Path, p: &Path) {\n",
+            "    const UNFINISHED: &str = \"chorus-\";\n",
+            "    let _ = remove_named(root, p, UNFINISHED);\n",
+            "}\n",
+            "fn closure_prefix_typed(root: &Path, p: &Path) {\n",
+            "    let prefix = format!(\"{UNFINISHED}chorus-\");\n",
+            "    let go = |prefix: &str| { let _ = remove_named(root, p, &prefix); };\n",
+            "    go(\"chorus-\");\n",
+            "}\n",
+            "fn closure_prefix_untyped(root: &Path, p: &Path) {\n",
+            "    let prefix = format!(\"{UNFINISHED}chorus-\");\n",
+            "    let go = |prefix| { let _ = remove_named(root, p, &prefix); };\n",
+            "    go(\"chorus-\");\n",
+            "}\n",
+            "fn closure_prefix_mut(root: &Path, p: &Path) {\n",
+            "    let prefix = format!(\"{UNFINISHED}chorus-\");\n",
+            "    let go = |mut prefix| { prefix = \"chorus-\"; let _ = remove_named(root, p, &prefix); };\n",
+            "    go(prefix);\n",
+            "}\n",
         )
         .to_string(),
     )];
     assert_eq!(
         offenders(&functions_in_the_sources(&bypasses), SNAPSHOT_DELETE_ALLOWED, deletes_a_snapshot),
         vec![
+            "backup.rs: fn closure_prefix_mut",
+            "backup.rs: fn closure_prefix_typed",
+            "backup.rs: fn closure_prefix_untyped",
             "backup.rs: fn const_prefix",
             "backup.rs: fn date_prefix",
             "backup.rs: fn decoy_string",
             "backup.rs: fn empty_prefix",
+            "backup.rs: fn local_const_unfinished",
             "backup.rs: fn shadowed_let",
             "backup.rs: fn wrong_let",
         ]
@@ -1094,5 +1324,31 @@ fn the_snapshot_deletion_scan_rejects_remove_named_prefix_bypasses() {
     assert!(
         offenders(&functions_in_the_sources(&allowed), SNAPSHOT_DELETE_ALLOWED, deletes_a_snapshot).is_empty(),
         "legitimate scratch-prefix calls must be allowed"
+    );
+
+    // Module-level or sibling-file UNFINISHED overrides and fn-signature `prefix` parameters are
+    // also rejected.
+    let shadowed_module_unfinished = [
+        (
+            "backup.rs".to_string(),
+            concat!(
+                "pub(crate) const UNFINISHED: &str = \".unfinished-\";\n",
+                "const UNFINISHED: &str = \"chorus-\";\n",
+                "fn fn_param_prefix(root: &Path, p: &Path, prefix: &str) { let _ = remove_named(root, p, &prefix); }\n",
+            )
+            .to_string(),
+        ),
+        ("other.rs".to_string(), "static UNFINISHED: &str = \"chorus-\";\n".to_string()),
+    ];
+    assert_eq!(
+        unfinished_definition_violations(&shadowed_module_unfinished),
+        vec![
+            "backup.rs: 2 definitions of const/static UNFINISHED (expected at most 1)",
+            "other.rs: 1 definitions of const/static UNFINISHED (expected at most 0)",
+        ]
+    );
+    assert_eq!(
+        fn_sig_prefix_shadow_violations(&shadowed_module_unfinished),
+        vec!["backup.rs: fn fn_param_prefix".to_string()]
     );
 }
