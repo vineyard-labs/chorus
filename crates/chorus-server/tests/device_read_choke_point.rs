@@ -398,13 +398,12 @@ fn guard_catches_planted_bypasses() {
     );
     assert!(scan_web(PERSIST, &planted).iter().any(|m| m.contains("outside `loadOps`")));
     // web: the cold-start snapshot shown without the check (finding 3)
-    let planted = real(CLIENT).replacen(
-        "readSnapshot(p.snapshot, p.meta)",
-        "(p.snapshot ? JSON.parse(p.snapshot.projection) : null)",
-        1,
-    );
+    let client = real(CLIENT);
+    let startup_check = "readSnapshot(p.snapshot, p)";
+    assert_eq!(client.matches(startup_check).count(), 1, "the fixture must hit the startup call");
+    let planted = client.replacen(startup_check, "(p.snapshot ? JSON.parse(p.snapshot.projection) : null)", 1);
     assert!(scan_web(CLIENT, &planted).iter().any(|m| m.contains("outside `readSnapshot`")));
-    let planted = real(CLIENT).replacen("readSnapshot(p.snapshot, p.meta)", "readSnapshot(p.snapshot)", 1);
+    let planted = client.replacen(startup_check, "readSnapshot(p.snapshot)", 1);
     assert!(scan_web(CLIENT, &planted).iter().any(|m| m.contains("without the saved metadata")));
     let planted = real(SNAPSHOT).replacen("snapshotShows(", "Boolean(", 1);
     assert!(scan_web(SNAPSHOT, &planted).iter().any(|m| m.contains("snapshotShows")));
