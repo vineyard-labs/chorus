@@ -6860,7 +6860,16 @@ mod tests {
         after_blob_copy(None);
         assert!(killed.is_err() && orphan.is_file());
         assert!(has_reclaim_pending(&alt), "cleanup must be armed before the first orphan publication");
-        db::open(&cfg.db_path()).unwrap().execute("DELETE FROM blob WHERE hash = ?1", [&hash]).unwrap();
+        {
+            let _upload_guard = crate::blobs::UploadPurgeGuard::exclusive(&cfg).unwrap();
+            let conn = db::open(&cfg.db_path()).unwrap();
+            assert!(crate::purge::drop_unused_blob(&cfg, &conn, &hash, &[], &mut None).unwrap());
+            let still_live: bool =
+                conn.query_row("SELECT EXISTS (SELECT 1 FROM blob WHERE hash = ?1)", [&hash], |r| r.get(0)).unwrap();
+            assert!(!still_live);
+        }
+        assert!(!blob_path(&cfg.blob_dir(), &hash).unwrap().exists());
+        assert!(orphan.is_file() && has_reclaim_pending(&alt));
 
         // First, fail the traversal deterministically. The shard has the right name but is a file.
         let shard = orphan.parent().unwrap();
