@@ -462,6 +462,25 @@ fn the_snapshot_layout_is_written_down_in_one_module() {
     assert!(violations.is_empty(), "the snapshot layout is answered outside backup.rs:\n{}", violations.join("\n"));
 }
 
+/// Pool enrollment, capture order, and cleanup acknowledgement belong to backup.rs.
+#[test]
+fn the_backup_pool_protocol_is_written_down_in_one_module() {
+    let files = production_sources(&source_root());
+    for literal in [".chorus-pool-id", ".capture-order"] {
+        let declarations = occurrences(&files, literal, &[]);
+        assert_eq!(declarations.len(), 1, "the pool protocol declares {literal} once: {declarations:?}");
+        assert!(declarations[0].starts_with("backup.rs:"), "{declarations:?}");
+    }
+    for (name, allowed) in [
+        ("POOL_ID_FILE", &["backup.rs", "data_locations.rs"][..]),
+        ("drop_purged_pool_blobs(", &["backup.rs", "purge.rs"][..]),
+        ("sync_pool_directory(", &["backup.rs", "private_fs.rs"][..]),
+    ] {
+        let violations = occurrences(&files, name, allowed);
+        assert!(violations.is_empty(), "{name} is used outside the pool protocol: {violations:?}");
+    }
+}
+
 /// Astra R2-12 (D-443): which attachments a snapshot holds is one SQL statement, written once in
 /// the whole production tree (`backup::snapshot_blobs`, which the writer and the inventory check
 /// share), and the shard layout of a blob name (`[..2]`/`[2..4]` of its hash) is spelled only by

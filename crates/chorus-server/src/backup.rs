@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -34,11 +34,11 @@ pub(crate) struct Manifest<B = Vec<BlobEntry>> {
     /// manifest an older build wrote has none, and its snapshot uses the id stored in its database.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) instance_id: Option<String>,
-    /// UTC milliseconds recorded immediately after database capture completes inside `CaptureLock`.
-    /// Equal-counter rotation deletes a doomed copy only when both manifests prove capture order
-    /// via this field (Astra D7 final H2).
+    /// UTC time at capture, kept for compatibility and diagnostics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) captured_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    capture_order: Option<CaptureOrder>,
 }
 
 fn digest(path: &Path) -> anyhow::Result<(String, u64)> {
@@ -265,7 +265,7 @@ pub(crate) fn is_chorus_backup_dir(root: &Path) -> bool {
 /// untouched. The shared pool is created owner-only, or made so when an older build left it readable,
 /// and each snapshot directory is created owner-only. So neither the database nor a blob is readable
 /// by another account, even under a readable `--to` parent.
-pub(crate) fn private_root(root: &Path) -> anyhow::Result<crate::private_fs::PinnedDir> {
+fn pin_new_root(root: &Path) -> anyhow::Result<crate::private_fs::PinnedDir> {
     // Pin the nearest existing ancestor first, and create every component below it from that
     // identity's canonical path. A change to an intermediate alias in the configured spelling
     // between the check and the change (a symlink swapped for another) can then neither redirect
@@ -289,8 +289,17 @@ pub(crate) fn private_root(root: &Path) -> anyhow::Result<crate::private_fs::Pin
             Err(_) => anyhow::bail!("creating the backup directory failed"),
         }
     }
-    prepare_private_root(&canonical)?;
     crate::private_fs::pin_trusted_dir(&canonical)
+}
+
+#[cfg(test)]
+fn private_root(root: &Path) -> anyhow::Result<crate::private_fs::PinnedDir> {
+    let pinned = pin_new_root(root)?;
+    prepare_private_root(pinned.path())?;
+    if read_pool_id(pinned.path())?.is_none() {
+        write_pool_id(pinned.path(), &random_pool_id())?;
+    }
+    Ok(pinned)
 }
 
 #[cfg(all(test, unix))]
@@ -354,15 +363,26 @@ fn prepare_private_root(root: &Path) -> anyhow::Result<()> {
 /// 4); `tests/purge_stores.rs` holds one across a real purge.
 #[doc(hidden)]
 pub struct PoolShare {
-    root: PathBuf,
+    pinned: crate::private_fs::PinnedDir,
+    id: String,
     claim: Option<crate::private_fs::PoolLock>,
+    reclaim: bool,
+}
+
+impl PoolShare {
+    /// Model an alternate-destination writer that retries reclaim after releasing its claim.
+    #[doc(hidden)]
+    pub fn reclaim_on_release(mut self) -> Self {
+        self.reclaim = true;
+        self
+    }
 }
 
 impl Drop for PoolShare {
     fn drop(&mut self) {
         self.claim = None;
-        if has_reclaim_pending(&self.root) {
-            let _ = reclaim_pool_in_status(&self.root);
+        if self.reclaim && has_reclaim_pending(self.pinned.path()) {
+            let _ = reclaim_pool_in_status(&self.pinned, &self.id);
         }
     }
 }
@@ -371,40 +391,51 @@ impl Drop for PoolShare {
 /// dropped. A test hook, like [`before_publish`]: nothing in the server calls it.
 #[doc(hidden)]
 pub fn hold_pool_share(cfg: &Config) -> anyhow::Result<PoolShare> {
-    let pinned = crate::private_fs::pin_trusted_dir(&cfg.backup_dir())?;
-    let root = pinned.path().to_path_buf();
-    let claim = crate::private_fs::PoolLock::share(&root)?;
-    Ok(PoolShare { root, claim: Some(claim) })
+    let conn = read_live_backup_db(cfg)?;
+    let (pinned, id) = checked_pool_root(&cfg.backup_dir(), &conn)?;
+    let claim = crate::private_fs::PoolLock::share(pinned.path())?;
+    verify_pool_id(&pinned, &id)?;
+    Ok(PoolShare { pinned, id, claim: Some(claim), reclaim: false })
 }
 
-/// A purge removed blobs from live storage: their copies in the backup pool go too, unless a
-/// complete snapshot names one (then that snapshot keeps its own copy, and the pool file leaves when
-/// the last snapshot naming it rotates out). Holding the pool exclusively means a running backup is
-/// never raced: a run holds the shared claim for all of `create`, so the purge waits a bounded time
-/// for it and removes the files itself (round 7 finding 4). Returns the hashes that are settled -
-/// nothing is left to do for them: removed, already gone, not a valid hash, not a Chorus pool, or
-/// still named by a complete snapshot. Every other hash stays in the caller's durable queue, which
-/// every later purge pass, every start and the nightly loop's background pass retry (round 4
-/// finding 1, round 5 rule 2).
-///
-/// Round 6 item 2 (round 5 review finding 3): a whole batch pays for ONE exclusive claim and ONE
-/// keep set, never one of each per hash - the queue's backlog can be large, and the keep set reads
-/// every snapshot's manifest. A pool still busy after the wait unlinks nothing, but a hash a complete
-/// snapshot names is settled anyway: no unlink is owed for it.
-///
-/// Round 5 rule 1: whether a snapshot counts as good and whether its bytes are protected are
-/// different questions. The keep set is [`pool_references`] - every complete snapshot directory on
-/// disk, marked or not - so an older build's snapshot still awaiting its first check keeps its
-/// attachment.
+/// Complete the deletion barrier on the shard or its closest remaining parent. A retry can see
+/// an entry already gone after a failed flush, so absence still needs a directory-entry barrier.
 fn sync_pool_shard(dir: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     if let Some(res) = SYNC_POOL_SHARD.with(|c| c.borrow().as_ref().map(|f| f(dir))) {
         return res;
     }
-    crate::private_fs::sync_dir(dir)
+    crate::private_fs::sync_pool_directory(dir)
+}
+
+fn sync_pool_path(pool: &Path, shard: &Path) -> std::io::Result<()> {
+    // Sync deepest first. If a shard disappeared after an earlier failure, its nearest
+    // existing parent still owes the barrier for the missing directory entry.
+    for dir in shard.ancestors().take_while(|path| path.starts_with(pool)) {
+        match dir.symlink_metadata() {
+            Ok(meta) if meta.file_type().is_dir() => sync_pool_shard(dir)?,
+            Ok(_) => return Err(std::io::Error::other("the backup pool shard is not a directory")),
+            Err(error) if dir != pool && error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 const INITIALIZED_POOL_PREFIX: &str = "backup_pool_initialized:";
+pub(crate) const POOL_ID_FILE: &str = ".chorus-pool-id";
+// Only installations created by a build that binds every destination can infer that an
+// unbound path has never held a pool for this database.
+const POOL_IDENTITY_TRACKING: &str = "backup_pool_identity_tracking";
+const UNKNOWN_POOL: &str = "unknown";
+
+fn random_pool_id() -> String {
+    format!("{:032x}", rand::random::<u128>())
+}
+
+fn valid_pool_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
 
 /// Compute a path-free `server_meta` key (`backup_pool_initialized:<sha256>`) identifying one
 /// backup root path after resolving relative components and normalizing separators.
@@ -424,171 +455,263 @@ fn pool_identity_key(path: &Path) -> String {
     format!("{INITIALIZED_POOL_PREFIX}{:x}", Sha256::digest(normalized.as_bytes()))
 }
 
-fn record_initialized_pool(conn: &Connection, requested: &Path, pinned: Option<&Path>) {
-    let _ = db::set_meta(conn, &pool_identity_key(requested), "1");
-    if let Some(pinned) = pinned {
-        let _ = db::set_meta(conn, &pool_identity_key(pinned), "1");
+fn read_pool_id(root: &Path) -> anyhow::Result<Option<String>> {
+    let path = root.join(POOL_ID_FILE);
+    match path.symlink_metadata() {
+        Ok(meta) => ensure!(meta.file_type().is_file(), "the backup pool identity is not a regular file"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
     }
+    let mut id = String::new();
+    File::open(path)?.take(33).read_to_string(&mut id)?;
+    ensure!(valid_pool_id(&id), "the backup pool identity is invalid");
+    Ok(Some(id))
 }
 
-/// Record in `server_meta` if the configured backup directory already has a Chorus marker or blob
-/// pool on disk (for installations initialized before `backup_pool_initialized:` existed).
-pub(crate) fn backfill_initialized_pool(cfg: &Config, conn: &Connection) {
-    let configured = cfg.backup_dir();
-    if is_chorus_backup_dir(&configured) || configured.join(BLOB_POOL).symlink_metadata().is_ok() {
-        let canon = fs::canonicalize(&configured).ok();
-        record_initialized_pool(conn, &configured, canon.as_deref());
-    }
+fn write_pool_id(root: &Path, id: &str) -> anyhow::Result<()> {
+    let mut file = crate::private_fs::create_private_file(&root.join(POOL_ID_FILE))?;
+    file.write_all(id.as_bytes())?;
+    file.sync_all()?;
+    crate::private_fs::sync_dir(root)?;
+    Ok(())
 }
 
-fn has_initialized_pool(conn: &Connection, configured: &Path) -> anyhow::Result<bool> {
-    if db::meta(conn, &pool_identity_key(configured))?.is_some() {
-        return Ok(true);
+fn pool_path_keys(requested: &Path, pinned: &Path) -> Vec<String> {
+    let requested = pool_identity_key(requested);
+    let pinned = pool_identity_key(pinned);
+    if requested == pinned { vec![requested] } else { vec![requested, pinned] }
+}
+
+fn same_pool_destination(first: &Path, second: &Path) -> bool {
+    pool_identity_key(first) == pool_identity_key(second)
+        || matches!((first.canonicalize(), second.canonicalize()), (Ok(first), Ok(second)) if first == second)
+}
+
+fn pool_bindings(conn: &Connection, keys: &[String]) -> anyhow::Result<Vec<String>> {
+    keys.iter().filter_map(|key| db::meta(conn, key).transpose()).collect()
+}
+
+fn tracks_all_pools(conn: &Connection) -> anyhow::Result<bool> {
+    Ok(db::meta(conn, POOL_IDENTITY_TRACKING)?.as_deref() == Some("1"))
+}
+
+/// A fresh database tracks every pool it opens. On an upgrade, an unavailable configured
+/// destination is ambiguous until the original marked pool can be identified.
+pub(crate) fn register_configured_pool(cfg: &Config, conn: &Connection, fresh: bool) -> anyhow::Result<()> {
+    if fresh {
+        record_pool_bindings(conn, |tx| db::set_meta(tx, POOL_IDENTITY_TRACKING, "1"))?;
     }
-    if let Ok(canon) = fs::canonicalize(configured)
-        && db::meta(conn, &pool_identity_key(&canon))?.is_some()
-    {
-        return Ok(true);
+    let requested = cfg.backup_dir();
+    let key = pool_identity_key(&requested);
+    let binding = db::meta(conn, &key)?;
+    if binding.as_deref().is_some_and(valid_pool_id) {
+        // A missing or substituted mount does not stop a server that can still open its data.
+        return Ok(());
+    }
+    if is_chorus_backup_dir(&requested) {
+        if let Ok(pinned) = crate::private_fs::pin_trusted_dir(&requested) {
+            let keys = pool_path_keys(&requested, pinned.path());
+            if validate_pool_binding(&pinned, conn, &keys, false).is_ok() {
+                open_pool_root(&requested, conn, false)?;
+                return Ok(());
+            }
+        }
+        tracing::warn!("the configured backup pool could not be identified during startup");
+    }
+    if binding.is_none() && !tracks_all_pools(conn)? {
+        record_pool_bindings(conn, |tx| db::set_meta(tx, &key, UNKNOWN_POOL))?;
+    }
+    Ok(())
+}
+
+fn legacy_pool_evidence(root: &Path, conn: &Connection) -> anyhow::Result<bool> {
+    let Some(live) = instance(conn)? else { return Ok(false) };
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if (is_snapshot_name(&name)
+            && entry.file_type()?.is_dir()
+            && snapshot_lineage(&entry.path()).is_some_and(|lineage| lineage.instance_id == live))
+            || (is_pre_migration_name(&name)
+                && entry.file_type()?.is_file()
+                && rollback_instance(&entry.path()).as_ref() == Some(&live))
+        {
+            return Ok(true);
+        }
     }
     Ok(false)
 }
 
-pub(crate) fn drop_purged_pool_blobs(cfg: &Config, conn: Option<&Connection>, hashes: &[String]) -> Vec<String> {
-    let (valid, mut settled): (Vec<String>, Vec<String>) =
-        hashes.iter().cloned().partition(|hash| crate::blobs::valid_hash(hash));
-    if valid.is_empty() {
-        return settled;
+pub(crate) fn verify_pool_id(pinned: &crate::private_fs::PinnedDir, expected: &str) -> anyhow::Result<()> {
+    pinned.verify()?;
+    ensure!(
+        is_chorus_backup_dir(pinned.path()) && read_pool_id(pinned.path())?.as_deref() == Some(expected),
+        "the configured backup pool is unavailable or its identity changed"
+    );
+    Ok(())
+}
+
+/// Check all known spellings of the path before preparing the directory or recording its identity.
+fn validate_pool_binding(
+    pinned: &crate::private_fs::PinnedDir,
+    conn: &Connection,
+    keys: &[String],
+    permit_new: bool,
+) -> anyhow::Result<Option<String>> {
+    pinned.verify()?;
+    let root = pinned.path();
+    let marked = is_chorus_backup_dir(root);
+    let existing_id = read_pool_id(root)?;
+    let bindings = pool_bindings(conn, keys)?;
+    let bound = bindings.iter().find(|id| valid_pool_id(id));
+    ensure!(
+        bindings.iter().filter(|id| valid_pool_id(id)).all(|id| marked && existing_id.as_ref() == Some(id)),
+        "the configured backup pool is unavailable or its identity changed"
+    );
+    let uncertain = bindings.iter().any(|id| !valid_pool_id(id));
+    ensure!(
+        !uncertain || (marked && (bound.is_some() || legacy_pool_evidence(root, conn)?)),
+        "the previous backup pool has not been identified"
+    );
+    ensure!(marked || (permit_new && existing_id.is_none()), "the previous backup pool is unavailable");
+    Ok(existing_id)
+}
+
+/// Bind names only after checking the exact root being opened. A positively known pool can never
+/// be replaced by initializing an empty mountpoint. Legacy uncertainty needs installation evidence.
+pub(crate) fn open_pool_root(
+    requested: &Path,
+    conn: &Connection,
+    explicit_new_root: bool,
+) -> anyhow::Result<(crate::private_fs::PinnedDir, String)> {
+    let requested_key = pool_identity_key(requested);
+    let permit_new = db::meta(conn, &requested_key)?.is_none() && (explicit_new_root || tracks_all_pools(conn)?);
+    let pinned = if permit_new { pin_new_root(requested)? } else { crate::private_fs::pin_trusted_dir(requested)? };
+    let root = pinned.path();
+    let keys = pool_path_keys(requested, root);
+    validate_pool_binding(&pinned, conn, &keys, permit_new)?;
+    if !is_chorus_backup_dir(root) {
+        // Check again under a writer reservation before marking a new root. A concurrent invocation
+        // can bind a different canonical destination for the same configured spelling.
+        let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        validate_pool_binding(&pinned, &tx, &keys, permit_new)?;
+        prepare_private_root(root)?;
+        tx.commit()?;
     }
-    let configured = cfg.backup_dir();
-    let marked = match configured.join(MARKER).symlink_metadata() {
-        Ok(meta) if meta.is_file() => true,
-        Ok(_) => {
-            tracing::warn!("purge: the backup pool marker is not a plain file; its owed copies stay queued");
-            return settled;
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(error) => {
-            tracing::warn!(error = %error, "purge: the backup pool marker could not be checked; its owed copies stay queued");
-            return settled;
-        }
-    };
-    if !marked {
-        // Config always configures a backup directory (`backup.dir` or `<data_dir>/backups`).
-        // Settle without opening a pool only when that directory itself exists and is readable with
-        // neither `.chorus-backups` nor `blobs/`, AND `server_meta` has no initialized pool on
-        // record for that configured path (Astra D7 final M6 / Opus r11 #2: an unmounted Linux
-        // mountpoint is empty and readable, so a previously initialized root must still fail closed).
-        match (fs::read_dir(&configured), configured.join(BLOB_POOL).symlink_metadata()) {
-            (Ok(_), Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                match conn.map(|c| has_initialized_pool(c, &configured)) {
-                    Some(Ok(false)) => settled.extend(valid),
-                    Some(Ok(true)) => {
-                        tracing::warn!(
-                            "purge: the configured backup directory's pool is unavailable despite an initialized pool on record; its owed copies stay queued"
-                        );
-                    }
-                    Some(Err(error)) => {
-                        tracing::warn!(
-                            error = %error,
-                            "purge: the backup pool initialization record could not be checked; its owed copies stay queued"
-                        );
-                    }
-                    None => {
-                        tracing::warn!(
-                            "purge: the backup pool initialization record is unavailable; its owed copies stay queued"
-                        );
-                    }
-                }
+    // All operations that need both locks acquire the capture claim before the SQLite writer.
+    let _enrollment = crate::private_fs::CaptureLock::acquire(root)?;
+    let id = record_pool_bindings(conn, |tx| {
+        let id = match validate_pool_binding(&pinned, tx, &keys, permit_new)? {
+            Some(id) => id,
+            None => {
+                let id = random_pool_id();
+                write_pool_id(root, &id)?;
+                id
             }
-            (_, Ok(_)) => {
-                if let Some(conn) = conn {
-                    let canon = fs::canonicalize(&configured).ok();
-                    record_initialized_pool(conn, &configured, canon.as_deref());
-                }
-                tracing::warn!("purge: the backup pool exists without its marker; its owed copies stay queued");
-            }
-            (Err(error), Err(_)) => {
-                tracing::warn!(
-                    error = %error,
-                    "purge: the configured backup directory is unavailable; its owed copies stay queued"
-                );
-            }
-            (_, Err(error)) => {
-                tracing::warn!(error = %error, "purge: the backup pool could not be checked; its owed copies stay queued");
+        };
+        verify_pool_id(&pinned, &id)?;
+        for key in keys {
+            if db::meta(tx, &key)?.as_deref() != Some(id.as_str()) {
+                db::set_meta(tx, &key, &id)?;
             }
         }
-        return settled;
-    }
+        Ok(id)
+    })?;
+    prepare_private_root(root)?;
+    verify_pool_id(&pinned, &id)?;
+    Ok((pinned, id))
+}
+
+/// A committed binding must survive independently of the backup volume before any content is
+/// written there. SQLite's normal WAL setting does not fsync on each commit.
+fn record_pool_bindings<T>(
+    conn: &Connection,
+    write: impl FnOnce(&Connection) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let previous: u32 = conn.pragma_query_value(None, "synchronous", |row| row.get(0))?;
+    conn.pragma_update(None, "synchronous", "FULL")?;
+    let result = (|| -> anyhow::Result<T> {
+        let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        let value = write(&tx)?;
+        tx.commit()?;
+        Ok(value)
+    })();
+    let reset = conn.pragma_update(None, "synchronous", previous);
+    let value = result?;
+    reset?;
+    Ok(value)
+}
+
+fn checked_pool_root(requested: &Path, conn: &Connection) -> anyhow::Result<(crate::private_fs::PinnedDir, String)> {
+    let pinned = crate::private_fs::pin_trusted_dir(requested)?;
+    let keys = pool_path_keys(requested, pinned.path());
+    let bindings = pool_bindings(conn, &keys)?;
+    let id = bindings.iter().find(|id| valid_pool_id(id)).context("the configured backup pool is unproven")?;
+    ensure!(bindings.iter().all(|binding| binding == id), "the configured backup pool has conflicting bindings");
+    verify_pool_id(&pinned, id)?;
+    Ok((pinned, id.clone()))
+}
+
+/// Return only hashes whose pool cleanup is complete and durable. A referenced canonical file
+/// stays, but siblings still owe cleanup and a barrier. A busy pool proves neither.
+pub(crate) fn drop_purged_pool_blobs(cfg: &Config, conn: &Connection, hashes: &[String]) -> Vec<String> {
+    let mut settled = Vec::new();
     let outcome = (|| -> anyhow::Result<()> {
-        let pinned = crate::private_fs::pin_trusted_dir(&configured)?;
-        if let Some(conn) = conn {
-            record_initialized_pool(conn, &configured, Some(pinned.path()));
+        let configured = cfg.backup_dir();
+        // Only an installation tracked from creation can prove an unbound destination unused.
+        if tracks_all_pools(conn)? {
+            let pinned = crate::private_fs::pin_trusted_dir(&configured)?;
+            let bindings = pool_bindings(conn, &pool_path_keys(&configured, pinned.path()))?;
+            if bindings.is_empty() && fs::read_dir(pinned.path())?.next().transpose()?.is_none() {
+                pinned.verify()?;
+                settled.extend_from_slice(hashes);
+                return Ok(());
+            }
         }
-        let claim = exclusive_pool_claim(pinned.path())?;
-        // fail closed: a keep set this code cannot read settles nothing
+        let (pinned, id) = checked_pool_root(&configured, conn)?;
+        let Some(_claim) = exclusive_pool_claim(pinned.path())? else {
+            tracing::warn!("purge: the backup pool is busy; its owed copies stay queued");
+            return Ok(());
+        };
+        verify_pool_id(&pinned, &id)?;
         let referenced = pool_references(pinned.path())?;
         let pool = pinned.path().join(BLOB_POOL);
-        let (mut removed, mut stuck) = (0usize, 0usize);
-        let mut pending_by_shard: std::collections::BTreeMap<PathBuf, Vec<String>> = std::collections::BTreeMap::new();
-        for hash in valid {
-            let is_referenced = referenced.contains(&hash);
-            let target = blob_path(&pool, &hash)?;
-            let (mut hash_removed, mut hash_stuck) = (false, false);
-            if claim.is_some() {
-                if !is_referenced {
-                    match fs::remove_file(&target) {
-                        Ok(()) => hash_removed = true,
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(_) => hash_stuck = true,
-                    }
-                }
-                let (sib_removed, sib_stuck) = sweep_or_check_pool_siblings(&target, &hash, true);
-                hash_removed |= sib_removed;
-                hash_stuck |= sib_stuck;
-            } else if !is_referenced {
-                hash_stuck = true;
-            } else {
-                // Referenced hash with another writer holding the pool: settle if there are no
-                // stranded `.part-`/`.bad-` siblings, otherwise stay queued so retry removes them.
-                let (_, sib_stuck) = sweep_or_check_pool_siblings(&target, &hash, false);
-                hash_stuck |= sib_stuck;
+        let mut pending_by_shard = std::collections::BTreeMap::<PathBuf, Vec<String>>::new();
+        for hash in hashes.iter().filter(|hash| crate::blobs::valid_hash(hash)) {
+            let target = blob_path(&pool, hash)?;
+            if let Err(error) = clean_pool_hash(&target, hash, referenced.contains(hash)) {
+                tracing::warn!(kind = ?error.kind(), "purge: an attachment's backup pool cleanup will be retried");
+                continue;
             }
-            if hash_removed {
-                removed += 1;
-            }
-            if hash_stuck {
-                stuck += 1;
-            } else if claim.is_some() {
-                // Always complete the shard directory sync barrier under the exclusive claim before
-                // acknowledging settlement, even when a retry sees the filename already absent
-                // (Astra D7 final H5). An absent shard dir (`NotFound`) has nothing to persist.
-                let shard = target.parent().expect("blob_path has two shard levels").to_path_buf();
-                pending_by_shard.entry(shard).or_default().push(hash);
-            } else {
-                settled.push(hash);
-            }
+            let shard = target.parent().expect("blob_path has two shard levels").to_path_buf();
+            pending_by_shard.entry(shard).or_default().push(hash.clone());
         }
+        let mut durable = Vec::new();
+        let mut unconfirmed = 0;
+        let mut barrier_error = None;
         for (shard, shard_hashes) in pending_by_shard {
-            match sync_pool_shard(&shard) {
-                Ok(()) => settled.extend(shard_hashes),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => settled.extend(shard_hashes),
-                Err(_) => stuck += shard_hashes.len(),
+            match sync_pool_path(&pool, &shard) {
+                Ok(()) => durable.extend(shard_hashes),
+                Err(error) => {
+                    unconfirmed += shard_hashes.len();
+                    barrier_error.get_or_insert(error.kind());
+                }
             }
         }
-        if removed > 0 {
-            tracing::info!(removed, "purge: removed attachments' copies from the backup pool");
-        }
-        if stuck > 0 {
+        if let Some(kind) = barrier_error {
             tracing::warn!(
-                stuck,
-                busy = claim.is_none(),
-                "purge: backup pool copies cannot be removed yet; they stay in the durable queue"
+                ?kind,
+                owed = unconfirmed,
+                "purge: the backup pool durability barrier is unconfirmed; its owed copies stay queued"
             );
         }
+        verify_pool_id(&pinned, &id)?;
+        settled.extend(durable);
         Ok(())
     })();
     if let Err(error) = outcome {
-        tracing::warn!(error = %error, "purge: the backup pool could not be read; its owed copies stay queued");
+        tracing::warn!(error = %error, "purge: the backup pool could not be proved; its owed copies stay queued");
     }
     settled
 }
@@ -597,48 +720,83 @@ fn is_hash_sibling_name(name: &str, hash: &str) -> bool {
     name.strip_prefix(hash).is_some_and(|rest| rest.starts_with(".part-") || rest.starts_with(".bad-"))
 }
 
-/// Check or remove `{hash}.part-*` and `{hash}.bad-*` plain-file siblings next to `target`.
-/// Returns `(removed_any, stuck)`. When `remove` is false, finding any plain sibling marks `stuck`
-/// without unlinking so a caller holding no exclusive pool claim leaves retries queued.
-fn sweep_or_check_pool_siblings(target: &Path, hash: &str, remove: bool) -> (bool, bool) {
-    let Some(shard) = target.parent() else {
-        return (false, false);
-    };
-    let (mut removed, mut stuck) = (false, false);
-    match fs::read_dir(shard) {
-        Ok(entries) => {
-            for entry in entries {
-                let Ok(entry) = entry else {
-                    stuck = true;
-                    break;
-                };
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if !is_hash_sibling_name(&name, hash) {
-                    continue;
-                }
-                let sibling = entry.path();
-                match sibling.symlink_metadata() {
-                    Ok(meta) if meta.file_type().is_file() => {
-                        if !remove {
-                            stuck = true;
-                            break;
-                        }
-                        match fs::remove_file(&sibling) {
-                            Ok(()) => removed = true,
-                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                            Err(_) => stuck = true,
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(_) => stuck = true,
-                }
+fn pool_shard_present(shard: &Path) -> std::io::Result<bool> {
+    for directory in shard.ancestors().take(3).collect::<Vec<_>>().into_iter().rev() {
+        match directory.symlink_metadata() {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => return Err(std::io::Error::other("the backup pool shard is not a directory")),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && directory.file_name() != Some(BLOB_POOL.as_ref()) =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(true)
+}
+
+fn remove_pool_file(path: &Path) -> std::io::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(meta) if meta.file_type().is_file() => fs::remove_file(path).map(|()| true),
+        Ok(_) => Err(std::io::Error::other("the backup pool entry is not a regular file")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn has_pool_digest(path: &Path, expected: &str) -> std::io::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(meta) if meta.file_type().is_file() => {
+            let (actual, _) = digest(path).map_err(std::io::Error::other)?;
+            Ok(actual == expected)
+        }
+        Ok(_) => Err(std::io::Error::other("the backup pool entry is not a regular file")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// An earlier build could move the only good canonical file to a sibling. Preserve siblings
+/// until a referenced hash is readable at its canonical name, recovering verified bytes first.
+fn clean_pool_entries(target: &Path, hash: &str, referenced: bool, siblings: &[PathBuf]) -> std::io::Result<usize> {
+    let mut removed = 0;
+    if !referenced {
+        removed += usize::from(remove_pool_file(target)?);
+    } else if !siblings.is_empty() && !has_pool_digest(target, hash)? {
+        let mut recovered = false;
+        for sibling in siblings {
+            if has_pool_digest(sibling, hash)? {
+                fs::OpenOptions::new().write(true).open(sibling)?.sync_all()?;
+                crate::private_fs::replace_pool_file(sibling, target)?;
+                recovered = true;
+                break;
             }
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => stuck = true,
+        if !recovered {
+            return Err(std::io::Error::other("a retained snapshot still needs a recoverable backup attachment"));
+        }
     }
-    (removed, stuck)
+    for sibling in siblings {
+        removed += usize::from(remove_pool_file(sibling)?);
+    }
+    Ok(removed)
+}
+
+fn clean_pool_hash(target: &Path, hash: &str, referenced: bool) -> std::io::Result<usize> {
+    let shard = target.parent().expect("blob_path has two shard levels");
+    if !pool_shard_present(shard)? {
+        return Ok(0);
+    }
+    let mut siblings = Vec::new();
+    for entry in fs::read_dir(shard)? {
+        let entry = entry?;
+        if entry.file_name().to_str().is_some_and(|name| is_hash_sibling_name(name, hash)) {
+            siblings.push(entry.path());
+        }
+    }
+    clean_pool_entries(target, hash, referenced, &siblings)
 }
 
 thread_local! {
@@ -746,6 +904,7 @@ fn pool_references(root: &Path) -> anyhow::Result<HashSet<String>> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReclaimOutcome {
     Completed(usize),
+    Unconfirmed(usize),
     Busy,
 }
 
@@ -769,34 +928,37 @@ fn mark_reclaim_pending(root: &Path) -> anyhow::Result<()> {
     }
     let file = options.open(root.join(RECLAIM_PENDING))?;
     file.sync_all()?;
-    let _ = crate::private_fs::sync_dir(root);
+    crate::private_fs::sync_dir(root)?;
     Ok(())
 }
 
-fn clear_reclaim_pending(root: &Path) {
-    match fs::remove_file(root.join(RECLAIM_PENDING)) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
-        Err(_) => return,
+fn clear_reclaim_pending(root: &Path) -> anyhow::Result<()> {
+    remove_pool_file(&root.join(RECLAIM_PENDING))?;
+    if let Err(error) = sync_pool_shard(root) {
+        // Runner recovery also sweeps unconditionally when a root is revisited, even if rearming
+        // fails on the same filesystem error.
+        mark_reclaim_pending(root)?;
+        return Err(error.into());
     }
-    let _ = crate::private_fs::sync_dir(root);
+    Ok(())
 }
 
-fn reclaim_pool_in_status(root: &Path) -> anyhow::Result<ReclaimOutcome> {
+fn reclaim_pool_in_status(pinned: &crate::private_fs::PinnedDir, id: &str) -> anyhow::Result<ReclaimOutcome> {
+    let root = pinned.path();
     let Some(claim) = crate::private_fs::PoolLock::try_exclusive(root)? else {
         return Ok(ReclaimOutcome::Busy);
     };
-    let removed = reclaim_pool_held(root, &claim)?;
-    Ok(ReclaimOutcome::Completed(removed))
+    verify_pool_id(pinned, id)?;
+    reclaim_pool_held(root, &claim)
 }
 
 /// Reclaim a marked backup directory's pool: remove a file no complete snapshot names, and the
 /// `part-`/`bad-` files a run leaves beside one. Only a plain file named as the pool names them is
 /// touched, and only while no backup holds the pool (Astra R6-7). The keep set is
 /// [`pool_references`]'s - every complete snapshot, whether or not its marker makes it count.
-fn reclaim_pool_in(root: &Path) -> anyhow::Result<usize> {
-    Ok(match reclaim_pool_in_status(root)? {
-        ReclaimOutcome::Completed(removed) => removed,
+fn reclaim_pool_in(pinned: &crate::private_fs::PinnedDir, id: &str) -> anyhow::Result<usize> {
+    Ok(match reclaim_pool_in_status(pinned, id)? {
+        ReclaimOutcome::Completed(removed) | ReclaimOutcome::Unconfirmed(removed) => removed,
         ReclaimOutcome::Busy => 0,
     })
 }
@@ -804,43 +966,66 @@ fn reclaim_pool_in(root: &Path) -> anyhow::Result<usize> {
 /// [`reclaim_pool_in`] for a caller that already holds the pool's exclusive claim (rotation holds it
 /// for its whole pass, round 6). The claim is taken by the caller because a second claim from the
 /// same process would refuse itself.
-fn reclaim_pool_held(root: &Path, _claim: &crate::private_fs::PoolLock) -> anyhow::Result<usize> {
-    // A manifest this code cannot read means the keep set is unknown: keep everything rather
-    // than guess and delete a file a snapshot still needs.
+fn reclaim_pool_held(root: &Path, _claim: &crate::private_fs::PoolLock) -> anyhow::Result<ReclaimOutcome> {
+    mark_reclaim_pending(root)?;
     let referenced = pool_references(root)?;
     let pool = root.join(BLOB_POOL);
     let mut removed = 0;
-    // the pool's own layout: `blobs/<2 hex>/<2 hex>/<file>`
-    for first in fs::read_dir(&pool).into_iter().flatten().flatten() {
-        if !is_plain_dir(&first.path()) {
+    let mut barriers = Vec::new();
+    ensure!(is_plain_dir(&pool), "the backup blob pool is not a directory");
+    for first in fs::read_dir(&pool)? {
+        let first = first?;
+        if !is_pool_shard_name(&first.file_name()) {
             continue;
         }
-        for second in fs::read_dir(first.path()).into_iter().flatten().flatten() {
-            if !is_plain_dir(&second.path()) {
+        ensure!(first.file_type()?.is_dir(), "the backup pool shard is not a directory");
+        for second in fs::read_dir(first.path())? {
+            let second = second?;
+            if !is_pool_shard_name(&second.file_name()) {
                 continue;
             }
-            let mut shard_removed = false;
-            for entry in fs::read_dir(second.path()).into_iter().flatten().flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let path = entry.path();
-                let plain = path.symlink_metadata().is_ok_and(|meta| meta.file_type().is_file());
-                if !plain {
-                    continue;
-                }
-                let keeps = crate::blobs::valid_hash(&name) && referenced.contains(&name);
-                let temporary = name.contains(".part-") || name.contains(".bad-");
-                if !keeps && (temporary || crate::blobs::valid_hash(&name)) && fs::remove_file(&path).is_ok() {
-                    removed += 1;
-                    shard_removed = true;
+            ensure!(second.file_type()?.is_dir(), "the backup pool shard is not a directory");
+            let shard = second.path();
+            let mut entries = std::collections::BTreeMap::<String, Vec<PathBuf>>::new();
+            for entry in fs::read_dir(&shard)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                let Some(hash) = name.get(..64).filter(|hash| crate::blobs::valid_hash(hash)) else { continue };
+                if hash == name || is_hash_sibling_name(name, hash) {
+                    let siblings = entries.entry(hash.to_owned()).or_default();
+                    if hash != name {
+                        siblings.push(entry.path());
+                    }
                 }
             }
-            if shard_removed {
-                crate::private_fs::sync_dir(&second.path())?;
+            for (hash, siblings) in entries {
+                let target = blob_path(&pool, &hash)?;
+                ensure!(target.parent() == Some(&shard), "a backup pool entry is in the wrong shard");
+                removed += clean_pool_entries(&target, &hash, referenced.contains(&hash), &siblings)?;
             }
+            // A previous pass may have unlinked a file before the barrier failed.
+            barriers.push(shard);
+        }
+        barriers.push(first.path());
+    }
+    barriers.extend([pool, root.to_path_buf()]);
+    for dir in barriers {
+        match sync_pool_shard(&dir) {
+            Ok(()) => {}
+            Err(error) if cfg!(not(unix)) && error.kind() == std::io::ErrorKind::Unsupported => {
+                return Ok(ReclaimOutcome::Unconfirmed(removed));
+            }
+            Err(error) => return Err(error.into()),
         }
     }
-    clear_reclaim_pending(root);
-    Ok(removed)
+    clear_reclaim_pending(root)?;
+    Ok(ReclaimOutcome::Completed(removed))
+}
+
+fn is_pool_shard_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|name| name.len() == 2 && name.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
 }
 
 /// Reclaim orphaned pool files for the configured backup directory (called after rotation).
@@ -849,8 +1034,9 @@ pub fn reclaim_pool(cfg: &Config) -> anyhow::Result<usize> {
     if !is_chorus_backup_dir(&configured) {
         return Ok(0);
     }
-    let pinned = crate::private_fs::pin_trusted_dir(&configured)?;
-    reclaim_pool_in(pinned.path())
+    let conn = read_live_backup_db(cfg)?;
+    let (pinned, id) = checked_pool_root(&configured, &conn)?;
+    reclaim_pool_in(&pinned, &id)
 }
 
 fn inspect_pool_target(path: &Path) -> anyhow::Result<(String, u64)> {
@@ -865,21 +1051,21 @@ fn inspect_pool_target(path: &Path) -> anyhow::Result<(String, u64)> {
 enum PoolTargetState {
     Valid,
     Missing,
-    Quarantine,
+    Replace,
 }
 
 /// Inspect a canonical pool entry once before touching disk: transient I/O errors propagate without
-/// disturbing the entry, non-regular entries or proven digest mismatches are flagged for quarantine
-/// *after* the replacement copy is written, verified, and synced (Astra D7 final H3).
+/// disturbing the entry. A proven digest mismatch permits one atomic replacement after verifying and
+/// syncing the new bytes. A nonregular entry requires operator attention.
 fn classify_pool_target(target: &Path, expected_hash: &str, expected_size: u64) -> anyhow::Result<PoolTargetState> {
     let state = match target.symlink_metadata() {
         Ok(meta) => {
             if !meta.file_type().is_file() {
-                PoolTargetState::Quarantine
+                anyhow::bail!("the pool target is not a regular file");
             } else {
                 match inspect_pool_target(target) {
                     Ok((hash, size)) if hash == expected_hash && size == expected_size => PoolTargetState::Valid,
-                    Ok(_) => PoolTargetState::Quarantine,
+                    Ok(_) => PoolTargetState::Replace,
                     Err(error)
                         if error.chain().any(|cause| {
                             cause
@@ -907,7 +1093,7 @@ fn classify_pool_target(target: &Path, expected_hash: &str, expected_size: u64) 
 
 /// The complete files the copied database names, into the shared pool under `root`. A pool entry
 /// that is already there with the right bytes is reused; one with the right name and the wrong bytes
-/// or a non-regular target is replaced only *after* a new copy is written, hashed, and synced in
+/// is replaced only *after* a new copy is written, hashed, and synced in
 /// one pass, and inspection I/O errors propagate without moving the canonical entry (M1, Astra H3).
 fn copy_blobs(
     cfg: &Config,
@@ -950,17 +1136,6 @@ fn copy_blobs(
             if copied_hash != entry.hash || copied_size != entry.size {
                 let _ = fs::remove_file(&part);
                 anyhow::bail!("blob changed during backup");
-            }
-            if state == PoolTargetState::Quarantine {
-                let aside = target.with_extension(format!("bad-{:08x}", rand::random::<u32>()));
-                match fs::rename(&target, &aside) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        let _ = fs::remove_file(&part);
-                        return Err(error.into());
-                    }
-                }
             }
             // A failed move must not leave the part file behind (M1).
             publish_pool_blob(&part, &target)?;
@@ -1035,12 +1210,13 @@ fn instance(conn: &Connection) -> anyhow::Result<Option<String>> {
 
 /// The `(instance_id, branch_id)` lineage the live database is on, read without writing; `None` when
 /// the database cannot be read or its `instance_id` cannot be established.
+fn read_live_backup_db(cfg: &Config) -> anyhow::Result<Connection> {
+    Connection::open_with_flags(cfg.db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(redacted("the server database could not be opened"))
+}
+
 fn live_lineage(cfg: &Config) -> Option<Lineage> {
-    let path = cfg.db_path();
-    if !path.is_file() {
-        return None;
-    }
-    let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let conn = read_live_backup_db(cfg).ok()?;
     let instance_id = instance(&conn).ok()??;
     let branch_id = branch(&conn).ok()?;
     Some(Lineage { instance_id, branch_id })
@@ -1209,6 +1385,8 @@ thread_local! {
     /// Tests only: run right after initial pool target inspection to simulate a concurrent shared
     /// writer publishing the canonical pool blob.
     static AFTER_TARGET_INSPECT: std::cell::RefCell<Option<AfterDbCopy>> = const { std::cell::RefCell::new(None) };
+    /// Tests only: stop after writing the replacement and before the native atomic move.
+    static BEFORE_POOL_PUBLISH: std::cell::RefCell<Option<AfterDbCopy>> = const { std::cell::RefCell::new(None) };
     /// Tests only: intercept pool shard directory sync during `drop_purged_pool_blobs`.
     #[allow(clippy::type_complexity)]
     static SYNC_POOL_SHARD: std::cell::RefCell<Option<Box<dyn Fn(&Path) -> std::io::Result<()>>>> =
@@ -1219,14 +1397,14 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Arm (or disarm with `None`) what [`take`] runs after the database copy and before it copies any
+/// Arm (or disarm with `None`) what [`take_with_sync_dir`] runs after the database copy and before it copies any
 /// blob (round 3 finding 11's test).
 #[doc(hidden)]
 pub fn after_db_copy(f: Option<AfterDbCopy>) {
     AFTER_DB_COPY.with(|c| *c.borrow_mut() = f);
 }
 
-/// Arm (or disarm with `None`) what [`take`] runs right after copying blobs into the pool and
+/// Arm (or disarm with `None`) what [`take_with_sync_dir`] runs right after copying blobs into the pool and
 /// before checking currentness for publication (round 9/10 finding 7's test).
 #[doc(hidden)]
 pub fn after_blob_copy(f: Option<AfterDbCopy>) {
@@ -1244,7 +1422,7 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Arm (or disarm with `None`) what [`take`] runs immediately before it publishes the snapshot
+/// Arm (or disarm with `None`) what [`take_with_sync_dir`] runs immediately before it publishes the snapshot
 /// (Astra R6-6's determinism).
 #[doc(hidden)]
 pub fn before_publish(f: Option<BeforePublish>) {
@@ -1296,65 +1474,49 @@ fn create_with(
 ) -> anyhow::Result<PathBuf> {
     ensure!(cfg.db_path().is_file(), "the server database does not exist");
     let requested = to.map(Path::to_path_buf).unwrap_or_else(|| cfg.backup_dir());
-    let pinned = private_root(&requested)?;
-    if let Ok(conn) = db::open(&cfg.db_path()) {
-        record_initialized_pool(&conn, &requested, Some(pinned.path()));
-    }
-    let root = pinned.path().to_path_buf();
-    // A run copying into the shared pool holds the shared claim continuously across its attempt(s)
+    let conn = db::open(&cfg.db_path()).map_err(redacted("the server database could not be opened"))?;
+    let configured = cfg.backup_dir();
+    let explicit_new_root = to.is_some() && !same_pool_destination(&requested, &configured);
+    let (pinned, pool_id) = open_pool_root(&requested, &conn, explicit_new_root)?;
+    drop(conn);
+    let root = pinned.path();
+    // A run copying into the shared pool holds the shared claim continuously across its attempts
     // so the reclaimer cannot run in between a discarded attempt and its retry; only after the run
     // drops its shared claim does it reclaim blobs a discarded attempt wrote (round 10 finding 3).
-    let pool_claim = share_pool_claim(&root).map_err(redacted("the backup pool is busy"))?;
-    sweep_unfinished(&root);
-    let mut may_have_published_blobs = false;
+    let pool_claim = share_pool_claim(root).map_err(redacted("the backup pool is busy"))?;
+    verify_pool_id(&pinned, &pool_id)?;
+    // Arm recovery before the first possible orphan publication. Every visit to an alternate
+    // pool also retries the sweep, even if a power failure lost its directory marker.
+    mark_reclaim_pending(root)?;
+    sweep_unfinished(root);
     let mut outcome = Err(anyhow::anyhow!("a purge kept committing while the backup was taken; no snapshot was kept"));
     for attempt in 0..2 {
-        match take(cfg, &root, &sync_file) {
+        verify_pool_id(&pinned, &pool_id)?;
+        match take_with_sync_dir(cfg, &pinned, &pool_id, &sync_file, &crate::private_fs::sync_dir) {
             Ok(Some(snapshot)) => {
                 outcome = Ok(snapshot);
                 break;
             }
             Ok(None) => {
-                may_have_published_blobs = true;
                 if attempt == 0 {
                     tracing::warn!("a purge committed while the backup was taken; taking the snapshot again");
                 }
             }
             Err(error) => {
-                may_have_published_blobs = true;
                 outcome = Err(error);
                 break;
             }
         }
     }
-    // Persist `.chorus-reclaim-pending` before releasing our shared pool claim so a contending
-    // shared writer cannot drop its claim without seeing it (Astra D7 final H4).
-    let marked = if may_have_published_blobs { mark_reclaim_pending(&root) } else { Ok(()) };
     drop(pool_claim);
-    if may_have_published_blobs || has_reclaim_pending(&root) {
-        match reclaim_pool_in_status(&root) {
-            Ok(ReclaimOutcome::Completed(_)) => {}
-            Ok(ReclaimOutcome::Busy) => {
-                if let Err(error) = marked {
-                    if outcome.is_ok() {
-                        return Err(error);
-                    }
-                    tracing::warn!(error = %error, "could not record pending backup pool reclaim");
-                } else {
-                    tracing::warn!("backup pool reclaim deferred while another backup holds the pool");
-                }
-            }
-            Err(error) => {
-                if outcome.is_ok() {
-                    return Err(error);
-                }
-                tracing::warn!(error = %error, "backup pool reclaim failed after backup failure");
-            }
+    verify_pool_id(&pinned, &pool_id)?;
+    match reclaim_pool_in_status(&pinned, &pool_id) {
+        Ok(ReclaimOutcome::Completed(_)) => {}
+        Ok(ReclaimOutcome::Unconfirmed(_)) => {
+            tracing::warn!("the backup pool durability barrier is unavailable; local reclaim remains pending");
         }
-    } else if let Err(error) = marked
-        && outcome.is_ok()
-    {
-        return Err(error);
+        Ok(ReclaimOutcome::Busy) => tracing::warn!("backup pool reclaim deferred while another backup holds the pool"),
+        Err(error) => tracing::warn!(error = %error, "backup pool reclaim failed; cleanup remains pending"),
     }
     outcome
 }
@@ -1414,24 +1576,125 @@ fn sweep_unfinished_older(root: &Path, older_than: Duration) {
 /// database and the publication are one step: a write reservation on the live database is held
 /// across both, so a purge that would commit between them waits for the snapshot instead of letting
 /// a stale copy be published (Astra R6-6).
-fn take(
-    cfg: &Config,
+const CAPTURE_RECEIPT: &str = ".capture-order";
+const CAPTURE_RECORD_LIMIT: u64 = 1024;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct CaptureOrder {
+    pool: String,
+    epoch: String,
+    ordinal: u64,
+}
+
+impl CaptureOrder {
+    fn valid_for(&self, pool: &str) -> bool {
+        self.pool == pool && valid_pool_id(&self.epoch) && self.ordinal > 0
+    }
+
+    fn later_than(&self, earlier: &Self, pool: &str) -> bool {
+        self.valid_for(pool) && earlier.valid_for(pool) && self.epoch == earlier.epoch && self.ordinal > earlier.ordinal
+    }
+}
+
+fn read_capture_record(mut file: impl Read, pool: &str) -> std::io::Result<Option<CaptureOrder>> {
+    let mut bytes = Vec::new();
+    file.by_ref().take(CAPTURE_RECORD_LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > CAPTURE_RECORD_LIMIT {
+        return Ok(None);
+    }
+    let Some((checksum, data)) = bytes.split_at_checked(64) else { return Ok(None) };
+    if checksum != format!("{:x}", Sha256::digest(data)).as_bytes() {
+        return Ok(None);
+    }
+    Ok(serde_json::from_slice::<CaptureOrder>(data).ok().filter(|order| order.valid_for(pool)))
+}
+
+fn write_capture_record(file: &mut File, order: &CaptureOrder) -> anyhow::Result<()> {
+    let data = serde_json::to_vec(order)?;
+    let checksum = format!("{:x}", Sha256::digest(&data));
+    file.write_all(checksum.as_bytes())?;
+    file.write_all(&data)?;
+    file.set_len((checksum.len() + data.len()) as u64)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn witnessed_capture(dir: &Path, pool: &str) -> anyhow::Result<Option<CaptureOrder>> {
+    let receipt = dir.join(CAPTURE_RECEIPT);
+    match receipt.symlink_metadata() {
+        Ok(meta) if meta.file_type().is_file() => match File::open(receipt) {
+            Ok(file) => {
+                if let Some(order) = read_capture_record(file, pool)? {
+                    return Ok(Some(order));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        },
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    // Published copies still carry the order if an external copy, restore, or lost directory
+    // entry omitted the receipt. Legacy or damaged manifests cannot prove an order for deletion.
+    Ok(read_bounded_manifest(dir)
+        .ok()
+        .and_then(|manifest| manifest.capture_order)
+        .filter(|order| order.valid_for(pool)))
+}
+
+/// The lock's synced file holds the high-water mark. Independently synced reservation receipts
+/// witness allocations for both published and still-copying backups, so rolling the state back
+/// cannot issue a conflicting ordinal in an epoch still evidenced on disk.
+fn allocate_capture(
     root: &Path,
-    sync_file: &impl Fn(&File) -> std::io::Result<()>,
-) -> anyhow::Result<Option<PathBuf>> {
-    take_with_sync_dir(cfg, root, sync_file, &crate::private_fs::sync_dir)
+    pool: &str,
+    snapshot: &Path,
+    lock: &mut crate::private_fs::CaptureLock,
+) -> anyhow::Result<CaptureOrder> {
+    let state = lock.file();
+    state.rewind()?;
+    let previous = read_capture_record(&mut *state, pool)?;
+    let mut highest = previous.as_ref().map_or(0, |order| order.ordinal);
+    let mut rolled_back = false;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !(is_snapshot_name(name) || is_unfinished_name(name)) || !entry.file_type()?.is_dir() {
+            continue;
+        }
+        if let Some(order) = witnessed_capture(&entry.path(), pool)? {
+            highest = highest.max(order.ordinal);
+            rolled_back |= previous.as_ref().is_some_and(|previous| {
+                order.ordinal > previous.ordinal || (order.ordinal == previous.ordinal && order.epoch != previous.epoch)
+            });
+        }
+    }
+    let epoch = previous.filter(|_| !rolled_back).map_or_else(random_pool_id, |order| order.epoch);
+    let ordinal = highest.checked_add(1).context("the backup capture ordinal is exhausted")?;
+    let order = CaptureOrder { pool: pool.to_owned(), epoch, ordinal };
+    state.rewind()?;
+    write_capture_record(state, &order)?;
+    let mut receipt = crate::private_fs::create_private_file(&snapshot.join(CAPTURE_RECEIPT))?;
+    write_capture_record(&mut receipt, &order)?;
+    crate::private_fs::sync_dir(snapshot)?;
+    crate::private_fs::sync_dir(root)?;
+    Ok(order)
 }
 
 fn take_with_sync_dir(
     cfg: &Config,
-    root: &Path,
+    pinned: &crate::private_fs::PinnedDir,
+    pool_id: &str,
     sync_file: &impl Fn(&File) -> std::io::Result<()>,
     sync_root: &impl Fn(&Path) -> std::io::Result<()>,
 ) -> anyhow::Result<Option<PathBuf>> {
-    // Serialize naming, database copy, and capture-time sampling across concurrent writers to this
-    // root so SQLite read-snapshot order always matches capture timestamps, while leaving slow blob
-    // verification outside the critical section (Astra D7 final H2).
+    // Serialize naming, ordinal allocation and database capture across writers to this root.
+    // Slow blob copying and verification run after releasing the claim.
+    let root = pinned.path();
     let mut capture_lock = Some(crate::private_fs::CaptureLock::acquire(root).context("locking snapshot capture")?);
+    verify_pool_id(pinned, pool_id)?;
     let (stamp, _) = local_stamp()?;
     let name = format!("chorus-{stamp}-{:08x}", rand::random::<u32>());
     let published = root.join(&name);
@@ -1452,11 +1715,13 @@ fn take_with_sync_dir(
         let mut branch_id = None;
         let mut instance_id = None;
         let mut captured_at_ms = None;
+        let mut capture_order = None;
         let mut blobs = Vec::new();
         let mut new_dirs = HashSet::new();
         for loc in data_locations::FILES {
             match loc.backup {
                 InBackup::Database => {
+                    capture_order = Some(allocate_capture(root, pool_id, &snapshot, capture_lock.as_mut().unwrap())?);
                     #[cfg(test)]
                     BEFORE_DB_COPY.with(|c| {
                         if let Some(f) = c.borrow().as_ref() {
@@ -1488,6 +1753,7 @@ fn take_with_sync_dir(
                 }
                 InBackup::Blobs => {
                     capture_lock = None;
+                    verify_pool_id(pinned, pool_id)?;
                     blobs = copy_blobs(cfg, root, &database, &mut new_dirs, sync_file)?;
                     AFTER_BLOB_COPY.with(|c| {
                         if let Some(f) = c.borrow().as_ref() {
@@ -1514,6 +1780,7 @@ fn take_with_sync_dir(
             branch_id,
             instance_id,
             captured_at_ms: Some(captured_at_ms),
+            capture_order,
         };
         // Owner-only, like the database: a copy of every hash and size is a plaintext record of what
         // the system holds (D-424).
@@ -1541,6 +1808,11 @@ fn take_with_sync_dir(
         for dir in dirs.iter().map(PathBuf::as_path).chain([pool.as_path(), snapshot.as_path()]) {
             crate::private_fs::sync_dir(dir).map_err(redacted("the snapshot could not be made durable"))?;
         }
+        // The allocator scans both staging and published names under this lock. Hold it again
+        // across the name change, before taking the SQLite writer reservation (the lock order
+        // also used during capture).
+        let _publish_claim = crate::private_fs::CaptureLock::acquire(root)?;
+        verify_pool_id(pinned, pool_id)?;
         let mut live = db::open(&cfg.db_path()).map_err(redacted("the server database could not be opened"))?;
         let reservation = live
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -1564,6 +1836,7 @@ fn take_with_sync_dir(
         if INTERRUPT_BEFORE_PUBLISH_RENAME.get() {
             panic!("interrupted before publish rename (test)");
         }
+        verify_pool_id(pinned, pool_id)?;
         if published.symlink_metadata().is_ok() || fs::rename(&snapshot, &published).is_err() {
             anyhow::bail!("the snapshot could not be published");
         }
@@ -1606,7 +1879,13 @@ fn discard_unfinished_snapshot(lock: &mut Option<crate::private_fs::RunLock>, ro
 /// Move a finished `part-` file to its pool name. A failed move removes the part: neither a stale
 /// part nor a half-named blob may outlive the run (M1).
 fn publish_pool_blob(part: &Path, target: &Path) -> std::io::Result<()> {
-    if let Err(error) = fs::rename(part, target) {
+    #[cfg(test)]
+    BEFORE_POOL_PUBLISH.with(|hook| {
+        if let Some(interrupt) = hook.borrow().as_ref() {
+            interrupt(target);
+        }
+    });
+    if let Err(error) = crate::private_fs::replace_pool_file(part, target) {
         let _ = fs::remove_file(part);
         return Err(error);
     }
@@ -1735,6 +2014,7 @@ fn read_manifest_status(snapshot: &Path) -> Result<(Manifest, String), ManifestE
             branch_id: manifest.branch_id,
             instance_id: manifest.instance_id,
             captured_at_ms: manifest.captured_at_ms,
+            capture_order: manifest.capture_order,
         },
         digest,
     ))
@@ -2272,9 +2552,17 @@ fn stage(
                         let mut dst =
                             crate::private_fs::create_private_file(&target_blob).map_err(StageFailure::infra)?;
                         scratch.record_entry(&target_blob, Some(&dst)).map_err(StageFailure::Infra)?;
-                        let (hash, size) = copy_hashed(&source, &mut dst).map_err(map_copy_err)?;
+                        let (hash, size) =
+                            copy_hashed(&source, &mut dst).map_err(|error| match map_copy_err(error) {
+                                StageFailure::Defect(error) => {
+                                    StageFailure::Defect(error.context("a shared backup pool attachment is missing"))
+                                }
+                                failure => failure,
+                            })?;
                         if hash != entry.hash || size != entry.size {
-                            return Err(StageFailure::Defect(anyhow::anyhow!("backup blob mismatch")));
+                            return Err(StageFailure::Defect(anyhow::anyhow!(
+                                "backup blob mismatch in the shared pool"
+                            )));
                         }
                     }
                 }
@@ -2466,13 +2754,15 @@ pub fn rotate(cfg: &Config) -> anyhow::Result<()> {
     if !is_chorus_backup_dir(&configured) {
         return Ok(());
     }
-    let pinned = crate::private_fs::pin_trusted_dir(&configured)?;
-    rotate_in(pinned.path(), cfg).map(|_| ())
+    let conn = read_live_backup_db(cfg)?;
+    let (pinned, id) = checked_pool_root(&configured, &conn)?;
+    rotate_in(&pinned, &id, cfg).map(|_| ())
 }
 
 /// One rotation pass; returns how many copies it kept because they are on another branch than the
 /// live database's (round 7 item 3), which it also logs once.
-fn rotate_in(root: &Path, cfg: &Config) -> anyhow::Result<usize> {
+fn rotate_in(pinned: &crate::private_fs::PinnedDir, pool: &str, cfg: &Config) -> anyhow::Result<usize> {
+    let root = pinned.path();
     // One rotation at a time, and none beside a run copying into the pool or a purge's pool step:
     // the exclusive claim is held from before anything is chosen until after the reclaim, so the
     // keeper a deletion cites cannot be removed, nor the pool files it names reclaimed, by a second
@@ -2482,6 +2772,7 @@ fn rotate_in(root: &Path, cfg: &Config) -> anyhow::Result<usize> {
         tracing::warn!("the backup pool is busy; rotation kept every copy this time");
         return Ok(0);
     };
+    verify_pool_id(pinned, pool)?;
     // A snapshot published before the marker existed (the first rotation after an upgrade) is
     // checked once by the restore's own path, which writes its marker: an upgrade neither hides a
     // good old backup from health nor lets rotation delete it before something newer is known good
@@ -2506,18 +2797,17 @@ fn rotate_in(root: &Path, cfg: &Config) -> anyhow::Result<usize> {
     let mut kept: Vec<PathBuf> = Vec::new();
     let mut doomed: Vec<PathBuf> = Vec::new();
     let mut other_branch = 0;
+    let mut candidates = Vec::new();
     for path in snapshots(root)? {
-        // A copy from another installation, another branch of this installation, or without an
-        // established `instance_id` takes no retention slot and is never deleted automatically.
-        let Some(lineage) = snapshot_lineage(&path) else {
-            continue;
-        };
-        if lineage != live {
-            if lineage.instance_id == live.instance_id {
-                other_branch += 1;
-            }
-            continue;
+        // Unrelated or unknown lineages never take a slot on the live branch.
+        let Some(lineage) = snapshot_lineage(&path) else { continue };
+        if lineage == live {
+            candidates.push(path);
+        } else if lineage.instance_id == live.instance_id {
+            other_branch += 1;
         }
+    }
+    for path in order_retention_candidates(candidates, pool) {
         let name = path.file_name().unwrap().to_string_lossy();
         let date = name.get(7..15).unwrap_or("");
         let Some(day) = day_number(date) else { continue };
@@ -2543,7 +2833,7 @@ fn rotate_in(root: &Path, cfg: &Config) -> anyhow::Result<usize> {
     let mut keepers: Vec<Keeper> = kept.into_iter().map(Keeper::new).collect();
     let mut held = 0;
     for path in doomed {
-        if !remove_doomed(root, &path, &live, &mut keepers)? {
+        if !remove_doomed(pinned, &path, &live, pool, &mut keepers)? {
             held += 1;
             keepers.push(Keeper::new(path));
         }
@@ -2560,6 +2850,7 @@ fn rotate_in(root: &Path, cfg: &Config) -> anyhow::Result<usize> {
     // The last snapshot naming a blob is gone: its plaintext leaves the shared pool with it
     // (Astra R6-7); with nothing doomed, a purge's pool copy that could not leave while a run held
     // the pool is reclaimed here (round 7 finding 4).
+    verify_pool_id(pinned, pool)?;
     reclaim_pool_logged(root, &claim);
     Ok(other_branch)
 }
@@ -2596,10 +2887,45 @@ fn snapshot_stamp(path: &Path) -> Option<&str> {
     path.file_name()?.to_str()?.strip_prefix("chorus-")?.get(..15)
 }
 
+/// Keep calendar bucket labels, but prioritize actual captures over a reversed wall clock within
+/// each comparable epoch. Retain the wall sort positions for unproven and independent epochs.
+fn order_retention_candidates(candidates: Vec<PathBuf>, pool: &str) -> Vec<PathBuf> {
+    let mut slots: Vec<_> = candidates.into_iter().map(Some).collect();
+    let mut epochs = std::collections::BTreeMap::<String, Vec<(usize, u64)>>::new();
+    for (position, path) in slots.iter().enumerate() {
+        if let Some(order) = path
+            .as_deref()
+            .and_then(|path| read_bounded_manifest(path).ok())
+            .and_then(|manifest| manifest.capture_order)
+            .filter(|order| order.valid_for(pool))
+        {
+            epochs.entry(order.epoch).or_default().push((position, order.ordinal));
+        }
+    }
+    for positions in epochs.into_values() {
+        let mut ranked: Vec<_> = positions.iter().map(|&(index, ordinal)| (ordinal, slots[index].take())).collect();
+        ranked.sort_by_key(|(ordinal, _)| std::cmp::Reverse(*ordinal));
+        for ((index, _), (_, path)) in positions.into_iter().zip(ranked) {
+            slots[index] = path;
+        }
+    }
+    slots.into_iter().flatten().collect()
+}
+
 struct EqualOrderMeta {
     created_at_ms: i64,
-    captured_at_ms: Option<i64>,
+    capture_order: Option<CaptureOrder>,
     blobs: HashSet<String>,
+}
+
+impl From<Manifest> for EqualOrderMeta {
+    fn from(manifest: Manifest) -> Self {
+        Self {
+            created_at_ms: manifest.created_at_ms,
+            capture_order: manifest.capture_order,
+            blobs: manifest.blobs.into_iter().map(|blob| blob.hash).collect(),
+        }
+    }
 }
 
 /// A retained snapshot rotation may cite to delete an older one. Its restore check runs at most
@@ -2625,95 +2951,53 @@ impl Keeper {
     /// A manifest that cannot be read returns `None` and authorizes no equal-data deletion.
     fn manifest_meta(&mut self) -> Option<&EqualOrderMeta> {
         if self.manifest.is_none() {
-            self.manifest = Some(read_bounded_manifest(&self.path).ok().map(|manifest| EqualOrderMeta {
-                created_at_ms: manifest.created_at_ms,
-                captured_at_ms: manifest.captured_at_ms,
-                blobs: manifest.blobs.into_iter().map(|blob| blob.hash).collect(),
-            }));
+            self.manifest = Some(read_bounded_manifest(&self.path).ok().map(EqualOrderMeta::from));
         }
         self.manifest.as_ref().and_then(|meta| meta.as_ref())
     }
 
-    /// Does this keeper's manifest show a non-future capture strictly after `doomed`'s and name
-    /// every attachment in `doomed`? Both manifests must carry `captured_at_ms` so legacy or
-    /// unordered equal-counter copies are never assumed newer (round 9/10, D-484, Astra H2).
-    fn covers_equal_order(&mut self, doomed: &EqualOrderMeta, now: i64) -> bool {
-        let Some(keeper) = self.manifest_meta() else {
-            return false;
-        };
-        let Some((keeper_captured_at, doomed_captured_at)) = keeper.captured_at_ms.zip(doomed.captured_at_ms) else {
-            return false;
-        };
-        keeper.created_at_ms > doomed.created_at_ms
-            && keeper.created_at_ms <= now
-            && keeper_captured_at > doomed_captured_at
-            && keeper_captured_at <= now
-            && (doomed.blobs.is_empty() || doomed.blobs.iter().all(|hash| keeper.blobs.contains(hash)))
+    fn covers_equal_order(&mut self, doomed: &EqualOrderMeta, pool: &str, now: i64) -> bool {
+        let Some(keeper) = self.manifest_meta() else { return false };
+        keeper.created_at_ms <= now
+            && keeper
+                .capture_order
+                .as_ref()
+                .zip(doomed.capture_order.as_ref())
+                .is_some_and(|(keeper, doomed)| keeper.later_than(doomed, pool))
+            && doomed.blobs.is_subset(&keeper.blobs)
     }
 }
 
-/// The one answer to "may rotation delete this doomed snapshot" (round 6 finding 1, D-466,
-/// docs/OPS.md §5 rule 1): only when a keeper newer than it in retention's order is verified and
-/// passes the restore's own check now. Newer means its name (the order retention ranks by) and
-/// either strictly newer data ([`content_order`]) or - round 9, D-484 - the same data order with a
-/// manifest that names every attachment the doomed copy names, so nothing unique is lost. Two copies
-/// published in the same clock second are not ordered by their names, so the equal-data rule treats
-/// them as a tie and neither lets the other go: a later night's copy has a later stamp. A keeper
-/// named newer by a clock that ran ahead, holding older data, is not newer and authorizes nothing.
-/// A keeper older than the doomed copy replaces only copies older than itself, so it never
-/// authorizes this one, whatever it passes. Because a deletion cannot be undone, the keeper is asked
-/// the restore's question one last time (`check_restorable`: the manifest checksum, every
-/// attachment's bytes, SQLite's integrity, the migration and the projection rebuild, D-443 (a)) and
-/// must still be a complete, verified snapshot at the moment of the answer: damage to a published
-/// copy that left its manifest untouched must not cost the older copy (round 7 findings 1-2, round
-/// 4). A doomed copy whose data order or manifest cannot be read is kept.
-///
-/// Both copies must be on the live database's branch (round 7 item 2): a restore starts a new line
-/// of history, so a copy taken after it can outrank, by its counters, a copy holding data the
-/// restore rolled back. A copy on another branch is never deleted here - only by the owner - and a
-/// keeper on another branch never authorizes a deletion.
-fn may_delete(root: &Path, doomed: &Path, live: &Lineage, keepers: &mut [Keeper]) -> bool {
+/// A retained keeper must pass the full restore check before its data can authorize deletion.
+/// Equal counters require the same pool and capture epoch, a strictly later ordinal and every
+/// attachment the doomed copy names. Same-second ties remain subject to D-484. Both copies must
+/// be on the live installation and history branch.
+fn may_delete(root: &Path, doomed: &Path, live: &Lineage, pool: &str, keepers: &mut [Keeper]) -> bool {
     let Some(doomed_order) = content_order(doomed) else { return false };
     if !on_lineage(doomed, live) {
         return false;
     }
-    // The doomed copy's attachment names are needed only when a keeper with the same data order is
-    // there to be asked (round 9, D-484): read them once, and only then. A manifest that cannot be
-    // read proves nothing is lost, so the copy stays.
     let same_order = keepers.iter().any(|k| k.lineage.as_ref() == Some(live) && k.order == Some(doomed_order));
-    let doomed_meta: Option<EqualOrderMeta> = if same_order {
+    let doomed_meta = if same_order {
         match read_bounded_manifest(doomed) {
-            Ok(manifest) => Some(EqualOrderMeta {
-                created_at_ms: manifest.created_at_ms,
-                captured_at_ms: manifest.captured_at_ms,
-                blobs: manifest.blobs.into_iter().map(|blob| blob.hash).collect(),
-            }),
+            Ok(manifest) => Some(EqualOrderMeta::from(manifest)),
             Err(_) => return false,
         }
     } else {
         None
     };
     let now = now_ms();
-    let doomed_name = doomed.file_name();
     let doomed_stamp = snapshot_stamp(doomed);
     for keeper in keepers.iter_mut() {
         if keeper.lineage.as_ref() != Some(live) {
             continue;
         }
-        let newer_name = keeper.path.file_name() > doomed_name;
-        // strictly newer data is enough, as it always was; equal data order is enough only when the
-        // keeper names every attachment the doomed copy names (round 9, D-484) and was captured and
-        // published strictly later in UTC time (and not in the future relative to the current UTC
-        // clock), so DST fallbacks, skewed clocks, and overlapping writers cannot mistake an older
-        // capture for a newer one. Two copies published in the same clock second are not ordered by
-        // their names - only the random hex differs - so they are a tie and neither lets the other
-        // go; a later night's copy has a later stamp.
-        let newer_data = keeper.order.is_some_and(|order| order > doomed_order);
-        let same_stamp = snapshot_stamp(&keeper.path) == doomed_stamp;
-        let same_data_covered = !same_stamp
+        let newer_data =
+            keeper.path.file_name() > doomed.file_name() && keeper.order.is_some_and(|order| order > doomed_order);
+        let same_data_covered = snapshot_stamp(&keeper.path) != doomed_stamp
             && keeper.order == Some(doomed_order)
-            && doomed_meta.as_ref().is_some_and(|meta| keeper.covers_equal_order(meta, now));
-        if !newer_name || !(newer_data || same_data_covered) {
+            && doomed_meta.as_ref().is_some_and(|meta| keeper.covers_equal_order(meta, pool, now));
+        if !(newer_data || same_data_covered) {
             continue;
         }
         let passed = *keeper
@@ -2728,10 +3012,18 @@ fn may_delete(root: &Path, doomed: &Path, live: &Lineage, keepers: &mut [Keeper]
 
 /// Rotation's one way to delete a snapshot: [`may_delete`], then [`safe_remove_snapshot`]. `false`
 /// when the copy stays.
-fn remove_doomed(root: &Path, doomed: &Path, live: &Lineage, keepers: &mut [Keeper]) -> anyhow::Result<bool> {
-    if !may_delete(root, doomed, live, keepers) {
+fn remove_doomed(
+    pinned: &crate::private_fs::PinnedDir,
+    doomed: &Path,
+    live: &Lineage,
+    pool: &str,
+    keepers: &mut [Keeper],
+) -> anyhow::Result<bool> {
+    let root = pinned.path();
+    if !may_delete(root, doomed, live, pool, keepers) {
         return Ok(false);
     }
+    verify_pool_id(pinned, pool)?;
     safe_remove_snapshot(root, doomed)?;
     Ok(true)
 }
@@ -2740,8 +3032,13 @@ fn remove_doomed(root: &Path, doomed: &Path, live: &Lineage, keepers: &mut [Keep
 /// happened (Astra R6-7).
 fn reclaim_pool_logged(root: &Path, claim: &crate::private_fs::PoolLock) {
     match reclaim_pool_held(root, claim) {
-        Ok(0) => {}
-        Ok(removed) => tracing::info!(removed, "reclaimed attachments no retained snapshot names from the backup pool"),
+        Ok(ReclaimOutcome::Completed(0)) | Ok(ReclaimOutcome::Busy) => {}
+        Ok(ReclaimOutcome::Completed(removed)) => {
+            tracing::info!(removed, "reclaimed attachments no retained snapshot names from the backup pool");
+        }
+        Ok(ReclaimOutcome::Unconfirmed(_)) => {
+            tracing::warn!("the backup pool durability barrier is unavailable; local reclaim remains pending");
+        }
         Err(error) => {
             tracing::warn!(error = %error, "the backup pool could not be reclaimed; a later rotation tries again")
         }
@@ -2812,15 +3109,23 @@ pub fn rotate_pre_migration(cfg: &Config) -> anyhow::Result<usize> {
     if !is_chorus_backup_dir(&configured) {
         return Ok(0);
     }
-    let pinned = crate::private_fs::pin_trusted_dir(&configured)?;
-    rotate_pre_migration_in(pinned.path())
+    let conn = read_live_backup_db(cfg)?;
+    let Some(instance) = instance(&conn)? else { return Ok(0) };
+    let (pinned, pool) = checked_pool_root(&configured, &conn)?;
+    let _capture = crate::private_fs::CaptureLock::acquire(pinned.path())?;
+    verify_pool_id(&pinned, &pool)?;
+    rotate_pre_migration_in(pinned.path(), &instance)
 }
 
-fn rotate_pre_migration_in(root: &Path) -> anyhow::Result<usize> {
+fn rollback_instance(path: &Path) -> Option<String> {
+    let db = open_immutable_readonly(path).ok()?;
+    instance(&db).ok().flatten()
+}
+
+fn rotate_pre_migration_in(root: &Path, live_instance: &str) -> anyhow::Result<usize> {
     let Ok(entries) = fs::read_dir(root) else { return Ok(0) };
-    // A copy an interrupted write left under its staging name is not a rollback copy: it is removed
-    // once it is old enough, so an upgrade that died half-way cannot fill the directory (Astra
-    // R6-11). Only the one name this code stages under is.
+    // An old staged copy is removable only when its readable database identifies this
+    // installation. An interrupted write without that evidence stays for operator recovery.
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let staged = is_unfinished_pre_migration_name(&name);
@@ -2830,7 +3135,11 @@ fn rotate_pre_migration_in(root: &Path) -> anyhow::Result<usize> {
             .ok()
             .and_then(|at| at.elapsed().ok())
             .is_some_and(|age| age >= UNFINISHED_AFTER);
-        if staged && old && entry.file_type().is_ok_and(|t| t.is_file()) {
+        if staged
+            && old
+            && entry.file_type().is_ok_and(|t| t.is_file())
+            && rollback_instance(&entry.path()).as_deref() == Some(live_instance)
+        {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -2844,6 +3153,7 @@ fn rotate_pre_migration_in(root: &Path) -> anyhow::Result<usize> {
                 // a symlink with a pre-migration name is not one this code wrote
                 && crate::private_fs::EntryId::at(p).is_some()
                 && p.symlink_metadata().is_ok_and(|m| m.file_type().is_file())
+                && rollback_instance(p).as_deref() == Some(live_instance)
         })
         .collect();
     // `pre-migrate-<unix ms>.db`: the name sorts by age
@@ -2911,6 +3221,12 @@ mod tests {
     use super::*;
 
     /// A snapshot whose database marks one attachment complete, made by the ordinary `create`.
+    fn rotate_count(root: &Path, cfg: &Config) -> anyhow::Result<usize> {
+        let conn = db::open(&cfg.db_path())?;
+        let (pinned, pool) = checked_pool_root(root, &conn)?;
+        rotate_in(&pinned, &pool, cfg)
+    }
+
     fn snapshot_with_one_attachment(root: &Path) -> (Config, PathBuf) {
         let (cfg, _) = data_with_one_attachment(root);
         let snapshot = create(&cfg, None).unwrap();
@@ -3317,9 +3633,7 @@ mod tests {
         assert!(failing_before.symlink_metadata().is_err(), "a tree that is not durable is never published");
     }
 
-    /// M1 (R8-9): a pool entry whose name is right and whose bytes are wrong is what a power loss
-    /// leaves behind. It must be replaced (kept aside for inspection), not a permanent failure that
-    /// wedges every later backup.
+    /// A proved mismatch permits an atomic replacement, with no quarantined canonical file.
     #[test]
     fn a_pool_entry_with_the_wrong_bytes_is_replaced_not_refused_for_ever() {
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
@@ -3329,60 +3643,38 @@ mod tests {
         let pool = cfg.backup_dir().join("blobs");
         let blob = blob_path(&pool, &hash).unwrap();
         fs::create_dir_all(blob.parent().unwrap()).unwrap();
-        // the root is Chorus's (marked): an older build's pool is tightened, not refused
         fs::write(cfg.backup_dir().join(MARKER), b"Chorus backups\n").unwrap();
         fs::write(&blob, b"short").unwrap();
 
         let snapshot = create(&cfg, None).unwrap();
-        assert_eq!(digest(&blob).unwrap(), (hash.clone(), b"attachment".len() as u64), "the good bytes are back");
-        let aside: Vec<PathBuf> = fs::read_dir(blob.parent().unwrap())
-            .unwrap()
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.file_name().is_some_and(|name| {
-                    let name = name.to_string_lossy();
-                    name.starts_with(&hash) && name.contains(".bad-")
-                })
-            })
-            .collect();
-        assert_eq!(aside.len(), 1, "the bad entry is kept aside, not deleted: {aside:?}");
-        assert_eq!(fs::read(&aside[0]).unwrap(), b"short");
-        // The snapshot made under that condition restores.
+        assert_eq!(digest(&blob).unwrap(), (hash.clone(), b"attachment".len() as u64));
+        assert!(bad_pool_siblings(&blob, &hash).is_empty());
         let into = root.0.join("restored");
         restore(&snapshot, &into).unwrap();
         assert_eq!(restored_blob_count(&into).unwrap(), 1);
     }
 
-    /// M1: a symlink in the pool that points at a matching file must not be reused. Reusing it would
-    /// make the pool entry a second name for the live blob, so removing or rotating the live file would
-    /// destroy the backup's only copy. It is moved aside and replaced with an independent file.
     #[test]
-    fn a_pool_symlink_to_a_matching_file_is_replaced_with_an_independent_copy() {
+    fn backup_refuses_a_nonregular_pool_target_without_removing_it() {
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let root = crate::private_fs::Tree(target.join(format!("backup-pool-link-{:016x}", rand::random::<u64>())));
+        let root =
+            crate::private_fs::Tree(target.join(format!("backup-pool-nonregular-{:016x}", rand::random::<u64>())));
         fs::create_dir(&root.0).unwrap();
         let (cfg, hash) = data_with_one_attachment(&root.0);
-        let pool = cfg.backup_dir().join("blobs");
-        let blob = blob_path(&pool, &hash).unwrap();
+        let blob = blob_path(&cfg.backup_dir().join(BLOB_POOL), &hash).unwrap();
         fs::create_dir_all(blob.parent().unwrap()).unwrap();
         fs::write(cfg.backup_dir().join(MARKER), b"Chorus backups\n").unwrap();
         let live = blob_path(&cfg.blob_dir(), &hash).unwrap();
         if !make_file_alias(&live, &blob) {
-            // Windows needs SeCreateSymbolicLinkPrivilege for this fixture; the WSL Unix run covers it.
-            eprintln!("skipping the pool-symlink regression: no file symlink privilege here");
-            return;
+            // Exercise the same refusal without Windows' file symlink privilege.
+            fs::create_dir(&blob).unwrap();
         }
 
-        let snapshot = create(&cfg, None).unwrap();
-        assert!(
-            fs::symlink_metadata(&blob).unwrap().file_type().is_file(),
-            "the pool entry is a regular file, not a link to the live blob"
-        );
-        assert_eq!(fs::read(&blob).unwrap(), b"attachment");
-        fs::remove_file(&live).unwrap();
-        assert_eq!(fs::read(&blob).unwrap(), b"attachment", "the pool copy does not depend on the live file");
-        restore(&snapshot, &root.0.join("restored")).unwrap();
+        let original_type = fs::symlink_metadata(&blob).unwrap().file_type();
+        assert!(create(&cfg, None).unwrap_err().to_string().contains("not a regular file"));
+        assert_eq!(fs::symlink_metadata(&blob).unwrap().file_type(), original_type);
+        assert_eq!(fs::read(&live).unwrap(), b"attachment");
+        assert!(published_snapshots_in(&cfg.backup_dir()).is_empty());
     }
 
     /// M1: a failed move from `part-` to the pool name removes the part, so a locked or colliding
@@ -3564,47 +3856,41 @@ mod tests {
     /// archive: once a nightly snapshot on the current schema exists the oldest of them rotate away
     /// (the newest two stay), so a purge's target does not live on in every one ever written.
     #[test]
-    fn a_nightly_snapshot_rotates_old_pre_migration_ones() {
+    fn a_nightly_snapshot_rotates_only_its_installations_old_pre_migration_copies() {
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let root = target.join(format!("backup-premigrate-test-{:016x}", rand::random::<u64>()));
-        fs::create_dir_all(&root).unwrap();
-        fs::write(root.join(MARKER), b"Chorus backups\n").unwrap();
-        for stamp in 1..=4 {
-            fs::write(root.join(format!("pre-migrate-{stamp:013}.db")), b"old").unwrap();
+        let tree =
+            crate::private_fs::Tree(target.join(format!("backup-premigrate-test-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&tree.0).unwrap();
+        let cfg = empty_data_dir(&tree.0.join("live"));
+        let foreign = empty_data_dir(&tree.0.join("foreign"));
+        let root = cfg.backup_dir();
+        create(&cfg, None).unwrap();
+        let source = db::open(&cfg.db_path()).unwrap();
+        for stamp in 2..=6 {
+            db::backup_to(&source, &root.join(format!("pre-migrate-{stamp:013}.db"))).unwrap();
         }
-        // names Chorus never writes, even though they look close, are not rotated
-        fs::write(root.join("pre-migrate-notes.db"), b"theirs").unwrap();
-        fs::write(root.join("pre-migrate-1x.db"), b"theirs").unwrap();
-        // a copy an interrupted upgrade was still writing is not a rollback copy
+        let foreign_copy = root.join("pre-migrate-0000000000001.db");
+        db::backup_to(&db::open(&foreign.db_path()).unwrap(), &foreign_copy).unwrap();
+        let unknown = root.join("pre-migrate-0000000000000.db");
+        fs::write(&unknown, b"unknown rollback image").unwrap();
+        let unrelated = root.join("pre-migrate-notes.db");
+        fs::write(&unrelated, b"theirs").unwrap();
         let staged = root.join(format!("{UNFINISHED_PRE_MIGRATION}9999999999999.db"));
         fs::write(&staged, b"half a copy").unwrap();
-        // the newest two stay
-        fs::write(root.join("pre-migrate-0000000000005.db"), b"old").unwrap();
-        fs::write(root.join("chorus-20260101-040000-00000001.tmp"), b"not a snapshot").unwrap();
-        let mut cfg = Config::default();
-        cfg.backup.dir = Some(root.clone());
-        let removed = rotate_pre_migration(&cfg).unwrap();
-        assert_eq!(removed, 3, "everything but the newest two went");
-        let left: Vec<String> = fs::read_dir(&root)
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| is_pre_migration_name(n))
-            .collect();
-        assert_eq!(left.len(), 2, "{left:?}");
-        assert!(
-            root.join("pre-migrate-notes.db").exists() && root.join("pre-migrate-1x.db").exists(),
-            "a name close to a pre-migration copy's is not one, and is never deleted"
-        );
-        assert!(root.join("chorus-20260101-040000-00000001.tmp").exists(), "and nothing else is touched");
-        assert!(staged.is_file(), "a copy an interrupted upgrade was writing is not counted or deleted");
-        // round 7 finding 3: what an interrupted upgrade left still holds its bytes, and a purge is
-        // told about it too
-        let (nightly, pre, _) = snapshots_before_purge(&cfg);
-        assert!(nightly.is_empty(), "{nightly:?}");
-        assert_eq!(pre.len(), 3, "the two rollback copies and the staged one a purge is told about: {pre:?}");
-        assert!(pre.iter().any(|path| path == &staged), "{pre:?}");
-        fs::remove_dir_all(root).unwrap();
+
+        assert_eq!(rotate_pre_migration(&cfg).unwrap(), 3);
+        for stamp in 2..=4 {
+            assert!(!root.join(format!("pre-migrate-{stamp:013}.db")).exists());
+        }
+        for stamp in 5..=6 {
+            assert!(root.join(format!("pre-migrate-{stamp:013}.db")).is_file());
+        }
+        assert_eq!(rollback_instance(&foreign_copy), instance(&db::open(&foreign.db_path()).unwrap()).unwrap());
+        assert_eq!(fs::read(&unknown).unwrap(), b"unknown rollback image");
+        assert_eq!(fs::read(&unrelated).unwrap(), b"theirs");
+        let (_, pre, _) = snapshots_before_purge(&cfg);
+        assert_eq!(pre.len(), 5, "purge lists owned, foreign, unknown and staged copies: {pre:?}");
+        assert!(pre.contains(&staged));
     }
 
     /// Astra R6-1 (the blocker's sibling): sweeping an interrupted attempt removes only one this
@@ -4265,56 +4551,81 @@ mod tests {
         fs::remove_dir_all(&src.0).unwrap();
     }
 
-    /// Round 9/10 finding 2a: across a DST fallback, a copy taken *earlier* in UTC can have a
-    /// lexicographically higher local directory name than a copy taken *later* in UTC. If the later
-    /// copy only added non-op writes (e.g. a registered `device` row), `content_order` and the
-    /// attachment set match, so equal-data deletion must also verify UTC `created_at_ms` is strictly
-    /// newer rather than trusting the local directory sort order.
+    /// A clock setback while only the quota changes reverses the names and both wall
+    /// timestamps. By rotation time both timestamps are in the past.
     #[test]
-    fn a_dst_fallback_older_copy_does_not_delete_a_newer_copy_with_non_op_writes() {
+    fn a_clock_correction_keeps_the_actual_later_quota_after_wall_time_catches_up() {
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let src = crate::private_fs::Tree(
-            target.join(format!("backup-superset-dst-fallback-{:016x}", rand::random::<u64>())),
-        );
+        let src = crate::private_fs::Tree(target.join(format!("backup-clock-setback-{:016x}", rand::random::<u64>())));
         fs::create_dir(&src.0).unwrap();
         let (mut cfg, _) = data_with_one_attachment(&src.0);
         cfg.backup.keep_daily = 1;
         cfg.backup.keep_weekly = 0;
         cfg.backup.keep_monthly = 0;
-        {
-            let conn = db::open(&cfg.db_path()).unwrap();
-            conn.execute("INSERT INTO account (id, kind, created_at) VALUES ('acc-1', 'system', 1000)", []).unwrap();
-        }
         let root = cfg.backup_dir();
-        let older = root.join("chorus-20260405-021000-0000000b");
-        fs::rename(create(&cfg, None).unwrap(), &older).unwrap();
-        std::thread::sleep(Duration::from_millis(5));
-        {
-            let conn = db::open(&cfg.db_path()).unwrap();
-            conn.execute(
-                "INSERT INTO device (id, account_id, short_id, name, platform, public_key, created_at) \
-                 VALUES ('dev-1', 'acc-1', 'd1', 'Phone', 'android', 'pk', 2000)",
-                [],
-            )
-            .unwrap();
-        }
-        let newer = root.join("chorus-20260405-012000-0000000a");
-        fs::rename(create(&cfg, None).unwrap(), &newer).unwrap();
-        assert!(older.file_name() > newer.file_name(), "DST fallback makes the older copy sort higher by local name");
-        assert_ne!(snapshot_stamp(&older), snapshot_stamp(&newer));
-        assert_eq!(content_order(&older), content_order(&newer));
-        assert!(
-            read_bounded_manifest(&newer).unwrap().created_at_ms > read_bounded_manifest(&older).unwrap().created_at_ms
-        );
+        let conn = db::open(&cfg.db_path()).unwrap();
 
+        crate::accounts::set_quota(&conn, "owner", Some(100), 1_000).unwrap();
+        let older = root.join("chorus-20260405-120005-0000000b");
+        fs::rename(create(&cfg, None).unwrap(), &older).unwrap();
+        crate::accounts::set_quota(&conn, "owner", Some(200), 2_000).unwrap();
+        let newer = root.join("chorus-20260405-120002-0000000a");
+        fs::rename(create(&cfg, None).unwrap(), &newer).unwrap();
+        drop(conn);
+
+        let work = src.0.join("work");
+        fs::create_dir(&work).unwrap();
+        let caught_up = now_ms();
+        for (path, wall) in [(&older, caught_up - 1_000), (&newer, caught_up - 4_000)] {
+            let mut manifest = read_bounded_manifest(path).unwrap();
+            manifest.created_at_ms = wall;
+            manifest.captured_at_ms = Some(wall);
+            fs::write(path.join(MANIFEST_NAME), serde_json::to_vec(&manifest).unwrap()).unwrap();
+            check_restorable(path, &work).unwrap();
+        }
+        assert!(older.file_name() > newer.file_name());
+        assert_eq!(content_order(&older), content_order(&newer));
+        assert_eq!(restored_quota(&older, &src.0, "restore-before"), Some(100));
         rotate(&cfg).unwrap();
-        assert!(
-            newer.join(MANIFEST_NAME).is_file(),
-            "an older DST-pre-fallback copy must not delete a newer copy holding non-op writes"
-        );
-        assert!(older.join(MANIFEST_NAME).is_file(), "the keeper stays");
-        fs::remove_dir_all(&root).unwrap();
-        fs::remove_dir_all(&src.0).unwrap();
+        assert_eq!(published_snapshots_in(&root), vec![newer.clone()]);
+        assert_eq!(restored_quota(&newer, &src.0, "restore-after"), Some(200));
+    }
+
+    #[test]
+    fn missing_damaged_and_rolled_back_capture_state_start_incomparable_epochs() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let tree =
+            crate::private_fs::Tree(target.join(format!("backup-capture-recovery-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&tree.0).unwrap();
+        for fault in ["missing", "damaged", "rolled back"] {
+            let mut cfg = empty_data_dir(&tree.0.join(fault));
+            cfg.backup.keep_daily = 1;
+            cfg.backup.keep_weekly = 0;
+            cfg.backup.keep_monthly = 0;
+            let root = cfg.backup_dir();
+            let state = root.join(crate::private_fs::CAPTURE_LOCK);
+            let first = rename_night(&root, create(&cfg, None).unwrap(), "20260101", "0000000a");
+            let first_state = fs::read(&state).unwrap();
+            let second = rename_night(&root, create(&cfg, None).unwrap(), "20260102", "0000000a");
+            let order = |path: &Path| read_bounded_manifest(path).unwrap().capture_order.unwrap();
+            assert!(order(&second).later_than(&order(&first), &order(&first).pool));
+
+            match fault {
+                "missing" => fs::remove_file(&state).unwrap(),
+                "damaged" => fs::write(&state, b"truncated").unwrap(),
+                "rolled back" => fs::write(&state, &first_state).unwrap(),
+                _ => unreachable!(),
+            }
+            let recovered = rename_night(&root, create(&cfg, None).unwrap(), "20260103", "0000000a");
+            assert_ne!(order(&recovered).epoch, order(&second).epoch, "{fault}");
+            assert!(order(&recovered).ordinal > order(&second).ordinal, "{fault}");
+            let next = rename_night(&root, create(&cfg, None).unwrap(), "20260104", "0000000a");
+            assert!(order(&next).later_than(&order(&recovered), &order(&next).pool), "{fault}");
+
+            rotate(&cfg).unwrap();
+            assert!(second.is_dir() && next.is_dir(), "ambiguous prior capture must stay after {fault}");
+            assert!(!recovered.exists(), "recovering a new epoch must still bound idle growth after {fault}");
+        }
     }
 
     /// Round 9/10 finding 2b: a verified copy whose manifest `created_at_ms` is in the future
@@ -4453,6 +4764,7 @@ mod tests {
         // Future-dated copy lacking the later attachment: takes the one retained slot in `kept`,
         // yet can never replace copies that name the attachment.
         let future_stale = rename_night(&root, create(&cfg, None).unwrap(), "20270106", "0000000a");
+        fs::remove_file(root.join(crate::private_fs::CAPTURE_LOCK)).unwrap();
         let _hash = add_attachment(&cfg);
 
         for day in ["20260101", "20260102", "20260103", "20260104"] {
@@ -4680,14 +4992,14 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let shown = || runtime.block_on(crate::health::snapshot_disk(&cfg)).unwrap()["backups_before_restore"].clone();
 
-        assert_eq!(rotate_in(&cfg.backup_dir(), &cfg).unwrap(), 2, "rotation counts O and P as kept");
+        assert_eq!(rotate_count(&cfg.backup_dir(), &cfg).unwrap(), 2, "rotation counts O and P as kept");
         assert_eq!(shown(), serde_json::json!(2), "health shows the copies from before the restore");
         assert!(o.is_dir() && p.is_dir() && n.is_dir() && pooled.is_file());
 
         // the owner removes them (docs/OPS.md §5): the next rotation reclaims what only they named
         fs::remove_dir_all(&o).unwrap();
         fs::remove_dir_all(&p).unwrap();
-        assert_eq!(rotate_in(&cfg.backup_dir(), &cfg).unwrap(), 0);
+        assert_eq!(rotate_count(&cfg.backup_dir(), &cfg).unwrap(), 0);
         assert!(!pooled.exists(), "P's attachment left the pool with the last snapshot naming it");
         assert_eq!(shown(), serde_json::json!(0), "and health no longer shows any");
         assert!(n.join(MANIFEST_NAME).is_file());
@@ -5038,6 +5350,8 @@ mod tests {
         let src = crate::private_fs::Tree(target.join(format!("backup-old-schema-{:016x}", rand::random::<u64>())));
         fs::create_dir(&src.0).unwrap();
         let cfg = data_at_the_previous_schema_with_a_stray_projection(&src.0.join("data"));
+        fs::create_dir_all(cfg.backup_dir()).unwrap();
+        fs::write(cfg.backup_dir().join(MARKER), b"Chorus backups\n").unwrap();
 
         let error = format!("{:#}", create(&cfg, None).unwrap_err());
         assert!(error.contains("would not restore"), "{error}");
@@ -5107,7 +5421,7 @@ mod tests {
 
         fs::remove_file(&pooled).unwrap();
         let refused = check_restorable(&newer, &work).unwrap_err();
-        assert!(format!("{refused:#}").contains("opening backup file"), "{refused:#}");
+        assert!(format!("{refused:#}").contains("a shared backup pool attachment is missing"), "{refused:#}");
         assert!(!is_verified(&newer), "a snapshot missing a pool blob must lose its stale marker");
         rotate(&cfg).unwrap();
         assert!(!is_verified(&newer));
@@ -5261,20 +5575,15 @@ mod tests {
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
         let root =
             crate::private_fs::Tree(target.join(format!("backup-rotation-alias-{:016x}", rand::random::<u64>())));
-        fs::create_dir(&root.0).unwrap();
-        fs::write(root.0.join(MARKER), b"Chorus backups\n").unwrap();
-        let kept = root.0.join("chorus-20260104-040000-00000001");
-        fs::create_dir(&kept).unwrap();
-        fs::write(kept.join("manifest.json"), b"{}").unwrap();
-        // An operator-made alias with an older date, pointing at the newest snapshot.
-        let alias = root.0.join("chorus-20260101-040000-00000002");
-        make_dir_alias(&kept, &alias);
-
-        let mut cfg = Config::default();
-        cfg.backup.dir = Some(root.0.clone());
+        let mut cfg = empty_data_dir(&root.0);
         cfg.backup.keep_daily = 1;
         cfg.backup.keep_weekly = 0;
         cfg.backup.keep_monthly = 0;
+        let kept = create(&cfg, None).unwrap();
+        // An operator-made alias with an older date, pointing at the newest snapshot.
+        let alias = cfg.backup_dir().join("chorus-20260101-040000-00000002");
+        make_dir_alias(&kept, &alias);
+
         rotate(&cfg).unwrap();
         assert!(kept.join("manifest.json").is_file(), "the snapshot rotation decided to keep survives");
         assert!(alias.symlink_metadata().is_ok(), "an alias is not a snapshot: rotation leaves it alone");
@@ -5285,21 +5594,15 @@ mod tests {
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
         let root =
             crate::private_fs::Tree(target.join(format!("backup-rotation-unicode-{:016x}", rand::random::<u64>())));
-        fs::create_dir(&root.0).unwrap();
-        // "202é010" is 8 UTF-8 bytes (`name.get(7..15)` succeeds), with byte 4 inside 'é'.
-        let unicode_dir = root.0.join("chorus-202\u{00e9}010-040000-00000001");
-        fs::create_dir(&unicode_dir).unwrap();
-        fs::write(unicode_dir.join("manifest.json"), b"{}").unwrap();
-
-        let ordinary = root.0.join("chorus-20260104-040000-00000001");
-        fs::create_dir(&ordinary).unwrap();
-        fs::write(ordinary.join("manifest.json"), b"{}").unwrap();
-
-        let mut cfg = Config::default();
-        cfg.backup.dir = Some(root.0.clone());
+        let mut cfg = empty_data_dir(&root.0);
         cfg.backup.keep_daily = 1;
         cfg.backup.keep_weekly = 0;
         cfg.backup.keep_monthly = 0;
+        let ordinary = create(&cfg, None).unwrap();
+        // "202é010" is 8 UTF-8 bytes (`name.get(7..15)` succeeds), with byte 4 inside 'é'.
+        let unicode_dir = cfg.backup_dir().join("chorus-202\u{00e9}010-040000-00000001");
+        fs::create_dir(&unicode_dir).unwrap();
+        fs::write(unicode_dir.join("manifest.json"), b"{}").unwrap();
         rotate(&cfg).unwrap();
         assert!(unicode_dir.exists(), "non-date Unicode directory must be ignored, not deleted or panicked on");
         assert!(ordinary.exists(), "ordinary snapshot must remain kept");
@@ -5351,12 +5654,7 @@ mod tests {
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
         let src_root =
             crate::private_fs::Tree(target.join(format!("backup-restore-src-{:016x}", rand::random::<u64>())));
-        fs::create_dir(&src_root.0).unwrap();
-        let mut cfg = Config::default();
-        cfg.server.data_dir = src_root.0.clone();
-        let mut conn = db::open(&cfg.db_path()).unwrap();
-        db::migrate(&mut conn).unwrap();
-        drop(conn);
+        let cfg = empty_data_dir(&src_root.0);
         let snapshot = create(&cfg, None).unwrap();
 
         #[cfg(windows)]
@@ -5472,6 +5770,7 @@ mod tests {
             branch_id: None,
             instance_id: None,
             captured_at_ms: None,
+            capture_order: None,
         };
         fs::write(snapshot.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
         // The inventory check the restore runs opens this path by the same URI.
@@ -5559,6 +5858,7 @@ mod tests {
             branch_id: None,
             instance_id: None,
             captured_at_ms: None,
+            capture_order: None,
         };
         fs::write(backslash_snap.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
         // If `\` were rewritten to `/`, SQLite would open `a/b/snapshot/chorus.db` (1 blob) and
@@ -5586,6 +5886,7 @@ mod tests {
             branch_id: None,
             instance_id: None,
             captured_at_ms: None,
+            capture_order: None,
         };
         fs::write(raw_snap.join("manifest.json"), serde_json::to_vec(&raw_manifest).unwrap()).unwrap();
         let mut none: Vec<BlobEntry> = Vec::new();
@@ -5931,16 +6232,22 @@ mod tests {
         let restore_acl: std::sync::Arc<std::sync::Mutex<Option<RestoreSnapshotAcl>>> =
             std::sync::Arc::new(std::sync::Mutex::new(None));
         let slot = restore_acl.clone();
-        let err = take_with_sync_dir(&cfg, pinned.path(), &|file| file.sync_all(), &|dir| {
-            let published = fs::read_dir(dir)
-                .unwrap()
-                .flatten()
-                .map(|e| e.path())
-                .find(|p| p.file_name().is_some_and(|n| is_snapshot_name(&n.to_string_lossy())))
-                .expect("published snapshot must exist before sync_dir");
-            *slot.lock().unwrap() = Some(lock_snapshot_subentry(&published));
-            Err(std::io::Error::other("injected sync_dir failure"))
-        })
+        let err = take_with_sync_dir(
+            &cfg,
+            &pinned,
+            &read_pool_id(pinned.path()).unwrap().unwrap(),
+            &|file| file.sync_all(),
+            &|dir| {
+                let published = fs::read_dir(dir)
+                    .unwrap()
+                    .flatten()
+                    .map(|e| e.path())
+                    .find(|p| p.file_name().is_some_and(|n| is_snapshot_name(&n.to_string_lossy())))
+                    .expect("published snapshot must exist before sync_dir");
+                *slot.lock().unwrap() = Some(lock_snapshot_subentry(&published));
+                Err(std::io::Error::other("injected sync_dir failure"))
+            },
+        )
         .unwrap_err();
         assert!(format!("{err:#}").contains("could not be made durable"), "{err:#}");
         assert_leftover_abandoned_and_sweep(
@@ -5967,7 +6274,8 @@ mod tests {
         })));
         let err2 = take_with_sync_dir(
             &cfg,
-            pinned.path(),
+            &pinned,
+            &read_pool_id(pinned.path()).unwrap().unwrap(),
             &|_| Err(std::io::Error::other("injected sync_file failure")),
             &crate::private_fs::sync_dir,
         )
@@ -6034,7 +6342,7 @@ mod tests {
         );
         assert_eq!(kept_from_before_a_restore(&cfg_b), 0, "foreign installations are not pre-restore copies");
 
-        assert_eq!(rotate_in(&root, &cfg_b).unwrap(), 0);
+        assert_eq!(rotate_count(&root, &cfg_b).unwrap(), 0);
         assert!(snap_a.join(MANIFEST_NAME).is_file(), "installation A's snapshot must survive B's rotation");
         assert!(snap_unknown.join(MANIFEST_NAME).is_file(), "unknown-instance snapshot must not be deleted");
         assert!(snap_b.join(MANIFEST_NAME).is_file());
@@ -6230,7 +6538,7 @@ mod tests {
     /// Astra D7 final H2: legacy equal-counter snapshots missing `captured_at_ms` cannot prove
     /// database capture order, so rotation retains both safely.
     #[test]
-    fn legacy_equal_order_snapshots_without_captured_at_ms_keep_both() {
+    fn legacy_equal_order_snapshots_with_wall_times_but_no_capture_order_keep_both() {
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
         let src = crate::private_fs::Tree(target.join(format!("backup-legacy-cap-h2-{:016x}", rand::random::<u64>())));
         fs::create_dir(&src.0).unwrap();
@@ -6247,7 +6555,8 @@ mod tests {
         for snap in [&older, &newer] {
             let mut val: serde_json::Value =
                 serde_json::from_slice(&fs::read(snap.join(MANIFEST_NAME)).unwrap()).unwrap();
-            val.as_object_mut().unwrap().remove("captured_at_ms");
+            val.as_object_mut().unwrap().remove("capture_order");
+            fs::remove_file(snap.join(CAPTURE_RECEIPT)).unwrap();
             fs::write(snap.join(MANIFEST_NAME), serde_json::to_vec_pretty(&val).unwrap()).unwrap();
             fs::remove_file(snap.join(VERIFIED)).unwrap();
             check_restorable(snap, &work).unwrap();
@@ -6342,7 +6651,7 @@ mod tests {
         // Once replacement succeeds, it atomically replaces the corrupt entry and restores cleanly.
         let snap = create(&cfg, None).unwrap();
         assert_eq!(digest(&pool_blob).unwrap(), (hash.clone(), b"attachment".len() as u64));
-        assert_eq!(bad_pool_siblings(&pool_blob, &hash).len(), 1);
+        assert!(bad_pool_siblings(&pool_blob, &hash).is_empty());
         restore(&snap, &src.0.join("restored")).unwrap();
 
         fs::remove_dir_all(&root).unwrap();
@@ -6380,65 +6689,283 @@ mod tests {
         fs::remove_dir_all(&src.0).unwrap();
     }
 
-    /// Astra D7 final H5: purging a pool file (and retries seeing it already absent) must sync each
-    /// affected shard directory under the exclusive pool claim before settling `purge_pool_owed`.
     #[test]
-    fn failing_shard_sync_keeps_purge_pool_owed_queued_across_retries_until_sync_succeeds() {
+    fn an_upgrade_with_the_legacy_pool_unmounted_retains_debt_until_the_original_returns() {
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let src = crate::private_fs::Tree(target.join(format!("backup-shard-sync-h5-{:016x}", rand::random::<u64>())));
-        fs::create_dir(&src.0).unwrap();
-        let (cfg, hash) = data_with_one_attachment(&src.0);
+        let tree =
+            crate::private_fs::Tree(target.join(format!("backup-legacy-unmounted-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&tree.0).unwrap();
+        let (mut cfg, _) = data_with_one_attachment(&tree.0.join("live"));
         let root = cfg.backup_dir();
-        let snap = create(&cfg, None).unwrap();
-        let pool_blob = blob_path(&root.join(BLOB_POOL), &hash).unwrap();
-        assert!(pool_blob.is_file());
-        // Remove the snapshot so `hash` is unreferenced in the pool.
-        fs::remove_dir_all(&snap).unwrap();
+        let witness = create(&cfg, None).unwrap();
+        let body = b"legacy orphan";
+        let hash = format!("{:x}", Sha256::digest(body));
+        let orphan = blob_path(&root.join(BLOB_POOL), &hash).unwrap();
+        fs::create_dir_all(orphan.parent().unwrap()).unwrap();
+        fs::write(&orphan, body).unwrap();
 
         let conn = db::open(&cfg.db_path()).unwrap();
-        conn.execute("INSERT INTO server_meta(key, value) VALUES (?1, '0')", [format!("purge_pool_owed:{hash}")])
-            .unwrap();
+        conn.execute(
+            "DELETE FROM server_meta WHERE key IN (?1, ?2)",
+            [POOL_IDENTITY_TRACKING, pool_identity_key(&root).as_str()],
+        )
+        .unwrap();
+        db::set_meta(&conn, &format!("purge_pool_owed:{hash}"), "0").unwrap();
+        drop(conn);
+        fs::remove_file(root.join(POOL_ID_FILE)).unwrap();
+        let parked = tree.0.join("original-disk");
+        fs::rename(&root, &parked).unwrap();
+        fs::create_dir(&root).unwrap();
+        let alias = tree.0.join("configured-alias");
+        make_dir_alias(&root, &alias);
+        cfg.backup.dir = Some(alias.clone());
 
-        // Pass 1: shard sync fails after unlinking `pool_blob`. Row MUST remain queued.
-        let sync_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let calls_ref = sync_calls.clone();
-        SYNC_POOL_SHARD.with(|c| {
-            *c.borrow_mut() = Some(Box::new(move |_| {
-                calls_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Err(std::io::Error::other("injected shard sync EIO"))
-            }));
-        });
-        crate::purge::finish_if_pending(&cfg, &conn);
-        assert!(sync_calls.load(std::sync::atomic::Ordering::SeqCst) >= 1, "shard sync must run on pass 1");
-        assert_eq!(
-            crate::purge::pool_owed(&conn).unwrap(),
-            vec![hash.clone()],
-            "failed shard sync must keep hash queued in purge_pool_owed"
-        );
-
-        // Pass 2: file is already absent on disk (`NotFound`), shard sync STILL fails -> row MUST
-        // stay queued until durability barrier actually succeeds.
-        assert!(!pool_blob.exists());
-        let calls_before_pass2 = sync_calls.load(std::sync::atomic::Ordering::SeqCst);
-        crate::purge::finish_if_pending(&cfg, &conn);
-        assert!(
-            sync_calls.load(std::sync::atomic::Ordering::SeqCst) > calls_before_pass2,
-            "retry must still enforce shard sync durability barrier even when file is already absent"
-        );
-        assert_eq!(
-            crate::purge::pool_owed(&conn).unwrap(),
-            vec![hash.clone()],
-            "retry with failing shard sync must keep hash queued even when file is already absent"
-        );
-
-        // Pass 3: healthy shard sync succeeds -> row settles cleanly.
-        SYNC_POOL_SHARD.with(|c| *c.borrow_mut() = None);
-        crate::purge::finish_if_pending(&cfg, &conn);
-        assert!(crate::purge::pool_owed(&conn).unwrap().is_empty(), "queue must settle once shard sync succeeds");
+        let conn = crate::open_and_migrate(&cfg).unwrap();
+        assert_eq!(db::meta(&conn, &pool_identity_key(&alias)).unwrap().as_deref(), Some(UNKNOWN_POOL));
+        assert!(create(&cfg, None).is_err());
+        assert!(create(&cfg, Some(&root)).is_err(), "the canonical spelling must not bypass legacy uncertainty");
+        crate::purge::drain_pool_owed(&cfg);
+        assert_eq!(crate::purge::pool_owed(&conn).unwrap().as_slice(), std::slice::from_ref(&hash));
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
         drop(conn);
 
-        fs::remove_dir_all(&root).unwrap();
-        fs::remove_dir_all(&src.0).unwrap();
+        fs::remove_dir(&root).unwrap();
+        fs::rename(&parked, &root).unwrap();
+        let conn = crate::open_and_migrate(&cfg).unwrap();
+        assert!(read_pool_id(&root).unwrap().is_some());
+        assert!(!orphan.exists());
+        assert!(witness.is_dir(), "legacy enrollment must preserve the evidence and its bytes");
+        let expected = if cfg!(unix) { Vec::new() } else { vec![hash] };
+        assert_eq!(crate::purge::pool_owed(&conn).unwrap(), expected);
+    }
+
+    #[test]
+    fn separate_path_spellings_keep_the_same_pool_binding() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let tree = crate::private_fs::Tree(target.join(format!("backup-pool-alias-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&tree.0).unwrap();
+        let mut cfg = empty_data_dir(&tree.0.join("live"));
+        let root = tree.0.join("original");
+        let alias = tree.0.join("alias");
+        fs::create_dir(&root).unwrap();
+        make_dir_alias(&root, &alias);
+        cfg.backup.dir = Some(alias.clone());
+        create(&cfg, None).unwrap();
+        let pool = read_pool_id(&root).unwrap().unwrap();
+        let conn = db::open(&cfg.db_path()).unwrap();
+        for path in [&alias, &root] {
+            assert_eq!(db::meta(&conn, &pool_identity_key(path)).unwrap().as_deref(), Some(pool.as_str()));
+        }
+
+        #[cfg(unix)]
+        fs::remove_file(&alias).unwrap();
+        #[cfg(windows)]
+        fs::remove_dir(&alias).unwrap();
+        fs::create_dir(&alias).unwrap();
+        assert!(create(&cfg, None).is_err());
+        assert_eq!(fs::read_dir(&alias).unwrap().count(), 0);
+        assert_eq!(read_pool_id(&root).unwrap().as_deref(), Some(pool.as_str()));
+    }
+
+    #[test]
+    fn an_interrupted_stale_repair_keeps_the_other_writers_canonical_blob_restorable() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let tree = crate::private_fs::Tree(target.join(format!("backup-stale-repair-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&tree.0).unwrap();
+        let (cfg, hash) = data_with_one_attachment(&tree.0);
+        let before = create(&cfg, None).unwrap();
+        let root = cfg.backup_dir();
+        let canonical = blob_path(&root.join(BLOB_POOL), &hash).unwrap();
+        fs::write(&canonical, b"corrupt").unwrap();
+
+        let (inspected_tx, inspected_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let stale_cfg = cfg.clone();
+        let stale_writer = std::thread::spawn(move || {
+            AFTER_TARGET_INSPECT.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move |_| {
+                    inspected_tx.send(()).unwrap();
+                    resume_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+                }));
+            });
+            BEFORE_POOL_PUBLISH.with(|hook| *hook.borrow_mut() = Some(Box::new(|_| panic!("interrupted repair"))));
+            let _ = create(&stale_cfg, None);
+        });
+
+        inspected_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        let repaired = create(&cfg, None).unwrap();
+        assert!(is_verified(&repaired));
+        resume_tx.send(()).unwrap();
+        assert!(stale_writer.join().is_err(), "stale repair must reach the interrupted publish boundary");
+
+        assert_eq!(fs::read(&canonical).unwrap(), b"attachment");
+        for (copy, name) in [(before, "restore-before"), (repaired, "restore-repaired")] {
+            restore(&copy, &tree.0.join(name)).unwrap();
+        }
+        assert!(has_reclaim_pending(&root));
+        create(&cfg, None).unwrap();
+        assert!(bad_pool_siblings(&canonical, &hash).is_empty(), "the next writer cleans the staged file");
+    }
+
+    #[test]
+    fn a_shared_pool_defect_invalidates_only_the_checked_snapshot() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let tree = crate::private_fs::Tree(target.join(format!("backup-shared-defect-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&tree.0).unwrap();
+        let (cfg, hash) = data_with_one_attachment(&tree.0);
+        let first = create(&cfg, None).unwrap();
+        let second = create(&cfg, None).unwrap();
+        let canonical = blob_path(&cfg.backup_dir().join(BLOB_POOL), &hash).unwrap();
+        fs::remove_file(canonical).unwrap();
+
+        let error = restore(&second, &tree.0.join("target")).unwrap_err();
+        assert!(format!("{error:#}").contains("a shared backup pool attachment is missing"));
+        assert!(!is_verified(&second) && is_verified(&first));
+        assert!(check_restorable(&first, &tree.0).is_err());
+        assert!(!is_verified(&first));
+    }
+
+    #[test]
+    fn reclaim_recovers_a_referenced_legacy_sibling_when_the_live_and_canonical_files_are_missing() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let tree =
+            crate::private_fs::Tree(target.join(format!("backup-legacy-sibling-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&tree.0).unwrap();
+        let (cfg, hash) = data_with_one_attachment(&tree.0);
+        let snapshot = create(&cfg, None).unwrap();
+        let canonical = blob_path(&cfg.backup_dir().join(BLOB_POOL), &hash).unwrap();
+        let damaged = canonical.with_extension("part-legacy");
+        fs::write(&damaged, b"incomplete").unwrap();
+        let recoverable = canonical.with_extension("bad-legacy");
+        fs::rename(&canonical, &recoverable).unwrap();
+        fs::remove_file(blob_path(&cfg.blob_dir(), &hash).unwrap()).unwrap();
+
+        reclaim_pool(&cfg).unwrap();
+        assert_eq!(fs::read(&canonical).unwrap(), b"attachment");
+        assert!(!damaged.exists() && !recoverable.exists());
+        restore(&snapshot, &tree.0.join("restored")).unwrap();
+    }
+
+    #[test]
+    fn an_alternate_pool_retries_interrupted_cleanup_and_a_failed_shard_barrier() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let tree =
+            crate::private_fs::Tree(target.join(format!("backup-alt-interrupted-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&tree.0).unwrap();
+        let (cfg, hash) = data_with_one_attachment(&tree.0);
+        let alt = tree.0.join("alternate");
+        let orphan = blob_path(&alt.join(BLOB_POOL), &hash).unwrap();
+        after_blob_copy(Some(Box::new(|_| panic!("interrupted after orphan publication"))));
+        let killed = std::panic::catch_unwind(|| create(&cfg, Some(&alt)));
+        after_blob_copy(None);
+        assert!(killed.is_err() && orphan.is_file());
+        assert!(has_reclaim_pending(&alt), "cleanup must be armed before the first orphan publication");
+        db::open(&cfg.db_path()).unwrap().execute("DELETE FROM blob WHERE hash = ?1", [&hash]).unwrap();
+
+        // First, fail the traversal deterministically. The shard has the right name but is a file.
+        let shard = orphan.parent().unwrap();
+        let moved = alt.join("temporarily-unavailable-shard");
+        fs::rename(shard, &moved).unwrap();
+        fs::write(shard, b"not a directory").unwrap();
+        create(&cfg, Some(&alt)).unwrap();
+        assert!(has_reclaim_pending(&alt));
+        assert!(moved.join(&hash).is_file());
+        fs::remove_file(shard).unwrap();
+        fs::rename(&moved, shard).unwrap();
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let blocked = fs::OpenOptions::new().read(true).share_mode(0x0000_0003).open(&orphan).unwrap();
+            create(&cfg, Some(&alt)).unwrap();
+            assert!(orphan.is_file() && has_reclaim_pending(&alt), "a blocked unlink must leave recoverable work");
+            drop(blocked);
+        }
+
+        let barrier_dir = shard.canonicalize().unwrap();
+        let checked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let check = checked.clone();
+        SYNC_POOL_SHARD.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |dir| {
+                if dir.canonicalize()? == barrier_dir {
+                    check.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return Err(std::io::Error::other("injected alternate shard flush failure"));
+                }
+                Ok(())
+            }));
+        });
+        let outcome = create(&cfg, Some(&alt));
+        SYNC_POOL_SHARD.with(|hook| *hook.borrow_mut() = None);
+        outcome.unwrap();
+        assert!(checked.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!orphan.exists() && has_reclaim_pending(&alt));
+
+        let barrier_dir = shard.canonicalize().unwrap();
+        let retried = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let retry = retried.clone();
+        SYNC_POOL_SHARD.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |dir| {
+                if dir.canonicalize()? == barrier_dir {
+                    retry.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                crate::private_fs::sync_pool_directory(dir)
+            }));
+        });
+        let outcome = create(&cfg, Some(&alt));
+        SYNC_POOL_SHARD.with(|hook| *hook.borrow_mut() = None);
+        outcome.unwrap();
+        // This fixture has just one populated shard, so it is the first Windows barrier too.
+        assert!(retried.load(std::sync::atomic::Ordering::Relaxed), "retry owed a flush even after unlink");
+        assert_eq!(has_reclaim_pending(&alt), !cfg!(unix));
+    }
+
+    /// A purge that already unlinked a referenced attachment's sibling owes the barrier even if
+    /// a later busy or already-absent retry can no longer see that sibling.
+    #[test]
+    fn a_busy_retry_cannot_settle_a_referenced_sibling_after_its_shard_flush_failed() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let tree = crate::private_fs::Tree(target.join(format!("backup-shard-barrier-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&tree.0).unwrap();
+        let (cfg, hash) = data_with_one_attachment(&tree.0);
+        let snapshot = create(&cfg, None).unwrap();
+        let canonical = blob_path(&cfg.backup_dir().join(BLOB_POOL), &hash).unwrap();
+        let sibling = canonical.with_extension("bad-incomplete");
+        fs::write(&sibling, b"previous repair left this").unwrap();
+        let conn = db::open(&cfg.db_path()).unwrap();
+        db::set_meta(&conn, &format!("purge_pool_owed:{hash}"), "0").unwrap();
+
+        let sync_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = sync_calls.clone();
+        SYNC_POOL_SHARD.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |_| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Err(std::io::Error::other("injected shard flush failure"))
+            }));
+        });
+        let owed = || crate::purge::pool_owed(&conn).unwrap();
+        crate::purge::finish_if_pending(&cfg, &conn);
+        assert!(!sibling.exists() && canonical.is_file());
+        assert_eq!(sync_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(owed().as_slice(), std::slice::from_ref(&hash));
+
+        let claim = hold_pool_share(&cfg).unwrap();
+        crate::purge::finish_if_pending(&cfg, &conn);
+        assert_eq!(sync_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(owed().as_slice(), std::slice::from_ref(&hash), "a busy retry cannot prove durability");
+        drop(claim);
+
+        crate::purge::finish_if_pending(&cfg, &conn);
+        SYNC_POOL_SHARD.with(|hook| *hook.borrow_mut() = None);
+        assert_eq!(sync_calls.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(owed().as_slice(), std::slice::from_ref(&hash), "an absent sibling still owes the barrier");
+
+        crate::purge::finish_if_pending(&cfg, &conn);
+        if cfg!(unix) {
+            assert!(owed().is_empty(), "the native shard flush settles the debt");
+        } else {
+            assert_eq!(owed(), [hash], "without a native barrier the marker stays recoverable");
+        }
+        restore(&snapshot, &tree.0.join("restored")).unwrap();
     }
 
     /// Astra D7 final M8: a transient operational SQLite I/O error during `check_inventory` after

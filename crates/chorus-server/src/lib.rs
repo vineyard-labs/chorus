@@ -94,11 +94,16 @@ pub fn open_and_migrate(cfg: &config::Config) -> anyhow::Result<Connection> {
     }
     let existed = path.exists();
     let mut conn = db::open(&path)?;
-    if existed && db::schema_version(&conn)? > 0 && db::pending_migrations(&conn)? > 0 {
+    let existing_schema = db::schema_version(&conn)? > 0;
+    if existed && existing_schema && db::pending_migrations(&conn)? > 0 {
         let root = cfg.backup_dir();
         // The copy is the whole database in plaintext: it, and the root it lands in, are owner-only
         // (D-424; H2 closed the pre-migration copy's default permissions).
-        let root = backup::private_root(&root)?;
+        let (root, pool) = backup::open_pool_root(&root, &conn, false)
+            .map_err(backup::redacted("the backup pool could not be opened before migrating"))?;
+        let _capture = private_fs::CaptureLock::acquire(root.path())
+            .map_err(backup::redacted("the backup pool could not be locked before migrating"))?;
+        backup::verify_pool_id(&root, &pool)?;
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis();
         // Written under a staging name and only given the final one once the copy is whole: an
         // interrupted upgrade never leaves a half-written `pre-migrate-…` that rotation counts
@@ -108,11 +113,14 @@ pub fn open_and_migrate(cfg: &config::Config) -> anyhow::Result<Connection> {
         // A fixed event and a fixed category: the configured backup path never reaches the log,
         // and SQLite's text (which can quote the schema) never reaches stderr (Astra R2-14).
         db::backup_to(&conn, &staged).map_err(backup::redacted("the backup before migrating failed"))?;
+        backup::verify_pool_id(&root, &pool)?;
         std::fs::rename(&staged, &dest).map_err(backup::redacted("the backup before migrating failed"))?;
+        private_fs::sync_dir(root.path()).map_err(backup::redacted("the backup before migrating failed"))?;
         tracing::info!("backed up the database before migrating (a pre-migrate copy in the backup directory)");
     }
     db::migrate(&mut conn)?;
-    backup::backfill_initialized_pool(cfg, &conn);
+    backup::register_configured_pool(cfg, &conn, !existing_schema)
+        .map_err(backup::redacted("the configured backup pool could not be registered"))?;
     // a purge a stop cut short, or whose scrub didn't finish: before anything reads or copies the
     // file (D-457, D-462). A failure is logged and left for the next attempt: it never stops the
     // server from starting.
@@ -177,6 +185,7 @@ mod tests {
         }
         let backups = cfg.backup_dir();
         std::fs::create_dir_all(&backups).unwrap();
+        std::fs::write(backups.join(backup::MARKER), b"Chorus backups\n").unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -253,6 +262,7 @@ mod tests {
         }
         let backups = cfg.backup_dir();
         std::fs::create_dir_all(&backups).unwrap();
+        std::fs::write(backups.join(backup::MARKER), b"Chorus backups\n").unwrap();
         let user = crate::private_fs::windows::tests::current_user_sid();
         crate::private_fs::windows::tests::set_dacl(&backups, &format!("D:P(A;OICI;FA;;;{user})(A;OIIO;FR;;;AU)"));
 

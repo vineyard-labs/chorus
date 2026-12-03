@@ -671,8 +671,9 @@ pub const TABLES: &[Table] = &[
                  append-only across purges, and only the retry that settles a hash removes its row, so no \
                  purge's erase rule touches it; `purge_pool_owed_cursor` tracks the last attempted hash so \
                  failing head rows do not starve later queued hashes (Astra D7 final M7); \
-                 `backup_pool_initialized:<hash>` records a SHA-256 key of each initialized backup path so an \
-                 unmounted empty mountpoint still fails `purge_pool_owed` closed (Astra D7 final M6); \
+                 `backup_pool_initialized:<hash>` binds a SHA-256 key of each backup path to its random pool ID or an \
+                 unresolved legacy pool; `backup_pool_identity_tracking` records whether every destination has been \
+                 tracked since installation, so unmounted mountpoints cannot acknowledge owed cleanup; \
                  `branch_id` and `restored_from_branch` are random ids a \
                  restore writes (the history branch the database is on, and the one it was restored \
                  from: round 7 item 2, D-466)",
@@ -924,6 +925,7 @@ pub const FILES: &[Location] = &[
         name: "backup snapshots",
         path: Some(backups),
         shape: Shape::Named("chorus-"),
+        // Includes the capture receipt, which contains only the pool ID, epoch and ordinal.
         erase: FileErase::OutOfReach(BEFORE),
         backup: InBackup::No("it is the backup"),
     },
@@ -933,6 +935,13 @@ pub const FILES: &[Location] = &[
         shape: Shape::Named(".chorus-backups"),
         erase: FileErase::NoContent("one fixed line: marks a directory Chorus took over for backups"),
         backup: InBackup::No("made again by the next backup"),
+    },
+    Location {
+        name: "backup pool identity",
+        path: Some(backups),
+        shape: Shape::Named(crate::backup::POOL_ID_FILE),
+        erase: FileErase::NoContent("a random ID verified against the configured destination's database binding"),
+        backup: InBackup::No("independent metadata belonging to the pool"),
     },
     Location {
         name: "backup restore record",
@@ -955,18 +964,18 @@ pub const FILES: &[Location] = &[
         path: Some(backups),
         shape: Shape::Named(crate::private_fs::CAPTURE_LOCK),
         erase: FileErase::NoContent(
-            "an empty lock file: serializes snapshot naming and database capture across overlapping backup writers",
+            "a checksummed pool ID, epoch and high-water ordinal; serializes and records snapshot capture",
         ),
-        backup: InBackup::No("made again when needed"),
+        backup: InBackup::No("the pool and each snapshot keep their capture-order records in place"),
     },
     Location {
         name: "backup reclaim flag",
         path: Some(backups),
         shape: Shape::Named(crate::backup::RECLAIM_PENDING),
         erase: FileErase::NoContent(
-            "an empty marker file recorded before releasing a shared pool claim after a failed or discarded backup attempt so a contended or next writer completes pool reclaim",
+            "an empty marker armed before any orphan can be published; a later writer can retry an incomplete or unconfirmed pool cleanup",
         ),
-        backup: InBackup::No("cleared once an exclusive pool reclaim finishes"),
+        backup: InBackup::No("cleared after an exclusive reclaim and its directory durability barriers"),
     },
     Location {
         name: "unfinished backup snapshots",
@@ -995,7 +1004,7 @@ pub const FILES: &[Location] = &[
         path: Some(backups),
         shape: Shape::Named("pre-migrate-"),
         erase: FileErase::OutOfReach(
-            "taken before a migration and rotated to the newest two once a nightly snapshot on the current schema exists (D-457); a purge refuses an unmigrated database, so it never makes one of its own target (D-458)",
+            "taken before a migration and rotated to the newest two per known installation once a snapshot on the current schema exists (D-457); a purge refuses an unmigrated database (D-458)",
         ),
         backup: InBackup::No("it is a backup"),
     },

@@ -23,11 +23,19 @@ impl Fixture {
         let root = PathBuf::from(target).join(format!("backup-cli-test-{:016x}", rand::random::<u64>()));
         let data = root.join("data");
         fs::create_dir_all(&data).unwrap();
-        let conn = db::open(&data.join("chorus.db")).unwrap();
-        for (_, sql) in &db::MIGRATIONS[..version] {
-            conn.execute_batch(sql).unwrap();
-        }
-        db::set_meta(&conn, "schema_version", &version.to_string()).unwrap();
+        let conn = if version == db::MIGRATIONS.len() {
+            let mut cfg = chorus_server::config::Config::default();
+            cfg.server.data_dir = data.clone();
+            cfg.backup.dir = Some(root.join("backups"));
+            chorus_server::open_and_migrate(&cfg).unwrap()
+        } else {
+            let conn = db::open(&data.join("chorus.db")).unwrap();
+            for (_, sql) in &db::MIGRATIONS[..version] {
+                conn.execute_batch(sql).unwrap();
+            }
+            db::set_meta(&conn, "schema_version", &version.to_string()).unwrap();
+            conn
+        };
         db::set_meta(&conn, "epoch", "3").unwrap();
         db::set_meta(&conn, "instance_id", "cli-fixture-instance").unwrap();
         conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('alice','person','alice',0)", []).unwrap();
@@ -258,6 +266,8 @@ fn restore_migrates_a_snapshot_from_an_older_schema() {
     let mut cfg = chorus_server::config::Config::default();
     cfg.server.data_dir = fixture.root.join("data");
     cfg.backup.dir = Some(fixture.root.join("backups"));
+    fs::create_dir_all(cfg.backup_dir()).unwrap();
+    fs::write(cfg.backup_dir().join(".chorus-backups"), b"Chorus backups\n").unwrap();
     let snapshot = chorus_server::backup::create(&cfg, None).unwrap();
     let into = fixture.root.join("restored");
     let restored = fixture.run(&["restore", "--from", &snapshot.to_string_lossy(), "--into", &into.to_string_lossy()]);
@@ -364,6 +374,8 @@ fn the_backup_before_a_migration_logs_no_configured_path() {
     let fixture = Fixture::at_schema(3);
     let marker = "synthetic-backup-dir-marker";
     let backups = fixture.root.join(format!("backups-{marker}"));
+    fs::create_dir(&backups).unwrap();
+    fs::write(backups.join(".chorus-backups"), b"Chorus backups\n").unwrap();
     let config = format!(
         "[server]\ndata_dir = '{}'\n[backup]\ndir = '{}'\n",
         toml_path(&fixture.root.join("data")),

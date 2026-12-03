@@ -187,25 +187,18 @@ Four questions a local backup answers, kept apart (round 5, D-466):
    (other than `NotFound` on an unmarked directory), or *any* manifest error when `verified.json`
    is present (only an unmarked directory whose `manifest.json` is absent or truncated/unparseable
    JSON is skipped as an incomplete older write). The `verified.json` marker answers the second
-   question (eligibility), and health ("Last backup"), the nightly's "already taken today", and
-   rotation all scope to the **live database's branch** (failing closed to none if the live branch
-   cannot be read). One function, `pool_references`, builds the keep
-   set; the purge's pool removal and rotation's reclaim use it and nothing else. A snapshot
-   directory is deleted only by rotation, and only after a verified copy **newer than it** exists:
-   one function, `may_delete(doomed, keepers)`, answers it, and it is the only way to
-   `safe_remove_snapshot` (round 6, a source scan guards it). Each doomed copy is asked on its own.
-   A keeper older than it never authorizes the deletion, however well it passes, so a failing newest
-   keeper and a passing older one leave every doomed copy between them in place. "Newer" means the
-   name (what retention ranks by) *and* strictly newer data: the purge generation, then the last op
-   in the log. Equal counters are not newer (an attachment completes with no op), and a keeper whose
-   name sorts newer because the clock ran ahead, or was renamed, deletes nothing on its name alone
-   (round 7). **Lineage:** a restore starts a new history branch (a fresh random `branch_id`, and
-   the branch it came from, written into the restored database before the server starts; every
-   manifest names its database's branch), and rotation ranks and deletes only copies on the live
-   database's branch. So a copy taken before a restore - after the first restore, every copy from
-   before branches existed too (the `legacy` branch) - is never deleted automatically, only by the
-   owner. Each pass logs how many it kept that way, and Server health (`/admin/health` →
-   `backups_before_restore`) shows "N backups from before a restore are kept until you remove them".
+   question (eligibility). Health, scheduling and retention read snapshots belonging to the live
+   installation and history branch. If the live lineage cannot be established, none qualify.
+   `pool_references` builds the keep set for purge and rotation. Only rotation deletes a published
+   snapshot, after `may_delete` establishes that a retained keeper on the same installation and
+   branch supersedes it and passes the restore check again.
+   For strictly newer data, rotation compares the purge generation and last op in the log, as well
+   as the snapshot name. Equal counters require a strictly later capture in the same pool and
+   capture epoch and a keeper that lists every attachment the older copy lists. Copies named with
+   the same clock second are retained until a keeper from a different second can replace them.
+   A restore starts a new history branch. Copies taken before a restore, backups from other
+   installations and backups whose installation cannot be identified stay on disk.
+   The health field `backups_before_restore` counts snapshots on this installation's other branches.
    To remove one, delete its `chorus-<stamp>-<rand>/` directory from the backup directory; the next
    rotation reclaims the pool files only it named. `.chorus-restores` in the backup directory lists
    every restore made from it (when, the new branch, the branch it came from, the snapshot: ids and
@@ -216,23 +209,21 @@ Four questions a local backup answers, kept apart (round 5, D-466):
    `purge_pool_owed:<hash>` per owed hash (round 6), never part of a purge record a later purge
    replaces. A purge adds the copies it may owe in its commit transaction, and finishing a record
    from an older build adds that record's rows too. A new purge never overwrites or clears a row.
-   A row leaves only when its canonical `<hash>` unlink (when unreferenced) and any `{hash}.part-*`
-   / `{hash}.bad-*` sibling cleanup under the pool's exclusive claim succeed (even when a snapshot
-   still names `<hash>`, keeping the canonical copy while sweeping stranded siblings — and staying
-   queued if another run holds the pool while siblings exist or if a shard read or sibling unlink
-   fails), when a complete snapshot names `<hash>` with no stranded siblings, or when the purge's
-   file phase found the live bytes stay. Because config always specifies a backup directory
-   (`backup.dir` or `<data_dir>/backups`), an absent or unreadable backup directory (e.g., a missing
-   drive letter or unmounted parent path) fails closed and keeps owed rows queued; once a pool has
-   been initialized at that configured path (recorded in `server_meta.backup_pool_initialized:<hash>`),
-   an empty readable directory with neither `.chorus-backups` nor `blobs/` (such as an unmounted
-   Linux mountpoint) also fails closed until the pool returns. Rows settle without opening a pool only
-   when the configured directory itself exists and is readable with neither `.chorus-backups` nor
-   `blobs/` and no initialized pool is on record for that path. One retry handles a **bounded batch** (256 rows) under one exclusive claim and
-   one keep set. Every start, every purge pass and the CLI run one batch, and the nightly loop's
-   background pass continues every minute from the rows left (up to 10 s of batches), never
-   replacing them. A large backlog therefore never holds up the start. A round-5 JSON list under
-   `purge_pool_owed` (never deployed) is turned into rows by the first retry.
+   A retry takes the pool's exclusive claim and builds one keep set for up to 256 hashes.
+   It preserves a canonical attachment named by any complete snapshot, removes unreferenced
+   canonical copies and stranded siblings, and checks directory durability before acknowledging
+   the cleanup. A busy pool, traversal or unlink error, or failed directory sync keeps the debt
+   queued, including when an earlier retry already made the file disappear. The purge's live
+   file phase can also settle a hash whose live bytes are still used.
+   On Windows the service retries and can remove the files, but leaves the cleanup queued.
+   The available unprivileged Windows operations do not establish that the backup volume's
+   directory updates are durable before SQLite commits a queue change on another volume.
+   Every start and purge pass attempts one batch. The nightly loop continues every minute
+   for up to ten seconds. A round-5 JSON list under `purge_pool_owed` is converted to rows.
+   The configured path and its resolved path identify an enrolled pool with `.chorus-pool-id`.
+   An absent, unreadable, empty replacement, or differently marked root leaves debt queued.
+   Restore the original volume at the configured path and retry. An empty, readable and unbound
+   directory can settle debt only when the installation has tracked destinations since creation.
 3. **A marker certifies exactly the manifest bytes the restore check read.** `check_restorable`'s
    staged path hands the digest of the bytes it parsed to the one marker writer, which refuses if
    `manifest.json` on disk is no longer those bytes; the answer is never taken from a manifest
@@ -275,9 +266,8 @@ Four questions a local backup answers, kept apart (round 5, D-466):
   the snapshot: a digest of the exact `manifest.json` it accepted, and nothing else. `verified.json`
   records the **last successful restore check until damage is observed**: "Last backup" in
   Settings → Data and in `/admin/health`, the nightly's "already taken today", and rotation's
-  retention counts all read `verified.json` scoped to the **live database's branch** (failing
-  closed to none if the live branch cannot be read) rather than re-hashing every pooled file on
-  each poll. Whenever `check_restorable` or a `restore` on a writable snapshot detects data or
+  retention counts read `verified.json` for the live installation and history branch. They
+  do not reread pooled files every time. Whenever `check_restorable` or a `restore` on a writable snapshot detects data or
   database damage while the manifest stays intact, it clears `verified.json` so a damaged snapshot
   whose marker was cleared (or a pre-restore copy on another branch) never satisfies today's nightly
   check, appears as "Last backup", or lets an older copy be deleted. A snapshot published before the marker existed (an upgrade)
@@ -286,22 +276,24 @@ Four questions a local backup answers, kept apart (round 5, D-466):
   snapshot's manifest, marked or not (rule 1 above). The nightly and `chorus-server backup` always
   take a copy, even when nothing changed since the last one (D-484): an idle server is bounded by
   rotation below, not by a skip.
-- Chorus takes over a backup directory (`backup.dir`, or `backup --to <dir>`) only when it is new,
-  empty, or already marked with `.chorus-backups`; it then writes the marker and makes the
-  directory owner-only. A directory holding anything else, even only entries named the way Chorus
-  names its own (a `blobs/` folder, a few `pre-migrate-*.db`), is refused with its permissions and
-  ACL untouched: name an empty or new directory instead.
-  The backup and the pre-migration copy take the restore's protections on that directory: on Unix
-  a backup directory under an ancestor another account could replace (writable by others and not
-  sticky) is refused before anything is created; on Windows the directory and its ancestors are
-  held open against renames while the snapshot or the copy is written.
+- An unused backup directory can be created or adopted when the installation can establish
+  that it has never used the destination. To enroll a deliberate new destination on an upgraded
+  installation, use `backup --to <new dir>` while the old configured path is still in place.
+  A directory that already holds backup files needs the Chorus marker. If an upgrade first saw
+  the old volume missing, or an older build recorded only that the path had been used, adoption
+  also requires a snapshot or rollback copy identifying the live installation. An
+  ambiguous or substituted volume is refused before creating a marker or publishing a snapshot.
+  Preserve and remount the original pool and keep `.chorus-pool-id` with its backups.
+  A directory holding unrelated files, or only backup-like names without a marker, is left alone.
+  On Unix trusted ancestors limit who can replace the directory. On Windows Chorus holds the
+  canonical directory and its ancestors open against renames during backup or migration.
 - Snapshot directories, the shared `backups/blobs/` pool and the pre-migration copies are
-  owner-only (0700/0600, or a protected owner-only ACL on Windows; an older pool is tightened on
-  the next backup), and a snapshot is reported only once its directory entries are synced.
+  owner-only (0700/0600, or a protected owner-only ACL on Windows). The next backup tightens an
+  older pool's permissions. On Unix the snapshot's directory entries are synced before success.
   Snapshots made before 2026-11-22 keep the permissions they were made with: `chmod 700` each old
   `chorus-*` directory once (or the backups directory itself) if other accounts can traverse its
-  parent. The restore stages owner-only too and reports success only after the published tree and
-  its parent directory are synced.
+  parent. Restore staging is owner-only too. On Unix restore syncs the published tree and its
+  parent directory before reporting success.
 - Rotation per `keep_*`. One rotation at a time: it holds the pool's exclusive claim from before it
   chooses anything until after its reclaim, so a second rotation (the CLI's `backup` beside the
   nightly one), a run copying into the pool or a purge's pool step cannot interleave with it. A pool
@@ -325,29 +317,31 @@ Four questions a local backup answers, kept apart (round 5, D-466):
   or resource failures (disk full, I/O error, `CANTOPEN`/`BUSY`/`NOMEM`, failed rebuild staging or
   sync) leave `verified.json` intact so transient outages do not un-verify good snapshots and
   `pool_references` continues failing closed on the marked directory. A copy a restore would refuse never displaces the last restorable one, a
-  doomed copy with no passing keeper newer than it stays (rule 1), and with no restorable copy in
-  rotation, every copy stays. An older copy also goes when a retained, verified copy with the same
-  data order names every attachment it names: equal data is enough only when nothing unique is lost
-  (D-484); two copies published in the same clock second are a tie and neither replaces the other.
-  Equal-data deletion also requires the keeper's UTC `created_at_ms` to be strictly newer than the
-  doomed copy's and not in the future, so a DST fallback or jumped clock cannot make an older or
-  future-clock copy replace a newer one. A check a crash leaves behind is removed by
-  the next backup once it is a day old. After a snapshot rotates out - and whether or not one did -
-  the backup pool reclaims attachments no complete snapshot's manifest names (rule 1 above; and a
-  purge waits for a copying run before removing a purged attachment's unreferenced pool copy and
-  any `<hash>.part-*`/`<hash>.bad-*` siblings — removing stranded siblings even when a snapshot still
-  names `<hash>`; work blocked by an active run or I/O error stays in the purge's own durable queue,
-  which every later purge pass, every start and the nightly loop's background pass retry in bounded
-  batches): the pool holds no plaintext for good. If `purge.pool_owed` stays above zero, check the
-  backup directory for a `chorus-*` subdirectory containing `verified.json` without `manifest.json`
-  and remove it.
+  doomed copy with no passing newer keeper stays. The pool's capture lock serializes allocation
+  of an ordinal and the SQLite capture. A checksummed state file and per-snapshot receipts let
+  the allocator detect missing, damaged or rolled-back state. Recovery starts a new epoch above
+  the highest witnessed ordinal. Legacy manifests and different epochs cannot establish equal-counter
+  deletion. Wall time still supplies names, retention buckets and diagnostics. Within a comparable
+  epoch, a clock setback does not reverse capture priority.
+  Published snapshots share attachments. A missing or changed pool file can affect several copies,
+  even though a failed restore invalidates only the checked snapshot's marker. Check other copies
+  that use the pool before relying on their markers.
+  Before writing a pooled attachment Chorus arms deferred cleanup in that root. A revisit to an
+  alternate destination with `backup --to` retries its cleanup, including work interrupted before
+  a snapshot was published. The configured pool also reclaims orphaned files during rotation.
+  A verified sibling can atomically replace a corrupt regular canonical file. During cleanup,
+  Chorus recovers a referenced hash from a matching legacy sibling when the canonical hash is
+  missing or damaged. It preserves the siblings if it cannot verify a replacement.
+  If a marked snapshot has a missing or unreadable manifest, pool cleanup is blocked. Keep that
+  snapshot and its pool while you recover the manifest or establish a verified replacement that
+  preserves the data and attachments you need. Confirm that replacement before removing the
+  damaged directory. A restore check interrupted by a crash can be swept after a day.
   **Pre-migration snapshots** (`pre-migrate-<ms>.db`, taken before every migration) are kept
-  two-deep once a nightly snapshot on the current schema exists: they are a rollback aid, not an
-  archive. They are written under `.unfinished-pre-migrate-<ms>.db` and renamed only once whole; an
-  interrupted one is removed a day later, and the purge command counts it with the copies that
-  predate a purge. A purge never writes them, so a snapshot taken before it keeps a copy of its
-  target until rotation removes it; the purge command says how many snapshots, pre-migration copies
-  and leftover restore checks predate it.
+  two-deep per installation once a snapshot on the current schema exists. Unknown and foreign
+  rollback copies are kept. The files are staged under `.unfinished-pre-migrate-<ms>.db` and
+  renamed once whole. Rotation can remove an old staging image only if it identifies this
+  installation. A purge leaves rollback images intact and reports how many snapshots, rollback
+  copies, staged copies and leftover restore checks predate it.
 - Before every migration: automatic backup, refuse to migrate if it fails. A database migrated by
   another build (its `last_migration` name is not one of this binary's) is refused rather than
   silently skipped; the error says "a different build" and never the stored name, and a database

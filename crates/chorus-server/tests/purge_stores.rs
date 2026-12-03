@@ -199,6 +199,15 @@ fn bundle(cfg: &Config, c: &Connection, account: &str) -> (String, String) {
     (id, key)
 }
 
+fn assert_pool_debt_after_cleanup(conn: &Connection, hashes: &[&str]) {
+    let mut expected = Vec::new();
+    if !cfg!(unix) {
+        expected.extend(hashes.iter().map(|hash| hash.to_string()));
+        expected.sort();
+    }
+    assert_eq!(purge::pool_owed(conn).unwrap(), expected, "pool acknowledgement requires a native shard barrier");
+}
+
 fn world() -> World {
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("purge-stores-{:016x}", rand::random::<u64>()));
     let data = root.join("data");
@@ -206,8 +215,7 @@ fn world() -> World {
     fs::create_dir_all(root.join("scratch")).unwrap();
     let mut cfg = Config::default();
     cfg.server.data_dir = data.clone();
-    let mut c = db::open(&cfg.db_path()).unwrap();
-    db::migrate(&mut c).unwrap();
+    let c = chorus_server::open_and_migrate(&cfg).unwrap();
     // D-466: keys a build that uploaded offsite backups could have left behind. Every purge kind
     // clears them (they describe copies of what a purge erases), so the matrix below proves that
     // rule runs; they carry no marker of their own.
@@ -630,6 +638,8 @@ fn backups_and_pre_migration_snapshots_carry_no_free_pages() {
         old.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
     }
     assert!(contains(&fs::read(cfg.db_path()).unwrap(), "zqxjunk"), "the test needs free-page residue");
+    fs::create_dir_all(cfg.backup_dir()).unwrap();
+    fs::write(cfg.backup_dir().join(".chorus-backups"), b"Chorus backups\n").unwrap();
     let index = |c: &Connection| -> bool {
         c.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'message_time'", [], |r| {
             r.get::<_, i64>(0)
@@ -1844,7 +1854,7 @@ fn a_purge_that_cannot_take_the_pool_keeps_the_copy_in_its_durable_queue() {
     drop(claim);
     purge::finish_if_pending(&cfg, &c);
     assert!(!pooled.exists(), "the retry never removed the purged copy");
-    assert!(purge::pool_owed(&c).unwrap().is_empty(), "the durable queue was not finished");
+    assert_pool_debt_after_cleanup(&c, &[&hash]);
     assert!(live_pooled.is_file(), "a live attachment's pool copy is never removed");
     assert!(!files_with(&w.data(), "zqxbshared").is_empty(), "a live attachment itself stays");
 }
@@ -1874,15 +1884,16 @@ fn the_pool_retry_never_removes_a_copy_a_verified_snapshot_names() {
     c.busy_timeout(std::time::Duration::from_secs(10)).unwrap();
     purge::run(&purge_cfg, &mut c, &purge::Target::Message(M.into()), "test").unwrap();
     assert!(pooled.is_file(), "a run holding the pool still owns the copy");
-    assert!(
-        purge::pool_owed(&c).unwrap().is_empty(),
-        "a complete snapshot's copy is settled without an unlink, so nothing is left to retry"
+    assert_eq!(
+        purge::pool_owed(&c).unwrap().as_slice(),
+        std::slice::from_ref(&hash),
+        "a busy pool cannot prove sibling cleanup"
     );
 
     drop(claim);
     purge::finish_if_pending(&cfg, &c);
     assert!(pooled.is_file(), "the retry removed a copy a verified snapshot still names");
-    assert!(purge::pool_owed(&c).unwrap().is_empty(), "the retry left work in the queue for nobody to do");
+    assert_pool_debt_after_cleanup(&c, &[&hash]);
     // the snapshot is still one a restore takes, with the attachment's bytes
     let work = w.scratch().join("named-work");
     fs::create_dir(&work).unwrap();
@@ -2005,7 +2016,7 @@ fn a_transient_backup_root_error_does_not_clear_purge_pool_owed() {
     assert!(pooled.is_file(), "the purged pool blob is still on disk while root was inaccessible");
     purge::finish_if_pending(&cfg, &c);
     assert!(!pooled.exists(), "once the backup root is readable again, finish_if_pending removes the copy");
-    assert!(purge::pool_owed(&c).unwrap().is_empty());
+    assert_pool_debt_after_cleanup(&c, &[&hash]);
 }
 
 /// Round 5 rule 2 (finding 2): owed pool work is one append-only durable queue, not part of a purge
@@ -2071,7 +2082,7 @@ fn two_busy_purges_keep_both_pool_retries() {
     purge::finish_if_pending(&cfg, &c);
     assert!(!pooled(&first).exists(), "the first purge's pool copy was never removed");
     assert!(!pooled(&second).exists(), "the second purge's pool copy was never removed");
-    assert!(purge::pool_owed(&c).unwrap().is_empty(), "the durable queue was not finished");
+    assert_pool_debt_after_cleanup(&c, &[&first, &second]);
 }
 
 /// Astra R6-7 (D-443): the backup pool is a second copy of the bytes a purge erases. A pool entry
@@ -2242,7 +2253,7 @@ fn a_contended_alternate_destination_reclaims_when_last_writer_leaves() {
         }
         let mut contender_cfg = hook_cfg.clone();
         contender_cfg.backup.dir = Some(hook_pool.clone());
-        *held_clone.lock().unwrap() = Some(backup::hold_pool_share(&contender_cfg).unwrap());
+        *held_clone.lock().unwrap() = Some(backup::hold_pool_share(&contender_cfg).unwrap().reclaim_on_release());
         let c = Connection::open(live).unwrap();
         c.execute("DELETE FROM blob WHERE hash = ?1", [&hook_hash]).unwrap();
         db::set_meta(&c, "purge_generation", "1").unwrap();
@@ -3378,16 +3389,21 @@ fn a_pool_backlog_drains_in_bounded_batches_under_one_claim_and_keep_set() {
     let removed = owed.iter().filter(|(_, file)| !file.exists()).count();
     assert_eq!(removed, batch, "the start drained more (or less) than one bounded batch");
     let left = still_owed();
-    assert_eq!(left.len(), extra, "the rows the start did not reach must stay durable");
-    for (hash, file) in &owed {
-        assert_eq!(file.exists(), left.contains(hash), "a row and its pool file disagree");
+    if cfg!(unix) {
+        assert_eq!(left.len(), extra, "the rows the start did not reach must stay durable");
+        for (hash, file) in &owed {
+            assert_eq!(file.exists(), left.contains(hash), "a row and its pool file disagree");
+        }
+    } else {
+        assert_eq!(left.len(), batch + extra, "unconfirmed unlinks keep all rows durable");
     }
 
     // the background pass (what the nightly loop runs every minute) continues from those rows
     purge::drain_pool_owed(&cfg);
     let (claims, keep_sets) = backup::take_pool_work_counts();
     assert_eq!((claims, keep_sets), (1, 1), "the rest fits one more batch");
-    assert!(still_owed().is_empty(), "the background pass left owed copies");
+    let hashes: Vec<_> = owed.iter().map(|(hash, _)| hash.as_str()).collect();
+    assert_pool_debt_after_cleanup(&c, &hashes);
     assert!(owed.iter().all(|(_, file)| !file.exists()), "an owed pool copy survived the drain");
     assert!(snapshot.join("manifest.json").is_file(), "the kept snapshot is untouched");
     let work = w.scratch().join("backlog-work");
@@ -3430,8 +3446,11 @@ fn permanently_blocked_head_hashes_do_not_starve_later_owed_pool_files() {
 
     assert!(!tail_file.exists(), "256 permanently failing head entries starved reachable tail file");
     let owed = purge::pool_owed(&c).unwrap();
-    let expected: Vec<String> = blocked.iter().map(|(h, _)| h.clone()).collect();
-    assert_eq!(owed, expected, "all 256 blocked hashes must remain queued while tail settled");
+    let mut expected: Vec<String> = blocked.iter().map(|(h, _)| h.clone()).collect();
+    if !cfg!(unix) {
+        expected.push(tail_hash);
+    }
+    assert_eq!(owed, expected, "blocked hashes and unconfirmed deletions remain queued");
 }
 
 /// Round 6 item 2: the round-5 build's queue was one JSON list under `purge_pool_owed`. It was never
@@ -3453,7 +3472,7 @@ fn a_round5_json_pool_queue_is_carried_into_rows() {
 
     purge::finish_if_pending(&cfg, &c);
     assert!(!file.exists(), "the round-5 queue's owed copy was forgotten");
-    assert!(purge::pool_owed(&c).unwrap().is_empty());
+    assert_pool_debt_after_cleanup(&c, &[&hash]);
     let legacy: Option<String> =
         c.query_row("SELECT value FROM server_meta WHERE key = 'purge_pool_owed'", [], |r| r.get(0)).ok();
     assert!(legacy.is_none(), "the round-5 list stays behind after it was carried over");
@@ -3516,7 +3535,7 @@ fn a_pending_purge_the_integration_build_wrote_is_finished_with_its_pool_copy() 
     assert!(!purge::pending(&w.c).unwrap(), "the integration build's record was not finished");
     assert!(files_with(&w.data(), "zqxmblob").is_empty(), "the live file outlived the finished purge");
     assert!(!pooled.exists(), "the integration build's record left its attachment in the backup pool");
-    assert!(purge::pool_owed(&w.c).unwrap().is_empty(), "the queue was left owing work for nobody");
+    assert_pool_debt_after_cleanup(&w.c, &[&hash]);
     let log = fs::read_to_string(w.data().join("purge.log")).unwrap();
     assert_eq!(log.lines().filter(|line| line.contains("integration build")).count(), 1, "{log}");
 }
@@ -3534,7 +3553,7 @@ fn an_absent_configured_backup_dir_keeps_purge_pool_owed_while_an_empty_existing
     assert!(!missing.exists());
 
     let mut cfg = w.cfg.clone();
-    cfg.backup.dir = Some(missing);
+    cfg.backup.dir = Some(missing.clone());
     purge::run(&cfg, &mut w.c, &purge::Target::Message(M.into()), "missing backup root").unwrap();
     assert_eq!(
         purge::pool_owed(&w.c).unwrap(),
@@ -3551,9 +3570,7 @@ fn an_absent_configured_backup_dir_keeps_purge_pool_owed_while_an_empty_existing
 
     // An existing, readable empty backup root with no `.chorus-backups` marker and no `blobs/` dir
     // means no backups were ever written there and settles normally.
-    let empty_existing = w.scratch().join("fresh-empty-backups");
-    fs::create_dir(&empty_existing).unwrap();
-    cfg.backup.dir = Some(empty_existing);
+    fs::create_dir_all(missing).unwrap();
     purge::finish_if_pending(&cfg, &w.c);
     assert!(
         purge::pool_owed(&w.c).unwrap().is_empty(),
@@ -3591,10 +3608,13 @@ fn an_initialized_pool_temporarily_unmounted_as_an_empty_dir_keeps_purge_pool_ow
         "an empty readable dir at an initialized pool path (unmounted mountpoint) must keep purge_pool_owed queued"
     );
 
+    assert!(backup::create(&cfg, None).is_err(), "a configured backup must refuse a bare replacement");
+    assert!(backup::create(&cfg, Some(&mountpoint)).is_err(), "--to cannot re-enroll the configured destination");
+    assert_eq!(fs::read_dir(&mountpoint).unwrap().count(), 0, "a rejected backup must not mark the mountpoint");
     purge::drain_pool_owed(&cfg);
     assert_eq!(
         purge::pool_owed(&w.c).unwrap(),
-        vec![hash],
+        vec![hash.clone()],
         "drain_pool_owed must not settle owed work while initialized pool is unmounted"
     );
 
@@ -3604,7 +3624,7 @@ fn an_initialized_pool_temporarily_unmounted_as_an_empty_dir_keeps_purge_pool_ow
     fs::rename(&parked_disk, &mountpoint).unwrap();
     purge::drain_pool_owed(&cfg);
     assert!(!pooled.exists(), "remounted pool blob must be deleted once mountpoint returns");
-    assert!(purge::pool_owed(&w.c).unwrap().is_empty());
+    assert_pool_debt_after_cleanup(&w.c, &[&hash]);
 }
 
 /// D7 r10 Finding 6: even when an existing snapshot still names `<hash>`, purge must remove any
@@ -3638,7 +3658,7 @@ fn a_purge_removes_bad_and_part_pool_siblings_even_when_a_snapshot_names_the_has
     assert!(bad_sibling.is_file(), "shared pool claim must prevent unlinking .bad- siblings");
     assert_eq!(
         purge::pool_owed(&w.c).unwrap(),
-        vec![hash],
+        vec![hash.clone()],
         "hash must stay queued while siblings exist and claim could not be taken"
     );
 
@@ -3647,5 +3667,5 @@ fn a_purge_removes_bad_and_part_pool_siblings_even_when_a_snapshot_names_the_has
     assert!(pooled.is_file(), "canonical pool file referenced by snapshot must still remain after sibling sweep");
     assert!(!part_sibling.exists(), ".part- sibling must be removed even when snapshot names the hash");
     assert!(!bad_sibling.exists(), ".bad- sibling must be removed even when snapshot names the hash");
-    assert!(purge::pool_owed(&w.c).unwrap().is_empty(), "queue must settle once siblings are removed");
+    assert_pool_debt_after_cleanup(&w.c, &[&hash]);
 }

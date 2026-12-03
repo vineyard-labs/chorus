@@ -176,11 +176,10 @@ const PENDING: &str = "purge_pending";
 /// whose copy in the backup pool a committed purge still owes a removal (round 5 rule 2, round 6
 /// item 2). It is **append-only across purges**: a purge adds its own candidates in the same
 /// transaction that commits it, and a new purge never replaces or clears what an earlier one still
-/// owes. A row leaves only when [`crate::backup::drop_purged_pool_blobs`] settled its hash (its
-/// unlink returned ok/not-found under the pool's exclusive claim, or a complete snapshot names it),
-/// or when the purge's file phase found the live bytes stay. One row per hash, so adding or
-/// settling one is one keyed write, never a rewrite of the whole queue. Hashes only, so these are
-/// `server_meta` settings declared in [`crate::data_locations`], not content.
+/// owes. The backup module settles a row only after it proves the configured destination and
+/// completes cleanup and its durability barrier, or proves the destination was never used.
+/// The purge's live file phase can also settle a row whose live bytes are still used.
+/// These hashes and their queue timestamps are declared in the data-location registry.
 const POOL_OWED: &str = "purge_pool_owed:";
 
 /// The end of [`POOL_OWED`]'s key range (`;` follows `:`), so the queue is read off the key index.
@@ -314,7 +313,7 @@ fn retry_pool_owed_pass(cfg: &Config, conn: &Connection, allow_wrap: bool) -> an
     if batch.is_empty() {
         return Ok(PoolBatchResult { attempted: 0, reached_end: true });
     }
-    let settled = crate::backup::drop_purged_pool_blobs(cfg, Some(conn), &batch);
+    let settled = crate::backup::drop_purged_pool_blobs(cfg, conn, &batch);
     let reached_end = batch.len() < POOL_OWED_BATCH;
     let next_cursor = if reached_end { None } else { batch.last().map(String::as_str) };
     settle_pool_owed_and_cursor(conn, &settled, next_cursor)?;

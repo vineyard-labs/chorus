@@ -115,7 +115,7 @@ pub(crate) const POOL_LOCK: &str = ".chorus-pool";
 pub(crate) const CAPTURE_LOCK: &str = ".chorus-capture";
 
 /// Exclusive advisory claim held across snapshot naming, SQLite capture, and capture-time sampling.
-pub(crate) struct CaptureLock(#[allow(dead_code)] File);
+pub(crate) struct CaptureLock(File);
 
 impl CaptureLock {
     /// Acquire the capture lock for `root`, blocking until any concurrent database capture finishes.
@@ -134,11 +134,18 @@ impl CaptureLock {
             options.share_mode(0x0000_0003).custom_flags(0x0020_0000);
         }
         let file = options.open(root.join(CAPTURE_LOCK))?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(std::io::Error::other("the backup capture state is not a regular file"));
+        }
         #[cfg(unix)]
         rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive).map_err(std::io::Error::from)?;
         #[cfg(not(unix))]
         file.lock()?;
         Ok(Self(file))
+    }
+
+    pub(crate) fn file(&mut self) -> &mut File {
+        &mut self.0
     }
 }
 
@@ -529,6 +536,9 @@ pub(crate) fn refuse_unsafe_parent(_parent: &Path) -> anyhow::Result<()> {
 /// rename can swap them) and the directory's own ACL must not let another account replace children.
 pub(crate) struct PinnedDir {
     path: PathBuf,
+    id: EntryId,
+    #[cfg(unix)]
+    _dir: File,
     #[cfg(windows)]
     _handles: (File, Vec<File>),
 }
@@ -539,6 +549,11 @@ impl PinnedDir {
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
+
+    pub(crate) fn verify(&self) -> anyhow::Result<()> {
+        ensure!(EntryId::at(&self.path) == Some(self.id), "the opened directory was replaced");
+        Ok(())
+    }
 }
 
 /// Pin `dir` (an existing directory) and its ancestors; see [`PinnedDir`].
@@ -548,11 +563,24 @@ pub(crate) fn pin_trusted_dir(dir: &Path) -> anyhow::Result<PinnedDir> {
     let handles = windows::pin_restore_parent(&path)
         .map_err(|_| anyhow::anyhow!("the restore destination must have a trusted parent directory"))?;
     refuse_unsafe_parent(&path)?;
-    Ok(PinnedDir {
+    #[cfg(unix)]
+    let dir = open_entry(&path)?;
+    #[cfg(unix)]
+    let id = EntryId::of_handle(&dir);
+    #[cfg(windows)]
+    let id = EntryId::of_handle(&handles.0);
+    #[cfg(not(any(unix, windows)))]
+    let id = EntryId::at(&path);
+    let pinned = PinnedDir {
         path,
+        id: id.context("identifying the opened directory")?,
+        #[cfg(unix)]
+        _dir: dir,
         #[cfg(windows)]
         _handles: handles,
-    })
+    };
+    pinned.verify()?;
+    Ok(pinned)
 }
 
 /// `canonicalize`, minus Windows' `\\?\` for a plain drive path (`\\?\C:\x` is `C:\x`).
@@ -621,8 +649,8 @@ pub(crate) fn create_private_dir(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir(path)
 }
 
-/// Sync a directory's entries to disk. Unix fsyncs the directory; on Windows the standard library
-/// cannot open a directory for flushing and NTFS journals directory changes, so it is a no-op.
+/// Sync directory entries on platforms that support it here. The Windows publishing paths use
+/// their own native moves where needed. Pool cleanup requires the stricter barrier below.
 pub(crate) fn sync_dir(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -633,6 +661,34 @@ pub(crate) fn sync_dir(path: &Path) -> std::io::Result<()> {
         let _ = path;
         Ok(())
     }
+}
+
+/// The backup cleanup acknowledgement needs a directory-entry durability barrier before the
+/// queue on a potentially different volume is committed.
+pub(crate) fn sync_pool_directory(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        sync_dir(path)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// Publish a verified replacement beside its canonical name with a single native move.
+pub(crate) fn replace_pool_file(staged: &Path, target: &Path) -> std::io::Result<()> {
+    if staged.parent() != target.parent() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    match target.symlink_metadata() {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => return Err(std::io::Error::other("the pool target is not a regular file")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    std::fs::rename(staged, target)
 }
 
 /// Make an existing directory owner-only when another account can read it. Unix: mode 0700 (the
