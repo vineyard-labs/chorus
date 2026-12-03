@@ -22,9 +22,9 @@ History: this file and `docs/NOTES.md` were compacted on 2026-11-05. The full lo
 
 ## Now
 
-- **In progress:** —
-- **Owner:** —
-- **Next concrete step:** Review and run the combined Android/performance gate for the three Wave 11 fixes; see the shared orchestration state for the separate restore-authentication decision and merge order.
+- **In progress:** W11-RESTORE-AUTH
+- **Owner:** GPT-6-sol, 2026-12-03
+- **Next concrete step:** Review the D-488 design for server-authored provenance and legacy backups, implement with conformance checks, then run the combined Android and performance gate for Wave 11.
 - **Notes:** Wave 8 built 2026-11-14/15: D-137, D-138 (D-159), D-133 (D-160), D-132 (D-162), custom emoji and the tablet panes on Android. Known follow-ups: a REST page from before a join is slow with history denied (a floor in messages::list would fix it); opaque member ids still reach other accounts with member names off (D-160); Android draws animated custom emoji as their first frame; chorus_core::emoji::valid_name is not in the FFI (Android has a regex copy). Before a gate or deploy from the main checkout: dot-source F:/DunBuild/chorus-env.ps1 first. Plan: docs/handoff/ui21-plan.md. Current orchestrator state, every lane and the merge plan live in F:/DunBuild/revisit-scratch/STATE.md (read with ORCHESTRATOR-README.md; ORCHESTRATOR-HANDOFF.md is the log).
 
 The three Wave 11 fixes and regression tests are in the Wave 11 worktree. The source diff and Rust
@@ -147,6 +147,7 @@ Deployed 2026-11-06; the live-DB audit found nothing. Left: the
 - [x] W11-FENCE Serialize socket push authorization with hello publication.
 - [x] W11-SNAPSHOT Tie the web fast-start snapshot to the save that produced it.
 - [x] W11-ROLE Use the core projection for the reference world's role assignments.
+- [~] W11-RESTORE-AUTH Authenticate server-authored restore records with an older-backup compatibility path (D-488).
 
 ### REVISIT — track F federation (R11)
 

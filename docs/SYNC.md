@@ -933,6 +933,12 @@ user action
    one it has a copy of (the web app: a blob still queued or kept in its cache; `HEAD` first, so
    one the server has is skipped). Found by the chaos test (§9.3).
 
+**Server-authored records (D-488, implementation pending).** Restore replay will check a
+server-key authenticator before granting server authority to records returned by a device.
+An older backup remains a supported source for the records it contains. The compatibility
+design will specify how to handle unsigned device copies, recover the server key and
+support devices that predate authenticated records.
+
 This is how "phone as full replica" (D-043) restores data written after the last backup. A CLI
 `chorus-server reconcile-status` (and, for admins, `GET /admin/health` → `restore_window` and the
 web app's *Your data* page) shows which devices have reconciled since the restore: a device
