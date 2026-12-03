@@ -164,6 +164,8 @@ enum Limit<'m> {
     Payload(&'m Value),
     /// An authenticated or directly supplied plaintext value read into a sealed slot.
     ValueDepth(&'m Value),
+    /// A borrowed replacement envelope before it is copied into the finished payload.
+    EnvelopeDepth(&'m Value),
     /// A plaintext slot's container depth (`1 + segments.len()`, counting the outer op and payload),
     /// which must leave room for a `w` envelope within [`OP_DEPTH`] (b3-r3 A2, r7 finding 3).
     SlotDepth { position: usize },
@@ -260,6 +262,16 @@ fn limits(limit: Limit<'_>) -> Result<(), Exceeded> {
                     code: "bad_input",
                     record: false,
                     reason: "the plaintext nests deeper than the value depth limit",
+                });
+            }
+            Ok(())
+        }
+        Limit::EnvelopeDepth(value) => {
+            if exceeds_depth(value, ENVELOPE_DEPTH) {
+                return Err(Exceeded {
+                    code: "bad_input",
+                    record: false,
+                    reason: "the replacement envelope nests deeper than an envelope",
                 });
             }
             Ok(())
@@ -875,6 +887,8 @@ pub fn finish(
         }
         let segments =
             classified.segments(path).ok_or_else(|| format!("{kind}: the sealed path {path} has no segments"))?;
+        limits(Limit::EnvelopeDepth(envelope))
+            .map_err(|e| Failure::at(path, e.code, Some(e.reason.to_string())).error(kind))?;
         if !set(&mut out, segments, envelope.clone(), &out_index) {
             return Err(format!("{kind}: {path} is not in the payload"));
         }
@@ -3615,6 +3629,19 @@ mod open_tests {
     }
 
     #[test]
+    fn finish_refuses_an_overdeep_replacement_at_its_slot() {
+        let payload = json!({"channel_id": "ch1", "text": "a message"});
+        let op = parts("message.send", &payload);
+        let planned = plan(op, None).unwrap();
+        let mut too_deep = Value::Null;
+        for _ in 0..OP_DEPTH {
+            too_deep = Value::Array(vec![too_deep]);
+        }
+        let error = finish(op, None, &planned.input, &[("text".into(), too_deep)]).unwrap_err();
+        assert_eq!(error, "message.send: text: bad_input (the replacement envelope nests deeper than an envelope)");
+    }
+
+    #[test]
     fn finish_refuses_null_in_planned_slots() {
         // laneB E1 r7 finding 1: `finish` must refuse `Value::Null` in any planned slot rather than
         // wiping the field to `null` (which `present` skips on `Reader::Sent`, returning a record
@@ -4608,6 +4635,14 @@ mod open_tests {
                     let func = enclosing_fn(&spans, at).unwrap_or("");
                     let ok = match (rel.as_str(), marker) {
                         (r, _) if r == op_rel && op_allowed.iter().any(|r| r.contains(&at)) => true,
+                        // Bound the borrowed envelope before finish clones it into the accepted payload.
+                        (r, "limits(")
+                            if r == op_rel
+                                && func == "finish"
+                                && text[at..].starts_with("limits(Limit::EnvelopeDepth(envelope))") =>
+                        {
+                            true
+                        }
                         ("crates/chorus-core/src/seal/cipher.rs", "held(") if func == "open" => true,
                         ("crates/chorus-core/src/seal/pad.rs", "is_padded_len(") if func == "is_padded_len" => true,
                         ("crates/chorus-core/src/seal/file.rs", "is_padded_len(") if func == "parse" => true,
