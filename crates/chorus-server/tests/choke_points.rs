@@ -474,7 +474,10 @@ fn the_backup_pool_protocol_is_written_down_in_one_module() {
     for (name, allowed) in [
         ("POOL_ID_FILE", &["backup.rs", "data_locations.rs"][..]),
         ("drop_purged_pool_blobs(", &["backup.rs", "purge.rs"][..]),
-        ("sync_pool_directory(", &["backup.rs", "private_fs.rs"][..]),
+        ("pool_references(", &["backup.rs"][..]),
+        ("clean_pool_entries(", &["backup.rs"][..]),
+        ("reclaim_pool_held(", &["backup.rs"][..]),
+        ("sync_cleanup(", &["backup.rs", "private_fs/held.rs"][..]),
     ] {
         let violations = occurrences(&files, name, allowed);
         assert!(violations.is_empty(), "{name} is used outside the pool protocol: {violations:?}");
@@ -484,7 +487,7 @@ fn the_backup_pool_protocol_is_written_down_in_one_module() {
 /// Astra R2-12 (D-443): which attachments a snapshot holds is one SQL statement, written once in
 /// the whole production tree (`backup::snapshot_blobs`, which the writer and the inventory check
 /// share), and the shard layout of a blob name (`[..2]`/`[2..4]` of its hash) is spelled only by
-/// `blobs::sharded`.
+/// `blobs::blob_shards`.
 #[test]
 fn snapshot_eligibility_and_shard_names_are_answered_once() {
     let files = production_sources(&source_root());
@@ -492,7 +495,7 @@ fn snapshot_eligibility_and_shard_names_are_answered_once() {
     assert_eq!(inventory.len(), 1, "the snapshot's attachment inventory is written more than once: {inventory:?}");
     assert!(inventory[0].starts_with("backup.rs:"), "{inventory:?}");
     let shards = occurrences(&files, "[2..4]", &["blobs.rs"]);
-    assert!(shards.is_empty(), "a blob's shard layout is spelled outside blobs::sharded:\n{}", shards.join("\n"));
+    assert!(shards.is_empty(), "a blob's shard layout is spelled outside blobs::blob_shards:\n{}", shards.join("\n"));
 }
 
 /// Round 7 findings 1-3, round 4 finding 4, round 5 rule 4 (D-443 (a)): "would a restore accept this

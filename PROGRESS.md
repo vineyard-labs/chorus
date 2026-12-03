@@ -24,8 +24,8 @@ History: this file and `docs/NOTES.md` were compacted on 2026-11-05. The full lo
 
 - **In progress:** G4
 - **Owner:** GPT-6-sol (D7 local backups), 2026-12-04
-- **Next concrete step:** Implement D7 round 14 directory-handle anchoring using the recorded design. The two test fixtures passed targeted checks. Keep merge on hold for the remaining pool fixes.
-- **Notes:** Targeted tests passed on Windows and Linux with isolated fixtures. Windows retains pool cleanup debt when directory durability cannot be confirmed. See docs/OPS.md and F:/DunBuild/revisit-scratch/d7-narrow-r13-report.md. Preserve .d7-round7-split/.
+- **Next concrete step:** Close the remaining Unix pathname gaps in snapshot verification, retention, sweep and pre-migration work. Keep the D7 merge held through versioned pool enrollment, rollback publication, origin-scoped tickets and the combined gate.
+- **Notes:** D7 round 14a pool anchoring passed targeted verification on Windows and isolated native Linux. Windows retains pool cleanup debt when directory durability cannot be confirmed. See docs/NOTES.md §D7 round 14a and F:/DunBuild/revisit-scratch/d7-r14a-sol-report.md for the source and log evidence. Offsite remains parked under D-466. Preserve .d7-round7-split/.
 
 ### SEC1: what is done and what is left
 
@@ -295,3 +295,4 @@ Newest last. Format: `YYYY-MM-DD agent — what happened (commit)`. Entries befo
 - 2026-12-03 GPT-6-sol — D7 local backup round 13 (D-466) records capture order, replaces pooled attachments atomically, recovers interrupted cleanup and binds configured destinations to a persistent pool identity. Synthetic Windows and Linux targeted tests passed. The combined gate belongs to the orchestrator.
 
 - 2026-12-04 GPT-6-sol — D7 round 14 test setup: the alternate-pool fixture uses the purge-owned live-file removal, and WebSocket setup rechecks the peer while the socket is idle. Both regressions and the data-location source guard passed in isolation.
+- 2026-12-04 GPT-6-sol — D7 round 14a binds pooled attachment reads, writes and cleanup to the held pool claim. Unix directory-switch regressions restore the replacement pool and prove purge debt stays pending until the original returns. Windows and native Linux targeted suites, Windows Clippy and format checks passed.

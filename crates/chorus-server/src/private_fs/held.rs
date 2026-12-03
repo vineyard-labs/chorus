@@ -1,0 +1,307 @@
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io;
+use std::marker::PhantomData;
+use std::path::{Component, Path, PathBuf};
+
+#[cfg(unix)]
+use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
+
+#[derive(PartialEq, Eq)]
+pub(super) enum EntryKind {
+    Directory,
+    File,
+    Other,
+}
+
+/// An opened directory. On Unix every child lookup uses its descriptor. On Windows a child
+/// also holds a no-delete-share handle, and borrows its parent so the entire path stays pinned.
+pub(crate) struct HeldDir<'parent> {
+    path: PathBuf,
+    file: File,
+    parent: PhantomData<&'parent ()>,
+}
+
+impl<'parent> HeldDir<'parent> {
+    pub(super) fn new(path: PathBuf, file: File) -> Self {
+        Self { path, file, parent: PhantomData }
+    }
+
+    /// The spelling used when opened, for messages and test hooks. It can go stale on Unix.
+    pub(crate) fn display_path(&self) -> &Path {
+        &self.path
+    }
+
+    #[cfg(unix)]
+    pub(super) fn handle(&self) -> &File {
+        &self.file
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn matches_entry(&self, path: &Path) -> bool {
+        super::matches_handle(path, &self.file)
+    }
+
+    pub(crate) fn names(&self) -> io::Result<impl Iterator<Item = io::Result<OsString>>> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            Ok(fs::Dir::read_from(&self.file)?.filter_map(|entry| match entry {
+                Ok(entry) => {
+                    let name = entry.file_name().to_bytes();
+                    (!matches!(name, b"." | b"..")).then(|| Ok(OsStr::from_bytes(name).to_os_string()))
+                }
+                Err(error) => Some(Err(error.into())),
+            }))
+        }
+        #[cfg(not(unix))]
+        Ok(std::fs::read_dir(&self.path)?.map(|entry| entry.map(|entry| entry.file_name())))
+    }
+
+    #[cfg(unix)]
+    fn kind(&self, name: &OsStr) -> io::Result<EntryKind> {
+        let stat = fs::statat(&self.file, component(name)?, AtFlags::SYMLINK_NOFOLLOW)?;
+        Ok(match FileType::from_raw_mode(stat.st_mode) {
+            FileType::Directory => EntryKind::Directory,
+            FileType::RegularFile => EntryKind::File,
+            _ => EntryKind::Other,
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn kind(&self, name: &OsStr) -> io::Result<EntryKind> {
+        let info = self.path.join(component(name)?).symlink_metadata()?;
+        Ok(if info.is_dir() {
+            // A directory with a non-link reparse tag can still contain a retained snapshot.
+            // Classify it as a directory so a refused child open stops cleanup.
+            EntryKind::Directory
+        } else if info.is_file() && !is_link(&info) {
+            EntryKind::File
+        } else {
+            EntryKind::Other
+        })
+    }
+
+    pub(crate) fn has_entry(&self, name: impl AsRef<OsStr>) -> io::Result<bool> {
+        exists(self.kind(name.as_ref())).map(|kind| kind.is_some())
+    }
+
+    pub(crate) fn is_file(&self, name: impl AsRef<OsStr>) -> io::Result<bool> {
+        exists(self.kind(name.as_ref())).map(|kind| kind == Some(EntryKind::File))
+    }
+
+    pub(crate) fn is_dir(&self, name: impl AsRef<OsStr>) -> io::Result<bool> {
+        exists(self.kind(name.as_ref())).map(|kind| kind == Some(EntryKind::Directory))
+    }
+
+    pub(crate) fn child(&self, name: impl AsRef<OsStr>) -> io::Result<HeldDir<'_>> {
+        let name = component(name.as_ref())?;
+        let path = self.path.join(name);
+        #[cfg(unix)]
+        let file = super::open_child_dir(&self.file, &path)?;
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .access_mode(1) // FILE_LIST_DIRECTORY
+                .share_mode(3) // FILE_SHARE_READ | FILE_SHARE_WRITE
+                .custom_flags(0x0220_0000) // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+                .open(&path)?
+        };
+        #[cfg(not(any(unix, windows)))]
+        let file = File::open(&path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_dir() || is_link(&metadata) {
+            return Err(io::Error::other("a backup directory entry is not a plain directory"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o022 != 0 {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "a backup child directory is not trusted"));
+            }
+        }
+        Ok(HeldDir::new(path, file))
+    }
+
+    pub(crate) fn create_child(&self, name: impl AsRef<OsStr>) -> io::Result<HeldDir<'_>> {
+        let name = component(name.as_ref())?;
+        self.mkdir(name)?;
+        self.child(name)
+    }
+
+    pub(crate) fn ensure_child(&self, name: impl AsRef<OsStr>) -> io::Result<HeldDir<'_>> {
+        let name = component(name.as_ref())?;
+        match self.child(name) {
+            Ok(dir) => return Ok(dir),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        match self.mkdir(name) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        self.child(name)
+    }
+
+    fn mkdir(&self, name: &OsStr) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            fs::mkdirat(&self.file, name, Mode::RWXU).map_err(io::Error::from)
+        }
+        #[cfg(not(unix))]
+        super::create_private_dir(&self.path.join(name))
+    }
+
+    pub(crate) fn read(&self, name: impl AsRef<OsStr>) -> io::Result<File> {
+        self.open_regular(name.as_ref(), false, false, 7)
+    }
+
+    pub(crate) fn open_or_create(&self, name: impl AsRef<OsStr>, share: u32) -> io::Result<File> {
+        self.open_regular(name.as_ref(), true, true, share)
+    }
+
+    pub(crate) fn open_existing_for_sync(&self, name: impl AsRef<OsStr>) -> io::Result<File> {
+        self.open_regular(name.as_ref(), true, false, 7)
+    }
+
+    fn open_regular(&self, name: &OsStr, write: bool, create: bool, share: u32) -> io::Result<File> {
+        let name = component(name)?;
+        if matches!(exists(self.kind(name))?, Some(kind) if kind != EntryKind::File) {
+            return Err(io::Error::other("a backup pool entry is not a regular file"));
+        }
+        #[cfg(unix)]
+        let file = {
+            let _ = share;
+            let access = if write { OFlags::RDWR } else { OFlags::RDONLY };
+            let create = if create { OFlags::CREATE } else { OFlags::empty() };
+            fs::openat(
+                &self.file,
+                name,
+                access | create | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                Mode::RUSR | Mode::WUSR,
+            )
+            .map(File::from)?
+        };
+        #[cfg(not(unix))]
+        let file = {
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true).write(write).create(create).truncate(false);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                options.share_mode(share).custom_flags(0x0020_0000);
+            }
+            #[cfg(not(windows))]
+            let _ = share;
+            options.open(self.path.join(name))?
+        };
+        let info = file.metadata()?;
+        if !info.is_file() || is_link(&info) {
+            return Err(io::Error::other("a backup pool entry is not a regular file"));
+        }
+        Ok(file)
+    }
+
+    pub(crate) fn create_file(&self, name: impl AsRef<OsStr>) -> io::Result<File> {
+        let name = component(name.as_ref())?;
+        #[cfg(unix)]
+        {
+            Ok(fs::openat(
+                &self.file,
+                name,
+                OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )?
+            .into())
+        }
+        #[cfg(not(unix))]
+        super::create_private_file(&self.path.join(name))
+    }
+
+    pub(crate) fn remove_file(&self, name: impl AsRef<OsStr>) -> io::Result<bool> {
+        let name = component(name.as_ref())?;
+        match exists(self.kind(name))? {
+            Some(EntryKind::File) => {}
+            None => return Ok(false),
+            Some(_) => return Err(io::Error::other("a backup pool entry is not a regular file")),
+        }
+        #[cfg(unix)]
+        let result = fs::unlinkat(&self.file, name, AtFlags::empty()).map_err(io::Error::from);
+        #[cfg(not(unix))]
+        let result = std::fs::remove_file(self.path.join(name));
+        exists(result).map(|result| result.is_some())
+    }
+
+    pub(crate) fn replace_file(&self, source: impl AsRef<OsStr>, target: impl AsRef<OsStr>) -> io::Result<()> {
+        let source = component(source.as_ref())?;
+        let target = component(target.as_ref())?;
+        if !self.is_file(source)? || matches!(exists(self.kind(target))?, Some(kind) if kind != EntryKind::File) {
+            return Err(io::Error::other("a backup pool entry is not a regular file"));
+        }
+        #[cfg(unix)]
+        {
+            fs::renameat(&self.file, source, &self.file, target).map_err(io::Error::from)
+        }
+        #[cfg(not(unix))]
+        std::fs::rename(self.path.join(source), self.path.join(target))
+    }
+
+    pub(crate) fn rename_no_replace(&self, source: impl AsRef<OsStr>, target: impl AsRef<OsStr>) -> io::Result<()> {
+        let source = component(source.as_ref())?;
+        let target = component(target.as_ref())?;
+        super::move_no_replace(&self.file, source, &self.file, target, &self.path.join(source), &self.path.join(target))
+    }
+
+    pub(crate) fn make_private(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            super::make_dir_private(self.handle())
+        }
+        #[cfg(not(unix))]
+        super::ensure_private_dir(&self.path)
+    }
+
+    pub(crate) fn sync(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        self.file.sync_all()?;
+        Ok(())
+    }
+
+    pub(crate) fn sync_cleanup(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            self.sync()
+        }
+        #[cfg(not(unix))]
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+pub(crate) fn exists<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn component(name: &OsStr) -> io::Result<&OsStr> {
+    let mut parts = Path::new(name).components();
+    // Equality rejects trailing separators and other spellings normalized by Path.
+    if matches!(parts.next(), Some(Component::Normal(part)) if part == name) && parts.next().is_none() {
+        return Ok(name);
+    }
+    Err(io::ErrorKind::InvalidInput.into())
+}
+
+fn is_link(info: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        info.file_attributes() & 0x0400 != 0
+    }
+    #[cfg(not(windows))]
+    info.is_symlink()
+}

@@ -125,6 +125,44 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   `finally`. A `cargo fmt`/`cargo test` started outside the lock can hang on another gate's package
   cache lock - format with the toolchain's `rustfmt.exe` directly when that happens.
 
+## D7 round 14a local backup handoff
+
+The typed shared and exclusive claims in `private_fs.rs` own the pinned root. The Unix
+`HeldDir` in `private_fs/held.rs` uses directory-relative no-follow opens and stats, preserves
+native names and syncs open directories. Windows pins the root and ancestors, then holds each
+opened child against deletion and rejects reparse points. A snapshot directory with a non-link
+reparse tag still counts as a candidate, so a refused open blocks cleanup. Windows retains the
+ordinary publication contract and reports `Unsupported` for the pool cleanup directory barrier.
+
+- `PoolLock`, `CaptureLock`, the pool ID and local reclaim marker use the open root. Capture
+  state and its per-snapshot receipt are written and synced through opened handles.
+  `pool_references` reads marker presence and a bounded manifest from each held snapshot
+  directory. Purge, direct reclaim, after-writer reclaim and rotation's reclaim share that
+  rule and clean the shards belonging to their claim. Sibling digest, file sync, replacement
+  and unlink use the same shard handle. Cleanup syncs leaf to root, including surviving
+  ancestors when a purge shard is already absent. Purge checks the original root and
+  configured spelling before returning durable hashes to the queue.
+- The shared writer opens or creates the shard under its claim, reads the existing hash there,
+  writes and syncs the part, and publishes or removes that part within the same directory.
+  Snapshot staging, scratch lock, manifest creation, final no-replace rename and root sync
+  also use held directories. Moving the root before a subsequent location check can leave an
+  interrupted attempt in the original directory for a later sweep.
+- **Merge hold.** On Unix, `take_with_sync_dir` still passes the staging pathname to SQLite
+  for `VACUUM INTO`, digesting, reads of the copied DB and the restore check.
+  `check_restorable` still reads through paths and can write or clear a verified marker on
+  a replacement root. The final stage rename anchors the parent directory. A replacement
+  child at the stage name can still be published after the original handle closes.
+  `rotate_in` and `remove_doomed` still select, verify and remove snapshots by path, so a swap
+  can occur between evidence and rename. `sweep_unfinished_older`,
+  `discard_unfinished_snapshot` and the restore scratch sweep still identify and remove by
+  path. Pre-migration capture holds the root lock but stages, reads, publishes and syncs its
+  SQLite image by path. `rotate_pre_migration_in` checks and unlinks by path. These paths
+  require the held-entry evidence and private verification bridge described in round 14
+  design §3. Root admission also still creates missing components by canonical pathname in
+  `pin_new_root` and takes legacy SQLite evidence by pathname in `legacy_pool_evidence`.
+  Identity admission, origin-scoped debt, rollback publication collisions and the combined
+  gate are also outstanding. Offsite remains parked under D-466.
+
 ## Fixtures and the shared core
 
 - `CHORUS_FIXTURES_BLESS=1 cargo test -p chorus-core --test fixtures` rewrites *every* fixture file

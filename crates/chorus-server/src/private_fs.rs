@@ -7,8 +7,12 @@
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, ensure};
+
+mod held;
+pub(crate) use held::{HeldDir, exists};
 
 #[cfg(windows)]
 pub(crate) mod windows;
@@ -32,6 +36,12 @@ impl RunLock {
     /// it and the runner cannot tell it apart — which is the safe answer.
     pub(crate) fn hold(path: &Path) -> std::io::Result<Self> {
         let file = open_lock_file(path, true)?;
+        lock_exclusive(&file)?;
+        Ok(Self(file))
+    }
+
+    pub(crate) fn hold_in(dir: &HeldDir<'_>) -> std::io::Result<Self> {
+        let file = dir.open_or_create(SCRATCH_MARKER, 0)?;
         lock_exclusive(&file)?;
         Ok(Self(file))
     }
@@ -115,62 +125,74 @@ pub(crate) const POOL_LOCK: &str = ".chorus-pool";
 pub(crate) const CAPTURE_LOCK: &str = ".chorus-capture";
 
 /// Exclusive advisory claim held across snapshot naming, SQLite capture, and capture-time sampling.
-pub(crate) struct CaptureLock(File);
+pub(crate) struct CaptureLock {
+    file: File,
+    root: PinnedDir,
+}
 
 impl CaptureLock {
-    /// Acquire the capture lock for `root`, blocking until any concurrent database capture finishes.
-    pub(crate) fn acquire(root: &Path) -> std::io::Result<Self> {
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
+    /// Acquire the capture lock for the held directory, blocking on a concurrent capture.
+    pub(crate) fn acquire(root: &PinnedDir) -> std::io::Result<Self> {
+        let file = root.directory().open_or_create(CAPTURE_LOCK, 3)?;
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
-            options.mode(0o600);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            options.share_mode(0x0000_0003).custom_flags(0x0020_0000);
-        }
-        let file = options.open(root.join(CAPTURE_LOCK))?;
-        if !file.metadata()?.file_type().is_file() {
-            return Err(std::io::Error::other("the backup capture state is not a regular file"));
-        }
-        #[cfg(unix)]
-        rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive).map_err(std::io::Error::from)?;
+        lock_exclusive(&file)?;
         #[cfg(not(unix))]
         file.lock()?;
-        Ok(Self(file))
+        Ok(Self { file, root: root.clone() })
+    }
+
+    pub(crate) fn root(&self) -> &PinnedDir {
+        &self.root
     }
 
     pub(crate) fn file(&mut self) -> &mut File {
-        &mut self.0
+        &mut self.file
     }
 }
 
 /// A claim on a backup directory's pool. Several backups may run at once (shared); the reclaim of
 /// unreferenced pool files runs only when none does (exclusive), so it never removes a file a run is
 /// copying or has just published.
-pub(crate) struct PoolLock(#[allow(dead_code)] File);
+pub(crate) struct Shared;
+pub(crate) struct Exclusive;
 
-impl PoolLock {
+pub(crate) struct PoolLock<Access> {
+    _file: File,
+    root: PinnedDir,
+    access: std::marker::PhantomData<Access>,
+}
+
+impl<Access> PoolLock<Access> {
+    fn new(file: File, root: &PinnedDir) -> Self {
+        Self { _file: file, root: root.clone(), access: std::marker::PhantomData }
+    }
+
+    pub(crate) fn root(&self) -> &PinnedDir {
+        &self.root
+    }
+
+    pub(crate) fn directory(&self) -> &HeldDir<'_> {
+        self.root.directory()
+    }
+}
+
+impl PoolLock<Shared> {
     /// Join the runs copying into the pool; fails only when the pool cannot be locked at all.
-    pub(crate) fn share(root: &Path) -> std::io::Result<Self> {
-        let file = open_pool_lock(root, true, true)?;
+    pub(crate) fn share(root: &PinnedDir) -> std::io::Result<Self> {
+        let file = open_pool_lock(root, true)?;
         #[cfg(unix)]
         rustix::fs::flock(&file, rustix::fs::FlockOperation::LockShared).map_err(std::io::Error::from)?;
-        Ok(Self(file))
+        Ok(Self::new(file, root))
     }
 
     /// Try once to join the runs copying into the pool without blocking. Returns `Ok(None)` when an
     /// exclusive holder owns the pool right now, and propagates non-contention I/O errors immediately.
     #[cfg_attr(unix, allow(dead_code))]
-    pub(crate) fn try_share(root: &Path) -> std::io::Result<Option<Self>> {
+    pub(crate) fn try_share(root: &PinnedDir) -> std::io::Result<Option<Self>> {
         #[cfg(windows)]
         {
-            match open_pool_lock(root, true, true) {
-                Ok(file) => Ok(Some(Self(file))),
+            match open_pool_lock(root, true) {
+                Ok(file) => Ok(Some(Self::new(file, root))),
                 Err(error)
                     if error.kind() == std::io::ErrorKind::WouldBlock
                         || matches!(error.raw_os_error(), Some(32 | 33)) =>
@@ -182,12 +204,12 @@ impl PoolLock {
         }
         #[cfg(not(windows))]
         {
-            let file = open_pool_lock(root, true, true)?;
+            let file = open_pool_lock(root, true)?;
             #[cfg(unix)]
             {
                 use rustix::fs::{FlockOperation, flock};
                 match flock(&file, FlockOperation::NonBlockingLockShared) {
-                    Ok(()) => Ok(Some(Self(file))),
+                    Ok(()) => Ok(Some(Self::new(file, root))),
                     Err(err) => {
                         let io = std::io::Error::from(err);
                         if io.kind() == std::io::ErrorKind::WouldBlock { Ok(None) } else { Err(io) }
@@ -196,31 +218,34 @@ impl PoolLock {
             }
             #[cfg(not(any(unix, windows)))]
             {
-                Ok(Some(Self(file)))
+                Ok(Some(Self::new(file, root)))
             }
         }
     }
+}
 
+impl PoolLock<Exclusive> {
     /// The reclaimer's claim: `None` while any run holds the pool, which is not a failure (the next
     /// rotation asks again).
-    pub(crate) fn try_exclusive(root: &Path) -> std::io::Result<Option<Self>> {
+    pub(crate) fn try_exclusive(root: &PinnedDir) -> std::io::Result<Option<Self>> {
         #[cfg(windows)]
         {
             // the exclusive share mode is taken by the open itself, and a run holding it makes this
             // one fail; any failure here means "someone may be using the pool", never an error
-            Ok(open_pool_lock(root, true, false).ok().map(Self))
+            Ok(open_pool_lock(root, false).ok().map(|file| Self::new(file, root)))
         }
         #[cfg(not(windows))]
         {
-            let file = open_pool_lock(root, true, true)?;
+            let file = open_pool_lock(root, true)?;
             #[cfg(unix)]
             {
                 use rustix::fs::{FlockOperation, flock};
-                Ok(matches!(flock(&file, FlockOperation::NonBlockingLockExclusive), Ok(())).then_some(Self(file)))
+                Ok(matches!(flock(&file, FlockOperation::NonBlockingLockExclusive), Ok(()))
+                    .then_some(Self::new(file, root)))
             }
             #[cfg(not(any(unix, windows)))]
             {
-                Ok(Some(Self(file)))
+                Ok(Some(Self::new(file, root)))
             }
         }
     }
@@ -229,28 +254,8 @@ impl PoolLock {
 /// Open the pool's lock file without following a link, in a directory Chorus marked. On Windows
 /// `shared` is the claim itself: a shared open (all sharing allowed) coexists with other runs, an
 /// exclusive one takes no sharing at all.
-fn open_pool_lock(root: &Path, create: bool, shared: bool) -> std::io::Result<File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true).write(true);
-    if create {
-        options.create(true).truncate(false);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let _ = shared;
-        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
-        options.mode(0o600);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        let share = if shared { 0x0000_0007 } else { 0 };
-        options.share_mode(share).custom_flags(0x0020_0000);
-    }
-    #[cfg(not(any(unix, windows)))]
-    let _ = shared;
-    options.open(root.join(POOL_LOCK))
+fn open_pool_lock(root: &PinnedDir, shared: bool) -> std::io::Result<File> {
+    root.directory().open_or_create(POOL_LOCK, if shared { 7 } else { 0 })
 }
 
 /// The ordinary restore (and the check) stages into `chorus-restore-<16 hex>/` in the destination's
@@ -534,24 +539,31 @@ pub(crate) fn refuse_unsafe_parent(_parent: &Path) -> anyhow::Result<()> {
 /// this user or root and not be writable by others (sticky ancestors aside), so no other account can
 /// replace one; on Windows the directory and each ancestor are held open without delete sharing (no
 /// rename can swap them) and the directory's own ACL must not let another account replace children.
+#[derive(Clone)]
 pub(crate) struct PinnedDir {
-    path: PathBuf,
+    directory: Arc<HeldDir<'static>>,
     id: EntryId,
-    #[cfg(unix)]
-    _dir: File,
     #[cfg(windows)]
-    _handles: (File, Vec<File>),
+    _ancestors: Arc<Vec<File>>,
 }
 
 impl PinnedDir {
-    /// The directory, canonical (without a Windows `\\?\` prefix when it is a plain drive path):
-    /// the name every path under it is built from, so no alias in the configured name is followed.
+    /// The directory's canonical spelling at the time it was opened.
     pub(crate) fn path(&self) -> &Path {
-        &self.path
+        self.directory.display_path()
+    }
+
+    pub(crate) fn directory(&self) -> &HeldDir<'_> {
+        &self.directory
     }
 
     pub(crate) fn verify(&self) -> anyhow::Result<()> {
-        ensure!(EntryId::at(&self.path) == Some(self.id), "the opened directory was replaced");
+        ensure!(EntryId::at(self.path()) == Some(self.id), "the opened directory was replaced");
+        Ok(())
+    }
+
+    pub(crate) fn verify_location(&self, requested: &Path) -> anyhow::Result<()> {
+        ensure!(EntryId::at(&plain_canonical(requested)?) == Some(self.id), "the configured directory was replaced");
         Ok(())
     }
 }
@@ -560,24 +572,17 @@ impl PinnedDir {
 pub(crate) fn pin_trusted_dir(dir: &Path) -> anyhow::Result<PinnedDir> {
     let path = plain_canonical(dir).context("the directory does not exist")?;
     #[cfg(windows)]
-    let handles = windows::pin_restore_parent(&path)
+    let (file, ancestors) = windows::pin_restore_parent(&path)
         .map_err(|_| anyhow::anyhow!("the restore destination must have a trusted parent directory"))?;
     refuse_unsafe_parent(&path)?;
-    #[cfg(unix)]
-    let dir = open_entry(&path)?;
-    #[cfg(unix)]
-    let id = EntryId::of_handle(&dir);
-    #[cfg(windows)]
-    let id = EntryId::of_handle(&handles.0);
-    #[cfg(not(any(unix, windows)))]
-    let id = EntryId::at(&path);
+    #[cfg(not(windows))]
+    let file = open_entry(&path)?;
+    let id = EntryId::of_handle(&file).context("identifying the opened directory")?;
     let pinned = PinnedDir {
-        path,
-        id: id.context("identifying the opened directory")?,
-        #[cfg(unix)]
-        _dir: dir,
+        directory: Arc::new(HeldDir::new(path, file)),
+        id,
         #[cfg(windows)]
-        _handles: handles,
+        _ancestors: Arc::new(ancestors),
     };
     pinned.verify()?;
     Ok(pinned)
@@ -663,42 +668,20 @@ pub(crate) fn sync_dir(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// The backup cleanup acknowledgement needs a directory-entry durability barrier before the
-/// queue on a potentially different volume is committed.
-pub(crate) fn sync_pool_directory(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        sync_dir(path)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        Err(std::io::ErrorKind::Unsupported.into())
-    }
-}
-
-/// Publish a verified replacement beside its canonical name with a single native move.
-pub(crate) fn replace_pool_file(staged: &Path, target: &Path) -> std::io::Result<()> {
-    if staged.parent() != target.parent() {
-        return Err(std::io::ErrorKind::InvalidInput.into());
-    }
-    match target.symlink_metadata() {
-        Ok(meta) if meta.file_type().is_file() => {}
-        Ok(_) => return Err(std::io::Error::other("the pool target is not a regular file")),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    std::fs::rename(staged, target)
-}
-
 /// Make an existing directory owner-only when another account can read it. Unix: mode 0700 (the
 /// entries inside become unreachable), verified via an `O_NOFOLLOW | O_DIRECTORY` descriptor owned
 /// by the current user. Windows: a protected DACL with one inheritable entry for the current user,
 /// which Windows propagates to what is already inside.
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 pub(crate) fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
-    use rustix::fs::{Mode, OFlags, fchmod, fstat, open};
+    use rustix::fs::{Mode, OFlags, open};
     let fd = open(path, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?;
+    make_dir_private(&fd)
+}
+
+#[cfg(unix)]
+fn make_dir_private(fd: impl rustix::fd::AsFd) -> std::io::Result<()> {
+    use rustix::fs::{Mode, fchmod, fstat};
     let stat = fstat(&fd)?;
     let uid = rustix::process::geteuid().as_raw();
     if u64::from(stat.st_uid) != u64::from(uid) {
@@ -773,16 +756,27 @@ fn native_move_no_replace(
     name: &std::ffi::OsStr,
     target: &Path,
 ) -> std::io::Result<()> {
+    move_no_replace(dir, STAGING.as_ref(), parent_dir, name, staging, target)
+}
+
+fn move_no_replace(
+    dir: &File,
+    source: &std::ffi::OsStr,
+    parent_dir: &File,
+    name: &std::ffi::OsStr,
+    staging: &Path,
+    target: &Path,
+) -> std::io::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     {
         let _ = (staging, target);
-        rustix::fs::renameat_with(dir, STAGING, parent_dir, name, rustix::fs::RenameFlags::NOREPLACE)
+        rustix::fs::renameat_with(dir, source, parent_dir, name, rustix::fs::RenameFlags::NOREPLACE)
             .map_err(std::io::Error::from)
     }
 
     #[cfg(windows)]
     {
-        let _ = (dir, parent_dir, name);
+        let _ = (dir, source, parent_dir, name);
         use windows::path_text;
         winsafe::MoveFileEx(path_text(staging)?, Some(path_text(target)?), winsafe::co::MOVEFILE::default())
             .map_err(|error| std::io::Error::from_raw_os_error(error.raw() as i32))
@@ -790,7 +784,7 @@ fn native_move_no_replace(
 
     #[cfg(not(any(windows, target_os = "linux", target_os = "android", target_vendor = "apple")))]
     {
-        let _ = (dir, parent_dir, name, staging, target);
+        let _ = (dir, source, parent_dir, name, staging, target);
         Err(std::io::ErrorKind::Unsupported.into())
     }
 }

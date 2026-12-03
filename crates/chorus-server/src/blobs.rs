@@ -85,7 +85,13 @@ struct Row {
 
 /// Where a blob's file lives under a blob directory (`ab/cd/abcd…`); `hash` is a [`valid_hash`].
 pub(crate) fn sharded(root: &std::path::Path, hash: &str) -> PathBuf {
-    root.join(&hash[..2]).join(&hash[2..4]).join(hash)
+    let (first, second) = blob_shards(hash);
+    root.join(first).join(second).join(hash)
+}
+
+/// Directory components of a validated blob hash, for callers operating on directory handles.
+pub(crate) fn blob_shards(hash: &str) -> (&str, &str) {
+    (&hash[..2], &hash[2..4])
 }
 
 /// How long an upload may sit unfinished before the server gives up on it: its declared bytes stop

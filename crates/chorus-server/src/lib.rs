@@ -101,7 +101,7 @@ pub fn open_and_migrate(cfg: &config::Config) -> anyhow::Result<Connection> {
         // (D-424; H2 closed the pre-migration copy's default permissions).
         let (root, pool) = backup::open_pool_root(&root, &conn, false)
             .map_err(backup::redacted("the backup pool could not be opened before migrating"))?;
-        let _capture = private_fs::CaptureLock::acquire(root.path())
+        let _capture = private_fs::CaptureLock::acquire(&root)
             .map_err(backup::redacted("the backup pool could not be locked before migrating"))?;
         backup::verify_pool_id(&root, &pool)?;
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis();
