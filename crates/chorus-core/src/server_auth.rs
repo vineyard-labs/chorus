@@ -21,6 +21,9 @@ const DOMAIN: &[u8] = b"chorus.server_auth\0";
 const VERSION: u8 = 1;
 const MAX_EVIDENCE_JSON_BYTES: usize = 8192;
 const MAX_OP_JSON_BYTES: usize = 512 * 1024;
+const EVIDENCE_FIELD: &str = "server_auth";
+// An escaped field name uses up to six bytes per ASCII character, plus quotes, colon and comma.
+const MAX_RECORD_JSON_BYTES: usize = MAX_OP_JSON_BYTES + MAX_EVIDENCE_JSON_BYTES + 6 * EVIDENCE_FIELD.len() + 4;
 const MAX_FIELD_BYTES: usize = 4096;
 const MAX_PAYLOAD_DEPTH: usize = 64;
 const MAX_CANONICAL_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
@@ -99,8 +102,8 @@ impl SigningSuite {
     }
 }
 
-/// The optional top-level server_auth field reserved for the future wire extension.
-#[derive(Debug, PartialEq, Eq, Serialize)]
+/// The optional top-level server_auth field.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct EvidenceV1 {
     v: u8,
     pub suite: SigningSuite,
@@ -154,6 +157,53 @@ impl EvidenceV1 {
     }
 }
 
+/// An op record ready for lossless relay. Decode from raw JSON with [`parse_record`].
+#[derive(Clone, Debug, Serialize)]
+#[serde(untagged)]
+pub enum Record {
+    Unsigned(Op),
+    WithEvidence(RecordWithEvidence),
+}
+
+/// A format-checked receipt and the single authoritative body it accompanies. Verification of
+/// the receipt and decisions about server authority belong to a separate boundary.
+#[derive(Clone, Debug, Serialize)]
+pub struct RecordWithEvidence {
+    #[serde(flatten)]
+    op: Op,
+    #[serde(rename = "server_auth")]
+    evidence: EvidenceV1,
+}
+
+impl RecordWithEvidence {
+    pub fn op(&self) -> &Op {
+        &self.op
+    }
+
+    pub fn evidence(&self) -> &EvidenceV1 {
+        &self.evidence
+    }
+}
+
+/// Decode a combined record, preserving the caller's legacy decoder for proof-free input.
+/// A top-level receipt, including an explicit null, selects strict decoding. The legacy decoder
+/// gets the original JSON text only when the receipt is absent.
+pub fn parse_record<'a>(
+    json: &'a str,
+    decode_unsigned: impl FnOnce(&'a str) -> Result<Op, serde_json::Error>,
+) -> Result<Record, FormatError> {
+    if !json::has_evidence(json)? {
+        return Ok(Record::Unsigned(decode_unsigned(json)?));
+    }
+    if json.len() > MAX_RECORD_JSON_BYTES {
+        return Err(FormatError::Limit("record JSON bytes"));
+    }
+    let raw = json::op_fields(json, true)?;
+    let op = final_op(raw.fields, raw.payload)?;
+    let evidence = raw.evidence.ok_or(FormatError::MissingEvidence)?;
+    Ok(Record::WithEvidence(RecordWithEvidence { op, evidence }))
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum FormatError {
     #[error("invalid record-auth JSON: {0}")]
@@ -178,6 +228,8 @@ pub enum FormatError {
     MissingStamp(&'static str),
     #[error("missing record-auth payload")]
     MissingPayload,
+    #[error("missing record-auth evidence")]
+    MissingEvidence,
     #[error("invalid final op HLC")]
     InvalidHlc,
     #[error("invalid final op time source")]
@@ -228,7 +280,11 @@ pub fn parse_final_op(json: &str) -> Result<Op, FormatError> {
         return Err(FormatError::Limit("op JSON bytes"));
     }
     require_object(json, "op body")?;
-    let (fields, payload) = json::op_fields(json)?;
+    let raw = json::op_fields(json, false)?;
+    final_op(raw.fields, raw.payload)
+}
+
+fn final_op(fields: serde_json::Map<String, Value>, payload: Value) -> Result<Op, FormatError> {
     let raw: FinalOpJson = serde_json::from_value(Value::Object(fields))?;
     let op = Op {
         id: raw.id,

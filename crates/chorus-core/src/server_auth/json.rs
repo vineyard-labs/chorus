@@ -4,7 +4,7 @@
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde_json::{Map, Number, Value};
 
-use super::{FormatError, MAX_PAYLOAD_BYTES, check_depth};
+use super::{EVIDENCE_FIELD, EvidenceV1, FormatError, MAX_OP_JSON_BYTES, MAX_PAYLOAD_BYTES, check_depth};
 
 pub(super) fn payload(json: &str) -> Result<Value, FormatError> {
     let mut input = Input::new(json);
@@ -13,23 +13,65 @@ pub(super) fn payload(json: &str) -> Result<Value, FormatError> {
     Ok(value)
 }
 
-pub(super) fn op_fields(json: &str) -> Result<(Map<String, Value>, Value), FormatError> {
+/// Probe only for a decoded top-level key. Skipping values avoids feature-dependent Value
+/// semantics and strict numeric or duplicate-key checks on unsigned input.
+pub(super) fn has_evidence(json: &str) -> Result<bool, FormatError> {
     let mut input = Input::new(json);
-    let mut fields = input.object(|input, key| {
-        if key == "payload" {
+    if !input.take(b'{') || input.take(b'}') {
+        return Ok(false);
+    }
+    loop {
+        let (key, _) = input.token::<String>()?;
+        if key == EVIDENCE_FIELD {
+            return Ok(true);
+        }
+        input.expect(b':')?;
+        input.token::<IgnoredAny>()?;
+        if input.take(b'}') {
+            return Ok(false);
+        }
+        input.expect(b',')?;
+    }
+}
+
+pub(super) struct OpFields {
+    pub fields: Map<String, Value>,
+    pub payload: Value,
+    pub evidence: Option<EvidenceV1>,
+}
+
+pub(super) fn op_fields(json: &str, read_evidence: bool) -> Result<OpFields, FormatError> {
+    let mut input = Input::new(json);
+    let mut evidence = None;
+    let mut receipt_bytes = 0;
+    let mut fields = input.object(|input, key, key_text| match key {
+        EVIDENCE_FIELD if read_evidence => {
+            let (_, text) = input.token::<IgnoredAny>()?;
+            evidence = Some(EvidenceV1::parse(text)?);
+            receipt_bytes = key_text.len() + 1 + text.len();
+            Ok(Value::Null) // Retain the key for the usual duplicate check.
+        }
+        "payload" => {
             let before = input.rest.len();
             let payload = input.value(0)?;
             if before - input.rest.len() > MAX_PAYLOAD_BYTES {
                 return Err(FormatError::Limit("payload JSON bytes"));
             }
             Ok(payload)
-        } else {
-            input.scalar()
         }
+        _ => input.scalar(),
     })?;
     input.finish()?;
+    if evidence.is_some() {
+        fields.remove(EVIDENCE_FIELD);
+        // Exclude the receipt tokens and their comma, and charge surrounding whitespace to the body.
+        let body_bytes = json.len() - receipt_bytes - usize::from(!fields.is_empty());
+        if body_bytes > MAX_OP_JSON_BYTES {
+            return Err(FormatError::Limit("op JSON bytes"));
+        }
+    }
     let payload = fields.remove("payload").ok_or(FormatError::MissingPayload)?;
-    Ok((fields, payload))
+    Ok(OpFields { fields, payload, evidence })
 }
 
 struct Input<'a> {
@@ -109,7 +151,7 @@ impl<'a> Input<'a> {
         check_depth(depth)?;
         self.space();
         match self.first() {
-            Some(b'{') => self.object(|input, _| input.value(depth + 1)).map(Value::Object),
+            Some(b'{') => self.object(|input, _, _| input.value(depth + 1)).map(Value::Object),
             Some(b'[') => self.array(depth + 1).map(Value::Array),
             _ => self.scalar(),
         }
@@ -117,7 +159,7 @@ impl<'a> Input<'a> {
 
     fn object(
         &mut self,
-        mut field: impl FnMut(&mut Self, &str) -> Result<Value, FormatError>,
+        mut field: impl FnMut(&mut Self, &str, &str) -> Result<Value, FormatError>,
     ) -> Result<Map<String, Value>, FormatError> {
         self.expect(b'{')?;
         let mut fields = Map::new();
@@ -125,13 +167,13 @@ impl<'a> Input<'a> {
             return Ok(fields);
         }
         loop {
-            let (key, _) = self.token::<String>()?;
+            let (key, key_text) = self.token::<String>()?;
             if fields.contains_key(&key) {
                 return Err(FormatError::DuplicateKey);
             }
             self.expect(b':')?;
             self.space();
-            let value = field(self, &key)?;
+            let value = field(self, &key, key_text)?;
             fields.insert(key, value);
             if self.take(b'}') {
                 return Ok(fields);

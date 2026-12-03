@@ -23,8 +23,8 @@ History: this file and `docs/NOTES.md` were compacted on 2026-11-05. The full lo
 ## Now
 
 - **In progress:** W11-RESTORE-AUTH
-- **Owner:** GPT-6-sol, 2026-12-03
-- **Next concrete step:** Implement Phase 2 lossless Web/Android receipt relay with the existing generation and repair fences intact. Phase 1 passed the Rust, WASM, web and Android verification gate.
+- **Owner:** GPT-6-sol, 2026-12-04
+- **Next concrete step:** Route raw `Frame::Ops` rows from `JsonReplica::on_frame` through `server_auth::parse_record` before any `Value` decode. Carry records through `ClientEngine`, `MemStore` and `Changes`, then relay them through Web/Android storage and restore sends with the existing fences intact.
 - **Notes:** Wave 8 built 2026-11-14/15: D-137, D-138 (D-159), D-133 (D-160), D-132 (D-162), custom emoji and the tablet panes on Android. Known follow-ups: a REST page from before a join is slow with history denied (a floor in messages::list would fix it); opaque member ids still reach other accounts with member names off (D-160); Android draws animated custom emoji as their first frame; chorus_core::emoji::valid_name is not in the FFI (Android has a regex copy). Before a gate or deploy from the main checkout: dot-source F:/DunBuild/chorus-env.ps1 first. Plan: docs/handoff/ui21-plan.md. Current orchestrator state, every lane and the merge plan live in F:/DunBuild/revisit-scratch/STATE.md (read with ORCHESTRATOR-README.md; ORCHESTRATOR-HANDOFF.md is the log).
 
 D-488/D-489 Phase 1 specifies ML-DSA-65 as the first restore receipt signing suite. The pure
@@ -33,6 +33,13 @@ The strict reader preserves numeric tokens and duplicate-key rejection without e
 serde_json features for unsigned clients. See [RESTORE_AUTH.md](docs/RESTORE_AUTH.md) for
 the format, catalogue trust and Phases 2–5. Phase 2 owns lossless receipt relay. Later phases
 implement signing and verification, staged recovery, the catalogue, and replay enforcement.
+
+Phase 2's core boundary now reads raw op JSON with optional `server_auth`. The next slice must
+keep `MemStore::demote_for_restore` and `pending` on the same record, with demotion changing only
+`seq`. Split protected duplicate ack bookkeeping from `Stamp::apply` and wait for `put_remote`
+to replace the body and receipt together. Check `Replica::take_copy` and `Projector::sync_ids`
+for their same-ID shortcuts. A changed body must invalidate projection and search even when the
+stamp matches. A receipt-only update must still be saved through `MemStore::take_dirty`.
 
 ### SEC1: what is done and what is left
 
@@ -313,3 +320,4 @@ Newest last. Format: `YYYY-MM-DD agent — what happened (commit)`. Entries befo
 - 2026-12-03 GPT-6-sol — W11-RESTORE-AUTH Phase 1 defines the three evidence purposes, strict canonical bytes and golden vectors. Static source checks and an independent byte comparison with SQLite passed. D7 retains the build slot.
 
 - 2026-12-03 GPT-6-sol — W11-RESTORE-AUTH Phase 1 revised under D-489 and verified. ML-DSA-65 suite binding, strict JSON isolation, canonical vectors and SQLite parity passed the changed gate. The earlier Wave 11 snapshot guard now plants its bypass at the current startup call. Phase 2 starts with lossless read and relay.
+- 2026-12-04 GPT-6-sol — W11-RESTORE-AUTH Phase 2 core reader finished. Combined records retain one strict op and its receipt and preserve Phase 1 canonical bytes. Unsigned callers retain their existing decoders. Frame, store and client relay integration remain on the board.

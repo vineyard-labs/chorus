@@ -55,6 +55,109 @@ fn v1_golden_bytes_and_strict_json_roundtrip() {
     }
 }
 
+fn combined_json(op: &str, evidence: &str) -> String {
+    format!(r#"{{"server_auth":{evidence},{}"#, op.strip_prefix('{').unwrap())
+}
+
+fn read_evidenced(json: &str) -> Result<Record, FormatError> {
+    parse_record(json, |_| panic!("supplied evidence must use the strict reader"))
+}
+
+#[test]
+fn combined_record_relay_preserves_phase_one_canonical_bytes() {
+    for f in fixtures() {
+        let evidence = EvidenceV1::parse(&f.server_auth.to_string()).unwrap();
+        let canonical = |op: &Op, proof: &EvidenceV1| {
+            canonical_bytes(op, &f.instance_id, proof.suite, proof.purpose, proof.key_id()).unwrap()
+        };
+        let original = parse_final_op(&f.op_json).unwrap();
+        let bytes = canonical(&original, &evidence);
+        let json = combined_json(&f.op_json, &f.server_auth.to_string());
+        // Recognize the same decoded field name even when an object key uses escapes.
+        let json = json.replacen("server_auth", r#"server\u005fauth"#, 1);
+        let record = read_evidenced(&json).unwrap();
+        let relayed = serde_json::to_string(&record).unwrap();
+        for record in [record, read_evidenced(&relayed).unwrap()] {
+            let Record::WithEvidence(row) = record else { panic!("expected receipt for {}", f.name) };
+            assert_eq!(row.evidence(), &evidence, "{}", f.name);
+            assert_eq!(row.op().seq, original.seq, "{}", f.name);
+            assert_eq!(canonical(row.op(), row.evidence()), bytes, "{}", f.name);
+        }
+    }
+}
+
+#[test]
+fn combined_record_rejects_supplied_bad_proof_and_ambiguous_body() {
+    let f = fixtures().remove(1);
+    let evidence = f.server_auth.to_string();
+    for bad in ["null", "false", "[]", "{}", "{", r#"{"v":1,"v":1}"#] {
+        assert!(read_evidenced(&combined_json(&f.op_json, bad)).is_err(), "{bad}");
+    }
+    let json = combined_json(&f.op_json, &evidence);
+    let duplicate = json.replacen("{", &format!(r#"{{"server\u005fauth":{evidence},"#), 1);
+    assert!(matches!(read_evidenced(&duplicate), Err(FormatError::DuplicateKey)));
+    for field in [r#""v":1,"#, r#""\u0076":1,"#, r#""unknown":true,"#] {
+        let invalid = json.replacen('{', &format!("{{{field}"), 1);
+        assert!(read_evidenced(&invalid).is_err(), "{field}");
+    }
+    let duplicate_payload = json.replace(r#"{"purged":true}"#, r#"{"a":{"x":1,"\u0078":2}}"#);
+    assert!(matches!(read_evidenced(&duplicate_payload), Err(FormatError::DuplicateKey)));
+}
+
+#[test]
+fn combined_record_preserves_unsigned_decoder_and_fallback() {
+    fn via_value(json: &str) -> serde_json::Result<Op> {
+        serde_json::from_value(serde_json::from_str(json)?)
+    }
+
+    fn direct(json: &str) -> serde_json::Result<Op> {
+        serde_json::from_str(json)
+    }
+
+    let f = fixtures().remove(1);
+    let minimal = r#" {"id":"id","kind":"future","scope":"s","hlc":"000000000000-0000-00000000","device_at":0} "#;
+    for json in [
+        minimal.to_owned(),
+        f.op_json.replace(r#"{"purged":true}"#, r#"{"server_auth":null,"v":1,"v":2,"n":1e-340}"#),
+        f.op_json.replace(r#"{"purged":true}"#, r#"{"$serde_json::private::RawValue":"[7]"}"#),
+    ] {
+        for decode in [via_value, direct] {
+            let record = parse_record(&json, |raw| {
+                assert_eq!(raw, json);
+                decode(raw)
+            })
+            .unwrap();
+            let Record::Unsigned(op) = record else { panic!("expected unsigned op") };
+            let legacy = decode(&json).unwrap();
+            assert_eq!(op, legacy);
+            assert_eq!(serde_json::to_string(&Record::Unsigned(op)).unwrap(), serde_json::to_string(&legacy).unwrap());
+        }
+    }
+    // Frame decoding historically collapses repeated envelope keys through Value; direct
+    // saved-op decoding rejects them. Leave that choice with the caller for unsigned input.
+    let duplicate = f.op_json.replacen('{', r#"{"v":9,"#, 1);
+    assert!(matches!(parse_record(&duplicate, via_value), Ok(Record::Unsigned(_))));
+    assert!(parse_record(&duplicate, serde_json::from_str::<Op>).is_err());
+}
+
+#[test]
+fn combined_record_keeps_independent_body_and_receipt_limits() {
+    let f = fixtures().remove(1);
+    let evidence = f.server_auth.to_string();
+    let pad = " ".repeat(MAX_OP_JSON_BYTES - f.op_json.len());
+    let json = combined_json(&format!("{}{}", f.op_json, pad), &evidence);
+    assert!(read_evidenced(&json).is_ok());
+    assert!(matches!(read_evidenced(&format!("{json} ")), Err(FormatError::Limit("op JSON bytes"))));
+
+    let evidence = evidence.replacen('{', &format!("{{{}", " ".repeat(MAX_EVIDENCE_JSON_BYTES - evidence.len())), 1);
+    assert!(read_evidenced(&combined_json(&f.op_json, &evidence)).is_ok());
+    let oversized = evidence.replacen('{', "{ ", 1);
+    assert!(matches!(
+        read_evidenced(&combined_json(&f.op_json, &oversized)),
+        Err(FormatError::Limit("evidence JSON bytes"))
+    ));
+}
+
 #[test]
 fn every_stable_field_and_signing_context_changes_the_bytes() {
     let op = parse_final_op(&fixtures()[0].op_json).unwrap();
