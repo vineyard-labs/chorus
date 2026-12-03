@@ -24,11 +24,15 @@ History: this file and `docs/NOTES.md` were compacted on 2026-11-05. The full lo
 
 - **In progress:** W11-RESTORE-AUTH
 - **Owner:** GPT-6-sol, 2026-12-03
-- **Next concrete step:** Review the D-488 design for server-authored provenance and legacy backups, implement with conformance checks, then run the combined Android and performance gate for Wave 11.
+- **Next concrete step:** Implement Phase 2 lossless Web/Android receipt relay with the existing generation and repair fences intact. Phase 1 passed the Rust, WASM, web and Android verification gate.
 - **Notes:** Wave 8 built 2026-11-14/15: D-137, D-138 (D-159), D-133 (D-160), D-132 (D-162), custom emoji and the tablet panes on Android. Known follow-ups: a REST page from before a join is slow with history denied (a floor in messages::list would fix it); opaque member ids still reach other accounts with member names off (D-160); Android draws animated custom emoji as their first frame; chorus_core::emoji::valid_name is not in the FFI (Android has a regex copy). Before a gate or deploy from the main checkout: dot-source F:/DunBuild/chorus-env.ps1 first. Plan: docs/handoff/ui21-plan.md. Current orchestrator state, every lane and the merge plan live in F:/DunBuild/revisit-scratch/STATE.md (read with ORCHESTRATOR-README.md; ORCHESTRATOR-HANDOFF.md is the log).
 
-The three Wave 11 fixes and regression tests are in the Wave 11 worktree. The source diff and Rust
-formatting passed. Runtime verification and the commit await the shared gate.
+D-488/D-489 Phase 1 specifies ML-DSA-65 as the first restore receipt signing suite. The pure
+codec in `chorus_core::server_auth` binds suite, purpose, lineage and key ID to every final op.
+The strict reader preserves numeric tokens and duplicate-key rejection without enabling new
+serde_json features for unsigned clients. See [RESTORE_AUTH.md](docs/RESTORE_AUTH.md) for
+the format, catalogue trust and Phases 2–5. Phase 2 owns lossless receipt relay. Later phases
+implement signing and verification, staged recovery, the catalogue, and replay enforcement.
 
 ### SEC1: what is done and what is left
 
@@ -147,7 +151,7 @@ Deployed 2026-11-06; the live-DB audit found nothing. Left: the
 - [x] W11-FENCE Serialize socket push authorization with hello publication.
 - [x] W11-SNAPSHOT Tie the web fast-start snapshot to the save that produced it.
 - [x] W11-ROLE Use the core projection for the reference world's role assignments.
-- [~] W11-RESTORE-AUTH Authenticate server-authored restore records with an older-backup compatibility path (D-488).
+- [~] W11-RESTORE-AUTH Authenticate server-authored restore records with an older-backup compatibility path (D-488). The [Phase 1 format](docs/RESTORE_AUTH.md) uses ML-DSA-65 (D-489). Reader and relay work comes next.
 
 ### REVISIT — track F federation (R11)
 
@@ -306,3 +310,6 @@ Newest last. Format: `YYYY-MM-DD agent — what happened (commit)`. Entries befo
 
 - 2026-12-03 GPT-6-sol — W11-SNAPSHOT review follow-up: skip startup snapshots when Web Locks are unavailable and withdraw an opening snapshot synchronously on a newer commit notification. Both regressions passed with all 81 web sync tests and zero Svelte errors or warnings.
 - 2026-12-03 GPT-6-sol — ACCESS-1a scope-index guard: encapsulate the reference first-scope map and scan every raw field access; planted borrow and mutation cases fail the guard. The 5 guard, 53 access-damaged, and 6 differential tests passed.
+- 2026-12-03 GPT-6-sol — W11-RESTORE-AUTH Phase 1 defines the three evidence purposes, strict canonical bytes and golden vectors. Static source checks and an independent byte comparison with SQLite passed. D7 retains the build slot.
+
+- 2026-12-03 GPT-6-sol — W11-RESTORE-AUTH Phase 1 revised under D-489 and verified. ML-DSA-65 suite binding, strict JSON isolation, canonical vectors and SQLite parity passed the changed gate. The earlier Wave 11 snapshot guard now plants its bypass at the current startup call. Phase 2 starts with lossless read and relay.

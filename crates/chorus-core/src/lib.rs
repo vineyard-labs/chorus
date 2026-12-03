@@ -32,6 +32,7 @@ pub mod replica;
 pub mod restore;
 pub mod revisions;
 pub mod search;
+pub mod server_auth;
 pub mod sort;
 pub mod speaker;
 pub mod stage;

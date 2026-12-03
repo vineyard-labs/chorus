@@ -199,6 +199,13 @@ whatever G2–G4 say, plus the blobs it uploaded or holds; never another account
   (`perms::WriteDenial::live`, `perms::replay_refusal`) — while a refusal that stands in both modes
   (G0, G1, G5) stands. Replay is a named mode of `judge_write`.
 
+**D-488 (pending enforcement).** For an unseen protected replay, G1 will also require verified
+same-lineage evidence before looking up protected targets. The original author still needs scope
+writability and the device retains its own standing and scope visibility checks. The live writer's
+local origin and a replay's verified evidence are separate inputs. Implementations and the
+reference evaluator must agree on the protected forms and dispositions in the
+[restore evidence contract](RESTORE_AUTH.md#3-restore-acceptance-and-recovery-limits).
+
 **The two refusal classes (round 10).** Every refusal the server builds on the write path names its
 class where it is built: `WriteDenial::standing(StandingSite::…)` (G0, G1 or G5: asked in live
 *and* in a replay) or `WriteDenial::live(LiveSite::…)` / `live_if(preserved, LiveSite::…)` (a rule

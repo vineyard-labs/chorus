@@ -933,11 +933,12 @@ user action
    one it has a copy of (the web app: a blob still queued or kept in its cache; `HEAD` first, so
    one the server has is skipped). Found by the chaos test (§9.3).
 
-**Server-authored records (D-488, implementation pending).** Restore replay will check a
-server-key authenticator before granting server authority to records returned by a device.
-An older backup remains a supported source for the records it contains. The compatibility
-design will specify how to handle unsigned device copies, recover the server key and
-support devices that predate authenticated records.
+**Server-authored records (D-488, enforcement pending).** The
+[v1 evidence format and rollout](RESTORE_AUTH.md) define how future restore replay will authenticate
+server records returned by a device. An operator-trusted older backup preserves the rows it contains.
+An unseen protected device copy needs valid same-lineage evidence and the existing standing checks
+once enforcement is active. Upgraded clients will retain evidence through demotion and re-push,
+including integers beyond JavaScript's safe range. Phase 1 supplies the codec and byte fixtures.
 
 This is how "phone as full replica" (D-043) restores data written after the last backup. A CLI
 `chorus-server reconcile-status` (and, for admins, `GET /admin/health` → `restore_window` and the

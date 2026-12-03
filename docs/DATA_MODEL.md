@@ -142,6 +142,12 @@ it changes no op, visibility rule, or wire field.
 The server adds `seq`, `account_id`, `device_id` (from the authenticated session — never trusted
 from the payload), `occurred_at`, `received_at`.
 
+D-488 reserves the optional top-level `server_auth` field for future stored and relayed evidence.
+Phase 1 fixes its [representation and canonical bytes](RESTORE_AUTH.md#2-canonical-message).
+The evidence binds the signing suite and final fields, including the two server times and original
+`seen_seq`. D-489 defines ML-DSA-65 as the first suite.
+The new local `seq` and receipt are outside those bytes. The current Op and SQL schema are unchanged.
+
 ### 2.2 Payload rules
 
 `op::validate_new` (core, run by every client when creating an op and by the server at ingest)

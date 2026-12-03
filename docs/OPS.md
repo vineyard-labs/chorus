@@ -196,6 +196,14 @@ chorus-server migrate                   # run pending schema migrations (also au
   device that matters is back.
 - Export on demand from any client (DATA_MODEL.md §7).
 
+**D-488 backup and recovery rollout.** The [restore evidence contract](RESTORE_AUTH.md#4-rollout-and-remaining-verification)
+specifies how an operator-trusted older snapshot keeps the records it contains, and how a newer
+snapshot will verify protected rows before allowing replay. D-489 keeps the latest signed public
+catalogue, its trusted revision and digest, and the pinned verification key in independent operator
+custody. The active receipt private key has separate custody. A device-only unsigned protected row beyond the trusted
+backup cannot restore authority under the future gate. Phase 1 defines the format. Current backup
+and restore commands continue to use format 1.
+
 ## 6. Deploy / update
 
 - `scripts/deploy.ps1` (M12.1): builds the release binary and web bundle, stops the service,
