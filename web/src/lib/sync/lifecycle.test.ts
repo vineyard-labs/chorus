@@ -25,6 +25,7 @@ vi.mock('./persist', () => ({
   claimGeneration: async () => ({ gen: 1, token: 't1' }),
   fenceHolds: async () => true,
   FenceLost: class FenceLost extends Error {},
+  onStorageWait: () => () => {},
 }));
 vi.mock('./uploads', () => ({ flushUploads: async () => {}, stageBlob: async () => {} }));
 vi.mock('./blobs', () => ({ keepStorage: async () => {}, loadBlob: async () => null }));

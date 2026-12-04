@@ -41,19 +41,88 @@ export interface BlobUpload {
 }
 
 const DB = 'chorus';
+/**
+ * The storage format this code reads and writes. 3: saved rows may be the core's record rows
+ * (`{id, record_format: 1, json}`) and the metadata its text (D-488 phase 2C). Older code (2) cannot
+ * read them, and IndexedDB refuses it once the database is at 3 (`VersionError`): the version is the
+ * fence that keeps an older tab or a stale cached bundle from writing rows it does not understand.
+ */
+export const DB_VERSION = 3;
 let dbp: Promise<IDBPDatabase> | null = null;
+
+/** Why this tab's storage is waiting or gone: `blocked`, a tab of an older Chorus holds the database
+ * open, and this one waits until it closes; `newer`, a newer Chorus upgraded it in another tab, and
+ * this tab must reload. `null`: neither (any more). */
+export type StorageWait = 'blocked' | 'newer' | null;
+const waitListeners = new Set<(w: StorageWait) => void>();
+let storageWait: StorageWait = null;
+
+function waiting(w: StorageWait): void {
+  if (storageWait === 'newer') return; // only a reload ends that
+  storageWait = w;
+  for (const l of waitListeners) l(w);
+}
+
+/** Be told when this tab's storage waits for older tabs to close, or was upgraded by a newer Chorus. */
+export function onStorageWait(listener: (w: StorageWait) => void): () => void {
+  waitListeners.add(listener);
+  if (storageWait) listener(storageWait);
+  return () => waitListeners.delete(listener);
+}
+
+/** A newer Chorus upgraded the database (or the browser closed it): nothing more is read or written
+ * through this tab's handle, so every fenced write and send of it fails from now on. */
+class StorageGone extends Error {
+  constructor() {
+    super('a newer Chorus updated this browser\'s storage: reload this tab');
+    this.name = 'StorageGone';
+  }
+}
+
+/**
+ * The schema steps. Each creates what a version adds and changes no saved data: 3 adds nothing at all,
+ * since older rows and metadata stay readable as they are (the core reads both forms) until a save
+ * rewrites them. A step that fails or is interrupted aborts the whole upgrade, and the database
+ * stays at the old version with all of its data (IndexedDB's versionchange transaction).
+ */
+export function upgradeSchema(d: { createObjectStore(name: string, o?: { keyPath?: string }): unknown }, oldVersion: number): void {
+  if (oldVersion < 1) {
+    d.createObjectStore('ops', { keyPath: 'id' });
+    d.createObjectStore('kv');
+  }
+  if (oldVersion < 2) d.createObjectStore('blob_uploads', { keyPath: 'hash' });
+  // 2 → 3: nothing to create or rewrite (see DB_VERSION)
+}
 
 function db(): Promise<IDBPDatabase> {
   if (!dbp) {
-    dbp = openDB(DB, 2, {
-      upgrade(d, oldVersion) {
-        if (oldVersion < 1) {
-          d.createObjectStore('ops', { keyPath: 'id' });
-          d.createObjectStore('kv');
-        }
-        if (oldVersion < 2) d.createObjectStore('blob_uploads', { keyPath: 'hash' });
+    const opening = openDB(DB, DB_VERSION, {
+      upgrade: (d, oldVersion) => upgradeSchema(d, oldVersion),
+      // a tab of an older Chorus holds the database open: wait for it to close (never delete or
+      // clear anything, and never open a second replica meanwhile), and say so
+      blocked: () => waiting('blocked'),
+      // a newer Chorus wants to upgrade: let it, and stop here (this tab must reload)
+      blocking: () => {
+        void opening.then((d) => d.close());
+        dbp = Promise.reject(new StorageGone());
+        dbp.catch(() => {});
+        waiting('newer');
       },
+      // the browser closed it (storage cleared, a crash): the next read opens it again
+      terminated: () => { if (storageWait !== 'newer') dbp = null; },
     });
+    const opened: Promise<IDBPDatabase> = opening.then(
+      (d) => {
+        if (storageWait === 'blocked') waiting(null);
+        return d;
+      },
+      (e) => {
+        // a failed or interrupted open changed nothing: the next read tries again
+        if (dbp === opened) dbp = null;
+        throw e;
+      },
+    );
+    dbp = opened;
   }
   return dbp;
 }

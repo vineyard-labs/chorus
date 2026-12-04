@@ -36,6 +36,13 @@ export function connection(status: string, failures: number, network: boolean): 
  * answered (SYNC §6.5: one writer of the shared metadata). */
 export const ONE_TAB_TEXT = 'Chorus syncs in another tab of this browser: use that one.';
 
+/** An older Chorus is still open in another tab of this browser, so this one cannot update the
+ * storage they share yet (D-488: the storage version is the fence). Nothing is lost meanwhile. */
+export const STORAGE_BLOCKED_TEXT = 'Chorus was updated. Close its other tabs in this browser to finish; this one opens by itself once they are closed.';
+
+/** A newer Chorus updated this browser's storage in another tab: this tab stopped syncing. */
+export const STORAGE_NEWER_TEXT = 'Chorus was updated in another tab of this browser. Reload this tab to keep using it here.';
+
 /** A Chorus Home install is "home"; the public server never is (D-095). */
 export function connectionText(kind: Connection, home: boolean): string | null {
   switch (kind) {

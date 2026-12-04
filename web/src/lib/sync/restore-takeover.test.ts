@@ -60,6 +60,7 @@ function persistFor(tab: string, disk: Disk) {
     claimGeneration: async () => ({ gen: (disk.gen = (disk.gen ?? 0) + 1), token: `t${disk.gen}` }),
     fenceHolds: async (fence: { gen?: number }) => fence.gen === undefined || fence.gen === disk.gen,
     FenceLost,
+    onStorageWait: () => () => {},
   };
 }
 

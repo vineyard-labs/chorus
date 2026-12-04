@@ -2,7 +2,7 @@
 // Durable protocol logic is in chorus-core (WebReplica); ephemeral typing stays in TypeScript.
 import { WebReplica, newId } from '../core/pkg/chorus_wasm.js';
 import type { SwitchRow } from '../front.svelte';
-import { claimGeneration, fenceHolds, FenceLost, loadCommit, loadHead, loadOps, mergeJournal, onBehalf, save, saveDevice, saveSnapshot, type Changes, type DeviceRecord, type Fence, type Head, type SignedOut, type Snapshot } from './persist';
+import { claimGeneration, fenceHolds, FenceLost, loadCommit, loadHead, loadOps, mergeJournal, onBehalf, onStorageWait, save, saveDevice, saveSnapshot, type Changes, type DeviceRecord, type Fence, type Head, type SignedOut, type Snapshot, type StorageWait } from './persist';
 import { eraseKeptCopy, erasedHere, forgetErased, forgetTab } from './erase';
 import { apiBase, renew } from './device';
 import { ONE_TAB_TEXT, slowDown } from '../notices';
@@ -261,6 +261,9 @@ export class SyncClient {
   private notSaved = new Map<string, { id: string }>();
   /** Saving on this device is failing: the app says so. */
   storageFull = false;
+  /** This tab's storage waits for tabs of an older Chorus to close (`blocked`), or a newer Chorus
+   * upgraded it (`newer`: this tab stopped syncing and must reload). The app says so. */
+  storageWait: StorageWait = null;
   /** start() opened the replica (a signed-out start doesn't): enrolling again reloads the page */
   private started = false;
   /** this browser's signed-out copy is gone: nothing more is journalled from this tab */
@@ -277,6 +280,7 @@ export class SyncClient {
   async start(): Promise<void> {
     // open-time marks (CLIENTS.md §4.3: a 100k-op device opens in ≤ 2 s); web/perf measures them
     performance.mark('chorus:start');
+    onStorageWait((w) => this.waitStorage(w));
     // listening first: a commit the syncing tab tells of from here on is heard, never dropped, and
     // applied once this tab has opened (SYNC §6.5)
     this.listen();
@@ -335,6 +339,20 @@ export class SyncClient {
     });
     const opened = this.openOps(p, isNoLocks(first) ? this.fence : first).catch((e) => console.error('opening the replica failed', e));
     if (!this.openingSnapshot) await opened;
+    this.emit();
+  }
+
+  /** The storage waits for older tabs (the open goes on once they close, nothing else to do), or a
+   * newer Chorus upgraded it: nothing more is written or sent from this tab (every read of its handle
+   * fails, so does every fence check); it lets go of the lock and its socket at once. */
+  private waitStorage(w: StorageWait): void {
+    this.storageWait = w;
+    if (w === 'newer') {
+      if (this.status === 'connecting' || this.status === 'live' || this.status === 'renewing') this.move('offline');
+      this.leader = false;
+      this.waitingOps = null;
+      this.letLockGo();
+    }
     this.emit();
   }
 
@@ -1170,6 +1188,12 @@ export class SyncClient {
     for (const o of fresh.ops) this.notSaved.set(o.id, o);
     // made here while this tab gets ready to sync: they join the outbox it syncs from (`lead`)
     if (this.waitingOps && !this.leader) this.waitingOps.push(...fresh.ops);
+    // a newer Chorus took the storage over: nothing more is written or sent from here (what this tab
+    // made waits in `notSaved`, journalled when the page goes)
+    if (this.storageWait === 'newer') {
+      this.emit();
+      return Promise.resolve('failed');
+    }
     const fence = this.leader ? this.fence : null;
     const ws = this.ws;
     const done: Promise<{ status: Saved; commit: number | null }> = this.saving.then(async () => {

@@ -38,6 +38,15 @@ type Tx = {
 };
 const GONE = Symbol('gone');
 
+/** One open connection to the database. */
+export type Conn = { tab: string; version: number; closed: boolean; blocking?: (current: number, next: number) => void };
+type OpenOpts = {
+  upgrade?: (d: unknown, old: number, next: number, tx: { abort(): void }) => void;
+  blocked?: (current: number, next: number) => void;
+  blocking?: (current: number, next: number) => void;
+};
+type FakeDb = ReturnType<FakeIdb['connect']>;
+
 /** One origin's IndexedDB: every tab of the browser opens it. */
 export class FakeIdb {
   version = 0;
@@ -62,21 +71,94 @@ export class FakeIdb {
     return () => { this.gates = this.gates.filter((x) => x !== g); release(); };
   }
 
-  /** The `idb` library's `openDB`, for the tab `tab`. */
-  open(tab: string, _name: string, version: number, opts?: { upgrade?: (d: unknown, old: number) => void }) {
-    if (this.version < version) {
-      const old = this.version;
-      this.version = version;
-      opts?.upgrade?.({ createObjectStore: (n: string, o?: { keyPath?: string }) => this.stores.set(n, { keyPath: o?.keyPath, data: new Map() }) }, old);
+  /** Open connections, by tab, with the version each opened at (what blocks an upgrade). */
+  connections: Conn[] = [];
+  /** Upgrades waiting for older connections to close. */
+  private upgrades: { ready: () => boolean; go: () => void }[] = [];
+  /** The next upgrade fails part-way (the tab closed mid-upgrade): nothing of it lands. */
+  interruptNextUpgrade = false;
+
+  /**
+   * The `idb` library's `openDB`, for the tab `tab`, with IndexedDB's version rules: a lower version
+   * than the database's fails (`VersionError`); a higher one first tells every older connection
+   * (`blocking`), then waits while any stays open (`blocked`), then upgrades in one versionchange
+   * transaction that lands whole or not at all. Without anything to wait for, the upgrade runs at
+   * once (tests seed right after it).
+   */
+  open(tab: string, _name: string, version: number, opts?: OpenOpts): Promise<FakeDb> {
+    if (version < this.version) {
+      return Promise.reject(Object.assign(new Error(`version ${version} is below ${this.version}`), { name: 'VersionError' }));
     }
+    const conn: Conn = { tab, version, closed: false, blocking: opts?.blocking };
+    if (version === this.version) return Promise.resolve(this.connect(conn));
+    const older = () => this.connections.filter((c) => !c.closed && c.version < version);
+    for (const c of older()) c.blocking?.(c.version, version);
+    if (!older().length) return this.upgrade(conn, opts);
+    opts?.blocked?.(this.version, version);
+    return new Promise((resolve, reject) => {
+      this.upgrades.push({ ready: () => !older().length, go: () => this.upgrade(conn, opts).then(resolve, reject) });
+    });
+  }
+
+  private upgrade(conn: Conn, opts?: OpenOpts): Promise<FakeDb> {
+    if (conn.version < this.version) {
+      return Promise.reject(Object.assign(new Error(`version ${conn.version} is below ${this.version}`), { name: 'VersionError' }));
+    }
+    const old = this.version;
+    const before = new Map([...this.stores].map(([n, s]) => [n, { keyPath: s.keyPath, data: new Map([...s.data].map(([k, v]) => [k, structuredClone(v)])) }]));
+    let aborted = false;
+    try {
+      this.version = conn.version;
+      opts?.upgrade?.({ createObjectStore: (n: string, o?: { keyPath?: string }) => this.stores.set(n, { keyPath: o?.keyPath, data: new Map() }) }, old, conn.version, { abort: () => { aborted = true; } });
+      if (this.interruptNextUpgrade) {
+        this.interruptNextUpgrade = false;
+        aborted = true;
+      }
+    } catch {
+      aborted = true;
+    }
+    if (aborted) {
+      this.version = old;
+      this.stores = before;
+      return Promise.reject(Object.assign(new Error('the upgrade was aborted'), { name: 'AbortError' }));
+    }
+    return Promise.resolve(this.connect(conn));
+  }
+
+  connect(conn: Conn) {
+    const { tab } = conn;
+    this.connections.push(conn);
+    const closed = () => { if (conn.closed) throw Object.assign(new Error('the connection is closed'), { name: 'InvalidStateError' }); };
     const db = {
-      transaction: (stores: string | string[], _mode?: string) => this.tx(tab, typeof stores === 'string' ? [stores] : stores),
+      close: () => {
+        if (conn.closed) return;
+        conn.closed = true;
+        const ready = this.upgrades.filter((u) => u.ready());
+        this.upgrades = this.upgrades.filter((u) => !ready.includes(u));
+        for (const u of ready) u.go();
+      },
+      transaction: (stores: string | string[], _mode?: string) => { closed(); return this.tx(tab, typeof stores === 'string' ? [stores] : stores); },
       get: async (s: string, key: string) => { const t = db.transaction(s); const v = await t.objectStore(s).get(key); await t.done; return v; },
       getAll: async (s: string, range?: { lower?: string; lowerOpen?: boolean }, n?: number) => { const t = db.transaction(s); const v = await t.objectStore(s).getAll(range, n); await t.done; return v; },
       put: async (s: string, value: unknown, key?: string) => { const t = db.transaction(s, 'readwrite'); await t.objectStore(s).put(value, key); await t.done; },
       delete: async (s: string, key: string) => { const t = db.transaction(s, 'readwrite'); await t.objectStore(s).delete(key); await t.done; },
     };
-    return Promise.resolve(db);
+    return db;
+  }
+
+  /** The schema persist.ts made at `version`, with no connection left open (a browser that used an
+   * older Chorus, closed since). */
+  schema(version: number) {
+    void this.open('setup', 'chorus', version, {
+      upgrade: (d: unknown, old: number) => {
+        const db = d as { createObjectStore(n: string, o?: { keyPath?: string }): void };
+        if (old < 1) {
+          db.createObjectStore('ops', { keyPath: 'id' });
+          db.createObjectStore('kv');
+        }
+        if (old < 2) db.createObjectStore('blob_uploads', { keyPath: 'hash' });
+      },
+    }).then((d) => d.close());
   }
 
   /** Put a value straight in (seeding a browser before any tab opens). */
@@ -391,15 +473,8 @@ export async function seededBrowser(): Promise<{ idb: FakeIdb; m: Op[] }> {
   };
   const m = [make('d1', 10, 1, 'a1', 1), make('d1', 10, 2, 'a1', 2), make('d2', 11, 3, 'a2', 3)];
   const idb = new FakeIdb();
-  // the schema persist.ts makes
-  void idb.open('setup', 'chorus', 2, {
-    upgrade: (d: unknown) => {
-      const db = d as { createObjectStore(n: string, o?: { keyPath?: string }): void };
-      db.createObjectStore('ops', { keyPath: 'id' });
-      db.createObjectStore('kv');
-      db.createObjectStore('blob_uploads', { keyPath: 'hash' });
-    },
-  });
+  // the schema an older Chorus (version 2) made: every tab opening it upgrades it first
+  idb.schema(2);
   for (const o of m) idb.seed('ops', o);
   idb.seed('kv', device, 'device');
   idb.seed('kv', { epoch: 'e1', cursors: { [SPACE]: 3 }, scopes: [SPACE], local_order: [], rejected: {}, restoring: [], account: 'a1' }, 'meta');

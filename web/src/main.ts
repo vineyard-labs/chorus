@@ -4,6 +4,8 @@ import { mount } from 'svelte';
 import App from './App.svelte';
 import { loadCore } from './lib/core';
 import { sync } from './lib/sync/client';
+import { onStorageWait } from './lib/sync/persist';
+import { STORAGE_BLOCKED_TEXT } from './lib/notices';
 
 import { pathTarget } from './lib/share-links';
 import { watchUpdates } from './lib/updates.svelte';
@@ -19,7 +21,15 @@ if (shared) {
 }
 
 await loadCore();
+// an older Chorus open in another tab holds the storage: say so until it closes (the app opens then)
+const waitNote = document.createElement('p');
+waitNote.setAttribute('role', 'alert');
+waitNote.style.cssText = 'margin: 2rem auto; max-width: 32rem; padding: 0 1rem; font: 16px/1.5 system-ui, sans-serif;';
+waitNote.textContent = STORAGE_BLOCKED_TEXT;
+const stopWaiting = onStorageWait((w) => { if (w === 'blocked' && !waitNote.isConnected) document.body.prepend(waitNote); });
 await sync.start();
+stopWaiting();
+waitNote.remove();
 mount(App, { target: document.getElementById('app')! });
 performance.mark('chorus:mounted');
 warmIcons();

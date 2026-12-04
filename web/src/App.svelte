@@ -2,6 +2,7 @@
   import { untrack } from 'svelte';
   import { router } from './lib/router.svelte';
   import { sync, type Projection, type Status } from './lib/sync/client';
+  import { STORAGE_NEWER_TEXT } from './lib/notices';
   import Chat from './lib/ui/Chat.svelte';
   import History from './lib/ui/History.svelte';
   import FrontReview from './lib/ui/FrontReview.svelte';
@@ -108,6 +109,7 @@
 
   let status: Status = $state(sync.status);
   let storageFull = $state(sync.storageFull);
+  let storageNewer = $state(sync.storageWait === 'newer');
   let notice = $state(sync.notice);
   // raw: the client hands us a new object per change (deltas, copy-on-write); no deep proxies
   let projection: Projection | null = $state.raw(sync.projection());
@@ -115,6 +117,7 @@
     sync.subscribe(() => {
       status = sync.status;
       storageFull = sync.storageFull;
+      storageNewer = sync.storageWait === 'newer';
       notice = sync.notice;
       projection = sync.projection();
     }),
@@ -237,6 +240,9 @@
         {#if !person && !['home', 'fronting'].includes(router.route.name)}<button class="icon-button mobile-switch" onclick={() => (switching = true)} aria-label="Open switcher"><Icon name="swap" /></button>{/if}
       </header>
     <ConnectionBanner {status} {notice} />
+    {#if storageNewer}
+      <p class="storage-full" role="alert">{STORAGE_NEWER_TEXT}</p>
+    {/if}
     {#if storageFull}
       <p class="storage-full" role="alert">
         This browser's storage is full, so changes made here aren't saved on this device yet. They
