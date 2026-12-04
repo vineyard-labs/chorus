@@ -970,7 +970,7 @@ reinterpreted as a fresh invite. Repair missing references or omit the affected 
 
 **Role transitions in shared spaces (D-492).** An admission lasts for that uninterrupted
 participation in that role. On observing a leave, loss of membership or a demotion, invalidate
-the old member admission for future signatures immediately; persist its origin reference as
+the old member admission for future signatures immediately; persist its origin reference and the supporting end op as
 retired, even across leave/rejoin and Forget. Old records accepted before that loss can support
 completed earlier epochs. On the current epoch drop detached grants depending solely on the
 retired signer, and rotate if their recipients have its secret. A removed member retaining
@@ -998,13 +998,33 @@ authorizing epoch (at start, its founding or current member term; in an internal
 owner's founding term). Check it against that author's exact eligible admission. Signing
 again under the same account root after rejoining cannot validate a record from its old term.
 
-On a known end of membership persist `["retired",account,term]` in the account boundary
-register. This veto also covers an old admission grant first delivered *after* the same
-account returns, and a record it signed under its previous `by_term`. Only the new term
-can supply future member rights. Keep these retirement
-rows across ordinary root changes and Forget, combine by union on a collision, and apply
-them before a checkpoint or key write. While waiting for an authenticated new admission,
-returning guest holders can still read. No rights carry over an absence.
+A plain membership projection can stop writes immediately. To share a retirement, record
+`["retired",writer,space,account,term,endOp]`. Resolve the exact applied end op
+(e.g. `space.leave`), subject, space and prior open term. Fold that interval's membership
+ops in sync order with the normal membership rules; an unrelated leave, stale op, bare id
+or channel-view change cannot end the term. Verify against a complete space log on the next
+full sync, including after restore. While repair is incomplete, hold affected writes locally
+and offer the incomplete-keys Ask. When a complete refold fails to reproduce the end, remove
+that row from the live register by CAS with the refold result and recheck the independently
+signed admission. A real end continues to veto even if a later join has the same account id.
+A server that still presents a coherent false history is within §1.3's freshness limit.
+When the plain log and a signed guest reduction disagree, losing the false plain veto does
+not undo the signed reduction; the new role still requires a member's fresh admission.
+
+On an own-device sign-out, the old register is input to reconciliation, never a surviving
+device's testimony just because it was carried. Stop using that generation's aggregate.
+Each surviving device can re-attest **its own locally journaled** cuts under the new root.
+The rotator seeds the replacement with its own journal and independently reproduced end
+ops. Other survivors replay when online, unioning in their own observations. Imported
+rows or cached aggregates cannot be signed again as local observations. A replacement
+device with no journal contributes no pre-sign-out cut. Discard observations solely from
+the revoked device; a reproduced membership end remains effective on its own evidence.
+Never trust an old op's claimed device id for this rebuild: the old root MAC was shared.
+Until a survivor supplies an eligible cut, grant no permission below the applicable
+revocation; published branch conflicts require their exact paths to be reconciled. A
+surviving device keeps its journal across Forget and ordinary rotations. If the only
+witness is gone, current access can be vouched by a warned Ask or fresh Give keys;
+historical grant authority requires independent evidence. Already held keys stay readable.
 
 **Holders and counting signatures.** On an accepted epoch m, H(m) consists of its vouched or
 validated roster rows and the recipients of counting admission grants for *that statement*.
@@ -1743,6 +1763,14 @@ new messages until a person gives it keys.
     restored during repair, and with a shorter compatible frozen path on D2. Delay a new
     grant past both cutoffs: neither observation permits it. Introduce two verified children
     at one parent: intersect their branch unions only at the proved split.
+  - `false_term_end`: show M leaving term T then rejoining; block its T signatures
+    provisionally. A complete honest sync contains no end op for T: remove the veto and
+    recompute M's existing signed admission without a real leave/rejoin. A real matching
+    leave still rejects an old-term grant first delivered after a rejoin.
+  - `revoked_register_writer`: D3 publishes false term ends and an empty cut for B.
+    Revoke D3. Rebuild from D1's own journal, then D2's after it comes online. Even a
+    carried MAC or D3's claim to be D1 supplies no testimony. Reproduced genuine leave
+    evidence still vetoes; a missing sole witness supplies no historical permission.
   - Forget races a carry. The old head stays inactive; the boundary survives another carry,
     writer revocation and turnover to a device with only a later checkpoint or Ask. Concurrent
     boundaries on different branches permit only common refs. Unattested additions, missing pages, stale
