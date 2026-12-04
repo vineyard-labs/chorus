@@ -245,8 +245,8 @@
     {/if}
     {#if storageFull}
       <p class="storage-full" role="alert">
-        This browser's storage is full, so changes made here aren't saved on this device yet. They
-        still sync while you're online: free some space, or keep this tab open until they have.
+        This browser's storage is full, so changes made here aren't saved on this device yet, and
+        they don't sync until they are. Free some space and keep this tab open: they save and sync then.
       </p>
     {/if}
     <main id="main-content" tabindex="-1">

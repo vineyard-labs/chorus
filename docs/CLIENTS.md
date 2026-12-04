@@ -454,7 +454,8 @@ in a toast.
     that the saved metadata doesn't list goes back in the outbox (`relist_unsent`). Two writers
     of the metadata can't lose an op.
   - **A save that fails** (the browser's storage is full) is kept and tried again with the next
-    one, and the app says so until one succeeds.
+    one, and the app says so until one succeeds. Nothing is sent meanwhile, online or not (D-481):
+    the change syncs once a save of it commits.
   - **Rows not yet in IndexedDB** when a tab goes away are journalled to localStorage
     (`chorus-unsaved-records`, `{v:2, groups:[{store, device, rows}]}`) on `pagehide`: only this
     device's own unsent writes (`local_ids`), never a server copy, another device's write or a
