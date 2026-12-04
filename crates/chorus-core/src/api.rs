@@ -293,6 +293,20 @@ pub fn front_daily(intervals_json: &str, now: i64, offsets_json: &str) -> Result
     Ok(js(&front::daily(&split, now, at)))
 }
 
+/// The entries (a JSON array, the older browser journal as it is) a start may import as this
+/// device's own unsent writes: their positions, as a JSON array ([`crate::sync::own_journal_write`];
+/// `node` is this device's clock node). The others stay in that journal, unimported (r16 finding 1).
+pub fn legacy_journal_own(node: u32, entries_json: &str) -> Result<String, String> {
+    let entries: Vec<Value> = serde_json::from_str(entries_json).map_err(|e| format!("bad journal JSON: {e}"))?;
+    let own: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| crate::sync::own_journal_write(e, node))
+        .map(|(i, _)| i)
+        .collect();
+    Ok(js(&own))
+}
+
 /// Ops (JSON array) → the reference projection (for tests and debugging views).
 pub fn project(ops_json: &str) -> Result<String, String> {
     let ops = parse_ops(ops_json)?;
@@ -1166,6 +1180,27 @@ mod tests {
         let body = fixture["op_json"].as_str().unwrap().strip_suffix('}').unwrap();
         let record = format!(r#"{body},"server_\u0061uth":{}}}"#, fixture["server_auth"]);
         (fixture, record)
+    }
+
+    #[test]
+    fn legacy_journal_imports_only_this_devices_unstamped_writes() {
+        // node 10's own unsent write; another device's (node 11); a server copy with a seq (another
+        // account's message); a demoted copy (stamps, no seq); a receipt claim; a record row; junk
+        let own = r#"{"id":"own","kind":"message.send","scope":"space:s","hlc":"0000000003e8-0000-0000000a","device_at":1000,"payload":{"text":"hi"}}"#;
+        let other = own.replace(r#""id":"own""#, r#""id":"other""#).replace("0000000a", "0000000b");
+        let server = own.replace(r#""id":"own""#, r#""id":"srv""#).replace(
+            r#""payload""#,
+            r#""seq":4,"account_id":"acct-b","device_id":"dev-b","occurred_at":1,"received_at":1,"payload""#,
+        );
+        let demoted = own
+            .replace(r#""id":"own""#, r#""id":"demoted""#)
+            .replace(r#""payload""#, r#""account_id":"acct-b","received_at":1,"payload""#);
+        let claims = own.replace(r#""id":"own""#, r#""id":"claims""#).replace(r#""payload""#, r#""server_auth":{"v":1},"payload""#);
+        let wrapped = r#"{"id":"own","record_format":1,"json":"{}"}"#;
+        let input = format!(r#"[{own},{other},{server},{demoted},{claims},{wrapped},7,{{"id":""}}]"#);
+        assert_eq!(legacy_journal_own(10, &input).unwrap(), "[0]");
+        assert_eq!(legacy_journal_own(11, &input).unwrap(), "[1]");
+        assert!(legacy_journal_own(10, "{not json").is_err());
     }
 
     fn ops_frame(rows: &str) -> String {

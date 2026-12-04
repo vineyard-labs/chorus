@@ -3,26 +3,30 @@
 // is synchronous. The tabs of a browser share it, and the next start puts what it holds into
 // IndexedDB (only where no copy is stored) before anything is read.
 //
-// Version 2 holds record rows only, and only rows the core named as this device's own unsent writes
-// (`local_ids`): never another device's copy, a server copy, or a receipt-bearing record. It is kept
-// per copy of the database (`store`, renewed by a wipe) and device, so a start imports only what was
-// written into the copy it opened. The older journal (an array of every dirty op, written by an older
-// Chorus) is still imported, as before, only where no copy is stored; an entry it cannot read as an
-// unsigned op stays where it is. Either is cleared only of what was committed, so a pagehide that
-// races the import keeps what it added.
+// Every entry is a key of its own, written once and never rewritten: `chorus-unsaved-record:` and
+// `[store, device, id, at, batch]` as JSON, holding one record row. Web Storage gives no read,
+// modify and write across windows (HTML Standard §12.1), so a journal kept under one shared key lost a row
+// whenever two tabs added to it, or one cleared it, at the same time (r16 finding 2); a key written
+// once can't be. It holds only rows the core named as this device's own unsent writes (`local_ids`):
+// never another device's copy, a server copy or a receipt-bearing record. It is kept per copy of the
+// database (`store`, renewed by a wipe) and device, so a start imports only what was written into the
+// copy it opened, and removes only the very keys it imported. An entry it can't read stays as it is.
+//
+// The older journal (one key, an array of every dirty op, written by an older Chorus) is still read:
+// the core picks out the entries that are this device's own unsent writes (`legacyJournalOwn`), and
+// only those are imported, and then cleared from it. Server copies stay in it (r16 finding 1).
 import { isLegacyRow, isSavedRow, type LegacyRow, type SavedRow } from './persist';
 
-export const JOURNAL = 'chorus-unsaved-records';
+/** The prefix of every journal entry's key. */
+export const JOURNAL = 'chorus-unsaved-record:';
 export const LEGACY_JOURNAL = 'chorus-unsaved-ops';
 
-interface Group {
-  store: string;
-  device: string;
-  rows: SavedRow[];
-}
-interface Journal {
-  v: 2;
-  groups: Group[];
+/** A journal entry read back: its key (removed once the row is committed), and its row. */
+export interface Entry {
+  key: string;
+  row: SavedRow;
+  /** when it was journalled, then its batch: the later copy of an id wins */
+  order: [number, string];
 }
 
 const storage = (): Storage | null => {
@@ -33,97 +37,123 @@ const storage = (): Storage | null => {
   }
 };
 
-/** The journal text, read; null when it can't be read as version 2 (kept aside, never overwritten). */
-function parse(text: string | null): Journal | null {
-  if (text === null) return { v: 2, groups: [] };
+function keys(s: Storage): string[] {
+  if (typeof s.key === 'function' && typeof s.length === 'number') {
+    const out: string[] = [];
+    for (let i = 0; i < s.length; i++) {
+      const k = s.key(i);
+      if (k !== null) out.push(k);
+    }
+    return out;
+  }
+  return Object.keys(s);
+}
+
+function batchId(): string {
   try {
-    const j = JSON.parse(text) as Journal;
-    if (j?.v !== 2 || !Array.isArray(j.groups)) return null;
-    const groups = j.groups.filter((g) => g && typeof g.store === 'string' && typeof g.device === 'string' && Array.isArray(g.rows));
-    return { v: 2, groups: groups.map((g) => ({ store: g.store, device: g.device, rows: g.rows.filter(isSavedRow) })) };
+    return [...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, '0')).join('');
+  } catch {
+    return Math.random().toString(16).slice(2);
+  }
+}
+
+/** Journal `rows` (this device's own unsent writes, in the copy `store`): each a key of its own. */
+export function journalRows(store: string, device: string, rows: SavedRow[]): void {
+  const s = storage();
+  if (!s || !rows.length) return;
+  const at = Date.now();
+  const batch = batchId();
+  for (const r of rows) {
+    try {
+      s.setItem(JOURNAL + JSON.stringify([store, device, r.id, at, batch]), JSON.stringify(r));
+    } catch {
+      // no localStorage (private mode, full): IndexedDB's own write may still land
+    }
+  }
+}
+
+/** One key, read: an entry of `store` and `device`, or null (another copy's, or one this code can't
+ * read, which stays where it is). */
+function entryOf(s: Storage, key: string, store: string, device: string): Entry | null {
+  try {
+    const k: unknown = JSON.parse(key.slice(JOURNAL.length));
+    if (!Array.isArray(k) || k.length !== 5 || k[0] !== store || k[1] !== device) return null;
+    const [, , id, at, batch] = k as [string, string, unknown, unknown, unknown];
+    if (typeof id !== 'string' || typeof at !== 'number' || typeof batch !== 'string') return null;
+    const row: unknown = JSON.parse(s.getItem(key) ?? 'null');
+    if (!isSavedRow(row) || row.id !== id) return null;
+    return { key, row, order: [at, batch] };
   } catch {
     return null;
   }
 }
 
-/** A journal this code can't read is moved to a key of its own (never lost), and a new one begun. */
-function setAside(s: Storage, text: string): void {
-  for (let n = 1; n < 100; n++) {
-    const key = `${JOURNAL}.unreadable.${n}`;
-    if (s.getItem(key) === null) {
-      s.setItem(key, text);
-      return;
-    }
-  }
-}
-
-function write(s: Storage, j: Journal): void {
-  const groups = j.groups.filter((g) => g.rows.length);
-  if (groups.length) s.setItem(JOURNAL, JSON.stringify({ v: 2, groups } satisfies Journal));
-  else s.removeItem(JOURNAL);
-}
-
-/** Add `rows` (this device's own unsent writes, in the copy `store`) to what is journalled: by id,
- * these copies winning. With nothing to add, the journal stays as it is. */
-export function journalRows(store: string, device: string, rows: SavedRow[]): void {
+/** What the journals hold for the copy `store` of device `device`: its entries, and the older
+ * journal's entries that read as unsigned ops (the core then picks this device's own among them). */
+export function journalled(store: string, device: string): { entries: Entry[]; legacy: LegacyRow[] } {
   const s = storage();
-  if (!s || !rows.length) return;
+  if (!s) return { entries: [], legacy: [] };
+  const entries: Entry[] = [];
+  let unreadable = 0;
   try {
-    const text = s.getItem(JOURNAL);
-    let j = parse(text);
-    if (!j) {
-      setAside(s, text!);
-      j = { v: 2, groups: [] };
+    for (const key of keys(s)) {
+      if (!key.startsWith(JOURNAL)) continue;
+      const e = entryOf(s, key, store, device);
+      if (e) entries.push(e);
+      else if (!isOtherCopy(key, store, device)) unreadable++;
     }
-    let g = j.groups.find((x) => x.store === store && x.device === device);
-    if (!g) j.groups.push((g = { store, device, rows: [] }));
-    const byId = new Map(g.rows.map((r) => [r.id, r]));
-    for (const r of rows) byId.set(r.id, r);
-    g.rows = [...byId.values()];
-    write(s, j);
-  } catch {
-    // no localStorage (private mode, full): IndexedDB's own write may still land
-  }
-}
-
-/** What the journals hold for the copy `store` of device `device`: its record rows, and the older
- * journal's entries that read as unsigned ops (any other entry stays in the older journal). */
-export function journalled(store: string, device: string): { rows: SavedRow[]; legacy: LegacyRow[] } {
-  const s = storage();
-  if (!s) return { rows: [], legacy: [] };
-  let rows: SavedRow[] = [];
-  let legacy: LegacyRow[] = [];
-  try {
-    rows = parse(s.getItem(JOURNAL))?.groups.find((g) => g.store === store && g.device === device)?.rows ?? [];
   } catch { /* nothing readable */ }
+  if (unreadable) console.warn(`${unreadable} journal entries this code can't read are kept as they are`);
+  let legacy: LegacyRow[] = [];
   try {
     const old: unknown = JSON.parse(s.getItem(LEGACY_JOURNAL) ?? '[]');
     if (Array.isArray(old)) legacy = old.filter(isLegacyRow);
   } catch { /* an unreadable older journal stays as it is */ }
-  return { rows, legacy };
+  return { entries, legacy };
 }
 
-/** Clear the journals of what was committed (`rows`, `legacy`): an entry goes only while it is still
- * the very copy that was committed, so what another tab journalled meanwhile stays. */
-export function forgetJournalled(store: string, device: string, rows: SavedRow[], legacy: LegacyRow[]): void {
+function isOtherCopy(key: string, store: string, device: string): boolean {
+  try {
+    const k: unknown = JSON.parse(key.slice(JOURNAL.length));
+    return Array.isArray(k) && k.length === 5 && typeof k[0] === 'string' && typeof k[1] === 'string' && (k[0] !== store || k[1] !== device);
+  } catch {
+    return false;
+  }
+}
+
+/** The rows to import from `entries`: one per id, the latest journalled. */
+export function latestRows(entries: Entry[]): SavedRow[] {
+  const byId = new Map<string, Entry>();
+  for (const e of entries) {
+    const had = byId.get(e.row.id);
+    if (!had || e.order[0] > had.order[0] || (e.order[0] === had.order[0] && e.order[1] > had.order[1])) byId.set(e.row.id, e);
+  }
+  return [...byId.values()].map((e) => e.row);
+}
+
+/** Clear the journals of what was committed: exactly the keys of `entries` (each written once, so
+ * what another tab journalled meanwhile is under keys of its own), and `legacy` from the older
+ * journal (re-read right before it is rewritten; an older tab still open may write it). */
+export function forgetJournalled(entries: Entry[], legacy: LegacyRow[]): void {
   const s = storage();
   if (!s) return;
-  try {
-    const j = rows.length ? parse(s.getItem(JOURNAL)) : null;
-    const g = j?.groups.find((x) => x.store === store && x.device === device);
-    if (j && g) {
-      const done = new Map(rows.map((r) => [r.id, r.json]));
-      g.rows = g.rows.filter((r) => done.get(r.id) !== r.json);
-      write(s, j);
+  for (const e of entries) {
+    try { s.removeItem(e.key); } catch { /* kept: importing it again is harmless (never over a stored copy) */ }
+  }
+  if (!legacy.length) return;
+  const done = new Set(legacy.map((o) => JSON.stringify(o)));
+  for (let tries = 0; tries < 3; tries++) {
+    try {
+      const text = s.getItem(LEGACY_JOURNAL);
+      const old: unknown = JSON.parse(text ?? '[]');
+      if (!Array.isArray(old)) return;
+      const left = old.filter((o) => !done.has(JSON.stringify(o)));
+      if (s.getItem(LEGACY_JOURNAL) !== text) continue; // written meanwhile: read it again
+      if (left.length) s.setItem(LEGACY_JOURNAL, JSON.stringify(left));
+      else s.removeItem(LEGACY_JOURNAL);
+      return;
+    } catch {
+      return; // kept, as above
     }
-  } catch { /* kept: importing it again is harmless (never over a stored copy) */ }
-  try {
-    if (!legacy.length) return;
-    const old: unknown = JSON.parse(s.getItem(LEGACY_JOURNAL) ?? '[]');
-    if (!Array.isArray(old)) return;
-    const done = new Set(legacy.map((o) => JSON.stringify(o)));
-    const left = old.filter((o) => !done.has(JSON.stringify(o)));
-    if (left.length) s.setItem(LEGACY_JOURNAL, JSON.stringify(left));
-    else s.removeItem(LEGACY_JOURNAL);
-  } catch { /* kept, as above */ }
+  }
 }

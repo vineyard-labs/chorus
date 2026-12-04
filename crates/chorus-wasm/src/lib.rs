@@ -386,6 +386,13 @@ pub fn new_id(now_ms: f64, random: &[u8]) -> Result<String, JsError> {
     Ok(chorus_core::id::new_id(now_ms as u64, r))
 }
 
+/// The older browser journal's entries a start may import as this device's own writes: their
+/// positions as a JSON array (`api::legacy_journal_own`; `node` is this device's clock node).
+#[wasm_bindgen(js_name = legacyJournalOwn)]
+pub fn legacy_journal_own(node: u32, entries_json: &str) -> Result<String, JsError> {
+    wrap(api::legacy_journal_own(node, entries_json))
+}
+
 /// Stage plan (screenshot view): items + definition → `{"rows", "names"}`.
 #[wasm_bindgen(js_name = stagePlan)]
 pub fn stage_plan(items_json: &str, definition_json: &str) -> Result<String, JsError> {

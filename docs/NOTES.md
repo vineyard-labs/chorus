@@ -2447,8 +2447,10 @@ which otherwise waits out a hung test from another lane.
   Playwright's pinned Chromium is absent; use installed Chrome. `page.goto('/#/chat')` can report
   ERR_ABORTED (the app rewrites the hash): click through instead.
 - Ops reach IndexedDB a moment after they show (write-behind). This device's own unsaved writes
-  (the core's `local_ids`) go to localStorage (`chorus-unsaved-records`; an older Chorus wrote
-  `chorus-unsaved-ops`, still imported) on `pagehide` and back into IndexedDB at the next start;
+  (the core's `local_ids`) go to localStorage (one key per row, `chorus-unsaved-record:[...]`:
+  Web Storage has no cross-window read-modify-write, so a shared key loses rows; an older Chorus
+  wrote `chorus-unsaved-ops`, of which only this device's own unsent writes are imported) on
+  `pagehide` and back into IndexedDB at the next start;
   core's `relist_unsent` re-queues them. Without it, a reload right after an offline send lost the
   message.
 - `web/src/lib/sync/persist.ts`: the fence scan (`fenced_writes_choke_point.rs`) reads any `.add(`,

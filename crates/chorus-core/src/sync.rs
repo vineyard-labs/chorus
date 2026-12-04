@@ -1714,6 +1714,21 @@ pub(crate) fn server_stamped(op: &Op) -> bool {
     op.account_id.is_some() || op.device_id.is_some() || op.occurred_at.is_some() || op.received_at.is_some()
 }
 
+/// Whether an entry of the older browser journal (`chorus-unsaved-ops`, an array of every dirty op an
+/// older Chorus held) may go into the store as a write of this device (D-488, r16 finding 1). That
+/// journal held server copies too, another account's message among them, and one whose id is no
+/// longer stored may be one a permission repair forgot: only an op this device made (its clock's
+/// node is `node`) that the server never stamped, without a `seq`, a receipt or a record wrapper,
+/// is one. Anything else is server history the server delivers again: it stays in that journal.
+pub fn own_journal_write(entry: &serde_json::Value, node: u32) -> bool {
+    let Some(fields) = entry.as_object() else { return false };
+    if fields.contains_key(crate::server_auth::EVIDENCE_FIELD) || fields.contains_key("record_format") {
+        return false;
+    }
+    let Ok(op) = Op::deserialize(entry) else { return false };
+    !op.id.is_empty() && op.seq.is_none() && !server_stamped(&op) && op.hlc.node == node
+}
+
 /// Whether a stored record is protected (D-488, RESTORE_AUTH §3): it carries a receipt, or it is a
 /// server copy (stamped) whose body claims server authority, including a legacy row without a
 /// receipt ([`crate::server_auth::claims_server_authority`]). An op this device made itself is

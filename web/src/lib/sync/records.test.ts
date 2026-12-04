@@ -187,11 +187,12 @@ describe('the journal and the other tabs get only this device\'s own unsent writ
     await settle(20);
     expect(idb.read('ops', theirs.id)).toBeUndefined();
     fire('pagehide');
-    const journal = JSON.parse(local.getItem('chorus-unsaved-records')!) as { v: number; groups: { store: string; device: string; rows: { id: string; record_format: number; json: string }[] }[] };
-    expect(journal.v).toBe(2);
-    expect(journal.groups.map((g) => g.device)).toEqual(['d1']);
-    expect(journal.groups[0].rows.map((r) => r.id)).toEqual([mine]);
-    expect(journal.groups[0].rows[0].record_format).toBe(1);
+    // one key per row: `[store, device, id, at, batch]`, holding the record row
+    const keys = Object.keys(local).filter((k) => k.startsWith('chorus-unsaved-record:'));
+    const journal = keys.map((k) => ({ key: JSON.parse(k.slice('chorus-unsaved-record:'.length)) as unknown[], row: JSON.parse(local.getItem(k)!) as { id: string; record_format: number; json: string } }));
+    expect(journal.map((e) => e.key[1])).toEqual(['d1']);
+    expect(journal.map((e) => e.row.id)).toEqual([mine]);
+    expect(journal[0].row.record_format).toBe(1);
     expect(JSON.stringify(journal)).not.toContain(theirs.id);
   });
 
@@ -246,10 +247,40 @@ describe('the journal and the other tabs get only this device\'s own unsent writ
     expect(opOf(idb, unsent.id)?.id).toBe(unsent.id);
     expect(idb.read('ops', m[0].id)).toEqual(storedM1);
     expect(idb.read('ops', 'claims-a-receipt')).toBeUndefined();
-    expect(JSON.parse(local.getItem('chorus-unsaved-ops')!)).toEqual([claims]);
+    // only this device's own unsent write left the older journal: the server copy stays in it
+    expect(JSON.parse(local.getItem('chorus-unsaved-ops')!)).toEqual([stale, claims]);
     FakeSocket.all[0].frame(welcome('e1', false));
     await settle(20);
     expect(FakeSocket.all[0].pushed()).toContain(unsent.id);
+  });
+
+  it('never_imports_server_history_from_an_older_journal_whose_id_a_repair_forgot', async () => {
+    // r16 finding 1: an older tab journalled every dirty row, another account's message (M3) among
+    // them; a permission repair then forgot M3 while the space stayed in the saved scopes
+    const { local } = pageGlobals();
+    const { idb, m } = await seededBrowser();
+    (idb as unknown as { stores: Map<string, { data: Map<string, unknown> }> }).stores.get('ops')!.data.delete(m[2].id);
+    const confirmed = m[2]; // stamped, with its seq: readable at once if it were stored
+    const demoted = { ...m[1], id: '0190a000-0000-7000-8000-0000000000d1', entity_id: '0190a000-0000-7000-8000-0000000000d2', seq: null }; // stamped, no seq
+    const { WebReplica } = await core();
+    const r = WebReplica.begin('d9', 99, '', ''); // an unsent write of another device (node 99)
+    const n = send(7);
+    const foreign = (JSON.parse(r.create(JSON.stringify({ kind: n.kind, scope: n.scope, entity_id: n.entity, payload: n.payload, member_id: null, user_time: null }), JSON.stringify({ now: Date.now(), tz_offset_min: 0 }), new Uint8Array(10).fill(7))) as { op: Op }).op;
+    r.free();
+    const legacy = [confirmed, demoted, foreign];
+    local.setItem('chorus-unsaved-ops', JSON.stringify(legacy));
+    const a = await tab('A', idb);
+    await a.start();
+    await settle();
+    for (const o of legacy) expect(idb.read('ops', o.id)).toBeUndefined();
+    const shown = Object.keys(a.projection()?.rows.message ?? {});
+    expect(shown).not.toContain(confirmed.entity_id);
+    expect(shown).not.toContain(demoted.entity_id);
+    // kept where they were, for the server to deliver again
+    expect(JSON.parse(local.getItem('chorus-unsaved-ops')!)).toEqual(legacy);
+    FakeSocket.all[0].frame(welcome('e1', false));
+    await settle(20);
+    for (const o of legacy) expect(FakeSocket.all[0].pushed()).not.toContain(o.id);
   });
 });
 

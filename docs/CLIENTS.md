@@ -457,15 +457,17 @@ in a toast.
     one, and the app says so until one succeeds. Nothing is sent meanwhile, online or not (D-481):
     the change syncs once a save of it commits.
   - **Rows not yet in IndexedDB** when a tab goes away are journalled to localStorage
-    (`chorus-unsaved-records`, `{v:2, groups:[{store, device, rows}]}`) on `pagehide`: only this
-    device's own unsent writes (`local_ids`), never a server copy, another device's write or a
-    receipt. Tabs share the key, so each adds its rows to what is there, by id, instead of replacing
-    it (a quitting browser hides every tab at once). The next start imports only its own copy's and
-    device's group, never over a stored copy, and then removes only the entries it committed, so a
-    racing `pagehide` keeps what it added. An older Chorus's `chorus-unsaved-ops` is still imported
-    the same way. An entry that does not read as an unsigned op (for example, one that claims a
-    receipt) stays in that key. A journal that cannot be read is set aside
-    (`chorus-unsaved-records.unreadable.N`), not overwritten.
+    on `pagehide`, one key per row, written once and never rewritten:
+    `chorus-unsaved-record:` + `[store, device, id, at, batch]` as JSON, holding the record row. Only
+    this device's own unsent writes (`local_ids`), never a server copy, another device's write or a
+    receipt. Web Storage has no read-modify-write across windows, so one shared key lost a row when
+    two tabs (a quitting browser hides every tab at once), or a tab and an import, wrote it at the
+    same time (r16 finding 2). The next start imports its own copy's and device's entries (the latest
+    copy of an id), never over a stored copy, and then removes exactly the keys it imported. An entry
+    it can't read stays as it is. An older Chorus's `chorus-unsaved-ops` (every dirty op, server
+    copies included) is still read, but only the entries the core reads as this device's own unsent
+    writes (`legacyJournalOwn`: no `seq`, no server stamp, no receipt, the device's clock node) are
+    imported and cleared from it; server history stays there, never stored (r16 finding 1).
   - **Storage format (D-488 phase 2C).** The web host uses the core's record-aware contract.
     - IndexedDB `chorus` is at version 3. `ops` rows are `{id, record_format: 1, json}` with `json`
       the record exactly as Rust wrote it. `kv["meta"]` is the core's metadata text. Neither is
