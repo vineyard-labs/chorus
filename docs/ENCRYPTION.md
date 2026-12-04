@@ -111,7 +111,7 @@ Checked against the code; each is fixed in the section named.
 | **A network observer** | Timing and sizes. Push services (Google, Mozilla, Apple, ntfy) see timing and size of RFC 8291 records (D-061). | Read anything: TLS to the server, RFC 8291 to push services, and the inner payload is sealed again. |
 | **Whoever controls a client build** (the operator for the web app, served on every load; whoever signs the in-app Android update, installed silently on Android 12+, D-060) | Once a device runs the changed build: take its keys, and so read everything its account can open, history included. | Read accounts none of whose devices ran it. Change a phone that installed the release-signed APK from GitHub (D-072): it refuses an update signed with another key. |
 | **Other accounts** (followers, co-members) | Read what they are given, as today, and keep it. A removed member keeps what it already had. A later member of an audience, given old ciphertext by the operator, can open what was sealed for that audience before it joined, items since narrowed or deleted included (§4.3). A guest of one internal channel holds the key of the whole internal space (§4.4, open point 5). With the operator's help, a member of a space can make a sealed message read as another member's to the rest (they share its key). | Read content written under new epochs that exclude them, or before they joined a space without `history` (join epochs). Hiding removals can leave a device writing for an old wider family (§1.3). |
-| **A signed-out or stolen device** | Read its local copy (as today: SQLCipher on Android; the browser profile on the web). Until another device rotates, decrypt new ciphertext if someone gives it some; with the operator hiding the rotation from other accounts, act as its account toward them until they learn of it (§4.7). With the operator, against a device that hasn't been shown the rotation: write ops under the root it held, which such a device still counts (§4.11); on a chat's epoch that was current at its sign-out, sign a fork or a grant, which misleads only a device that hasn't accepted the true successor (§4.7, §4.11); and give a device recovering the account a forged continuation, unless a new recovery code was made at the sign-out (§5.6 step 6, §5.7). A removed member, with the operator, can do the same in a chat for a device new to its account. | Fetch anything: its session is gone at once (D-152). Write anything that counts on a device that has adopted the rotation, whatever date it carries, a post's visibility included: each root fixes every post's deciding op by one fingerprint (§4.11 "Posts", D-338), and an older-root op it doesn't fix only leaves the post private on edit. |
+| **A signed-out or stolen device** | Read its local copy (as today: SQLCipher on Android; the browser profile on the web). Until another device rotates, decrypt new ciphertext if someone gives it some; with the operator hiding the rotation from other accounts, act as its account toward them until they learn of it (§4.7). With the operator, against a device that hasn't been shown the rotation: write ops under the root it held, which such a device still counts (§4.11); on a chat's epoch that was current at its sign-out, sign a fork or a grant, which misleads only a device that hasn't accepted the true successor, and which a device that accepted it before learning of the sign-out keeps counting (§4.4 sign-out marks, §4.7, §4.11); and give a device recovering the account a forged continuation, unless a new recovery code was made at the sign-out (§5.6 step 6, §5.7). A removed member, with the operator, can do the same in a chat for a device new to its account. | Fetch anything: its session is gone at once (D-152). Write anything that counts on a device that has adopted the rotation, whatever date it carries, a post's visibility included: each root fixes every post's deciding op by one fingerprint (§4.11 "Posts", D-338), and an older-root op it doesn't fix only leaves the post private on edit. |
 | **Recovery friends** | Any 2 of them (the threshold) together can recover the account's keys, by design. | Fewer than the threshold learn nothing (Shamir). One dishonest friend, even with the operator, knows only the code read to it, which no other friend's device accepts (§4.9). |
 
 ### 1.2 What stays visible
@@ -862,8 +862,10 @@ it cannot recall earlier ciphertext.
 
 ### 4.4 Space keys
 
-*Stage 3: draft (E0d, 2026-11-29; revision 2, 2026-11-30), not signed off. Do not build from
-this section.* Written on the triage file's "Direction for stage 3"; decisions D-470 to D-478;
+*Stage 3: draft (E0d, 2026-11-29; revision 2, 2026-11-30; revision 3, 2026-12-01; revision 4,
+2026-12-04), not signed off. Do not build from this section.* Written on the triage file's
+"Direction for stage 3"; decisions D-470 to D-479, D-483 and D-490 to D-492; it cites D-454, Q54
+and `ACCESS.md` §2.7/§4.4, which live on the access lane, not on this branch (as D-320 does);
 what it leaves open is §13 points 26 to 32. This section is the whole of stage 3's rules: §4.11 "In a space" and §5.5
 point here.
 
@@ -935,7 +937,12 @@ earlier evaluation; what is remembered is only reading (Two authorities, below).
 
 - A signature `{by, e, s}` **verifies** if `s` checks under the signing key of `by`'s root epoch
   `e` on `by`'s chain as this device verified it (§4.7; for its own account, the chain it
-  adopted, §4.2).
+  adopted, §4.2). One exception: a record strictly before the device's anchor on its `after`
+  chain (an epoch, or an account-addressed grant of one) signed under a root of `by` from before
+  a `reset` of `by` that this device holds no statement of (it met `by` after the reset, §4.7
+  "Before a reset") is taken as verifying. The anchor vouches for the chain it rests on, and such a
+  record can keep in H(anchor) only accounts the anchor itself lists. Whether it is suspect is
+  still decided by the marks below.
 - `rev_B`: the number of the newest revoking root of B in K: a revoking change of B (§4.2, §4.7)
   this device has verified (adopted, for its own account), or — in any space where this account can
   write a `revoke` successor (a present member in a shared space or DM, or the owner in an internal
@@ -944,7 +951,30 @@ earlier evaluation; what is remembered is only reading (Two authorities, below).
   B's old chain, so the operator can show a false one; in a space where this account cannot write a
   `revoke` successor, such as a non-owner guest in an internal space, an unaccepted `reset` of
   another account must not taint the device's already-accepted head or halt sealing until its
-  person accepts the reset); 0 if none. A signature by B whose `e` < `rev_B` is **suspect**.
+  person accepts the reset); 0 if none.
+- The **sign-out mark** `h0(B, r)` (D-490), per space, for each revoking root `r` of B in K (as
+  `rev_B` counts one). When the device first has `r` in K and holds a head in S, it first links
+  (L1) the live epochs of S it holds at that moment, judging B's signatures as if `r` were not
+  in K yet, then records locally the furthest epoch on its chain among its head and its
+  account's reduced counting checkpoints for S (its own MACed state), and never moves it. The
+  operator decides the order a device is shown records in anyway, so linking first gives it
+  nothing; it lets a device that was offline across the sign-out keep what B signed before it,
+  which an honest server applied before B's new root (§4.8 refuses an old-root signature after
+  it). A device with no
+  head in S when it first needs `h0(B, r)` (a new device, or one after Forget) takes it from its
+  account's reduced counting checkpoints for S: the furthest mark they record for `(B, r)`
+  (`marks`, Checkpoints, below), else the furthest epoch they name; with neither, its anchor
+  (the epoch it accepts by L2, L3 or L4, or whose ask its person opens). A record is **covered**
+  by `h0(B, r)` when it is a live epoch that is `h0(B, r)` or an ancestor of it by `after`, or an
+  account-addressed grant of a strict ancestor of `h0(B, r)`. A grant of `h0(B, r)` itself is not
+  covered: it was made since the chat's last key change that this device knew of (D-483).
+- A signature by B with root `e` is **suspect** when, for some revoking root `r` of B in K with
+  `e < r`, the record it signs is not covered by `h0(B, r)`. So what B signed up to the key state
+  this device (or its account) held when it learned of the sign-out keeps counting, and every
+  account it made a holder then stays one; B's grants of that state's epoch, and whatever B signed
+  under the old root that the device had not accepted by then (a device that was behind, or a
+  continuation the signed-out device forged), do not count. L4 and the ask's warning read
+  `rev_B` alone (`e < rev_B`), never a mark.
 - `floor_B(m)`: the highest root epoch of B whose exchange key a wrap of m to B is addressed to,
   over B's entry in m's `grants` and every account-addressed grant of m to B whose signature
   verifies, counted or not. A wrap that doesn't count can only raise the floor, which only
@@ -957,14 +987,22 @@ earlier evaluation; what is remembered is only reading (Two authorities, below).
   linking (`L1`), are computed along the `after` chain. For an anchor `a`:
   - if `a.after == null` (epoch 1, accepted by `L2`, `L3`, `L4` or an ask): there is no predecessor
     `p`, and the person or this account vouched for the starting group, so `a`'s base is
-    `{this account} ∪ a.members` (even if `a`'s own signature has become suspect);
+    `{this account} ∪ a.members` (even if `a`'s own signature has become suspect). The same base,
+    not traced back, holds for an anchor whose person opened it at the ask offered because a
+    predecessor stayed missing after a full sync (the exit below): the person vouched for `a`'s
+    list, having seen the warning if `a`'s signer is suspect;
   - if `a.after != null` (later anchor, accepted by `L2` or an ask): walk backward from `a` along
     `after` through predecessors held in K to the earliest held epoch `r` where `r.after == null`
-    or `r`'s predecessor `q = r.after` is missing from K (note: if `r.after != null` and `q` is
-    missing, the device runs digest repair for `q` first; while `q` remains missing and `r`'s own
-    signature is suspect — whether `r == a` or an ancestor back from `a` — the device refuses to
-    accept `a` or any successor or write a successor, surfacing `"This chat's keys are incomplete on
-    this device"` in Sync issues and the ask instead of collapsing H(`a`) to `{this account}`).
+    or `r`'s predecessor `q = r.after` is missing from K. A predecessor whose signature does not
+    verify is treated as missing, so a forged record is no better than a withheld one (every live
+    epoch and account-addressed grant is delivered to every participant in full, §4.8, so an
+    honest server withholds none). If `r.after != null` and `q` is missing, the device runs digest
+    repair for `q` first; while `q` remains missing and `r`'s own signature is suspect (whether
+    `r == a` or an ancestor back from `a`), the device refuses to accept `a` or any successor or
+    write a successor, surfacing "This chat's keys are incomplete on this device" in Sync issues,
+    instead of collapsing H(`a`) to `{this account}`. **The exit:** once a full sync has not
+    brought `q`, the device offers the ask (the offered n as below, its signer and warning shown);
+    opening it re-anchors the device at n with the person-vouched base above, and the refusal ends.
     When `r` has `r.after == null` (or missing `q` with `r`'s own signature not suspect), `r`'s
     base is `r.members` (plus `this account` when `r == a`), and H is computed forward from `r`
     along held `after` predecessors to `a` and beyond. Tracing back along held `after` predecessors
@@ -1020,14 +1058,17 @@ verified at two moments, adding verified revoking roots, shown resets and wraps 
 fixed (valid new counting grants expand H as intended, while new non-counting grants add nothing to
 H and only keep false joiners out), then for every epoch m on its chain H_K′(m) ⊆ H_K(m), and every
 signature that counts on m under K′ counts on m under K. So once a device has verified a
-revoking change of B at root r, no signature by B under a root below r contributes to any key it
-writes, any successor it accepts, or any account it lists or marks as a holder. Proof sketch:
+revoking change of B at root r, no signature by B under a root below r on a record its mark
+`h0(B, r)` does not cover contributes to any key it writes, any successor it accepts, or any
+account it lists or marks as a holder. Proof sketch:
 
-1. K enters the definitions only through `rev` (and wraps in `floor`). `rev_B` is a newest
-   number, so it only grows with K (and in a space where this account cannot write a `revoke`
-   successor, an unaccepted `reset` waits for acceptance before entering `rev_B` on an accepted
-   head), and the set of suspect signatures only grows. `floor_B(m)` and "verifies" read records
-   and chains, not K's revocations; more wraps only raise a floor.
+1. K enters the definitions only through `rev` and the marks (and wraps in `floor`). `rev_B` is
+   a newest number, so it only grows with K (and in a space where this account cannot write a
+   `revoke` successor, an unaccepted `reset` waits for acceptance before entering `rev_B` on an
+   accepted head). A mark is recorded once, when its root first enters K, and never moves, so a
+   record it covers stays covered and a new revoking root only adds a mark; the set of suspect
+   signatures only grows. `floor_B(m)` and "verifies" read records and chains, not K's
+   revocations; more wraps only raise a floor.
 2. "Counts on m" is a conjunction of conditions each of which can only turn false as K grows
    (not suspect; B ∈ H(m), by induction below; `e` ≥ the floor).
 3. Bases. For an epoch-1 anchor (`after == null`), the base is `{this account} ∪ anchor.members`
@@ -1060,14 +1101,21 @@ verified the change (shown the grant, not yet the root: the freshness limit, §1
 written an epoch listing an account whose holding rested on the signed-out key. A device that
 has verified the change (even a new device starting via L2 or Forget on that later epoch) traces
 back along held `after` predecessors in K and drops that account unless both the suspect predecessor
-and the suspect grant were withheld from it too (What is left, below).
+and the suspect grant were withheld from it too, or its account's marks were made only after it
+accepted them (What is left, below). The same freshness limit holds for an epoch a signed-out
+key forged and the device accepted before it learned of the sign-out: the mark covers it, so it
+keeps counting there (D-490, as D-483 accepts); the fork rule still catches it when the true
+successor is shown.
 
-What it costs: an account that a holder B gave keys to by a grant of the current epoch, or
-listed in an epoch B signed, under a root B has since revoked, is left out of the next epoch
-on every device that verified the revocation, even when B's person gave it in good faith: the
-device can't tell B's genuine grant from one the signed-out device made. Its devices show
-"Left out" and holders mark it "Can't read new messages", so a person with `invite` uses "Give
-keys" (Q59, point 32).
+What it costs (D-483, D-490): an account that a holder B gave keys to by an account-addressed
+grant of the epoch that was current on this device when it learned of B's sign-out (the mark),
+or that an epoch B signed under the old root after the mark lists as a joiner, is left out of
+the next epoch on that device, even when B's person gave it in good faith: the device can't
+tell B's genuine grant from one the signed-out device made. Everyone B listed in an epoch, or
+granted an older epoch, up to the mark stays a holder. Its devices show "Left out" and holders
+mark it "Can't read new messages", so a person with `invite` uses "Give keys" (Q59, point 32).
+A record B signed under the old root that reaches a device only after its mark (withheld, then
+shown) does not count there: a link through it fails and the device asks, with the warning.
 
 **Link or ask.** A device accepts a live epoch n only if it holds n's key (a wrap to its account
 opens: n's `grants` entry, or a counting account-addressed grant) and one of these holds:
@@ -1113,7 +1161,11 @@ each with whether @x's fingerprint was compared (§4.7), and, when x's signature
 (`e < rev_x`: below a revoking change of x this device has verified, or below a `reset` of x this
 device has been shown, accepted or not), "@x has signed a device out since this was sent; ask them
 before you open it" (or, for a shown `reset`, "@x started over with new keys since this was
-sent; ask them before you open it"). The offered n is the newest live epoch, on the chain the
+sent; ask them before you open it"). That warning is also how a device recovers from a `reset`
+it was shown but has not accepted: a non-owner guest of an internal space keeps its head (no
+taint, no halt), but the owner's next epoch, signed under the owner's real root, does not link
+against the shown reset, so the guest asks with the reset warning; until its person opens it,
+the guest's head is stale and its pushes are refused `stale_key` and wait. The offered n is the newest live epoch, on the chain the
 server names as current, that this account holds by a verifying signature; any other candidate
 is listed in Sync issues. Until the person opens it, nothing in S is opened, sealed or
 checkpointed on that device, and messages wait in `pending_seal`; "Not now" leaves the chat
@@ -1212,11 +1264,23 @@ epoch), a device opens a `key.space_grant` when its signature is by an account i
 device's head and counts on the head (both now), or is by the account the person accepted at this
 space's ask and is not suspect, or when it is key-addressed (`key:<kid>`) under an epoch the
 device accepts (only holders of the newer epoch can make it). Older epochs are never sealed under
-and give their holders no authority to write an epoch or a grant. So a newcomer never verifies a
-chain from epoch 1, and never needs another account's signing keys from before its reset (§4.7).
+and give their holders no authority to write an epoch or a grant.
 
-**Checkpoints.** A checkpoint is `key.sealed {scope, device, epoch, kid, root, at, mac}` in the
-account scope (§4.8), reduced per `(scope, device)` as follows: first filter the log's `key.sealed`
+**Delivery.** Every live `key.space_epoch` and every account-addressed `key.space_grant` of a
+space is delivered in full, from epoch 1, to every current participant, whatever its join time
+or the gaps in its participation (§4.8); the `joined_at` cut on messages does not apply to them,
+since Holders traces back through them. A newcomer verifies signatures back from its anchor only
+as Holders needs them; a record signed before a `reset` of its signer that the device never held
+a statement of is vouched by the anchor ("verifies", above), so it needs no other account's
+signing keys from before a reset (§4.7).
+
+**Checkpoints.** A checkpoint is `key.sealed {scope, device, epoch, kid, root, at, marks, mac}` in
+the account scope (§4.8). `marks` lists this device's sign-out marks for the scope, one
+`[account, r, kid]` per `(B, r)` it has recorded (Holders), under the MAC, so a carry or a
+re-checkpoint under a new root keeps them; a device without its own mark reads them from its
+account's reduced counting checkpoints (a null one's `marks` included). Forget keeps the
+device's marks: they only narrow, and a mark on another branch covers only the shared
+ancestors. Checkpoints are reduced per `(scope, device)` as follows: first filter the log's `key.sealed`
 ops to those that **count** (below), group by `(scope, device)`, take the single greatest counting
 op ordered by `(root_epoch, op.hlc, op.id)` (where `root_epoch` is the epoch of `root`, never HLC
 alone), and ignore the `(scope, device)` entry if that winner has `epoch` and `kid` both null
@@ -1224,7 +1288,8 @@ alone), and ignore the `(scope, device)` entry if that winner has `epoch` and `k
 root** (else server `stale_key`) when its head moves (for an epoch it wrote, only after the server
 applied it, above), when it forgets, and from `keys::due` whenever it holds an accepted head for
 S with no counting checkpoint for `(S, this device)` (for instance after a reset or an omitted
-carry). A checkpoint **counts** when its MAC (`sealed`) verifies under the root its `root` names,
+carry), or whose counting checkpoint lacks a mark it has recorded (so a new mark reaches its
+account's other devices). A checkpoint **counts** when its MAC (`sealed`) verifies under the root its `root` names,
 that root is on the device's adopted chain since the last reset, its `device` is not revoked by
 any root on that chain, and either its root is the current root, or it is named, with its digest,
 by the current root's carry (§4.11 "Carrying authority across a root change": the rotating
@@ -1258,7 +1323,8 @@ epochs and root changes:
 
 1. adopts its own account's newest root (§4.2), then verifies every member account's new roots
    it is shown (§4.7). A signature whose signer's chain it can't verify yet waits; it does not
-   fail;
+   fail. A revoking root first verified here gets its marks only after step 2 has linked what
+   this sync shows (Holders: the sign-out mark);
 2. scans all live epochs of S branching from h or any ancestor on the device's chain (to catch any
    two verifying successors of an ancestor as well as forks after h), reads live epochs after h
    in `after` order, and links them (L1), opening each wrap to its account and accepting each it
@@ -1419,7 +1485,10 @@ give it a false continuation from an epoch it held (signed on the epoch current 
 until the device verifies the revoking change); an honest device misled that way before it
 verified the change may list, in an epoch it writes, an account the signed-out key made a
 holder, and a device that verified the change and was also not shown that key's grant takes
-the account as a joiner of that epoch; a device left out by a writer who didn't count its grant,
+the account as a joiner of that epoch; a false continuation a device accepted before it learned
+of the sign-out stays covered by its mark and keeps counting there, as do the marks its
+account's checkpoints carry to its new devices (D-490: the freshness limit, as D-483 accepts),
+until the fork rule meets the true successor; a device left out by a writer who didn't count its grant,
 or whose holding rested on a key its granter has since signed out (Two authorities), reads no
 new messages until a person gives it keys.
 
@@ -1428,11 +1497,14 @@ new messages until a person gives it keys.
 - `space_link.json` (D-470, D-473): a path of three successors linked with the middle key not
   held; a step whose signer is not a holder refused; a step signed below the signer's floor
   refused, at the floor accepted; a step signed below the signer's newest verified revoking root
-  refused, the same record evaluated before that root verified kept readable (reading is
-  sticky) but no longer a base for linking beyond H ∩ `members`, its joiners dropped (D-473 r2);
-  `revoked_fork`: B's old root signs a successor E2′ of E1 listing a new account C, the device
-  accepts it before verifying B's revoking root, then verifies it: E2′ stays readable, nothing
-  new is sealed under it, H(E2′) = {A, B}, a successor of E2′ signed by C is not linked (an ask);
+  refused when the record lies after the signer's mark, the same record evaluated before that
+  root verified kept readable (reading is sticky) but no longer a base for linking beyond
+  H ∩ `members`, its joiners dropped (D-473 r2);
+  `revoked_fork` (D-490): B's old root signs a successor E2′ of E1 listing a new account C; a
+  device that verified B's revoking root first (mark E1) and is then shown E2′ does not link it
+  (an ask with the warning); if its person opens it, H(E2′) = {A, B}, a `revoke` successor
+  listing A and B is due, and a successor of E2′ signed by C is not linked (an ask); a device that accepted E2′ before verifying the root
+  has mark E2′, so E2′ keeps counting there and C stays a holder (the stated freshness limit);
   if instead the device was on E2 and is also shown E2′ branching from ancestor E1 (even after
   E2′ turned suspect), both verifying successors trigger the fork rule (halts sealing, Sync issues,
   and ask);
@@ -1509,10 +1581,31 @@ new messages until a person gives it keys.
   (`after: null`) accepted via L2 or Ask whose creator B rotated later (`rev_B = 2`) keeps
   `this account ∪ E1.members` (never collapsing to `{this account}` or kicking B/C out);
   `missing_p_suspect_anchor`: a later anchor (`after != null`) with suspect signature and missing
-  `p` repairs `p` and refuses to accept/write a successor while `p` is missing; `leave_rejoin_l2`:
+  `p` repairs `p` and refuses to accept/write a successor while `p` is missing;
+  `missing_p_permanent_reanchor_by_ask` (D-490, r3 review B): `p` still missing after a full
+  sync, the device offers the ask on the newest held epoch n, and opening it re-anchors at n with
+  base `{this account} ∪ n.members`, so the refusal ends; a predecessor whose signature does not
+  verify is handled as missing; `leave_rejoin_l2`:
   `D1` advances from E1 to E3 via L2 across a leave at E2 and rejoin at E3, establishing E3 as
   its anchor so `this account` remains in H(E3); `internal_false_reset`: a non-owner guest in B's
-  internal space shown an unaccepted `reset` of B does not taint its head or halt sealing.
+  internal space shown an unaccepted `reset` of B does not taint its head or halt sealing; B's
+  next honest epoch E3, signed at B's real root, does not link against the shown reset, so the
+  guest asks with the reset warning, its pushes refused `stale_key` until its person opens it,
+  and opening it moves its head to E3 (r3 review H).
+  From the r3 review (D-490, sign-out marks): `signout_keeps_earlier_joiners`: B writes E1 {A, B},
+  E2 `join` {A, B, C} and E3 `join` {A, B, C, D} at B's root 1; A, C and D write E4 to E40; B
+  signs a device out (root 2); every device (B's own included, and one that was offline since E3
+  and links E4 to E40 before its mark) has mark E40, finds H(E40) = {A, B, C, D}, and the
+  `revoke` E41 lists all four, nobody Left out; `signout_drops_current_grant`: as before, with a
+  grant of E40 to X signed by B at root 1: X is left out of E41 (D-483); `signout_mark_from_checkpoint`:
+  a new device of A with no head takes the mark from A's checkpoint `marks`, a device whose
+  account recorded mark E1 drops a joiner of a later E2′ signed at B's old root even though the
+  furthest checkpoint names E3 over E2′, and with no recorded mark it takes the furthest
+  checkpoint's epoch; `signout_mark_withheld_record`: E5 signed at B's root 1 is withheld until
+  after the device's mark at E4, then shown: it does not link (an ask with the warning);
+  `reset_before_newcomer_vouched`: B reset before a newcomer met B; the newcomer's anchor E9 rests
+  on E2 to E8 signed under B's pre-reset roots, which it holds no statement of: those records
+  verify as vouched by the anchor, and nobody E9 lists is dropped.
 - `space_catchup.json` (D-475): offline across four epochs and two member root changes; a missing
   middle record; a stale outbox message and its attachment remade under the new epoch with a new
   `F`; offline catch-up with a due `leave` or `revoke` on the new head skips the 0–30 s wait,
@@ -1838,10 +1931,10 @@ checks use plain fields only; MACs and signatures are checked by devices (§4.11
 | `bucket.assign` / `bucket.unassign` | Assign `{bucket_id, account_id, at, since}` with op auth: `at` a fresh 22-character random assignment name, `since` the bucket's epoch, an integer. Unassign `{bucket_id, account_id, at}` naming the assignment it ends, no authenticator and no epoch. Special actions, not SET elements. | `(bucket_id, account_id, at)` | Own live bucket with an applied epoch; the account an admitted follower; `at` decodes to 16 bytes and names one bucket and account (an assignment made again keeps its `at`, §4.3; every statement of an assignment is kept in the log and the projection keeps the newest, as for follows); an assignment's `since` the bucket's current applied epoch and `auth.e` the current applied root, else `stale_key`, for the device holding it to redo; an assignment that an unassignment already names is refused. An unassignment may precede delivery of its assignment and remains a tombstone for it; it never grants access. |
 | `key.grant` (account) | `{kid, to, c}`; `to` = `account:<id>/<exchange kid>` or `key:<kid>` | `kid\|to` | `kid` is the author's applied audience or card epoch; an account recipient is effective in that family now (§4.3: an accepted follow for `followers`, `following` and `friends`, both directions for `friends`, an admitted follower for a bucket) and `to` names the exchange key of the recipient's current applied root, else `stale_key`; a key recipient is a current epoch of one of the author's families other than `open`, for a card epoch. Delivered to the recipient account as a `key` view. |
 | `key.share` (account) | `{rid, to, x, c}` | `rid\|x` | The recipient follows or is followed by the author; `x` ≤ holders. Delivered to the holder as a `key` view. |
-| `key.sealed` (account) | A device's checkpoint of a sealed space (§4.4): `{scope, device, epoch, kid, root, at, mac}`; `device` = the writing device's id; `epoch` and `kid` = that device's head of the space (the newest live epoch it accepts), both null after "Forget this chat's keys on this device"; `root` = the kid of the root whose `Kmac` makes `mac`; `at` = the writing device's HLC (information only); `mac` (`sealed`) | scope\|device (log reduction per `(scope, device)` filters counting ops and keeps greatest by `(root_epoch, op.hlc, op.id)`, ignoring null winners; devices read every one in the log) | A space the account participates or participated in; `device` the op's own device; `epoch` and `kid` both null, or an applied live epoch of the space whose kid is `kid`; `root` is the account's current applied root, else `stale_key` (unknown `root` is `bad_input`); `mac` 43 characters; else `bad_input`. |
+| `key.sealed` (account) | A device's checkpoint of a sealed space (§4.4): `{scope, device, epoch, kid, root, at, marks, mac}`; `device` = the writing device's id; `epoch` and `kid` = that device's head of the space (the newest live epoch it accepts), both null after "Forget this chat's keys on this device"; `root` = the kid of the root whose `Kmac` makes `mac`; `at` = the writing device's HLC (information only); `marks` = the device's sign-out marks for the space (§4.4 Holders, D-490), a JSON array of `[account id, r, kid]`, `r` the signer's revoking root epoch and `kid` the marked live epoch, sorted by account id then `r`, at most one per `(account, r)`, empty when none; `mac` (`sealed`) | scope\|device (log reduction per `(scope, device)` filters counting ops and keeps greatest by `(root_epoch, op.hlc, op.id)`, ignoring null winners; devices read every one in the log) | A space the account participates or participated in; `device` the op's own device; `epoch` and `kid` both null, or an applied live epoch of the space whose kid is `kid`; `root` is the account's current applied root, else `stale_key` (unknown `root` is `bad_input`); `marks` sorted with no `(account, r)` twice, each account id valid, each `r` an integer 1 ≤ r < 2³², each `kid` an applied live epoch of the space, at most 1 024 entries; `mac` 43 characters; else `bad_input`. |
 | `card.set` (account) | Ordinary `{space_id?, of_type, of_id, card, color?, avatar_blob?}`; heir selector `{space_id?, of_type: "member", of_id, variant: "heir", selector_id, read_from, read_until?, written_from?, written_until?, as_ids, source, card}`, with no `color` or `avatar_blob` (§4.5). `card` is a Card envelope (for a selector, of an array with one ordinary member card per `as_ids` entry, in order) or null to evict. Carries op `auth` (§4.11). All selector structure is plain; source is server-only. | ordinary `space\|type\|id`; selector `space\|member\|id\|heir\|selector_id` | Own subject; space participation for a space card; selector only for member, with no `color` or `avatar_blob`; own selector id, own as_ids (1–32 ordered distinct ids) and source remaps; finite integer millisecond bounds and valid intervals; `auth` present with `auth.e` the current applied root, else `stale_key`; an audience or space card's envelope `k` is the current applied epoch of the account's `card` or `card:<space>` family, else `stale_key`. At every release recompute all applicable mappings, exact ordered as_ids and source, withholding a disagreement. Delivery is limited by ordinary card eligibility and the released identity revision. |
-| `key.space_epoch` (space) | `{epoch, kid, reason, covers?, after, members, grants, at, sig}`; `reason` ∈ `start`, `leave`, `join`, `revoke` (a participant account's revoking change, §4.2), `history`; `covers` = `{from, until}` received-time range, history epochs only (§9.4); `after` = the kid of the live epoch it succeeds, null only for the space's first; for a history epoch, the current live epoch; `members` = the account ids it is for, sorted; `grants` = a wrap list (§4.9) of `[to, c]`, one per member account with an exchange key, `to` = `account:<id>/<exchange kid>`, `c` the ECIES wrap of the space-epoch row of §4.9; `at` = the writing device's HLC; `sig` by the writing account (`space-epoch`) | epoch | Author may write epochs in this space (owner in an internal space; present member in a shared space or DM — never a guest) and `sig.by` is the author; `sig.s` 86 characters and `sig.e` is the author's current applied root epoch, else `stale_key`; `kid` 22 characters; `at` a valid 26-character HLC; `reason = "start"` if and only if `after` is null (`else bad_input`); `covers` present if and only if `reason = "history"` with integers `0 ≤ from ≤ until < 2⁵³` (`else bad_input`); `epoch` = latest + 1, else `conflict`; `after` is the kid of the space's current live epoch (null only when it has none), and for a live epoch (`reason != "history"`), that epoch has no live successor yet, else `conflict` (these two are availability rules: devices hold the chain by §4.11); `members` are sorted distinct valid account ids (unsorted/duplicate `bad_input`), every id a current participant (§4.4: present members or active channel-override guests — in a DM, `{A, B} ∩ participants`, so `[A]` after B leaves via `space.leave`; `start` with "Seal now" omitting keyless participants or other non-`leave` reasons leaving a participant out only narrows; participants during `covers`, for history epochs), else `conflict`; a `leave` leaves out of the epoch before at least one account (listed in its `members` or named by an applied account-addressed grant of it) that is not a participant now, else `conflict` (§4.4 "Own epochs"); each `grants` entry names an account in `members` and the exchange key of that account's current applied root, else `stale_key` (§4.4 "Which exchange key a wrap goes to"), at most one per account, `c` 167 characters; else `bad_input`. Delivered to every participant. |
-| `key.space_grant` (space) | `{kid, to, c, at, sig?}`; `at` = the writing device's HLC; `sig` by the granting account on an account-addressed grant (`space-grant`) | `kid\|to` | `at` a valid 26-character HLC; `kid` is an applied epoch of this space, or the author's own applied `card:<space>` key; `sig` is present if and only if `to = account:...` (`sig.s` 86 characters when present, absent for `to = key:...`, else `bad_input`); `c` is 167 characters when `to = account:...` and 80 characters when `to = key:...` (`else bad_input`); for an account-addressed grant (`to = account:...`), `kid` is an applied space epoch (never `card:<space>`, else `bad_input`), the author may grant in this space (owner in an internal space, present member in a shared space or DM — never a guest), the recipient is a participant in the space and is entitled to that epoch (§4.4, D-160/D-454/Q54), `to` names the exchange key of the recipient's current applied root, and `sig.by` is the author and `sig.e` the author's current applied root epoch, else `stale_key`; for a key-addressed grant (`to = key:<target_kid>`), `<target_kid>` is the space's **current live** applied epoch (never an obsolete or history epoch, else `stale_key`), and either `kid` is the author's **current** applied `card:<space>` epoch (any participant may write its own; obsolete `card:<space>` is `stale_key`) or `kid` is an applied older epoch of this space and every account in `<target_kid>` (`members` or an applied account-addressed grant of it) is entitled to `kid` (D-160/D-454, else `forbidden`). Delivered to every participant, account-addressed ones too: the other participants need the signed record to know who holds an epoch (§4.11), and `c` opens only for its recipient. |
+| `key.space_epoch` (space) | `{epoch, kid, reason, covers?, after, members, grants, at, sig}`; `reason` ∈ `start`, `leave`, `join`, `revoke` (a participant account's revoking change, §4.2), `history`; `covers` = `{from, until}` received-time range, history epochs only (§9.4); `after` = the kid of the live epoch it succeeds, null only for the space's first; for a history epoch, the current live epoch; `members` = the account ids it is for, sorted; `grants` = a wrap list (§4.9) of `[to, c]`, one per member account with an exchange key, `to` = `account:<id>/<exchange kid>`, `c` the ECIES wrap of the space-epoch row of §4.9; `at` = the writing device's HLC; `sig` by the writing account (`space-epoch`) | epoch | Author may write epochs in this space (owner in an internal space; present member in a shared space or DM — never a guest) and `sig.by` is the author; `sig.s` 86 characters and `sig.e` is the author's current applied root epoch, else `stale_key`; `kid` 22 characters; `at` a valid 26-character HLC; `reason = "start"` if and only if `after` is null (`else bad_input`); `covers` present if and only if `reason = "history"` with integers `0 ≤ from ≤ until < 2⁵³` (`else bad_input`); `epoch` = latest + 1, else `conflict`; `after` is the kid of the space's current live epoch (null only when it has none), and for a live epoch (`reason != "history"`), that epoch has no live successor yet, else `conflict` (these two are availability rules: devices hold the chain by §4.11); `members` are sorted distinct valid account ids (unsorted/duplicate `bad_input`), every id a current participant (§4.4: present members or active channel-override guests — in a DM, `{A, B} ∩ participants`, so `[A]` after B leaves via `space.leave`; `start` with "Seal now" omitting keyless participants or other non-`leave` reasons leaving a participant out only narrows; participants during `covers`, for history epochs), else `conflict`; a `leave` leaves out of the epoch before at least one account (listed in its `members` or named by an applied account-addressed grant of it) that is not a participant now, else `conflict` (§4.4 "Own epochs"); each `grants` entry names an account in `members` and the exchange key of that account's current applied root, else `stale_key` (§4.4 "Which exchange key a wrap goes to"), at most one per account, `c` 167 characters; else `bad_input`. Delivered to every current participant in full, from epoch 1, whatever its join time or gaps (§4.4 Delivery). |
+| `key.space_grant` (space) | `{kid, to, c, at, sig?}`; `at` = the writing device's HLC; `sig` by the granting account on an account-addressed grant (`space-grant`) | `kid\|to` | `at` a valid 26-character HLC; `kid` is an applied epoch of this space, or the author's own applied `card:<space>` key; `sig` is present if and only if `to = account:...` (`sig.s` 86 characters when present, absent for `to = key:...`, else `bad_input`); `c` is 167 characters when `to = account:...` and 80 characters when `to = key:...` (`else bad_input`); for an account-addressed grant (`to = account:...`), `kid` is an applied space epoch (never `card:<space>`, else `bad_input`), the author may grant in this space (owner in an internal space, present member in a shared space or DM — never a guest), the recipient is a participant in the space and is entitled to that epoch (§4.4, D-160/D-454/Q54), `to` names the exchange key of the recipient's current applied root, and `sig.by` is the author and `sig.e` the author's current applied root epoch, else `stale_key`; for a key-addressed grant (`to = key:<target_kid>`), `<target_kid>` is the space's **current live** applied epoch (never an obsolete or history epoch, else `stale_key`), and either `kid` is the author's **current** applied `card:<space>` epoch (any participant may write its own; obsolete `card:<space>` is `stale_key`) or `kid` is an applied older epoch of this space and every account in `<target_kid>` (`members` or an applied account-addressed grant of it) is entitled to `kid` (D-160/D-454, else `forbidden`). Delivered to every current participant, account-addressed ones in full whatever the participant's join time or gaps (§4.4 Delivery): the other participants need the signed record to know who holds an epoch (§4.11), and `c` opens only for its recipient. |
 
 Server tables (projections, rebuilt from the log; one migration): `key_root`, `key_wrap`,
 `key_device`, `key_recovery`, `key_token`, `key_audience`, `key_carry`, `key_grant`, `key_share`,
@@ -2015,7 +2108,7 @@ mac = b64(HMAC-SHA256(Kmacₑ, "chorus-mac/1" 0x00 lp(purpose) lp(account id) �
 | `device` | `key.device.mac` | lp(device_id) lp(SPKI(seal key)) |
 | `recovery` | `key.recovery.mac` | lp(rid) lp(kind) lp(SPKI(public)) lp(private) u8(threshold, 0 if none) ls(holders, sorted) |
 | `token` | `key.token.mac` | lp(token_id) lp(root) lp(ring) u8(revoked: 1 or 0) |
-| `sealed` | `key.sealed.mac` | lp(scope) lp(device) u32be(epoch, 0 if null) lp(kid, empty if null) lp(at) |
+| `sealed` | `key.sealed.mac` | lp(scope) lp(device) u32be(epoch, 0 if null) lp(kid, empty if null) lp(at) u16be(count of marks) ‖ for each mark in order lp(account id) u32be(r) lp(kid) (D-490; `00 00` when none) |
 | `audience` | `key.audience.mac` | lp(family) u32be(epoch) lp(kid) lp(root) lp(ring) lp(prev, empty if null) ls(members, sorted) lp(open, empty if absent) |
 | `root-carry` | `key.root.carry_mac` (stage 2) | u32be(epoch) lp(kid) lp(carry, empty if null) lp(posts, empty if null) u64be(seen, 0 if null): the root's own number and kid, then its carry identifier, its post fingerprint and the cursor it was computed at (below); `seen` is null exactly when `posts` is, so the empty `posts` tells a null `seen` from 0 |
 | `op` | an op's `auth.m` (§4.11) | u32be(auth.e) lp(id) lp(kind) u32be(v) lp(scope) lp(entity_id, empty if none) lp(hlc, its 26-character text) lp32(canonical payload) |
@@ -4069,10 +4162,12 @@ Each with the default this design uses until the owner says otherwise.
 31. **A message resealed after an epoch change gets a new file key and upload** (D-478, §4.4
     Files): `F` is never reused across epochs. Alternative: reseal the attachment with the same
     `F` when the new epoch excludes nobody (a `join`), saving the upload.
-32. **After a sign-out, accounts the signed-out key made holders need "Give keys"** (D-473 r2,
-    §4.4 Two authorities, Q59): an account given a chat's keys by a grant of its current epoch,
-    or listed in an epoch, signed under a root its granter has since revoked, is left out of the
-    next epoch, since no device can tell a genuine grant from one the signed-out device made;
-    it shows Left out and a person with `invite` gives keys again. Alternative: the device that
+32. **After a sign-out, accounts the signed-out key made holders since the chat's last key change
+    need "Give keys"** (D-473 r2, D-483, D-490, §4.4 Holders and Two authorities, Q59): an account
+    given a chat's keys by a grant of the epoch current when a device learned of the sign-out (its
+    mark), or listed as a joiner in an epoch signed under the revoked root after that mark, is
+    left out of the next epoch, since no device can tell a genuine grant from one the signed-out
+    device made; everyone listed or granted older epochs before the mark stays; it shows Left out
+    and a person with `invite` gives keys again. Alternative: the device that
     signs the other device out also lists those accounts on its sign-out screen, each with "Give
     keys" (a person's choice; still no device re-adds anyone on its own).
