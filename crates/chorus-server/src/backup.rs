@@ -220,7 +220,7 @@ fn safe_remove_snapshot<'root>(
     // The native move uses names. A substituted source can leave the selected copy displaced
     // with unknown references. Keep the recovery entry in place to fence subsequent cleaners.
     ensure!(root.matches_child(&recovery, id)?, "the selected snapshot directory changed during its removal move");
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     AFTER_ROTATION_RENAME.with(|hook| {
         if let Some(armed) = hook.borrow().as_ref() {
             armed(&root.display_path().join(&recovery));
@@ -1502,7 +1502,6 @@ thread_local! {
     static BEFORE_VERIFY_REBUILD: std::cell::RefCell<Option<AfterStage>> = const { std::cell::RefCell::new(None) };
     #[cfg(unix)]
     static AFTER_ROTATION_SELECTION: std::cell::RefCell<Option<AfterStage>> = const { std::cell::RefCell::new(None) };
-    #[cfg(unix)]
     static AFTER_ROTATION_RENAME: std::cell::RefCell<Option<AfterStage>> = const { std::cell::RefCell::new(None) };
     #[cfg(unix)]
     static AT_ROTATION_MOVE: std::cell::RefCell<Option<AtRotationMove>> = const { std::cell::RefCell::new(None) };
@@ -7894,6 +7893,107 @@ mod tests {
             fs::rename(&recovery, &old).unwrap();
             restore_rotation_fixture(&old, &tree.0.join("after"), &hash, b"attachment");
         }
+    }
+
+    /// Round 14b L3: a retirement killed partway through unlinking its copy's files leaves an
+    /// incomplete `.retiring-` entry. Its name still fences every cleaner, and nothing the keeper
+    /// had not already authorised for deletion is touched.
+    #[cfg(unix)]
+    #[test]
+    fn a_retirement_cut_partway_through_its_unlinks_still_fences_cleaners() {
+        let (_tree, mut cfg, hash) = retirement_recovery_fixture();
+        let root = cfg.backup_dir();
+        let old = root.join(OLD_ROTATION_NAME);
+        let recovery = root.join(format!("{RETIREMENT_RECOVERY}{OLD_ROTATION_NAME}"));
+        INTERRUPT_IN_ROTATION_DELETE.set(true);
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rotate(&cfg)));
+        INTERRUPT_IN_ROTATION_DELETE.set(false);
+        assert!(interrupted.is_err());
+        assert!(!old.exists());
+        // The next pass unlinked the copy's database and its certificate, then was killed too.
+        let manifest = fs::read(recovery.join(MANIFEST_NAME)).unwrap();
+        fs::remove_file(recovery.join(DATABASE_NAME)).unwrap();
+        fs::remove_file(recovery.join(VERIFIED)).unwrap();
+
+        assert_retirement_recovery_fences_cleaners(&mut cfg, &recovery, &hash, false);
+        assert_eq!(fs::read(recovery.join(MANIFEST_NAME)).unwrap(), manifest);
+        assert!(!recovery.join(DATABASE_NAME).exists() && !recovery.join(VERIFIED).exists());
+        // The incomplete copy cannot restore, so only an operator resolves it.
+        fs::remove_dir_all(&recovery).unwrap();
+        assert!(!recovery.exists());
+    }
+
+    /// Round 14b L3: snapshot content is flat. An unexpected nested directory inside a parked
+    /// retirement is never walked, and its name keeps fencing every cleaner.
+    #[cfg(unix)]
+    #[test]
+    fn an_unexpected_nested_entry_in_a_parked_retirement_is_never_walked() {
+        let (_tree, mut cfg, hash) = retirement_recovery_fixture();
+        let root = cfg.backup_dir();
+        let old = root.join(OLD_ROTATION_NAME);
+        let recovery = root.join(format!("{RETIREMENT_RECOVERY}{OLD_ROTATION_NAME}"));
+        INTERRUPT_IN_ROTATION_DELETE.set(true);
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rotate(&cfg)));
+        INTERRUPT_IN_ROTATION_DELETE.set(false);
+        assert!(interrupted.is_err());
+        assert!(!old.exists());
+        let nested = recovery.join("nested").join("kept.txt");
+        fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        fs::write(&nested, b"an entry this code never wrote").unwrap();
+
+        assert_retirement_recovery_fences_cleaners(&mut cfg, &recovery, &hash, false);
+        assert_eq!(fs::read(&nested).unwrap(), b"an entry this code never wrote");
+        // The finisher refuses to walk it, so nothing around it is unlinked either.
+        let pinned = private_fs::pin_trusted_dir(&root).unwrap();
+        let parked = pinned.directory().child(recovery.file_name().unwrap()).unwrap();
+        assert!(parked.remove_flat_files().is_err());
+        assert_eq!(fs::read(&nested).unwrap(), b"an entry this code never wrote");
+        assert!(recovery.join(DATABASE_NAME).is_file() && recovery.join(VERIFIED).is_file());
+        fs::remove_dir_all(&recovery).unwrap();
+        assert!(!recovery.exists());
+    }
+
+    /// Round 14b L3 (Windows): a keeper invalidated after the native move republishes the parked
+    /// copy at its published name - the handle is dropped and the no-replace move goes back - and
+    /// rotation reports the error without unlinking anything.
+    #[cfg(windows)]
+    #[test]
+    fn windows_rolls_a_parked_snapshot_back_when_its_keeper_is_invalidated() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let tree =
+            crate::private_fs::Tree(target.join(format!("backup-windows-rollback-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&tree.0).unwrap();
+        let (mut cfg, hash) = data_with_one_attachment(&tree.0);
+        cfg.backup.keep_daily = 1;
+        cfg.backup.keep_weekly = 0;
+        cfg.backup.keep_monthly = 0;
+        let root = cfg.backup_dir();
+        let old = root.join("chorus-20200101-040000-0000beef");
+        let keeper = root.join("chorus-20210101-040000-0000beef");
+        fs::rename(create(&cfg, None).unwrap(), &old).unwrap();
+        advance_op_log(&cfg);
+        fs::rename(create(&cfg, None).unwrap(), &keeper).unwrap();
+        let evidence = [DATABASE_NAME, MANIFEST_NAME, VERIFIED].map(|file| fs::read(old.join(file)).unwrap());
+        let keeper_marker = keeper.join(VERIFIED);
+        let marker = keeper_marker.clone();
+        AFTER_ROTATION_RENAME.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |_| {
+                fs::write(&marker, b"interrupted keeper certificate").unwrap();
+            }));
+        });
+        let result = rotate(&cfg);
+        AFTER_ROTATION_RENAME.with(|hook| *hook.borrow_mut() = None);
+        let error = result.unwrap_err();
+        assert!(format!("{error:#}").contains("verification changed"), "{error:#}");
+
+        let recovery = root.join(format!("{RETIREMENT_RECOVERY}chorus-20200101-040000-0000beef"));
+        assert!(!recovery.exists(), "the parked copy went back to its published name");
+        assert_eq!([DATABASE_NAME, MANIFEST_NAME, VERIFIED].map(|file| fs::read(old.join(file)).unwrap()), evidence);
+        restore(&old, &tree.0.join("restored")).unwrap();
+        assert!(
+            blob_path(&root.join(BLOB_POOL), &hash).unwrap().is_file(),
+            "a rolled-back retirement unlinked nothing from the pool"
+        );
     }
 
     #[cfg(unix)]
