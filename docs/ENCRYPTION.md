@@ -1294,23 +1294,28 @@ the account scope (§4.8). `marks` lists this device's sign-out marks for the sc
 re-checkpoint under a new root keeps them; a device without its own mark reads them from its
 account's reduced counting checkpoints (a null one's `marks` included). Forget keeps the
 device's marks: they only narrow, and a mark on another branch covers only the shared
-ancestors. Checkpoints are reduced per `(scope, device)` as follows: first filter the log's `key.sealed`
-ops to those that **count** (below), group by `(scope, device)`, take the single greatest counting
-op ordered by `(root_epoch, op.hlc, op.id)` (where `root_epoch` is the epoch of `root`, never HLC
-alone), and ignore the `(scope, device)` entry if that winner has `epoch` and `kid` both null
-(after "Forget"). A device writes its own `key.sealed` under the account's **current applied
-root** (else server `stale_key`) when its head moves (for an epoch it wrote, only after the server
-applied it, above), when it forgets, and from `keys::due` whenever it holds an accepted head for
-S with no counting checkpoint for `(S, this device)` (for instance after a reset or an omitted
+ancestors. Checkpoints are reduced per `(scope, device)` as follows (D-472 r4, r3 review D):
+**reduce first**, among the log's `key.sealed` ops whose MAC (`sealed`) verifies under a root on
+the device's adopted chain since the last reset, to the single greatest by `(root_epoch, op.hlc,
+op.id)` (where `root_epoch` is the epoch of `root`, never HLC alone); **only then** require that
+winner to **count** (below). A winner that does not count, null or not, leaves the `(scope,
+device)` entry inactive and never lets an older checkpoint of it through; a winner with `epoch`
+and `kid` both null (after "Forget") leaves it inactive too, though its `marks` are read while it
+counts. A device writes its own `key.sealed` under the account's **current applied root** (else
+server `stale_key`) when its head moves (for an epoch it wrote, only after the server applied
+it, above), when it forgets, and from `keys::due` whenever it holds an accepted head for S with no
+counting reduced checkpoint for `(S, this device)` (for instance after a reset or an omitted
 carry), or whose counting checkpoint lacks a mark it has recorded (so a new mark reaches its
-account's other devices). A checkpoint **counts** when its MAC (`sealed`) verifies under the root its `root` names,
+account's other devices), or when it has no head in S and its reduced entry is non-null, or null
+but not counting (it writes a null checkpoint again: a Forget that raced a root change's carry
+holds). A checkpoint **counts** when its MAC (`sealed`) verifies under the root its `root` names,
 that root is on the device's adopted chain since the last reset, its `device` is not revoked by
 any root on that chain, and either its root is the current root, or it is named, with its digest,
 by the current root's carry (§4.11 "Carrying authority across a root change": the rotating
-device's carry names, for each `(scope, device)` not revoked by the new root, its single greatest
-counting checkpoint by `(root_epoch, op.hlc, op.id)` when non-null; a carry names it only if the
-carry before named it or it was written under the root before, and a null winner after Forget
-carries nothing so no older checkpoint is revived). So a root change restates nothing, and a
+device's carry names, for each `(scope, device)` not revoked by the new root, its reduced winner
+when that winner counts and is non-null; a carry names it only if the carry before named it or it
+was written under the root before, and a null or non-counting winner carries nothing so no older
+checkpoint is revived). So a root change restates nothing, and a
 checkpoint a signed-out device writes under its old root after the rotation counts nowhere.
 
 A device's head and its account's counting checkpoints:
@@ -1557,14 +1562,20 @@ new messages until a person gives it keys.
   before opening; L4 (requiring non-suspect signature) only for a DM's initiating/confirming
   device, while the other account's device holds no pending start and asks ("@x started a chat with
   you").
-- `space_checkpoint.json` (D-472): counting filter first, then per `(scope, device)` reduction
-  to the single greatest counting op by `(root_epoch, op.hlc, op.id)` (higher `root_epoch` beats
-  higher `op.hlc` on an older root), ignoring `(scope, device)` if that winner has `epoch: null`;
+- `space_checkpoint.json` (D-472): per `(scope, device)` reduction first, to the single greatest
+  MAC-verifying op by `(root_epoch, op.hlc, op.id)` (higher `root_epoch` beats higher `op.hlc` on
+  an older root), then the counting test on that winner, the entry inactive if the winner has
+  `epoch: null` or does not count (D-472 r4);
   `key.sealed.root` must be the current applied root (`stale_key` otherwise); `keys::due` writes a
   checkpoint under the current root when `head` is accepted and this device lacks a counting one;
   on one chain the furthest taken; two chains an ask; a checkpoint under an older root counted
   only through the carry with its digest; one by a revoked device, and one written under the old
-  root after the rotation, not counted; Forget then link or ask.
+  root after the rotation, not counted; Forget then link or ask;
+  `forget_races_root_carry` (r3 review D): D1 has `cp1 → E2′` under r1; D2 builds r2's carry
+  naming `cp1`; D1 runs Forget and the server applies `cp_null` under r1 before r2's batch; under
+  r2, `cp_null` is the reduced winner and does not count, so D1's entry is inactive and `cp1` is
+  never taken again (no device of the account starts on E2′ by L2); D1's `keys::due` writes a
+  null checkpoint under r2.
 - `space_race.json` (D-471): two successors of one epoch, the loser following the winner and
   writing a `join` again on top, a `leave` again only if still due, nothing for a `start`; no
   dependent before `applied`; messages before the first epoch from `pending_seal`. From the
@@ -1954,7 +1965,7 @@ checks use plain fields only; MACs and signatures are checked by devices (§4.11
 | `bucket.assign` / `bucket.unassign` | Assign `{bucket_id, account_id, at, since}` with op auth: `at` a fresh 22-character random assignment name, `since` the bucket's epoch, an integer. Unassign `{bucket_id, account_id, at}` naming the assignment it ends, no authenticator and no epoch. Special actions, not SET elements. | `(bucket_id, account_id, at)` | Own live bucket with an applied epoch; the account an admitted follower; `at` decodes to 16 bytes and names one bucket and account (an assignment made again keeps its `at`, §4.3; every statement of an assignment is kept in the log and the projection keeps the newest, as for follows); an assignment's `since` the bucket's current applied epoch and `auth.e` the current applied root, else `stale_key`, for the device holding it to redo; an assignment that an unassignment already names is refused. An unassignment may precede delivery of its assignment and remains a tombstone for it; it never grants access. |
 | `key.grant` (account) | `{kid, to, c}`; `to` = `account:<id>/<exchange kid>` or `key:<kid>` | `kid\|to` | `kid` is the author's applied audience or card epoch; an account recipient is effective in that family now (§4.3: an accepted follow for `followers`, `following` and `friends`, both directions for `friends`, an admitted follower for a bucket) and `to` names the exchange key of the recipient's current applied root, else `stale_key`; a key recipient is a current epoch of one of the author's families other than `open`, for a card epoch. Delivered to the recipient account as a `key` view. |
 | `key.share` (account) | `{rid, to, x, c}` | `rid\|x` | The recipient follows or is followed by the author; `x` ≤ holders. Delivered to the holder as a `key` view. |
-| `key.sealed` (account) | A device's checkpoint of a sealed space (§4.4): `{scope, device, epoch, kid, root, at, marks, mac}`; `device` = the writing device's id; `epoch` and `kid` = that device's head of the space (the newest live epoch it accepts), both null after "Forget this chat's keys on this device"; `root` = the kid of the root whose `Kmac` makes `mac`; `at` = the writing device's HLC (information only); `marks` = the device's sign-out marks for the space (§4.4 Holders, D-490), a JSON array of `[account id, r, kid]`, `r` the signer's revoking root epoch and `kid` the marked live epoch, sorted by account id then `r`, at most one per `(account, r)`, empty when none; `mac` (`sealed`) | scope\|device (log reduction per `(scope, device)` filters counting ops and keeps greatest by `(root_epoch, op.hlc, op.id)`, ignoring null winners; devices read every one in the log) | A space the account participates or participated in; `device` the op's own device; `epoch` and `kid` both null, or an applied live epoch of the space whose kid is `kid`; `root` is the account's current applied root, else `stale_key` (unknown `root` is `bad_input`); `marks` sorted with no `(account, r)` twice, each account id valid, each `r` an integer 1 ≤ r < 2³², each `kid` an applied live epoch of the space, at most 1 024 entries; `mac` 43 characters; else `bad_input`. |
+| `key.sealed` (account) | A device's checkpoint of a sealed space (§4.4): `{scope, device, epoch, kid, root, at, marks, mac}`; `device` = the writing device's id; `epoch` and `kid` = that device's head of the space (the newest live epoch it accepts), both null after "Forget this chat's keys on this device"; `root` = the kid of the root whose `Kmac` makes `mac`; `at` = the writing device's HLC (information only); `marks` = the device's sign-out marks for the space (§4.4 Holders, D-490), a JSON array of `[account id, r, kid]`, `r` the signer's revoking root epoch and `kid` the marked live epoch, sorted by account id then `r`, at most one per `(account, r)`, empty when none; `mac` (`sealed`) | scope\|device (devices reduce per `(scope, device)` to the greatest MAC-verifying op by `(root_epoch, op.hlc, op.id)`, then require it to count; a null or non-counting winner leaves the entry inactive; devices read every one in the log) | A space the account participates or participated in; `device` the op's own device; `epoch` and `kid` both null, or an applied live epoch of the space whose kid is `kid`; `root` is the account's current applied root, else `stale_key` (unknown `root` is `bad_input`); `marks` sorted with no `(account, r)` twice, each account id valid, each `r` an integer 1 ≤ r < 2³², each `kid` an applied live epoch of the space, at most 1 024 entries; `mac` 43 characters; else `bad_input`. |
 | `card.set` (account) | Ordinary `{space_id?, of_type, of_id, card, color?, avatar_blob?}`; heir selector `{space_id?, of_type: "member", of_id, variant: "heir", selector_id, read_from, read_until?, written_from?, written_until?, as_ids, source, card}`, with no `color` or `avatar_blob` (§4.5). `card` is a Card envelope (for a selector, of an array with one ordinary member card per `as_ids` entry, in order) or null to evict. Carries op `auth` (§4.11). All selector structure is plain; source is server-only. | ordinary `space\|type\|id`; selector `space\|member\|id\|heir\|selector_id` | Own subject; space participation for a space card; selector only for member, with no `color` or `avatar_blob`; own selector id, own as_ids (1–32 ordered distinct ids) and source remaps; finite integer millisecond bounds and valid intervals; `auth` present with `auth.e` the current applied root, else `stale_key`; an audience or space card's envelope `k` is the current applied epoch of the account's `card` or `card:<space>` family, else `stale_key`. At every release recompute all applicable mappings, exact ordered as_ids and source, withholding a disagreement. Delivery is limited by ordinary card eligibility and the released identity revision. |
 | `key.space_epoch` (space) | `{epoch, kid, reason, covers?, after, members, grants, at, sig}`; `reason` ∈ `start`, `leave`, `join`, `revoke` (a participant account's revoking change, §4.2), `history`; `covers` = `{from, until}` received-time range, history epochs only (§9.4); `after` = the kid of the live epoch it succeeds, null only for the space's first; for a history epoch, the current live epoch; `members` = the account ids it is for, sorted; `grants` = a wrap list (§4.9) of `[to, c]`, one per member account with an exchange key, `to` = `account:<id>/<exchange kid>`, `c` the ECIES wrap of the space-epoch row of §4.9; `at` = the writing device's HLC; `sig` by the writing account (`space-epoch`) | epoch | Author may write epochs in this space (owner in an internal space; present member in a shared space or DM — never a guest) and `sig.by` is the author; `sig.s` 86 characters and `sig.e` is the author's current applied root epoch, else `stale_key`; `kid` 22 characters; `at` a valid 26-character HLC; `reason = "start"` if and only if `after` is null (`else bad_input`); `covers` present if and only if `reason = "history"` with integers `0 ≤ from ≤ until < 2⁵³` (`else bad_input`); `epoch` = latest + 1, else `conflict`; `after` is the kid of the space's current live epoch (null only when it has none), and for a live epoch (`reason != "history"`), that epoch has no live successor yet, else `conflict` (these two are availability rules: devices hold the chain by §4.11); `members` are sorted distinct valid account ids (unsorted/duplicate `bad_input`), every id a current participant (§4.4: present members or active channel-override guests — in a DM, `{A, B} ∩ participants`, so `[A]` after B leaves via `space.leave`; `start` with "Seal now" omitting keyless participants or other non-`leave` reasons leaving a participant out only narrows; participants during `covers`, for history epochs), else `conflict`; a `leave` leaves out of the epoch before at least one account (listed in its `members` or named by an applied account-addressed grant of it) that is not a participant now, else `conflict` (§4.4 "Own epochs"); each `grants` entry names an account in `members` and the exchange key of that account's current applied root, else `stale_key` (§4.4 "Which exchange key a wrap goes to"), at most one per account, `c` 167 characters; else `bad_input`. Delivered to every current participant in full, from epoch 1, whatever its join time or gaps (§4.4 Delivery). |
 | `key.space_grant` (space) | `{kid, to, c, at, sig?}`; `at` = the writing device's HLC; `sig` by the granting account on an account-addressed grant (`space-grant`) | `kid\|to` | `at` a valid 26-character HLC; `kid` is an applied epoch of this space, or the author's own applied `card:<space>` key; `sig` is present if and only if `to = account:...` (`sig.s` 86 characters when present, absent for `to = key:...`, else `bad_input`); `c` is 167 characters when `to = account:...` and 80 characters when `to = key:...` (`else bad_input`); for an account-addressed grant (`to = account:...`), `kid` is an applied space epoch (never `card:<space>`, else `bad_input`), the author may grant in this space (owner in an internal space, present member in a shared space or DM — never a guest), the recipient is a participant in the space and is entitled to that epoch (§4.4, D-160/D-454/Q54), `to` names the exchange key of the recipient's current applied root, and `sig.by` is the author and `sig.e` the author's current applied root epoch, else `stale_key`; for a key-addressed grant (`to = key:<target_kid>`), `<target_kid>` is the space's **current live** applied epoch (never an obsolete or history epoch, else `stale_key`), and either `kid` is the author's **current** applied `card:<space>` epoch (any participant may write its own; obsolete `card:<space>` is `stale_key`) or `kid` is an applied older epoch of this space and every account in `<target_kid>` (`members` or an applied account-addressed grant of it) is entitled to `kid` (D-160/D-454, else `forbidden`). Delivered to every current participant, account-addressed ones in full whatever the participant's join time or gaps (§4.4 Delivery): the other participants need the signed record to know who holds an epoch (§4.11), and `c` opens only for its recipient. |
@@ -2567,8 +2578,9 @@ older-root MAC under a carried id. The carry names the original records and give
 merge position. Family snapshots, additions and requests are not carried: the new root's
 successor of every family, in the same batch, lists its members. Posts are never carried; one fingerprint per root fixes them (below).
 From E5 the carry also names, for each `(scope, device)` the new root does not revoke, the
-single greatest counting space checkpoint by `(root_epoch, op.hlc, op.id)` on the rotating device
-(§4.4, D-472), omitting `(scope, device)` when that winner is null (Forget); a checkpoint wins no
+reduced space checkpoint on the rotating device (the greatest MAC-verifying one by
+`(root_epoch, op.hlc, op.id)`, §4.4, D-472), omitting `(scope, device)` when that winner is null
+(Forget) or does not count; a checkpoint wins no
 part and counts only by §4.4's rule, which reads the carry as below.
 
 A carry longer than one op's 256 KiB payload limit is split in its sorted order into parts `0`,
