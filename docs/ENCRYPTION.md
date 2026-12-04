@@ -902,7 +902,43 @@ A new live epoch (a **successor**) is due when:
 | --- | --- | --- |
 | `leave` | an account that holds the current epoch (below: its holders as this device computes them now) is no longer a participant (it left without keeping a channel `view` override, was removed, or lost its last `view` override in any space) | any holder device allowed to write epochs there (the owner in an internal space; a present member in a shared space or DM — non-owner guests are exempt and wait for the owner or a member): after a random 0–30 s wait once it learns of it, or immediately (skipping the wait) when `pending_seal` writes or held outbox ops are waiting; meanwhile no device of the space seals or pushes under that head |
 | `join` | the person invites an account without `history`, or an account without a verified exchange key with or without `history`, or gives `view` to an account that is not already a participant (without channel account-override `history`, or without a verified exchange key; D-454; `view` on a further channel for an existing guest starts nothing) | the inviting device (or owner/channel manager), after the membership or permission change lands |
-| `revoke` | the current secret reached an exchange key retired by a revoking change (Retired wraps below); or a signed member admission must be reduced to guest (Role transitions); or an account with a qualifying wrap of the current key is outside H because its roster row or every admission supporting it no longer counts (Retired wraps and Holders below). A shown but unaccepted reset alone never stops a non-writing guest using its existing head | the account itself right after its root batch is applied (§5.6 step 3) when allowed to write epochs there (non-owner guests in an internal space, and guests in a shared space, are exempt and wait for the owner or a present member to write it); any other holder device allowed to write epochs there, as for `leave` (skipping the 0–30 s wait when writes wait, and halting writes/pushes under that head meanwhile) |
+| `revoke` | the current secret reached an exchange key retired by a revoking change (Retired wraps below); or a signed member admission must be reduced to guest (Role transitions); or an account with a qualifying wrap of the current key is outside H because negative evidence refutes its roster row or every admission supporting it (Retired wraps, Holders and Only positive evidence below). A row that is merely unknown never makes a `revoke` due. A shown but unaccepted reset alone never stops a non-writing guest using its existing head | the account itself right after its root batch is applied (§5.6 step 3) when allowed to write epochs there (non-owner guests in an internal space, and guests in a shared space, are exempt and wait for the owner or a present member to write it); any other holder device allowed to write epochs there, as for `leave` (skipping the 0–30 s wait when writes wait, and halting writes/pushes under that head meanwhile) |
+
+**Only positive evidence makes a key change due (D-494, r7).** A device makes a `leave` or
+`revoke` due, or leaves a holder out of a successor, only on **negative evidence** it holds
+now:
+
+- an applied end of participation, or a removal or reduction known on this device (`leave`,
+  Role transitions);
+- a membership end op that a complete refold reproduces, or a signed reduction to guest;
+- positive exposure: a qualifying wrap of the current secret to a retired exchange key;
+- a refused signature: a guest or non-member signer (D-492), an author whose term end is
+  reproduced, or a signature below a verified revoking root r of its signer that a **present**
+  eligible cut for (B, r, rootKid), applied on this device, leaves out although the ref lies
+  inside that cut's scope (Sign-out boundary). A grant of the cut's frozen head H is always
+  left out (D-483).
+
+Everything else is **unknown**. That covers:
+
+- a record still missing after sync, or a page not yet delivered;
+- a cut that is missing, waiting for rebuild, outside its scope, or from a log generation that
+  cannot be established after a restore;
+- an omitted or incomparable register;
+- a size limit;
+- a row the Ask could not accept.
+
+An unknown input never makes a successor due and never removes a row that this device's
+accepted head holds. It can withhold a *new* automatic action (a link step, grant, rewrap,
+historical regrant or promotion), because refusing is always allowed. While a row of the
+current epoch is unknown, the device holds its writes in that space as for a due rotation
+(`pending_seal`, outbox held, the guest waiting line). It repairs by exact reference and
+asks the surviving own devices for their testimony again (Sign-out boundary). After one full
+repair it offers the warned incomplete-keys Ask. A successor this device writes for other,
+positive reasons lists each unknown row with its existing source (never `admit`) and gives it
+no wrap. The account already holds the current key, so nothing new is exposed. A device that
+can validate the row serves its first wrap by rule 3. On a device with negative evidence, the
+row is outside H and has no wrap, so nothing is due there. Unknown never becomes negative
+with the passage of time or by a person declining an Ask.
 
 A join (or guest `view` grant with channel account-override `history`) of an account that has a
 verified exchange key starts no epoch: the inviting device grants it the epochs it is entitled
@@ -970,7 +1006,9 @@ or Give keys uses `admit`. A routine rewrap cites the target's valid roster row 
 the exact counting admission grant with the same account and role. A rewrap never creates an
 admission. A grant-only member may sign on the strength of its own counting admission and wrap.
 An automatic successor must carry the exact old admission; absence of its source cannot be
-reinterpreted as a fresh invite. Repair missing references or omit the affected authority.
+reinterpreted as a fresh invite. Repair missing references. Until they are repaired, the
+affected row is unknown (Only positive evidence): it is never an `admit` and never a reason to
+drop the row.
 
 **Role transitions in shared spaces (D-492).** An admission lasts for that uninterrupted
 participation in that role. On observing a leave, loss of membership or a demotion, invalidate
@@ -1019,15 +1057,21 @@ On an own-device sign-out, the old register is input to reconciliation, never a 
 device's testimony just because it was carried. Stop using that generation's aggregate.
 Each surviving device can re-attest **its own locally journaled** cuts under the new root.
 The rotator seeds the replacement with its own journal and independently reproduced end
-ops. Other survivors replay when online, unioning in their own observations. Imported
+ops. Before a surviving device uses any carried permission, it must re-attest its own
+journal for every space it has one for. It does this the first time it is online after it
+verifies the own-device revocation, unioning in its own observations. Imported
 rows or cached aggregates cannot be signed again as local observations. A replacement
 device with no journal contributes no pre-sign-out cut. Discard observations solely from
 the revoked device; a reproduced membership end remains effective on its own evidence.
 Never trust an old op's claimed device id for this rebuild: the old root MAC was shared.
-Until a survivor supplies an eligible cut, grant no permission below the applicable
-revocation; published branch conflicts require their exact paths to be reconciled. A
-surviving device keeps its journal across Forget and ordinary rotations. If the only
-witness is gone, current access can be vouched by a warned Ask or fresh Give keys;
+Until a survivor supplies an eligible cut, refs below the applicable revocation are
+**unknown**, not denied (Only positive evidence). They authorize no new link step, grant,
+rewrap or historical regrant. Rows this device already accepted on its head keep their
+status. Writes that depend on those refs are held, the device asks the survivors named in
+the old register's provenance for testimony again, and after one full repair it offers the
+incomplete-keys Ask. Published branch conflicts require their exact paths to be reconciled.
+A surviving device keeps its journal across Forget and ordinary rotations. If the only
+witness is gone, current access can be vouched by the warned Ask or fresh Give keys;
 historical grant authority requires independent evidence. Already held keys stay readable.
 
 **Holders and counting signatures.** On an accepted epoch m, H(m) consists of its vouched or
@@ -1047,7 +1091,9 @@ is the highest identified root among wraps to that account in the pinned epoch a
 wraps bound to it (Retired wraps). Without an identified wrap, the account cannot sign on m.
 Check the source of the signer's admission by the same rules. A grant's own wrap cannot
 bootstrap its signer. With fixed admission evidence, each additional revocation tests another
-permission; losing any required input removes that derivation. Multiple independent valid
+permission. An input refuted by negative evidence removes that derivation. An input that
+is only unknown suspends the derivation for new actions and leaves the accepted row in place
+(Only positive evidence). Multiple independent valid
 admissions can still sustain a holder. Recompute before each grant, successor and seal.
 Held keys remain readable even if the evidence for a write no longer counts.
 
@@ -1082,8 +1128,10 @@ Maintain the ordered hash prefix incrementally with the normal space projection.
 a copy at the cutoff. Charge a cold proof or digest repair against the E5 import budget;
 at its limit offer the incomplete-keys Ask. Separate later ops before replay.
 A referenced record recovered by repair qualifies only if it belongs to this fixed prefix.
-If completeness or the log generation cannot be established, publish no observation. After
-one full repair offer the incomplete-keys Ask. An absent page never publishes an empty vote.
+If completeness or the log generation cannot be established, publish no observation. The
+refs it would have covered are unknown on this device: writes that depend on them are held
+and no key change becomes due. After one full repair offer the incomplete-keys Ask. This also
+applies after a server restore. An absent page never publishes an empty vote.
 For the frozen replay defer only the newly observed revocation(s) in the same cut. Apply all
 earlier restrictions, raw reset warnings and fork rules. On its accepted path to the last
 held epoch H, the device attests B's exact validated steps through H and exact validated
@@ -1293,7 +1341,7 @@ now:
 - a `leave` or `revoke` is nobody's intent, only a state, so nothing is redone from memory: the
   device recomputes on the winner, from the current successor table conditions, whether a `leave` is
   due (a holder of the winner that is not a participant now) or a `revoke` (a role reduction,
-  a retired-key exposure, or a winner with a wrap to a holder whose admission no longer counts), and writes only that, listing every holder it keeps. A rejoin
+  a retired-key exposure, or a winner with a wrap to a holder whose admission negative evidence refutes, never one that is only unknown), and writes only that, listing every holder it keeps. A rejoin
   cancels a leave: an account the lost `leave` excluded that is a participant again (the winner
   was its `join`, or it was invited again while the `leave` waited) is not absent, so no `leave`
   is due for it, and one that is still a holder stays listed;
@@ -1425,10 +1473,12 @@ known register versions (including pins, checkpoint limits and old-root changes 
 sync). A carried ancestor, omitted initialized space or incomparable version cannot erase
 known restrictions, resurrect compacted refs, or satisfy a checkpoint requiring the later
 version. Repair the difference, revalidate term ends and republish from eligible journals;
-hold affected automatic uses until reconciled. After one full repair offer the incomplete-
-keys Ask, with known vetoes/role ceilings intact, or obtain fresh member evidence. On a
-new device a genuinely missing cut gives zero permission for the corresponding revocation.
-Never infer an empty, fully permissive register. Setup/reset has no carried permissions.
+hold affected automatic uses until reconciled. Writing a successor counts as an automatic
+use. After one full repair offer the incomplete-keys Ask, with known vetoes/role ceilings
+intact, or obtain fresh member evidence. On a new device, or after a carry that leaves out
+the space's register, a genuinely missing cut leaves the corresponding refs unknown. They
+authorize no new link, grant or regrant, and they never make a key change due (Only positive
+evidence). Never infer an empty, fully permissive register. Setup/reset has no carried permissions.
 If the operator withholds all evidence of a newer version from a device without a pin, the
 ordinary stale-view limit applies. A missing register cannot hold another space or the
 account's root change hostage.
@@ -1463,8 +1513,9 @@ authority nor reclassifies a grant or disputed row as `admit`.
 
 Compaction removes a completed cut only when a fresh accepted successor has superseded
 every active row using it, no current receipt, unresolved fork or pending action depends
-on it, and successors using B's signatures now use roots at least r. Dropping permission
-defaults to denying the old ref, including for later historical regrant. Retain B's
+on it, and successors using B's signatures now use roots at least r. A compacted ref
+authorizes no new action, including a later historical regrant. No active row depends on it,
+so its absence cannot remove anyone. Retain B's
 verified root chain. A pruned term end can be checked from its applied membership interval
 on demand; absence of a materialized veto is never proof of active membership. Coalesce
 duplicate refs. Local archives and the append-only op log retain originals. Re-anchoring
@@ -1854,6 +1905,23 @@ new messages until a person gives it keys.
     Revoke D3. Rebuild from D1's own journal, then D2's after it comes online. Even a
     carried MAC or D3's claim to be D1 supplies no testimony. Reproduced genuine leave
     evidence still vetoes; a missing sole witness supplies no historical permission.
+  - `missing_cut_holds_not_drops` (r6 review R3, D-494): B's E38 grant admits Y and E40 keeps
+    Y. B signs out with root r. A's tablet D2 journals and publishes its cut, which includes
+    B's E38 grant. A links a new phone D1, which starts S by L2 from D2's checkpoint. A's
+    laptop D3 is stolen and A signs it out from D1, so the register is rebuilt. D2 is
+    offline. D1 has no cut for (B, r), so Y's admission is unknown. D1 holds its writes in
+    S, writes no `revoke` and keeps Y on its head. After one full repair it offers the
+    incomplete-keys Ask, and opening it keeps Y. D2 comes online, re-attests its journal
+    before using any carried permission, and D1 confirms Y with no person action. Repeat
+    with a server restore after r: the journaled generation no longer matches, so no
+    observation is published, Y stays and the writes are held. Repeat with a new device
+    after a carry that leaves out S's register. In every case, nothing writes a successor
+    without Y, and Y is confirmed once a surviving journal replays. Contrast: a present
+    eligible cut that leaves out B's grant of its frozen head H still makes the `revoke` due.
+  - `unknown_row_listed_unwrapped` (D-494): while Y is unknown on D1, an unrelated member
+    leaves. D1 writes the `leave` successor, lists Y with its existing source and gives Y no
+    wrap. A device that validates Y serves Y's first wrap by rule 3. A device whose present
+    cut refutes Y keeps Y outside H, and no `revoke` is due there.
   - Forget races a carry. The old head stays inactive. A surviving journal restores its
     cut after writer revocation; a new device with only an Ask cannot invent the missing cut. Concurrent
     boundaries on different branches permit only common refs. Unattested additions, missing pages, stale
