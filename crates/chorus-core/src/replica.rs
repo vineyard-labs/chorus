@@ -2726,6 +2726,34 @@ mod tests {
         assert_eq!(tab.projection().canonical(), whole, "the incremental view equals a clean rebuild");
     }
 
+    /// r16 medium: a demoted protected unsigned row (this account's server-device copy, no receipt,
+    /// no seq) whose restore marker the saved list lost, in a scope the saved list no longer names,
+    /// is forgotten when opened, like a receipt-bearing one; before, it was neither confirmed nor
+    /// evidenced, survived, and marker repair queued it for restore into a scope already lost. With
+    /// the scope still named it is a restore copy again, as before.
+    #[test]
+    fn a_demoted_protected_row_of_a_scope_already_lost_is_not_restored() {
+        let space = format!("space:{}", crate::id::new_id(1, [190; 10]));
+        let other = format!("space:{}", crate::id::new_id(1, [191; 10]));
+        let mut scratch = Replica::new("dev", 9);
+        let mut own = r9_stamped(scratch.create(r9_send(&space, 192), &now(1000), [1; 10]).unwrap().0, 6, "a");
+        own.device_id = Some(crate::access::reference::SERVER_DEVICE.into());
+        own.seq = None;
+        assert!(crate::sync::protected_record(&Record::Unsigned(own.clone())));
+        let open = |scopes: &[String]| {
+            let mut meta = MemStore::default();
+            meta.set_scopes(scopes);
+            meta.set_account("a");
+            Replica::restore("dev", 1, Some(meta), vec![Record::Unsigned(own.clone())], None)
+        };
+        let lost = open(std::slice::from_ref(&other));
+        assert!(!lost.store.ops.contains_key(&own.id));
+        assert!(!lost.store.is_restoring(&own.id) && !lost.store.local_order.contains(&own.id));
+        assert!(lost.store.removed.contains(&own.id), "it leaves the disk too");
+        let kept = open(std::slice::from_ref(&space));
+        assert!(kept.store.ops.contains_key(&own.id) && kept.store.is_restoring(&own.id));
+    }
+
     /// r16 medium: a scope is lost (its row R leaves, a removal to save), then granted again and R
     /// delivered again, all before the host takes the changes. The packet puts R and does not delete
     /// it: both hosts delete after they put, so a removal left beside the upsert lost the row on disk

@@ -2121,10 +2121,11 @@ impl MemStore {
     /// - a row a saved tombstone names that the server never stamped was given up: it is not loaded
     ///   and leaves the disk (`removed`) — a journal or a late write may have put it back;
     /// - a server copy of a tombstoned op is newer than the tombstone: the tombstone goes, the copy
-    ///   stays (a tombstone names one op id and never removes a newer copy). A receipt-bearing row
-    ///   is a server copy even after a demotion cleared its `seq` (D-488);
+    ///   stays (a tombstone names one op id and never removes a newer copy). A protected row (a
+    ///   receipt, or a server copy claiming server authority) is a server copy even after a
+    ///   demotion cleared its `seq` (D-488, r16);
     /// - a confirmed row or a restore copy of a scope the saved list no longer names is forgotten
-    ///   (the account lost it; [`ClientStore::forget`] semantics), and so is a receipt-bearing row
+    ///   (the account lost it; [`ClientStore::forget`] semantics), and so is a protected row
     ///   whose restore marker was lost; the device's own unsent ops stay, to be refused with a
     ///   reason. Without a saved scope list nothing is filtered by scope.
     ///
@@ -2132,7 +2133,10 @@ impl MemStore {
     /// True when `record` belongs in the replica.
     pub(crate) fn admit_saved(&mut self, record: &Record) -> bool {
         let o = record.op();
-        let server_copy = o.seq.is_some() || matches!(record, Record::WithEvidence(_));
+        // a protected row (a receipt, or a server copy claiming server authority) is server history
+        // even after a demotion cleared its `seq` and its restore marker was lost: in a scope the
+        // saved list no longer names it is forgotten, never queued for restore there (r16)
+        let server_copy = o.seq.is_some() || protected_record(record);
         if self.dropped.contains(&o.id) {
             if !server_copy {
                 self.removed.insert(o.id.clone());
