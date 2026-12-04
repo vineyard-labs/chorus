@@ -1334,28 +1334,26 @@ can open matching old ciphertext without authenticating a past roster.
 **Checkpoints (D-472).** A device writes `key.sealed {scope, device, epoch, kid, root, at, state, limit, mac}` under its current applied root on a head or authority change, on Forget, or to replace a
 missing counting checkpoint. The MAC binds both the state digest and `limit`, the applied
 space register version the writer observed (null before initialization). Compare `limit` to
-the current register at checkpoint application, including on Forget. A reader must obtain at
-least that version or a verified stricter descendant before using L2. A different or missing
-version cannot be replaced by the later head. Do not revive an older checkpoint on failure. For a
-non-null head the committed pages identify its exact epoch statement and one evidence path
-per vouched account and role, including grant-only holders. Each path preserves its anchor
-receipt (mode, exact epoch, account and role), followed by the exact signed epoch and grant
-references that derived the row, including the evidence for each author. References can share
-subpaths. A receiver checks the proof from the vouched starting rows, its space, each target,
-signer, floor, source, role and revocation permission. It loads the exact records or leaves
-the affected authority unavailable. For the checkpoint's *current* roster only, an exact
-record ref that the MACed proof attests was validated can be matched to its signed fields
-even if its old public key is unavailable. Require every applicable boundary to permit that
-ref and its dependencies. Here the authority for the row is the own-account MAC; this does
-not verify an old signature or authorize an earlier grant. Under an unknown or missing
-permission the dependent row stays out. A retained Ask or start receipt is limited to its own
-starting rows. A checkpoint cannot bless an arbitrary earlier grant. The head reference and
-roster for L2 must be available, with a surviving row for this account; repair partial delivery before L2. A null checkpoint has
-null state and supplies no head. When signing a checkpoint, include facts for accepted roster
-rows and any committed authority for older epochs only as their own independently validated
-records. The historical facts can also be kept locally. The receiving device may derive
-historical regrant rights only with the original evidence for that epoch and a verified
-signer, never just from the anchor's current roster.
+the current register at checkpoint application, including on Forget. A reader needs that version and the applied version descended from it, or the
+authenticated root transition described below. Reapply current eligibility, including term
+ends and sign-outs. A missing or incomparable version never revives an older checkpoint.
+After one complete sync/repair offer “This chat's keys are incomplete on your devices” and
+the ordinary Ask on a held, verifiable current candidate. A member can provide a fresh
+admission if no candidate verifies. Forget is unnecessary.
+
+At a non-null head a checkpoint MAC attests the exact epoch statement and effective rows
+(including grant-only holders), their original admission kind/ref, role, term, and evidence
+needed to invalidate each row or author. A completed L1 step may re-anchor at this head.
+Its own-account receipt replaces the chain of replay instructions. Keep the exact dependency
+refs indexed by signer, signing root and term, plus qualifying exposure refs for this kid.
+This includes intermediate authorizations and grant origins on which the row still depends.
+New restrictions test those refs, even when ordinary `keep` steps have been checkpointed.
+A compact receipt can attest that a ref once verified for this current row when the old
+public key is gone. It never supplies a missing revocation permission, revives a retired
+term, or proves authority for a different epoch. Ordinary readers need the head, effective
+rows and indexed dependencies, not all earlier checkpoint trees back to the first Ask.
+Historical regrant still requires the original signed evidence, entitlement and wrap for
+the specific epoch. Keep optional historical evidence locally. A null head has null state.
 
 Reduce each (scope, device) to the greatest MAC-verifying record since the last account reset
 by (root epoch, op.hlc, op.id). Only then test that winner: its writer is unrevoked and its
@@ -1391,27 +1389,56 @@ missing evidence permits no old signature. If retirement facts cannot be loaded,
 Ask can vouch for its displayed roster only. A device pins its eligible branch observations and proved conflicts across Forget, checkpoint replacement and carry. As elsewhere a server withholding
 all signs of a later update from a device with no pin can present a stale view (§1.3).
 
-**Committed pages.** For each state or boundary list, use immutable `key.space_page` records
-in the owning account scope. A page payload is
-`{scope,id,kind,rows,next}` with kind `state` or `limit`. Its id is b64(SHA-256 of the
-§4.9 canonical JSON bytes of `["chorus-space-page/1",account,scope,kind,rows,next]`).
-The first id authenticates the list. Each page fits the existing 256 KiB op limit and ends in
-the next page's id or null. Push pages tail first before publishing a pointer. Boundary rows
-bind `["cut",writer,B,r,rootKid,logGeneration,cutSeq,frozenHead]` and
-`["permit",writer,B,r,rootKid,ref]`; a cut with zero permits is explicit. Exact parent refs
-from the frozen head establish the branch; repair missing path records before combining.
-State rows are facts: `["head",epochRef]`, `["holder",account,role,term]`,
-`["origin",mode,epochRef,account,role,term,admissionRef]` for rows vouched for at an anchor (admissionRef identifies its roster statement or its grant of this exact epoch), and
-`["record",ref]` for each signed epoch or grant used, including signer dependencies. Mode is
-L3, L4 or Ask; L2 preserves the imported origins. At each import check the exact head and
-derive the claimed rows from those facts alone in parent order and by grant closure, then
-apply new local restrictions. An Ask origin records an explicit act by this account's person and the admission that was shown. A grant-only origin remains conditional on that exact grant, including at a future sign-out. A receipt cannot turn a rejected source into a new admission.
-It cannot supply authority to regrant a pre-anchor key.
+**Committed pages and limits (E5).** Each state/register pointer names an immutable
+content-addressed AVL tree in the account scope. One node holds one distinct row, left and
+right child ids (null for absent), height, subtree row count and encoded byte count. The id
+is b64(SHA-256 of §4.9 canonical JSON of
+`["chorus-space-node/1",account,scope,kind,row,left,right,height,count,bytes]`).
+Order by canonical JSON row bytes (unsigned byte order). Height is 1 at a leaf, 0 for null;
+bytes sums the canonical row lengths in this subtree. An empty register uses the digest of
+the same frame with null row/children and zero aggregates. Publish missing children first,
+then the root pointer by CAS. Validate ordering ranges, hashes, aggregates and AVL balance
+at each new node from validated children; cache verified subtrees by account, scope, kind
+and digest. A changed row copies its search path and rotation nodes. Concurrent writers
+retry against the applied tree. A partial upload leaves the previous tree intact.
 
-Sort distinct rows by canonical JSON bytes. Pack consecutive whole rows into pages; an empty
-list has one empty terminal page. Check scope, kind, hashes, shape, ordering, termination
-and dependencies. Reuse identical pages on retry. Incomplete or malformed pages give no
-authority. Head and register pointers stay fixed size after the 1,025th boundary.
+Limit rows are the cut, permit and retirement tuples above. Keep per-cut exact fork-path
+evidence as `["path",writer,B,r,rootKid,child,parent]` for the portion not otherwise
+available within the import budget. State rows identify the head and one holder receipt
+per admission: account, role, term, exact origin ref/kind, receipt epoch and mode
+(L3/L4/Ask or L1 re-anchored by this account). A dependency row names its receipt and the
+exact statement ref, signer, signing root and term; shared dependency sets may be indexed
+by digest, charged once per distinct node. An exposure row binds the head kid, recipient,
+addressed exchange kid and exact wrap ref. Keep guest disagreement receipts local. L2
+neither exports one as authority nor reclassifies a grant or disputed row as `admit`.
+
+Compaction removes a completed cut only when a fresh accepted successor has superseded
+every active row using it, no current receipt, unresolved fork or pending action depends
+on it, and successors using B's signatures now use roots at least r. Dropping permission
+defaults to denying the old ref, including for later historical regrant. Retain B's
+verified root chain. A pruned term end can be checked from its applied membership interval
+on demand; absence of a materialized veto is never proof of active membership. Coalesce
+duplicate refs. Local archives and the append-only op log retain originals. Re-anchoring
+never sheds a live dependency to meet a budget.
+
+Per pointer, cap the complete reachable state at 16,384 rows and 8 MiB of canonical rows,
+4 KiB per serialized node. Cap a cold verification of one space (both pointers, branch
+paths, version checks and externally fetched statements combined) at 32 MiB and 32,768
+distinct objects. Check counters while fetching; following another pointer does not reset
+them. One inserted/deleted row rewrites at most 96 nodes (384 KiB), independent of the
+number of previous checkpoints. A many-row update pays once per changed path; account
+log size over its lifetime still grows with accepted changes. No historical op is erased.
+The server validates new paths using stored aggregates and validated child extrema; a
+pointer publication reuses that validation. Devices validate the same bounds independently.
+
+At a limit first compact eligible rows. If the result or the cold proof still exceeds its
+budget, retain the last complete pointer, stop the import/update and offer the incomplete-
+keys Ask on the current held epoch. Never take a truncated set or publish a partial head.
+A person may use the displayed current roster subject to the ordinary promotion, exposure
+and entitlement checks; queue writes whose checks still need missing evidence and request
+a fresh member admission or replacement epoch. A current-only Ask can remain local when
+a checkpoint cannot fit. Other devices must verify their own anchor. Exercise cap, one
+over and retry across a crash in the E5 performance gate (SPEC §9).
 
 A device's head and its account's counting checkpoints:
 
@@ -1777,9 +1804,16 @@ new messages until a person gives it keys.
     CAS and a carry omitting the register never widen it.
   - 1,025 and 2,049 boundaries survive a head write, null checkpoint and root change. Include
     enough accepted grant refs to exceed 256 KiB in one signer's permission set. Replay a head
-    checkpoint naming the winning register while supplying only its predecessor: L2 waits. Truncate
-    or reorder pages, substitute another scope, omit an empty-set header: refuse. Crash
+    checkpoint naming the winning register while supplying only its predecessor: repair once, then show the incomplete-keys Ask. Truncate
+    or reorder nodes, substitute another scope, break balance or omit a cut header: refuse. Crash
     between page upload and pointer publication: the previous pointer remains usable.
+  - `bounded_checkpoint`: change one row in a 16,384-row tree, including a delete that
+    rebalances ancestors; count uploaded nodes and bytes against SPEC §9. Re-anchor 100
+    successive keeps, then revoke an intermediate signer: the dependent current row still
+    needs its exact permission. Compact an unused cut; replay the old pointer/grant:
+    no permission. At the exact row/byte/import cap accept a complete proof; one over
+    gives a person the current Ask, retains the last complete state and exports no partial
+    checkpoint. A deep chain of referenced trees cannot bypass the combined import cap.
   - Unknown pre-reset statements with identical predecessor kids but conflicting rosters/grants
     never decide authority. Ask shows the exact new roster. Held keys still open old messages.
     A checkpoint with a rejected grant in a row's proof cannot launder it. Ask at E9 cannot
@@ -2121,7 +2155,7 @@ checks use plain fields only; MACs and signatures are checked by devices (§4.11
 | `key.share` (account) | `{rid, to, x, c}` | `rid\|x` | The recipient follows or is followed by the author; `x` ≤ holders. Delivered to the holder as a `key` view. |
 | `key.sealed` (account) | `{scope,device,epoch,kid,root,at,state,limit,mac}`. Head and authority checkpoint (§4.4). | scope\|device | Own op device; space once or currently participated in; current applied root; valid HLC; null epoch, kid and state together, else an applied live epoch with matching kid and complete state pages naming its exact statement; compare limit to the current register or refuse conflict; 43-character MAC. Reduce before count (D-472). |
 | `key.space_check` (space, E5) | `{mode,head,reason,refs,request,sig}`. A request names the guest's observed head, reason (`admission`, `membership` or `exposure`) and sorted distinct evidence refs. A reply repeats reason/refs, names the request statement ref and the member's applied head. | op id | Current participant, same-space head, at most 16 typed public refs per request (one disputed row or exposure per request), null request only in request mode. A reply requires a present epoch writer, current head and matching request. Check current signing root and author. The verifier repeats §4.4; neither message grants a key. |
-| `key.space_page` (account) | `{scope,id,kind,rows,next}`, immutable pages (§4.4). | id | Own account, valid space and typed rows, recomputed id, next null or an existing same-space, same-kind page. Duplicate identical page is idempotent. |
+| `key.space_page` (account) | `{scope,id,kind,row,left,right,height,count,bytes}`, immutable pages (§4.4). | id | Own account, valid space, state or limit kind, typed row. Verify digest, child scope/kind/order, AVL heights, counts, byte bounds and size as in §4.4. Duplicate identical page is idempotent. |
 | `key.space_limit` (account) | `{scope,device,root,prev,limits,mac}`, boundary register (§4.4). | scope | Own account and space once or currently participated in; 43-character MAC; current root, exact previous version and complete limit pages. Compare and replace atomically; check the author, preserve existing observations and accept only that device's journal additions or the evidenced rebuild/compaction defined in §4.4. |
 | `card.set` (account) | Ordinary `{space_id?, of_type, of_id, card, color?, avatar_blob?}`; heir selector `{space_id?, of_type: "member", of_id, variant: "heir", selector_id, read_from, read_until?, written_from?, written_until?, as_ids, source, card}`, with no `color` or `avatar_blob` (§4.5). `card` is a Card envelope (for a selector, of an array with one ordinary member card per `as_ids` entry, in order) or null to evict. Carries op `auth` (§4.11). All selector structure is plain; source is server-only. | ordinary `space\|type\|id`; selector `space\|member\|id\|heir\|selector_id` | Own subject; space participation for a space card; selector only for member, with no `color` or `avatar_blob`; own selector id, own as_ids (1–32 ordered distinct ids) and source remaps; finite integer millisecond bounds and valid intervals; `auth` present with `auth.e` the current applied root, else `stale_key`; an audience or space card's envelope `k` is the current applied epoch of the account's `card` or `card:<space>` family, else `stale_key`. At every release recompute all applicable mappings, exact ordered as_ids and source, withholding a disagreement. Delivery is limited by ordinary card eligibility and the released identity revision. |
 | `key.space_epoch` (space) | `{epoch, kid, reason, covers?, after, parent, members, sources, terms, grants, by_term, at, sig}`; `reason` ∈ `start`, `leave`, `join`, `revoke` (a participant account's revoking change, §4.2), `history`; `covers` = `{from, until}` received-time range, history epochs only (§9.4); `after` = the kid of the live epoch it succeeds, null only for the space's first; for a history epoch, the current live epoch; `members` = the accounts it is for, a JSON array of `[account id, role]` pairs sorted by account id, `role` ∈ `member` (the owner and present members; both accounts of a DM) or `guest` (active guests), D-492; `grants` = a wrap list (§4.9) of `[to, c]`, one per member account with an exchange key, `to` = `account:<id>/<exchange kid>`, `c` the ECIES wrap of the space-epoch row of §4.9; `at` = the writing device's HLC; `sig` by the writing account (`space-epoch`) | epoch | Author’s `by_term` matches its current authorized term; author may write epochs in this space (owner in an internal space; present member in a shared space or DM — never a guest) and `sig.by` is the author; `sig.s` 86 characters and `sig.e` is the author's current applied root epoch, else `stale_key`; `kid` 22 characters; `at` a valid 26-character HLC; `reason = "start"` if and only if `after` is null (`else bad_input`); `covers` present if and only if `reason = "history"` with integers `0 ≤ from ≤ until < 2⁵³` (`else bad_input`); `epoch` = latest + 1, else `conflict`; `after` is the kid of the space's current live epoch (null only when it has none), and for a live epoch (`reason != "history"`), that epoch has no live successor yet, else `conflict` (these two are availability rules: devices hold the chain by §4.11); `parent` matches the applied predecessor statement (null at start); `sources` aligns one-for-one with members with §4.4 source tags or same-space grant references, all `admit` at start; `terms` aligns with members, current membership origin id for a member (the interval during covers for history), null for a guest; refuse a reused space kid; `members` are pairs sorted by distinct valid account ids, each `role` `member` or `guest` (unsorted, duplicate or other `bad_input`), each role the account's participation now (`member` for the owner and present members, `guest` for an active guest; for a history epoch, during `covers`), else `conflict`, every id a current participant (§4.4: present members or active channel-override guests — in a DM, `{A, B} ∩ participants`, so `[A]` after B leaves via `space.leave`; `start` with "Seal now" omitting keyless participants or other non-`leave` reasons leaving a participant out only narrows; participants during `covers`, for history epochs), else `conflict`; a `leave` leaves out of the epoch before at least one account (listed in its `members` or named by an applied account-addressed grant of it) that is not a participant now, else `conflict` (§4.4 "Own epochs"); each `grants` entry names an account in `members` and the exchange key of that account's current applied root, else `stale_key` (§4.4 "Which exchange key a wrap goes to"), every embedded recipient meets §4.4 Nested older keys; at most one per account, `c` 167 characters; else `bad_input`. Delivered to every current participant in full, from epoch 1, whatever its join time or gaps (§4.4 Delivery). |

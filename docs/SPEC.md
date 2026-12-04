@@ -399,6 +399,7 @@ never an erase, and a device evicting old data locally to save space deletes not
 | Web initial JS | ≤ 300 KB gz (D-116), measured on the script that opens the app and what it imports statically; rarely opened screens are lazy-loaded (D-156); wasm core loaded async, ≤ 500 KB gz (D-108) |
 | Server op ingestion | ≥ 2 000 ops/s sustained on the owner's PC |
 | Reconnect after 7 days offline with 5 000 queued local ops | fully synced ≤ 10 s |
+| E5 space checkpoint/register update, one inserted or deleted evidence row in a 16,384-row tree | ≤ 96 new nodes and ≤ 384 KiB of node payload per pointer. A cold space proof reads ≤ 32 MiB and ≤ 32,768 distinct objects before completion or the §4.4 Ask. Measure bytes and node counts on both clients, including a rebalancing deletion and an over-limit import. |
 | Rebuild all projections from a 1M-op log | ≤ 60 s |
 
 ## 10. Customization
