@@ -1081,6 +1081,67 @@ mod tests {
         assert_eq!(replica.take_changes().ops, vec![canonical]);
     }
 
+    /// D-488 phase 2C: after a reconcile, the record-aware replica sends the retained receipt with
+    /// its body. The push freezes both records into the batch it keeps in flight, and its wire
+    /// text carries each record as Rust wrote it, so the strict reader gets back the authored
+    /// canonical bytes and receipt. The unsigned row is written byte for byte as the legacy push
+    /// writes it, and a receipt refresh that lands while the batch is out does not change it.
+    #[test]
+    fn raw_ops_record_egress_sends_retained_receipts_frozen_and_lossless() {
+        use crate::sync::Outgoing;
+        let (fixture, signed_row) = authored_ops_fixture();
+        let page = ops_frame(&format!("{UNSIGNED_WIRE_OP},{signed_row}"));
+        let RawOpsPage { scope, records, to } = decode_raw_ops_page(&page).unwrap().unwrap();
+        let mut replica = Replica::new("dev", 1);
+        let mut twin = Replica::new("dev", 1);
+        assert!(replica.on_records(&scope, records.clone(), to, 10_000).is_empty());
+        assert!(twin.on_records(&scope, records, to, 10_000).is_empty());
+
+        let out = replica.on_frame_records(reconcile_welcome(&scope), 10_001);
+        let [Outgoing::Push(push), Outgoing::Frame(Frame::Pull { after: 0, .. })] = out.as_slice() else {
+            panic!("expected the record restore batch and the pull: {out:?}");
+        };
+        assert!(push.restore);
+        let [Record::Unsigned(unsigned), Record::WithEvidence(signed)] = &*push.records else {
+            panic!("expected both restore copies, the receipt kept");
+        };
+        assert_eq!((unsigned.seq, signed.op().seq), (None, None));
+        assert_eq!(replica.engine.in_flight_records(&push.batch), Some(&*push.records));
+        let rows: Vec<String> = push.records.iter().map(js).collect();
+        let wire = out[0].to_wire();
+        assert_eq!(
+            wire,
+            format!(r#"{{"t":"push","batch":"{}","ops":[{}],"restore":true}}"#, push.batch, rows.join(","))
+        );
+        let Record::WithEvidence(sent) = server_auth::parse_record(&rows[1], decode_unsigned_wire_op).unwrap() else {
+            panic!("expected the receipt on the wire");
+        };
+        assert_eq!(sent.op(), signed.op());
+        assert_authored_record(&sent, &fixture);
+
+        // the legacy replica sends only the unsigned copy, in the same bytes
+        let legacy = twin.on_frame(reconcile_welcome(&scope), 10_001);
+        assert_eq!(
+            js(&legacy[0]),
+            format!(r#"{{"t":"push","batch":"{}","ops":[{}],"restore":true}}"#, push.batch, rows[0])
+        );
+        assert_eq!(js(&legacy[1]), out[1].to_wire());
+
+        // a refreshed receipt delivered while the batch is out replaces the stored row only
+        let signature = fixture["server_auth"]["signature"].as_str().unwrap();
+        let refresh = page.replace(signature, &format!("B{}", &signature[1..]));
+        let RawOpsPage { records, .. } = decode_raw_ops_page(&refresh).unwrap().unwrap();
+        replica.on_records(&scope, records, to, 10_002);
+        let Some(Record::WithEvidence(stored)) = replica.store.ops.get(&signed.op().id) else {
+            panic!("expected the delivered record")
+        };
+        assert_ne!(stored.evidence(), signed.evidence());
+        let [_, Record::WithEvidence(in_flight)] = replica.engine.in_flight_records(&push.batch).unwrap() else {
+            panic!("expected the frozen batch");
+        };
+        assert_eq!(in_flight, signed);
+    }
+
     fn reconcile_welcome(scope: &str) -> Frame {
         Frame::Welcome {
             server_time: 10_001,

@@ -13,7 +13,9 @@ use crate::model::Projection;
 use crate::op::{self, Op, OpError};
 use crate::projector::{Delta, Projector};
 use crate::server_auth::Record;
-use crate::sync::{ClientEngine, ClientState, ClientStore, ClockReading, Frame, MemStore, Read};
+use crate::sync::{
+    ClientEngine, ClientState, ClientStore, ClockReading, Egress, Frame, MemStore, Outgoing, Read, legacy,
+};
 use crate::time::TimeSource;
 
 /// An op the server asked for again later (slow mode, D-076): it goes out at `until` (device ms).
@@ -365,11 +367,32 @@ impl Replica {
     /// Create a local op (validated here, so the UI can report errors immediately), and the
     /// frames to send if connected.
     pub fn create(&mut self, n: NewOp, d: &DeviceNow, random: [u8; 10]) -> Result<(Op, Vec<Frame>), OpError> {
+        let (o, out) = self.create_with(n, d, random, Egress::Unsigned)?;
+        Ok((o, legacy(out)))
+    }
+
+    /// [`Replica::create`] for a record-aware host: the frames as [`Outgoing`].
+    pub fn create_records(
+        &mut self,
+        n: NewOp,
+        d: &DeviceNow,
+        random: [u8; 10],
+    ) -> Result<(Op, Vec<Outgoing>), OpError> {
+        self.create_with(n, d, random, Egress::Records)
+    }
+
+    fn create_with(
+        &mut self,
+        n: NewOp,
+        d: &DeviceNow,
+        random: [u8; 10],
+        egress: Egress,
+    ) -> Result<(Op, Vec<Outgoing>), OpError> {
         let id = crate::id::new_id(d.now.max(0) as u64, random);
         let o = self.local_op(id, n, d)?;
         self.engine.now = d.now;
-        let frames = self.engine.pump(&self.store);
-        Ok((o, frames))
+        let out = self.engine.pump_with(&self.store, egress);
+        Ok((o, out))
     }
 
     /// Apply a PluralKit import plan (ids are fixed, so ops this device already has are
@@ -431,22 +454,35 @@ impl Replica {
         self.engine.fence = fence;
     }
 
+    /// A frame from the server, and the frames to send back. The legacy contract: a
+    /// receipt-bearing restore copy is never sent from here ([`ClientEngine::pump`]).
     pub fn on_frame(&mut self, frame: Frame, now: i64) -> Vec<Frame> {
+        legacy(self.on_frame_with(frame, now, Egress::Unsigned))
+    }
+
+    /// [`Replica::on_frame`] for a record-aware host: a push carries whole records, frozen when
+    /// its batch was filled, and [`Outgoing::to_wire`] writes each frame once (D-488).
+    pub fn on_frame_records(&mut self, frame: Frame, now: i64) -> Vec<Outgoing> {
+        self.on_frame_with(frame, now, Egress::Records)
+    }
+
+    fn on_frame_with(&mut self, frame: Frame, now: i64, egress: Egress) -> Vec<Outgoing> {
         if let Frame::Ops { ops, .. } = &frame {
             self.observe_ops(ops.iter(), now);
         }
         self.engine.now = now;
-        let out = self.engine.on_frame(&mut self.store, frame);
-        self.finish_frame(out, now)
+        let out = self.engine.on_frame_with(&mut self.store, frame, egress);
+        self.finish_frame(out, now, egress)
     }
 
     /// Apply a fully decoded page from the authoritative server delivery path.
-    /// Consumers must persist the resulting changes with [`Replica::take_record_changes`].
-    pub fn on_records(&mut self, scope: &str, records: Vec<Record>, to: i64, now: i64) -> Vec<Frame> {
+    /// Consumers must persist the resulting changes with [`Replica::take_record_changes`] and
+    /// send the frames as [`Outgoing::to_wire`] gives them.
+    pub fn on_records(&mut self, scope: &str, records: Vec<Record>, to: i64, now: i64) -> Vec<Outgoing> {
         self.observe_ops(records.iter().map(Record::op), now);
         self.engine.now = now;
         let out = self.engine.on_records(&mut self.store, scope, records, to);
-        self.finish_frame(out, now)
+        self.finish_frame(out.into_iter().map(Outgoing::from).collect(), now, Egress::Records)
     }
 
     fn observe_ops<'a>(&mut self, ops: impl IntoIterator<Item = &'a Op>, now: i64) {
@@ -455,10 +491,10 @@ impl Replica {
         }
     }
 
-    fn finish_frame(&mut self, mut out: Vec<Frame>, now: i64) -> Vec<Frame> {
+    fn finish_frame(&mut self, mut out: Vec<Outgoing>, now: i64, egress: Egress) -> Vec<Outgoing> {
         // only the syncing tab hears frames: it alone turns a raced cancel into a delete (D-482)
         if self.delete_cancelled_sends(now) {
-            out.extend(self.engine.pump(&self.store));
+            out.extend(self.engine.pump_with(&self.store, egress));
         }
         out
     }
@@ -466,10 +502,19 @@ impl Replica {
     /// Time passing (D-076): send held ops whose wait is over. Call it at the earliest `until` of
     /// [`Replica::held`] (or every second while any are held).
     pub fn tick(&mut self, now: i64) -> Vec<Frame> {
+        legacy(self.tick_with(now, Egress::Unsigned))
+    }
+
+    /// [`Replica::tick`] for a record-aware host.
+    pub fn tick_records(&mut self, now: i64) -> Vec<Outgoing> {
+        self.tick_with(now, Egress::Records)
+    }
+
+    fn tick_with(&mut self, now: i64, egress: Egress) -> Vec<Outgoing> {
         self.engine.now = now;
-        let mut out = self.engine.pump(&self.store);
+        let mut out = self.engine.pump_with(&self.store, egress);
         // a restore window that closed between frames (a held copy given up) is acted on here
-        out.extend(self.engine.after_restore(&mut self.store));
+        out.extend(self.engine.after_restore(&mut self.store).into_iter().map(Outgoing::from));
         out
     }
 
@@ -651,11 +696,12 @@ impl Replica {
     /// §7.3): the server's files are as old as its backup, and a file uploaded to it since (for
     /// an op sent since, or one still queued) is gone.
     pub fn restoring_blobs(&self) -> Vec<String> {
-        let none = std::collections::BTreeSet::new();
+        // every unsent record, receipt-bearing restore copies included: a parked copy still names
+        // the files the restored server needs before it can take it (D-488)
         let mut v: Vec<String> = [true, false]
             .into_iter()
-            .flat_map(|restore| self.store.pending(&none, usize::MAX, restore))
-            .flat_map(|o| crate::restore::blob_hashes(&o))
+            .flat_map(|restore| self.store.pending_records(restore))
+            .flat_map(|o| crate::restore::blob_hashes(o))
             .collect();
         crate::sort::ord(&mut v);
         v.dedup();
@@ -1194,6 +1240,32 @@ mod tests {
         };
         r.create(new, &now(2000), [30; 10]).unwrap();
         assert_eq!(r.restoring_blobs(), vec![hash, thumb, queued]);
+    }
+
+    /// D-488: a receipt-bearing restore copy names its files too, even while the legacy queue
+    /// (which only lists what may go as a bare op) leaves it out.
+    #[test]
+    fn receipt_bearing_restore_copies_list_their_blobs() {
+        let space = format!("space:{}", crate::id::new_id(1, [1; 10]));
+        let hash = "12".repeat(32);
+        let mut r = Replica::new("dev", 7);
+        let new = NewOp {
+            kind: "attachment.create".into(),
+            scope: space.clone(),
+            entity_id: Some(crate::id::new_id(1, [20; 10])),
+            payload: json!({"blob_hash": hash, "filename": "a.png", "mime": "image/png", "size": 3}),
+            member_id: None,
+            user_time: None,
+        };
+        let mut o = r.create(new, &now(1000), [2; 10]).unwrap().0;
+        o.seq = Some(1);
+        r.store.local_order.clear();
+        r.store.ops.insert(o.id.clone(), crate::server_auth::test_record(o, false));
+        r.store.demote_for_restore(&space);
+        let none = std::collections::BTreeSet::new();
+        assert!(r.store.pending(&none, usize::MAX, true).is_empty(), "the legacy queue leaves it out");
+        assert_eq!(r.store.pending_records(true).count(), 1);
+        assert_eq!(r.restoring_blobs(), vec![hash]);
     }
 
     #[test]

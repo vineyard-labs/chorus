@@ -948,6 +948,17 @@ server records returned by a device. An operator-trusted older backup preserves 
 An unseen protected device copy needs valid same-lineage evidence and the existing standing checks
 once enforcement is active. Upgraded clients will retain evidence through demotion and re-push,
 including integers beyond JavaScript's safe range. Phase 1 supplies the codec and byte fixtures.
+Restore pushes of receipt-bearing copies (Phase 2C, core only): a record-aware pump
+(`ClientEngine::pump_records`, `Replica::on_frame_records`/`on_records`/`tick_records`/
+`create_records`) freezes each batch's whole records when it fills it, in `fill_batch` and in the
+cycle break alike, and keeps the same records in flight. `Outgoing::to_wire` writes the push once
+in Rust, in the usual `push` shape with each op as its record, so a later receipt refresh or
+canonical replacement never joins a different body or receipt to that batch; a retry after a
+disconnect freezes the stored record again. Without receipts the text is the legacy push's, byte
+for byte. The legacy pump and facade never select a receipt-bearing copy: it stays parked.
+`restoring_blobs()` lists the files of every unsent record, receipt-bearing ones included. The
+protected ack of such a batch, the server's receipt-aware push decoding and negotiation come later;
+until then no host may use the record-aware output.
 
 This is how "phone as full replica" (D-043) restores data written after the last backup. A CLI
 `chorus-server reconcile-status` (and, for admins, `GET /admin/health` → `restore_window` and the

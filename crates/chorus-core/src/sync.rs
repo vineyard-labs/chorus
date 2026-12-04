@@ -10,6 +10,7 @@
 
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest as _, Sha256};
@@ -297,6 +298,100 @@ pub enum Frame {
 }
 crate::tagged!(Frame, "t");
 
+/// Which rows a client pump may put on the wire (D-488 phase 2C).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Egress {
+    /// The legacy contract: only rows that travel as a bare [`Op`] ([`ClientStore::pending`]). A
+    /// receipt-bearing restore copy stays parked, and every push becomes a [`Frame::Push`].
+    Unsigned,
+    /// Whole records ([`ClientStore::pending_record_page`]): a receipt-bearing restore copy goes with
+    /// its receipt, in a [`RecordPush`].
+    Records,
+}
+
+/// A push batch as the record-aware pump chose it: the complete records, frozen when the batch
+/// was filled. The engine keeps the same records in flight, so a later change to a stored row
+/// (a receipt refresh, a canonical replacement) never joins a newer body or receipt to this
+/// batch by id. A retry after a disconnect freezes the stored record again as one unit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecordPush {
+    pub batch: String,
+    pub records: Arc<[Record]>,
+    /// Reconcile re-push of already-accepted ops (SYNC.md §7.3).
+    pub restore: bool,
+}
+
+impl Serialize for RecordPush {
+    /// The [`Frame::Push`] wire shape, with each op as its whole record: `{"t":"push","batch",
+    /// "ops":[…],"restore":true}`. An unsigned record is written exactly as its bare op.
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = s.serialize_map(Some(3 + usize::from(self.restore)))?;
+        map.serialize_entry("t", "push")?;
+        map.serialize_entry("batch", &self.batch)?;
+        map.serialize_entry("ops", &*self.records)?;
+        if self.restore {
+            map.serialize_entry("restore", &true)?;
+        }
+        map.end()
+    }
+}
+
+/// One frame a record-aware client sends, in the order it must go: a control frame, or a push of
+/// frozen records. [`Outgoing::to_wire`] writes it once, in Rust, so no host number or object
+/// conversion touches a record on its way out.
+#[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)] // a list of these replaces a list of `Frame`s, already that size
+pub enum Outgoing {
+    Frame(Frame),
+    Push(RecordPush),
+}
+
+impl From<Frame> for Outgoing {
+    fn from(frame: Frame) -> Self {
+        Outgoing::Frame(frame)
+    }
+}
+
+impl Outgoing {
+    /// The complete wire text of this frame.
+    pub fn to_wire(&self) -> String {
+        let text = match self {
+            Outgoing::Frame(frame) => serde_json::to_string(frame),
+            Outgoing::Push(push) => serde_json::to_string(push),
+        };
+        // Ops, receipts and control frames have string keys and finite numbers only.
+        text.expect("an outgoing frame serializes")
+    }
+
+    /// The legacy frame of an [`Egress::Unsigned`] output: its pushes are plain [`Frame::Push`]es.
+    fn into_legacy(self) -> Frame {
+        match self {
+            Outgoing::Frame(frame) => frame,
+            Outgoing::Push(_) => unreachable!("an unsigned pump writes Frame::Push"),
+        }
+    }
+}
+
+/// The legacy frames of an [`Egress::Unsigned`] output.
+pub(crate) fn legacy(out: Vec<Outgoing>) -> Vec<Frame> {
+    out.into_iter().map(Outgoing::into_legacy).collect()
+}
+
+/// One page of a pending queue as the pump's `egress` may send it.
+fn pending_page(
+    store: &dyn ClientStore,
+    skip: &BTreeSet<String>,
+    limit: usize,
+    restore: bool,
+    egress: Egress,
+) -> Vec<Record> {
+    match egress {
+        Egress::Unsigned => store.pending(skip, limit, restore).into_iter().map(Record::Unsigned).collect(),
+        Egress::Records => store.pending_record_page(skip, limit, restore),
+    }
+}
+
 /// The one `welcome.read_only` value: `"upgrade_required"` wins over `"suspended"` when both apply,
 /// and `None` means the account may write. One function, so every welcome builder agrees.
 pub fn read_only_value(upgrade_required: bool, suspended: bool) -> Option<&'static str> {
@@ -343,6 +438,12 @@ pub trait ClientStore {
     /// Pending ops excluding `skip`: new local ops in creation order (`restore == false`) or
     /// ops being restored to the server after a restore (`restore == true`).
     fn pending(&self, skip: &BTreeSet<String>, limit: usize, restore: bool) -> Vec<Op>;
+    /// [`ClientStore::pending`] as complete records, receipt-bearing restore copies included: what a
+    /// record-aware pump ([`Egress::Records`]) freezes into a batch (D-488). A store that holds no
+    /// receipts keeps the default.
+    fn pending_record_page(&self, skip: &BTreeSet<String>, limit: usize, restore: bool) -> Vec<Record> {
+        self.pending(skip, limit, restore).into_iter().map(Record::Unsigned).collect()
+    }
     /// The `(table, entity)` each unsent **new** op of this device brings into being, with its op id,
     /// in creation order: what the send-ordering rule needs to see without depending on the order of
     /// the outbox (`ClientEngine::pump`, SYNC §6.5). Read once per pump. The restore copies are not
@@ -728,13 +829,23 @@ pub enum ClientState {
     Live,
 }
 
+/// One push batch on its way.
+#[derive(Debug)]
+struct Flight {
+    /// (op id, scope) of the ops it carries.
+    ids: Vec<(String, String)>,
+    /// The records as a record-aware pump froze them ([`RecordPush`]); `None` for a legacy batch,
+    /// whose ops are bare and unsigned.
+    frozen: Option<Arc<[Record]>>,
+}
+
 /// Device-side sync state machine. Feed it events; send the frames it returns.
 #[derive(Debug)]
 pub struct ClientEngine {
     pub device_id: String,
     pub state: ClientState,
-    /// batch → (op id, scope) of the ops it carries
-    in_flight: HashMap<String, Vec<(String, String)>>,
+    /// batch → what it carries
+    in_flight: HashMap<String, Flight>,
     next_batch: u64,
     pub last_offset_ms: i64,
     /// Scopes whose digest check failed and are being re-pulled.
@@ -874,7 +985,25 @@ impl ClientEngine {
     ///
     /// The wait is per batch too (see [`ClientEngine::fill_batch`]): a dependent never rides with
     /// the op that creates what it names.
+    ///
+    /// The legacy contract ([`Egress::Unsigned`]): a receipt-bearing restore copy stays parked.
     pub fn pump(&mut self, store: &dyn ClientStore) -> Vec<Frame> {
+        legacy(self.pump_with(store, Egress::Unsigned))
+    }
+
+    /// [`ClientEngine::pump`] for a record-aware host ([`Egress::Records`]): every batch is a
+    /// [`RecordPush`] of whole records, frozen when it was filled.
+    pub fn pump_records(&mut self, store: &dyn ClientStore) -> Vec<Outgoing> {
+        self.pump_with(store, Egress::Records)
+    }
+
+    /// The records a batch in flight carries, as a record-aware pump froze them; `None` for a
+    /// legacy batch or a batch not in flight.
+    pub fn in_flight_records(&self, batch: &str) -> Option<&[Record]> {
+        self.in_flight.get(batch)?.frozen.as_deref()
+    }
+
+    pub(crate) fn pump_with(&mut self, store: &dyn ClientStore, egress: Egress) -> Vec<Outgoing> {
         let mut out = Vec::new();
         if self.state != ClientState::Live || self.in_flight.len() >= MAX_IN_FLIGHT {
             return out;
@@ -909,10 +1038,13 @@ impl ClientEngine {
                 // in flight or held, including the batches this pump chose: what they create is out
                 // of reach until their ack, so a dependent waits a round trip per level (P-3)
                 let taken: BTreeSet<String> = crate::sort::set(
-                    self.in_flight.values().flatten().map(|(id, _)| id.clone()).chain(self.held.keys().cloned()),
+                    self.in_flight
+                        .values()
+                        .flat_map(|f| f.ids.iter().map(|(id, _)| id.clone()))
+                        .chain(self.held.keys().cloned()),
                 );
-                let (ops, cut_short) = self.fill_batch(store, &taken, &mut creators, restore);
-                if ops.is_empty() {
+                let (records, cut_short) = self.fill_batch(store, &taken, &mut creators, restore, egress);
+                if records.is_empty() {
                     // A walk cut short by PUMP_SCAN with nothing in flight has no ack to resume it
                     // and the host has no timer for it (Astra r6 #3): carry on now. Each call skips
                     // what the last remembered as blocked, so this reads every op at most once.
@@ -923,8 +1055,25 @@ impl ClientEngine {
                 }
                 self.next_batch += 1;
                 let batch = format!("b{}", self.next_batch);
-                self.in_flight.insert(batch.clone(), ops.iter().map(|o| (o.id.clone(), o.scope.clone())).collect());
-                out.push(Frame::Push { batch, ops, restore });
+                let ids = records.iter().map(|o| (o.id.clone(), o.scope.clone())).collect();
+                match egress {
+                    Egress::Unsigned => {
+                        let ops = records
+                            .into_iter()
+                            .map(|record| match record {
+                                Record::Unsigned(op) => op,
+                                Record::WithEvidence(_) => unreachable!("the legacy queue holds no receipts"),
+                            })
+                            .collect();
+                        self.in_flight.insert(batch.clone(), Flight { ids, frozen: None });
+                        out.push(Frame::Push { batch, ops, restore }.into());
+                    }
+                    Egress::Records => {
+                        let records: Arc<[Record]> = records.into();
+                        self.in_flight.insert(batch.clone(), Flight { ids, frozen: Some(records.clone()) });
+                        out.push(Outgoing::Push(RecordPush { batch, records, restore }));
+                    }
+                }
             }
         }
         self.creators = creators;
@@ -952,16 +1101,20 @@ impl ClientEngine {
     ///
     /// Returns the batch and whether the walk was cut short by [`PUMP_SCAN`] before the end of the
     /// queue: the pump then resumes it at once when nothing is in flight (no ack would come to).
+    ///
+    /// The batch is whole records as the store held them when they were chosen (D-488): the
+    /// dependency rules read only their ops, and a receipt never leaves its body here.
     fn fill_batch(
         &mut self,
         store: &dyn ClientStore,
         taken: &BTreeSet<String>,
         creators: &mut Creators,
         restore: bool,
-    ) -> (Vec<Op>, bool) {
+        egress: Egress,
+    ) -> (Vec<Record>, bool) {
         let mut skip = taken.clone();
         skip.extend(self.blocked_pending.keys().cloned());
-        let mut chosen: Vec<Op> = Vec::new();
+        let mut chosen: Vec<Record> = Vec::new();
         let mut scanned = 0usize;
         let mut hard_seen = false;
         // Whether the walk reached the end of the outbox: a scan cut short by PUMP_SCAN has not met
@@ -969,7 +1122,7 @@ impl ClientEngine {
         let mut exhausted_all = false;
         while chosen.len() < BATCH_OPS && scanned < PUMP_SCAN {
             let want = BATCH_OPS - chosen.len();
-            let page = store.pending(&skip, want, restore);
+            let page = pending_page(store, &skip, want, restore, egress);
             let n = page.len();
             scanned += n;
             if n == 0 {
@@ -1004,7 +1157,7 @@ impl ClientEngine {
         if chosen.is_empty()
             && !hard_seen
             && exhausted_all
-            && let Some(op) = self.break_cycle(store, taken, creators, restore)
+            && let Some(op) = self.break_cycle(store, taken, creators, restore, egress)
         {
             self.blocked_pending.remove(&op.id);
             chosen.push(op);
@@ -1031,13 +1184,14 @@ impl ClientEngine {
         taken: &BTreeSet<String>,
         creators: &mut Creators,
         restore: bool,
-    ) -> Option<Op> {
-        let mut ops: BTreeMap<String, (usize, Op)> = BTreeMap::new();
+        egress: Egress,
+    ) -> Option<Record> {
+        let mut ops: BTreeMap<String, (usize, Record)> = BTreeMap::new();
         let mut first: Option<String> = None;
         let mut next: BTreeMap<String, String> = BTreeMap::new();
         let mut skip = taken.clone();
         loop {
-            let page = store.pending(&skip, BATCH_OPS, restore);
+            let page = pending_page(store, &skip, BATCH_OPS, restore, egress);
             let n = page.len();
             for op in page {
                 skip.insert(op.id.clone());
@@ -1176,7 +1330,7 @@ impl ClientEngine {
     /// Re-pull a scope whose digest differs. Ops are idempotent, so a repair is safe to repeat; it
     /// is bounded per connection ([`REPAIR_ATTEMPTS`]) so a mismatch a full pull cannot settle
     /// stops pulling and is left to the next connect, instead of looping on one socket.
-    fn start_repair(&mut self, store: &mut dyn ClientStore, scope: &str, out: &mut Vec<Frame>) {
+    fn start_repair(&mut self, store: &mut dyn ClientStore, scope: &str, out: &mut Vec<Outgoing>) {
         let attempts = self.repair_attempts.entry(scope.to_string()).or_insert(0);
         if *attempts >= REPAIR_ATTEMPTS {
             return;
@@ -1186,7 +1340,7 @@ impl ClientEngine {
         store.reset_scope(scope);
         self.repairing.insert(scope.to_string(), BTreeSet::new());
         self.asked(scope);
-        out.push(Frame::Pull { scope: scope.to_string(), after: 0 });
+        out.push(Frame::Pull { scope: scope.to_string(), after: 0 }.into());
     }
 
     /// A `caught` of a scope with the server's digest: end a repair and compare.
@@ -1201,7 +1355,7 @@ impl ClientEngine {
     /// it has processed the pull, so an op fanned out in between is recorded as delivered when the
     /// pull's snapshot does not have it (a permission change hid it meanwhile) — so it starts again
     /// (bounded).
-    fn settle_caught(&mut self, store: &mut dyn ClientStore, scope: &str, digest: Digest, out: &mut Vec<Frame>) {
+    fn settle_caught(&mut self, store: &mut dyn ClientStore, scope: &str, digest: Digest, out: &mut Vec<Outgoing>) {
         if let Some(seen) = self.repairing.get(scope) {
             if store.digest_kept(scope, seen) == digest {
                 let seen = self.repairing.remove(scope).unwrap_or_default();
@@ -1256,8 +1410,20 @@ impl ClientEngine {
         }
     }
 
+    /// A frame from the server: the frames to send back, under the legacy contract
+    /// ([`Egress::Unsigned`], see [`ClientEngine::pump`]).
     pub fn on_frame(&mut self, store: &mut dyn ClientStore, frame: Frame) -> Vec<Frame> {
-        let mut out = Vec::new();
+        legacy(self.on_frame_with(store, frame, Egress::Unsigned))
+    }
+
+    /// [`ClientEngine::on_frame`] for a record-aware host: control frames and [`RecordPush`]es in
+    /// the one order they go.
+    pub fn on_frame_records(&mut self, store: &mut dyn ClientStore, frame: Frame) -> Vec<Outgoing> {
+        self.on_frame_with(store, frame, Egress::Records)
+    }
+
+    pub(crate) fn on_frame_with(&mut self, store: &mut dyn ClientStore, frame: Frame, egress: Egress) -> Vec<Outgoing> {
+        let mut out: Vec<Outgoing> = Vec::new();
         match frame {
             Frame::Welcome { epoch, account_id, offset_ms, scopes, max_seq, reconcile, read_only, .. } => {
                 self.last_offset_ms = offset_ms;
@@ -1286,16 +1452,16 @@ impl ClientEngine {
                         store.demote_for_restore(s);
                         store.reset_scope(s);
                     }
-                    out.extend(self.pump(store));
+                    out.extend(self.pump_with(store, egress));
                     for s in &scopes {
-                        out.push(Frame::Pull { scope: s.clone(), after: 0 });
+                        out.push(Frame::Pull { scope: s.clone(), after: 0 }.into());
                     }
                     return out;
                 }
-                out.extend(self.pump(store));
+                out.extend(self.pump_with(store, egress));
             }
             Frame::Ack { batch, results } => {
-                let flown = self.in_flight.remove(&batch).unwrap_or_default();
+                let flown = self.in_flight.remove(&batch).map(|f| f.ids).unwrap_or_default();
                 for r in results {
                     match (r.seq, r.occurred_at, r.error) {
                         (Some(seq), Some(at), None) => {
@@ -1374,7 +1540,7 @@ impl ClientEngine {
                     let ids: Vec<String> = flown.iter().map(|(id, _)| id.clone()).collect();
                     store.trim_ids(w, &ids);
                 }
-                out.extend(self.pump(store));
+                out.extend(self.pump_with(store, egress));
             }
             Frame::Ops { scope, ops, to } => {
                 self.apply_ops(store, &scope, ops, to, |store, op| store.put_remote(op));
@@ -1405,14 +1571,14 @@ impl ClientEngine {
                 for a in &add {
                     s.insert(a.clone());
                     self.asked(a);
-                    out.push(Frame::Pull { scope: a.clone(), after: store.cursor(a) });
+                    out.push(Frame::Pull { scope: a.clone(), after: store.cursor(a) }.into());
                 }
                 store.set_scopes(&s.into_iter().collect::<Vec<_>>());
             }
             Frame::Pong { .. } | Frame::Error { .. } => {}
             _ => {}
         }
-        out.extend(self.after_restore(store));
+        out.extend(self.after_restore(store).into_iter().map(Outgoing::from));
         out
     }
 }
@@ -1899,8 +2065,9 @@ impl MemStore {
         o.seq.is_none() && !self.rejected.contains_key(&o.id) && !self.dropped.contains(&o.id)
     }
 
-    /// The pending queue in send order, including full restore records. The legacy engine uses
-    /// [`ClientStore::pending`] until it can emit records.
+    /// The pending queue in send order, including full restore records: what a record-aware pump
+    /// reads ([`ClientStore::pending_record_page`]). The legacy pump reads [`ClientStore::pending`],
+    /// which leaves receipt-bearing rows out.
     pub fn pending_records(&self, restore: bool) -> impl Iterator<Item = &Record> {
         let restoring = restore.then(|| self.restoring.iter()).into_iter().flatten();
         let new = (!restore)
@@ -1953,7 +2120,9 @@ impl ClientStore for MemStore {
                 self.dirty.insert(id.into());
                 self.touched.insert(id.into());
             }
-            // No legacy batch can contain this record. Keep its body and queue state intact.
+            // A bare stamp never settles a receipt-bearing copy, whichever batch carried it: its
+            // body, receipt and queue state stay until the protected ack rules (D-488 phase 2C
+            // item 3) or an authoritative delivery settle it.
             Some(Record::WithEvidence(_)) => return,
             None => {}
         }
@@ -1995,6 +2164,9 @@ impl ClientStore for MemStore {
             .take(limit)
             .cloned()
             .collect()
+    }
+    fn pending_record_page(&self, skip: &BTreeSet<String>, limit: usize, restore: bool) -> Vec<Record> {
+        self.pending_records(restore).filter(|record| !skip.contains(&record.id)).take(limit).cloned().collect()
     }
     fn demote_for_restore(&mut self, scope: &str) {
         let mut ids: Vec<(i64, String)> = self
@@ -2981,6 +3153,142 @@ mod tests {
         let after = engine.on_frame(&mut store, accepted(&step[0].0, &step[0].1, 1));
         assert_eq!(pushed(&after), vec![message.id.clone()], "then the other");
         assert_eq!(engine.waiting(), 0);
+    }
+
+    /// A live engine over `store` whose welcome (and its pump) went through the record-aware path.
+    fn live_records(store: &mut MemStore) -> (ClientEngine, Vec<Outgoing>) {
+        let mut engine = ClientEngine::new("d");
+        let frame = welcome(store);
+        let out = engine.on_frame_records(store, frame);
+        (engine, out)
+    }
+
+    fn welcome(store: &mut MemStore) -> Frame {
+        let scopes = vec!["space:s".to_string(), "account:a".to_string()];
+        store.set_scopes(&scopes);
+        Frame::Welcome {
+            server_time: 0,
+            epoch: "e1".into(),
+            account_id: "a".into(),
+            offset_ms: 0,
+            scopes,
+            max_seq: BTreeMap::new(),
+            reconcile: false,
+            core_min: String::new(),
+            read_only: None,
+        }
+    }
+
+    /// D-488 phase 2C: a record-aware pump sends a receipt-bearing restore copy as its whole record,
+    /// frozen when the batch was filled; the engine keeps the same records in flight, so a receipt
+    /// refresh of the stored row never joins this batch, and a retry freezes the stored record
+    /// again as one unit. The legacy pump leaves the copy parked. The wire text is the push's
+    /// usual shape with each op written as its record.
+    #[test]
+    fn a_record_pump_freezes_receipt_bearing_restore_copies() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut legacy_engine = live(&mut store);
+        let plain = confirmed(1, scope);
+        let body = confirmed(2, scope);
+        store.put_remote_record(Record::Unsigned(plain.clone()));
+        store.put_remote_record(crate::server_auth::test_record(body.clone(), false));
+        store.demote_for_restore(scope);
+        let mut plain_copy = plain.clone();
+        plain_copy.seq = None;
+        let mut body_copy = body.clone();
+        body_copy.seq = None;
+        let frozen =
+            vec![Record::Unsigned(plain_copy.clone()), crate::server_auth::test_record(body_copy.clone(), false)];
+
+        let out = legacy_engine.pump(&store);
+        assert_eq!(batches(&out), vec![("b1".to_string(), vec![plain.id.clone()])], "the receipt stays parked");
+
+        let (mut engine, out) = live_records(&mut store);
+        let [Outgoing::Push(push)] = out.as_slice() else { panic!("expected one record push: {out:?}") };
+        assert!(push.restore);
+        assert_eq!(&*push.records, frozen.as_slice());
+        assert_eq!(engine.in_flight_records(&push.batch), Some(frozen.as_slice()));
+        let rows: Vec<String> = frozen.iter().map(|r| serde_json::to_string(r).unwrap()).collect();
+        assert!(rows[1].contains("\"server_auth\":{"));
+        let wire = out[0].to_wire();
+        assert_eq!(
+            wire,
+            format!(r#"{{"t":"push","batch":"{}","ops":[{}],"restore":true}}"#, push.batch, rows.join(","))
+        );
+        // the legacy reader still reads the same batch (it has no receipt field to keep)
+        let Frame::Push { batch, ops, restore: true } = serde_json::from_str::<Frame>(&wire).unwrap() else {
+            panic!("expected a push");
+        };
+        assert_eq!((batch, ops), (push.batch.clone(), vec![plain_copy, body_copy.clone()]));
+
+        // a receipt refresh of the stored copy while the batch is on its way
+        let refreshed = crate::server_auth::test_record(body_copy, true);
+        store.ops.insert(body.id.clone(), refreshed.clone());
+        assert_eq!(engine.in_flight_records(&push.batch), Some(frozen.as_slice()), "the batch keeps its pair");
+
+        // a retry freezes what the store holds then, receipt and body together
+        engine.on_disconnect();
+        assert_eq!(engine.in_flight_records(&push.batch), None);
+        let frame = welcome(&mut store);
+        let out = engine.on_frame_records(&mut store, frame);
+        let [Outgoing::Push(retry)] = out.as_slice() else { panic!("expected the retry: {out:?}") };
+        assert_eq!(&*retry.records, [frozen[0].clone(), refreshed].as_slice());
+    }
+
+    /// A restore cycle through a receipt-bearing copy: the record-aware cycle break sends the
+    /// earliest member as its whole record. The legacy queue does not list that creator, so the
+    /// legacy pump leaves the cycle as it is rather than send the dependent first.
+    #[test]
+    fn a_record_pump_breaks_a_restore_cycle_with_the_whole_record() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut legacy_engine = live(&mut store);
+        let mut channel = local(
+            1,
+            scope,
+            "channel.create",
+            "c2",
+            serde_json::json!({"space_id": "s", "name": "c", "parent_message_id": "m2"}),
+        );
+        let mut message = local(2, scope, "message.send", "m2", serde_json::json!({"channel_id": "c2", "text": "hi"}));
+        channel.seq = Some(1);
+        message.seq = Some(2);
+        store.put_remote_record(crate::server_auth::test_record(channel.clone(), false));
+        store.put_remote_record(Record::Unsigned(message));
+        store.demote_for_restore(scope);
+        assert!(legacy_engine.pump(&store).is_empty(), "the dependent never goes ahead of its creator");
+
+        let (engine, out) = live_records(&mut store);
+        channel.seq = None;
+        let expected = [crate::server_auth::test_record(channel, false)];
+        let [Outgoing::Push(push)] = out.as_slice() else { panic!("expected one record push: {out:?}") };
+        assert!(push.restore);
+        assert_eq!(&*push.records, expected.as_slice(), "the earliest member of the cycle, receipt and all");
+        assert_eq!(engine.in_flight_records(&push.batch), Some(expected.as_slice()));
+    }
+
+    /// Without receipts the record-aware output is the legacy output: the same batches and the
+    /// same wire text, frame for frame.
+    #[test]
+    fn a_record_pump_writes_the_legacy_frames_for_unsigned_rows() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        for n in 1..=3 {
+            store.put_remote_record(Record::Unsigned(confirmed(n, scope)));
+        }
+        store.demote_for_restore(scope);
+        store.add_local(local(9, scope, "message.send", "m9", serde_json::json!({"channel_id": "c1", "text": "x"})));
+        let mut twin = store.clone();
+        let (engine, out) = live_records(&mut store);
+        let mut legacy_engine = ClientEngine::new("d");
+        let frame = welcome(&mut twin);
+        let legacy_out = legacy_engine.on_frame(&mut twin, frame);
+        assert_eq!(out.len(), 2, "a restore batch and a batch of new ops");
+        let wire: Vec<String> = out.iter().map(Outgoing::to_wire).collect();
+        let legacy_wire: Vec<String> = legacy_out.iter().map(|f| serde_json::to_string(f).unwrap()).collect();
+        assert_eq!(wire, legacy_wire);
+        assert!(engine.in_flight_records("b1").is_some() && legacy_engine.in_flight_records("b1").is_none());
     }
 
     /// A cycle whose members were remembered as blocked by an earlier pump still has to go: the

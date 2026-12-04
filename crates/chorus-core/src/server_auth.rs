@@ -222,6 +222,28 @@ impl RecordWithEvidence {
     pub fn evidence(&self) -> &EvidenceV1 {
         &self.evidence
     }
+
+    /// A test record: any body beside a format-checked receipt. Nothing here verifies it.
+    #[cfg(test)]
+    pub(crate) fn for_test(op: Op, evidence: EvidenceV1) -> Self {
+        Self { op, evidence }
+    }
+}
+
+/// A test record carrying the authored fixture's receipt, with the signature's first character
+/// changed when `refreshed` (a receipt refresh of the same body).
+#[cfg(test)]
+pub(crate) fn test_record(op: Op, refreshed: bool) -> Record {
+    let fixtures: Vec<Value> =
+        serde_json::from_str(include_str!("../../../fixtures/server_auth/bytes/v1.json")).expect("fixture");
+    let mut evidence = fixtures[0]["server_auth"].clone();
+    if refreshed {
+        let signature = evidence["signature"].as_str().expect("signature");
+        let first = if signature.starts_with('B') { "C" } else { "B" };
+        evidence["signature"] = format!("{first}{}", &signature[1..]).into();
+    }
+    let evidence = EvidenceV1::parse(&evidence.to_string()).expect("fixture receipt");
+    Record::WithEvidence(RecordWithEvidence::for_test(op, evidence))
 }
 
 /// Decode a combined record, preserving the caller's legacy decoder for proof-free input.
