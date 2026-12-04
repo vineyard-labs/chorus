@@ -27,6 +27,8 @@ History: this file and `docs/NOTES.md` were compacted on 2026-11-05. The full lo
 - **Next concrete step:** Send the E1 round 9 commit for focused independent review and include it in the shared gate before integration.
 - **Notes:** Round 9 reader/refill, payload preflight and copied attachment bindings verified with targeted Rust, Web and Android checks. Evidence is in F:/DunBuild/revisit-scratch/e1-r9-sol-report.md. E1 remains open pending independent review and the shared gate.
 
+E0d design lane in parallel with E1 · GPT-6.2-astra, 2026-12-04. Next: revise §4.4 against the r5 Opus review, starting with the paginated E38 grant and the guest/writer disagreement.
+
 ### SEC1: what is done and what is left
 
 Done (D-119, `tests/privacy_audit.rs` a01–a18 in the gate): ingest refuses an op on an entity
