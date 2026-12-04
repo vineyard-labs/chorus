@@ -1072,7 +1072,14 @@ their separate provenance. Forget removes a head, never an eligible frozen obser
 two DM accounts on the verified start. At Ask, display the candidate space, signer, exact roster
 with member/guest roles and this account's signed admission if grant-only. The person vouches
 for *that displayed roster at this epoch*; do not silently include other detached grants.
-Known removals, role reductions and disallowed grant sources still narrow it. A suspect
+Before offering Ask on a device with a head, compare roles and terms with its accepted
+admissions. Keep a known guest at guest. A new holder, new member term or promotion requires
+a fresh `admit` signed by a member independently authorized on its parent/target. Apply
+known removals and reductions. Display the effective rows before opening; label a claimed
+promotion “Not accepted — a member needs to admit them”. An opened roster cannot make
+the offered signer a member by its own assertion. On a first join with no prior head the
+person vouches for the shown initial roster, subject to known vetoes. Disallowed grant
+sources narrow ordinary Ask; the guest disagreement receipt below has a narrower use. A
 signature can identify the invitation for a warned Ask only if it actually verifies. If the
 epoch signature cannot be verified, require an exact counting own checkpoint or a fresh
 verifying invitation that authenticates the entire offered epoch reference. No unauthenticated
@@ -1084,7 +1091,7 @@ Import its evidence, applying the receiving device's boundaries and reductions. 
 whose key or original signing statement is unavailable gives only reading evidence. An Ask
 receipt vouches for the exact displayed rows from that point. Preserve each row's origin
 through L1 and checkpoint transfer: a `keep` or grant-derived row is never silently rewritten
-as a new `admit`. Where a known rejected admission conflicts with the offer, leave it out until
+as a new `admit`. For holder and signer authority, where a known rejected admission conflicts with the offer, leave it out until
 a member makes a fresh authorized admission. Missing history at a later anchor cannot add,
 remove or change a vouched roster row by inference.
 
@@ -1093,14 +1100,48 @@ already opened stay readable. While a leave or revoke is due, queue messages, ed
 space cards and hold back outbox pushes. An eligible writer skips its random delay when a write
 waits and adopts the applied fresh successor first. A guest sees “Waiting for @owner to update
 this chat's keys” in an internal space, or “Waiting for a member to update this chat's keys”
-in a shared space. A member left out of the next key sees Give keys through the existing member
+in a shared space. A guest can request a member check as below. A member left out of the next key sees Give keys through the existing member
 list flow. The server can hide a revocation or show a fork before it is learned (freshness,
 §1.3). Exact commitments say what a device accepted at the time; each device freezes once. Another eligible device may supply its own observation on the same branch.
+
+**When only a guest sees a rotation due.** Keep reads available and journal pending writes.
+At the next applied successor that still fails the guest's check, or after 30 seconds with
+writes held, publish a `key.space_check` request. The person can request the check immediately
+from Sync issues. Send the exact space epoch, reason and public evidence refs: the disputed
+row and admission/parent, B's revoking root and frozen head, or the wrap and retired recipient
+root. Never send account register/checkpoint pages, plaintext or keys. If a writer lacks
+a cited public record (including a refused wrap), the guest can supply its exact signed
+statement for verification. A ref alone proves no disclosure. Deduplicate by open request
+and evidence; reconnect and retry the same request, never a timer-driven rotation loop.
+
+A member device eligible to write (only the owner internally) fetches and checks those
+records, its own admissions, boundaries and actual wraps. If due, it writes a fresh successor
+and the guest rechecks before draining the queue. Otherwise it signs a reply binding the
+request and its exact applied head. The guest verifies the replying member independently of
+the disputed rows; only a member still eligible there can vouch for that head. The reply
+alone releases nothing. Show “A member's device sees these keys differently”, the member,
+the exact affected accounts and roles, and the usual fingerprint and raw reset warnings.
+Opening this warned Ask accepts the disputed displayed rows **for this guest's use of that
+current key only**. The receipt names the request, reply, head and exact evidence it resolves.
+It resolves the due condition on those rows before outbox release. It creates no member,
+admission, checkpointed signing right or historical grant, and covers no new exposure.
+On an ordinary linked successor the guest checks again. A writer can explicitly give a
+fresh eligible admission to settle a continuing source dispute.
+
+An Ask never makes a positively exposed secret fresh. If the verified original wrap really
+addresses a retired key, keep it retired and ask a member to replace it. The member's
+request view lets its person write a fresh `revoke` even when its automatic check disagrees;
+use its own eligible roster and ordinary successor/race rules. The guest checks the resulting
+key and may open the warned Ask there. If the request, evidence or reply is withheld, after a
+full sync show the named member/owner and an action to share the request with them directly.
+They can inspect the public evidence and return the signed reply or make the replacement.
+“Not now” keeps the writes queued. No device can make an offline person respond or force the
+operator to deliver a new epoch.
 
 **Link or ask.** A device accepts a live epoch n only if it holds n's key (a wrap to its account
 opens from the exact epoch or a grant bound to it) and one of these holds. A detached grant
 used automatically must count or be covered by the exact L2 evidence. At Ask, its verifying
-signature identifies the invitation; opening it is the authority for the displayed current rows:
+signature identifies the invitation; opening it accepts only the effective rows allowed by Anchors and history:
 
 - **(L1) Link.** The device has a head (the newest live epoch it accepts) h, and there is a path
   h = x₀, x₁, …, x_k = n by matching `after` and exact `parent` in which every step's signature counts on the epoch before
@@ -1390,8 +1431,7 @@ epochs and root changes:
 4. (before pushing or resealing space outbox ops) writes the successors now due on its head (a
    `revoke` or `leave` it learned), each alone if it may write epochs there — skipping the 0–30 s
    random wait whenever `pending_seal` or held outbox ops wait — waits for `applied` and adopts
-   it (a non-writing guest holds writes until an epoch-writing holder applies the successor and it
-   links it);
+   it (a non-writing guest follows the request, warned Ask or fresh-key path above);
 5. reseals from plaintext and pushes `pending_seal` and each held or `stale_key` outbox op under
    that resulting head (§8.2), files included (`Files`, below).
 
@@ -1595,6 +1635,12 @@ new messages until a person gives it keys.
   legitimate member admission under the same signing root, replay a grant B signed in its
   retired author term: reject it. A fresh grant signed with the new by_term can count.
 
+- `space_ask.json` `forced_ask_guest_promotion`: with a known guest G, withhold a
+  predecessor and offer G's signed roster promoting itself under an invented term. Show
+  the blocked promotion; opening never lets G's grant count. Repeat with a fresh chosen
+  admission by an independently counting member: only that admission supplies the new role.
+  A first-join Ask without a head still shows the initial roster.
+
 - `space_link.json` fork cases (D-470): from the parent, one counting child and one revoked
   child advance to the counting child; on it, repeated non-counting siblings only report.
   With no head require L2 or Ask. An honest restore gives two counting children: hold and
@@ -1666,6 +1712,14 @@ new messages until a person gives it keys.
   channel for an existing guest writes no `join`; a keyless joiner served by another holder once its key verifies; `history` intent and
   "Give keys" intent (rule 5) kept across restarts and concurrent epochs until held or left. The
   sign-out cases are expanded below. Also exercise the following cases:
+  - `guest_writer_disagree`: only G excludes B's E38 grant of Y; E40 wraps to Y and a
+    later E41 keeps Y. On the successor or timeout, G requests review. Members keep Y.
+    Their signed E41 reply alone releases nothing; decline stays queued. Opening the warned
+    Ask on E41 releases G's writes without promoting anyone or overriding E42. Replay the
+    reply for another head, changed evidence or a guest signer: refuse. Repeat when only
+    G saw a refused wrap to a retired exchange key: forward the signed record, rotate to
+    a fresh kid, reject any Ask on the exposed kid. Withhold the request: exercise direct
+    sharing and the member's explicit replacement.
   - Current T reached B's old key; an applied T wrap to B's reset key and the reset arrive in
     either order. T stays retired across restart and the raised signing floor. Only fresh U
     releases writes. Of three older epochs, regrant one with an authorized pre-reset wrap;
@@ -2038,6 +2092,7 @@ checks use plain fields only; MACs and signatures are checked by devices (§4.11
 | `key.grant` (account) | `{kid, to, c}`; `to` = `account:<id>/<exchange kid>` or `key:<kid>` | `kid\|to` | `kid` is the author's applied audience or card epoch; an account recipient is effective in that family now (§4.3: an accepted follow for `followers`, `following` and `friends`, both directions for `friends`, an admitted follower for a bucket) and `to` names the exchange key of the recipient's current applied root, else `stale_key`; a key recipient is a current epoch of one of the author's families other than `open`, for a card epoch. Delivered to the recipient account as a `key` view. |
 | `key.share` (account) | `{rid, to, x, c}` | `rid\|x` | The recipient follows or is followed by the author; `x` ≤ holders. Delivered to the holder as a `key` view. |
 | `key.sealed` (account) | `{scope,device,epoch,kid,root,at,state,limit,mac}`. Head and authority checkpoint (§4.4). | scope\|device | Own op device; space once or currently participated in; current applied root; valid HLC; null epoch, kid and state together, else an applied live epoch with matching kid and complete state pages naming its exact statement; compare limit to the current register or refuse conflict; 43-character MAC. Reduce before count (D-472). |
+| `key.space_check` (space, E5) | `{mode,head,reason,refs,request,sig}`. A request names the guest's observed head, reason (`admission`, `membership` or `exposure`) and sorted distinct evidence refs. A reply repeats reason/refs, names the request statement ref and the member's applied head. | op id | Current participant, same-space head, at most 16 typed public refs per request (one disputed row or exposure per request), null request only in request mode. A reply requires a present epoch writer, current head and matching request. Check current signing root and author. The verifier repeats §4.4; neither message grants a key. |
 | `key.space_page` (account) | `{scope,id,kind,rows,next}`, immutable pages (§4.4). | id | Own account, valid space and typed rows, recomputed id, next null or an existing same-space, same-kind page. Duplicate identical page is idempotent. |
 | `key.space_limit` (account) | `{scope,device,root,prev,limits,mac}`, boundary register (§4.4). | scope | Own account and space once or currently participated in; 43-character MAC; current root, exact previous version and complete limit pages. Compare and replace atomically; check the author, preserve existing observations and accept only that device's journal additions or the evidenced rebuild/compaction defined in §4.4. |
 | `card.set` (account) | Ordinary `{space_id?, of_type, of_id, card, color?, avatar_blob?}`; heir selector `{space_id?, of_type: "member", of_id, variant: "heir", selector_id, read_from, read_until?, written_from?, written_until?, as_ids, source, card}`, with no `color` or `avatar_blob` (§4.5). `card` is a Card envelope (for a selector, of an array with one ordinary member card per `as_ids` entry, in order) or null to evict. Carries op `auth` (§4.11). All selector structure is plain; source is server-only. | ordinary `space\|type\|id`; selector `space\|member\|id\|heir\|selector_id` | Own subject; space participation for a space card; selector only for member, with no `color` or `avatar_blob`; own selector id, own as_ids (1–32 ordered distinct ids) and source remaps; finite integer millisecond bounds and valid intervals; `auth` present with `auth.e` the current applied root, else `stale_key`; an audience or space card's envelope `k` is the current applied epoch of the account's `card` or `card:<space>` family, else `stale_key`. At every release recompute all applicable mappings, exact ordered as_ids and source, withholding a disagreement. Delivery is limited by ordinary card eligibility and the released identity revision. |
@@ -2322,6 +2377,7 @@ carried as {"by": <account id>, "e": <e>, "s": b64(r ‖ s)}     r and s 32 byte
 | `root` (`key.root.chain`) | `Gₑ₋₁` of the account | the root fields |
 | `root-self` (`key.root.self`) | `Gₑ` of the account (so `e` = `epoch`) | the root fields |
 | `space-epoch` (`key.space_epoch.sig`) | the writing account | lp(space id) u32be(epoch) lp(kid) lp(reason) covers lp(after, empty if null) lp(parent, empty if null) ls(member account ids, sorted) ls(their roles, in that order) ls(sources, in that order) ls(terms, empty text for null, in that order) grants lp(by_term) lp(at) |
+| `space-check` (`key.space_check.sig`) | the requester or answering member | lp(space id) lp(mode) lp(head) lp(reason) ls(refs) lp(request, empty if null); each ref is its typed canonical text (`op:<id>` for an applied root/membership op, `stmt:<digest>` for a signed statement); include no private journal identifier |
 | `space-grant` (`key.space_grant.sig`) | the granting account | lp(space id) lp(kid) lp(target) lp(to) lp(c) lp(role) lp(term, empty if null) lp(via) lp(by_term) lp(at) |
 | `follow-accept` (`follow.accept.sig`, stage 2) | the target account (the frame's account id) | lp(requester account id) lp(at), `at` the request's 22-character name, not an HLC |
 
