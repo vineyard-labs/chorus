@@ -902,7 +902,7 @@ A new live epoch (a **successor**) is due when:
 | --- | --- | --- |
 | `leave` | an account that holds the current epoch (below: its holders as this device computes them now) is no longer a participant (it left without keeping a channel `view` override, was removed, or lost its last `view` override in any space) | any holder device allowed to write epochs there (the owner in an internal space; a present member in a shared space or DM — non-owner guests are exempt and wait for the owner or a member): after a random 0–30 s wait once it learns of it, or immediately (skipping the wait) when `pending_seal` writes or held outbox ops are waiting; meanwhile no device of the space seals or pushes under that head |
 | `join` | the person invites an account without `history`, or an account without a verified exchange key with or without `history`, or gives `view` to an account that is not already a participant (without channel account-override `history`, or without a verified exchange key; D-454; `view` on a further channel for an existing guest starts nothing) | the inviting device (or owner/channel manager), after the membership or permission change lands |
-| `revoke` | the current secret reached an exchange key retired by a revoking change (Retired wraps below); or a signed member admission must be reduced to guest (Role transitions); or the current epoch is **tainted** on this device: an account with a wrap of it (its entry in `grants`, or any account-addressed grant of it, counted or not) is not one of its holders now, because a signature its holding rested on became suspect (Two authorities, below — an unaccepted `reset` of another account never taints a head or halts sealing in a space where this account cannot write a `revoke` successor) | the account itself right after its root batch is applied (§5.6 step 3) when allowed to write epochs there (non-owner guests in an internal space, and guests in a shared space, are exempt and wait for the owner or a present member to write it); any other holder device allowed to write epochs there, as for `leave` (skipping the 0–30 s wait when writes wait, and halting writes/pushes under that head meanwhile) |
+| `revoke` | the current secret reached an exchange key retired by a revoking change (Retired wraps below); or a signed member admission must be reduced to guest (Role transitions); or an account with a qualifying wrap of the current key is outside H because its roster row or every admission supporting it no longer counts (Retired wraps and Holders below). A shown but unaccepted reset alone never stops a non-writing guest using its existing head | the account itself right after its root batch is applied (§5.6 step 3) when allowed to write epochs there (non-owner guests in an internal space, and guests in a shared space, are exempt and wait for the owner or a present member to write it); any other holder device allowed to write epochs there, as for `leave` (skipping the 0–30 s wait when writes wait, and halting writes/pushes under that head meanwhile) |
 
 A join (or guest `view` grant with channel account-override `history`) of an account that has a
 verified exchange key starts no epoch: the inviting device grants it the epochs it is entitled
@@ -926,8 +926,12 @@ own account's wrap and records the root addressed by each identified wrap.
 
 **Retired wraps.** The signing floor is a maximum. Exposure of the secret is a separate
 existence test: for the exact epoch, keep every observed exchange kid and recipient named in
-the epoch's signed wraps or in a verifying account-addressed grant bound to it (counting or
-not). If *any* such key predates a verified revoking change of that recipient, the secret is
+the pinned epoch's signed wraps or in a **qualifying wrap**. This is a verifying
+account-addressed grant of that exact statement whose signer is in its authenticated roster
+or was independently established in H for it, before or without that grant. Retain the
+evidence of that qualification. An unrelated signer, even with a verifying account key,
+can neither retire the secret nor raise a recipient's floor by naming their key. A past
+holder can have disclosed a real wrap even when its grant no longer authorizes an admission. If *any* such key predates a verified revoking change of that recipient, the secret is
 retired for new writes. Retain positive exposure evidence through resync, Forget and restart;
 include the original wrap refs in checkpoint state. A new exchange key, higher signing floor,
 accepted reset, later wrap or change of branch label cannot make that same secret fresh.
@@ -1039,13 +1043,21 @@ owner signs. In a shared space require a current signed member admission (D-492)
 A signature counts for a new action only when it verifies under the signer's pinned chain
 (§4.7), its signer is authorized there, its root is at least the signing floor, and every
 revoking root above its signing root permits this exact record (below). The signing floor on m
-is the highest identified root among wraps to that account in the pinned epoch and verifying
-account grants bound to it. Without an identified wrap, the account cannot sign on m.
+is the highest identified root among wraps to that account in the pinned epoch and qualifying
+wraps bound to it (Retired wraps). Without an identified wrap, the account cannot sign on m.
 Check the source of the signer's admission by the same rules. A grant's own wrap cannot
 bootstrap its signer. With fixed admission evidence, each additional revocation tests another
 permission; losing any required input removes that derivation. Multiple independent valid
 admissions can still sustain a holder. Recompute before each grant, successor and seal.
 Held keys remain readable even if the evidence for a write no longer counts.
+
+**D-473 invariant.** With the same delivered records, eligible device observations,
+qualifying wraps, admitted terms and person-vouched anchor, additional verified revocations
+or proved restrictions cannot add a holder or counting signature. Every derivation starts
+at an accepted row and needs each author, source, floor and applicable permission to pass.
+An added veto can only remove a derivation. A second independent derivation may survive.
+New positive testimony, a fresh chosen admission or a person's new anchor changes the
+inputs. A guest disagreement receipt confers no holder or signing authority.
 
 **Sign-out boundary (D-483, D-490).** When a device with a head first verifies B's
 revoking root r, journal the space, B, r's number and kid, local accepted head, server log
@@ -1210,16 +1222,14 @@ compared (§4.7), and the warning whenever x signed below the raw revocation thr
 device has been shown, accepted or not), "@x has signed a device out since this was sent; ask them
 before you open it" (or, for a shown `reset`, "@x started over with new keys since this was
 sent; ask them before you open it"). That warning is also how a device recovers from a `reset`
-it was shown but has not accepted: a non-owner guest of an internal space keeps its head (no
-taint, no halt), but the owner's next epoch, signed under the owner's real root, does not link
+it was shown but has not accepted: a non-owner guest of an internal space keeps using its existing head, but the owner's next epoch, signed under the owner's real root, does not link
 against the shown reset, so the guest asks with the reset warning; until its person opens it,
 the guest's head is stale and its pushes are refused `stale_key` and wait. The offered n is the newest live epoch, on the chain the
 server names as current, that this account holds by a verifying signature; any other candidate
 is listed in Sync issues. Until the person opens it, nothing in S is opened, sealed or
 checkpointed on that device, and messages wait in `pending_seal`; "Not now" leaves the chat
 locked. In a DM the only valid ask signer is the other account (any third account fails checks
-and goes to Sync issues). The device remembers,
-per space, the account the person accepted at the ask (for older epochs, below).
+and goes to Sync issues). Persist the exact current receipt and effective rows on opening.
 
 A device never moves its head to an epoch that does not descend from it, except by an ask the
 person opens or by "Forget this chat's keys on this device" (below).
@@ -1231,7 +1241,7 @@ Apply the following once to the whole group, on each sync:
 
 | State at f | Action |
 | --- | --- |
-| A stored choice names a child. | Stay on that branch. Report every sibling, including a third or later one, without another fork prompt. If the chosen child loses authority, hold affected writes and use ordinary repair or an explicit warned Ask for that branch. A new sibling never triggers that Ask. |
+| A stored choice names a child. | Stay on that branch. Report every sibling, including a third or later one, without another fork prompt. If the chosen child loses authority, hold affected writes and use ordinary repair or the warned branch selection described below. A new sibling never triggers that Ask. |
 | No choice, exactly one child counts. | From f, or from before f on an eligible L1 path, follow that child when the usual holding/key tests pass. If already on it, continue. With a head on a different child, hold writes and ask before switching. |
 | No choice, several children count. | Hold writes and ask. Only when the head is on no child may an unambiguous counting L2 checkpoint select one according to Checkpoints. |
 | No choice, none counts. | Hold writes and repair. After full sync offer only held, verifiable candidates with the raw signer warnings. If none qualifies, await a fresh invitation. |
@@ -1243,8 +1253,11 @@ choice or eligible L2 fork selection records `fork_choice(parentRef) = childRef`
 atomically and survives restart. A different choice needs the person's explicit action; Forget
 clears local choices. An old-key sibling alone cannot halt a healthy branch or repeatedly
 reopen a resolved fork. A server restored to another branch may still refuse writes on the
-chosen branch as stale. The person can explicitly choose the applied branch; no kid ordering,
-server label or longer continuation makes that choice.
+chosen branch as stale. When the chosen child loses authority or the server refuses its branch,
+the warned Ask offers every held, verifiable counting sibling and the applied branch if it
+is held and verifiable. Label the applied branch and show ordinary role and raw signer
+warnings. The person can select an offered branch or keep writes queued; no server label
+moves the head automatically.
 
 **Own epochs are accepted once applied.** A device that writes an epoch pushes it alone (§4.8
 "Epochs go alone": its `grants` in the same record; space epochs are not part of stage 2's
@@ -1262,7 +1275,7 @@ now:
 - a `leave` or `revoke` is nobody's intent, only a state, so nothing is redone from memory: the
   device recomputes on the winner, from the current successor table conditions, whether a `leave` is
   due (a holder of the winner that is not a participant now) or a `revoke` (a role reduction,
-  a retired-key exposure, or a tainted winner), and writes only that, listing every holder it keeps. A rejoin
+  a retired-key exposure, or a winner with a wrap to a holder whose admission no longer counts), and writes only that, listing every holder it keeps. A rejoin
   cancels a leave: an account the lost `leave` excluded that is a participant again (the winner
   was its `join`, or it was invited again while the `leave` waited) is not absent, so no `leave`
   is due for it, and one that is still a holder stays listed;
@@ -1321,8 +1334,7 @@ the device opens any wrap of `x` to this account (`x.grants`, an entitled accoun
 `key.space_grant`, or a key-addressed `key:<kid>` grant under an accepted epoch), even if `x`'s
 writer or granter later rotated or left. For a history epoch (or any other grant of an older
 epoch), a device opens a `key.space_grant` when its signature is by an account in H of the
-device's head and counts on the head (both now), or is by the account the person accepted at this
-space's ask and is not suspect, or when it is key-addressed (`key:<kid>`) under an epoch the
+device's head and counts for that reading grant under the applicable revocations (both now), or when it is key-addressed (`key:<kid>`) under an epoch the
 device accepts (only holders of the newer epoch can make it). Older epochs are never sealed under
 and give their holders no authority to write an epoch or a grant.
 
@@ -1666,8 +1678,8 @@ chat's first sealing are the server's; any device can be shown a chat as an ask 
 the operator made, which the person sees named; a device shown an older state of a chat seals
 for whoever that state lists, and a removed member or a signed-out device with the operator can
 give it a false continuation from an epoch it held (signed on the epoch current at a sign-out,
-until the device verifies the revoking change); B's old-root grant of the marked epoch is
-excluded when B signs a device out. An earlier
+until the device verifies the revoking change); B's old-root grant of the epoch current at its frozen cut is
+excluded from that observation when B signs a device out. An earlier
 exact admission already vouched for can survive a later sign-out. A person can explicitly
 accept the displayed roster of a new anchor. Neither act vouches for earlier grants on a
 history the device cannot verify. Accepting a reset allows per-epoch historical regrants under
@@ -1686,6 +1698,8 @@ new messages until a person gives it keys.
   reverse delivery order, reject an unseeded cycle. A withheld grant referenced by a successor
   cannot turn its row into an invite. Alter a wrap, role or source under the same kid: L2
   refuses the substitution. Test a DM leave to A alone and an internal guest signing a successor.
+  `shared_guest_grant_not_counted`: G has only ever been a guest, holds the key and signs
+  an admission for X. Even if delivered as applied, X never enters H and cannot sign.
   Member B leaves but retains guest view: refuse B's new grant even before the fresh epoch;
   the signed guest successor keeps B reading. B returns via a guest-only grant: its old tag
   cannot sign. Deliver a previously unseen member grant for its retired term: still refused. A genuine fresh member admission by grant permits B to sign. A non-counting
@@ -1705,7 +1719,7 @@ new messages until a person gives it keys.
   ask, or use unambiguous L2 before taking either branch. Once on one branch an opposite
   checkpoint reports a conflict. Persist a choice, receive a third counting child, then a
   fourth revoked one: stay on the chosen branch. When the choice later loses authority,
-  hold writes; repeated siblings do not prompt again. Forget resets the choice.
+  hold writes; show both eligible siblings and the held, verifiable applied branch for explicit selection. Repeated siblings do not prompt again. Forget resets the choice.
 
 - `space_link.json` `stale_recipient_key` (D-474 r2): a writer one root behind on B addresses B's
   wrap of E2 to B's older exchange key: the server refuses `stale_key`, the writer verifies B's
@@ -1716,7 +1730,7 @@ new messages until a person gives it keys.
   `revoke` due.
 - `space_ask.json` (D-470): each ask case and its text; the signer shown when the joiner is
   reached by a grant from another holder; the revoking-change warning; nothing opened or sealed
-  before opening; L4 (requiring a non-suspect signature) for a device of the DM's creating
+  before opening; L4 (requiring a signature at or above the raw revocation threshold) for a device of the DM's creating
   account and for a device that knew the DM as a plain chat, while a device of the other account
   that first saw a new DM after both were sealed asks ("@x started a chat with you").
   From the r3 review F (D-491): `dm_start_creator_device_lost`: A1 creates a DM with sealed B and
@@ -1758,8 +1772,8 @@ new messages until a person gives it keys.
   leaves again during three races, each device writing at most one successor per epoch it
   follows and the chain ending with B excluded.
 - `space_due.json` (D-474): rules 1 to 5; a server-written join with no holder action giving
-  nothing; `reset_regrant_ignores_suspect_wrap` (r3 review E): M's only wrap of `E_k` is a grant
-  signed under B's signed-out root after the mark; M resets and A's person accepts it; no device
+  nothing; `reset_regrant_requires_counting_wrap` (r3 review E): M's only wrap of `E_k` is a grant
+  signed below B's revoking root and absent from the eligible cut; M resets and A's person accepts it; no device
   re-grants `E_k` to M's new key, while an epoch whose `grants` entry or counting grant M held is
   re-granted; `regrant_key_smuggle_refused` (r3 review J): a key-addressed grant under T wraps
   epoch E2; Give keys then grants T to Y, who has no `history` and joined after E2: the server
@@ -1778,10 +1792,14 @@ new messages until a person gives it keys.
     G saw a refused wrap to a retired exchange key: forward the signed record, rotate to
     a fresh kid, reject any Ask on the exposed kid. Withhold the request: exercise direct
     sharing and the member's explicit replacement.
+  - `outsider_wrap_ignored`: an unrelated verifying account binds a garbage wrap first to
+    an old and then a newer recipient key. Neither exposure nor floor moves. Repeat with a
+    signer independently established as a holder for that epoch: its qualifying wrap counts
+    for exposure/floor even if its admission of the recipient fails.
   - Current T reached B's old key; an applied T wrap to B's reset key and the reset arrive in
     either order. T stays retired across restart and the raised signing floor. Only fresh U
     releases writes. Of three older epochs, regrant one with an authorized pre-reset wrap;
-    refuse one with only a suspect wrap and one where B was merely listed without valid authority.
+    refuse one with only a wrap whose admission fails the boundary check and one where B was merely listed without valid authority.
   - T → M → O: Y is entitled to T and M only. Repeat with O a history epoch whose covered range straddles Y’s floor. Reject both a later grant of T to Y and insertion
     of the final edge while Y holds T; serialize both race orders. Admit all three when Y has
     applicable history. A terminal card wrap creates no extra space entitlement.
@@ -3791,7 +3809,7 @@ Record the measurements in NOTES.md; if a budget fails, E1 says what to change b
 | **E2** Root and devices (stage 1) | Seal keys registered after redeem, the call repeatable to add or replace the approval tag; `key.root` with signing keys, `p`, `at`, `self`, `chain`, `mac`, `wraps` and `roster` (with their own server checks), `revoked` and `recovery`; who holds a root (roster and additions) and the rotation's roster (§4.2); adoption by the `prev` chain; `key.wrap`, `key.device` with `link`, `key.recovery {code}`; `keys::due`'s root part (wraps to additions; each device adding again what it added, the Link's maker included); reset roots listed under Sync issues and never adopted; Link with the fragment secret (the QR encoder moved into core); approving a device by the typed secret code with its tag and proof; recovery anchored in the code's secret; the new recovery code offered at sign-out and carried in the rotation's root; setup with the code; restore with the code; sign-out rotation of the root; `caps`, the gate and `welcome.read_only` | On the emulator and the web against an isolated demo server: a second device links by QR and reads; a third links while the second signs a fourth out without having seen the third, and gets the newest root from the Link's maker; with all signed out, a new one restores with the code; a build without `seal1` gets no envelope, its push is refused and its welcome says `upgrade_required`; every stage 1 fixture of §11.2 passes; privacy_audit a32, a37, a57, and a47's root and device cases |
 | **E3** Private data (stage 1) | `P`, changing with the root (older values read through `prev`); the internal space's channels and messages under `P` while it has never had a guest (no space epochs); asides and members-only messages there, `mentions`, prefs, drafts, stages, front notes, the private names (§2.2), profile parts whose audience is private, sort keys, sigils, proxy tags; **files** of everything sealed here; `must_seal` and `stale_key` for `P` by the root's `p`; device-side exports; the server's exports refused for sealed data | A scan of the demo database after writing a private entry, aside, pref, note and photo on a sealed account finds no canary text and no plain file bytes; after a sign-out, older private values still open on the remaining devices and new ones are sealed under the new `P`; a device's export equals the server's export of the same data on a plain copy of the account (fixture); privacy_audit a38, a44 |
 | **E4** Views and audiences (stage 2) | Auth shapes and statements of §4.9; numbered family snapshots, since-scoped additions and named removals; signed acceptances; each key change as one batch applied whole or refused; one digest-bound carry and one post fingerprint per root, named by the root (D-338); refused writes redone under the current root, never renewed; conservative P fallback with stable display; explicit post audience restatement before an edit, and item keys changed only with visibility; private and shared-audience posts, files and keys; filtered key views; cards and heir selectors with the identity release gate; the account card, with `account.set`'s `display_name`, `avatar_blob` and `avatar_key` sealed under the card key from the account's first `key.audience` (plain until then, D-340); default handles; sealed feed name leaves and three-valued server filters; Android, push and inbox text on devices | All stage 2 fixtures below pass on core, wasm, WebCrypto, UniFFI and the SW where applicable; privacy_audit a33–a35, a42, a46, a47's account cases, a50, a51, a54, a55, a58–a65 and the reveal property test pass; concurrent actions never widen and are never lost silently: the server refuses a key change only where it would widen, an addition left out is made again and a late audience change is listed for the person; a friend's profile/posts open offline and switch notifications render names |
-| **E5** Spaces (stage 3) | `key.sealed`; an internal space's own epochs from its first guest; Signed space epochs (start, leave, join without history, revoke) with their `after` and `grants`, grants delivered to every member, per-device checkpoints carried by `key.carry`, link or ask, holders and counting signatures (floors, newest revoking root, sticky) of §4.4, the server's `conflict` and `stale_key` on epochs and grants, asks opened by the person, successors after a leave or another member's revoking change, Left out and Give keys, the `seal3` gate, space card keys, the owner's Seal now with its list, sealed-scope memory, guests, files in spaces | Two accounts chat on an isolated demo with the server holding only ciphertext (scan); a removed member's keys don't open a message written after; a joiner without `history` can't open earlier ciphertext of that epoch; privacy_audit a36, a47's space cases, a49; the chaos test (SYNC §9.3) runs with key ops and envelopes |
+| **E5** Spaces (stage 3) | `key.sealed`; an internal space's own epochs from its first guest; Signed space epochs (start, leave, join without history, revoke) with their `after` and `grants`, grants delivered to every member, per-device checkpoints carried by `key.carry`, link or ask, §4.4 signed sources, roles and terms, branch-scoped journal union, bounded state/register trees, qualifying wraps and sticky reading, member check and warned Ask, the server's `conflict` and `stale_key` on epochs and grants, asks opened by the person, successors after a leave or another member's revoking change, Left out and Give keys, the `seal3` gate, space card keys, the owner's Seal now with its list, sealed-scope memory, guests, files in spaces | Two accounts chat on an isolated demo with the server holding only ciphertext (scan); a removed member's keys don't open a message written after; a joiner without `history` can't open earlier ciphertext of that epoch; privacy_audit a36, a47's space cases, a49; the chaos test (SYNC §9.3) runs with key ops and envelopes |
 | **E6** Seal in place (stage 4) | `/ops/{id}/seal`, `/ops/seal` with files, `resealed` frames and cursor with the compare, history epochs, projections regenerated, FTS dropped, plain blobs deleted, `secure_delete`, checkpoint and `VACUUM`, `seal-status` with `--scan`, the deletion script | On a copy of the live database: the run completes, the scan finds no plain content for sealed accounts, no free pages and an empty WAL, and lists the rest; a backup taken after is restored and scanned; the owner runs the deletion; privacy_audit a39, a45 |
 | **E7** Friends (stage 4) | `key.recovery {shares}`, `key.share`, requests and releases (`recovery_release` records, their wrap and the subset search), one typed secret code per holder and the `tags` list, the split's own anchor, the recovery order of §5.8 step 7, the request shown and cancellable on the account's own devices | A restore with 2 of 3 friends on a demo; releases open only on the new device; privacy_audit a41, a48 |
 | **E8** Tokens (stage 4) | Content tokens with `key.token`, `chorus-open`, the overlay fragment key, webhooks and SSE with envelopes | A webhook consumer reads a message through the helper; the overlay shows names; revoking the token rotates; privacy_audit a40, a43 |
@@ -4400,12 +4418,11 @@ Each with the default this design uses until the owner says otherwise.
 31. **A message resealed after an epoch change gets a new file key and upload** (D-478, §4.4
     Files): `F` is never reused across epochs. Alternative: reseal the attachment with the same
     `F` when the new epoch excludes nobody (a `join`), saving the upload.
-32. **After a sign-out, accounts the signed-out key made holders since the chat's last key change
-    need "Give keys"** (D-473 r2, D-483, D-490, §4.4 Holders and Two authorities, Q59): an account
-    given a chat's keys by a grant of the epoch current when a device learned of the sign-out (its
-    mark), or listed as a joiner in an epoch signed under the revoked root after that mark, is
-    left out of the next epoch, since no device can tell a genuine grant from one the signed-out
-    device made; an earlier admission survives only with its exact accepted evidence; it shows Left out
-    and a person with `invite` gives keys again. Alternative: the device that
+32. **A person can restore an admission excluded after sign-out with Give keys** (D-473,
+    D-483, D-490, §4.4 Sign-out boundary, Q59). An old-root grant of the epoch at the
+    frozen cut supplies no permission there. Earlier admissions survive with their exact
+    evidence on the accepted branch. Only a verified fork intersects branch permissions.
+    An account left out of the fresh key appears in the member list; a person with
+    `invite` chooses Give keys. Alternative: the device that
     signs the other device out also lists those accounts on its sign-out screen, each with "Give
     keys" (a person's choice; still no device re-adds anyone on its own).
