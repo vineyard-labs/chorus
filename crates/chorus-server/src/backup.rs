@@ -1747,6 +1747,19 @@ fn allocate_capture(
     Ok(order)
 }
 
+/// Stream SQLite's private capture into a new file in the opened snapshot stage.
+#[cfg(unix)]
+fn write_captured_database(
+    scratch: &mut private_fs::Scratch,
+    database: &Path,
+    stage: &HeldDir<'_>,
+) -> anyhow::Result<String> {
+    let captured = File::open(database)?;
+    scratch.record_entry(database, Some(&captured))?;
+    let mut output = stage.create_file(DATABASE_NAME)?;
+    Ok(copy_hashed(captured, &mut output, File::sync_all)?.0)
+}
+
 fn take_with_sync_dir(
     cfg: &Config,
     claim: &PoolLock<Shared>,
@@ -1767,6 +1780,7 @@ fn take_with_sync_dir(
     let snapshot = root.join(&stage_name);
     let held_root = claim.directory();
     let mut held_stage = Some(held_root.create_child(&stage_name).context("creating the snapshot directory")?);
+    let stage_id = held_stage.as_ref().unwrap().id()?;
     // mark the attempt as this code's own and hold it while it is written: a run that dies leaves a
     // marked directory a later sweep may remove, and one that is still going is never swept
     // (Astra R6-1)
@@ -1776,8 +1790,21 @@ fn take_with_sync_dir(
     let result = (|| -> anyhow::Result<Option<PathBuf>> {
         // what a backup takes is what data_locations says it takes, in its order (the database
         // first: the files to copy are the ones its copy names)
+        #[cfg(unix)]
+        let work = private_fs::pin_trusted_dir(&cfg.server.data_dir)?;
+        #[cfg(unix)]
+        let (mut capture_scratch, database) = {
+            ensure!(!work.path().starts_with(root), "snapshot capture needs a data directory outside the backup pool");
+            private_fs::sweep_abandoned(work.path(), ROTATION_SCRATCH, private_fs::ABANDONED_AFTER);
+            let name = private_fs::scratch_name(ROTATION_SCRATCH);
+            let mut scratch = private_fs::Scratch::acquire(work.path(), &name)?;
+            let database = scratch.create_tree()?.join(DATABASE_NAME);
+            (scratch, database)
+        };
+        #[cfg(not(unix))]
         let database = snapshot.join(DATABASE_NAME);
         let mut database_sha256 = String::new();
+        let mut capture_generation = None;
         let mut branch_id = None;
         let mut instance_id = None;
         let mut captured_at_ms = None;
@@ -1797,6 +1824,11 @@ fn take_with_sync_dir(
                     let source =
                         db::open(&cfg.db_path()).map_err(redacted("the server database could not be opened"))?;
                     db::backup_to(&source, &database).map_err(redacted("the database copy failed"))?;
+                    #[cfg(unix)]
+                    {
+                        database_sha256 =
+                            write_captured_database(&mut capture_scratch, &database, held_stage.as_ref().unwrap())?;
+                    }
                     AFTER_DB_COPY.with(|c| {
                         if let Some(f) = c.borrow().as_ref() {
                             f(&cfg.db_path());
@@ -1805,13 +1837,18 @@ fn take_with_sync_dir(
                     // A purge that committed while VACUUM INTO took its snapshot makes this copy
                     // stale: discard it before copying a single blob into the shared pool, which
                     // nothing would ever clean up (round 3 finding 11).
-                    if !copy_is_current(&database, &source)? {
+                    // the branch and installation identity the copy carries, read from the copy itself
+                    let copy = open_immutable_readonly(&database)
+                        .map_err(redacted("the snapshot's database could not be opened"))?;
+                    let copied_generation = generation(&copy)?;
+                    if copied_generation != generation(&source)? {
                         return Ok(None);
                     }
-                    database_sha256 = digest(&database)?.0;
-                    // the branch and installation identity the copy carries, read from the copy itself
-                    let copy = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)
-                        .map_err(redacted("the snapshot's database could not be opened"))?;
+                    capture_generation = Some(copied_generation);
+                    #[cfg(not(unix))]
+                    {
+                        database_sha256 = digest(&database)?.0;
+                    }
                     branch_id = Some(branch(&copy)?);
                     instance_id = instance(&copy)?;
                     captured_at_ms = Some(now_ms());
@@ -1832,6 +1869,8 @@ fn take_with_sync_dir(
         }
         let captured_at_ms = captured_at_ms.unwrap_or_else(now_ms);
         capture_lock = None;
+        #[cfg(unix)]
+        drop(capture_scratch);
         #[cfg(test)]
         BEFORE_MANIFEST.with(|c| {
             if let Some(f) = c.borrow().as_ref() {
@@ -1865,8 +1904,13 @@ fn take_with_sync_dir(
         // snapshot every restore would refuse is never published, never reported as a backup and
         // never rotates a good one away (round 4 finding 1, D-443 (a)).
         verify_pool_id(pinned, pool_id)?;
-        check_restorable(&snapshot, root)
-            .map_err(|error| anyhow::anyhow!("the snapshot would not restore, so it was not kept: {error}"))?;
+        #[cfg(unix)]
+        let checked =
+            check_snapshot(SnapshotInput::Held { root: held_root, snapshot: held_stage.as_ref().unwrap() }, &work)
+                .map(|_| ());
+        #[cfg(not(unix))]
+        let checked = check_restorable(&snapshot, root);
+        checked.map_err(|error| anyhow::anyhow!("the snapshot would not restore, so it was not kept: {error}"))?;
         // The expensive syncs come first, then one short write reservation covers the final
         // comparison and the rename: a purge cannot commit in the gap between them (Astra R6-6).
         held_stage.as_ref().unwrap().sync().map_err(redacted("the snapshot could not be made durable"))?;
@@ -1881,7 +1925,7 @@ fn take_with_sync_dir(
             .map_err(redacted("the server database is busy"))?;
         // a purge committed before this reservation (or while the blobs were copied): the snapshot
         // predates it and kept what it erased, so it is never published (M1)
-        if !copy_is_current(&database, &reservation)? {
+        if capture_generation != Some(generation(&reservation)?) {
             return Ok(None);
         }
         BEFORE_PUBLISH.with(|c| {
@@ -1894,25 +1938,40 @@ fn take_with_sync_dir(
         // unfinished directory that `sweep_unfinished` cleans, and the marker is unlinked from the
         // published directory only once the publish directory entry is durable (Astra D7 final M10).
         lock = None;
-        held_stage = None;
+        #[cfg(windows)]
+        let _identity = {
+            let identity = held_stage.as_ref().unwrap().keep_identity_for_move()?;
+            drop(held_stage.take());
+            identity
+        };
         #[cfg(test)]
         if INTERRUPT_BEFORE_PUBLISH_RENAME.get() {
             panic!("interrupted before publish rename (test)");
         }
         verify_pool_id(pinned, pool_id)?;
+        ensure!(held_root.matches_child(&stage_name, stage_id)?, "the snapshot staging directory was replaced");
         if held_root.rename_no_replace(&stage_name, &name).is_err() {
             anyhow::bail!("the snapshot could not be published");
+        }
+        if held_root.matches_child(&name, stage_id).ok() != Some(true) {
+            // A native rename cannot condition its source on the held identity. Preserve a
+            // substituted entry in recovery so later reclaim cannot drop either copy's blobs.
+            let recovery = format!("{RETIREMENT_RECOVERY}{name}");
+            let _ = held_root.rename_no_replace(&name, &recovery).and_then(|()| held_root.sync());
+            anyhow::bail!("the snapshot staging directory changed during publication");
         }
         if sync_root(held_root).is_err() {
             // Undo this run's publication by moving back to its unfinished scratch name and marking
             // it as an interrupted attempt before the cleanup arm below tries `remove_named`
             // (round 10 finding 7).
-            let _ = held_root.rename_no_replace(&name, &stage_name);
+            if held_root.matches_child(&name, stage_id).unwrap_or(false) {
+                let _ = held_root.rename_no_replace(&name, &stage_name);
+            }
             anyhow::bail!("the snapshot could not be made durable");
         }
-        if let Ok(dir) = held_root.child(&name) {
-            let _ = dir.remove_file(crate::private_fs::SCRATCH_MARKER);
-        }
+        let dir = held_root.child(&name)?;
+        ensure!(dir.id()? == stage_id, "the published snapshot directory was replaced");
+        let _ = dir.remove_file(crate::private_fs::SCRATCH_MARKER);
         drop(reservation);
         Ok(Some(published.clone()))
     })();
@@ -1921,14 +1980,14 @@ fn take_with_sync_dir(
         Ok(Some(snapshot)) => Ok(Some(snapshot)),
         Ok(None) => {
             drop(lock.take());
-            if pinned.verify().is_ok() {
+            if pinned.verify().is_ok() && held_root.matches_child(&stage_name, stage_id).unwrap_or(false) {
                 discard_unfinished_snapshot(root, &snapshot);
             }
             Ok(None)
         }
         Err(error) => {
             drop(lock.take());
-            if pinned.verify().is_ok() {
+            if pinned.verify().is_ok() && held_root.matches_child(&stage_name, stage_id).unwrap_or(false) {
                 discard_unfinished_snapshot(root, &snapshot);
             }
             Err(error)
@@ -7417,6 +7476,57 @@ mod tests {
         let installed = root_a.join(snapshot_b.file_name().unwrap());
         assert_eq!(fs::read(installed.join(VERIFIED)).unwrap(), verified);
         restore(&installed, &b.join("restored")).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writer_stage_replacement_stays_untouched_at_capture_check_and_publication() {
+        for phase in ["before capture", "after capture", "after check", "before publication"] {
+            let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+            let tree =
+                private_fs::Tree(target.join(format!("backup-writer-stage-swap-{:016x}", rand::random::<u64>())));
+            fs::create_dir(&tree.0).unwrap();
+            let cfg = empty_data_dir(&tree.0);
+            let root = cfg.backup_dir();
+            let parked = root.join("parked");
+            let (hook_root, hook_parked) = (root.clone(), parked.clone());
+            let swap: AfterDbCopy = Box::new(move |_| {
+                let stage = fs::read_dir(&hook_root)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .find(|path| path.file_name().and_then(OsStr::to_str).is_some_and(is_unfinished_name))
+                    .unwrap();
+                fs::rename(&stage, &hook_parked).unwrap();
+                fs::create_dir(&stage).unwrap();
+                fs::write(stage.join("keep"), b"unrelated directory").unwrap();
+            });
+            match phase {
+                "before capture" => BEFORE_DB_COPY.with(|hook| *hook.borrow_mut() = Some(swap)),
+                "after capture" => after_db_copy(Some(swap)),
+                "after check" => after_stage(Some(swap)),
+                "before publication" => before_publish(Some(swap)),
+                _ => unreachable!(),
+            }
+            let result = create(&cfg, None);
+            BEFORE_DB_COPY.with(|hook| *hook.borrow_mut() = None);
+            after_db_copy(None);
+            after_stage(None);
+            before_publish(None);
+
+            assert!(result.is_err(), "{phase}: {result:?}");
+            let names: Vec<_> = fs::read_dir(&root).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+            assert!(
+                names.iter().all(|name| !name.to_str().is_some_and(is_snapshot_name)),
+                "{phase}: nothing should be published"
+            );
+            let replacement = names.iter().find(|name| name.to_str().is_some_and(is_unfinished_name)).unwrap();
+            let entries: Vec<_> =
+                fs::read_dir(root.join(replacement)).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+            assert_eq!(entries, ["keep"], "{phase}: only the replacement's own entry should survive");
+            assert_eq!(fs::read(root.join(replacement).join("keep")).unwrap(), b"unrelated directory");
+            assert!(parked.join(DATABASE_NAME).is_file(), "{phase}: capture must use the original stage");
+            assert!(parked.join(private_fs::SCRATCH_MARKER).is_file(), "{phase}: preserve the interrupted attempt");
+        }
     }
 
     #[cfg(unix)]

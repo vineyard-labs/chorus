@@ -1038,7 +1038,7 @@ pub const FILES: &[Location] = &[
         path: Some(backups),
         shape: Shape::Named(crate::private_fs::RESTORE_SCRATCH),
         erase: FileErase::OutOfReach(
-            "owner-only chorus-restore-<id>/ in the backup directory for the writer's restore check and older rotation checks: the run removes it, the next backup removes one an interrupted run left once it is a day old, and the purge command counts it with the copies that predate a purge",
+            "owner-only chorus-restore-<id>/ in the backup directory for the Windows writer's restore check and older checks: the run removes it, the next backup removes one an interrupted run left once it is a day old, and the purge command counts it with the copies that predate a purge",
         ),
         backup: InBackup::No("a working copy of a backup"),
     },
@@ -1047,7 +1047,7 @@ pub const FILES: &[Location] = &[
         path: Some(rotation_work),
         shape: Shape::Scratch(crate::backup::ROTATION_SCRATCH),
         erase: FileErase::OutOfReach(
-            "the owner-only chorus-rotation-<id>/ SQLite working copy under the server data directory: normally removed at the end of each check, reported by purge, and swept by a later rotation after a day",
+            "the owner-only chorus-rotation-<id>/ SQLite working copy under the server data directory for Unix snapshot capture and for restore verification: normally removed by the run, reported by purge, and swept by a later rotation or Unix backup after a day",
         ),
         backup: InBackup::No("temporary verification of a backup"),
     },

@@ -725,6 +725,7 @@ const VERIFY_ALLOWED: &[(&str, &str)] = &[
     ("backup.rs", "stage_database"),
     ("backup.rs", "rotation_database_evidence"),
     ("backup.rs", "copy_hashed_with"),
+    ("backup.rs", "write_captured_database"), // Hashes the writer's output before verification.
     ("backup.rs", "verify_rebuild"),
 ];
 

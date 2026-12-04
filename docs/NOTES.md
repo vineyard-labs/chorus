@@ -218,6 +218,15 @@ capture, publication, and rollback retention need a separate held-file design an
 handling. Root admission, versioned enrollment, origin-scoped cleanup tickets and the combined
 gate remain open. Offsite stays parked under D-466.
 
+**Round 15 writer.** On Unix, SQLite capture and readback use owner-private scratch under the
+server data directory. The writer streams the database into its opened stage, then verifies
+that stage and the claimed pool through directory handles. The stage stays open through the
+Unix move. Publication checks the source before the move and the result before parent sync.
+If the native move returns a different identity, the writer attempts to park that entry in the
+recovery namespace and reports an error. Unix provides no way to condition the atomic rename
+on the expected inode. Windows retains the stage identity while releasing the handle that
+denies delete sharing. The private working copies use the registered rotation scratch names.
+
 **Recheck 2026-12-04 (round 14b, Opus).** Clean for the round: no Blocker or High. The Medium and
 the two actionable Lows are fixed. A fenced pool no longer makes the nightly report a failed
 backup: the published copy is the night's backup, pre-migration copies rotate regardless (they

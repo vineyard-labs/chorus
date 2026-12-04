@@ -23,9 +23,9 @@ History: this file and `docs/NOTES.md` were compacted on 2026-11-05. The full lo
 ## Now
 
 - **In progress:** G4
-- **Owner:** GPT-6-sol (D7 local backups, r14b), 2026-12-04
-- **Next concrete step:** Hand the verified r14b commit to the orchestrator for independent recheck. Keep the merge held while the remaining local durability slices and the combined gate are pending. See docs/NOTES.md §D7 round 14b for the writer, rollback, enrollment and cleanup-ticket work.
-- **Notes:** Targeted verification passed on Windows and native Linux. Recovery entries fence rotation, pool reclaim and purge settlement across later passes. Marked, unheld writer stages remain sweepable. See `F:/DunBuild/revisit-scratch/d7-r14b-verification-sol.md` for runtimes and the remaining resource checks. G4 stays in progress and offsite remains parked under D-466. Preserve `.d7-round7-split/`.
+- **Owner:** GPT-6.2-sol (D7 local backups, r15), 2026-12-04
+- **Next concrete step:** Move standalone snapshot checking and verification marker changes onto opened snapshot directories.
+- **Notes:** The Unix writer captures SQLite in private scratch under the server data directory, copies through the opened stage, and checks the stage identity across publication. Round 15 verification and remaining slices are tracked in `F:/DunBuild/revisit-scratch/d7-r15-report.md`. G4 stays in progress and offsite remains parked under D-466. Preserve `.d7-round7-split/`.
 
 ### SEC1: what is done and what is left
 
