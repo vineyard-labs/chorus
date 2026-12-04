@@ -5,7 +5,7 @@
 // a snapshot the commit made stale is taken off the screen at once (Kimi r11 finding 3). The real
 // core, the real persist.ts over a fake IndexedDB, two tabs of one browser (browser.test.kit.ts).
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { browser, CHANNEL, FakeBus, FakeSocket, fromDisk, seededBrowser, settle, SPACE, tab, welcome, type Client, type FakeIdb, type Op, type Req } from './browser.test.kit';
+import { browser, CHANNEL, FakeBus, FakeSocket, fromDisk, seededBrowser, settle, SPACE, tab, welcome, type Client, type FakeIdb, type Op, type Req, metaJson, metaOf } from './browser.test.kit';
 import type { Snapshot } from './persist';
 
 beforeEach(() => {
@@ -64,7 +64,7 @@ async function syncingWithSnapshot(): Promise<{ idb: FakeIdb; m3: Op; sa: FakeSo
 async function repairHistory(idb: FakeIdb, sa: FakeSocket, m3: Op): Promise<void> {
   const { WebReplica } = await import('../core/pkg/chorus_wasm.js');
   const kept = idb.keys('ops').filter((id) => id !== m3.id).map((id) => idb.read('ops', id));
-  const server = WebReplica.restore('repair-test', 1, JSON.stringify(idb.read('kv', 'meta')), JSON.stringify(kept), '');
+  const server = WebReplica.restoreRecords('repair-test', 1, metaJson(idb), JSON.stringify(kept), '');
   const hello = JSON.parse(server.connect(JSON.stringify({ wall: Date.now() }), ''));
   server.free();
   const caught = { t: 'caught', scope: SPACE, to: m3.seq, digest: hello.digests[SPACE] };
@@ -122,7 +122,7 @@ describe('a tab opening while the syncing tab commits (finding 3)', () => {
     expect(idb.read('ops', m3.id)).toBeUndefined();
     expect(idb.read('kv', 'commit')).toBeGreaterThan(snapshot.commit);
     expect(idb.read('kv', 'snapshot')).toEqual(snapshot);
-    expect(idb.read('kv', 'meta')).toMatchObject({ scopes: [SPACE] });
+    expect(metaOf(idb)).toMatchObject({ scopes: [SPACE] });
 
     const release = idb.gate((r) => r.tab === 'B' && r.kind === 'getAll' && r.store === 'ops');
     const b = await tab('B', idb);

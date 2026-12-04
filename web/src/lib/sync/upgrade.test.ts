@@ -43,7 +43,7 @@ describe('the storage upgrade from version 2 to 3', () => {
     // the upgrade itself rewrote nothing: the older rows and metadata are read as they are
     expect(everything(idb)).toEqual(before);
     expect(idb.commits).toEqual([]);
-    expect(head.meta).toEqual(before.kv.meta);
+    expect(JSON.parse(head.meta)).toEqual(before.kv.meta); // the older object, as the text the core reads
     expect((await p.loadOps(undefined, 10)).map((o) => o.id)).toEqual(m.map((o) => o.id).sort());
     // and the app opens them
     const a = await tab('A2', idb);

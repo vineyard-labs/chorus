@@ -1,0 +1,292 @@
+// The web host on the core's record-aware contract (D-488 phase 2C, relay design §3): what the core
+// writes (a record row's `json`, the metadata text, every frame) is stored and sent as the string it
+// is, never read into JavaScript values and written again; the journal and the other tabs get only
+// this device's own unsent writes (`local_ids`); a frame the core refuses closes the socket, and the
+// next one resumes from the last saved cursor. The real core, the real persist.ts and client over the
+// fake IndexedDB of browser.test.kit.ts.
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { browser, CHANNEL, FakeBus, FakeSocket, metaJson, metaOf, opOf, seededBrowser, settle, SPACE, tab, welcome, type FakeIdb, type Op } from './browser.test.kit';
+
+beforeEach(() => {
+  vi.useFakeTimers({ now: 1_800_000_000_000 });
+  browser();
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+});
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  vi.resetModules();
+});
+
+/** The checked-in receipt fixture (fixtures/server_auth/bytes/v1.json): its first record, with its
+ * receipt, as the server sends it. Integers past 2^53 and 2^64, -0.0, 1.0, 5e-324, a duplicate key. */
+const fixture = (JSON.parse(readFileSync(fileURLToPath(new URL('../../../../fixtures/server_auth/bytes/v1.json', import.meta.url)), 'utf8')) as { op_json: string; server_auth: { signature: string } }[])[0];
+const SIGNED = '0193a123-4567-7000-8000-000000000002';
+const FSCOPE = 'space:0193a123-4567-7000-8000-000000000003';
+const signedRecord = `${fixture.op_json.slice(0, -1)},"server_auth":${JSON.stringify(fixture.server_auth)}}`;
+const PLAIN = '0193a123-4567-7000-8000-0000000000f1';
+const plainRecord = `{"id":"${PLAIN}","kind":"future.client_record","scope":"${FSCOPE}","v":9,"hlc":"0000000003e8-0000-00000001","device_at":1000,"seq":11,"payload":{"wide":9007199254740993,"zero":-0.0,"one":1.0}}`;
+/** A page with both, as raw socket text (never built from JavaScript values). */
+const page = `{"t":"ops","scope":"${FSCOPE}","ops":[${plainRecord},${signedRecord}],"to":16}`;
+
+/** The seeded browser, also subscribed to the fixture's space. */
+async function browserWithFixtureSpace(): Promise<{ idb: FakeIdb; m: Op[] }> {
+  const { idb, m } = await seededBrowser();
+  const meta = metaOf<{ cursors: Record<string, number>; scopes: string[] }>(idb);
+  idb.seed('kv', { ...meta, cursors: { ...meta.cursors, [FSCOPE]: 0 }, scopes: [SPACE, FSCOPE] }, 'meta');
+  return { idb, m };
+}
+
+/** The real core's module, as the tabs made since the last module reset use it. */
+const core = () => import('../core/pkg/chorus_wasm.js');
+
+const send = (n: number) => ({ kind: 'message.send', scope: SPACE, entity: `0190a000-0000-7000-8000-0000000000f${n}`, payload: { channel_id: CHANNEL, text: `t${n}`, authors: [] } });
+
+/** An op another device of the account wrote, confirmed by the server (seq `seq`). */
+async function remoteOp(n: number, seq: number): Promise<Op> {
+  const { WebReplica } = await core();
+  const r = WebReplica.begin('d2', 11, '', '');
+  const s = send(n);
+  const out = JSON.parse(r.create(JSON.stringify({ kind: s.kind, scope: s.scope, entity_id: s.entity, payload: s.payload, member_id: null, user_time: null }), JSON.stringify({ now: Date.now(), tz_offset_min: 0 }), new Uint8Array(10).fill(n))) as { op: Op };
+  r.free();
+  return { ...out.op, seq, account_id: 'a1', device_id: 'd2', received_at: Date.now(), occurred_at: Date.now() };
+}
+
+class FakeStorage {
+  [key: string]: unknown;
+  getItem(k: string) { return Object.hasOwn(this, k) ? String(this[k]) : null; }
+  setItem(k: string, v: string) { this[k] = String(v); }
+  removeItem(k: string) { delete this[k]; }
+}
+
+/** localStorage, and the page's listeners (`pagehide`), kept for the test to use. */
+function pageGlobals(): { local: FakeStorage; fire(type: string): void } {
+  const local = new FakeStorage();
+  const listeners: Record<string, (() => void)[]> = {};
+  vi.stubGlobal('localStorage', local);
+  vi.stubGlobal('addEventListener', (type: string, f: () => void) => { (listeners[type] ??= []).push(f); });
+  return { local, fire: (type) => { for (const f of listeners[type] ?? []) f(); } };
+}
+
+describe('record rows are stored and handed back as the core wrote them', () => {
+  it('a_receipt_survives_save_and_reopen_byte_for_byte', async () => {
+    const { idb } = await browserWithFixtureSpace();
+    const a = await tab('A', idb);
+    const { WebReplica } = await core();
+    const packets = vi.spyOn(WebReplica.prototype, 'takeRecordChanges');
+    await a.start();
+    await settle();
+    const s = FakeSocket.all[0];
+    s.frame(welcome('e1', false, [SPACE, FSCOPE]));
+    await settle();
+    const before = { rows: idb.keys('ops').map((k) => idb.read('ops', k)), meta: metaJson(idb), hlc: idb.read('kv', 'hlc') as string };
+    s.onmessage?.({ data: page });
+    await settle(20);
+    // stored as the record row the core wrote: three keys, `json` the very string of its packet
+    const row = idb.read('ops', SIGNED) as { id: string; record_format: number; json: string };
+    expect(Object.keys(row).sort()).toEqual(['id', 'json', 'record_format']);
+    expect(row.record_format).toBe(1);
+    const written = packets.mock.results.flatMap((r) => (JSON.parse(r.value as string) as { ops: { id: string; json: string }[] }).ops);
+    expect(written.find((r) => r.id === SIGNED)!.json).toBe(row.json);
+    for (const lexeme of ['9007199254740993', '18446744073709551615', '-9223372036854775808', '-0.0', '1.0', '5e-324', fixture.server_auth.signature]) {
+      expect(row.json).toContain(lexeme);
+    }
+    const plain = (idb.read('ops', PLAIN) as { json: string }).json;
+    expect(plain).toContain('"wide":9007199254740993');
+    expect(plain).toContain('"zero":-0.0');
+    expect(plain).toContain('"one":1.0');
+    // the metadata is the core's text too, its cursor at the page's end
+    expect(typeof idb.read('kv', 'meta')).toBe('string');
+    expect(metaOf<{ cursors: Record<string, number> }>(idb).cursors[FSCOPE]).toBe(16);
+
+    // reopened from the disk, the records are what a replica that took the page straight from the
+    // wire holds: an epoch change rewrites both (demotion), and the rewritten rows are the same bytes
+    const clock = JSON.stringify({ wall: Date.now(), mono: null, boot_id: null });
+    const reconcile = JSON.stringify(welcome('e2', true, [SPACE, FSCOPE]));
+    const demoted = (r: InstanceType<typeof WebReplica>) => {
+      r.connect(clock, 's1');
+      r.onFrameRecords(reconcile, Date.now());
+      return (JSON.parse(r.takeRecordChanges()) as { ops: { id: string; json: string }[] }).ops;
+    };
+    const reopened = WebReplica.restoreRecords('d1', 10, metaJson(idb), JSON.stringify(idb.keys('ops').map((k) => idb.read('ops', k))), idb.read('kv', 'hlc') as string);
+    const twin = WebReplica.restoreRecords('d1', 10, before.meta, JSON.stringify(before.rows), before.hlc);
+    twin.connect(clock, 's1');
+    twin.onFrameRecords(JSON.stringify(welcome('e1', false, [SPACE, FSCOPE])), Date.now());
+    twin.onFrameRecords(page, Date.now());
+    twin.takeRecordChanges();
+    const [fromDisk, fromWire] = [demoted(reopened), demoted(twin)];
+    for (const id of [SIGNED, PLAIN]) {
+      const disk = fromDisk.find((r) => r.id === id);
+      expect(disk, id).toBeDefined();
+      expect(disk!.json).toBe(fromWire.find((r) => r.id === id)!.json);
+    }
+    expect(fromDisk.find((r) => r.id === SIGNED)!.json).toContain(fixture.server_auth.signature);
+    reopened.free();
+    twin.free();
+  });
+
+  it('an_older_row_and_a_record_row_open_side_by_side_and_a_damaged_older_row_is_kept_not_read', async () => {
+    const { idb, m } = await seededBrowser();
+    // an older Chorus never saved a receipt: an old object claiming one is damaged
+    const damaged = { ...(await remoteOp(7, 3)), server_auth: { v: 1, suite: 'ml-dsa-65', purpose: 'authored', key_id: 'x', signature: 'AA' } };
+    idb.seed('ops', damaged);
+    const a = await tab('A', idb);
+    await a.start();
+    await settle();
+    const shown = Object.keys(a.projection()?.rows.message ?? {});
+    for (const o of m) expect(shown).toContain(o.entity_id);
+    expect(shown).not.toContain(damaged.entity_id);
+    expect(idb.read('ops', damaged.id)).toEqual(damaged); // kept as it is
+    expect(vi.mocked(console.warn).mock.calls.some((c) => String(c[0]).includes('claim a receipt'))).toBe(true);
+  });
+});
+
+describe('frames go on the wire as the core wrote them', () => {
+  it('sends_the_hello_and_pushes_unchanged', async () => {
+    const { idb } = await seededBrowser();
+    const a = await tab('A', idb);
+    const { WebReplica } = await core();
+    const hellos = vi.spyOn(WebReplica.prototype, 'connect');
+    const creates = vi.spyOn(WebReplica.prototype, 'createRecords');
+    await a.start();
+    await settle();
+    const s = FakeSocket.all[0];
+    expect(s.raw[0]).toBe(hellos.mock.results[0].value);
+    s.frame(welcome('e1', false));
+    await settle();
+    const n = send(1);
+    a.create(n.kind, n.scope, n.entity, n.payload);
+    await settle(20);
+    const frames = creates.mock.results.flatMap((r) => (JSON.parse(r.value as string) as { frames: string[] }).frames);
+    expect(frames.length).toBeGreaterThan(0);
+    for (const f of frames) expect(s.raw).toContain(f);
+  });
+});
+
+describe('the journal and the other tabs get only this device\'s own unsent writes', () => {
+  it('journals_only_local_ids_when_the_page_goes_with_saves_failing', async () => {
+    const { local, fire } = pageGlobals();
+    const { idb } = await seededBrowser();
+    const a = await tab('A', idb);
+    await a.start();
+    await settle();
+    const s = FakeSocket.all[0];
+    s.frame(welcome('e1', false));
+    await settle();
+    // the disk fills up: nothing more is saved
+    idb.fail((r) => r.tab === 'A' && r.kind === 'put');
+    // a write of another device arrives, and this tab writes one itself
+    const theirs = await remoteOp(5, 4);
+    s.frame({ t: 'ops', scope: SPACE, ops: [theirs], to: 4 });
+    const n = send(6);
+    const mine = a.create(n.kind, n.scope, n.entity, n.payload);
+    await settle(20);
+    expect(idb.read('ops', theirs.id)).toBeUndefined();
+    fire('pagehide');
+    const journal = JSON.parse(local.getItem('chorus-unsaved-records')!) as { v: number; groups: { store: string; device: string; rows: { id: string; record_format: number; json: string }[] }[] };
+    expect(journal.v).toBe(2);
+    expect(journal.groups.map((g) => g.device)).toEqual(['d1']);
+    expect(journal.groups[0].rows.map((r) => r.id)).toEqual([mine]);
+    expect(journal.groups[0].rows[0].record_format).toBe(1);
+    expect(JSON.stringify(journal)).not.toContain(theirs.id);
+  });
+
+  it('a_tab_that_does_not_sync_saves_and_hands_over_only_its_own_writes', async () => {
+    const { idb } = await seededBrowser();
+    const a = await tab('A', idb);
+    await a.start();
+    await settle();
+    const s = FakeSocket.all[0];
+    s.frame(welcome('e1', false));
+    await settle();
+    const b = await tab('B', idb);
+    await b.start();
+    await settle();
+    const posted: unknown[] = [];
+    const post = FakeBus.prototype.postMessage;
+    vi.spyOn(FakeBus.prototype, 'postMessage').mockImplementation(function (this: FakeBus, d: unknown) { posted.push(d); post.call(this, d); });
+    const commits = idb.commits.length;
+    const n = send(8);
+    const mine = b.create(n.kind, n.scope, n.entity, n.payload);
+    await settle(40);
+    // B wrote its own row only, as a record row, and handed the syncing tab only that
+    const fromB = idb.commits.slice(commits).filter((c) => c.tab === 'B');
+    expect(fromB.flatMap((c) => c.puts.map((p) => `${p.store}:${p.key}`))).toEqual([`ops:${mine}`]);
+    const handed = posted.filter((p) => (p as { t: string }).t === 'local') as { v: number; store: string; rows: { id: string; json: string }[] }[];
+    expect(handed.length).toBe(1);
+    expect(handed[0].v).toBe(2);
+    expect(handed[0].rows.map((r) => r.id)).toEqual([mine]);
+    expect(typeof handed[0].rows[0].json).toBe('string');
+    expect(posted.some((p) => (p as { t: string }).t === 'ops')).toBe(false); // the older message is gone
+    // the syncing tab sends it
+    expect(s.pushed()).toContain(mine);
+  });
+
+  it('imports_an_older_journal_without_overwriting_and_keeps_what_it_cannot_read', async () => {
+    const { local } = pageGlobals();
+    const { idb, m } = await seededBrowser();
+    // an older Chorus journalled every dirty op: an unsent write of this device, a stale copy of a
+    // confirmed one (never written over the stored copy), and an entry claiming a receipt
+    const { WebReplica } = await core();
+    const r = WebReplica.begin('d1', 10, '', '');
+    const n = send(9);
+    const unsent = (JSON.parse(r.create(JSON.stringify({ kind: n.kind, scope: n.scope, entity_id: n.entity, payload: n.payload, member_id: null, user_time: null }), JSON.stringify({ now: Date.now(), tz_offset_min: 0 }), new Uint8Array(10).fill(9))) as { op: Op }).op;
+    r.free();
+    const stale = { ...m[0], seq: null, payload: { ...(m[0].payload as object), text: 'stale' } };
+    const claims = { id: 'claims-a-receipt', server_auth: { v: 1 } };
+    local.setItem('chorus-unsaved-ops', JSON.stringify([unsent, stale, claims]));
+    const storedM1 = idb.read('ops', m[0].id);
+    const a = await tab('A', idb);
+    await a.start();
+    await settle();
+    expect(opOf(idb, unsent.id)?.id).toBe(unsent.id);
+    expect(idb.read('ops', m[0].id)).toEqual(storedM1);
+    expect(idb.read('ops', 'claims-a-receipt')).toBeUndefined();
+    expect(JSON.parse(local.getItem('chorus-unsaved-ops')!)).toEqual([claims]);
+    FakeSocket.all[0].frame(welcome('e1', false));
+    await settle(20);
+    expect(FakeSocket.all[0].pushed()).toContain(unsent.id);
+  });
+});
+
+describe('a frame the core refuses', () => {
+  it('closes_the_socket_and_the_next_one_resumes_from_the_saved_cursor', async () => {
+    const { idb } = await seededBrowser();
+    const a = await tab('A', idb);
+    await a.start();
+    await settle();
+    const s = FakeSocket.all[0];
+    s.frame(welcome('e1', false));
+    await settle();
+    // a page lands and is saved (cursor 4), then one the core refuses (a row without an id)
+    const ok = await remoteOp(1, 4);
+    s.frame({ t: 'ops', scope: SPACE, ops: [ok], to: 4 });
+    await settle(20);
+    expect(metaOf<{ cursors: Record<string, number> }>(idb).cursors[SPACE]).toBe(4);
+    const bad = await remoteOp(2, 5);
+    s.frame({ t: 'ops', scope: SPACE, ops: [{ ...bad, id: undefined }], to: 5 });
+    await settle();
+    expect(s.readyState).toBe(3);
+    expect(a.status).toBe('offline');
+    // what the server sent after it on that socket is never applied
+    const later = await remoteOp(3, 6);
+    s.frame({ t: 'ops', scope: SPACE, ops: [later], to: 6 });
+    await settle();
+    expect(idb.read('ops', later.id)).toBeUndefined();
+    // connecting again after the backoff: the hello says the cursor that was saved
+    await vi.advanceTimersByTimeAsync(5_000);
+    await settle(20);
+    expect(FakeSocket.all.length).toBe(2);
+    const hello = FakeSocket.all[1].sent[0] as { t: string; cursors: Record<string, number> };
+    expect(hello.t).toBe('hello');
+    expect(hello.cursors[SPACE]).toBe(4);
+    // a welcome then doesn't reset the backoff until a page is accepted again
+    FakeSocket.all[1].frame(welcome('e1', false));
+    await settle();
+    expect(a.status).toBe('live');
+  });
+});

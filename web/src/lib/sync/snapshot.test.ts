@@ -3,7 +3,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { loadCore } from '../core';
 import { WebReplica } from '../core/pkg/chorus_wasm.js';
 import { readSnapshot } from './snapshot';
-import type { Snapshot } from './persist';
+import { metaText, readChanges, type Snapshot } from './persist';
 
 beforeAll(async () => {
   await loadCore(readFileSync(new URL('../core/pkg/chorus_wasm_bg.wasm', import.meta.url)));
@@ -15,7 +15,7 @@ const ops = JSON.stringify([{
   entity_id: '0192f8c2-0000-7000-8000-0000000000b1',
   hlc: '0000000003e8-0000-00000001', device_at: 1000, seq: 1, payload: { name: 'Kai' },
 }]);
-const head = { commit: 7, meta: null };
+const head = { commit: 7, meta: '' };
 
 function saved(): Snapshot {
   const replica = WebReplica.restore('dev', 1, '', ops, '');
@@ -87,9 +87,31 @@ describe('saved projections through the actual wasm core', () => {
     // a restore listed a copy, a scope went, a refusal came, the account changed
     for (const meta of [{ restoring: ['0192f8c2-0000-7000-8000-000000000001'] }, { scopes: ['space:x'] },
       { rejected: { '0192f8c2-0000-7000-8000-000000000001': { code: 'forbidden', message: 'no', retry: false } } }, { account: 'a2' }]) {
-      expect(readSnapshot(snapshot, { ...head, meta })).toBeNull();
+      expect(readSnapshot(snapshot, { ...head, meta: metaText(meta) })).toBeNull();
     }
     // metadata that cannot be read
-    expect(readSnapshot(snapshot, { ...head, meta: { scopes: 7 } })).toBeNull();
+    expect(readSnapshot(snapshot, { ...head, meta: metaText({ scopes: 7 }) })).toBeNull();
+    expect(readSnapshot(snapshot, { ...head, meta: '{not json' })).toBeNull();
+  });
+
+  it('reads the metadata as the text the core saved, and an older saved object the same (D-488 phase 2C)', () => {
+    // a replica whose metadata isn't empty: a confirmed op moved its cursor and scope list
+    const replica = WebReplica.restoreRecords('dev', 1, '', '[]', '');
+    try {
+      replica.onFrameRecords(JSON.stringify({ t: 'ops', scope: 'account:0192f8c2-0000-7000-8000-0000000000a1', ops: JSON.parse(ops), to: 1 }), 2000);
+      const packet = readChanges(replica.takeRecordChanges());
+      const text = packet.meta_json!;
+      expect(typeof text).toBe('string');
+      const snapshot = { commit: head.commit, projection: replica.projection(), digest: replica.projectionDigest(), shown: replica.shownKey(), at: 1000 };
+      // the text as saved (version 3), and the same metadata as an older Chorus saved it (an object)
+      expect(readSnapshot(snapshot, { ...head, meta: text })).toEqual(JSON.parse(snapshot.projection));
+      expect(readSnapshot(snapshot, { ...head, meta: metaText(JSON.parse(text)) })).toEqual(JSON.parse(snapshot.projection));
+      expect(metaText(text)).toBe(text);
+      // and not under that metadata once the read rule's part of it changed
+      const restoring = JSON.stringify({ ...JSON.parse(text), restoring: ['0192f8c2-0000-7000-8000-000000000001'] });
+      expect(readSnapshot(snapshot, { ...head, meta: restoring })).toBeNull();
+    } finally {
+      replica.free();
+    }
   });
 });

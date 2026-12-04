@@ -13,7 +13,9 @@ const device = { device_id: 'd1', short_id: '0a', account_id: 'a1', is_admin: fa
 const disk: { device: DeviceRecord | null } = { device };
 const erase = vi.fn(async () => { disk.device = null; });
 vi.mock('./erase', () => ({ eraseKeptCopy: () => erase(), erasedHere: () => false, forgetErased() {}, forgetTab() {} }));
-vi.mock('./persist', () => ({
+// the real pure helpers (the packet reader, the row checks); every IndexedDB function is faked below
+vi.mock('./persist', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./persist')>()),
   loadHead: async () => ({ device: disk.device, meta: null, hlc: '', snapshot: null, commit: 0 }),
   loadCommit: async () => 0,
   onBehalf: () => ({ owner: 'device', store: '' }),
@@ -36,9 +38,9 @@ vi.mock('../core/pkg/chorus_wasm.js', () => ({
   newId: () => 'id',
   WebReplica: {
     begin: () => ({
-      addOps() {}, indexStep: () => true, adopt: () => true, setWindow() {}, setFence() {}, disconnect() {},
+      addRecords() {}, indexStep: () => true, adopt: () => true, setWindow() {}, setFence() {}, disconnect() {},
       connect: (_clock: string, session: string) => { sessions.push(session); return '{"t":"hello"}'; },
-      onFrame: () => '[]', held: () => '[]', takeChanges: () => '{"ops":[],"hlc_last":""}',
+      onFrameRecords: () => '[]', held: () => '[]', takeRecordChanges: () => '{"v":2,"ops":[],"removed":[],"hlc_last":"","local_ids":[]}',
       projection: () => '{"rows":{},"sets":{},"fronts":{},"opaque":0}', projectionDelta: () => '{"full":true}', projectionDigest: () => '', shownKey: () => '',
     }),
   },

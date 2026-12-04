@@ -1003,7 +1003,8 @@ disconnects, and every later frame of the socket, `caught` included, is refused 
 `connect`, whose hello resumes from the last accepted cursor; the host closes the socket and reconnects.
 Record pushes stay off: the facade pumps with `Egress::Unsigned`, so a receipt-bearing restore copy stays
 parked as on the legacy contract, and only Phase 2 negotiation may turn record pushes on once the server
-decodes them.
+decodes them. The web host is on this contract, behind IndexedDB version 3 (CLIENTS §4.1 "Storage
+format"); Android is still on the legacy one until its Room 1→2 switch.
 
 This is how "phone as full replica" (D-043) restores data written after the last backup. A CLI
 `chorus-server reconcile-status` (and, for admins, `GET /admin/health` → `restore_window` and the

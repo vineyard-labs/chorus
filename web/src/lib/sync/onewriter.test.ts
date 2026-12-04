@@ -11,7 +11,9 @@ const device = { device_id: 'd1', short_id: '0a', account_id: 'a1', is_admin: fa
 const log: string[] = [];
 let held: { id: string; entity_id: string; until: number }[] = [];
 let replicas = 0;
-vi.mock('./persist', () => ({
+// the real pure helpers (the packet reader, the row checks); every IndexedDB function is faked below
+vi.mock('./persist', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./persist')>()),
   loadHead: async () => ({ device, meta: null, hlc: '', snapshot: null, commit: 0 }),
   loadCommit: async () => 0,
   onBehalf: () => ({ owner: 'device', store: '' }),
@@ -39,14 +41,14 @@ vi.mock('../core/pkg/chorus_wasm.js', () => ({
       const n = ++replicas;
       let removed: string[] = [];
       return {
-        addOps() {}, indexStep: () => true, adopt: () => true, setWindow() {}, setFence() {}, disconnect() {}, free() {},
+        addRecords() {}, indexStep: () => true, adopt: () => true, setWindow() {}, setFence() {}, disconnect() {}, free() {},
         connect: () => '{"t":"hello"}',
-        onFrame: () => '[]', held: () => JSON.stringify(held),
-        tick: () => { log.push(`tick#${n}`); return '[{"t":"push","batch":"b2"}]'; },
-        takeChanges: () => { const r = removed; removed = []; return JSON.stringify({ ops: [], removed: r, hlc_last: '', meta: {} }); },
+        onFrameRecords: () => '[]', held: () => JSON.stringify(held),
+        tickRecords: () => { log.push(`tick#${n}`); return JSON.stringify([JSON.stringify({ t: 'push', batch: 'b2' })]); },
+        takeRecordChanges: () => { const r = removed; removed = []; return JSON.stringify({ v: 2, ops: [], removed: r, hlc_last: '', meta_json: '{}', local_ids: [] }); },
         projection: () => '{"rows":{},"sets":{},"fronts":{},"opaque":0}', projectionDelta: () => '{"full":true}', projectionDigest: () => '', shownKey: () => '',
         absorb() {},
-        adoptLocal: () => '[]',
+        adoptLocalRecords: () => '[]',
         dismissIssue: (id: string) => { log.push(`dismiss#${n}:${id}`); removed = [id]; return true; },
         cancelHeld: (id: string) => { log.push(`cancel#${n}:${id}`); held = []; removed = [id]; return true; },
       };

@@ -15,8 +15,10 @@ const wasmBytes = readFileSync(fileURLToPath(new URL('../core/pkg/chorus_wasm_bg
 
 type Op = { id: string; entity_id?: string | null; seq?: number | null; [k: string]: unknown };
 type Meta = { restoring?: string[]; dropped?: string[]; epoch?: string; [k: string]: unknown } | null;
-/** One browser's IndexedDB: the ops store, the shared metadata and the lock generation. */
-type Disk = { ops: Map<string, Op>; meta: Meta; hlc: string; gen?: number };
+/** One browser's IndexedDB: the ops store (older rows and record rows, as stored), the shared
+ * metadata (read here to look at; the tabs get and give its text) and the lock generation. */
+type Row = Op | { id: string; record_format: 1; json: string };
+type Disk = { ops: Map<string, Row>; meta: Meta; hlc: string; gen?: number };
 
 const device = { device_id: 'd1', short_id: '0a', account_id: 'a1', is_admin: false, session: 's1', expires_at: 0, keys: {} };
 /** What reached a disk, tagged by the tab that wrote it. */
@@ -35,7 +37,7 @@ function persistFor(tab: string, disk: Disk) {
   return {
     loadHead: async () => {
       if (++heads === 3 && tab === 'B') takenOverFrom = copy(disk);
-      return { device, meta: structuredClone(disk.meta), hlc: disk.hlc, snapshot: null, commit: 0 };
+      return { device, meta: disk.meta ? JSON.stringify(disk.meta) : '', hlc: disk.hlc, snapshot: null, commit: 0 };
     },
     loadCommit: async () => 0,
     onBehalf: () => ({ owner: 'device', store: '' }),
@@ -44,16 +46,16 @@ function persistFor(tab: string, disk: Disk) {
       [...disk.ops.keys()].sort().filter((id) => after === undefined || id > after).slice(0, n).map((id) => structuredClone(disk.ops.get(id)!)),
     // as persist.ts: a fenced save aborts unless its generation is the stored one; a tab that
     // doesn't sync adds the ops it made, never over a stored copy
-    save: async (ch: { ops: Op[]; removed?: string[]; meta?: Meta; hlc_last: string }, fence: { gen?: number; open?: string }) => {
+    save: async (ch: { ops: Row[]; removed?: string[]; meta_json?: string; hlc_last: string }, fence: { gen?: number; open?: string }) => {
       const opsOnly = fence.open === 'own-ops';
       if (fence.gen !== undefined && fence.gen !== disk.gen) throw new FenceLost();
       for (const o of ch.ops) if (!opsOnly || !disk.ops.has(o.id)) disk.ops.set(o.id, structuredClone(o));
       if (!opsOnly) {
         for (const id of ch.removed ?? []) disk.ops.delete(id);
-        if (ch.meta !== undefined) disk.meta = structuredClone(ch.meta);
+        if (ch.meta_json !== undefined) disk.meta = JSON.parse(ch.meta_json) as Meta;
         if (ch.hlc_last) disk.hlc = ch.hlc_last;
       }
-      writes.push({ tab, meta: !opsOnly && ch.meta !== undefined, removed: opsOnly ? [] : [...(ch.removed ?? [])], ops: ch.ops.map((o) => o.id) });
+      writes.push({ tab, meta: !opsOnly && ch.meta_json !== undefined, removed: opsOnly ? [] : [...(ch.removed ?? [])], ops: ch.ops.map((o) => o.id) });
     },
     saveSnapshot: async () => {},
     mergeJournal: () => [],
@@ -149,7 +151,8 @@ type Client = {
 /** One tab: its own module instance (so its writes are its own), the browser's shared globals. */
 async function tab(name: string, disk: Disk): Promise<Client> {
   vi.resetModules();
-  vi.doMock('./persist', () => persistFor(name, disk));
+  // the real pure helpers (the packet reader, the row checks) under this tab's fake disk
+  vi.doMock('./persist', async (importOriginal) => ({ ...(await importOriginal<typeof import('./persist')>()), ...persistFor(name, disk) }));
   vi.doMock('./device', () => ({ renew: async (d: unknown) => d, apiBase: () => 'http://chorus.test/api/v1' }));
   vi.doMock('./erase', () => ({ eraseKeptCopy: async () => {}, erasedHere: () => false, forgetErased() {}, forgetTab() {} }));
   vi.doMock('./uploads', () => ({ flushUploads: async () => {}, stageBlob: async () => {} }));

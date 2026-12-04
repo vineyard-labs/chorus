@@ -22,12 +22,86 @@ export interface SignedOut {
   offset: number;
 }
 
+/**
+ * A saved row as the core writes it (D-488 phase 2C): the record's id (the key), the format, and the
+ * whole record as Rust serialised it. `json` is stored and handed back as the string it is, never
+ * parsed here: a receipt's bytes and numbers no JavaScript number can hold survive only that way.
+ */
+export interface SavedRow {
+  id: string;
+  record_format: 1;
+  json: string;
+}
+
+/** A row an older Chorus saved: the op as a plain object. Read as it is (the core serialises it once,
+ * as before) until a save rewrites it; never converted here. */
+export type LegacyRow = { id: string; [k: string]: unknown };
+
+/** What the `ops` store holds: either form, side by side, until every row has been rewritten. */
+export type StoredRow = SavedRow | LegacyRow;
+
+/** The key a receipt sits under in a record (`server_auth::EVIDENCE_FIELD`). */
+export const EVIDENCE_FIELD = 'server_auth';
+
+export const isSavedRow = (r: unknown): r is SavedRow => {
+  if (!r || typeof r !== 'object' || Array.isArray(r)) return false;
+  const o = r as Record<string, unknown>;
+  return typeof o.id === 'string' && o.record_format === 1 && typeof o.json === 'string' && Object.keys(o).length === 3;
+};
+
+/** A row in the older form the core may read as an unsigned op: an object with an id, not a record
+ * row, and claiming no receipt. An older Chorus could never save a receipt, so an old object that
+ * claims one is damaged: it is kept where it is and never handed to the core as evidence (relay
+ * design §3, "never infer evidence from an old object"). */
+export const isLegacyRow = (r: unknown): r is LegacyRow => {
+  if (!r || typeof r !== 'object' || Array.isArray(r)) return false;
+  const o = r as Record<string, unknown>;
+  return typeof o.id === 'string' && !('record_format' in o) && !(EVIDENCE_FIELD in o);
+};
+
+/**
+ * The core's change packet (`takeRecordChanges`, version 2): rows to put, ids to delete, the metadata
+ * as text when it changed, the clock, and which of the rows this device wrote itself and has not
+ * sent (`local_ids`: the only ones the journal and another tab may be handed).
+ */
+export interface RecordChanges {
+  v: 2;
+  ops: SavedRow[];
+  removed: string[];
+  meta_json?: string;
+  hlc_last: string;
+  local_ids: string[];
+}
+
+/** The packet `text`, checked: another version, or a row that isn't a record row, is refused (the
+ * core and this code disagree; nothing of it is saved). The rows' `json` stays a string. */
+export function readChanges(text: string): RecordChanges {
+  const c = JSON.parse(text) as Partial<RecordChanges> & { v?: unknown };
+  const strings = (a: unknown): a is string[] => Array.isArray(a) && a.every((x) => typeof x === 'string');
+  if (c?.v !== 2) throw new Error(`unknown change packet version ${String(c?.v)}`);
+  if (!Array.isArray(c.ops) || !c.ops.every(isSavedRow) || !strings(c.removed) || !strings(c.local_ids) ||
+    typeof c.hlc_last !== 'string' || (c.meta_json !== undefined && typeof c.meta_json !== 'string')) {
+    throw new Error('a malformed change packet');
+  }
+  return c as RecordChanges;
+}
+
+/** What one save writes: rows (record rows; older rows only from the older journal), removals, the
+ * metadata text when it changed, and the clock. */
 export interface Changes {
-  ops: { id: string }[];
+  ops: StoredRow[];
   /** ops this device no longer holds (the account lost sight of them; SYNC.md §4.2) */
   removed?: string[];
-  meta?: unknown;
+  /** the core's metadata as its text (`meta_json`): stored as the string it is */
+  meta_json?: string;
   hlc_last: string;
+}
+
+/** The saved metadata as the text the core reads: what the core wrote, or (saved by an older
+ * Chorus) the object serialised once; `''` when nothing is saved. */
+export function metaText(saved: unknown): string {
+  if (typeof saved === 'string') return saved;
+  return saved === undefined || saved === null ? '' : JSON.stringify(saved);
 }
 
 export interface BlobUpload {
@@ -54,7 +128,8 @@ let dbp: Promise<IDBPDatabase> | null = null;
  * open, and this one waits until it closes; `newer`, a newer Chorus upgraded it in another tab, and
  * this tab must reload. `null`: neither (any more). */
 export type StorageWait = 'blocked' | 'newer' | null;
-const waitListeners = new Set<(w: StorageWait) => void>();
+/** (An array, not a Set: `.add(` and `.delete(` in this file are IndexedDB writes to the fence scan.) */
+let waitListeners: ((w: StorageWait) => void)[] = [];
 let storageWait: StorageWait = null;
 
 function waiting(w: StorageWait): void {
@@ -65,9 +140,9 @@ function waiting(w: StorageWait): void {
 
 /** Be told when this tab's storage waits for older tabs to close, or was upgraded by a newer Chorus. */
 export function onStorageWait(listener: (w: StorageWait) => void): () => void {
-  waitListeners.add(listener);
+  waitListeners = [...waitListeners, listener];
   if (storageWait) listener(storageWait);
-  return () => waitListeners.delete(listener);
+  return () => { waitListeners = waitListeners.filter((l) => l !== listener); };
 }
 
 /** A newer Chorus upgraded the database (or the browser closed it): nothing more is read or written
@@ -141,7 +216,8 @@ export interface Snapshot {
 
 export interface Head {
   device: DeviceRecord | null;
-  meta: unknown | null;
+  /** the saved metadata as the core's text (`metaText`); `''` when none */
+  meta: string;
   hlc: string;
   snapshot: Snapshot | null;
   /** How many changes of the shared state the syncing tabs committed (`save`): a tab that doesn't
@@ -187,7 +263,7 @@ export async function loadHead(): Promise<Head> {
     ]);
     return {
       device: device ?? null,
-      meta: meta ?? null,
+      meta: metaText(meta),
       hlc: hlc ?? '',
       snapshot: snapshot ?? null,
       commit: (commit as number | undefined) ?? 0,
@@ -232,8 +308,9 @@ export async function loadCommit(): Promise<number> {
   return read(['kv'], async (tx) => ((await tx.objectStore('kv').get(COMMIT)) as number | undefined) ?? 0);
 }
 
-/** Up to `n` persisted ops with ids after `after`, in id order (a slice of the replica). */
-export async function loadOps(after: string | undefined, n: number): Promise<{ id: string }[]> {
+/** Up to `n` saved rows with ids after `after`, in id order (a slice of the replica), as they are
+ * stored: record rows and older rows side by side. */
+export async function loadOps(after: string | undefined, n: number): Promise<StoredRow[]> {
   const range = after === undefined ? undefined : IDBKeyRange.lowerBound(after, true);
   return (await db()).getAll('ops', range, n);
 }
@@ -375,11 +452,12 @@ export async function saveSnapshot(snapshot: Snapshot, fence: Fence): Promise<vo
   });
 }
 
-/** Save `ch`. The syncing tab (`{ gen }`, or `no-web-locks`): its ops, removals, metadata and clock
- * in one transaction, with the commit count raised when any of the first three changed (the new
+/** Save `ch`. The syncing tab (`{ gen }`, or `no-web-locks`): its rows, removals, metadata text and
+ * clock in one transaction, with the commit count raised when any of the first three changed (the new
  * count is returned: the syncing tab tells the other tabs). A tab that doesn't sync (`own-ops`, SYNC
- * §6.1): the ops it made, each only if no copy is stored (another tab's copy is never replaced), and
- * nothing of the shared metadata (null). */
+ * §6.1): the rows it wrote itself, each only if no copy is stored (another tab's copy is never
+ * replaced), and nothing of the shared metadata (null). Rows are stored as given: a record row's
+ * `json` is never parsed or rewritten. */
 export async function save(ch: Changes, fence: Fence): Promise<number | null> {
   if ('open' in fence && fence.open === 'own-ops') {
     if (!ch.ops.length) return null;
@@ -395,9 +473,9 @@ export async function save(ch: Changes, fence: Fence): Promise<number | null> {
     for (const o of ch.ops) void ops.put(o);
     for (const id of ch.removed ?? []) void ops.delete(id);
     const kv = tx.objectStore('kv');
-    if (ch.meta !== undefined) void kv.put(ch.meta, 'meta');
+    if (ch.meta_json !== undefined) void kv.put(ch.meta_json, 'meta');
     void kv.put(ch.hlc_last, 'hlc');
-    if (ch.ops.length || ch.removed?.length || ch.meta !== undefined) {
+    if (ch.ops.length || ch.removed?.length || ch.meta_json !== undefined) {
       commit = (((await kv.get(COMMIT)) as number | undefined) ?? 0) + 1;
       await kv.put(commit, COMMIT);
     }
@@ -465,19 +543,4 @@ export async function wipe(): Promise<void> {
     await kv.put({ gen: gen + 1, token: random128(), store: random128() } satisfies Grant, GRANT);
     await kv.put(commit + 1, COMMIT);
   });
-}
-
-/** The unsaved-ops journal with `ops` added (tabs of one browser share it): by op id, `ops`' copy
- * winning. An unreadable journal is replaced. */
-export function mergeJournal(held: string | null, ops: { id: string }[]): { id: string }[] {
-  let old: unknown = [];
-  try {
-    old = JSON.parse(held ?? '[]');
-  } catch {
-    // replaced
-  }
-  const out = new Map<string, { id: string }>();
-  for (const o of Array.isArray(old) ? old : []) if (o && typeof o.id === 'string') out.set(o.id, o);
-  for (const o of ops) out.set(o.id, o);
-  return [...out.values()];
 }

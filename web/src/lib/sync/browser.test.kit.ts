@@ -320,6 +320,8 @@ export class FakeSocket {
   static all: FakeSocket[] = [];
   readyState = 0;
   sent: { t: string; [k: string]: unknown }[] = [];
+  /** what was sent, as the text that went on the wire */
+  raw: string[] = [];
   onopen: (() => void) | null = null;
   onmessage: ((e: { data: string }) => void) | null = null;
   onclose: (() => void) | null = null;
@@ -327,7 +329,7 @@ export class FakeSocket {
     FakeSocket.all.push(this);
     setTimeout(() => { if (this.readyState === 0) { this.readyState = FakeSocket.OPEN; this.onopen?.(); } }, 0);
   }
-  send(f: string) { this.sent.push(JSON.parse(f)); }
+  send(f: string) { this.raw.push(f); this.sent.push(JSON.parse(f)); }
   close() { this.readyState = 3; }
   frame(f: object) { this.onmessage?.({ data: JSON.stringify(f) }); }
   pushed(): string[] { return this.sent.filter((f) => f.t === 'push').flatMap((f) => (f.ops as Op[]).map((o) => o.id)); }
@@ -437,9 +439,8 @@ export async function fromDisk(idb: FakeIdb): Promise<{ messages: string[]; issu
   const { loadCore } = await import('../core/index');
   await loadCore(wasmBytes);
   const { WebReplica } = await import('../core/pkg/chorus_wasm.js');
-  const meta = idb.read('kv', 'meta');
-  const r = WebReplica.begin('d1', 10, meta ? JSON.stringify(meta) : '', (idb.read('kv', 'hlc') as string | undefined) ?? '');
-  r.addOps(JSON.stringify(idb.keys('ops').map((k) => idb.read('ops', k))));
+  const r = WebReplica.begin('d1', 10, metaJson(idb), (idb.read('kv', 'hlc') as string | undefined) ?? '');
+  r.addRecords(JSON.stringify(idb.keys('ops').map((k) => idb.read('ops', k))));
   while (!r.indexStep(1_000_000)) { /* all of it */ }
   r.adopt('');
   const p = JSON.parse(r.projection()) as { rows: Record<string, Record<string, unknown>> };
@@ -448,6 +449,25 @@ export async function fromDisk(idb: FakeIdb): Promise<{ messages: string[]; issu
     issues: (JSON.parse(r.syncIssues()) as { id: string }[]).map((i) => i.id).sort(),
     revisions: (entity: string) => JSON.parse(r.revisions(entity)) as unknown[],
   };
+}
+
+/** The saved metadata as the core reads it: the text it saved, or an older saved object serialised. */
+export function metaJson(idb: FakeIdb): string {
+  const m = idb.read('kv', 'meta');
+  return typeof m === 'string' ? m : m === undefined || m === null ? '' : JSON.stringify(m);
+}
+
+/** The saved metadata, read to look at in a test (never how the app reads it). */
+export function metaOf<T = Record<string, unknown>>(idb: FakeIdb): T {
+  const text = metaJson(idb);
+  return (text ? JSON.parse(text) : undefined) as T;
+}
+
+/** The op a saved row holds, read to look at in a test: a record row's `json`, or an older row. */
+export function opOf(idb: FakeIdb, id: string): Op | undefined {
+  const r = idb.read('ops', id) as { record_format?: number; json?: string } | undefined;
+  if (r === undefined) return undefined;
+  return (r.record_format === 1 ? JSON.parse(r.json!) : r) as Op;
 }
 
 export const SPACE = 'space:0190a000-0000-7000-8000-00000000000a';

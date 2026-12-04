@@ -13,7 +13,9 @@ const device = { device_id: 'd1', short_id: '0a', account_id: 'a1', is_admin: fa
 const disk: { meta: object | null; gate: Promise<void> | null } = { meta: null, gate: null };
 /** Everything the tab did that could reach the server or the shared metadata, in order. */
 const log: string[] = [];
-vi.mock('./persist', () => ({
+// the real pure helpers (the packet reader, the row checks); every IndexedDB function is faked below
+vi.mock('./persist', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./persist')>()),
   loadHead: async () => {
     if (disk.gate) await disk.gate;
     log.push('read-head');
@@ -41,13 +43,13 @@ vi.mock('../core/pkg/chorus_wasm.js', () => ({
   WebReplica: {
     begin: () => ({
       ...(log.push('begin'), {}),
-      addOps() {}, indexStep: () => true, adopt: () => true, setWindow() {}, setFence() {}, disconnect() {}, free() {},
+      addRecords() {}, indexStep: () => true, adopt: () => true, setWindow() {}, setFence() {}, disconnect() {}, free() {},
       connect: () => { log.push('hello'); return '{"t":"hello"}'; },
-      onFrame: () => '[]', held: () => '[]', tick: () => '[]',
-      takeChanges: () => '{"ops":[],"hlc_last":"","meta":{}}',
+      onFrameRecords: () => '[]', held: () => '[]', tickRecords: () => '[]',
+      takeRecordChanges: () => '{"v":2,"ops":[],"removed":[],"hlc_last":"","meta_json":"{}","local_ids":[]}',
       projection: () => '{"rows":{},"sets":{},"fronts":{},"opaque":0}', projectionDelta: () => '{"full":true}', projectionDigest: () => '', shownKey: () => '',
       absorb: () => { log.push('absorb'); },
-      adoptLocal: () => '[]',
+      adoptLocalRecords: () => '[]',
     }),
   },
 }));

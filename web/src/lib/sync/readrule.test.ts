@@ -3,7 +3,7 @@
 // revisions, search, Sync issues, and the cold-start snapshot (Kimi r8–r10 findings 3 and 4). The
 // real core, the real persist.ts over a fake IndexedDB (browser.test.kit.ts).
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { browser, FakeLocks, FakeSocket, seededBrowser, settle, tab, welcome, type Client, type Op } from './browser.test.kit';
+import { browser, FakeLocks, FakeSocket, seededBrowser, settle, tab, welcome, type Client, type Op, metaOf } from './browser.test.kit';
 
 beforeEach(() => {
   vi.useFakeTimers({ now: 1_800_000_000_000 });
@@ -42,7 +42,7 @@ describe('the cold-start snapshot (finding 3)', () => {
     const [frame] = frames(m3);
     sa.frame(frame);
     await settle();
-    const meta = idb.read('kv', 'meta') as { restoring?: string[]; scopes?: string[] };
+    const meta = metaOf<{ restoring?: string[]; scopes?: string[] }>(idb);
     if (what.startsWith('a restore')) expect(meta.restoring).toContain(m3.id);
     else expect(meta.scopes).toEqual([]);
     expect(messages(a)).not.toContain(m3.entity_id); // what the tab showed, before it went

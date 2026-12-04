@@ -5,7 +5,7 @@
 // whatever its awaits were doing when it lost the lock (Kimi r8–r10 findings 1 and 2). The real core,
 // the real persist.ts over a fake IndexedDB, two tabs of one browser (browser.test.kit.ts).
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { browser, CHANNEL, device, FakeSocket, persistOf, seededBrowser, settle, sharedWrites, SPACE, tab, welcome, type FakeLocks, type Req } from './browser.test.kit';
+import { browser, CHANNEL, device, FakeSocket, persistOf, seededBrowser, settle, sharedWrites, SPACE, tab, welcome, type FakeLocks, type Req, metaOf } from './browser.test.kit';
 import { ONE_TAB_TEXT } from '../notices';
 
 let locks: FakeLocks;
@@ -100,7 +100,7 @@ describe('a cancellation asked of a tab that loses the lock mid-save (finding 2)
     expect(answer).toBeInstanceOf(Error);
     expect((answer as unknown as Error).message).toBe(ONE_TAB_TEXT);
     // nothing of the cancellation reached the disk, so M is still presented as held, not cancelled
-    const meta = idb.read('kv', 'meta') as { dropped?: string[] };
+    const meta = metaOf<{ dropped?: string[] }>(idb);
     expect(meta.dropped ?? []).not.toContain(m);
     expect(idb.read('ops', m)).toBeDefined();
     expect(Object.keys(b.heldUntil)).toEqual([mEntity]);
@@ -141,7 +141,7 @@ describe('a fence that survives a wipe (r11 finding 4)', () => {
     release();
     await settle(40);
     expect(idb.keys('ops')).not.toContain(y); // nothing of the old account in the new store
-    const meta = idb.read('kv', 'meta') as { account?: string; local_order?: string[] } | undefined;
+    const meta = metaOf<{ account?: string; local_order?: string[] } | undefined>(idb);
     expect(meta?.account).not.toBe('a1');
     expect(meta?.local_order ?? []).not.toContain(y);
     expect((idb.read('kv', 'device') as { account_id: string }).account_id).toBe('a9');

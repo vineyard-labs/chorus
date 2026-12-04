@@ -5,7 +5,7 @@
 // what it shows is always what a cold start from the same disk shows (Kimi r11 finding 1). The real
 // core, the real persist.ts over a fake IndexedDB, two tabs of one browser (browser.test.kit.ts).
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { browser, FakeBus, FakeSocket, fromDisk, persistOf, seededBrowser, settle, SPACE, CHANNEL, tab, welcome, type Client, type Op, type Req } from './browser.test.kit';
+import { browser, FakeBus, FakeSocket, fromDisk, persistOf, seededBrowser, settle, SPACE, CHANNEL, tab, welcome, type Client, type Op, type Req, metaOf } from './browser.test.kit';
 
 beforeEach(() => {
   vi.useFakeTimers({ now: 1_800_000_000_000 });
@@ -52,7 +52,7 @@ describe('a tab that does not sync shows what is saved (finding 1)', () => {
     const sa = FakeSocket.all[0];
     sa.frame(welcome('e2', true));
     await settle(80);
-    expect((idb.read('kv', 'meta') as { restoring: string[] }).restoring).toContain(m3.id);
+    expect(metaOf<{ restoring: string[] }>(idb).restoring).toContain(m3.id);
     hidden();
     // then the server refuses the restore copies for good: a metadata-only change
     const push = openRestorePush(new Set())!;
@@ -155,9 +155,9 @@ describe('a follower never installs a build of two commits (r12 finding 1)', () 
     expect(armed).toBe(false);
     // meanwhile A commits C+1: X, with the restoring entry that hides it, under A's grant
     const grant = idb.read('kv', 'lock_grant') as { gen: number; token: string };
-    const meta = idb.read('kv', 'meta') as { restoring: string[] };
+    const meta = metaOf<{ restoring: string[] }>(idb);
     const persist = await persistOf('A', idb);
-    const commit = await persist.save({ ops: [x], meta: { ...meta, restoring: [...meta.restoring, x.id] }, hlc_last: idb.read('kv', 'hlc') as string }, { gen: grant.gen, token: grant.token });
+    const commit = await persist.save({ ops: [x], meta_json: JSON.stringify({ ...meta, restoring: [...meta.restoring, x.id] }), hlc_last: idb.read('kv', 'hlc') as string }, { gen: grant.gen, token: grant.token });
     expect(commit).not.toBeNull();
     const tell = () => new FakeBus().postMessage({ t: 'changed', commit });
     if (when === 'heard while building') tell();

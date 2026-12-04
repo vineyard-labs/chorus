@@ -2,7 +2,8 @@
 // Durable protocol logic is in chorus-core (WebReplica); ephemeral typing stays in TypeScript.
 import { WebReplica, newId } from '../core/pkg/chorus_wasm.js';
 import type { SwitchRow } from '../front.svelte';
-import { claimGeneration, fenceHolds, FenceLost, loadCommit, loadHead, loadOps, mergeJournal, onBehalf, onStorageWait, save, saveDevice, saveSnapshot, type Changes, type DeviceRecord, type Fence, type Head, type SignedOut, type Snapshot, type StorageWait } from './persist';
+import { claimGeneration, fenceHolds, FenceLost, isLegacyRow, isSavedRow, loadCommit, loadHead, loadOps, onBehalf, onStorageWait, readChanges, save, saveDevice, saveSnapshot, type Changes, type DeviceRecord, type Fence, type Head, type RecordChanges, type SavedRow, type SignedOut, type Snapshot, type StorageWait, type StoredRow } from './persist';
+import { forgetJournalled, journalled, journalRows } from './journal';
 import { eraseKeptCopy, erasedHere, forgetErased, forgetTab } from './erase';
 import { apiBase, renew } from './device';
 import { ONE_TAB_TEXT, slowDown } from '../notices';
@@ -67,7 +68,8 @@ export interface Interval {
   end_at: number | null;
 }
 
-/** Between the tabs of one browser (SYNC §6.1): `ops` a tab made, for the syncing tab to send;
+/** Between the tabs of one browser (SYNC §6.1): `local`, the record rows a tab wrote itself and saved
+ * (its own unsent writes, `local_ids`, in the copy `store`), for the syncing tab to send;
  * `changed` that the syncing tab committed a change of the shared state (the new commit count: the
  * other tabs build again from what is saved, D-481); its `status`, asked for with `hello`. A
  * signed-out browser's copy was `erased`, or the browser was `relinked` (D-152, D-153): every tab
@@ -78,7 +80,7 @@ type BusMessage =
   | { t: 'read-receive'; frame: ReadFrame }
   | { t: 'hello' }
   | { t: 'status'; status: Status }
-  | { t: 'ops'; ops: { id: string }[] }
+  | { t: 'local'; v: 2; store: string; rows: SavedRow[] }
   | { t: 'changed'; commit: number }
   | { t: 'ask'; req: string; act: 'dismiss' | 'cancel-held'; id: string }
   | { t: 'answer'; req: string; ok: boolean; refused?: boolean }
@@ -104,42 +106,44 @@ class Refused extends Error {
   constructor() { super(ONE_TAB_TEXT); }
 }
 
-/** Two sets of changes as one save: the later copy of an op wins, and the latest metadata. */
-/** Where ops not yet in IndexedDB wait when the page goes away (`pagehide` allows only
- * synchronous work, and localStorage is synchronous). */
-const UNSAVED = 'chorus-unsaved-ops';
-
-/** Added to what is there: the tabs of a browser share the key, and a browser quitting takes
- * them all at once. With nothing unsaved here, an older journal stays as it is. */
-function journalUnsaved(ops: { id: string }[]): void {
-  try {
-    if (ops.length) localStorage.setItem(UNSAVED, JSON.stringify(mergeJournal(localStorage.getItem(UNSAVED), ops)));
-  } catch {
-    // no localStorage (private mode, full): IndexedDB's own write may still land
-  }
+/** Put what the journals hold for this copy and device into IndexedDB before anything is read: only
+ * where no copy is stored (`own-ops`), then clear the journals of exactly what was committed. Rows
+ * only: the core puts this device's unconfirmed writes back in the outbox when it opens
+ * (relist_unsent), against the saved metadata. */
+async function restoreUnsaved(store: string, device: string): Promise<void> {
+  const { rows, legacy } = journalled(store, device);
+  if (!rows.length && !legacy.length) return;
+  await save({ ops: [...rows, ...legacy], hlc_last: '' }, ownOps(store));
+  forgetJournalled(store, device, rows, legacy);
 }
 
-/** Put a journal from the last page into IndexedDB before the ops are read. Ops only: the core
- * puts this device's unconfirmed ops back in the outbox when it opens (relist_unsent). */
-async function restoreUnsaved(store: string): Promise<void> {
-  let ops: { id: string }[] = [];
-  try {
-    ops = JSON.parse(localStorage.getItem(UNSAVED) ?? '[]');
-  } catch {
-    return;
+/** A failed save and the packet after it, as one save, in the order they happened: a later copy of
+ * a row wins over an earlier one or an earlier removal, a later removal over an earlier copy, and the
+ * latest metadata. */
+function mergeChanges(a: Changes | null, b: RecordChanges): Changes {
+  const ops = new Map<string, StoredRow>((a?.ops ?? []).map((o) => [o.id, o]));
+  const removed = new Set(a?.removed ?? []);
+  for (const o of b.ops) {
+    ops.set(o.id, o);
+    removed.delete(o.id);
   }
-  if (!Array.isArray(ops) || !ops.length) return;
-  await save({ ops, hlc_last: '' }, ownOps(store));
-  try { localStorage.removeItem(UNSAVED); } catch { /* kept: saving it again is harmless */ }
+  for (const id of b.removed) {
+    ops.delete(id);
+    removed.add(id);
+  }
+  return { ops: [...ops.values()], removed: [...removed], meta_json: b.meta_json ?? a?.meta_json, hlc_last: b.hlc_last };
 }
 
-function mergeChanges(a: Changes | null, b: Changes): Changes {
-  if (!a) return b;
-  const ops = new Map<string, { id: string }>();
-  for (const o of [...a.ops, ...b.ops]) ops.set(o.id, o);
-  const removed = new Set([...(a.removed ?? []), ...(b.removed ?? [])]);
-  for (const id of ops.keys()) if ((b.removed ?? []).includes(id)) ops.delete(id);
-  return { ops: [...ops.values()], removed: [...removed], meta: b.meta ?? a.meta, hlc_last: b.hlc_last };
+/** Saved rows the core may read: record rows, and older rows that claim no receipt. An older row
+ * that claims one is damaged (an older Chorus never saved a receipt): it stays on the disk as it is,
+ * is reported, and is not handed to the core as evidence (relay design §3). */
+function readable(rows: StoredRow[]): StoredRow[] {
+  const kept = rows.filter((r) => isSavedRow(r) || isLegacyRow(r));
+  if (kept.length < rows.length) {
+    const damaged = rows.filter((r) => !kept.includes(r)).map((r) => (r as { id?: unknown }).id);
+    console.warn('saved rows in an older form that claim a receipt are kept but not read', damaged);
+  }
+  return kept;
 }
 
 type Listener = () => void;
@@ -216,7 +220,7 @@ export class SyncClient {
   private leader = false;
   /** This tab holds the lock but isn't the syncing tab yet (opening, or reading what the last one
    * saved): ops other tabs send meanwhile wait here, and go out once it is (D-467). */
-  private waitingOps: { id: string }[] | null = null;
+  private waitingOps: SavedRow[] | null = null;
   /** Lets go of the lock while this tab holds it. */
   private release: (() => void) | null = null;
   /** The lock generation this tab raised when the lock was granted to it (SYNC §6.5 fencing): every
@@ -253,12 +257,17 @@ export class SyncClient {
   private unsaved: Changes | null = null;
   /** Frames whose save failed (the disk is full): they go once a save after them commits, on the
    * socket they were made for; never before (SYNC §6.5: no frame without a committed save). */
-  private unsentFrames: { ws: WebSocket | null; frames: unknown[] } | null = null;
+  private unsentFrames: { ws: WebSocket | null; frames: string[] } | null = null;
   /** Socket writes, one after another (`sendFenced`): each re-checks the fence right before it. */
   private wire: Promise<void> = Promise.resolve();
-  /** Ops made here that aren't in IndexedDB yet: written to localStorage if the page goes away
-   * before they are (a reload right after an offline send lost the message, CI1). */
-  private notSaved = new Map<string, { id: string }>();
+  /** Rows this device wrote here itself (the core's `local_ids`: creates, imports, a cancel's delete,
+   * another tab's handed-over writes) that aren't in IndexedDB yet: journalled to localStorage if the
+   * page goes away before they are (a reload right after an offline send lost the message, CI1), and
+   * handed to the next replica this tab builds. Never another device's or the server's copy. */
+  private notSaved = new Map<string, SavedRow>();
+  /** The server sent a frame the core refused (`onFrameRecords`): until a page is accepted again, a
+   * welcome doesn't reset the backoff. */
+  private streamRefused = false;
   /** Saving on this device is failing: the app says so. */
   storageFull = false;
   /** This tab's storage waits for tabs of an older Chorus to close (`blocked`), or a newer Chorus
@@ -312,8 +321,9 @@ export class SyncClient {
     if (first && !isNoLocks(first) && this.fence === first) this.waitingOps = [];
     // the replica and outbox are the only copy of offline work: ask not to be evicted
     void keepStorage();
-    await restoreUnsaved(this.store);
-    addEventListener('pagehide', () => { if (!this.erased) journalUnsaved([...this.notSaved.values()]); });
+    await restoreUnsaved(this.store, this.device.device_id);
+    const device = this.device.device_id;
+    addEventListener('pagehide', () => { if (!this.erased) journalRows(this.store, device, [...this.notSaved.values()]); });
     // Older saved devices predate the admin capability in the enrolment response.
     if (this.device.is_admin === undefined && navigator.onLine) {
       try { this.device = await renew(this.device); } catch { /* reconnect will retry auth later */ }
@@ -378,15 +388,17 @@ export class SyncClient {
    */
   private async openSaved(p: Head, digest: string, begun?: (r: WebReplica) => void): Promise<{ replica: WebReplica; adopted: boolean; current: boolean }> {
     const dev = this.device!;
-    const replica = WebReplica.begin(dev.device_id, nodeOf(dev.short_id), p.meta ? JSON.stringify(p.meta) : '', p.hlc);
+    const replica = WebReplica.begin(dev.device_id, nodeOf(dev.short_id), p.meta, p.hlc);
     begun?.(replica);
     let after: string | undefined;
     for (;;) {
-      const ops = await loadOps(after, OPS_PER_READ);
-      if (!ops.length) break;
-      replica.addOps(JSON.stringify(ops));
-      after = ops[ops.length - 1].id;
-      if (ops.length < OPS_PER_READ) break;
+      const rows = await loadOps(after, OPS_PER_READ);
+      if (!rows.length) break;
+      // record rows go as stored (`json` a string inside them); an older row is serialised once
+      const kept = readable(rows);
+      if (kept.length) replica.addRecords(JSON.stringify(kept));
+      after = rows[rows.length - 1].id;
+      if (rows.length < OPS_PER_READ) break;
       await yieldToUi();
     }
     const current = (await loadCommit()) === p.commit;
@@ -414,7 +426,7 @@ export class SyncClient {
       ({ replica, adopted, current } = await this.openSaved(p, this.openingSnapshot?.digest ?? ''));
       // ops made here while opening that are not on the disk yet: this tab's own
       const unsaved = [...this.notSaved.values()];
-      if (unsaved.length) replica.adoptLocal(JSON.stringify(unsaved), Date.now());
+      if (unsaved.length) replica.adoptLocalRecords(JSON.stringify(unsaved), Date.now());
       this.replica = replica;
       old.free();
     }
@@ -566,7 +578,7 @@ export class SyncClient {
           }
           // ops made here that are not on the disk: this tab's own, through the outbox rules
           const unsaved = [...this.notSaved.values()];
-          if (unsaved.length) replica.adoptLocal(JSON.stringify(unsaved), Date.now());
+          if (unsaved.length) replica.adoptLocalRecords(JSON.stringify(unsaved), Date.now());
           this.replica = replica;
           this.builtCommit = p.commit;
           old.free();
@@ -633,7 +645,7 @@ export class SyncClient {
     }
     // ops made here that a failed save kept off the disk: this tab's own, through the outbox rules
     const unsaved = [...this.notSaved.values()];
-    if (unsaved.length) replica.adoptLocal(JSON.stringify(unsaved), Date.now());
+    if (unsaved.length) replica.adoptLocalRecords(JSON.stringify(unsaved), Date.now());
     this.replica = replica;
     this.builtCommit = p.commit;
     old.free();
@@ -652,7 +664,7 @@ export class SyncClient {
     if (this.status === 'signed-out' || !this.replica) return true;
     // a status shown so far was the last syncing tab's; this one holds no socket yet
     this.status = 'offline';
-    if (waiting.length) this.replica.adoptLocal(JSON.stringify(waiting), Date.now());
+    if (waiting.length) this.replica.adoptLocalRecords(JSON.stringify(waiting), Date.now());
     this.changed();
     this.connect();
     return true;
@@ -701,16 +713,18 @@ export class SyncClient {
       this.emit();
       return;
     }
-    if (m.t === 'ops' && this.waitingOps) {
-      this.waitingOps.push(...m.ops); // joins the outbox once this tab syncs (`lead`)
+    // another tab's own writes, in another copy of the database (a wipe came between): not this one's
+    if (m.t === 'local' && (m.v !== 2 || m.store !== this.store)) return;
+    if (m.t === 'local' && this.waitingOps) {
+      this.waitingOps.push(...m.rows); // joins the outbox once this tab syncs (`lead`)
       return;
     }
     if (this.leader) {
       if (m.t === 'typing-send') this.transmitTyping(m.frame);
       if (m.t === 'hello') this.bus?.postMessage({ t: 'status', status: this.status } satisfies BusMessage);
       if (m.t === 'ask') void this.answer(m);
-      if (m.t === 'ops' && m.ops.length) {
-        this.changed(JSON.parse(this.replica.adoptLocal(JSON.stringify(m.ops), Date.now())) as unknown[]);
+      if (m.t === 'local' && m.rows.length) {
+        this.changed(JSON.parse(this.replica.adoptLocalRecords(JSON.stringify(m.rows), Date.now())) as string[]);
         if (this.device) void flushUploads(this.device); // files staged with them
       }
       return;
@@ -751,7 +765,7 @@ export class SyncClient {
       this.open();
       this.beatTimer = setTimeout(() => this.move('offline'), WELCOME_WITHIN_MS);
     } else if (to === 'live') {
-      this.backoff = 1000;
+      if (!this.streamRefused) this.backoff = 1000;
       this.renewed = false;
       this.heard = Date.now();
       this.pinged = null;
@@ -777,7 +791,7 @@ export class SyncClient {
     }
     if (b.act === 'ping') {
       this.pinged = now;
-      this.sendFenced(ws, this.fence, [{ t: 'ping', clock: { wall: now, mono: null, boot_id: null } }]);
+      this.sendFenced(ws, this.fence, [JSON.stringify({ t: 'ping', clock: { wall: now, mono: null, boot_id: null } })]);
     }
     this.beatTimer = setTimeout(() => this.beat(), Math.max(0, b.next - now));
   }
@@ -979,7 +993,7 @@ export class SyncClient {
     const h = this.heldUntil[messageId];
     if (!h || !this.replica?.cancelHeld(h.op)) return Promise.resolve(false);
     // what waited on it goes now, not at some later event (Astra r7 #10): a pump
-    return this.durably(this.changed(JSON.parse(this.replica.tick(Date.now())) as unknown[]));
+    return this.durably(this.changed(JSON.parse(this.replica.tickRecords(Date.now())) as string[]));
   }
 
   private async durably(saved: Promise<Saved>): Promise<boolean> {
@@ -1102,7 +1116,7 @@ export class SyncClient {
   ): string {
     if (!this.replica) throw new Error('not set up');
     const out = JSON.parse(
-      this.replica.create(
+      this.replica.createRecords(
         JSON.stringify({
           kind,
           scope,
@@ -1114,7 +1128,7 @@ export class SyncClient {
         JSON.stringify({ now: Date.now(), tz_offset_min: -new Date().getTimezoneOffset() }),
         randomBytes(),
       ),
-    ) as { op: { id: string }; frames: unknown[] };
+    ) as { op: { id: string }; frames: string[] };
     this.changed(out.frames);
     return out.op.id;
   }
@@ -1123,12 +1137,12 @@ export class SyncClient {
   importPluralkit(exportJson: string): number {
     if (!this.replica) throw new Error('not set up');
     const out = JSON.parse(
-      this.replica.importPluralkit(
+      this.replica.importPluralkitRecords(
         exportJson,
         this.accountScope,
         JSON.stringify({ now: Date.now(), tz_offset_min: -new Date().getTimezoneOffset() }),
       ),
-    ) as { added: number; frames: unknown[] };
+    ) as { added: number; frames: string[] };
     this.changed(out.frames);
     return out.added;
   }
@@ -1142,8 +1156,9 @@ export class SyncClient {
     if (!this.replica || this.status !== 'live') return Promise.reject(new Error("Not connected to the server right now."));
     if (!this.leader) return Promise.reject(new Error(ONE_TAB_TEXT));
     const replica = this.replica;
-    const frames = JSON.parse(replica.recheck()) as { scope: string }[];
-    const waiting = new Set(frames.map((f) => f.scope));
+    // sent as they are; read here only for the scope each asks about
+    const frames = JSON.parse(replica.recheckRecords()) as string[];
+    const waiting = new Set(frames.map((f) => (JSON.parse(f) as { scope: string }).scope));
     const total = waiting.size;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -1180,14 +1195,18 @@ export class SyncClient {
    * doesn't sync writes only the ops it made, never over a stored copy. Resolves `saved` once
    * committed, `fence` when the fence failed, `failed` when saving failed (retried, R29).
    */
-  private changed(frames: unknown[] = []): Promise<Saved> {
+  private changed(frames: string[] = []): Promise<Saved> {
     if (!this.replica) return Promise.resolve('failed'); // signed out: nothing more is written
     this.refresh();
     this.watchHeld();
-    const fresh = JSON.parse(this.replica.takeChanges()) as Changes;
-    for (const o of fresh.ops) this.notSaved.set(o.id, o);
+    const fresh = readChanges(this.replica.takeRecordChanges());
+    // this device's own unsent writes (the core's `local_ids`): the journal and the other tabs get
+    // only these, never a server copy, another device's write or a receipt
+    const local = new Set(fresh.local_ids);
+    const mine = fresh.ops.filter((r) => local.has(r.id));
+    for (const r of mine) this.notSaved.set(r.id, r);
     // made here while this tab gets ready to sync: they join the outbox it syncs from (`lead`)
-    if (this.waitingOps && !this.leader) this.waitingOps.push(...fresh.ops);
+    if (this.waitingOps && !this.leader) this.waitingOps.push(...mine);
     // a newer Chorus took the storage over: nothing more is written or sent from here (what this tab
     // made waits in `notSaved`, journalled when the page goes)
     if (this.storageWait === 'newer') {
@@ -1197,7 +1216,10 @@ export class SyncClient {
     const fence = this.leader ? this.fence : null;
     const ws = this.ws;
     const done: Promise<{ status: Saved; commit: number | null }> = this.saving.then(async () => {
-      const ch = fence ? mergeChanges(this.unsaved, fresh) : { ops: mergeChanges(this.unsaved, fresh).ops, hlc_last: '' };
+      // the syncing tab: everything, in one fenced transaction; another tab: only the rows it wrote
+      // itself and hasn't saved yet, never over a stored copy
+      const own = [...this.notSaved.values()];
+      const ch: Changes = fence ? mergeChanges(this.unsaved, fresh) : { ops: own, hlc_last: '' };
       let commit: number | null;
       try {
         commit = await save(ch, fence ?? ownOps(this.store));
@@ -1206,7 +1228,7 @@ export class SyncClient {
           this.lostFence(fence);
           return { status: 'fence', commit: null };
         }
-        this.unsaved = ch;
+        if (fence) this.unsaved = ch; // another tab's own rows wait in `notSaved`
         console.warn('saving on this device failed; trying again', e);
         if (!this.storageFull) {
           this.storageFull = true;
@@ -1220,8 +1242,9 @@ export class SyncClient {
         }
         return { status: 'failed', commit: null };
       }
-      this.unsaved = null;
-      for (const o of ch.ops) this.notSaved.delete(o.id);
+      if (fence) this.unsaved = null;
+      // saved: no longer journalled, unless a later copy of it came meanwhile
+      for (const o of ch.ops) if (isSavedRow(o) && this.notSaved.get(o.id)?.json === o.json) this.notSaved.delete(o.id);
       if (this.storageFull) {
         this.storageFull = false;
         this.emit();
@@ -1236,8 +1259,8 @@ export class SyncClient {
       if (fence && commit !== null) {
         this.builtCommit = commit;
         this.bus?.postMessage({ t: 'changed', commit } satisfies BusMessage);
-      } else if (!fence && ch.ops.length) {
-        this.bus?.postMessage({ t: 'ops', ops: ch.ops } satisfies BusMessage);
+      } else if (!fence && own.length) {
+        this.bus?.postMessage({ t: 'local', v: 2, store: this.store, rows: own } satisfies BusMessage);
       }
       // A clock-only save leaves the projection at the commit the replica already represented.
       return { status: 'saved', commit: fence ? this.builtCommit : null };
@@ -1265,7 +1288,7 @@ export class SyncClient {
     this.heldTimer = setTimeout(() => {
       this.heldTimer = null;
       if (!this.replica) return;
-      this.changed(JSON.parse(this.replica.tick(Date.now())) as unknown[]);
+      this.changed(JSON.parse(this.replica.tickRecords(Date.now())) as string[]);
     }, Math.max(0, held[0].until - Date.now()) + 50);
   }
 
@@ -1283,7 +1306,7 @@ export class SyncClient {
 
   private transmitTyping(frame: TypingInput): void {
     if (this.status !== 'live' || this.ws?.readyState !== WebSocket.OPEN) return;
-    if (this.typingThrottle.allow(frame.channel, frame.state === 'start', Date.now())) this.sendFenced(this.ws, this.fence, [frame]);
+    if (this.typingThrottle.allow(frame.channel, frame.state === 'start', Date.now())) this.sendFenced(this.ws, this.fence, [JSON.stringify(frame)]);
   }
 
   private receiveTyping(frame: TypingFrame): void {
@@ -1338,15 +1361,17 @@ export class SyncClient {
    * IndexedDB, and nothing is awaited between that read and the write: a tab whose grant went
    * meanwhile (its lock was taken after its save committed) sends nothing and steps down. The
    * server refuses an older generation's hello and pushes too (`stale_tab`), which closes the last
-   * gap: a read that was current and a write that left after a newer tab said hello.
+   * gap: a read that was current and a write that left after a newer tab said hello. Every frame is a
+   * complete wire string, sent as it is: the core's frames exactly as Rust wrote them (D-488 phase
+   * 2C), never parsed and written again here.
    */
-  private sendFenced(ws: WebSocket | null, fence: Fence | null, frames: unknown[]): void {
+  private sendFenced(ws: WebSocket | null, fence: Fence | null, frames: string[]): void {
     if (!frames.length || !ws || !fence) return;
     this.wire = this.wire.then(async () => {
       const holds = await fenceHolds(fence).catch(() => false);
       if (!holds) return this.lostFence(fence);
       if (this.fence !== fence || ws !== this.ws || ws.readyState !== WebSocket.OPEN) return;
-      for (const f of frames) ws.send(JSON.stringify(f));
+      for (const f of frames) ws.send(f);
     });
   }
 
@@ -1390,12 +1415,18 @@ export class SyncClient {
       this.replica!.setFence(this.fence && 'gen' in this.fence ? this.fence.gen : undefined);
       // like every frame: after the save of what connecting changed (what the window dropped leaves
       // storage too), through the fenced send
-      this.changed([JSON.parse(this.replica!.connect(JSON.stringify(clock), this.device!.session))]);
+      this.changed([this.replica!.connect(JSON.stringify(clock), this.device!.session)]);
     };
     ws.onmessage = (ev) => {
       if (this.ws !== ws) return;
       this.heard = Date.now(); // any frame is life (the heartbeat)
-      const frame = JSON.parse(ev.data as string);
+      // read here only to route it (typing, reads, errors, the welcome); the core reads the text itself
+      // and decides, so a frame this can't read still goes to the core (and is refused there)
+      let frame: Record<string, any> = {}; // eslint-disable-line @typescript-eslint/no-explicit-any
+      try {
+        const f: unknown = JSON.parse(ev.data as string);
+        if (f && typeof f === 'object' && !Array.isArray(f)) frame = f as Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+      } catch { /* the core refuses it below */ }
       if (frame.t === 'pong') return; // says nothing more
       if (frame.t === 'typing') {
         this.receiveTyping(frame as TypingFrame);
@@ -1428,7 +1459,14 @@ export class SyncClient {
         void flushUploads(this.device);
         void this.keepFiles();
       }
-      const out = JSON.parse(this.replica!.onFrame(ev.data as string, Date.now())) as unknown[];
+      let out: string[];
+      try {
+        out = JSON.parse(this.replica!.onFrameRecords(ev.data as string, Date.now())) as string[];
+      } catch (e) {
+        this.refused(ws, e);
+        return;
+      }
+      if (frame.t === 'ops' || frame.t === 'caught') this.streamRefused = false;
       if (frame.t === 'welcome' && frame.reconcile) void this.reuploadAfterRestore();
       this.changed(out);
       if (frame.t === 'caught') this.caughtWatch?.(frame.scope);
@@ -1436,6 +1474,19 @@ export class SyncClient {
     ws.onclose = () => {
       if (this.ws === ws) this.move('offline');
     };
+  }
+
+  /**
+   * The core refused a frame of `ws` (`onFrameRecords`): nothing of it was applied, and it refuses
+   * every later frame of that socket until the next connect. Close it and connect again after the
+   * backoff. The hello goes through `changed`, after the saves of the pages accepted before it, so it
+   * resumes from the durable cursor. Until a page is accepted again a welcome doesn't reset the
+   * backoff, so a server that keeps sending what this device refuses isn't asked every second.
+   */
+  private refused(ws: WebSocket, e: unknown): void {
+    console.warn('sync: a frame from the server was refused; connecting again', e);
+    this.streamRefused = true;
+    if (this.ws === ws && (this.status === 'connecting' || this.status === 'live')) this.move('offline');
   }
 
   reconnectNow(): void {

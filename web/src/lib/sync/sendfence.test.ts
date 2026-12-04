@@ -4,7 +4,7 @@
 // cancelled (Kimi r11 finding 2). The server refuses an older generation too (sync_e2e). The real
 // core, the real persist.ts over a fake IndexedDB, two tabs of one browser (browser.test.kit.ts).
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { browser, CHANNEL, FakeSocket, seededBrowser, settle, SPACE, tab, welcome, type FakeLocks } from './browser.test.kit';
+import { browser, CHANNEL, FakeSocket, seededBrowser, settle, SPACE, tab, welcome, type FakeLocks, opOf } from './browser.test.kit';
 
 let locks: FakeLocks;
 beforeEach(() => {
@@ -118,7 +118,7 @@ describe('a send after its save committed, checked again just before the socket 
       expect(again).toBeDefined();
       sb.frame({ t: 'ack', batch: again!.batch, results: [{ id: m, error: { code: 'slow_mode', message: 'wait', retry: true, retry_after_ms: 20_000 } }] });
       await settle();
-      const copy = { ...(idb.read('ops', m) as Record<string, unknown>), seq: 4, account_id: 'a1', device_id: 'd1', received_at: Date.now(), occurred_at: Date.now() };
+      const copy = { ...(opOf(idb, m) as Record<string, unknown>), seq: 4, account_id: 'a1', device_id: 'd1', received_at: Date.now(), occurred_at: Date.now() };
       expect(await b.cancelHeld(mEntity)).toBe(true);
       await settle();
       resume();

@@ -14,7 +14,9 @@ export function readSnapshot(snapshot: Snapshot | null, { commit, meta }: Pick<H
   if (!snapshot || snapshot.commit !== commit) return null;
   try {
     if (!projectionSnapshotCompatible(snapshot.digest)) return null;
-    if (!snapshotShows(meta ? JSON.stringify(meta) : '', snapshot.shown ?? '')) return null;
+    // the saved metadata as the core's text (`Head.meta`: what it wrote, or an older object
+    // serialised once), never read into a JavaScript object here
+    if (!snapshotShows(meta, snapshot.shown ?? '')) return null;
     const p: unknown = JSON.parse(snapshot.projection);
     if (!record(p) || !record(p.rows) || !record(p.sets) || !record(p.fronts) ||
       (p.front_systems !== undefined && !record(p.front_systems)) ||

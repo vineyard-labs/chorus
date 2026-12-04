@@ -371,8 +371,9 @@ in a toast.
   syncs**: the holder of the `chorus-sync` Web Lock.
   - **The syncing tab** runs the socket and owns the shared metadata (cursors, outbox order,
     clock) in IndexedDB.
-  - **Other tabs** stay fully usable. They save only the ops they make, send them over the
-    `chorus-sync` `BroadcastChannel` (the leader `adoptLocal`s and sends them), build their
+  - **Other tabs** stay fully usable. They save only the rows they write themselves (the core's
+    `local_ids`), send them over the `chorus-sync` `BroadcastChannel` (`{t:'local', v:2, store, rows}`;
+    the leader `adoptLocalRecords` and sends them), build their
     replica again from what is saved whenever the leader tells them it committed a change (a
     commit count, never the change itself: D-481), and show its status. They never write the shared metadata: a
     dismissal from *Sync issues* or a held op's cancel goes to the syncing tab and is answered
@@ -434,9 +435,33 @@ in a toast.
     of the metadata can't lose an op.
   - **A save that fails** (the browser's storage is full) is kept and tried again with the next
     one, and the app says so until one succeeds.
-  - **Ops not yet in IndexedDB** when a tab goes away are journalled to localStorage
-    (`chorus-unsaved-ops`) on `pagehide`. Tabs share the key, so each adds its ops to what is
-    there, by op id, instead of replacing it (a quitting browser hides every tab at once).
+  - **Rows not yet in IndexedDB** when a tab goes away are journalled to localStorage
+    (`chorus-unsaved-records`, `{v:2, groups:[{store, device, rows}]}`) on `pagehide`: only this
+    device's own unsent writes (`local_ids`), never a server copy, another device's write or a
+    receipt. Tabs share the key, so each adds its rows to what is there, by id, instead of replacing
+    it (a quitting browser hides every tab at once). The next start imports only its own copy's and
+    device's group, never over a stored copy, and then removes only the entries it committed, so a
+    racing `pagehide` keeps what it added. An older Chorus's `chorus-unsaved-ops` is still imported
+    the same way. An entry that does not read as an unsigned op (for example, one that claims a
+    receipt) stays in that key. A journal that cannot be read is set aside
+    (`chorus-unsaved-records.unreadable.N`), not overwritten.
+  - **Storage format (D-488 phase 2C).** The web host uses the core's record-aware contract.
+    - IndexedDB `chorus` is at version 3. `ops` rows are `{id, record_format: 1, json}` with `json`
+      the record exactly as Rust wrote it. `kv["meta"]` is the core's metadata text. Neither is
+      parsed in JavaScript.
+    - Rows and metadata an older Chorus saved (plain objects) are read as they are until a save
+      rewrites them. The 2→3 upgrade changes nothing.
+    - An older row that claims a receipt is kept but never read (`console.warn`).
+    - Every frame is the core's wire string, sent unchanged. Host frames (ping, typing) are encoded
+      once.
+    - A frame `onFrameRecords` refuses closes the socket. The next connect resumes from the saved
+      cursor after the backoff, and a welcome does not reset the backoff until a page is accepted
+      again.
+    - While a tab of an older Chorus holds the database at version 2, the open waits and says so
+      before the app mounts ("close its other tabs"). Nothing is deleted or opened twice.
+    - When a newer Chorus upgrades the database, this tab closes its handle, lets go of the lock and
+      socket, and asks for a reload.
+    - Record pushes stay off until Phase 2 negotiation.
   - **The connection** (SYNC §6.5, D-148): the syncing tab pings a socket that has been quiet for
     25 s and drops it 10 s later if nothing came back, so a laptop waking from sleep or a dropped
     idle socket doesn't stay "Live".
