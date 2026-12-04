@@ -202,6 +202,26 @@ android/
   and store threads alike: status, the current socket (numbered), backoff and a renewal in flight
   can't disagree, a frame or close from a socket that is no longer current changes nothing, and
   "caught up" is reported only while the socket that delivered the frame is still the live one.
+- **Storage format (D-488 phase 2C).** Android uses the core's record-aware contract
+  (`CoreReplica.restoreRecords`, `takeRecordChanges`, `onFrameRecords`, `createRecords`, …).
+  - Room `chorus-secure.db` is at version 2 with version 1's tables. `ops.json` is the record exactly as Rust
+    wrote it (the packet row's `json`) and `kv["meta"]` the core's metadata text; neither goes through
+    `JSONObject` (`RecordPacket` reads only the packet around them and refuses anything but `v` 2 rows of
+    format 1 before writing).
+  - The 1→2 step changes nothing (`MIGRATION_1_2`): rows an older Chorus wrote (its `JSONObject` text) are bare
+    records the core reads as they are until a save rewrites them. There is no destructive fallback, so an older
+    build refuses to open version 2 and leaves the file; a failed upgrade leaves version 1 (the open helper's
+    transaction). The SQLCipher key and the plaintext-copy migration are unchanged.
+  - Every frame is the core's wire string, sent unchanged and in order; the typing frame is encoded once. The
+    host's look at an incoming frame tolerates text it can't read: the core decides.
+  - A frame `onFrameRecords` refuses closes the socket (`SyncLink.Event.Refused`). The next connect comes after
+    the backoff, and its hello, made on the store thread after the earlier pages' saves, resumes from the saved
+    cursor. Until an `ops` page or `caught` is accepted again (`Event.Accepted`), a welcome resets neither the
+    backoff nor the failure count (the web's choice).
+  - `local_ids` is read by nothing: Android has one process and no journal or handoff of unsaved writes (a failed
+    save stops at `StorageError`, and the next start reads the disk).
+  - Tests: `ReplicaMigrationTest` and `RecordRowsTest` run on a real SQLite file laid out from Room's exported
+    schemas (`RoomFiles.kt`, xerial sqlite-jdbc): Room itself needs a device.
 - "Caught up" is core's `Replica::settled()` (nothing of the engine's own due: catch-up, check,
   repair, a check waiting for a restore window, a restore copy, held ones included) with a new
   outbox holding only held ops. A background sync work keeps its socket until then, so it never

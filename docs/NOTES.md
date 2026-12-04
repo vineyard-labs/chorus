@@ -3892,3 +3892,16 @@ way:
   (later ones wait, as they would behind a slow commit).
 - **Name the kit `*.test.kit.ts`.** Vitest runs `*.test.ts` only, and the source scans skip
   `.test.` files, so a helper with that name is neither a test suite nor scanned as app code.
+
+## Android on the record-aware contract (D-488 phase 2C, 2026-12-05)
+
+- **The UniFFI Kotlin bindings are generated and gitignored** (`android/core-bridge/src/main/kotlin/uniffi/`).
+  A worktree keeps whatever was generated last: after the FFI gains methods, regenerate them
+  (`pwsh scripts/build-android-core.ps1 -Debug`, or only its `uniffi-bindgen generate --library` step against
+  the host `chorus_ffi.dll`) or Kotlin won't see them. The jniLibs `.so` files are stale the same way.
+- **The JVM tests' org.json refuses a duplicate key** (Android's own keeps the last). The receipt fixture
+  has one, so a host that parses a frame first and drops what it can't read would drop a valid page in
+  tests and maybe not on a phone. The host's look at a frame is optional; the core decides.
+- **Room can't open on the JVM here** (no Robolectric, no device). The migration and storage tests run on a
+  real SQLite file made from `app/schemas/*.json` (`RoomFiles.kt`); a device check of the real open
+  helper (old APK with data → new APK, and the downgrade refusal) is still worth doing before a deploy.
