@@ -1121,36 +1121,27 @@ per space, the account the person accepted at the ask (for older epochs, below).
 A device never moves its head to an epoch that does not descend from it, except by an ask the
 person opens or by "Forget this chat's keys on this device" (below).
 
-**Two successors of one epoch.** The server keeps one live successor per epoch (§4.8), so two
-that both verify mean a dishonest server, a signed-out key (§4.7 "What remains") or a server
-restored from a backup to which devices pushed again (§8). Whenever a device is shown two live
-successors of **any** epoch f on its chain (its head or any ancestor back to epoch 1 / its anchor)
-or on a path it is linking, whose signatures both **verify** (even if one later became suspect),
-it follows neither by L1 and lists the chat in Sync issues ("This chat's keys split in two").
-Whether it also halts depends on what counts now (D-470 r4, r3 review C):
+**Forks (D-470).** At a parent f group *all* verifying live child statements by their exact
+reference. Inspect forks on the accepted branch and paths being linked, including ancestors.
+Report competing statements in Sync issues. Ignore an unverifiable statement for selection.
+Apply the following once to the whole group, on each sync:
 
-- **Halt** when both branches' steps from f count on f now, or when the branch its head is on
-  (or, with no head on either branch, every branch) does not count: it **stops sealing** in the
-  space (messages, edits, attachments, checkpoints and card writes wait in `pending_seal`), keeps
-  its head (reading stays sticky) and asks, the ask offering each branch with its signer and its
-  warning.
-- **No halt** when the device's head is on a branch whose step from f counts now and the other
-  branch's step does not (its signature is suspect, or fails to count on f otherwise): the other
-  branch stays in Sync issues only. A key that is already signed out therefore can't stop a chat
-  by signing branches off old epochs.
+| State at f | Action |
+| --- | --- |
+| A stored choice names a child. | Stay on that branch. Report every sibling, including a third or later one, without another fork prompt. If the chosen child loses authority, hold affected writes and use ordinary repair or an explicit warned Ask for that branch. A new sibling never triggers that Ask. |
+| No choice, exactly one child counts. | From f, or from before f on an eligible L1 path, follow that child when the usual holding/key tests pass. If already on it, continue. With a head on a different child, hold writes and ask before switching. |
+| No choice, several children count. | Hold writes and ask. Only when the head is on no child may an unambiguous counting L2 checkpoint select one according to Checkpoints. |
+| No choice, none counts. | Hold writes and repair. After full sync offer only held, verifiable candidates with the raw signer warnings. If none qualifies, await a fresh invitation. |
 
-**Resolving a fork.** Opening the ask on a branch records locally `fork_choice(f) = the chosen
-branch's kid` and moves the head there if it is not already on it; the halt for f ends, and a
-later record on the other branch of f is reported, never a reason to halt again. A further
-successor of f other than both known ones is a new fork. While the device has **no head on either
-branch** (its head is null, or at or before f and untouched on either branch), its own account's
-counting checkpoint on one branch (L2) also picks it and records the choice; once its head is on
-one branch, a counting checkpoint on the other is a conflict to report, never a branch switch.
-"Forget this chat's keys on this device" clears every `fork_choice`. No kid order, no later
-epoch built on a branch (the key that signed the branch can sign its continuation too) and no
-server order picks one. This is the only fork rule (D-470 r2): the lower-kid choice of D-246 and
-D-255 is withdrawn. After an honest restore, the person picks the branch the server keeps (it
-refuses writes under the other, `stale_key`), as for any fork: refuse, don't merge.
+With no head, L2 or Ask establishes an anchor; the mere existence of one counting child never
+bootstraps L1. Ordinary automatic L1 following of a sole child does not record a person's
+choice: a genuinely competing counting child seen later requires a decision. An explicit Ask
+choice or eligible L2 fork selection records `fork_choice(parentRef) = childRef` with the head
+atomically and survives restart. A different choice needs the person's explicit action; Forget
+clears local choices. An old-key sibling alone cannot halt a healthy branch or repeatedly
+reopen a resolved fork. A server restored to another branch may still refuse writes on the
+chosen branch as stale. The person can explicitly choose the applied branch; no kid ordering,
+server label or longer continuation makes that choice.
 
 **Own epochs are accepted once applied.** A device that writes an epoch pushes it alone (§4.8
 "Epochs go alone": its `grants` in the same record; space epochs are not part of stage 2's
@@ -1336,8 +1327,7 @@ epochs and root changes:
    and, if a full sync doesn't bring it, lists "This chat's keys are incomplete on this device"
    and offers the ask. A signature that doesn't count: Sync issues, stops sealing, and the ask.
    Two verifying successors of h or any ancestor on its chain: the fork rule (Sync issues; it
-   halts and asks only as "Two successors of one epoch" says, and not at a fork point it has a
-   `fork_choice` for);
+   handles the whole group once under Forks, including any saved choice);
 4. (before pushing or resealing space outbox ops) writes the successors now due on its head (a
    `revoke` or `leave` it learned), each alone if it may write epochs there — skipping the 0–30 s
    random wait whenever `pending_seal` or held outbox ops wait — waits for `applied` and adopts
@@ -1359,11 +1349,16 @@ device holds a verified current exchange key of the other) and the DM has no epo
   the same id and no ops) makes the caller no creator of it. The pending start belongs to the
   creating account: any of its devices writes epoch 1 from `keys::due` (after the 0–30 s wait, or
   at once when writes wait), so it is not lost with the device that created the DM.
-- A DM a device **knew as a plain chat** (it held the DM while its own account or the other
-  account was not yet sealed, as it saw them: its account had no root, or it had no verified
-  exchange key of the other) is an existing plain DM. It is sealed automatically: any device of
-  either account that knew it so writes epoch 1 from `keys::due` as above, with no prompt, and
-  nothing freezes (writes wait in `pending_seal` only until epoch 1 is applied).
+- Persist `known_plain` for this account and DM id when this device actually presented the
+  established chat as plain or used it to send/receive an accepted plain message while plain
+  operation was allowed (§9.2). Require positive evidence at that time: the device's own
+  account was known unsealed, or completed peer setup-state sync explicitly reported the
+  peer unsealed. A migrated local conversation with evidence of that prior plain use qualifies.
+  A newly discovered id, a cache miss, an unfinished lookup or pending fingerprint/reset
+  verification never sets the bit. Keep it across restart; do not copy it from another device
+  or infer it retrospectively from missing keys. Re-evaluate on verified setup: either side
+  with this bit queues the automatic start and accepts the winner by L4, with no prompt.
+
 - Both sides may race. The server applies the first epoch 1 and refuses the other `conflict`
   (refuse, don't merge: D-320); the loser forgets its key and takes the winner by L4. Every
   device that may write epoch 1 accepts the applied one by L4, so both sides converge on it.
@@ -1550,21 +1545,14 @@ new messages until a person gives it keys.
   cannot sign. A genuine fresh member admission by grant permits B to sign. A non-counting
   successor claiming to promote B and a stale member rewrap both fail.
 
-- `space_link.json` `fork_no_checkpoint` (D-470 r2): head h, two verifying successors x and y of h
-  (or of an ancestor on the chain, even if one later turns suspect), no checkpoint: the head stays
-  h, nothing is sealed under h, x or y,
-  the chat is in Sync issues and the ask offers both; x with the lower kid is not taken; a later
-  epoch built on x changes nothing; a counting checkpoint of the account naming x then moves the
-  head to x (L2) while the device has no head on either branch; a device whose head was already on
-  x stays on x, stops sealing, reports y, asks, and treats a counting checkpoint on y as a
-  conflict (not a branch switch); opening the ask on x records `fork_choice(h) = x`, ends the halt,
-  and a later record on y is reported only; Forget clears the choice.
-  From the r3 review C (D-470 r4): `fork_restore_honest`: the server is restored from a backup
-  taken before E5; D1 pushes E5′ after E4 before D2 pushes its held E5 again (refused
-  `conflict`); a device holding both halts and asks, its person picks E5′ (the server's), the
-  halt ends and stays ended; `fork_suspect_other_branch_no_halt`: B's signed-out key signs E2″,
-  E3″ and so on off ancestors of a device's head years later: each is listed in Sync issues, none
-  halts sealing or asks.
+- `space_link.json` fork cases (D-470): from the parent, one counting child and one revoked
+  child advance to the counting child; on it, repeated non-counting siblings only report.
+  With no head require L2 or Ask. An honest restore gives two counting children: hold and
+  ask, or use unambiguous L2 before taking either branch. Once on one branch an opposite
+  checkpoint reports a conflict. Persist a choice, receive a third counting child, then a
+  fourth revoked one: stay on the chosen branch. When the choice later loses authority,
+  hold writes; repeated siblings do not prompt again. Forget resets the choice.
+
 - `space_link.json` `stale_recipient_key` (D-474 r2): a writer one root behind on B addresses B's
   wrap of E2 to B's older exchange key: the server refuses `stale_key`, the writer verifies B's
   newer root and writes E2 again; the first E2 shown anyway (the operator): another member's
@@ -1584,6 +1572,9 @@ new messages until a person gives it keys.
   `conflict`, B's device takes A's by L4, no prompt, no freeze; `dm_existing_dm_call`: B calls
   `POST /spaces {kind: "dm"}` on A's new DM, gets the same id with no ops, writes no epoch 1
   (not the creator, never knew it plain), and takes A's epoch 1 by L4.
+  A non-creator discovers an unopened new DM, sees the peer key pending, restarts, then verifies
+  it: no start, no L4, ordinary Ask. Repeat with a presented established plain chat whose peer
+  was explicitly unsealed; after restart and verified setup it automatically starts.
 - `space_checkpoint.json` (D-472): per `(scope, device)` reduction first, to the single greatest
   MAC-verifying op by `(root_epoch, op.hlc, op.id)` (higher `root_epoch` beats higher `op.hlc` on
   an older root), then the counting test on that winner, the entry inactive if the winner has
