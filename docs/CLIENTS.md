@@ -480,7 +480,9 @@ in a toast.
       parsed in JavaScript.
     - Rows and metadata an older Chorus saved (plain objects) are read as they are until a save
       rewrites them. The 2→3 upgrade changes nothing.
-    - An older row that claims a receipt is kept but never read (`console.warn`).
+    - An older row that claims a receipt is kept but never read (`console.warn`). A row in a wrapper this code
+      doesn't know goes to the core as stored, which refuses the open: nothing syncs without it, and it stays
+      on the disk (r16).
     - Every frame is the core's wire string, sent unchanged. Host frames (ping, typing) are encoded
       once.
     - A frame `onFrameRecords` refuses closes the socket. The next connect resumes from the saved

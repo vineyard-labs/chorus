@@ -143,6 +143,20 @@ describe('record rows are stored and handed back as the core wrote them', () => 
     expect(idb.read('ops', damaged.id)).toEqual(damaged); // kept as it is
     expect(vi.mocked(console.warn).mock.calls.some((c) => String(c[0]).includes('claim a receipt'))).toBe(true);
   });
+
+  it('a_row_in_a_wrapper_this_code_does_not_know_stops_the_open_instead_of_syncing_without_it', async () => {
+    // r16 medium: it was skipped as if it were the damaged older row above, and sync went on without it
+    const { idb, m } = await seededBrowser();
+    const unknown = { id: '0190a000-0000-7000-8000-0000000000c9', record_format: 2, json: '{"id":"0190a000-0000-7000-8000-0000000000c9"}' };
+    idb.seed('ops', unknown);
+    const a = await tab('A', idb);
+    await a.start();
+    await settle(20);
+    expect(FakeSocket.all.length).toBe(0); // nothing syncs without it
+    expect(vi.mocked(console.error).mock.calls.some((c) => String(c[0]).includes('opening the replica failed'))).toBe(true);
+    expect(idb.read('ops', unknown.id)).toEqual(unknown); // kept as it is
+    for (const o of m) expect(idb.read('ops', o.id)).toBeDefined();
+  });
 });
 
 describe('frames go on the wire as the core wrote them', () => {

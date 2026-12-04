@@ -145,14 +145,17 @@ function mergeChanges(a: Changes | null, b: RecordChanges): Changes {
   return { ops: [...ops.values()], removed: [...removed], meta_json: b.meta_json ?? a?.meta_json, hlc_last: b.hlc_last };
 }
 
-/** Saved rows the core may read: record rows, and older rows that claim no receipt. An older row
- * that claims one is damaged (an older Chorus never saved a receipt): it stays on the disk as it is,
- * is reported, and is not handed to the core as evidence (relay design §3). */
+/** Saved rows for the core. An older row (no `record_format`) that claims a receipt is damaged (an
+ * older Chorus never saved one): it stays on the disk as it is, is reported, and is not handed to the
+ * core as evidence (relay design §3). Every other row goes to the core as stored, a wrapper this code
+ * doesn't know included: the core refuses the whole open on it, so nothing syncs without that row,
+ * and the row stays on the disk (r16 medium; before, it was skipped with the message above). */
 function readable(rows: StoredRow[]): StoredRow[] {
-  const kept = rows.filter((r) => isSavedRow(r) || isLegacyRow(r));
+  const damaged = (r: StoredRow) => !isSavedRow(r) && !isLegacyRow(r) && !!r && typeof r === 'object' && !Array.isArray(r) && !('record_format' in r);
+  const kept = rows.filter((r) => !damaged(r));
   if (kept.length < rows.length) {
-    const damaged = rows.filter((r) => !kept.includes(r)).map((r) => (r as { id?: unknown }).id);
-    console.warn('saved rows in an older form that claim a receipt are kept but not read', damaged);
+    const ids = rows.filter(damaged).map((r) => (r as { id?: unknown }).id);
+    console.warn('saved rows in an older form that claim a receipt are kept but not read', ids);
   }
   return kept;
 }
