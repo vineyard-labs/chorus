@@ -1150,3 +1150,33 @@ D-493 is reserved in the shared number ledger. No new Q entry. D-454, D-483, D-4
 D-491 and D-492 retain their settled owner scope. Next: two independent reviews of r6
 before E5, including the new prefix commitment, the guest's sealing-only exception and
 the E5 carry amendment.
+
+## E0d r6 Opus review
+
+Opus reviewed 7cc89ae9 and withheld sign-off (`e0d-r6-opus.md`). r6 closed every r5 finding, but
+three new High routes dropped an honest member or let a revoked signer count. Revision 7
+(Claude Opus 5.5, 2026-12-05, written as the design sub-agent for this round) applies one
+organizing rule from the orchestrator, recorded as D-494: **only positive evidence makes a key
+change due.** A missing, unconfirmable or not-yet-paged record is *unknown*. The device holds
+writes in that space, repairs, asks surviving own devices to re-attest, and then offers the
+warned incomplete-keys Ask. A successor written for another reason lists unknown rows unwrapped.
+The cases below are proposed E5 fixtures in ENCRYPTION §4.4. No code or executable fixtures.
+
+| Finding | R7 change and review case | Commits |
+| --- | --- | --- |
+| High R1 · late device re-admits a revoked signer through the union | A device takes a peer's ref only inside its own digest-checked prefix through its own journaled cutoff. A device with no cut uses the earliest eligible cutoff. Exposure stays per device (§1.1, D-490). Vector `late_device_cannot_readmit`: D1 refuses E41, D2 alone follows it, and X is never in a successor D1 writes. The High A sequence still keeps Y. | `a939612d` |
+| High R2 · Ask blocks new holders, then the device rotates them out | The Ask caps only positive knowledge: a known guest stays a guest, retired terms stay retired, and known removals apply. A new holder or term is accepted when a known current member signed its admission or the offered epoch. Other rows are "Not accepted" and unknown, so they never cause a `revoke` and are listed unwrapped. Vector `ask_keeps_member_admitted_holder`, which includes the guest-signed and old-root variants. | `20fd11ab` |
+| High R3 · a missing cut counted as denial | "Only positive evidence" (D-494) is stated once and applied to the `revoke` trigger, the race redo, the rebuild, a missing cut on a new device or after a carry without the register, a restore with no observation, unrepaired refs, derivations and compaction. Vectors `missing_cut_holds_not_drops` (new phone with D2 offline then online, restore, carry without the register) and `unknown_row_listed_unwrapped`. | `4ac50f4a` |
+| Medium N1 · DECISIONS rows carry r4 mechanics | D-490, D-491 and D-492 each end with an italic "mechanics amended" note attributed to the writer. It covers no marks, no role inheritance, and "not suspect" meaning the raw threshold. The owner's words are byte-identical. The R7 notes follow the R6 notes. | `71aae036` |
+| Medium N2 · cut size and inconsistent caps | A cut is scoped from a base at the account's oldest head or checkpoint through H, plus the current rows' dependencies. Refs outside the scope are never negative evidence. Permit rows coalesce refs with a device set. The 16,384-row cap now covers a space's two pointers together, so a published pair fits the 32,768-object import. At a bound the writer refuses its own publication and keeps its journal, and readers hold and Ask. There is never a silent drop. SPEC §9 row and storage vectors updated. | `8d907a3b` |
+| Medium N-M1 · fork intersection drops branch admissions | At a proved split, each device uses its own branch's union plus the common prefix and never intersects. A device with no head below the split follows the fork rules. Vector `fork_keeps_branch_admission`. §13 point 32 updated. | `a939612d` |
+| Low N3 · guest exit repeats each successor | The receipt also covers later successors that keep the same rows unchanged, until new negative evidence arrives. The remaining per-dispute cost is stated as an exit. | `fad62c4b` |
+| Low N4 · stale lines | The §4.4 header names D-490–D-494 and this section. The page-packing vector is restated as a combined-cap and node-size case. The late-grant vector adds the bounded own-device exception. | `fad62c4b`, `8d907a3b`, `a939612d` |
+| Low N5 · implicit re-attest | A surviving device must re-attest its own journal for every space before it uses any carried permission after an own-device sign-out. | `4ac50f4a` |
+
+D-494 is reserved in the shared number ledger. No new Q entry: every user-visible path reuses
+an existing screen (the incomplete-keys Ask and its Sync issues entry, "Not accepted — a member
+needs to admit them", the guest waiting line, Give keys). D-454, D-483, D-490, D-491, D-492
+and D-493 keep their scope. Next: two independent reviews of r7 before E5. They should start
+with the R1 bound for a device without its own cut, the listed-unwrapped rule for unknown rows
+(can it delay a real removal?), and the cut base when an old checkpoint resurfaces.

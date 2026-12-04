@@ -26,7 +26,7 @@ The design is signed off in stages, each before its build (`docs/handoff/encrypt
 | --- | --- | --- | --- |
 | 1. Roots, devices, recovery with the code, account-private data | §3, §4.1, §4.2, §4.8 (rows `key.root`, `key.wrap`, `key.device`, `key.recovery`; "Who writes what" for roots; "Epochs go alone"), §4.9, §4.10, §4.11's "Root recipients", §5.1, §5.2, §5.6 steps 1, 2 and 6, §5.7, §5.9 steps 1 to 3, §8.2 for `P`, §9.1, §9.2 for the account's own scope | E2, E3 | Not signed off yet: rewritten (round 4), awaiting its two reviews; see triage |
 | 2. Audiences and whose word counts in an account | §4.3, §4.5, §4.6, §4.7, §4.8 (rows `key.audience`, `key.carry` with `key.root`'s `carry` and `carry_mac`, `follow.*`, `bucket.*`, `key.grant`, `card.set`; "Who writes what" for stages 2 and 3), §4.9's stage 2 statements (MAC purposes `audience`, `root-carry`, `op`, `follow`; signature `follow-accept`; the authority and carry digests; the filtered view), §4.11's account half, §5.3, §5.4, §6.2 to §6.5 | E4 | Signed off 2026-11-17 (E0c round 7, D-338; Astra found nothing, Hydrogen one wording point, fixed by the orchestrator). D-493 proposes an additional eligible carry ref at E5, pending stage 3 review. |
-| 3. Spaces | §4.4, §4.8 space/checkpoint/page/register/check rows, §4.9 space MACs and signatures, §4.11 space pointer, §5.5, §5.6 steps 3–5, §9.1 seal3 | E5 | **E0d revision 6, 2026-12-04. Awaiting two independent reviews before E5.** D-470–D-479, D-483, D-490–D-493. See triage “E0d r5 Opus review”. |
+| 3. Spaces | §4.4, §4.8 space/checkpoint/page/register/check rows, §4.9 space MACs and signatures, §4.11 space pointer, §5.5, §5.6 steps 3–5, §9.1 seal3 | E5 | **E0d revision 7, 2026-12-05. Awaiting two independent reviews before E5.** D-470–D-479, D-483, D-490–D-494. See triage “E0d r6 Opus review”. |
 | 4. Sealing in place, friends, tokens | §9.3 to §9.5, §5.8, §6.9 | E6, E7, E8 | Not signed off, see triage |
 
 What the owner chose (interview 2026-11-14): **the operator cannot read content.** Devices
@@ -4476,8 +4476,9 @@ D-329 current exchange keys, a member's root change and fingerprint scope. E0c r
 acceptances signed again, and D-334 the `seal2` capability. Earlier decisions are amended in
 place.
 
-E0d revision 6 (2026-12-04) answers the r5 Opus review and awaits two independent reviews.
-D-470–D-479, D-483 and D-490–D-493 govern §4.4. Record and byte contracts are in §§4.8–4.9.
+E0d revision 7 (2026-12-05) answers the r6 Opus review and awaits two independent reviews.
+D-470–D-479, D-483 and D-490–D-494 govern §4.4. D-494 (only positive evidence makes a key
+change due) applies wherever a rotation or exclusion could follow from missing evidence. Record and byte contracts are in §§4.8–4.9.
 The proposed E5 vectors at the end of §4.4 include the review sequences. Integration needs
 account page and boundary-register projections, per-device authority checkpoints, exact epoch
 and grant references, CAS refusal and digest repair. Clients implement link/Ask, role and DM
