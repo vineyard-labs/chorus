@@ -1055,3 +1055,46 @@ What Opus and Astra should attack first in revision 3:
 5. **Checkpoint log reduction `(root_epoch, op.hlc, op.id)` and `key.carry` requirement (Finding 9):** Since filtering counting `key.sealed` ops happens *before* reducing per `(scope, device)` and null winners after `Forget` drop the `(scope, device)` entry rather than falling back to an older checkpoint, check whether a stale-root checkpoint + `keys::due` re-checkpointing preserves monotonicity across `reset` and carry drops.
 6. **Concurrent `join` without `history` vs `leave` (`rule 1` + `rejoin_in_flight_two`) and `Seal now` (Findings 10, 12):** Writing a `join` successor on top instead of granting `D1`'s `leave` epoch closes pre-rejoin leaks when invited without `history`, and allowing `members` on `key.space_epoch` to narrow (`Seal now` omitting keyless participants) avoids server `conflict`; check termination if multiple members repeatedly race `leave` and `join` without `history`.
 
+
+## E0d r3 Opus review (revision 4, 2026-12-04, claude-opus-5.5)
+
+Answers `F:\DunBuild\revisit-scratch\reviews\e0d-r3-opus.md` (1 blocker, 2 high, 3 medium, 4 low,
+nits; "not sign off") with the owner's answers of 2026-12-04 (D-490, D-491, D-492). Docs only: no
+Rust, TypeScript, Kotlin or fixture changes; no build or verify run (lane B's E1 code on this
+branch waits for a shared gate). **Ready for re-review.**
+
+| Finding | Change | Fix taken | Commit |
+| --- | --- | --- | --- |
+| A (blocker) honest sign-out drops every joiner after epoch 1 | Owner's option (a), D-490: per-device **sign-out marks** `h0(B, r)`: a device links what it holds, then marks the furthest epoch among its head and its account's checkpoints; B's old-root signatures on records the mark covers keep counting, grants of the marked epoch do not (D-483). No head: the furthest recorded mark in the account's checkpoints, else their furthest epoch, else the anchor. Carry-proof field: `key.sealed.marks` under the `sealed` MAC. Invariant and proof step 1 restated over marks recorded once. Vectors `signout_keeps_earlier_joiners`, `signout_drops_current_grant`, `signout_mark_from_checkpoint`, `signout_mark_withheld_record`; `revoked_fork` rewritten (accepted-before-verify keeps counting: freshness) | Review's (a), with one refinement: the mark is taken after linking what the device already holds, so a device offline across the sign-out keeps what an honest server applied before B's new root (the operator controls order anyway) | b10c1660 |
+| B (high) permanent missing-`p` halt; pre-join records' delivery unspecified | §4.4 Delivery and §4.8: every live epoch and account-addressed grant delivered in full to every current participant; line 1214's claim rewritten. The halt's exit: after a full sync, the ask re-anchors with a person-vouched base. A record before the anchor signed under a pre-reset root the device never held is vouched by the anchor (bounded by what the anchor lists). Vectors `missing_p_permanent_reanchor_by_ask`, `reset_before_newcomer_vouched` | Review's smallest fix, plus the pre-reset vouching rule for the reset case the review named | b10c1660 |
+| H (low) internal guest after a false owner `reset` | Ask text: the reset warning is the recovery path; pushes refused `stale_key` until opened; `internal_false_reset` extended to E3 by ask | Review's fix | b10c1660 |
+| C (high) fork freeze has no exit, fires on restores, revoked-key DoS | Halt only when both branches count or the device's own does not; a suspect other branch goes to Sync issues only. `fork_choice(f)` recorded at the ask (or an L2 pick) ends the halt for good; Forget clears choices. Catch-up step 3 points to the rule. Vectors `fork_restore_honest`, `fork_suspect_other_branch_no_halt`; `revoked_fork` and `fork_no_checkpoint` updated | Review's smallest fix | 2430f17c |
+| D (medium) a carry's root change undoes Forget | Reduce first among MAC-verifying checkpoints, then require the winner to count; a null or non-counting winner leaves the entry inactive; the carry names only a counting non-null winner (§4.4, §4.8, §4.11); `keys::due` rewrites a null checkpoint under the current root. Vector `forget_races_root_carry` | Review's smallest fix | 47e4e5d2 |
+| E (medium) rule 3's reset clause lets a non-counting wrap drive a key write | Rule 3 serves only accounts in H(m); "holding it from before a reset" removed; proof step 5 unchanged; What is left says accepting a reset re-grants all held history. Vector `reset_regrant_ignores_suspect_wrap` | Simpler than the review's wording: "in H(m)" already means the wrap counted | 656551b9 |
+| J (low) key-addressed smuggling checked only at write | Server refuses (`forbidden`) an account-addressed grant of T to Y while an applied key-addressed grant under T wraps an epoch Y is not entitled to (§4.4 refusals, §4.8). Vector `regrant_key_smuggle_refused` | Review's first option | 656551b9 |
+| K (low) epoch ↔ D-454 entitlement | §4.4 **Entitlement**: by applied time against the floor; a guest's earliest `let_in_at`; any override with `history` gives all; the epoch in force at the floor is not entitled. The window before a `join` applies is accepted and documented (r3 behaviour, not a change). `join` row: `view` for an account not already a participant. Vector `entitlement_by_applied_time` | Review's "accept and document" option for the window | 656551b9 |
+| F (medium) DM start lost with its device; existing DMs frozen | D-491: existing plain DMs seal automatically (devices that knew them plain, either side; the first epoch 1 applied wins, the loser takes it by L4: refuse, don't merge); a new DM's pending start belongs to the creating account (`space.create` author) on any of its devices; `existing_dm` defined (no creator). L4 rewritten; Hydrogen 7 kept for new DMs. §5.1 step 6, §9.2. Vectors `dm_start_creator_device_lost`, `dm_existing_plain_autoseal`, `dm_existing_dm_call` | Owner's answer | 480cb293 |
+| G (medium) shared-space guests make holders | D-492: `members` entries `[account id, role]`; server checks role; in shared spaces only `member`-tagged signatures count; guests' whole-space key stated in §1.1, §1.3 and §4.4 What is left beside D-477; `space-epoch` signature covers roles. Vector `shared_guest_grant_not_counted` | Owner's answer (the review's second option) | 1c47d5b1 |
+| L (low) guest waits silently on an offline writer | Header "Waiting for @owner / a member to update this chat's keys" while a successor it can't write is due. Vector `guest_waits_for_writer`. This surfaces an existing wait; behaviour is unchanged | Review's fix | 12fa1d08 |
+| M (low) cross-branch citations | §4.4's header names D-454, Q54 and `ACCESS.md` §2.7/§4.4 as access-lane dependencies not on this branch, like D-320; also in the r4 report | Review's fix | 12fa1d08 |
+| Nits | D-327's stage 3 note bracketed as a draft E5 lifts; internal pending writes released under `P` if `view` is removed before `start` (vector `internal_view_removed_before_start`); the traceback treats a non-verifying predecessor as missing (b10c1660); L4 reads `rev_B` rather than the marks; `classes.rs` D-260 citations stay deferred to lane B E1 fix-r8 | Review's | 12fa1d08 |
+
+No new open questions: every user-visible change is one of the owner's three answers or a fix of a
+defect the review named (the fork exit, the missing-predecessor exit, the waiting header). Records:
+D-490, D-491, D-492 added; D-470, D-472, D-473, D-474, D-477 and D-327 carry r4 notes.
+
+What the re-review should attack first:
+
+1. **Marks (D-490).** Linking before marking, the no-head fallbacks (recorded mark, furthest
+   checkpoint, anchor), and whether `marks` on a null checkpoint survive root changes through
+   `keys::due`. Can a dishonest server use the account-checkpoint fallback to widen beyond the
+   stated freshness limit?
+2. **Pre-reset vouching.** Is "a record strictly before the anchor, under a pre-reset root the
+   device never held, verifies as vouched" bounded by what the anchor lists in every case,
+   including grants of earlier epochs that keep an account from being a joiner?
+3. **Forks.** The halt condition by what counts now, and `fork_choice` with a third successor.
+4. **DMs (D-491).** "Knew it as a plain chat" as a device-local fact, the race between both
+   sides, and L4 for an `existing_dm` caller.
+5. **Roles (D-492).** The role of a holder that only a grant made (it takes the role of the
+   newest epoch that lists it; none makes it a guest), and Give keys recipients writing a
+   successor before any epoch lists them.

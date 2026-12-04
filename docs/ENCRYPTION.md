@@ -26,7 +26,7 @@ The design is signed off in stages, each before its build (`docs/handoff/encrypt
 | --- | --- | --- | --- |
 | 1. Roots, devices, recovery with the code, account-private data | §3, §4.1, §4.2, §4.8 (rows `key.root`, `key.wrap`, `key.device`, `key.recovery`; "Who writes what" for roots; "Epochs go alone"), §4.9, §4.10, §4.11's "Root recipients", §5.1, §5.2, §5.6 steps 1, 2 and 6, §5.7, §5.9 steps 1 to 3, §8.2 for `P`, §9.1, §9.2 for the account's own scope | E2, E3 | Not signed off yet: rewritten (round 4), awaiting its two reviews; see triage |
 | 2. Audiences and whose word counts in an account | §4.3, §4.5, §4.6, §4.7, §4.8 (rows `key.audience`, `key.carry` with `key.root`'s `carry` and `carry_mac`, `follow.*`, `bucket.*`, `key.grant`, `card.set`; "Who writes what" for stages 2 and 3), §4.9's stage 2 statements (MAC purposes `audience`, `root-carry`, `op`, `follow`; signature `follow-accept`; the authority and carry digests; the filtered view), §4.11's account half, §5.3, §5.4, §6.2 to §6.5 | E4 | Signed off 2026-11-17 (E0c round 7, D-338; Astra found nothing, Hydrogen one wording point, fixed by the orchestrator) |
-| 3. Spaces | §4.4 (all of stage 3's rules), §4.8 rows `key.space_epoch`, `key.space_grant`, `key.sealed`, §4.9 MAC `sealed` and signatures `space-epoch`, `space-grant`, §4.11's space half (a pointer), §5.5, §5.6 steps 3 to 5, §9.1's `seal3` | E5 | Draft (E0d, 2026-11-29, D-470 to D-478; revision 2, 2026-11-30; revision 3, 2026-12-01, Hydrogen findings 1–12), ready for Opus + Astra review; see triage |
+| 3. Spaces | §4.4 (all of stage 3's rules), §4.8 rows `key.space_epoch`, `key.space_grant`, `key.sealed`, §4.9 MAC `sealed` and signatures `space-epoch`, `space-grant`, §4.11's space half (a pointer), §5.5, §5.6 steps 3 to 5, §9.1's `seal3` | E5 | Draft (E0d, 2026-11-29, D-470 to D-478; revision 2, 2026-11-30; revision 3, 2026-12-01, Hydrogen findings 1–12; revision 4, 2026-12-04, r3 Opus review A–M and nits, D-490 to D-492), ready for re-review; see triage |
 | 4. Sealing in place, friends, tokens | §9.3 to §9.5, §5.8, §6.9 | E6, E7, E8 | Not signed off, see triage |
 
 What the owner chose (interview 2026-11-14): **the operator cannot read content.** Devices
@@ -4121,8 +4121,8 @@ D-329 current exchange keys, a member's root change and fingerprint scope. E0c r
 acceptances signed again, and D-334 the `seal2` capability. Earlier decisions are amended in
 place.
 
-E0d (2026-11-29; revision 2 2026-11-30; revision 3 2026-12-01, stage 3 draft ready for Opus +
-Astra review) records D-470 link or ask (DM starter-only L4 non-suspect; ancestor fork freeze &
+E0d (2026-11-29; revision 2 2026-11-30; revision 3 2026-12-01; revision 4 2026-12-04, stage 3
+draft answering the r3 Opus review, ready for re-review) records D-470 link or ask (DM starter-only L4 non-suspect; ancestor fork freeze &
 scan; Ask warning on shown reset, r2/r3), D-471 own epochs accepted once applied (history-only rule 1
 & `members` conflict, r2/r3), D-472 per-device checkpoints carried by `key.carry` (`root_epoch`
 reduction order, current-root `stale_key`, `keys::due` re-checkpoint & `key.carry` trigger, r3),
@@ -4135,7 +4135,13 @@ validation, persistent Give keys, §4.8 checks & Seal now keyless lockout, r2/r3
 up and withholding (due successors before outbox reseal, r3), D-476 the `seal3` gate, D-477
 internal spaces with guests (`channel.set_permission` first, `keys::due` `start` recovery, D-454
 `let_in_at`/override `history`, r3), D-478 files in spaces (`message.edit` `attachments` AD update,
-r3), D-479 owner answers Q55–Q57, and D-483 owner answer Q59; it amends D-245, D-255 and D-256 and
+r3), D-479 owner answers Q55–Q57, D-483 owner answer Q59, and the owner's r4 answers D-490
+(sign-out suspicion scoped by per-device marks, `key.sealed.marks`, full chain delivery, the
+missing-predecessor exit), D-491 (existing plain DMs seal automatically; a new DM's start belongs
+to its creating account) and D-492 (a `role` tag on epoch `members`; in shared spaces only
+members' signatures make holders); r4 also revises D-470 (fork halt and `fork_choice`), D-472
+(reduce checkpoints before the counting test) and D-474 (reset re-grants inside H, key-addressed
+wraps rechecked per recipient, entitlement by applied time); it amends D-245, D-255 and D-256 and
 stage 2's carry test (D-324), and renumbers Lane E's collided D-260 to D-486. For the other docs:
 DATA_MODEL (`key.sealed` per device, row key `scope|device`), API (`bad_input` and `stale_key` on
 a checkpoint, `key.space_epoch`/`key.space_grant` validation and the space refusals of §4.4/§4.8),
@@ -4188,7 +4194,8 @@ Each with the default this design uses until the owner says otherwise.
    seal at once and lock out members who haven't set up.
 5. **Guests of an internal channel** (stage 3, §4.4 Internal spaces: an internal space has no epochs, and nothing for a
    guest to hold, until its first guest) hold the whole internal space's key (§1.1 says what that
-   means). Alternative, which the review argued for: a key per channel shared with guests; it is
+   means); a shared space's guests likewise hold its whole key, but only members' signatures make
+   holders there (D-492). Alternative, which the review argued for: a key per channel shared with guests; it is
    not cheap (a key family per shared channel, with its own rotations), so the default stays.
 6. **Content tokens hold the root** (§6.9). Alternative: narrower keys per scope, at the cost of
    separate rotation.
