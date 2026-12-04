@@ -2446,9 +2446,18 @@ which otherwise waits out a hung test from another lane.
   `CHORUS_E2E_CHANNEL=chrome CARGO_TARGET_DIR='F:\DunBuild\chorus-target' bash scripts/e2e-web.sh --no-build`.
   Playwright's pinned Chromium is absent; use installed Chrome. `page.goto('/#/chat')` can report
   ERR_ABORTED (the app rewrites the hash): click through instead.
-- Ops reach IndexedDB a moment after they show (write-behind). Unsaved ones go to localStorage
-  (`chorus-unsaved-ops`) on `pagehide` and back into IndexedDB at the next start; core's
-  `relist_unsent` re-queues them. Without it, a reload right after an offline send lost the message.
+- Ops reach IndexedDB a moment after they show (write-behind). This device's own unsaved writes
+  (the core's `local_ids`) go to localStorage (`chorus-unsaved-records`; an older Chorus wrote
+  `chorus-unsaved-ops`, still imported) on `pagehide` and back into IndexedDB at the next start;
+  core's `relist_unsent` re-queues them. Without it, a reload right after an offline send lost the
+  message.
+- `web/src/lib/sync/persist.ts`: the fence scan (`fenced_writes_choke_point.rs`) reads any `.add(`,
+  `.delete(`, `.put(` or `.clear(` in that file as an IndexedDB write, a `Set`'s included. Keep
+  in-memory collections there as arrays (D-488 web host lane, 2026-12-04).
+- IndexedDB `chorus` is at version 3 since the record-aware web host (D-488 phase 2C). A tab still
+  running an older bundle blocks the upgrade until it closes (the new tab says so before mounting),
+  and a stale cached bundle opening afterwards gets `VersionError` (it cannot open; reloading fixes
+  it). `FakeIdb` in `browser.test.kit.ts` models these rules; no real-browser test covers them yet.
 - e2e: `page.goto` waits only for `commit` (the app rewrites its address while loading, and a new
   tab can be taken over by the service worker); a spec that restarts its server fires `online`.
   Run one spec with `bash scripts/e2e-web.sh --no-build -- e2e/<spec>.ts --max-failures=1`.
