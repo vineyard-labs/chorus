@@ -347,23 +347,38 @@ fn pin_new_root(root: &Path) -> anyhow::Result<crate::private_fs::PinnedDir> {
     let absolute = std::path::absolute(root).context("the backup directory has no absolute name")?;
     let existing = absolute.ancestors().find(|a| a.symlink_metadata().is_ok()).context("no ancestor exists")?;
     let anchor = crate::private_fs::pin_trusted_dir(existing)?;
-    let mut canonical = anchor.path().to_path_buf();
     #[cfg(all(test, unix))]
     BEFORE_PREPARE.with(|hook| {
         if let Some(armed) = hook.borrow().as_ref() {
             armed();
         }
     });
-    let rest = absolute.strip_prefix(existing).unwrap_or_else(|_| Path::new(""));
-    for part in rest.components() {
-        canonical.push(part);
-        match crate::private_fs::create_private_dir(&canonical) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(_) => anyhow::bail!("creating the backup directory failed"),
+    let rest = absolute.strip_prefix(existing)?;
+    #[cfg(unix)]
+    {
+        let mut pinned = anchor;
+        for part in rest.components() {
+            let std::path::Component::Normal(name) = part else {
+                anyhow::bail!("the backup directory needs plain child components");
+            };
+            pinned = pinned.ensure_child(name).map_err(redacted("creating the backup directory failed"))?;
         }
+        pinned.verify()?;
+        Ok(pinned)
     }
-    crate::private_fs::pin_trusted_dir(&canonical)
+    #[cfg(not(unix))]
+    {
+        let mut canonical = anchor.path().to_path_buf();
+        for part in rest.components() {
+            canonical.push(part);
+            match crate::private_fs::create_private_dir(&canonical) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(_) => anyhow::bail!("creating the backup directory failed"),
+            }
+        }
+        crate::private_fs::pin_trusted_dir(&canonical)
+    }
 }
 
 #[cfg(test)]
@@ -381,6 +396,8 @@ thread_local! {
     /// Tests only: run between pinning the backup root's nearest existing ancestor and creating the
     /// components below it, to stand in for a swap of an intermediate alias exactly there.
     static BEFORE_PREPARE: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+    static BEFORE_LEGACY_EVIDENCE: std::cell::RefCell<Option<AfterStage>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -547,8 +564,8 @@ pub(crate) fn register_configured_pool(cfg: &Config, conn: &Connection, fresh: b
     if is_chorus_backup_dir(&requested) {
         if let Ok(pinned) = crate::private_fs::pin_trusted_dir(&requested) {
             let keys = pool_path_keys(&requested, pinned.path());
-            if validate_pool_binding(&pinned, conn, &keys, false).is_ok() {
-                open_pool_root(&requested, conn, false)?;
+            if validate_pool_binding(cfg, &pinned, conn, &keys, false).is_ok() {
+                open_pool_root(cfg, &requested, conn, false)?;
                 return Ok(());
             }
         }
@@ -560,18 +577,32 @@ pub(crate) fn register_configured_pool(cfg: &Config, conn: &Connection, fresh: b
     Ok(())
 }
 
-fn legacy_pool_evidence(root: &Path, conn: &Connection) -> anyhow::Result<bool> {
+fn legacy_pool_evidence(root: &HeldDir<'_>, conn: &Connection, work: &Path) -> anyhow::Result<bool> {
     let Some(live) = instance(conn)? else { return Ok(false) };
-    for entry in fs::read_dir(root)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if (is_snapshot_name(&name)
-            && entry.file_type()?.is_dir()
-            && snapshot_lineage(&entry.path()).is_some_and(|lineage| lineage.instance_id == live))
-            || (is_pre_migration_name(&name)
-                && entry.file_type()?.is_file()
-                && rollback_instance(&entry.path()).as_ref() == Some(&live))
+    let work = private_fs::pin_trusted_dir(work)?;
+    ensure!(!work.path().starts_with(root.display_path()), "legacy verification needs private work outside the pool");
+    #[cfg(all(test, unix))]
+    BEFORE_LEGACY_EVIDENCE.with(|hook| {
+        if let Some(armed) = hook.borrow().as_ref() {
+            armed(root.display_path());
+        }
+    });
+    for name in root.names()? {
+        let name = name?;
+        let Some(text) = name.to_str() else { continue };
+        if is_snapshot_name(text) {
+            let Ok(snapshot) = root.child(&name) else { continue };
+            let Ok((manifest, _)) = parse_manifest(snapshot.read(MANIFEST_NAME), snapshot.display_path()) else {
+                continue;
+            };
+            let Ok(database) = snapshot.read(DATABASE_NAME) else { continue };
+            let lineage = read_held_database(&database, &work, |db| manifest_lineage(&manifest, db));
+            if lineage.is_some_and(|lineage| lineage.instance_id == live) {
+                return Ok(true);
+            }
+        } else if is_pre_migration_name(text)
+            && let Ok(database) = root.read(&name)
+            && rollback_instance_from_held(&database, &work).as_ref() == Some(&live)
         {
             return Ok(true);
         }
@@ -594,13 +625,13 @@ fn verify_held_pool_id(root: &HeldDir<'_>, expected: &str) -> anyhow::Result<()>
 
 /// Check all known spellings of the path before preparing the directory or recording its identity.
 fn validate_pool_binding(
+    cfg: &Config,
     pinned: &crate::private_fs::PinnedDir,
     conn: &Connection,
     keys: &[String],
     permit_new: bool,
 ) -> anyhow::Result<Option<String>> {
     pinned.verify()?;
-    let root = pinned.path();
     let marked = pinned.directory().is_file(MARKER)?;
     let existing_id = read_pool_id(pinned.directory())?;
     let bindings = pool_bindings(conn, keys)?;
@@ -611,16 +642,19 @@ fn validate_pool_binding(
     );
     let uncertain = bindings.iter().any(|id| !valid_pool_id(id));
     ensure!(
-        !uncertain || (marked && (bound.is_some() || legacy_pool_evidence(root, conn)?)),
+        !uncertain
+            || (marked && (bound.is_some() || legacy_pool_evidence(pinned.directory(), conn, &cfg.server.data_dir)?)),
         "the previous backup pool has not been identified"
     );
     ensure!(marked || (permit_new && existing_id.is_none()), "the previous backup pool is unavailable");
+    pinned.verify()?;
     Ok(existing_id)
 }
 
 /// Bind names only after checking the exact root being opened. A positively known pool can never
 /// be replaced by initializing an empty mountpoint. Legacy uncertainty needs installation evidence.
 pub(crate) fn open_pool_root(
+    cfg: &Config,
     requested: &Path,
     conn: &Connection,
     explicit_new_root: bool,
@@ -630,19 +664,19 @@ pub(crate) fn open_pool_root(
     let pinned = if permit_new { pin_new_root(requested)? } else { crate::private_fs::pin_trusted_dir(requested)? };
     let root = pinned.path();
     let keys = pool_path_keys(requested, root);
-    validate_pool_binding(&pinned, conn, &keys, permit_new)?;
+    validate_pool_binding(cfg, &pinned, conn, &keys, permit_new)?;
     if !pinned.directory().is_file(MARKER)? {
         // Check again under a writer reservation before marking a new root. A concurrent invocation
         // can bind a different canonical destination for the same configured spelling.
         let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-        validate_pool_binding(&pinned, &tx, &keys, permit_new)?;
+        validate_pool_binding(cfg, &pinned, &tx, &keys, permit_new)?;
         prepare_private_root(&pinned)?;
         tx.commit()?;
     }
     // All operations that need both locks acquire the capture claim before the SQLite writer.
     let _enrollment = crate::private_fs::CaptureLock::acquire(&pinned)?;
     let id = record_pool_bindings(conn, |tx| {
-        let id = match validate_pool_binding(&pinned, tx, &keys, permit_new)? {
+        let id = match validate_pool_binding(cfg, &pinned, tx, &keys, permit_new)? {
             Some(id) => id,
             None => {
                 let id = random_pool_id();
@@ -1553,7 +1587,7 @@ fn create_with(
     let conn = db::open(&cfg.db_path()).map_err(redacted("the server database could not be opened"))?;
     let configured = cfg.backup_dir();
     let explicit_new_root = to.is_some() && !same_pool_destination(&requested, &configured);
-    let (pinned, pool_id) = open_pool_root(&requested, &conn, explicit_new_root)?;
+    let (pinned, pool_id) = open_pool_root(cfg, &requested, &conn, explicit_new_root)?;
     drop(conn);
     // A run copying into the shared pool holds the shared claim continuously across its attempts
     // so the reclaimer cannot run in between a discarded attempt and its retry; only after the run
@@ -3617,7 +3651,7 @@ pub(crate) fn capture_pre_migration(cfg: &Config, source: &Connection) -> anyhow
     #[cfg(unix)]
     let work = pin_backup_capture_work(cfg)?;
     let requested = cfg.backup_dir();
-    let (pinned, pool) = open_pool_root(&requested, source, false)
+    let (pinned, pool) = open_pool_root(cfg, &requested, source, false)
         .map_err(redacted("the backup pool could not be opened before migrating"))?;
     let _capture = private_fs::CaptureLock::acquire(&pinned)
         .map_err(redacted("the backup pool could not be locked before migrating"))?;
@@ -3731,12 +3765,13 @@ pub fn rotate_pre_migration(cfg: &Config) -> anyhow::Result<usize> {
     rotate_pre_migration_in(pinned.directory(), &instance, &work)
 }
 
+#[cfg(test)]
 fn rollback_instance(path: &Path) -> Option<String> {
     let db = open_immutable_readonly(path).ok()?;
     instance(&db).ok().flatten()
 }
 
-fn rollback_instance_from_held(file: &File, work: &PinnedDir) -> Option<String> {
+fn read_held_database<T>(file: &File, work: &PinnedDir, read: impl FnOnce(&Connection) -> Option<T>) -> Option<T> {
     let (mut scratch, path) = private_database_scratch(work).ok()?;
     let mut output = private_fs::create_private_file(&path).ok()?;
     scratch.record_entry(&path, Some(&output)).ok()?;
@@ -3745,7 +3780,12 @@ fn rollback_instance_from_held(file: &File, work: &PinnedDir) -> Option<String> 
         return None;
     }
     drop(output);
-    rollback_instance(&path)
+    let database = open_immutable_readonly(&path).ok()?;
+    read(&database)
+}
+
+fn rollback_instance_from_held(file: &File, work: &PinnedDir) -> Option<String> {
+    read_held_database(file, work, |db| instance(db).ok().flatten())
 }
 
 fn retire_rollback_file(root: &HeldDir<'_>, name: &OsStr, file: &File) -> anyhow::Result<bool> {
@@ -7771,6 +7811,28 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_replaced_ancestor_does_not_receive_missing_backup_root_components() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let tree = private_fs::Tree(target.join(format!("backup-create-root-swap-{:016x}", rand::random::<u64>())));
+        let ancestor = tree.0.join("ancestor");
+        let parked = tree.0.join("parked");
+        fs::create_dir_all(&ancestor).unwrap();
+        let (original, destination) = (ancestor.clone(), parked.clone());
+        before_prepare(Some(Box::new(move || {
+            fs::rename(&original, &destination).unwrap();
+            fs::create_dir(&original).unwrap();
+            fs::write(original.join("notes"), b"replacement ancestor").unwrap();
+        })));
+        let result = pin_new_root(&ancestor.join("new").join("pool"));
+        before_prepare(None);
+        assert!(result.is_err(), "the opened ancestor no longer has its original name");
+        assert!(!ancestor.join("new").exists(), "no child was created under the replacement");
+        assert_eq!(fs::read(ancestor.join("notes")).unwrap(), b"replacement ancestor");
+        assert!(parked.join("new").join("pool").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn writer_detects_the_directory_moved_in_place_of_its_stage() {
         for occupied in [false, true] {
             let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
@@ -7811,6 +7873,40 @@ mod tests {
                 assert!(!root.join(published).exists());
             }
             assert!(pending_at(&root), "the recovery entry fences reclaim");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_evidence_uses_the_opened_pool_for_snapshots_and_rollback_databases() {
+        for rollback in [false, true] {
+            let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+            let tree =
+                private_fs::Tree(target.join(format!("backup-legacy-evidence-swap-{:016x}", rand::random::<u64>())));
+            let foreign = empty_data_dir(&tree.0.join("foreign"));
+            let live = empty_data_dir(&tree.0.join("live"));
+            let foreign_db = db::open(&foreign.db_path()).unwrap();
+            let live_db = db::open(&live.db_path()).unwrap();
+            if rollback {
+                capture_pre_migration(&foreign, &foreign_db).unwrap();
+                capture_pre_migration(&live, &live_db).unwrap();
+            } else {
+                create(&foreign, None).unwrap();
+                create(&live, None).unwrap();
+            }
+            let root = foreign.backup_dir();
+            let pinned = private_fs::pin_trusted_dir(&root).unwrap();
+            let replacement = live.backup_dir();
+            let parked = tree.0.join("parked");
+            BEFORE_LEGACY_EVIDENCE.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move |path| {
+                    fs::rename(path, &parked).unwrap();
+                    fs::rename(&replacement, path).unwrap();
+                }));
+            });
+            let accepted = legacy_pool_evidence(pinned.directory(), &live_db, &live.server.data_dir);
+            BEFORE_LEGACY_EVIDENCE.with(|hook| *hook.borrow_mut() = None);
+            assert!(!accepted.unwrap(), "the replacement's installation ID proves nothing about the opened pool");
         }
     }
 

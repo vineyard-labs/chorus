@@ -24,8 +24,8 @@ History: this file and `docs/NOTES.md` were compacted on 2026-11-05. The full lo
 
 - **In progress:** G4
 - **Owner:** GPT-6.2-sol (D7 local backups, r15), 2026-12-04
-- **Next concrete step:** Create missing pool-root components relative to their opened ancestors and verify legacy pool evidence through held files.
-- **Notes:** The Unix writer captures SQLite in private scratch under the server data directory, copies through the opened stage, and checks the stage identity across publication. Round 15 verification and remaining slices are tracked in `F:/DunBuild/revisit-scratch/d7-r15-report.md`. G4 stays in progress and offsite remains parked under D-466. Preserve `.d7-round7-split/`.
+- **Next concrete step:** Verify the round 15 commits on native Linux and hand the results to the orchestrator for the remaining merge gate.
+- **Notes:** The writer, checks, scratch cleanup, rollback copies and root admission now use held entries where the pool path can move. Round 14b already covered snapshot retirement. Exact checks and remaining merge holds are tracked in `F:/DunBuild/revisit-scratch/d7-r15-report.md`. G4 stays in progress and offsite remains parked under D-466. Preserve `.d7-round7-split/`.
 
 ### SEC1: what is done and what is left
 

@@ -242,6 +242,14 @@ in full when deciding which published copies can be removed, on both Unix and Wi
 two or fewer published names it skips those reads. Old staged images still get checked for
 cleanup. The hard-link publication path verifies the linked identity before allowing migration.
 
+**Round 15 root admission and sweeps.** Unix creates missing pool components relative to the
+nearest opened ancestor, retaining the canonical name chosen at admission. Legacy evidence
+reads a held manifest and streams the opened database into private data-side scratch before
+reading its installation identity. A changed root blocks binding. Unix age sweeps keep the
+abandoned-run lock while removing entries through opened directories. Writer cleanup only
+accepts its recorded stage identity, and a substituted directory at a sweep's original name
+stays untouched. Versioned enrollment and origin-scoped cleanup tickets still gate merge.
+
 **Recheck 2026-12-04 (round 14b, Opus).** Clean for the round: no Blocker or High. The Medium and
 the two actionable Lows are fixed. A fenced pool no longer makes the nightly report a failed
 backup: the published copy is the night's backup, pre-migration copies rotate regardless (they

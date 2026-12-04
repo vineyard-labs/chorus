@@ -627,6 +627,13 @@ impl PinnedDir {
         &self.directory
     }
 
+    #[cfg(unix)]
+    pub(crate) fn ensure_child(&self, name: &std::ffi::OsStr) -> anyhow::Result<Self> {
+        let directory = self.directory.ensure_child(name)?.into_anchor();
+        let id = directory.id()?;
+        Ok(Self { directory: Arc::new(directory), id })
+    }
+
     pub(crate) fn verify(&self) -> anyhow::Result<()> {
         ensure!(EntryId::at(self.path()) == Some(self.id), "the opened directory was replaced");
         Ok(())

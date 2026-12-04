@@ -27,6 +27,12 @@ impl<'parent> HeldDir<'parent> {
         Self { path, file, parent: PhantomData }
     }
 
+    /// Unix child descriptors can outlive their parent after opening.
+    #[cfg(unix)]
+    pub(super) fn into_anchor(self) -> HeldDir<'static> {
+        HeldDir::new(self.path, self.file)
+    }
+
     /// The spelling used when opened, for messages and test hooks. It can go stale on Unix.
     pub(crate) fn display_path(&self) -> &Path {
         &self.path
