@@ -23,6 +23,7 @@ History: this file and `docs/NOTES.md` were compacted on 2026-11-05. The full lo
 ## Now
 
 - **In progress:** E1
+- **Parallel design task:** E0d r5, GPT-6.2-astra, 2026-12-04. Replace inferred space authority with exact authenticated evidence, then check the r4 findings and proposed vectors. Plan: F:/DunBuild/revisit-scratch/e0d-r5-report.md.
 - **Owner:** GPT-6-sol (lane B, round 9), 2026-12-03
 - **Next concrete step:** Send the E1 round 9 commit for focused independent review and include it in the shared gate before integration.
 - **Notes:** Round 9 reader/refill, payload preflight and copied attachment bindings verified with targeted Rust, Web and Android checks. Evidence is in F:/DunBuild/revisit-scratch/e1-r9-sol-report.md. E1 remains open pending independent review and the shared gate.
