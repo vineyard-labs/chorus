@@ -1127,3 +1127,26 @@ and Forget, the distinction between a vouched current row and a historical regra
 loss followed by rejoin under the same signing root. D-454/Q54 are on the access lane.
 No new Q or decision number. The bounded-page capacity rule and register carry are stage 3
 extensions. E1 code and executable fixtures were outside this docs-only revision.
+
+## E0d r5 Opus review
+
+Opus reviewed a683b732 and withheld sign-off. R6 addresses the two High findings, Medium B–F
+and Low L1–L4. The cases below are proposed E5 fixtures in ENCRYPTION §4.4. No implementation
+or executable fixtures are part of this revision.
+
+| Finding | R6 change and review case | Commits |
+| --- | --- | --- |
+| A · paginated sign-out | Journal the observed cutoff and prefix digest, finish the space sync, union compatible own-device observations, intersect only at a verified fork. Replay E37 → E40 with B's E38 grant arriving after r; test a missing B-signed step, a backdated repair page and both publication orders. | `b8f22827`, `06e83271` |
+| B2 · guest alone sees rotation due | The guest publishes exact public refs. A writer checks them and rotates or signs its current head. The guest's person can accept disputed earlier admissions for sealing only. Positive retired-key exposure still requires a fresh secret; the member can explicitly replace it. Test silence, disagreement, replay and the guest-only refused wrap. | `a1ecfaf6`, `06e83271` |
+| B · permanent retirement veto | Resolve the membership-ending op to its exact interval and recheck on complete sync. On own-device sign-out rebuild from surviving local journals. Test a false leave, D3's empty cut and forged term ends. | `25310071` |
+| C · forced Ask promotion | Display known guest and blocked promotion; a counting fresh member admission must support the new role/term. Repeat with first join, forged self-promotion and a genuine admission. | `a1ecfaf6` |
+| D · unbounded data and rewrites | Content-addressed AVL nodes, checkpoint re-anchoring with exact live dependencies, fail-closed compaction and SPEC §9 budgets. Test 16,384 rows, a rebalancing delete, combined cold import cap and Ask at overflow. | `3acefa82`, `06e83271` |
+| E · stale rules | Define rotation from H and qualifying wraps. Remove the Ask-signer history route, restore the fixed-input narrowing invariant and the never-member guest grant vector; update §13 point 32 and the §11.1 E5 gate. | `b8ba68a5` |
+| F · stage 2 liveness | D-493 explicitly extends test 4 at E5. A named applied register may be superseded, and an omission cannot block a root. Clients repair before using dependent authority. Test V+1 between batch construction and application, and first-register omission. | `bab134d5`, `06e83271` |
+| L1–L3 · wraps, waits, forks | Outsider grants affect neither floors nor exposure. After a full unsuccessful repair offer the incomplete-keys Ask or fresh member evidence. When a stored choice loses authority, show eligible siblings and the held, verifiable applied branch. | `3acefa82`, `b8ba68a5`, `06e83271` |
+| L4 · attribution and history | D-490–D-492 match the recorded owner rows at d096e6f0. D-470 and D-472–D-476 retain the r2–r4 histories. R5/r6 mechanics have separate writer attribution. | `9ebb3729`, revision handoff |
+
+D-493 is reserved in the shared number ledger. No new Q entry. D-454, D-483, D-490,
+D-491 and D-492 retain their settled owner scope. Next: two independent reviews of r6
+before E5, including the new prefix commitment, the guest's sealing-only exception and
+the E5 carry amendment.

@@ -25,8 +25,8 @@ The design is signed off in stages, each before its build (`docs/handoff/encrypt
 | Stage | Sections | Build | Status |
 | --- | --- | --- | --- |
 | 1. Roots, devices, recovery with the code, account-private data | §3, §4.1, §4.2, §4.8 (rows `key.root`, `key.wrap`, `key.device`, `key.recovery`; "Who writes what" for roots; "Epochs go alone"), §4.9, §4.10, §4.11's "Root recipients", §5.1, §5.2, §5.6 steps 1, 2 and 6, §5.7, §5.9 steps 1 to 3, §8.2 for `P`, §9.1, §9.2 for the account's own scope | E2, E3 | Not signed off yet: rewritten (round 4), awaiting its two reviews; see triage |
-| 2. Audiences and whose word counts in an account | §4.3, §4.5, §4.6, §4.7, §4.8 (rows `key.audience`, `key.carry` with `key.root`'s `carry` and `carry_mac`, `follow.*`, `bucket.*`, `key.grant`, `card.set`; "Who writes what" for stages 2 and 3), §4.9's stage 2 statements (MAC purposes `audience`, `root-carry`, `op`, `follow`; signature `follow-accept`; the authority and carry digests; the filtered view), §4.11's account half, §5.3, §5.4, §6.2 to §6.5 | E4 | Signed off 2026-11-17 (E0c round 7, D-338; Astra found nothing, Hydrogen one wording point, fixed by the orchestrator) |
-| 3. Spaces | §4.4, §4.8 space/checkpoint/page/register rows, §4.9 space MACs and signatures, §4.11 space pointer, §5.5, §5.6 steps 3–5, §9.1 seal3 | E5 | **E0d revision 5, 2026-12-04. Draft for independent re-review.** D-470–D-479, D-483, D-490–D-492. See triage “E0d r4 Astra review”. |
+| 2. Audiences and whose word counts in an account | §4.3, §4.5, §4.6, §4.7, §4.8 (rows `key.audience`, `key.carry` with `key.root`'s `carry` and `carry_mac`, `follow.*`, `bucket.*`, `key.grant`, `card.set`; "Who writes what" for stages 2 and 3), §4.9's stage 2 statements (MAC purposes `audience`, `root-carry`, `op`, `follow`; signature `follow-accept`; the authority and carry digests; the filtered view), §4.11's account half, §5.3, §5.4, §6.2 to §6.5 | E4 | Signed off 2026-11-17 (E0c round 7, D-338; Astra found nothing, Hydrogen one wording point, fixed by the orchestrator). D-493 proposes an additional eligible carry ref at E5, pending stage 3 review. |
+| 3. Spaces | §4.4, §4.8 space/checkpoint/page/register/check rows, §4.9 space MACs and signatures, §4.11 space pointer, §5.5, §5.6 steps 3–5, §9.1 seal3 | E5 | **E0d revision 6, 2026-12-04. Awaiting two independent reviews before E5.** D-470–D-479, D-483, D-490–D-493. See triage “E0d r5 Opus review”. |
 | 4. Sealing in place, friends, tokens | §9.3 to §9.5, §5.8, §6.9 | E6, E7, E8 | Not signed off, see triage |
 
 What the owner chose (interview 2026-11-14): **the operator cannot read content.** Devices
@@ -862,7 +862,7 @@ it cannot recall earlier ciphertext.
 
 ### 4.4 Space keys
 
-*Stage 3, E0d revision 5, 2026-12-04. Draft awaiting independent review before E5.*
+*Stage 3, E0d revision 6, 2026-12-04. Draft awaiting independent review before E5.*
 This section owns the space rules for §4.11 and §5.5. Decisions D-470–D-479, D-483 and
 D-490–D-492 apply. D-454, Q54 and ACCESS §§2.7/4.4 live on the access lane; D-320 on the
 stage 1 concurrency lane. See §13 points 26–32 and triage “E0d r4 Astra review”.
@@ -1398,7 +1398,11 @@ the pages identify each device's immutable observation and exact permitted refs.
 the updating device in the MAC and require it to match the op author. The server compares
 `prev` with the current digest and checks the applied root in one transaction. The version
 is the §4.9 authority-object digest (`auth:null`). An ordinary update may add only its
-writer's observations and supported retirement evidence. It preserves other writers' rows.
+writer's observations and supported retirement evidence. Apply a cut header, all its
+permit rows and its branch path in one pointer update. Once present, that writer cannot
+append a permit, replace the head or move the cutoff for the same (B,r,rootKid). Replaying
+identical evidence is a no-op. Preserve other writers' rows except for an evidenced
+retirement correction, sign-out rebuild or compaction.
 Readers repeat the transition checks and apply the branch rule above; duplicate delivery
 is idempotent. On a collision fetch the applied version, copy its evidence and retry the
 same journaled observation. Incomparable versions need repair before automatic use. A MAC
@@ -1444,13 +1448,18 @@ retry against the applied tree. A partial upload leaves the previous tree intact
 
 Limit rows are the cut, permit and retirement tuples above. Keep per-cut exact fork-path
 evidence as `["path",writer,B,r,rootKid,child,parent]` for the portion not otherwise
-available within the import budget. State rows identify the head and one holder receipt
-per admission: account, role, term, exact origin ref/kind, receipt epoch and mode
-(L3/L4/Ask or L1 re-anchored by this account). A dependency row names its receipt and the
-exact statement ref, signer, signing root and term; shared dependency sets may be indexed
-by digest, charged once per distinct node. An exposure row binds the head kid, recipient,
-addressed exchange kid and exact wrap ref. Keep guest disagreement receipts local. L2
-neither exports one as authority nor reclassifies a grant or disputed row as `admit`.
+available within the import budget. The state tree uses these canonical JSON row tuples:
+
+| Row | Meaning |
+| --- | --- |
+| `["head",epochRef]` | Exactly one, equal to the pinned live statement. |
+| `["holder",account,role,term,kind,originRef,receiptRef,mode]` | One per vouched admission. `kind` is `roster` or `grant`. The original roster/admission statement stays identifiable after re-anchoring. `receiptRef` names the exact epoch at which the row was vouched, and `mode` is `L3`, `L4`, `Ask` or a completed `L1`. Use JSON null for a guest term. |
+| `["dep",account,originRef,recordRef,signer,signingRoot,byTerm]` | One per distinct required authorization, including transitive authors. Link it to that holder receipt. Recheck restrictions on these recorded signatures when a root, term or floor changes. |
+| `["exposure",epochRef,recipient,exchangeKid,wrapRef]` | A qualifying original wrap; verify its target and signer qualification before use. |
+
+Rows with missing supporting inputs cannot confer authority. The cold import budget includes
+the matching records. Keep guest disagreement receipts local. L2 neither exports one as
+authority nor reclassifies a grant or disputed row as `admit`.
 
 Compaction removes a completed cut only when a fresh accepted successor has superseded
 every active row using it, no current receipt, unresolved fork or pending action depends
@@ -2209,7 +2218,7 @@ checks use plain fields only; MACs and signatures are checked by devices (§4.11
 | `key.share` (account) | `{rid, to, x, c}` | `rid\|x` | The recipient follows or is followed by the author; `x` ≤ holders. Delivered to the holder as a `key` view. |
 | `key.sealed` (account) | `{scope,device,epoch,kid,root,at,state,limit,mac}`. Head and authority checkpoint (§4.4). | scope\|device | Own op device; space once or currently participated in; current applied root; valid HLC; null epoch, kid and state together, else an applied live epoch with matching kid and complete state pages naming its exact statement; compare limit to the current register or refuse conflict; 43-character MAC. Reduce before count (D-472). |
 | `key.space_check` (space, E5) | `{mode,head,reason,refs,request,sig,proof?}`. A request names the guest's observed head, reason (`admission`, `membership` or `exposure`) and sorted distinct evidence refs. Optional proof contains only a referenced public space epoch/grant; validate its exact digest, space, shape and signature before use. A reply repeats reason/refs, names the request statement ref and the member's applied head. | op id | Current participant, same-space head, at most 16 typed public refs per request (one disputed row or exposure per request), null request only in request mode. A reply requires a present epoch writer, current head and matching request. Check current signing root and author. The verifier repeats §4.4; neither message grants a key. |
-| `key.space_page` (account) | `{scope,id,kind,row,left,right,height,count,bytes}`, immutable pages (§4.4). | id | Own account, valid space, state or limit kind, typed row. Verify digest, child scope/kind/order, AVL heights, counts, byte bounds and size as in §4.4. Duplicate identical page is idempotent. |
+| `key.space_page` (account) | `{scope,id,kind,row,left,right,height,count,bytes}`, immutable pages (§4.4). | id | Own account, valid space, state or limit kind, typed row. Verify digest, child scope/kind/order (null or previously applied child, including the canonical empty tree), AVL heights, counts, byte bounds and size as in §4.4. Duplicate identical page is idempotent. |
 | `key.space_limit` (account) | `{scope,device,root,prev,limits,mac}`, boundary register (§4.4). | scope | Own account and space once or currently participated in; 43-character MAC; current root, exact previous version and complete limit pages. Compare and replace atomically; check the author, preserve existing observations and accept only that device's journal additions or the §4.4 rebuild/compaction. Check shape, applied op references and CAS on the server; devices independently check membership intervals, cut evidence and live dependencies. |
 | `card.set` (account) | Ordinary `{space_id?, of_type, of_id, card, color?, avatar_blob?}`; heir selector `{space_id?, of_type: "member", of_id, variant: "heir", selector_id, read_from, read_until?, written_from?, written_until?, as_ids, source, card}`, with no `color` or `avatar_blob` (§4.5). `card` is a Card envelope (for a selector, of an array with one ordinary member card per `as_ids` entry, in order) or null to evict. Carries op `auth` (§4.11). All selector structure is plain; source is server-only. | ordinary `space\|type\|id`; selector `space\|member\|id\|heir\|selector_id` | Own subject; space participation for a space card; selector only for member, with no `color` or `avatar_blob`; own selector id, own as_ids (1–32 ordered distinct ids) and source remaps; finite integer millisecond bounds and valid intervals; `auth` present with `auth.e` the current applied root, else `stale_key`; an audience or space card's envelope `k` is the current applied epoch of the account's `card` or `card:<space>` family, else `stale_key`. At every release recompute all applicable mappings, exact ordered as_ids and source, withholding a disagreement. Delivery is limited by ordinary card eligibility and the released identity revision. |
 | `key.space_epoch` (space) | `{epoch, kid, reason, covers?, after, parent, members, sources, terms, grants, by_term, at, sig}`; `reason` ∈ `start`, `leave`, `join`, `revoke` (a participant account's revoking change, §4.2), `history`; `covers` = `{from, until}` received-time range, history epochs only (§9.4); `after` = the kid of the live epoch it succeeds, null only for the space's first; for a history epoch, the current live epoch; `members` = the accounts it is for, a JSON array of `[account id, role]` pairs sorted by account id, `role` ∈ `member` (the owner and present members; both accounts of a DM) or `guest` (active guests), D-492; `grants` = a wrap list (§4.9) of `[to, c]`, one per member account with an exchange key, `to` = `account:<id>/<exchange kid>`, `c` the ECIES wrap of the space-epoch row of §4.9; `at` = the writing device's HLC; `sig` by the writing account (`space-epoch`) | epoch | Author’s `by_term` matches its current authorized term; author may write epochs in this space (owner in an internal space; present member in a shared space or DM — never a guest) and `sig.by` is the author; `sig.s` 86 characters and `sig.e` is the author's current applied root epoch, else `stale_key`; `kid` 22 characters; `at` a valid 26-character HLC; `reason = "start"` if and only if `after` is null (`else bad_input`); `covers` present if and only if `reason = "history"` with integers `0 ≤ from ≤ until < 2⁵³` (`else bad_input`); `epoch` = latest + 1, else `conflict`; `after` is the kid of the space's current live epoch (null only when it has none), and for a live epoch (`reason != "history"`), that epoch has no live successor yet, else `conflict` (these two are availability rules: devices hold the chain by §4.11); `parent` matches the applied predecessor statement (null at start); `sources` aligns one-for-one with members with §4.4 source tags or same-space grant references, all `admit` at start; `terms` aligns with members, current membership origin id for a member (the interval during covers for history), null for a guest; refuse a reused space kid; `members` are pairs sorted by distinct valid account ids, each `role` `member` or `guest` (unsorted, duplicate or other `bad_input`), each role the account's participation now (`member` for the owner and present members, `guest` for an active guest; for a history epoch, during `covers`), else `conflict`, every id a current participant (§4.4: present members or active channel-override guests — in a DM, `{A, B} ∩ participants`, so `[A]` after B leaves via `space.leave`; `start` with "Seal now" omitting keyless participants or other non-`leave` reasons leaving a participant out only narrows; participants during `covers`, for history epochs), else `conflict`; a `leave` leaves out of the epoch before at least one account (listed in its `members` or named by an applied account-addressed grant of it) that is not a participant now, else `conflict` (§4.4 "Own epochs"); each `grants` entry names an account in `members` and the exchange key of that account's current applied root, else `stale_key` (§4.4 "Which exchange key a wrap goes to"), every embedded recipient meets §4.4 Nested older keys; at most one per account, `c` 167 characters; else `bad_input`. Delivered to every current participant in full, from epoch 1, whatever its join time or gaps (§4.4 Delivery). |
@@ -4289,12 +4298,12 @@ D-329 current exchange keys, a member's root change and fingerprint scope. E0c r
 acceptances signed again, and D-334 the `seal2` capability. Earlier decisions are amended in
 place.
 
-E0d revision 5 (2026-12-04) answers the r4 Astra review and awaits independent sign-off.
-D-470–D-479, D-483 and D-490–D-492 govern §4.4. Record and byte contracts are in §§4.8–4.9.
+E0d revision 6 (2026-12-04) answers the r5 Opus review and awaits two independent reviews.
+D-470–D-479, D-483 and D-490–D-493 govern §4.4. Record and byte contracts are in §§4.8–4.9.
 The proposed E5 vectors at the end of §4.4 include the review sequences. Integration needs
 account page and boundary-register projections, per-device authority checkpoints, exact epoch
 and grant references, CAS refusal and digest repair. Clients implement link/Ask, role and DM
-admission evidence, retirement, pending writes and Give keys. See the triage for cross-lane
+admission evidence, paginated sign-out cuts, bounded imports, guest/member evidence checks, retirement, pending writes and Give keys. See the triage for cross-lane
 dependencies and earlier revision history.
 
 E0c round 2 adds to the other docs: SYNC §2 and §6.2, a push batch the server applies whole or
