@@ -2674,11 +2674,18 @@ mod tests {
     async fn wait_registered(s: &AppState, ws: &mut Ws, device: &str) {
         use futures_util::StreamExt;
         let deadline = tokio::time::Instant::now() + SETUP_WAIT;
+        let mut check_peer = tokio::time::interval(std::time::Duration::from_millis(10));
         loop {
             if s.peers.lock().unwrap_or_else(|e| e.into_inner()).by_device.contains_key(device) {
                 return;
             }
-            match tokio::time::timeout_at(deadline, ws.next()).await {
+            // Registration can follow the last catch-up frame. Keep checking this device's
+            // registration while the socket is idle as well as while draining its frames.
+            let frame = tokio::select! {
+                _ = check_peer.tick() => continue,
+                frame = tokio::time::timeout_at(deadline, ws.next()) => frame,
+            };
+            match frame {
                 Ok(Some(Ok(_))) => {}
                 other => {
                     let signed: Vec<usize> = s.sockets().by_account.values().map(Vec::len).collect();
