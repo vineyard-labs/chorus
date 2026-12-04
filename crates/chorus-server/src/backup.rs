@@ -1496,6 +1496,8 @@ thread_local! {
     /// Tests only: run after [`stage`] has read and verified a snapshot and before its answer can be
     /// certified - the exact window a second writer could swap the manifest in (round 5 rule 3).
     static AFTER_STAGE: std::cell::RefCell<Option<AfterStage>> = const { std::cell::RefCell::new(None) };
+    #[cfg(unix)]
+    static BEFORE_MARKER_INVALIDATION: std::cell::RefCell<Option<AfterStage>> = const { std::cell::RefCell::new(None) };
     /// Tests only: run inside [`stage`] immediately before `verify_rebuild(&database)`, receiving
     /// the staged database path so tests can inject an environment error such as a pre-created
     /// `chorus.verify.db`.
@@ -1905,9 +1907,15 @@ fn take_with_sync_dir(
         // never rotates a good one away (round 4 finding 1, D-443 (a)).
         verify_pool_id(pinned, pool_id)?;
         #[cfg(unix)]
-        let checked =
-            check_snapshot(SnapshotInput::Held { root: held_root, snapshot: held_stage.as_ref().unwrap() }, &work)
-                .map(|_| ());
+        let checked = check_snapshot(
+            SnapshotInput::Held {
+                root: held_root,
+                snapshot: held_stage.as_ref().unwrap(),
+                scratch_prefix: ROTATION_SCRATCH,
+            },
+            &work,
+        )
+        .map(|_| ());
         #[cfg(not(unix))]
         let checked = check_restorable(&snapshot, root);
         checked.map_err(|error| anyhow::anyhow!("the snapshot would not restore, so it was not kept: {error}"))?;
@@ -2432,7 +2440,7 @@ pub fn restore(from: &Path, into: &Path) -> anyhow::Result<()> {
 #[derive(Clone, Copy)]
 enum SnapshotInput<'a> {
     Path(&'a Path),
-    Held { root: &'a HeldDir<'a>, snapshot: &'a HeldDir<'a> },
+    Held { root: &'a HeldDir<'a>, snapshot: &'a HeldDir<'a>, scratch_prefix: &'static str },
 }
 
 impl<'a> SnapshotInput<'a> {
@@ -2471,7 +2479,7 @@ impl<'a> SnapshotInput<'a> {
     fn scratch_prefix(self) -> &'static str {
         match self {
             Self::Path(_) => private_fs::RESTORE_SCRATCH,
-            Self::Held { .. } => ROTATION_SCRATCH,
+            Self::Held { scratch_prefix, .. } => scratch_prefix,
         }
     }
 }
@@ -2491,6 +2499,12 @@ fn stage_or_invalidate(
             // trusting it. Manifest-level failures (`marker_digest` already returns `None` and
             // keeping the marker keeps `pool_references` fail-closed) and post-checksum infra
             // failures leave the marker untouched.
+            #[cfg(all(test, unix))]
+            BEFORE_MARKER_INVALIDATION.with(|hook| {
+                if let Some(armed) = hook.borrow().as_ref() {
+                    armed(from.display_path());
+                }
+            });
             let _ = clear_marker(from);
             Err(error)
         }
@@ -2505,6 +2519,28 @@ fn stage_or_invalidate(
 /// (round 4, D-443 (a)). A check that fails writes no marker at all.
 pub fn check_restorable(from: &Path, work: &Path) -> anyhow::Result<()> {
     let work = crate::private_fs::pin_trusted_dir(work)?;
+    #[cfg(unix)]
+    {
+        let parent = from.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let name = from.file_name().context("backup directory has no name")?;
+        let root = private_fs::pin_trusted_dir(parent)?;
+        let snapshot = root.directory().child(name).map_err(redacted("backup directory could not be opened"))?;
+        let id = snapshot.id()?;
+        private_fs::sweep_abandoned(work.path(), private_fs::RESTORE_SCRATCH, private_fs::ABANDONED_AFTER);
+        check_snapshot(
+            SnapshotInput::Held {
+                root: root.directory(),
+                snapshot: &snapshot,
+                scratch_prefix: private_fs::RESTORE_SCRATCH,
+            },
+            &work,
+        )?;
+        root.verify()?;
+        root.verify_location(parent)?;
+        ensure!(root.directory().matches_child(name, id)?, "the opened snapshot directory was replaced");
+        Ok(())
+    }
+    #[cfg(not(unix))]
     check_snapshot(SnapshotInput::Path(from), &work).map(|_| ())
 }
 
@@ -3128,7 +3164,7 @@ struct RotationSnapshot<'root> {
 
 impl<'root> RotationSnapshot<'root> {
     fn input<'a>(&'a self, root: &'a HeldDir<'root>) -> SnapshotInput<'a> {
-        SnapshotInput::Held { root, snapshot: &self.dir }
+        SnapshotInput::Held { root, snapshot: &self.dir, scratch_prefix: ROTATION_SCRATCH }
     }
 
     fn require_linked(&self, root: &HeldDir<'_>) -> anyhow::Result<()> {
@@ -3171,7 +3207,7 @@ fn rotation_candidates<'root>(
         }
         let dir = root.child(&name)?;
         let id = dir.id()?;
-        let input = SnapshotInput::Held { root, snapshot: &dir };
+        let input = SnapshotInput::Held { root, snapshot: &dir, scratch_prefix: ROTATION_SCRATCH };
         let Ok((manifest, checked)) = input.manifest() else { continue };
         if takes(InBackup::Database) && !dir.is_file(DATABASE_NAME)? {
             continue;
@@ -7476,6 +7512,60 @@ mod tests {
         let installed = root_a.join(snapshot_b.file_name().unwrap());
         assert_eq!(fs::read(installed.join(VERIFIED)).unwrap(), verified);
         restore(&installed, &b.join("restored")).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn standalone_check_changes_markers_only_in_the_opened_snapshot() {
+        for damaged in [false, true] {
+            let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+            let tree = private_fs::Tree(target.join(format!("backup-check-root-swap-{:016x}", rand::random::<u64>())));
+            fs::create_dir(&tree.0).unwrap();
+            let cfg = empty_data_dir(&tree.0);
+            let root = cfg.backup_dir();
+            let snapshot = create(&cfg, None).unwrap();
+            let replacement = tree.0.join("replacement");
+            let parked = tree.0.join("parked");
+            let work = tree.0.join("work");
+            fs::create_dir(&replacement).unwrap();
+            fs::create_dir(&work).unwrap();
+            let name = snapshot.file_name().unwrap();
+            let substitute = replacement.join(name);
+            fs::create_dir(&substitute).unwrap();
+            for file in [DATABASE_NAME, MANIFEST_NAME] {
+                fs::copy(snapshot.join(file), substitute.join(file)).unwrap();
+            }
+            let certificate = fs::read(snapshot.join(VERIFIED)).unwrap();
+            if damaged {
+                fs::write(snapshot.join(DATABASE_NAME), b"damaged copy").unwrap();
+                fs::write(substitute.join(VERIFIED), &certificate).unwrap();
+            } else {
+                fs::remove_file(snapshot.join(VERIFIED)).unwrap();
+            }
+            let (configured, park) = (root.clone(), parked.clone());
+            let swap: AfterStage = Box::new(move |_| {
+                fs::rename(&configured, &park).unwrap();
+                fs::rename(&replacement, &configured).unwrap();
+            });
+            if damaged {
+                BEFORE_MARKER_INVALIDATION.with(|hook| *hook.borrow_mut() = Some(swap));
+            } else {
+                after_stage(Some(swap));
+            }
+            let outcome = check_restorable(&snapshot, &work);
+            BEFORE_MARKER_INVALIDATION.with(|hook| *hook.borrow_mut() = None);
+            after_stage(None);
+            assert!(outcome.is_err(), "the original root moved");
+            let original = parked.join(name).join(VERIFIED);
+            let installed = snapshot.join(VERIFIED);
+            if damaged {
+                assert!(!original.exists(), "proven damage clears the original certificate");
+                assert_eq!(fs::read(installed).unwrap(), certificate);
+            } else {
+                assert_eq!(fs::read(original).unwrap(), certificate);
+                assert!(!installed.exists(), "the replacement was never checked");
+            }
+        }
     }
 
     #[cfg(unix)]
