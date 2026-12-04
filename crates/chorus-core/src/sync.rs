@@ -460,6 +460,14 @@ pub trait ClientStore {
     fn reject_sent(&mut self, id: &str, error: AckError, _sent: Option<Sent<'_>>) {
         self.reject(id, error)
     }
+    /// Whether an answer of a batch (`sent` as in [`ClientStore::ack_sent`]) may change anything of
+    /// `id`: its hold, its retry counters or its row (r16). A pending protected restore copy takes
+    /// only the answer of the restore batch that carried exactly it; any other answer is checked
+    /// here first, before the engine touches a deadline, so a stale retry can't hold it (and make it
+    /// cancellable) and a stale success can't clear its hold. A store without receipts keeps the default.
+    fn takes_answer(&self, _id: &str, _sent: Option<Sent<'_>>) -> bool {
+        true
+    }
     /// Pending ops excluding `skip`: new local ops in creation order (`restore == false`) or
     /// ops being restored to the server after a restore (`restore == true`).
     fn pending(&self, skip: &BTreeSet<String>, limit: usize, restore: bool) -> Vec<Op>;
@@ -1521,6 +1529,11 @@ impl ClientEngine {
                     Some(Sent { restore: f.restore, frozen: f.frozen.get(at) })
                 };
                 for r in results {
+                    // a pending protected copy takes only its own batch's answer, checked before any
+                    // hold, counter or row changes (r16)
+                    if !store.takes_answer(&r.id, sent(&r.id)) {
+                        continue;
+                    }
                     match (r.seq, r.occurred_at, r.error) {
                         (Some(seq), Some(at), None) => {
                             self.held.remove(&r.id);
@@ -2320,6 +2333,12 @@ impl ClientStore for MemStore {
     }
     fn reject(&mut self, id: &str, error: AckError) {
         self.reject_sent(id, error, None)
+    }
+    fn takes_answer(&self, id: &str, sent: Option<Sent<'_>>) -> bool {
+        match self.ops.get(id) {
+            Some(record) if record.seq.is_none() && protected_record(record) => self.answers_restore_copy(record, sent),
+            _ => true,
+        }
     }
     /// The ack state machine (D-488 phase 2C, SYNC §7.3):
     /// - a row this device does not hold is not brought back, and a row that already has a `seq`
@@ -3832,6 +3851,39 @@ mod tests {
         assert_eq!(store.ops[&legacy.id], with_seq(&legacy, Some(40)));
         assert!(store.is_awaiting(&legacy.id));
         assert!(store.is_restoring(&receipt.id) && store.ops[&receipt.id].seq.is_none(), "still parked");
+    }
+
+    /// r16 medium: an answer that does not answer a pending protected copy (a batch this connection
+    /// does not have out: an old socket's, a replay) changes nothing of it: no hold from a retry (a
+    /// held copy could then be cancelled), no hold cleared by a success the store then refuses, no
+    /// counter. The real batch's answer still holds it.
+    #[test]
+    fn a_stale_answer_changes_no_hold_of_a_protected_copy() {
+        let scope = "space:s";
+        let legacy = Record::Unsigned(server_copy(3, scope));
+        let mut store = restoring(std::slice::from_ref(&legacy));
+        let mut engine = ClientEngine::new("d");
+        let frame = welcome(&mut store);
+        let out = engine.on_frame(&mut store, frame);
+        assert_eq!(batches(&out), vec![("b1".to_string(), vec![legacy.id.clone()])]);
+        let wait = |batch: &str| Frame::Ack {
+            batch: batch.into(),
+            results: vec![AckResult::later(legacy.id.clone(), "busy", "wait".into(), 30_000)],
+        };
+        engine.on_frame(&mut store, wait("old"));
+        assert!(!engine.held.contains_key(&legacy.id), "a stale retry holds nothing");
+        let unknown_parent = Frame::Ack {
+            batch: "old".into(),
+            results: vec![AckResult::later(legacy.id.clone(), "unknown_parent", "wait".into(), 1_000)],
+        };
+        engine.on_frame(&mut store, unknown_parent);
+        assert!(!engine.held.contains_key(&legacy.id) && !engine.unknown_parent_retries.contains_key(&legacy.id));
+        engine.on_frame(&mut store, wait("b1"));
+        assert!(engine.held.contains_key(&legacy.id), "the batch's own retry holds it");
+        engine.on_frame(&mut store, mismatched("old", std::slice::from_ref(&legacy.id), 40));
+        assert!(engine.held.contains_key(&legacy.id), "a stale success clears no hold");
+        assert_eq!(store.ops[&legacy.id].seq, None);
+        assert!(store.is_restoring(&legacy.id));
     }
 
     /// r16 medium: a legacy (unsigned-egress) batch carries a protected unsigned copy; while it is in
