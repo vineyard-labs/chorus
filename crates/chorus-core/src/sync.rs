@@ -1714,6 +1714,26 @@ pub(crate) fn server_stamped(op: &Op) -> bool {
     op.account_id.is_some() || op.device_id.is_some() || op.occurred_at.is_some() || op.received_at.is_some()
 }
 
+/// Why a delivered Ops page of `scope` up to `to` can't be applied, or `None` (r16 finding 4). Every
+/// row is server-confirmed history of that scope: its `scope` is the page's (else repair coverage and
+/// the cursor go to one scope while the row is indexed under another) and it has a `seq` in `1..=to`
+/// (else a row the server never confirmed would clear a pending or awaiting marker, be stored as
+/// readable and move the cursor). Checked over the whole page before anything of it is observed or
+/// applied. The saved-row and restore-push readers keep accepting demoted (seq-less) records.
+pub(crate) fn delivery_page_error<'a>(scope: &str, ops: impl IntoIterator<Item = &'a Op>, to: i64) -> Option<String> {
+    for op in ops {
+        if op.scope != scope {
+            return Some(format!("op {} of scope {} in a page of {scope}", op.id, op.scope));
+        }
+        match op.seq {
+            Some(seq) if (1..=to).contains(&seq) => {}
+            Some(seq) => return Some(format!("op {} has seq {seq}, outside the page's 1..={to}", op.id)),
+            None => return Some(format!("op {} came without a seq", op.id)),
+        }
+    }
+    None
+}
+
 /// Whether an entry of the older browser journal (`chorus-unsaved-ops`, an array of every dirty op an
 /// older Chorus held) may go into the store as a write of this device (D-488, r16 finding 1). That
 /// journal held server copies too, another account's message among them, and one whose id is no

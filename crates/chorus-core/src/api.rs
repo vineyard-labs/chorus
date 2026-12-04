@@ -611,6 +611,15 @@ fn require_unsigned_wire_value(row: &Value) -> serde_json::Result<()> {
     Ok(())
 }
 
+/// A delivered Ops page, checked whole before anything of it is applied
+/// ([`crate::sync::delivery_page_error`]); both decoding paths of both contracts call it.
+fn delivered_page<'a>(scope: &str, ops: impl IntoIterator<Item = &'a Op>, to: i64) -> Result<(), String> {
+    match crate::sync::delivery_page_error(scope, ops, to) {
+        Some(why) => Err(format!("bad Ops page: {why}")),
+        None => Ok(()),
+    }
+}
+
 fn decode_unsigned_wire_op(raw: &str) -> serde_json::Result<Op> {
     let row: Value = serde_json::from_str(raw)?;
     require_unsigned_wire_value(&row)?;
@@ -878,9 +887,15 @@ impl JsonReplica {
         let egress = self.1.egress;
         let page = decode_raw_ops_page(frame_json).map_err(|e| format!("bad frame JSON: {e}"))?;
         Ok(match page {
-            Some(RawOpsPage { scope, records, to }) => self.0.on_records_with(&scope, records, to, now, egress),
+            Some(RawOpsPage { scope, records, to }) => {
+                delivered_page(&scope, records.iter().map(Record::op), to)?;
+                self.0.on_records_with(&scope, records, to, now, egress)
+            }
             None => {
                 let frame = decode_legacy_frame(frame_json).map_err(|e| format!("bad frame JSON: {e}"))?;
+                if let Frame::Ops { scope, ops, to } = &frame {
+                    delivered_page(scope, ops, *to)?;
+                }
                 self.0.on_frame_with(frame, now, egress)
             }
         })
@@ -1028,6 +1043,9 @@ impl JsonReplica {
                 Frame::Ops { scope, ops, to }
             }
         };
+        if let Frame::Ops { scope, ops, to } = &frame {
+            delivered_page(scope, ops, *to)?;
+        }
         Ok(js(&self.0.on_frame(frame, now)))
     }
 
@@ -1589,6 +1607,42 @@ mod tests {
         // an escaped format key is still a wrapper
         let escaped = web.replace("record_format", r"record_\u0066ormat");
         assert_same_records(&JsonReplica::restore_records("dev", 1, meta_json, &escaped, hlc).unwrap(), &replica);
+    }
+
+    #[test]
+    fn a_delivered_page_refuses_a_row_without_its_seq_or_of_another_scope() {
+        // r16 finding 4: on either decoding path, a row the server never confirmed (no seq, or one
+        // the page does not cover) or of another scope stops the stream before anything is applied
+        let (_, signed_row) = authored_ops_fixture();
+        let no_seq = UNSIGNED_WIRE_OP.replace(r#""seq":11,"#, "");
+        let past_to = UNSIGNED_WIRE_OP.replace(r#""seq":11"#, r#""seq":17"#);
+        let zero = UNSIGNED_WIRE_OP.replace(r#""seq":11"#, r#""seq":0"#);
+        let elsewhere = UNSIGNED_WIRE_OP.replace(OPS_SCOPE, "space:0193a123-4567-7000-8000-0000000000ff");
+        for bad in [&no_seq, &past_to, &zero, &elsewhere] {
+            assert_ne!(bad, UNSIGNED_WIRE_OP);
+            for page in [ops_frame(bad), ops_frame(&format!("{bad},{signed_row}"))] {
+                let mut replica = JsonReplica::new("dev", 1);
+                let error = replica.on_frame_records(&page, 10_000).unwrap_err();
+                assert!(error.contains("bad Ops page"), "{error}");
+                assert!(replica.0.store.ops.is_empty());
+                assert_eq!(replica.0.store.cursor(OPS_SCOPE), 0);
+                assert_eq!(replica.0.clock.last, Hlc { pt: 0, c: 0, node: 1 });
+            }
+            let error = assert_ops_rejected_without_mutation(&ops_frame(bad));
+            assert!(error.contains("bad Ops page"), "{error}");
+        }
+
+        // a copy of this device's pending write without its seq does not settle it
+        let mut replica = JsonReplica::new("dev", 1);
+        let made: Value =
+            serde_json::from_str(&replica.create_records(&send_json(5), DEVICE_NOW, &[5; 10]).unwrap()).unwrap();
+        let mut echo: Op = serde_json::from_value(made["op"].clone()).unwrap();
+        echo.account_id = Some("acct".into());
+        let page = js(&Frame::Ops { scope: OPS_SCOPE.into(), ops: vec![echo.clone()], to: 9 });
+        assert!(replica.on_frame_records(&page, 20_001).is_err());
+        assert!(replica.0.store.local_order.contains(&echo.id));
+        assert_eq!(replica.0.store.ops.get(&echo.id).unwrap().op().account_id, None);
+        assert_eq!(replica.0.store.cursor(OPS_SCOPE), 0);
     }
 
     #[test]

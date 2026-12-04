@@ -998,7 +998,10 @@ unchanged. `local_ids` names the rows this device wrote itself and has not sent 
 tab's handoff, a cancel's delete op); only those may go into a same-device journal or handoff. The saved-row
 reader takes a `{"id","record_format":1,"json"}` row (its id must be the record's) or a bare record, so old
 saved arrays open as before, and the legacy readers refuse the new rows. Frame lists are JSON arrays of
-complete wire strings. The first frame `on_frame_records` refuses stops that socket's stream: the replica
+complete wire strings. A delivered Ops page is checked whole before anything of it is observed or applied, on
+both decoding paths of both contracts: every row's `scope` is the page's and its `seq` is in `1..=to` (r16
+finding 4; the saved-row and restore-push readers still take demoted, seq-less records). The first frame
+`on_frame_records` refuses stops that socket's stream: the replica
 disconnects, and every later frame of the socket, `caught` included, is refused unapplied until the next
 `connect`, whose hello resumes from the last accepted cursor; the host closes the socket and reconnects.
 Record pushes stay off: the facade pumps with `Egress::Unsigned`, so a receipt-bearing restore copy stays
