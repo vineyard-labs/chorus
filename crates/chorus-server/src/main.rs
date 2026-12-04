@@ -340,7 +340,12 @@ fn main() -> anyhow::Result<()> {
             let snapshot = backup::create(&cfg, to.as_deref())?;
             println!("{}", snapshot.display());
             if to.is_none() {
-                backup::rotate(&cfg)?;
+                // The published copy is the backup. A recovery entry fences pool cleanup (round
+                // 14b): say so on stderr and still rotate the pre-migration copies, which never
+                // touch the pool.
+                if let Err(error) = backup::rotate(&cfg) {
+                    eprintln!("warning: the backup was published but rotation kept every copy: {error:#}");
+                }
                 backup::rotate_pre_migration(&cfg)?;
             }
         }

@@ -3280,6 +3280,49 @@ fn reclaim_pool_logged(claim: &PoolLock<Exclusive>) {
     }
 }
 
+/// The entries that fence the pool: an interrupted retirement or an older build's ambiguous stage.
+/// Rotation refuses every deletion while one exists (round 14b), so the nightly names them instead
+/// of hiding the cause behind a generic failure.
+fn rotation_blockers(root: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(root) else { return Vec::new() };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+        .filter(|name| is_retirement_recovery_name(name))
+        .collect();
+    names.sort();
+    names
+}
+
+/// The last_error source a fenced rotation records. A genuinely failed backup keeps the plain
+/// `backup` source and its redacted message.
+const ROTATION_BLOCKED_SOURCE: &str = "backup_rotation";
+
+/// Record (or, with no entries, clear) the status a fenced pool leaves: the recovery entries that
+/// keep rotation from deleting anything, named for the operator who must check them (round 14b M1).
+/// Only this source's record is cleared; another last_error stays as it is.
+fn record_rotation_status(cfg: &Config, entries: &[String]) {
+    let Ok(conn) = db::open(&cfg.db_path()) else { return };
+    let current = db::meta(&conn, "last_error").ok().flatten();
+    let ours = current
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .is_some_and(|raw| raw.get("source").and_then(serde_json::Value::as_str) == Some(ROTATION_BLOCKED_SOURCE));
+    if entries.is_empty() {
+        if ours {
+            let _ = conn.execute("DELETE FROM server_meta WHERE key = 'last_error'", []);
+        }
+        return;
+    }
+    let detail = serde_json::json!({
+        "source": ROTATION_BLOCKED_SOURCE,
+        "at": now_ms(),
+        "message": "backup rotation is blocked by snapshot recovery",
+        "entries": entries,
+    });
+    let _ = db::set_meta(&conn, "last_error", &detail.to_string());
+}
+
 /// Run one local nightly backup check/snapshot/rotation step with redacted logging and health state.
 pub async fn run_local_nightly_step(cfg: &Config) -> Option<PathBuf> {
     let task_cfg = cfg.clone();
@@ -3296,14 +3339,33 @@ pub async fn run_local_nightly_step(cfg: &Config) -> Option<PathBuf> {
         }
         if time >= task_cfg.backup.time && !has_snapshot_for(&task_cfg, &stamp[..8])? {
             let snapshot = create(&task_cfg, None)?;
-            rotate(&task_cfg)?;
+            // A recovery entry fences pool cleanup (round 14b). It is not a reason to skip the rest
+            // of the night: the copy is published, and the pre-migration databases never touch the
+            // pool, so they rotate whatever rotation decided.
+            let blocked = match rotate(&task_cfg) {
+                Ok(()) => Vec::new(),
+                Err(error) => {
+                    let entries = rotation_blockers(&task_cfg.backup_dir());
+                    if entries.is_empty() {
+                        tracing::warn!("nightly backup rotation failed after the backup was published");
+                    } else {
+                        tracing::warn!(
+                            entries = ?entries,
+                            cause = %format!("{error:#}"),
+                            "nightly backup published; rotation is blocked by snapshot recovery"
+                        );
+                    }
+                    entries
+                }
+            };
             // a nightly snapshot on the current schema exists: the pre-migration databases are a
             // rollback aid for the newest upgrades only (M4)
-            let old = rotate_pre_migration(&task_cfg)?;
-            if old > 0 {
-                tracing::info!(removed = old, "rotated old pre-migration snapshots");
+            match rotate_pre_migration(&task_cfg) {
+                Ok(0) => {}
+                Ok(old) => tracing::info!(removed = old, "rotated old pre-migration snapshots"),
+                Err(_) => tracing::warn!("old pre-migration snapshots were not rotated"),
             }
-            return Ok::<_, anyhow::Error>(Some(snapshot));
+            return Ok::<_, anyhow::Error>(Some((snapshot, blocked)));
         }
         Ok(None)
     })
@@ -3311,8 +3373,11 @@ pub async fn run_local_nightly_step(cfg: &Config) -> Option<PathBuf> {
     .unwrap_or_else(|e| Err(e.into()));
 
     match result {
-        Ok(Some(snapshot)) => {
-            tracing::info!("nightly backup complete");
+        Ok(Some((snapshot, blocked))) => {
+            if blocked.is_empty() {
+                tracing::info!("nightly backup complete");
+            }
+            record_rotation_status(cfg, &blocked);
             Some(snapshot)
         }
         Ok(None) => None,
@@ -8139,5 +8204,65 @@ mod tests {
 
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&src.0).unwrap();
+    }
+
+    /// Round 14b M1: a leftover recovery entry fences pool cleanup, not the night's backup. The
+    /// published copy is still the night's backup, the pre-migration copies rotate anyway (they
+    /// never touch the pool), and the recorded status names the entries that must be checked
+    /// instead of reporting a published backup as failed.
+    #[test]
+    fn a_fenced_pool_publishes_the_nightly_backup_and_still_rotates_pre_migration_copies() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let tree =
+            crate::private_fs::Tree(target.join(format!("backup-nightly-fenced-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&tree.0).unwrap();
+        let (mut cfg, _) = data_with_one_attachment(&tree.0);
+        cfg.backup.time = "00:00".into();
+        let root = cfg.backup_dir();
+        // Set the pool up once, then leave the night without a snapshot so the nightly runs.
+        fs::remove_dir_all(create(&cfg, None).unwrap()).unwrap();
+        let source = db::open(&cfg.db_path()).unwrap();
+        for stamp in 2..=5 {
+            db::backup_to(&source, &root.join(format!("pre-migrate-{stamp:013}.db"))).unwrap();
+        }
+        drop(source);
+        let blocker = root.join(format!("{RETIREMENT_RECOVERY}chorus-20200101-040000-0000beef"));
+        fs::create_dir(&blocker).unwrap();
+        fs::write(blocker.join(DATABASE_NAME), b"a copy an interrupted retirement parked").unwrap();
+
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let snapshot = runtime.block_on(run_local_nightly_step(&cfg));
+        assert!(snapshot.is_some(), "the published copy is the night's backup");
+        assert!(crate::health::latest_backup(&cfg).unwrap().is_some(), "health reports the published backup");
+        // Pre-migration copies never touch the pool, so they rotate whatever rotation decided.
+        assert!(!root.join("pre-migrate-0000000000002.db").exists());
+        assert!(!root.join("pre-migrate-0000000000003.db").exists());
+        assert!(root.join("pre-migrate-0000000000004.db").is_file());
+        assert!(root.join("pre-migrate-0000000000005.db").is_file());
+        // The entry that blocked rotation is untouched, and the status names it as the cause.
+        assert!(blocker.join(DATABASE_NAME).is_file());
+        let conn = db::open(&cfg.db_path()).unwrap();
+        let recorded = db::meta(&conn, "last_error").unwrap().unwrap_or_default();
+        assert!(!recorded.contains("local nightly backup failed"), "{recorded}");
+        assert!(recorded.contains("blocked by snapshot recovery"), "{recorded}");
+        assert!(recorded.contains("chorus-20200101-040000-0000beef"), "{recorded}");
+        drop(conn);
+
+        // Clearing the fence's record touches only that record, never another last_error.
+        record_rotation_status(&cfg, &[]);
+        let conn = db::open(&cfg.db_path()).unwrap();
+        assert_eq!(db::meta(&conn, "last_error").unwrap(), None);
+        db::set_meta(
+            &conn,
+            "last_error",
+            &serde_json::json!({"source":"internal","at":1,"message":"unrelated"}).to_string(),
+        )
+        .unwrap();
+        record_rotation_status(&cfg, &[]);
+        let kept = db::meta(&conn, "last_error").unwrap().unwrap_or_default();
+        assert!(kept.contains("unrelated"), "{kept}");
+        drop(conn);
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&tree.0).unwrap();
     }
 }

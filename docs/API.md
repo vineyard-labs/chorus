@@ -645,7 +645,10 @@ GET  /admin/health                      admin device session only; DB/WAL bytes,
                                         pending notifications, latest backup
                                         {at,size_bytes}, backups_before_restore (how many backups
                                         from before a restore rotation keeps until the owner
-                                        removes them, OPS §5), last recorded error, ntfy reachability,
+                                        removes them, OPS §5), last recorded error (a backup whose
+                                        rotation a snapshot recovery entry blocks is named there
+                                        with `entries`, not reported as a failed backup),
+                                        ntfy reachability,
                                         restore_window (below), process memory and free disk where
                                         the platform says (null otherwise)
 GET  /metrics                           admin device session only, and only with `[server] metrics
