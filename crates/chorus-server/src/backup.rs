@@ -1506,6 +1506,10 @@ thread_local! {
     #[cfg(unix)]
     static AFTER_ROTATION_SELECTION: std::cell::RefCell<Option<AfterStage>> = const { std::cell::RefCell::new(None) };
     static AFTER_ROTATION_RENAME: std::cell::RefCell<Option<AfterStage>> = const { std::cell::RefCell::new(None) };
+    #[cfg(unix)]
+    static AT_WRITER_MOVE: std::cell::RefCell<Option<AfterStage>> = const { std::cell::RefCell::new(None) };
+    #[cfg(unix)]
+    static BEFORE_DISCARD_RMDIR: std::cell::RefCell<Option<AfterStage>> = const { std::cell::RefCell::new(None) };
     static BEFORE_ROLLBACK_PUBLISH: std::cell::RefCell<Option<AfterStage>> = const { std::cell::RefCell::new(None) };
     #[cfg(unix)]
     static BEFORE_ROLLBACK_REMOVE: std::cell::RefCell<Option<AfterStage>> = const { std::cell::RefCell::new(None) };
@@ -1799,6 +1803,12 @@ fn private_database_scratch(work: &PinnedDir) -> anyhow::Result<(private_fs::Scr
     Ok((scratch, database))
 }
 
+#[cfg(unix)]
+fn pin_backup_capture_work(cfg: &Config) -> anyhow::Result<PinnedDir> {
+    private_fs::pin_trusted_dir(&cfg.server.data_dir)
+        .map_err(redacted("the server data directory must be trusted for backup capture"))
+}
+
 fn take_with_sync_dir(
     cfg: &Config,
     claim: &PoolLock<Shared>,
@@ -1833,7 +1843,7 @@ fn take_with_sync_dir(
         // what a backup takes is what data_locations says it takes, in its order (the database
         // first: the files to copy are the ones its copy names)
         #[cfg(unix)]
-        let work = private_fs::pin_trusted_dir(&cfg.server.data_dir)?;
+        let work = pin_backup_capture_work(cfg)?;
         #[cfg(unix)]
         let (mut capture_scratch, database) = {
             ensure!(!work.path().starts_with(root), "snapshot capture needs a data directory outside the backup pool");
@@ -1995,6 +2005,12 @@ fn take_with_sync_dir(
         }
         verify_pool_id(pinned, pool_id)?;
         ensure!(held_root.matches_child(&stage_name, stage_id)?, "the snapshot staging directory was replaced");
+        #[cfg(all(test, unix))]
+        AT_WRITER_MOVE.with(|hook| {
+            if let Some(armed) = hook.borrow().as_ref() {
+                armed(held_stage.as_ref().unwrap().display_path());
+            }
+        });
         if held_root.rename_no_replace(&stage_name, &name).is_err() {
             anyhow::bail!("the snapshot could not be published");
         }
@@ -2002,8 +2018,13 @@ fn take_with_sync_dir(
             // A native rename cannot condition its source on the held identity. Preserve a
             // substituted entry in recovery so later reclaim cannot drop either copy's blobs.
             let recovery = format!("{RETIREMENT_RECOVERY}{name}");
-            let _ = held_root.rename_no_replace(&name, &recovery).and_then(|()| held_root.sync());
-            anyhow::bail!("the snapshot staging directory changed during publication");
+            held_root.rename_no_replace(&name, &recovery).context(
+                "the snapshot staging directory changed during publication and could not be moved to recovery",
+            )?;
+            held_root.sync().context(
+                "the snapshot staging directory changed during publication and the recovery move could not be synced",
+            )?;
+            anyhow::bail!("the snapshot staging directory changed during publication and was moved to recovery");
         }
         if sync_root(held_root).is_err() {
             // Undo this run's publication by moving back to its unfinished scratch name and marking
@@ -2014,9 +2035,16 @@ fn take_with_sync_dir(
             }
             anyhow::bail!("the snapshot could not be made durable");
         }
-        let dir = held_root.child(&name)?;
-        ensure!(dir.id()? == stage_id, "the published snapshot directory was replaced");
-        let _ = dir.remove_file(crate::private_fs::SCRATCH_MARKER);
+        #[cfg(unix)]
+        let _ = held_stage.as_ref().unwrap().remove_file(private_fs::SCRATCH_MARKER);
+        #[cfg(not(unix))]
+        if let Ok(dir) = held_root.child(&name)
+            && dir.id().ok() == Some(stage_id)
+        {
+            let _ = dir.remove_file(private_fs::SCRATCH_MARKER);
+        } else {
+            tracing::warn!("the published snapshot directory could not be reopened to clear its run marker");
+        }
         drop(reservation);
         Ok(Some(published.clone()))
     })();
@@ -2038,7 +2066,21 @@ fn discard_unfinished_snapshot(root: &HeldDir<'_>, name: &OsStr, id: private_fs:
     if let Ok(stage) = root.child(name)
         && stage.id().ok() == Some(id)
     {
-        let _ = root.remove_scratch_child(name, &stage, |stage| stage.remove_flat_files());
+        let removed = root.remove_scratch_child(name, &stage, |stage| {
+            stage.remove_flat_files()?;
+            #[cfg(test)]
+            BEFORE_DISCARD_RMDIR.with(|hook| {
+                if let Some(armed) = hook.borrow().as_ref() {
+                    armed(stage.display_path());
+                }
+            });
+            Ok(())
+        });
+        if removed.is_err() {
+            // If the final rmdir failed, the empty marker may already be gone.
+            // Create it only in the opened stage and only if it is absent.
+            let _ = stage.create_file(private_fs::SCRATCH_MARKER);
+        }
     }
     #[cfg(not(unix))]
     if root.matches_child(name, id).unwrap_or(false) {
@@ -3572,13 +3614,19 @@ pub const KEEP_PRE_MIGRATION: usize = 2;
 /// Take the rollback copy while both the capture lock and the destination identity are held.
 /// The caller may start migrating only after this returns successfully.
 pub(crate) fn capture_pre_migration(cfg: &Config, source: &Connection) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    let work = pin_backup_capture_work(cfg)?;
     let requested = cfg.backup_dir();
     let (pinned, pool) = open_pool_root(&requested, source, false)
         .map_err(redacted("the backup pool could not be opened before migrating"))?;
     let _capture = private_fs::CaptureLock::acquire(&pinned)
         .map_err(redacted("the backup pool could not be locked before migrating"))?;
     verify_pool_id(&pinned, &pool)?;
-    capture_pre_migration_in(cfg, source, &pinned, &pool).map_err(redacted("the backup before migrating failed"))?;
+    #[cfg(unix)]
+    let work = &work;
+    #[cfg(not(unix))]
+    let work = &pinned;
+    capture_pre_migration_in(source, &pinned, &pool, work).map_err(redacted("the backup before migrating failed"))?;
     tracing::info!("backed up the database before migrating (a pre-migrate copy in the backup directory)");
     Ok(())
 }
@@ -3587,7 +3635,12 @@ fn rollback_stage_name(stamp: u64) -> String {
     format!("{UNFINISHED_PRE_MIGRATION}{stamp}.db")
 }
 
-fn capture_pre_migration_in(cfg: &Config, source: &Connection, pinned: &PinnedDir, pool: &str) -> anyhow::Result<()> {
+fn capture_pre_migration_in(
+    source: &Connection,
+    pinned: &PinnedDir,
+    pool: &str,
+    work: &PinnedDir,
+) -> anyhow::Result<()> {
     use std::time::{SystemTime, UNIX_EPOCH};
     let root = pinned.directory();
     let start = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
@@ -3603,10 +3656,9 @@ fn capture_pre_migration_in(cfg: &Config, source: &Connection, pinned: &PinnedDi
     };
     #[cfg(unix)]
     let file = {
-        let work = private_fs::pin_trusted_dir(&cfg.server.data_dir)?;
         ensure!(!work.path().starts_with(pinned.path()), "rollback capture needs private work outside the pool");
         private_fs::sweep_abandoned_in(work.directory(), ROTATION_SCRATCH, private_fs::ABANDONED_AFTER);
-        let (mut scratch, database) = private_database_scratch(&work)?;
+        let (mut scratch, database) = private_database_scratch(work)?;
         #[cfg(test)]
         BEFORE_ROLLBACK_COPY.with(|hook| {
             if let Some(armed) = hook.borrow().as_ref() {
@@ -3625,7 +3677,7 @@ fn capture_pre_migration_in(cfg: &Config, source: &Connection, pinned: &PinnedDi
     };
     #[cfg(not(unix))]
     let file = {
-        let _ = cfg;
+        let _ = work;
         db::backup_to(source, &pinned.path().join(&stage))?;
         let file = root.open_existing_for_sync(&stage)?;
         file.sync_all()?;
@@ -7674,6 +7726,123 @@ mod tests {
         let installed = root_a.join(snapshot_b.file_name().unwrap());
         assert_eq!(fs::read(installed.join(VERIFIED)).unwrap(), verified);
         restore(&installed, &b.join("restored")).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_reports_the_data_directory_trust_requirement() {
+        use std::os::unix::fs::PermissionsExt;
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let tree = private_fs::Tree(target.join(format!("backup-capture-work-{:016x}", rand::random::<u64>())));
+        let mut cfg = empty_data_dir(&tree.0.join("data"));
+        cfg.backup.dir = Some(tree.0.join("backups"));
+        fs::set_permissions(&cfg.server.data_dir, fs::Permissions::from_mode(0o775)).unwrap();
+        let db = db::open(&cfg.db_path()).unwrap();
+        for result in [create(&cfg, None).map(|_| ()), capture_pre_migration(&cfg, &db)] {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("the server data directory must be trusted for backup capture")
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writer_detects_the_directory_moved_in_place_of_its_stage() {
+        for occupied in [false, true] {
+            let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+            let tree = private_fs::Tree(target.join(format!("backup-writer-move-{:016x}", rand::random::<u64>())));
+            let cfg = empty_data_dir(&tree.0);
+            let root = cfg.backup_dir();
+            let displaced = root.join("displaced");
+            let original = displaced.clone();
+            AT_WRITER_MOVE.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move |stage| {
+                    let published = stage.file_name().unwrap().to_str().unwrap().strip_prefix(UNFINISHED).unwrap();
+                    let recovery = stage.with_file_name(format!("{RETIREMENT_RECOVERY}{published}"));
+                    if occupied {
+                        fs::create_dir(&recovery).unwrap();
+                        fs::write(recovery.join("keep"), b"existing recovery").unwrap();
+                    }
+                    fs::rename(stage, &original).unwrap();
+                    fs::create_dir(stage).unwrap();
+                    fs::write(stage.join("keep"), b"substitute").unwrap();
+                }));
+            });
+            let result = create(&cfg, None);
+            AT_WRITER_MOVE.with(|hook| *hook.borrow_mut() = None);
+            let error = result.unwrap_err().to_string();
+            let names: Vec<_> =
+                fs::read_dir(&root).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+            let recovery = names.iter().find(|name| is_retirement_recovery_name(name)).unwrap();
+            let published = recovery.strip_prefix(RETIREMENT_RECOVERY).unwrap();
+            assert!(displaced.join(DATABASE_NAME).is_file());
+            assert!(displaced.join(private_fs::SCRATCH_MARKER).exists());
+            if occupied {
+                assert!(error.contains("could not be moved to recovery"), "{error}");
+                assert_eq!(fs::read(root.join(recovery).join("keep")).unwrap(), b"existing recovery");
+                assert_eq!(fs::read(root.join(published).join("keep")).unwrap(), b"substitute");
+            } else {
+                assert!(error.contains("was moved to recovery"), "{error}");
+                assert_eq!(fs::read(root.join(recovery).join("keep")).unwrap(), b"substitute");
+                assert!(!root.join(published).exists());
+            }
+            assert!(pending_at(&root), "the recovery entry fences reclaim");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_durable_snapshot_succeeds_even_if_the_published_name_moves_before_marker_cleanup() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let tree = private_fs::Tree(target.join(format!("backup-writer-marker-{:016x}", rand::random::<u64>())));
+        let cfg = empty_data_dir(&tree.0);
+        let root = cfg.backup_dir();
+        let pinned = private_root(&root).unwrap();
+        let parked = root.join("parked");
+        let published = take_with_sync_dir(
+            &cfg,
+            &PoolLock::share(&pinned).unwrap(),
+            &read_pool_id(pinned.directory()).unwrap().unwrap(),
+            &File::sync_all,
+            &|dir| {
+                dir.sync()?;
+                let path = fs::read_dir(&root)?
+                    .map(|entry| entry.unwrap().path())
+                    .find(|path| path.file_name().and_then(OsStr::to_str).is_some_and(is_snapshot_name))
+                    .unwrap();
+                fs::rename(&path, &parked)?;
+                fs::create_dir(&path)?;
+                fs::write(path.join(private_fs::SCRATCH_MARKER), b"replacement marker")
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(fs::read(published.join(private_fs::SCRATCH_MARKER)).unwrap(), b"replacement marker");
+        assert!(!parked.join(private_fs::SCRATCH_MARKER).exists());
+        assert!(is_verified(&parked));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_discard_that_cannot_remove_its_empty_directory_leaves_a_sweepable_stage() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let tree = private_fs::Tree(target.join(format!("backup-discard-rmdir-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&tree.0).unwrap();
+        let root = private_fs::pin_trusted_dir(&tree.0).unwrap();
+        let stage = OsStr::new(".unfinished-writer-chorus-20260101-040000-00000001");
+        let dir = root.directory().create_child(stage).unwrap();
+        dir.create_file(private_fs::SCRATCH_MARKER).unwrap();
+        BEFORE_DISCARD_RMDIR.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(|path| fs::write(path.join("hold"), b"late entry").unwrap()));
+        });
+        discard_unfinished_snapshot(root.directory(), stage, dir.id().unwrap());
+        BEFORE_DISCARD_RMDIR.with(|hook| *hook.borrow_mut() = None);
+        assert!(private_fs::RunLock::abandoned(&tree.0.join(stage).join(private_fs::SCRATCH_MARKER)));
+        sweep_unfinished_older(root.directory(), Duration::ZERO);
+        assert!(!tree.0.join(stage).exists());
     }
 
     #[cfg(unix)]

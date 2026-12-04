@@ -320,8 +320,12 @@ Four questions a local backup answers, kept apart (round 5, D-466):
   uses an owner-only working copy in the server's data directory
   (`chorus-rotation-<id>/`). Rotation stages one snapshot database at a time there and reads
   the attachments from the locked pool to check their bytes. A later rotation sweeps a scratch
-  directory an interrupted rotation left once it is a day old. Restore and the writer's
-  check use `chorus-restore-<id>/`. The server data directory must be outside the backup pool.
+  directory an interrupted rotation left once it is a day old. On Unix the snapshot writer
+  and pre-migration capture also use private `chorus-rotation-<id>/` work in the data directory.
+  That directory must be outside the backup pool and must be trusted before a backup or the
+  backup that precedes a migration can run. The data directory and its ancestors must be owned
+  by the service user or root. Group and other users must lack write access, except on sticky
+  ancestors such as `/tmp`. Restore and the Windows writer's check use `chorus-restore-<id>/`.
   When a snapshot fails data verification while its
   `manifest.json` stays intact (database checksum mismatch, missing or changed pool blob,
   attachment inventory mismatch, `integrity_check` failure, or SQLite corruption),
