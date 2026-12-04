@@ -610,8 +610,8 @@ const RULES: &[Rule] = &[
             },
             FnAllow {
                 file: "crates/chorus-core/src/sync.rs",
-                func: "on_frame",
-                reason: "the device reads the code off an ack (its hold cap), it decides nothing",
+                func: "on_frame_with",
+                reason: "the device reads the code off an ack (its hold cap), it decides nothing; `on_frame` and `on_frame_records` only pick the egress mode",
             },
         ],
         patterns: &[MatchKind::StringSubstr("unknown_parent"), MatchKind::CodePath("WriteDenial::later")],
