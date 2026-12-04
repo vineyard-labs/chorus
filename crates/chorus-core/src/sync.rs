@@ -3916,7 +3916,10 @@ mod tests {
             store.ops.insert(legacy.id.clone(), Record::Unsigned(replaced.clone()));
             assert!(store.is_restoring(&legacy.id));
             let answer = if refuse {
-                Frame::Ack { batch: "b1".into(), results: vec![AckResult::err(legacy.id.clone(), "forbidden", "no".into(), false)] }
+                Frame::Ack {
+                    batch: "b1".into(),
+                    results: vec![AckResult::err(legacy.id.clone(), "forbidden", "no".into(), false)],
+                }
             } else {
                 mismatched("b1", std::slice::from_ref(&legacy.id), 40)
             };

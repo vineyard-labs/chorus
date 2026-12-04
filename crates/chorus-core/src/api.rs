@@ -298,12 +298,8 @@ pub fn front_daily(intervals_json: &str, now: i64, offsets_json: &str) -> Result
 /// `node` is this device's clock node). The others stay in that journal, unimported (r16 finding 1).
 pub fn legacy_journal_own(node: u32, entries_json: &str) -> Result<String, String> {
     let entries: Vec<Value> = serde_json::from_str(entries_json).map_err(|e| format!("bad journal JSON: {e}"))?;
-    let own: Vec<usize> = entries
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| crate::sync::own_journal_write(e, node))
-        .map(|(i, _)| i)
-        .collect();
+    let own: Vec<usize> =
+        entries.iter().enumerate().filter(|(_, e)| crate::sync::own_journal_write(e, node)).map(|(i, _)| i).collect();
     Ok(js(&own))
 }
 
@@ -1246,7 +1242,9 @@ mod tests {
         let demoted = own
             .replace(r#""id":"own""#, r#""id":"demoted""#)
             .replace(r#""payload""#, r#""account_id":"acct-b","received_at":1,"payload""#);
-        let claims = own.replace(r#""id":"own""#, r#""id":"claims""#).replace(r#""payload""#, r#""server_auth":{"v":1},"payload""#);
+        let claims = own
+            .replace(r#""id":"own""#, r#""id":"claims""#)
+            .replace(r#""payload""#, r#""server_auth":{"v":1},"payload""#);
         let wrapped = r#"{"id":"own","record_format":1,"json":"{}"}"#;
         let input = format!(r#"[{own},{other},{server},{demoted},{claims},{wrapped},7,{{"id":""}}]"#);
         assert_eq!(legacy_journal_own(10, &input).unwrap(), "[0]");
@@ -1678,7 +1676,8 @@ mod tests {
         }
         // an Ops page behind a second selector: refused, and the caught after it on that socket too,
         // so the cursor never passes the page
-        let ambiguous = format!(r#"{{"t":"typing","t":"ops","ops":[{UNSIGNED_WIRE_OP}],"scope":"{OPS_SCOPE}","to":16}}"#);
+        let ambiguous =
+            format!(r#"{{"t":"typing","t":"ops","ops":[{UNSIGNED_WIRE_OP}],"scope":"{OPS_SCOPE}","to":16}}"#);
         let caught = js(&Frame::Caught { scope: OPS_SCOPE.into(), to: 16, digest: Digest::of(["plain-op"]) });
         let mut replica = JsonReplica::new("dev", 1);
         assert!(replica.on_frame_records(&ambiguous, 10_000).unwrap_err().contains("twice"));
