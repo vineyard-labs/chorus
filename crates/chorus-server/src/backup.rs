@@ -692,13 +692,46 @@ fn checked_pool_root(requested: &Path, conn: &Connection) -> anyhow::Result<(cra
     Ok((pinned, id.clone()))
 }
 
+/// Whether a purge retry must warn about the pool again. The minute drain runs the pass every
+/// 60 s; a fence that stays in place must not repeat the same warning every minute (round 14b L2).
+#[derive(Default)]
+struct PoolWarning {
+    last: Option<String>,
+}
+
+impl PoolWarning {
+    /// True once per distinct cause, and again after a pass that could prove the pool (`None`).
+    fn is_new(&mut self, cause: Option<&str>) -> bool {
+        let cause = cause.map(str::to_owned);
+        if self.last == cause {
+            return false;
+        }
+        self.last = cause;
+        true
+    }
+}
+
+static POOL_WARNING: std::sync::Mutex<PoolWarning> = std::sync::Mutex::new(PoolWarning { last: None });
+
+/// The one place the retry asks whether its warning is new. A poisoned lock warns rather than
+/// swallowing the cause.
+fn note_pool_warning(cause: Option<&str>) -> bool {
+    POOL_WARNING.lock().map(|mut warning| warning.is_new(cause)).unwrap_or(true)
+}
+
 /// Return only hashes whose pool cleanup is complete and durable. A referenced canonical file
 /// stays, but siblings still owe cleanup and a barrier. A busy pool proves neither.
 pub(crate) fn drop_purged_pool_blobs(cfg: &Config, conn: &Connection, hashes: &[String]) -> Vec<String> {
     match purge_pool_batch(cfg, conn, hashes) {
-        Ok(settled) => settled,
+        Ok(settled) => {
+            note_pool_warning(None);
+            settled
+        }
         Err(error) => {
-            tracing::warn!(error = %error, "purge: the backup pool could not be proved; its owed copies stay queued");
+            let cause = format!("{error:#}");
+            if note_pool_warning(Some(&cause)) {
+                tracing::warn!(error = %cause, "purge: the backup pool could not be proved; its owed copies stay queued");
+            }
             Vec::new()
         }
     }
@@ -8264,5 +8297,23 @@ mod tests {
         drop(conn);
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&tree.0).unwrap();
+    }
+
+    /// Round 14b L2: the minute drain retries the pool queue every 60 s, so a fence that stays in
+    /// place must warn once per state change, not once per pass. A different cause, or a pass that
+    /// can prove the pool again, is a change.
+    #[test]
+    fn a_fenced_pool_warns_once_per_state_change() {
+        let mut warning = PoolWarning::default();
+        assert!(warning.is_new(Some("backup pool cleanup is blocked by snapshot recovery: .retiring-a")));
+        assert!(!warning.is_new(Some("backup pool cleanup is blocked by snapshot recovery: .retiring-a")));
+        assert!(warning.is_new(Some("backup pool cleanup is blocked by snapshot recovery: .retiring-b")));
+        assert!(!warning.is_new(Some("backup pool cleanup is blocked by snapshot recovery: .retiring-b")));
+        assert!(warning.is_new(None), "a provable pool is a change");
+        assert!(!warning.is_new(None));
+        assert!(
+            warning.is_new(Some("backup pool cleanup is blocked by snapshot recovery: .retiring-b")),
+            "blocked again after a pass proved the pool"
+        );
     }
 }

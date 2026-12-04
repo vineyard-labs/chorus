@@ -1302,6 +1302,8 @@ fn retirement_recovery_fences_pool_cleanup_and_is_not_writer_scratch() {
         assert!(body.find("pool_references(claim)?").unwrap() < body.find(cleanup).unwrap(), "{caller}");
     }
     assert!(body("snapshots_before_purge").contains("is_retirement_recovery_name("));
+    // Round 14b L2: the minute retry warns through the one state check, not once per pass.
+    assert!(body("drop_purged_pool_blobs").contains("note_pool_warning("));
     let writer_cleaners = [("backup.rs", "sweep_unfinished_older"), ("backup.rs", "discard_unfinished_snapshot")];
     for (_, name) in writer_cleaners {
         let body = body(name);
