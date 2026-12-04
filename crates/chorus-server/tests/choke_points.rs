@@ -1229,7 +1229,6 @@ fn a_snapshot_is_deleted_only_after_may_delete_says_so() {
         &found,
         &[
             ("backup.rs", "safe_remove_snapshot"),
-            ("backup.rs", "sweep_unfinished_older"),
             ("backup.rs", "discard_unfinished_snapshot"),
             ("private_fs/held.rs", "remove_scratch_child"),
         ],
@@ -1319,7 +1318,7 @@ fn retirement_recovery_fences_pool_cleanup_and_is_not_writer_scratch() {
     }
     let bypasses = offenders(&found, &writer_cleaners, |body, _| body.contains("remove_named("));
     assert!(bypasses.is_empty(), "writer cleanup bypasses stage classification: {bypasses:?}");
-    assert!(body("sweep_unfinished_older").contains("sweep_abandoned_children(root, older_than, is_unfinished_name,"));
+    assert!(body("sweep_unfinished_older").contains("sweep_abandoned_children(root, older_than, is_unfinished_name)"));
     let discard = body("discard_unfinished_snapshot");
     assert!(discard.find("is_unfinished_name").unwrap() < discard.find("remove_scratch_child(").unwrap());
 }

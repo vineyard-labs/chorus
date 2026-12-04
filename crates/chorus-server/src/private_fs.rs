@@ -344,7 +344,7 @@ fn sweep_abandoned_paths(parent: &Path, prefix: &str, older_than: std::time::Dur
 
 #[cfg(unix)]
 pub(crate) fn sweep_abandoned_in(parent: &HeldDir<'_>, prefix: &str, older_than: std::time::Duration) -> usize {
-    sweep_abandoned_children(parent, older_than, |name| is_scratch_name(prefix, name), |dir| dir.remove_scratch_tree())
+    sweep_abandoned_children(parent, older_than, |name| is_scratch_name(prefix, name))
 }
 
 /// Apply an age and abandoned-run check to the same opened child that will be cleaned.
@@ -353,7 +353,6 @@ pub(crate) fn sweep_abandoned_children(
     parent: &HeldDir<'_>,
     older_than: std::time::Duration,
     matches_name: impl Fn(&str) -> bool,
-    remove_contents: impl Fn(&HeldDir<'_>) -> std::io::Result<()>,
 ) -> usize {
     let Ok(names) = parent.names() else { return 0 };
     let mut removed = 0;
@@ -368,7 +367,7 @@ pub(crate) fn sweep_abandoned_children(
         let Some(_lock) = RunLock::try_abandoned_in(&dir) else { continue };
         #[cfg(test)]
         run_scratch_sweep_hook(dir.display_path());
-        if parent.remove_scratch_child(&name, &dir, &remove_contents).is_ok() {
+        if parent.remove_scratch_child(&name, &dir, |dir| dir.remove_scratch_tree()).is_ok() {
             removed += 1;
         }
     }

@@ -1624,8 +1624,7 @@ fn sweep_unfinished(root: &HeldDir<'_>) {
 
 fn sweep_unfinished_older(root: &HeldDir<'_>, older_than: Duration) {
     #[cfg(unix)]
-    let removed =
-        private_fs::sweep_abandoned_children(root, older_than, is_unfinished_name, |stage| stage.remove_flat_files());
+    let removed = private_fs::sweep_abandoned_children(root, older_than, is_unfinished_name);
     #[cfg(not(unix))]
     let removed = sweep_writer_paths(root.display_path(), older_than);
     if removed > 0 {
