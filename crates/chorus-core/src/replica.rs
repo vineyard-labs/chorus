@@ -763,11 +763,7 @@ impl Replica {
         }
         let local_ids = self.store.take_authored();
         let (ops, meta) = take_dirty(&mut self.store);
-        // a row held again since its removal (a scope lost, granted again and its row delivered
-        // again before this take) is put, not deleted: both hosts delete after they put (r16). A
-        // removal after the upsert already took the row out of `ops` and `dirty` (`remove_row`).
-        let removed = std::mem::take(&mut self.store.removed);
-        let removed = removed.into_iter().filter(|id| !self.store.ops.contains_key(id)).collect();
+        let removed = self.store.take_removed();
         Changes { ops, removed, meta: meta.then(|| self.store.clone_meta()), hlc_last: self.clock.last, local_ids }
     }
 

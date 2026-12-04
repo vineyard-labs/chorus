@@ -2028,6 +2028,15 @@ impl MemStore {
     /// dirty, proof-free, without a `seq` and without a server stamp. Anything else (a remote row, a
     /// restore copy, a confirmed or forgotten one) is not this device's fresh write (D-488). Call it
     /// before the dirty set is taken; it drains the provenance either way.
+    /// The ids to delete from the disk, clearing them. A row held again since its removal (a scope
+    /// lost, granted again and its row delivered again before this take) is put, not deleted: both
+    /// hosts delete after they put (r16). A removal after the upsert already took the row out of
+    /// `ops` and `dirty` ([`MemStore::remove_row`]).
+    pub(crate) fn take_removed(&mut self) -> Vec<String> {
+        let removed = std::mem::take(&mut self.removed);
+        removed.into_iter().filter(|id| !self.ops.contains_key(id)).collect()
+    }
+
     pub(crate) fn take_authored(&mut self) -> Vec<String> {
         let authored = std::mem::take(&mut self.authored);
         authored
