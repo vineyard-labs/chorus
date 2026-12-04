@@ -12,6 +12,7 @@ use crate::hlc::{Hlc, HlcClock};
 use crate::model::Projection;
 use crate::op::{self, Op, OpError};
 use crate::projector::{Delta, Projector};
+use crate::server_auth::Record;
 use crate::sync::{ClientEngine, ClientState, ClientStore, ClockReading, Frame, MemStore, Read};
 use crate::time::TimeSource;
 
@@ -64,10 +65,10 @@ pub struct Replica {
 }
 
 /// What to persist after a call.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct Changes {
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Changes<R = Op> {
     /// Ops to upsert (by id).
-    pub ops: Vec<Op>,
+    pub ops: Vec<R>,
     /// Op ids to delete: confirmed ops the account may no longer see (a repair's sweep, a scope
     /// taken away). The server still has them; this device just stops holding them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -77,6 +78,12 @@ pub struct Changes {
     pub meta: Option<MemStore>,
     /// Last HLC, to persist so clocks never go backwards across restarts.
     pub hlc_last: Hlc,
+}
+
+impl<R> Default for Changes<R> {
+    fn default() -> Self {
+        Self { ops: Vec::new(), removed: Vec::new(), meta: None, hlc_last: Hlc::default() }
+    }
 }
 
 /// Parameters for a new local op.
@@ -230,8 +237,11 @@ impl Replica {
 
     /// Hold `o` as this tab's copy (from another tab, or from disk).
     fn take_copy(&mut self, o: Op) {
-        if self.store.ops.get(&o.id) == Some(&o) {
-            return;
+        match self.store.ops.get(&o.id) {
+            Some(Record::Unsigned(current)) if current == &o => return,
+            // The legacy tab handoff has no record format. Canonical Ops can replace this row.
+            Some(Record::WithEvidence(_)) => return,
+            _ => {}
         }
         // the clock must be above anything this tab can see, or an op it makes next can sort
         // before the one it just absorbed (SYNC §6.1)
@@ -241,7 +251,7 @@ impl Replica {
             // a restore copy this tab did not hold yet: the engine indexes it again
             self.store.restore_version += 1;
         }
-        self.store.ops.insert(o.id.clone(), o);
+        self.store.ops.insert(o.id.clone(), Record::Unsigned(o));
     }
 
     /// Open from a snapshot (CLIENTS.md §4.3): start with the persisted metadata only, feed the
@@ -285,7 +295,7 @@ impl Replica {
             if self.store.restoring.contains(&o.id) {
                 self.store.restore_version += 1;
             }
-            self.store.ops.insert(o.id.clone(), o);
+            self.store.ops.insert(o.id.clone(), Record::Unsigned(o));
         }
     }
 
@@ -414,12 +424,29 @@ impl Replica {
 
     pub fn on_frame(&mut self, frame: Frame, now: i64) -> Vec<Frame> {
         if let Frame::Ops { ops, .. } = &frame {
-            for o in ops {
-                self.clock.observe(o.hlc, now.max(0) as u64);
-            }
+            self.observe_ops(ops.iter(), now);
         }
         self.engine.now = now;
-        let mut out = self.engine.on_frame(&mut self.store, frame);
+        let out = self.engine.on_frame(&mut self.store, frame);
+        self.finish_frame(out, now)
+    }
+
+    /// Apply a fully decoded page from the authoritative server delivery path.
+    /// Consumers must persist the resulting changes with [`Replica::take_record_changes`].
+    pub fn on_records(&mut self, scope: &str, records: Vec<Record>, to: i64, now: i64) -> Vec<Frame> {
+        self.observe_ops(records.iter().map(Record::op), now);
+        self.engine.now = now;
+        let out = self.engine.on_records(&mut self.store, scope, records, to);
+        self.finish_frame(out, now)
+    }
+
+    fn observe_ops<'a>(&mut self, ops: impl IntoIterator<Item = &'a Op>, now: i64) {
+        for op in ops {
+            self.clock.observe(op.hlc, now.max(0) as u64);
+        }
+    }
+
+    fn finish_frame(&mut self, mut out: Vec<Frame>, now: i64) -> Vec<Frame> {
         // only the syncing tab hears frames: it alone turns a raced cancel into a delete (D-482)
         if self.delete_cancelled_sends(now) {
             out.extend(self.engine.pump(&self.store));
@@ -509,6 +536,7 @@ impl Replica {
             .cancelled
             .iter()
             .filter_map(|id| store.ops.get(id))
+            .map(Record::op)
             .filter(|o| o.seq.is_some() && o.kind == "message.send" && o.entity_id.is_some())
             .cloned()
             .collect();
@@ -625,14 +653,24 @@ impl Replica {
         v
     }
 
+    /// Take the legacy unsigned change packet. Panics if any dirty row carries a receipt.
     pub fn take_changes(&mut self) -> Changes {
+        self.take_changes_with(MemStore::take_dirty)
+    }
+
+    /// Take complete record upserts and their accompanying cursor and queue changes.
+    pub fn take_record_changes(&mut self) -> Changes<Record> {
+        self.take_changes_with(MemStore::take_dirty_records)
+    }
+
+    fn take_changes_with<R>(&mut self, take_dirty: impl FnOnce(&mut MemStore) -> (Vec<R>, bool)) -> Changes<R> {
         self.store.compact();
         // the retry deadlines are saved with the outbox (D-468)
         if self.store.held != self.engine.held {
             self.store.held = self.engine.held.clone();
             self.store.meta_dirty = true;
         }
-        let (ops, meta) = self.store.take_dirty();
+        let (ops, meta) = take_dirty(&mut self.store);
         let removed = std::mem::take(&mut self.store.removed).into_iter().collect();
         Changes { ops, removed, meta: meta.then(|| self.store.clone_meta()), hlc_last: self.clock.last }
     }
@@ -732,7 +770,7 @@ mod tests {
         assert!(r.take_changes().ops.is_empty(), "flags cleared");
         // restore from what was persisted
         let r2 = Replica::restore("dev", 7, ch.meta, ch.ops, Some(ch.hlc_last));
-        assert_eq!(r2.store.ops[&o.id], o);
+        assert_eq!(r2.store.ops[&o.id].op(), &o);
         assert_eq!(r2.store.local_order, vec![o.id.clone()]);
     }
 
@@ -1094,7 +1132,7 @@ mod tests {
         };
         let (o, _) = r.create(new, &now(1000), [3; 10]).unwrap();
         assert_eq!((r.op_status(&o.id), r.op_status("nope")), ("pending", "unknown"));
-        r.store.ops.get_mut(&o.id).unwrap().seq = Some(9);
+        r.store.ops.get_mut(&o.id).unwrap().set_local_seq(Some(9));
         assert_eq!(r.op_status(&o.id), "confirmed");
     }
 
@@ -1349,7 +1387,7 @@ mod tests {
 
         // the leader's tab closes; the follower takes the restore over (D-469): a build from what the
         // leader saved, as a reload is
-        let disk: Vec<Op> = leader.store.ops.values().cloned().collect();
+        let disk: Vec<Op> = leader.store.ops.values().map(Record::op).cloned().collect();
         let mut follower = take_over(follower, disk, saved_meta, saved.hlc_last);
         follower.connect(clock, "tok");
         let out = follower.on_frame(welcome("e2", false), 5001);
@@ -1487,7 +1525,7 @@ mod tests {
                 match start {
                     // a tab opened now reads M pending and the saved restoring list
                     Start::Pending => {
-                        let disk: Vec<Op> = leader.store.ops.values().cloned().collect();
+                        let disk: Vec<Op> = leader.store.ops.values().map(Record::op).cloned().collect();
                         follower = Replica::restore("dev", 1, demoted.meta.clone(), disk, Some(demoted.hlc_last));
                         assert!(follower.store.unaccepted(&m.id), "{at}: the follower holds M pending");
                     }
@@ -1506,7 +1544,7 @@ mod tests {
                     meta.restoring.push(m.id.clone());
                     meta.dropped.clear();
                 }
-                let disk: Vec<Op> = leader.store.ops.values().cloned().collect();
+                let disk: Vec<Op> = leader.store.ops.values().map(Record::op).cloned().collect();
                 assert!(!disk.iter().any(|o| o.id == m.id), "{at}: M is not on disk");
                 // a restore copy may be listed: the takeover goes ahead all the same (D-469)
                 let mut tab = take_over(follower, disk, meta, saved.hlc_last);
@@ -1667,7 +1705,7 @@ mod tests {
         }
         // the disk holds no copy of it; the takeover, a restore copy listed or not (D-469), is a
         // fresh start from the disk
-        let disk: Vec<Op> = leader.store.ops.values().cloned().collect();
+        let disk: Vec<Op> = leader.store.ops.values().map(Record::op).cloned().collect();
         let mut follower = take_over(follower, disk, meta, saved.hlc_last);
         assert_eq!(follower.pending_count(), 0, "{how:?}: nothing is on its way");
         follower.connect(clock, "tok");
@@ -2005,7 +2043,7 @@ mod tests {
         leader.on_frame(Frame::Scope { add: vec![], remove: vec![space.clone()] }, 3001);
         let saved = leader.take_changes();
         assert!(saved.removed.contains(&h.id) && saved.removed.contains(&d.id), "the leader forgot the space");
-        let disk: Vec<Op> = leader.store.ops.values().cloned().collect();
+        let disk: Vec<Op> = leader.store.ops.values().map(Record::op).cloned().collect();
         let mut tab = take_over(follower, disk, saved.meta.expect("saved"), saved.hlc_last);
         for (o, name) in [(&h, "H"), (&d, "D")] {
             assert!(!tab.store.ops.contains_key(&o.id), "{name} is held after the takeover");
@@ -2039,7 +2077,7 @@ mod tests {
         assert!(leader.cancel_held(&m.id));
         let cancelled = leader.take_changes();
         assert!(cancelled.meta.as_ref().is_some_and(|meta| meta.dropped.contains(&m.id)), "a saved tombstone");
-        let disk: Vec<Op> = leader.store.ops.values().cloned().collect();
+        let disk: Vec<Op> = leader.store.ops.values().map(Record::op).cloned().collect();
         let follower = Replica::restore("dev", 1, cancelled.meta.clone(), disk, Some(cancelled.hlc_last));
         assert!(follower.store.dropped.contains(&m.id), "the follower started from the tombstone");
         // the server sends M: another device restored it
@@ -2048,7 +2086,7 @@ mod tests {
         let saved = leader.take_changes();
         let meta = saved.meta.expect("the tombstone's removal is saved");
         assert!(!meta.dropped.contains(&m.id));
-        let disk: Vec<Op> = leader.store.ops.values().cloned().collect();
+        let disk: Vec<Op> = leader.store.ops.values().map(Record::op).cloned().collect();
         assert!(disk.iter().any(|o| o.id == m.id && o.seq == Some(9)), "M is saved confirmed");
         let mut tab = take_over(follower, disk, meta, saved.hlc_last);
         assert_eq!(tab.store.ops.get(&m.id).and_then(|o| o.seq), Some(9), "the saved copy is kept");
@@ -2075,7 +2113,7 @@ mod tests {
         r9_hold(&mut leader, frames, &m.id, "slow_mode", 1000);
         assert!(leader.cancel_held(&m.id));
         let saved = leader.take_changes();
-        let mut disk: Vec<Op> = leader.store.ops.values().cloned().collect();
+        let mut disk: Vec<Op> = leader.store.ops.values().map(Record::op).cloned().collect();
         disk.push(m.clone()); // the journal's copy
         for sliced in [true, false] {
             let mut tab = if sliced {
@@ -2131,7 +2169,7 @@ mod tests {
             r9_hold(&mut leader, other_frames, &other.id, "slow_mode", 1000);
             assert!(leader.cancel_held(&m.id), "{reload:?}: M cancelled");
             let mut saved = leader.take_changes();
-            let mut disk: Vec<Op> = leader.store.ops.values().cloned().collect();
+            let mut disk: Vec<Op> = leader.store.ops.values().map(Record::op).cloned().collect();
             if reload == Some("after the cancel") {
                 leader = Replica::restore("dev", 1, saved.meta.clone(), disk.clone(), Some(saved.hlc_last));
                 leader.connect(r9_clock(), "tok");
@@ -2161,7 +2199,7 @@ mod tests {
                 saved.meta.as_ref().is_some_and(|meta| serde_json::to_value(meta).unwrap().get("cancelled").is_none()),
                 "{reload:?}: the intent is gone with it"
             );
-            disk = leader.store.ops.values().cloned().collect();
+            disk = leader.store.ops.values().map(Record::op).cloned().collect();
             if reload == Some("after the delete") {
                 leader = Replica::restore("dev", 1, saved.meta.clone(), disk.clone(), Some(saved.hlc_last));
                 leader.connect(r9_clock(), "tok");
@@ -2195,7 +2233,7 @@ mod tests {
         r9_hold(&mut leader, frames, &m.id, "slow_mode", 1000);
         assert_eq!(leader.held().first().map(|h| h.until), Some(31_000));
         let saved = leader.take_changes();
-        let disk: Vec<Op> = leader.store.ops.values().cloned().collect();
+        let disk: Vec<Op> = leader.store.ops.values().map(Record::op).cloned().collect();
         for takeover in [true, false] {
             let mut tab = if takeover {
                 take_over(Replica::new("dev", 1), disk.clone(), saved.meta.clone().expect("saved"), saved.hlc_last)

@@ -8,12 +8,14 @@
 //!   have. The convergence simulator runs clients against it; the real server is tested against
 //!   the same scenarios end to end.
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest as _, Sha256};
 
 use crate::op::{self, Op, OpError, Scope};
+use crate::server_auth::Record;
 use crate::time::{self, ClockSample};
 
 /// Max ops per push batch.
@@ -1223,6 +1225,37 @@ impl ClientEngine {
         }
     }
 
+    /// Apply a typed page from the authoritative server delivery path.
+    pub(crate) fn on_records(
+        &mut self,
+        store: &mut MemStore,
+        scope: &str,
+        records: Vec<Record>,
+        to: i64,
+    ) -> Vec<Frame> {
+        self.apply_ops(store, scope, records, to, MemStore::put_remote_record);
+        self.after_restore(store)
+    }
+
+    fn apply_ops<S: ClientStore + ?Sized, R: Borrow<Op>>(
+        &mut self,
+        store: &mut S,
+        scope: &str,
+        rows: Vec<R>,
+        to: i64,
+        put_remote: impl Fn(&mut S, R),
+    ) {
+        if let Some(seen) = self.repairing.get_mut(scope) {
+            seen.extend(rows.iter().map(|row| Borrow::<Op>::borrow(row).id.clone()));
+        }
+        for row in rows.into_iter().filter(|row| !outside_window(row.borrow(), self.window)) {
+            put_remote(store, row);
+        }
+        if to > store.cursor(scope) {
+            store.set_cursor(scope, to);
+        }
+    }
+
     pub fn on_frame(&mut self, store: &mut dyn ClientStore, frame: Frame) -> Vec<Frame> {
         let mut out = Vec::new();
         match frame {
@@ -1344,16 +1377,7 @@ impl ClientEngine {
                 out.extend(self.pump(store));
             }
             Frame::Ops { scope, ops, to } => {
-                let repair = self.repairing.get_mut(&scope);
-                if let Some(seen) = repair {
-                    seen.extend(ops.iter().map(|o| o.id.clone()));
-                }
-                for o in ops.into_iter().filter(|o| !outside_window(o, self.window)) {
-                    store.put_remote(o);
-                }
-                if to > store.cursor(&scope) {
-                    store.set_cursor(&scope, to);
-                }
+                self.apply_ops(store, &scope, ops, to, |store, op| store.put_remote(op));
             }
             Frame::Caught { scope, to, digest } => {
                 if to > store.cursor(&scope) {
@@ -1401,9 +1425,9 @@ pub struct MemStore {
     pub epoch: Option<String>,
     pub cursors: BTreeMap<String, i64>,
     pub scopes: Vec<String>,
-    /// All ops this device knows, by id. Pending ones have `seq == None`.
+    /// All records this device knows, by id. Pending ones have `seq == None`.
     #[serde(skip)]
-    pub ops: BTreeMap<String, Op>,
+    pub ops: BTreeMap<String, Record>,
     /// Creation order of local ops not yet confirmed (compacted by [`MemStore::compact`]).
     pub local_order: Vec<String>,
     pub rejected: BTreeMap<String, AckError>,
@@ -1653,7 +1677,18 @@ impl MemStore {
         self.local_order.push(op.id.clone());
         self.dirty.insert(op.id.clone());
         self.meta_dirty = true;
-        self.ops.insert(op.id.clone(), op);
+        self.ops.insert(op.id.clone(), Record::Unsigned(op));
+    }
+
+    /// Replace the whole server record under its ID.
+    fn put_remote_record(&mut self, record: Record) {
+        let id = &record.id;
+        if self.rejected.remove(id).is_some() | self.restoring.remove(id) | self.dropped.remove(id) {
+            self.meta_dirty = true;
+        }
+        self.dirty.insert(id.clone());
+        self.touched.insert(id.clone());
+        self.ops.insert(id.clone(), record);
     }
 
     /// Drop confirmed ids from the local order queue.
@@ -1671,22 +1706,36 @@ impl MemStore {
         std::mem::take(&mut self.touched)
     }
 
-    /// Changed ops (current versions) and whether the meta changed, clearing the flags.
+    /// Legacy dirty ops and whether the metadata changed, clearing the flags. A replica with
+    /// receipt-bearing changes must use [`MemStore::take_dirty_records`].
     pub fn take_dirty(&mut self) -> (Vec<Op>, bool) {
-        let ids = std::mem::take(&mut self.dirty);
+        self.take_dirty_with(|record| match record {
+            Record::Unsigned(op) => op.clone(),
+            Record::WithEvidence(_) => panic!("receipt-bearing changes require take_dirty_records"),
+        })
+    }
+
+    /// Dirty records (their current versions) and whether the metadata changed.
+    pub fn take_dirty_records(&mut self) -> (Vec<Record>, bool) {
+        self.take_dirty_with(Record::clone)
+    }
+
+    fn take_dirty_with<R>(&mut self, copy: impl Fn(&Record) -> R) -> (Vec<R>, bool) {
+        let rows = self.dirty.iter().filter_map(|id| self.ops.get(id)).map(copy).collect();
+        self.dirty.clear();
         let meta = std::mem::replace(&mut self.meta_dirty, false);
-        (ids.iter().filter_map(|id| self.ops.get(id).cloned()).collect(), meta)
+        (rows, meta)
     }
 
     /// Confirmed ops for projection/comparison.
     pub fn confirmed(&self) -> impl Iterator<Item = &Op> {
-        self.ops.values().filter(|o| o.seq.is_some())
+        self.ops.values().map(Record::op).filter(|o| o.seq.is_some())
     }
 
     /// What the UI would project: confirmed + pending, minus rejected, minus another account's
     /// restore copies the server has not taken yet ([`MemStore::readable`] with [`Read::Content`]).
     pub fn visible(&self) -> impl Iterator<Item = &Op> {
-        self.ops.values().filter(|o| self.admits(o, Read::Content))
+        self.ops.values().map(Record::op).filter(|o| self.admits(o, Read::Content))
     }
 
     /// `id`'s copy if the UI may read its content ([`MemStore::readable`] with [`Read::Content`]).
@@ -1714,7 +1763,7 @@ impl MemStore {
     /// and is shown again once the server accepts it or sends its own copy. Otherwise a refused op
     /// is shown as an issue and not as content, and every other copy as content.
     pub fn readable(&self, id: &str, read: Read) -> Option<&Op> {
-        self.ops.get(id).filter(|o| self.admits(o, read))
+        self.ops.get(id).map(Record::op).filter(|o| self.admits(o, read))
     }
 
     fn admits(&self, o: &Op, read: Read) -> bool {
@@ -1805,7 +1854,9 @@ impl MemStore {
         o.seq.is_none() && !self.rejected.contains_key(&o.id) && !self.dropped.contains(&o.id)
     }
 
-    fn pending_ops(&self, restore: bool) -> impl Iterator<Item = &Op> {
+    /// The pending queue in send order, including full restore records. The legacy engine uses
+    /// [`ClientStore::pending`] until it can emit records.
+    pub fn pending_records(&self, restore: bool) -> impl Iterator<Item = &Record> {
         let restoring = restore.then(|| self.restoring.iter()).into_iter().flatten();
         let new = (!restore)
             .then(|| self.local_order.iter().map(String::as_str).filter(|id| !self.is_restoring(id)))
@@ -1848,25 +1899,25 @@ impl ClientStore for MemStore {
         self.touched.extend(ids);
     }
     fn put_remote(&mut self, op: Op) {
-        if self.rejected.remove(&op.id).is_some() | self.restoring.remove(&op.id) | self.dropped.remove(&op.id) {
-            self.meta_dirty = true;
-        }
-        self.dirty.insert(op.id.clone());
-        self.touched.insert(op.id.clone());
-        self.ops.insert(op.id.clone(), op);
+        self.put_remote_record(Record::Unsigned(op));
     }
     fn ack(&mut self, id: &str, stamp: &Stamp) {
-        if let Some(o) = self.ops.get_mut(id) {
-            stamp.apply(o);
-            self.dirty.insert(id.into());
-            self.touched.insert(id.into());
+        match self.ops.get_mut(id) {
+            Some(Record::Unsigned(op)) => {
+                stamp.apply(op);
+                self.dirty.insert(id.into());
+                self.touched.insert(id.into());
+            }
+            // No legacy batch can contain this record. Keep its body and queue state intact.
+            Some(Record::WithEvidence(_)) => return,
+            None => {}
         }
         if self.restoring.remove(id) {
             self.meta_dirty = true;
         }
     }
     fn reject(&mut self, id: &str, error: AckError) {
-        if self.ops.get(id).is_some_and(|o| o.seq.is_none()) {
+        if matches!(self.ops.get(id), Some(Record::Unsigned(op)) if op.seq.is_none()) {
             self.rejected.insert(id.into(), error);
             self.touched.insert(id.into());
             self.meta_dirty = true;
@@ -1874,10 +1925,10 @@ impl ClientStore for MemStore {
     }
     fn pending_creates(&self) -> Vec<(String, Dep)> {
         // no op copies: this runs once per pump
-        self.pending_ops(false).filter_map(|o| created_dep(o).map(|dep| (o.id.clone(), dep))).collect()
+        self.pending_records(false).filter_map(|o| created_dep(o).map(|dep| (o.id.clone(), dep))).collect()
     }
     fn restoring_creates(&self) -> Vec<(String, Dep)> {
-        self.pending_ops(true).filter_map(|o| created_dep(o).map(|dep| (o.id.clone(), dep))).collect()
+        self.pending_records(true).filter_map(|o| created_dep(o).map(|dep| (o.id.clone(), dep))).collect()
     }
     fn restore_version(&self) -> u64 {
         self.restore_version
@@ -1886,11 +1937,19 @@ impl ClientStore for MemStore {
         self.ops.get(id).is_some_and(|o| self.wants(o))
     }
     fn outbox_len(&self) -> usize {
-        self.pending_ops(false).count() + self.pending_ops(true).count()
+        self.pending_records(false).count() + self.pending_records(true).count()
     }
 
     fn pending(&self, skip: &BTreeSet<String>, limit: usize, restore: bool) -> Vec<Op> {
-        self.pending_ops(restore).filter(|o| !skip.contains(&o.id)).take(limit).cloned().collect()
+        self.pending_records(restore)
+            .filter_map(|record| match record {
+                Record::Unsigned(op) => Some(op),
+                Record::WithEvidence(_) => None,
+            })
+            .filter(|op| !skip.contains(&op.id))
+            .take(limit)
+            .cloned()
+            .collect()
     }
     fn demote_for_restore(&mut self, scope: &str) {
         let mut ids: Vec<(i64, String)> = self
@@ -1902,7 +1961,7 @@ impl ClientStore for MemStore {
         crate::sort::ord(&mut ids);
         for (_, id) in ids {
             if let Some(o) = self.ops.get_mut(&id) {
-                o.seq = None;
+                o.set_local_seq(None);
             }
             self.dirty.insert(id.clone());
             self.touched.insert(id.clone());
@@ -1923,7 +1982,7 @@ impl ClientStore for MemStore {
         )
     }
     fn restore_pending(&self) -> bool {
-        self.pending_ops(true).next().is_some()
+        self.pending_records(true).next().is_some()
     }
     fn reset_scope(&mut self, scope: &str) {
         self.cursors.insert(scope.into(), 0);
@@ -2381,6 +2440,32 @@ mod tests {
             device_id: Some("d".into()),
             occurred_at: Some(n),
             received_at: Some(n),
+        }
+    }
+
+    #[test]
+    fn ops_admission_counts_repair_ids_before_filtering_the_window() {
+        let scope = "space:s";
+        for typed in [false, true] {
+            let mut store = MemStore::default();
+            let mut engine = ClientEngine::new("d");
+            let old = confirmed(1, scope);
+            let fresh = confirmed(3, scope);
+            engine.window = Some(2);
+            engine.start_repair(&mut store, scope, &mut Vec::new());
+            let rows = vec![old.clone(), fresh.clone()];
+            if typed {
+                engine.on_records(&mut store, scope, rows.into_iter().map(Record::Unsigned).collect(), 5);
+                engine.on_records(&mut store, scope, Vec::new(), 4);
+            } else {
+                engine.on_frame(&mut store, Frame::Ops { scope: scope.into(), ops: rows, to: 5 });
+                engine.on_frame(&mut store, Frame::Ops { scope: scope.into(), ops: Vec::new(), to: 4 });
+            }
+            assert_eq!(engine.repairing[scope], BTreeSet::from([old.id.clone(), fresh.id.clone()]));
+            assert!(!store.ops.contains_key(&old.id));
+            assert_eq!(store.cursor(scope), 5, "even a later page with a smaller cursor cannot rewind it");
+            assert_eq!(store.take_dirty(), (vec![fresh], true));
+            assert_eq!(store.take_dirty(), (vec![], false));
         }
     }
 

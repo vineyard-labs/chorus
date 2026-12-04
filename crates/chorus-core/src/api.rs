@@ -714,7 +714,7 @@ impl JsonReplica {
         let frame = match page {
             None => decode_legacy_frame(frame_json).map_err(|e| format!("bad frame JSON: {e}"))?,
             Some(RawOpsPage { scope, records, to }) => {
-                // The legacy store and facade output only carry Op. Refuse the whole page before
+                // The legacy host save and send APIs only carry Op. Refuse the whole page before
                 // Replica observes any clocks or the engine updates repair state and cursors.
                 let ops = records
                     .into_iter()
@@ -860,6 +860,8 @@ impl JsonReplica {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::replica::Replica;
+    use crate::sync::{AckError, ClientStore, Digest, Read, Stamp};
 
     const OPS_SCOPE: &str = "space:0193a123-4567-7000-8000-000000000003";
     const UNSIGNED_WIRE_OP: &str = r#"{
@@ -918,6 +920,14 @@ mod tests {
         let Frame::Ops { ops, .. } = legacy else { panic!("expected Ops") };
         assert_eq!(js(unsigned), js(&ops[0]));
 
+        assert_authored_record(signed, &fixture);
+        assert_eq!(
+            assert_ops_rejected_without_mutation(&input),
+            "server-authenticated Ops require a record-aware replica"
+        );
+    }
+
+    fn assert_authored_record(signed: &server_auth::RecordWithEvidence, fixture: &Value) {
         let evidence = signed.evidence();
         let bytes = server_auth::canonical_bytes(
             signed.op(),
@@ -931,11 +941,126 @@ mod tests {
         let expected: Vec<_> =
             (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
         assert_eq!(bytes, expected);
-        assert_eq!(Some(evidence.signature()), fixture["server_auth"]["signature"].as_str());
-        assert_eq!(
-            assert_ops_rejected_without_mutation(&input),
-            "server-authenticated Ops require a record-aware replica"
+        assert_eq!(serde_json::to_value(evidence).unwrap(), fixture["server_auth"]);
+    }
+
+    #[test]
+    fn raw_ops_retention_keeps_canonical_bytes_after_demotion() {
+        let (fixture, signed_row) = authored_ops_fixture();
+        let filtered = UNSIGNED_WIRE_OP
+            .replace("plain-op", "filtered-op")
+            .replace("future.client_record", "message.send")
+            .replace("0000000003e8-0000-00000001", "000000011170-0005-00000001");
+        let input = ops_frame(&format!("{UNSIGNED_WIRE_OP},{signed_row},{filtered}"));
+        let mut replica = Replica::new("dev", 1);
+        replica.set_window(Some(2000));
+        let RawOpsPage { scope, records, to } = decode_raw_ops_page(&input).unwrap().unwrap();
+        let unsigned = records[0].op().clone();
+        let signed = records[1].op().clone();
+        let mut expected_clock = HlcClock::new(1);
+        for row in &records {
+            expected_clock.observe(row.hlc, 10_000);
+        }
+        assert!(replica.on_records(&scope, records, to, 10_000).is_empty());
+        let changes = replica.take_record_changes();
+        assert_eq!(changes.hlc_last, expected_clock.last);
+        assert_eq!(changes.meta.unwrap().cursor(&scope), to);
+        assert_eq!(changes.ops.len(), 2, "the old message is observed but not held");
+        let Record::WithEvidence(received) = &changes.ops[0] else { panic!("expected receipt") };
+        assert_authored_record(received, &fixture);
+        assert_eq!(replica.store.shown(&signed.id), Some(&signed));
+        assert_eq!(replica.store.digest(&scope), Digest::of([unsigned.id.as_str(), signed.id.as_str()]));
+
+        let out = replica.on_frame(
+            Frame::Welcome {
+                server_time: 10_001,
+                epoch: "restored".into(),
+                account_id: "device-account".into(),
+                offset_ms: 0,
+                scopes: vec![scope.clone()],
+                max_seq: Default::default(),
+                reconcile: true,
+                core_min: String::new(),
+                read_only: None,
+            },
+            10_001,
         );
+        let [Frame::Push { ops, restore: true, .. }, Frame::Pull { after: 0, .. }] = out.as_slice() else {
+            panic!("expected the legacy restore batch and pull");
+        };
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].id, unsigned.id);
+        let pending: Vec<_> = replica.store.pending_records(true).collect();
+        assert_eq!(
+            pending.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            [unsigned.id.as_str(), signed.id.as_str()]
+        );
+        assert!(pending.iter().all(|r| r.seq.is_none()));
+        for read in [Read::Content, Read::Issue, Read::Status] {
+            assert!(replica.store.readable(&signed.id, read).is_none());
+        }
+
+        // A legacy stamp, even if it names a retained record, cannot settle its restore copy.
+        let stamp = Stamp {
+            seq: 5,
+            occurred_at: 10,
+            received_at: 11,
+            account_id: "device-account".into(),
+            device_id: "dev".into(),
+        };
+        replica.store.ack(&signed.id, &stamp);
+        replica.store.reject(
+            &signed.id,
+            AckError { code: "forbidden".into(), message: String::new(), retry: false, retry_after_ms: None },
+        );
+        assert!(!replica.store.rejected.contains_key(&signed.id));
+        replica.store.ack(&unsigned.id, &stamp);
+        let mut unsigned_stamped = unsigned;
+        stamp.apply(&mut unsigned_stamped);
+        let saved = replica.take_record_changes();
+        let [saved_signed, Record::Unsigned(saved_unsigned)] = saved.ops.as_slice() else {
+            panic!("expected the two dirty records");
+        };
+        assert_eq!(saved_unsigned, &unsigned_stamped);
+        assert_eq!(saved.meta.unwrap().restoring.iter().collect::<Vec<_>>(), [signed.id.as_str()]);
+        let json = js(saved_signed);
+        let Record::WithEvidence(reopened) = server_auth::parse_record(&json, decode_unsigned_wire_op).unwrap() else {
+            panic!("expected retained receipt");
+        };
+        let mut demoted = signed;
+        demoted.seq = None;
+        assert_eq!(reopened.op(), &demoted);
+        assert_authored_record(&reopened, &fixture);
+        assert!(replica.take_record_changes().ops.is_empty());
+    }
+
+    #[test]
+    fn raw_ops_retention_dirties_receipt_refresh_and_replaces_the_whole_row() {
+        let (fixture, signed_row) = authored_ops_fixture();
+        let page = ops_frame(&signed_row);
+        let mut replica = Replica::new("dev", 1);
+        let RawOpsPage { scope, records, to } = decode_raw_ops_page(&page).unwrap().unwrap();
+        let op = records[0].op().clone();
+        replica.on_records(&scope, records, to, 1000);
+        replica.take_record_changes();
+
+        let signature = fixture["server_auth"]["signature"].as_str().unwrap();
+        let replacement = format!("B{}", &signature[1..]);
+        let refresh = page.replace(signature, &replacement);
+        let RawOpsPage { records, .. } = decode_raw_ops_page(&refresh).unwrap().unwrap();
+        replica.on_records(&scope, records, to, 1001);
+        let changes = replica.take_record_changes();
+        assert!(changes.meta.is_none(), "the cursor stayed put");
+        let [Record::WithEvidence(updated)] = changes.ops.as_slice() else { panic!("expected a dirty record") };
+        assert_eq!(updated.op(), &op);
+        assert_eq!(updated.evidence().signature(), replacement);
+
+        replica.absorb(vec![op.clone()], Vec::new());
+        assert!(matches!(replica.store.ops[&op.id], Record::WithEvidence(_)));
+        let mut canonical = op;
+        canonical.payload = serde_json::json!({"purged": true});
+        replica.on_frame(Frame::Ops { scope, ops: vec![canonical.clone()], to }, 1002);
+        assert_eq!(replica.take_changes().ops, vec![canonical]);
     }
 
     #[test]

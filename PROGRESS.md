@@ -24,7 +24,7 @@ History: this file and `docs/NOTES.md` were compacted on 2026-11-05. The full lo
 
 - **In progress:** W11-RESTORE-AUTH
 - **Owner:** GPT-6-sol, 2026-12-04
-- **Next concrete step:** Carry receipt-bearing records through the core replica engine and store, with protected ack and canonical repair preservation. Phase 2B raw ingress passed focused tests in three serde_json configurations and the changed-file gate.
+- **Next concrete step:** Phase 2C is verified and committed. Next: make `Replica::restore`, `add_ops` and `absorb` consume whole records through the saved admission choke point, validate restore markers, keep demoted receipt-bearing rows out of `relist_unsent` and the same-device `adopt_local`/journal paths, and keep the legacy facade's saved and handoff entry points on the unsigned contract.
 - **Notes:** Wave 8 built 2026-11-14/15: D-137, D-138 (D-159), D-133 (D-160), D-132 (D-162), custom emoji and the tablet panes on Android. Known follow-ups: a REST page from before a join is slow with history denied (a floor in messages::list would fix it); opaque member ids still reach other accounts with member names off (D-160); Android draws animated custom emoji as their first frame; chorus_core::emoji::valid_name is not in the FFI (Android has a regex copy). Before a gate or deploy from the main checkout: dot-source F:/DunBuild/chorus-env.ps1 first. Plan: docs/handoff/ui21-plan.md. Current orchestrator state, every lane and the merge plan live in F:/DunBuild/revisit-scratch/STATE.md (read with ORCHESTRATOR-README.md; ORCHESTRATOR-HANDOFF.md is the log).
 
 D-488/D-489 Phase 1 specifies ML-DSA-65 as the first restore receipt signing suite. The pure
@@ -40,11 +40,19 @@ Once delivery is negotiated, a rejected page must terminate that socket's proces
 queued `caught` frames. Resume from the last durable cursor after reconnect, with no unsigned
 fallback for the rejected page.
 
-The next slice must keep `MemStore::demote_for_restore` and `pending` on the same record, with
-demotion changing only `seq`. Split protected duplicate ack bookkeeping from `Stamp::apply` and wait for `put_remote`
-to replace the body and receipt together. Check `Replica::take_copy` and `Projector::sync_ids`
-for their same-ID shortcuts. A changed body must invalidate projection and search even when the
-stamp matches. A receipt-only update must still be saved through `MemStore::take_dirty`.
+Phase 2C stages a single in-memory record per ID. Fully decoded typed pages and legacy unsigned
+frames share remote admission. The typed dirty packet and restore queue carry complete records, and
+demotion only clears `seq`. The current JSON facade still rejects receipt-bearing delivery. Its
+legacy push batches contain unsigned rows only. Compilation, focused tests and the changed-file
+gate passed on 2026-12-04; the `chaos` test now reads `Record::op()`.
+
+Next, extend saved-row admission and takeover to complete records, and freeze records into
+outbound batches. Split protected duplicate ack bookkeeping from `Stamp::apply` and preserve the
+pre-ack read ceiling until canonical replacement. Handle protected legacy unsigned rows and
+ack/repair races. Update `Replica::take_copy`, `Projector::sync_ids`, full projection comparison,
+and snapshot identity for same-ID body replacement. A changed body must invalidate projection and
+search even when the stamp matches. Host storage, writer fences, and lossless egress still precede
+receipt-bearing JSON delivery.
 
 ### SEC1: what is done and what is left
 

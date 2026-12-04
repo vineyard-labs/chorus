@@ -307,7 +307,7 @@ impl World {
             .store
             .ops
             .values()
-            .flat_map(chorus_core::restore::blob_hashes)
+            .flat_map(|r| chorus_core::restore::blob_hashes(r.op()))
             .filter(|h| dev.files.contains_key(h))
             .collect();
         let line = format!("{}: uploads {} file(s) again after the restore", self.devs[d].name, hashes.len());

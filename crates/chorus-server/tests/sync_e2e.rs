@@ -2955,7 +2955,8 @@ async fn a_dependent_of_a_held_op_is_held_in_the_same_batch() {
     // An installed client sends a dependent in the same batch as the op that creates what it names;
     // this build's engine deliberately never does (6b4e1be3, P-3), so the batch is built by hand.
     // The server's in-batch hold is what is under test here, not the client's ordering.
-    let ops: Vec<Op> = [&held_file, &held_message, &unrelated].iter().map(|id| device.store.ops[*id].clone()).collect();
+    let ops: Vec<Op> =
+        [&held_file, &held_message, &unrelated].iter().map(|id| device.store.ops[*id].op().clone()).collect();
     device.send(vec![Frame::Push { batch: "installed-client".into(), ops, restore: false }]).await;
     let ack = next_ack(&mut device).await;
     let results = match &ack {

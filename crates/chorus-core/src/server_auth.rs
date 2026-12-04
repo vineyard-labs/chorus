@@ -3,7 +3,9 @@
 //! The encoder defines the representation of an op to authenticate. Purpose eligibility, authority,
 //! key custody and cryptography belong to the callers that will use this format.
 
+use std::borrow::Borrow;
 use std::io::{self, Write};
+use std::ops::Deref;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -163,6 +165,37 @@ impl EvidenceV1 {
 pub enum Record {
     Unsigned(Op),
     WithEvidence(RecordWithEvidence),
+}
+
+impl Record {
+    pub fn op(&self) -> &Op {
+        match self {
+            Self::Unsigned(op) => op,
+            Self::WithEvidence(record) => record.op(),
+        }
+    }
+
+    /// The local sequence is outside the canonical message.
+    pub(crate) fn set_local_seq(&mut self, seq: Option<i64>) {
+        match self {
+            Self::Unsigned(op) => op.seq = seq,
+            Self::WithEvidence(record) => record.op.seq = seq,
+        }
+    }
+}
+
+impl Deref for Record {
+    type Target = Op;
+
+    fn deref(&self) -> &Op {
+        self.op()
+    }
+}
+
+impl Borrow<Op> for Record {
+    fn borrow(&self) -> &Op {
+        self.op()
+    }
 }
 
 /// A format-checked receipt and the single authoritative body it accompanies. Verification of
