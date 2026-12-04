@@ -184,6 +184,19 @@ impl Record {
     }
 }
 
+/// The kinds only the server writes (RESTORE_AUTH §3, ACCESS §2.2 G1): protected even when a copy
+/// omits the server device marker.
+pub const SERVER_ONLY_KINDS: &[&str] = &["follow.request", "follow.set_prefs", "message.poll_tally", "post.poll_tally"];
+
+/// Whether `op` claims server authority (RESTORE_AUTH §3): the **server** device, a server-only
+/// kind, or an erasure tombstone. The kind and tombstone checks hold without the device marker.
+/// The one core classifier of a protected body; it reads the op only, never a receipt.
+pub fn claims_server_authority(op: &Op) -> bool {
+    op.device_id.as_deref() == Some(crate::access::reference::SERVER_DEVICE)
+        || SERVER_ONLY_KINDS.contains(&op.kind.as_str())
+        || crate::op::is_purged(&op.payload)
+}
+
 impl From<Op> for Record {
     fn from(op: Op) -> Self {
         Self::Unsigned(op)

@@ -956,9 +956,25 @@ in Rust, in the usual `push` shape with each op as its record, so a later receip
 canonical replacement never joins a different body or receipt to that batch; a retry after a
 disconnect freezes the stored record again. Without receipts the text is the legacy push's, byte
 for byte. The legacy pump and facade never select a receipt-bearing copy: it stays parked.
-`restoring_blobs()` lists the files of every unsent record, receipt-bearing ones included. The
-protected ack of such a batch, the server's receipt-aware push decoding and negotiation come later;
-until then no host may use the record-aware output.
+`restoring_blobs()` lists the files of every unsent record, receipt-bearing ones included.
+A restore copy is *protected* when it carries a receipt, or when it is a server copy (it has the
+server's stamps) whose body claims server authority: the `server` device, a server-only kind
+(`follow.request`, `follow.set_prefs`, `message.poll_tally`, `post.poll_tally`) or an erasure
+tombstone (`server_auth::claims_server_authority`, RESTORE_AUTH §3). A protected copy takes only
+the ack of the restore batch this connection has in flight that carried exactly the record it holds
+(the frozen record, or the bare op of a legacy batch). That ack gives it the ack's `seq` and nothing
+else of the stamp. It leaves the restore queue and goes on `MemStore::awaiting_canonical`, saved with
+the outbox. It keeps its body, stamps and receipt, and the read rule's pre-ack ceiling: another
+account's copy stays hidden, and this account's own copy reads "pending". Any other answer leaves the
+copy queued as it is, to go again: a stale, replayed or unmatched ack, a batch that froze an older
+record, or a bare stamp. A refusal follows the same match. An ack of a row that already has a `seq`
+(confirmed, delivered or awaiting) is bookkeeping only, and an ack never brings back a row this device
+no longer holds. Only an authoritative delivery (the whole record, receipt or not) or a removal that
+takes the row (a repair's sweep, a lost scope, the window trim once no restore copy is pending) clears
+an awaiting marker. A new reconcile makes the copy a restore copy again. When saved state is read back,
+a marker whose row is missing or has no `seq` goes. A protected copy that lost its restore marker is a
+restore copy again, never a fresh write. The server's receipt-aware push decoding and negotiation come
+later; until then no host may use the record-aware output.
 
 This is how "phone as full replica" (D-043) restores data written after the last backup. A CLI
 `chorus-server reconcile-status` (and, for admins, `GET /admin/health` → `restore_window` and the

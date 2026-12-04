@@ -1142,6 +1142,66 @@ mod tests {
         assert_eq!(in_flight, signed);
     }
 
+    /// D-488 phase 2C item 3 over the real record: the restore batch's stamp-only ack (with
+    /// somebody else's stamps) gives the receipt-bearing copy only its new `seq`; it stops being
+    /// sent, stays hidden as another account's copy, and its strict reread after a restart keeps
+    /// the authored canonical bytes, the receipt and the awaiting marker. The canonical page
+    /// settles it after the restart.
+    #[test]
+    fn raw_ops_record_ack_awaits_the_canonical_record_across_a_restart() {
+        use crate::sync::{AckResult, Outgoing};
+        let (fixture, signed_row) = authored_ops_fixture();
+        let page = ops_frame(&format!("{UNSIGNED_WIRE_OP},{signed_row}"));
+        let RawOpsPage { scope, records, to } = decode_raw_ops_page(&page).unwrap().unwrap();
+        let signed = records[1].op().clone();
+        let mut replica = Replica::new("dev", 1);
+        replica.on_records(&scope, records, to, 10_000);
+        let out = replica.on_frame_records(reconcile_welcome(&scope), 10_001);
+        let Outgoing::Push(push) = &out[0] else { panic!("expected the record restore batch: {out:?}") };
+        let results = push
+            .records
+            .iter()
+            .enumerate()
+            .map(|(i, r)| AckResult {
+                id: r.id.clone(),
+                seq: Some(100 + i as i64),
+                occurred_at: Some(1),
+                received_at: Some(2),
+                account_id: Some("someone".into()),
+                device_id: Some("else".into()),
+                error: None,
+            })
+            .collect();
+        let out = replica.on_frame_records(Frame::Ack { batch: push.batch.clone(), results }, 10_002);
+        assert!(!out.iter().any(|o| matches!(o, Outgoing::Push(_))), "the copy is not sent again: {out:?}");
+        assert!(replica.store.is_awaiting(&signed.id));
+        for read in [Read::Content, Read::Issue, Read::Status] {
+            assert!(replica.store.readable(&signed.id, read).is_none());
+        }
+
+        let saved = replica.take_record_changes();
+        let (meta, rows) = reread_saved(&saved);
+        assert!(meta.awaiting_canonical.contains(&signed.id));
+        let Some(Record::WithEvidence(stored)) = rows.iter().find(|r| r.id == signed.id) else {
+            panic!("expected the receipt-bearing row");
+        };
+        assert_authored_record(stored, &fixture);
+        let mut expected = signed.clone();
+        expected.seq = Some(101);
+        assert_eq!(stored.op(), &expected, "only the epoch-local seq changed");
+
+        let mut reopened = Replica::restore("dev", 1, Some(meta), rows, Some(saved.hlc_last));
+        assert!(reopened.store.is_awaiting(&signed.id));
+        assert!(reopened.store.readable(&signed.id, Read::Status).is_none());
+        assert_eq!((reopened.pending_count(), reopened.shown_key()), (0, replica.shown_key()));
+        let RawOpsPage { records, .. } = decode_raw_ops_page(&page).unwrap().unwrap();
+        reopened.on_records(&scope, records, to, 10_003);
+        assert!(!reopened.store.is_awaiting(&signed.id));
+        assert_eq!(reopened.store.shown(&signed.id), Some(&signed));
+        let settled = reopened.take_record_changes();
+        assert!(settled.meta.unwrap().awaiting_canonical.is_empty());
+    }
+
     fn reconcile_welcome(scope: &str) -> Frame {
         Frame::Welcome {
             server_time: 10_001,

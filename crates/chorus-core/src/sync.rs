@@ -431,10 +431,24 @@ pub trait ClientStore {
     fn set_account(&mut self, _account: &str) {}
     /// Insert a server-confirmed op, replacing a local copy with the same id.
     fn put_remote(&mut self, op: Op);
-    /// Mark an op confirmed with the server's stamp.
+    /// Mark an op confirmed with the server's stamp. An ack that names no batch this connection
+    /// has in flight: it never settles a protected restore copy ([`ClientStore::ack_sent`]).
     fn ack(&mut self, id: &str, stamp: &Stamp);
-    /// Move a pending op to "sync issues" (it stays out of projections and digests).
+    /// Move a pending op to "sync issues" (it stays out of projections and digests). Like
+    /// [`ClientStore::ack`], it never answers a protected restore copy.
     fn reject(&mut self, id: &str, error: AckError);
+    /// [`ClientStore::ack`] from the ack of a batch: `sent` is how this connection's in-flight batch
+    /// carried `id` (`None`: the batch is not in flight here, or does not carry `id` — a stale,
+    /// replayed or unsolicited answer). A protected restore copy (D-488) takes only the ack of the
+    /// restore batch that carried exactly the record it holds, and then awaits the canonical
+    /// record ([`MemStore::awaiting_canonical`]); a store without receipts keeps the default.
+    fn ack_sent(&mut self, id: &str, stamp: &Stamp, _sent: Option<Sent<'_>>) {
+        self.ack(id, stamp)
+    }
+    /// [`ClientStore::reject`] from the ack of a batch, under [`ClientStore::ack_sent`]'s match.
+    fn reject_sent(&mut self, id: &str, error: AckError, _sent: Option<Sent<'_>>) {
+        self.reject(id, error)
+    }
     /// Pending ops excluding `skip`: new local ops in creation order (`restore == false`) or
     /// ops being restored to the server after a restore (`restore == true`).
     fn pending(&self, skip: &BTreeSet<String>, limit: usize, restore: bool) -> Vec<Op>;
@@ -834,9 +848,21 @@ pub enum ClientState {
 struct Flight {
     /// (op id, scope) of the ops it carries.
     ids: Vec<(String, String)>,
-    /// The records as a record-aware pump froze them ([`RecordPush`]); `None` for a legacy batch,
-    /// whose ops are bare and unsigned.
+    /// The records as a record-aware pump froze them ([`RecordPush`]), in the order of `ids`; `None`
+    /// for a legacy batch, whose ops are bare and unsigned.
     frozen: Option<Arc<[Record]>>,
+    /// A reconcile re-push of restore copies (SYNC §7.3).
+    restore: bool,
+}
+
+/// How an in-flight batch of this connection carried one op: what an ack of it answers (D-488
+/// phase 2C, [`ClientStore::ack_sent`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Sent<'a> {
+    /// The batch was a restore push.
+    pub restore: bool,
+    /// The record as the record-aware pump froze it; `None` in a legacy batch (a bare unsigned op).
+    pub frozen: Option<&'a Record>,
 }
 
 /// Device-side sync state machine. Feed it events; send the frames it returns.
@@ -1065,12 +1091,12 @@ impl ClientEngine {
                                 Record::WithEvidence(_) => unreachable!("the legacy queue holds no receipts"),
                             })
                             .collect();
-                        self.in_flight.insert(batch.clone(), Flight { ids, frozen: None });
+                        self.in_flight.insert(batch.clone(), Flight { ids, frozen: None, restore });
                         out.push(Frame::Push { batch, ops, restore }.into());
                     }
                     Egress::Records => {
                         let records: Arc<[Record]> = records.into();
-                        self.in_flight.insert(batch.clone(), Flight { ids, frozen: Some(records.clone()) });
+                        self.in_flight.insert(batch.clone(), Flight { ids, frozen: Some(records.clone()), restore });
                         out.push(Outgoing::Push(RecordPush { batch, records, restore }));
                     }
                 }
@@ -1461,7 +1487,19 @@ impl ClientEngine {
                 out.extend(self.pump_with(store, egress));
             }
             Frame::Ack { batch, results } => {
-                let flown = self.in_flight.remove(&batch).map(|f| f.ids).unwrap_or_default();
+                // The batch this connection sent, if it is still in flight: the only answer a
+                // protected restore copy takes (D-488). An ack of a batch this connection does not
+                // have out (an old socket's, a replay) settles none; ordinary rows keep the legacy rule.
+                let flight = self.in_flight.remove(&batch);
+                let carried: HashMap<&str, usize> = flight
+                    .iter()
+                    .flat_map(|f| f.ids.iter().enumerate().map(|(at, (id, _))| (id.as_str(), at)))
+                    .collect();
+                let sent = |id: &str| {
+                    let f = flight.as_ref()?;
+                    let at = *carried.get(id)?;
+                    Some(Sent { restore: f.restore, frozen: f.frozen.as_deref().and_then(|records| records.get(at)) })
+                };
                 for r in results {
                     match (r.seq, r.occurred_at, r.error) {
                         (Some(seq), Some(at), None) => {
@@ -1475,13 +1513,13 @@ impl ClientEngine {
                                 account_id: r.account_id.or_else(|| self.account_id.clone()).unwrap_or_default(),
                                 device_id: r.device_id.unwrap_or_else(|| self.device_id.clone()),
                             };
-                            store.ack(&r.id, &stamp)
+                            store.ack_sent(&r.id, &stamp, sent(&r.id))
                         }
                         (_, _, Some(e)) if !e.retry => {
                             self.held.remove(&r.id);
                             self.unknown_parent_since.remove(&r.id);
                             self.unknown_parent_retries.remove(&r.id);
-                            store.reject(&r.id, e);
+                            store.reject_sent(&r.id, e, sent(&r.id));
                         }
                         (_, _, Some(mut e)) if e.code == "unknown_parent" => {
                             let expired = match store.parent_state(&r.id) {
@@ -1509,7 +1547,7 @@ impl ClientEngine {
                                 self.unknown_parent_retries.remove(&r.id);
                                 e.retry = false;
                                 e.retry_after_ms = None;
-                                store.reject(&r.id, e);
+                                store.reject_sent(&r.id, e, sent(&r.id));
                             } else if let Some(ms) = e.retry_after_ms {
                                 self.held.insert(r.id.clone(), self.now.saturating_add(ms));
                             }
@@ -1524,6 +1562,7 @@ impl ClientEngine {
                         _ => {} // retryable: stays pending
                     }
                 }
+                let flown = flight.map(|f| f.ids).unwrap_or_default();
                 // a scope that went away while the batch was in flight: the server acks ops it
                 // already has by id (a restore push of a copy), but the device no longer reads it
                 let held: BTreeSet<String> = crate::sort::set(store.scopes());
@@ -1643,6 +1682,31 @@ pub struct MemStore {
     /// pending restore copy is kept off the screen ([`MemStore::shown`], D-468).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    /// D-488 phase 2C: protected restore copies the server acknowledged by id alone. A stamp-only ack
+    /// proves neither that the held body is the server's nor that this account may read it now, so
+    /// the copy keeps its body and receipt, takes only the ack's epoch-local `seq` (it left the
+    /// outbox) and keeps the read rule's pre-ack ceiling ([`MemStore::admits`]) until an
+    /// authoritative delivery replaces the whole record or a validated removal (scope loss, a
+    /// repair's sweep, the window trim) takes row and marker together. Saved with the outbox.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub awaiting_canonical: BTreeSet<String>,
+}
+
+/// Whether `op` carries a stamp of the server's: an op this device made and never had accepted has
+/// none, and a demoted restore copy keeps them all after losing its `seq` (SYNC §7.3).
+pub(crate) fn server_stamped(op: &Op) -> bool {
+    op.account_id.is_some() || op.device_id.is_some() || op.occurred_at.is_some() || op.received_at.is_some()
+}
+
+/// Whether a stored record is protected (D-488, RESTORE_AUTH §3): it carries a receipt, or it is a
+/// server copy (stamped) whose body claims server authority, including a legacy row without a
+/// receipt ([`crate::server_auth::claims_server_authority`]). An op this device made itself is
+/// never protected: it goes the ordinary way and the server judges it.
+pub(crate) fn protected_record(record: &Record) -> bool {
+    match record {
+        Record::WithEvidence(_) => true,
+        Record::Unsigned(op) => server_stamped(op) && crate::server_auth::claims_server_authority(op),
+    }
 }
 
 fn de_dismissed_parents<'de, D: serde::Deserializer<'de>>(
@@ -1846,10 +1910,15 @@ impl MemStore {
         self.ops.insert(op.id.clone(), Record::Unsigned(op));
     }
 
-    /// Replace the whole server record under its ID.
+    /// Replace the whole server record under its ID: the authoritative delivery, the one way an
+    /// awaiting copy is settled with content (its marker goes in the same change).
     fn put_remote_record(&mut self, record: Record) {
         let id = &record.id;
-        if self.rejected.remove(id).is_some() | self.restoring.remove(id) | self.dropped.remove(id) {
+        if self.rejected.remove(id).is_some()
+            | self.restoring.remove(id)
+            | self.dropped.remove(id)
+            | self.awaiting_canonical.remove(id)
+        {
             self.meta_dirty = true;
         }
         self.dirty.insert(id.clone());
@@ -1933,9 +2002,10 @@ impl MemStore {
     }
 
     fn admits(&self, o: &Op, read: Read) -> bool {
-        let foreign_restore = o.seq.is_none()
-            && self.is_restoring(&o.id)
-            && o.account_id.as_deref().is_some_and(|author| self.account.as_deref() != Some(author));
+        // an awaiting copy (D-488) keeps the ceiling it had while it was a pending restore copy
+        let restore_copy = if o.seq.is_none() { self.is_restoring(&o.id) } else { self.is_awaiting(&o.id) };
+        let foreign_restore =
+            restore_copy && o.account_id.as_deref().is_some_and(|author| self.account.as_deref() != Some(author));
         if foreign_restore {
             return false;
         }
@@ -1948,7 +2018,8 @@ impl MemStore {
     }
 
     /// Everything [`MemStore::readable`] depends on besides the op copies themselves: this account,
-    /// the scope list (what a build admits), the restoring list, the refusals and the tombstones. A
+    /// the scope list (what a build admits), the restoring list, the refusals, the tombstones and the
+    /// copies awaiting their canonical record (D-488). A
     /// view saved under one key is stale under another, before any op is read: the web's cold-start
     /// snapshot carries the key it was taken under and is not shown when the saved metadata's key
     /// differs (SYNC §6.5).
@@ -1970,6 +2041,10 @@ impl MemStore {
         field("restoring", &mut restoring.into_iter());
         field("rejected", &mut self.rejected.keys().map(String::as_str));
         field("dropped", &mut self.dropped.iter().map(String::as_str));
+        // only when it names any, so a store with none keeps the key it had before D-488
+        if !self.awaiting_canonical.is_empty() {
+            field("awaiting", &mut self.awaiting_canonical.iter().map(String::as_str));
+        }
         h.finalize().iter().take(16).map(|b| format!("{b:02x}")).collect()
     }
 
@@ -2014,9 +2089,12 @@ impl MemStore {
     /// through [`MemStore::admit_saved`] (the end of the one builder, `Replica::settle_saved`):
     /// - a marker whose row this device does not hold, or whose row is confirmed, goes: it can never
     ///   be sent, and would hold the restore window open for ever (D-467 rules 2 and 3 wait on it);
-    /// - an unconfirmed receipt-bearing row is a restore copy (only a demotion makes one, D-488):
-    ///   when the saved list lost its marker it gets it back, after the listed ones, by clock;
-    /// - a receipt-bearing row is never a fresh write of this device: it leaves the local order.
+    /// - an unconfirmed protected row ([`protected_record`]: a receipt, or a legacy server copy that
+    ///   claims server authority) is a restore copy (only a demotion makes one, D-488): when the
+    ///   saved list lost its marker it gets it back, after the listed ones, by clock;
+    /// - a protected row is never a fresh write of this device: it leaves the local order;
+    /// - an awaiting marker ([`MemStore::awaiting_canonical`]) whose row this device does not hold,
+    ///   or whose row has no `seq` (it is a restore copy, or nothing), goes.
     pub(crate) fn settle_restore_markers(&mut self) {
         let ops = &self.ops;
         let stale: Vec<String> = self
@@ -2025,19 +2103,25 @@ impl MemStore {
             .filter(|id| ops.get(*id).is_none_or(|o| o.seq.is_some()))
             .map(str::to_string)
             .collect();
+        let unawaited: Vec<String> =
+            self.awaiting_canonical.iter().filter(|id| ops.get(*id).is_none_or(|o| o.seq.is_none())).cloned().collect();
         let mut unmarked: Vec<(crate::hlc::Hlc, String)> = ops
             .values()
-            .filter(|r| matches!(r, Record::WithEvidence(_)) && r.seq.is_none() && !self.is_restoring(&r.id))
+            .filter(|r| protected_record(r) && r.seq.is_none() && !self.is_restoring(&r.id))
             .map(|r| (r.hlc, r.id.clone()))
             .collect();
         crate::sort::ord(&mut unmarked);
         let listed = self.local_order.len();
-        self.local_order.retain(|id| !matches!(ops.get(id), Some(Record::WithEvidence(_))));
-        if stale.is_empty() && unmarked.is_empty() && listed == self.local_order.len() {
+        self.local_order.retain(|id| !ops.get(id).is_some_and(protected_record));
+        if stale.is_empty() && unawaited.is_empty() && unmarked.is_empty() && listed == self.local_order.len() {
             return;
         }
         for id in stale {
             self.restoring.remove(&id);
+        }
+        for id in unawaited {
+            self.awaiting_canonical.remove(&id);
+            self.touched.insert(id);
         }
         if !unmarked.is_empty() {
             self.restore_version += 1;
@@ -2054,6 +2138,39 @@ impl MemStore {
     /// store goes through here, an index lookup ([`RestoreQueue::contains`]).
     pub(crate) fn is_restoring(&self, id: &str) -> bool {
         self.restoring.contains(id)
+    }
+
+    /// Whether `id` is a protected copy the server acknowledged by id alone and whose canonical
+    /// record has not arrived ([`MemStore::awaiting_canonical`]).
+    pub fn is_awaiting(&self, id: &str) -> bool {
+        !self.awaiting_canonical.is_empty() && self.awaiting_canonical.contains(id)
+    }
+
+    /// Whether an ack or refusal answers the protected restore copy `record` holds (D-488 phase 2C):
+    /// the copy is still on its way in the restore queue, and this connection's restore batch
+    /// carried exactly this record — frozen whole by a record-aware pump, or a bare unsigned op in a
+    /// legacy batch. Anything else (a stale or replayed ack, a batch that froze an older receipt or
+    /// body, an id the batch did not carry) answers nothing: the copy stays queued and goes again as
+    /// it is now, never losing its body or receipt.
+    fn answers_restore_copy(&self, record: &Record, sent: Option<Sent<'_>>) -> bool {
+        let Some(sent) = sent else { return false };
+        let carried = match sent.frozen {
+            Some(frozen) => frozen == record,
+            None => matches!(record, Record::Unsigned(_)),
+        };
+        sent.restore && carried && self.is_restoring(&record.id) && self.wants(record)
+    }
+
+    /// Take a stored row out with everything that names it: what a removal (a sweep, a lost scope,
+    /// the window trim) does, so no awaiting marker outlives its row.
+    fn remove_row(&mut self, id: String) {
+        self.ops.remove(&id);
+        self.dirty.remove(&id);
+        if self.awaiting_canonical.remove(&id) {
+            self.meta_dirty = true;
+        }
+        self.touched.insert(id.clone());
+        self.removed.insert(id);
     }
 
     /// The one answer to "is this op still wanted on its way to the server" (r7 O0): no server
@@ -2114,28 +2231,61 @@ impl ClientStore for MemStore {
         self.put_remote_record(Record::Unsigned(op));
     }
     fn ack(&mut self, id: &str, stamp: &Stamp) {
-        match self.ops.get_mut(id) {
-            Some(Record::Unsigned(op)) => {
-                stamp.apply(op);
-                self.dirty.insert(id.into());
-                self.touched.insert(id.into());
-            }
-            // A bare stamp never settles a receipt-bearing copy, whichever batch carried it: its
-            // body, receipt and queue state stay until the protected ack rules (D-488 phase 2C
-            // item 3) or an authoritative delivery settle it.
-            Some(Record::WithEvidence(_)) => return,
-            None => {}
-        }
-        if self.restoring.remove(id) {
-            self.meta_dirty = true;
-        }
+        self.ack_sent(id, stamp, None)
     }
     fn reject(&mut self, id: &str, error: AckError) {
-        if matches!(self.ops.get(id), Some(Record::Unsigned(op)) if op.seq.is_none()) {
-            self.rejected.insert(id.into(), error);
-            self.touched.insert(id.into());
-            self.meta_dirty = true;
+        self.reject_sent(id, error, None)
+    }
+    /// The ack state machine (D-488 phase 2C, SYNC §7.3):
+    /// - a row this device does not hold is not brought back, and a row that already has a `seq`
+    ///   (confirmed, delivered canonically, or awaiting) takes nothing: the ack is bookkeeping only,
+    ///   so a late or replayed ack never re-marks a canonical row or overwrites its stamps;
+    /// - a protected copy ([`protected_record`]) takes only the ack of the restore batch that carried
+    ///   it ([`MemStore::answers_restore_copy`]): it gets the ack's `seq` and nothing else of the
+    ///   stamp, leaves the restore queue and waits for its canonical record
+    ///   ([`MemStore::awaiting_canonical`]) under the pre-ack read ceiling. Any other ack leaves it
+    ///   queued as it is;
+    /// - every other copy is stamped ([`Stamp::apply`]), as before.
+    fn ack_sent(&mut self, id: &str, stamp: &Stamp, sent: Option<Sent<'_>>) {
+        let Some(record) = self.ops.get(id) else {
+            // a marker of a row this device no longer holds
+            if self.restoring.remove(id) {
+                self.meta_dirty = true;
+            }
+            return;
+        };
+        if record.seq.is_some() {
+            return;
         }
+        if protected_record(record) {
+            if !self.answers_restore_copy(record, sent) {
+                return;
+            }
+            if let Some(record) = self.ops.get_mut(id) {
+                record.set_local_seq(Some(stamp.seq));
+            }
+            self.restoring.remove(id);
+            self.awaiting_canonical.insert(id.into());
+            self.meta_dirty = true;
+        } else if let Some(Record::Unsigned(op)) = self.ops.get_mut(id) {
+            stamp.apply(op);
+            if self.restoring.remove(id) {
+                self.meta_dirty = true;
+            }
+        }
+        self.dirty.insert(id.into());
+        self.touched.insert(id.into());
+    }
+    /// A refusal of a pending row: a protected copy only under [`MemStore::answers_restore_copy`],
+    /// receipt-bearing ones included (it stays on the device, under the read rule's ceiling).
+    fn reject_sent(&mut self, id: &str, error: AckError, sent: Option<Sent<'_>>) {
+        let Some(record) = self.ops.get(id).filter(|r| r.seq.is_none()) else { return };
+        if protected_record(record) && !self.answers_restore_copy(record, sent) {
+            return;
+        }
+        self.rejected.insert(id.into(), error);
+        self.touched.insert(id.into());
+        self.meta_dirty = true;
     }
     fn pending_creates(&self) -> Vec<(String, Dep)> {
         // no op copies: this runs once per pump
@@ -2180,6 +2330,9 @@ impl ClientStore for MemStore {
             if let Some(o) = self.ops.get_mut(&id) {
                 o.set_local_seq(None);
             }
+            // an awaiting copy of the last epoch is a restore copy of this one: same body, same
+            // receipt, the restore queue's ceiling instead of the awaiting one
+            self.awaiting_canonical.remove(&id);
             self.dirty.insert(id.clone());
             self.touched.insert(id.clone());
             self.restoring.push(id);
@@ -2213,10 +2366,7 @@ impl ClientStore for MemStore {
             .map(|o| o.id.clone())
             .collect();
         for id in gone {
-            self.ops.remove(&id);
-            self.dirty.remove(&id);
-            self.touched.insert(id.clone());
-            self.removed.insert(id);
+            self.remove_row(id);
         }
     }
     fn trim_ids(&mut self, window: i64, ids: &[String]) {
@@ -2226,10 +2376,7 @@ impl ClientStore for MemStore {
                 .get(id)
                 .is_some_and(|o| o.seq.is_some() && outside_window(o, Some(window)) && !self.is_restoring(id));
             if out {
-                self.ops.remove(id);
-                self.dirty.remove(id);
-                self.touched.insert(id.clone());
-                self.removed.insert(id.clone());
+                self.remove_row(id.clone());
             }
         }
     }
@@ -2247,10 +2394,7 @@ impl ClientStore for MemStore {
         self.restoring.retain(|id| !restoring.contains(id));
         self.meta_dirty = true;
         for id in restoring {
-            self.ops.remove(&id);
-            self.dirty.remove(&id);
-            self.touched.insert(id.clone());
-            self.removed.insert(id);
+            self.remove_row(id);
         }
     }
     fn evict(&mut self, scope: &str, keep: &BTreeSet<String>) {
@@ -2261,10 +2405,7 @@ impl ClientStore for MemStore {
             .map(|o| o.id.clone())
             .collect();
         for id in gone {
-            self.ops.remove(&id);
-            self.dirty.remove(&id);
-            self.touched.insert(id.clone());
-            self.removed.insert(id);
+            self.remove_row(id);
         }
     }
     fn parent_state(&self, id: &str) -> ParentState {
@@ -3289,6 +3430,323 @@ mod tests {
         let legacy_wire: Vec<String> = legacy_out.iter().map(|f| serde_json::to_string(f).unwrap()).collect();
         assert_eq!(wire, legacy_wire);
         assert!(engine.in_flight_records("b1").is_some() && legacy_engine.in_flight_records("b1").is_none());
+    }
+
+    // ── D-488 phase 2C item 3: the protected ack state machine ──────────────────────────────────
+
+    /// A server copy of the server device (a legacy protected row with no receipt).
+    fn server_copy(n: i64, scope: &str) -> Op {
+        let mut o = confirmed(n, scope);
+        o.device_id = Some(crate::access::reference::SERVER_DEVICE.into());
+        o
+    }
+
+    /// A server-only kind from an ordinary device: protected by its kind alone.
+    fn tally_copy(n: i64, scope: &str) -> Op {
+        let mut o = confirmed(n, scope);
+        o.kind = "message.poll_tally".into();
+        o
+    }
+
+    /// `records`, stored confirmed and then demoted by a reconcile: the restore queue in order.
+    fn restoring(records: &[Record]) -> MemStore {
+        let mut store = MemStore::default();
+        for record in records {
+            store.put_remote_record(record.clone());
+        }
+        store.demote_for_restore("space:s");
+        store
+    }
+
+    /// An ack of `ids` from seq `from` whose stamps disagree with every stored copy.
+    fn mismatched(batch: &str, ids: &[String], from: i64) -> Frame {
+        let Frame::Ack { batch, mut results } = accepted(batch, ids, from) else { unreachable!() };
+        for r in &mut results {
+            r.account_id = Some("x".into());
+            r.device_id = Some("y".into());
+            r.occurred_at = Some(900);
+            r.received_at = Some(901);
+        }
+        Frame::Ack { batch, results }
+    }
+
+    fn refused(batch: &str, ids: &[String]) -> Frame {
+        Frame::Ack {
+            batch: batch.into(),
+            results: ids.iter().map(|id| AckResult::err(id.clone(), "forbidden", "no".into(), false)).collect(),
+        }
+    }
+
+    fn with_seq(record: &Record, seq: Option<i64>) -> Record {
+        let mut r = record.clone();
+        r.set_local_seq(seq);
+        r
+    }
+
+    fn record_pushes(out: &[Outgoing]) -> Vec<(String, Vec<Record>)> {
+        out.iter()
+            .filter_map(|o| match o {
+                Outgoing::Push(p) => Some((p.batch.clone(), p.records.to_vec())),
+                Outgoing::Frame(_) => None,
+            })
+            .collect()
+    }
+
+    fn ids_of(records: &[Record]) -> Vec<String> {
+        records.iter().map(|r| r.id.clone()).collect()
+    }
+
+    /// D-488 phase 2C: a stamp-only ack of the restore batch that carried a protected copy — a
+    /// receipt, a legacy row of the server device, a server-only kind — gives the copy the ack's
+    /// `seq` and nothing else: its body, its stamps and its receipt stay. It leaves the outbox (the
+    /// record pump no longer sends it after every ack) and waits for its canonical record, saved
+    /// with the outbox. An ordinary copy in the same batch is stamped as before. The canonical
+    /// delivery replaces each whole record and clears the marker.
+    #[test]
+    fn a_protected_restore_ack_takes_only_the_seq_and_awaits_the_canonical_record() {
+        let scope = "space:s";
+        let plain = Record::Unsigned(confirmed(1, scope));
+        let receipt = crate::server_auth::test_record(confirmed(2, scope), false);
+        let legacy = Record::Unsigned(server_copy(3, scope));
+        let tally = Record::Unsigned(tally_copy(4, scope));
+        let mut store = restoring(&[plain.clone(), receipt.clone(), legacy.clone(), tally.clone()]);
+        let (mut engine, out) = live_records(&mut store);
+        let [(batch, sent)]: [_; 1] = record_pushes(&out).try_into().unwrap();
+        assert_eq!(ids_of(&sent), ids_of(&[plain.clone(), receipt.clone(), legacy.clone(), tally.clone()]));
+        store.take_dirty_records();
+
+        let out = engine.on_frame_records(&mut store, mismatched(&batch, &ids_of(&sent), 40));
+        assert!(record_pushes(&out).is_empty(), "nothing goes again: {out:?}");
+        let Record::Unsigned(stamped) = &store.ops[&plain.id] else { panic!("expected the plain row") };
+        assert_eq!((stamped.seq, stamped.account_id.as_deref(), stamped.occurred_at), (Some(40), Some("x"), Some(900)));
+        assert!(!store.is_awaiting(&plain.id));
+        for (record, seq) in [(&receipt, 41), (&legacy, 42), (&tally, 43)] {
+            assert_eq!(store.ops[&record.id], with_seq(record, Some(seq)), "only the seq changes");
+            assert!(store.is_awaiting(&record.id));
+        }
+        assert!(store.restoring.is_empty());
+        assert_eq!((store.outbox_len(), store.restore_pending()), (0, false));
+        assert!(engine.pump_records(&store).is_empty(), "the record pump does not send them again");
+        let (dirty, meta) = store.take_dirty_records();
+        assert_eq!((dirty.len(), meta), (4, true));
+        let saved: MemStore = serde_json::from_str(&serde_json::to_string(&store).unwrap()).unwrap();
+        assert_eq!(saved.awaiting_canonical, store.awaiting_canonical);
+
+        // the authoritative delivery: whole records, a refreshed receipt and an unsigned server row
+        let mut body = confirmed(2, scope);
+        body.seq = Some(41);
+        body.payload = serde_json::json!({"text": "canonical"});
+        let canonical = crate::server_auth::test_record(body, true);
+        let mut row = server_copy(3, scope);
+        row.seq = Some(42);
+        row.payload = serde_json::json!({"text": "canonical too"});
+        let row = Record::Unsigned(row);
+        engine.on_records(&mut store, scope, vec![canonical.clone(), row.clone()], 50);
+        assert_eq!((&store.ops[&receipt.id], &store.ops[&legacy.id]), (&canonical, &row));
+        assert_eq!(store.awaiting_canonical, BTreeSet::from([tally.id.clone()]));
+        let (dirty, meta) = store.take_dirty_records();
+        assert_eq!((dirty, meta), (vec![canonical, row], true), "row and marker in one change");
+    }
+
+    /// The canonical record arrives before the ack: it replaces the pending copy whole, and the late
+    /// ack is bookkeeping only — it neither marks the canonical row awaiting nor puts its own stamps
+    /// on it, whether the replacement carries a receipt or not.
+    #[test]
+    fn a_canonical_record_before_the_ack_leaves_the_ack_bookkeeping_only() {
+        let scope = "space:s";
+        let receipt = crate::server_auth::test_record(confirmed(2, scope), false);
+        let legacy = Record::Unsigned(server_copy(3, scope));
+        let mut store = restoring(&[receipt.clone(), legacy.clone()]);
+        let (mut engine, out) = live_records(&mut store);
+        let [(batch, sent)]: [_; 1] = record_pushes(&out).try_into().unwrap();
+
+        let mut body = confirmed(2, scope);
+        body.seq = Some(7);
+        let canonical = crate::server_auth::test_record(body, true);
+        let mut row = server_copy(3, scope);
+        row.seq = Some(8);
+        row.payload = serde_json::json!({"text": "the server's"});
+        let row = Record::Unsigned(row);
+        engine.on_records(&mut store, scope, vec![canonical.clone(), row.clone()], 8);
+        assert!(store.restoring.is_empty() && store.awaiting_canonical.is_empty());
+        store.take_dirty_records();
+
+        let out = engine.on_frame_records(&mut store, mismatched(&batch, &ids_of(&sent), 40));
+        assert!(record_pushes(&out).is_empty());
+        assert_eq!((&store.ops[&receipt.id], &store.ops[&legacy.id]), (&canonical, &row));
+        assert!(store.awaiting_canonical.is_empty());
+        assert_eq!(store.take_dirty_records(), (vec![], false), "the ack changed nothing");
+    }
+
+    /// Only the ack of the batch that carried exactly the stored record settles a protected copy. A
+    /// batch this connection does not have out (another socket's, a replay), a bare stamp, a batch
+    /// that froze an older receipt, an old socket's batch after a reconnect: the copy stays queued
+    /// as it is and goes again. A replayed ack never changes an awaiting copy's seq, and an ack of
+    /// a copy forgotten meanwhile brings nothing back.
+    #[test]
+    fn stale_and_unmatched_acks_settle_no_protected_copy() {
+        let scope = "space:s";
+        let receipt = crate::server_auth::test_record(confirmed(2, scope), false);
+        let legacy = Record::Unsigned(server_copy(3, scope));
+        let mut store = restoring(&[receipt.clone(), legacy.clone()]);
+        let (mut engine, out) = live_records(&mut store);
+        let [(b1, sent)]: [_; 1] = record_pushes(&out).try_into().unwrap();
+        let both = ids_of(&sent);
+        let parked = |store: &MemStore, id: &str| store.is_restoring(id) && store.ops[id].seq.is_none();
+
+        engine.on_frame_records(&mut store, mismatched("b9", &both, 40));
+        let stamp = Stamp { seq: 5, occurred_at: 5, received_at: 5, account_id: "x".into(), device_id: "y".into() };
+        store.ack(&legacy.id, &stamp);
+        assert!(parked(&store, &receipt.id) && parked(&store, &legacy.id));
+        assert!(store.awaiting_canonical.is_empty());
+
+        // the stored receipt was refreshed after the batch froze the old one
+        let refreshed = crate::server_auth::test_record(with_seq(&receipt, None).op().clone(), true);
+        store.ops.insert(receipt.id.clone(), refreshed.clone());
+        let out = engine.on_frame_records(&mut store, mismatched(&b1, &both, 40));
+        assert!(parked(&store, &receipt.id), "the batch carried another receipt");
+        assert!(store.is_awaiting(&legacy.id));
+        let [(b2, again)]: [_; 1] =
+            record_pushes(&out).try_into().unwrap_or_else(|p| panic!("expected the retry: {p:?}"));
+        assert_eq!(again, vec![refreshed.clone()], "it goes again as it is now");
+
+        // a reconnect: the old socket's batch answers nothing, the new one settles it
+        engine.on_disconnect();
+        let frame = welcome(&mut store);
+        let out = engine.on_frame_records(&mut store, frame);
+        let [(b3, again)]: [_; 1] =
+            record_pushes(&out).try_into().unwrap_or_else(|p| panic!("expected the retry: {p:?}"));
+        assert_eq!(again, vec![refreshed.clone()]);
+        engine.on_frame_records(&mut store, mismatched(&b2, &ids_of(&again), 60));
+        assert!(parked(&store, &receipt.id));
+        engine.on_frame_records(&mut store, mismatched(&b3, &ids_of(&again), 70));
+        assert_eq!(store.ops[&receipt.id], with_seq(&refreshed, Some(70)));
+        assert!(store.is_awaiting(&receipt.id));
+        engine.on_frame_records(&mut store, mismatched(&b3, &ids_of(&again), 99));
+        assert_eq!(store.ops[&receipt.id].seq, Some(70), "a replayed ack changes nothing");
+
+        // a copy forgotten while its batch was out is not brought back by the ack
+        let mut store = restoring(std::slice::from_ref(&receipt));
+        let (mut engine, out) = live_records(&mut store);
+        let [(b1, sent)]: [_; 1] = record_pushes(&out).try_into().unwrap();
+        store.forget(scope);
+        engine.on_frame_records(&mut store, mismatched(&b1, &ids_of(&sent), 40));
+        assert!(store.ops.is_empty() && store.awaiting_canonical.is_empty() && store.restoring.is_empty());
+    }
+
+    /// A refusal settles a protected copy under the same match: the batch that carried it refuses it
+    /// (a receipt-bearing copy too: it stays on the device as a refusal), an answer from anywhere
+    /// else leaves it queued.
+    #[test]
+    fn a_protected_refusal_needs_the_batch_that_carried_it() {
+        let scope = "space:s";
+        let receipt = crate::server_auth::test_record(confirmed(2, scope), false);
+        let legacy = Record::Unsigned(server_copy(3, scope));
+        let mut store = restoring(&[receipt.clone(), legacy.clone()]);
+        let (mut engine, out) = live_records(&mut store);
+        let [(b1, sent)]: [_; 1] = record_pushes(&out).try_into().unwrap();
+        let error = AckError { code: "forbidden".into(), message: "no".into(), retry: false, retry_after_ms: None };
+        store.reject(&receipt.id, error);
+        engine.on_frame_records(&mut store, refused("b9", &ids_of(&sent)));
+        assert!(store.rejected.is_empty());
+        assert_eq!(store.outbox_len(), 2);
+
+        engine.on_frame_records(&mut store, refused(&b1, &ids_of(&sent)));
+        assert_eq!(store.rejected.keys().cloned().collect::<BTreeSet<_>>(), BTreeSet::from_iter(ids_of(&sent)));
+        assert_eq!((store.outbox_len(), store.restore_pending()), (0, false));
+        assert_eq!(store.ops[&receipt.id], with_seq(&receipt, None), "kept whole");
+        assert!(store.readable(&receipt.id, Read::Issue).is_some(), "this account's own refusal is listed");
+        assert!(store.awaiting_canonical.is_empty());
+    }
+
+    /// An awaiting copy leaves only with its row — a repair's sweep, a lost scope, the window trim
+    /// after the restore window closed (D-467) — and a new reconcile makes it a restore copy again.
+    #[test]
+    fn awaiting_copies_leave_only_with_their_row_or_a_new_restore() {
+        let scope = "space:s";
+        let receipt = crate::server_auth::test_record(confirmed(2, scope), false);
+        let awaiting = |extra: &[Record]| {
+            let mut records = vec![receipt.clone()];
+            records.extend_from_slice(extra);
+            let mut store = restoring(&records);
+            let (mut engine, out) = live_records(&mut store);
+            let [(b1, _)]: [_; 1] = record_pushes(&out).try_into().unwrap();
+            engine.on_frame_records(&mut store, mismatched(&b1, std::slice::from_ref(&receipt.id), 40));
+            assert!(store.is_awaiting(&receipt.id));
+            store.take_dirty_records();
+            (store, engine)
+        };
+        let gone = |store: &mut MemStore| {
+            assert!(!store.ops.contains_key(&receipt.id) && !store.is_awaiting(&receipt.id));
+            assert!(store.removed.contains(&receipt.id));
+            assert!(store.take_dirty_records().1, "the marker's removal is saved");
+        };
+
+        let (mut store, _) = awaiting(&[]);
+        store.evict(scope, &BTreeSet::from([receipt.id.clone()]));
+        assert!(store.is_awaiting(&receipt.id), "a sweep keeps what the repair delivered");
+        store.evict(scope, &BTreeSet::new());
+        gone(&mut store);
+
+        let (mut store, _) = awaiting(&[]);
+        store.forget(scope);
+        gone(&mut store);
+
+        let (mut store, _) = awaiting(&[]);
+        store.trim(10);
+        gone(&mut store);
+
+        // another epoch: the same record, back in the restore queue
+        let (mut store, _) = awaiting(&[]);
+        store.demote_for_restore(scope);
+        assert_eq!(store.ops[&receipt.id], with_seq(&receipt, None));
+        assert!(store.is_restoring(&receipt.id) && store.awaiting_canonical.is_empty());
+
+        // D-467: no trim while another restore copy is on its way; once it is answered the window
+        // trim takes the awaiting copy with its marker
+        let later = crate::server_auth::test_record(confirmed(20, scope), false);
+        let mut store = restoring(&[receipt.clone(), later.clone()]);
+        let (mut engine, out) = live_records(&mut store);
+        engine.window = Some(10);
+        let [(b1, _)]: [_; 1] = record_pushes(&out).try_into().unwrap();
+        let mut ack = mismatched(&b1, std::slice::from_ref(&receipt.id), 40);
+        if let Frame::Ack { results, .. } = &mut ack {
+            results.push(AckResult::later(later.id.clone(), "slow_mode", "wait".into(), 1_000));
+        }
+        engine.on_frame_records(&mut store, ack);
+        assert!(store.is_awaiting(&receipt.id) && store.restore_pending());
+        engine.on_disconnect();
+        engine.on_connect(&mut store, ClockReading { wall: 0, mono: None, boot_id: None }, "");
+        assert!(store.is_awaiting(&receipt.id), "nothing is trimmed while a restore copy is pending");
+        let frame = welcome(&mut store);
+        engine.now = 2_000;
+        let out = engine.on_frame_records(&mut store, frame);
+        let [(b2, sent)]: [_; 1] =
+            record_pushes(&out).try_into().unwrap_or_else(|p| panic!("expected the retry: {p:?}"));
+        engine.on_frame_records(&mut store, mismatched(&b2, &ids_of(&sent), 50));
+        assert!(!store.restore_pending() && store.is_awaiting(&later.id));
+        engine.on_disconnect();
+        engine.on_connect(&mut store, ClockReading { wall: 0, mono: None, boot_id: None }, "");
+        gone(&mut store);
+        assert!(store.is_awaiting(&later.id), "inside the window");
+    }
+
+    /// The legacy pump sends a protected copy that has no receipt (a server-device row) as a bare
+    /// op, and its ack puts it on the awaiting list too; the receipt-bearing copy stays parked.
+    #[test]
+    fn a_legacy_batch_ack_puts_a_protected_unsigned_copy_on_the_awaiting_list() {
+        let scope = "space:s";
+        let receipt = crate::server_auth::test_record(confirmed(2, scope), false);
+        let legacy = Record::Unsigned(server_copy(3, scope));
+        let mut store = restoring(&[receipt.clone(), legacy.clone()]);
+        let mut engine = ClientEngine::new("d");
+        let frame = welcome(&mut store);
+        let out = engine.on_frame(&mut store, frame);
+        assert_eq!(batches(&out), vec![("b1".to_string(), vec![legacy.id.clone()])]);
+        engine.on_frame(&mut store, mismatched("b1", std::slice::from_ref(&legacy.id), 40));
+        assert_eq!(store.ops[&legacy.id], with_seq(&legacy, Some(40)));
+        assert!(store.is_awaiting(&legacy.id));
+        assert!(store.is_restoring(&receipt.id) && store.ops[&receipt.id].seq.is_none(), "still parked");
     }
 
     /// A cycle whose members were remembered as blocked by an earlier pump still has to go: the

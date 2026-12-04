@@ -160,8 +160,9 @@ impl Replica {
     /// Unconfirmed ops of this device that the metadata doesn't list go back in the outbox, in
     /// the order they were made (HLC). A browser's tabs share one store, and a tab that saved the
     /// metadata last didn't know another tab's new ops (SYNC §6.1): without this a message
-    /// written there and never sent was lost (R29). A receipt-bearing row is server history, never
-    /// a write of this device (D-488): it is a restore copy or nothing.
+    /// written there and never sent was lost (R29). A protected row (a receipt, or a server copy
+    /// claiming server authority) is server history, never a write of this device (D-488): it is a
+    /// restore copy or nothing.
     fn relist_unsent(&mut self) {
         let listed =
             crate::sort::set(self.store.local_order.iter().map(String::as_str).chain(self.store.restoring.iter()));
@@ -169,7 +170,7 @@ impl Replica {
             .store
             .ops
             .values()
-            .filter(|r| matches!(r, Record::Unsigned(_)))
+            .filter(|r| !crate::sync::protected_record(r))
             .filter(|o| !listed.contains(o.id.as_str()) && self.store.wants(o))
             .map(|o| (o.hlc, o.id.clone()))
             .collect();
@@ -204,9 +205,7 @@ impl Replica {
     /// it a fresh write of this device (D-488).
     pub fn adopt_local(&mut self, ops: Vec<Op>, now: i64) -> Vec<Frame> {
         for o in ops {
-            let stamped =
-                o.account_id.is_some() || o.device_id.is_some() || o.occurred_at.is_some() || o.received_at.is_some();
-            if stamped || !self.store.wants(&o) || self.store.ops.contains_key(&o.id) {
+            if crate::sync::server_stamped(&o) || !self.store.wants(&o) || self.store.ops.contains_key(&o.id) {
                 continue;
             }
             self.clock.observe(o.hlc, now.max(0) as u64);
@@ -660,7 +659,8 @@ impl Replica {
         match self.store.readable(id, Read::Status) {
             None => "unknown",
             Some(_) if self.store.readable(id, Read::Issue).is_some() => "refused",
-            Some(o) if o.seq.is_some() => "confirmed",
+            // an awaiting copy (D-488) is not confirmed until its canonical record arrives
+            Some(o) if o.seq.is_some() && !self.store.is_awaiting(&o.id) => "confirmed",
             Some(_) => "pending",
         }
     }
@@ -778,6 +778,7 @@ impl MemStore {
             cancelled: self.cancelled.clone(),
             held: self.held.clone(),
             account: self.account.clone(),
+            awaiting_canonical: self.awaiting_canonical.clone(),
         }
     }
 }
@@ -2477,5 +2478,183 @@ mod tests {
         assert!(tab.held().iter().all(|h| h.id != u.id || h.entity_id.is_none()));
         assert!(tab.store.ops.contains_key(&u.id), "U stays on the device");
         assert!(!tab.take_changes().removed.contains(&u.id), "U is not deleted from the disk");
+    }
+
+    // ── D-488 phase 2C item 3: awaiting the canonical record ───────────────────────────────────
+
+    /// Another account's receipt-bearing copy F and this account's own server-device copy O (a
+    /// legacy protected row without a receipt), confirmed, then demoted by a reconcile and pushed in
+    /// one restore batch. Returns the tab, the batch and the two copies.
+    fn d488_restoring(space: &str) -> (Replica, String, Op, Op) {
+        let scopes = vec![space.to_string()];
+        let mut tab = Replica::new("dev", 1);
+        let foreign = r9_stamped(tab.create(r9_send(space, 121), &now(1000), [1; 10]).unwrap().0, 5, "b");
+        let mut own = r9_stamped(tab.create(r9_send(space, 122), &now(1001), [2; 10]).unwrap().0, 6, "a");
+        own.device_id = Some(crate::access::reference::SERVER_DEVICE.into());
+        tab.store.ops.insert(foreign.id.clone(), crate::server_auth::test_record(foreign.clone(), false));
+        tab.store.ops.insert(own.id.clone(), Record::Unsigned(own.clone()));
+        tab.store.compact();
+        tab.store.set_epoch("e1");
+        tab.store.set_scopes(&scopes);
+        tab.connect(r9_clock(), "tok");
+        let out = tab.on_frame_records(r9_welcome(&scopes, "e2", true), 2000);
+        let batch = out
+            .iter()
+            .find_map(|o| match o {
+                crate::sync::Outgoing::Push(p) if p.restore => Some(p.batch.clone()),
+                _ => None,
+            })
+            .expect("the restore copies go out");
+        (tab, batch, foreign, own)
+    }
+
+    /// A stamp-only ack of `ids`, from seq `from`, with stamps of somebody else.
+    fn d488_ack(batch: &str, ids: &[&str], from: i64) -> Frame {
+        Frame::Ack {
+            batch: batch.into(),
+            results: ids
+                .iter()
+                .enumerate()
+                .map(|(i, id)| crate::sync::AckResult {
+                    id: id.to_string(),
+                    seq: Some(from + i as i64),
+                    occurred_at: Some(1),
+                    received_at: Some(2),
+                    account_id: Some("x".into()),
+                    device_id: Some("y".into()),
+                    error: None,
+                })
+                .collect(),
+        }
+    }
+
+    fn d488_status(tab: &mut Replica, o: &Op) -> (bool, &'static str, [bool; 3]) {
+        let reads = [Read::Content, Read::Issue, Read::Status].map(|read| tab.store.readable(&o.id, read).is_some());
+        (r9_readable(tab, o), tab.op_status(&o.id), reads)
+    }
+
+    /// D-488 phase 2C: an awaiting copy keeps the read rule's pre-ack ceiling. Another account's
+    /// copy F stays hidden from the projection, revisions, *Sync issues* and the status list, as
+    /// it was while pending; this account's own copy O stays readable and reads "pending", not
+    /// "confirmed". The marker is part of the snapshot key. The canonical delivery settles both.
+    #[test]
+    fn an_awaiting_copy_keeps_the_pre_ack_read_ceiling() {
+        let space = format!("space:{}", crate::id::new_id(1, [120; 10]));
+        let (mut tab, batch, foreign, own) = d488_restoring(&space);
+        let hidden = (false, "unknown", [false; 3]);
+        let pending = (true, "pending", [true, false, true]);
+        assert_eq!(d488_status(&mut tab, &foreign), hidden);
+        assert_eq!(d488_status(&mut tab, &own), pending);
+
+        tab.on_frame_records(d488_ack(&batch, &[&foreign.id, &own.id], 30), 2001);
+        assert!(tab.store.is_awaiting(&foreign.id) && tab.store.is_awaiting(&own.id));
+        assert_eq!(tab.pending_count(), 0);
+        assert_eq!(d488_status(&mut tab, &foreign), hidden, "the ack does not show F");
+        assert_eq!(d488_status(&mut tab, &own), pending, "nor confirm O");
+        let key = tab.shown_key();
+        let mut unmarked = tab.store.clone_meta();
+        unmarked.awaiting_canonical.clear();
+        assert_ne!(unmarked.shown_key(), key, "a snapshot taken under another ceiling is stale");
+
+        let mut f = foreign.clone();
+        f.seq = Some(30);
+        f.payload["text"] = json!("the server's words");
+        let mut o = own.clone();
+        o.seq = Some(31);
+        tab.on_records(
+            &space,
+            vec![crate::server_auth::test_record(f.clone(), true), Record::Unsigned(o.clone())],
+            31,
+            2002,
+        );
+        assert!(tab.store.awaiting_canonical.is_empty());
+        assert_eq!(d488_status(&mut tab, &f), (true, "confirmed", [true, false, true]));
+        assert_eq!(d488_status(&mut tab, &o), (true, "confirmed", [true, false, true]));
+    }
+
+    /// The awaiting markers are saved with the outbox and checked when what is saved is read back:
+    /// a restart keeps them (and the ceiling and the snapshot key); a marker of a row the disk does
+    /// not hold, or of a row with no `seq`, goes — that row is a restore copy again; a lost scope
+    /// takes rows and markers together.
+    #[test]
+    fn awaiting_markers_survive_a_restart_and_are_checked() {
+        let space = format!("space:{}", crate::id::new_id(1, [130; 10]));
+        let (mut tab, batch, foreign, own) = d488_restoring(&space);
+        tab.on_frame_records(d488_ack(&batch, &[&foreign.id, &own.id], 30), 2001);
+        let saved = tab.take_record_changes();
+        let meta: MemStore =
+            serde_json::from_str(&serde_json::to_string(saved.meta.as_ref().unwrap()).unwrap()).unwrap();
+        let rows: Vec<Record> = saved
+            .ops
+            .iter()
+            .map(|r| {
+                crate::server_auth::parse_record(&serde_json::to_string(r).unwrap(), serde_json::from_str).unwrap()
+            })
+            .collect();
+        assert_eq!(meta.awaiting_canonical, std::collections::BTreeSet::from([foreign.id.clone(), own.id.clone()]));
+
+        let mut reopened = Replica::restore("dev", 1, Some(meta.clone()), rows.clone(), Some(saved.hlc_last));
+        assert_eq!(reopened.store.awaiting_canonical, meta.awaiting_canonical);
+        assert_eq!(reopened.shown_key(), tab.shown_key());
+        assert_eq!(d488_status(&mut reopened, &foreign), (false, "unknown", [false; 3]));
+        assert_eq!(reopened.pending_count(), 0);
+        let again = reopened.take_record_changes();
+        assert!(again.ops.is_empty() && again.removed.is_empty() && again.meta.is_none(), "nothing is saved again");
+
+        // a dangling marker, and O's row saved without its seq
+        let mut broken = meta.clone();
+        broken.awaiting_canonical.insert("gone-op".into());
+        let disk: Vec<Record> = rows
+            .iter()
+            .map(|r| {
+                let mut r = r.clone();
+                if r.id == own.id {
+                    r.set_local_seq(None);
+                }
+                r
+            })
+            .collect();
+        let mut reopened = Replica::restore("dev", 1, Some(broken), disk, Some(saved.hlc_last));
+        assert_eq!(reopened.store.awaiting_canonical, std::collections::BTreeSet::from([foreign.id.clone()]));
+        assert_eq!(reopened.store.restoring.iter().collect::<Vec<_>>(), vec![own.id.as_str()]);
+        assert!(reopened.store.local_order.is_empty(), "a protected copy is never a fresh write");
+        assert!(reopened.take_record_changes().meta.is_some(), "the checked markers are saved");
+
+        // the account lost the space: rows and markers go together
+        let mut lost = meta;
+        lost.scopes = vec!["space:another".into()];
+        let mut reopened = Replica::restore("dev", 1, Some(lost), rows, Some(saved.hlc_last));
+        assert!(reopened.store.ops.is_empty() && reopened.store.awaiting_canonical.is_empty());
+        let gone = reopened.take_record_changes();
+        assert_eq!(gone.removed.len(), 2);
+        assert!(gone.meta.unwrap().awaiting_canonical.is_empty());
+    }
+
+    /// A legacy protected copy (a server-device row without a receipt) whose restore marker was
+    /// lost — or that an older build relisted as a fresh write — is a restore copy again when what
+    /// is saved is read back, never a write of this device. An ordinary demoted copy and a local
+    /// op keep the old rule: back in the outbox.
+    #[test]
+    fn a_protected_legacy_copy_that_lost_its_marker_is_a_restore_copy_again() {
+        let space = format!("space:{}", crate::id::new_id(1, [140; 10]));
+        let mut scratch = Replica::new("dev", 9);
+        let mut server = r9_stamped(scratch.create(r9_send(&space, 141), &now(1000), [1; 10]).unwrap().0, 5, "a");
+        server.device_id = Some(crate::access::reference::SERVER_DEVICE.into());
+        server.seq = None;
+        let mut ordinary = r9_stamped(scratch.create(r9_send(&space, 142), &now(1001), [2; 10]).unwrap().0, 6, "a");
+        ordinary.seq = None;
+        // a local op of a server-only kind is not protected: the server refuses it with a reason
+        let mut follow = scratch.create(r9_send(&space, 143), &now(1002), [3; 10]).unwrap().0;
+        follow.kind = "follow.request".into();
+        let meta = MemStore {
+            scopes: vec![space.clone()],
+            local_order: vec![server.id.clone()],
+            epoch: Some("e2".into()),
+            ..Default::default()
+        };
+        let rows = vec![server.clone(), ordinary.clone(), follow.clone()];
+        let r = Replica::restore("dev", 1, Some(meta), rows, None);
+        assert_eq!(r.store.restoring.iter().collect::<Vec<_>>(), vec![server.id.as_str()]);
+        assert_eq!(r.store.local_order, vec![ordinary.id.clone(), follow.id.clone()]);
     }
 }
