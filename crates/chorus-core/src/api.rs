@@ -739,6 +739,11 @@ fn parse_saved_records(s: &str) -> Result<Vec<Record>, String> {
     if !s.contains("record_format") && !s.contains(server_auth::EVIDENCE_FIELD) && !s.contains(r"\u") {
         return Ok(parse_ops(s)?.into_iter().map(Record::Unsigned).collect());
     }
+    // `array_spans` probes: anything but an array reads as no rows. Saved rows are an array, or an
+    // error, never zero rows (r16 low).
+    if !s.trim_start().starts_with('[') {
+        return Err("bad saved rows JSON: saved rows are an array".into());
+    }
     let rows = array_spans(s).map_err(|e| format!("bad saved rows JSON: {e}"))?;
     rows.into_iter().map(saved_record).collect()
 }
@@ -1635,6 +1640,22 @@ mod tests {
         // an escaped format key is still a wrapper
         let escaped = web.replace("record_format", r"record_\u0066ormat");
         assert_same_records(&JsonReplica::restore_records("dev", 1, meta_json, &escaped, hlc).unwrap(), &replica);
+    }
+
+    #[test]
+    fn saved_rows_that_are_not_an_array_are_an_error_not_zero_rows() {
+        // r16 low: the record reader's probe read any non-array as no rows
+        for rows in [
+            r#"{"id":"a","record_format":1,"json":"{}"}"#,
+            r#"{"server_auth":{}}"#,
+            r#"{"id":"a"}"#,
+            r#""record_format""#,
+        ] {
+            assert!(JsonReplica::restore_records("dev", 1, "", rows, "").is_err(), "{rows}");
+            assert!(JsonReplica::begin("dev", 1, "", "").unwrap().add_records(rows).is_err(), "{rows}");
+        }
+        assert!(JsonReplica::restore_records("dev", 1, "", " [] ", "").is_ok());
+        assert!(JsonReplica::restore_records("dev", 1, "", "", "").is_ok());
     }
 
     #[test]
