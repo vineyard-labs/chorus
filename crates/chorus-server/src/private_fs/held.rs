@@ -274,6 +274,10 @@ impl<'parent> HeldDir<'parent> {
         }
     }
 
+    pub(crate) fn matches_file(&self, name: impl AsRef<OsStr>, expected: super::EntryId) -> io::Result<bool> {
+        Ok(exists(self.read(name))?.as_ref().and_then(super::EntryId::of_handle) == Some(expected))
+    }
+
     /// Snapshot content is flat. If an unexpected directory or link is present, leave the
     /// interrupted snapshot for later recovery instead of walking that entry.
     pub(crate) fn remove_flat_files(&self) -> io::Result<()> {
@@ -353,6 +357,34 @@ impl<'parent> HeldDir<'parent> {
         let source = component(source.as_ref())?;
         let target = component(target.as_ref())?;
         super::move_no_replace(&self.file, source, &self.file, target, &self.path.join(source), &self.path.join(target))
+    }
+
+    /// Publish a synced rollback file without replacing an occupied destination. Filesystems
+    /// without an exclusive move can safely keep both linked names until the stage is swept.
+    pub(crate) fn publish_file_no_replace(
+        &self,
+        source: &str,
+        target: &str,
+        expected: super::EntryId,
+    ) -> io::Result<()> {
+        if !self.matches_file(source, expected)? {
+            return Err(io::Error::other("the staged rollback database was replaced"));
+        }
+        let result = self.rename_no_replace(source, target);
+        #[cfg(unix)]
+        if let Err(error) = &result
+            && (error.kind() == io::ErrorKind::Unsupported
+                || error.raw_os_error() == Some(rustix::io::Errno::NOSYS.raw_os_error())
+                || error.raw_os_error() == Some(rustix::io::Errno::INVAL.raw_os_error()))
+        {
+            fs::linkat(&self.file, source, &self.file, target, AtFlags::empty())?;
+            if self.matches_file(target, expected)? && self.matches_file(source, expected)? {
+                self.sync()?;
+                let _ = self.remove_file(source);
+            }
+            return Ok(());
+        }
+        result
     }
 
     pub(crate) fn make_private(&self) -> io::Result<()> {

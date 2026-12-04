@@ -1506,6 +1506,11 @@ thread_local! {
     #[cfg(unix)]
     static AFTER_ROTATION_SELECTION: std::cell::RefCell<Option<AfterStage>> = const { std::cell::RefCell::new(None) };
     static AFTER_ROTATION_RENAME: std::cell::RefCell<Option<AfterStage>> = const { std::cell::RefCell::new(None) };
+    static BEFORE_ROLLBACK_PUBLISH: std::cell::RefCell<Option<AfterStage>> = const { std::cell::RefCell::new(None) };
+    #[cfg(unix)]
+    static BEFORE_ROLLBACK_REMOVE: std::cell::RefCell<Option<AfterStage>> = const { std::cell::RefCell::new(None) };
+    #[cfg(unix)]
+    static BEFORE_ROLLBACK_COPY: std::cell::RefCell<Option<AfterStage>> = const { std::cell::RefCell::new(None) };
     #[cfg(unix)]
     static AT_ROTATION_MOVE: std::cell::RefCell<Option<AtRotationMove>> = const { std::cell::RefCell::new(None) };
 }
@@ -1777,12 +1782,22 @@ fn allocate_capture(
 fn write_captured_database(
     scratch: &mut private_fs::Scratch,
     database: &Path,
-    stage: &HeldDir<'_>,
-) -> anyhow::Result<String> {
+    output: &mut File,
+) -> anyhow::Result<(String, u64)> {
     let captured = File::open(database)?;
     scratch.record_entry(database, Some(&captured))?;
-    let mut output = stage.create_file(DATABASE_NAME)?;
-    Ok(copy_hashed(captured, &mut output, File::sync_all)?.0)
+    let size = captured.metadata()?.len();
+    let (hash, copied) = copy_hashed(captured.take(size.saturating_add(1)), output, File::sync_all)?;
+    ensure!(copied == size, "the captured database size changed");
+    Ok((hash, size))
+}
+
+fn private_database_scratch(work: &PinnedDir) -> anyhow::Result<(private_fs::Scratch, PathBuf)> {
+    work.verify()?;
+    let name = private_fs::scratch_name(ROTATION_SCRATCH);
+    let mut scratch = private_fs::Scratch::acquire(work.path(), &name)?;
+    let database = scratch.create_tree()?.join(DATABASE_NAME);
+    Ok((scratch, database))
 }
 
 fn take_with_sync_dir(
@@ -1824,10 +1839,7 @@ fn take_with_sync_dir(
         let (mut capture_scratch, database) = {
             ensure!(!work.path().starts_with(root), "snapshot capture needs a data directory outside the backup pool");
             private_fs::sweep_abandoned_in(work.directory(), ROTATION_SCRATCH, private_fs::ABANDONED_AFTER);
-            let name = private_fs::scratch_name(ROTATION_SCRATCH);
-            let mut scratch = private_fs::Scratch::acquire(work.path(), &name)?;
-            let database = scratch.create_tree()?.join(DATABASE_NAME);
-            (scratch, database)
+            private_database_scratch(&work)?
         };
         #[cfg(not(unix))]
         let database = snapshot.join(DATABASE_NAME);
@@ -1854,8 +1866,8 @@ fn take_with_sync_dir(
                     db::backup_to(&source, &database).map_err(redacted("the database copy failed"))?;
                     #[cfg(unix)]
                     {
-                        database_sha256 =
-                            write_captured_database(&mut capture_scratch, &database, held_stage.as_ref().unwrap())?;
+                        let mut output = held_stage.as_ref().unwrap().create_file(DATABASE_NAME)?;
+                        database_sha256 = write_captured_database(&mut capture_scratch, &database, &mut output)?.0;
                     }
                     AFTER_DB_COPY.with(|c| {
                         if let Some(f) = c.borrow().as_ref() {
@@ -3558,6 +3570,98 @@ pub async fn run_local_nightly_step(cfg: &Config) -> Option<PathBuf> {
 /// older than the purge keeps its content until rotation removes it (M4, M5).
 pub const KEEP_PRE_MIGRATION: usize = 2;
 
+/// Take the rollback copy while both the capture lock and the destination identity are held.
+/// The caller may start migrating only after this returns successfully.
+pub(crate) fn capture_pre_migration(cfg: &Config, source: &Connection) -> anyhow::Result<()> {
+    let requested = cfg.backup_dir();
+    let (pinned, pool) = open_pool_root(&requested, source, false)
+        .map_err(redacted("the backup pool could not be opened before migrating"))?;
+    let _capture = private_fs::CaptureLock::acquire(&pinned)
+        .map_err(redacted("the backup pool could not be locked before migrating"))?;
+    verify_pool_id(&pinned, &pool)?;
+    capture_pre_migration_in(cfg, source, &pinned, &pool).map_err(redacted("the backup before migrating failed"))?;
+    tracing::info!("backed up the database before migrating (a pre-migrate copy in the backup directory)");
+    Ok(())
+}
+
+fn rollback_stage_name(stamp: u64) -> String {
+    format!("{UNFINISHED_PRE_MIGRATION}{stamp}.db")
+}
+
+fn capture_pre_migration_in(cfg: &Config, source: &Connection, pinned: &PinnedDir, pool: &str) -> anyhow::Result<()> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let root = pinned.directory();
+    let start = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+    let end = start.checked_add(127).context("no rollback database stamp is available")?;
+    let mut stamp = start;
+    let stage = loop {
+        let stage = rollback_stage_name(stamp);
+        if !root.has_entry(&stage)? && !root.has_entry(format!("pre-migrate-{stamp}.db"))? {
+            break stage;
+        }
+        ensure!(stamp < end, "no rollback database name is available");
+        stamp += 1;
+    };
+    #[cfg(unix)]
+    let file = {
+        let work = private_fs::pin_trusted_dir(&cfg.server.data_dir)?;
+        ensure!(!work.path().starts_with(pinned.path()), "rollback capture needs private work outside the pool");
+        private_fs::sweep_abandoned_in(work.directory(), ROTATION_SCRATCH, private_fs::ABANDONED_AFTER);
+        let (mut scratch, database) = private_database_scratch(&work)?;
+        #[cfg(test)]
+        BEFORE_ROLLBACK_COPY.with(|hook| {
+            if let Some(armed) = hook.borrow().as_ref() {
+                armed(pinned.path());
+            }
+        });
+        db::backup_to(source, &database)?;
+        let mut file = root.create_file(&stage)?;
+        let expected = write_captured_database(&mut scratch, &database, &mut file)?;
+        file.rewind()?;
+        ensure!(
+            digest_reader((&file).take(expected.1.saturating_add(1)))? == expected,
+            "rollback copy did not read back"
+        );
+        file
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let _ = cfg;
+        db::backup_to(source, &pinned.path().join(&stage))?;
+        let file = root.open_existing_for_sync(&stage)?;
+        file.sync_all()?;
+        file
+    };
+    let id = private_fs::EntryId::of_handle(&file).context("could not identify the staged rollback database")?;
+    verify_pool_id(pinned, pool)?;
+    for candidate in stamp..=end {
+        let name = format!("pre-migrate-{candidate}.db");
+        if root.has_entry(&name)? || (candidate != stamp && root.has_entry(rollback_stage_name(candidate))?) {
+            continue;
+        }
+        #[cfg(test)]
+        if candidate == stamp {
+            BEFORE_ROLLBACK_PUBLISH.with(|hook| {
+                if let Some(armed) = hook.borrow().as_ref() {
+                    armed(&pinned.path().join(&name));
+                }
+            });
+        }
+        match root.publish_file_no_replace(&stage, &name, id) {
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            result => result?,
+        }
+        if root.matches_file(&name, id).ok() != Some(true) {
+            let _ = root.rename_no_replace(&name, &stage).and_then(|()| root.sync());
+            anyhow::bail!("the staged rollback database changed during publication");
+        }
+        root.sync()?;
+        verify_pool_id(pinned, pool)?;
+        return Ok(());
+    }
+    anyhow::bail!("no rollback database name is available")
+}
+
 /// Delete all but the newest [`KEEP_PRE_MIGRATION`] pre-migration snapshots. Called after a nightly
 /// snapshot has been taken on the current schema: from that point the old databases are a rollback
 /// aid for one or two upgrades, not an archive that keeps everything purged for ever (M4).
@@ -3571,7 +3675,9 @@ pub fn rotate_pre_migration(cfg: &Config) -> anyhow::Result<usize> {
     let (pinned, pool) = checked_pool_root(&configured, &conn)?;
     let _capture = crate::private_fs::CaptureLock::acquire(&pinned)?;
     verify_pool_id(&pinned, &pool)?;
-    rotate_pre_migration_in(pinned.path(), &instance)
+    let work = private_fs::pin_trusted_dir(&cfg.server.data_dir)?;
+    ensure!(!work.path().starts_with(pinned.path()), "rollback verification needs private work outside the pool");
+    rotate_pre_migration_in(pinned.directory(), &instance, &work)
 }
 
 fn rollback_instance(path: &Path) -> Option<String> {
@@ -3579,46 +3685,78 @@ fn rollback_instance(path: &Path) -> Option<String> {
     instance(&db).ok().flatten()
 }
 
-fn rotate_pre_migration_in(root: &Path, live_instance: &str) -> anyhow::Result<usize> {
-    let Ok(entries) = fs::read_dir(root) else { return Ok(0) };
+fn rollback_instance_from_held(file: &File, work: &PinnedDir) -> Option<String> {
+    let (mut scratch, path) = private_database_scratch(work).ok()?;
+    let mut output = private_fs::create_private_file(&path).ok()?;
+    scratch.record_entry(&path, Some(&output)).ok()?;
+    let size = file.metadata().ok()?.len();
+    if std::io::copy(&mut file.take(size.saturating_add(1)), &mut output).ok()? != size {
+        return None;
+    }
+    drop(output);
+    rollback_instance(&path)
+}
+
+fn retire_rollback_file(root: &HeldDir<'_>, name: &OsStr, file: &File) -> anyhow::Result<bool> {
+    let id = private_fs::EntryId::of_handle(file).context("could not identify the selected rollback database")?;
+    #[cfg(all(test, unix))]
+    BEFORE_ROLLBACK_REMOVE.with(|hook| {
+        if let Some(armed) = hook.borrow().as_ref() {
+            armed(&root.display_path().join(name));
+        }
+    });
+    if root.matches_file(name, id).ok() != Some(true) {
+        return Ok(false);
+    }
+    let parked = rollback_stage_name(rand::random());
+    root.rename_no_replace(name, &parked)?;
+    if root.matches_file(&parked, id).ok() != Some(true) {
+        // The source changed at the native move. Preserve the file and restore its slot
+        // only if it is still free.
+        let _ = root.rename_no_replace(&parked, name);
+        return Ok(false);
+    }
+    let removed = root.remove_file(&parked)?;
+    root.sync()?;
+    Ok(removed)
+}
+
+fn rotate_pre_migration_in(root: &HeldDir<'_>, live_instance: &str, work: &PinnedDir) -> anyhow::Result<usize> {
+    let mut found = Vec::new();
     // An old staged copy is removable only when its readable database identifies this
     // installation. An interrupted write without that evidence stays for operator recovery.
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let staged = is_unfinished_pre_migration_name(&name);
-        let old = entry
-            .metadata()
-            .and_then(|meta| meta.modified())
-            .ok()
-            .and_then(|at| at.elapsed().ok())
-            .is_some_and(|age| age >= UNFINISHED_AFTER);
+    for name in root.names()?.flatten() {
+        let Some(text) = name.to_str() else { continue };
+        let staged = is_unfinished_pre_migration_name(text);
+        if !staged && !is_pre_migration_name(text) {
+            continue;
+        }
+        let Ok(file) = root.read(&name) else { continue };
         if staged
-            && old
-            && entry.file_type().is_ok_and(|t| t.is_file())
-            && rollback_instance(&entry.path()).as_deref() == Some(live_instance)
+            && !file
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|at| at.elapsed().ok())
+                .is_some_and(|age| age >= UNFINISHED_AFTER)
         {
-            let _ = fs::remove_file(entry.path());
+            continue;
+        }
+        if rollback_instance_from_held(&file, work).as_deref() != Some(live_instance) {
+            continue;
+        }
+        if staged {
+            let _ = retire_rollback_file(root, &name, &file);
+        } else {
+            found.push((name, file));
         }
     }
-    let Ok(entries) = fs::read_dir(root) else { return Ok(0) };
-    let mut found: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_file()
-                && p.file_name().is_some_and(|n| is_pre_migration_name(&n.to_string_lossy()))
-                // a symlink with a pre-migration name is not one this code wrote
-                && crate::private_fs::EntryId::at(p).is_some()
-                && p.symlink_metadata().is_ok_and(|m| m.file_type().is_file())
-                && rollback_instance(p).as_deref() == Some(live_instance)
-        })
-        .collect();
     // `pre-migrate-<unix ms>.db`: the name sorts by age
-    found.sort();
+    found.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let excess = found.len().saturating_sub(KEEP_PRE_MIGRATION);
     let mut removed = 0;
-    while found.len() > KEEP_PRE_MIGRATION {
-        let oldest = found.remove(0);
-        if fs::remove_file(&oldest).is_ok() {
+    for (name, file) in found.into_iter().take(excess) {
+        if retire_rollback_file(root, &name, &file).unwrap_or(false) {
             removed += 1;
         }
     }
@@ -7537,6 +7675,98 @@ mod tests {
         let installed = root_a.join(snapshot_b.file_name().unwrap());
         assert_eq!(fs::read(installed.join(VERIFIED)).unwrap(), verified);
         restore(&installed, &b.join("restored")).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_capture_writes_nothing_to_a_replacement_root() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let tree = private_fs::Tree(target.join(format!("backup-rollback-root-swap-{:016x}", rand::random::<u64>())));
+        let cfg = empty_data_dir(&tree.0);
+        let cfg_b = empty_data_dir(&tree.0.join("b"));
+        create(&cfg_b, None).unwrap();
+        let root = cfg.backup_dir();
+        let replacement = cfg_b.backup_dir();
+        let parked = tree.0.join("parked");
+        let park = parked.clone();
+        BEFORE_ROLLBACK_COPY.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |path| {
+                fs::rename(path, &park).unwrap();
+                fs::rename(&replacement, path).unwrap();
+            }));
+        });
+        let db = db::open(&cfg.db_path()).unwrap();
+        let result = capture_pre_migration(&cfg, &db);
+        BEFORE_ROLLBACK_COPY.with(|hook| *hook.borrow_mut() = None);
+        assert!(result.is_err(), "a moved destination cannot authorize migration");
+        let rollbacks = |root: &Path| {
+            fs::read_dir(root)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .filter(|name| is_pre_migration_name(name) || is_unfinished_pre_migration_name(name))
+                .collect::<Vec<_>>()
+        };
+        assert!(rollbacks(&root).is_empty(), "no writes reached the replacement");
+        assert_eq!(rollbacks(&parked).len(), 1, "the captured image stays under the opened root");
+    }
+
+    #[test]
+    fn rollback_publication_preserves_a_final_name_that_appeared_after_capture() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let tree = private_fs::Tree(target.join(format!("backup-rollback-collision-{:016x}", rand::random::<u64>())));
+        let cfg = empty_data_dir(&tree.0);
+        let db = db::open(&cfg.db_path()).unwrap();
+        let competing = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let captured = competing.clone();
+        BEFORE_ROLLBACK_PUBLISH.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |path| {
+                fs::write(path, b"existing rollback").unwrap();
+                *captured.lock().unwrap() = Some(path.to_path_buf());
+            }));
+        });
+        let result = capture_pre_migration(&cfg, &db);
+        BEFORE_ROLLBACK_PUBLISH.with(|hook| *hook.borrow_mut() = None);
+        result.unwrap();
+        let competing = competing.lock().unwrap().take().unwrap();
+        assert_eq!(fs::read(&competing).unwrap(), b"existing rollback");
+        let published: Vec<_> = fs::read_dir(cfg.backup_dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path != &competing && path.file_name().and_then(OsStr::to_str).is_some_and(is_pre_migration_name)
+            })
+            .collect();
+        assert_eq!(published.len(), 1);
+        assert_eq!(rollback_instance(&published[0]), instance(&db).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_rotation_preserves_a_replacement_of_the_selected_file() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let tree =
+            private_fs::Tree(target.join(format!("backup-rollback-retention-swap-{:016x}", rand::random::<u64>())));
+        let cfg = empty_data_dir(&tree.0);
+        let root = cfg.backup_dir();
+        let db = db::open(&cfg.db_path()).unwrap();
+        create(&cfg, None).unwrap();
+        for stamp in 1..=3 {
+            db::backup_to(&db, &root.join(format!("pre-migrate-{stamp}.db"))).unwrap();
+        }
+        let oldest = root.join("pre-migrate-1.db");
+        let parked = root.join("parked.db");
+        let destination = parked.clone();
+        BEFORE_ROLLBACK_REMOVE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |path| {
+                fs::rename(path, &destination).unwrap();
+                fs::write(path, b"replacement").unwrap();
+            }));
+        });
+        let result = rotate_pre_migration(&cfg);
+        BEFORE_ROLLBACK_REMOVE.with(|hook| *hook.borrow_mut() = None);
+        assert_eq!(result.unwrap(), 0);
+        assert_eq!(fs::read(oldest).unwrap(), b"replacement");
+        assert_eq!(rollback_instance(&parked), instance(&db).unwrap());
     }
 
     #[cfg(unix)]

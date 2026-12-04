@@ -1047,7 +1047,7 @@ pub const FILES: &[Location] = &[
         path: Some(rotation_work),
         shape: Shape::Scratch(crate::backup::ROTATION_SCRATCH),
         erase: FileErase::OutOfReach(
-            "the owner-only chorus-rotation-<id>/ SQLite working copy under the server data directory for Unix snapshot capture and for restore verification: normally removed by the run, reported by purge, and swept by a later rotation or Unix backup after a day",
+            "the owner-only chorus-rotation-<id>/ SQLite working copy under the server data directory for Unix snapshot and rollback capture, and for snapshot and rollback verification: normally removed by the run, reported by purge, and swept by a later rotation or Unix backup after a day",
         ),
         backup: InBackup::No("temporary verification of a backup"),
     },

@@ -96,27 +96,7 @@ pub fn open_and_migrate(cfg: &config::Config) -> anyhow::Result<Connection> {
     let mut conn = db::open(&path)?;
     let existing_schema = db::schema_version(&conn)? > 0;
     if existed && existing_schema && db::pending_migrations(&conn)? > 0 {
-        let root = cfg.backup_dir();
-        // The copy is the whole database in plaintext: it, and the root it lands in, are owner-only
-        // (D-424; H2 closed the pre-migration copy's default permissions).
-        let (root, pool) = backup::open_pool_root(&root, &conn, false)
-            .map_err(backup::redacted("the backup pool could not be opened before migrating"))?;
-        let _capture = private_fs::CaptureLock::acquire(&root)
-            .map_err(backup::redacted("the backup pool could not be locked before migrating"))?;
-        backup::verify_pool_id(&root, &pool)?;
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis();
-        // Written under a staging name and only given the final one once the copy is whole: an
-        // interrupted upgrade never leaves a half-written `pre-migrate-…` that rotation counts
-        // (Astra R6-11).
-        let staged = root.path().join(format!("{}{stamp}.db", backup::UNFINISHED_PRE_MIGRATION));
-        let dest = root.path().join(format!("pre-migrate-{stamp}.db"));
-        // A fixed event and a fixed category: the configured backup path never reaches the log,
-        // and SQLite's text (which can quote the schema) never reaches stderr (Astra R2-14).
-        db::backup_to(&conn, &staged).map_err(backup::redacted("the backup before migrating failed"))?;
-        backup::verify_pool_id(&root, &pool)?;
-        std::fs::rename(&staged, &dest).map_err(backup::redacted("the backup before migrating failed"))?;
-        private_fs::sync_dir(root.path()).map_err(backup::redacted("the backup before migrating failed"))?;
-        tracing::info!("backed up the database before migrating (a pre-migrate copy in the backup directory)");
+        backup::capture_pre_migration(cfg, &conn)?;
     }
     db::migrate(&mut conn)?;
     backup::register_configured_pool(cfg, &conn, !existing_schema)

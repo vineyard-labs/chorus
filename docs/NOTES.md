@@ -227,6 +227,17 @@ recovery namespace and reports an error. Unix provides no way to condition the a
 on the expected inode. Windows retains the stage identity while releasing the handle that
 denies delete sharing. The private working copies use the registered rotation scratch names.
 
+**Round 15 rollback copies.** The startup migration waits for a synced rollback image and
+exclusive publication under the capture claim. Unix uses the data-side private SQLite workspace,
+then streams the compact image to the opened pool and reads its digest and size back. The workspace
+needs space for one additional database image. A rollback name collision advances the numeric
+stamp without replacing the existing file or recapturing the database. A filesystem that cannot
+make the exclusive move may use a hard link for regular-file publication. An interrupted link can
+leave the same image under both names. The age sweep uses the same installation check as before.
+Rollback retention reads SQLite from a private copy of the opened file, confirms the selected
+identity before moving it out of the published namespace, and checks the moved identity before
+unlinking. A move with an unexpected identity leaves the file intact.
+
 **Recheck 2026-12-04 (round 14b, Opus).** Clean for the round: no Blocker or High. The Medium and
 the two actionable Lows are fixed. A fenced pool no longer makes the nightly report a failed
 backup: the published copy is the night's backup, pre-migration copies rotate regardless (they
