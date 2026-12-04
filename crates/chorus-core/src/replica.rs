@@ -12,7 +12,7 @@ use crate::hlc::{Hlc, HlcClock};
 use crate::model::Projection;
 use crate::op::{self, Op, OpError};
 use crate::projector::{Delta, Projector};
-use crate::server_auth::Record;
+use crate::server_auth::{CopyChange, Record};
 use crate::sync::{
     ClientEngine, ClientState, ClientStore, ClockReading, Egress, Frame, MemStore, Outgoing, Read, legacy,
 };
@@ -245,10 +245,13 @@ impl Replica {
 
     /// Hold `o` as this tab's copy (from another tab, or from disk): the whole record. A proof-free
     /// copy never takes the place of a receipt-bearing one (the legacy handoff has no record
-    /// format); canonical Ops or the syncing tab's saved record can.
+    /// format); canonical Ops or the syncing tab's saved record can. Whether it changed is asked by
+    /// representation ([`Record::change_to`]), so a body that differs only in `-0.0` or `1.0`
+    /// is taken; a receipt-only change is taken too, and the projector, which compares bodies,
+    /// does no work for it unless the read rule's answer changed with it.
     fn take_copy(&mut self, o: Record) {
         match (self.store.ops.get(&o.id), &o) {
-            (Some(current), _) if current == &o => return,
+            (Some(current), _) if current.change_to(&o) == CopyChange::Same => return,
             (Some(Record::WithEvidence(_)), Record::Unsigned(_)) => return,
             _ => {}
         }
@@ -2656,5 +2659,175 @@ mod tests {
         let r = Replica::restore("dev", 1, Some(meta), rows, None);
         assert_eq!(r.store.restoring.iter().collect::<Vec<_>>(), vec![server.id.as_str()]);
         assert_eq!(r.store.local_order, vec![ordinary.id.clone(), follow.id.clone()]);
+    }
+
+    // ── D-488 phase 2C item 4: same-id body and receipt changes ───────────────────────────────
+
+    /// The words a search over the message rows of `tab`'s projection can find (what the web
+    /// SearchIndex and Android's search cards index from the rows the deltas carry).
+    fn d488_words(tab: &mut Replica) -> std::collections::BTreeSet<String> {
+        let rows = tab.projection().rows.get("message").cloned().unwrap_or_default();
+        rows.values()
+            .filter(|m| m.exists)
+            .flat_map(|m| crate::search::words(m.fields.get("text").and_then(Value::as_str).unwrap_or("")))
+            .collect()
+    }
+
+    /// The text the next delta carries for message `entity`: `Some(None)` when it says "gone".
+    fn d488_delta_text(tab: &mut Replica, entity: &str) -> Option<Option<String>> {
+        let d = tab.projection_delta();
+        assert!(!d.full);
+        d.rows.get("message")?.get(entity).map(|row| {
+            row.as_ref().filter(|m| m.exists).and_then(|m| m.fields.get("text")?.as_str().map(str::to_string))
+        })
+    }
+
+    fn d488_matches_a_clean_rebuild(tab: &mut Replica) {
+        let whole = crate::model::project(tab.store.visible()).canonical();
+        assert_eq!(tab.projection().canonical(), whole, "the incremental view equals a clean rebuild");
+    }
+
+    /// An awaiting copy's canonical record arrives under the same id, seq and stamps with another
+    /// body. The projection, its delta (and so a mounted search), the snapshot digest and a cold
+    /// open all see the new body; before, the projector compared stamps only and kept the old one.
+    #[test]
+    fn a_same_stamp_canonical_body_replaces_an_awaiting_copy_everywhere() {
+        let space = format!("space:{}", crate::id::new_id(1, [150; 10]));
+        let (mut tab, batch, foreign, own) = d488_restoring(&space);
+        tab.on_frame_records(d488_ack(&batch, &[&foreign.id, &own.id], 30), 2001);
+        assert!(tab.store.is_awaiting(&own.id));
+        let entity = own.entity().unwrap().to_string();
+        tab.projection_delta();
+        assert!(d488_words(&mut tab).contains("hi"));
+        let before = tab.projection_digest();
+        let saved = tab.take_record_changes();
+
+        // the canonical row: the seq the ack gave and the stamps the copy already held
+        let mut canonical = tab.store.ops[&own.id].op().clone();
+        assert_eq!(canonical.seq, Some(31));
+        canonical.payload["text"] = json!("lunch with the server");
+        tab.on_records(&space, vec![Record::Unsigned(canonical.clone())], 31, 2002);
+        assert!(!tab.store.is_awaiting(&own.id));
+        assert_eq!(tab.op_status(&own.id), "confirmed");
+        assert_eq!(d488_delta_text(&mut tab, &entity), Some(Some("lunch with the server".into())));
+        let words = d488_words(&mut tab);
+        assert!(words.contains("lunch") && !words.contains("hi"), "{words:?}");
+        d488_matches_a_clean_rebuild(&mut tab);
+        let after = tab.projection_digest();
+        assert_ne!(after, before, "the snapshot of the old body is stale");
+
+        // a cold open from the disk: the old snapshot is not adopted, the new one is
+        let changes = tab.take_record_changes();
+        let mut rows: std::collections::BTreeMap<String, Record> =
+            saved.ops.into_iter().map(|r| (r.id.clone(), r)).collect();
+        rows.extend(changes.ops.into_iter().map(|r| (r.id.clone(), r)));
+        let meta = changes.meta.or(saved.meta);
+        for (snapshot, adopted) in [(before, false), (after, true)] {
+            let mut reopened = Replica::begin("dev", 1, meta.clone(), Some(changes.hlc_last));
+            reopened.add_ops(rows.values().cloned().collect());
+            assert_eq!(reopened.adopt(Some(snapshot)), adopted);
+            assert_eq!(reopened.projection_delta().full, !adopted);
+            assert!(d488_words(&mut reopened).contains("lunch"));
+            d488_matches_a_clean_rebuild(&mut reopened);
+        }
+    }
+
+    /// A purge reaches a device as its tombstone under the same id, seq and stamps (a repair or a
+    /// pull from zero re-delivers it). The message leaves the projection, the delta says "gone" (a
+    /// mounted search drops its words) and a snapshot taken before the purge is not adopted.
+    #[test]
+    fn a_purge_under_the_same_id_and_stamp_leaves_projection_search_and_snapshot() {
+        let space = format!("space:{}", crate::id::new_id(1, [160; 10]));
+        let mut scratch = Replica::new("dev", 9);
+        let mut send = r9_send(&space, 161);
+        send.payload["text"] = json!("secret lunch plans");
+        let original = r9_stamped(scratch.create(send, &now(1000), [1; 10]).unwrap().0, 5, "a");
+        let entity = original.entity().unwrap().to_string();
+        let mut tab = Replica::new("dev", 1);
+        tab.store.set_scopes(std::slice::from_ref(&space));
+        tab.on_records(&space, vec![Record::Unsigned(original.clone())], 5, 2000);
+        tab.projection_delta();
+        assert!(d488_words(&mut tab).contains("lunch"));
+        let before = tab.projection_digest();
+        let saved = tab.take_record_changes();
+
+        let mut tombstone = original.clone();
+        tombstone.payload = json!({"purged": true, "channel_id": original.payload["channel_id"].clone()});
+        tab.on_records(&space, vec![Record::Unsigned(tombstone.clone())], 5, 2001);
+        assert_eq!(d488_delta_text(&mut tab, &entity), Some(None), "the delta says the message is gone");
+        assert!(d488_words(&mut tab).is_empty());
+        assert!(!serde_json::to_string(&tab.revisions(&entity)).unwrap().contains("lunch"), "nor in its revisions");
+        d488_matches_a_clean_rebuild(&mut tab);
+        assert_ne!(tab.projection_digest(), before);
+        let changes = tab.take_record_changes();
+        assert_eq!(changes.ops, vec![Record::Unsigned(tombstone.clone())], "the tombstone is saved");
+
+        let mut reopened = Replica::begin("dev", 1, changes.meta.or(saved.meta), Some(changes.hlc_last));
+        reopened.add_ops(changes.ops);
+        assert!(!reopened.adopt(Some(before)), "a snapshot that still shows the purged words is stale");
+        assert!(reopened.projection_delta().full);
+        assert!(d488_words(&mut reopened).is_empty());
+    }
+
+    /// Copies from another tab (`absorb`, through `take_copy`) are compared by representation: a
+    /// body that differs only in a numeric tag or the float bits is taken and shown; a receipt-only
+    /// change is taken and saved but costs the projection nothing; a proof-free copy still never
+    /// replaces a receipt.
+    #[test]
+    fn take_copy_tells_numeric_tags_and_float_bits_from_a_receipt_only_change() {
+        let scope = format!("account:{}", crate::id::new_id(1, [170; 10]));
+        let mut scratch = Replica::new("dev", 9);
+        let zoom = NewOp {
+            kind: "pref.set".into(),
+            scope: scope.clone(),
+            entity_id: None,
+            payload: json!({"key": "zoom", "value": 1}),
+            member_id: None,
+            user_time: None,
+        };
+        let base = r9_stamped(scratch.create(zoom, &now(1000), [1; 10]).unwrap().0, 5, "a");
+        let with = |value: &str| {
+            let mut o = base.clone();
+            o.payload["value"] = serde_json::from_str(value).unwrap();
+            o
+        };
+        let shown = |tab: &mut Replica| {
+            let rows = &tab.projection().rows["pref"];
+            serde_json::to_string(&rows.values().next().unwrap().fields["value"]).unwrap()
+        };
+        let mut tab = Replica::new("dev", 1);
+        tab.absorb(vec![with("0.0")], vec![]);
+        assert_eq!(shown(&mut tab), "0.0");
+        tab.projection_delta();
+        for value in ["-0.0", "0", "0.0", "1.0", "1", "18446744073709551615", "18446744073709551614"] {
+            let digest = tab.projection_digest();
+            tab.absorb(vec![with(value)], vec![]);
+            assert_eq!(serde_json::to_string(&tab.store.ops[&base.id].op().payload["value"]).unwrap(), value);
+            assert_eq!(shown(&mut tab), value, "the projection shows the copy held now");
+            assert_eq!(tab.projection_delta().rows["pref"].len(), 1, "{value}: the row is in the delta");
+            assert_ne!(tab.projection_digest(), digest, "{value}");
+        }
+        // the same copy again: nothing touched
+        tab.absorb(vec![with("18446744073709551614")], vec![]);
+        assert!(tab.store.take_touched().is_empty(), "an identical copy is not taken");
+
+        // a receipt-only change: the row is held with its receipt, the projection does no work
+        let body = with("18446744073709551614");
+        let digest = tab.projection_digest();
+        for refreshed in [false, true] {
+            tab.absorb(vec![crate::server_auth::test_record(body.clone(), refreshed)], vec![]);
+            assert_eq!(tab.store.ops[&base.id], crate::server_auth::test_record(body.clone(), refreshed));
+            let d = tab.projection_delta();
+            assert!(d.rows.is_empty() && !d.full, "a receipt-only change costs the projection nothing");
+            assert_eq!(tab.projection_digest(), digest);
+        }
+        // a proof-free copy, even of another body, never replaces the receipt
+        tab.absorb(vec![with("-0.0")], vec![]);
+        assert!(tab.store.ops[&base.id].evidence().is_some());
+        assert_eq!(shown(&mut tab), "18446744073709551614");
+        // a receipt-bearing copy with another body is a body change
+        tab.absorb(vec![crate::server_auth::test_record(with("-0.0"), true)], vec![]);
+        assert_eq!(shown(&mut tab), "-0.0");
+        d488_matches_a_clean_rebuild(&mut tab);
     }
 }

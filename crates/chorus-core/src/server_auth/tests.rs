@@ -416,3 +416,51 @@ fn decoder_rejects_compact_growth_and_typed_canonical_growth() {
     op.payload["values"] = Value::Array(vec![json!(0); MAX_CANONICAL_PAYLOAD_BYTES / 10]);
     assert!(matches!(encode(&op), Err(FormatError::Limit("canonical payload bytes"))));
 }
+
+/// D-488 phase 2C item 4: a new copy under the same id is classified by body and by receipt
+/// separately, and the body comparison agrees with the canonical bytes on the numeric boundaries:
+/// integer versus float tags, signed zero, the full u64 range, a subnormal, member order and
+/// unknown keys.
+#[test]
+fn copy_change_tells_body_from_receipt_and_agrees_with_the_canonical_bytes() {
+    let pairs = [
+        (r#"{"n":1}"#, r#"{"n":1.0}"#),
+        (r#"{"n":0}"#, r#"{"n":0.0}"#),
+        (r#"{"n":0.0}"#, r#"{"n":-0.0}"#),
+        (r#"{"n":-0}"#, r#"{"n":0}"#),
+        (r#"{"n":-0}"#, r#"{"n":-0.0}"#),
+        (r#"{"n":18446744073709551615}"#, r#"{"n":18446744073709551614}"#),
+        (r#"{"n":9007199254740993}"#, r#"{"n":9007199254740992}"#),
+        (r#"{"n":5e-324}"#, r#"{"n":0.0}"#),
+        (r#"{"n":1.0}"#, r#"{"n":1.00}"#),
+        (r#"{"a":1,"b":[2,{"c":null}]}"#, r#"{"b":[2,{"c":null}],"a":1}"#),
+        (r#"{"a":1}"#, r#"{"a":1,"unknown":null}"#),
+        (r#"{"a":[1,2]}"#, r#"{"a":[2,1]}"#),
+    ];
+    for (a, b) in pairs {
+        let (x, y) = (with_payload(a), with_payload(b));
+        let same_bytes = encode(&x).unwrap() == encode(&y).unwrap();
+        let change = Record::Unsigned(x.clone()).change_to(&Record::Unsigned(y.clone()));
+        assert_eq!(change == CopyChange::Same, same_bytes, "{a} vs {b}");
+        assert_eq!(change, if same_bytes { CopyChange::Same } else { CopyChange::Body }, "{a} vs {b}");
+    }
+    let differ = |a: &str, b: &str| encode(&with_payload(a)).unwrap() != encode(&with_payload(b)).unwrap();
+    assert!(differ(r#"{"n":1}"#, r#"{"n":1.0}"#) && differ(r#"{"n":0.0}"#, r#"{"n":-0.0}"#));
+
+    let body = with_payload(r#"{"n":0.0}"#);
+    let signed = test_record(body.clone(), false);
+    let refreshed = test_record(body.clone(), true);
+    let unsigned = Record::Unsigned(body.clone());
+    assert_eq!(signed.change_to(&signed.clone()), CopyChange::Same);
+    assert_eq!(signed.change_to(&refreshed), CopyChange::Evidence, "a receipt refresh alone");
+    assert_eq!(unsigned.change_to(&signed), CopyChange::Evidence, "a receipt gained");
+    assert_eq!(signed.change_to(&unsigned), CopyChange::Evidence, "a receipt lost");
+    let negative = test_record(with_payload(r#"{"n":-0.0}"#), true);
+    let negative_same_receipt = test_record(with_payload(r#"{"n":-0.0}"#), false);
+    assert_eq!(signed, negative_same_receipt, "why: the derived == misses the signed zero");
+    assert_eq!(signed.change_to(&negative_same_receipt), CopyChange::Body);
+    assert_eq!(signed.change_to(&negative), CopyChange::Body, "a body change wins over a receipt change");
+    let mut stamped = signed.clone();
+    stamped.set_local_seq(Some(7));
+    assert_eq!(signed.change_to(&stamped), CopyChange::Body, "the local seq is part of the copy");
+}

@@ -569,9 +569,11 @@ takes seconds in wasm, so the app opens from the last projection it showed:
    after the last change and whenever the page is hidden. It captures the projection and its source
    save together, skips failed saves, and checks that the source commit still matches the head in
    the same transaction that writes the snapshot. `digest` is the
-   core's `projectionDigest()`: `{version, ops}`. `ops` is a `Digest` over each projected op's id
-   and server stamp, kept incrementally by the projector, so it names exactly the op copies the
-   projection came from. `version` identifies the projection shape and semantics, independently
+   core's `projectionDigest()`: `{version, ops}`. `ops` is a `Digest` over each projected copy as a
+   whole (id, server stamp, envelope and payload by representation, `projector::copy_hash`; since
+   `PROJECTION_VERSION` 10, D-488 phase 2C), kept incrementally by the projector, so it names exactly
+   the op copies the projection came from, even when the server replaced a body under the same stamp
+   (a purge, a canonical record). `version` identifies the projection shape and semantics, independently
    of the network sync digest. Bump `projector::PROJECTION_VERSION` when adding recognized kinds
    or changing projection behavior/shape; equal operations alone do not make an old UI cache valid.
    `shown` is the core's `shownKey()`: a key of everything the one device-side read rule depends

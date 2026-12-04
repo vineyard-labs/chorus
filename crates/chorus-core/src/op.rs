@@ -74,6 +74,75 @@ impl Op {
     }
 }
 
+/// Whether two copies of an op are the same copy to every reader (D-488 phase 2C): every envelope
+/// field and server stamp, and the payload compared by representation ([`same_value`]). The derived
+/// `==` follows `serde_json`, which calls `0.0` and `-0.0` equal, so a server copy that differs from
+/// the held one only there would be taken for it. A copy the server replaces under the same id and
+/// stamps (an awaiting copy's canonical record, a purge) is a new copy here.
+pub fn same_copy(a: &Op, b: &Op) -> bool {
+    // destructured, so a new envelope field cannot be left out of the comparison
+    let Op {
+        id,
+        kind,
+        v,
+        scope,
+        entity_id,
+        hlc,
+        device_at,
+        tz_offset_min,
+        mono,
+        boot_id,
+        time_source,
+        seen_seq,
+        member_id,
+        payload,
+        seq,
+        account_id,
+        device_id,
+        occurred_at,
+        received_at,
+    } = a;
+    *seq == b.seq
+        && *occurred_at == b.occurred_at
+        && *received_at == b.received_at
+        && *account_id == b.account_id
+        && *device_id == b.device_id
+        && *id == b.id
+        && *kind == b.kind
+        && *v == b.v
+        && *scope == b.scope
+        && *entity_id == b.entity_id
+        && *hlc == b.hlc
+        && *device_at == b.device_at
+        && *tz_offset_min == b.tz_offset_min
+        && *mono == b.mono
+        && *boot_id == b.boot_id
+        && *time_source == b.time_source
+        && *seen_seq == b.seen_seq
+        && *member_id == b.member_id
+        && same_value(payload, &b.payload)
+}
+
+/// JSON equality by representation, as the record-auth canonical bytes see it: an integer is never
+/// a float (`1` is not `1.0`), floats compare by their binary64 bits (`-0.0` is not `0.0`), object
+/// members in any order, unknown keys included.
+pub fn same_value(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => {
+            match (x.as_f64().filter(|_| x.is_f64()), y.as_f64().filter(|_| y.is_f64())) {
+                (Some(x), Some(y)) => x.to_bits() == y.to_bits(),
+                (None, None) => x == y,
+                _ => false,
+            }
+        }
+        (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same_value(x, y)),
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len() && x.iter().all(|(k, x)| y.get(k).is_some_and(|y| same_value(x, y)))
+        }
+        _ => a == b,
+    }
+}
+
 /// Whether `op` creates the entity it names (`Create` | `Append`, DATA_MODEL §3): the op a
 /// dependent op waits for, and the one whose own id must never read as a dependency of itself
 /// (ACCESS §3.1, D-443 one answer to "does this op make an entity").
@@ -1142,6 +1211,65 @@ mod tests {
 
     fn acct() -> String {
         format!("account:{}", new_id(1, [3; 10]))
+    }
+
+    /// D-488 phase 2C: copies are compared by representation. An integer is not the float of the
+    /// same value, floats are their bits (signed zero), member order does not matter, unknown keys
+    /// do, and so does every envelope field and stamp.
+    #[test]
+    fn same_copy_tells_numeric_tags_float_bits_and_every_field_apart() {
+        let num = |s: &str| -> Value { serde_json::from_str(s).unwrap() };
+        for (a, b) in [
+            ("1", "1.0"),
+            ("0", "0.0"),
+            ("0.0", "-0.0"),
+            ("9007199254740993", "9007199254740992"),
+            ("9007199254740993", "9007199254740992.0"),
+            ("18446744073709551615", "18446744073709551614"),
+            ("-1", "-1.0"),
+            ("5e-324", "0.0"),
+        ] {
+            assert!(!same_value(&num(a), &num(b)), "{a} vs {b}");
+            assert!(same_value(&num(a), &num(a)) && same_value(&num(b), &num(b)), "{a} and {b} equal themselves");
+        }
+        assert_eq!(num("0.0"), num("-0.0"), "why: serde_json's own == calls the signed zeros equal");
+
+        let base = op("pref.set", &acct(), json!({"key": "zoom", "value": 0.0, "extra": [1, {"x": 1.5}]}));
+        let reordered: Value = serde_json::from_str(r#"{"extra":[1,{"x":1.5}],"value":0.0,"key":"zoom"}"#).unwrap();
+        assert!(same_copy(&base, &Op { payload: reordered, ..base.clone() }), "member order is not a change");
+
+        let changes: Vec<fn(&mut Op)> = vec![
+            |o| o.payload["value"] = serde_json::from_str("-0.0").unwrap(),
+            |o| o.payload["value"] = json!(0),
+            |o| o.payload["extra"][1]["x"] = json!(1.5000000000000002),
+            |o| o.payload["extra"] = json!([{"x": 1.5}, 1]),
+            |o| o.payload["unknown"] = Value::Null,
+            |o| o.payload = Value::Null,
+            |o| o.id.push('x'),
+            |o| o.kind = "pref.unset".into(),
+            |o| o.v = 2,
+            |o| o.scope.push('x'),
+            |o| o.entity_id = None,
+            |o| o.hlc = Hlc::new(1, 1, 1),
+            |o| o.device_at += 1,
+            |o| o.tz_offset_min = 60,
+            |o| o.mono = Some(1),
+            |o| o.boot_id = Some("b".into()),
+            |o| o.time_source = TimeSource::User,
+            |o| o.seen_seq = 1,
+            |o| o.member_id = Some("m".into()),
+            |o| o.seq = Some(1),
+            |o| o.account_id = Some("a".into()),
+            |o| o.device_id = Some("d".into()),
+            |o| o.occurred_at = Some(1),
+            |o| o.received_at = Some(1),
+        ];
+        for (i, change) in changes.into_iter().enumerate() {
+            let mut other = base.clone();
+            change(&mut other);
+            assert!(!same_copy(&base, &other) && !same_copy(&other, &base), "change {i}");
+            assert!(same_copy(&other, &other.clone()), "change {i} equals itself");
+        }
     }
 
     /// Finding 1 (D-443): a tombstone that keeps the structural fields is still a tombstone in core,

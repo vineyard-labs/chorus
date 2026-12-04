@@ -55,20 +55,31 @@ pub struct Digest {
 impl Digest {
     /// Toggle one op id in. Call exactly once per op (adding twice removes it).
     pub fn add(&mut self, op_id: &str) {
-        let h = Sha256::digest(op_id.as_bytes());
-        for (x, b) in self.xor.iter_mut().zip(h.iter()) {
-            *x ^= b;
-        }
-        self.count += 1;
+        self.add_hash(&Sha256::digest(op_id.as_bytes()).into());
     }
 
     /// Toggle one op id back out (the inverse of [`Digest::add`]).
     pub fn remove(&mut self, op_id: &str) {
-        let h = Sha256::digest(op_id.as_bytes());
+        self.remove_hash(&Sha256::digest(op_id.as_bytes()).into());
+    }
+
+    /// [`Digest::add`] of a member its caller has hashed already (the projection snapshot's copy
+    /// hash, `projector::copy_hash`).
+    pub(crate) fn add_hash(&mut self, h: &[u8; 32]) {
+        self.toggle(h);
+        self.count += 1;
+    }
+
+    /// The inverse of [`Digest::add_hash`].
+    pub(crate) fn remove_hash(&mut self, h: &[u8; 32]) {
+        self.toggle(h);
+        self.count = self.count.wrapping_sub(1);
+    }
+
+    fn toggle(&mut self, h: &[u8; 32]) {
         for (x, b) in self.xor.iter_mut().zip(h.iter()) {
             *x ^= b;
         }
-        self.count = self.count.wrapping_sub(1);
     }
 
     pub fn of<'a>(ids: impl IntoIterator<Item = &'a str>) -> Digest {
@@ -2155,7 +2166,9 @@ impl MemStore {
     fn answers_restore_copy(&self, record: &Record, sent: Option<Sent<'_>>) -> bool {
         let Some(sent) = sent else { return false };
         let carried = match sent.frozen {
-            Some(frozen) => frozen == record,
+            // by representation: a stored body that differs from the sent one only in a signed
+            // zero or a float tag was not what the server answered
+            Some(frozen) => frozen.change_to(record) == crate::server_auth::CopyChange::Same,
             None => matches!(record, Record::Unsigned(_)),
         };
         sent.restore && carried && self.is_restoring(&record.id) && self.wants(record)

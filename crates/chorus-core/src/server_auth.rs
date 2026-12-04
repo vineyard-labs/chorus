@@ -182,6 +182,41 @@ impl Record {
             Self::WithEvidence(record) => record.op.seq = seq,
         }
     }
+
+    /// The receipt, if the record carries one.
+    pub fn evidence(&self) -> Option<&EvidenceV1> {
+        match self {
+            Self::Unsigned(_) => None,
+            Self::WithEvidence(record) => Some(record.evidence()),
+        }
+    }
+
+    /// How `new` differs from this copy under the same id ([`CopyChange`]). Use this, never the
+    /// derived `==`, to decide whether a copy changed: that one calls `0.0` and `-0.0` equal.
+    pub fn change_to(&self, new: &Record) -> CopyChange {
+        if !crate::op::same_copy(self.op(), new.op()) {
+            CopyChange::Body
+        } else if self.evidence() != new.evidence() {
+            CopyChange::Evidence
+        } else {
+            CopyChange::Same
+        }
+    }
+}
+
+/// How a new copy of a record differs from the one held under its id (D-488 phase 2C). The body
+/// and the receipt are told apart because their readers differ: a body change (any envelope field
+/// or stamp, or the payload by representation, [`crate::op::same_copy`]) is new content for the
+/// projection, its snapshot digest and search; a receipt change alone is saved with the row but
+/// shows nothing new, so the projector skips it unless the read rule's answer changed with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyChange {
+    /// Byte for byte the same record (by representation).
+    Same,
+    /// The same body with a different receipt, or one gained or lost.
+    Evidence,
+    /// Another body under the same id.
+    Body,
 }
 
 /// Pseudo-device id for server-authored ops (`follow.request`, `*.poll_tally`, D-086). Defined here,

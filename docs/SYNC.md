@@ -975,6 +975,21 @@ an awaiting marker. A new reconcile makes the copy a restore copy again. When sa
 a marker whose row is missing or has no `seq` goes. A protected copy that lost its restore marker is a
 restore copy again, never a fresh write. The server's receipt-aware push decoding and negotiation come
 later; until then no host may use the record-aware output.
+A copy that replaces another under the same id is classified by body and by receipt separately
+(`Record::change_to` → `CopyChange::{Same, Evidence, Body}`). The body is compared by representation
+(`op::same_copy`): every envelope field and stamp, an integer never equal to a float, floats by their
+binary64 bits (so `-0.0` is not `0.0`), object members in any order, unknown keys included. The
+derived `==` is not used for this, because it calls the two signed zeros equal. The server can replace a
+body under the same id, `seq` and stamps: an awaiting copy's canonical record, or a purge's tombstone
+re-delivered by a repair or a pull from zero. So the projector's two sync paths skip only an identical
+copy, and a changed body recomputes the keys of the old and the new copy. The delta then carries them,
+and web and Android search index from that delta. The projection snapshot digest names each copy by a
+hash of its whole body (`projector::copy_hash`). A snapshot of the old body is therefore not adopted on
+a cold open. Its `PROJECTION_VERSION` is 10, so every v9 snapshot is rebuilt once. A v9 digest names
+only ids and stamps, so it cannot show that a body changed since. `take_copy` (another tab's copy) and
+the ack's frozen-batch match use the same comparison. A receipt-only change is still saved with the
+row. The projector then compares bodies, finds them equal and does no work, unless the read rule's
+answer changed with it. Scope sync digests stay id-only.
 
 This is how "phone as full replica" (D-043) restores data written after the last backup. A CLI
 `chorus-server reconcile-status` (and, for admins, `GET /admin/health` → `restore_window` and the

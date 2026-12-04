@@ -39,7 +39,10 @@ use crate::sync::Digest;
 /// versions a replaceable local UI cache; it is independent of the network sync digest.
 /// v8: `space_permission` and `space_sharing` rows (D-133).
 /// v9: `channel.special`, `message.handover`, `handover_ack` and `checklist_item_state` rows (D-132).
-pub const PROJECTION_VERSION: u32 = 9;
+/// v10: the digest names each copy by its whole body ([`copy_hash`], D-488 phase 2C). A v9 digest
+/// names only ids and stamps, so it cannot tell whether its projection shows a body the store has
+/// since replaced under the same stamps (a purge, a canonical record): no v9 snapshot is trusted.
+pub const PROJECTION_VERSION: u32 = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,26 +71,112 @@ enum Key {
     FrontSystem(String),
 }
 
-/// Two copies of one op id differ only in the server's stamp (no allocation: this runs per op).
-fn same_stamp(a: &Op, b: &Op) -> bool {
-    a.seq == b.seq
-        && a.occurred_at == b.occurred_at
-        && a.received_at == b.received_at
-        && a.account_id == b.account_id
-        && a.device_id == b.device_id
-}
-
-/// What identifies one copy of an op in [`Projector::digest`]: its id and the server's stamp.
-fn stamp_key(o: &Op) -> String {
-    format!(
-        "{}|{:?}|{:?}|{:?}|{}|{}",
-        o.id,
-        o.seq,
-        o.occurred_at,
-        o.received_at,
-        o.account_id.as_deref().unwrap_or(""),
-        o.device_id.as_deref().unwrap_or("")
-    )
+/// What identifies one copy of an op in [`Projector::digest`]: SHA-256 of every envelope field,
+/// stamp and the payload by representation, the fields [`crate::op::same_copy`] compares (an
+/// integer is not a float, floats by their bits, members in key order). A copy the server replaced
+/// under the same id and stamps hashes differently, so a snapshot of the old one is not adopted.
+/// No allocation for a payload whose members are already in key order (serde_json's default map).
+fn copy_hash(o: &Op) -> [u8; 32] {
+    use sha2::{Digest as _, Sha256};
+    fn text(h: &mut Sha256, s: &str) {
+        h.update((s.len() as u64).to_be_bytes());
+        h.update(s.as_bytes());
+    }
+    fn opt_text(h: &mut Sha256, s: Option<&str>) {
+        match s {
+            None => h.update([0]),
+            Some(s) => {
+                h.update([1]);
+                text(h, s);
+            }
+        }
+    }
+    fn opt_int(h: &mut Sha256, n: Option<i64>) {
+        match n {
+            None => h.update([0]),
+            Some(n) => {
+                h.update([1]);
+                h.update(n.to_be_bytes());
+            }
+        }
+    }
+    fn value(h: &mut Sha256, v: &Value) {
+        match v {
+            Value::Null => h.update([0]),
+            Value::Bool(b) => h.update([1 + u8::from(*b)]),
+            Value::Number(n) => {
+                if let Some(f) = n.as_f64().filter(|_| n.is_f64()) {
+                    h.update([4]);
+                    h.update(f.to_bits().to_be_bytes());
+                } else if let Some(u) = n.as_u64() {
+                    h.update([3, 0]);
+                    h.update(u.to_be_bytes());
+                } else if let Some(i) = n.as_i64() {
+                    h.update([3, 1]);
+                    h.update(i.to_be_bytes());
+                } else {
+                    // only reachable with serde_json's arbitrary_precision: the number's own text
+                    h.update([8]);
+                    text(h, &n.to_string());
+                }
+            }
+            Value::String(s) => {
+                h.update([5]);
+                text(h, s);
+            }
+            Value::Array(items) => {
+                h.update([6]);
+                h.update((items.len() as u64).to_be_bytes());
+                for item in items {
+                    value(h, item);
+                }
+            }
+            Value::Object(members) => {
+                h.update([7]);
+                h.update((members.len() as u64).to_be_bytes());
+                if members.keys().is_sorted() {
+                    for (k, v) in members {
+                        text(h, k);
+                        value(h, v);
+                    }
+                } else {
+                    let mut sorted: Vec<_> = members.iter().collect();
+                    sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
+                    for (k, v) in sorted {
+                        text(h, k);
+                        value(h, v);
+                    }
+                }
+            }
+        }
+    }
+    let mut h = Sha256::new();
+    h.update(b"chorus.projection.copy.v1\0");
+    text(&mut h, &o.id);
+    opt_int(&mut h, o.seq);
+    opt_int(&mut h, o.occurred_at);
+    opt_int(&mut h, o.received_at);
+    opt_text(&mut h, o.account_id.as_deref());
+    opt_text(&mut h, o.device_id.as_deref());
+    text(&mut h, &o.kind);
+    h.update(o.v.to_be_bytes());
+    text(&mut h, &o.scope);
+    opt_text(&mut h, o.entity_id.as_deref());
+    h.update(o.hlc.pt.to_be_bytes());
+    h.update(o.hlc.c.to_be_bytes());
+    h.update(o.hlc.node.to_be_bytes());
+    h.update(o.device_at.to_be_bytes());
+    h.update(o.tz_offset_min.to_be_bytes());
+    opt_int(&mut h, o.mono);
+    opt_text(&mut h, o.boot_id.as_deref());
+    h.update([match o.time_source {
+        crate::time::TimeSource::Auto => 0,
+        crate::time::TimeSource::User => 1,
+    }]);
+    h.update(o.seen_seq.to_be_bytes());
+    opt_text(&mut h, o.member_id.as_deref());
+    value(&mut h, &o.payload);
+    h.finalize().into()
 }
 
 /// The keys an op touches, and whether it counts as opaque.
@@ -138,7 +227,7 @@ pub struct Projector {
     opaque: BTreeSet<String>,
     changed: BTreeSet<Key>,
     delivered_once: bool,
-    /// Of the op copies projected (see [`stamp_key`]).
+    /// Of the op copies projected (see [`copy_hash`]).
     digest: Digest,
     /// `proj` holds only keys recomputed since adopting a snapshot (module docs).
     partial: bool,
@@ -192,7 +281,7 @@ impl Projector {
             self.by_key.entry(k.clone()).or_default().insert((o.hlc, o.id.clone()));
         }
         self.op_keys.insert(o.id.clone(), keys);
-        self.digest.add(&stamp_key(o));
+        self.digest.add_hash(&copy_hash(o));
         self.ops.insert(o.id.clone(), o.clone());
     }
 
@@ -205,7 +294,7 @@ impl Projector {
         let mut d = self.digest;
         for id in fresh {
             if let Some(o) = self.ops.get(id) {
-                d.remove(&stamp_key(o));
+                d.remove_hash(&copy_hash(o));
             }
         }
         self.proj.opaque = self.opaque.len();
@@ -260,8 +349,10 @@ impl Projector {
                 Some(cur) => {
                     still += 1;
                     // the store holds one copy per id and it is authoritative: a stamped op can
-                    // become unstamped again (demoted for a server restore), and that matters
-                    if !same_stamp(cur, o) {
+                    // become unstamped again (demoted for a server restore), and the server can
+                    // replace a body under the same stamps (an awaiting copy's canonical record, a
+                    // purge), so only an identical copy is skipped (D-488 phase 2C)
+                    if !crate::op::same_copy(cur, o) {
                         upserts.push(o);
                     }
                 }
@@ -289,7 +380,8 @@ impl Projector {
         for id in ids {
             match current(&id) {
                 Some(o) => match self.ops.get(&id) {
-                    Some(cur) if same_stamp(cur, o) => {}
+                    // as in `sync`: a new body under the same stamps is a change
+                    Some(cur) if crate::op::same_copy(cur, o) => {}
                     _ => self.insert_op(o.clone(), &mut dirty),
                 },
                 None => self.remove_op(&id, &mut dirty),
@@ -333,13 +425,13 @@ impl Projector {
             dirty.insert(k.clone());
         }
         self.op_keys.insert(o.id.clone(), keys);
-        self.digest.add(&stamp_key(&o));
+        self.digest.add_hash(&copy_hash(&o));
         self.ops.insert(o.id.clone(), o);
     }
 
     fn remove_op(&mut self, id: &str, dirty: &mut BTreeSet<Key>) {
         let Some(o) = self.ops.remove(id) else { return };
-        self.digest.remove(&stamp_key(&o));
+        self.digest.remove_hash(&copy_hash(&o));
         self.opaque.remove(id);
         for k in self.op_keys.remove(id).unwrap_or_default() {
             if let Key::FrontSystem(account) = &k {
@@ -514,4 +606,114 @@ impl Projector {
 /// JSON for [`Delta`] (rows serialize like the projection's own).
 pub fn delta_json(d: &Delta) -> Value {
     serde_json::to_value(d).unwrap_or(Value::Null)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::id::new_id;
+    use crate::time::TimeSource;
+    use serde_json::json;
+
+    fn pref(value: &str) -> Op {
+        Op {
+            id: new_id(1_790_000_000_000, [1; 10]),
+            kind: "pref.set".into(),
+            v: 1,
+            scope: format!("account:{}", new_id(1, [3; 10])),
+            entity_id: None,
+            hlc: Hlc::new(1_790_000_000_000, 0, 1),
+            device_at: 1_790_000_000_000,
+            tz_offset_min: 0,
+            mono: None,
+            boot_id: None,
+            time_source: TimeSource::Auto,
+            seen_seq: 0,
+            member_id: None,
+            payload: serde_json::from_str(&format!(r#"{{"key":"zoom","value":{value}}}"#)).unwrap(),
+            seq: Some(5),
+            account_id: Some("a".into()),
+            device_id: Some("dev".into()),
+            occurred_at: Some(1000),
+            received_at: Some(1000),
+        }
+    }
+
+    fn value_text(p: &Projector) -> String {
+        let rows = &p.projection().rows["pref"];
+        assert_eq!(rows.len(), 1);
+        serde_json::to_string(&rows.values().next().unwrap().fields["value"]).unwrap()
+    }
+
+    /// D-488 phase 2C item 4: the snapshot digest names a copy by its whole body, so copies with
+    /// the same id and stamps but another body (numeric tag, float bits, an unknown key, a purge)
+    /// never share a digest; member order is not a change.
+    #[test]
+    fn the_digest_names_each_copy_by_its_whole_body() {
+        let variants = ["0.0", "-0.0", "0", "1", "1.0", "18446744073709551615", "18446744073709551614", "5e-324"];
+        let mut seen = BTreeMap::new();
+        for v in variants {
+            assert_eq!(seen.insert(copy_hash(&pref(v)), v), None, "{v} has a hash of its own");
+        }
+        let base = pref("0.0");
+        let mut unknown = base.clone();
+        unknown.payload["unknown"] = Value::Null;
+        let mut purged = base.clone();
+        purged.payload = json!({"purged": true});
+        let mut reordered = base.clone();
+        reordered.payload = serde_json::from_str(r#"{"value":0.0,"key":"zoom"}"#).unwrap();
+        assert_ne!(copy_hash(&unknown), copy_hash(&base));
+        assert_ne!(copy_hash(&purged), copy_hash(&base));
+        assert_eq!(copy_hash(&reordered), copy_hash(&base));
+        let mut stamped = base.clone();
+        stamped.received_at = Some(1001);
+        assert_ne!(copy_hash(&stamped), copy_hash(&base), "stamps still count");
+
+        let digest = |o: &Op| {
+            let mut p = Projector::new();
+            p.sync([o]);
+            p.digest()
+        };
+        assert_ne!(digest(&base), digest(&pref("-0.0")));
+        assert_eq!(digest(&base), digest(&reordered));
+    }
+
+    /// Both sync paths take a new body under the same id and stamps (the old shortcut compared
+    /// stamps only), report its keys in the next delta, and skip an identical copy.
+    #[test]
+    fn both_sync_paths_take_a_new_body_under_the_same_stamp() {
+        for by_id in [false, true] {
+            let mut p = Projector::new();
+            let held = pref("0.0");
+            p.sync([&held]);
+            assert!(p.take_delta().full);
+            let mut current = held;
+            for v in ["-0.0", "0", "0.0", "1.0", "1", "1"] {
+                let next = pref(v);
+                let before = p.digest();
+                let unchanged = crate::op::same_copy(&current, &next);
+                if by_id {
+                    p.sync_ids([next.id.clone()], |_| Some(&next));
+                } else {
+                    p.sync([&next]);
+                }
+                let d = p.take_delta();
+                assert_eq!(d.rows.get("pref").map_or(0, BTreeMap::len), usize::from(!unchanged), "{v} by_id={by_id}");
+                assert_eq!(p.digest() == before, unchanged, "{v}");
+                assert_eq!(value_text(&p), v, "the projection shows the copy held now");
+                current = next;
+            }
+            let mut purged = pref("1");
+            purged.payload = json!({"purged": true});
+            if by_id {
+                p.sync_ids([purged.id.clone()], |_| Some(&purged));
+            } else {
+                p.sync([&purged]);
+            }
+            let d = p.take_delta();
+            assert_eq!(d.rows["pref"].values().next(), Some(&None), "a purge under the same stamp removes the row");
+            assert!(!p.projection().rows.contains_key("pref"));
+            assert_eq!(p.projection().opaque, 1);
+        }
+    }
 }
