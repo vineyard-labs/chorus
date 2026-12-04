@@ -1164,12 +1164,31 @@ their separate provenance. Forget removes a head, never an eligible frozen obser
 two DM accounts on the verified start. At Ask, display the candidate space, signer, exact roster
 with member/guest roles and this account's signed admission if grant-only. The person vouches
 for *that displayed roster at this epoch*; do not silently include other detached grants.
-Before offering Ask on a device with a head, compare roles and terms with its accepted
-admissions. Keep a known guest at guest. A new holder, new member term or promotion requires
-a fresh `admit` signed by a member independently authorized on its parent/target. Apply
-known removals and reductions. Display the effective rows before opening; label a claimed
-promotion “Not accepted — a member needs to admit them”. An opened roster cannot make
-the offered signer a member by its own assertion. On a first join with no prior head the
+Before offering Ask on a device with a head, the device limits the offer to what it
+positively knows (r7). Rows its accepted head holds keep their role and term. A known guest
+stays a guest. A known retired term stays retired. Known removals and reductions apply, and
+a row refuted by negative evidence stays out.
+
+A **known current member** is an account that this device's accepted head holds as a member,
+whose term has no known end, and whose relied-on signature does one of two things: it
+verifies at or above the raw revocation threshold (every revoking root and shown reset of
+that signer this device knows), or a present eligible cut that this device applies permits
+it.
+
+A row that is new to the device (a new account, or a new term for an account with no known
+end) is accepted at Ask when its admitting signature is by a known current member. That
+signature is its `admit` source or a member account grant in the offered chain. The offered
+epoch's own signature qualifies when its signer is a known current member. A promotion of a
+known guest, and a new term after a known end, need an `admit` or member account grant
+signed by a known current member. The offered epoch keeping the row is not enough. A guest
+signer, or an author known only from the offered records, never qualifies.
+
+Display the effective rows before opening. Label every other new row or promotion "Not
+accepted — a member needs to admit them". A row that is not accepted is **unknown**, not
+refuted (Only positive evidence). It confers no signing or granting right on this device and
+never makes a `revoke` due on its own. A successor this device writes lists it unwrapped,
+so a device that can validate it serves its wrap. An opened roster cannot make the offered
+signer a member by its own assertion. On a first join with no prior head the
 person vouches for the shown initial roster, subject to known vetoes. Disallowed grant
 sources narrow ordinary Ask; the guest disagreement receipt below has a narrower use. A
 signature can identify the invitation for a warned Ask only if it actually verifies. If the
@@ -1789,6 +1808,17 @@ new messages until a person gives it keys.
   the blocked promotion; opening never lets G's grant count. Repeat with a fresh chosen
   admission by an independently counting member: only that admission supplies the new role.
   A first-join Ask without a head still shows the initial roster.
+  `ask_keeps_member_admitted_holder` (r6 review R2): D has head E37. Member C writes E38 (a
+  `keep` step) and E39, which admits Y with `admit`. A writes E40, which keeps Y and wraps to
+  Y. The operator withholds E38 from D only. After a full sync D offers the incomplete-keys
+  Ask at E40. C is a known current member on E37, so Y is accepted and shown as a holder.
+  Opening the Ask writes no `revoke`, and Y stays. Repeat with E39 withheld instead: A, the
+  E40 signer, is a known current member, so Y is still accepted. Repeat with E39 signed by
+  guest G: Y is "Not accepted", but no `revoke` is due, and a successor D writes for an
+  unrelated leave lists Y unwrapped. Repeat with B's old-root E39 signed below a verified r:
+  Y is accepted when D's present cut permits E39, and refused when the cut leaves it out.
+  `forced_ask_guest_promotion` still refuses G's self-promotion, including when a known
+  current member's epoch keeps G listed as a member.
 
 - `space_link.json` fork cases (D-470): from the parent, one counting child and one revoked
   child advance to the counting child; on it, repeated non-counting siblings only report.
