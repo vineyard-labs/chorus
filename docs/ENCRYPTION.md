@@ -1150,13 +1150,31 @@ A device without a head uses eligible own-account observations. It cannot supply
 historical permission from an empty register, a missing predecessor or an Ask. Keep each
 observation's writer, frozen head reference and exact branch path. For the same (B,r,rootKid),
 union the exact permissions of eligible devices on compatible paths (one head equals or
-descends from the other). No vote is required from a lagging device. Do not combine refs
-from different children as if they formed one history. Only two verified paths naming
-different children of the same exact parent establish a fork. For that fork, take the union
-within each observed branch, then intersect those branch sets for shared authority. A
-common-prefix observation contributes to every descendant group. An unknown path triggers
-repair, never a negative vote. Apply this rule at each proved split. Keep the branch evidence
-even after a person chooses a new head. Across distinct revocations, every applicable
+descends from the other). No vote is required from a lagging device.
+
+**The union is bounded by this device's own cutoff (r7).** A device takes a peer's
+permitted ref only when the ref lies in **its own** digest-checked space prefix through
+**its own** journaled cutoff for (space, B, r). A device with no cut of its own uses the
+earliest journaled cutoff among the eligible observations it applies. Its own sync of the
+space through that cutoff must reproduce that observation's digest, and the ref must lie
+in that prefix. A ref above the bound is not added. It stays unpermitted on this device, and
+the exposure stays per device as §1.1 and D-490 state. A ref claimed below the bound but
+missing from the device's own prefix contradicts the digest. It goes to repair and then the
+incomplete-keys Ask, and it is never a permission and never a drop. On an honest server
+every old-root record of B is applied before r, so it lies below every cutoff, and nothing
+honest is lost.
+
+Do not combine refs from different children as if they formed one history. Only two
+verified paths naming different children of the same exact parent establish a fork. At a
+proved split, a device uses the union of observations on **its own** accepted branch (heads
+equal to, descending from or ancestral to its head there), plus observations of the common
+prefix. It never intersects sibling branch sets. Exact refs already tie each permission to
+its own path, so a ref on one branch never authorizes a step on the other. A device with no
+head below the split does not pick a branch by union. The fork rules decide, through a
+stored choice, the sole counting child, L2 or the person's Ask, and this rule then applies
+on the chosen branch. An unknown path triggers repair, never a negative vote. Apply this
+rule at each proved split. Keep the branch evidence and report the fork even after a person
+chooses a new head. Across distinct revocations, every applicable
 revocation must permit the reference. Publish observations with compare-and-retry, preserving
 their separate provenance. Forget removes a head, never an eligible frozen observation.
 
@@ -1916,8 +1934,10 @@ new messages until a person gives it keys.
 - `space_boundary.json` (D-472, D-483, D-490):
   - B admitted C and D in E2/E3, A advanced to E40, B signs out. An online device and one
     offline since E3 link the verified batch and keep all four. Exclude B's grant of E40 to X.
-    B's grant of E2 to Y accepted before freeze survives for historical regrant; the identical
-    grant first delivered after freeze does not, even with the same E40 head.
+    B's grant of E2 to Y accepted before freeze survives for historical regrant. The identical
+    grant first delivered after freeze does not, even with the same E40 head, unless an
+    eligible own-device observation permits it and it lies inside this device's own prefix
+    through its own cutoff.
   - `r_first_grant_on_later_page`: D1 validates B's E38 admission of Y, E39 citing the
     grant, then E40 keeping Y. D2 last held E37. Deliver r first to D2, crash, then deliver
     the E38 grant on a later page inside its journaled cutoff. Neither partial sync nor a
@@ -1925,8 +1945,26 @@ new messages until a person gives it keys.
     devices; no revoke or Give keys. Repeat with a missing B-signed E25 predecessor,
     restored during repair, and with a shorter compatible frozen path on D2. Delay a new
     grant past both cutoffs: neither observation permits it. Backdate it into a repair
-    page after the observation digest was journaled: digest mismatch, no attestation. Introduce two verified children
-    at one parent: intersect their branch unions only at the proved split.
+    page after the observation digest was journaled: digest mismatch, no attestation.
+  - `late_device_cannot_readmit` (r6 review R1): S has head E40. B signs out with root r. A's
+    phone D1 learns r at cutoff S1 and publishes its cut. The operator hides r from A's
+    tablet D2 and offers it E41, signed by B's stolen device under the old root with parent
+    E40, which admits attacker X and wraps to B's old key. D2 links E41. The server refuses
+    D1's `revoke` successor of E40 as `conflict`. The operator then shows r to D2 at cutoff
+    S2 > seq(E41), and D2 publishes a cut that permits B's E41 step. D2's head descends from
+    D1's, but E41 lies above D1's own cutoff S1, so D1 does not add the ref. D1 refuses E41
+    and holds. Its warned Ask carries the raw signer warning, and X is never listed or
+    wrapped in a successor D1 writes. D2 alone follows E41, which is the disclosed per-device
+    exposure. Repeat for a device with no cut of its own: its bound is the earliest
+    eligible cutoff S1, with the same result. Repeat with the High A sequence: B's E38 grant
+    lies inside D2's prefix and below D1's cutoff, and Y is kept on both.
+  - `fork_keeps_branch_admission` (r6 review N-M1): before r, B's stolen device signs a
+    sibling E39′ at E38 and shows it only to D2. D1 is on the honest E39 → E40, where B's E39
+    grant admits Z. Both cuts are verified paths, so the fork is proved and reported. D1 uses
+    its own branch's union plus the common prefix and keeps Z. No `revoke` is written. D2's
+    E39′ permission never authorizes a step on D1's branch, and E39 never authorizes one on
+    D2's. A device with no head below E38 takes neither branch by union. It follows the fork
+    rules: a sole counting child, L2, or Ask.
   - `false_term_end`: show M leaving term T then rejoining; block its T signatures
     provisionally. A complete honest sync contains no end op for T: remove the veto and
     recompute M's existing signed admission without a real leave/rejoin. A real matching
@@ -1954,7 +1992,7 @@ new messages until a person gives it keys.
     cut refutes Y keeps Y outside H, and no `revoke` is due there.
   - Forget races a carry. The old head stays inactive. A surviving journal restores its
     cut after writer revocation; a new device with only an Ask cannot invent the missing cut. Concurrent
-    boundaries on different branches permit only common refs. Unattested additions, missing pages, stale
+    boundaries on different branches each apply only on their own branch, plus the common prefix. Unattested additions, missing pages, stale
     CAS and a carry omitting the register never widen it.
   - 1,025 and 2,049 boundaries survive a head write, null checkpoint and root change. Include
     enough accepted grant refs to exceed 256 KiB in one signer's permission set. Replay a head
@@ -4545,7 +4583,9 @@ Each with the default this design uses until the owner says otherwise.
 32. **A person can restore an admission excluded after sign-out with Give keys** (D-473,
     D-483, D-490, §4.4 Sign-out boundary, Q59). An old-root grant of the epoch at the
     frozen cut supplies no permission there. Earlier admissions survive with their exact
-    evidence on the accepted branch. Only a verified fork intersects branch permissions.
+    evidence on the accepted branch. Own-device observations are combined only inside each
+    device's own prefix through its own cutoff, and at a verified fork only on its own branch.
+    A missing cut holds writes and asks, and it never drops anyone (D-494).
     An account left out of the fresh key appears in the member list; a person with
     `invite` chooses Give keys. Alternative: the device that
     signs the other device out also lists those accounts on its sign-out screen, each with "Give
