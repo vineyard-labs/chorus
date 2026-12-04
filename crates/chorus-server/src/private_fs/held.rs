@@ -304,6 +304,51 @@ impl<'parent> HeldDir<'parent> {
         std::fs::remove_dir(self.path.join(name))
     }
 
+    #[cfg(unix)]
+    pub(crate) fn is_older_than(&self, age: std::time::Duration) -> bool {
+        self.file
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|elapsed| elapsed >= age)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn remove_scratch_child(
+        &self,
+        name: &OsStr,
+        dir: &HeldDir<'_>,
+        remove_contents: impl FnOnce(&HeldDir<'_>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let id = dir.id()?;
+        if !self.matches_child(name, id)? {
+            return Err(io::Error::other("the scratch directory was replaced"));
+        }
+        remove_contents(dir)?;
+        self.remove_empty_child(name, id)
+    }
+
+    /// Restore scratch can contain a staged blob tree. Descend only through opened directories.
+    #[cfg(unix)]
+    pub(super) fn remove_scratch_tree(&self) -> io::Result<()> {
+        let marker = OsStr::new(super::SCRATCH_MARKER);
+        for name in self.names()? {
+            let name = name?;
+            if name == marker {
+                continue;
+            }
+            if self.is_dir(&name)? {
+                let dir = self.child(&name)?;
+                self.remove_scratch_child(&name, &dir, |dir| dir.remove_scratch_tree())?;
+            } else {
+                fs::unlinkat(&self.file, &name, AtFlags::empty())?;
+            }
+        }
+        self.remove_file(marker)?;
+        Ok(())
+    }
+
     pub(crate) fn rename_no_replace(&self, source: impl AsRef<OsStr>, target: impl AsRef<OsStr>) -> io::Result<()> {
         let source = component(source.as_ref())?;
         let target = component(target.as_ref())?;

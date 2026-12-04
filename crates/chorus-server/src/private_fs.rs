@@ -49,6 +49,7 @@ impl RunLock {
     /// Is `path` a marker file that no live run holds? False when it does not exist, is not a
     /// plain file, or cannot be opened — a directory only this code marked and nobody holds is the
     /// one an interrupted run left.
+    #[cfg(any(test, not(unix)))]
     pub(crate) fn abandoned(path: &Path) -> bool {
         let Ok(meta) = std::fs::symlink_metadata(path) else { return false };
         if !meta.file_type().is_file() {
@@ -56,6 +57,13 @@ impl RunLock {
         }
         let Ok(file) = open_lock_file(path, false) else { return false };
         try_lock_exclusive(&file)
+    }
+
+    /// Keep the abandoned marker locked through cleanup, without creating a missing marker.
+    #[cfg(unix)]
+    pub(crate) fn try_abandoned_in(dir: &HeldDir<'_>) -> Option<Self> {
+        let file = dir.open_existing_for_sync(SCRATCH_MARKER).ok()?;
+        try_lock_exclusive(&file).then_some(Self(file))
     }
 }
 
@@ -276,12 +284,42 @@ pub(crate) fn is_scratch_name(prefix: &str, name: &str) -> bool {
         .is_some_and(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
 }
 
-/// Remove what interrupted runs left in `parent`: plain directories (never a link or reparse point)
-/// named exactly `prefix` and 16 lowercase hex digits (what [`scratch_name`] makes), last modified
-/// at least `older_than` ago, carrying [`SCRATCH_MARKER`] and **not** held by a live run. A run that
-/// is killed cannot clean up after itself, so the next one in the same directory does (Astra R2-7,
-/// R6-1). Best effort; returns how many were removed.
+#[cfg(all(test, unix))]
+type BeforeScratchSweep = Box<dyn Fn(&Path)>;
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static BEFORE_SCRATCH_SWEEP: std::cell::RefCell<Option<BeforeScratchSweep>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn before_scratch_sweep(hook: Option<BeforeScratchSweep>) {
+    BEFORE_SCRATCH_SWEEP.with(|slot| *slot.borrow_mut() = hook);
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn run_scratch_sweep_hook(path: &Path) {
+    BEFORE_SCRATCH_SWEEP.with(|slot| {
+        if let Some(hook) = slot.borrow().as_ref() {
+            hook(path);
+        }
+    });
+}
+
+/// Remove what interrupted runs left in `parent`: old, marked directories with this prefix
+/// whose run lock can be acquired. Best effort. Returns how many were removed.
 pub(crate) fn sweep_abandoned(parent: &Path, prefix: &str, older_than: std::time::Duration) -> usize {
+    #[cfg(unix)]
+    {
+        pin_trusted_dir(parent).map_or(0, |parent| sweep_abandoned_in(parent.directory(), prefix, older_than))
+    }
+    #[cfg(not(unix))]
+    sweep_abandoned_paths(parent, prefix, older_than)
+}
+
+#[cfg(not(unix))]
+fn sweep_abandoned_paths(parent: &Path, prefix: &str, older_than: std::time::Duration) -> usize {
     let mut removed = 0;
     for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
         let name = entry.file_name();
@@ -298,6 +336,39 @@ pub(crate) fn sweep_abandoned(parent: &Path, prefix: &str, older_than: std::time
         }
         let old = meta.modified().ok().and_then(|at| at.elapsed().ok()).is_some_and(|age| age >= older_than);
         if old && RunLock::abandoned(&path.join(SCRATCH_MARKER)) && std::fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+#[cfg(unix)]
+pub(crate) fn sweep_abandoned_in(parent: &HeldDir<'_>, prefix: &str, older_than: std::time::Duration) -> usize {
+    sweep_abandoned_children(parent, older_than, |name| is_scratch_name(prefix, name), |dir| dir.remove_scratch_tree())
+}
+
+/// Apply an age and abandoned-run check to the same opened child that will be cleaned.
+#[cfg(unix)]
+pub(crate) fn sweep_abandoned_children(
+    parent: &HeldDir<'_>,
+    older_than: std::time::Duration,
+    matches_name: impl Fn(&str) -> bool,
+    remove_contents: impl Fn(&HeldDir<'_>) -> std::io::Result<()>,
+) -> usize {
+    let Ok(names) = parent.names() else { return 0 };
+    let mut removed = 0;
+    for name in names.flatten() {
+        if !name.to_str().is_some_and(&matches_name) {
+            continue;
+        }
+        let Ok(dir) = parent.child(&name) else { continue };
+        if !dir.is_older_than(older_than) {
+            continue;
+        }
+        let Some(_lock) = RunLock::try_abandoned_in(&dir) else { continue };
+        #[cfg(test)]
+        run_scratch_sweep_hook(dir.display_path());
+        if parent.remove_scratch_child(&name, &dir, &remove_contents).is_ok() {
             removed += 1;
         }
     }

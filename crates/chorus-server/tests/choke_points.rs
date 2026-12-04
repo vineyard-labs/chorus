@@ -1225,9 +1225,16 @@ fn a_snapshot_is_deleted_only_after_may_delete_says_so() {
         violations.join("\n")
     );
     let backup_fns: Vec<_> = found.iter().filter(|(f, _, _, _)| f == "backup.rs").cloned().collect();
-    let held_deletes = offenders(&found, &[("backup.rs", "safe_remove_snapshot")], |body, _| {
-        body.contains(".remove_flat_files(") || body.contains(".remove_empty_child(")
-    });
+    let held_deletes = offenders(
+        &found,
+        &[
+            ("backup.rs", "safe_remove_snapshot"),
+            ("backup.rs", "sweep_unfinished_older"),
+            ("backup.rs", "discard_unfinished_snapshot"),
+            ("private_fs/held.rs", "remove_scratch_child"),
+        ],
+        |body, _| body.contains(".remove_flat_files(") || body.contains(".remove_empty_child("),
+    );
     assert!(held_deletes.is_empty(), "snapshot handle deletion bypasses retirement: {held_deletes:?}");
     let raw_deletes =
         offenders(&backup_fns, &[("backup.rs", "remove_named")], |body, _| body.contains("remove_dir_all("));
@@ -1305,13 +1312,16 @@ fn retirement_recovery_fences_pool_cleanup_and_is_not_writer_scratch() {
     assert!(body("snapshots_before_purge").contains("is_retirement_recovery_name("));
     // Round 14b L2: the minute retry warns through the one state check, not once per pass.
     assert!(body("drop_purged_pool_blobs").contains("note_pool_warning("));
-    let writer_cleaners = [("backup.rs", "sweep_unfinished_older"), ("backup.rs", "discard_unfinished_snapshot")];
+    let writer_cleaners = [("backup.rs", "sweep_writer_paths"), ("backup.rs", "discard_unfinished_snapshot")];
     for (_, name) in writer_cleaners {
         let body = body(name);
         assert!(body.find("is_unfinished_name").unwrap() < body.find("remove_named(").unwrap(), "{name}");
     }
     let bypasses = offenders(&found, &writer_cleaners, |body, _| body.contains("remove_named("));
     assert!(bypasses.is_empty(), "writer cleanup bypasses stage classification: {bypasses:?}");
+    assert!(body("sweep_unfinished_older").contains("sweep_abandoned_children(root, older_than, is_unfinished_name,"));
+    let discard = body("discard_unfinished_snapshot");
+    assert!(discard.find("is_unfinished_name").unwrap() < discard.find("remove_scratch_child(").unwrap());
 }
 
 /// D7 r10 Finding 8: `remove_named_deletes_published` must allow only known scratch-prefix calls

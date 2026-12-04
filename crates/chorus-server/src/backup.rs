@@ -252,6 +252,7 @@ fn safe_remove_snapshot<'root>(
 }
 
 /// Remove one plain directory directly inside `root` whose name starts with `prefix`.
+#[cfg(not(unix))]
 fn remove_named(root: &Path, snapshot: &Path, prefix: &str) -> anyhow::Result<()> {
     ensure!(
         snapshot.parent() == Some(root)
@@ -1545,7 +1546,6 @@ fn create_with(
     let explicit_new_root = to.is_some() && !same_pool_destination(&requested, &configured);
     let (pinned, pool_id) = open_pool_root(&requested, &conn, explicit_new_root)?;
     drop(conn);
-    let root = pinned.path();
     // A run copying into the shared pool holds the shared claim continuously across its attempts
     // so the reclaimer cannot run in between a discarded attempt and its retry; only after the run
     // drops its shared claim does it reclaim blobs a discarded attempt wrote (round 10 finding 3).
@@ -1554,7 +1554,7 @@ fn create_with(
     // Arm recovery before the first possible orphan publication. Every visit to an alternate
     // pool also retries the sweep, even if a power failure lost its directory marker.
     mark_reclaim_pending(pool_claim.directory())?;
-    sweep_unfinished(root);
+    sweep_unfinished(pool_claim.directory());
     let mut outcome = Err(anyhow::anyhow!("a purge kept committing while the backup was taken; no snapshot was kept"));
     for attempt in 0..2 {
         verify_pool_id(&pinned, &pool_id)?;
@@ -1609,7 +1609,7 @@ const UNFINISHED_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 /// (Astra R6-1), and the restore scratch rotation's own check stages there, under the restore's own
 /// name and the same rule (round 7 finding 3). Best effort: a failure here never stops a backup, and
 /// a directory Chorus cannot prove it made is never removed.
-fn sweep_unfinished(root: &Path) {
+fn sweep_unfinished(root: &HeldDir<'_>) {
     #[cfg(test)]
     let older_than = TEST_UNFINISHED_AFTER.get().unwrap_or(UNFINISHED_AFTER);
     #[cfg(not(test))]
@@ -1617,8 +1617,30 @@ fn sweep_unfinished(root: &Path) {
     sweep_unfinished_older(root, older_than);
 }
 
-fn sweep_unfinished_older(root: &Path, older_than: Duration) {
-    for path in fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path()) {
+fn sweep_unfinished_older(root: &HeldDir<'_>, older_than: Duration) {
+    #[cfg(unix)]
+    let removed =
+        private_fs::sweep_abandoned_children(root, older_than, is_unfinished_name, |stage| stage.remove_flat_files());
+    #[cfg(not(unix))]
+    let removed = sweep_writer_paths(root.display_path(), older_than);
+    if removed > 0 {
+        tracing::info!(removed, "removed backup snapshots interrupted runs left unfinished");
+    }
+    // rotation's restore check stages into this directory too; the restore's own sweep is the one
+    // rule for what a killed run left there (a marked directory no live run holds, a day old)
+    #[cfg(unix)]
+    let swept = private_fs::sweep_abandoned_in(root, private_fs::RESTORE_SCRATCH, older_than);
+    #[cfg(not(unix))]
+    let swept = private_fs::sweep_abandoned(root.display_path(), private_fs::RESTORE_SCRATCH, older_than);
+    if swept > 0 {
+        tracing::info!(swept, "removed a restore check an interrupted run left in the backup directory");
+    }
+}
+
+#[cfg(not(unix))]
+fn sweep_writer_paths(root: &Path, older_than: Duration) -> usize {
+    let mut removed = 0;
+    for path in fs::read_dir(root).into_iter().flatten().flatten().map(|entry| entry.path()) {
         if !path.file_name().and_then(OsStr::to_str).is_some_and(is_unfinished_name) || !is_plain_dir(&path) {
             continue;
         }
@@ -1628,18 +1650,19 @@ fn sweep_unfinished_older(root: &Path, older_than: Duration) {
             .and_then(|at| at.elapsed().ok())
             .is_some_and(|age| age >= older_than);
         if old
-            && crate::private_fs::RunLock::abandoned(&path.join(crate::private_fs::SCRATCH_MARKER))
+            && private_fs::RunLock::abandoned(&path.join(private_fs::SCRATCH_MARKER))
             && remove_named(root, &path, UNFINISHED).is_ok()
         {
-            tracing::info!("removed a backup snapshot an interrupted run left unfinished");
+            removed += 1;
         }
     }
-    // rotation's restore check stages into this directory too; the restore's own sweep is the one
-    // rule for what a killed run left there (a marked directory no live run holds, a day old)
-    let swept = crate::private_fs::sweep_abandoned(root, crate::private_fs::RESTORE_SCRATCH, older_than);
-    if swept > 0 {
-        tracing::info!(swept, "removed a restore check an interrupted run left in the backup directory");
-    }
+    removed
+}
+
+#[cfg(test)]
+fn sweep_unfinished_path(root: &Path, older_than: Duration) {
+    let pinned = private_fs::pin_trusted_dir(root).unwrap();
+    sweep_unfinished_older(pinned.directory(), older_than);
 }
 
 /// Take one snapshot: build it under an unfinished name, check that it is current, make it
@@ -1779,9 +1802,12 @@ fn take_with_sync_dir(
     let name = format!("chorus-{stamp}-{:08x}", rand::random::<u32>());
     let published = root.join(&name);
     let stage_name = format!("{UNFINISHED}{name}");
+    #[cfg(not(unix))]
     let snapshot = root.join(&stage_name);
     let held_root = claim.directory();
-    let mut held_stage = Some(held_root.create_child(&stage_name).context("creating the snapshot directory")?);
+    let held_stage = Some(held_root.create_child(&stage_name).context("creating the snapshot directory")?);
+    #[cfg(not(unix))]
+    let mut held_stage = held_stage;
     let stage_id = held_stage.as_ref().unwrap().id()?;
     // mark the attempt as this code's own and hold it while it is written: a run that dies leaves a
     // marked directory a later sweep may remove, and one that is still going is never swept
@@ -1797,7 +1823,7 @@ fn take_with_sync_dir(
         #[cfg(unix)]
         let (mut capture_scratch, database) = {
             ensure!(!work.path().starts_with(root), "snapshot capture needs a data directory outside the backup pool");
-            private_fs::sweep_abandoned(work.path(), ROTATION_SCRATCH, private_fs::ABANDONED_AFTER);
+            private_fs::sweep_abandoned_in(work.directory(), ROTATION_SCRATCH, private_fs::ABANDONED_AFTER);
             let name = private_fs::scratch_name(ROTATION_SCRATCH);
             let mut scratch = private_fs::Scratch::acquire(work.path(), &name)?;
             let database = scratch.create_tree()?.join(DATABASE_NAME);
@@ -1983,36 +2009,32 @@ fn take_with_sync_dir(
         drop(reservation);
         Ok(Some(published.clone()))
     })();
-    drop(held_stage);
-    match result {
-        Ok(Some(snapshot)) => Ok(Some(snapshot)),
-        Ok(None) => {
-            drop(lock.take());
-            if pinned.verify().is_ok() && held_root.matches_child(&stage_name, stage_id).unwrap_or(false) {
-                discard_unfinished_snapshot(root, &snapshot);
-            }
-            Ok(None)
-        }
-        Err(error) => {
-            drop(lock.take());
-            if pinned.verify().is_ok() && held_root.matches_child(&stage_name, stage_id).unwrap_or(false) {
-                discard_unfinished_snapshot(root, &snapshot);
-            }
-            Err(error)
-        }
+    if !matches!(result, Ok(Some(_))) {
+        drop(lock.take());
+        #[cfg(not(unix))]
+        drop(held_stage.take());
+        discard_unfinished_snapshot(held_root, OsStr::new(&stage_name), stage_id);
     }
+    result
 }
 
-/// Release any open scratch-marker handle without unlinking `SCRATCH_MARKER`, then delete the
-/// `.unfinished-*` directory. If `remove_named` fails, ensure `SCRATCH_MARKER` remains on disk
-/// (unheld) so `sweep_unfinished` can clean up the leftover directory on a later run.
-fn discard_unfinished_snapshot(root: &Path, snapshot: &Path) {
-    if snapshot.parent() == Some(root)
-        && snapshot.file_name().and_then(OsStr::to_str).is_some_and(is_unfinished_name)
-        && remove_named(root, snapshot, UNFINISHED).is_err()
-        && is_plain_dir(snapshot)
+/// Clean only our unfinished directory, keeping its run marker until the data has gone.
+fn discard_unfinished_snapshot(root: &HeldDir<'_>, name: &OsStr, id: private_fs::EntryId) {
+    if !name.to_str().is_some_and(is_unfinished_name) {
+        return;
+    }
+    #[cfg(unix)]
+    if let Ok(stage) = root.child(name)
+        && stage.id().ok() == Some(id)
     {
-        let _ = crate::private_fs::RunLock::hold(&snapshot.join(crate::private_fs::SCRATCH_MARKER));
+        let _ = root.remove_scratch_child(name, &stage, |stage| stage.remove_flat_files());
+    }
+    #[cfg(not(unix))]
+    if root.matches_child(name, id).unwrap_or(false) {
+        let snapshot = root.display_path().join(name);
+        if remove_named(root.display_path(), &snapshot, UNFINISHED).is_err() && is_plain_dir(&snapshot) {
+            let _ = private_fs::RunLock::hold(&snapshot.join(private_fs::SCRATCH_MARKER));
+        }
     }
 }
 
@@ -2526,7 +2548,7 @@ pub fn check_restorable(from: &Path, work: &Path) -> anyhow::Result<()> {
         let root = private_fs::pin_trusted_dir(parent)?;
         let snapshot = root.directory().child(name).map_err(redacted("backup directory could not be opened"))?;
         let id = snapshot.id()?;
-        private_fs::sweep_abandoned(work.path(), private_fs::RESTORE_SCRATCH, private_fs::ABANDONED_AFTER);
+        private_fs::sweep_abandoned_in(work.directory(), private_fs::RESTORE_SCRATCH, private_fs::ABANDONED_AFTER);
         check_snapshot(
             SnapshotInput::Held {
                 root: root.directory(),
@@ -3052,6 +3074,9 @@ fn rotate_in(pinned: &crate::private_fs::PinnedDir, pool: &str, cfg: &Config) ->
     if live.is_none() {
         tracing::warn!("the live database could not be read; rotation kept every copy this time");
     }
+    #[cfg(unix)]
+    private_fs::sweep_abandoned_in(work.directory(), ROTATION_SCRATCH, private_fs::ABANDONED_AFTER);
+    #[cfg(not(unix))]
     private_fs::sweep_abandoned(work.path(), ROTATION_SCRATCH, private_fs::ABANDONED_AFTER);
     let (candidates, other_branch) = rotation_candidates(root, &work, live.as_ref())?;
     #[cfg(all(test, unix))]
@@ -4386,7 +4411,7 @@ mod tests {
         fs::create_dir(&live_check).unwrap();
         let check_held = crate::private_fs::RunLock::hold(&live_check.join(crate::private_fs::SCRATCH_MARKER)).unwrap();
 
-        sweep_unfinished_older(&root, Duration::ZERO);
+        sweep_unfinished_path(&root, Duration::ZERO);
         assert!(!abandoned.exists(), "the marked attempt of a killed run is swept");
         assert_eq!(fs::read(unmarked.join("notes.txt")).unwrap(), b"the owner's file", "an unmarked one is kept");
         assert_eq!(fs::read(live.join("chorus.db")).unwrap(), b"a run still writing", "a live run's is kept");
@@ -4398,7 +4423,7 @@ mod tests {
         // what is published is a finished snapshot: no marker, and sweeping leaves it alone
         let published = create(&cfg, None).unwrap();
         assert!(!published.join(crate::private_fs::SCRATCH_MARKER).exists(), "no marker in a published snapshot");
-        sweep_unfinished_older(&root, Duration::ZERO);
+        sweep_unfinished_path(&root, Duration::ZERO);
         assert!(published.join(MANIFEST_NAME).is_file(), "a published snapshot is never swept");
         fs::remove_dir_all(&src.0).unwrap();
     }
@@ -5610,7 +5635,7 @@ mod tests {
         let canonical = blob_path(&root.join(BLOB_POOL), &hash).unwrap();
         let sibling = canonical.with_extension("bad-incomplete");
         fs::write(&sibling, b"stranded repair bytes").unwrap();
-        sweep_unfinished_older(&root, Duration::ZERO);
+        sweep_unfinished_path(&root, Duration::ZERO);
         let error = reclaim_pool(&cfg).unwrap_err();
         assert!(error.to_string().contains("blocked by snapshot recovery"), "{error:#}");
         let conn = db::open(&cfg.db_path()).unwrap();
@@ -6679,7 +6704,7 @@ mod tests {
         if let Some(restore) = restore_acl.lock().unwrap().take() {
             restore(&unfinished[0]);
         }
-        sweep_unfinished_older(root, Duration::ZERO);
+        sweep_unfinished_path(root, Duration::ZERO);
         assert!(!unfinished[0].exists(), "sweep_unfinished must clean up the leftover directory");
     }
 
@@ -7516,6 +7541,35 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn interrupted_stage_sweeps_only_remove_the_directory_that_supplied_the_marker() {
+        for name in [
+            format!("{UNFINISHED}chorus-20260101-040000-00000001"),
+            format!("{}0000000000000001", private_fs::RESTORE_SCRATCH),
+        ] {
+            let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+            let tree = private_fs::Tree(target.join(format!("backup-sweep-stage-swap-{:016x}", rand::random::<u64>())));
+            fs::create_dir(&tree.0).unwrap();
+            let scratch = tree.0.join(&name);
+            let parked = tree.0.join("parked");
+            fs::create_dir(&scratch).unwrap();
+            fs::write(scratch.join(DATABASE_NAME), b"interrupted copy").unwrap();
+            drop(private_fs::RunLock::hold(&scratch.join(private_fs::SCRATCH_MARKER)).unwrap());
+            let destination = parked.clone();
+            private_fs::before_scratch_sweep(Some(Box::new(move |path| {
+                fs::rename(path, &destination).unwrap();
+                fs::create_dir(path).unwrap();
+                fs::write(path.join("notes"), b"unrelated contents").unwrap();
+            })));
+            sweep_unfinished_path(&tree.0, Duration::ZERO);
+            private_fs::before_scratch_sweep(None);
+            assert_eq!(fs::read(scratch.join("notes")).unwrap(), b"unrelated contents");
+            assert_eq!(fs::read(parked.join(DATABASE_NAME)).unwrap(), b"interrupted copy");
+            assert!(parked.join(private_fs::SCRATCH_MARKER).exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn standalone_check_changes_markers_only_in_the_opened_snapshot() {
         for damaged in [false, true] {
             let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
@@ -7906,8 +7960,11 @@ mod tests {
         };
 
         assert!(snapshots_before_purge(cfg).0.iter().any(|path| path == recovery));
-        sweep_unfinished_older(&root, Duration::ZERO);
-        discard_unfinished_snapshot(&root, recovery);
+        sweep_unfinished_path(&root, Duration::ZERO);
+        let pinned = private_fs::pin_trusted_dir(&root).unwrap();
+        let name = recovery.file_name().unwrap();
+        let id = pinned.directory().child(name).unwrap().id().unwrap();
+        discard_unfinished_snapshot(pinned.directory(), name, id);
         assert!(recovery.exists());
         let error = reclaim_pool(cfg).unwrap_err();
         assert!(error.to_string().contains("blocked by snapshot recovery"), "{error:#}");
