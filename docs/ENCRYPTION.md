@@ -1053,7 +1053,11 @@ decides only from what counts now.
   under the doomed epoch. An epoch-writing holder device pushes the due `leave` or `revoke`
   successor immediately (skipping the 0–30 s wait whenever writes or held outbox ops wait; §4.8);
   for a tainted head, the `revoke` successor's `members` are H(head) less every account not a
-  participant, so accounts whose holding rested on a suspect signature get nothing new.
+  participant, so accounts whose holding rested on a suspect signature get nothing new. A device
+  that may not write the successor itself (a guest) waits for one that may, which can be offline:
+  the chat's header says "Waiting for @owner to update this chat's keys" in an internal space, or
+  "Waiting for a member to update this chat's keys" in a shared space, until the successor is
+  applied and linked; the waiting writes stay in `pending_seal` (r3 review L).
 
 **Invariant: access only narrows across a revocation.** If K ⊆ K′ are what one device has
 verified at two moments, adding verified revoking roots, shown resets and wraps with grants held
@@ -1140,7 +1144,8 @@ opens: n's `grants` entry, or a counting account-addressed grant) and one of the
   of its creating account, or one that knew it as a plain chat) or its person asked on this
   device to open a DM with the other account and was answered with this one (`existing_dm`),
   and n is the applied epoch 1 whose `members` are exactly the two accounts and whose signature,
-  by either of them, verifies and is **not suspect** (`e ≥ rev_B`). Accepting n by L4 makes n
+  by either of them, verifies and is under the signer's newest revoking root this device knows
+(`e ≥ rev_B`; no mark can cover a DM's first epoch for a device that has none). Accepting n by L4 makes n
   the device's current anchor.
 - **(A) Ask.** Otherwise, n is shown to the person, and opening it makes n the device's current
   anchor and head.
@@ -1404,7 +1409,9 @@ person first gives a guest `view` on one of its channels (D-047), `channel.set_p
 first, and the owner's device then writes epoch 1 (`start`, members: the owner account and the
 active guests); if that device stops in between, `keys::due` on the owner's other devices creates
 `start` whenever an internal space has an active guest and no epoch yet (meanwhile, no owner
-device seals new messages under `P`: they wait in `pending_seal`). Subsequent guests align with
+device seals new messages under `P`: they wait in `pending_seal`; if the guest's `view` is
+removed before any `start` is applied, no epoch is due any more and they are released and sealed
+under `P` again). Subsequent guests align with
 **D-454** (`ACCESS.md` §2.7, §4.4): a later guest given `view` without channel account-override
 `history` gets a `join` successor aligning with its `let_in_at` floor (no prior epochs needed),
 and a later guest given `view` with channel account-override `history` (or granted `history` on
@@ -1711,8 +1718,13 @@ new messages until a person gives it keys.
   middle record; a stale outbox message and its attachment remade under the new epoch with a new
   `F`; offline catch-up with a due `leave` or `revoke` on the new head skips the 0–30 s wait,
   writes and awaits `applied` on the successor (step 4) before resealing or pushing held outbox
-  ops (step 5).
-- `mac.json` `sealed` with `device` and a null epoch (D-472).
+  ops (step 5); `guest_waits_for_writer` (r3 review L): only guests are online when a member's
+  `leave` is due in a shared space (or the owner of an internal space is offline): each guest
+  holds its writes, shows "Waiting for a member to update this chat's keys" (or "Waiting for
+  @owner …"), and sends them once a member's successor is applied and linked;
+  `internal_view_removed_before_start`: the owner gives a guest `view`, then removes it before
+  `start` is applied: no epoch is due and the held writes are sealed under `P`.
+- `mac.json` `sealed` with `device` and a null epoch, and with two `marks` (D-472, D-490).
 - `keys/carry.json` `carry_sealed_ref` (D-472 r2): a root batch whose carry names one
   `key.sealed` written under the previous root, with its authority object (`"auth":null`) and the
   digest of it, accepted by the server and counted by devices; the same object with `auth`
