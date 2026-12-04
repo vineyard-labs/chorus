@@ -904,7 +904,7 @@ A new live epoch (a **successor**) is due when:
 | --- | --- | --- |
 | `leave` | an account that holds the current epoch (below: its holders as this device computes them now) is no longer a participant (it left without keeping a channel `view` override, was removed, or lost its last `view` override in any space) | any holder device allowed to write epochs there (the owner in an internal space; a present member in a shared space or DM — non-owner guests are exempt and wait for the owner or a member): after a random 0–30 s wait once it learns of it, or immediately (skipping the wait) when `pending_seal` writes or held outbox ops are waiting; meanwhile no device of the space seals or pushes under that head |
 | `join` | the person invites an account without `history`, or an account without a verified exchange key with or without `history`, or gives `view` to an account that is not already a participant (without channel account-override `history`, or without a verified exchange key; D-454; `view` on a further channel for an existing guest starts nothing) | the inviting device (or owner/channel manager), after the membership or permission change lands |
-| `revoke` | a holder account's newest verified root is a revoking change (§4.2) above that account's floor for the current epoch (below); or a signed member admission must be reduced to guest (Role transitions); or the current epoch is **tainted** on this device: an account with a wrap of it (its entry in `grants`, or any account-addressed grant of it, counted or not) is not one of its holders now, because a signature its holding rested on became suspect (Two authorities, below — an unaccepted `reset` of another account never taints a head or halts sealing in a space where this account cannot write a `revoke` successor) | the account itself right after its root batch is applied (§5.6 step 3) when allowed to write epochs there (non-owner guests in an internal space, and guests in a shared space, are exempt and wait for the owner or a present member to write it); any other holder device allowed to write epochs there, as for `leave` (skipping the 0–30 s wait when writes wait, and halting writes/pushes under that head meanwhile) |
+| `revoke` | the current secret reached an exchange key retired by a revoking change (Retired wraps below); or a signed member admission must be reduced to guest (Role transitions); or the current epoch is **tainted** on this device: an account with a wrap of it (its entry in `grants`, or any account-addressed grant of it, counted or not) is not one of its holders now, because a signature its holding rested on became suspect (Two authorities, below — an unaccepted `reset` of another account never taints a head or halts sealing in a space where this account cannot write a `revoke` successor) | the account itself right after its root batch is applied (§5.6 step 3) when allowed to write epochs there (non-owner guests in an internal space, and guests in a shared space, are exempt and wait for the owner or a present member to write it); any other holder device allowed to write epochs there, as for `leave` (skipping the 0–30 s wait when writes wait, and halting writes/pushes under that head meanwhile) |
 
 A join (or guest `view` grant with channel account-override `history`) of an account that has a
 verified exchange key starts no epoch: the inviting device grants it the epochs it is entitled
@@ -924,10 +924,26 @@ account wrap in it is addressed to another key than the exchange key of the reci
 applied root (`stale_key`); the writer syncs, verifies the newer root and writes the record
 again. A device that receives a record never refuses it, nor ignores it, for another account's
 wrap, since it can't tell whether its own view of that account is the stale one: it opens its
-own account's wrap, and every wrap, its own or another's, sets the recipient's floor (Holders,
-below). A wrap to an older key therefore only narrows what the recipient's signatures count
-for, and when that key's root is below the recipient's newest verified revoking root (for its
-own account, its own), a `revoke` successor is due (the table above).
+own account's wrap and records the root addressed by each identified wrap.
+
+**Retired wraps.** The signing floor is a maximum. Exposure of the secret is a separate
+existence test: for the exact epoch, keep every observed exchange kid and recipient named in
+the epoch's signed wraps or in a verifying account-addressed grant bound to it (counting or
+not). If *any* such key predates a verified revoking change of that recipient, the secret is
+retired for new writes. Retain positive exposure evidence through resync, Forget and restart;
+include the original wrap refs in checkpoint state. A new exchange key, higher signing floor,
+accepted reset, later wrap or change of branch label cannot make that same secret fresh.
+The exception for an unaccepted shown reset on a non-writing guest applies to sealing under
+its existing head only. On an eligible writer a shown reset blocks wraps to either exchange
+key pending acceptance and triggers retirement when there is an old-key exposure. A fresh
+successor uses an independently generated secret and a new kid. Re-evaluate its own exposures
+before releasing any held write. If a collision or reused kid is shown, refuse it.
+
+Service order matters. Write/adopt the fresh successor, wrapping it to each remaining eligible
+holder's verified current key, or leaving a keyless holder listed until verification. Do not
+repair the doomed current secret with a replacement wrap. Only afterwards serve older epochs
+one at a time under rule 3. A new device also checks every delivered old wrap before sealing;
+a withheld wrap falls under the ordinary freshness limit (§1.3).
 
 **What a device authenticates.** The kid identifies the space secret. The **record reference**
 identifies a particular statement about it. It is b64(SHA-256 of the complete §4.9 signature
@@ -1157,9 +1173,9 @@ now:
   holder of the winner, a `join` successor of the winner (or, with `history` and a verified key,
   grants);
 - a `leave` or `revoke` is nobody's intent, only a state, so nothing is redone from memory: the
-  device recomputes on the winner, from the successor table under K now, whether a `leave` is
-  due (a holder of the winner that is not a participant now) or a `revoke` (a holder above
-  its floor, or a tainted winner), and writes only that, listing every holder it keeps. A rejoin
+  device recomputes on the winner, from the current successor table conditions, whether a `leave` is
+  due (a holder of the winner that is not a participant now) or a `revoke` (a role reduction,
+  a retired-key exposure, or a tainted winner), and writes only that, listing every holder it keeps. A rejoin
   cancels a leave: an account the lost `leave` excluded that is a participant again (the winner
   was its `join`, or it was invited again while the `leave` waited) is not absent, so no `leave`
   is due for it, and one that is still a holder stays listed;
@@ -1186,14 +1202,18 @@ permission to decide whether to accept a key. A device writes keys to an account
 2. the holders of the epoch before, H as this device computes it now (Two authorities: never
    what counted on it earlier), less every account the server shows as not a participant and every
    account a removal on this device names: the server's participant set only removes;
-3. an account in H(m) of an epoch m the device accepts, listed in m's `members`, that has no
-   wrap of m and now has a verified current exchange key — OR a participant in H(m) (so its
-   pre-reset wrap of m was m's `grants` entry or an account-addressed grant whose signature
-   counts on m now; a wrap whose signature does not count never drives a re-grant, D-474 r4)
-   whose newest wrap of m addresses an exchange key from before an accepted `reset`, which counts
-   as having no usable wrap of m (any holder device allowed to grant there, `keys::due`,
-   re-granting to the reset exchange key), and every later epoch that lists it or that it holds
-   in H;
+3. for each epoch m independently, an entitled current participant in H(m) supported by
+   authenticated authority for *m*. A validated, listed holder with no recorded wrap at all may get its
+   first wrap when its current exchange key verifies. To replace a pre-reset wrap require
+   either m's authorized roster wrap or a particular counting grant of m that wrapped to that
+   recipient's pre-reset exchange key. An unrelated H entry and a non-counting wrap together
+   are insufficient. Check history entitlement and the full older-key closure below. Never
+   regrant from an unverified pre-anchor roster or from a later epoch listing the account.
+   Recovery of a retired head waits for its fresh successor; historical regrants may follow.
+   Use the original admission reference for a current rewrap. All grants issued after the
+   target epoch ceased to be current, including rules 3 and 4, use signed `via=read` and the
+   current role. They convey the old secret but create no admission on any epoch;
+
 4. older epochs to an account its person invited with `history` or gave `history` (space-level
    `history` for a member, or channel account-override `history` for a guest, D-454; it keeps
    that intent locally until the account has a verified exchange key; if the device is lost
@@ -1459,18 +1479,30 @@ resolve by linking. Each goes to Sync issues; none makes a device widen anything
 backwards, or grant on its own. A device shown an older state that it cannot tell is older acts
 on it (the freshness limit, §1.1).
 
-**Entitlement** (the server's, for grants; D-474 r4, r3 review K). A live epoch's **applied time**
-is when the server applied it; it is in force until its live successor is applied. An account is
-entitled to a live epoch m when it has `history` there (space-level `history` for a present
-member, D-160; any of its channel account overrides with `history`, for a guest, D-454), or when
-m's applied time is at or after its floor: a present member's is its `joined_at`; a guest's the
-earliest `let_in_at` over its `view` overrides in the space; a former member's that is now a
-guest `min(member_floor, let_in_at)` (Q54). An epoch in force when the account's floor fell is
-not one it is entitled to: that is what a `join` successor is for. Messages sealed between the
-`space.join` (or the `view` change) landing and the `join` successor being applied are delivered
-to the joiner under the epoch before, which it is not entitled to, and stay "Can't be read yet"
-for it; the inviting device writes the `join` right after the change lands, so this is a window
-of a round trip, accepted rather than holding every device's sealing for a join.
+**Entitlement (D-160, D-454/Q54).** The space secret spans channels. Evaluate only current
+access paths. A present member contributes its current membership's `joined_at` (unbounded
+with space-level history). Each active channel account override allowing view contributes its
+`let_in_at` (unbounded if that override allows history), even if the guest has since joined.
+Take the earliest applicable floor; no applicable path means no grant. A guest admitted at G
+who joins at J > G keeps G. A member admitted at J who gets an override at G > J and then
+leaves keeps only G. Clearing the override removes that path. Rejoining never revives the old
+membership's floor. Compare the live epoch's **applied time** with that floor (inclusive);
+no-floor history covers all otherwise applicable epochs. An epoch already in force before
+the floor is unavailable even if some messages in it arrived afterwards. Those messages stay
+“Can't be read yet” until the joiner's fresh epoch; seeing them does not grant the key.
+Internal pre-guest history still waits for stage 4 (D-477).
+
+**Nested older keys.** A key-addressed older-space-key wrap is an edge T → O, where O is
+strictly older in the same space. For an account Y receiving T require entitlement to T and
+to *every* space epoch reachable from T by applied edges. For a new edge check every account
+that can obtain its source (roster/issued account wraps and paths from granted outer epochs)
+against every newly reachable older epoch. Re-evaluate for each later admission or wrap of
+an outer epoch, including Give keys, replacement wraps and embedded roster wraps. Apply the
+edge or recipient only with these checks, in one serialized transaction over the same graph;
+racing edge and recipient writes cannot both pass obsolete checks. Reject `forbidden` on any
+ineligible epoch or cyclic/cross-space path. Card-key wraps are terminal and never yield space
+epochs. The server can refuse using plain ids; the grant writer also checks the verified graph
+it knows. A person cannot take an already delivered secret back.
 
 **What the server refuses** (availability; devices check everything again): a `key.space_epoch`
 whose author is not a present member (or the owner in an internal space) (`forbidden`), whose `sig.by` isn't the author or whose
@@ -1488,20 +1520,16 @@ current exchange key — including an unaccepted `reset` or broken chain — is 
 `grants` and served later via rule 3); a `key.space_grant` whose author is not a
 present member (or the owner in an internal space) for account-addressed grants, or not a
 participant for its own `card:<space>` key-addressed grant (`forbidden`), outside the recipient's
-entitlement (participant with `scope_access`, plus D-160 for present members, D-454 for guests:
-`let_in_at` floor unless channel account-override `history`, and `min(member_floor, let_in_at)`
-per Q54 when a prior guest joins without space `history`; **Entitlement**, below), when it
-grants epoch T to an account Y and an applied key-addressed grant under T (`to = key:<T's kid>`)
-wraps an older epoch Y is not entitled to (`forbidden`: the check made when that wrap was
-written, made again for each later recipient of T, D-474 r4), signed as above, or addressed to a key
+entitlement or opening any ineligible older epoch directly or transitively (Entitlement and
+Nested older keys, above; `forbidden`), missing a required signature, or addressed to a key
 that isn't the recipient's current applied root's exchange key (`stale_key`), or, for
 key-addressed grants (`to = key:<target_kid>`), when `<target_kid>` is not the space's
 **current live** applied epoch (`stale_key`: not an obsolete epoch or a history epoch), when
 `kid` is the author's `card:<space>` key and either `to` is `account:...` (forbidden;
 `card:<space>` may only wrap to `key:<current live epoch>`) or `kid` is not the author's current
 applied `card:<space>` epoch (`stale_key`), or when `kid` is an older space epoch and any account
-in `<target_kid>` (`members` or an applied account-addressed grant of it) is not entitled to
-`kid` (`forbidden`); a `key.sealed`
+in `<target_kid>` (`members` or an applied account-addressed grant of it) fails the complete reachable-epoch entitlement check
+(`forbidden`); a `key.sealed`
 whose scope is not a space the account participates in or participated in (`bad_input`), whose
 `device` isn't the op's device, whose epoch isn't an applied live epoch of the space with that
 kid (`bad_input`), or whose `root` is not the account's current applied root (`stale_key`; unknown
@@ -1525,7 +1553,6 @@ exact admission already vouched for can survive a later sign-out. A person can e
 accept the displayed roster of a new anchor. Neither act vouches for earlier grants on a
 history the device cannot verify. Accepting a reset allows per-epoch historical regrants under
 rule 3, so comparing fingerprints after a reset matters more than at first contact;
-
 the creator of a DM and whether a device knew it as a
 plain chat are the server's word, so the operator can have an account's devices seal a DM with an
 account the person sees named in that DM but never wrote to, or one it showed them plain first
@@ -1615,7 +1642,17 @@ new messages until a person gives it keys.
   before the `join` successor applies stays "Can't be read yet" for it, and `view` on a second
   channel for an existing guest writes no `join`; a keyless joiner served by another holder once its key verifies; `history` intent and
   "Give keys" intent (rule 5) kept across restarts and concurrent epochs until held or left. The
-  sign-out cases are expanded below.
+  sign-out cases are expanded below. Also exercise the following cases:
+  - Current T reached B's old key; an applied T wrap to B's reset key and the reset arrive in
+    either order. T stays retired across restart and the raised signing floor. Only fresh U
+    releases writes. Of three older epochs, regrant one with an authorized pre-reset wrap;
+    refuse one with only a suspect wrap and one where B was merely listed without valid authority.
+  - T → M → O: Y is entitled to T and M only. Reject both a later grant of T to Y and insertion
+    of the final edge while Y holds T; serialize both race orders. Admit all three when Y has
+    applicable history. A terminal card wrap creates no extra space entitlement.
+  - Split on D-454 in both directions. For G < J a guest joining keeps G; for J < G a leaving
+    member with a surviving override loses [J,G). Check exact equality at G, removal of the
+    last override and history on an active override. Existing local keys remain readable.
 - `space_boundary.json` (D-472, D-483, D-490):
   - B admitted C and D in E2/E3, A advanced to E40, B signs out. An online device and one
     offline since E3 link the verified batch and keep all four. Exclude B's grant of E40 to X.
@@ -1969,8 +2006,8 @@ checks use plain fields only; MACs and signatures are checked by devices (§4.11
 | `key.space_page` (account) | `{scope,id,kind,rows,next}`, immutable pages (§4.4). | id | Own account, valid space and typed rows, recomputed id, next null or an existing same-space, same-kind page. Duplicate identical page is idempotent. |
 | `key.space_limit` (account) | `{scope,root,prev,limits,mac}`, boundary register (§4.4). | scope | Own account and space once or currently participated in; 43-character MAC; current root, exact previous version and complete limit pages. Compare and replace atomically; reject removal of a boundary or extension of an existing permission set. |
 | `card.set` (account) | Ordinary `{space_id?, of_type, of_id, card, color?, avatar_blob?}`; heir selector `{space_id?, of_type: "member", of_id, variant: "heir", selector_id, read_from, read_until?, written_from?, written_until?, as_ids, source, card}`, with no `color` or `avatar_blob` (§4.5). `card` is a Card envelope (for a selector, of an array with one ordinary member card per `as_ids` entry, in order) or null to evict. Carries op `auth` (§4.11). All selector structure is plain; source is server-only. | ordinary `space\|type\|id`; selector `space\|member\|id\|heir\|selector_id` | Own subject; space participation for a space card; selector only for member, with no `color` or `avatar_blob`; own selector id, own as_ids (1–32 ordered distinct ids) and source remaps; finite integer millisecond bounds and valid intervals; `auth` present with `auth.e` the current applied root, else `stale_key`; an audience or space card's envelope `k` is the current applied epoch of the account's `card` or `card:<space>` family, else `stale_key`. At every release recompute all applicable mappings, exact ordered as_ids and source, withholding a disagreement. Delivery is limited by ordinary card eligibility and the released identity revision. |
-| `key.space_epoch` (space) | `{epoch, kid, reason, covers?, after, parent, members, sources, grants, at, sig}`; `reason` ∈ `start`, `leave`, `join`, `revoke` (a participant account's revoking change, §4.2), `history`; `covers` = `{from, until}` received-time range, history epochs only (§9.4); `after` = the kid of the live epoch it succeeds, null only for the space's first; for a history epoch, the current live epoch; `members` = the accounts it is for, a JSON array of `[account id, role]` pairs sorted by account id, `role` ∈ `member` (the owner and present members; both accounts of a DM) or `guest` (active guests), D-492; `grants` = a wrap list (§4.9) of `[to, c]`, one per member account with an exchange key, `to` = `account:<id>/<exchange kid>`, `c` the ECIES wrap of the space-epoch row of §4.9; `at` = the writing device's HLC; `sig` by the writing account (`space-epoch`) | epoch | Author may write epochs in this space (owner in an internal space; present member in a shared space or DM — never a guest) and `sig.by` is the author; `sig.s` 86 characters and `sig.e` is the author's current applied root epoch, else `stale_key`; `kid` 22 characters; `at` a valid 26-character HLC; `reason = "start"` if and only if `after` is null (`else bad_input`); `covers` present if and only if `reason = "history"` with integers `0 ≤ from ≤ until < 2⁵³` (`else bad_input`); `epoch` = latest + 1, else `conflict`; `after` is the kid of the space's current live epoch (null only when it has none), and for a live epoch (`reason != "history"`), that epoch has no live successor yet, else `conflict` (these two are availability rules: devices hold the chain by §4.11); `parent` matches the applied predecessor statement (null at start); `sources` aligns one-for-one with members with §4.4 source tags or same-space grant references, all `admit` at start; refuse a reused space kid; `members` are pairs sorted by distinct valid account ids, each `role` `member` or `guest` (unsorted, duplicate or other `bad_input`), each role the account's participation now (`member` for the owner and present members, `guest` for an active guest; for a history epoch, during `covers`), else `conflict`, every id a current participant (§4.4: present members or active channel-override guests — in a DM, `{A, B} ∩ participants`, so `[A]` after B leaves via `space.leave`; `start` with "Seal now" omitting keyless participants or other non-`leave` reasons leaving a participant out only narrows; participants during `covers`, for history epochs), else `conflict`; a `leave` leaves out of the epoch before at least one account (listed in its `members` or named by an applied account-addressed grant of it) that is not a participant now, else `conflict` (§4.4 "Own epochs"); each `grants` entry names an account in `members` and the exchange key of that account's current applied root, else `stale_key` (§4.4 "Which exchange key a wrap goes to"), at most one per account, `c` 167 characters; else `bad_input`. Delivered to every current participant in full, from epoch 1, whatever its join time or gaps (§4.4 Delivery). |
-| `key.space_grant` (space) | `{kid, to, c, at, target?, role?, via?, sig?}`; `at` = the writing device's HLC; `sig` by the granting account on an account-addressed grant (`space-grant`) | `kid\|to` | `at` a valid 26-character HLC; `kid` is an applied epoch of this space, or the author's own applied `card:<space>` key; `sig` is present if and only if `to = account:...` (`sig.s` 86 characters when present, absent for `to = key:...`, else `bad_input`); `c` is 167 characters when `to = account:...` and 80 characters when `to = key:...` (`else bad_input`); for an account-addressed grant (`to = account:...`), `kid` is an applied space epoch (never `card:<space>`, else `bad_input`), require `target` = the exact epoch statement for kid, a signed `role` consistent with current participation, and `via` = `admit` for a chosen admission or `roster` / the exact admission grant ref for a rewrap (same recipient, target and role); omit these fields on key-addressed grants; the author may grant in this space (owner in an internal space, present member in a shared space or DM — never a guest), the recipient is a participant in the space and is entitled to that epoch (§4.4 Entitlement, D-160/D-454/Q54), no applied key-addressed grant under that epoch wraps an older epoch the recipient is not entitled to (else `forbidden`), `to` names the exchange key of the recipient's current applied root, and `sig.by` is the author and `sig.e` the author's current applied root epoch, else `stale_key`; for a key-addressed grant (`to = key:<target_kid>`), `<target_kid>` is the space's **current live** applied epoch (never an obsolete or history epoch, else `stale_key`), and either `kid` is the author's **current** applied `card:<space>` epoch (any participant may write its own; obsolete `card:<space>` is `stale_key`) or `kid` is an applied older epoch of this space and every account in `<target_kid>` (`members` or an applied account-addressed grant of it) is entitled to `kid` (D-160/D-454, else `forbidden`). Delivered to every current participant, account-addressed ones in full whatever the participant's join time or gaps (§4.4 Delivery): the other participants need the signed record to know who holds an epoch (§4.11), and `c` opens only for its recipient. |
+| `key.space_epoch` (space) | `{epoch, kid, reason, covers?, after, parent, members, sources, grants, at, sig}`; `reason` ∈ `start`, `leave`, `join`, `revoke` (a participant account's revoking change, §4.2), `history`; `covers` = `{from, until}` received-time range, history epochs only (§9.4); `after` = the kid of the live epoch it succeeds, null only for the space's first; for a history epoch, the current live epoch; `members` = the accounts it is for, a JSON array of `[account id, role]` pairs sorted by account id, `role` ∈ `member` (the owner and present members; both accounts of a DM) or `guest` (active guests), D-492; `grants` = a wrap list (§4.9) of `[to, c]`, one per member account with an exchange key, `to` = `account:<id>/<exchange kid>`, `c` the ECIES wrap of the space-epoch row of §4.9; `at` = the writing device's HLC; `sig` by the writing account (`space-epoch`) | epoch | Author may write epochs in this space (owner in an internal space; present member in a shared space or DM — never a guest) and `sig.by` is the author; `sig.s` 86 characters and `sig.e` is the author's current applied root epoch, else `stale_key`; `kid` 22 characters; `at` a valid 26-character HLC; `reason = "start"` if and only if `after` is null (`else bad_input`); `covers` present if and only if `reason = "history"` with integers `0 ≤ from ≤ until < 2⁵³` (`else bad_input`); `epoch` = latest + 1, else `conflict`; `after` is the kid of the space's current live epoch (null only when it has none), and for a live epoch (`reason != "history"`), that epoch has no live successor yet, else `conflict` (these two are availability rules: devices hold the chain by §4.11); `parent` matches the applied predecessor statement (null at start); `sources` aligns one-for-one with members with §4.4 source tags or same-space grant references, all `admit` at start; refuse a reused space kid; `members` are pairs sorted by distinct valid account ids, each `role` `member` or `guest` (unsorted, duplicate or other `bad_input`), each role the account's participation now (`member` for the owner and present members, `guest` for an active guest; for a history epoch, during `covers`), else `conflict`, every id a current participant (§4.4: present members or active channel-override guests — in a DM, `{A, B} ∩ participants`, so `[A]` after B leaves via `space.leave`; `start` with "Seal now" omitting keyless participants or other non-`leave` reasons leaving a participant out only narrows; participants during `covers`, for history epochs), else `conflict`; a `leave` leaves out of the epoch before at least one account (listed in its `members` or named by an applied account-addressed grant of it) that is not a participant now, else `conflict` (§4.4 "Own epochs"); each `grants` entry names an account in `members` and the exchange key of that account's current applied root, else `stale_key` (§4.4 "Which exchange key a wrap goes to"), every embedded recipient meets §4.4 Nested older keys; at most one per account, `c` 167 characters; else `bad_input`. Delivered to every current participant in full, from epoch 1, whatever its join time or gaps (§4.4 Delivery). |
+| `key.space_grant` (space) | `{kid, to, c, at, target?, role?, via?, sig?}`; `at` = the writing device's HLC; `sig` by the granting account on an account-addressed grant (`space-grant`) | `kid\|to` | `at` a valid 26-character HLC; `kid` is an applied epoch of this space, or the author's own applied `card:<space>` key; `sig` is present if and only if `to = account:...` (`sig.s` 86 characters when present, absent for `to = key:...`, else `bad_input`); `c` is 167 characters when `to = account:...` and 80 characters when `to = key:...` (`else bad_input`); for an account-addressed grant (`to = account:...`), `kid` is an applied space epoch (never `card:<space>`, else `bad_input`), require `target` = the exact epoch statement for kid, a signed `role` consistent with current participation, and `via` = `admit` for a chosen admission or `roster` / the exact admission grant ref for a rewrap (same recipient, target and role), or `read` for an older-epoch reading grant (no holder authority, only when target is not current live); omit these fields on key-addressed grants; the author may grant in this space (owner in an internal space, present member in a shared space or DM — never a guest), the recipient is a participant in the space and is entitled to that epoch (§4.4 Entitlement, D-160/D-454/Q54), every reachable older space epoch passes §4.4 Nested older keys for this recipient (else `forbidden`), `to` names the exchange key of the recipient's current applied root, and `sig.by` is the author and `sig.e` the author's current applied root epoch, else `stale_key`; for a key-addressed grant (`to = key:<target_kid>`), `<target_kid>` is the space's **current live** applied epoch (never an obsolete or history epoch, else `stale_key`), and either `kid` is the author's **current** applied `card:<space>` epoch (any participant may write its own; obsolete `card:<space>` is `stale_key`) or `kid` is an applied older epoch of this space and every affected recipient is entitled to every newly reachable older epoch (§4.4 Nested older keys, atomically with the write) (D-160/D-454, else `forbidden`). Delivered to every current participant, account-addressed ones in full whatever the participant's join time or gaps (§4.4 Delivery): the other participants need the signed record to know who holds an epoch (§4.11), and `c` opens only for its recipient. |
 
 Server tables (projections, rebuilt from the log; one migration): `key_root`, `key_wrap`,
 `key_device`, `key_recovery`, `key_token`, `key_audience`, `key_carry`, `key_grant`, `key_share`,
@@ -3075,8 +3112,7 @@ on it.
    grants (stage 2) and space epochs (stage 3) are due from the root as at setup.
 4. Other accounts see the reset (no `chain`, so "@a started over with new keys", §4.7); once
    their people accept it, their devices grant their audience keys and space epochs again, by
-   the usual rules (including rule 3 in §4.4: co-holders re-grant entitled space epochs whose
-   newest wrap to A addressed a pre-reset exchange key), so A gets its shared chats back as far as
+   the usual rules (§4.4 Retired wraps and rule 3 for the fresh space successor and each historical regrant), so A gets its shared chats back as far as
    `history` allows and reads its friends' content again (stages 2 and 3). An old device of A's
    still running never adopts the
    reset root; it lists "This account may have been started over on another device" under Sync
