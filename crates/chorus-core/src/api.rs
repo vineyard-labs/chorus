@@ -13,7 +13,9 @@ use crate::color::{self, Intensity, Theme};
 use crate::front::{self, FrontOp};
 use crate::hlc::{Hlc, HlcClock};
 use crate::op::{self, Known, Op};
+use crate::server_auth::{self, FormatError, Record};
 use crate::speaker::{self, Options, Speaker};
+use crate::sync::Frame;
 use crate::text::{self, MentionTarget, Resolver, Rich};
 use crate::{feed, model};
 
@@ -519,6 +521,80 @@ pub fn echo_json(v: &str) -> Result<String, String> {
 
 // ─── replica (JSON facade shared by the wasm and UniFFI bindings) ────────────
 
+struct RawOpsPage {
+    scope: String,
+    records: Vec<Record>,
+    to: i64,
+}
+
+// Proof-free frames retain the whole-frame Value decoder, including its handling of overwritten
+// fields. Inspect every candidate Ops list before falling back so that duplicates cannot hide a
+// receipt. A candidate may have used an escaped key or frame tag.
+fn decode_raw_ops_page(json: &str) -> Result<Option<RawOpsPage>, FormatError> {
+    use server_auth::json::{array_spans, has_evidence, object_spans};
+
+    let fields = object_spans(json)?;
+    let ops_selector = |raw: &str| serde_json::from_str::<String>(raw).is_ok_and(|tag| tag == "ops");
+    if !fields.iter().any(|(key, raw)| key == "t" && ops_selector(raw)) {
+        return Ok(None);
+    }
+
+    let mut evidenced_rows = None;
+    'lists: for (_, raw) in fields.iter().filter(|(key, _)| key == "ops") {
+        let rows = array_spans(raw)?;
+        for &row in &rows {
+            if has_evidence(row)? {
+                evidenced_rows = Some(rows);
+                break 'lists;
+            }
+        }
+    }
+    let Some(rows) = evidenced_rows else { return Ok(None) };
+
+    // Once evidence is found, any other selector or Ops list makes the envelope ambiguous.
+    let mut header = BTreeMap::new();
+    for (key, raw) in fields {
+        if header.insert(key, raw).is_some() {
+            return Err(FormatError::DuplicateKey);
+        }
+    }
+    let required = |key: &'static str| {
+        header.get(key).copied().ok_or_else(|| <serde_json::Error as serde::de::Error>::missing_field(key))
+    };
+    let scope = serde_json::from_str(required("scope")?)?;
+    let to = serde_json::from_str(required("to")?)?;
+    let records = rows
+        .into_iter()
+        .map(|row| server_auth::parse_record(row, decode_unsigned_wire_op))
+        .collect::<Result<_, _>>()?;
+    Ok(Some(RawOpsPage { scope, records, to }))
+}
+
+fn require_unsigned_wire_value(row: &Value) -> serde_json::Result<()> {
+    // serde_json's raw_value feature can interpret a special object key as a second JSON input.
+    // A receipt must come from a raw row span, even if Value materializes it from such an object.
+    if row.get(server_auth::EVIDENCE_FIELD).is_some() {
+        return Err(serde::de::Error::custom("server_auth requires a raw Ops row"));
+    }
+    Ok(())
+}
+
+fn decode_unsigned_wire_op(raw: &str) -> serde_json::Result<Op> {
+    let row: Value = serde_json::from_str(raw)?;
+    require_unsigned_wire_value(&row)?;
+    serde_json::from_value(row)
+}
+
+fn decode_legacy_frame(raw: &str) -> serde_json::Result<Frame> {
+    let frame: Value = serde_json::from_str(raw)?;
+    if frame.get("t").and_then(Value::as_str) == Some("ops")
+        && let Some(rows) = frame.get("ops").and_then(Value::as_array)
+    {
+        rows.iter().try_for_each(require_unsigned_wire_value)?;
+    }
+    serde_json::from_value(frame)
+}
+
 /// JSON facade over [`crate::replica::Replica`].
 pub struct JsonReplica(pub crate::replica::Replica);
 
@@ -634,8 +710,23 @@ impl JsonReplica {
 
     /// Frame in → frames to send (JSON array).
     pub fn on_frame(&mut self, frame_json: &str, now: i64) -> Result<String, String> {
-        let f: crate::sync::Frame = parse("frame", frame_json)?;
-        Ok(js(&self.0.on_frame(f, now)))
+        let page = decode_raw_ops_page(frame_json).map_err(|e| format!("bad frame JSON: {e}"))?;
+        let frame = match page {
+            None => decode_legacy_frame(frame_json).map_err(|e| format!("bad frame JSON: {e}"))?,
+            Some(RawOpsPage { scope, records, to }) => {
+                // The legacy store and facade output only carry Op. Refuse the whole page before
+                // Replica observes any clocks or the engine updates repair state and cursors.
+                let ops = records
+                    .into_iter()
+                    .map(|record| match record {
+                        Record::Unsigned(op) => Ok(op),
+                        Record::WithEvidence(_) => Err("server-authenticated Ops require a record-aware replica"),
+                    })
+                    .collect::<Result<_, _>>()?;
+                Frame::Ops { scope, ops, to }
+            }
+        };
+        Ok(js(&self.0.on_frame(frame, now)))
     }
 
     pub fn disconnect(&mut self) {
@@ -769,6 +860,159 @@ impl JsonReplica {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const OPS_SCOPE: &str = "space:0193a123-4567-7000-8000-000000000003";
+    const UNSIGNED_WIRE_OP: &str = r#"{
+        "id":"plain-op","kind":"future.client_record","scope":"space:0193a123-4567-7000-8000-000000000003",
+        "v":9,"\u0076":1,"hlc":"0000000003e8-0000-00000001","device_at":1000,"seq":11,
+        "payload":{"v":1,"v":2,"wide":9007199254740993,"widened":18446744073709551616,
+                   "tiny":1e-340,"zero":-0.0,"server_auth":null,"private":{"$serde_json::private::RawValue":"[7]"}}
+    }"#;
+
+    fn authored_ops_fixture() -> (Value, String) {
+        let fixtures: Vec<Value> =
+            serde_json::from_str(include_str!("../../../fixtures/server_auth/bytes/v1.json")).unwrap();
+        let fixture = fixtures.into_iter().next().unwrap();
+        let body = fixture["op_json"].as_str().unwrap().strip_suffix('}').unwrap();
+        let record = format!(r#"{body},"server_\u0061uth":{}}}"#, fixture["server_auth"]);
+        (fixture, record)
+    }
+
+    fn ops_frame(rows: &str) -> String {
+        format!(r#"{{"\u0074":"o\u0070s","\u006fps":[{rows}],"scope":"{OPS_SCOPE}","\u0074o":16}}"#)
+    }
+
+    fn assert_ops_rejected_without_mutation(input: &str) -> String {
+        let mut replica = JsonReplica::new("dev", 1);
+        let saved = UNSIGNED_WIRE_OP.replace("plain-op", "already-saved");
+        let initial =
+            Frame::Ops { scope: OPS_SCOPE.into(), ops: vec![decode_unsigned_wire_op(&saved).unwrap()], to: 11 };
+        replica.0.on_frame(initial, 1000);
+        replica.take_changes();
+
+        let cursors = replica.0.store.cursors.clone();
+        let clock = replica.0.clock.last;
+        let now = replica.0.engine.now;
+        let rows = js(&replica.0.store.ops);
+        let error = replica.on_frame(input, 10_000).unwrap_err();
+        assert_eq!(replica.0.store.cursors, cursors);
+        assert_eq!(replica.0.clock.last, clock);
+        assert_eq!(replica.0.engine.now, now);
+        assert_eq!(js(&replica.0.store.ops), rows);
+        let changes = replica.0.take_changes();
+        assert!(changes.meta.is_none() && changes.ops.is_empty() && changes.removed.is_empty());
+        error
+    }
+
+    #[test]
+    fn raw_ops_mixed_page_preserves_wire_values_and_strict_canonical_bytes() {
+        let (fixture, signed_row) = authored_ops_fixture();
+        let input = ops_frame(&format!("{UNSIGNED_WIRE_OP},{signed_row}"));
+        let page = decode_raw_ops_page(&input).unwrap().unwrap();
+        assert_eq!(page.scope, OPS_SCOPE);
+        assert_eq!(page.to, 16);
+        let [Record::Unsigned(unsigned), Record::WithEvidence(signed)] = page.records.as_slice() else {
+            panic!("expected one unsigned and one receipt-bearing record");
+        };
+        let legacy: Frame = parse("frame", &ops_frame(UNSIGNED_WIRE_OP)).unwrap();
+        let Frame::Ops { ops, .. } = legacy else { panic!("expected Ops") };
+        assert_eq!(js(unsigned), js(&ops[0]));
+
+        let evidence = signed.evidence();
+        let bytes = server_auth::canonical_bytes(
+            signed.op(),
+            fixture["instance_id"].as_str().unwrap(),
+            evidence.suite,
+            evidence.purpose,
+            evidence.key_id(),
+        )
+        .unwrap();
+        let hex = fixture["canonical_hex"].as_str().unwrap();
+        let expected: Vec<_> =
+            (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+        assert_eq!(bytes, expected);
+        assert_eq!(Some(evidence.signature()), fixture["server_auth"]["signature"].as_str());
+        assert_eq!(
+            assert_ops_rejected_without_mutation(&input),
+            "server-authenticated Ops require a record-aware replica"
+        );
+    }
+
+    #[test]
+    fn raw_ops_checks_last_row_and_header_before_rejecting_unsupported_delivery() {
+        let (_, signed_row) = authored_ops_fixture();
+        let rows = format!("{UNSIGNED_WIRE_OP},{signed_row}");
+        let valid = ops_frame(&rows);
+        for (input, expected) in [
+            (ops_frame(&format!("{rows},{{}}")), "missing field `id`"),
+            (ops_frame(&format!(r#"{rows},{{"server_auth":null}}"#)), "evidence must be a JSON object"),
+            (valid.replace(r#""\u0074o":16"#, r#""to":"16""#), "expected i64"),
+            (valid.replace(&format!(r#""scope":"{OPS_SCOPE}","\u0074o""#), r#""\u0074o""#), "missing field `scope`"),
+            (valid.replace(r#","\u0074o":16"#, ""), "missing field `to`"),
+        ] {
+            let error = assert_ops_rejected_without_mutation(&input);
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn raw_ops_cannot_hide_evidence_behind_duplicate_selectors_or_lists() {
+        for input in [
+            r#"{"t":"ops","\u0074":"pong","ops":[{"server_auth":null}],"server_time":42}"#,
+            r#"{"t":"pong","\u0074":"o\u0070s","ops":[{"server_auth":null}],"scope":"s","to":42}"#,
+            r#"{"t":"ops","ops":[{"server_\u0061uth":null}],"\u006fps":[],"scope":"s","to":42}"#,
+            r#"{"t":"ops","ops":null,"\u006fps":[{"server_auth":null}],"scope":"s","to":42}"#,
+            r#"{"t":"ops","ops":[{"server_auth":null}],"scope":"s","\u0073cope":"s","to":42}"#,
+        ] {
+            assert!(matches!(decode_raw_ops_page(input), Err(FormatError::DuplicateKey)));
+            let error = assert_ops_rejected_without_mutation(input);
+            assert!(error.contains("duplicate key"), "{error}");
+        }
+    }
+
+    #[test]
+    fn raw_ops_unsigned_frames_keep_legacy_value_decoding() {
+        for input in [
+            ops_frame(UNSIGNED_WIRE_OP),
+            format!(
+                r#"{{"t":"pong","\u0074":"ops","ops":[false],"\u006fps":[{UNSIGNED_WIRE_OP}],
+                     "scope":false,"\u0073cope":"{OPS_SCOPE}","to":16,"extra":true}}"#
+            ),
+            r#"{"t":"pong","server_time":1000,"ops":[{"server_auth":null}]}"#.into(),
+        ] {
+            assert!(decode_raw_ops_page(&input).unwrap().is_none());
+            let old_frame: Frame = parse("frame", &input).unwrap();
+            let mut legacy = JsonReplica::new("dev", 1);
+            let mut replica = JsonReplica::new("dev", 1);
+            assert_eq!(replica.on_frame(&input, 1000).unwrap(), js(&legacy.0.on_frame(old_frame, 1000)));
+            assert_eq!(replica.take_changes(), legacy.take_changes());
+        }
+    }
+
+    #[test]
+    fn raw_ops_legacy_value_cannot_supply_a_receipt_from_a_private_serde_key() {
+        use serde_json::json;
+
+        let row = UNSIGNED_WIRE_OP.replacen('{', r#"{"server_auth":null,"#, 1);
+        let wrapped = json!({"$serde_json::private::RawValue": row}).to_string();
+        let page = ops_frame(&row);
+        for input in [ops_frame(&wrapped), json!({"$serde_json::private::RawValue": page}).to_string()] {
+            assert!(decode_raw_ops_page(&input).unwrap().is_none());
+            let error = assert_ops_rejected_without_mutation(&input);
+            if parse::<Frame>("frame", &input).is_ok() {
+                assert!(error.contains("server_auth requires a raw Ops row"), "{error}");
+            }
+        }
+
+        let (_, signed_row) = authored_ops_fixture();
+        let mixed = ops_frame(&format!("{signed_row},{wrapped}"));
+        let error = assert_ops_rejected_without_mutation(&mixed);
+        if parse::<Frame>("frame", &ops_frame(&wrapped)).is_ok() {
+            assert!(error.contains("server_auth requires a raw Ops row"), "{error}");
+        } else {
+            assert!(error.contains("missing field"), "{error}");
+        }
+    }
 
     #[test]
     fn replica_history_reads_include_pending_edits_and_exclude_refused_or_removed_ops() {

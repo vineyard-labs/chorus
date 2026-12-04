@@ -13,9 +13,36 @@ pub(super) fn payload(json: &str) -> Result<Value, FormatError> {
     Ok(value)
 }
 
+/// Read each decoded object key with its raw value span, retaining duplicates for dispatch.
+pub(crate) fn object_spans(json: &str) -> Result<Vec<(String, &str)>, FormatError> {
+    let mut input = Input::new(json);
+    let mut fields = Vec::new();
+    input.space();
+    if input.first() == Some(b'{') {
+        input.object_members(|input, key, _| {
+            fields.push((key, input.token::<IgnoredAny>()?.1));
+            Ok(())
+        })?;
+        input.finish()?;
+    }
+    Ok(fields)
+}
+
+/// Read the raw element spans from an array. A non-array has no row candidates.
+pub(crate) fn array_spans(json: &str) -> Result<Vec<&str>, FormatError> {
+    let mut input = Input::new(json);
+    input.space();
+    if input.first() != Some(b'[') {
+        return Ok(Vec::new());
+    }
+    let items = input.array(|input| Ok(input.token::<IgnoredAny>()?.1))?;
+    input.finish()?;
+    Ok(items)
+}
+
 /// Probe only for a decoded top-level key. Skipping values avoids feature-dependent Value
 /// semantics and strict numeric or duplicate-key checks on unsigned input.
-pub(super) fn has_evidence(json: &str) -> Result<bool, FormatError> {
+pub(crate) fn has_evidence(json: &str) -> Result<bool, FormatError> {
     let mut input = Input::new(json);
     if !input.take(b'{') || input.take(b'}') {
         return Ok(false);
@@ -152,7 +179,7 @@ impl<'a> Input<'a> {
         self.space();
         match self.first() {
             Some(b'{') => self.object(|input, _, _| input.value(depth + 1)).map(Value::Object),
-            Some(b'[') => self.array(depth + 1).map(Value::Array),
+            Some(b'[') => self.array(|input| input.value(depth + 1)).map(Value::Array),
             _ => self.scalar(),
         }
     }
@@ -161,35 +188,46 @@ impl<'a> Input<'a> {
         &mut self,
         mut field: impl FnMut(&mut Self, &str, &str) -> Result<Value, FormatError>,
     ) -> Result<Map<String, Value>, FormatError> {
-        self.expect(b'{')?;
         let mut fields = Map::new();
-        if self.take(b'}') {
-            return Ok(fields);
-        }
-        loop {
-            let (key, key_text) = self.token::<String>()?;
+        self.object_members(|input, key, key_text| {
             if fields.contains_key(&key) {
                 return Err(FormatError::DuplicateKey);
             }
+            let value = field(input, &key, key_text)?;
+            fields.insert(key, value);
+            Ok(())
+        })?;
+        Ok(fields)
+    }
+
+    fn object_members(
+        &mut self,
+        mut field: impl FnMut(&mut Self, String, &'a str) -> Result<(), FormatError>,
+    ) -> Result<(), FormatError> {
+        self.expect(b'{')?;
+        if self.take(b'}') {
+            return Ok(());
+        }
+        loop {
+            let (key, key_text) = self.token::<String>()?;
             self.expect(b':')?;
             self.space();
-            let value = field(self, &key, key_text)?;
-            fields.insert(key, value);
+            field(self, key, key_text)?;
             if self.take(b'}') {
-                return Ok(fields);
+                return Ok(());
             }
             self.expect(b',')?;
         }
     }
 
-    fn array(&mut self, value_depth: usize) -> Result<Vec<Value>, FormatError> {
+    fn array<T>(&mut self, mut item: impl FnMut(&mut Self) -> Result<T, FormatError>) -> Result<Vec<T>, FormatError> {
         self.expect(b'[')?;
         let mut items = Vec::new();
         if self.take(b']') {
             return Ok(items);
         }
         loop {
-            items.push(self.value(value_depth)?);
+            items.push(item(self)?);
             if self.take(b']') {
                 return Ok(items);
             }

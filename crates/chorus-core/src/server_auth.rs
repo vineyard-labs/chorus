@@ -14,14 +14,14 @@ use crate::id::is_valid_id;
 use crate::op::{MAX_PAYLOAD_BYTES, Op};
 use crate::time::TimeSource;
 
-mod json;
+pub(crate) mod json;
 
 const KEY_ID_DOMAIN: &[u8] = b"chorus.server_auth.key_id\0";
 const DOMAIN: &[u8] = b"chorus.server_auth\0";
 const VERSION: u8 = 1;
 const MAX_EVIDENCE_JSON_BYTES: usize = 8192;
 const MAX_OP_JSON_BYTES: usize = 512 * 1024;
-const EVIDENCE_FIELD: &str = "server_auth";
+pub(crate) const EVIDENCE_FIELD: &str = "server_auth";
 // An escaped field name uses up to six bytes per ASCII character, plus quotes, colon and comma.
 const MAX_RECORD_JSON_BYTES: usize = MAX_OP_JSON_BYTES + MAX_EVIDENCE_JSON_BYTES + 6 * EVIDENCE_FIELD.len() + 4;
 const MAX_FIELD_BYTES: usize = 4096;
