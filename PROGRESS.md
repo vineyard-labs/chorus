@@ -23,8 +23,8 @@ History: this file and `docs/NOTES.md` were compacted on 2026-11-05. The full lo
 ## Now
 
 - **In progress:** W11-RESTORE-AUTH
-- **Owner:** GPT-6-sol, 2026-12-04
-- **Next concrete step:** Phase 2C is verified and committed. Next: make `Replica::restore`, `add_ops` and `absorb` consume whole records through the saved admission choke point, validate restore markers, keep demoted receipt-bearing rows out of `relist_unsent` and the same-device `adopt_local`/journal paths, and keep the legacy facade's saved and handoff entry points on the unsigned contract.
+- **Owner:** Claude Opus 5.5, 2026-12-04
+- **Next concrete step:** Phase 2C report item 1 is committed (whole saved records, restore-marker check, receipts kept out of the local order/adopt_local, legacy facade refuses receipts). Next: item 2 of F:/DunBuild/revisit-scratch/d488-phase2c-core-store-report.md, carry frozen records through fill_batch, break_cycle, in-flight restore batches and lossless outgoing frames; audit restoring_blobs. Orchestrator: server scans (saved_state_choke_point, device_read_choke_point) and the gate still to run.
 - **Notes:** Wave 8 built 2026-11-14/15: D-137, D-138 (D-159), D-133 (D-160), D-132 (D-162), custom emoji and the tablet panes on Android. Known follow-ups: a REST page from before a join is slow with history denied (a floor in messages::list would fix it); opaque member ids still reach other accounts with member names off (D-160); Android draws animated custom emoji as their first frame; chorus_core::emoji::valid_name is not in the FFI (Android has a regex copy). Before a gate or deploy from the main checkout: dot-source F:/DunBuild/chorus-env.ps1 first. Plan: docs/handoff/ui21-plan.md. Current orchestrator state, every lane and the merge plan live in F:/DunBuild/revisit-scratch/STATE.md (read with ORCHESTRATOR-README.md; ORCHESTRATOR-HANDOFF.md is the log).
 
 D-488/D-489 Phase 1 specifies ML-DSA-65 as the first restore receipt signing suite. The pure
@@ -46,8 +46,10 @@ demotion only clears `seq`. The current JSON facade still rejects receipt-bearin
 legacy push batches contain unsigned rows only. Compilation, focused tests and the changed-file
 gate passed on 2026-12-04; the `chaos` test now reads `Record::op()`.
 
-Next, extend saved-row admission and takeover to complete records, and freeze records into
-outbound batches. Split protected duplicate ack bookkeeping from `Stamp::apply` and preserve the
+Saved-row admission and takeover take complete records (2026-12-04, Opus): `restore`, `add_ops`
+and `absorb` keep a receipt with its body, `settle_saved` checks the restore markers, and receipt
+rows never enter the local order or `adopt_local`. The legacy facade refuses receipt-bearing saved
+or handoff rows. Next, freeze records into outbound batches (report item 2). Split protected duplicate ack bookkeeping from `Stamp::apply` and preserve the
 pre-ack read ceiling until canonical replacement. Handle protected legacy unsigned rows and
 ack/repair races. Update `Replica::take_copy`, `Projector::sync_ids`, full projection comparison,
 and snapshot identity for same-ID body replacement. A changed body must invalidate projection and

@@ -160,7 +160,7 @@ impl EvidenceV1 {
 }
 
 /// An op record ready for lossless relay. Decode from raw JSON with [`parse_record`].
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum Record {
     Unsigned(Op),
@@ -184,6 +184,12 @@ impl Record {
     }
 }
 
+impl From<Op> for Record {
+    fn from(op: Op) -> Self {
+        Self::Unsigned(op)
+    }
+}
+
 impl Deref for Record {
     type Target = Op;
 
@@ -200,7 +206,7 @@ impl Borrow<Op> for Record {
 
 /// A format-checked receipt and the single authoritative body it accompanies. Verification of
 /// the receipt and decisions about server authority belong to a separate boundary.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct RecordWithEvidence {
     #[serde(flatten)]
     op: Op,

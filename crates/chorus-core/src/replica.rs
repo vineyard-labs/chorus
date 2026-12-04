@@ -127,8 +127,15 @@ impl Replica {
 
     /// Rebuild from persisted metadata and ops: [`Replica::begin`], every row through
     /// [`Replica::add_ops`], then [`Replica::settle_saved`] — the one way a replica is built from
-    /// what is saved (r9 A), whether it is a cold start, a reload or a tab taking over.
-    pub fn restore(device_id: &str, node: u32, meta: Option<MemStore>, ops: Vec<Op>, hlc_last: Option<Hlc>) -> Replica {
+    /// what is saved (r9 A), whether it is a cold start, a reload or a tab taking over. Rows are
+    /// whole records: a saved receipt stays with its body ([`Replica::take_record_changes`]).
+    pub fn restore<R: Into<Record>>(
+        device_id: &str,
+        node: u32,
+        meta: Option<MemStore>,
+        ops: Vec<R>,
+        hlc_last: Option<Hlc>,
+    ) -> Replica {
         let mut r = Replica::begin(device_id, node, meta, hlc_last);
         r.add_ops(ops);
         r.settle_saved();
@@ -136,11 +143,13 @@ impl Replica {
     }
 
     /// The end of building a replica from what is saved, once every saved row went through
-    /// [`Replica::add_ops`]: what needs all of them. A restoring id whose op is not held goes; ops
-    /// the saved outbox does not list go back in it; a retry deadline is kept only for an op still on
-    /// its way. Nothing of a previous tab's memory is added: what is saved is the truth (r9 A).
+    /// [`Replica::add_ops`]: what needs all of them. The restore markers are checked against their
+    /// rows ([`MemStore::settle_restore_markers`]: one whose op is not held or is confirmed goes, a
+    /// demoted receipt-bearing row is a restore copy); ops the saved outbox does not list go back in
+    /// it; a retry deadline is kept only for an op still on its way. Nothing of a previous tab's
+    /// memory is added: what is saved is the truth (r9 A).
     fn settle_saved(&mut self) {
-        self.forget_dangling_restores();
+        self.store.settle_restore_markers();
         self.relist_unsent();
         let store = &self.store;
         self.engine.held.retain(|id, _| store.ops.get(id).is_some_and(|o| store.wants(o)));
@@ -149,7 +158,8 @@ impl Replica {
     /// Unconfirmed ops of this device that the metadata doesn't list go back in the outbox, in
     /// the order they were made (HLC). A browser's tabs share one store, and a tab that saved the
     /// metadata last didn't know another tab's new ops (SYNC §6.1): without this a message
-    /// written there and never sent was lost (R29).
+    /// written there and never sent was lost (R29). A receipt-bearing row is server history, never
+    /// a write of this device (D-488): it is a restore copy or nothing.
     fn relist_unsent(&mut self) {
         let listed =
             crate::sort::set(self.store.local_order.iter().map(String::as_str).chain(self.store.restoring.iter()));
@@ -157,6 +167,7 @@ impl Replica {
             .store
             .ops
             .values()
+            .filter(|r| matches!(r, Record::Unsigned(_)))
             .filter(|o| !listed.contains(o.id.as_str()) && self.store.wants(o))
             .map(|o| (o.hlc, o.id.clone()))
             .collect();
@@ -185,10 +196,15 @@ impl Replica {
     }
 
     /// Ops another tab of this browser made (sent over, SYNC §6.1): into this replica's outbox
-    /// as if made here, and out to the server when it's connected. Ones it has already are skipped.
+    /// as if made here, and out to the server when it's connected. Ones it has already are skipped,
+    /// and so is anything that is not a local op the server never stamped: a demoted restore copy
+    /// keeps the server's stamps without its `seq`, and a journal that still lists one must not make
+    /// it a fresh write of this device (D-488).
     pub fn adopt_local(&mut self, ops: Vec<Op>, now: i64) -> Vec<Frame> {
         for o in ops {
-            if !self.store.wants(&o) || self.store.ops.contains_key(&o.id) {
+            let stamped =
+                o.account_id.is_some() || o.device_id.is_some() || o.occurred_at.is_some() || o.received_at.is_some();
+            if stamped || !self.store.wants(&o) || self.store.ops.contains_key(&o.id) {
                 continue;
             }
             self.clock.observe(o.hlc, now.max(0) as u64);
@@ -198,10 +214,11 @@ impl Replica {
         self.engine.pump(&self.store)
     }
 
-    /// The copies of ops the syncing tab wrote (it saved them already): what this tab shows
-    /// catches up, and ops it evicted leave (SYNC §6.1). Nothing here is saved again.
-    pub fn absorb(&mut self, ops: Vec<Op>, removed: Vec<String>) {
+    /// The copies of ops the syncing tab wrote (it saved them already), as whole records: what this
+    /// tab shows catches up, and ops it evicted leave (SYNC §6.1). Nothing here is saved again.
+    pub fn absorb<R: Into<Record>>(&mut self, ops: Vec<R>, removed: Vec<String>) {
         for o in ops {
+            let o = o.into();
             // a confirmed copy never goes back to pending here: a broadcast is older than what
             // this tab may have heard since (a takeover does not come through here: it builds the
             // replica again from what is saved, [`Replica::restore`])
@@ -218,29 +235,20 @@ impl Replica {
                 self.store.touched.insert(id);
             }
         }
+        // a receipt-bearing copy is never this tab's unsent write
         let ops = &self.store.ops;
-        self.store.local_order.retain(|id| ops.get(id).is_some_and(|o| o.seq.is_none()));
+        self.store
+            .local_order
+            .retain(|id| ops.get(id).is_some_and(|o| matches!(o, Record::Unsigned(o) if o.seq.is_none())));
     }
 
-    /// A restoring id whose op this device does not hold can never be sent: drop it from the list
-    /// once every saved op is read, so it does not hold the restore window open for ever (D-467
-    /// rules 2 and 3 wait on that window).
-    fn forget_dangling_restores(&mut self) {
-        let ops = &self.store.ops;
-        let gone: Vec<String> =
-            self.store.restoring.iter().filter(|id| !ops.contains_key(*id)).map(str::to_string).collect();
-        for id in gone {
-            self.store.restoring.remove(&id);
-            self.store.meta_dirty = true;
-        }
-    }
-
-    /// Hold `o` as this tab's copy (from another tab, or from disk).
-    fn take_copy(&mut self, o: Op) {
-        match self.store.ops.get(&o.id) {
-            Some(Record::Unsigned(current)) if current == &o => return,
-            // The legacy tab handoff has no record format. Canonical Ops can replace this row.
-            Some(Record::WithEvidence(_)) => return,
+    /// Hold `o` as this tab's copy (from another tab, or from disk): the whole record. A proof-free
+    /// copy never takes the place of a receipt-bearing one (the legacy handoff has no record
+    /// format); canonical Ops or the syncing tab's saved record can.
+    fn take_copy(&mut self, o: Record) {
+        match (self.store.ops.get(&o.id), &o) {
+            (Some(current), _) if current == &o => return,
+            (Some(Record::WithEvidence(_)), Record::Unsigned(_)) => return,
             _ => {}
         }
         // the clock must be above anything this tab can see, or an op it makes next can sort
@@ -251,7 +259,7 @@ impl Replica {
             // a restore copy this tab did not hold yet: the engine indexes it again
             self.store.restore_version += 1;
         }
-        self.store.ops.insert(o.id.clone(), Record::Unsigned(o));
+        self.store.ops.insert(o.id.clone(), o);
     }
 
     /// Open from a snapshot (CLIENTS.md §4.3): start with the persisted metadata only, feed the
@@ -280,11 +288,12 @@ impl Replica {
         Replica { engine, store, clock, projector: Projector::new(), indexing: None }
     }
 
-    /// Persisted ops (a slice of them), each admitted against the saved metadata
+    /// Persisted rows (a slice of them), each a whole record admitted against the saved metadata
     /// ([`MemStore::admit_saved`]: saved tombstones, the saved scope list). A copy this session
     /// already holds (made while opening) wins.
-    pub fn add_ops(&mut self, ops: Vec<Op>) {
+    pub fn add_ops<R: Into<Record>>(&mut self, ops: Vec<R>) {
         for o in ops {
+            let o = o.into();
             if self.store.ops.contains_key(&o.id) || !self.store.admit_saved(&o) {
                 continue;
             }
@@ -295,7 +304,7 @@ impl Replica {
             if self.store.restoring.contains(&o.id) {
                 self.store.restore_version += 1;
             }
-            self.store.ops.insert(o.id.clone(), Record::Unsigned(o));
+            self.store.ops.insert(o.id.clone(), o);
         }
     }
 
@@ -1276,6 +1285,41 @@ mod tests {
         assert_eq!(r.store.confirmed().count(), 2, "both reached the server");
     }
 
+    /// The same-device handoff (another tab's ops, a pagehide journal replayed on rebuild) carries
+    /// only ops this device authored and the server never stamped. A demoted copy keeps the
+    /// server's stamps without its `seq`: a journal that still lists it must not turn it into a
+    /// fresh write of this device (D-488 phase 2C).
+    #[test]
+    fn adopt_local_takes_only_unstamped_local_ops() {
+        let acct = crate::id::new_id(1, [9; 10]);
+        let scope = format!("account:{acct}");
+        let mut author = Replica::new("dev", 1);
+        let (fresh, _) = author.create(member(&scope, 4, "Ash"), &now(5000), [4; 10]).unwrap();
+        let (sent, _) = author.create(member(&scope, 5, "Birch"), &now(5001), [5; 10]).unwrap();
+        let mut demoted = sent.clone();
+        demoted.account_id = Some(acct.clone());
+        demoted.device_id = Some("dev".into());
+        demoted.occurred_at = Some(5001);
+        demoted.received_at = Some(5002);
+        for only in ["account_id", "device_id", "occurred_at", "received_at"] {
+            let mut one = sent.clone();
+            match only {
+                "account_id" => one.account_id = demoted.account_id.clone(),
+                "device_id" => one.device_id = demoted.device_id.clone(),
+                "occurred_at" => one.occurred_at = demoted.occurred_at,
+                _ => one.received_at = demoted.received_at,
+            }
+            let mut leader = Replica::new("dev", 1);
+            leader.adopt_local(vec![one], 5000);
+            assert!(leader.store.ops.is_empty(), "{only} is a server stamp");
+        }
+        let mut leader = Replica::new("dev", 1);
+        leader.adopt_local(vec![demoted.clone(), fresh.clone()], 5000);
+        assert_eq!(leader.store.local_order, vec![fresh.id.clone()]);
+        assert!(!leader.store.ops.contains_key(&demoted.id));
+        assert_eq!(leader.pending_count(), 1);
+    }
+
     /// The syncing tab takes another tab's ops, the other tab takes back the confirmed copies, and
     /// when the syncing tab goes away the other one carries on from what it saved.
     #[test]
@@ -1767,7 +1811,7 @@ mod tests {
         assert!(leader.dismiss_issue(&send.id));
         let changes = leader.take_changes();
 
-        let mut follower = Replica::restore("dev", 1, changes.meta, Vec::new(), Some(changes.hlc_last));
+        let mut follower = Replica::restore("dev", 1, changes.meta, Vec::<Op>::new(), Some(changes.hlc_last));
         let (edit, _) = follower
             .create(
                 NewOp {

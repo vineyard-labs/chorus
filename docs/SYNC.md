@@ -602,6 +602,15 @@ remove the paths.
   removes a newer saved copy (`an_old_tombstone_never_deletes_a_newer_saved_copy`). Guarded by
   `crates/chorus-server/tests/saved_state_choke_point.rs`, a scan of core, the web client and the
   Android data layer with a planted second builder of each kind.
+  Saved rows are whole records (D-488 Phase 2C): `admit_saved` admits or refuses a receipt with its
+  body, and treats a receipt-bearing row as a server copy even after a demotion cleared its `seq`
+  (a tombstone never removes it; a lost scope forgets it). `settle_saved` then checks the restore
+  markers (`MemStore::settle_restore_markers`): a marker whose row is missing or confirmed goes, an
+  unconfirmed receipt-bearing row without one gets it back, and no receipt-bearing row stays in the
+  local order. `relist_unsent` and `adopt_local` never make server history a fresh write of this
+  device: `adopt_local` takes only ops without server stamps, since a demoted copy keeps them. The
+  legacy JSON facade's `restore`, `add_ops`, `absorb` and `adoptLocal` refuse a row that carries a
+  receipt rather than drop it (`raw_ops_legacy_saved_and_handoff_entry_points_refuse_receipts`).
 - **One writer of the shared metadata.** Only the syncing tab saves the metadata (outbox, tombstones,
   cursors, scopes, refusals, deadlines). A tab that follows saves only the ops it makes and sends
   them to the syncing tab. A person's action there that changes the shared metadata — dismissing a

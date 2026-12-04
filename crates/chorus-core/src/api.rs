@@ -35,6 +35,24 @@ fn parse_ops(s: &str) -> Result<Vec<Op>, String> {
     serde_json::from_str(s).map_err(|e| format!("bad ops JSON: {e}"))
 }
 
+/// The legacy facade's saved and handoff rows (`restore`, `add_ops`, `absorb`, `adopt_local`) are
+/// unsigned ops. `Op` ignores unknown keys, so a row carrying a receipt would be stored without it
+/// and could later be sent again as unsigned history: refuse the whole list before any of it is
+/// applied (D-488). Only text that could name the key, even escaped, is scanned row by row.
+fn parse_unsigned_rows(s: &str) -> Result<Vec<Op>, String> {
+    use server_auth::json::{array_spans, has_evidence};
+
+    if s.contains(server_auth::EVIDENCE_FIELD) || s.contains(r"\u") {
+        let bad = |e: FormatError| format!("bad ops JSON: {e}");
+        for row in array_spans(s).map_err(bad)? {
+            if has_evidence(row).map_err(bad)? {
+                return Err("server-authenticated rows require a record-aware replica".into());
+            }
+        }
+    }
+    parse_ops(s)
+}
+
 pub fn version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
@@ -637,7 +655,7 @@ impl JsonReplica {
         hlc_last: &str,
     ) -> Result<JsonReplica, String> {
         let meta = if meta_json.trim().is_empty() { None } else { Some(parse("meta", meta_json)?) };
-        let ops = if ops_json.trim().is_empty() { vec![] } else { parse_ops(ops_json)? };
+        let ops = if ops_json.trim().is_empty() { vec![] } else { parse_unsigned_rows(ops_json)? };
         let hlc = if hlc_last.is_empty() { None } else { Some(hlc_last.parse().map_err(|e| format!("{e}"))?) };
         Ok(JsonReplica(crate::replica::Replica::restore(device_id, node, meta, ops, hlc)))
     }
@@ -651,7 +669,7 @@ impl JsonReplica {
 
     /// A slice of persisted ops (JSON array).
     pub fn add_ops(&mut self, ops_json: &str) -> Result<(), String> {
-        let ops = parse_ops(ops_json)?;
+        let ops = parse_unsigned_rows(ops_json)?;
         self.0.add_ops(ops);
         Ok(())
     }
@@ -680,14 +698,14 @@ impl JsonReplica {
 
     /// Ops another tab of this browser made (JSON array) → frames to send (SYNC §6.1).
     pub fn adopt_local(&mut self, ops_json: &str, now: i64) -> Result<String, String> {
-        let ops = parse_ops(ops_json)?;
+        let ops = parse_unsigned_rows(ops_json)?;
         Ok(js(&self.0.adopt_local(ops, now)))
     }
 
     /// The syncing tab's saved op copies (JSON array) and evicted ids (JSON array), as it broadcast
     /// them. Not a takeover: that builds the replica again from what is saved.
     pub fn absorb(&mut self, ops_json: &str, removed_json: &str) -> Result<(), String> {
-        let ops = parse_ops(ops_json)?;
+        let ops = parse_unsigned_rows(ops_json)?;
         let removed: Vec<String> = parse("removed ids", removed_json)?;
         self.0.absorb(ops, removed);
         Ok(())
@@ -1061,6 +1079,182 @@ mod tests {
         canonical.payload = serde_json::json!({"purged": true});
         replica.on_frame(Frame::Ops { scope, ops: vec![canonical.clone()], to }, 1002);
         assert_eq!(replica.take_changes().ops, vec![canonical]);
+    }
+
+    fn reconcile_welcome(scope: &str) -> Frame {
+        Frame::Welcome {
+            server_time: 10_001,
+            epoch: "restored".into(),
+            account_id: "device-account".into(),
+            offset_ms: 0,
+            scopes: vec![scope.into()],
+            max_seq: Default::default(),
+            reconcile: true,
+            core_min: String::new(),
+            read_only: None,
+        }
+    }
+
+    /// A mixed page, then a reconcile that demotes both rows, saved in one take.
+    fn demoted_save() -> (Value, Op, Op, crate::replica::Changes<Record>) {
+        let (fixture, signed_row) = authored_ops_fixture();
+        let RawOpsPage { scope, records, to } =
+            decode_raw_ops_page(&ops_frame(&format!("{UNSIGNED_WIRE_OP},{signed_row}"))).unwrap().unwrap();
+        let unsigned = records[0].op().clone();
+        let signed = records[1].op().clone();
+        let mut replica = Replica::new("dev", 1);
+        replica.on_records(&scope, records, to, 10_000);
+        replica.on_frame(reconcile_welcome(&scope), 10_001);
+        (fixture, unsigned, signed, replica.take_record_changes())
+    }
+
+    /// What a record-aware host reads back after a restart: each row as Rust wrote it, the saved
+    /// rows through the strict reader with the persisted-array decoder for proof-free rows.
+    fn reread_saved(changes: &crate::replica::Changes<Record>) -> (crate::sync::MemStore, Vec<Record>) {
+        let meta = serde_json::from_str(&js(changes.meta.as_ref().unwrap())).unwrap();
+        let rows =
+            changes.ops.iter().map(|r| server_auth::parse_record(&js(r), serde_json::from_str).unwrap()).collect();
+        (meta, rows)
+    }
+
+    fn assert_parked_restore_copies(replica: &Replica, fixture: &Value, signed: &Op, order: &[&str]) {
+        let Some(Record::WithEvidence(held)) = replica.store.ops.get(&signed.id) else {
+            panic!("the receipt did not survive the reopen");
+        };
+        assert_authored_record(held, fixture);
+        assert_eq!(held.op().seq, None);
+        assert_eq!(replica.store.restoring.iter().collect::<Vec<_>>(), order);
+        assert!(replica.store.local_order.is_empty(), "a restore copy is not a fresh local write");
+        assert_eq!(replica.store.pending_records(false).count(), 0);
+        assert_eq!(replica.store.pending_records(true).map(|r| r.id.as_str()).collect::<Vec<_>>(), order);
+        for read in [Read::Content, Read::Issue, Read::Status] {
+            assert!(replica.store.readable(&signed.id, read).is_none());
+        }
+    }
+
+    #[test]
+    fn raw_ops_saved_records_reopen_as_restore_copies_after_a_restart() {
+        let (fixture, unsigned, signed, saved) = demoted_save();
+        let (meta, rows) = reread_saved(&saved);
+        let order = [unsigned.id.as_str(), signed.id.as_str()];
+
+        let restored = Replica::restore("dev", 1, Some(meta.clone()), rows.clone(), Some(saved.hlc_last));
+        let mut sliced = Replica::begin("dev", 1, Some(meta), Some(saved.hlc_last));
+        sliced.add_ops(rows[..1].to_vec());
+        sliced.add_ops(rows[1..].to_vec());
+        sliced.adopt(None);
+        for mut replica in [restored, sliced] {
+            assert_parked_restore_copies(&replica, &fixture, &signed, &order);
+            let reopened = replica.take_record_changes();
+            assert!(reopened.ops.is_empty() && reopened.removed.is_empty() && reopened.meta.is_none());
+        }
+    }
+
+    #[test]
+    fn raw_ops_saved_restore_markers_are_checked_against_their_rows() {
+        let (fixture, unsigned, signed, saved) = demoted_save();
+        let (meta, rows) = reread_saved(&saved);
+        let scope = signed.scope.clone();
+        let mut confirmed = unsigned.clone();
+        confirmed.id = "confirmed-op".into();
+        confirmed.seq = Some(12);
+        let mut disk = rows.clone();
+        disk.push(Record::Unsigned(confirmed.clone()));
+
+        // The receipt's marker is lost, it is listed as a fresh write and a stale tombstone names
+        // it; other markers name a confirmed row and a row the disk no longer has.
+        let mut broken = meta.clone();
+        broken.restoring = vec![unsigned.id.clone(), confirmed.id.clone(), "gone-op".into()].into();
+        broken.local_order = vec![signed.id.clone()];
+        broken.dropped.insert(signed.id.clone());
+        let mut replica = Replica::restore("dev", 1, Some(broken), disk, Some(saved.hlc_last));
+        let order = [unsigned.id.as_str(), signed.id.as_str()];
+        assert_parked_restore_copies(&replica, &fixture, &signed, &order);
+        assert_eq!(replica.store.ops[&confirmed.id].op(), &confirmed);
+        assert!(replica.store.dropped.is_empty(), "a tombstone never removes server history");
+        let repaired = replica.take_record_changes();
+        assert!(repaired.ops.is_empty() && repaired.removed.is_empty());
+        let repaired = repaired.meta.expect("the checked markers are saved");
+        assert_eq!(repaired.restoring.iter().collect::<Vec<_>>(), order);
+        assert!(repaired.local_order.is_empty() && repaired.dropped.is_empty());
+
+        // A scope the account lost takes a receipt-bearing copy with it, marker or not.
+        let mut lost = meta;
+        lost.scopes = vec!["space:another".into()];
+        lost.restoring = vec![unsigned.id.clone()].into();
+        let mut replica = Replica::restore("dev", 1, Some(lost), rows, Some(saved.hlc_last));
+        assert!(replica.store.ops.is_empty() && replica.store.restoring.is_empty());
+        assert!(replica.store.local_order.is_empty());
+        let mut removed = replica.take_record_changes().removed;
+        removed.sort();
+        let mut expected = vec![unsigned.id.clone(), signed.id.clone()];
+        expected.sort();
+        assert_eq!(removed, expected);
+        assert_ne!(scope, "space:another");
+    }
+
+    #[test]
+    fn raw_ops_tab_absorb_takes_whole_records_and_keeps_receipts_out_of_the_outbox() {
+        let (fixture, signed_row) = authored_ops_fixture();
+        let page = ops_frame(&signed_row);
+        let RawOpsPage { records, .. } = decode_raw_ops_page(&page).unwrap().unwrap();
+        let op = records[0].op().clone();
+        let mut follower = Replica::new("dev", 1);
+        follower.absorb(records, Vec::new());
+        let Record::WithEvidence(held) = &follower.store.ops[&op.id] else { panic!("expected the receipt") };
+        assert_authored_record(held, &fixture);
+
+        // The syncing tab saved a refreshed receipt: the whole record is replaced.
+        let signature = fixture["server_auth"]["signature"].as_str().unwrap();
+        let replacement = format!("B{}", &signature[1..]);
+        let RawOpsPage { records: refreshed, .. } =
+            decode_raw_ops_page(&page.replace(signature, &replacement)).unwrap().unwrap();
+        follower.absorb(refreshed.clone(), Vec::new());
+        let Record::WithEvidence(held) = &follower.store.ops[&op.id] else { panic!("expected the receipt") };
+        assert_eq!(held.op(), &op);
+        assert_eq!(held.evidence().signature(), replacement);
+
+        // An older demoted broadcast never takes a confirmed copy's place.
+        let mut demoted = refreshed[0].clone();
+        demoted.set_local_seq(None);
+        follower.absorb(vec![demoted.clone()], Vec::new());
+        assert_eq!(follower.store.ops[&op.id].seq, op.seq);
+
+        // A tab that did not hold it keeps the demoted copy, never as its own unsent write.
+        let mut fresh = Replica::new("dev", 1);
+        fresh.store.local_order.push(op.id.clone());
+        fresh.absorb(vec![demoted.clone()], Vec::new());
+        assert_eq!(fresh.store.ops[&op.id], demoted);
+        assert!(fresh.store.local_order.is_empty());
+        assert_eq!(fresh.store.pending_records(false).count(), 0);
+    }
+
+    #[test]
+    fn raw_ops_legacy_saved_and_handoff_entry_points_refuse_receipts() {
+        let (fixture, escaped) = authored_ops_fixture();
+        let plain = escaped.replace(r#""server_\u0061uth""#, r#""server_auth""#);
+        assert_ne!(plain, escaped);
+        // Proof-free rows may name server_auth below the top level and use escapes.
+        let unsigned = fixture["op_json"].as_str().unwrap();
+        let nested = unsigned.replacen(r#""id":""#, r#""id":"nested-"#, 1).replacen(
+            r#""payload":{"#,
+            r#""payload":{"server_auth":"caf\u00e9","#,
+            1,
+        );
+        assert_ne!(nested, unsigned);
+        let fine = format!("[{unsigned},{nested}]");
+        assert_eq!(JsonReplica::restore("dev", 1, "", &fine, "").unwrap().0.store.ops.len(), 2);
+
+        for row in [&escaped, &plain] {
+            let rows = format!("[{unsigned},{row}]");
+            let refused = |e: String| assert!(e.contains("require a record-aware replica"), "{e}");
+            refused(JsonReplica::restore("dev", 1, "", &rows, "").err().unwrap());
+            let mut replica = JsonReplica::begin("dev", 1, "", "").unwrap();
+            refused(replica.add_ops(&rows).unwrap_err());
+            refused(replica.absorb(&rows, "[]").unwrap_err());
+            refused(replica.adopt_local(&rows, 1000).unwrap_err());
+            assert!(replica.0.store.ops.is_empty() && replica.0.store.local_order.is_empty());
+        }
     }
 
     #[test]

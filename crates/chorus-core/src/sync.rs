@@ -1813,15 +1813,20 @@ impl MemStore {
     /// - a row a saved tombstone names that the server never stamped was given up: it is not loaded
     ///   and leaves the disk (`removed`) — a journal or a late write may have put it back;
     /// - a server copy of a tombstoned op is newer than the tombstone: the tombstone goes, the copy
-    ///   stays (a tombstone names one op id and never removes a newer copy);
+    ///   stays (a tombstone names one op id and never removes a newer copy). A receipt-bearing row
+    ///   is a server copy even after a demotion cleared its `seq` (D-488);
     /// - a confirmed row or a restore copy of a scope the saved list no longer names is forgotten
-    ///   (the account lost it; [`ClientStore::forget`] semantics); the device's own unsent ops stay,
-    ///   to be refused with a reason. Without a saved scope list nothing is filtered by scope.
+    ///   (the account lost it; [`ClientStore::forget`] semantics), and so is a receipt-bearing row
+    ///   whose restore marker was lost; the device's own unsent ops stay, to be refused with a
+    ///   reason. Without a saved scope list nothing is filtered by scope.
     ///
-    /// True when `o` belongs in the replica.
-    pub(crate) fn admit_saved(&mut self, o: &Op) -> bool {
+    /// The whole record is admitted or not: its receipt is never split from its body here.
+    /// True when `record` belongs in the replica.
+    pub(crate) fn admit_saved(&mut self, record: &Record) -> bool {
+        let o = record.op();
+        let server_copy = o.seq.is_some() || matches!(record, Record::WithEvidence(_));
         if self.dropped.contains(&o.id) {
-            if o.seq.is_none() {
+            if !server_copy {
                 self.removed.insert(o.id.clone());
                 return false;
             }
@@ -1830,13 +1835,53 @@ impl MemStore {
         }
         if !self.scopes.is_empty() && !self.scopes.contains(&o.scope) {
             let restoring = self.restoring.remove(&o.id);
-            if restoring || o.seq.is_some() {
+            if restoring || server_copy {
                 self.meta_dirty |= restoring;
                 self.removed.insert(o.id.clone());
                 return false;
             }
         }
         true
+    }
+
+    /// The saved restore markers checked against the rows they name, once every saved row went
+    /// through [`MemStore::admit_saved`] (the end of the one builder, `Replica::settle_saved`):
+    /// - a marker whose row this device does not hold, or whose row is confirmed, goes: it can never
+    ///   be sent, and would hold the restore window open for ever (D-467 rules 2 and 3 wait on it);
+    /// - an unconfirmed receipt-bearing row is a restore copy (only a demotion makes one, D-488):
+    ///   when the saved list lost its marker it gets it back, after the listed ones, by clock;
+    /// - a receipt-bearing row is never a fresh write of this device: it leaves the local order.
+    pub(crate) fn settle_restore_markers(&mut self) {
+        let ops = &self.ops;
+        let stale: Vec<String> = self
+            .restoring
+            .iter()
+            .filter(|id| ops.get(*id).is_none_or(|o| o.seq.is_some()))
+            .map(str::to_string)
+            .collect();
+        let mut unmarked: Vec<(crate::hlc::Hlc, String)> = ops
+            .values()
+            .filter(|r| matches!(r, Record::WithEvidence(_)) && r.seq.is_none() && !self.is_restoring(&r.id))
+            .map(|r| (r.hlc, r.id.clone()))
+            .collect();
+        crate::sort::ord(&mut unmarked);
+        let listed = self.local_order.len();
+        self.local_order.retain(|id| !matches!(ops.get(id), Some(Record::WithEvidence(_))));
+        if stale.is_empty() && unmarked.is_empty() && listed == self.local_order.len() {
+            return;
+        }
+        for id in stale {
+            self.restoring.remove(&id);
+        }
+        if !unmarked.is_empty() {
+            self.restore_version += 1;
+        }
+        for (_, id) in unmarked {
+            // who may read it changed: a restore copy of another account is not shown (`admits`)
+            self.touched.insert(id.clone());
+            self.restoring.push(id);
+        }
+        self.meta_dirty = true;
     }
 
     /// Whether `id` is on the restoring list: every "is this op being restored" question of the
