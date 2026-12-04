@@ -1134,8 +1134,23 @@ and no key change becomes due. After one full repair offer the incomplete-keys A
 applies after a server restore. An absent page never publishes an empty vote.
 For the frozen replay defer only the newly observed revocation(s) in the same cut. Apply all
 earlier restrictions, raw reset warnings and fork rules. On its accepted path to the last
-held epoch H, the device attests B's exact validated steps through H and exact validated
-admission/rewrap refs for strict ancestors of H. Exclude B's grants of H. Freeze once per
+held epoch H, the device attests only refs inside the cut's **scope** (r7). The scope starts at
+the cut's **base**: the newest epoch on that path that equals or is an ancestor of this
+device's head and of every counting checkpoint of its account in that space that it knows.
+The device attests:
+
+- B's exact validated steps from the base through H;
+- B's exact validated admission/rewrap refs whose target lies from the base up to a strict
+  ancestor of H;
+- every B-signed ref that is a `dep` or `exposure` ref of this device's current effective
+  rows, wherever it lies.
+
+The cut header records the base. A ref outside the scope is never negative evidence
+(D-494). A device whose head or checkpoint lies below the base freezes its own cut, so it
+does not need the older refs. A headless device that would start below the base finds those
+refs unknown, so it holds and asks. A cut therefore grows with what changed since the
+account's oldest head in the space, plus the current rows' dependencies, and not with B's
+lifetime. Exclude B's grants of H. Freeze once per
 (space, B, r, device); later deliveries cannot be added to that device's observation.
 Persist it independently of its head before using it or publishing a checkpoint.
 
@@ -1479,7 +1494,10 @@ under the new root. A revoked device's head is never imported. A carried head ma
 
 **Account boundary register.** Keep one separate account-scoped `key.space_limit` for each space.
 Its MAC binds scope, updating device, current account root, CAS base (null at initialization as defined under Register carry) and the digest of the new boundary tree. For each (B, r, root kid)
-the pages identify each device's immutable observation and exact permitted refs. Record
+the pages identify each device's immutable observation and exact permitted refs. A cut
+header names its writer, base, cutoff, digest and frozen head. A permit row names one ref
+once, with the sorted set of devices whose cuts permit it. A writer's cut is its header plus
+the permit rows whose set includes it, so identical refs are never repeated per device. Record
 the updating device in the MAC and require it to match the op author. The server compares
 `prev` with the current digest and checks the applied root in one transaction. The version
 is the §4.9 authority-object digest (`auth:null`). An ordinary update may add only its
@@ -1558,19 +1576,31 @@ on demand; absence of a materialized veto is never proof of active membership. C
 duplicate refs. Local archives and the append-only op log retain originals. Re-anchoring
 never sheds a live dependency to meet a budget.
 
-Per pointer, cap the complete reachable state at 16,384 rows and 8 MiB of canonical rows,
-4 KiB per serialized node. Cap a cold verification of one space (both pointers, branch
-paths, version checks and externally fetched statements combined) at 32 MiB and 32,768
-distinct objects. Check counters while fetching; following another pointer does not reset
-them. One inserted/deleted row rewrites at most 96 nodes (384 KiB), independent of the
+Per space, cap the two pointers **together** (state tree plus register, including path rows)
+at 16,384 rows and 8 MiB of canonical rows, with 4 KiB per serialized node (r7). Cap a cold
+verification of one space (both pointers, branch paths, version checks and externally fetched
+statements combined) at 32 MiB and 32,768 distinct objects. Each row references at most one
+statement, so the objects fit: at most 16,384 nodes plus 16,384 referenced statements. Before
+publishing either pointer, the writer checks the space's combined cold-proof cost (objects
+and bytes, including referenced statements and branch paths) against the import cap, so a
+pointer its writer was allowed to publish can always be imported. The server refuses a
+pointer whose row count, together with the other pointer of that space, exceeds the cap.
+Check counters while fetching; following another pointer does not reset them. One inserted/deleted row rewrites at most 96 nodes (384 KiB), independent of the
 number of previous checkpoints. A many-row update pays once per changed path; account
 log size over its lifetime still grows with accepted changes. No historical op is erased.
 The server validates new paths using stored aggregates and validated child extrema; a
 pointer publication reuses that validation. Devices validate the same bounds independently.
 
-At a limit first compact eligible rows. If the result or the cold proof still exceeds its
-budget, retain the last complete pointer, stop the import/update and offer the incomplete-
-keys Ask on the current held epoch. Never take a truncated set or publish a partial head.
+At a limit, first compact eligible rows and advance cut bases that every head and counting
+checkpoint has passed. Compaction keeps every effective boundary, meaning every permit or
+retirement that an active row, receipt, fork or pending action still uses. If the result
+still exceeds its budget, a writer **refuses its own publication**. It retains the last
+complete pointer and keeps its journal and its own observation in local use. It never
+publishes a truncated cut or a partial head, and it lists the space under the existing
+incomplete-keys entry in Sync issues. A reader whose import would exceed the budget stops the
+import and keeps the last complete state. It treats what it could not import as unknown
+(D-494): it holds the affected writes and offers the incomplete-keys Ask on the current held
+epoch. Nothing is dropped silently, and a bound never makes a key change due.
 A person may use the displayed current roster subject to the ordinary promotion, exposure
 and entitlement checks; queue writes whose checks still need missing evidence and request
 a fresh member admission or replacement epoch. A current-only Ask can remain local when
@@ -1994,12 +2024,17 @@ new messages until a person gives it keys.
     cut after writer revocation; a new device with only an Ask cannot invent the missing cut. Concurrent
     boundaries on different branches each apply only on their own branch, plus the common prefix. Unattested additions, missing pages, stale
     CAS and a carry omitting the register never widen it.
-  - 1,025 and 2,049 boundaries survive a head write, null checkpoint and root change. Include
-    enough accepted grant refs to exceed 256 KiB in one signer's permission set. Replay a head
+  - A register with many cuts survives a head write, a null checkpoint and a root change.
+    Exercise a cut over the combined row cap (refused at the writer, journal kept, existing
+    Sync issues entry, readers hold and Ask) and one node over 4 KiB (refused). Coalesced refs
+    across three devices appear once, with a device set. A long-lived space where B made
+    thousands of grants before the oldest head keeps each new cut within the changed scope.
+    Replay a head
     checkpoint naming the winning register while supplying only its predecessor: repair once, then show the incomplete-keys Ask. Truncate
     or reorder nodes, substitute another scope, break balance or omit a cut header: refuse. Crash
     between page upload and pointer publication: the previous pointer remains usable.
-  - `bounded_checkpoint`: change one row in a 16,384-row tree, including a delete that
+  - `bounded_checkpoint`: in a space whose two pointers total 16,384 rows, each row citing a
+    distinct statement, a cold import fits the 32,768-object cap. Change one row, including a delete that
     rebalances ancestors; count uploaded nodes and bytes against SPEC §9. Re-anchor 100
     successive keeps, then revoke an intermediate signer: the dependent current row still
     needs its exact permission. Compact an unused cut; replay the old pointer/grant:
