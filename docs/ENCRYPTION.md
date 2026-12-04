@@ -1364,7 +1364,7 @@ under the new root. A revoked device's head is never imported. A carried head ma
 
 **Account boundary register.** Keep one separate account-scoped `key.space_limit` for each space.
 Its MAC binds scope, updating device, current account root, previous register digest (null only for the first
-update since setup/reset) and the new digest of the boundary pages. For each (B, r, root kid)
+update since setup/reset or the uninitialized base defined under Register carry) and the new digest of the boundary pages. For each (B, r, root kid)
 the pages identify each device's immutable observation and exact permitted refs. Record
 the updating device in the MAC and require it to match the op author. The server compares
 `prev` with the current digest and checks the applied root in one transaction. The version
@@ -1377,17 +1377,28 @@ must verify under the applied root, or the original root on the adopted chain wi
 exact version bound by the current carry. Updates under a new root start from the carried
 version as specified below.
 
-On an ordinary account root change the stage 3 portion of the carry must name the exact
-current applied register of **every** initialized space, even when its writer is being revoked,
-all device checkpoints are null or no participant device is online. Compare the complete set
-and digests atomically with root application; a racing update or omission is a conflict.
-For §4.11 test 4 and §4.8’s carry row these register ops are eligible as a separate E5
-ref type with auth:null, under the prior root or named with its digest by the prior carry.
-This exact-set test applies only to space registers. Retry from the applied state. This carries restrictions only, independently of all head
-winners. The receiving device requires the authenticated carry and its referenced pages;
-missing evidence permits no old signature. If retirement facts cannot be loaded, hold automatic authority uses for that space pending repair. A first register under an ordinary root is valid only when the complete authenticated carry has no register for this space. A reset starts without old permissions. A later
-Ask can vouch for its displayed roster only. A device pins its eligible branch observations and proved conflicts across Forget, checkpoint replacement and carry. As elsewhere a server withholding
-all signs of a later update from a device with no pin can present a stale view (§1.3).
+**Register carry (D-493, E5 amendment to §4.11 test 4).** The rotating device syncs its
+account, then names one applied register for every space it knows is initialized, even
+across Forget. The server checks eligibility and digest of a *named* version. It applies
+the root even if a register changed or was initialized while the batch was in flight. No
+exact-set comparison. At application start each space's new-root CAS base at its carried
+digest, null if omitted. Old-root writes now receive `stale_key`. A surviving device with
+a racing applied update replays its still-valid journal entries against that base under
+the new root. Duplicate attestations add nothing. An own-device sign-out must rebuild
+as in Role transitions before treating carried data as eligible.
+
+Readers verify the complete authenticated carry and sync the account log. Compare against
+known register versions (including pins, checkpoint limits and old-root changes in that
+sync). A carried ancestor, omitted initialized space or incomparable version cannot erase
+known restrictions, resurrect compacted refs, or satisfy a checkpoint requiring the later
+version. Repair the difference, revalidate term ends and republish from eligible journals;
+hold affected automatic uses until reconciled. After one full repair offer the incomplete-
+keys Ask, with known vetoes/role ceilings intact, or obtain fresh member evidence. On a
+new device a genuinely missing cut gives zero permission for the corresponding revocation.
+Never infer an empty, fully permissive register. Setup/reset has no carried permissions.
+If the operator withholds all evidence of a newer version from a device without a pin, the
+ordinary stale-view limit applies. A missing register cannot hold another space or the
+account's root change hostage.
 
 **Committed pages and limits (E5).** Each state/register pointer names an immutable
 content-addressed AVL tree in the account scope. One node holds one distinct row, left and
@@ -1834,6 +1845,13 @@ new messages until a person gives it keys.
   `internal_view_removed_before_start`: the owner gives a guest `view`, then removes it before
   `start` is applied: no epoch is due and the held writes are sealed under `P`.
 - `mac.json`: null and non-null `sealed.state`, and `space-limit` with null and non-null prev. Change each bound field and require failure.
+- `keys/carry.json` `carry_register_races_root` (D-493): build the root naming register
+  V, apply V+1, then apply the root. No conflict. Checkpoint V+1 cannot use V. Its surviving
+  writer republishes against V and the reader reconciles before L2. Repeat when the first
+  register arrives during rotation and the carry omits the space. A fully withheld version
+  leads to repair then the warned Ask, never permission below a revocation. Reject wrong
+  account, digest, duplicate scope, or uncarried older-root register. An E4-only account
+  runs the signed-off audience tests unchanged.
 - `keys/carry.json` `carry_sealed_ref` (D-472 r2): a root batch whose carry names one
   `key.sealed` written under the previous root, with its authority object (`"auth":null`) and the
   digest of it, accepted by the server and counted by devices; the same object with `auth`
@@ -2148,7 +2166,7 @@ checks use plain fields only; MACs and signatures are checked by devices (§4.11
 | `key.recovery` (account) | `{rid, kind: code \| shares, public, private, threshold?, holders?, epoch, mac}`; `private` = the PKCS#8 private half wrapped under `Krec` or `Kf`; `mac` under `Kmac` of `epoch` (`recovery`); its own record only when made apart from a root, else carried in that `key.root`'s `recovery` (§4.2) | kind | P-256 public; `private` well formed; shares: 2 ≤ threshold ≤ holders ≤ 10, each holder an account (§5.8); `epoch` an applied root; `mac` 43 characters. |
 | `key.token` (account) | `{token_id, root, ring, revoked, mac}`; `ring` = the token key `TK` (§6.9) wrapped under the `Ring` of `root`; `mac` under `Kmac` of `root` (`token`) | `token_id` | The token is the account's and has content access; `root` is an applied root. |
 | `key.audience` (account) | `{family, epoch, kid, root, ring, prev, members, mac, open?}`; `root` is the kid of the root it is written under; `ring` wraps this key under that root's Ring; `prev` wraps the previous family key under this one, null if and only if `epoch` = 1 or this is the family's first epoch under a `reset` root (§4.3); `members` is sorted distinct account ids (§4.3), empty for `open` and card families; `open` is b64 of the 32-byte key, on `open` only; MAC purpose `audience`. A recipient receives exactly `{family, epoch, kid, prev}`, plus `open` for that family; never `root`, `ring`, `members`, `mac` or any other account's grants. | `family\|epoch` | Own valid family; 1 ≤ epoch < 2³² and epoch = latest + 1, else `conflict`; root is the current applied root, else `stale_key`; a successor at a root change only in that root's batch, except that the first epochs under a `setup` or `reset` root are their own batch after the root (§4.3), as is a family's epoch 1 when it has none yet (the first sealing of an account sealed before E4, or a bucket made later, §4.3 "Which families exist"), and a removal's or revocation's successors as one batch (§4.11), applied together or refused together; `prev` null if and only if epoch = 1 or no epoch of the family names this `reset` root yet (the server reads the root's plain `reason`); key ids 22 characters, mac 43; ring/prev well-formed wraps; members sorted with none twice, each in the account's admitted membership of that family (§4.3), else `conflict` (an account left out is never a reason to refuse); open 43 characters decoding to 32 bytes and only on open. Devices independently verify the MAC and membership. |
-| `key.carry` (account) | `{root, part, parts, ops}`; `root` is the new root's kid; `parts` an integer 1 ≤ parts < 2¹⁶; `part` an integer 0 ≤ part < parts; `ops` this part's slice of one list sorted by ref, of `[ref, digest]` pairs, `ref` = `op:<op id>`, one per carried op (§4.9, §4.11). No MAC of its own: the root's `carry_mac` binds the identifier of all its parts. Empty `ops` is valid (one part). From E4 `key.root` also carries `carry` (that identifier, 43 characters, null if and only if `reason` is `setup` or `reset`), `posts` (the post fingerprint, §4.9, §4.11 "Posts", 43 characters, null at `setup` and `reset` and from a device that disagrees; D-338), `seen` (an integer, the writer's cursor of the account's scope, SYNC §4.4, when it built the batch; null with `posts`, under `carry_mac`) and `carry_mac` (`root-carry`, §4.9, null with `carry`); stage 1's root fields, MAC and signatures are unchanged. | `root\|part` (immutable) | Only in the same push batch as the `key.root` it names and that root's family successors, applied together with them or refused with them; every part from 0 to parts − 1 present, with the same parts; the whole list sorted by ref with none twice; each part ≤ 256 KiB; every ref passes §4.11's carry test 4, the one statement of it: an applied op of the account carrying `auth`, of an audience-setting kind (§4.11), never a post kind, or (stage 3) an applied `key.sealed` of the account whose `device` no root since the last reset names in `revoked`, at most one per (scope, device); each digest the server's own computation over the stored op (§4.9; a `key.sealed`'s authority object has `auth` null); each ref's op written under the previous root (`auth.e` = this root's epoch − 1; for a `key.sealed`, its `root` the previous root's kid) or named, with the same digest, in the previous root's carry, else `conflict`; the root's `carry` equal to the identifier of the parts; the root's `posts` 43 characters and `seen` an integer 0 ≤ seen < 2⁵³, both null or neither, both null if `carry` is; nothing else about them (the server never compares `posts` or `seen` with its log, §4.11 "Posts"); nothing about which ops win their parts or which are left out (§4.11 "What the server refuses"); a `key.root` other than `setup` or `reset` of an account that has any `key.audience` or (stage 3) any `key.sealed` refused without them. The server checks shape, references, digests and completeness; devices check the identifier, digests, MACs and the chain. See §4.4, Account boundary register, for the E5 register refs and atomic completeness check. |
+| `key.carry` (account) | `{root, part, parts, ops}`; `root` is the new root's kid; `parts` an integer 1 ≤ parts < 2¹⁶; `part` an integer 0 ≤ part < parts; `ops` this part's slice of one list sorted by ref, of `[ref, digest]` pairs, `ref` = `op:<op id>`, one per carried op (§4.9, §4.11). No MAC of its own: the root's `carry_mac` binds the identifier of all its parts. Empty `ops` is valid (one part). From E4 `key.root` also carries `carry` (that identifier, 43 characters, null if and only if `reason` is `setup` or `reset`), `posts` (the post fingerprint, §4.9, §4.11 "Posts", 43 characters, null at `setup` and `reset` and from a device that disagrees; D-338), `seen` (an integer, the writer's cursor of the account's scope, SYNC §4.4, when it built the batch; null with `posts`, under `carry_mac`) and `carry_mac` (`root-carry`, §4.9, null with `carry`); stage 1's root fields, MAC and signatures are unchanged. | `root\|part` (immutable) | Only in the same push batch as the `key.root` it names and that root's family successors, applied together with them or refused with them; every part from 0 to parts − 1 present, with the same parts; the whole list sorted by ref with none twice; each part ≤ 256 KiB; every ref and its digest pass §4.11 test 4 (audience-setting op, eligible checkpoint or, from E5/D-493, one eligible applied register version per space); the root's `carry` equal to the identifier of the parts; the root's `posts` 43 characters and `seen` an integer 0 ≤ seen < 2⁵³, both null or neither, both null if `carry` is; nothing else about them (the server never compares `posts` or `seen` with its log, §4.11 "Posts"); nothing about which ops win their parts or which are left out (§4.11 "What the server refuses"); a `key.root` other than `setup` or `reset` of an account that has any `key.audience` or (stage 3) any `key.sealed` or `key.space_limit` refused without them. The server checks shape, references, digests and completeness; devices check the identifier, digests, MACs and the chain. See §4.4, Account boundary register, for client reconciliation of a register omitted or updated during rotation. |
 | `follow.request` / `follow.accept` / `follow.end` | Request statement `{requester, target, at, since, auth}`; POST omits requester, which is the session account; `since` is the requester's `following` epoch, an integer, and `auth` is `{e, m}` (`follow`), both null if the requester is unsealed. Accept `{requester, target, at, since, auth, sig}`: `since` is the target's `followers` epoch, `auth` op auth, `sig` `{by, e, s}` (`follow-accept`, §4.9), inside the payload, so the op MAC covers it (the device signs, then MACs; only `auth` is outside the payload); all three null if the target is unsealed. End `{requester, target, at}`, no authenticator and no epoch. `at` is a canonical 22-character random request name, not a time. Each account gets an end in its scope/follow view. | `(requester, target, at)`; the projection keeps the newest statement of each kind | The requester may create a request, the target may accept it, either endpoint may end it; a request name belongs to one requester and target and is never used for another request; the requester may state its request again, and the target its acceptance, with the same names against a later epoch (an addition left out or restated, §4.3, §4.11), and every statement of a request or acceptance is kept in the log. Both ids valid; each at decodes to 16 bytes; a sealed requester's `since` is its current applied `following` epoch and a sealed target's its current `followers` epoch, and `auth.e` the current applied root of its account, else `stale_key`; `sig.by` is the target and `sig.e` its current applied root, else `stale_key`; `sig.s` 86 characters. An end may precede delivery of the request and remains a tombstone for it; an acceptance, or a request stated again, of an ended request is refused. |
 | `bucket.assign` / `bucket.unassign` | Assign `{bucket_id, account_id, at, since}` with op auth: `at` a fresh 22-character random assignment name, `since` the bucket's epoch, an integer. Unassign `{bucket_id, account_id, at}` naming the assignment it ends, no authenticator and no epoch. Special actions, not SET elements. | `(bucket_id, account_id, at)` | Own live bucket with an applied epoch; the account an admitted follower; `at` decodes to 16 bytes and names one bucket and account (an assignment made again keeps its `at`, §4.3; every statement of an assignment is kept in the log and the projection keeps the newest, as for follows); an assignment's `since` the bucket's current applied epoch and `auth.e` the current applied root, else `stale_key`, for the device holding it to redo; an assignment that an unassignment already names is refused. An unassignment may precede delivery of its assignment and remains a tombstone for it; it never grants access. |
 | `key.grant` (account) | `{kid, to, c}`; `to` = `account:<id>/<exchange kid>` or `key:<kid>` | `kid\|to` | `kid` is the author's applied audience or card epoch; an account recipient is effective in that family now (§4.3: an accepted follow for `followers`, `following` and `friends`, both directions for `friends`, an admitted follower for a bucket) and `to` names the exchange key of the recipient's current applied root, else `stale_key`; a key recipient is a current epoch of one of the author's families other than `open`, for a card epoch. Delivered to the recipient account as a `key` view. |
@@ -2730,11 +2748,13 @@ or would break the epoch order. It never refuses a root for its post fingerprint
    of an audience-setting kind, never a post kind; (b) (stage 3, §4.4) an applied `key.sealed`
    of the account whose `device` no root of the account since its last reset names in
    `revoked`, with no other ref of the carry naming a `key.sealed` of the same (scope, device);
-   or whose digest, computed by the server from the stored op (§4.9; for a `key.sealed`, which
-   has no `auth`, the authority object's `auth` is null), differs from the pair's; or that was
-   not written under the previous root (`auth.e` = this root's epoch − 1; for a `key.sealed`, its
+   (c) from E5 (D-493), an applied `key.space_limit` of the account, with at most one
+   ref per space, even when the original updater is being revoked (clients rebuild per §4.4).
+   Refuse a ref whose digest differs from the stored authority object (§4.9, `auth:null`
+   for either space type), or that was
+   not written under the previous root (`auth.e` = this root's epoch − 1; for either space type, its
    `root` the previous root's kid) and is not named, with that digest, by the previous root's
-   carry. This is the one statement of the test: §4.8's `key.carry` row and §8.2 refer to it. See §4.4, Account boundary register, for E5 register refs and the scope of that additional test.
+   carry. This is the one statement of the test: §4.8's `key.carry` row and §8.2 refer to it. A register need not be latest and its omission cannot refuse the batch.
 
 Nothing else. The server doesn't project which op wins a part, and doesn't refuse a carry that
 leaves an op out or names one that has since lost its part, or a successor that leaves an
@@ -2744,7 +2764,7 @@ this section; an account left out gets no grant). So no action that reaches the 
 batch is built or waits can make it refused, except a removal of an account the batch keeps;
 each retry takes in the removals it was refused for, and only a further removal of a listed
 account, which needs a new end or unassignment each time, can refuse it again. A busy account's
-root change, removal or revocation is never starved by additions, audience changes or posts. These are
+root change, removal or revocation is never starved by additions, audience changes, posts or E5 register updates. A space register that races this carry is reconciled under the new root by its surviving writers (§4.4). These are
 availability checks: a device refused for the root itself drops its
 whole batch, and the person redoes the change that caused it (stage 1); a device refused for a
 successor or the carry syncs, rebuilds them from what it now knows and pushes the batch again,
@@ -2774,7 +2794,7 @@ From E5 the carry also names, for each `(scope, device)` the new root does not r
 reduced space checkpoint on the rotating device (the greatest MAC-verifying one by
 `(root_epoch, op.hlc, op.id)`, §4.4, D-472), omitting `(scope, device)` when that winner is null
 (Forget) or does not count; a checkpoint wins no
-part and counts only by §4.4's rule, which reads the carry as below. See §4.4, Account boundary register, for the separate E5 restriction across Forget.
+part and counts only by §4.4's rule, which reads the carry as below. From E5, the rotator also names the applied space registers it observed; §4.4 defines reconciliation across Forget and its own device sign-outs.
 
 A carry longer than one op's 256 KiB payload limit is split in its sorted order into parts `0`,
 `1`, … `parts − 1`, each fitting the limit, all in the same batch. Nothing is left out for size.
@@ -2795,7 +2815,7 @@ is missing, changed or outside that set counts for nothing; the others still cou
 while it wins its part. A
 device that has adopted a root but doesn't yet hold its verified carry and successors (they were
 withheld from it), or that meets a root other than `setup` or `reset` with no carry although
-the account had a family epoch or (stage 3) a `key.sealed` checkpoint before it (see also §4.4, Account boundary register) (only an older build
+the account had a family epoch or (stage 3) a `key.sealed` checkpoint or `key.space_limit` before it (only an older build
 or a dishonest server makes one),
 makes no family epoch or wider write from it: new
 wider values seal under `P`, wait to share (Audiences, above), and the existing screen stays as it was.
@@ -3544,7 +3564,7 @@ It refuses a batch only by §4.11's four tests ("What the server refuses"): an e
 `latest + 1`, a successor listing an account outside the admitted membership (§4.3), a malformed
 or misidentified carry, or a carried ref that fails test 4 there (an applied audience-setting
 op, or from stage 3 an applied `key.sealed` of a device no root revokes, one per (scope,
-device), with that digest, under the previous root or in its carry). See §4.4, Account boundary register, for the E5 extension. It projects no audience part winners (a post's
+device), or an applied space register, one per space, with that digest, under the previous root or in its carry). Register updates cannot invalidate an in-flight root (D-493). It projects no audience part winners (a post's
 plain winner it already keeps for `based_on`), checks only the shape of a root's `posts` and
 `seen` (D-338), and never refuses for something left out. An old-root audience op restored in the restore window is applied like
 any restored op; it counts on devices only if the current root's carry names it, and otherwise
