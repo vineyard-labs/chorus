@@ -20,7 +20,10 @@
 //! 5. the web calls the legacy replica contract (`takeChanges`, `onFrame`, `addOps`, `adoptLocal`,
 //!    …): it is on the record-aware one (D-488 phase 2C), and a host keeps to one contract, so a
 //!    legacy reader never meets a record row and no row or frame is parsed and written again in
-//!    JavaScript.
+//!    JavaScript;
+//! 6. Android calls the legacy contract (`CoreReplica.restore(`, `.takeChanges(`, `.onFrame(`, a replica's
+//!    `create`/`tick`/`recheck`/`importPluralkit`), or lets Room drop the saved replica on a version it can't
+//!    open (`fallbackToDestructiveMigration…`): it is on the record-aware contract behind Room version 2.
 //!
 //! `guard_catches_planted_duplicates` plants each kind of second builder and requires a violation.
 
@@ -61,6 +64,30 @@ const WEB_LEGACY: &[&str] = &[
 ];
 /// Android's restores, legacy and record-aware: together they occur exactly once.
 const ANDROID_BUILDERS: &[&str] = &["CoreReplica.restore(", "CoreReplica.restoreRecords("];
+/// The legacy contract on Android, and Room's destructive fallbacks (D-488 phase 2C). A pattern that starts with a
+/// name only matches where that name starts (`r.create(`, not `Chooser.create(`).
+const ANDROID_LEGACY: &[&str] = &[
+    "CoreReplica.restore(",
+    ".takeChanges(",
+    ".onFrame(",
+    "r.create(",
+    "r.tick(",
+    "r.recheck(",
+    "r.importPluralkit(",
+    "replica.create(",
+    "replica.tick(",
+    "replica.recheck(",
+    "replica.importPluralkit(",
+    "replica?.create(",
+    "replica?.tick(",
+    "replica?.recheck(",
+    "replica?.importPluralkit(",
+    "replica!!.create(",
+    "replica!!.tick(",
+    "replica!!.recheck(",
+    "replica!!.importPluralkit(",
+    "fallbackToDestructiveMigration",
+];
 
 fn line_of(chars: &[char], pos: usize) -> usize {
     chars[..pos.min(chars.len())].iter().filter(|c| **c == '\n').count() + 1
@@ -280,6 +307,7 @@ fn scan_web(rel: &str, text: &str) -> Vec<String> {
 
 fn scan_android(files: &[(String, String)]) -> Vec<String> {
     let mut sites = Vec::new();
+    let mut v = Vec::new();
     for (rel, text) in files {
         let chars: Vec<char> = text.chars().collect();
         let code = strip_c_like(text);
@@ -288,16 +316,27 @@ fn scan_android(files: &[(String, String)]) -> Vec<String> {
                 sites.push(format!("{rel}:{}", line_of(&chars, p)));
             }
         }
+        for pat in ANDROID_LEGACY {
+            let named = pat.starts_with(|c: char| is_ident(c));
+            for p in find_all(&code, pat) {
+                if named && p > 0 && is_ident(code[p - 1]) {
+                    continue;
+                }
+                v.push(format!(
+                    "{rel}:{}: `{pat}` is the legacy replica contract or a destructive Room fallback; Android keeps to the record-aware one",
+                    line_of(&chars, p)
+                ));
+            }
+        }
     }
-    if sites.len() == 1 {
-        vec![]
-    } else {
-        vec![format!(
+    if sites.len() != 1 {
+        v.push(format!(
             "Android must restore its replica in exactly one place, found {}: {}",
             sites.len(),
             sites.join(", ")
-        )]
+        ));
     }
+    v
 }
 
 fn repo_root() -> PathBuf {
@@ -394,14 +433,33 @@ fn guard_catches_planted_duplicates() {
     let v = scan_web("web/src/lib/other.ts", "// WebReplica.begin( in a comment\nconst s = 'loadOps(';\n");
     assert!(v.is_empty(), "{v:?}");
     // Android: a second restore
-    let one = ("a.kt".to_string(), "val r = CoreReplica.restore(a, b, c, d, e)".to_string());
+    let one = ("a.kt".to_string(), "val r = CoreReplica.restoreRecords(a, b, c, d, e)".to_string());
     assert!(scan_android(std::slice::from_ref(&one)).is_empty());
     let two = ("b.kt".to_string(), "fun again() { CoreReplica.restore(a, b, c, d, e) }".to_string());
     assert!(!scan_android(&[one.clone(), two]).is_empty());
     // the record-aware builders count too (D-488 phase 2C item 5)
     let records = ("c.kt".to_string(), "fun again() { CoreReplica.restoreRecords(a, b, c, d, e) }".to_string());
     assert!(scan_android(std::slice::from_ref(&records)).is_empty());
-    assert!(!scan_android(&[one, records]).is_empty());
+    assert!(!scan_android(&[one, records.clone()]).is_empty());
+    // Android: the legacy contract, or a destructive fallback, beside the record-aware one (D-488 phase 2C)
+    for call in [
+        "store.save(r.takeChanges())",
+        "JSONArray(r.onFrame(text, 1))",
+        "r.tick(1)",
+        "replica?.recheck()",
+        "replica!!.importPluralkit(x, s, n)",
+        "Room.databaseBuilder(c, D::class.java, n).fallbackToDestructiveMigration(true)",
+    ] {
+        let planted = ("d.kt".to_string(), format!("fun legacy() {{ {call} }}"));
+        let v = scan_android(&[records.clone(), planted]);
+        assert!(v.iter().any(|m| m.contains("legacy replica contract")), "{call}: {v:?}");
+    }
+    let fine = (
+        "e.kt".to_string(),
+        "fun f() { r.createRecords(n, d, b); r.tickRecords(1); Chooser.create(i); chorus.create(k, e, p) } // r.tick("
+            .to_string(),
+    );
+    assert!(scan_android(&[records, fine]).is_empty());
     // web: the legacy contract beside the record-aware one (D-488 phase 2C)
     for call in
         ["this.replica.takeChanges()", "this.replica.onFrame(f, 1)", "this.replica.tick(1)", "replica.adoptLocal(r, 1)"]
