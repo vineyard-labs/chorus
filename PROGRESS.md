@@ -23,9 +23,9 @@ History: this file and `docs/NOTES.md` were compacted on 2026-11-05. The full lo
 ## Now
 
 - **In progress:** G4
-- **Owner:** GPT-6-sol (D7 local backups), 2026-12-04
-- **Next concrete step:** Close the remaining Unix pathname gaps in snapshot verification, retention, sweep and pre-migration work. Keep the D7 merge held through versioned pool enrollment, rollback publication, origin-scoped tickets and the combined gate.
-- **Notes:** D7 round 14a pool anchoring passed targeted verification on Windows and isolated native Linux. Windows retains pool cleanup debt when directory durability cannot be confirmed. See docs/NOTES.md §D7 round 14a and F:/DunBuild/revisit-scratch/d7-r14a-sol-report.md for the source and log evidence. Offsite remains parked under D-466. Preserve .d7-round7-split/.
+- **Owner:** GPT-6-sol (D7 local backups, r14b), 2026-12-04
+- **Next concrete step:** Hand the verified r14b commit to the orchestrator for independent recheck. Keep the merge held while the remaining local durability slices and the combined gate are pending. See docs/NOTES.md §D7 round 14b for the writer, rollback, enrollment and cleanup-ticket work.
+- **Notes:** Targeted verification passed on Windows and native Linux. Recovery entries fence rotation, pool reclaim and purge settlement across later passes. Marked, unheld writer stages remain sweepable. See `F:/DunBuild/revisit-scratch/d7-r14b-verification-sol.md` for runtimes and the remaining resource checks. G4 stays in progress and offsite remains parked under D-466. Preserve `.d7-round7-split/`.
 
 ### SEC1: what is done and what is left
 
@@ -296,3 +296,4 @@ Newest last. Format: `YYYY-MM-DD agent — what happened (commit)`. Entries befo
 
 - 2026-12-04 GPT-6-sol — D7 round 14 test setup: the alternate-pool fixture uses the purge-owned live-file removal, and WebSocket setup rechecks the peer while the socket is idle. Both regressions and the data-location source guard passed in isolation.
 - 2026-12-04 GPT-6-sol — D7 round 14a binds pooled attachment reads, writes and cleanup to the held pool claim. Unix directory-switch regressions restore the replacement pool and prove purge debt stays pending until the original returns. Windows and native Linux targeted suites, Windows Clippy and format checks passed.
+- 2026-12-04 GPT-6-sol — D7 round 14b anchors retention to the locked pool and protects interrupted retirements from subsequent sweep, reclaim and purge. Windows passed 220 targeted checks and native Linux passed 236, including the Unix root, child and repair sibling cases. Windows Clippy and formatting passed. Merge remains held for the independent recheck, remaining durability work and combined gate.

@@ -720,7 +720,13 @@ fn the_snapshot_scan_catches_a_renamed_verifier_a_rebuild_comparison_and_a_secon
 
 /// The (file, function) pairs that may verify a snapshot: restore's own staging path and the rebuild
 /// comparison it calls. A pair, so no other module can answer with a function of the same name.
-const VERIFY_ALLOWED: &[(&str, &str)] = &[("backup.rs", "stage"), ("backup.rs", "verify_rebuild")];
+const VERIFY_ALLOWED: &[(&str, &str)] = &[
+    ("backup.rs", "stage"),
+    ("backup.rs", "stage_database"),
+    ("backup.rs", "rotation_database_evidence"),
+    ("backup.rs", "copy_hashed_with"),
+    ("backup.rs", "verify_rebuild"),
+];
 
 /// The (file, function) pairs that may migrate a database: the snapshot's staged copy (`stage`), and
 /// the genuine non-snapshot migrators - the live file at start, an export copy, a rebuild target and
@@ -750,8 +756,8 @@ const MARKER_ALLOWED: &[(&str, &str)] = &[
     ("backup.rs", "pool_references"),
 ];
 
-/// Only `backup::check_restorable` may invoke `write_marker` after passing all restore checks.
-const WRITE_MARKER_ALLOWED: &[(&str, &str)] = &[("backup.rs", "check_restorable")];
+/// Only the shared check may invoke the marker writer after passing all restore checks.
+const WRITE_MARKER_ALLOWED: &[(&str, &str)] = &[("backup.rs", "check_snapshot")];
 
 /// Every function that matches `matches` and is not one of the allowed pairs, as `file: fn name`.
 fn offenders(
@@ -776,7 +782,8 @@ fn offenders(
 /// migration are the same question spelled differently; they have genuine non-snapshot callers and
 /// are scanned against their own pair lists ([`INTEGRITY_ALLOWED`], [`MIGRATE_ALLOWED`]).
 fn verifies_a_snapshot(body: &str, _literals: &str) -> bool {
-    const CHECKED: &[&str] = &["check_inventory(", "copy_hashed(", "compare_rebuild(", "verify_rebuild("];
+    const CHECKED: &[&str] =
+        &["check_inventory(", "copy_hashed(", "stage_database(", "compare_rebuild(", "verify_rebuild("];
     CHECKED.iter().any(|check| body.contains(check))
 }
 
@@ -1152,7 +1159,6 @@ fn is_allowed_scratch_prefix_arg(b: &[char], l: &[char], call_start: usize, arg_
     let trimmed = raw.trim();
     match trimmed {
         "UNFINISHED"
-        | "\".unfinished-\""
         | "RESTORE_SCRATCH"
         | "private_fs::RESTORE_SCRATCH"
         | "crate::private_fs::RESTORE_SCRATCH"
@@ -1218,6 +1224,10 @@ fn a_snapshot_is_deleted_only_after_may_delete_says_so() {
         violations.join("\n")
     );
     let backup_fns: Vec<_> = found.iter().filter(|(f, _, _, _)| f == "backup.rs").cloned().collect();
+    let held_deletes = offenders(&found, &[("backup.rs", "safe_remove_snapshot")], |body, _| {
+        body.contains(".remove_flat_files(") || body.contains(".remove_empty_child(")
+    });
+    assert!(held_deletes.is_empty(), "snapshot handle deletion bypasses retirement: {held_deletes:?}");
     let raw_deletes =
         offenders(&backup_fns, &[("backup.rs", "remove_named")], |body, _| body.contains("remove_dir_all("));
     assert!(
@@ -1265,6 +1275,40 @@ fn a_snapshot_is_deleted_only_after_may_delete_says_so() {
             .contains("remove_dir_all(")),
         vec!["backup.rs: fn undo_raw".to_string()]
     );
+}
+
+/// A retirement can leave a directory whose references cannot be proved. The common held scan
+/// must refuse both cleanup paths, and only the writer staging namespace can reach the age sweep.
+#[test]
+fn retirement_recovery_fences_pool_cleanup_and_is_not_writer_scratch() {
+    let files = production_sources(&source_root());
+    let found = functions_in_the_sources(&files);
+    for literal in ["\".retiring-\"", "\".unfinished-writer-\""] {
+        let declarations = occurrences(&files, literal, &[]);
+        assert_eq!(declarations.len(), 1, "declare {literal} once: {declarations:?}");
+        assert!(declarations[0].starts_with("backup.rs:"), "{declarations:?}");
+    }
+    let body = |name: &str| found.iter().find(|(file, f, ..)| file == "backup.rs" && f == name).unwrap().2.as_str();
+    assert!(body("require_no_retirement_recovery").contains("is_retirement_recovery_name("));
+    for scan in ["pool_references", "rotation_candidates"] {
+        let scan = body(scan);
+        assert!(
+            scan.find("require_no_retirement_recovery(").unwrap() < scan.find("is_snapshot_name(").unwrap(),
+            "recovery entries must be seen before filtering for published snapshots"
+        );
+    }
+    for (caller, cleanup) in [("purge_pool_held", "clean_pool_hash("), ("reclaim_pool_held", "clean_pool_entries(")] {
+        let body = body(caller);
+        assert!(body.find("pool_references(claim)?").unwrap() < body.find(cleanup).unwrap(), "{caller}");
+    }
+    assert!(body("snapshots_before_purge").contains("is_retirement_recovery_name("));
+    let writer_cleaners = [("backup.rs", "sweep_unfinished_older"), ("backup.rs", "discard_unfinished_snapshot")];
+    for (_, name) in writer_cleaners {
+        let body = body(name);
+        assert!(body.find("is_unfinished_name").unwrap() < body.find("remove_named(").unwrap(), "{name}");
+    }
+    let bypasses = offenders(&found, &writer_cleaners, |body, _| body.contains("remove_named("));
+    assert!(bypasses.is_empty(), "writer cleanup bypasses stage classification: {bypasses:?}");
 }
 
 /// D7 r10 Finding 8: `remove_named_deletes_published` must allow only known scratch-prefix calls

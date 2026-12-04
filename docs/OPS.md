@@ -181,12 +181,16 @@ chorus-server migrate                   # run pending schema migrations (also au
 Four questions a local backup answers, kept apart (round 5, D-466):
 
 1. **What may be deleted from the pool** and **does this snapshot count** are different questions.
-   The keep set is built from *every snapshot directory on disk* - checked, unchecked, an older
+   The keep set is built from *every published snapshot directory* - checked, unchecked, an older
    build's, and one whose check failed alike: a pool file any of them names is kept.
    `pool_references` fails closed on directory-read errors, oversized manifests, manifest I/O errors
    (other than `NotFound` on an unmarked directory), or *any* manifest error when `verified.json`
    is present (only an unmarked directory whose `manifest.json` is absent or truncated/unparseable
-   JSON is skipped as an incomplete older write). The `verified.json` marker answers the second
+   JSON is skipped as an incomplete older write under a published name). A retirement recovery
+   entry blocks rotation and pool cleanup before any attachment or repair sibling is removed or
+   its purge debt is acknowledged. This also applies to the old unfinished namespace, where a
+   complete, torn or missing manifest cannot prove whether a copy was ever published.
+   The `verified.json` marker answers the second
    question (eligibility). Health, scheduling and retention read snapshots belonging to the live
    installation and history branch. If the live lineage cannot be established, none qualify.
    `pool_references` builds the keep set for purge and rotation. Only rotation deletes a published
@@ -212,7 +216,7 @@ Four questions a local backup answers, kept apart (round 5, D-466):
    A retry takes the pool's exclusive claim and builds one keep set for up to 256 hashes.
    It preserves a canonical attachment named by any complete snapshot, removes unreferenced
    canonical copies and stranded siblings, and checks directory durability before acknowledging
-   the cleanup. A busy pool, traversal or unlink error, or failed directory sync keeps the debt
+   the cleanup. A busy pool, a recovery entry, a traversal or unlink error, or failed directory sync keeps the debt
    queued, including when an earlier retry already made the file disappear. The purge's live
    file phase can also settle a hash whose live bytes are still used.
    On Windows the service retries and can remove the files, but leaves the cleanup queued.
@@ -244,12 +248,14 @@ Four questions a local backup answers, kept apart (round 5, D-466):
   and a projection rebuild, then bumps the epoch and starts a new history branch (rule 1). It never unpacks into the directory it was run
   from: `--into` is a new, named destination whose parent must exist and be trusted, and if the
   staging directory cannot be created there the command stops with nothing written.
-- A snapshot is built under `backups/.unfinished-chorus-<stamp>-<rand>/` and renamed to
+- A snapshot is built under `backups/.unfinished-writer-chorus-<stamp>-<rand>/` and renamed to
   `chorus-<stamp>-<rand>/` with one rename only once it is complete, current and synced. What an
   interrupted run leaves under the unfinished name is never listed, never counts as tonight's
-  backup and never takes a place in rotation; the next backup removes it once it is a day old (only
-  a directory it marked as its own, and only when no run still holds it), and the purge command
-  counts it among the copies that predate a purge. A directory an older build left under a final
+  backup and never takes a place in rotation. A backup removes a marked writer stage after a day
+  once no run holds it, and the purge command counts it among the copies that predate a purge.
+  The older `.unfinished-chorus-<stamp>-<rand>/` name was shared with retirement. Its run marker
+  establishes neither origin nor deletion authority, so an entry under that name stays for
+  recovery. A directory an older build left under a final
   name with a half-written manifest is not a snapshot either: it counts for nothing and the nightly
   step only logs how many there are - nothing is deleted on the strength of a name.
 - Before the rename, the snapshot must pass the restore's own check, with no exception for an older
@@ -297,18 +303,26 @@ Four questions a local backup answers, kept apart (round 5, D-466):
 - Rotation per `keep_*`. One rotation at a time: it holds the pool's exclusive claim from before it
   chooses anything until after its reclaim, so a second rotation (the CLI's `backup` beside the
   nightly one), a run copying into the pool or a purge's pool step cannot interleave with it. A pool
-  still busy after a short wait means this pass deletes nothing. A doomed copy is first marked as an
-  interrupted run's and renamed to `.unfinished-chorus-…`, and only then removed. A rotation killed
-  in between leaves an unfinished snapshot: it is never listed, a purge is told about it, and the
-  sweep of interrupted runs removes it a day later.
+  still busy after a short wait means this pass deletes nothing. A doomed copy moves to
+  `.retiring-chorus-<stamp>-<rand>/` before retirement unlinks any of its contents. Rotation
+  checks the moved directory's identity and the keeper again before it deletes. A retirement
+  interrupted after the move leaves a recovery entry. Purge reports it among the copies that
+  predate the purge. A later writer can publish a backup, while rotation and pool cleanup stay
+  blocked. The sweep leaves recovery entries and their pooled bytes in place. Recovery after
+  restart needs inspection of the surviving directories and pool evidence. Automatic recovery
+  would require durable move intent and separate deletion authorization, with keeper and
+  directory identities verified before any retry.
   Only plain directories count as snapshots: a symlink or junction named
   like one is ignored, never followed. Only a snapshot with the marker above takes a retention slot:
   one a restore would refuse is never counted, reported or deleted, and never lets an older copy go.
-  Before it deletes anything, and only then, rotation asks the restore's own question once more of
-  the retained copy it is about to keep — deletion cannot be undone. `check_restorable` stages a
-  copy of the snapshot in a `chorus-restore-<id>/` scratch inside the backup directory and runs
-  restore's check end to end (manifest bounds, database checksum, every attachment's bytes, SQLite
-  integrity, migration, and projection rebuild). When a snapshot fails data verification while its
+  Rotation reads the snapshot and its attachments from the pool it locked. Before deleting
+  anything, it runs the restore's checks on the keeper it will cite for the deletion. SQLite
+  uses an owner-only working copy in the server's data directory
+  (`chorus-rotation-<id>/`). Rotation stages one snapshot database at a time there and reads
+  the attachments from the locked pool to check their bytes. A later rotation sweeps a scratch
+  directory an interrupted rotation left once it is a day old. Restore and the writer's
+  check use `chorus-restore-<id>/`. The server data directory must be outside the backup pool.
+  When a snapshot fails data verification while its
   `manifest.json` stays intact (database checksum mismatch, missing or changed pool blob,
   attachment inventory mismatch, `integrity_check` failure, or SQLite corruption),
   `check_restorable` (and `restore` on a writable snapshot) clears `verified.json` so the damaged copy can no longer count in health,

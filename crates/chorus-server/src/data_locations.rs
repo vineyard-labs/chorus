@@ -754,6 +754,10 @@ pub enum Shape {
     Dirs,
     /// Entries directly in the directory whose names start with this.
     Named(&'static str),
+    /// An owner-private scratch tree named with its prefix and 16 lowercase hex digits.
+    Scratch(&'static str),
+    /// A snapshot tree named by the backup protocol's parser.
+    SnapshotDirectory(fn(&str) -> bool),
 }
 
 /// How a purge erases what a location holds.
@@ -823,6 +827,9 @@ fn tls(cfg: &Config) -> PathBuf {
 }
 fn backups(cfg: &Config) -> PathBuf {
     cfg.backup_dir()
+}
+fn rotation_work(cfg: &Config) -> PathBuf {
+    cfg.server.data_dir.clone()
 }
 fn old_data_dir(cfg: &Config) -> PathBuf {
     cfg.server.data_dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")).to_path_buf()
@@ -978,13 +985,22 @@ pub const FILES: &[Location] = &[
         backup: InBackup::No("cleared after an exclusive reclaim and its directory durability barriers"),
     },
     Location {
-        name: "unfinished backup snapshots",
+        name: "unfinished backup writer stages",
         path: Some(backups),
-        shape: Shape::Named(".unfinished-chorus-"),
+        shape: Shape::SnapshotDirectory(crate::backup::is_unfinished_name),
         erase: FileErase::OutOfReach(
-            "a snapshot being built, or one an interrupted run left: never listed, scheduled or rotated as a backup; the next backup removes one a day old, and the purge command counts it with the snapshots that predate it",
+            "a snapshot being built, or one an interrupted writer left: a backup sweeps a marked, unheld stage after a day, and purge reports it with the copies that predate it",
         ),
         backup: InBackup::No("it is a backup in progress"),
+    },
+    Location {
+        name: "backup retirement recovery",
+        path: Some(backups),
+        shape: Shape::SnapshotDirectory(crate::backup::is_retirement_recovery_name),
+        erase: FileErase::OutOfReach(
+            "an interrupted retirement or ambiguous legacy unfinished copy; purge reports it, and pool cleanup stays blocked pending recovery",
+        ),
+        backup: InBackup::No("it holds a previously captured copy"),
     },
     Location {
         name: "backup file pool",
@@ -994,7 +1010,7 @@ pub const FILES: &[Location] = &[
             "the attachments every complete snapshot's manifest names, shared by all of them - marked or not \
              (round 5 rule 1): one leaves when the last snapshot naming it rotates out (rotation reclaims the \
              pool), and a purge removes a purged attachment's copy as it removes the live file (Astra R6-7); a \
-             snapshot that still names it keeps its copy, and a copy a busy pool would not yield stays in the \
+             snapshot that still names it keeps its copy, and a copy a busy or recovery-blocked pool would not yield stays in the \
              purge's durable queue (a `server_meta.purge_pool_owed:<hash>` row) until the retry removes it",
         ),
         backup: InBackup::No("it is the backup"),
@@ -1022,9 +1038,18 @@ pub const FILES: &[Location] = &[
         path: Some(backups),
         shape: Shape::Named(crate::private_fs::RESTORE_SCRATCH),
         erase: FileErase::OutOfReach(
-            "rotation runs the restore's own check against a disposable staged copy before it deletes anything older, owner-only under the restore's own name (chorus-restore-<id>/, never inside the snapshot) in the backup directory: the run removes it, the next backup removes one an interrupted run left once it is a day old, and the purge command counts it with the copies that predate a purge",
+            "owner-only chorus-restore-<id>/ in the backup directory for the writer's restore check and older rotation checks: the run removes it, the next backup removes one an interrupted run left once it is a day old, and the purge command counts it with the copies that predate a purge",
         ),
         backup: InBackup::No("a working copy of a backup"),
+    },
+    Location {
+        name: "backup rotation verification scratch",
+        path: Some(rotation_work),
+        shape: Shape::Scratch(crate::backup::ROTATION_SCRATCH),
+        erase: FileErase::OutOfReach(
+            "the owner-only chorus-rotation-<id>/ SQLite working copy under the server data directory: normally removed at the end of each check, reported by purge, and swept by a later rotation after a day",
+        ),
+        backup: InBackup::No("temporary verification of a backup"),
     },
     Location {
         name: "catch-up spools",
@@ -1127,6 +1152,18 @@ impl Location {
                 let top = at.join(first);
                 top.is_dir()
             }),
+            Shape::Scratch(prefix) => path
+                .strip_prefix(&at)
+                .ok()
+                .and_then(|r| r.components().next())
+                .and_then(|entry| entry.as_os_str().to_str())
+                .is_some_and(|name| crate::private_fs::is_scratch_name(prefix, name)),
+            Shape::SnapshotDirectory(matches) => path
+                .strip_prefix(&at)
+                .ok()
+                .and_then(|r| r.components().next())
+                .and_then(|entry| entry.as_os_str().to_str())
+                .is_some_and(matches),
             Shape::Named(prefix) => path
                 .strip_prefix(&at)
                 .ok()
@@ -1703,7 +1740,7 @@ mod tests {
             "a finished copy is the other location"
         );
 
-        // rotation stages its restore check in the backup directory, under the restore's own name
+        // Current writer and older rotation checks use the restore's scratch in the backup directory.
         let check = find("backup restore check");
         let FileErase::OutOfReach(check_reason) = check.erase else {
             panic!("a purge never writes a restore's staging copy")
@@ -1721,6 +1758,42 @@ mod tests {
             !check.covers(&cfg, &PathBuf::from("/srv/chorus/backups/chorus-20260101-040000-00000001/chorus.db")),
             "a published snapshot is not a check"
         );
+    }
+
+    #[test]
+    fn rotation_verification_scratch_is_registered_with_a_strict_name() {
+        let mut cfg = Config::default();
+        cfg.server.data_dir = "/srv/chorus/data".into();
+        let location = FILES.iter().find(|entry| entry.name == "backup rotation verification scratch").unwrap();
+        assert!(matches!(location.backup, InBackup::No(_)));
+        assert!(matches!(location.erase, FileErase::OutOfReach(_)));
+        assert!(location.covers(&cfg, &cfg.server.data_dir.join("chorus-rotation-0123456789abcdef/tree/chorus.db")));
+        for name in ["chorus-rotation-notes", "chorus-rotation-0123456789ABCDEF", "chorus-rotation-0123456789abcdeff"] {
+            assert!(!location.covers(&cfg, &cfg.server.data_dir.join(name)));
+        }
+    }
+
+    #[test]
+    fn retirement_recovery_and_writer_stage_names_are_registered_separately() {
+        let cfg = Config::default();
+        let root = cfg.backup_dir();
+        let recovery = FILES.iter().find(|entry| entry.name == "backup retirement recovery").unwrap();
+        let writer = FILES.iter().find(|entry| entry.name == "unfinished backup writer stages").unwrap();
+        assert!(matches!(recovery.backup, InBackup::No(_)));
+        assert!(matches!(recovery.erase, FileErase::OutOfReach(_)));
+        for name in [".retiring-chorus-20260101-040000-00000001", ".unfinished-chorus-20260101-040000-00000001"] {
+            let contents = root.join(name).join("chorus.db");
+            assert!(recovery.covers(&cfg, &contents), "{name}");
+            assert!(!writer.covers(&cfg, &contents), "{name}");
+        }
+        let stage = root.join(".unfinished-writer-chorus-20260101-040000-00000001");
+        assert!(writer.covers(&cfg, &stage));
+        assert!(!recovery.covers(&cfg, &stage));
+        for name in
+            [".retiring-chorus-notes", ".retiring-chorus-20260101-040000-0000000F", "chorus-20260101-040000-00000001"]
+        {
+            assert!(!recovery.covers(&cfg, &root.join(name)), "{name}");
+        }
     }
 
     /// Astra R2-7: the recovery scratch and the installer's import staging hold a full plaintext

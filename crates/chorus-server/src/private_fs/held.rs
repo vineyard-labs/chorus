@@ -248,6 +248,62 @@ impl<'parent> HeldDir<'parent> {
         std::fs::rename(self.path.join(source), self.path.join(target))
     }
 
+    pub(crate) fn id(&self) -> io::Result<super::EntryId> {
+        super::EntryId::of_handle(&self.file).ok_or_else(|| io::Error::other("could not identify the opened directory"))
+    }
+
+    /// Keep the file identity alive while a no-delete-share handle is released for a native move.
+    #[cfg(windows)]
+    pub(crate) fn keep_identity_for_move(&self) -> io::Result<File> {
+        let file = super::open_entry(&self.path)?;
+        if super::EntryId::of_handle(&file) != Some(self.id()?) {
+            return Err(io::Error::other("the selected directory was replaced"));
+        }
+        Ok(file)
+    }
+
+    pub(crate) fn matches_child(&self, name: impl AsRef<OsStr>, expected: super::EntryId) -> io::Result<bool> {
+        let name = component(name.as_ref())?;
+        #[cfg(unix)]
+        {
+            exists(self.child(name))?.map(|dir| dir.id()).transpose().map(|id| id == Some(expected))
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(self.is_dir(name)? && super::EntryId::at(&self.path.join(name)) == Some(expected))
+        }
+    }
+
+    /// Snapshot content is flat. If an unexpected directory or link is present, leave the
+    /// interrupted snapshot for later recovery instead of walking that entry.
+    pub(crate) fn remove_flat_files(&self) -> io::Result<()> {
+        let names: Vec<_> = self.names()?.collect::<io::Result<_>>()?;
+        for name in &names {
+            if !self.is_file(name)? {
+                return Err(io::Error::other("the unfinished snapshot contains an unexpected entry"));
+            }
+        }
+        let marker = OsStr::new(super::SCRATCH_MARKER);
+        for name in names.iter().filter(|name| name.as_os_str() != marker) {
+            self.remove_file(name)?;
+        }
+        self.remove_file(marker)?;
+        Ok(())
+    }
+
+    pub(crate) fn remove_empty_child(&self, name: impl AsRef<OsStr>, expected: super::EntryId) -> io::Result<()> {
+        let name = component(name.as_ref())?;
+        if !self.matches_child(name, expected)? {
+            return Err(io::Error::other("the unfinished snapshot directory was replaced"));
+        }
+        #[cfg(unix)]
+        {
+            fs::unlinkat(&self.file, name, AtFlags::REMOVEDIR).map_err(io::Error::from)
+        }
+        #[cfg(not(unix))]
+        std::fs::remove_dir(self.path.join(name))
+    }
+
     pub(crate) fn rename_no_replace(&self, source: impl AsRef<OsStr>, target: impl AsRef<OsStr>) -> io::Result<()> {
         let source = component(source.as_ref())?;
         let target = component(target.as_ref())?;

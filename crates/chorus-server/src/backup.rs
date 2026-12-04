@@ -2,7 +2,7 @@
 
 use crate::private_fs::{self, Exclusive, HeldDir, PinnedDir, PoolLock, Shared};
 use std::collections::HashSet;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -88,6 +88,9 @@ const VERIFIED: &str = "verified.json";
 /// A marker is one digest: anything larger is not one this code wrote.
 const MAX_MARKER_BYTES: u64 = 4096;
 
+/// Private SQLite working copies for rotation, outside the configured backup pool.
+pub(crate) const ROTATION_SCRATCH: &str = "chorus-rotation-";
+
 /// What [`VERIFIED`] holds: the digest of the manifest the snapshot was checked for.
 #[derive(Serialize, Deserialize)]
 struct Verified {
@@ -172,30 +175,80 @@ pub(crate) fn is_plain_dir(path: &Path) -> bool {
 /// backup directory and a published name are ever deleted (Astra R6-4). Its one production caller
 /// is rotation's [`remove_doomed`], after [`may_delete`] said yes (round 6; `tests/choke_points.rs`).
 ///
-/// A kill part-way must not leave half a snapshot under its published name: the directory is first
-/// marked as an interrupted run's (the scratch marker, held by nobody) and renamed to the unfinished
-/// name in one step, and only then removed. What a kill leaves is an unfinished snapshot - never
-/// listed, counted or logged as an older build's damage, named to a purge with the other copies, and
-/// removed by the sweep of interrupted runs (round 6 item 1).
-fn safe_remove_snapshot(root: &Path, snapshot: &Path) -> anyhow::Result<()> {
-    let name = snapshot.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    ensure!(
-        is_chorus_backup_dir(root) && is_snapshot_name(&name),
-        "refusing to remove a directory that is not a Chorus snapshot"
-    );
-    ensure!(
-        snapshot.parent() == Some(root) && is_plain_dir(snapshot),
-        "refusing to remove snapshot outside backup directory"
-    );
-    drop(crate::private_fs::RunLock::hold(&snapshot.join(crate::private_fs::SCRATCH_MARKER))?);
-    let unfinished = root.join(format!("{UNFINISHED}{name}"));
-    ensure!(unfinished.symlink_metadata().is_err(), "the snapshot's removal name is taken");
-    fs::rename(snapshot, &unfinished)?;
+/// The outbound move puts the directory in the recovery namespace before anything can unlink its
+/// contents. An interruption leaves a name that fences pool cleanup even when the moved identity
+/// or manifest is unknown. Only this pass has enough evidence to finish the retirement.
+fn safe_remove_snapshot<'root>(
+    claim: &'root PoolLock<Exclusive>,
+    doomed: RotationSnapshot<'root>,
+    keeper: &RotationSnapshot<'root>,
+) -> anyhow::Result<()> {
+    let root = claim.directory();
+    doomed.require_linked(root)?;
+    keeper.require_linked(root)?;
+    ensure!(doomed.certified(root) && keeper.certified(root), "a rotation candidate's verification changed");
+    let RotationSnapshot { name, dir, .. } = doomed;
+    let id = dir.id()?;
+    let recovery = format!("{RETIREMENT_RECOVERY}{name}");
+    ensure!(!root.has_entry(&recovery)?, "the snapshot's recovery name is taken");
+
+    #[cfg(windows)]
+    let _identity = {
+        let identity = dir.keep_identity_for_move()?;
+        drop(dir); // The child denies delete sharing. The root and ancestors remain pinned.
+        identity
+    };
+    ensure!(root.matches_child(&name, id)?, "the selected snapshot directory changed");
+    #[cfg(all(test, unix))]
+    AT_ROTATION_MOVE.with(|hook| {
+        if let Some(armed) = hook.borrow().as_ref() {
+            armed(root.display_path(), false);
+        }
+    });
+    root.rename_no_replace(&name, &recovery)?;
     #[cfg(test)]
     if INTERRUPT_IN_ROTATION_DELETE.get() {
         panic!("interrupted while removing a rotated snapshot (test)");
     }
-    remove_named(root, &unfinished, UNFINISHED)
+    #[cfg(all(test, unix))]
+    AT_ROTATION_MOVE.with(|hook| {
+        if let Some(armed) = hook.borrow().as_ref() {
+            armed(root.display_path(), true);
+        }
+    });
+    root.sync()?;
+    // The native move uses names. A substituted source can leave the selected copy displaced
+    // with unknown references. Keep the recovery entry in place to fence subsequent cleaners.
+    ensure!(root.matches_child(&recovery, id)?, "the selected snapshot directory changed during its removal move");
+    #[cfg(all(test, unix))]
+    AFTER_ROTATION_RENAME.with(|hook| {
+        if let Some(armed) = hook.borrow().as_ref() {
+            armed(&root.display_path().join(&recovery));
+        }
+    });
+    #[cfg(windows)]
+    let dir = root.child(&recovery)?;
+    ensure!(dir.id()? == id && root.matches_child(&recovery, id)?, "the snapshot recovery directory was replaced");
+    if let Err(error) = keeper.require_linked(root).and_then(|()| {
+        ensure!(keeper.certified(root), "the retained snapshot's verification changed");
+        Ok(())
+    }) {
+        #[cfg(windows)]
+        drop(dir);
+        // Keep the doomed snapshot published if its keeper disappeared after the move.
+        ensure!(root.matches_child(&recovery, id)?, "the snapshot recovery directory was replaced");
+        root.rename_no_replace(&recovery, &name)?;
+        root.sync()?;
+        return Err(error);
+    }
+    ensure!(root.matches_child(&recovery, id)?, "the snapshot recovery directory was replaced");
+    dir.remove_flat_files()?;
+    dir.sync()?;
+    #[cfg(windows)]
+    drop(dir);
+    root.remove_empty_child(&recovery, id)?;
+    root.sync()?;
+    Ok(())
 }
 
 /// Remove one plain directory directly inside `root` whose name starts with `prefix`.
@@ -236,9 +289,24 @@ pub(crate) fn is_snapshot_name(name: &str) -> bool {
     name.strip_prefix("chorus-").is_some_and(is_stamp_suffix)
 }
 
-/// A snapshot being written: `.unfinished-chorus-<stamp>-<hex>`.
-fn is_unfinished_name(name: &str) -> bool {
-    name.strip_prefix(UNFINISHED).and_then(|rest| rest.strip_prefix("chorus-")).is_some_and(is_stamp_suffix)
+/// This build's writer stage. Older builds used one name for both writing and retirement.
+pub(crate) fn is_unfinished_name(name: &str) -> bool {
+    name.strip_prefix(UNFINISHED).is_some_and(is_snapshot_name)
+}
+
+const RETIREMENT_RECOVERY: &str = ".retiring-";
+const LEGACY_UNFINISHED: &str = ".unfinished-";
+
+/// Either an interrupted retirement or an older entry whose origin cannot be established.
+pub(crate) fn is_retirement_recovery_name(name: &str) -> bool {
+    [RETIREMENT_RECOVERY, LEGACY_UNFINISHED]
+        .into_iter()
+        .any(|prefix| name.strip_prefix(prefix).is_some_and(is_snapshot_name))
+}
+
+fn require_no_retirement_recovery(name: &str) -> anyhow::Result<()> {
+    ensure!(!is_retirement_recovery_name(name), "backup pool cleanup is blocked by snapshot recovery: {name}");
+    Ok(())
 }
 
 /// A pre-migration copy: `pre-migrate-<unix ms>.db`, the one file this code writes there.
@@ -512,8 +580,12 @@ fn legacy_pool_evidence(root: &Path, conn: &Connection) -> anyhow::Result<bool> 
 
 pub(crate) fn verify_pool_id(pinned: &crate::private_fs::PinnedDir, expected: &str) -> anyhow::Result<()> {
     pinned.verify()?;
+    verify_held_pool_id(pinned.directory(), expected)
+}
+
+fn verify_held_pool_id(root: &HeldDir<'_>, expected: &str) -> anyhow::Result<()> {
     ensure!(
-        pinned.directory().is_file(MARKER)? && read_pool_id(pinned.directory())?.as_deref() == Some(expected),
+        root.is_file(MARKER)? && read_pool_id(root)?.as_deref() == Some(expected),
         "the configured backup pool is unavailable or its identity changed"
     );
     Ok(())
@@ -833,7 +905,9 @@ fn share_pool_claim(root: &PinnedDir) -> std::io::Result<PoolLock<Shared>> {
 /// Fails closed on any directory-read error, on any I/O error opening or reading `manifest.json`
 /// (other than `NotFound` on an unmarked directory), on any manifest exceeding `manifest_limits`, or
 /// on *any* error when `VERIFIED` exists. Only an unmarked directory whose `manifest.json` is absent
-/// or truncated/unparseable JSON is skipped (an older build's interrupted write).
+/// or truncated/unparseable JSON is skipped among published names (an older build's interrupted
+/// write). A parked retirement or legacy unfinished entry may be the only copy of an attachment.
+/// Its identity and references cannot be established from its marker or manifest alone.
 fn pool_references(claim: &PoolLock<Exclusive>) -> anyhow::Result<HashSet<String>> {
     POOL_WORK.with(|counts| counts.set((counts.get().0, counts.get().1 + 1)));
     let root = claim.directory();
@@ -841,6 +915,7 @@ fn pool_references(claim: &PoolLock<Exclusive>) -> anyhow::Result<HashSet<String
     for name in root.names()? {
         let name = name?;
         let Some(name) = name.to_str() else { continue };
+        require_no_retirement_recovery(name)?;
         if !is_snapshot_name(name) || !root.is_dir(name)? {
             continue;
         }
@@ -1180,10 +1255,14 @@ fn snapshot_lineage(snapshot: &Path) -> Option<Lineage> {
     record_branch_read();
     let manifest = read_bounded_manifest(snapshot).ok()?;
     let db = open_immutable_readonly(&snapshot.join(DATABASE_NAME)).ok()?;
-    let held_instance = instance(&db).ok()??;
-    let held_branch = branch(&db).ok()?;
-    let instance_ok = manifest.instance_id.is_none_or(|named| named == held_instance);
-    let branch_ok = manifest.branch_id.is_none_or(|named| named == held_branch);
+    manifest_lineage(&manifest, &db)
+}
+
+fn manifest_lineage(manifest: &Manifest, db: &Connection) -> Option<Lineage> {
+    let held_instance = instance(db).ok()??;
+    let held_branch = branch(db).ok()?;
+    let instance_ok = manifest.instance_id.as_ref().is_none_or(|named| named == &held_instance);
+    let branch_ok = manifest.branch_id.as_ref().is_none_or(|named| named == &held_branch);
     (instance_ok && branch_ok).then_some(Lineage { instance_id: held_instance, branch_id: held_branch })
 }
 
@@ -1308,8 +1387,7 @@ thread_local! {
     /// Tests only: stop [`take`] dead (a panic, which skips its cleanup the way a crash or a kill
     /// does) right after the manifest file is created and before a byte of it is written.
     static INTERRUPT_IN_MANIFEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Tests only: stop rotation dead (a panic) after it renamed a doomed snapshot to its unfinished
-    /// name and before it removed it, the way a kill there would.
+    /// Tests only: stop rotation dead (a panic) immediately after the move, before any recheck or sync.
     static INTERRUPT_IN_ROTATION_DELETE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Tests only: stop `take_with_sync_dir` dead (a panic) right after releasing the scratch marker
     /// handle and before renaming `.unfinished-*` to the published snapshot name.
@@ -1377,6 +1455,9 @@ pub fn before_publish(f: Option<BeforePublish>) {
 #[cfg(test)]
 type AfterStage = Box<dyn Fn(&Path)>;
 
+#[cfg(all(test, unix))]
+type AtRotationMove = Box<dyn Fn(&Path, bool)>;
+
 #[cfg(test)]
 thread_local! {
     /// Tests only: run after [`stage`] has read and verified a snapshot and before its answer can be
@@ -1386,6 +1467,12 @@ thread_local! {
     /// the staged database path so tests can inject an environment error such as a pre-created
     /// `chorus.verify.db`.
     static BEFORE_VERIFY_REBUILD: std::cell::RefCell<Option<AfterStage>> = const { std::cell::RefCell::new(None) };
+    #[cfg(unix)]
+    static AFTER_ROTATION_SELECTION: std::cell::RefCell<Option<AfterStage>> = const { std::cell::RefCell::new(None) };
+    #[cfg(unix)]
+    static AFTER_ROTATION_RENAME: std::cell::RefCell<Option<AfterStage>> = const { std::cell::RefCell::new(None) };
+    #[cfg(unix)]
+    static AT_ROTATION_MOVE: std::cell::RefCell<Option<AtRotationMove>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Arm (or disarm with `None`) what [`check_restorable`] runs between [`stage`]'s answer and the
@@ -1470,10 +1557,10 @@ fn create_with(
     })
 }
 
-/// What a snapshot is built under (`.unfinished-chorus-<stamp>-<rand>`) inside the backup
+/// What a snapshot is built under (`.unfinished-writer-chorus-<stamp>-<rand>`) inside the backup
 /// directory. It does not start with `chorus-`, so the listing, the nightly schedule and rotation
 /// never see it: only a finished, checked and synced snapshot is renamed to `chorus-…` (Astra R2-3).
-pub(crate) const UNFINISHED: &str = ".unfinished-";
+pub(crate) const UNFINISHED: &str = ".unfinished-writer-";
 
 /// What the pre-migration copy is written under before it is renamed to `pre-migrate-<ms>.db`
 /// (Astra R6-11).
@@ -1483,7 +1570,7 @@ pub(crate) const UNFINISHED_PRE_MIGRATION: &str = ".unfinished-pre-migrate-";
 /// going (the CLI's `backup` beside the nightly one) is never swept from under itself.
 const UNFINISHED_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Remove what interrupted runs left: `.unfinished-chorus-…` plain directories directly inside
+/// Remove what interrupted writers left: `.unfinished-writer-chorus-…` plain directories directly inside
 /// `root`, older than [`UNFINISHED_AFTER`], carrying the scratch marker and not held by a live run
 /// (Astra R6-1), and the restore scratch rotation's own check stages there, under the restore's own
 /// name and the same rule (round 7 finding 3). Best effort: a failure here never stops a backup, and
@@ -1497,8 +1584,10 @@ fn sweep_unfinished(root: &Path) {
 }
 
 fn sweep_unfinished_older(root: &Path, older_than: Duration) {
-    let prefix = format!("{UNFINISHED}chorus-");
     for path in fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path()) {
+        if !path.file_name().and_then(OsStr::to_str).is_some_and(is_unfinished_name) || !is_plain_dir(&path) {
+            continue;
+        }
         let old = fs::symlink_metadata(&path)
             .and_then(|meta| meta.modified())
             .ok()
@@ -1506,7 +1595,7 @@ fn sweep_unfinished_older(root: &Path, older_than: Duration) {
             .is_some_and(|age| age >= older_than);
         if old
             && crate::private_fs::RunLock::abandoned(&path.join(crate::private_fs::SCRATCH_MARKER))
-            && remove_named(root, &path, &prefix).is_ok()
+            && remove_named(root, &path, UNFINISHED).is_ok()
         {
             tracing::info!("removed a backup snapshot an interrupted run left unfinished");
         }
@@ -1601,7 +1690,9 @@ fn allocate_capture(
     for name in root.names()? {
         let name = name?;
         let Some(name) = name.to_str() else { continue };
-        if !(is_snapshot_name(name) || is_unfinished_name(name)) || !root.is_dir(name)? {
+        if !(is_snapshot_name(name) || is_unfinished_name(name) || is_retirement_recovery_name(name))
+            || !root.is_dir(name)?
+        {
             continue;
         }
         let Some(dir) = private_fs::exists(root.child(name))? else { continue };
@@ -1817,7 +1908,11 @@ fn take_with_sync_dir(
 /// `.unfinished-*` directory. If `remove_named` fails, ensure `SCRATCH_MARKER` remains on disk
 /// (unheld) so `sweep_unfinished` can clean up the leftover directory on a later run.
 fn discard_unfinished_snapshot(root: &Path, snapshot: &Path) {
-    if remove_named(root, snapshot, UNFINISHED).is_err() && snapshot.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+    if snapshot.parent() == Some(root)
+        && snapshot.file_name().and_then(OsStr::to_str).is_some_and(is_unfinished_name)
+        && remove_named(root, snapshot, UNFINISHED).is_err()
+        && is_plain_dir(snapshot)
+    {
         let _ = crate::private_fs::RunLock::hold(&snapshot.join(crate::private_fs::SCRATCH_MARKER));
     }
 }
@@ -2138,16 +2233,19 @@ fn check_inventory(database: &Path, blobs: &mut [BlobEntry]) -> Result<(), Stage
 /// Copy `source` into `target` (a handle this run created) and return the SHA-256 and length of
 /// the bytes written, so what is checked is exactly what is applied. The data is synced to disk
 /// before the caller publishes the name (M1).
-fn copy_hashed(source: &Path, target: &mut File) -> anyhow::Result<(String, u64)> {
-    copy_hashed_with(source, target, |file| file.sync_all())
-}
-
 fn copy_hashed_with(
     source: &Path,
     target: &mut File,
     sync: impl Fn(&File) -> std::io::Result<()>,
 ) -> anyhow::Result<(String, u64)> {
-    let mut file = File::open(source).context("opening backup file")?;
+    copy_hashed(File::open(source).context("opening backup file")?, target, sync)
+}
+
+fn copy_hashed(
+    mut file: impl Read,
+    target: &mut File,
+    sync: impl Fn(&File) -> std::io::Result<()>,
+) -> anyhow::Result<(String, u64)> {
     let mut hasher = Sha256::new();
     let mut size = 0u64;
     let mut buf = [0u8; 64 * 1024];
@@ -2240,16 +2338,56 @@ pub fn restore(from: &Path, into: &Path) -> anyhow::Result<()> {
     restore_with_hook(from, into, || {}, crate::private_fs::sync_dir)
 }
 
-/// Run every check [`restore`] runs, on a private staged copy made inside `work` (an existing
-/// directory), and publish nothing: the staged copy is removed again. A check that passes is a
-/// restore that would - and it leaves the fact on disk: the marker names the exact manifest this
-/// check accepted, so a later reader needs no second answer to "would a restore take this one"
-/// (round 4, D-443 (a)). A check that fails writes no marker at all.
-/// Stage a snapshot and verify its contents, clearing any stale verified marker when staging
-/// proves the snapshot's payload or database is defective while its manifest remains intact
-/// (Astra D7 final M9). Read-only sources ignore marker-removal failures and still report the defect.
+#[derive(Clone, Copy)]
+enum SnapshotInput<'a> {
+    Path(&'a Path),
+    Held { root: &'a HeldDir<'a>, snapshot: &'a HeldDir<'a> },
+}
+
+impl<'a> SnapshotInput<'a> {
+    fn display_path(self) -> &'a Path {
+        match self {
+            Self::Path(path) => path,
+            Self::Held { snapshot, .. } => snapshot.display_path(),
+        }
+    }
+
+    fn read(self, name: &str) -> std::io::Result<File> {
+        match self {
+            Self::Path(path) => File::open(path.join(name)),
+            Self::Held { snapshot, .. } => snapshot.read(name),
+        }
+    }
+
+    fn read_blob(self, hash: &str) -> anyhow::Result<File> {
+        ensure!(crate::blobs::valid_hash(hash), "invalid blob hash in manifest");
+        match self {
+            Self::Path(path) => {
+                let pool = path.parent().unwrap_or(path).join(BLOB_POOL);
+                Ok(File::open(blob_path(&pool, hash)?)?)
+            }
+            Self::Held { root, .. } => {
+                let (first, second) = crate::blobs::blob_shards(hash);
+                Ok(root.child(BLOB_POOL)?.child(first)?.child(second)?.read(hash)?)
+            }
+        }
+    }
+
+    fn manifest(self) -> Result<(Manifest, String), ManifestError> {
+        parse_manifest(self.read(MANIFEST_NAME), self.display_path())
+    }
+
+    fn scratch_prefix(self) -> &'static str {
+        match self {
+            Self::Path(_) => private_fs::RESTORE_SCRATCH,
+            Self::Held { .. } => ROTATION_SCRATCH,
+        }
+    }
+}
+
+/// Clear a stale marker only when staging proves a payload or database defect.
 fn stage_or_invalidate(
-    from: &Path,
+    from: SnapshotInput<'_>,
     parent: &Path,
     sync_dir: impl Fn(&Path) -> std::io::Result<()>,
 ) -> anyhow::Result<(crate::private_fs::Scratch, String, Restored)> {
@@ -2269,16 +2407,25 @@ fn stage_or_invalidate(
     }
 }
 
+/// Run every check [`restore`] runs, on a private staged copy made inside `work` (an existing
+/// directory), and publish nothing: the staged copy is removed again. A check that passes is a
+/// restore that would - and it leaves the fact on disk: the marker names the exact manifest this
+/// check accepted, so a later reader needs no second answer to "would a restore take this one"
+/// (round 4, D-443 (a)). A check that fails writes no marker at all.
 pub fn check_restorable(from: &Path, work: &Path) -> anyhow::Result<()> {
     let work = crate::private_fs::pin_trusted_dir(work)?;
-    // the digest of the exact manifest bytes the staged path just accepted; the marker names that,
-    // never a manifest re-read later (round 5 rule 3)
+    check_snapshot(SnapshotInput::Path(from), &work).map(|_| ())
+}
+
+fn check_snapshot(from: SnapshotInput<'_>, work: &PinnedDir) -> anyhow::Result<String> {
+    work.verify()?;
+    // The marker names the exact manifest the staged check accepted.
     let (scratch, checked, _) = stage_or_invalidate(from, work.path(), |_| Ok(()))?;
     drop(scratch);
     #[cfg(test)]
     AFTER_STAGE.with(|hook| {
         if let Some(armed) = hook.borrow().as_ref() {
-            armed(from);
+            armed(from.display_path());
         }
     });
     // A snapshot that already carries a marker for this exact `checked` manifest digest is checked
@@ -2291,64 +2438,79 @@ pub fn check_restorable(from: &Path, work: &Path) -> anyhow::Result<()> {
         let _ = clear_marker(from);
         return Err(error);
     }
-    Ok(())
+    Ok(checked)
 }
 
 /// The digest of a snapshot's manifest as it is on disk right now: what a marker names.
-fn manifest_sha256(snapshot: &Path) -> anyhow::Result<String> {
-    Ok(digest(&snapshot.join(MANIFEST_NAME))?.0)
+fn manifest_sha256(snapshot: SnapshotInput<'_>) -> anyhow::Result<String> {
+    let (limit, _) = manifest_limits(snapshot.display_path());
+    let (digest, bytes) = digest_reader(snapshot.read(MANIFEST_NAME)?.take(limit + 1))?;
+    ensure!(bytes <= limit, "the snapshot manifest exceeds the byte limit");
+    Ok(digest)
 }
 
 /// The writer's part file while a marker is replaced (a snapshot whose manifest changed after an
 /// earlier check). A reader never sees half a marker.
 const VERIFIED_PART: &str = ".verified-part-";
 
-/// The one writer of a snapshot's verified marker, called by [`check_restorable`] and by nothing
-/// else, and only after the restore's own staged path passed on this snapshot. `checked` is the
+/// The one writer of a snapshot's verified marker, called after the restore's staged check passes. `checked` is the
 /// digest [`stage`] returned for the manifest bytes it parsed; this writer refuses if the manifest
 /// on disk is no longer those bytes, so a marker can only ever certify what the check read (round 5
 /// rule 3). Any later change to the manifest (a re-digest after damage, an edit) stops matching and
 /// the snapshot stops counting.
-fn write_marker(snapshot: &Path, checked: &str) -> anyhow::Result<()> {
+fn write_marker(snapshot: SnapshotInput<'_>, checked: &str) -> anyhow::Result<()> {
     let category = "the snapshot's verification marker could not be written";
     ensure!(manifest_sha256(snapshot)? == checked, "the snapshot's manifest changed after the restore check read it");
     let bytes = serde_json::to_vec(&Verified { manifest_sha256: checked.to_string() }).map_err(redacted(category))?;
-    let marker = snapshot.join(VERIFIED);
-    let part = snapshot.join(format!("{VERIFIED_PART}{:08x}", rand::random::<u32>()));
-    let mut file = crate::private_fs::create_private_file(&part).map_err(redacted(category))?;
+    let part = format!("{VERIFIED_PART}{:08x}", rand::random::<u32>());
+    let mut file = match snapshot {
+        SnapshotInput::Path(path) => crate::private_fs::create_private_file(&path.join(&part)),
+        SnapshotInput::Held { snapshot, .. } => snapshot.create_file(&part),
+    }
+    .map_err(redacted(category))?;
     let written = file.write_all(&bytes).and_then(|()| file.sync_all());
     drop(file);
-    // one rename (it replaces a marker from an earlier manifest), so no reader sees half of one
-    if written.is_err() || fs::rename(&part, &marker).is_err() {
-        let _ = fs::remove_file(&part);
+    let published = written.and_then(|()| match snapshot {
+        SnapshotInput::Path(path) => fs::rename(path.join(&part), path.join(VERIFIED)),
+        SnapshotInput::Held { snapshot, .. } => snapshot.replace_file(&part, VERIFIED),
+    });
+    if published.is_err() {
+        let _ = match snapshot {
+            SnapshotInput::Path(path) => fs::remove_file(path.join(&part)),
+            SnapshotInput::Held { snapshot, .. } => snapshot.remove_file(&part).map(|_| ()),
+        };
         return Err(anyhow::anyhow!(category));
     }
-    // a marker that does not read back as this snapshot's is not a pass
-    ensure!(is_verified(snapshot), "the snapshot's verification marker did not read back");
+    ensure!(
+        marker_digest(snapshot).as_deref() == Some(checked),
+        "the snapshot's verification marker did not read back"
+    );
     Ok(())
 }
 
 /// The one clearer of a snapshot's verified marker, called when staging or post-staging checks
 /// find a proven snapshot defect or manifest swap (round 9/10 findings 3 & 9, Astra M9).
-fn clear_marker(snapshot: &Path) -> std::io::Result<()> {
-    match fs::remove_file(snapshot.join(VERIFIED)) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
+fn clear_marker(snapshot: SnapshotInput<'_>) -> std::io::Result<()> {
+    match snapshot {
+        SnapshotInput::Path(path) => private_fs::exists(fs::remove_file(path.join(VERIFIED))).map(|_| ()),
+        SnapshotInput::Held { snapshot, .. } => snapshot.remove_file(VERIFIED).map(|_| ()),
     }
 }
 
 /// The one reader: the digest this snapshot's marker was written for, when a marker is there, is one
-/// this code wrote, and still names the manifest's exact bytes. `None` for no marker (a snapshot
-/// from before the marker existed, or one whose check never passed), a marker that is not the one
-/// this code writes, and a manifest that changed after the check.
-fn marker_digest(snapshot: &Path) -> Option<String> {
-    let path = snapshot.join(VERIFIED);
-    let metadata = path.symlink_metadata().ok()?;
-    if !metadata.file_type().is_file() || metadata.len() > MAX_MARKER_BYTES {
+/// this code wrote, and still names the manifest's exact bytes.
+fn marker_digest(snapshot: SnapshotInput<'_>) -> Option<String> {
+    if let SnapshotInput::Path(path) = snapshot
+        && !path.join(VERIFIED).symlink_metadata().ok()?.file_type().is_file()
+    {
         return None;
     }
-    let marker: Verified = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+    let mut bytes = Vec::new();
+    snapshot.read(VERIFIED).ok()?.take(MAX_MARKER_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_MARKER_BYTES {
+        return None;
+    }
+    let marker: Verified = serde_json::from_slice(&bytes).ok()?;
     (manifest_sha256(snapshot).ok()? == marker.manifest_sha256).then_some(marker.manifest_sha256)
 }
 
@@ -2357,7 +2519,7 @@ fn marker_digest(snapshot: &Path) -> Option<String> {
 /// nothing else. A snapshot without a valid marker is never counted, never shown as the last good
 /// backup and never lets an older copy be deleted (round 4).
 pub(crate) fn is_verified(snapshot: &Path) -> bool {
-    marker_digest(snapshot).is_some()
+    marker_digest(SnapshotInput::Path(snapshot)).is_some()
 }
 
 fn restore_with_hook(
@@ -2379,7 +2541,7 @@ fn restore_with_hook(
     let target = parent.join(into.file_name().context("restore destination has no name")?);
     ensure!(target.symlink_metadata().is_err(), "restore destination already exists");
 
-    let (scratch, _, restored) = stage_or_invalidate(from, &parent, &sync_dir)?;
+    let (scratch, _, restored) = stage_or_invalidate(SnapshotInput::Path(from), &parent, &sync_dir)?;
     before_publish();
     let result = scratch.publish(&target).and_then(|()| {
         sync_dir(&parent).map_err(|_| {
@@ -2432,36 +2594,66 @@ impl StageFailure {
     }
 }
 
+fn classify_stage_copy(error: anyhow::Error) -> StageFailure {
+    if error
+        .chain()
+        .any(|cause| cause.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound))
+    {
+        StageFailure::Defect(error)
+    } else {
+        StageFailure::Infra(error)
+    }
+}
+
+fn stage_database(
+    from: SnapshotInput<'_>,
+    scratch: &mut private_fs::Scratch,
+    database: &Path,
+    expected: &str,
+) -> Result<(), StageFailure> {
+    let mut dst = private_fs::create_private_file(database).map_err(StageFailure::infra)?;
+    scratch.record_entry(database, Some(&dst)).map_err(StageFailure::Infra)?;
+    let source = from.read(DATABASE_NAME).context("opening backup file").map_err(classify_stage_copy)?;
+    let hash = if matches!(from, SnapshotInput::Held { .. }) {
+        let size = source.metadata().map_err(StageFailure::infra)?.len();
+        let (hash, copied) =
+            copy_hashed(source.take(size.saturating_add(1)), &mut dst, |_| Ok(())).map_err(classify_stage_copy)?;
+        if copied != size {
+            return Err(StageFailure::Infra(anyhow::anyhow!("snapshot database size changed")));
+        }
+        hash
+    } else {
+        copy_hashed(source, &mut dst, File::sync_all).map_err(classify_stage_copy)?.0
+    };
+    if hash != expected {
+        return Err(StageFailure::Defect(anyhow::anyhow!("database checksum mismatch")));
+    }
+    Ok(())
+}
+
 fn stage(
-    from: &Path,
+    from: SnapshotInput<'_>,
     parent: &Path,
     sync_dir: impl Fn(&Path) -> std::io::Result<()>,
 ) -> Result<(crate::private_fs::Scratch, String, Restored), StageFailure> {
-    if !from.is_dir() {
-        return Err(StageFailure::Infra(anyhow::anyhow!("backup directory does not exist")));
+    if let SnapshotInput::Path(path) = from {
+        if !path.is_dir() {
+            return Err(StageFailure::Infra(anyhow::anyhow!("backup directory does not exist")));
+        }
+        // What an interrupted path-based restore or check left here (Astra R2-7).
+        private_fs::sweep_abandoned(parent, private_fs::RESTORE_SCRATCH, private_fs::ABANDONED_AFTER);
     }
-    // what an interrupted restore or check left here (Astra R2-7)
-    crate::private_fs::sweep_abandoned(parent, crate::private_fs::RESTORE_SCRATCH, crate::private_fs::ABANDONED_AFTER);
-    let scratch_name = crate::private_fs::scratch_name(crate::private_fs::RESTORE_SCRATCH);
+    let scratch_name = private_fs::scratch_name(from.scratch_prefix());
     let mut scratch = crate::private_fs::Scratch::acquire(parent, &scratch_name)
         .context("creating private restore staging directory")
         .map_err(StageFailure::Infra)?;
     let staging = scratch.create_tree().map_err(StageFailure::Infra)?;
-    let (manifest, checked) = read_manifest_status(from).map_err(|error| match error {
+    let (manifest, checked) = from.manifest().map_err(|error| match error {
         ManifestError::NotFound(_) | ManifestError::TooLarge(_) | ManifestError::Invalid(_) => {
             StageFailure::ManifestDefect(error.into_anyhow())
         }
         ManifestError::Io(_) => StageFailure::Infra(error.into_anyhow()),
     })?;
-    let map_copy_err = |error: anyhow::Error| {
-        if error.chain().any(|cause| {
-            cause.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
-        }) {
-            StageFailure::Defect(error)
-        } else {
-            StageFailure::Infra(error)
-        }
-    };
     let result = (|| -> Result<Restored, StageFailure> {
         let database = staging.join(DATABASE_NAME);
         // back what the backup took (data_locations), each to its place in the new data
@@ -2471,14 +2663,7 @@ fn stage(
         for loc in data_locations::FILES {
             match loc.backup {
                 InBackup::Database => {
-                    {
-                        let mut dst = crate::private_fs::create_private_file(&database).map_err(StageFailure::infra)?;
-                        scratch.record_entry(&database, Some(&dst)).map_err(StageFailure::Infra)?;
-                        let (hash, _) = copy_hashed(&from.join(DATABASE_NAME), &mut dst).map_err(map_copy_err)?;
-                        if hash != manifest.database_sha256 {
-                            return Err(StageFailure::Defect(anyhow::anyhow!("database checksum mismatch")));
-                        }
-                    }
+                    stage_database(from, &mut scratch, &database, &manifest.database_sha256)?;
                     // The copy being applied must list exactly the blobs its database marks
                     // complete: a manifest that lost an entry would otherwise publish a database
                     // pointing at an absent attachment.
@@ -2486,29 +2671,39 @@ fn stage(
                 }
                 InBackup::Blobs => {
                     for entry in &blobs {
-                        let source = blob_path(&from.parent().unwrap_or(from).join(BLOB_POOL), &entry.hash)
-                            .map_err(StageFailure::Defect)?;
-                        let target_blob =
-                            blob_path(&staging.join(BLOB_POOL), &entry.hash).map_err(StageFailure::Defect)?;
-                        let relative = target_blob.strip_prefix(&staging).map_err(|e| StageFailure::Infra(e.into()))?;
-                        let mut dir = staging.clone();
-                        for part in relative.parent().into_iter().flat_map(Path::components) {
-                            dir.push(part);
-                            if created_dirs.insert(dir.clone()) {
-                                crate::private_fs::create_private_dir(&dir).map_err(StageFailure::infra)?;
-                                scratch.record_entry(&dir, None).map_err(StageFailure::Infra)?;
-                            }
+                        if !crate::blobs::valid_hash(&entry.hash) {
+                            return Err(StageFailure::Defect(anyhow::anyhow!("invalid blob hash in manifest")));
                         }
-                        let mut dst =
-                            crate::private_fs::create_private_file(&target_blob).map_err(StageFailure::infra)?;
-                        scratch.record_entry(&target_blob, Some(&dst)).map_err(StageFailure::Infra)?;
-                        let (hash, size) =
-                            copy_hashed(&source, &mut dst).map_err(|error| match map_copy_err(error) {
-                                StageFailure::Defect(error) => {
-                                    StageFailure::Defect(error.context("a shared backup pool attachment is missing"))
+                        let map_blob_err = |error| match classify_stage_copy(error) {
+                            StageFailure::Defect(error) => {
+                                StageFailure::Defect(error.context("a shared backup pool attachment is missing"))
+                            }
+                            failure => failure,
+                        };
+                        let source = from.read_blob(&entry.hash).map_err(map_blob_err)?;
+                        let (hash, size) = if matches!(from, SnapshotInput::Held { .. }) {
+                            // The check only needs the bytes' digest and length. Only a restore
+                            // needs a second disk copy of the attachment.
+                            digest_reader(source.take(entry.size.saturating_add(1)))
+                                .map_err(|error| map_blob_err(error.into()))?
+                        } else {
+                            let target_blob =
+                                blob_path(&staging.join(BLOB_POOL), &entry.hash).map_err(StageFailure::Defect)?;
+                            let relative =
+                                target_blob.strip_prefix(&staging).map_err(|e| StageFailure::Infra(e.into()))?;
+                            let mut dir = staging.clone();
+                            for part in relative.parent().into_iter().flat_map(Path::components) {
+                                dir.push(part);
+                                if created_dirs.insert(dir.clone()) {
+                                    crate::private_fs::create_private_dir(&dir).map_err(StageFailure::infra)?;
+                                    scratch.record_entry(&dir, None).map_err(StageFailure::Infra)?;
                                 }
-                                failure => failure,
-                            })?;
+                            }
+                            let mut dst =
+                                crate::private_fs::create_private_file(&target_blob).map_err(StageFailure::infra)?;
+                            scratch.record_entry(&target_blob, Some(&dst)).map_err(StageFailure::Infra)?;
+                            copy_hashed(source, &mut dst, File::sync_all).map_err(map_blob_err)?
+                        };
                         if hash != entry.hash || size != entry.size {
                             return Err(StageFailure::Defect(anyhow::anyhow!(
                                 "backup blob mismatch in the shared pool"
@@ -2712,54 +2907,39 @@ pub fn rotate(cfg: &Config) -> anyhow::Result<()> {
 /// One rotation pass; returns how many copies it kept because they are on another branch than the
 /// live database's (round 7 item 3), which it also logs once.
 fn rotate_in(pinned: &crate::private_fs::PinnedDir, pool: &str, cfg: &Config) -> anyhow::Result<usize> {
-    let root = pinned.path();
-    // One rotation at a time, and none beside a run copying into the pool or a purge's pool step:
-    // the exclusive claim is held from before anything is chosen until after the reclaim, so the
-    // keeper a deletion cites cannot be removed, nor the pool files it names reclaimed, by a second
-    // rotation in between (round 6 item 1). A pool that stays busy means this pass deletes nothing;
-    // the next one asks again.
+    // The exclusive claim spans selection, verification, deletion and reclaim.
     let Some(claim) = exclusive_pool_claim(pinned)? else {
         tracing::warn!("the backup pool is busy; rotation kept every copy this time");
         return Ok(0);
     };
-    verify_pool_id(pinned, pool)?;
-    // A snapshot published before the marker existed (the first rotation after an upgrade) is
-    // checked once by the restore's own path, which writes its marker: an upgrade neither hides a
-    // good old backup from health nor lets rotation delete it before something newer is known good
-    // (round 4 finding 2). Only a passing check writes a marker, so a snapshot a restore refuses
-    // stays unverified and is never deleted on the strength of its name.
-    for path in snapshot_dirs(root) {
-        if !is_verified(&path) {
-            let _ = check_restorable(&path, root);
-        }
-    }
-    // Counters order copies along one installation and history branch only: retention ranks, and
-    // deletion compares, copies matching the live database's `(instance_id, branch_id)` lineage. A
-    // live database whose lineage cannot be established leaves every copy in place.
-    let Some(live) = live_lineage(cfg) else {
+    let root = claim.directory();
+    verify_held_pool_id(root, pool)?;
+    let work = private_fs::pin_trusted_dir(&cfg.server.data_dir)?;
+    ensure!(
+        !work.path().starts_with(root.display_path()),
+        "rotation verification needs a data directory outside the backup pool"
+    );
+    // Retention reads SQLite through a private staging path in the data directory. A replacement
+    // at the backup pool's pathname cannot redirect any of the staging I/O.
+    let live = live_lineage(cfg);
+    if live.is_none() {
         tracing::warn!("the live database could not be read; rotation kept every copy this time");
-        reclaim_pool_logged(&claim);
-        return Ok(0);
-    };
+    }
+    private_fs::sweep_abandoned(work.path(), ROTATION_SCRATCH, private_fs::ABANDONED_AFTER);
+    let (candidates, other_branch) = rotation_candidates(root, &work, live.as_ref())?;
+    #[cfg(all(test, unix))]
+    AFTER_ROTATION_SELECTION.with(|hook| {
+        if let Some(armed) = hook.borrow().as_ref() {
+            armed(root.display_path());
+        }
+    });
     let mut days = HashSet::new();
     let mut weeks = HashSet::new();
     let mut months = HashSet::new();
-    let mut kept: Vec<PathBuf> = Vec::new();
-    let mut doomed: Vec<PathBuf> = Vec::new();
-    let mut other_branch = 0;
-    let mut candidates = Vec::new();
-    for path in snapshots(root)? {
-        // Unrelated or unknown lineages never take a slot on the live branch.
-        let Some(lineage) = snapshot_lineage(&path) else { continue };
-        if lineage == live {
-            candidates.push(path);
-        } else if lineage.instance_id == live.instance_id {
-            other_branch += 1;
-        }
-    }
-    for path in order_retention_candidates(candidates, pool) {
-        let name = path.file_name().unwrap().to_string_lossy();
-        let date = name.get(7..15).unwrap_or("");
+    let mut kept = Vec::new();
+    let mut doomed = Vec::new();
+    for snapshot in order_retention_candidates(candidates, pool) {
+        let date = snapshot.name.get(7..15).unwrap_or("");
         let Some(day) = day_number(date) else { continue };
         let week = (day + 3).div_euclid(7);
         let month = &date[..6];
@@ -2770,9 +2950,9 @@ fn rotate_in(pinned: &crate::private_fs::PinnedDir, pool: &str, cfg: &Config) ->
             days.insert(date.to_string());
             weeks.insert(week);
             months.insert(month.to_string());
-            kept.push(path);
+            kept.push(snapshot);
         } else {
-            doomed.push(path);
+            doomed.push(snapshot);
         }
     }
     // Each doomed copy is asked separately, newest first: a keeper replaces only copies older than
@@ -2780,12 +2960,12 @@ fn rotate_in(pinned: &crate::private_fs::PinnedDir, pool: &str, cfg: &Config) ->
     // copy between them in place. Any doomed copy that survives is still retained on disk and
     // newer than subsequent doomed copies, so promote it into `keepers` (round 9/10 finding 4) so
     // stale future-dated keepers cannot block all older nights from retiring.
-    let mut keepers: Vec<Keeper> = kept.into_iter().map(Keeper::new).collect();
+    let mut keepers: Vec<_> = kept.into_iter().map(Keeper::new).collect();
     let mut held = 0;
-    for path in doomed {
-        if !remove_doomed(pinned, &path, &live, pool, &mut keepers)? {
+    for snapshot in doomed {
+        if let Some(snapshot) = remove_doomed(&claim, snapshot, &work, pool, &mut keepers)? {
             held += 1;
-            keepers.push(Keeper::new(path));
+            keepers.push(Keeper::new(snapshot));
         }
     }
     if held > 0 {
@@ -2800,7 +2980,10 @@ fn rotate_in(pinned: &crate::private_fs::PinnedDir, pool: &str, cfg: &Config) ->
     // The last snapshot naming a blob is gone: its plaintext leaves the shared pool with it
     // (Astra R6-7); with nothing doomed, a purge's pool copy that could not leave while a run held
     // the pool is reclaimed here (round 7 finding 4).
-    verify_pool_id(pinned, pool)?;
+    verify_held_pool_id(root, pool)?;
+    for keeper in &keepers {
+        keeper.snapshot.require_linked(root)?;
+    }
     reclaim_pool_logged(&claim);
     Ok(other_branch)
 }
@@ -2823,33 +3006,149 @@ pub(crate) fn kept_from_before_a_restore(cfg: &Config) -> usize {
 /// ([`on_branch`], round 7 item 2).
 /// A name is the local clock at the time it was taken, and a clock that ran ahead makes an older
 /// copy's name sort newer (round 6 item 1). `None` when the copy's database cannot be read.
+#[cfg(test)]
 fn content_order(snapshot: &Path) -> Option<(i64, i64)> {
-    let database = open_immutable_readonly(&snapshot.join(DATABASE_NAME)).ok()?;
-    let generation = generation(&database).ok()?;
+    let db = open_immutable_readonly(&snapshot.join(DATABASE_NAME)).ok()?;
+    database_order(&db)
+}
+
+fn database_order(database: &Connection) -> Option<(i64, i64)> {
+    let generation = generation(database).ok()?;
     let last_op: i64 = database.query_row("SELECT coalesce(max(seq), 0) FROM op", [], |row| row.get(0)).ok()?;
     Some((generation, last_op))
 }
 
-/// The clock stamp in a snapshot's name (`YYYYMMDD-HHMMSS`, after `chorus-`): two copies with the
-/// same stamp were published within one clock second, and their names do not order them - only the
-/// random hex differs - so neither is newer by it. `None` when the name is not a snapshot's.
+fn snapshot_name_stamp(name: &str) -> Option<&str> {
+    name.strip_prefix("chorus-")?.get(..15)
+}
+
+#[cfg(test)]
 fn snapshot_stamp(path: &Path) -> Option<&str> {
-    path.file_name()?.to_str()?.strip_prefix("chorus-")?.get(..15)
+    snapshot_name_stamp(path.file_name()?.to_str()?)
+}
+
+struct RotationSnapshot<'root> {
+    name: String,
+    dir: HeldDir<'root>,
+    checked: String,
+    order: Option<(i64, i64)>,
+    capture_order: Option<CaptureOrder>,
+}
+
+impl<'root> RotationSnapshot<'root> {
+    fn input<'a>(&'a self, root: &'a HeldDir<'root>) -> SnapshotInput<'a> {
+        SnapshotInput::Held { root, snapshot: &self.dir }
+    }
+
+    fn require_linked(&self, root: &HeldDir<'_>) -> anyhow::Result<()> {
+        ensure!(root.matches_child(&self.name, self.dir.id()?)?, "the selected snapshot directory changed");
+        Ok(())
+    }
+
+    fn certified(&self, root: &HeldDir<'root>) -> bool {
+        marker_digest(self.input(root)).as_deref() == Some(self.checked.as_str())
+    }
+
+    fn manifest_meta(&self, root: &HeldDir<'root>) -> Option<EqualOrderMeta> {
+        let (manifest, checked) = self.input(root).manifest().ok()?;
+        (checked == self.checked).then(|| EqualOrderMeta::from(manifest))
+    }
+
+    /// A timestamp orders names only when the two snapshots come from different seconds.
+    fn stamp(&self) -> Option<&str> {
+        snapshot_name_stamp(&self.name)
+    }
+}
+
+/// Each successful candidate keeps its directory open until rotation has used its evidence.
+fn rotation_candidates<'root>(
+    root: &'root HeldDir<'_>,
+    work: &PinnedDir,
+    live: Option<&Lineage>,
+) -> anyhow::Result<(Vec<RotationSnapshot<'root>>, usize)> {
+    let mut names: Vec<_> = root.names()?.collect::<std::io::Result<_>>()?;
+    for name in names.iter().filter_map(|name| name.to_str()) {
+        require_no_retirement_recovery(name)?;
+    }
+    names.sort_unstable_by(|a, b| b.cmp(a));
+    let mut candidates = Vec::new();
+    let mut other_branch = 0;
+    for name in names {
+        let Ok(name) = name.into_string() else { continue };
+        if !is_snapshot_name(&name) || !root.is_dir(&name)? {
+            continue;
+        }
+        let dir = root.child(&name)?;
+        let id = dir.id()?;
+        let input = SnapshotInput::Held { root, snapshot: &dir };
+        let Ok((manifest, checked)) = input.manifest() else { continue };
+        if takes(InBackup::Database) && !dir.is_file(DATABASE_NAME)? {
+            continue;
+        }
+        // A pre-marker snapshot can take a slot only after the same restore check passes.
+        if marker_digest(input).as_deref() != Some(checked.as_str()) {
+            let rechecked = check_snapshot(input, work);
+            ensure!(root.matches_child(&name, id)?, "the selected snapshot directory changed");
+            if !rechecked.is_ok_and(|rechecked| rechecked == checked) {
+                continue;
+            }
+        }
+        let Some(live) = live else { continue };
+        let evidence = rotation_database_evidence(input, work, &manifest, &checked)?;
+        ensure!(root.matches_child(&name, id)?, "the selected snapshot directory changed");
+        let Some(RotationEvidence { lineage, order }) = evidence else { continue };
+        if &lineage == live {
+            candidates.push(RotationSnapshot { name, dir, checked, order, capture_order: manifest.capture_order });
+        } else if lineage.instance_id == live.instance_id {
+            other_branch += 1;
+        }
+    }
+    Ok((candidates, other_branch))
+}
+
+struct RotationEvidence {
+    lineage: Lineage,
+    order: Option<(i64, i64)>,
+}
+
+fn rotation_database_evidence(
+    input: SnapshotInput<'_>,
+    work: &PinnedDir,
+    manifest: &Manifest,
+    checked: &str,
+) -> anyhow::Result<Option<RotationEvidence>> {
+    work.verify()?;
+    let name = private_fs::scratch_name(input.scratch_prefix());
+    let mut scratch = private_fs::Scratch::acquire(work.path(), &name)?;
+    let database = scratch.create_tree()?.join(DATABASE_NAME);
+    match stage_database(input, &mut scratch, &database, &manifest.database_sha256) {
+        Ok(()) => {}
+        Err(StageFailure::Defect(_)) => {
+            if marker_digest(input).as_deref() == Some(checked) {
+                let _ = clear_marker(input);
+            }
+            return Ok(None);
+        }
+        Err(StageFailure::Infra(_) | StageFailure::ManifestDefect(_)) => return Ok(None),
+    }
+    let Ok(db) = open_immutable_readonly(&database) else { return Ok(None) };
+    record_branch_read();
+    Ok(manifest_lineage(manifest, &db).map(|lineage| RotationEvidence { lineage, order: database_order(&db) }))
 }
 
 /// Keep calendar bucket labels, but prioritize actual captures over a reversed wall clock within
 /// each comparable epoch. Retain the wall sort positions for unproven and independent epochs.
-fn order_retention_candidates(candidates: Vec<PathBuf>, pool: &str) -> Vec<PathBuf> {
+fn order_retention_candidates<'root>(
+    candidates: Vec<RotationSnapshot<'root>>,
+    pool: &str,
+) -> Vec<RotationSnapshot<'root>> {
     let mut slots: Vec<_> = candidates.into_iter().map(Some).collect();
     let mut epochs = std::collections::BTreeMap::<String, Vec<(usize, u64)>>::new();
-    for (position, path) in slots.iter().enumerate() {
-        if let Some(order) = path
-            .as_deref()
-            .and_then(|path| read_bounded_manifest(path).ok())
-            .and_then(|manifest| manifest.capture_order)
-            .filter(|order| order.valid_for(pool))
+    for (position, snapshot) in slots.iter().enumerate() {
+        if let Some(order) =
+            snapshot.as_ref().and_then(|snapshot| snapshot.capture_order.as_ref()).filter(|order| order.valid_for(pool))
         {
-            epochs.entry(order.epoch).or_default().push((position, order.ordinal));
+            epochs.entry(order.epoch.clone()).or_default().push((position, order.ordinal));
         }
     }
     for positions in epochs.into_values() {
@@ -2882,32 +3181,21 @@ impl From<Manifest> for EqualOrderMeta {
 /// once per rotation, and only when a deletion is about to depend on it (Astra R6-3); the attachment
 /// names in its manifest are read at most once, and only when an equal-data deletion depends on them
 /// (round 9, D-484).
-struct Keeper {
-    path: PathBuf,
-    lineage: Option<Lineage>,
-    order: Option<(i64, i64)>,
+struct Keeper<'root> {
+    snapshot: RotationSnapshot<'root>,
     passed: Option<bool>,
     manifest: Option<Option<EqualOrderMeta>>,
 }
 
-impl Keeper {
-    fn new(path: PathBuf) -> Keeper {
-        let lineage = snapshot_lineage(&path);
-        let order = content_order(&path);
-        Keeper { path, lineage, order, passed: None, manifest: None }
+impl<'root> Keeper<'root> {
+    fn new(snapshot: RotationSnapshot<'root>) -> Self {
+        Self { snapshot, passed: None, manifest: None }
     }
 
-    /// Lazily reads this keeper's manifest once to cache timestamps and blob hashes.
-    /// A manifest that cannot be read returns `None` and authorizes no equal-data deletion.
-    fn manifest_meta(&mut self) -> Option<&EqualOrderMeta> {
-        if self.manifest.is_none() {
-            self.manifest = Some(read_bounded_manifest(&self.path).ok().map(EqualOrderMeta::from));
-        }
-        self.manifest.as_ref().and_then(|meta| meta.as_ref())
-    }
-
-    fn covers_equal_order(&mut self, doomed: &EqualOrderMeta, pool: &str, now: i64) -> bool {
-        let Some(keeper) = self.manifest_meta() else { return false };
+    fn covers_equal_order(&mut self, root: &HeldDir<'root>, doomed: &EqualOrderMeta, pool: &str, now: i64) -> bool {
+        let Some(keeper) = self.manifest.get_or_insert_with(|| self.snapshot.manifest_meta(root)).as_ref() else {
+            return false;
+        };
         keeper.created_at_ms <= now
             && keeper
                 .capture_order
@@ -2920,62 +3208,59 @@ impl Keeper {
 
 /// A retained keeper must pass the full restore check before its data can authorize deletion.
 /// Equal counters require the same pool and capture epoch, a strictly later ordinal and every
-/// attachment the doomed copy names. Same-second ties remain subject to D-484. Both copies must
-/// be on the live installation and history branch.
-fn may_delete(root: &Path, doomed: &Path, live: &Lineage, pool: &str, keepers: &mut [Keeper]) -> bool {
-    let Some(doomed_order) = content_order(doomed) else { return false };
-    if !on_lineage(doomed, live) {
-        return false;
+/// attachment the doomed copy names. Both candidates have the live installation and branch.
+fn may_delete<'keeper, 'root>(
+    root: &'root HeldDir<'_>,
+    doomed: &RotationSnapshot<'root>,
+    work: &PinnedDir,
+    pool: &str,
+    keepers: &'keeper mut [Keeper<'root>],
+) -> anyhow::Result<Option<&'keeper RotationSnapshot<'root>>> {
+    doomed.require_linked(root)?;
+    let Some(order) = doomed.order else { return Ok(None) };
+    if !doomed.certified(root) {
+        return Ok(None);
     }
-    let same_order = keepers.iter().any(|k| k.lineage.as_ref() == Some(live) && k.order == Some(doomed_order));
-    let doomed_meta = if same_order {
-        match read_bounded_manifest(doomed) {
-            Ok(manifest) => Some(EqualOrderMeta::from(manifest)),
-            Err(_) => return false,
-        }
-    } else {
-        None
-    };
+    let same_order = keepers.iter().any(|keeper| keeper.snapshot.order == Some(order));
+    let doomed_meta = same_order.then(|| doomed.manifest_meta(root)).flatten();
     let now = now_ms();
-    let doomed_stamp = snapshot_stamp(doomed);
-    for keeper in keepers.iter_mut() {
-        if keeper.lineage.as_ref() != Some(live) {
+    for keeper in keepers {
+        keeper.snapshot.require_linked(root)?;
+        let newer_data = keeper.snapshot.name > doomed.name
+            && keeper.snapshot.order.is_some_and(|keeper_order| keeper_order > order);
+        let same_data_covered = keeper.snapshot.stamp() != doomed.stamp()
+            && keeper.snapshot.order == Some(order)
+            && doomed_meta.as_ref().is_some_and(|meta| keeper.covers_equal_order(root, meta, pool, now));
+        if !(newer_data || same_data_covered) || !keeper.snapshot.certified(root) {
             continue;
         }
-        let newer_data =
-            keeper.path.file_name() > doomed.file_name() && keeper.order.is_some_and(|order| order > doomed_order);
-        let same_data_covered = snapshot_stamp(&keeper.path) != doomed_stamp
-            && keeper.order == Some(doomed_order)
-            && doomed_meta.as_ref().is_some_and(|meta| keeper.covers_equal_order(meta, pool, now));
-        if !(newer_data || same_data_covered) {
-            continue;
-        }
-        let passed = *keeper
-            .passed
-            .get_or_insert_with(|| is_verified(&keeper.path) && check_restorable(&keeper.path, root).is_ok());
-        if passed && snapshot_is_eligible(&keeper.path) {
-            return true;
+        let snapshot = &keeper.snapshot;
+        let passed = *keeper.passed.get_or_insert_with(|| {
+            check_snapshot(snapshot.input(root), work).is_ok_and(|checked| checked == snapshot.checked)
+        });
+        // Recheck membership even on an error. A displaced candidate may still need pool bytes.
+        keeper.snapshot.require_linked(root)?;
+        if passed && keeper.snapshot.certified(root) {
+            return Ok(Some(&keeper.snapshot));
         }
     }
-    false
+    Ok(None)
 }
 
-/// Rotation's one way to delete a snapshot: [`may_delete`], then [`safe_remove_snapshot`]. `false`
-/// when the copy stays.
-fn remove_doomed(
-    pinned: &crate::private_fs::PinnedDir,
-    doomed: &Path,
-    live: &Lineage,
+/// Rotation's one way to delete a snapshot: [may_delete], then [safe_remove_snapshot].
+fn remove_doomed<'root>(
+    claim: &'root PoolLock<Exclusive>,
+    doomed: RotationSnapshot<'root>,
+    work: &PinnedDir,
     pool: &str,
-    keepers: &mut [Keeper],
-) -> anyhow::Result<bool> {
-    let root = pinned.path();
-    if !may_delete(root, doomed, live, pool, keepers) {
-        return Ok(false);
-    }
-    verify_pool_id(pinned, pool)?;
-    safe_remove_snapshot(root, doomed)?;
-    Ok(true)
+    keepers: &mut [Keeper<'root>],
+) -> anyhow::Result<Option<RotationSnapshot<'root>>> {
+    let Some(keeper) = may_delete(claim.directory(), &doomed, work, pool, keepers)? else {
+        return Ok(Some(doomed));
+    };
+    verify_held_pool_id(claim.directory(), pool)?;
+    safe_remove_snapshot(claim, doomed, keeper)?;
+    Ok(None)
 }
 
 /// Reclaim the pool of a marked backup directory under the claim the caller holds, logging what
@@ -3130,16 +3415,26 @@ pub fn snapshots_before_purge(cfg: &Config) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<
     let mut checks = Vec::new();
     for path in fs::read_dir(&root).into_iter().flatten().flatten().map(|e| e.path()) {
         let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
-        // an unfinished snapshot an interrupted run left holds a copy too, until it is swept. Only
-        // names this code writes are counted: a stranger's `chorus-notes/` is not a copy of anything
-        // (Astra R6-4)
-        if path.is_dir() && (is_snapshot_name(&name) || is_unfinished_name(&name)) {
+        // A recovery name blocks cleanup even when its contents cannot be proved.
+        if is_retirement_recovery_name(&name)
+            || (is_plain_dir(&path) && (is_snapshot_name(&name) || is_unfinished_name(&name)))
+        {
             nightly.push(path);
         } else if (is_pre_migration_name(&name) || is_unfinished_pre_migration_name(&name)) && path.is_file() {
             pre.push(path);
         } else if path.is_dir() && crate::private_fs::is_scratch_name(crate::private_fs::RESTORE_SCRATCH, &name) {
             // rotation runs the restore's own check on a staged copy in this directory; one a
             // crashed check left holds a snapshot's plaintext until a backup sweeps it
+            checks.push(path);
+        }
+    }
+    for path in fs::read_dir(&cfg.server.data_dir).into_iter().flatten().flatten().map(|entry| entry.path()) {
+        if is_plain_dir(&path)
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| private_fs::is_scratch_name(ROTATION_SCRATCH, name))
+        {
             checks.push(path);
         }
     }
@@ -4014,7 +4309,7 @@ mod tests {
         for limits in [(bytes, MAX_INNER_MANIFEST_BLOBS), (MAX_INNER_MANIFEST_BYTES, 1)] {
             test_limits.set(limits);
             let kept = create(&cfg, None).unwrap();
-            safe_remove_snapshot(&root, &kept).unwrap();
+            fs::remove_dir_all(&kept).unwrap();
         }
         // one past each bound: refused, nothing published
         for limits in [(bytes - 1, MAX_INNER_MANIFEST_BLOBS), (MAX_INNER_MANIFEST_BYTES, 0)] {
@@ -5086,18 +5381,14 @@ mod tests {
         fs::remove_dir_all(&src.0).unwrap();
     }
 
-    /// Round 6 item 1 (a crash mid-delete): rotation first marks the doomed copy as an interrupted
-    /// run's and renames it to the unfinished name, then removes it. A rotation killed in between
-    /// leaves no half-deleted directory under a published name (which every later pass would log as
-    /// an older build's damage): the leftover is an unfinished snapshot, never listed or counted,
-    /// named to a purge, and swept like any interrupted run's.
+    /// The first move fences cleanup before the verification and parent sync that follow it.
     #[test]
-    fn a_rotation_killed_mid_delete_leaves_an_unfinished_copy_the_sweep_removes() {
+    fn a_rotation_killed_after_the_move_leaves_a_protected_recovery_copy() {
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
         let src =
             crate::private_fs::Tree(target.join(format!("backup-killed-rotation-{:016x}", rand::random::<u64>())));
         fs::create_dir(&src.0).unwrap();
-        let (mut cfg, _) = data_with_one_attachment(&src.0);
+        let (mut cfg, hash) = data_with_one_attachment(&src.0);
         cfg.backup.keep_daily = 1;
         cfg.backup.keep_weekly = 0;
         cfg.backup.keep_monthly = 0;
@@ -5113,14 +5404,26 @@ mod tests {
         INTERRUPT_IN_ROTATION_DELETE.set(false);
         assert!(killed.is_err(), "the rotation was cut short");
         assert!(!older.exists(), "the doomed copy left its published name");
-        let leftover = root.join(format!("{UNFINISHED}chorus-20200101-040000-0000beef"));
-        assert!(leftover.join(MANIFEST_NAME).is_file(), "what the kill left is the unfinished copy");
+        let leftover = root.join(format!("{RETIREMENT_RECOVERY}chorus-20200101-040000-0000beef"));
+        assert!(leftover.join(MANIFEST_NAME).is_file(), "the move kept the snapshot intact");
         assert_eq!(snapshots(&root).unwrap(), vec![newer.clone()], "it is not listed");
         assert!(ineligible_snapshot_dirs(&root).is_empty(), "nor logged as an older build's damage");
         let (nightly, _, _) = snapshots_before_purge(&cfg);
         assert!(nightly.contains(&leftover), "a purge is told it still holds a copy: {nightly:?}");
+        let canonical = blob_path(&root.join(BLOB_POOL), &hash).unwrap();
+        let sibling = canonical.with_extension("bad-incomplete");
+        fs::write(&sibling, b"stranded repair bytes").unwrap();
         sweep_unfinished_older(&root, Duration::ZERO);
-        assert!(!leftover.exists(), "the sweep of interrupted runs removes it");
+        let error = reclaim_pool(&cfg).unwrap_err();
+        assert!(error.to_string().contains("blocked by snapshot recovery"), "{error:#}");
+        let conn = db::open(&cfg.db_path()).unwrap();
+        db::set_meta(&conn, &format!("purge_pool_owed:{hash}"), "0").unwrap();
+        crate::purge::finish_pending(&cfg, &conn).unwrap();
+        assert_eq!(crate::purge::pool_owed(&conn).unwrap(), [hash]);
+        assert_eq!(fs::read(canonical).unwrap(), b"attachment");
+        assert_eq!(fs::read(sibling).unwrap(), b"stranded repair bytes");
+        drop(conn);
+        assert!(leftover.join(MANIFEST_NAME).is_file());
         assert!(newer.join(MANIFEST_NAME).is_file());
         fs::remove_dir_all(&root).unwrap();
         fs::remove_dir_all(&src.0).unwrap();
@@ -5479,7 +5782,7 @@ mod tests {
             let taken = create(&cfg, None).unwrap();
             fs::rename(&taken, root.join(format!("chorus-202601{day:02}-040000-00000001"))).unwrap();
         }
-        safe_remove_snapshot(&root, &good).unwrap();
+        fs::remove_dir_all(&good).unwrap();
         rotate(&cfg).unwrap();
         assert!(!root.join("chorus-20260101-040000-00000001").exists());
         assert!(!root.join("chorus-20260102-040000-00000001").exists());
@@ -6183,7 +6486,7 @@ mod tests {
         assert!(!unfinished[0].exists(), "sweep_unfinished must clean up the leftover directory");
     }
 
-    /// D7 r10 Finding 7: when `take`'s cleanup fails to unlink `.unfinished-chorus-*` (including on
+    /// D7 r10 Finding 7: when `take`'s cleanup fails to unlink a writer stage (including on
     /// the `sync_dir` undo path after renaming a published snapshot back), it must preserve
     /// `SCRATCH_MARKER` (unheld) so `sweep_unfinished` can clean up the leftover copy later.
     #[test]
@@ -7030,6 +7333,469 @@ mod tests {
             assert!(format!("{error:#}").contains("the opened directory was replaced"));
             assert_eq!(snapshot_dirs(&cfg.backup_dir().with_file_name("parked")).len(), 2);
         });
+    }
+
+    #[cfg(unix)]
+    const OLD_ROTATION_NAME: &str = "chorus-20200101-040000-0000beef";
+    #[cfg(unix)]
+    const NEW_ROTATION_NAME: &str = "chorus-20210101-040000-0000beef";
+
+    #[cfg(unix)]
+    fn rotation_swap_fixture() -> (private_fs::Tree, Config, PathBuf, PathBuf, String, String) {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let tree = private_fs::Tree(target.join(format!("backup-rotation-swap-{:016x}", rand::random::<u64>())));
+        fs::create_dir(&tree.0).unwrap();
+        let mut a = empty_data_dir(&tree.0.join("a"));
+        let b = empty_data_dir(&tree.0.join("b"));
+        a.backup.keep_daily = 1;
+        a.backup.keep_weekly = 0;
+        a.backup.keep_monthly = 0;
+        let hash_a = add_attachment_bytes(&a, b"A has this attachment");
+        let hash_b = add_attachment_bytes(&b, b"B has a different attachment");
+        for cfg in [&a, &b] {
+            let root = cfg.backup_dir();
+            let snapshot = create(cfg, None).unwrap();
+            fs::rename(snapshot, root.join(OLD_ROTATION_NAME)).unwrap();
+            advance_op_log(cfg);
+            let snapshot = create(cfg, None).unwrap();
+            fs::rename(snapshot, root.join(NEW_ROTATION_NAME)).unwrap();
+        }
+        let parked = tree.0.join("parked-a");
+        (tree, a, b.backup_dir(), parked, hash_a, hash_b)
+    }
+
+    #[cfg(unix)]
+    fn preserved_snapshot(snapshot: &Path) -> [Vec<u8>; 3] {
+        [DATABASE_NAME, MANIFEST_NAME, VERIFIED].map(|file| fs::read(snapshot.join(file)).unwrap())
+    }
+
+    #[cfg(unix)]
+    fn restore_rotation_fixture(snapshot: &Path, into: &Path, hash: &str, bytes: &[u8]) {
+        restore(snapshot, into).unwrap();
+        assert_eq!(fs::read(blob_path(&into.join(BLOB_POOL), hash).unwrap()).unwrap(), bytes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rotation_after_root_replacement_verifies_and_deletes_only_in_the_locked_pool() {
+        let (tree, cfg, b, parked, hash_a, hash_b) = rotation_swap_fixture();
+        let root = cfg.backup_dir();
+        let old_b = preserved_snapshot(&b.join(OLD_ROTATION_NAME));
+        let new_b = preserved_snapshot(&b.join(NEW_ROTATION_NAME));
+        let id_b = fs::read(b.join(POOL_ID_FILE)).unwrap();
+        let park_a = parked.clone();
+        AFTER_ROTATION_SELECTION.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |root: &Path| {
+                fs::rename(root, &park_a).unwrap();
+                fs::rename(&b, root).unwrap();
+            }));
+        });
+        let outcome = rotate(&cfg);
+        AFTER_ROTATION_SELECTION.with(|hook| *hook.borrow_mut() = None);
+        outcome.unwrap();
+
+        assert!(!parked.join(OLD_ROTATION_NAME).exists(), "the original doomed copy was retired");
+        assert_eq!(preserved_snapshot(&root.join(OLD_ROTATION_NAME)), old_b);
+        assert_eq!(preserved_snapshot(&root.join(NEW_ROTATION_NAME)), new_b);
+        assert_eq!(fs::read(root.join(POOL_ID_FILE)).unwrap(), id_b);
+        assert!(!root.join(OLD_ROTATION_NAME).join(private_fs::SCRATCH_MARKER).exists());
+        restore_rotation_fixture(
+            &parked.join(NEW_ROTATION_NAME),
+            &tree.0.join("restore-a"),
+            &hash_a,
+            b"A has this attachment",
+        );
+        restore_rotation_fixture(
+            &root.join(OLD_ROTATION_NAME),
+            &tree.0.join("restore-b"),
+            &hash_b,
+            b"B has a different attachment",
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rotation_clears_only_the_defective_keeper_marker_in_the_locked_pool() {
+        let (tree, cfg, b, parked, hash_a, hash_b) = rotation_swap_fixture();
+        let root = cfg.backup_dir();
+        let keeper_b = preserved_snapshot(&b.join(NEW_ROTATION_NAME));
+        let old_a = preserved_snapshot(&root.join(OLD_ROTATION_NAME));
+        let park_a = parked.clone();
+        let corrupt_hash = hash_a.clone();
+        AFTER_ROTATION_SELECTION.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |root: &Path| {
+                let blob = blob_path(&root.join(BLOB_POOL), &corrupt_hash).unwrap();
+                fs::write(blob, b"damaged A bytes").unwrap();
+                fs::rename(root, &park_a).unwrap();
+                fs::rename(&b, root).unwrap();
+            }));
+        });
+        let outcome = rotate(&cfg);
+        AFTER_ROTATION_SELECTION.with(|hook| *hook.borrow_mut() = None);
+        outcome.unwrap();
+
+        assert!(!parked.join(NEW_ROTATION_NAME).join(VERIFIED).exists());
+        assert_eq!(preserved_snapshot(&parked.join(OLD_ROTATION_NAME)), old_a);
+        assert_eq!(preserved_snapshot(&root.join(NEW_ROTATION_NAME)), keeper_b);
+        assert_eq!(fs::read(blob_path(&parked.join(BLOB_POOL), &hash_a).unwrap()).unwrap(), b"damaged A bytes");
+        restore_rotation_fixture(
+            &root.join(NEW_ROTATION_NAME),
+            &tree.0.join("restore-b"),
+            &hash_b,
+            b"B has a different attachment",
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rotation_marks_only_the_opened_legacy_snapshot_after_a_root_replacement() {
+        let (_tree, cfg, b, parked, _, _) = rotation_swap_fixture();
+        let root = cfg.backup_dir();
+        fs::remove_file(root.join(NEW_ROTATION_NAME).join(VERIFIED)).unwrap();
+        let keeper_b = preserved_snapshot(&b.join(NEW_ROTATION_NAME));
+        let root_a = root.clone();
+        let park_a = parked.clone();
+        let count = std::rc::Rc::new(std::cell::Cell::new(0));
+        let visits = count.clone();
+        after_stage(Some(Box::new(move |snapshot: &Path| {
+            if snapshot.file_name().unwrap() == NEW_ROTATION_NAME && visits.replace(visits.get() + 1) == 0 {
+                fs::rename(&root_a, &park_a).unwrap();
+                fs::rename(&b, &root_a).unwrap();
+            }
+        })));
+        let outcome = rotate(&cfg);
+        after_stage(None);
+        outcome.unwrap();
+        assert!(count.get() > 0, "the hook replaced the root during verification");
+        assert!(is_verified(&parked.join(NEW_ROTATION_NAME)));
+        assert_eq!(preserved_snapshot(&root.join(NEW_ROTATION_NAME)), keeper_b);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rotation_aborts_retention_when_a_selected_child_is_replaced() {
+        for name in [NEW_ROTATION_NAME, OLD_ROTATION_NAME] {
+            let (tree, cfg, b, parked, hash_a, _) = rotation_swap_fixture();
+            let root = cfg.backup_dir();
+            let installed = root.join(name);
+            let replacement = b.join(name);
+            let replacement_bytes = preserved_snapshot(&replacement);
+            let original_bytes = preserved_snapshot(&installed);
+            let original = parked.clone();
+            let slot = installed.clone();
+            after_stage(Some(Box::new(move |snapshot: &Path| {
+                assert_eq!(snapshot.file_name().unwrap(), NEW_ROTATION_NAME);
+                fs::rename(&slot, &original).unwrap();
+                fs::rename(&replacement, &slot).unwrap();
+            })));
+            let outcome = rotate(&cfg);
+            after_stage(None);
+            assert!(outcome.unwrap_err().to_string().contains("selected snapshot directory changed"));
+            assert_eq!(preserved_snapshot(&installed), replacement_bytes);
+            assert_eq!(preserved_snapshot(&parked), original_bytes);
+            assert!(!installed.join(private_fs::SCRATCH_MARKER).exists());
+            assert!(!root.join(format!("{RETIREMENT_RECOVERY}{OLD_ROTATION_NAME}")).exists());
+            assert_eq!(fs::read(blob_path(&root.join(BLOB_POOL), &hash_a).unwrap()).unwrap(), b"A has this attachment");
+            assert!(tree.0.join("b").is_dir());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rotation_never_unlinks_a_replacement_at_the_recovery_name() {
+        let (_tree, cfg, b, parked, _, _) = rotation_swap_fixture();
+        let root = cfg.backup_dir();
+        let old_a = preserved_snapshot(&root.join(OLD_ROTATION_NAME));
+        let substitute = b.join(OLD_ROTATION_NAME);
+        let old_b = preserved_snapshot(&substitute);
+        let park_a = parked.clone();
+        AFTER_ROTATION_RENAME.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |recovery: &Path| {
+                fs::rename(recovery, &park_a).unwrap();
+                fs::rename(&substitute, recovery).unwrap();
+            }));
+        });
+        let outcome = rotate(&cfg);
+        AFTER_ROTATION_RENAME.with(|hook| *hook.borrow_mut() = None);
+
+        assert!(outcome.unwrap_err().to_string().contains("snapshot recovery directory was replaced"));
+        let installed = root.join(format!("{RETIREMENT_RECOVERY}{OLD_ROTATION_NAME}"));
+        assert_eq!(preserved_snapshot(&installed), old_b);
+        assert_eq!(preserved_snapshot(&parked), old_a);
+        assert!(!installed.join(private_fs::SCRATCH_MARKER).exists());
+    }
+
+    #[cfg(unix)]
+    fn retirement_recovery_fixture() -> (private_fs::Tree, Config, String) {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let tree = private_fs::Tree(target.join(format!("backup-retirement-recovery-{:016x}", rand::random::<u64>())));
+        let (mut cfg, hash) = data_with_one_attachment(&tree.0.join("live"));
+        cfg.backup.keep_daily = 1;
+        cfg.backup.keep_weekly = 0;
+        cfg.backup.keep_monthly = 0;
+        let root = cfg.backup_dir();
+        let op = {
+            let conn = db::open(&cfg.db_path()).unwrap();
+            write_op(&conn, 1);
+            let payload = serde_json::json!({ "blob_hash": hash }).to_string();
+            conn.query_row("UPDATE op SET payload = ?1 WHERE seq = 1 RETURNING id", [payload], |row| {
+                row.get::<_, String>(0)
+            })
+            .unwrap()
+        };
+        let doomed = root.join(OLD_ROTATION_NAME);
+        fs::rename(create(&cfg, None).unwrap(), &doomed).unwrap();
+        // A real purge commits the debt but cannot settle it while a writer holds the pool.
+        let claim = hold_pool_share(&cfg).unwrap();
+        let mut conn = db::open(&cfg.db_path()).unwrap();
+        let target = crate::purge::Target::Op(op.clone());
+        assert_eq!(crate::purge::run(&cfg, &mut conn, &target, "retirement fixture").unwrap(), [op]);
+        assert_eq!(crate::purge::pool_owed(&conn).unwrap().as_slice(), std::slice::from_ref(&hash));
+        drop(conn);
+        drop(claim);
+        assert!(!blob_path(&cfg.blob_dir(), &hash).unwrap().exists());
+        advance_op_log(&cfg);
+        add_attachment_bytes(&cfg, b"the keeper's own attachment");
+        fs::rename(create(&cfg, None).unwrap(), root.join(NEW_ROTATION_NAME)).unwrap();
+        assert!(refs_at(&root).unwrap().contains(&hash));
+        assert!(!read_bounded_manifest(&root.join(NEW_ROTATION_NAME)).unwrap().blobs.iter().any(|b| b.hash == hash));
+        // Prove that the doomed copy restores before installing the fault. The restored tree
+        // goes away so its attachment cannot make the subsequent recovery test pass.
+        let control = tree.0.join("before");
+        restore_rotation_fixture(&doomed, &control, &hash, b"attachment");
+        fs::remove_dir_all(control).unwrap();
+        (tree, cfg, hash)
+    }
+
+    #[cfg(unix)]
+    fn assert_retirement_recovery_fences_cleaners(cfg: &mut Config, recovery: &Path, hash: &str, only_sibling: bool) {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = cfg.backup_dir();
+        let canonical = blob_path(&root.join(BLOB_POOL), hash).unwrap();
+        let sibling = canonical.with_extension("bad-recoverable");
+        if only_sibling {
+            fs::rename(&canonical, &sibling).unwrap();
+        } else {
+            fs::write(&sibling, b"incomplete repair bytes").unwrap();
+        }
+        let bytes_at = if only_sibling { &sibling } else { &canonical };
+        let recovery_identity = fs::metadata(recovery).unwrap().ino();
+        let pool_id = fs::read(root.join(POOL_ID_FILE)).unwrap();
+        let control_hash = format!("{:x}", Sha256::digest(b"orphaned backup bytes"));
+        let orphan = blob_path(&root.join(BLOB_POOL), &control_hash).unwrap();
+        fs::create_dir_all(orphan.parent().unwrap()).unwrap();
+        fs::write(&orphan, b"orphaned backup bytes").unwrap();
+        let expect_bytes = || {
+            assert_eq!(fs::read(bytes_at).unwrap(), b"attachment");
+            assert_eq!(fs::read(&orphan).unwrap(), b"orphaned backup bytes");
+            assert_eq!(fs::read(root.join(POOL_ID_FILE)).unwrap(), pool_id);
+            assert_eq!(fs::metadata(recovery).unwrap().ino(), recovery_identity);
+            assert!(pending_at(&root));
+            assert_eq!(canonical.exists(), !only_sibling);
+            if !only_sibling {
+                assert_eq!(fs::read(&sibling).unwrap(), b"incomplete repair bytes");
+            }
+        };
+        let expect_debt = |conn: &Connection| {
+            let owed = crate::purge::pool_owed(conn).unwrap();
+            assert_eq!(owed.len(), 1);
+            assert_eq!(owed[0], hash);
+        };
+
+        assert!(snapshots_before_purge(cfg).0.iter().any(|path| path == recovery));
+        sweep_unfinished_older(&root, Duration::ZERO);
+        discard_unfinished_snapshot(&root, recovery);
+        assert!(recovery.exists());
+        let error = reclaim_pool(cfg).unwrap_err();
+        assert!(error.to_string().contains("blocked by snapshot recovery"), "{error:#}");
+        expect_bytes();
+
+        take_pool_work_counts();
+        TEST_UNFINISHED_AFTER.set(Some(Duration::ZERO));
+        let written = create(cfg, None);
+        TEST_UNFINISHED_AFTER.set(None);
+        written.unwrap();
+        assert_eq!(take_pool_work_counts().1, 1, "after-writer reclaim ran the common scan");
+        expect_bytes();
+
+        // No retained copy needs to be retired in this pass.
+        cfg.backup.keep_daily = 10;
+        let error = rotate(cfg).unwrap_err();
+        assert!(error.to_string().contains("blocked by snapshot recovery"), "{error:#}");
+        expect_bytes();
+
+        let conn = db::open(&cfg.db_path()).unwrap();
+        assert!(crate::purge::finish_pending(cfg, &conn).unwrap().is_none());
+        expect_debt(&conn);
+        expect_bytes();
+        drop(conn);
+        let reopened = crate::open_and_migrate(cfg).unwrap();
+        expect_debt(&reopened);
+        expect_bytes();
+        crate::purge::drain_pool_owed(cfg);
+        expect_debt(&reopened);
+        expect_bytes();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retirement_interrupted_at_the_move_preserves_the_only_usable_sibling() {
+        let (tree, mut cfg, hash) = retirement_recovery_fixture();
+        let root = cfg.backup_dir();
+        let old = root.join(OLD_ROTATION_NAME);
+        let evidence = preserved_snapshot(&old);
+        let recovery = root.join(format!("{RETIREMENT_RECOVERY}{OLD_ROTATION_NAME}"));
+
+        INTERRUPT_IN_ROTATION_DELETE.set(true);
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rotate(&cfg)));
+        INTERRUPT_IN_ROTATION_DELETE.set(false);
+        assert!(interrupted.is_err());
+        assert!(!old.exists());
+        assert_retirement_recovery_fences_cleaners(&mut cfg, &recovery, &hash, true);
+        assert_eq!(preserved_snapshot(&recovery), evidence);
+
+        // Simulate resolution in the fixture. Once published, the normal pool pass can recover
+        // the checked sibling and remove the unrelated orphan.
+        fs::rename(&recovery, &old).unwrap();
+        assert_eq!(reclaim_pool(&cfg).unwrap(), 1);
+        assert!(!pending_at(&root));
+        crate::purge::drain_pool_owed(&cfg);
+        assert!(crate::purge::pool_owed(&db::open(&cfg.db_path()).unwrap()).unwrap().is_empty());
+        restore_rotation_fixture(&old, &tree.0.join("after"), &hash, b"attachment");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retirement_source_swap_with_an_occupied_original_preserves_the_displaced_snapshot() {
+        let (tree, mut cfg, hash) = retirement_recovery_fixture();
+        let root = cfg.backup_dir();
+        let old = root.join(OLD_ROTATION_NAME);
+        let original_evidence = preserved_snapshot(&old);
+        let recovery = root.join(format!("{RETIREMENT_RECOVERY}{OLD_ROTATION_NAME}"));
+        let displaced = tree.0.join("displaced");
+        let substitute = tree.0.join("substitute");
+        let occupant = tree.0.join("occupant");
+        fs::rename(create(&cfg, None).unwrap(), &substitute).unwrap();
+        add_attachment_bytes(&cfg, b"the occupant's own attachment");
+        fs::rename(create(&cfg, None).unwrap(), &occupant).unwrap();
+        let substitute_evidence = preserved_snapshot(&substitute);
+        let occupant_evidence = preserved_snapshot(&occupant);
+        let marker = substitute.join(private_fs::SCRATCH_MARKER);
+        fs::write(&marker, b"an older writer's run marker").unwrap();
+
+        let parked = displaced.clone();
+        AT_ROTATION_MOVE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |root, moved| {
+                let original = root.join(OLD_ROTATION_NAME);
+                if moved {
+                    fs::rename(&occupant, original).unwrap();
+                } else {
+                    fs::rename(&original, &parked).unwrap();
+                    fs::rename(&substitute, &original).unwrap();
+                }
+            }));
+        });
+        let result = rotate(&cfg);
+        AT_ROTATION_MOVE.with(|hook| *hook.borrow_mut() = None);
+        assert!(result.unwrap_err().to_string().contains("changed during its removal move"));
+        assert_retirement_recovery_fences_cleaners(&mut cfg, &recovery, &hash, false);
+        assert_eq!(preserved_snapshot(&displaced), original_evidence);
+        assert_eq!(preserved_snapshot(&recovery), substitute_evidence);
+        assert_eq!(preserved_snapshot(&old), occupant_evidence);
+        assert_eq!(fs::read(recovery.join(private_fs::SCRATCH_MARKER)).unwrap(), b"an older writer's run marker");
+
+        let free = root.join("chorus-20191231-040000-0000beef");
+        fs::rename(&displaced, &free).unwrap();
+        restore_rotation_fixture(&free, &tree.0.join("after"), &hash, b"attachment");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retirement_rolls_back_a_verified_identity_only_when_its_published_slot_is_free() {
+        for occupied in [false, true] {
+            let (tree, mut cfg, hash) = retirement_recovery_fixture();
+            let root = cfg.backup_dir();
+            let old = root.join(OLD_ROTATION_NAME);
+            let keeper_marker = root.join(NEW_ROTATION_NAME).join(VERIFIED);
+            let certificate = fs::read(&keeper_marker).unwrap();
+            let evidence = preserved_snapshot(&old);
+            let occupant = occupied.then(|| {
+                let path = tree.0.join("occupant");
+                fs::rename(create(&cfg, None).unwrap(), &path).unwrap();
+                path
+            });
+            let occupant_evidence = occupant.as_deref().map(preserved_snapshot);
+            let original = old.clone();
+            let marker = keeper_marker.clone();
+            AFTER_ROTATION_RENAME.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move |_| {
+                    fs::write(&marker, b"interrupted keeper certificate").unwrap();
+                    if let Some(occupant) = &occupant {
+                        fs::rename(occupant, &original).unwrap();
+                    }
+                }));
+            });
+            let result = rotate(&cfg);
+            AFTER_ROTATION_RENAME.with(|hook| *hook.borrow_mut() = None);
+            assert!(result.is_err());
+            let recovery = root.join(format!("{RETIREMENT_RECOVERY}{OLD_ROTATION_NAME}"));
+            fs::write(keeper_marker, certificate).unwrap();
+            if let Some(occupant_evidence) = occupant_evidence {
+                assert_retirement_recovery_fences_cleaners(&mut cfg, &recovery, &hash, false);
+                assert_eq!(preserved_snapshot(&recovery), evidence);
+                assert_eq!(preserved_snapshot(&old), occupant_evidence);
+                let free = root.join("chorus-20191231-040000-0000beef");
+                fs::rename(recovery, &free).unwrap();
+                restore_rotation_fixture(&free, &tree.0.join("after"), &hash, b"attachment");
+            } else {
+                assert!(!recovery.exists());
+                assert_eq!(preserved_snapshot(&old), evidence);
+                restore_rotation_fixture(&old, &tree.0.join("after"), &hash, b"attachment");
+                rotate(&cfg).unwrap();
+                assert!(!old.exists(), "the revalidated keeper can authorize a normal retirement");
+                assert!(!blob_path(&root.join(BLOB_POOL), &hash).unwrap().exists());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ambiguous_legacy_unfinished_snapshots_preserve_complete_and_unknown_references() {
+        for legacy_manifest in [Some(true), Some(false), None] {
+            let (tree, mut cfg, hash) = retirement_recovery_fixture();
+            let root = cfg.backup_dir();
+            let old = root.join(OLD_ROTATION_NAME);
+            let [database, manifest, verified] = preserved_snapshot(&old);
+            let recovery = root.join(format!("{LEGACY_UNFINISHED}{OLD_ROTATION_NAME}"));
+            fs::rename(&old, &recovery).unwrap();
+            let marker = recovery.join(private_fs::SCRATCH_MARKER);
+            let manifest_path = recovery.join(MANIFEST_NAME);
+            let expected_manifest = match legacy_manifest {
+                Some(true) => {
+                    fs::write(&marker, b"generic run marker").unwrap();
+                    Some(manifest.as_slice())
+                }
+                Some(false) => {
+                    fs::write(&marker, b"generic run marker").unwrap();
+                    fs::write(&manifest_path, b"{\"format\":").unwrap();
+                    Some(b"{\"format\":".as_slice())
+                }
+                None => {
+                    fs::remove_file(&manifest_path).unwrap();
+                    None
+                }
+            };
+            assert_retirement_recovery_fences_cleaners(&mut cfg, &recovery, &hash, false);
+            assert_eq!(fs::read(recovery.join(DATABASE_NAME)).unwrap(), database);
+            assert_eq!(fs::read(recovery.join(VERIFIED)).unwrap(), verified);
+            assert_eq!(fs::read(&manifest_path).ok().as_deref(), expected_manifest);
+            assert_eq!(marker.exists(), legacy_manifest.is_some());
+
+            fs::write(manifest_path, manifest).unwrap();
+            fs::rename(&recovery, &old).unwrap();
+            restore_rotation_fixture(&old, &tree.0.join("after"), &hash, b"attachment");
+        }
     }
 
     #[cfg(unix)]

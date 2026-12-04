@@ -163,6 +163,61 @@ ordinary publication contract and reports `Unsupported` for the pool cleanup dir
   Identity admission, origin-scoped debt, rollback publication collisions and the combined
   gate are also outstanding. Offsite remains parked under D-466.
 
+## D7 round 14b snapshot rotation handoff
+
+Rotation selects candidates relative to the exclusive pool claim. A candidate retains a
+directory handle throughout selection and comparison. Rotation reads the marker, bounded
+manifest and attachments from held directories. The shared restore staging code checks held
+files and changes the marker in the opened snapshot. For comparisons and the full check, SQLite
+opens one owner-private database copy at a time under the live data directory, outside the
+backup pool. The ranking pass checks each copied database's manifest checksum. The keeper check
+runs at most once for a keeper in a pass and streams attachments without staging duplicate blobs.
+The registry declares the strict `chorus-rotation-<16 hex>/` name, purge reports it, and rotation uses
+the existing abandoned-scratch cleanup in the data directory.
+
+For deletion, rotation rechecks both published names against the opened directories and uses
+the same root's no-replace move to the retirement recovery name. It confirms the moved identity and keeper
+again before unlinking anything. On Unix a no-replace rename has no inode comparison argument.
+If the source changes at the move itself, the unexpected entry stays in the recovery namespace.
+The moved name fences cleanup from the instant it becomes visible. A matched copy can return to
+its original slot in the same pass if the keeper check fails and the slot is free. An occupied
+slot, identity error, interruption or unexpected nested entry can leave material in recovery.
+Windows releases the doomed child handle for the native move and reopens the result to confirm
+its identity. The root, ancestors and surviving keeper remain pinned. The fixtures model same-user
+moves at explicit phase boundaries. Trusted directory and ACL checks remain the boundary against
+other local users modifying the namespace.
+
+The reference scan used by reclaim and purge refuses recovery entries before dropping canonical
+bytes, repair siblings or owed rows. Rotation also refuses them at selection. The strict parser
+and data-location registry cover both the retirement namespace and old ambiguous unfinished
+names. New writers use a distinct staging namespace and keep the age and run-lock sweep.
+Recovery is deliberately conservative. Even an empty left-over directory or a torn writer stage
+under the legacy name can block cleanup across the pool. New captures can accumulate, reclaim
+stays pending once armed, and affected purge debt stays queued. Later work needs durable
+pre-move intent and post-check authorization to recover safely after a process restart, including
+after a partial unlink. A visible recovery name fences the retirement's output. It cannot describe
+an independently moved directory that disappeared before the retirement made its outbound move.
+
+Ranking still reads and hashes every eligible database into private staging under the exclusive
+claim and retains one descriptor per candidate. Validate disk and handle bounds, cleanup progress
+under resource failures, and the peak lock duration on both native platforms before merge.
+
+Targeted verification passed on 2026-12-04 with 220 Windows and 236 native Linux fixtures and
+source guards. Both ran the post-move interruption and writer-stage sweep cases. Linux also ran
+the root and child replacement, occupied rollback, repair sibling and ambiguous legacy cases.
+Windows covered rename denial, private ACLs and the unconfirmed pool directory durability barrier.
+Windows formatting and all-target server Clippy passed. The Linux source matched staged tree
+`44e403cb77d3eacb49a3c148b65cf06a659e5044` byte for byte before and after testing on Ubuntu WSL
+ext4 as a non-root user in a network-disabled container. Exact timings and remaining resource
+checks are in `F:/DunBuild/revisit-scratch/d7-r14b-verification-sol.md`.
+
+**Merge hold.** Round 14b leaves the writer's path-based verification, including SQLite
+capture and snapshot-stage child publication, on the round 14a path. Writer stage,
+rollback-stage and restore-scratch sweeps still need held-entry checks. Pre-migration SQLite
+capture, publication, and rollback retention need a separate held-file design and collision
+handling. Root admission, versioned enrollment, origin-scoped cleanup tickets and the combined
+gate remain open. Offsite stays parked under D-466.
+
 ## Fixtures and the shared core
 
 - `CHORUS_FIXTURES_BLESS=1 cargo test -p chorus-core --test fixtures` rewrites *every* fixture file
