@@ -270,7 +270,14 @@ test('a post with a reply and a reaction across accounts', async () => {
   const theirThread = friend.page.getByRole('region', { name: 'Post thread' });
   await expect(theirThread.getByText(/Replying to/)).toBeVisible();
   await theirThread.getByLabel('Post text').fill(reply);
-  await theirThread.locator('form.composer').getByRole('button', { name: 'Reply', exact: true }).click();
+  // a reply starts with the audience of the post it answers (D-440): Followers here, and the author
+  // doesn't follow the friend, so the box says they won't see it; the friend widens it to everyone here
+  const replyBox = theirThread.locator('form.composer');
+  await expect(replyBox.getByText(/won't see this reply/)).toBeVisible();
+  await replyBox.getByRole('button', { name: /^This post: .*Change who can see it$/ }).click();
+  await friend.page.getByRole('menuitemradio', { name: /^Everyone here/ }).click();
+  await expect(replyBox.getByText(/won't see this reply/)).toHaveCount(0);
+  await replyBox.getByRole('button', { name: 'Reply', exact: true }).click();
   await expect(theirThread.locator('article', { hasText: reply })).toBeVisible();
 
   // the author sees both on the post's thread page
