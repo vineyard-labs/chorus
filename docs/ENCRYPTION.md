@@ -1177,21 +1177,35 @@ A device never moves its head to an epoch that does not descend from it, except 
 person opens or by "Forget this chat's keys on this device" (below).
 
 **Two successors of one epoch.** The server keeps one live successor per epoch (§4.8), so two
-that both verify mean a dishonest server or a signed-out key (§4.7 "What remains"). Whenever a
-device is shown two live successors of **any** epoch on its chain (its head or any ancestor back
-to epoch 1 / its anchor) or on a path it is linking whose signatures both **verify** (even if one
-later became suspect), it follows neither by L1 and **stops sealing** in the space until the fork
-is resolved (messages, edits, attachments, checkpoints and card writes wait in `pending_seal`): it
-keeps its head, lists the chat in Sync issues ("This chat's keys split in two") and asks, the ask
-offering each branch with its signer. If its head is already on one branch (it accepted it before
-it was shown the other), it stays there (reading stays sticky), still **stops sealing**, and still
-reports and asks. While the device has **no head on either branch** (its head is null, or at or
-before the forked epoch and untouched on either branch), its own account's counting checkpoint on
-one branch (L2) or the person at the ask picks a branch; once its head is already on one branch, a
-counting checkpoint on the other branch is a conflict to report, never a branch switch (only Forget
-or opening the ask resolves it). No kid order, no later epoch built on a branch (the key that
-signed the branch can sign its continuation too) and no server order picks one. This is the only
-fork rule (D-470 r2): the lower-kid choice of D-246 and D-255 is withdrawn.
+that both verify mean a dishonest server, a signed-out key (§4.7 "What remains") or a server
+restored from a backup to which devices pushed again (§8). Whenever a device is shown two live
+successors of **any** epoch f on its chain (its head or any ancestor back to epoch 1 / its anchor)
+or on a path it is linking, whose signatures both **verify** (even if one later became suspect),
+it follows neither by L1 and lists the chat in Sync issues ("This chat's keys split in two").
+Whether it also halts depends on what counts now (D-470 r4, r3 review C):
+
+- **Halt** when both branches' steps from f count on f now, or when the branch its head is on
+  (or, with no head on either branch, every branch) does not count: it **stops sealing** in the
+  space (messages, edits, attachments, checkpoints and card writes wait in `pending_seal`), keeps
+  its head (reading stays sticky) and asks, the ask offering each branch with its signer and its
+  warning.
+- **No halt** when the device's head is on a branch whose step from f counts now and the other
+  branch's step does not (its signature is suspect, or fails to count on f otherwise): the other
+  branch stays in Sync issues only. A key that is already signed out therefore can't stop a chat
+  by signing branches off old epochs.
+
+**Resolving a fork.** Opening the ask on a branch records locally `fork_choice(f) = the chosen
+branch's kid` and moves the head there if it is not already on it; the halt for f ends, and a
+later record on the other branch of f is reported, never a reason to halt again. A further
+successor of f other than both known ones is a new fork. While the device has **no head on either
+branch** (its head is null, or at or before f and untouched on either branch), its own account's
+counting checkpoint on one branch (L2) also picks it and records the choice; once its head is on
+one branch, a counting checkpoint on the other is a conflict to report, never a branch switch.
+"Forget this chat's keys on this device" clears every `fork_choice`. No kid order, no later
+epoch built on a branch (the key that signed the branch can sign its continuation too) and no
+server order picks one. This is the only fork rule (D-470 r2): the lower-kid choice of D-246 and
+D-255 is withdrawn. After an honest restore, the person picks the branch the server keeps (it
+refuses writes under the other, `stale_key`), as for any fork: refuse, don't merge.
 
 **Own epochs are accepted once applied.** A device that writes an epoch pushes it alone (§4.8
 "Epochs go alone": its `grants` in the same record; space epochs are not part of stage 2's
@@ -1332,8 +1346,10 @@ epochs and root changes:
    (L2, never switching away from a branch head is already on);
 3. stops at the first step that fails. A missing record: it repairs (digest repair, SYNC §4)
    and, if a full sync doesn't bring it, lists "This chat's keys are incomplete on this device"
-   and offers the ask. A signature that doesn't count, or two verifying successors of h or any
-   ancestor on its chain: Sync issues, stops sealing, and the ask;
+   and offers the ask. A signature that doesn't count: Sync issues, stops sealing, and the ask.
+   Two verifying successors of h or any ancestor on its chain: the fork rule (Sync issues; it
+   halts and asks only as "Two successors of one epoch" says, and not at a fork point it has a
+   `fork_choice` for);
 4. (before pushing or resealing space outbox ops) writes the successors now due on its head (a
    `revoke` or `leave` it learned), each alone if it may write epochs there — skipping the 0–30 s
    random wait whenever `pending_seal` or held outbox ops wait — waits for `applied` and adopts
@@ -1505,9 +1521,9 @@ new messages until a person gives it keys.
   (an ask with the warning); if its person opens it, H(E2′) = {A, B}, a `revoke` successor
   listing A and B is due, and a successor of E2′ signed by C is not linked (an ask); a device that accepted E2′ before verifying the root
   has mark E2′, so E2′ keeps counting there and C stays a holder (the stated freshness limit);
-  if instead the device was on E2 and is also shown E2′ branching from ancestor E1 (even after
-  E2′ turned suspect), both verifying successors trigger the fork rule (halts sealing, Sync issues,
-  and ask);
+  if instead the device was on E2 and is also shown E2′ branching from ancestor E1, both verifying
+  successors trigger the fork rule: Sync issues, and, since E2′ is suspect and E2 counts, no halt
+  (D-470 r4); before B's revoking root is verified both count, so it halts and asks;
   `floor_raise`: a second, uncounted wrap to B at a higher root raises B's floor and so refuses a
   signature it would otherwise count;
   holders as a fixpoint with grants whose `at` order is the reverse of their reach; a leave then
@@ -1521,7 +1537,14 @@ new messages until a person gives it keys.
   epoch built on x changes nothing; a counting checkpoint of the account naming x then moves the
   head to x (L2) while the device has no head on either branch; a device whose head was already on
   x stays on x, stops sealing, reports y, asks, and treats a counting checkpoint on y as a
-  conflict (not a branch switch).
+  conflict (not a branch switch); opening the ask on x records `fork_choice(h) = x`, ends the halt,
+  and a later record on y is reported only; Forget clears the choice.
+  From the r3 review C (D-470 r4): `fork_restore_honest`: the server is restored from a backup
+  taken before E5; D1 pushes E5′ after E4 before D2 pushes its held E5 again (refused
+  `conflict`); a device holding both halts and asks, its person picks E5′ (the server's), the
+  halt ends and stays ended; `fork_suspect_other_branch_no_halt`: B's signed-out key signs E2″,
+  E3″ and so on off ancestors of a device's head years later: each is listed in Sync issues, none
+  halts sealing or asks.
 - `space_link.json` `stale_recipient_key` (D-474 r2): a writer one root behind on B addresses B's
   wrap of E2 to B's older exchange key: the server refuses `stale_key`, the writer verifies B's
   newer root and writes E2 again; the first E2 shown anyway (the operator): another member's
