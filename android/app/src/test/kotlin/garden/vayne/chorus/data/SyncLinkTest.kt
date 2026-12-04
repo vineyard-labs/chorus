@@ -127,6 +127,42 @@ class SyncLinkTest {
         assertTrue(linked.effects.any { it is Effect.Open })
     }
 
+    /** D-488 phase 2C: a frame core refuses closes its socket; the next connects after the backoff, and until a page
+     * is accepted again a welcome resets neither the backoff nor the failures. */
+    @Test fun aRefusedFrameClosesTheSocketAndBacksOffUntilAPageIsAccepted() {
+        val step = SyncLink.reduce(live, Event.Refused(1))
+        assertEquals(Status.Offline, step.state.status)
+        assertNull(step.state.socket)
+        assertTrue(step.state.refused)
+        assertTrue(Effect.Close(1, "refused frame") in step.effects)
+        assertTrue(Effect.Disconnected in step.effects)
+        assertTrue(Effect.Retry(SyncLink.FIRST_BACKOFF) in step.effects)
+        assertEquals(1, step.state.failures)
+        // a refusal from a socket that is no longer ours changes nothing
+        assertEquals(step.state, step.state.on(Event.Refused(1)))
+        assertEquals(live, live.on(Event.Refused(7)))
+        // the retry opens socket 2; its welcome doesn't reset the backoff, and refused again it waits longer
+        val second = step.state.on(Event.RetryDue, Event.Welcome(2))
+        assertEquals(Status.Live, second.status)
+        assertTrue(second.liveOn(2))
+        assertEquals(SyncLink.FIRST_BACKOFF * 2, second.backoff)
+        assertEquals(1, second.failures)
+        val again = SyncLink.reduce(second, Event.Refused(2))
+        assertTrue(Effect.Retry(SyncLink.FIRST_BACKOFF * 2) in again.effects)
+        val third = again.state.on(Event.RetryDue, Event.Welcome(3))
+        assertEquals(SyncLink.FIRST_BACKOFF * 4, third.backoff)
+        assertEquals(2, third.failures)
+        // a page accepted: the stream works again, and the next welcome resets the backoff
+        val accepted = third.on(Event.Accepted(3))
+        assertFalse(accepted.refused)
+        assertEquals(0, accepted.failures)
+        assertEquals(accepted, accepted.on(Event.Accepted(2)))
+        val healthy = accepted.on(Event.Dropped(3), Event.RetryDue, Event.Welcome(4))
+        assertEquals(SyncLink.FIRST_BACKOFF, healthy.backoff)
+        // a new account starts clean
+        assertFalse(third.on(Event.Loaded(device = true, signedOut = false)).refused)
+    }
+
     @Test fun storageFailureIsFinal() {
         val failed = SyncLink.reduce(live, Event.StorageFailed)
         assertEquals(Status.StorageError, failed.state.status)

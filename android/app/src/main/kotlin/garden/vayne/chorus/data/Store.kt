@@ -56,26 +56,20 @@ class Store(private val ctx: Context) {
     })
     internal fun editorDrafts(): List<StoredValue> = dao.editorDraftKeys().mapNotNull { key -> editorDraft(key)?.let { StoredValue(key, it) } }
 
-    /** All ops for `CoreReplica.restore`. Stable order makes startup reproducible. */
+    /** Every stored record for `CoreReplica.restoreRecords`, the texts joined, never parsed. Stable order makes
+     * startup reproducible. A row an older Chorus wrote (its `JSONObject` text) is a bare record too. */
     fun opsJson(): String = dao.opJson().joinToString(prefix = "[", postfix = "]")
 
     internal fun hasCreatedPost(accountId: String, postId: String): Boolean = dao.hasCreatedPost("account:$accountId", postId)
 
-    /** Persist `{"ops": […], "removed"?: […], "meta"?: …, "hlc_last": "…"}` from the Rust replica. */
+    /** Persist the core's record packet ([RecordPacket]) in one transaction; a packet it refuses writes nothing. */
     fun save(changesJson: String) {
-        val changes = JSONObject(changesJson)
+        val packet = RecordPacket.parse(changesJson)
         database.runInTransaction {
-            changes.optJSONArray("ops")?.let { ops ->
-                for (i in 0 until ops.length()) {
-                    val op = ops.getJSONObject(i)
-                    dao.put(StoredOp(op.getString("id"), op.toString()))
-                }
-            }
-            removedOpIds(changes).takeIf { it.isNotEmpty() }?.let(dao::deleteOps)
-            if (changes.has("meta") && !changes.isNull("meta")) {
-                dao.put(StoredValue("meta", changes.get("meta").toString()))
-            }
-            dao.put(StoredValue("hlc", changes.optString("hlc_last", "")))
+            for (row in packet.rows) dao.put(row)
+            packet.removed.takeIf { it.isNotEmpty() }?.let(dao::deleteOps)
+            packet.meta?.let { dao.put(StoredValue("meta", it)) }
+            dao.put(StoredValue("hlc", packet.hlc))
         }
     }
 
@@ -156,3 +150,32 @@ internal fun removedOpIds(changes: JSONObject): List<String> =
     changes.optJSONArray("removed")?.let { ids ->
         (0 until ids.length()).map(ids::getString)
     } ?: emptyList()
+
+/**
+ * What Room keeps of the core's record-aware change packet (D-488 phase 2C, SYNC §7.3):
+ * `{"v":2,"ops":[{"id","record_format":1,"json"}],"removed":[…],"meta_json"?,"hlc_last","local_ids":[…]}`.
+ * A row is stored as `StoredOp(id, json)` with `json` the string the core wrote, and `meta_json` is the metadata
+ * text: neither is read into Kotlin values and written again, so a receipt and every number keep their bytes.
+ * `local_ids` is read by nothing: Android has no journal or handoff of unsaved writes (a failed save stops the
+ * phone at `StorageError` and the next start reads the disk).
+ */
+internal class RecordPacket(val rows: List<StoredOp>, val removed: List<String>, val meta: String?, val hlc: String) {
+    companion object {
+        /** Refuses anything but a version 2 packet of format 1 rows, before anything is written. */
+        fun parse(changesJson: String): RecordPacket {
+            val c = JSONObject(changesJson)
+            require(c.opt("v") == 2) { "not a record packet (v ${c.opt("v")}); nothing was saved" }
+            val ops = c.getJSONArray("ops")
+            val rows = (0 until ops.length()).map { i ->
+                val row = ops.getJSONObject(i)
+                require(row.opt("record_format") == 1) { "unsupported saved row format ${row.opt("record_format")}" }
+                val id = row.opt("id") as? String ?: error("a saved row without an id")
+                val json = row.opt("json") as? String ?: error("saved row $id without its record text")
+                StoredOp(id, json)
+            }
+            val meta = if (c.has("meta_json") && !c.isNull("meta_json")) c.get("meta_json") as? String ?: error("metadata that is not text") else null
+            val hlc = c.opt("hlc_last") as? String ?: error("a packet without its clock")
+            return RecordPacket(rows, removedOpIds(c), meta, hlc)
+        }
+    }
+}
