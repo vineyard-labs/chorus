@@ -763,7 +763,11 @@ impl Replica {
         }
         let local_ids = self.store.take_authored();
         let (ops, meta) = take_dirty(&mut self.store);
-        let removed = std::mem::take(&mut self.store.removed).into_iter().collect();
+        // a row held again since its removal (a scope lost, granted again and its row delivered
+        // again before this take) is put, not deleted: both hosts delete after they put (r16). A
+        // removal after the upsert already took the row out of `ops` and `dirty` (`remove_row`).
+        let removed = std::mem::take(&mut self.store.removed);
+        let removed = removed.into_iter().filter(|id| !self.store.ops.contains_key(id)).collect();
         Changes { ops, removed, meta: meta.then(|| self.store.clone_meta()), hlc_last: self.clock.last, local_ids }
     }
 
@@ -2720,6 +2724,34 @@ mod tests {
     fn d488_matches_a_clean_rebuild(tab: &mut Replica) {
         let whole = crate::model::project(tab.store.visible()).canonical();
         assert_eq!(tab.projection().canonical(), whole, "the incremental view equals a clean rebuild");
+    }
+
+    /// r16 medium: a scope is lost (its row R leaves, a removal to save), then granted again and R
+    /// delivered again, all before the host takes the changes. The packet puts R and does not delete
+    /// it: both hosts delete after they put, so a removal left beside the upsert lost the row on disk
+    /// while memory held it.
+    #[test]
+    fn a_later_upsert_cancels_an_undrained_removal_of_the_same_id() {
+        let space = format!("space:{}", crate::id::new_id(1, [180; 10]));
+        let mut scratch = Replica::new("dev", 9);
+        let r = r9_stamped(scratch.create(r9_send(&space, 181), &now(1000), [1; 10]).unwrap().0, 5, "a");
+        let mut tab = Replica::new("dev", 1);
+        tab.store.set_scopes(std::slice::from_ref(&space));
+        tab.on_records(&space, vec![Record::Unsigned(r.clone())], 5, 2000);
+        tab.take_record_changes();
+
+        tab.on_frame_records(Frame::Scope { add: vec![], remove: vec![space.clone()] }, 2001);
+        assert!(!tab.store.ops.contains_key(&r.id) && tab.store.removed.contains(&r.id));
+        tab.on_frame_records(Frame::Scope { add: vec![space.clone()], remove: vec![] }, 2002);
+        tab.on_records(&space, vec![Record::Unsigned(r.clone())], 5, 2003);
+        let changes = tab.take_record_changes();
+        assert_eq!(changes.ops, vec![Record::Unsigned(r.clone())]);
+        assert!(!changes.removed.contains(&r.id), "{:?}", changes.removed);
+
+        // a removal after the upsert still wins, as before
+        tab.on_frame_records(Frame::Scope { add: vec![], remove: vec![space.clone()] }, 2004);
+        let changes = tab.take_record_changes();
+        assert!(changes.ops.is_empty() && changes.removed.contains(&r.id));
     }
 
     /// r16 finding 5: account A's own awaiting copy O shows in the projection. A welcome then changes
