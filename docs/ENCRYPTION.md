@@ -862,10 +862,10 @@ it cannot recall earlier ciphertext.
 
 ### 4.4 Space keys
 
-*Stage 3, E0d revision 6, 2026-12-04. Draft awaiting independent review before E5.*
+*Stage 3, E0d revision 7, 2026-12-05. Draft awaiting independent review before E5.*
 This section owns the space rules for §4.11 and §5.5. Decisions D-470–D-479, D-483 and
-D-490–D-492 apply. D-454, Q54 and ACCESS §§2.7/4.4 live on the access lane; D-320 on the
-stage 1 concurrency lane. See §13 points 26–32 and triage “E0d r4 Astra review”.
+D-490–D-494 apply. D-454, Q54 and ACCESS §§2.7/4.4 live on the access lane; D-320 on the
+stage 1 concurrency lane. See §13 points 26–32 and triage “E0d r6 Opus review”.
 
 The problem it solves (triage finding 1 and "Found while checking"): membership, roles,
 permissions and `space.join` are plain ops the server can write into any scope, and a grant is
@@ -1275,8 +1275,13 @@ D-483 excludes, an actual leave, or a known role loss. In those cases require a 
 fresh eligible admission or fresh key as appropriate.
 It resolves the due condition on those rows before outbox release. It creates no member,
 admission, checkpointed signing right or historical grant, and covers no new exposure.
-On an ordinary linked successor the guest checks again. A writer can explicitly give a
-fresh eligible admission to settle a continuing source dispute.
+The receipt also covers later linked successors that carry the same accepted rows by `keep`
+with unchanged account, role and term (r7). It stops covering them when new negative evidence
+about one of those rows arrives. Evidence the receipt already resolved does not count as new.
+Any other change to those rows, or a new disputed row, needs a new check. While the operator
+keeps withholding, each new dispute costs one request, reply and Ask. That is an exit, not a
+dead end. A writer can explicitly give a fresh eligible admission to settle a continuing
+source dispute.
 
 An Ask never makes a positively exposed secret fresh. If the verified original wrap really
 addresses a retired key, keep it retired and ask a member to replace it. The member's
@@ -1946,7 +1951,9 @@ new messages until a person gives it keys.
     reply for another head, changed evidence or a guest signer: refuse. Repeat when only
     G saw a refused wrap to a retired exchange key: forward the signed record, rotate to
     a fresh kid, reject any Ask on the exposed kid. Withhold the request: exercise direct
-    sharing and the member's explicit replacement.
+    sharing and the member's explicit replacement. After the receipt, a successor that keeps
+    Y unchanged needs no new request. A successor that changes Y's role or term, or new
+    negative evidence about Y, needs one (r6 review N3).
   - `outsider_wrap_ignored`: an unrelated verifying account binds a garbage wrap first to
     an old and then a newer recipient key. Neither exposure nor floor moves. Repeat with a
     signer independently established as a holder for that epoch: its qualifying wrap counts
