@@ -2292,8 +2292,11 @@ impl ClientStore for MemStore {
         }
         self.account = Some(account.into());
         self.meta_dirty = true;
-        // who counts as "another account" changed: every restore copy may show differently
-        let ids: Vec<String> = self.restoring.iter().map(str::to_string).collect();
+        // who counts as "another account" changed: every restore copy may show differently, and so
+        // may every copy awaiting its canonical record (it left the restore queue at its ack, and
+        // this account's own awaiting copy shows while another's doesn't, r16 finding 5)
+        let ids: Vec<String> =
+            self.restoring.iter().map(str::to_string).chain(self.awaiting_canonical.iter().cloned()).collect();
         self.touched.extend(ids);
     }
     fn put_remote(&mut self, op: Op) {

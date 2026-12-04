@@ -2722,6 +2722,33 @@ mod tests {
         assert_eq!(tab.projection().canonical(), whole, "the incremental view equals a clean rebuild");
     }
 
+    /// r16 finding 5: account A's own awaiting copy O shows in the projection. A welcome then changes
+    /// the saved account to B, the space still granted and no reconcile: O is another account's now.
+    /// The incremental projection, its delta (and so a mounted search) hide it as a cold rebuild does;
+    /// before, only ids still in the restore queue were touched, and O had left it.
+    #[test]
+    fn an_account_change_hides_a_newly_foreign_awaiting_copy_everywhere() {
+        let space = format!("space:{}", crate::id::new_id(1, [170; 10]));
+        let (mut tab, batch, foreign, own) = d488_restoring(&space);
+        tab.on_frame_records(d488_ack(&batch, &[&foreign.id, &own.id], 30), 2001);
+        assert!(tab.store.is_awaiting(&own.id) && !tab.store.is_restoring(&own.id));
+        let entity = own.entity().unwrap().to_string();
+        tab.projection_delta();
+        assert!(r9_readable(&mut tab, &own));
+
+        tab.disconnect();
+        tab.connect(r9_clock(), "tok");
+        let mut welcome = r9_welcome(std::slice::from_ref(&space), "e2", false);
+        if let Frame::Welcome { account_id, .. } = &mut welcome {
+            *account_id = "b".into();
+        }
+        tab.on_frame_records(welcome, 2002);
+        assert!(tab.store.is_awaiting(&own.id));
+        assert_eq!(d488_delta_text(&mut tab, &entity), Some(None), "the delta says O is gone");
+        assert!(!tab.projection().row("message", &entity).is_some_and(|m| m.exists));
+        d488_matches_a_clean_rebuild(&mut tab);
+    }
+
     /// An awaiting copy's canonical record arrives under the same id, seq and stamps with another
     /// body. The projection, its delta (and so a mounted search), the snapshot digest and a cold
     /// open all see the new body; before, the projector compared stamps only and kept the old one.
