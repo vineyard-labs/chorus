@@ -382,3 +382,64 @@ impl CoreReplica {
         wrap(self.lock().import_pluralkit(&export_json, &scope, &device_now_json))
     }
 }
+
+/// The record-aware contract (D-488 phase 2C, `JsonReplica::*_records`; SYNC §7.3). The app keeps
+/// to one contract. Room stores each record's `json` text as is; every frame list is a JSON array
+/// of complete wire strings, each sent unchanged.
+#[uniffi::export]
+impl CoreReplica {
+    /// Build from what is saved: `rows_json` is the JSON array of the stored record texts (or
+    /// `{id, record_format, json}` rows, or older plain ops), `meta_json` the saved metadata text.
+    #[uniffi::constructor]
+    pub fn restore_records(
+        device_id: String,
+        node: u32,
+        meta_json: String,
+        rows_json: String,
+        hlc_last: String,
+    ) -> Result<std::sync::Arc<Self>, CoreError> {
+        let r = api::JsonReplica::restore_records(&device_id, node, &meta_json, &rows_json, &hlc_last)
+            .map_err(|reason| CoreError::Invalid { reason })?;
+        Ok(std::sync::Arc::new(CoreReplica(std::sync::Mutex::new(r))))
+    }
+
+    /// What to save: `{"v":2,"ops":[{"id","record_format","json"}],"removed","meta_json"?,"hlc_last",
+    /// "local_ids"}`. Store `json` and `meta_json` as the strings they are.
+    pub fn take_record_changes(&self) -> String {
+        self.lock().take_record_changes()
+    }
+
+    /// A frame's raw text in → wire strings to send. An error means the socket's stream stopped:
+    /// close it and connect again (every later frame of it is refused unapplied).
+    pub fn on_frame_records(&self, frame_json: String, now: i64) -> Result<String, CoreError> {
+        wrap(self.lock().on_frame_records(&frame_json, now))
+    }
+
+    pub fn tick_records(&self, now: i64) -> String {
+        self.lock().tick_records(now)
+    }
+
+    pub fn recheck_records(&self) -> String {
+        self.lock().recheck_records()
+    }
+
+    /// `{"op": …, "frames": [wire string, …]}`.
+    pub fn create_records(
+        &self,
+        new_op_json: String,
+        device_now_json: String,
+        random: Vec<u8>,
+    ) -> Result<String, CoreError> {
+        wrap(self.lock().create_records(&new_op_json, &device_now_json, &random))
+    }
+
+    /// `{"added": n, "frames": [wire string, …]}`. Safe to repeat.
+    pub fn import_pluralkit_records(
+        &self,
+        export_json: String,
+        scope: String,
+        device_now_json: String,
+    ) -> Result<String, CoreError> {
+        wrap(self.lock().import_pluralkit_records(&export_json, &scope, &device_now_json))
+    }
+}

@@ -417,3 +417,82 @@ impl WebReplica {
         wrap(self.0.import_pluralkit(export_json, scope, device_now_json))
     }
 }
+
+/// The record-aware contract (D-488 phase 2C, `JsonReplica::*_records`; SYNC §7.3). A tab keeps to
+/// one contract. Saved rows are whole records in Rust-written text, stored and handed back unchanged;
+/// every frame list is a JSON array of complete wire strings, each sent as is.
+#[wasm_bindgen]
+impl WebReplica {
+    /// Build from what is saved: `rows_json` is a JSON array of `takeRecordChanges` rows
+    /// (`{id, record_format: 1, json}`) or older plain op objects. Only `openSaved` may call it.
+    #[wasm_bindgen(js_name = restoreRecords)]
+    pub fn restore_records(
+        device_id: &str,
+        node: u32,
+        meta_json: &str,
+        rows_json: &str,
+        hlc_last: &str,
+    ) -> Result<WebReplica, JsError> {
+        api::JsonReplica::restore_records(device_id, node, meta_json, rows_json, hlc_last)
+            .map(WebReplica)
+            .map_err(|m| JsError::new(&m))
+    }
+
+    /// A slice of saved rows after `begin` (the rows of `restoreRecords`).
+    #[wasm_bindgen(js_name = addRecords)]
+    pub fn add_records(&mut self, rows_json: &str) -> Result<(), JsError> {
+        self.0.add_records(rows_json).map_err(|m| JsError::new(&m))
+    }
+
+    /// What to save: `{v: 2, ops: [{id, record_format, json}], removed, meta_json?, hlc_last,
+    /// local_ids}`. Store `json` and `meta_json` as the strings they are.
+    #[wasm_bindgen(js_name = takeRecordChanges)]
+    pub fn take_record_changes(&mut self) -> String {
+        self.0.take_record_changes()
+    }
+
+    /// A frame's raw text in → wire strings to send. An error means the socket's stream stopped:
+    /// close it and connect again (every later frame of it is refused unapplied).
+    #[wasm_bindgen(js_name = onFrameRecords)]
+    pub fn on_frame_records(&mut self, frame_json: &str, now: f64) -> Result<String, JsError> {
+        wrap(self.0.on_frame_records(frame_json, now as i64))
+    }
+
+    #[wasm_bindgen(js_name = tickRecords)]
+    pub fn tick_records(&mut self, now: f64) -> String {
+        self.0.tick_records(now as i64)
+    }
+
+    #[wasm_bindgen(js_name = recheckRecords)]
+    pub fn recheck_records(&mut self) -> String {
+        self.0.recheck_records()
+    }
+
+    /// `{op, frames: [wire string, …]}`.
+    #[wasm_bindgen(js_name = createRecords)]
+    pub fn create_records(
+        &mut self,
+        new_op_json: &str,
+        device_now_json: &str,
+        random: &[u8],
+    ) -> Result<String, JsError> {
+        wrap(self.0.create_records(new_op_json, device_now_json, random))
+    }
+
+    /// Another tab's `local_ids` rows (saved-row JSON array) → wire strings to send.
+    #[wasm_bindgen(js_name = adoptLocalRecords)]
+    pub fn adopt_local_records(&mut self, rows_json: &str, now: f64) -> Result<String, JsError> {
+        wrap(self.0.adopt_local_records(rows_json, now as i64))
+    }
+
+    /// `{added, frames: [wire string, …]}`. Safe to repeat.
+    #[wasm_bindgen(js_name = importPluralkitRecords)]
+    pub fn import_pluralkit_records(
+        &mut self,
+        export_json: &str,
+        scope: &str,
+        device_now_json: &str,
+    ) -> Result<String, JsError> {
+        wrap(self.0.import_pluralkit_records(export_json, scope, device_now_json))
+    }
+}

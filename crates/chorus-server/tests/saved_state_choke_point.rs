@@ -35,7 +35,11 @@ const FORBIDDEN_FNS: &[&str] = &["reload_meta", "absorb_saved", "reloadMeta", "a
 /// Saved fields of the store; outside `Replica::begin` none is assigned from another store.
 const SAVED_FIELDS: &[&str] = &["ops", "scopes", "restoring", "cursors", "dropped", "epoch", "rejected"];
 /// What feeds a web replica from the disk; only `openSaved` may (and `persist.ts` defines `loadOps`).
-const WEB_BUILDERS: &[&str] = &["WebReplica.begin(", "WebReplica.restore(", "new WebReplica(", "loadOps("];
+/// `WebReplica.restoreRecords(` is the record-aware contract's restore (D-488 phase 2C item 5).
+const WEB_BUILDERS: &[&str] =
+    &["WebReplica.begin(", "WebReplica.restore(", "WebReplica.restoreRecords(", "new WebReplica(", "loadOps("];
+/// Android's restores, legacy and record-aware: together they occur exactly once.
+const ANDROID_BUILDERS: &[&str] = &["CoreReplica.restore(", "CoreReplica.restoreRecords("];
 
 fn line_of(chars: &[char], pos: usize) -> usize {
     chars[..pos.min(chars.len())].iter().filter(|c| **c == '\n').count() + 1
@@ -250,8 +254,10 @@ fn scan_android(files: &[(String, String)]) -> Vec<String> {
     for (rel, text) in files {
         let chars: Vec<char> = text.chars().collect();
         let code = strip_c_like(text);
-        for p in find_all(&code, "CoreReplica.restore(") {
-            sites.push(format!("{rel}:{}", line_of(&chars, p)));
+        for pat in ANDROID_BUILDERS {
+            for p in find_all(&code, pat) {
+                sites.push(format!("{rel}:{}", line_of(&chars, p)));
+            }
         }
     }
     if sites.len() == 1 {
@@ -362,5 +368,12 @@ fn guard_catches_planted_duplicates() {
     let one = ("a.kt".to_string(), "val r = CoreReplica.restore(a, b, c, d, e)".to_string());
     assert!(scan_android(std::slice::from_ref(&one)).is_empty());
     let two = ("b.kt".to_string(), "fun again() { CoreReplica.restore(a, b, c, d, e) }".to_string());
-    assert!(!scan_android(&[one, two]).is_empty());
+    assert!(!scan_android(&[one.clone(), two]).is_empty());
+    // the record-aware builders count too (D-488 phase 2C item 5)
+    let records = ("c.kt".to_string(), "fun again() { CoreReplica.restoreRecords(a, b, c, d, e) }".to_string());
+    assert!(scan_android(std::slice::from_ref(&records)).is_empty());
+    assert!(!scan_android(&[one, records]).is_empty());
+    let planted = format!("{client}\nconst again = () => WebReplica.restoreRecords('d', 1, '', '[]', '');\n");
+    let v = scan_web(WEB_CLIENT, &planted);
+    assert!(v.iter().any(|m| m.contains("WebReplica.restoreRecords(")), "{v:?}");
 }
