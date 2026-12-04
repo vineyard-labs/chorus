@@ -90,6 +90,8 @@ dependencies {
     testImplementation(libs.jna) // host JNA for tests that exercise the real shared composer
     // the real org.json for JVM tests (Android's is a stub there)
     testImplementation(libs.orgjson)
+    // a real SQLite file for the Room migration tests (Room itself needs a device)
+    testImplementation(libs.sqlite.jdbc)
 }
 
 tasks.withType<Test>().configureEach {
@@ -109,6 +111,12 @@ tasks.withType<Test>().configureEach {
         .withPropertyName("chorusFrontRuntimeFixture").withPathSensitivity(PathSensitivity.RELATIVE)
     inputs.file(fixtures.resolve("ui_chat_visible.json"))
         .withPropertyName("chorusChatVisibleFixture").withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.file(fixtures.resolve("server_auth/bytes/v1.json"))
+        .withPropertyName("chorusReceiptFixture").withPathSensitivity(PathSensitivity.RELATIVE)
+    // the exported Room schemas, for the migration tests
+    val schemas = file("schemas")
+    systemProperty("chorus.roomSchemas", schemas.absolutePath)
+    inputs.dir(schemas).withPropertyName("chorusRoomSchemas").withPathSensitivity(PathSensitivity.RELATIVE)
 }
 
 kapt {

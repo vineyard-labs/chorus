@@ -328,4 +328,5 @@ Pin here as they are adopted (tool/library → version → date → why).
 | http-body | 1.1.0 (already in the tree through axum) | 2026-09-26 | R35: `drain.rs` implements `http_body::Body` for the request body it watches, to keep axum's size hint. |
 | QR scan (UI21 F1.1) | Android: com.google.android.gms:play-services-code-scanner 16.1.0 | 2026-11-09 | The welcome screen's Link device scans another device's Link a device QR. Google's code scanner: Play services shows the camera, so no CAMERA permission and no CameraX; a phone without Play services pastes the link instead. |
 | Android test libs | org.json 20240303 (testImplementation) | 2026-09-23 | Android's org.json is a stub in JVM tests. From Maven Central (google() is scoped to Google groups). |
+| Android test libs | xerial sqlite-jdbc 3.41.2.2 (testImplementation) | 2026-12-04 | A real SQLite file for the Room migration tests (`RoomFiles.kt`): Room needs a device, the JVM tests don't have one. The version room-compiler 2.8.5 already resolves for its query verifier, so nothing new is downloaded. |
 

@@ -8,6 +8,8 @@ import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 
 /** Durable input to the pure Rust replica. The projected UI model is rebuilt from these ops. */
 @Entity(tableName = "ops")
@@ -58,7 +60,22 @@ interface ReplicaDao {
     fun valueChunk(key: String, start: Int, length: Int): ByteArray?
 }
 
-@Database(entities = [StoredOp::class, StoredValue::class], version = 1, exportSchema = true)
+/**
+ * Version 2 is the core's record-aware contract (D-488 phase 2C): `ops.json` is the record text Rust wrote and
+ * `kv["meta"]` its metadata text, both stored as given. The tables are the same as version 1's.
+ */
+@Database(entities = [StoredOp::class, StoredValue::class], version = 2, exportSchema = true)
 abstract class ReplicaDatabase : RoomDatabase() {
     abstract fun replicaDao(): ReplicaDao
+}
+
+/**
+ * Room 1 → 2 changes nothing: same tables, and every row an older Chorus wrote (its `JSONObject` text of a
+ * record, its metadata object's text) is a bare record the core's record reader takes as it is, until a save
+ * rewrites it. The version is the fence: an older Chorus has no 2 → 1 step and no destructive fallback, so it
+ * refuses to open this file and leaves it as it is. Room runs the step inside the open helper's upgrade
+ * transaction, so a failure leaves version 1 and its rows. Never add a destructive fallback here.
+ */
+internal val MIGRATION_1_2 = object : Migration(1, 2) {
+    override fun migrate(db: SupportSQLiteDatabase) = Unit
 }
