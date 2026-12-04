@@ -1098,3 +1098,32 @@ What the re-review should attack first:
 5. **Roles (D-492).** The role of a holder that only a grant made (it takes the role of the
    newest epoch that lists it; none makes it a guest), and Give keys recipients writing a
    successor before any epoch lists them.
+
+## E0d r4 Astra review
+
+Revision 5 answers the review of d096e6f0 on 2026-12-04. The design replaces ancestry-based
+sign-out coverage, pre-reset traceback and role inheritance. Space authorities now name the
+specific record and admission they accept. A separate account register survives Forget.
+A person can vouch for the roster shown at a new anchor. New historical grants still require
+their own evidence. E0d remains open pending two independent reviews before E5.
+
+| R4 finding | Revision 5 rule and proposed E5 check | Design commits |
+| --- | --- | --- |
+| High 1 · Late grant of an ancestor | Freeze exact previously validated references. With the same E40 head, a grant of E2 received before the freeze can qualify for regrant, while one first delivered afterwards cannot. B's grant of E40 is excluded in both cases. | `427b2b2c` |
+| High 2 · Forget and device turnover | Carry the account's restrictive register independently of device heads, including null heads and revocation of its writer. Intersect differing permissions for the same revocation. A checkpoint binds the register version it used. Exercise a racing carry and an incomparable branch. | `427b2b2c`, `bcb3bc4c` |
+| High 3 · Pre-reset authority | L2 imports the precise current roster and its authenticated evidence. Ask shows the roster, roles and signer. Neither anchor establishes historical grant rights. Test conflicting historical rosters under identical kids, a missing old signer and a rejected grant in a checkpoint proof. | `427b2b2c`, `bcb3bc4c` |
+| High 4 · Revoked fork sibling | From an undecided parent follow the sole counting child. A stored choice covers every sibling at that parent. Test a third child, later loss of authority and restart. | `9b60503b`, `bcb3bc4c` |
+| High 5 · Rewrap cancels retirement | Any observed wrap of the secret to a retired key keeps it retired. Adopt a fresh secret before releasing writes. For each historical regrant require its own valid holder, original wrap evidence and entitlement. Test old and new wraps in both sync orders. | `775df7d0` |
+| High 6 · New DM misclassified as plain | Persist positive local evidence of an established plain chat. First sync with the peer key pending, restart and verification still lead to Ask for the non-creator. The established plain DM auto-start race retains L4. | `9b60503b` |
+| High 7 · Role inherited across membership | Bind the holder's role, admission source and membership term, plus the writer's term on each signature. A demotion retires the term even when view survives. Test role changes, a grant-only member, an old-term grant delivered after rejoin, and a non-counting promotion. | `427b2b2c`, `e2456f89`, `bcb3bc4c` |
+| High 8 · D-454 floor reversed | Take the earliest currently applicable floor. A guest who joins keeps G; a member who leaves loses J and keeps only their active view override at G. Check equality, last-override removal and override history. | `775df7d0`, `2bbacd80` |
+| Medium · Mark capacity | Content-addressed pages bind all permissions, including empty ones, through fixed-size pointers. Test 1,025 and 2,049 boundaries, a single set exceeding 256 KiB, partial upload, corrupt pages and a checkpoint whose required register is missing. | `427b2b2c`, `bcb3bc4c` |
+| Medium J · Nested older keys | Check all reachable older space epochs at recipient and edge application in a serialized transaction. Exercise T → M → O in both write orders, including a history range straddling the floor. | `775df7d0`, `2bbacd80` |
+| Clarification H · Reset and successor in one sync | Apply the raw shown-reset test before automatic linking in either order. A non-writing guest keeps the old head for reading; the new step requires the warned Ask. | `427b2b2c`, `bcb3bc4c` |
+
+The proposed cases are in ENCRYPTION §4.4. The wire records, MACs and signatures are in
+§§4.8–4.9. Re-review should independently check register publication against root rotation
+and Forget, the distinction between a vouched current row and a historical regrant, and role
+loss followed by rejoin under the same signing root. D-454/Q54 are on the access lane.
+No new Q or decision number. The bounded-page capacity rule and register carry are stage 3
+extensions. E1 code and executable fixtures were outside this docs-only revision.
