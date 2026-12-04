@@ -1701,6 +1701,11 @@ pub struct MemStore {
     /// repair's sweep, the window trim) takes row and marker together. Saved with the outbox.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub awaiting_canonical: BTreeSet<String>,
+    /// Ids this replica wrote itself ([`MemStore::add_local`]) since the last take: the positive
+    /// provenance a record-aware host's same-device journal and tab handoff may carry
+    /// ([`MemStore::take_authored`]). Never saved: a restart has nothing newly authored.
+    #[serde(skip)]
+    pub(crate) authored: BTreeSet<String>,
 }
 
 /// Whether `op` carries a stamp of the server's: an op this device made and never had accepted has
@@ -1915,6 +1920,7 @@ pub enum Read {
 impl MemStore {
     pub fn add_local(&mut self, op: Op) {
         self.touched.insert(op.id.clone());
+        self.authored.insert(op.id.clone());
         self.local_order.push(op.id.clone());
         self.dirty.insert(op.id.clone());
         self.meta_dirty = true;
@@ -1959,6 +1965,21 @@ impl MemStore {
             Record::Unsigned(op) => op.clone(),
             Record::WithEvidence(_) => panic!("receipt-bearing changes require take_dirty_records"),
         })
+    }
+
+    /// The ids written here since the last take that this take saves as unsent local ops: still
+    /// dirty, proof-free, without a `seq` and without a server stamp. Anything else (a remote row, a
+    /// restore copy, a confirmed or forgotten one) is not this device's fresh write (D-488). Call it
+    /// before the dirty set is taken; it drains the provenance either way.
+    pub(crate) fn take_authored(&mut self) -> Vec<String> {
+        let authored = std::mem::take(&mut self.authored);
+        authored
+            .into_iter()
+            .filter(|id| {
+                self.dirty.contains(id)
+                    && matches!(self.ops.get(id), Some(Record::Unsigned(o)) if o.seq.is_none() && !server_stamped(o))
+            })
+            .collect()
     }
 
     /// Dirty records (their current versions) and whether the metadata changed.

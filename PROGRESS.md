@@ -24,7 +24,7 @@ History: this file and `docs/NOTES.md` were compacted on 2026-11-05. The full lo
 
 - **In progress:** W11-RESTORE-AUTH
 - **Owner:** Claude Opus 5.5, 2026-12-04
-- **Next concrete step:** Phase 2C report items 1-4 are committed (item 4: same-ID copies are classified by body and receipt, `Record::change_to`/`op::same_copy`; `take_copy`, both `Projector` sync paths, the ack's frozen-batch match and the snapshot digest (`copy_hash`, `PROJECTION_VERSION` 10) see a new body under the same stamp; report F:/DunBuild/revisit-scratch/d488-phase2c-item4-report.md). Next: item 5 of F:/DunBuild/revisit-scratch/d488-phase2c-core-store-report.md (additive JSON facade, opaque host packets, writer fences). Orchestrator: server suites and the gate for items 1-4 (commands in the item 4 report). No host may use the record-aware output until the server decodes receipt-aware pushes (later Phase 2).
+- **Next concrete step:** Phase 2C report items 1-4 are committed; item 5 is in progress (report F:/DunBuild/revisit-scratch/d488-phase2c-item5-report.md). Its core part is committed: the record-aware `JsonReplica::*_records` facade, the v2 change packet with `local_ids`, the saved-row reader for both host forms, and the stream stop after a refused frame. Record pushes stay off (`Egress::Unsigned` in the facade). Next: the wasm and UniFFI bindings and the saved-state choke-point builder entries. Then the host lanes switch Web and Android storage behind their version fences. Orchestrator: server suites and the gate for items 1-5 (commands in the item 5 report).
 - **Notes:** Wave 8 built 2026-11-14/15: D-137, D-138 (D-159), D-133 (D-160), D-132 (D-162), custom emoji and the tablet panes on Android. Known follow-ups: a REST page from before a join is slow with history denied (a floor in messages::list would fix it); opaque member ids still reach other accounts with member names off (D-160); Android draws animated custom emoji as their first frame; chorus_core::emoji::valid_name is not in the FFI (Android has a regex copy). Before a gate or deploy from the main checkout: dot-source F:/DunBuild/chorus-env.ps1 first. Plan: docs/handoff/ui21-plan.md. Current orchestrator state, every lane and the merge plan live in F:/DunBuild/revisit-scratch/STATE.md (read with ORCHESTRATOR-README.md; ORCHESTRATOR-HANDOFF.md is the log).
 
 D-488/D-489 Phase 1 specifies ML-DSA-65 as the first restore receipt signing suite. The pure
@@ -60,8 +60,13 @@ by body and receipt separately and compared by representation (integer vs float,
 envelope field): `take_copy`, both `Projector` sync paths, the ack's frozen-batch match and the
 projection snapshot digest see a new body under the same id and stamp (a canonical record, a purge),
 so the projection, its delta and search follow it; `PROJECTION_VERSION` 10 rebuilds every cached
-snapshot once. Host storage, writer fences, and lossless egress still precede receipt-bearing JSON
-delivery.
+snapshot once. The JSON facade has an additive record-aware contract (report item 5,
+`JsonReplica::*_records`): a v2 change packet with opaque `json`/`meta_json` text and `local_ids`
+provenance, a saved-row reader for the web wrapper and bare records (old arrays open as before),
+frame lists as wire strings, and a stream that stops at the first refused frame until the next
+`connect`. It pumps with `Egress::Unsigned`, so no host sends a record push before negotiation.
+Host storage switches with their version fences, and the server's receipt-aware push decoding,
+still precede receipt-bearing delivery.
 
 ### SEC1: what is done and what is left
 

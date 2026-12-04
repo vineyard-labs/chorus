@@ -990,6 +990,20 @@ only ids and stamps, so it cannot show that a body changed since. `take_copy` (a
 the ack's frozen-batch match use the same comparison. A receipt-only change is still saved with the
 row. The projector then compares bodies, finds them equal and does no work, unless the read rule's
 answer changed with it. Scope sync digests stay id-only.
+The JSON facade has a second, record-aware contract beside the legacy one (`JsonReplica::*_records`, the
+same names in wasm and UniFFI); a host keeps to one. Its change packet is
+`{"v":2,"ops":[{"id","record_format":1,"json"}],"removed","meta_json"?,"hlc_last","local_ids"}`: `json` is
+the whole record and `meta_json` the metadata, both Rust-written text a host stores and hands back
+unchanged. `local_ids` names the rows this device wrote itself and has not sent (create, import, another
+tab's handoff, a cancel's delete op); only those may go into a same-device journal or handoff. The saved-row
+reader takes a `{"id","record_format":1,"json"}` row (its id must be the record's) or a bare record, so old
+saved arrays open as before, and the legacy readers refuse the new rows. Frame lists are JSON arrays of
+complete wire strings. The first frame `on_frame_records` refuses stops that socket's stream: the replica
+disconnects, and every later frame of the socket, `caught` included, is refused unapplied until the next
+`connect`, whose hello resumes from the last accepted cursor; the host closes the socket and reconnects.
+Record pushes stay off: the facade pumps with `Egress::Unsigned`, so a receipt-bearing restore copy stays
+parked as on the legacy contract, and only Phase 2 negotiation may turn record pushes on once the server
+decodes them.
 
 This is how "phone as full replica" (D-043) restores data written after the last backup. A CLI
 `chorus-server reconcile-status` (and, for admins, `GET /admin/health` → `restore_window` and the

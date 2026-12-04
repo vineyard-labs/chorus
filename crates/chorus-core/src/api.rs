@@ -614,7 +614,126 @@ fn decode_legacy_frame(raw: &str) -> serde_json::Result<Frame> {
 }
 
 /// JSON facade over [`crate::replica::Replica`].
-pub struct JsonReplica(pub crate::replica::Replica);
+///
+/// Two contracts sit side by side, and a host keeps to one (D-488 phase 2C item 5):
+/// - the legacy one (`restore`, `add_ops`, `take_changes`, `on_frame`, …): bare ops as JSON, frames
+///   as a JSON array of frame objects. Receipt-bearing input is refused whole.
+/// - the record-aware one (`restore_records`, `add_records`, `take_record_changes`,
+///   `on_frame_records`, …): saved rows are whole records in Rust-written text, the change packet
+///   carries them opaque ([`JsonReplica::take_record_changes`]), and every frame list is a JSON
+///   array of strings, each one complete wire frame written once in Rust.
+pub struct JsonReplica(pub crate::replica::Replica, Stream);
+
+/// The record-aware contract's socket state.
+struct Stream {
+    /// What a pump may put on the wire. [`Egress::Unsigned`] until the server can decode a record
+    /// push and both sides negotiated it (later Phase 2 `caps`); no public API turns it on, so a
+    /// receipt-bearing restore copy stays parked on every host exactly as on the legacy contract.
+    egress: crate::sync::Egress,
+    /// Why this socket's stream stopped: the first frame [`JsonReplica::on_frame_records`] refused.
+    /// Every later frame of the socket is refused unapplied (a `caught` included) until the next
+    /// [`JsonReplica::connect`], whose hello resumes from the last accepted cursor.
+    stopped: Option<String>,
+}
+
+impl Default for Stream {
+    fn default() -> Self {
+        Stream { egress: crate::sync::Egress::Unsigned, stopped: None }
+    }
+}
+
+/// The record format tag of a saved row ([`JsonReplica::take_record_changes`]).
+const RECORD_FORMAT: u8 = 1;
+/// The version of the record-aware change packet.
+const RECORD_PACKET: u8 = 2;
+/// The start of every error [`JsonReplica::on_frame_records`] gives once its stream stopped.
+pub const STREAM_STOPPED: &str = "sync stream stopped at a refused frame; reconnect";
+
+/// A saved row as a record-aware host stores it: the record's id (its key), the format and the
+/// complete record as Rust wrote it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedRowIn {
+    id: String,
+    record_format: u8,
+    json: String,
+}
+
+#[derive(serde::Serialize)]
+struct SavedRowOut<'a> {
+    id: &'a str,
+    record_format: u8,
+    json: String,
+}
+
+#[derive(serde::Serialize)]
+struct RecordPacket<'a> {
+    v: u8,
+    ops: Vec<SavedRowOut<'a>>,
+    removed: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    meta_json: Option<String>,
+    hlc_last: &'a Hlc,
+    local_ids: &'a [String],
+}
+
+/// Saved rows (a JSON array) for the record-aware builder. Each row is a wrapper
+/// `{"id","record_format":1,"json":"<record>"}` (its id must be the record's) or a bare record: a
+/// legacy unsigned op, or a record a host stores as its own text. Text without a wrapper, a receipt
+/// or an escape that could spell one takes the legacy bulk decoder, so old saved data opens as it
+/// always did.
+fn parse_saved_records(s: &str) -> Result<Vec<Record>, String> {
+    use server_auth::json::array_spans;
+    if s.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    if !s.contains("record_format") && !s.contains(server_auth::EVIDENCE_FIELD) && !s.contains(r"\u") {
+        return Ok(parse_ops(s)?.into_iter().map(Record::Unsigned).collect());
+    }
+    let rows = array_spans(s).map_err(|e| format!("bad saved rows JSON: {e}"))?;
+    rows.into_iter().map(saved_record).collect()
+}
+
+fn saved_record(row: &str) -> Result<Record, String> {
+    use server_auth::json::object_spans;
+    let bad = |e: FormatError| format!("bad saved row: {e}");
+    let wrapped = (row.contains("record_format") || row.contains(r"\u"))
+        && object_spans(row).map_err(bad)?.iter().any(|(key, _)| key == "record_format");
+    if !wrapped {
+        return bare_record(row).map_err(bad);
+    }
+    let saved: SavedRowIn = serde_json::from_str(row).map_err(|e| format!("bad saved row: {e}"))?;
+    if saved.record_format != RECORD_FORMAT {
+        return Err(format!("unsupported saved row format {}", saved.record_format));
+    }
+    let record = bare_record(&saved.json).map_err(bad)?;
+    if record.id != saved.id {
+        return Err(format!("saved row {} holds the record of {}", saved.id, record.id));
+    }
+    Ok(record)
+}
+
+/// One saved record through the strict reader; a proof-free row with no escape takes the persisted
+/// decoder directly.
+fn bare_record(json: &str) -> Result<Record, FormatError> {
+    if !json.contains(server_auth::EVIDENCE_FIELD) && !json.contains(r"\u") {
+        return Ok(Record::Unsigned(serde_json::from_str(json)?));
+    }
+    server_auth::parse_record(json, serde_json::from_str)
+}
+
+/// Frames as the record-aware contract hands them over: a JSON array of complete wire strings.
+fn wire_list(out: &[crate::sync::Outgoing]) -> Vec<String> {
+    out.iter().map(crate::sync::Outgoing::to_wire).collect()
+}
+
+fn saved_meta(meta_json: &str) -> Result<Option<crate::sync::MemStore>, String> {
+    if meta_json.trim().is_empty() { Ok(None) } else { parse("meta", meta_json).map(Some) }
+}
+
+fn saved_hlc(hlc_last: &str) -> Result<Option<Hlc>, String> {
+    if hlc_last.is_empty() { Ok(None) } else { hlc_last.parse().map(Some).map_err(|e| format!("{e}")) }
+}
 
 /// Check before displaying a saved UI projection, including before its ops have been indexed.
 pub fn projection_snapshot_compatible(digest_json: &str) -> bool {
@@ -642,8 +761,12 @@ fn rand10(bytes: &[u8]) -> Result<[u8; 10], String> {
 }
 
 impl JsonReplica {
+    fn wrap(replica: crate::replica::Replica) -> JsonReplica {
+        JsonReplica(replica, Stream::default())
+    }
+
     pub fn new(device_id: &str, node: u32) -> JsonReplica {
-        JsonReplica(crate::replica::Replica::new(device_id, node))
+        JsonReplica::wrap(crate::replica::Replica::new(device_id, node))
     }
 
     /// `meta_json` / `hlc_last` may be empty strings when nothing was persisted yet.
@@ -654,17 +777,160 @@ impl JsonReplica {
         ops_json: &str,
         hlc_last: &str,
     ) -> Result<JsonReplica, String> {
-        let meta = if meta_json.trim().is_empty() { None } else { Some(parse("meta", meta_json)?) };
+        let meta = saved_meta(meta_json)?;
         let ops = if ops_json.trim().is_empty() { vec![] } else { parse_unsigned_rows(ops_json)? };
-        let hlc = if hlc_last.is_empty() { None } else { Some(hlc_last.parse().map_err(|e| format!("{e}"))?) };
-        Ok(JsonReplica(crate::replica::Replica::restore(device_id, node, meta, ops, hlc)))
+        let hlc = saved_hlc(hlc_last)?;
+        Ok(JsonReplica::wrap(crate::replica::Replica::restore(device_id, node, meta, ops, hlc)))
     }
 
-    /// Open from a snapshot (see `Replica::begin`): metadata now, ops in slices later.
+    /// [`JsonReplica::restore`] for a record-aware host: `rows_json` is a JSON array of saved rows,
+    /// each a `take_record_changes` row (`{"id","record_format":1,"json"}`) or a bare record (a
+    /// legacy unsigned op, or a record stored as its own text). `meta_json` is the packet's
+    /// `meta_json` (or a legacy saved metadata object). The one builder (D-468).
+    pub fn restore_records(
+        device_id: &str,
+        node: u32,
+        meta_json: &str,
+        rows_json: &str,
+        hlc_last: &str,
+    ) -> Result<JsonReplica, String> {
+        let meta = saved_meta(meta_json)?;
+        let rows = parse_saved_records(rows_json)?;
+        let hlc = saved_hlc(hlc_last)?;
+        Ok(JsonReplica::wrap(crate::replica::Replica::restore(device_id, node, meta, rows, hlc)))
+    }
+
+    /// Open from a snapshot (see `Replica::begin`): metadata now, ops in slices later. Both
+    /// contracts start here; the slices go through `add_ops` or `add_records`.
     pub fn begin(device_id: &str, node: u32, meta_json: &str, hlc_last: &str) -> Result<JsonReplica, String> {
-        let meta = if meta_json.trim().is_empty() { None } else { Some(parse("meta", meta_json)?) };
-        let hlc = if hlc_last.is_empty() { None } else { Some(hlc_last.parse().map_err(|e| format!("{e}"))?) };
-        Ok(JsonReplica(crate::replica::Replica::begin(device_id, node, meta, hlc)))
+        let meta = saved_meta(meta_json)?;
+        let hlc = saved_hlc(hlc_last)?;
+        Ok(JsonReplica::wrap(crate::replica::Replica::begin(device_id, node, meta, hlc)))
+    }
+
+    /// A slice of saved rows for a record-aware host (the rows of [`JsonReplica::restore_records`]).
+    pub fn add_records(&mut self, rows_json: &str) -> Result<(), String> {
+        let rows = parse_saved_records(rows_json)?;
+        self.0.add_ops(rows);
+        Ok(())
+    }
+
+    /// What to save, as the record-aware packet:
+    /// `{"v":2,"ops":[{"id","record_format":1,"json"}],"removed":[…],"meta_json"?,"hlc_last","local_ids":[…]}`.
+    /// `json` is the whole record and `meta_json` the metadata, both Rust-written text a host stores
+    /// as is and hands back unchanged; no host number or object conversion may touch either.
+    /// `local_ids` names the rows this device wrote itself and has not sent: the only ones a
+    /// same-device journal or tab handoff may carry.
+    pub fn take_record_changes(&mut self) -> String {
+        let changes = self.0.take_record_changes();
+        let ops = changes
+            .ops
+            .iter()
+            .map(|record| SavedRowOut { id: &record.id, record_format: RECORD_FORMAT, json: js(record) })
+            .collect();
+        js(&RecordPacket {
+            v: RECORD_PACKET,
+            ops,
+            removed: &changes.removed,
+            meta_json: changes.meta.as_ref().map(js),
+            hlc_last: &changes.hlc_last,
+            local_ids: &changes.local_ids,
+        })
+    }
+
+    /// [`JsonReplica::on_frame`] for a record-aware host: the raw frame text in, the frames to
+    /// send as a JSON array of complete wire strings. A receipt-bearing Ops page is applied whole.
+    ///
+    /// The first frame refused here (it cannot be read, or its page is refused) is applied not at
+    /// all: the replica disconnects and refuses every later frame of the socket unapplied, a
+    /// `caught` included, with an error starting [`STREAM_STOPPED`]. The host closes the socket and
+    /// connects again; the hello resumes from the last accepted cursor.
+    pub fn on_frame_records(&mut self, frame_json: &str, now: i64) -> Result<String, String> {
+        if let Some(why) = &self.1.stopped {
+            return Err(format!("{STREAM_STOPPED} ({why})"));
+        }
+        match self.apply_frame_records(frame_json, now) {
+            Ok(out) => Ok(js(&wire_list(&out))),
+            Err(why) => {
+                self.0.disconnect();
+                let error = format!("{STREAM_STOPPED} ({why})");
+                self.1.stopped = Some(why);
+                Err(error)
+            }
+        }
+    }
+
+    fn apply_frame_records(&mut self, frame_json: &str, now: i64) -> Result<Vec<crate::sync::Outgoing>, String> {
+        let egress = self.1.egress;
+        let page = decode_raw_ops_page(frame_json).map_err(|e| format!("bad frame JSON: {e}"))?;
+        Ok(match page {
+            Some(RawOpsPage { scope, records, to }) => self.0.on_records_with(&scope, records, to, now, egress),
+            None => {
+                let frame = decode_legacy_frame(frame_json).map_err(|e| format!("bad frame JSON: {e}"))?;
+                self.0.on_frame_with(frame, now, egress)
+            }
+        })
+    }
+
+    /// [`JsonReplica::tick`] for a record-aware host (frames as wire strings).
+    pub fn tick_records(&mut self, now: i64) -> String {
+        let out = self.0.tick_with(now, self.1.egress);
+        js(&wire_list(&out))
+    }
+
+    /// [`JsonReplica::recheck`] for a record-aware host (frames as wire strings).
+    pub fn recheck_records(&mut self) -> String {
+        let out: Vec<crate::sync::Outgoing> = self.0.recheck().into_iter().map(Into::into).collect();
+        js(&wire_list(&out))
+    }
+
+    /// [`JsonReplica::create`] for a record-aware host: `{"op": …, "frames": ["<frame>", …]}`.
+    pub fn create_records(
+        &mut self,
+        new_op_json: &str,
+        device_now_json: &str,
+        random: &[u8],
+    ) -> Result<String, String> {
+        let n: crate::replica::NewOp = parse("new op", new_op_json)?;
+        let d: crate::replica::DeviceNow = parse("device now", device_now_json)?;
+        let (o, out) = self.0.create_with(n, &d, rand10(random)?, self.1.egress).map_err(|e| e.to_string())?;
+        Ok(js(&serde_json::json!({"op": o, "frames": wire_list(&out)})))
+    }
+
+    /// [`JsonReplica::import_pluralkit`] for a record-aware host: `{"added": n, "frames": ["<frame>", …]}`.
+    pub fn import_pluralkit_records(
+        &mut self,
+        export_json: &str,
+        scope: &str,
+        device_now_json: &str,
+    ) -> Result<String, String> {
+        let export: Value = parse("PluralKit export", export_json)?;
+        let plan = crate::import::pluralkit(&export, scope)?;
+        let d: crate::replica::DeviceNow = parse("device now", device_now_json)?;
+        let (added, out) = self.0.import_with(plan, &d, self.1.egress).map_err(|e| e.to_string())?;
+        Ok(js(&serde_json::json!({"added": added, "frames": wire_list(&out)})))
+    }
+
+    /// [`JsonReplica::adopt_local`] for a record-aware host: rows another tab of this browser wrote
+    /// (the `local_ids` rows of its packets, as saved rows) → frames as wire strings. A row with a
+    /// receipt or a server stamp is never a local write and is skipped, as is one already held.
+    pub fn adopt_local_records(&mut self, rows_json: &str, now: i64) -> Result<String, String> {
+        let ops = parse_saved_records(rows_json)?
+            .into_iter()
+            .filter_map(|record| match record {
+                Record::Unsigned(op) => Some(op),
+                Record::WithEvidence(_) => None,
+            })
+            .collect();
+        let out = self.0.adopt_local_with(ops, now, self.1.egress);
+        Ok(js(&wire_list(&out)))
+    }
+
+    /// Test-only: let the record-aware pumps send receipt-bearing restore copies. Production turns
+    /// this on only through Phase 2 negotiation, once the server decodes record pushes.
+    #[cfg(test)]
+    fn allow_record_pushes(&mut self) {
+        self.1.egress = crate::sync::Egress::Records;
     }
 
     /// A slice of persisted ops (JSON array).
@@ -721,8 +987,12 @@ impl JsonReplica {
         self.0.set_fence(fence);
     }
 
+    /// The hello of a new socket (one raw frame string, for either contract). It also ends a
+    /// stream [`JsonReplica::on_frame_records`] stopped: the new socket starts from the last
+    /// accepted cursors.
     pub fn connect(&mut self, clock_json: &str, token: &str) -> Result<String, String> {
         let c: crate::sync::ClockReading = parse("clock", clock_json)?;
+        self.1.stopped = None;
         Ok(js(&self.0.connect(c, token)))
     }
 
@@ -1200,6 +1470,284 @@ mod tests {
         assert_eq!(reopened.store.shown(&signed.id), Some(&signed));
         let settled = reopened.take_record_changes();
         assert!(settled.meta.unwrap().awaiting_canonical.is_empty());
+    }
+
+    // ── D-488 phase 2C item 5: the record-aware facade ─────────────────────────────────────────
+
+    /// The record-aware packet as a host reads it.
+    fn record_packet(replica: &mut JsonReplica) -> Value {
+        let packet: Value = serde_json::from_str(&replica.take_record_changes()).unwrap();
+        assert_eq!(packet["v"], 2);
+        packet
+    }
+
+    /// The wire strings of a record-aware frame list.
+    fn wires(out: &str) -> Vec<String> {
+        serde_json::from_str(out).unwrap()
+    }
+
+    fn mixed_page() -> (Value, String, Op, Op) {
+        let (fixture, signed_row) = authored_ops_fixture();
+        let page = ops_frame(&format!("{UNSIGNED_WIRE_OP},{signed_row}"));
+        let RawOpsPage { records, .. } = decode_raw_ops_page(&page).unwrap().unwrap();
+        (fixture, page.clone(), records[0].op().clone(), records[1].op().clone())
+    }
+
+    fn assert_same_records(a: &JsonReplica, b: &JsonReplica) {
+        use crate::server_auth::CopyChange;
+        assert_eq!(a.0.store.ops.keys().collect::<Vec<_>>(), b.0.store.ops.keys().collect::<Vec<_>>());
+        for (id, record) in &a.0.store.ops {
+            assert_eq!(record.change_to(&b.0.store.ops[id]), CopyChange::Same, "{id}");
+        }
+    }
+
+    fn send_json(n: u8) -> String {
+        js(&serde_json::json!({
+            "kind": "message.send", "scope": OPS_SCOPE, "entity_id": crate::id::new_id(1, [n; 10]),
+            "payload": {"channel_id": crate::id::new_id(1, [2; 10]), "text": "hi", "authors": []}
+        }))
+    }
+
+    const DEVICE_NOW: &str = r#"{"now":20000}"#;
+
+    #[test]
+    fn record_facade_saves_opaque_rows_and_reopens_them_from_either_host_form() {
+        let (fixture, page, _, signed) = mixed_page();
+        let mut replica = JsonReplica::new("dev", 1);
+        assert!(wires(&replica.on_frame_records(&page, 10_000).unwrap()).is_empty());
+        let packet = record_packet(&mut replica);
+        let rows = packet["ops"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row.as_object().unwrap().len(), 3, "{row}");
+            assert_eq!(row["record_format"], 1);
+        }
+        let json = rows.iter().find(|r| r["id"] == signed.id.as_str()).unwrap()["json"].as_str().unwrap();
+        let Record::WithEvidence(saved) = server_auth::parse_record(json, serde_json::from_str).unwrap() else {
+            panic!("expected the receipt in the saved text");
+        };
+        assert_eq!(saved.op(), &signed);
+        assert_authored_record(&saved, &fixture);
+        assert_eq!((&packet["removed"], &packet["local_ids"]), (&serde_json::json!([]), &serde_json::json!([])));
+        let meta_json = packet["meta_json"].as_str().unwrap();
+        assert_eq!(serde_json::from_str::<crate::sync::MemStore>(meta_json).unwrap().cursor(OPS_SCOPE), 16);
+        let hlc = packet["hlc_last"].as_str().unwrap();
+
+        // the web stores the packet rows as they are; Android stores each record's own text
+        let web = js(&packet["ops"]);
+        let texts: Vec<&str> = rows.iter().map(|r| r["json"].as_str().unwrap()).collect();
+        let android = format!("[{}]", texts.join(","));
+        for saved_rows in [&web, &android] {
+            let reopened = JsonReplica::restore_records("dev", 1, meta_json, saved_rows, hlc).unwrap();
+            assert_same_records(&reopened, &replica);
+            assert_eq!(reopened.0.store.cursors, replica.0.store.cursors);
+            let mut sliced = JsonReplica::begin("dev", 1, meta_json, hlc).unwrap();
+            for row in rows {
+                sliced.add_records(&format!("[{}]", js(row))).unwrap();
+            }
+            sliced.adopt("").unwrap();
+            assert_same_records(&sliced, &replica);
+            // the legacy reader refuses both forms instead of dropping the receipt
+            assert!(JsonReplica::restore("dev", 1, meta_json, saved_rows, hlc).is_err());
+            assert!(JsonReplica::begin("dev", 1, meta_json, hlc).unwrap().add_ops(saved_rows).is_err());
+        }
+        // an escaped format key is still a wrapper
+        let escaped = web.replace("record_format", r"record_\u0066ormat");
+        assert_same_records(&JsonReplica::restore_records("dev", 1, meta_json, &escaped, hlc).unwrap(), &replica);
+    }
+
+    #[test]
+    fn record_facade_opens_old_saved_rows_beside_new_ones() {
+        // what a legacy host saved: plain op objects and the metadata object
+        let mut old = JsonReplica::new("dev", 1);
+        old.on_frame(&ops_frame(UNSIGNED_WIRE_OP), 10_000).unwrap();
+        let legacy: Value = serde_json::from_str(&old.take_changes()).unwrap();
+        let (rows, meta, hlc) = (js(&legacy["ops"]), js(&legacy["meta"]), legacy["hlc_last"].as_str().unwrap());
+        let before = JsonReplica::restore("dev", 1, &meta, &rows, hlc).unwrap();
+        let after = JsonReplica::restore_records("dev", 1, &meta, &rows, hlc).unwrap();
+        assert_same_records(&after, &before);
+        assert_eq!(after.0.store.cursors, before.0.store.cursors);
+
+        // a store part way through: an old object beside a new row
+        let (_, page, unsigned, signed) = mixed_page();
+        let mut replica = JsonReplica::new("dev", 1);
+        replica.on_frame_records(&page, 10_000).unwrap();
+        let packet = record_packet(&mut replica);
+        let new_row = packet["ops"].as_array().unwrap().iter().find(|r| r["id"] == signed.id.as_str()).unwrap();
+        let old_row = legacy["ops"].as_array().unwrap().iter().find(|r| r["id"] == unsigned.id.as_str()).unwrap();
+        let mixed = format!("[{},{}]", js(old_row), js(new_row));
+        let reopened =
+            JsonReplica::restore_records("dev", 1, packet["meta_json"].as_str().unwrap(), &mixed, hlc).unwrap();
+        assert_same_records(&reopened, &replica);
+    }
+
+    #[test]
+    fn saved_rows_refuse_a_wrong_id_an_unknown_format_or_a_stray_key() {
+        let (_, page, _, signed) = mixed_page();
+        let mut replica = JsonReplica::new("dev", 1);
+        replica.on_frame_records(&page, 10_000).unwrap();
+        let packet = record_packet(&mut replica);
+        let row = packet["ops"].as_array().unwrap().iter().find(|r| r["id"] == signed.id.as_str()).unwrap().clone();
+        let with = |change: &dyn Fn(&mut Value)| {
+            let mut r = row.clone();
+            change(&mut r);
+            format!("[{}]", js(&r))
+        };
+        let duplicate = |r: &mut Value| {
+            let text = r["json"].as_str().unwrap().replacen(r#""kind""#, r#""kind":"x","kind""#, 1);
+            r["json"] = text.into();
+        };
+        for (rows, expected) in [
+            (with(&|r| r["id"] = "other".into()), "holds the record of"),
+            (with(&|r| r["record_format"] = 2.into()), "unsupported saved row format 2"),
+            (with(&|r| r["extra"] = true.into()), "unknown field"),
+            (with(&|r| r["json"] = "{}".into()), "missing field"),
+            (with(&duplicate), "duplicate key"),
+            (format!("[{},{{}}]", js(&row)), "missing field"),
+        ] {
+            let error = JsonReplica::restore_records("dev", 1, "", &rows, "").err().unwrap();
+            assert!(error.contains(expected), "{error}");
+            let mut sliced = JsonReplica::begin("dev", 1, "", "").unwrap();
+            assert!(sliced.add_records(&rows).is_err());
+            assert!(sliced.0.store.ops.is_empty(), "nothing of a refused slice is held");
+        }
+    }
+
+    #[test]
+    fn the_record_packet_names_only_this_devices_unsent_writes() {
+        let (_, page, _, _) = mixed_page();
+        let mut replica = JsonReplica::new("dev", 1);
+        replica.on_frame_records(&page, 10_000).unwrap();
+        let made: Value =
+            serde_json::from_str(&replica.create_records(&send_json(5), DEVICE_NOW, &[5; 10]).unwrap()).unwrap();
+        assert_eq!(made["frames"], serde_json::json!([]), "offline: nothing to send");
+        let mine = made["op"]["id"].clone();
+        let packet = record_packet(&mut replica);
+        assert_eq!(packet["local_ids"], serde_json::json!([mine]));
+        assert_eq!(packet["ops"].as_array().unwrap().len(), 3);
+
+        // another tab's write handed over is this device's too; the server copies beside it are not
+        let mut other = JsonReplica::new("dev", 1);
+        let theirs: Value =
+            serde_json::from_str(&other.create_records(&send_json(6), DEVICE_NOW, &[6; 10]).unwrap()).unwrap();
+        let mut rows = record_packet(&mut other)["ops"].as_array().unwrap().clone();
+        rows.extend(packet["ops"].as_array().unwrap().iter().cloned());
+        assert!(wires(&replica.adopt_local_records(&js(&rows), 20_001).unwrap()).is_empty());
+        let packet = record_packet(&mut replica);
+        assert_eq!(packet["local_ids"], serde_json::json!([theirs["op"]["id"]]));
+        assert_eq!(record_packet(&mut replica)["local_ids"], serde_json::json!([]));
+
+        // a confirmed write is no longer named
+        let made: Value =
+            serde_json::from_str(&replica.create_records(&send_json(7), DEVICE_NOW, &[7; 10]).unwrap()).unwrap();
+        let mut confirmed: Op = serde_json::from_value(made["op"].clone()).unwrap();
+        confirmed.seq = Some(17);
+        confirmed.account_id = Some("acct".into());
+        replica.0.on_frame(Frame::Ops { scope: OPS_SCOPE.into(), ops: vec![confirmed], to: 17 }, 20_002);
+        assert_eq!(record_packet(&mut replica)["local_ids"], serde_json::json!([]));
+
+        // the legacy packet is unchanged: it never carries the provenance
+        replica.create(&send_json(8), DEVICE_NOW, &[8; 10]).unwrap();
+        assert!(!replica.take_changes().contains("local_ids"));
+    }
+
+    #[test]
+    fn record_frames_are_wire_strings_and_receipt_pushes_stay_off() {
+        let (fixture, page, unsigned, signed) = mixed_page();
+        let welcome = js(&reconcile_welcome(OPS_SCOPE));
+        let mut legacy = JsonReplica::new("dev", 1);
+        let mut gated = JsonReplica::new("dev", 1);
+        let mut negotiated = JsonReplica::new("dev", 1);
+        negotiated.allow_record_pushes();
+        let RawOpsPage { scope, records, to } = decode_raw_ops_page(&page).unwrap().unwrap();
+        legacy.0.on_records(&scope, records, to, 10_000);
+        gated.on_frame_records(&page, 10_000).unwrap();
+        negotiated.on_frame_records(&page, 10_000).unwrap();
+
+        // the facade sends what the legacy contract sends, byte for byte: the receipt copy stays parked
+        let expected: Vec<String> = legacy.0.on_frame(reconcile_welcome(OPS_SCOPE), 10_001).iter().map(js).collect();
+        let sent = wires(&gated.on_frame_records(&welcome, 10_001).unwrap());
+        assert_eq!(sent, expected);
+        let push: Value = serde_json::from_str(&sent[0]).unwrap();
+        assert_eq!(push["ops"].as_array().unwrap().len(), 1);
+        assert_eq!(push["ops"][0]["id"], unsigned.id.as_str());
+        assert!(gated.0.store.pending_records(true).any(|r| r.id == signed.id));
+        assert_eq!(wires(&gated.recheck_records()), legacy.0.recheck().iter().map(js).collect::<Vec<_>>());
+        assert_eq!(wires(&gated.tick_records(10_002)), legacy.0.tick(10_002).iter().map(js).collect::<Vec<_>>());
+        let made: Value =
+            serde_json::from_str(&gated.create_records(&send_json(9), DEVICE_NOW, &[9; 10]).unwrap()).unwrap();
+        assert!(made["frames"].as_array().unwrap().iter().all(Value::is_string));
+
+        // once record pushes are negotiated (test-only today) the receipt goes whole in the string
+        let sent = wires(&negotiated.on_frame_records(&welcome, 10_001).unwrap());
+        let fields = server_auth::json::object_spans(&sent[0]).unwrap();
+        let (_, ops) = fields.iter().find(|(key, _)| key == "ops").unwrap();
+        let rows = server_auth::json::array_spans(ops).unwrap();
+        let Record::WithEvidence(on_wire) = server_auth::parse_record(rows[1], decode_unsigned_wire_op).unwrap() else {
+            panic!("expected the receipt on the wire");
+        };
+        let mut demoted = signed;
+        demoted.seq = None;
+        assert_eq!(on_wire.op(), &demoted);
+        assert_authored_record(&on_wire, &fixture);
+    }
+
+    #[test]
+    fn a_refused_frame_stops_the_stream_until_the_next_connect() {
+        let (_, signed_row) = authored_ops_fixture();
+        let page = ops_frame(&format!("{UNSIGNED_WIRE_OP},{signed_row}"));
+        let later = UNSIGNED_WIRE_OP.replace("plain-op", "later-op").replace(r#""seq":11"#, r#""seq":30"#);
+        let at_40 = |rows: &str| ops_frame(rows).replace(r#""\u0074o":16"#, r#""\u0074o":40"#);
+        let refused = at_40(&format!("{later},{signed_row},{{}}"));
+        let good = at_40(&later);
+        let caught = js(&Frame::Caught { scope: OPS_SCOPE.into(), to: 40, digest: Digest::of(["elsewhere"]) });
+        let clock = r#"{"wall":20000,"mono":null,"boot_id":null}"#;
+        let mut welcome = reconcile_welcome(OPS_SCOPE);
+        if let Frame::Welcome { reconcile, epoch, .. } = &mut welcome {
+            *reconcile = false;
+            *epoch = "e1".into();
+        }
+        let welcome = js(&welcome);
+
+        let mut replica = JsonReplica::new("dev", 1);
+        let mut twin = JsonReplica::new("dev", 1);
+        for r in [&mut replica, &mut twin] {
+            r.connect(clock, "token").unwrap();
+            r.on_frame_records(&welcome, 20_000).unwrap();
+            r.on_frame_records(&page, 20_001).unwrap();
+            r.take_record_changes();
+        }
+        // the twin never refused: the queued page lands and the mismatched caught starts a repair
+        twin.on_frame_records(&good, 20_003).unwrap();
+        assert!(wires(&twin.on_frame_records(&caught, 20_003).unwrap()).iter().any(|w| w.contains(r#""t":"pull""#)));
+
+        let error = replica.on_frame_records(&refused, 20_002).unwrap_err();
+        assert!(error.starts_with(STREAM_STOPPED) && error.contains("missing field `id`"), "{error}");
+        assert_eq!(replica.state(), "disconnected");
+        let rows = js(&replica.0.store.ops);
+        for frame in [&good, &caught, &welcome] {
+            let error = replica.on_frame_records(frame, 20_003).unwrap_err();
+            assert!(error.starts_with(STREAM_STOPPED) && error.contains("missing field `id`"), "{error}");
+        }
+        assert_eq!(js(&replica.0.store.ops), rows);
+        assert_eq!(replica.0.store.cursor(OPS_SCOPE), 16);
+        assert!(replica.0.engine.repairing().is_empty());
+        let packet = record_packet(&mut replica);
+        assert_eq!(packet["ops"], serde_json::json!([]));
+        // nothing goes out on the stopped socket
+        let made: Value =
+            serde_json::from_str(&replica.create_records(&send_json(3), DEVICE_NOW, &[3; 10]).unwrap()).unwrap();
+        assert_eq!(made["frames"], serde_json::json!([]));
+        assert!(wires(&replica.tick_records(20_004)).is_empty());
+        assert!(wires(&replica.recheck_records()).is_empty());
+
+        // the next socket resumes from the last accepted cursor
+        let hello: Value = serde_json::from_str(&replica.connect(clock, "token").unwrap()).unwrap();
+        assert_eq!(hello["cursors"][OPS_SCOPE], 16);
+        replica.on_frame_records(&welcome, 20_005).unwrap();
+        replica.on_frame_records(&good, 20_006).unwrap();
+        assert_eq!(replica.0.store.cursor(OPS_SCOPE), 40);
+        assert!(replica.0.store.ops.contains_key("later-op"));
     }
 
     fn reconcile_welcome(scope: &str) -> Frame {

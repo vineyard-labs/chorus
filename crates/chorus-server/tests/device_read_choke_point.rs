@@ -42,10 +42,13 @@ const ENGINE: &[&str] = &[
     "settle_saved",
     "relist_unsent",
     "adopt_local",
+    // `adopt_local`'s body, with the frames as the caller's egress may send them (D-488 item 5)
+    "adopt_local_with",
     "absorb",
     "forget_dangling_restores",
     "take_copy",
     "import",
+    "import_with",
     "drop_local_op",
     "cancel_held",
     // a cancel that raced a sent copy becomes a delete op in the outbox (D-482): it shows nothing

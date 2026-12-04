@@ -80,11 +80,15 @@ pub struct Changes<R = Op> {
     pub meta: Option<MemStore>,
     /// Last HLC, to persist so clocks never go backwards across restarts.
     pub hlc_last: Hlc,
+    /// The `ops` this device wrote itself and has not sent yet ([`MemStore::take_authored`]): the
+    /// only rows a same-device journal or tab handoff may carry. Not part of the legacy packet.
+    #[serde(skip)]
+    pub local_ids: Vec<String>,
 }
 
 impl<R> Default for Changes<R> {
     fn default() -> Self {
-        Self { ops: Vec::new(), removed: Vec::new(), meta: None, hlc_last: Hlc::default() }
+        Self { ops: Vec::new(), removed: Vec::new(), meta: None, hlc_last: Hlc::default(), local_ids: Vec::new() }
     }
 }
 
@@ -204,6 +208,11 @@ impl Replica {
     /// keeps the server's stamps without its `seq`, and a journal that still lists one must not make
     /// it a fresh write of this device (D-488).
     pub fn adopt_local(&mut self, ops: Vec<Op>, now: i64) -> Vec<Frame> {
+        legacy(self.adopt_local_with(ops, now, Egress::Unsigned))
+    }
+
+    /// [`Replica::adopt_local`] with the frames as `egress` may send them.
+    pub(crate) fn adopt_local_with(&mut self, ops: Vec<Op>, now: i64, egress: Egress) -> Vec<Outgoing> {
         for o in ops {
             if crate::sync::server_stamped(&o) || !self.store.wants(&o) || self.store.ops.contains_key(&o.id) {
                 continue;
@@ -212,7 +221,7 @@ impl Replica {
             self.store.add_local(o);
         }
         self.engine.now = now;
-        self.engine.pump(&self.store)
+        self.engine.pump_with(&self.store, egress)
     }
 
     /// The copies of ops the syncing tab wrote (it saved them already), as whole records: what this
@@ -383,7 +392,7 @@ impl Replica {
         self.create_with(n, d, random, Egress::Records)
     }
 
-    fn create_with(
+    pub(crate) fn create_with(
         &mut self,
         n: NewOp,
         d: &DeviceNow,
@@ -400,6 +409,17 @@ impl Replica {
     /// Apply a PluralKit import plan (ids are fixed, so ops this device already has are
     /// skipped; the server does the same for ops other devices already sent).
     pub fn import(&mut self, plan: crate::import::Plan, d: &DeviceNow) -> Result<(usize, Vec<Frame>), OpError> {
+        let (added, out) = self.import_with(plan, d, Egress::Unsigned)?;
+        Ok((added, legacy(out)))
+    }
+
+    /// [`Replica::import`] with the frames as `egress` may send them.
+    pub(crate) fn import_with(
+        &mut self,
+        plan: crate::import::Plan,
+        d: &DeviceNow,
+        egress: Egress,
+    ) -> Result<(usize, Vec<Outgoing>), OpError> {
         let mut added = 0;
         for p in plan.ops {
             if self.store.ops.contains_key(&p.id) {
@@ -408,7 +428,7 @@ impl Replica {
             self.local_op(p.id, p.op, d)?;
             added += 1;
         }
-        Ok((added, self.engine.pump(&self.store)))
+        Ok((added, self.engine.pump_with(&self.store, egress)))
     }
 
     fn local_op(&mut self, id: String, n: NewOp, d: &DeviceNow) -> Result<Op, OpError> {
@@ -468,7 +488,7 @@ impl Replica {
         self.on_frame_with(frame, now, Egress::Records)
     }
 
-    fn on_frame_with(&mut self, frame: Frame, now: i64, egress: Egress) -> Vec<Outgoing> {
+    pub(crate) fn on_frame_with(&mut self, frame: Frame, now: i64, egress: Egress) -> Vec<Outgoing> {
         if let Frame::Ops { ops, .. } = &frame {
             self.observe_ops(ops.iter(), now);
         }
@@ -481,10 +501,23 @@ impl Replica {
     /// Consumers must persist the resulting changes with [`Replica::take_record_changes`] and
     /// send the frames as [`Outgoing::to_wire`] gives them.
     pub fn on_records(&mut self, scope: &str, records: Vec<Record>, to: i64, now: i64) -> Vec<Outgoing> {
+        self.on_records_with(scope, records, to, now, Egress::Records)
+    }
+
+    /// [`Replica::on_records`] with any push it leads to as `egress` may send it (the JSON facade
+    /// keeps record pushes off until they are negotiated, D-488).
+    pub(crate) fn on_records_with(
+        &mut self,
+        scope: &str,
+        records: Vec<Record>,
+        to: i64,
+        now: i64,
+        egress: Egress,
+    ) -> Vec<Outgoing> {
         self.observe_ops(records.iter().map(Record::op), now);
         self.engine.now = now;
         let out = self.engine.on_records(&mut self.store, scope, records, to);
-        self.finish_frame(out.into_iter().map(Outgoing::from).collect(), now, Egress::Records)
+        self.finish_frame(out.into_iter().map(Outgoing::from).collect(), now, egress)
     }
 
     fn observe_ops<'a>(&mut self, ops: impl IntoIterator<Item = &'a Op>, now: i64) {
@@ -512,7 +545,7 @@ impl Replica {
         self.tick_with(now, Egress::Records)
     }
 
-    fn tick_with(&mut self, now: i64, egress: Egress) -> Vec<Outgoing> {
+    pub(crate) fn tick_with(&mut self, now: i64, egress: Egress) -> Vec<Outgoing> {
         self.engine.now = now;
         let mut out = self.engine.pump_with(&self.store, egress);
         // a restore window that closed between frames (a held copy given up) is acted on here
@@ -728,9 +761,10 @@ impl Replica {
             self.store.held = self.engine.held.clone();
             self.store.meta_dirty = true;
         }
+        let local_ids = self.store.take_authored();
         let (ops, meta) = take_dirty(&mut self.store);
         let removed = std::mem::take(&mut self.store.removed).into_iter().collect();
-        Changes { ops, removed, meta: meta.then(|| self.store.clone_meta()), hlc_last: self.clock.last }
+        Changes { ops, removed, meta: meta.then(|| self.store.clone_meta()), hlc_last: self.clock.last, local_ids }
     }
 
     /// What the UI shows ([`MemStore::shown`]): confirmed + pending ops, minus rejected ones and
@@ -782,6 +816,7 @@ impl MemStore {
             held: self.held.clone(),
             account: self.account.clone(),
             awaiting_canonical: self.awaiting_canonical.clone(),
+            authored: Default::default(),
         }
     }
 }
