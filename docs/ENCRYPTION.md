@@ -889,9 +889,8 @@ its active guests (accounts with a `channel_permission` account override allowin
 channel of the space, mirrored in `scope_access`), in **both** internal and shared spaces; a
 member who leaves a shared space via `space.leave` while keeping a channel `view` override stays
 a participant as an active guest. A space gets its first epoch (`reason: start`): a DM when both
-accounts are sealed, written only by the device whose person created the sealed DM (`POST /spaces
-{kind: "dm"}`) or explicitly confirmed sealing an existing plain DM (other devices do not
-auto-start it); a shared space created by a sealed account among sealed
+accounts are sealed, written from `keys::due` by any device of the DM's creating account, or by
+a device of either account that knew the DM as a plain chat (DMs, below; D-491); a shared space created by a sealed account among sealed
 accounts, from the creating device at creation; an existing shared space, from its owner's device
 after the person has seen the list (§9.2, point 21); an internal space, from its owner's device
 once its first `channel.set_permission` giving a guest `view` lands (Internal spaces, below — if
@@ -1134,11 +1133,12 @@ opens: n's `grants` entry, or a counting account-addressed grant) and one of the
   current anchor (and advances `head` to n).
 - **(L3) Creator.** The device wrote n as the space's first epoch and the server applied it.
   Accepting n by L3 makes n the device's current anchor.
-- **(L4) DM it started.** The space is a DM, this device's person initiated the DM (`POST /spaces
-  {kind: "dm"}`) or explicitly confirmed sealing an existing plain DM and holds a pending start of
-  it (its own epoch 1 written or refused `conflict`), and n is the applied epoch 1 whose `members`
-  are exactly the two accounts and whose signature by the other account verifies and is **not
-  suspect** (`e ≥ rev_B`). Accepting n by L4 makes n the device's current anchor.
+- **(L4) DM start.** The space is a DM, this device may write its epoch 1 (DMs, below: a device
+  of its creating account, or one that knew it as a plain chat) or its person asked on this
+  device to open a DM with the other account and was answered with this one (`existing_dm`),
+  and n is the applied epoch 1 whose `members` are exactly the two accounts and whose signature,
+  by either of them, verifies and is **not suspect** (`e ≥ rev_B`). Accepting n by L4 makes n
+  the device's current anchor.
 - **(A) Ask.** Otherwise, n is shown to the person, and opening it makes n the device's current
   anchor and head.
 
@@ -1370,10 +1370,27 @@ hold stay locked ("Can't be read yet") for good, which is correct.
 
 **DMs.** Holders are capped to `{A, B}` (the DM's two accounts — after one leaves via
 `space.leave`, a `leave` successor drops it and H holds only the remaining account) whatever a
-grant or `members` says. Epoch 1 (`start`) is written only by the device whose person created the
-sealed DM (`POST /spaces {kind: "dm"}`) or explicitly confirmed sealing an existing plain DM once
-both accounts are sealed; that starting device takes the other side's non-suspect winning epoch 1
-by L4, and non-starting devices wait and ask ("@x started a chat with you"). There are no joins in
+grant or `members` says. Epoch 1 (`start`, D-491) is due once both accounts are sealed (this
+device holds a verified current exchange key of the other) and the DM has no epoch:
+
+- The DM's **creating account** is the author of its `space.create` (the server's
+  `owner_account_id`). A `POST /spaces {kind: "dm"}` answered with an existing DM (`existing_dm`:
+  the same id and no ops) makes the caller no creator of it. The pending start belongs to the
+  creating account: any of its devices writes epoch 1 from `keys::due` (after the 0–30 s wait, or
+  at once when writes wait), so it is not lost with the device that created the DM.
+- A DM a device **knew as a plain chat** (it held the DM while its own account or the other
+  account was not yet sealed, as it saw them: its account had no root, or it had no verified
+  exchange key of the other) is an existing plain DM. It is sealed automatically: any device of
+  either account that knew it so writes epoch 1 from `keys::due` as above, with no prompt, and
+  nothing freezes (writes wait in `pending_seal` only until epoch 1 is applied).
+- Both sides may race. The server applies the first epoch 1 and refuses the other `conflict`
+  (refuse, don't merge: D-320); the loser forgets its key and takes the winner by L4. Every
+  device that may write epoch 1 accepts the applied one by L4, so both sides converge on it.
+- Any other device asks "@x started a chat with you": a DM it first saw after both accounts were
+  sealed, created by the other account (Hydrogen finding 7 stays closed for new DMs). A device
+  of the other account whose person opens the same DM (`existing_dm`) takes it by L4 instead.
+
+There are no joins in
 a DM; successors are `revoke` (a current holder's revoking change, `members` = `{A, B} ∩
 participants`) and `leave` (if one side runs `space.leave`, written by the remaining present
 account with `members` naming only itself).
@@ -1529,7 +1546,10 @@ of the sign-out stays covered by its mark and keeps counting there, as do the ma
 account's checkpoints carry to its new devices (D-490: the freshness limit, as D-483 accepts),
 until the fork rule meets the true successor; accepting an account's `reset` re-grants to its
 new key every epoch it holds in H, history included (rule 3), so comparing fingerprints after a
-reset matters more than at first contact; a device left out by a writer who didn't count its grant,
+reset matters more than at first contact; the creator of a DM and whether a device knew it as a
+plain chat are the server's word, so the operator can have an account's devices seal a DM with an
+account the person sees named in that DM but never wrote to, or one it showed them plain first
+(D-491: nothing the person writes there reaches anyone the DM doesn't name); a device left out by a writer who didn't count its grant,
 or whose holding rested on a key its granter has since signed out (Two authorities), reads no
 new messages until a person gives it keys.
 
@@ -1579,9 +1599,16 @@ new messages until a person gives it keys.
   `revoke` due.
 - `space_ask.json` (D-470): each ask case and its text; the signer shown when the joiner is
   reached by a grant from another holder; the revoking-change warning; nothing opened or sealed
-  before opening; L4 (requiring non-suspect signature) only for a DM's initiating/confirming
-  device, while the other account's device holds no pending start and asks ("@x started a chat with
-  you").
+  before opening; L4 (requiring a non-suspect signature) for a device of the DM's creating
+  account and for a device that knew the DM as a plain chat, while a device of the other account
+  that first saw a new DM after both were sealed asks ("@x started a chat with you").
+  From the r3 review F (D-491): `dm_start_creator_device_lost`: A1 creates a DM with sealed B and
+  stops before pushing `start`; A2's `keys::due` writes epoch 1, B's device asks;
+  `dm_existing_plain_autoseal`: a plain DM between A and B; B sets up encryption; a device of
+  each side that knew it plain writes epoch 1, the server applies A's and refuses B's
+  `conflict`, B's device takes A's by L4, no prompt, no freeze; `dm_existing_dm_call`: B calls
+  `POST /spaces {kind: "dm"}` on A's new DM, gets the same id with no ops, writes no epoch 1
+  (not the creator, never knew it plain), and takes A's epoch 1 by L4.
 - `space_checkpoint.json` (D-472): per `(scope, device)` reduction first, to the single greatest
   MAC-verifying op by `(root_epoch, op.hlc, op.id)` (higher `root_epoch` beats higher `op.hlc` on
   an older root), then the counting test on that winner, the entry inactive if the winner has
@@ -2816,8 +2843,9 @@ once per sign-out.
 6. Everything else setup writes belongs to later stages and comes after the root: the `open`
    audience, the families that have members (their records list the followers and bucket
    members the server shows now, §4.11), the card key and grants, the first authenticated
-   audiences and the cards (stage 2); existing plain DMs whose other side is sealed offer a
-   sealing prompt upon explicit confirmation (never auto-started silently; stage 3, §9.2). If D
+   audiences and the cards (stage 2); existing plain DMs whose other side is sealed are sealed
+   automatically by a device of either side that knew them as plain chats (stage 3, §4.4 DMs,
+   D-491). If D
    stops before any of it, stage 2's audiences and cards are due again from the root on any device
    that holds it (`keys::due`); none of it is needed to read or write the account's private data.
 7. The account's other devices that already have `seal1` draw a code (§4.9), publish its
@@ -3456,11 +3484,12 @@ membership and key-id checks against an adversarial server.
 - A sealed account's audiences are sealed at once. Readers without keys (plain accounts, or not
   granted yet) see "Sealed: set up encryption to read this".
 - **When a chat seals.** Who may write the first epoch is a server rule (the owner, or either
-  side of a DM); what a device trusts is its own account's checkpoint, or the person's opening of
-  the ask and its signer's signature (§4.4). A DM seals once both accounts are sealed: when
-  created new (`POST /spaces {kind: "dm"}`), the creator's device holds the pending `start` and
-  writes epoch 1; for an existing plain DM, either side's device writes epoch 1 only upon explicit
-  person confirmation to seal it (never auto-started silently). A shared space that a sealed
+  side of a DM); what a device trusts is its own account's checkpoint, the person's opening of
+  the ask and its signer's signature, or in a DM the start rule L4 (§4.4). A DM seals once both accounts are sealed: when
+  created new (`POST /spaces {kind: "dm"}`), the pending `start` belongs to the creating account
+  and any of its devices writes epoch 1; an existing plain DM is sealed automatically by a device
+  of either side that knew it as a plain chat, the first epoch 1 applied winning (§4.4 DMs,
+  D-491). A shared space that a sealed
   account creates with
   sealed accounts is sealed at creation by the creating device, granted to the accounts the
   person picked. An existing shared space is sealed by its owner: when every participant account
