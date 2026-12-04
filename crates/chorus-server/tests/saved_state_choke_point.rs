@@ -16,7 +16,11 @@
 //!    `WebReplica.restore`, `new WebReplica`, `loadOps`), or calls a `reloadMeta`;
 //! 3. Android restores a replica in more than one place;
 //! 4. the web applies what another tab saved to a replica from a message (`.absorb(`): a tab that
-//!    doesn't sync builds again from what is saved whenever the syncing tab commits (D-481).
+//!    doesn't sync builds again from what is saved whenever the syncing tab commits (D-481);
+//! 5. the web calls the legacy replica contract (`takeChanges`, `onFrame`, `addOps`, `adoptLocal`,
+//!    …): it is on the record-aware one (D-488 phase 2C), and a host keeps to one contract, so a
+//!    legacy reader never meets a record row and no row or frame is parsed and written again in
+//!    JavaScript.
 //!
 //! `guard_catches_planted_duplicates` plants each kind of second builder and requires a violation.
 
@@ -38,6 +42,23 @@ const SAVED_FIELDS: &[&str] = &["ops", "scopes", "restoring", "cursors", "droppe
 /// `WebReplica.restoreRecords(` is the record-aware contract's restore (D-488 phase 2C item 5).
 const WEB_BUILDERS: &[&str] =
     &["WebReplica.begin(", "WebReplica.restore(", "WebReplica.restoreRecords(", "new WebReplica(", "loadOps("];
+/// The legacy contract's calls on a web replica; the web is on the record-aware one (D-488 phase 2C).
+const WEB_LEGACY: &[&str] = &[
+    ".takeChanges(",
+    ".onFrame(",
+    ".addOps(",
+    ".adoptLocal(",
+    "WebReplica.restore(",
+    // `SyncClient` has its own `create`, `importPluralkit` and `recheckAll`: only a replica's count
+    "replica.importPluralkit(",
+    "replica!.importPluralkit(",
+    "replica.create(",
+    "replica.tick(",
+    "replica.recheck(",
+    "replica!.create(",
+    "replica!.tick(",
+    "replica!.recheck(",
+];
 /// Android's restores, legacy and record-aware: together they occur exactly once.
 const ANDROID_BUILDERS: &[&str] = &["CoreReplica.restore(", "CoreReplica.restoreRecords("];
 
@@ -226,6 +247,14 @@ fn scan_web(rel: &str, text: &str) -> Vec<String> {
             line_of(&chars, p)
         ));
     }
+    for pat in WEB_LEGACY {
+        for p in find_all(&code, pat) {
+            v.push(format!(
+                "{rel}:{}: `{pat}` is the legacy replica contract; the web keeps to the record-aware one",
+                line_of(&chars, p)
+            ));
+        }
+    }
     let allowed = if rel == WEB_CLIENT { ts_method(&code, "openSaved") } else { None };
     if rel == WEB_CLIENT && allowed.is_none() {
         v.push(format!("{rel}: `openSaved`, the one builder of a replica from what is saved, is missing"));
@@ -373,6 +402,17 @@ fn guard_catches_planted_duplicates() {
     let records = ("c.kt".to_string(), "fun again() { CoreReplica.restoreRecords(a, b, c, d, e) }".to_string());
     assert!(scan_android(std::slice::from_ref(&records)).is_empty());
     assert!(!scan_android(&[one, records]).is_empty());
+    // web: the legacy contract beside the record-aware one (D-488 phase 2C)
+    for call in
+        ["this.replica.takeChanges()", "this.replica.onFrame(f, 1)", "this.replica.tick(1)", "replica.adoptLocal(r, 1)"]
+    {
+        let planted = format!("{client}\nfunction legacy(this: {{ replica: any }}) {{ {call}; }}\n");
+        let v = scan_web(WEB_CLIENT, &planted);
+        assert!(v.iter().any(|m| m.contains("legacy replica contract")), "{call}: {v:?}");
+    }
+    let v =
+        scan_web("web/src/lib/other.ts", "const a = r.takeRecordChanges(); r.onFrameRecords(f, 1); r.tickRecords(1);");
+    assert!(v.is_empty(), "{v:?}");
     let planted = format!("{client}\nconst again = () => WebReplica.restoreRecords('d', 1, '', '[]', '');\n");
     let v = scan_web(WEB_CLIENT, &planted);
     assert!(v.iter().any(|m| m.contains("WebReplica.restoreRecords(")), "{v:?}");
