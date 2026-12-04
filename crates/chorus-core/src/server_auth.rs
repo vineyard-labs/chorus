@@ -184,6 +184,10 @@ impl Record {
     }
 }
 
+/// Pseudo-device id for server-authored ops (`follow.request`, `*.poll_tally`, D-086). Defined here,
+/// outside the feature-gated access reference, so the classifier builds for every target (wasm).
+pub const SERVER_DEVICE: &str = "server";
+
 /// The kinds only the server writes (RESTORE_AUTH §3, ACCESS §2.2 G1): protected even when a copy
 /// omits the server device marker.
 pub const SERVER_ONLY_KINDS: &[&str] = &["follow.request", "follow.set_prefs", "message.poll_tally", "post.poll_tally"];
@@ -192,7 +196,7 @@ pub const SERVER_ONLY_KINDS: &[&str] = &["follow.request", "follow.set_prefs", "
 /// kind, or an erasure tombstone. The kind and tombstone checks hold without the device marker.
 /// The one core classifier of a protected body; it reads the op only, never a receipt.
 pub fn claims_server_authority(op: &Op) -> bool {
-    op.device_id.as_deref() == Some(crate::access::reference::SERVER_DEVICE)
+    op.device_id.as_deref() == Some(SERVER_DEVICE)
         || SERVER_ONLY_KINDS.contains(&op.kind.as_str())
         || crate::op::is_purged(&op.payload)
 }

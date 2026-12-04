@@ -43,7 +43,7 @@ pub const READ_ONLY_CODE: &str = "chat_read_only";
 pub const HOLD_RETRY_MS: i64 = 30_000;
 
 /// Pseudo-device id for server-authored ops (`follow.request`, `*.poll_tally`, D-086).
-pub const SERVER_DEVICE: &str = "server";
+pub const SERVER_DEVICE: &str = crate::server_auth::SERVER_DEVICE;
 
 /// Who asks or writes (§1.1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
