@@ -859,9 +859,13 @@ pub enum ClientState {
 struct Flight {
     /// (op id, scope) of the ops it carries.
     ids: Vec<(String, String)>,
-    /// The records as a record-aware pump froze them ([`RecordPush`]), in the order of `ids`; `None`
-    /// for a legacy batch, whose ops are bare and unsigned.
-    frozen: Option<Arc<[Record]>>,
+    /// The records as the pump froze them, in the order of `ids`: what an answer of this batch
+    /// answers ([`Sent::frozen`]). A legacy batch keeps them too, though its ops go out bare and
+    /// unsigned: a protected unsigned copy replaced under its id while the batch was in flight is not
+    /// what the server answered (r16).
+    frozen: Arc<[Record]>,
+    /// The batch went out as a [`RecordPush`] ([`ClientEngine::in_flight_records`]).
+    records_on_wire: bool,
     /// A reconcile re-push of restore copies (SYNC §7.3).
     restore: bool,
 }
@@ -872,7 +876,8 @@ struct Flight {
 pub struct Sent<'a> {
     /// The batch was a restore push.
     pub restore: bool,
-    /// The record as the record-aware pump froze it; `None` in a legacy batch (a bare unsigned op).
+    /// The record as the pump froze it when it filled the batch (a legacy batch's too); `None` only
+    /// when no copy was kept.
     pub frozen: Option<&'a Record>,
 }
 
@@ -1037,7 +1042,8 @@ impl ClientEngine {
     /// The records a batch in flight carries, as a record-aware pump froze them; `None` for a
     /// legacy batch or a batch not in flight.
     pub fn in_flight_records(&self, batch: &str) -> Option<&[Record]> {
-        self.in_flight.get(batch)?.frozen.as_deref()
+        let f = self.in_flight.get(batch)?;
+        f.records_on_wire.then_some(&*f.frozen)
     }
 
     pub(crate) fn pump_with(&mut self, store: &dyn ClientStore, egress: Egress) -> Vec<Outgoing> {
@@ -1095,6 +1101,7 @@ impl ClientEngine {
                 let ids = records.iter().map(|o| (o.id.clone(), o.scope.clone())).collect();
                 match egress {
                     Egress::Unsigned => {
+                        let frozen: Arc<[Record]> = records.clone().into();
                         let ops = records
                             .into_iter()
                             .map(|record| match record {
@@ -1102,12 +1109,14 @@ impl ClientEngine {
                                 Record::WithEvidence(_) => unreachable!("the legacy queue holds no receipts"),
                             })
                             .collect();
-                        self.in_flight.insert(batch.clone(), Flight { ids, frozen: None, restore });
+                        let flight = Flight { ids, frozen, records_on_wire: false, restore };
+                        self.in_flight.insert(batch.clone(), flight);
                         out.push(Frame::Push { batch, ops, restore }.into());
                     }
                     Egress::Records => {
                         let records: Arc<[Record]> = records.into();
-                        self.in_flight.insert(batch.clone(), Flight { ids, frozen: Some(records.clone()), restore });
+                        let flight = Flight { ids, frozen: records.clone(), records_on_wire: true, restore };
+                        self.in_flight.insert(batch.clone(), flight);
                         out.push(Outgoing::Push(RecordPush { batch, records, restore }));
                     }
                 }
@@ -1509,7 +1518,7 @@ impl ClientEngine {
                 let sent = |id: &str| {
                     let f = flight.as_ref()?;
                     let at = *carried.get(id)?;
-                    Some(Sent { restore: f.restore, frozen: f.frozen.as_deref().and_then(|records| records.get(at)) })
+                    Some(Sent { restore: f.restore, frozen: f.frozen.get(at) })
                 };
                 for r in results {
                     match (r.seq, r.occurred_at, r.error) {
@@ -2219,8 +2228,8 @@ impl MemStore {
 
     /// Whether an ack or refusal answers the protected restore copy `record` holds (D-488 phase 2C):
     /// the copy is still on its way in the restore queue, and this connection's restore batch
-    /// carried exactly this record — frozen whole by a record-aware pump, or a bare unsigned op in a
-    /// legacy batch. Anything else (a stale or replayed ack, a batch that froze an older receipt or
+    /// carried exactly this record, as the pump froze it (a legacy batch keeps its frozen copy too,
+    /// though it sent the bare op: r16). Anything else (a stale or replayed ack, a batch that froze an older receipt or
     /// body, an id the batch did not carry) answers nothing: the copy stays queued and goes again as
     /// it is now, never losing its body or receipt.
     fn answers_restore_copy(&self, record: &Record, sent: Option<Sent<'_>>) -> bool {
@@ -2229,7 +2238,7 @@ impl MemStore {
             // by representation: a stored body that differs from the sent one only in a signed
             // zero or a float tag was not what the server answered
             Some(frozen) => frozen.change_to(record) == crate::server_auth::CopyChange::Same,
-            None => matches!(record, Record::Unsigned(_)),
+            None => false,
         };
         sent.restore && carried && self.is_restoring(&record.id) && self.wants(record)
     }
@@ -3823,6 +3832,38 @@ mod tests {
         assert_eq!(store.ops[&legacy.id], with_seq(&legacy, Some(40)));
         assert!(store.is_awaiting(&legacy.id));
         assert!(store.is_restoring(&receipt.id) && store.ops[&receipt.id].seq.is_none(), "still parked");
+    }
+
+    /// r16 medium: a legacy (unsigned-egress) batch carries a protected unsigned copy; while it is in
+    /// flight the stored copy under that id gets another body and is a restore copy again. The
+    /// batch's ack or refusal answers what it carried, not the replacement: before, a legacy flight
+    /// kept ids only and settled or refused whatever was stored. The wire is unchanged.
+    #[test]
+    fn a_legacy_batch_answer_does_not_settle_a_protected_copy_replaced_in_flight() {
+        let scope = "space:s";
+        let legacy = Record::Unsigned(server_copy(3, scope));
+        for refuse in [false, true] {
+            let mut store = restoring(std::slice::from_ref(&legacy));
+            let mut engine = ClientEngine::new("d");
+            let frame = welcome(&mut store);
+            let out = engine.on_frame(&mut store, frame);
+            assert_eq!(batches(&out), vec![("b1".to_string(), vec![legacy.id.clone()])]);
+            assert_eq!(serde_json::to_string(&out[0]).unwrap().matches(r#""server_auth""#).count(), 0);
+            let mut replaced = legacy.op().clone();
+            replaced.payload = serde_json::json!({"channel_id": "c1", "text": "another body"});
+            replaced.seq = None;
+            store.ops.insert(legacy.id.clone(), Record::Unsigned(replaced.clone()));
+            assert!(store.is_restoring(&legacy.id));
+            let answer = if refuse {
+                Frame::Ack { batch: "b1".into(), results: vec![AckResult::err(legacy.id.clone(), "forbidden", "no".into(), false)] }
+            } else {
+                mismatched("b1", std::slice::from_ref(&legacy.id), 40)
+            };
+            engine.on_frame(&mut store, answer);
+            assert_eq!(store.ops[&legacy.id], Record::Unsigned(replaced), "refuse {refuse}");
+            assert!(store.is_restoring(&legacy.id) && !store.is_awaiting(&legacy.id), "refuse {refuse}");
+            assert!(!store.rejected.contains_key(&legacy.id), "refuse {refuse}");
+        }
     }
 
     /// A cycle whose members were remembered as blocked by an earlier pump still has to go: the
