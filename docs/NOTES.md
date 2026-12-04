@@ -218,6 +218,20 @@ capture, publication, and rollback retention need a separate held-file design an
 handling. Root admission, versioned enrollment, origin-scoped cleanup tickets and the combined
 gate remain open. Offsite stays parked under D-466.
 
+**Recheck 2026-12-04 (round 14b, Opus).** Clean for the round: no Blocker or High. The Medium and
+the two actionable Lows are fixed. A fenced pool no longer makes the nightly report a failed
+backup: the published copy is the night's backup, pre-migration copies rotate regardless (they
+never touch the pool), and `server_meta.last_error` records source `backup_rotation` with the
+recovery entries, which `/admin/health` reports as a distinct message plus `entries` (not
+"local nightly backup failed"). `chorus-server backup` prints a fenced rotation on stderr and still
+rotates pre-migration copies; stdout stays the snapshot path. The minute purge drain now warns
+once per blocked cause instead of every 60 s. Captures still accumulate one per night while an
+entry exists - rotation cannot delete by design - so the entry is still an owner task. Fixtures
+added: a retirement killed between unlinks, an unexpected nested directory in a parked copy, and
+(on Windows) the keeper-invalidated rollback that republishes the parked copy. The two recovery
+fixtures stay Unix-only; run them on the Linux runner, they do not execute on Windows. L4's
+resource costs and versioned enrollment remain open.
+
 ## Fixtures and the shared core
 
 - `CHORUS_FIXTURES_BLESS=1 cargo test -p chorus-core --test fixtures` rewrites *every* fixture file

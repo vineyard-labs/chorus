@@ -356,6 +356,14 @@ Four questions a local backup answers, kept apart (round 5, D-466):
   renamed once whole. Rotation can remove an old staging image only if it identifies this
   installation. A purge leaves rollback images intact and reports how many snapshots, rollback
   copies, staged copies and leftover restore checks predate it.
+- A recovery entry fences pool cleanup, not the night's backup: the nightly still publishes that
+  night's copy, still rotates the pre-migration databases (they never touch the pool), and the
+  `/admin/health` last error names the entries that block rotation instead of reporting a failed
+  backup. **Do not downgrade, or run an older `chorus-server` CLI beside the service, while one
+  exists**: an older build does not recognise `.retiring-*`, so its pool cleanup can unlink bytes
+  the parked copy still needs (and its age sweep can remove a legacy `.unfinished-chorus-*` stage).
+  Versioned pool enrollment will fix this properly; until then, check and recover the entry with
+  this build before changing versions.
 - Before every migration: automatic backup, refuse to migrate if it fails. A database migrated by
   another build (its `last_migration` name is not one of this binary's) is refused rather than
   silently skipped; the error says "a different build" and never the stored name, and a database
