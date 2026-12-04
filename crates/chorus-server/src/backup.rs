@@ -3379,7 +3379,10 @@ pub async fn run_local_nightly_step(cfg: &Config) -> Option<PathBuf> {
                 Err(error) => {
                     let entries = rotation_blockers(&task_cfg.backup_dir());
                     if entries.is_empty() {
-                        tracing::warn!("nightly backup rotation failed after the backup was published");
+                        tracing::warn!(
+                            cause = %format!("{error:#}"),
+                            "nightly backup rotation failed after the backup was published"
+                        );
                     } else {
                         tracing::warn!(
                             entries = ?entries,
@@ -3395,7 +3398,9 @@ pub async fn run_local_nightly_step(cfg: &Config) -> Option<PathBuf> {
             match rotate_pre_migration(&task_cfg) {
                 Ok(0) => {}
                 Ok(old) => tracing::info!(removed = old, "rotated old pre-migration snapshots"),
-                Err(_) => tracing::warn!("old pre-migration snapshots were not rotated"),
+                Err(error) => {
+                    tracing::warn!(cause = %format!("{error:#}"), "old pre-migration snapshots were not rotated")
+                }
             }
             return Ok::<_, anyhow::Error>(Some((snapshot, blocked)));
         }
