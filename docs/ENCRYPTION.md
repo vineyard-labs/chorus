@@ -1061,14 +1061,26 @@ inputs. A guest disagreement receipt confers no holder or signing authority.
 
 **Sign-out boundary (D-483, D-490).** When a device with a head first verifies B's
 revoking root r, journal the space, B, r's number and kid, local accepted head, server log
-generation and the observation cutoff in the same transaction. Use the global applied seq at
-which it observed r (SYNC §4); include the device's already accepted prefix if it had advanced
-further. For an out-of-band observation without a comparable seq, only the already completed
-space sync is eligible. Never choose a later cutoff on restart or after a server restore.
+generation and the observation cutoff in the same transaction. The E5 delivery that first shows r supplies a fixed space sync boundary for each
+affected space: log generation, through-seq in the global op log (not a view cursor) and
+a digest over the visible space key/membership prefix at that cut. Use the same snapshot
+for the public-root/key-view delivery and these boundaries even when its space pages come
+later. The digest is SHA-256 of the canonical JSON array of ordered pairs [seq, §4.9
+authority digest of op] in seq order for visible `key.space_epoch`, account-addressed
+`key.space_grant`, `space.create`, `space.join` and `space.leave` through that seq.
+Ordinary channel role/permission projections remain independent participation vetoes.
+It binds what the server offered at observation, not that the server told the truth.
+The local accepted prefix is retained. If the offered history contradicts it, repair or
+Ask, never replace it. On an out-of-band observation without a boundary, pin the already
+completed space prefix, if any; publish nothing about unpaged records in that case. Never
+choose a later cutoff on restart or after a server restore.
 
 Hold dependent writes. Complete a full sync of the space through that cutoff, including paged
-grants, and exact-reference repair. A caught/digest-checked space prefix through the cutoff
-is sufficient even when its last space op has a lower seq. Separate later ops before replay.
+grants, and exact-reference repair. The caught/digest-checked space prefix through the cutoff
+must reproduce the journaled digest; the last actual space op may have a lower seq.
+Maintain the ordered hash prefix incrementally with the normal space projection. Finalize
+a copy at the cutoff. Charge a cold proof or digest repair against the E5 import budget;
+at its limit offer the incomplete-keys Ask. Separate later ops before replay.
 A referenced record recovered by repair qualifies only if it belongs to this fixed prefix.
 If completeness or the log generation cannot be established, publish no observation. After
 one full repair offer the incomplete-keys Ask. An absent page never publishes an empty vote.
@@ -1140,10 +1152,13 @@ list flow. The server can hide a revocation or show a fork before it is learned 
 At the next applied successor that still fails the guest's check, or after 30 seconds with
 writes held, publish a `key.space_check` request. The person can request the check immediately
 from Sync issues. Send the exact space epoch, reason and public evidence refs: the disputed
-row and admission/parent, B's revoking root and frozen head, or the wrap and retired recipient
+row and admission/parent, B's public revoking-root ref and the frozen space head ref, or the wrap and retired recipient
 root. Never send account register/checkpoint pages, plaintext or keys. If a writer lacks
 a cited public record (including a refused wrap), the guest can supply its exact signed
-statement for verification. A ref alone proves no disclosure. Deduplicate by open request
+statement for verification. Carry its unchanged public signed bytes alongside the request
+as an optional transport attachment, covered by its statement ref, or exchange those bytes
+directly if unavailable on the server or too large for the op. Resolve roots only through
+the recipient's verified public chain (§4.7). A ref alone proves no disclosure. Deduplicate by open request
 and evidence; reconnect and retry the same request, never a timer-driven rotation loop.
 
 A member device eligible to write (only the owner internally) fetches and checks those
@@ -1154,7 +1169,10 @@ the disputed rows; only a member still eligible there can vouch for that head. T
 alone releases nothing. Show “A member's device sees these keys differently”, the member,
 the exact affected accounts and roles, and the usual fingerprint and raw reset warnings.
 Opening this warned Ask accepts the disputed displayed rows **for this guest's use of that
-current key only**. The receipt names the request, reply, head and exact evidence it resolves.
+current key only**. The receipt names the request, reply, head and exact evidence it resolves. It may
+settle disagreement over earlier admission evidence. It cannot restore a current-cut grant
+D-483 excludes, an actual leave, or a known role loss. In those cases require a member's
+fresh eligible admission or fresh key as appropriate.
 It resolves the due condition on those rows before outbox release. It creates no member,
 admission, checkpointed signing right or historical grant, and covers no new exposure.
 On an ordinary linked successor the guest checks again. A writer can explicitly give a
@@ -1375,8 +1393,7 @@ head winner for each unrevoked device. A device that forgot and raced a carry or
 under the new root. A revoked device's head is never imported. A carried head may cite an older register; always apply the complete current restrictions too.
 
 **Account boundary register.** Keep one separate account-scoped `key.space_limit` for each space.
-Its MAC binds scope, updating device, current account root, previous register digest (null only for the first
-update since setup/reset or the uninitialized base defined under Register carry) and the new digest of the boundary pages. For each (B, r, root kid)
+Its MAC binds scope, updating device, current account root, CAS base (null at initialization as defined under Register carry) and the digest of the new boundary tree. For each (B, r, root kid)
 the pages identify each device's immutable observation and exact permitted refs. Record
 the updating device in the MAC and require it to match the op author. The server compares
 `prev` with the current digest and checks the applied root in one transaction. The version
@@ -1606,7 +1623,7 @@ device or leaves the space, rule 5). No device re-adds anyone on its own: it
 can't tell a writer who didn't count a grant from one who saw a removal the device hasn't.
 
 **What the server learns.** Plain (§1.2, §7): the roster roles, admission and membership references, the exact authority records an account checkpointed or restricted, who holds which epoch and when; why each epoch
-started (`reason`); who granted whom; which device of an account accepted which epoch, and when
+started (`reason`); who granted whom; which public evidence a guest disputes and which applied head a member confirms; which device of an account accepted which epoch, and when
 it forgot one (the checkpoints are per device; point 29); the number of epochs. Not the keys,
 and nothing they seal.
 
@@ -1817,7 +1834,8 @@ new messages until a person gives it keys.
     missing grant page publishes a veto. Both orders of register publication keep Y on both
     devices; no revoke or Give keys. Repeat with a missing B-signed E25 predecessor,
     restored during repair, and with a shorter compatible frozen path on D2. Delay a new
-    grant past both cutoffs: neither observation permits it. Introduce two verified children
+    grant past both cutoffs: neither observation permits it. Backdate it into a repair
+    page after the observation digest was journaled: digest mismatch, no attestation. Introduce two verified children
     at one parent: intersect their branch unions only at the proved split.
   - `false_term_end`: show M leaving term T then rejoining; block its T signatures
     provisionally. A complete honest sync contains no end op for T: remove the veto and
@@ -1827,8 +1845,8 @@ new messages until a person gives it keys.
     Revoke D3. Rebuild from D1's own journal, then D2's after it comes online. Even a
     carried MAC or D3's claim to be D1 supplies no testimony. Reproduced genuine leave
     evidence still vetoes; a missing sole witness supplies no historical permission.
-  - Forget races a carry. The old head stays inactive; the boundary survives another carry,
-    writer revocation and turnover to a device with only a later checkpoint or Ask. Concurrent
+  - Forget races a carry. The old head stays inactive. A surviving journal restores its
+    cut after writer revocation; a new device with only an Ask cannot invent the missing cut. Concurrent
     boundaries on different branches permit only common refs. Unattested additions, missing pages, stale
     CAS and a carry omitting the register never widen it.
   - 1,025 and 2,049 boundaries survive a head write, null checkpoint and root change. Include
@@ -2136,14 +2154,14 @@ genuine signing key fails, since the operator can't sign for that key.
   follow request, §4.11) are checked with the
   signing key of B's root epoch `e`, taken from B's verified chain, never with the newest. So a
   record B signed before rotating still verifies on a device that rebuilds the space after the
-  rotation. Every other signed statement carries `at`, the signer's HLC, inside its signed
+  rotation. Except for E5 check requests/replies (bound to exact evidence and head), other signed statements carry `at`, the signer's HLC, inside its signed
   fields (§4.9), as information only: no rule reads it. An acceptance's `at` is the request's
   name instead, which ties the signature to that one request.
 - **B's floor (stage 3 only).** What bounds an old signing key of B is B's floor for a live space epoch n: the
   root epoch of B whose exchange key B's wrap of n is addressed to. That is the `to` of B's entry
   in n's `grants`, which ends in the exchange key's kid, or, if higher, the highest such root
-  epoch among the account-addressed grants of n to B whose signatures verify, counted or not
-  (§4.4: a wrap that doesn't count can only raise the floor).
+  epoch among qualifying wraps of n to B (§4.4 Retired wraps). A verifying grant from an
+  unrelated account supplies no floor.
   A signature by B on a successor of n, or on a grant of n, counts only if its `e` is at least
   B's floor for n; with no wrap of n to B, none counts. A revoking root change of B is followed by
   a new epoch of each space B is in, whose wrap goes to B's new exchange key (§4.11, §5.6), so a
@@ -2190,16 +2208,16 @@ checks use plain fields only; MACs and signatures are checked by devices (§4.11
 | `key.grant` (account) | `{kid, to, c}`; `to` = `account:<id>/<exchange kid>` or `key:<kid>` | `kid\|to` | `kid` is the author's applied audience or card epoch; an account recipient is effective in that family now (§4.3: an accepted follow for `followers`, `following` and `friends`, both directions for `friends`, an admitted follower for a bucket) and `to` names the exchange key of the recipient's current applied root, else `stale_key`; a key recipient is a current epoch of one of the author's families other than `open`, for a card epoch. Delivered to the recipient account as a `key` view. |
 | `key.share` (account) | `{rid, to, x, c}` | `rid\|x` | The recipient follows or is followed by the author; `x` ≤ holders. Delivered to the holder as a `key` view. |
 | `key.sealed` (account) | `{scope,device,epoch,kid,root,at,state,limit,mac}`. Head and authority checkpoint (§4.4). | scope\|device | Own op device; space once or currently participated in; current applied root; valid HLC; null epoch, kid and state together, else an applied live epoch with matching kid and complete state pages naming its exact statement; compare limit to the current register or refuse conflict; 43-character MAC. Reduce before count (D-472). |
-| `key.space_check` (space, E5) | `{mode,head,reason,refs,request,sig}`. A request names the guest's observed head, reason (`admission`, `membership` or `exposure`) and sorted distinct evidence refs. A reply repeats reason/refs, names the request statement ref and the member's applied head. | op id | Current participant, same-space head, at most 16 typed public refs per request (one disputed row or exposure per request), null request only in request mode. A reply requires a present epoch writer, current head and matching request. Check current signing root and author. The verifier repeats §4.4; neither message grants a key. |
+| `key.space_check` (space, E5) | `{mode,head,reason,refs,request,sig,proof?}`. A request names the guest's observed head, reason (`admission`, `membership` or `exposure`) and sorted distinct evidence refs. Optional proof contains only a referenced public space epoch/grant; validate its exact digest, space, shape and signature before use. A reply repeats reason/refs, names the request statement ref and the member's applied head. | op id | Current participant, same-space head, at most 16 typed public refs per request (one disputed row or exposure per request), null request only in request mode. A reply requires a present epoch writer, current head and matching request. Check current signing root and author. The verifier repeats §4.4; neither message grants a key. |
 | `key.space_page` (account) | `{scope,id,kind,row,left,right,height,count,bytes}`, immutable pages (§4.4). | id | Own account, valid space, state or limit kind, typed row. Verify digest, child scope/kind/order, AVL heights, counts, byte bounds and size as in §4.4. Duplicate identical page is idempotent. |
-| `key.space_limit` (account) | `{scope,device,root,prev,limits,mac}`, boundary register (§4.4). | scope | Own account and space once or currently participated in; 43-character MAC; current root, exact previous version and complete limit pages. Compare and replace atomically; check the author, preserve existing observations and accept only that device's journal additions or the evidenced rebuild/compaction defined in §4.4. |
+| `key.space_limit` (account) | `{scope,device,root,prev,limits,mac}`, boundary register (§4.4). | scope | Own account and space once or currently participated in; 43-character MAC; current root, exact previous version and complete limit pages. Compare and replace atomically; check the author, preserve existing observations and accept only that device's journal additions or the §4.4 rebuild/compaction. Check shape, applied op references and CAS on the server; devices independently check membership intervals, cut evidence and live dependencies. |
 | `card.set` (account) | Ordinary `{space_id?, of_type, of_id, card, color?, avatar_blob?}`; heir selector `{space_id?, of_type: "member", of_id, variant: "heir", selector_id, read_from, read_until?, written_from?, written_until?, as_ids, source, card}`, with no `color` or `avatar_blob` (§4.5). `card` is a Card envelope (for a selector, of an array with one ordinary member card per `as_ids` entry, in order) or null to evict. Carries op `auth` (§4.11). All selector structure is plain; source is server-only. | ordinary `space\|type\|id`; selector `space\|member\|id\|heir\|selector_id` | Own subject; space participation for a space card; selector only for member, with no `color` or `avatar_blob`; own selector id, own as_ids (1–32 ordered distinct ids) and source remaps; finite integer millisecond bounds and valid intervals; `auth` present with `auth.e` the current applied root, else `stale_key`; an audience or space card's envelope `k` is the current applied epoch of the account's `card` or `card:<space>` family, else `stale_key`. At every release recompute all applicable mappings, exact ordered as_ids and source, withholding a disagreement. Delivery is limited by ordinary card eligibility and the released identity revision. |
 | `key.space_epoch` (space) | `{epoch, kid, reason, covers?, after, parent, members, sources, terms, grants, by_term, at, sig}`; `reason` ∈ `start`, `leave`, `join`, `revoke` (a participant account's revoking change, §4.2), `history`; `covers` = `{from, until}` received-time range, history epochs only (§9.4); `after` = the kid of the live epoch it succeeds, null only for the space's first; for a history epoch, the current live epoch; `members` = the accounts it is for, a JSON array of `[account id, role]` pairs sorted by account id, `role` ∈ `member` (the owner and present members; both accounts of a DM) or `guest` (active guests), D-492; `grants` = a wrap list (§4.9) of `[to, c]`, one per member account with an exchange key, `to` = `account:<id>/<exchange kid>`, `c` the ECIES wrap of the space-epoch row of §4.9; `at` = the writing device's HLC; `sig` by the writing account (`space-epoch`) | epoch | Author’s `by_term` matches its current authorized term; author may write epochs in this space (owner in an internal space; present member in a shared space or DM — never a guest) and `sig.by` is the author; `sig.s` 86 characters and `sig.e` is the author's current applied root epoch, else `stale_key`; `kid` 22 characters; `at` a valid 26-character HLC; `reason = "start"` if and only if `after` is null (`else bad_input`); `covers` present if and only if `reason = "history"` with integers `0 ≤ from ≤ until < 2⁵³` (`else bad_input`); `epoch` = latest + 1, else `conflict`; `after` is the kid of the space's current live epoch (null only when it has none), and for a live epoch (`reason != "history"`), that epoch has no live successor yet, else `conflict` (these two are availability rules: devices hold the chain by §4.11); `parent` matches the applied predecessor statement (null at start); `sources` aligns one-for-one with members with §4.4 source tags or same-space grant references, all `admit` at start; `terms` aligns with members, current membership origin id for a member (the interval during covers for history), null for a guest; refuse a reused space kid; `members` are pairs sorted by distinct valid account ids, each `role` `member` or `guest` (unsorted, duplicate or other `bad_input`), each role the account's participation now (`member` for the owner and present members, `guest` for an active guest; for a history epoch, during `covers`), else `conflict`, every id a current participant (§4.4: present members or active channel-override guests — in a DM, `{A, B} ∩ participants`, so `[A]` after B leaves via `space.leave`; `start` with "Seal now" omitting keyless participants or other non-`leave` reasons leaving a participant out only narrows; participants during `covers`, for history epochs), else `conflict`; a `leave` leaves out of the epoch before at least one account (listed in its `members` or named by an applied account-addressed grant of it) that is not a participant now, else `conflict` (§4.4 "Own epochs"); each `grants` entry names an account in `members` and the exchange key of that account's current applied root, else `stale_key` (§4.4 "Which exchange key a wrap goes to"), every embedded recipient meets §4.4 Nested older keys; at most one per account, `c` 167 characters; else `bad_input`. Delivered to every current participant in full, from epoch 1, whatever its join time or gaps (§4.4 Delivery). |
 | `key.space_grant` (space) | `{kid, to, c, at, target?, role?, term?, via?, by_term?, sig?}`; `at` = the writing device's HLC; `sig` by the granting account on an account-addressed grant (`space-grant`) | `kid\|to` | `at` a valid 26-character HLC; `kid` is an applied epoch of this space, or the author's own applied `card:<space>` key; `sig` is present if and only if `to = account:...` (`sig.s` 86 characters when present, absent for `to = key:...`, else `bad_input`); `c` is 167 characters when `to = account:...` and 80 characters when `to = key:...` (`else bad_input`); for an account-addressed grant (`to = account:...`), `kid` is an applied space epoch (never `card:<space>`, else `bad_input`), require `target` = the exact epoch statement for kid, a signed `role` and `term` consistent with current participation, and `via` = `admit` for a chosen admission or `roster` / the exact admission grant ref for a rewrap (same recipient, target and role), or `read` for a historical reading grant (required whenever target is not current live; no holder authority); require the author's current authorized `by_term`; omit all admission fields and `by_term` on key-addressed grants; the author may grant in this space (owner in an internal space, present member in a shared space or DM — never a guest), the recipient is a participant in the space and is entitled to that epoch (§4.4 Entitlement, D-160/D-454/Q54), every reachable older space epoch passes §4.4 Nested older keys for this recipient (else `forbidden`), `to` names the exchange key of the recipient's current applied root, and `sig.by` is the author and `sig.e` the author's current applied root epoch, else `stale_key`; for a key-addressed grant (`to = key:<target_kid>`), `<target_kid>` is the space's **current live** applied epoch (never an obsolete or history epoch, else `stale_key`), and either `kid` is the author's **current** applied `card:<space>` epoch (any participant may write its own; obsolete `card:<space>` is `stale_key`) or `kid` is an applied older epoch of this space and every affected recipient is entitled to every newly reachable older epoch (§4.4 Nested older keys, atomically with the write) (D-160/D-454, else `forbidden`). Delivered to every current participant, account-addressed ones in full whatever the participant's join time or gaps (§4.4 Delivery): the other participants need the signed record to know who holds an epoch (§4.11), and `c` opens only for its recipient. |
 
 Server tables (projections, rebuilt from the log; one migration): `key_root`, `key_wrap`,
 `key_device`, `key_recovery`, `key_token`, `key_audience`, `key_carry`, `key_grant`, `key_share`,
-`key_sealed`, `space_page`, `space_limit`, `card`, `space_key`, `space_grant`; plus `op.auth` (§4.11), `device.seal_key`,
+`key_sealed`, `space_page`, `space_limit`, `space_check`, `card`, `space_key`, `space_grant`; plus `op.auth` (§4.11), `device.seal_key`,
 `device.seal_sig`, `device_link` (§5.2), `recovery_request`, `recovery_release` (§5.8),
 `op_reseal` (§9.4), `account.sealed_at`, `account.needs`.
 
@@ -2406,7 +2424,7 @@ digest = b64(SHA-256("chorus-authority/1" 0x00 lp32(canonical authority object))
 ```
 
 The authority object is exactly `{id, kind, v, scope, entity_id, hlc, payload, auth}`; an absent
-entity_id is JSON null, and so is the `auth` of an op that carries none (a `key.sealed`, whose
+entity_id is JSON null, and so is the `auth` of an op that carries none (a `key.sealed` or E5 `key.space_limit`, whose
 authenticator is the `mac` inside its payload): the key is always present, never omitted, so
 every implementation hashes one object. It excludes every server-assigned field, including seq, account_id and
 device_id. All numbers, strings, nulls, arrays and objects use §3.1/§3.4's strict canonical JSON
@@ -3182,11 +3200,10 @@ once per sign-out.
    (owner in an internal space; any present member in a shared space/DM — non-owner guests are
    exempt), after the random wait (skipping the wait when writes wait; nothing new is sealed or
    pushed under the old head meanwhile), if none exists yet (§4.4).
-   The server keeps one successor per epoch (§4.8), so these never fork.
+   The server applies one successor per epoch (§4.8). A waiting guest can request a member check; §4.4 covers disagreement and its person-opened exits.
 5. D3 learns it was signed out at renewal and erases its copy, keys included, at `wipe_at`
    (D-152). The root's part needs no finishing: step 2's op is complete by itself. If D1 stops
-   after it, stage 2's fallback carry, family rotations and grants are due on a remaining
-   holder (§4.11); stage 3's space successors remain due lazily before writing there (step 4).
+   after applying the stage 2 root batch, the carry and family successors have already landed together. Any remaining holder can serve outstanding grants (§4.11); stage 3's space successors remain due lazily before writing there (step 4).
 6. Before step 2, the sign-out screen offers "Make a new recovery code" (and a new split among
    friends, if set up): a device signed out after the recovery code was made, together with the
    operator, could forge a continuation of the account that a recovering device would take
