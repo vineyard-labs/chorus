@@ -320,4 +320,35 @@ describe('a frame the core refuses', () => {
     await settle();
     expect(a.status).toBe('live');
   });
+
+  it('routes_by_the_kind_the_core_reads_so_an_ops_page_read_as_typing_never_lets_a_caught_pass_it', async () => {
+    // r16 finding 3: JSON.parse keeps the last of two `t` keys, so this page was typing to the tab,
+    // never reached the core, and the caught after it moved the saved cursor past its row
+    const { idb } = await seededBrowser();
+    const a = await tab('A', idb);
+    await a.start();
+    await settle();
+    const s = FakeSocket.all[0];
+    s.frame(welcome('e1', false));
+    await settle();
+    const row = await remoteOp(1, 4);
+    const body = JSON.stringify({ scope: SPACE, ops: [row], to: 4, from: 'a1', member: null });
+    s.onmessage?.({ data: `{"t":"ops",${body.slice(1, -1)},"t":"typing"}` });
+    await settle(20);
+    expect(s.readyState).toBe(3);
+    expect(a.status).toBe('offline');
+    s.frame({ t: 'caught', scope: SPACE, to: 4, digest: { count: 0, xor: '00000000000000000000000000000000' } });
+    await settle(20);
+    expect(idb.read('ops', row.id)).toBeUndefined();
+    expect(metaOf<{ cursors: Record<string, number> }>(idb).cursors[SPACE]).toBe(3);
+    // a pong read two ways is refused too, before anything else
+    await vi.advanceTimersByTimeAsync(5_000);
+    await settle(20);
+    const s2 = FakeSocket.all[1];
+    s2.frame(welcome('e1', false));
+    await settle();
+    s2.onmessage?.({ data: '{"t":"pong","t":"ops","scope":"x","ops":[],"to":9}' });
+    await settle();
+    expect(s2.readyState).toBe(3);
+  });
 });

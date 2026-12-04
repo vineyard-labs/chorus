@@ -611,6 +611,32 @@ fn require_unsigned_wire_value(row: &Value) -> serde_json::Result<()> {
     Ok(())
 }
 
+/// The kind (`t`) of a frame's raw text, read the one way the core reads it (r16 finding 3). A host
+/// routes by this answer only (typing, read and pong stay with it; everything else goes to
+/// [`JsonReplica::on_frame_records`], which checks the same), never by its own decoder: a host's
+/// object decoder keeps one of two `t` keys, so an envelope that is an Ops page to the core could be
+/// typing to the host and never reach the core, while a later `caught` moved the cursor past it.
+/// An error (not an object, a top-level key twice, no string `t`) is a refused frame: the host
+/// closes the socket and connects again.
+pub fn frame_kind(json: &str) -> Result<String, String> {
+    use server_auth::json::object_spans;
+    if !json.trim_start().starts_with('{') {
+        return Err("bad frame JSON: a frame is an object".into());
+    }
+    let fields = object_spans(json).map_err(|e| format!("bad frame JSON: {e}"))?;
+    let mut keys = std::collections::BTreeSet::new();
+    let mut kind = None;
+    for (key, raw) in &fields {
+        if !keys.insert(key.as_str()) {
+            return Err(format!("bad frame JSON: the key {key:?} twice"));
+        }
+        if key == "t" {
+            kind = Some(serde_json::from_str::<String>(raw).map_err(|e| format!("bad frame JSON: {e}"))?);
+        }
+    }
+    kind.ok_or_else(|| "bad frame JSON: no frame type".into())
+}
+
 /// A delivered Ops page, checked whole before anything of it is applied
 /// ([`crate::sync::delivery_page_error`]); both decoding paths of both contracts call it.
 fn delivered_page<'a>(scope: &str, ops: impl IntoIterator<Item = &'a Op>, to: i64) -> Result<(), String> {
@@ -885,6 +911,8 @@ impl JsonReplica {
 
     fn apply_frame_records(&mut self, frame_json: &str, now: i64) -> Result<Vec<crate::sync::Outgoing>, String> {
         let egress = self.1.egress;
+        // the envelope as the hosts route it: one reading of it, or none (r16 finding 3)
+        frame_kind(frame_json)?;
         let page = decode_raw_ops_page(frame_json).map_err(|e| format!("bad frame JSON: {e}"))?;
         Ok(match page {
             Some(RawOpsPage { scope, records, to }) => {
@@ -1607,6 +1635,39 @@ mod tests {
         // an escaped format key is still a wrapper
         let escaped = web.replace("record_format", r"record_\u0066ormat");
         assert_same_records(&JsonReplica::restore_records("dev", 1, meta_json, &escaped, hlc).unwrap(), &replica);
+    }
+
+    #[test]
+    fn an_envelope_read_two_ways_is_refused_before_any_host_routes_it() {
+        // r16 finding 3: hosts route by frame_kind, and the core reads the envelope the same way
+        assert_eq!(frame_kind(r#"{"t":"caught","scope":"s","to":1}"#).unwrap(), "caught");
+        assert_eq!(frame_kind(r#" {"t":"typing","x":{"t":1,"t":2}}"#).unwrap(), "typing");
+        for bad in [
+            r#"{"t":"ops","t":"typing"}"#,
+            r#"{"t":"typing","t":"ops"}"#,
+            r#"{"t":"read","ops":[],"ops":[]}"#,
+            r#"[{"t":"ops"}]"#,
+            r#"{"scope":"s"}"#,
+            r#"{"t":1}"#,
+            r#"{"t":"pong""#,
+            "",
+            "nope",
+        ] {
+            assert!(frame_kind(bad).is_err(), "{bad}");
+        }
+        // an Ops page behind a second selector: refused, and the caught after it on that socket too,
+        // so the cursor never passes the page
+        let ambiguous = format!(r#"{{"t":"typing","t":"ops","ops":[{UNSIGNED_WIRE_OP}],"scope":"{OPS_SCOPE}","to":16}}"#);
+        let caught = js(&Frame::Caught { scope: OPS_SCOPE.into(), to: 16, digest: Digest::of(["plain-op"]) });
+        let mut replica = JsonReplica::new("dev", 1);
+        assert!(replica.on_frame_records(&ambiguous, 10_000).unwrap_err().contains("twice"));
+        assert!(replica.on_frame_records(&caught, 10_001).is_err());
+        assert_eq!(replica.0.store.cursor(OPS_SCOPE), 0);
+        assert!(replica.0.store.ops.is_empty());
+        // the same page, read one way, applies
+        let mut replica = JsonReplica::new("dev", 1);
+        replica.on_frame_records(&ops_frame(UNSIGNED_WIRE_OP), 10_000).unwrap();
+        assert_eq!(replica.0.store.cursor(OPS_SCOPE), 16);
     }
 
     #[test]

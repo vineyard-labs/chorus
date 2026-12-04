@@ -21,6 +21,13 @@ pub fn core_version() -> String {
     api::version()
 }
 
+/// A frame's kind (`t`), read the way the core reads it: route by this, never by a host decoder. An
+/// error is a refused frame (close the socket, connect again). `api::frame_kind`.
+#[uniffi::export]
+pub fn frame_kind(frame_json: String) -> Result<String, CoreError> {
+    wrap(api::frame_kind(&frame_json))
+}
+
 #[uniffi::export]
 pub fn member_handles(input_json: String) -> Result<String, CoreError> {
     wrap(api::member_handles(&input_json))

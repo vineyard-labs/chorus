@@ -56,9 +56,9 @@ class Store(private val ctx: Context) {
     })
     internal fun editorDrafts(): List<StoredValue> = dao.editorDraftKeys().mapNotNull { key -> editorDraft(key)?.let { StoredValue(key, it) } }
 
-    /** Every stored record for `CoreReplica.restoreRecords`, the texts joined, never parsed. Stable order makes
-     * startup reproducible. A row an older Chorus wrote (its `JSONObject` text) is a bare record too. */
-    fun opsJson(): String = dao.opJson().joinToString(prefix = "[", postfix = "]")
+    /** Every stored record for `CoreReplica.restoreRecords` ([savedRowsJson]): each with the key it is stored
+     * under, so core refuses a row whose record is another id's. Stable order makes startup reproducible. */
+    fun opsJson(): String = savedRowsJson(dao.ops())
 
     internal fun hasCreatedPost(accountId: String, postId: String): Boolean = dao.hasCreatedPost("account:$accountId", postId)
 
@@ -159,6 +159,17 @@ internal fun removedOpIds(changes: JSONObject): List<String> =
  * `local_ids` is read by nothing: Android has no journal or handoff of unsaved writes (a failed save stops the
  * phone at `StorageError` and the next start reads the disk).
  */
+/**
+ * Stored rows as `CoreReplica.restoreRecords` reads them: each the core's saved-row wrapper
+ * `{"id": key, "record_format": 1, "json": text}`, the text quoted as a string and never parsed. Without the key
+ * a row stored under A whose record is B reached core as B alone: beside a real B the first body was kept, and
+ * removals of B left A to come back at the next start (r16 medium). A row an older Chorus wrote (its
+ * `JSONObject` text) is a bare record inside the wrapper, as before.
+ */
+internal fun savedRowsJson(rows: List<StoredOp>): String = rows.joinToString(prefix = "[", postfix = "]") {
+    """{"id":${JSONObject.quote(it.id)},"record_format":1,"json":${JSONObject.quote(it.json)}}"""
+}
+
 internal class RecordPacket(val rows: List<StoredOp>, val removed: List<String>, val meta: String?, val hlc: String) {
     companion object {
         /** Refuses anything but a version 2 packet of format 1 rows, before anything is written. */

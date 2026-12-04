@@ -820,9 +820,15 @@ class Chorus private constructor(private val ctx: Context) {
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                // the host's look at a frame is disposable: text it can't read still goes to core, which decides
+                // routed by its kind as core reads it, never by the host's decoder (r16 finding 3): an envelope
+                // core can't read one way is refused before anything here changes
+                val kind = FrameRoute.kind(text) ?: run {
+                    Log.w(TAG, "frame refused by core before routing; connecting again")
+                    transition(SyncLink.Event.Refused(n))
+                    return
+                }
+                // its fields, read here only for what the host does with them (typing, reads, errors, the welcome)
                 val frame = runCatching { JSONObject(text) }.getOrNull()
-                val kind = frame?.optString("t").orEmpty()
                 // too many frames: the server closes the socket; say so once (F10.7)
                 if (kind == "error" && frame?.optString("code") == "rate_limited") Notices.slowDown(null)
                 // an expired session, or this device signed out from another one: renew to tell which

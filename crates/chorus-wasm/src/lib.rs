@@ -386,6 +386,13 @@ pub fn new_id(now_ms: f64, random: &[u8]) -> Result<String, JsError> {
     Ok(chorus_core::id::new_id(now_ms as u64, r))
 }
 
+/// A frame's kind (`t`), read the way the core reads it: route by this, never by `JSON.parse`. An
+/// error is a refused frame (close the socket, connect again). `api::frame_kind`.
+#[wasm_bindgen(js_name = frameKind)]
+pub fn frame_kind(frame_json: &str) -> Result<String, JsError> {
+    wrap(api::frame_kind(frame_json))
+}
+
 /// The older browser journal's entries a start may import as this device's own writes: their
 /// positions as a JSON array (`api::legacy_journal_own`; `node` is this device's clock node).
 #[wasm_bindgen(js_name = legacyJournalOwn)]

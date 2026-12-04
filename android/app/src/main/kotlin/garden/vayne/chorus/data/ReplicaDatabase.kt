@@ -23,8 +23,9 @@ interface ReplicaDao {
     @Query("SELECT v FROM kv WHERE k = :key")
     fun get(key: String): String?
 
-    @Query("SELECT json FROM ops ORDER BY id")
-    fun opJson(): List<String>
+    /** Every stored row with the key it is stored under (core checks the record is that key's). */
+    @Query("SELECT id, json FROM ops ORDER BY id")
+    fun ops(): List<StoredOp>
 
     @Query("SELECT COUNT(*) FROM ops")
     fun opCount(): Int

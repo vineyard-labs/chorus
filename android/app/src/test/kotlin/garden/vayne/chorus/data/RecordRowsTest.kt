@@ -245,6 +245,68 @@ class RecordRowsTest {
         }
     }
 
+    /**
+     * r16 medium: a row is handed to core with the key it is stored under, so a damaged row stored under A whose
+     * record is B is refused instead of opening as B (beside the real B the first body won, and a removal of B
+     * left A to come back at the next start). Matching rows, older ones included, open as before.
+     */
+    @Test fun aRowWhoseRecordIsAnotherIdsIsRefusedWhenOpened() {
+        val a = ReplicaKit.remoteOp(1, OTHER, 4, "stored under its own id")
+        val b = ReplicaKit.remoteOp(2, OTHER, 5, "the real b")
+        val ok = listOf(StoredOp(a.getString("id"), a.toString()), StoredOp(b.getString("id"), b.toString()))
+        CoreReplica.restoreRecords(DEVICE, NODE, ReplicaKit.meta(), savedRowsJson(ok), "").use { r ->
+            assertTrue(r.projection().contains("the real b"))
+        }
+        val damaged = ok + StoredOp("0193a123-4567-7000-8000-0000000000aa", b.toString())
+        try {
+            CoreReplica.restoreRecords(DEVICE, NODE, ReplicaKit.meta(), savedRowsJson(damaged), "").close()
+            fail("a row whose record is another id's was opened")
+        } catch (e: CoreException) {
+            assertTrue(e.toString(), e.toString().contains("holds the record of"))
+        }
+        // the text is quoted, never parsed: a record with escapes and wide numbers survives the wrapper
+        RoomFile.create(tmp.root, 2).use { f ->
+            f.putOp(PLAIN, plainRecord)
+            CoreReplica.restoreRecords(DEVICE, NODE, ReplicaKit.meta(cursors = mapOf(SPACE to 0, FSCOPE to 0)), f.opsJson(), "").use { r ->
+                val packet = JSONObject(r.takeRecordChanges())
+                assertEquals(0, packet.getJSONArray("ops").length())
+            }
+        }
+    }
+
+    /**
+     * r16 finding 3: the host routes by the kind core reads ([FrameRoute]). An Ops page with a second `t` read as
+     * typing to the host decoder, never reached core, and the caught after it moved the saved cursor past its row; now
+     * the envelope is refused before routing, and core refuses it and every later frame of that socket too.
+     */
+    @Test fun anEnvelopeReadTwoWaysIsRefusedAndTheCaughtAfterItMovesNoSavedCursor() {
+        val row = ReplicaKit.remoteOp(1, OTHER, 4, "behind a second selector")
+        val page = ReplicaKit.page(SPACE, 4, row.toString())
+        val ambiguous = page.dropLast(1) + ""","t":"typing"}"""
+        val caught = """{"t":"caught","scope":"$SPACE","to":4,"digest":{"count":0,"xor":"00000000000000000000000000000000"}}"""
+        assertEquals(null, FrameRoute.kind(ambiguous))
+        assertEquals(null, FrameRoute.kind("""{"t":"pong","t":"ops"}"""))
+        assertEquals("ops", FrameRoute.kind(page))
+        assertEquals("caught", FrameRoute.kind(caught))
+        RoomFile.create(tmp.root, 2).use { f ->
+            CoreReplica.restoreRecords(DEVICE, NODE, ReplicaKit.meta(), "[]", "").use { r ->
+                r.connect(CLOCK, "tok")
+                r.onFrameRecords(ReplicaKit.welcome("e1", false), 5_000)
+                save(f, r.takeRecordChanges())
+                val before = JSONObject(f.value("meta")!!).getJSONObject("cursors").getInt(SPACE)
+                for (frame in listOf(ambiguous, caught)) {
+                    try {
+                        r.onFrameRecords(frame, 5_001)
+                        fail("applied: $frame")
+                    } catch (_: CoreException) {}
+                }
+                save(f, r.takeRecordChanges())
+                assertEquals(before, JSONObject(f.value("meta")!!).getJSONObject("cursors").getInt(SPACE))
+                assertFalse(r.projection().contains("behind a second selector"))
+            }
+        }
+    }
+
     /** `Store.save`: the packet read first ([RecordPacket] refuses before anything is written), then one transaction. */
     private fun save(f: RoomFile, changesJson: String) {
         val packet = RecordPacket.parse(changesJson)

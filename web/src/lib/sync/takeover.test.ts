@@ -40,6 +40,7 @@ vi.mock('./keep', () => ({ keepEverything: async () => false, fillFiles: async (
 vi.mock('./snapshot', () => ({ readSnapshot: () => null }));
 vi.mock('../core/pkg/chorus_wasm.js', () => ({
   newId: () => 'id',
+  frameKind: (text: string) => String((JSON.parse(text) as { t: unknown }).t),
   WebReplica: {
     begin: () => ({
       ...(log.push('begin'), {}),

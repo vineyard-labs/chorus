@@ -1,6 +1,6 @@
 // The web sync client: owns the core replica, talks to /api/v1/sync, persists write-behind.
 // Durable protocol logic is in chorus-core (WebReplica); ephemeral typing stays in TypeScript.
-import { WebReplica, legacyJournalOwn, newId } from '../core/pkg/chorus_wasm.js';
+import { WebReplica, frameKind, legacyJournalOwn, newId } from '../core/pkg/chorus_wasm.js';
 import type { SwitchRow } from '../front.svelte';
 import { claimGeneration, fenceHolds, FenceLost, isLegacyRow, isSavedRow, loadCommit, loadHead, loadOps, onBehalf, onStorageWait, readChanges, save, saveDevice, saveSnapshot, type Changes, type DeviceRecord, type Fence, type Head, type LegacyRow, type RecordChanges, type SavedRow, type SignedOut, type Snapshot, type StorageWait, type StoredRow } from './persist';
 import { forgetJournalled, journalled, journalRows, latestRows } from './journal';
@@ -1431,13 +1431,24 @@ export class SyncClient {
     ws.onmessage = (ev) => {
       if (this.ws !== ws) return;
       this.heard = Date.now(); // any frame is life (the heartbeat)
-      // read here only to route it (typing, reads, errors, the welcome); the core reads the text itself
-      // and decides, so a frame this can't read still goes to the core (and is refused there)
+      // routed by its kind as the core reads it (`frameKind`), never by JSON.parse, which keeps one of
+      // two `t` keys: an Ops page that read as typing here never reached the core, and a later caught
+      // moved the cursor past it (r16 finding 3). An envelope the core can't read one way is refused,
+      // pong included, before anything here changes.
+      let kind: string;
+      try {
+        kind = frameKind(ev.data as string);
+      } catch (e) {
+        this.refused(ws, e);
+        return;
+      }
+      // its fields, read here only for what this tab does with them (typing, reads, errors, the welcome)
       let frame: Record<string, any> = {}; // eslint-disable-line @typescript-eslint/no-explicit-any
       try {
         const f: unknown = JSON.parse(ev.data as string);
         if (f && typeof f === 'object' && !Array.isArray(f)) frame = f as Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
       } catch { /* the core refuses it below */ }
+      frame.t = kind;
       if (frame.t === 'pong') return; // says nothing more
       if (frame.t === 'typing') {
         this.receiveTyping(frame as TypingFrame);

@@ -212,8 +212,14 @@ android/
     records the core reads as they are until a save rewrites them. There is no destructive fallback, so an older
     build refuses to open version 2 and leaves the file; a failed upgrade leaves version 1 (the open helper's
     transaction). The SQLCipher key and the plaintext-copy migration are unchanged.
-  - Every frame is the core's wire string, sent unchanged and in order; the typing frame is encoded once. The
-    host's look at an incoming frame tolerates text it can't read: the core decides.
+  - Every frame is the core's wire string, sent unchanged and in order; the typing frame is encoded once. An
+    incoming frame is routed by its kind as the core reads it (`frameKind`, `FrameRoute`), never by
+    `JSONObject`, which keeps one of two `t` keys: an envelope the core can't read one way (not an object, a
+    top-level key twice, no string `t`) is a refused frame before the host routes or changes anything, and
+    `onFrameRecords` refuses it too (r16 finding 3). The web does the same with `frameKind`.
+  - Opening hands the core each row with the key it is stored under, as the saved-row wrapper
+    (`savedRowsJson`: `{"id": key, "record_format": 1, "json": text}`, the text quoted, never parsed), so a row
+    stored under one id whose record is another's is refused instead of opening as the other (r16 medium).
   - A frame `onFrameRecords` refuses closes the socket (`SyncLink.Event.Refused`). The next connect comes after
     the backoff, and its hello, made on the store thread after the earlier pages' saves, resumes from the saved
     cursor. Until an `ops` page or `caught` is accepted again (`Event.Accepted`), a welcome resets neither the

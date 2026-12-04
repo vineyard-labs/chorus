@@ -25,8 +25,11 @@ internal class RoomFile private constructor(val file: File, val conn: Connection
     fun values(): List<Pair<String, String>> = rows("SELECT k, v FROM kv ORDER BY k")
     fun value(k: String): String? = values().firstOrNull { it.first == k }?.second
 
-    /** `Store.opsJson`: the stored texts joined, never parsed. */
-    fun opsJson(): String = ops().joinToString(prefix = "[", postfix = "]") { it.second }
+    /** `Store.opsJson`: each stored text in its key's wrapper ([savedRowsJson]), never parsed. */
+    fun opsJson(): String = savedRowsJson(ops().map { StoredOp(it.first, it.second) })
+
+    /** Version 1's `Store.opsJson`: the stored texts joined, for the legacy reader. */
+    fun bareOpsJson(): String = ops().joinToString(prefix = "[", postfix = "]") { it.second }
 
     private fun rows(sql: String): List<Pair<String, String>> = conn.createStatement().use { s ->
         s.executeQuery(sql).use { r -> buildList { while (r.next()) add(r.getString(1) to r.getString(2)) } }

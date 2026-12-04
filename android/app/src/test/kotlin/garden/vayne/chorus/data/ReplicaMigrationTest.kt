@@ -114,6 +114,6 @@ class ReplicaMigrationTest {
     /** The old reader and the record reader over the same stored texts. */
     private fun reopen(f: RoomFile): Pair<CoreReplica, CoreReplica> {
         val (meta, rows, hlc) = Triple(f.value("meta").orEmpty(), f.opsJson(), f.value("hlc").orEmpty())
-        return CoreReplica.restore(DEVICE, NODE, meta, rows, hlc) to CoreReplica.restoreRecords(DEVICE, NODE, meta, rows, hlc)
+        return CoreReplica.restore(DEVICE, NODE, meta, f.bareOpsJson(), hlc) to CoreReplica.restoreRecords(DEVICE, NODE, meta, rows, hlc)
     }
 }

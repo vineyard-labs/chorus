@@ -56,11 +56,12 @@ const ENGINE: &[&str] = &[
     "dismiss_issue",
 ];
 
-/// What Android may ask of the `ops` table: the rows the one restore reads, their count, and
+/// What Android may ask of the `ops` table: the rows the one restore reads (with the key each is
+/// stored under, which the core checks against the record, r16), their count, and
 /// whether this account's own post was committed (a durability check that returns a boolean and
 /// shows nothing, `Chorus.journalPostCommitted`).
 const ANDROID_OPS_QUERIES: &[&str] = &[
-    "SELECT json FROM ops ORDER BY id",
+    "SELECT id, json FROM ops ORDER BY id",
     "SELECT COUNT(*) FROM ops",
     "SELECT EXISTS(SELECT 1 FROM ops WHERE json_extract(json, '$.kind') = 'post.create' AND json_extract(json, '$.scope') = :scope AND json_extract(json, '$.entity_id') = :postId)",
 ];

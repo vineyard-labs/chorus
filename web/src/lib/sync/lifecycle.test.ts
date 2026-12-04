@@ -36,6 +36,7 @@ vi.mock('./snapshot', () => ({ readSnapshot: () => null }));
 const sessions: string[] = [];
 vi.mock('../core/pkg/chorus_wasm.js', () => ({
   newId: () => 'id',
+  frameKind: (text: string) => String((JSON.parse(text) as { t: unknown }).t),
   WebReplica: {
     begin: () => ({
       addRecords() {}, indexStep: () => true, adopt: () => true, setWindow() {}, setFence() {}, disconnect() {},
