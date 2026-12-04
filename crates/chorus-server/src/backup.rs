@@ -3773,35 +3773,40 @@ fn retire_rollback_file(root: &HeldDir<'_>, name: &OsStr, file: &File) -> anyhow
 }
 
 fn rotate_pre_migration_in(root: &HeldDir<'_>, live_instance: &str, work: &PinnedDir) -> anyhow::Result<usize> {
-    let mut found = Vec::new();
+    let mut published = Vec::new();
     // An old staged copy is removable only when its readable database identifies this
     // installation. An interrupted write without that evidence stays for operator recovery.
     for name in root.names()?.flatten() {
         let Some(text) = name.to_str() else { continue };
-        let staged = is_unfinished_pre_migration_name(text);
-        if !staged && !is_pre_migration_name(text) {
+        if is_pre_migration_name(text) {
+            published.push(name);
+            continue;
+        }
+        if !is_unfinished_pre_migration_name(text) {
             continue;
         }
         let Ok(file) = root.read(&name) else { continue };
-        if staged
-            && !file
-                .metadata()
-                .and_then(|meta| meta.modified())
-                .ok()
-                .and_then(|at| at.elapsed().ok())
-                .is_some_and(|age| age >= UNFINISHED_AFTER)
-        {
-            continue;
-        }
-        if rollback_instance_from_held(&file, work).as_deref() != Some(live_instance) {
-            continue;
-        }
-        if staged {
+        let old = file
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|age| age >= UNFINISHED_AFTER);
+        if old && rollback_instance_from_held(&file, work).as_deref() == Some(live_instance) {
             let _ = retire_rollback_file(root, &name, &file);
-        } else {
-            found.push((name, file));
         }
     }
+    if published.len() <= KEEP_PRE_MIGRATION {
+        return Ok(0);
+    }
+    let mut found: Vec<_> = published
+        .into_iter()
+        .filter_map(|name| {
+            let file = root.read(&name).ok()?;
+            let instance = rollback_instance_from_held(&file, work)?;
+            (instance == live_instance).then_some((name, file))
+        })
+        .collect();
     // `pre-migrate-<unix ms>.db`: the name sorts by age
     found.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let excess = found.len().saturating_sub(KEEP_PRE_MIGRATION);
@@ -4528,6 +4533,22 @@ mod tests {
     /// M4 (round 2): pre-migration snapshots are a rollback aid for the newest upgrades, not an
     /// archive: once a nightly snapshot on the current schema exists the oldest of them rotate away
     /// (the newest two stay), so a purge's target does not live on in every one ever written.
+    #[test]
+    fn rollback_retention_sweeps_an_aged_stage_without_excess_published_copies() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let tree = private_fs::Tree(target.join(format!("backup-aged-rollback-{:016x}", rand::random::<u64>())));
+        let cfg = empty_data_dir(&tree.0);
+        let db = db::open(&cfg.db_path()).unwrap();
+        capture_pre_migration(&cfg, &db).unwrap();
+        let stage = cfg.backup_dir().join(rollback_stage_name(1));
+        db::backup_to(&db, &stage).unwrap();
+        let aged = std::time::SystemTime::now() - UNFINISHED_AFTER - Duration::from_secs(60);
+        File::options().write(true).open(&stage).unwrap().set_times(fs::FileTimes::new().set_modified(aged)).unwrap();
+
+        assert_eq!(rotate_pre_migration(&cfg).unwrap(), 0);
+        assert!(!stage.exists());
+    }
+
     #[test]
     fn a_nightly_snapshot_rotates_only_its_installations_old_pre_migration_copies() {
         let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);

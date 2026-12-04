@@ -237,6 +237,10 @@ leave the same image under both names. The age sweep uses the same installation 
 Rollback retention reads SQLite from a private copy of the opened file, confirms the selected
 identity before moving it out of the published namespace, and checks the moved identity before
 unlinking. A move with an unexpected identity leaves the file intact.
+Rollback retention needs temporary space for one full rollback image and reads each candidate
+in full when deciding which published copies can be removed, on both Unix and Windows. With
+two or fewer published names it skips those reads. Old staged images still get checked for
+cleanup. The hard-link publication path verifies the linked identity before allowing migration.
 
 **Recheck 2026-12-04 (round 14b, Opus).** Clean for the round: no Blocker or High. The Medium and
 the two actionable Lows are fixed. A fenced pool no longer makes the nightly report a failed

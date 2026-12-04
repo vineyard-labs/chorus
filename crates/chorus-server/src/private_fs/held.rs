@@ -367,10 +367,22 @@ impl<'parent> HeldDir<'parent> {
         target: &str,
         expected: super::EntryId,
     ) -> io::Result<()> {
+        self.publish_file_with(source, target, expected, || self.rename_no_replace(source, target))
+    }
+
+    fn publish_file_with(
+        &self,
+        source: &str,
+        target: &str,
+        expected: super::EntryId,
+        rename: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        #[cfg(not(unix))]
+        let _ = target;
         if !self.matches_file(source, expected)? {
             return Err(io::Error::other("the staged rollback database was replaced"));
         }
-        let result = self.rename_no_replace(source, target);
+        let result = rename();
         #[cfg(unix)]
         if let Err(error) = &result
             && (error.kind() == io::ErrorKind::Unsupported
@@ -378,8 +390,12 @@ impl<'parent> HeldDir<'parent> {
                 || error.raw_os_error() == Some(rustix::io::Errno::INVAL.raw_os_error()))
         {
             fs::linkat(&self.file, source, &self.file, target, AtFlags::empty())?;
-            if self.matches_file(target, expected)? && self.matches_file(source, expected)? {
-                self.sync()?;
+            if !self.matches_file(target, expected)? {
+                // There is no exclusive move available to undo this link. Preserve both names.
+                return Err(io::Error::other("the staged rollback database changed during publication"));
+            }
+            self.sync()?;
+            if self.matches_file(source, expected).unwrap_or(false) {
                 let _ = self.remove_file(source);
             }
             return Ok(());
@@ -437,4 +453,45 @@ fn is_link(info: &std::fs::Metadata) -> bool {
     }
     #[cfg(not(windows))]
     info.is_symlink()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::private_fs::{EntryId, Tree, pin_trusted_dir};
+
+    #[test]
+    fn pre_migration_hard_link_fallback_preserves_collisions_and_checks_the_linked_identity() {
+        use std::io::Write;
+        let base = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = Tree(base.join(format!("rollback-link-fallback-{:016x}", rand::random::<u64>())));
+        std::fs::create_dir(&root.0).unwrap();
+        let pinned = pin_trusted_dir(&root.0).unwrap();
+        let dir = pinned.directory();
+        let mut staged = dir.create_file("stage").unwrap();
+        staged.write_all(b"captured rollback").unwrap();
+        staged.sync_all().unwrap();
+        let id = EntryId::of_handle(&staged).unwrap();
+        dir.create_file("occupied").unwrap().write_all(b"older rollback").unwrap();
+        let unsupported = || Err(io::ErrorKind::Unsupported.into());
+        let collision = dir.publish_file_with("stage", "occupied", id, unsupported).unwrap_err();
+        assert_eq!(collision.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(root.0.join("occupied")).unwrap(), b"older rollback");
+        assert!(dir.matches_file("stage", id).unwrap());
+
+        let result = dir.publish_file_with("stage", "mismatch", id, || {
+            std::fs::rename(root.0.join("stage"), root.0.join("displaced"))?;
+            dir.create_file("stage")?.write_all(b"replacement")?;
+            unsupported()
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(root.0.join("stage")).unwrap(), b"replacement");
+        assert_eq!(std::fs::read(root.0.join("mismatch")).unwrap(), b"replacement");
+        assert!(dir.matches_file("displaced", id).unwrap());
+
+        dir.publish_file_with("displaced", "published", id, unsupported).unwrap();
+        assert!(dir.matches_file("published", id).unwrap());
+        assert!(!dir.has_entry("displaced").unwrap());
+        assert_eq!(std::fs::read(root.0.join("published")).unwrap(), b"captured rollback");
+    }
 }
