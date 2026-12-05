@@ -933,7 +933,7 @@ accepted head holds. It can withhold a *new* automatic action (a link step, gran
 historical regrant or promotion), because refusing is always allowed. While a row of the
 current epoch is unknown, the device holds its writes in that space as for a due rotation
 (`pending_seal`, outbox held, the guest waiting line). It repairs by exact reference and
-asks the surviving own devices for their testimony again (Sign-out boundary). After one full
+asks the surviving own devices for their testimony again (Rebuilding after an own-device sign-out). After one full
 repair it offers the warned incomplete-keys Ask. A successor this device writes for other,
 positive reasons lists each unknown row with its existing source (never `admit`) and gives it
 no wrap. Listing the row conveys no new secret or endorsement. A device that
@@ -1042,6 +1042,19 @@ authorizing epoch (at start, its founding or current member term; in an internal
 owner's founding term). Check it against that author's exact eligible admission. Signing
 again under the same account root after rejoining cannot validate a record from its old term.
 
+To share a retirement, record
+`["retired",writer,space,account,term,endOp]`. Resolve the exact applied end op
+(e.g. `space.leave`), subject, space and prior open term. Fold that interval's membership
+ops in sync order with the normal membership rules; an unrelated leave, stale op, bare id
+or channel-view change cannot end the term. Verify against a complete space log on the next
+full sync, including after restore. While repair is incomplete, hold affected writes locally
+and offer the incomplete-keys Ask. When a complete refold fails to reproduce the end, remove
+that row from the live register by CAS with the refold result and recheck the independently
+signed admission. A real end continues to veto even if a later join has the same account id.
+A server that still presents a coherent false history is within §1.3's freshness limit.
+When the plain log and a signed guest reduction disagree, losing the false plain veto does
+not undo the signed reduction; the new role still requires a member's fresh admission.
+
 **Deciding each successor row (initial write and retry).** Start from the accepted parent's
 listed rows and the detached admissions this device knows. For each account independently:
 
@@ -1069,40 +1082,6 @@ private cut: the *device* must verify its explicit refusal of that dependency. T
 cannot certify that local decision. A detached record the server cannot establish as an
 admission does not expand the parent roster. A `leave` additionally needs at least one
 proved loss of last access. Another account's end satisfies none of these per-row checks.
-
-A plain membership projection can stop writes immediately. To share a retirement, record
-`["retired",writer,space,account,term,endOp]`. Resolve the exact applied end op
-(e.g. `space.leave`), subject, space and prior open term. Fold that interval's membership
-ops in sync order with the normal membership rules; an unrelated leave, stale op, bare id
-or channel-view change cannot end the term. Verify against a complete space log on the next
-full sync, including after restore. While repair is incomplete, hold affected writes locally
-and offer the incomplete-keys Ask. When a complete refold fails to reproduce the end, remove
-that row from the live register by CAS with the refold result and recheck the independently
-signed admission. A real end continues to veto even if a later join has the same account id.
-A server that still presents a coherent false history is within §1.3's freshness limit.
-When the plain log and a signed guest reduction disagree, losing the false plain veto does
-not undo the signed reduction; the new role still requires a member's fresh admission.
-
-On an own-device sign-out, the old register is input to reconciliation, never a surviving
-device's testimony just because it was carried. Stop using that generation's aggregate.
-Each surviving device can re-attest **its own locally journaled** cuts under the new root.
-The rotator seeds the replacement with its own journal and independently reproduced end
-ops. Before a surviving device uses any carried permission, it must re-attest its own
-journal for every space it has one for. It does this the first time it is online after it
-verifies the own-device revocation, unioning in its own observations. Imported
-rows or cached aggregates cannot be signed again as local observations. A replacement
-device with no journal contributes no pre-sign-out cut. Discard observations solely from
-the revoked device; a reproduced membership end remains effective on its own evidence.
-Never trust an old op's claimed device id for this rebuild: the old root MAC was shared.
-Until a survivor supplies an eligible cut, refs below the applicable revocation are
-**unknown**, not denied (Only positive evidence). They authorize no new link step, grant,
-rewrap or historical regrant. Rows this device already accepted on its head keep their
-status. Writes that depend on those refs are held, the device asks the survivors named in
-the old register's provenance for testimony again, and after one full repair it offers the
-incomplete-keys Ask. Published branch conflicts require their exact paths to be reconciled.
-A surviving device keeps its journal across Forget and ordinary rotations. If the only
-witness is gone, current access can be vouched by the warned Ask or fresh Give keys;
-historical grant authority requires independent evidence. Already held keys stay readable.
 
 **Holders and counting signatures.** On an accepted epoch m, H(m) consists of its vouched or
 validated roster rows and the recipients of counting admission grants for *that statement*.
@@ -1213,7 +1192,7 @@ permitted ref only when the ref lies in **its own** digest-checked space prefix 
 observation. Bind its generation, cutoff, digest and frozen-head exclusion together. For
 equal earliest cutoffs apply each tied frozen-head exclusion. Persist imported bounds as
 such, never re-attest them as local observations, and retain established exclusions when
-more testimony arrives. Recompute eligibility on own-device revocation as above. If the
+more testimony arrives. Recompute eligibility as in **Rebuilding after an own-device sign-out**. If the
 local journal exists but its prefix or frozen path cannot be verified, repair and hold as
 unknown; a peer cannot substitute its cutoff. The device must reproduce the selected digest
 and locate the ref in that prefix. A ref above the bound is not added. It stays unpermitted on this device, and
@@ -1451,7 +1430,7 @@ batches) and does not accept it, seal under it, checkpoint it, grant it or wrap 
 it until the server acknowledges it `applied`. Messages written meanwhile, and every message
 written before a chat's first epoch is applied, wait in `pending_seal` (§3.7), never sent plain.
 Refused `conflict` (a second successor of one epoch, a number taken, `members` naming an account
-not a participant, or a `leave` that nothing absent is left out of, below), the device forgets
+not a participant, or a `leave` with no evidenced end of last access for any omitted holder), the device forgets
 the key, syncs, applies Link or ask (including the restart boundary) and then
 writes again on top only what is due there
 now:
@@ -1591,6 +1570,27 @@ must verify under the applied root, or the original root on the adopted chain wi
 exact version bound by the current carry. Updates under a new root start from the carried
 version as specified below.
 
+**Rebuilding after an own-device sign-out.** The old register is input to reconciliation, never a surviving
+device's testimony just because it was carried. Stop using that generation's aggregate.
+Each surviving device can re-attest **its own locally journaled** cuts under the new root.
+The rotator seeds the replacement with its own journal and independently reproduced end
+ops. Before a surviving device uses any carried permission, it must re-attest its own
+journal for every space it has one for. It does this the first time it is online after it
+verifies the own-device revocation, unioning in its own observations. Imported
+rows or cached aggregates cannot be signed again as local observations. A replacement
+device with no journal contributes no pre-sign-out cut. Discard observations solely from
+the revoked device; a reproduced membership end remains effective on its own evidence.
+Never trust an old op's claimed device id for this rebuild: the old root MAC was shared.
+Until a survivor supplies an eligible cut, refs below the applicable revocation are
+**unknown**, not denied (Only positive evidence). They authorize no new link step, grant,
+rewrap or historical regrant. Rows this device already accepted on its head keep their
+status. Writes that depend on those refs are held, the device asks the survivors named in
+the old register's provenance for testimony again, and after one full repair it offers the
+incomplete-keys Ask. Published branch conflicts require their exact paths to be reconciled.
+A surviving device keeps its journal across Forget and ordinary rotations. If the only
+witness is gone, current access can be vouched by the warned Ask or fresh Give keys;
+historical grant authority requires independent evidence. Already held keys stay readable.
+
 **Register carry (D-493, E5 amendment to §4.11 test 4).** The rotating device syncs its
 account, then names one applied register for every space it knows is initialized, even
 across Forget. The server checks eligibility and digest of a *named* version. It applies
@@ -1598,8 +1598,8 @@ the root even if a register changed or was initialized while the batch was in fl
 exact-set comparison. At application start each space's new-root CAS base at its carried
 digest, null if omitted. Old-root writes now receive `stale_key`. A surviving device with
 a racing applied update replays its still-valid journal entries against that base under
-the new root. Duplicate attestations add nothing. An own-device sign-out must rebuild
-as in Role transitions before treating carried data as eligible.
+the new root. Duplicate attestations add nothing. Follow **Rebuilding after an own-device sign-out**
+before treating carried data as eligible after such a revocation.
 
 Readers verify the complete authenticated carry and sync the account log. Compare against
 known register versions (including pins, checkpoint limits and old-root changes in that
@@ -1989,6 +1989,10 @@ missing or pending peer key alone cannot establish that observation
 (D-491: nothing the person writes there reaches anyone the DM doesn't name); a device left out by a writer who didn't count its grant,
 or whose holding rested on a key its granter has since signed out (Two authorities), reads no
 new messages until a person gives it keys.
+The operator can deliver B's revoking root before an already applied E41. A device that
+freezes E40 then refuses B's grant of E40. If that grant was Y's only admission carried
+into E41 and Y received its key, the device can drop Y on `revoke`. Y loses access to new
+messages until a member uses Give keys. Previously held keys remain readable.
 
 **Test vectors to come** (`fixtures/keys/`, E5; each with the decision it checks):
 
@@ -2645,10 +2649,13 @@ a person's action on one device, which writes them in the same push (§4.11). Fi
 wait, §4.4), pushes the epoch record with nothing that depends on
 it, and writes nothing sealed or wrapped under the new key until the server acknowledges the
 record `applied`. On `conflict` it forgets its key, adopts the winner and reseals anything
-pending. A winning epoch publishes its authorized wraps in the same op: a root its `wraps` to its whole roster and the
+pending. For roots and audience/card epochs, the stage 1/2 guarantee applies:
+A winning epoch carries in the same op what every holder needs to adopt it, so it
+strands nobody if its writer stops right after: a root its `wraps` to its whole roster and the
 recovery keys made with it (`recovery`); an audience or card epoch its `ring`, which every device of the
-account opens (follower grants are then `keys::due`'s on any of them); a space epoch its `grants`
-to validated recipients with verified exchange keys (§4.4). The space sender applies the current write decision even after a winning epoch. Every record that depends on an epoch names it
+account opens (follower grants are then `keys::due`'s on any of them).
+A space epoch carries `grants` to validated recipients with verified exchange keys. A row
+can remain unwrapped under §4.4 rule 3. The space sender applies the current write decision even after a winning epoch. Every record that depends on an epoch names it
 (`key.wrap.kid`, `key.device.epoch`,
 `key.recovery.epoch`, `key.audience.root`, `key.token.root`, `key.sealed.kid`, `key.grant.kid`,
 `key.space_grant.kid`, an envelope's `k`), and the server refuses one whose epoch is not an
@@ -4229,7 +4236,7 @@ Record the measurements in NOTES.md; if a budget fails, E1 says what to change b
 | **E2** Root and devices (stage 1) | Seal keys registered after redeem, the call repeatable to add or replace the approval tag; `key.root` with signing keys, `p`, `at`, `self`, `chain`, `mac`, `wraps` and `roster` (with their own server checks), `revoked` and `recovery`; who holds a root (roster and additions) and the rotation's roster (§4.2); adoption by the `prev` chain; `key.wrap`, `key.device` with `link`, `key.recovery {code}`; `keys::due`'s root part (wraps to additions; each device adding again what it added, the Link's maker included); reset roots listed under Sync issues and never adopted; Link with the fragment secret (the QR encoder moved into core); approving a device by the typed secret code with its tag and proof; recovery anchored in the code's secret; the new recovery code offered at sign-out and carried in the rotation's root; setup with the code; restore with the code; sign-out rotation of the root; `caps`, the gate and `welcome.read_only` | On the emulator and the web against an isolated demo server: a second device links by QR and reads; a third links while the second signs a fourth out without having seen the third, and gets the newest root from the Link's maker; with all signed out, a new one restores with the code; a build without `seal1` gets no envelope, its push is refused and its welcome says `upgrade_required`; every stage 1 fixture of §11.2 passes; privacy_audit a32, a37, a57, and a47's root and device cases |
 | **E3** Private data (stage 1) | `P`, changing with the root (older values read through `prev`); the internal space's channels and messages under `P` while it has never had a guest (no space epochs); asides and members-only messages there, `mentions`, prefs, drafts, stages, front notes, the private names (§2.2), profile parts whose audience is private, sort keys, sigils, proxy tags; **files** of everything sealed here; `must_seal` and `stale_key` for `P` by the root's `p`; device-side exports; the server's exports refused for sealed data | A scan of the demo database after writing a private entry, aside, pref, note and photo on a sealed account finds no canary text and no plain file bytes; after a sign-out, older private values still open on the remaining devices and new ones are sealed under the new `P`; a device's export equals the server's export of the same data on a plain copy of the account (fixture); privacy_audit a38, a44 |
 | **E4** Views and audiences (stage 2) | Auth shapes and statements of §4.9; numbered family snapshots, since-scoped additions and named removals; signed acceptances; each key change as one batch applied whole or refused; one digest-bound carry and one post fingerprint per root, named by the root (D-338); refused writes redone under the current root, never renewed; conservative P fallback with stable display; explicit post audience restatement before an edit, and item keys changed only with visibility; private and shared-audience posts, files and keys; filtered key views; cards and heir selectors with the identity release gate; the account card, with `account.set`'s `display_name`, `avatar_blob` and `avatar_key` sealed under the card key from the account's first `key.audience` (plain until then, D-340); default handles; sealed feed name leaves and three-valued server filters; Android, push and inbox text on devices | All stage 2 fixtures below pass on core, wasm, WebCrypto, UniFFI and the SW where applicable; privacy_audit a33–a35, a42, a46, a47's account cases, a50, a51, a54, a55, a58–a65 and the reveal property test pass; concurrent actions never widen and are never lost silently: the server refuses a key change only where it would widen, an addition left out is made again and a late audience change is listed for the person; a friend's profile/posts open offline and switch notifications render names |
-| **E5** Spaces (stage 3) | `key.sealed`; an internal space's own epochs from its first guest; Signed space epochs (start, leave, join without history, revoke) with their `after` and `grants`, grants delivered to every member, per-device checkpoints carried by `key.carry`, link or ask, §4.4 signed sources, roles and terms, branch-scoped journal union, bounded state/register trees, qualifying wraps and sticky reading, member check and warned Ask, the server's `conflict` and `stale_key` on epochs and grants, asks opened by the person, successors after a leave or another member's revoking change, Left out and Give keys, the `seal3` gate, space card keys, the owner's Seal now with its list, sealed-scope memory, guests, files in spaces | Two accounts chat on an isolated demo with the server holding only ciphertext (scan); a removed member's keys don't open a message written after; a joiner without `history` can't open earlier ciphertext of that epoch; privacy_audit a36, a47's space cases, a49; the chaos test (SYNC §9.3) runs with key ops and envelopes |
+| **E5** Spaces (stage 3) | `key.sealed`; an internal space's own epochs from its first guest; Signed space epochs (start, confirmed restart after total key loss, leave, join without history, revoke) with their `after` and `grants`, grants delivered to every member, per-device checkpoints carried by `key.carry`, link or ask, §4.4 signed sources, roles and terms, branch-scoped journal union, bounded state/register trees, qualifying wraps and sticky reading, member check and warned Ask, the server's `conflict` and `stale_key` on epochs and grants, asks opened by the person, successors after a leave or another member's revoking change, Left out and Give keys, the `seal3` gate, space card keys, the owner's Seal now with its list, sealed-scope memory, guests, files in spaces | Two accounts chat on an isolated demo with the server holding only ciphertext (scan); a removed member's keys don't open a message written after; a joiner without `history` can't open earlier ciphertext of that epoch; privacy_audit a36, a47's space cases, a49; the chaos test (SYNC §9.3) runs with key ops and envelopes |
 | **E6** Seal in place (stage 4) | `/ops/{id}/seal`, `/ops/seal` with files, `resealed` frames and cursor with the compare, history epochs, projections regenerated, FTS dropped, plain blobs deleted, `secure_delete`, checkpoint and `VACUUM`, `seal-status` with `--scan`, the deletion script | On a copy of the live database: the run completes, the scan finds no plain content for sealed accounts, no free pages and an empty WAL, and lists the rest; a backup taken after is restored and scanned; the owner runs the deletion; privacy_audit a39, a45 |
 | **E7** Friends (stage 4) | `key.recovery {shares}`, `key.share`, requests and releases (`recovery_release` records, their wrap and the subset search), one typed secret code per holder and the `tags` list, the split's own anchor, the recovery order of §5.8 step 7, the request shown and cancellable on the account's own devices | A restore with 2 of 3 friends on a demo; releases open only on the new device; privacy_audit a41, a48 |
 | **E8** Tokens (stage 4) | Content tokens with `key.token`, `chorus-open`, the overlay fragment key, webhooks and SSE with envelopes | A webhook consumer reads a message through the helper; the overlay shows names; revoking the token rotates; privacy_audit a40, a43 |

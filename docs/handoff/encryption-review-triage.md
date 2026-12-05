@@ -1206,3 +1206,9 @@ Claude Opus 5.5 reviewed `efee36a6` and found all six r7 findings closed. Revisi
 | M1 · Q61 pending and history loss only disclosed | Recorded the owner's D-495/Q61 and D-497/Q62 answers. Starting requires confirmation of the roster and of lost history. | `internal_owner_reset_restart` |
 | M2 · first wrap blocked after admitter leaves | Rule 3 accepts an admission the issuer validated on its own L1 path while the signer counted. Ask and L2 still require independent evidence from a known current member. | `first_wrap_after_admitter_leaves`, `unwrapped_keep_is_not_admission` |
 | M3 · unchecked recipient keys at restart | The confirmation shows comparison status per recipient and offers the §4.7 fingerprint comparison. What is left names the first-contact substitution risk. | `shared_sole_member_reset_restart` compares G1 only |
+| L1 · misplaced paragraphs and stale references | Retirement evidence follows Role transitions. The three rebuild references name Rebuilding after an own-device sign-out. | §4.4 |
+| L2 · stale `leave` refusal | A `leave` needs an evidenced end of last access for an omitted holder. | Own epochs, Server apply and §4.8 agree |
+| L3 · stage 1/2 guarantee weakened | Restored the signed-off wording for roots and audience/card epochs. Space rows may still be unwrapped. | §4.8 Epochs go alone |
+| L4 · operator ordering can cost a member access | What is left describes freezing E40 before delivery of E41 and recovery with Give keys. | `local_head_grant_veto` |
+
+These are design vectors for E5. Revision 9 awaits independent review.
