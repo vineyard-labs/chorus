@@ -1243,3 +1243,26 @@ Fixed 2026-12-06 by Claude Opus 5.5 (Foxglove), text only, no rule outside these
   remove an unrecognised guest first; a present member's device that still holds the parent refutes the restart
   and shows it in Sync issues.
 - L (rows): D-495 and D-497 have a bold lead-in and ENCRYPTION pointers; the owner's words are unchanged.
+
+## Stage 1 on this branch (checked 2026-12-06, Claude Opus 5.5)
+
+Stage 1 is signed off, but not on this branch. History (`git log --all -- docs/ENCRYPTION.md`):
+
+- Rewritten in round 4 (`366f0d93`), reviewed in rounds 5–12 (`reviews/stage1-r5-*` to `stage1-r11-*`), signed off at
+  `c91b6ed7` on `t3/stage1-concurrency-crash-fixes`; reopened for the web vault (rounds 13–16, `stage1-r13-astra` to
+  `stage1-r15-h`, owner D-345a one active tab) and signed off again by the orchestrator at `08587d5f` (2026-11-18,
+  after `stage1-vault-final-astra`; triage section "Stage 1 signed off (orchestrator, 2026-11-18)" on that branch).
+- On that branch stage 2 was then merged in (`ac606914`, `46874d5d`, `73b7c48f`) and reworked over eight more rounds
+  (D-348–D-365). Those rounds are not signed off: `stage-merge-r4-final-sol62` and `stage-merge-r5-hydrogen` say "not
+  sign off"; D-357 (durable history, Q30) was parked at `6b63f854` and gates E4 only.
+- None of those commits is an ancestor of `t3/revisit-lane-e`, `main` or `integration`. This branch's stage 1 text is
+  the round 4 rewrite plus three imports: `aa884992` (lane A's `upgrade_required` precedence), `e1e567a4` (the
+  signed-off recovery code and root MAC) and D-487. D-306–D-309, D-320–D-323, D-336, D-337 and D-343–D-345a are not
+  here; the owner rows D-341 and D-343–D-347 are on `integration` (`a1909a50`) but not here.
+
+So the status row did not just go stale: this branch does not hold the signed-off text. What is owed before E2 builds
+from this branch: bring stage 1's sections as signed off at `08587d5f` into this branch, keeping stage 2 (`f57633e3`)
+and stage 3 (r9 + the r9 fixes) as they are here, and have two model families check the result, read-only, with the
+question "did any signed-off statement of stages 1, 2 or 3 get lost or changed". No new design review of stage 1 is
+owed. Whether the unsigned stage merge rounds (D-348–D-365) come along is the orchestrator's choice: they gate E4,
+not E2. The status row now says this; it does not claim the text here is signed off.
