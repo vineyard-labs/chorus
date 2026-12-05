@@ -365,6 +365,8 @@ current draft.
 
 - **D-470/D-492/D-494 (H2).** An offered member signature can vouch for a carried row at Ask only with an embedded wrap to its recipient and no veto of its source. For a first wrap, the issuing device verifies a member admission independently of Ask or L2.
 
+- **D-473/D-494 (H3).** Omission requires positive evidence for that particular holder. A successor for an unrelated departure preserves a known row whose access cannot yet be resolved. The server compares omissions to the applied parent and participation intervals atomically (§4.4).
+
 ## Versions
 
 Pin here as they are adopted (tool/library → version → date → why).
