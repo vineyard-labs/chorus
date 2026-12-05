@@ -2875,6 +2875,12 @@ async fn poll_tallies_reach_live_devices_including_the_voter() {
 /// The next `ack` frame, feeding everything before it to the engine (which is what records a
 /// held op, so a second pump can send it again once its time has come).
 async fn next_ack(device: &mut Device) -> Frame {
+    next_ack_fed(device, true).await
+}
+
+/// [`next_ack`]; `feed_ack: false` keeps the ack itself from the engine: the answer of a batch
+/// pushed by hand, which the engine never had in flight and so takes nothing from (r17).
+async fn next_ack_fed(device: &mut Device, feed_ack: bool) -> Frame {
     loop {
         let next = {
             let ws = device.ws.as_mut().unwrap();
@@ -2883,6 +2889,9 @@ async fn next_ack(device: &mut Device) -> Frame {
         let Ok(Some(Ok(Message::Text(text)))) = next else { panic!("no ack arrived") };
         let frame: Frame = serde_json::from_str(&text).unwrap();
         let ack = matches!(frame, Frame::Ack { .. }).then(|| frame.clone());
+        if ack.is_some() && !feed_ack {
+            return frame;
+        }
         let out = device.engine.on_frame(&mut device.store, frame);
         device.send(out).await;
         if let Some(ack) = ack {
@@ -2958,7 +2967,9 @@ async fn a_dependent_of_a_held_op_is_held_in_the_same_batch() {
     let ops: Vec<Op> =
         [&held_file, &held_message, &unrelated].iter().map(|id| device.store.ops[*id].op().clone()).collect();
     device.send(vec![Frame::Push { batch: "installed-client".into(), ops, restore: false }]).await;
-    let ack = next_ack(&mut device).await;
+    // the engine never had this batch in flight: its answer settles nothing there (r17), so it is
+    // read, not fed; the engine's own flights carry the ops after the hold
+    let ack = next_ack_fed(&mut device, false).await;
     let results = match &ack {
         Frame::Ack { results, .. } => results.clone(),
         _ => unreachable!(),
@@ -2984,7 +2995,8 @@ async fn a_dependent_of_a_held_op_is_held_in_the_same_batch() {
             conn.query_row("SELECT EXISTS(SELECT 1 FROM op WHERE id=?1)", [&unrelated], |r| r.get(0)).unwrap();
         assert!(stored, "the unrelated op was accepted");
     }
-    // Upload the same bytes as this device, let the hold pass, send the two ops again: accepted.
+    // Upload the same bytes as this device, then the engine sends the two ops from its outbox
+    // (they are still pending there): accepted.
     assert!(upload(device.token.clone(), hash.clone()).await.is_success(), "the device proves it holds the file");
     device.engine.now = chorus_server::now_ms() + 31_000;
     let again = device.engine.pump(&device.store);
