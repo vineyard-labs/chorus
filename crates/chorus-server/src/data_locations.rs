@@ -674,6 +674,7 @@ pub const TABLES: &[Table] = &[
                  `backup_pool_initialized:<hash>` binds a SHA-256 key of each backup path to its random pool ID or an \
                  unresolved legacy pool; `backup_pool_identity_tracking` records whether every destination has been \
                  tracked since installation, so unmounted mountpoints cannot acknowledge owed cleanup; \
+                 `backup_configured_purge_pool` holds the operator's configured path while purge work is owed (D-496); \
                  `branch_id` and `restored_from_branch` are random ids a \
                  restore writes (the history branch the database is on, and the one it was restored \
                  from: round 7 item 2, D-466)",

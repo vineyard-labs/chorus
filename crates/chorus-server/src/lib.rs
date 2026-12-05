@@ -95,10 +95,16 @@ pub fn open_and_migrate(cfg: &config::Config) -> anyhow::Result<Connection> {
     let existed = path.exists();
     let mut conn = db::open(&path)?;
     let existing_schema = db::schema_version(&conn)? > 0;
+    if existing_schema {
+        backup::remember_configured_pool(cfg, &conn)?;
+    }
     if existed && existing_schema && db::pending_migrations(&conn)? > 0 {
         backup::capture_pre_migration(cfg, &conn)?;
     }
     db::migrate(&mut conn)?;
+    if !existing_schema {
+        backup::remember_configured_pool(cfg, &conn)?;
+    }
     backup::register_configured_pool(cfg, &conn, !existing_schema)
         .map_err(backup::redacted("the configured backup pool could not be registered"))?;
     // a purge a stop cut short, or whose scrub didn't finish: before anything reads or copies the

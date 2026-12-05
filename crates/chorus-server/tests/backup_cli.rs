@@ -85,6 +85,58 @@ fn blob_path(root: &Path, hash: &str) -> PathBuf {
 }
 
 #[test]
+fn serve_backup_and_purge_refuse_to_switch_away_from_owed_pool_copies() {
+    let fixture = Fixture::new();
+    let original = fixture.root.join("backups");
+    let alternate = fixture.root.join("alternate");
+    let empty = fixture.root.join("empty");
+    fs::create_dir(&empty).unwrap();
+    for args in [&["backup"][..], &["backup", "--to", &toml_path(&alternate)]] {
+        let out = fixture.run(args);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    let conn = db::open(&fixture.root.join("data/chorus.db")).unwrap();
+    db::set_meta(&conn, &format!("purge_pool_owed:{}", fixture.hash), "0").unwrap();
+    let original_blob = blob_path(&original.join("blobs"), &fixture.hash);
+    let old_bytes = fs::read(&original_blob).unwrap();
+    let alternate_sibling = blob_path(&alternate.join("blobs"), &fixture.hash).with_extension("part-fixture");
+    fs::write(&alternate_sibling, b"alternate pool's bytes").unwrap();
+    // An unfixed server must return too, so the regression fails without hanging in serve.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    for destination in [&alternate, &empty] {
+        fs::write(
+            fixture.root.join("chorus.toml"),
+            format!(
+                "[server]\ndata_dir = '{}'\nlisten = '{}'\n[backup]\ndir = '{}'\n",
+                toml_path(&fixture.root.join("data")),
+                listener.local_addr().unwrap(),
+                toml_path(destination)
+            ),
+        )
+        .unwrap();
+        for args in [
+            &["serve"][..],
+            &["backup"],
+            &["backup", "--to", &toml_path(&original)],
+            &["purge", "--op", "fixture-op", "--yes"],
+        ] {
+            let out = fixture.run(args);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{args:?} accepted a pool switch");
+            assert!(
+                stderr.contains(&*original.to_string_lossy()) && stderr.contains("purge work"),
+                "{args:?}: {stderr}"
+            );
+            assert!(stderr.contains("point backup.dir back") && stderr.contains("then switch"), "{args:?}: {stderr}");
+            assert_eq!(chorus_server::purge::pool_owed(&conn).unwrap().as_slice(), std::slice::from_ref(&fixture.hash));
+            assert_eq!(fs::read(&original_blob).unwrap(), old_bytes);
+            assert_eq!(fs::read(&alternate_sibling).unwrap(), b"alternate pool's bytes");
+            assert_eq!(fs::read_dir(&empty).unwrap().count(), 0);
+        }
+    }
+}
+
+#[test]
 fn backup_and_restore_commands_verify_blobs_and_refuse_overwrite() {
     let fixture = Fixture::new();
     let backup = fixture.run(&["backup"]);

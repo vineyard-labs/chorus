@@ -486,6 +486,7 @@ pub(crate) const POOL_ID_FILE: &str = ".chorus-pool-id";
 // unbound path has never held a pool for this database.
 const POOL_IDENTITY_TRACKING: &str = "backup_pool_identity_tracking";
 const UNKNOWN_POOL: &str = "unknown";
+const CONFIGURED_PURGE_POOL: &str = "backup_configured_purge_pool";
 
 fn random_pool_id() -> String {
     format!("{:032x}", rand::random::<u128>())
@@ -546,6 +547,67 @@ fn pool_bindings(conn: &Connection, keys: &[String]) -> anyhow::Result<Vec<Strin
 
 fn tracks_all_pools(conn: &Connection) -> anyhow::Result<bool> {
     Ok(db::meta(conn, POOL_IDENTITY_TRACKING)?.as_deref() == Some("1"))
+}
+
+fn pool_switch_error(previous: &Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "the previous backup pool at {} still has purge work; point backup.dir back at that pool until the purge work clears, then switch",
+        previous.display()
+    )
+}
+
+/// Check the selected destination before startup, migration capture or a CLI command can use it.
+pub(crate) fn remember_configured_pool(cfg: &Config, conn: &Connection) -> anyhow::Result<()> {
+    record_pool_bindings(conn, |tx| select_configured_pool(cfg, tx))
+}
+
+/// Select the configured destination under a SQLite writer reservation. The purge commit also
+/// calls this in its own transaction so selection cannot race creating new hash-only debt.
+pub(crate) fn select_configured_pool(cfg: &Config, tx: &Connection) -> anyhow::Result<()> {
+    let requested = std::path::absolute(cfg.backup_dir())?;
+    let previous = db::meta(tx, CONFIGURED_PURGE_POOL)?;
+    if let Some(previous) = previous.as_deref()
+        && same_pool_destination(Path::new(previous), &requested)
+    {
+        return Ok(());
+    }
+    if crate::purge::has_pool_work(tx)? {
+        if let Some(previous) = previous {
+            return Err(pool_switch_error(Path::new(&previous)));
+        }
+        // An earlier D7 build only recorded path-to-ID bindings. Adopt its configuration only
+        // when any known binding identifies a single pool and the requested path is bound to it.
+        let mut bindings = tx.prepare(
+            "SELECT DISTINCT value FROM server_meta WHERE key > ?1 AND key < 'backup_pool_initialized;' LIMIT 2",
+        )?;
+        let ids: Vec<String> =
+            bindings.query_map([INITIALIZED_POOL_PREFIX], |row| row.get(0))?.collect::<Result<_, _>>()?;
+        if !ids.is_empty() {
+            let canonical = requested.canonicalize().unwrap_or_else(|_| requested.clone());
+            let requested_ids = pool_bindings(tx, &pool_path_keys(&requested, &canonical))?;
+            ensure!(
+                ids.len() == 1 && requested_ids.contains(&ids[0]),
+                "the previous backup pool for pending purge work could not be identified; preserve the pools and confirm which one the purge used before switching backup.dir"
+            );
+        }
+    }
+    db::set_meta(tx, CONFIGURED_PURGE_POOL, requested.to_str().context("backup.dir must be a UTF-8 path")?)
+}
+
+/// A background retry never selects a destination. Use the stored spelling so that a new alias
+/// cannot redirect a retry between checking the configuration and opening the pool.
+pub(crate) fn selected_purge_pool(cfg: &Config, conn: &Connection) -> anyhow::Result<PathBuf> {
+    let path = db::meta(conn, CONFIGURED_PURGE_POOL)?.context("the backup pool for purge has not been selected")?;
+    let path = PathBuf::from(path);
+    ensure!(
+        same_pool_destination(&path, &cfg.backup_dir()),
+        "the running configuration no longer names the selected backup pool; its purge work stays queued"
+    );
+    Ok(path)
+}
+
+pub(crate) fn purge_pool_is_selected(conn: &Connection, path: &Path) -> anyhow::Result<bool> {
+    Ok(db::meta(conn, CONFIGURED_PURGE_POOL)?.is_some_and(|selected| Path::new(&selected) == path))
 }
 
 /// A fresh database tracks every pool it opens. On an upgrade, an unavailable configured
@@ -699,7 +761,7 @@ pub(crate) fn open_pool_root(
 
 /// A committed binding must survive independently of the backup volume before any content is
 /// written there. SQLite's normal WAL setting does not fsync on each commit.
-fn record_pool_bindings<T>(
+pub(crate) fn record_pool_bindings<T>(
     conn: &Connection,
     write: impl FnOnce(&Connection) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
@@ -756,8 +818,8 @@ fn note_pool_warning(cause: Option<&str>) -> bool {
 
 /// Return only hashes whose pool cleanup is complete and durable. A referenced canonical file
 /// stays, but siblings still owe cleanup and a barrier. A busy pool proves neither.
-pub(crate) fn drop_purged_pool_blobs(cfg: &Config, conn: &Connection, hashes: &[String]) -> Vec<String> {
-    match purge_pool_batch(cfg, conn, hashes) {
+pub(crate) fn drop_purged_pool_blobs(configured: &Path, conn: &Connection, hashes: &[String]) -> Vec<String> {
+    match purge_pool_batch(configured, conn, hashes) {
         Ok(settled) => {
             note_pool_warning(None);
             settled
@@ -772,18 +834,17 @@ pub(crate) fn drop_purged_pool_blobs(cfg: &Config, conn: &Connection, hashes: &[
     }
 }
 
-fn purge_pool_batch(cfg: &Config, conn: &Connection, hashes: &[String]) -> anyhow::Result<Vec<String>> {
-    let configured = cfg.backup_dir();
+fn purge_pool_batch(configured: &Path, conn: &Connection, hashes: &[String]) -> anyhow::Result<Vec<String>> {
     // Only an installation tracked from creation can prove an unbound destination unused.
     if tracks_all_pools(conn)? {
-        let pinned = private_fs::pin_trusted_dir(&configured)?;
-        let bindings = pool_bindings(conn, &pool_path_keys(&configured, pinned.path()))?;
+        let pinned = private_fs::pin_trusted_dir(configured)?;
+        let bindings = pool_bindings(conn, &pool_path_keys(configured, pinned.path()))?;
         if bindings.is_empty() && pinned.directory().names()?.next().transpose()?.is_none() {
-            pinned.verify_location(&configured)?;
+            pinned.verify_location(configured)?;
             return Ok(hashes.to_vec());
         }
     }
-    let (pinned, id) = checked_pool_root(&configured, conn)?;
+    let (pinned, id) = checked_pool_root(configured, conn)?;
     let Some(claim) = exclusive_pool_claim(&pinned)? else {
         tracing::warn!("purge: the backup pool is busy; its owed copies stay queued");
         return Ok(Vec::new());
@@ -791,7 +852,7 @@ fn purge_pool_batch(cfg: &Config, conn: &Connection, hashes: &[String]) -> anyho
     verify_pool_id(claim.root(), &id)?;
     let durable = purge_pool_held(&claim, hashes)?;
     verify_pool_id(claim.root(), &id)?;
-    claim.root().verify_location(&configured)?;
+    claim.root().verify_location(configured)?;
     Ok(durable)
 }
 
@@ -1585,6 +1646,7 @@ fn create_with(
     ensure!(cfg.db_path().is_file(), "the server database does not exist");
     let requested = to.map(Path::to_path_buf).unwrap_or_else(|| cfg.backup_dir());
     let conn = db::open(&cfg.db_path()).map_err(redacted("the server database could not be opened"))?;
+    remember_configured_pool(cfg, &conn)?;
     let configured = cfg.backup_dir();
     let explicit_new_root = to.is_some() && !same_pool_destination(&requested, &configured);
     let (pinned, pool_id) = open_pool_root(cfg, &requested, &conn, explicit_new_root)?;
@@ -7480,6 +7542,73 @@ mod tests {
         assert!(witness.is_dir(), "legacy enrollment must preserve the evidence and its bytes");
         let expected = if cfg!(unix) { Vec::new() } else { vec![hash] };
         assert_eq!(crate::purge::pool_owed(&conn).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_pool_switch_waits_for_the_original_pool_to_finish_purge_work() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let tree = private_fs::Tree(target.join(format!("backup-pool-switch-{:016x}", rand::random::<u64>())));
+        let (cfg, hash) = data_with_one_attachment(&tree.0.join("live"));
+        let original = cfg.backup_dir();
+        let snapshot = create(&cfg, None).unwrap();
+        fs::remove_dir_all(snapshot).unwrap();
+        let orphan = blob_path(&original.join(BLOB_POOL), &hash).unwrap();
+        let mut switched = cfg.clone();
+        switched.backup.dir = Some(tree.0.join("next"));
+        fs::create_dir(switched.backup_dir()).unwrap();
+        let conn = db::open(&cfg.db_path()).unwrap();
+        db::set_meta(&conn, &format!("purge_pool_owed:{hash}"), "0").unwrap();
+
+        crate::purge::drain_pool_owed(&switched);
+        assert_eq!(crate::purge::pool_owed(&conn).unwrap(), [hash]);
+        assert_eq!(fs::read(&orphan).unwrap(), b"attachment");
+
+        // Exercise the successful barrier result on Windows too, where an unprivileged run may
+        // be unable to confirm a directory flush and would correctly retain the queue row.
+        SYNC_POOL_SHARD.with(|hook| *hook.borrow_mut() = Some(Box::new(|_| Ok(()))));
+        crate::purge::drain_pool_owed(&cfg);
+        SYNC_POOL_SHARD.with(|hook| *hook.borrow_mut() = None);
+        assert!(crate::purge::pool_owed(&conn).unwrap().is_empty());
+        assert!(!orphan.exists());
+
+        drop(crate::open_and_migrate(&switched).unwrap());
+        let snapshot = create(&switched, None).unwrap();
+        assert!(switched.backup_dir().join(snapshot.file_name().unwrap()).is_dir());
+    }
+
+    #[test]
+    fn a_batch_from_the_old_pool_cannot_settle_a_later_purges_row() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let tree = private_fs::Tree(target.join(format!("backup-pool-switch-retry-{:016x}", rand::random::<u64>())));
+        let (cfg, hash) = data_with_one_attachment(&tree.0.join("live"));
+        fs::remove_dir_all(create(&cfg, None).unwrap()).unwrap();
+        let orphan = blob_path(&cfg.backup_dir().join(BLOB_POOL), &hash).unwrap();
+        let conn = db::open(&cfg.db_path()).unwrap();
+        let owed = format!("purge_pool_owed:{hash}");
+        db::set_meta(&conn, &owed, "0").unwrap();
+
+        let mut switched = cfg.clone();
+        switched.backup.dir = Some(tree.0.join("next"));
+        let changed = std::cell::Cell::new(false);
+        SYNC_POOL_SHARD.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |_| {
+                if !changed.replace(true) {
+                    // Simulate a second finisher settling the tail of the old queue, followed
+                    // by an operator switch and a later purge of the same hash.
+                    let other = db::open(&switched.db_path()).unwrap();
+                    other.execute("DELETE FROM server_meta WHERE key = ?1", [&owed]).unwrap();
+                    remember_configured_pool(&switched, &other).unwrap();
+                    db::set_meta(&other, "purge_generation", "1").unwrap();
+                    db::set_meta(&other, &owed, "1").unwrap();
+                }
+                Ok(())
+            }));
+        });
+        crate::purge::drain_pool_owed(&cfg);
+        SYNC_POOL_SHARD.with(|hook| *hook.borrow_mut() = None);
+        assert!(!orphan.exists());
+        assert_eq!(db::meta(&conn, "purge_generation").unwrap().as_deref(), Some("1"));
+        assert_eq!(crate::purge::pool_owed(&conn).unwrap(), [hash]);
     }
 
     #[test]
