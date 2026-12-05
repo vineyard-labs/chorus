@@ -1212,3 +1212,19 @@ Claude Opus 5.5 reviewed `efee36a6` and found all six r7 findings closed. Revisi
 | L4 · operator ordering can cost a member access | What is left describes freezing E40 before delivery of E41 and recovery with Give keys. | `local_head_grant_veto` |
 
 These are design vectors for E5. Revision 9 awaits independent review.
+
+## E0d r9 Opus review (sign off)
+
+Reviewed `efee36a6..b37d5e8c` (revision 9, written by GPT-6.2-astra) on 2026-12-06: **sign off**, no Blocker or High.
+Notes: `F:/DunBuild/revisit-scratch/reviews/e0d-r9-opus.md`. All r8 findings closed (H1 restart for shared spaces and DMs per
+D-497; M1 D-495/D-497 recorded, Q61/Q62 answered; M2 first wrap after the admitter left; M3 fingerprint status at restart; L1-L4).
+
+To fix in the text before E5 codes these paths (no further full round):
+
+- M1: who may start a restart is too narrow (two members both reset; an owner without a key who never reset while the only
+  holder resets). Allow a restart whenever no present member's current key was given the old key (the DM check), with a
+  warned Ask for each other member, so D-497 "no chat becomes permanently unwritable" holds.
+- M2: rule 3's past-admission allowance (lines ~1474-1477) also covers grants, contradicting the departed-member rule (~1018-1020).
+  Limit it to admissions inside, or carried by, an accepted successor; add the negative vector.
+- L: after a reset the restarter cannot verify the server's member and guest lists (operator can hide a member or add a guest):
+  list in "What is left". L: add ENCRYPTION section pointers to the D-495 and D-497 rows.

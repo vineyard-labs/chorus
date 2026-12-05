@@ -25,8 +25,8 @@ The design is signed off in stages, each before its build (`docs/handoff/encrypt
 | Stage | Sections | Build | Status |
 | --- | --- | --- | --- |
 | 1. Roots, devices, recovery with the code, account-private data | §3, §4.1, §4.2, §4.8 (rows `key.root`, `key.wrap`, `key.device`, `key.recovery`; "Who writes what" for roots; "Epochs go alone"), §4.9, §4.10, §4.11's "Root recipients", §5.1, §5.2, §5.6 steps 1, 2 and 6, §5.7, §5.9 steps 1 to 3, §8.2 for `P`, §9.1, §9.2 for the account's own scope | E2, E3 | Not signed off yet: rewritten (round 4), awaiting its two reviews; see triage |
-| 2. Audiences and whose word counts in an account | §4.3, §4.5, §4.6, §4.7, §4.8 (rows `key.audience`, `key.carry` with `key.root`'s `carry` and `carry_mac`, `follow.*`, `bucket.*`, `key.grant`, `card.set`; "Who writes what" for stages 2 and 3), §4.9's stage 2 statements (MAC purposes `audience`, `root-carry`, `op`, `follow`; signature `follow-accept`; the authority and carry digests; the filtered view), §4.11's account half, §5.3, §5.4, §6.2 to §6.5 | E4 | Signed off 2026-11-17 (E0c round 7, D-338; Astra found nothing, Hydrogen one wording point, fixed by the orchestrator). D-493 proposes an additional eligible carry ref at E5, pending stage 3 review. |
-| 3. Spaces | §4.4, §4.8 space/checkpoint/page/register/check rows, §4.9 space MACs and signatures, §4.11 space pointer, §5.5, §5.6 steps 3–5, §9.1 seal3 | E5 | **E0d revision 9, 2026-12-06. Awaiting two independent reviews before E5.** D-470–D-479, D-483, D-490–D-495 and D-497. See triage “E0d r8 Opus review”. |
+| 2. Audiences and whose word counts in an account | §4.3, §4.5, §4.6, §4.7, §4.8 (rows `key.audience`, `key.carry` with `key.root`'s `carry` and `carry_mac`, `follow.*`, `bucket.*`, `key.grant`, `card.set`; "Who writes what" for stages 2 and 3), §4.9's stage 2 statements (MAC purposes `audience`, `root-carry`, `op`, `follow`; signature `follow-accept`; the authority and carry digests; the filtered view), §4.11's account half, §5.3, §5.4, §6.2 to §6.5 | E4 | Signed off 2026-11-17 (E0c round 7, D-338; Astra found nothing, Hydrogen one wording point, fixed by the orchestrator). D-493 adds an eligible carry ref at E5 (accepted with stage 3's sign-off, 2026-12-06). |
+| 3. Spaces | §4.4, §4.8 space/checkpoint/page/register/check rows, §4.9 space MACs and signatures, §4.11 space pointer, §5.5, §5.6 steps 3–5, §9.1 seal3 | E5 | **Signed off 2026-12-06 at E0d revision 9 (`b37d5e8c`): written by GPT-6.2-astra, reviewed by Claude Opus 5.5 (sign off, no Blocker or High).** D-470–D-479, D-483, D-490–D-495 and D-497. Two Mediums and two Lows are fixed in the text before E5 codes the restart and first-wrap paths; see triage “E0d r9 Opus review”. |
 | 4. Sealing in place, friends, tokens | §9.3 to §9.5, §5.8, §6.9 | E6, E7, E8 | Not signed off, see triage |
 
 What the owner chose (interview 2026-11-14): **the operator cannot read content.** Devices
@@ -862,7 +862,7 @@ it cannot recall earlier ciphertext.
 
 ### 4.4 Space keys
 
-*Stage 3, E0d revision 9, 2026-12-06. Draft awaiting independent review before E5.*
+*Stage 3: signed off 2026-12-06 (E0d revision 9). Build in E5; see triage “E0d r9 Opus review” for the two Mediums to fix in this text first.*
 This section owns the space rules for §4.11 and §5.5. Decisions D-470–D-479, D-483 and
 D-490–D-495 and D-497 apply. D-454, Q54 and ACCESS §§2.7/4.4 live on the access lane; D-320 on the
 stage 1 concurrency lane. See §13 points 26–32 and triage “E0d r8 Opus review”.
@@ -3045,7 +3045,7 @@ combine. In core, about sixty lines, no dependency.
 
 ### 4.11 Authenticated structure
 
-*Stage 2, the account half: signed off 2026-11-17 (E0c round 7, D-338). Stage 3, the space half (a pointer to §4.4): draft, not signed off; build nothing of it. Its paragraph "Root recipients" is stage 1 and restates §4.2.*
+*Stage 2, the account half: signed off 2026-11-17 (E0c round 7, D-338). Stage 3, the space half (a pointer to §4.4): signed off 2026-12-06 (E0d revision 9). Its paragraph "Root recipients" is stage 1 and restates §4.2.*
 
 Ops are not signed as a whole (§3.7), and the server can write any op into any scope. So nothing
 the server alone can write may make a device give a key to someone new, seal for a wider
@@ -3545,7 +3545,7 @@ once per sign-out.
 
 ### 5.5 Joining and leaving a space
 
-*Stage 3: draft (E0d), not signed off. Do not build from this section.* The rules are §4.4's.
+*Stage 3: signed off 2026-12-06 (E0d revision 9).* The rules are §4.4's.
 
 1. Invite with `history` (`POST /spaces/{id}/members`, D-160), or a channel-override guest added
    with `history` (D-454) into an already-epoched space, joiner with a verified exchange key: the
