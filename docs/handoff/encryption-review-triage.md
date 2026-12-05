@@ -1191,5 +1191,7 @@ GPT-6.2-astra reviewed revision 7 at `814f974e` and withheld sign-off. These r8 
 | H2 · unwrapped listing becomes authority | Separate signed delivery, unresolved carriage and an independently verified admission. Ask and L2 preserve the distinction through rule 3. | `unwrapped_keep_is_not_admission`, `ask_keeps_member_admitted_holder` |
 | H3 · projection omits a known holder | Require account-specific evidence on the original successor, conflict retry and server apply. Preserve a row omitted only by the projection. | `projection_gap_during_leave` |
 | H4 · reset sole owner cannot resume an internal chat | Pending Q61, confirm a new authority chain in the same space. Guests accept the owner reset and the specific new anchor. Old ciphertext stays under its old keys. | `internal_owner_reset_restart` |
-
 | M1 · later register exceeds another device's import budget | Bound the immutable pair in each checkpoint. Compare the register at apply and charge newer restrictions to the same cold-read budget. An over-limit mixed pair holds and Asks. | `later_register_exceeds_checkpoint_pair`, `bounded_checkpoint` |
+| M2 · catch-up releases held writes | Composer, catch-up and stale retries share the current write decision. Sign-out evaluates §4.4 per space after the stage 2 batch. | `outbox_waits_for_cut`, including sign-out without exposure |
+
+Q61 is pending. Review the proposed restart with the owner and obtain two independent reviews of r8 before E5. The cases above are design vectors. No builds or executable fixtures were run.

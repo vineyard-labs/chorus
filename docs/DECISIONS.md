@@ -361,6 +361,8 @@ current draft.
 
 ### E0d revision 8 clarifications (GPT-6.2-astra, 2026-12-05)
 
+These clarifications govern where they narrow the r5–r7 mechanics. The proposed internal-owner restart remains pending owner answer to Q61.
+
 - **D-490/D-494 (H1).** A peer's attestation cannot override this device's positive refusal, including below-root grants of its frozen head. The earliest eligible observation supplies both the prefix bound and frozen-head veto only when this device never journaled its own cutoff. See §4.4 Sign-out boundary.
 
 - **D-470/D-492/D-494 (H2).** An offered member signature can vouch for a carried row at Ask only with an embedded wrap to its recipient and no veto of its source. For a first wrap, the issuing device verifies a member admission independently of Ask or L2.
@@ -368,6 +370,8 @@ current draft.
 - **D-473/D-494 (H3).** Omission requires positive evidence for that particular holder. A successor for an unrelated departure preserves a known row whose access cannot yet be resolved. The server compares omissions to the applied parent and participation intervals atomically (§4.4).
 
 - **D-472/D-476 (M1).** The r7 cold-fit guarantee applies to the exact state/register version pair a device checkpoints. Every import must apply current restrictions within the same total budget. A later register can require repair and Ask on another device's older checkpoint.
+
+- **D-475/D-494 (M2).** Space sign-out, catch-up and ordinary sends evaluate the same current head. A missing input can hold queued work with no rotation due. Stage 2's root/family batch keeps its signed-off rules.
 
 ## Versions
 

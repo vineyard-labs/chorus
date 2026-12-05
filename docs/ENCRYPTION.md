@@ -26,7 +26,7 @@ The design is signed off in stages, each before its build (`docs/handoff/encrypt
 | --- | --- | --- | --- |
 | 1. Roots, devices, recovery with the code, account-private data | §3, §4.1, §4.2, §4.8 (rows `key.root`, `key.wrap`, `key.device`, `key.recovery`; "Who writes what" for roots; "Epochs go alone"), §4.9, §4.10, §4.11's "Root recipients", §5.1, §5.2, §5.6 steps 1, 2 and 6, §5.7, §5.9 steps 1 to 3, §8.2 for `P`, §9.1, §9.2 for the account's own scope | E2, E3 | Not signed off yet: rewritten (round 4), awaiting its two reviews; see triage |
 | 2. Audiences and whose word counts in an account | §4.3, §4.5, §4.6, §4.7, §4.8 (rows `key.audience`, `key.carry` with `key.root`'s `carry` and `carry_mac`, `follow.*`, `bucket.*`, `key.grant`, `card.set`; "Who writes what" for stages 2 and 3), §4.9's stage 2 statements (MAC purposes `audience`, `root-carry`, `op`, `follow`; signature `follow-accept`; the authority and carry digests; the filtered view), §4.11's account half, §5.3, §5.4, §6.2 to §6.5 | E4 | Signed off 2026-11-17 (E0c round 7, D-338; Astra found nothing, Hydrogen one wording point, fixed by the orchestrator). D-493 proposes an additional eligible carry ref at E5, pending stage 3 review. |
-| 3. Spaces | §4.4, §4.8 space/checkpoint/page/register/check rows, §4.9 space MACs and signatures, §4.11 space pointer, §5.5, §5.6 steps 3–5, §9.1 seal3 | E5 | **E0d revision 7, 2026-12-05. Awaiting two independent reviews before E5.** D-470–D-479, D-483, D-490–D-494. See triage “E0d r6 Opus review”. |
+| 3. Spaces | §4.4, §4.8 space/checkpoint/page/register/check rows, §4.9 space MACs and signatures, §4.11 space pointer, §5.5, §5.6 steps 3–5, §9.1 seal3 | E5 | **E0d revision 8, 2026-12-05. Awaiting two independent reviews before E5. Internal owner recovery pending Q61.** D-470–D-479, D-483, D-490–D-494. See triage “E0d r7 Astra review”. |
 | 4. Sealing in place, friends, tokens | §9.3 to §9.5, §5.8, §6.9 | E6, E7, E8 | Not signed off, see triage |
 
 What the owner chose (interview 2026-11-14): **the operator cannot read content.** Devices
@@ -862,10 +862,10 @@ it cannot recall earlier ciphertext.
 
 ### 4.4 Space keys
 
-*Stage 3, E0d revision 7, 2026-12-05. Draft awaiting independent review before E5.*
+*Stage 3, E0d revision 8, 2026-12-05. Draft awaiting independent review before E5.*
 This section owns the space rules for §4.11 and §5.5. Decisions D-470–D-479, D-483 and
 D-490–D-494 apply. D-454, Q54 and ACCESS §§2.7/4.4 live on the access lane; D-320 on the
-stage 1 concurrency lane. See §13 points 26–32 and triage “E0d r6 Opus review”.
+stage 1 concurrency lane. See §13 points 26–32 and triage “E0d r7 Astra review”. Internal owner recovery is pending Q61.
 
 The problem it solves (triage finding 1 and "Found while checking"): membership, roles,
 permissions and `space.join` are plain ops the server can write into any scope, and a grant is
@@ -937,8 +937,9 @@ asks the surviving own devices for their testimony again (Sign-out boundary). Af
 repair it offers the warned incomplete-keys Ask. A successor this device writes for other,
 positive reasons lists each unknown row with its existing source (never `admit`) and gives it
 no wrap. Listing the row conveys no new secret or endorsement. A device that
-can validate the row serves its first wrap by rule 3. On a device with negative evidence, the
-row is outside H and has no wrap, so nothing is due there. Unknown never becomes negative
+can validate the admission serves its first wrap by rule 3. On a device that refutes every
+admission, this unwrapped listing alone establishes no exposure. If a qualifying detached
+wrap later arrives, recompute `revoke` before sending. Unknown never becomes negative
 with the passage of time or by a person declining an Ask.
 
 A join (or guest `view` grant with channel account-override `history`) of an account that has a
@@ -1019,8 +1020,8 @@ completed earlier epochs. On the current epoch drop detached grants depending so
 retired signer, and rotate if their recipients have its secret. A removed member retaining
 channel view keeps guest access. A fresh successor is due even if no participant left:
 an authorized remaining member signs a `revoke` with its reduced guest row (source `guest`).
-Hold space writes until applied, as for leave. A role loss seen only in the server view can
-only subtract rights. The server refuses subsequent grants or successors by a guest, including
+Hold space writes until applied, as for leave. A projection alone can suspend use of the disputed role while the device repairs.
+Only an evidenced reduction changes the successor row. The server refuses subsequent grants or successors by a guest, including
 old queued writes. If a device has never been shown a loss, the freshness limit applies.
 
 Promotion requires an authorized member acting on the chosen membership admission to sign
@@ -1219,8 +1220,8 @@ and locate the ref in that prefix. A ref above the bound is not added. It stays 
 the exposure stays per device as §1.1 and D-490 state. A ref claimed below the bound but
 missing from the device's own prefix contradicts the digest. It goes to repair and then the
 incomplete-keys Ask, and it is never a permission and never a drop. On an honest server
-every old-root record of B is applied before r, so it lies below every cutoff, and nothing
-honest is lost.
+old-root records applied before r can still independently fail the frozen-head or term
+checks; prefix membership alone supplies no permission.
 
 Do not combine refs from different children as if they formed one history. Only two
 verified paths naming different children of the same exact parent establish a fork. At a
@@ -1246,7 +1247,8 @@ stays a guest. A known retired term stays retired. Known removals and reductions
 a row refuted by negative evidence stays out.
 
 A **known current member** is an account that this device's accepted head holds as a member,
-whose term has no known end, and whose relied-on signature does one of two things: it
+whose exact `by_term` and signing floor pass the holder checks. Its term has no known end
+and its relied-on signature does one of two things: it
 verifies at or above the raw revocation threshold (every revoking root and shown reset of
 that signer this device knows), or a present eligible cut that this device applies permits
 it.
@@ -1287,6 +1289,17 @@ through L1 and checkpoint transfer: a `keep` or grant-derived row is never silen
 as a new `admit`. For holder and signer authority, where a known rejected admission conflicts with the offer, leave it out until
 a member makes a fresh authorized admission. Missing history at a later anchor cannot add,
 remove or change a vouched roster row by inference.
+
+**Current write decision (composer and sync sender).** For content protected by space epochs, before sealing,
+resealing or releasing any queued write, evaluate this device's latest accepted applied head, participation,
+key, effective rows, exposure, cuts, fork and Ask state. Send only when it can write under
+that head, no `leave` or `revoke` is due there and no unresolved row, repair or required Ask
+still holds writes. A person-opened receipt resolves only the exact use and evidence that
+its Ask permits. Recheck after repair, restart, a successor, a warned decision and immediately
+before dispatch if the head or authority state changed. Otherwise retain both waiting plaintext
+and prepared outbox work; other spaces can continue. Key repair and authorized fresh-key ops
+can proceed while content waits. This also governs stale-key retries, attachments and space
+cards. Merely having the current kid or an empty due list cannot release the queue.
 
 **Two authorities.** Sealing, linking and new wraps use H and the eligible signers now. Keys
 already opened stay readable. While a leave or revoke is due, queue messages, edits, files and
@@ -1439,7 +1452,8 @@ it until the server acknowledges it `applied`. Messages written meanwhile, and e
 written before a chat's first epoch is applied, wait in `pending_seal` (§3.7), never sent plain.
 Refused `conflict` (a second successor of one epoch, a number taken, `members` naming an account
 not a participant, or a `leave` that nothing absent is left out of, below), the device forgets
-the key, syncs, follows the winner by L1, and then writes again on top only what is due there
+the key, syncs, applies Link or ask (including the internal restart boundary) and then
+writes again on top only what is due there
 now:
 
 - a `join` is the person's intent, so it stands: if the joiner is still a participant and not a
@@ -1458,8 +1472,8 @@ This terminates: each redo is a successor of the newest epoch the device follows
 `revoke` is written only while the state the table reads calls for it, and the state it reads
 changes only by a person's action (a leave, an invitation, a sign-out) or a new verified root.
 
-**Who may grant and rotate.** Only a holder of the epoch before writes a successor that counts,
-and only a holder writes a grant that counts; the server's rules (owner, admin, `invite`,
+**Who may grant and rotate.** An ordinary successor requires a holder of the epoch before. The pending Q61 `restart`
+requires the internal owner's confirmed new anchor instead. Only a holder writes a grant that counts; the server's rules (owner, admin, `invite`,
 `history`, participant / present member, `sig.e` the author's current root, one successor per
 epoch) constrain application and delivery. For a device, a participant list can veto a grant;
 only the authorized signed admission and role can enable it. Key writers serve these recipients:
@@ -1717,8 +1731,9 @@ epochs and root changes:
    `revoke` or `leave` it learned), each alone if it may write epochs there — skipping the 0–30 s
    random wait whenever `pending_seal` or held outbox ops wait — waits for `applied` and adopts
    it (a non-writing guest follows the request, warned Ask or fresh-key path above);
-5. reseals from plaintext and pushes `pending_seal` and each held or `stale_key` outbox op under
-   that resulting head (§8.2), files included (`Files`, below).
+5. Apply **Current write decision**, even if steps 2–4 made no change. While held, keep
+   `pending_seal` and the outbox intact. When allowed, reseal from plaintext under the
+   resulting head and push (§8.2), files included (`Files`, below).
 
 It reads every message sealed under an epoch it holds; messages under epochs its account didn't
 hold stay locked ("Can't be read yet") for good, which is correct.
@@ -1803,7 +1818,8 @@ owner reset. Ordinary epochs cannot change segment. Retry the same op id after a
 a competing proposal gets `conflict`. Inspect the applied winner; a different restart
 requires its own warned Ask. Never replay an earlier audience confirmation on a changed parent.
 
-The confirming owner device anchors only its exact applied proposal. Every other device,
+The confirming owner device anchors only its exact applied proposal (record its confirmation
+as `Ask` in the holder receipt). Every other device,
 including another owner device, verifies the restart statement and stable space owner against
 the accepted reset chain, verifies its own key for the offered epoch, and displays the owner,
 fingerprint, roster and “New keys for future messages. Earlier messages still need their old
@@ -1896,7 +1912,8 @@ for stage 4 (D-477).
 
 **Nested older keys.** A key-addressed older-space-key wrap is an edge T → O, where O is
 an earlier live epoch on T's parent chain or a history epoch covering older messages in the
-same space (§9.4). A history epoch is a leaf, even when its record was applied after T.
+same space (§9.4). The server and clients require T and O to share the same signed segment, including for
+history epochs (§4.4 internal owner recovery, pending Q61). A history epoch is a leaf, even when its record was applied after T.
 For an account Y receiving T require entitlement to T and
 to *every* space epoch reachable from T by applied edges. For a new edge check every account
 that can obtain its source (roster/issued account wraps and paths from granted outer epochs)
@@ -2192,6 +2209,15 @@ new messages until a person gives it keys.
     sync keeps reading the old head. Reverse their arrival within the same batch. In both
     orders E3 requires the same warned Ask as on two syncs. Decline keeps the old head;
     opening the verified invitation accepts E3. Neither path silently adds an old grant.
+
+- `space_catchup.json` `outbox_waits_for_cut`: give the new phone in `missing_cut_holds_not_drops`
+  one queued message with a file. While the survivor is offline there is a head, no link and
+  no due rotation. Reconnect and restart: no reseal, upload or push. Decline the incomplete-keys
+  Ask: still queued. Restore the survivor's permission; recheck and release once under the
+  accepted head. Separately sign out a listed member whose positively verified admission is
+  intact and who never received the current secret: no other refused admission, exposure or
+  unknown row. The stage 2 root/family batch applies; neither that device nor peers rotate the
+  space, and an eligible sender's ordinary content proceeds.
 
 - `space_catchup.json` (D-475): offline across four epochs and two member root changes; a missing
   middle record; a stale outbox message and its attachment remade under the new epoch with a new
@@ -2565,11 +2591,10 @@ a person's action on one device, which writes them in the same push (§4.11). Fi
 wait, §4.4), pushes the epoch record with nothing that depends on
 it, and writes nothing sealed or wrapped under the new key until the server acknowledges the
 record `applied`. On `conflict` it forgets its key, adopts the winner and reseals anything
-pending. A winning epoch carries in the same op what every holder needs to adopt it, so it
-strands nobody if its writer stops right after: a root its `wraps` to its whole roster and the
+pending. A winning epoch publishes its authorized wraps in the same op: a root its `wraps` to its whole roster and the
 recovery keys made with it (`recovery`); an audience or card epoch its `ring`, which every device of the
 account opens (follower grants are then `keys::due`'s on any of them); a space epoch its `grants`
-to every member account with an exchange key. Every record that depends on an epoch names it
+to validated recipients with verified exchange keys (§4.4). The space sender applies the current write decision even after a winning epoch. Every record that depends on an epoch names it
 (`key.wrap.kid`, `key.device.epoch`,
 `key.recovery.epoch`, `key.audience.root`, `key.token.root`, `key.sealed.kid`, `key.grant.kid`,
 `key.space_grant.kid`, an envelope's `k`), and the server refuses one whose epoch is not an
@@ -2994,7 +3019,8 @@ decision, as D-486 says (§2.2), and so is never wider than that part.
 **A refused write is redone, never renewed.** The server stores nothing it refuses. It refuses
 an authenticated op whose `e` is not its current applied root, an addition whose `since` is not
 the family's current epoch, and a value sealed under a key that is no longer current
-(`stale_key`, §4.8, §8.2). The device holding that op in its outbox syncs, seals it again from
+(`stale_key`, §4.8, §8.2). The device holding that op in its outbox syncs and, for a space
+write, waits for the §4.4 current write decision to allow release. It then seals it again from
 its plaintext (§8.2) under the current keys and MACs it under the current root, keeping its id, kind, HLC and the person's
 choices, with `since` set to the current epoch for an addition, and pushes it again. Its merge
 position is the current root, then its own HLC, as for any op, so a later action by another device still wins. (A
@@ -3511,22 +3537,20 @@ once per sign-out.
    under it D1 had verified when the person chose the sign-out, less what it revokes (§4.2), and
    `recovery` holding the new code's `key.recovery` if one was made; the server drops unused link
    invites. The root's part of a sign-out ends here: nothing is certified again.
-3. *(Stage 2 signed off 2026-11-17; stage 3, the spaces, a draft, not signed off.)* D1 starts new epochs of every audience family (empty ones included), the card keys, and every
-   space in which the account may write epochs (spaces where it is owner or a present member —
-   never a space where it is only a guest; reason: `revoke`), with their grants, each alone once the
-   root batch is applied and signed under the new root (§4.4). Stage 2 first writes the
+3. *(Stage 2 signed off 2026-11-17; stage 3, the spaces, a draft, not signed off.)* D1 starts new epochs of every audience family (empty ones included) and the card keys
+   in the stage 2 root batch. After it applies, evaluate §4.4 on each space head. Only when
+   its evidence makes a `revoke` due and D1 is an eligible epoch writer does D1 send that
+   fresh space epoch with its grants, alone, signed under the new root. Stage 2 first writes the
    carry of §4.11 and binds every family epoch to it; it never mass-restates entity audiences. For stage 1, only this: `P` changes with the root (§4.2).
 4. *(Stage 2 signed off 2026-11-17; stage 3, the spaces, a draft, not signed off.)* Other accounts' devices see the revoking root change (§4.7) and rotate their own audience
-   families and card keys the account is in (§4.3, §4.5; open point 8). A space the account
-   participates in is rotated by the account itself when it may write epochs there (step 3), and
-   otherwise (or if its own rotation hasn't landed yet) by any holder allowed to write epochs there
-   (owner in an internal space; any present member in a shared space/DM — non-owner guests are
-   exempt), after the random wait (skipping the wait when writes wait; nothing new is sealed or
-   pushed under the old head meanwhile), if none exists yet (§4.4).
+   families and card keys the account is in (§4.3, §4.5; open point 8). For spaces each observing device applies the same §4.4 evidence test. For a due head
+   an eligible writer sends its successor after the random wait (immediately when writes
+   wait); a guest follows the member-check path. An unknown row holds writes and triggers
+   repair. A sign-out with neither exposure nor another positive ground causes no rotation.
    The server applies one successor per epoch (§4.8). A waiting guest can request a member check; §4.4 covers disagreement and its person-opened exits.
 5. D3 learns it was signed out at renewal and erases its copy, keys included, at `wipe_at`
    (D-152). The root's part needs no finishing: step 2's op is complete by itself. If D1 stops
-   after applying the stage 2 root batch, the carry and family successors have already landed together. Any remaining holder can serve outstanding grants (§4.11); stage 3's space successors remain due lazily before writing there (step 4).
+   after applying the stage 2 root batch, the carry and family successors have already landed together. Any remaining holder can serve outstanding grants (§4.11); stage 3 devices recompute what is due on the current space head before releasing writes (step 4).
 6. Before step 2, the sign-out screen offers "Make a new recovery code" (and a new split among
    friends, if set up): a device signed out after the recovery code was made, together with the
    operator, could forge a continuation of the account that a recovering device would take
@@ -3885,7 +3909,7 @@ sends again, so an offline device can't seal under an epoch a removed member hol
 starts from the op's plaintext. If the device uses an open result instead of its pending copy,
 both `locked` and `newer` must be empty before it takes that result's op into the outbox retry.
 The nulls at those paths are placeholders for unavailable plaintext. A null in the pending
-copy retains its ordinary meaning. The E3/E5 outbox integration checks completeness before
+copy retains its ordinary meaning. Every E5 sender also applies the §4.4 current write decision before reseal and dispatch. The E3/E5 outbox integration checks completeness before
 calling the plaintext primitive. A writer cannot tell without keys under which epoch or binding
 an envelope already in the op was sealed, so `seal::op::reseal` refuses an op that still holds one,
 while `seal::op::plan` keeps a well-formed envelope as it stands, which is right only for the
@@ -4614,7 +4638,8 @@ D-329 current exchange keys, a member's root change and fingerprint scope. E0c r
 acceptances signed again, and D-334 the `seal2` capability. Earlier decisions are amended in
 place.
 
-E0d revision 7 (2026-12-05) answers the r6 Opus review and awaits two independent reviews.
+E0d revision 8 (2026-12-05) answers the r7 Astra review and awaits two independent reviews.
+Q61 records the proposed recovery choice after an internal owner's total key loss.
 D-470–D-479, D-483 and D-490–D-494 govern §4.4. D-494 (only positive evidence makes a key
 change due) applies wherever a rotation or exclusion could follow from missing evidence. Record and byte contracts are in §§4.8–4.9.
 The proposed E5 vectors at the end of §4.4 include the review sequences. Integration needs
