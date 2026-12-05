@@ -1142,8 +1142,9 @@ The device attests:
 - B's exact validated steps from the base through H;
 - B's exact validated admission/rewrap refs whose target lies from the base up to a strict
   ancestor of H;
-- every B-signed ref that is a `dep` or `exposure` ref of this device's current effective
-  rows, wherever it lies.
+- B-signed dependencies of the current effective rows, wherever they lie, subject to the
+  explicit exclusions below. Retain verified `exposure` refs even for excluded grants:
+  proof that a secret reached a key never grants admission.
 
 The cut header records the base. A ref outside the scope is never negative evidence
 (D-494). A device whose head or checkpoint lies below the base freezes its own cut, so it
@@ -1167,12 +1168,25 @@ observation's writer, frozen head reference and exact branch path. For the same 
 union the exact permissions of eligible devices on compatible paths (one head equals or
 descends from the other). No vote is required from a lagging device.
 
-**The union is bounded by this device's own cutoff (r7).** A device takes a peer's
+**Local exclusions survive the union (r8).** At freeze, retain the exact refs this device
+positively refused and the categorical exclusion of every below-r account grant by B of
+its exact frozen H, even grants first seen later. Keep this evidence in the local journal
+across restart, Forget, register replacement and re-attestation. Test it after branch union
+and prefix verification, on every relied-on ref including transitive sources in L1, L2,
+Ask and a later rewrap. Peer permission cannot reverse the refusal of that ref. A separately
+verified, unaffected admission (including fresh Give keys) can authorize the row again.
+An unavailable ref or incomplete page is unknown and records no explicit exclusion.
+
+**The union is bounded by this device's own cutoff.** A device takes a peer's
 permitted ref only when the ref lies in **its own** digest-checked space prefix through
-**its own** journaled cutoff for (space, B, r). A device with no cut of its own uses the
-earliest journaled cutoff among the eligible observations it applies. Its own sync of the
-space through that cutoff must reproduce that observation's digest, and the ref must lie
-in that prefix. A ref above the bound is not added. It stays unpermitted on this device, and
+**its own** journaled cutoff for (space, B, r). Only a device that never journaled its own cutoff can use the earliest eligible
+observation. Bind its generation, cutoff, digest and frozen-head exclusion together. For
+equal earliest cutoffs apply each tied frozen-head exclusion. Persist imported bounds as
+such, never re-attest them as local observations, and retain established exclusions when
+more testimony arrives. Recompute eligibility on own-device revocation as above. If the
+local journal exists but its prefix or frozen path cannot be verified, repair and hold as
+unknown; a peer cannot substitute its cutoff. The device must reproduce the selected digest
+and locate the ref in that prefix. A ref above the bound is not added. It stays unpermitted on this device, and
 the exposure stays per device as §1.1 and D-490 state. A ref claimed below the bound but
 missing from the device's own prefix contradicts the digest. It goes to repair and then the
 incomplete-keys Ask, and it is never a permission and never a drop. On an honest server
@@ -1995,6 +2009,13 @@ new messages until a person gives it keys.
     exposure. Repeat for a device with no cut of its own: its bound is the earliest
     eligible cutoff S1, with the same result. Repeat with the High A sequence: B's E38 grant
     lies inside D2's prefix and below D1's cutoff, and Y is kept on both.
+  - `local_head_grant_veto`: phone and tablet both verify the identical B→Y grant of E40
+    before their cutoffs. At r the phone freezes E40 and the tablet freezes E41 carrying Y
+    solely through that grant. In either publication order the phone refuses the grant, also
+    through E41's dependencies or tablet L2. The tablet's positive E41 evidence stays local
+    to its decision. Repeat on a headless device using the phone's earliest cutoff: it also
+    applies the E40 exclusion. With a journaled but unverifiable local cutoff, hold and repair.
+    A fresh authorized Give keys permits Y on its own evidence; the old ref remains refused.
   - `fork_keeps_branch_admission` (r6 review N-M1): before r, B's stolen device signs a
     sibling E39′ at E38 and shows it only to D2. D1 is on the honest E39 → E40, where B's E39
     grant admits Z. Both cuts are verified paths, so the fork is proved and reported. D1 uses

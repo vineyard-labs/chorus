@@ -359,6 +359,10 @@ current draft.
 | D-340 | **Account display names and avatars are sealed (owner, 2026-11-17; ENCRYPTION §13 point 2).** An account's display name and avatar are sealed under its card key; strangers see `@handle`. Replaces the default that they stay plain (amends D-170's proposal list). *Phasing and pushes (E0c round 5, Hydrogen r3 1–3):* `account.set`'s `display_name`, `avatar_blob` and new `avatar_key` are sealed under the card key from the account's first `key.audience` (E4), plain before it (E3 included), the plain values in older ops sealed in place at E6; with its first `key.audience` the account's devices write `account.set` again sealed and the account card. Notification rows and pushes name a sealed account as `{id, handle}`, carry its account card where the recipient is in its delivery set, and fall back to `@handle` and a generic avatar; account avatar bytes are sealed blobs. ENCRYPTION §2.2, §2.4, §4.5, §6.2, §11.1. | Owner |
 | D-342 | **The recovery key is a word list (owner, 2026-11-17; ENCRYPTION §13 point 7).** The recovery key is written as words from a fixed list instead of 32 base32 characters; the list lives in the lazily loaded setup screen. | Owner |
 
+### E0d revision 8 clarifications (GPT-6.2-astra, 2026-12-05)
+
+- **D-490/D-494 (H1).** A peer's attestation cannot override this device's positive refusal, including below-root grants of its frozen head. The earliest eligible observation supplies both the prefix bound and frozen-head veto only when this device never journaled its own cutoff. See §4.4 Sign-out boundary.
+
 ## Versions
 
 Pin here as they are adopted (tool/library → version → date → why).

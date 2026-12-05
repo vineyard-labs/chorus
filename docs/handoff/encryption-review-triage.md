@@ -1180,3 +1180,11 @@ needs to admit them", the guest waiting line, Give keys). D-454, D-483, D-490, D
 and D-493 keep their scope. Next: two independent reviews of r7 before E5. They should start
 with the R1 bound for a device without its own cut, the listed-unwrapped rule for unknown rows
 (can it delay a real removal?), and the cut base when an old checkpoint resurfaces.
+
+## E0d r7 Astra review
+
+GPT-6.2-astra reviewed revision 7 at `814f974e` and withheld sign-off. These r8 changes and proposed E5 cases answer that review.
+
+| Finding | Draft change | E5 case |
+| --- | --- | --- |
+| H1 · peer cut restores a local exclusion | Test the receiver's frozen-head exclusion and exact positive refusals after union, including in imported dependencies. A missing proof for a journaled cutoff holds writes. | `local_head_grant_veto`, both publication orders |
