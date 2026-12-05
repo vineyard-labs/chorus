@@ -222,7 +222,7 @@ Four questions a local backup answers, kept apart (round 5, D-466):
    On Windows the service retries and can remove the files, but leaves the cleanup queued.
    The available unprivileged Windows operations do not establish that the backup volume's
    directory updates are durable before SQLite commits a queue change on another volume.
-   Every start and purge pass attempts one batch. The nightly loop continues every minute
+   Every start and purge pass that uses the selected pool attempts one batch. The nightly loop continues every minute
    for up to ten seconds. A round-5 JSON list under `purge_pool_owed` is converted to rows.
    The configured path and its resolved path identify an enrolled pool with `.chorus-pool-id`.
    An absent, unreadable, empty replacement, or differently marked root leaves debt queued.
@@ -293,6 +293,13 @@ Four questions a local backup answers, kept apart (round 5, D-466):
   A directory holding unrelated files, or only backup-like names without a marker, is left alone.
   On Unix trusted ancestors limit who can replace the directory. On Windows Chorus holds the
   canonical directory and its ancestors open against renames during backup or migration.
+- **Switching pools (D-496).** Leave `backup.dir` pointing at the old pool until its pending purge
+  work is finished and `purge.pool_owed` in `/admin/health` is zero. If you change it early, the
+  server, `backup` and `purge` refuse and name the old path. Remount the original volume if needed,
+  point `backup.dir` back at it, then start the service to retry cleanup. Switch once the queue has
+  cleared. If Windows cannot confirm its directory flush, leave the old pool configured until the
+  durability issue is resolved. Changing the setting selects where future backups go. Keep the
+  previous pool with its snapshots and identity marker.
 - Snapshot directories, the shared `backups/blobs/` pool and the pre-migration copies are
   owner-only (0700/0600, or a protected owner-only ACL on Windows). The next backup tightens an
   older pool's permissions. On Unix the snapshot's directory entries are synced before success.

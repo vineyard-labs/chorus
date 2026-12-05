@@ -147,21 +147,8 @@ ordinary publication contract and reports `Unsupported` for the pool cleanup dir
   Snapshot staging, scratch lock, manifest creation, final no-replace rename and root sync
   also use held directories. Moving the root before a subsequent location check can leave an
   interrupted attempt in the original directory for a later sweep.
-- **Merge hold.** On Unix, `take_with_sync_dir` still passes the staging pathname to SQLite
-  for `VACUUM INTO`, digesting, reads of the copied DB and the restore check.
-  `check_restorable` still reads through paths and can write or clear a verified marker on
-  a replacement root. The final stage rename anchors the parent directory. A replacement
-  child at the stage name can still be published after the original handle closes.
-  `rotate_in` and `remove_doomed` still select, verify and remove snapshots by path, so a swap
-  can occur between evidence and rename. `sweep_unfinished_older`,
-  `discard_unfinished_snapshot` and the restore scratch sweep still identify and remove by
-  path. Pre-migration capture holds the root lock but stages, reads, publishes and syncs its
-  SQLite image by path. `rotate_pre_migration_in` checks and unlinks by path. These paths
-  require the held-entry evidence and private verification bridge described in round 14
-  design §3. Root admission also still creates missing components by canonical pathname in
-  `pin_new_root` and takes legacy SQLite evidence by pathname in `legacy_pool_evidence`.
-  Identity admission, origin-scoped debt, rollback publication collisions and the combined
-  gate are also outstanding. Offsite remains parked under D-466.
+- Round 14b and round 15 cover the held-entry work described in round 14 design §3. The round 16
+  handoff below records the merge gate and first-deploy requirements. Offsite stays parked under D-466.
 
 ## D7 round 14b snapshot rotation handoff
 
@@ -200,7 +187,8 @@ an independently moved directory that disappeared before the retirement made its
 
 Ranking still reads and hashes every eligible database into private staging under the exclusive
 claim and retains one descriptor per candidate. Validate disk and handle bounds, cleanup progress
-under resource failures, and the peak lock duration on both native platforms before merge.
+under resource failures, and the peak lock duration on both native platforms before the first D7
+deploy (D-496).
 
 Targeted verification passed on 2026-12-04 with 220 Windows and 236 native Linux fixtures and
 source guards. Both ran the post-move interruption and writer-stage sweep cases. Linux also ran
@@ -211,12 +199,7 @@ Windows formatting and all-target server Clippy passed. The Linux source matched
 ext4 as a non-root user in a network-disabled container. Exact timings and remaining resource
 checks are in `F:/DunBuild/revisit-scratch/d7-r14b-verification-sol.md`.
 
-**Merge hold.** Round 14b leaves the writer's path-based verification, including SQLite
-capture and snapshot-stage child publication, on the round 14a path. Writer stage,
-rollback-stage and restore-scratch sweeps still need held-entry checks. Pre-migration SQLite
-capture, publication, and rollback retention need a separate held-file design and collision
-handling. Root admission, versioned enrollment, origin-scoped cleanup tickets and the combined
-gate remain open. Offsite stays parked under D-466.
+Round 15 covers writer and restore verification, scratch sweeps, rollback files and root admission.
 
 **Round 15 writer.** On Unix, SQLite capture and readback use owner-private scratch under the
 server data directory. The writer streams the database into its opened stage, then verifies
@@ -248,7 +231,31 @@ reads a held manifest and streams the opened database into private data-side scr
 reading its installation identity. A changed root blocks binding. Unix age sweeps keep the
 abandoned-run lock while removing entries through opened directories. Writer cleanup only
 accepts its recorded stage identity, and a substituted directory at a sweep's original name
-stays untouched. Versioned enrollment and origin-scoped cleanup tickets still gate merge.
+stays untouched.
+
+**Round 16 (D-496).** The selected `backup.dir` stays recorded in the live database while a purge
+record or pooled cleanup is outstanding. Startup, backup and purge refuse a change before retrying
+the queue. A background batch uses the selected path, and settlement rechecks the selection and
+purge generation before clearing rows. Earlier D7 test installations with conflicting pool bindings
+keep the debt queued until its origin can be established.
+D7 can merge after the combined gate. Complete these items before the first D7 deploy:
+
+- Origin-scoped cleanup tickets, including a way to retain legacy hash-only debt until its origin
+  is proven. The switch refusal covers the currently selected pool while it has queued work.
+- Versioned pool identity enrollment, including atomic `write_pool_id` publication and recovery
+  from an interrupted enrollment.
+- Resource measurements on Windows and Linux. Check disk and open-handle bounds, cleanup under
+  resource failures and peak lock duration.
+- Check ownership and write permissions of the ns2 data directory and each ancestor against the
+  trust requirements in OPS §5 before startup may need a migration copy.
+- Round 15 L-A. Rollback retention silently skips cleanup when the filesystem lacks the
+  no-replace rename operation.
+- Round 15 L-B. Windows rollback capture passes a stage pathname to SQLite and only opens a handle
+  afterward, so it can accept a replacement image at that name.
+- Round 15 L-C. A failed rollback capture can leave its own stage. An unreadable partial image
+  can remain indefinitely.
+- Round 15 L-D. Legacy pool validation copies databases while holding an immediate SQLite write
+  transaction. Move evidence collection outside the writer reservation.
 
 **Recheck 2026-12-04 (round 14b, Opus).** Clean for the round: no Blocker or High. The Medium and
 the two actionable Lows are fixed. A fenced pool no longer makes the nightly report a failed
