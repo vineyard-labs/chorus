@@ -763,7 +763,10 @@ A tab that missed the removal when the syncing tab closed builds its replica fro
 takeover, where the copy is gone and the tombstone filters any row a journal put back, instead of
 sending it again (`takeover_does_not_replay_what_was_given_up`: a cancelled or dismissed restore
 copy, metadata from an older build that still lists it, and a cancelled new op; the restore cases
-take over since D-469 and still send nothing).
+take over since D-469 and still send nothing). Only a copy newer than the decision retires a
+tombstone when a replica opens: a confirmed one (a `seq`) or one carrying a receipt. A demoted
+unsigned protected copy (server stamps, no `seq`, no receipt) is not newer: the tombstone stays and
+the copy leaves the disk (`reopening_keeps_the_dismissal_of_a_stale_unsigned_protected_copy`, r17).
 
 **Suspended accounts (D-167).** While an account is suspended the server refuses every op it pushes
 with `{"code":"suspended","retry":true,"retry_after_ms":30000}`: the held-op path above keeps the op

@@ -2151,14 +2151,15 @@ impl MemStore {
     /// `settle_saved`). The saved metadata is read first and is the truth; for each row:
     /// - a row a saved tombstone names that the server never stamped was given up: it is not loaded
     ///   and leaves the disk (`removed`) — a journal or a late write may have put it back;
-    /// - a server copy of a tombstoned op is newer than the tombstone: the tombstone goes, the copy
-    ///   stays (a tombstone names one op id and never removes a newer copy). A protected row (a
-    ///   receipt, or a server copy claiming server authority) is a server copy even after a
-    ///   demotion cleared its `seq` (D-488, r16);
+    /// - a confirmed copy (a `seq`) or a receipt-bearing copy of a tombstoned op is newer than the
+    ///   tombstone: the tombstone goes, the copy stays (a tombstone names one op id and never removes
+    ///   a newer copy). A demoted unsigned protected copy is not: its stamps predate the dismissal,
+    ///   which stays while the copy leaves (r17);
     /// - a confirmed row or a restore copy of a scope the saved list no longer names is forgotten
-    ///   (the account lost it; [`ClientStore::forget`] semantics), and so is a protected row
-    ///   whose restore marker was lost; the device's own unsent ops stay, to be refused with a
-    ///   reason. Without a saved scope list nothing is filtered by scope.
+    ///   (the account lost it; [`ClientStore::forget`] semantics), and so is a protected row (a
+    ///   receipt, or a server copy claiming server authority, even after a demotion cleared its
+    ///   `seq`) whose restore marker was lost (D-488, r16); the device's own unsent ops stay, to be
+    ///   refused with a reason. Without a saved scope list nothing is filtered by scope.
     ///
     /// The whole record is admitted or not: its receipt is never split from its body here.
     /// True when `record` belongs in the replica.
@@ -2169,7 +2170,11 @@ impl MemStore {
         // saved list no longer names it is forgotten, never queued for restore there (r16)
         let server_copy = o.seq.is_some() || protected_record(record);
         if self.dropped.contains(&o.id) {
-            if !server_copy {
+            // a dismissal or cancel is retired only by a copy newer than it: a confirmed one (a
+            // `seq`) or one carrying a receipt. A demoted unsigned protected copy's stamps predate
+            // the person's decision: the dismissal stays and the copy leaves (r17, Astra's re-check)
+            let newer = o.seq.is_some() || matches!(record, Record::WithEvidence(_));
+            if !newer {
                 self.removed.insert(o.id.clone());
                 return false;
             }

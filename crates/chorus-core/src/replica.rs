@@ -2750,6 +2750,38 @@ mod tests {
         assert!(kept.store.ops.contains_key(&own.id) && kept.store.is_restoring(&own.id));
     }
 
+    /// r17 (Astra's re-check of 0f05949b): a saved dismissal of a demoted unsigned protected row, and
+    /// a stale copy of that row on the disk, in a scope still granted. The copy's server stamps
+    /// predate the person's decision: reopening keeps the dismissal and takes the row off the disk,
+    /// never queues it for restore again. Only a confirmed copy (a `seq`) or a receipt retires it.
+    #[test]
+    fn reopening_keeps_the_dismissal_of_a_stale_unsigned_protected_copy() {
+        let space = format!("space:{}", crate::id::new_id(1, [193; 10]));
+        let mut scratch = Replica::new("dev", 9);
+        let mut own = r9_stamped(scratch.create(r9_send(&space, 194), &now(1000), [1; 10]).unwrap().0, 6, "a");
+        own.device_id = Some(crate::access::reference::SERVER_DEVICE.into());
+        own.seq = None;
+        assert!(crate::sync::protected_record(&Record::Unsigned(own.clone())));
+        let open = |row: Op| {
+            let mut meta = MemStore::default();
+            meta.set_scopes(std::slice::from_ref(&space));
+            meta.set_account("a");
+            meta.dropped.insert(own.id.clone());
+            Replica::restore("dev", 1, Some(meta), vec![Record::Unsigned(row)], None)
+        };
+        let r = open(own.clone());
+        assert!(!r.store.ops.contains_key(&own.id), "the dismissed copy is not loaded");
+        assert!(!r.store.is_restoring(&own.id) && !r.store.local_order.contains(&own.id), "nor queued again");
+        assert!(r.store.dropped.contains(&own.id), "the dismissal stays");
+        assert!(r.store.removed.contains(&own.id), "the stale copy leaves the disk");
+
+        // a confirmed copy is newer than the dismissal: it retires it, as before
+        let mut confirmed = own.clone();
+        confirmed.seq = Some(6);
+        let r = open(confirmed);
+        assert!(r.store.ops.contains_key(&own.id) && !r.store.dropped.contains(&own.id));
+    }
+
     /// r16 medium: a scope is lost (its row R leaves, a removal to save), then granted again and R
     /// delivered again, all before the host takes the changes. The packet puts R and does not delete
     /// it: both hosts delete after they put, so a removal left beside the upsert lost the row on disk
