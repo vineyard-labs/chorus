@@ -1266,3 +1266,45 @@ and stage 3 (r9 + the r9 fixes) as they are here, and have two model families ch
 question "did any signed-off statement of stages 1, 2 or 3 get lost or changed". No new design review of stage 1 is
 owed. Whether the unsigned stage merge rounds (D-348–D-365) come along is the orchestrator's choice: they gate E4,
 not E2. The status row now says this; it does not claim the text here is signed off.
+
+## E0e stage 4 Opus draft (2026-12-06, Claude Opus 5.5, Foxglove)
+
+Stage 4 reviewed against stages 1–3 as they stand on this branch (stage 3 at r9 plus the r9 fixes) and revised. Binding
+owner decisions: D-341, D-345, D-346, D-466, D-494, D-495/D-497 (D-341, D-345 and D-346 are on `integration`,
+`a1909a50`, not yet in this branch's DECISIONS). Rule applied throughout: refuse, don't merge (D-320); only positive
+evidence makes a change due (D-494); every halt names an exit.
+
+| # | Found | Change | Where |
+| --- | --- | --- | --- |
+| S1 | Contradiction: E6 reseals `space.create` (plain name/icon/description), whose authority digest stage 3 boundary digests bind; a reseal would read as a fork | `space.create`'s authority object leaves out those three fields (D-498); stage 2 is unaffected (post fingerprints bind only ops with `auth`, sealed when written) | §4.9, §9.4 "Digests stay" |
+| S2 | Contradiction: the wire row required history-epoch members to be participants *during* `covers`, while §4.4 grants old epochs to current participants entitled to the whole range (a member with space-level `history` who joined later was refused) | History members are current participants entitled to the whole `covers`, current role and term (D-499) | `key.space_epoch` row (history clauses only; E5 writes no history epoch) |
+| S3 | Gap: no writer, eligibility, sources, overlap rule or device acceptance for history epochs; cuts named only "joins without history" (stale against D-454 floors) | Writer = non-guest epoch writer holding the live epoch from a head with nothing due/unknown and no open restart choice; cut at every entitlement floor of a current participant; sources cite the live epoch's rows; server refuses overlap or post-epoch-1 ranges (`conflict`); devices take it as an older key reached from an accepted live epoch | §9.4 History epochs |
+| S4 | Gap: Q56/D-479 promises internal pre-guest history to guests, but §9.4 refused any reseal of a sealed op (`already_sealed`) and those messages are under `P` | One reseal `P` → covering history epoch, owner only | §9.4 "Internal history under `P`" |
+| S5 | Gap: "envelope keys must be ones the scope has" | The key a new write would need now (§8.2), history epoch for space messages; `stale_key` otherwise, device reseals | §9.4 |
+| S6 | Gap: concurrent sealing devices; loser's uploaded blobs | `already_sealed` means done; loser blobs go by the unreferenced-upload rule | §9.4 |
+| S7 | Unexitable state from stage 3: plain messages from before a restart cannot join the new segment | Stay plain and listed (Q63, recommended default) | §9.4 |
+| S8 | Contradiction with D-345: holders "follow or are followed by"; `key.share` check the same | Mutual follows, verified exchange key, current exchange key (`stale_key`), one push batch refused whole | §5.8, `key.share` row |
+| S9 | Gap: two live splits, retired splits, no `rid` in a request, unbounded requests, no exit below threshold, holder reset | Current split; request names `rid`; ≤ 3 open requests; requester can cancel; step 8 exits (new request, code, Start over); retired splits stop being served | §5.8, §4.9 |
+| S10 | Gap: nothing keeps a split current when a holder stops qualifying | Positive evidence only; remake with remaining holders and ask for a replacement (Q64, recommended default); old split retires at the next root change | §5.8 |
+| S11 | Stale: token revocation "writes `key.token {revoked: true}`" while stage 1 says roots alone retire | Root change `reason: token` naming `token:<id>` as an intent; `key.token.revoked` for display; revoking change rotates spaces by `revoke` | §6.9 |
+| S12 | Stale: §9.5 deletes offsite objects (parked, D-466) and deletes backup files by hand (D7 catalogue, D-484) | Delete through the backup tool's catalogue; offsite resumes only from a sealed backup | §9.5 step 4 |
+| S13 | Stale: cold archive "if G5 has landed" (G5 parked, D-444); D-341 not mentioned | Both named | §9.3, §9.4 |
+
+Not changed: the request/release cryptography (§4.9 tags, Shamir), the `resealed` frame and replica comparison, the
+SQLite scrub, D-346 (per-member sealing stays outside stages 1–4).
+
+Reviewers should check:
+
+1. D-498: that no stage 3 rule reads `space.create`'s name, icon or description through a digest, and that no other
+   kind a stage 2 or 3 digest binds can be plain when E6 runs (I found none: membership and key ops carry no sealed
+   field).
+2. S2: the history clauses of the `key.space_epoch` row against §4.4 entitlement (1950–1952) and rule 4.
+3. That a history epoch's writer check (nothing due, no unknown row, no open restart choice) cannot hold forever: each
+   of those has its own stage 3 exit.
+4. The `P` → history reseal: that the owner, the only author of pre-guest messages, cannot use it to widen anything
+   beyond what Q56 promised (guests entitled by `history`).
+5. §5.8: that "made apart from a root" for a split matches stage 1 as signed off (D-308 limits *stage 1* code keys
+   to roots; stage 1 lists a `key.recovery` with epoch e as an addition under e).
+6. Q63 and Q64 wording and defaults.
+
+Status: stage 4 is a revised draft, not signed off; it needs two independent reviews (two model families) before E6–E8.
