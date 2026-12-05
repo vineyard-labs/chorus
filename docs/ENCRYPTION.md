@@ -1818,6 +1818,10 @@ in the same space to the following people:
   verify their current exchange key before proposing the two-account roster.
 
 Show the chat, the starter's reset fingerprint, and every current participant and role.
+Beside each guest or DM peer, show whether their fingerprint was compared. On a device
+that has started over, each is a first contact. Show “Not compared” until the person compares
+that account's 60-digit fingerprint in person at the same epoch (§4.7). Offer that comparison
+before confirmation. If an account has no verified exchange key, show that it gets no wrap.
 Require the starter to confirm both who will receive the new keys (including every current
 guest) and that they have lost access to earlier messages. Only people retaining old keys
 can read those messages. Incomplete participation data waits for repair. Never queue this
@@ -1975,8 +1979,11 @@ excluded from that observation when B signs a device out. An earlier
 exact admission already vouched for can survive a later sign-out. A person can explicitly
 accept the displayed roster of a new anchor. Neither act vouches for earlier grants on a
 history the device cannot verify. Accepting a reset allows per-epoch historical regrants under
-rule 3, so comparing fingerprints after a reset matters more than at first contact;
-a device relies on the reported DM creator and setup state. The operator can misreport the
+rule 3, so comparing fingerprints after a reset matters more than at first contact.
+At **Start new chat keys** every peer is a first contact for the reset device. If the operator
+substitutes a guest's or DM peer's key and the starter confirms without comparing that
+fingerprint, the operator can open messages sealed under the new key.
+A device relies on the reported DM creator and setup state. The operator can misreport the
 creator, or present the chat as plain to a device that genuinely displays or uses it. A
 missing or pending peer key alone cannot establish that observation
 (D-491: nothing the person writes there reaches anyone the DM doesn't name); a device left out by a writer who didn't count its grant,
@@ -2239,7 +2246,8 @@ new messages until a person gives it keys.
     and an older-key edge across the boundary.
   - `shared_sole_member_reset_restart` (D-497): O is the only member. G1 and G2 hold E7
     through channel overrides. After O starts over, neither guest can grant E7 or start the
-    restart. O confirms both guests and the loss of earlier messages. G1 accepts O's reset
+    restart. O sees “Not compared” for both guests. Comparing G1's fingerprint at the same
+    epoch changes only G1's status. O confirms both guests and the loss of earlier messages. G1 accepts O's reset
     and opens the warned Ask, then exchanges new messages with O. G2 accepts the reset only:
     E7 stays readable, and new writes wait for its Ask. Refuse a proposal if another member
     joined before apply. Neither guest acquires signing authority.
