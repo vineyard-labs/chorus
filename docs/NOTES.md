@@ -108,6 +108,13 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
 - Budgets checked by `verify.py`: the web JS that opens the app ≤ 300 KB gz (D-116; since D-156 the
   entry script and its static imports, not every chunk; over budget, move a screen into
   `web/src/lib/lazy-screens.ts`), wasm ≤ 500 KB gz (D-108). Notes or handoffs quoting 200 KB JS / 300 KB wasm predate those decisions.
+  Moving code behind `import()` can make the opening script *bigger*: rolldown (Vite 8) moves every
+  module that both the opening script and the new lazy file import into a shared chunk of its own,
+  and each extra chunk costs gzip overhead. Making AdvancedSharing lazy added 1.3 KB gz, and a
+  recovery.ts that imported journal.ts/persist.ts added 0.5 KB. What works (r18): a lazy file that
+  imports types only and gets what it needs passed in (`recovery.ts`'s `Host`), or a screen that
+  already sits in a shared chunk of its own (Trash, which the lazy Settings shell also imports:
+  -1.3 KB). Measure every try with `npm run build` and verify.py's `bundle_budgets` arithmetic.
 - Several worktrees sharing `F:\DunBuild\chorus-target` can see each other's artifacts as fresh
   (clippy: `no profiles in the root` with the module present; CLI tests running another tree's
   `debug/chorus-server.exe`; `os error 32` on a test exe). `touch` the crate's `lib.rs`, serialize

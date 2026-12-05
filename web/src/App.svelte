@@ -38,7 +38,6 @@
   import LayersDisplay from './lib/ui/LayersDisplay.svelte';
   import { frontingUi } from './lib/fronting-ui.svelte';
   import { displayPrefs, front as fdFront } from './lib/fronting-display';
-  import Trash from './lib/ui/Trash.svelte';
   import UndoToast from './lib/ui/UndoToast.svelte';
   import ActingAs from './lib/ui/journal/ActingAs.svelte';
   import { journalCompose, openComposer } from './lib/journal-compose.svelte';
@@ -311,7 +310,7 @@
       {:else if router.route.name === 'people'}
         <People {projection} {dark} />
       {:else if router.route.name === 'trash'}
-        <Trash {projection} channelId={router.route.id} />
+        <Lazy load={screens.trash} {projection} channelId={router.route.id} />
       {:else if router.route.name === 'fronting'}
         <Fronting {projection} {dark} onswitch={(front?: string, addTo?: string) => { switchFront = front; switchAddTo = addTo; switching = true; }} />
       {:else}

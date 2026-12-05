@@ -1,5 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { forgetJournalled, importable, JOURNAL, journalled, journalRows, LEGACY_JOURNAL, recover } from './journal';
+import { forgetJournalled, JOURNAL, journalRows, journalWaiting, keys, LEGACY_JOURNAL, storage } from './journal';
+import { isLegacyRow, isSavedRow } from './persist';
+import { importable, journalled as read, recover, type Host } from './recovery';
+
+/** What client.ts hands recovery.ts (the core and IndexedDB aren't used by these tests). */
+const host = { JOURNAL, LEGACY_JOURNAL, storage, keys, forgetJournalled, isSavedRow, isLegacyRow } as Host;
+const journalled = (store: string, device: string) => read(host, store, device);
 import type { SavedRow } from './persist';
 
 /** localStorage; `during` runs inside the next write or removal (another tab, between this tab's
@@ -131,6 +137,17 @@ describe('the unsaved-writes journal', () => {
     forgetJournalled(taken('s1', 'd1'));
     expect([...writes.mock.calls, ...removes.mock.calls].filter(([k]) => k === LEGACY_JOURNAL)).toEqual([]);
     expect(JSON.parse(local.getItem(LEGACY_JOURNAL)!)).toEqual([op, claims, wrapped, 7, more]);
+  });
+
+  it('tells a start whether there is anything to read back (recovery.ts is fetched only then)', () => {
+    expect(journalWaiting()).toBe(false);
+    local.setItem('chorus.theme', 'dark');
+    expect(journalWaiting()).toBe(false);
+    local.setItem(LEGACY_JOURNAL, '[]');
+    expect(journalWaiting()).toBe(true);
+    local.removeItem(LEGACY_JOURNAL);
+    journalRows('s9', 'd9', [row('a')]); // another copy's entry: recovery reads and keeps it
+    expect(journalWaiting()).toBe(true);
   });
 
   it('says which rows localStorage could not take (r18)', () => {
