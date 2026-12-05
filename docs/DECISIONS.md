@@ -363,6 +363,8 @@ current draft.
 
 - **D-490/D-494 (H1).** A peer's attestation cannot override this device's positive refusal, including below-root grants of its frozen head. The earliest eligible observation supplies both the prefix bound and frozen-head veto only when this device never journaled its own cutoff. See §4.4 Sign-out boundary.
 
+- **D-470/D-492/D-494 (H2).** An offered member signature can vouch for a carried row at Ask only with an embedded wrap to its recipient and no veto of its source. For a first wrap, the issuing device verifies a member admission independently of Ask or L2.
+
 ## Versions
 
 Pin here as they are adopted (tool/library → version → date → why).

@@ -935,7 +935,7 @@ current epoch is unknown, the device holds its writes in that space as for a due
 asks the surviving own devices for their testimony again (Sign-out boundary). After one full
 repair it offers the warned incomplete-keys Ask. A successor this device writes for other,
 positive reasons lists each unknown row with its existing source (never `admit`) and gives it
-no wrap. The account already holds the current key, so nothing new is exposed. A device that
+no wrap. Listing the row conveys no new secret or endorsement. A device that
 can validate the row serves its first wrap by rule 3. On a device with negative evidence, the
 row is outside H and has no wrap, so nothing is due there. Unknown never becomes negative
 with the passage of time or by a person declining an Ask.
@@ -944,7 +944,7 @@ A join (or guest `view` grant with channel account-override `history`) of an acc
 verified exchange key starts no epoch: the inviting device grants it the epochs it is entitled
 to (D-160, D-454). Every successor lists, in `members`, the holders
 of the epoch before that the writer keeps (below) and any joiner; `grants` holds one wrap per
-listed account that has a verified current exchange key (§4.7: an account whose `reset` is not
+validated recipient with a verified current exchange key, excluding a row carried unresolved (§4.7: an account whose `reset` is not
 accepted yet or whose chain has an unverified break has none, because its old key is retired and
 the new one is not accepted — wrap to neither). A listed account with no verified current
 exchange key gets no wrap yet and is served later via rule 3 once verified or accepted.
@@ -1225,18 +1225,24 @@ it.
 A row that is new to the device (a new account, or a new term for an account with no known
 end) is accepted at Ask when its admitting signature is by a known current member. That
 signature is its `admit` source or a member account grant in the offered chain. The offered
-epoch's own signature qualifies when its signer is a known current member. A promotion of a
+epoch's signature on a carried row qualifies at Ask only when the known current member
+also signed an embedded wrap to that recipient in that statement, and the relied-on source
+has no positive veto. An unwrapped `keep` or grant reference only preserves the row. A promotion of a
 known guest, and a new term after a known end, need an `admit` or member account grant
 signed by a known current member. The offered epoch keeping the row is not enough. A guest
 signer, or an author known only from the offered records, never qualifies.
 
 Display the effective rows before opening. Label every other new row or promotion "Not
-accepted — a member needs to admit them". A row that is not accepted is **unknown**, not
-refuted (Only positive evidence). It confers no signing or granting right on this device and
-never makes a `revoke` due on its own. A successor this device writes lists it unwrapped,
-so a device that can validate it serves its wrap. An opened roster cannot make the offered
+accepted — a member needs to admit them". With missing evidence the row is **unknown** and confers no signing or granting right.
+Carry it unwrapped. Positive evidence (e.g. the cited admission signed by a proved guest)
+refutes that derivation even if a later member wrapped a `keep`. Check other independent
+admissions for the same recipient, role and term. Only when every supporting derivation is
+refuted does the row fall out on positive evidence; a qualifying current wrap then makes
+`revoke` due. Opening the Ask cannot clear a veto. An opened roster cannot make the offered
 signer a member by its own assertion. On a first join with no prior head the
-person vouches for the shown initial roster, subject to known vetoes. Disallowed grant
+person vouches for the shown initial roster, subject to known vetoes. On any anchor,
+an unwrapped row without a verified admission remains unresolved for first-wrap service,
+even when its roster is displayed at first join. Disallowed grant
 sources narrow ordinary Ask; the guest disagreement receipt below has a narrower use. A
 signature can identify the invitation for a warned Ask only if it actually verifies. If the
 epoch signature cannot be verified, require an exact counting own checkpoint or a fresh
@@ -1440,8 +1446,12 @@ only the authorized signed admission and role can enable it. Key writers serve t
    what counted on it earlier), less every account the server shows as not a participant and every
    account a removal on this device names: the server's participant set only removes;
 3. for each epoch m independently, an entitled current participant in H(m) supported by
-   authenticated authority for *m*. A validated, listed holder with no recorded wrap at all may get its
-   first wrap when its current exchange key verifies. To replace a pre-reset wrap require
+   authenticated authority for *m*. For a listed recipient with no wrap, verify the actual signed `admit` (including
+   an initial chosen admission) or admission grant and its continuation to m, with matching
+   account, role and term, from a member this issuing device independently knows as current
+   with counting authority. An inviter can make a fresh authorized admission instead.
+   Only then issue the first wrap to the verified current exchange key. A roster listing,
+   Ask click, or L2 holder receipt alone cannot serve as that proof. To replace a pre-reset wrap require
    either m's authorized roster wrap or a particular counting grant of m that wrapped to that
    recipient's pre-reset exchange key. An unrelated H entry and a non-counting wrap together
    are insufficient. Check history entitlement and the full older-key closure below. Never
@@ -1581,7 +1591,9 @@ available within the import budget. The state tree uses these canonical JSON row
 | `["dep",account,originRef,recordRef,signer,signingRoot,byTerm]` | One per distinct required authorization, including transitive authors. Link it to that holder receipt. Recheck restrictions on these recorded signatures when a root, term or floor changes. |
 | `["exposure",epochRef,recipient,exchangeKid,wrapRef]` | A qualifying original wrap; verify its target and signer qualification before use. |
 
-Rows with missing supporting inputs cannot confer authority. The cold import budget includes
+Reconstruct unresolved listings from the pinned statement and keep them distinct from
+validated admissions. For first-wrap service L2 must resolve the original signed admission
+and dependencies under the receiver's current checks. Rows with missing supporting inputs cannot confer authority. The cold import budget includes
 the matching records. Keep guest disagreement receipts local. L2 neither exports one as
 authority nor reclassifies a grant or disputed row as `admit`.
 
@@ -1881,8 +1893,10 @@ new messages until a person gives it keys.
   Ask at E40. C is a known current member on E37, so Y is accepted and shown as a holder.
   Opening the Ask writes no `revoke`, and Y stays. Repeat with E39 withheld instead: A, the
   E40 signer, is a known current member, so Y is still accepted. Repeat with E39 signed by
-  guest G: Y is "Not accepted", but no `revoke` is due, and a successor D writes for an
-  unrelated leave lists Y unwrapped. Repeat with B's old-root E39 signed below a verified r:
+  guest G as Y's sole admission: that exact source is refuted. A's signed `keep` cannot
+  override it; the E40 wrap to Y makes `revoke` due. With an independent counting admission
+  for Y's same term, Y stays. With both E39 and the E40 wrap missing (an unwrapped signed
+  listing), Y is unknown and an unrelated successor carries the listing unwrapped. Repeat with B's old-root E39 signed below a verified r:
   Y is accepted when D's present cut permits E39, and refused when the cut leaves it out.
   `forced_ask_guest_promotion` still refuses G's self-promotion, including when a known
   current member's epoch keeps G listed as a member.
@@ -2048,6 +2062,12 @@ new messages until a person gives it keys.
     leaves. D1 writes the `leave` successor, lists Y with its existing source and gives Y no
     wrap. A device that validates Y serves Y's first wrap by rule 3. A device whose present
     cut refutes Y keeps Y outside H, and no `revoke` is due there.
+  - `unwrapped_keep_is_not_admission`: M cannot resolve Y's source and signs E41 retaining Y
+    unwrapped for Z's unrelated leave. D knows M as current but also lacks Y's admission.
+    D opens Ask and another device imports its L2: neither can issue Y a first wrap or use
+    Y as a signer. A third device positively refutes the sole source; with no exposure on
+    E41 no rotation is due. Deliver a separate verified member admission for that term to D:
+    only then may D issue the first wrap, after checking entitlement and the exchange key.
   - Forget races a carry. The old head stays inactive. A surviving journal restores its
     cut after writer revocation; a new device with only an Ask cannot invent the missing cut. Concurrent
     boundaries on different branches each apply only on their own branch, plus the common prefix. Unattested additions, missing pages, stale
@@ -2420,7 +2440,7 @@ checks use plain fields only; MACs and signatures are checked by devices (§4.11
 | `key.space_page` (account) | `{scope,id,kind,row,left,right,height,count,bytes}`, immutable pages (§4.4). | id | Own account, valid space, state or limit kind, typed row. Verify digest, child scope/kind/order (null or previously applied child, including the canonical empty tree), AVL heights, counts, byte bounds and size as in §4.4. Duplicate identical page is idempotent. |
 | `key.space_limit` (account) | `{scope,device,root,prev,limits,mac}`, boundary register (§4.4). | scope | Own account and space once or currently participated in; 43-character MAC; current root, exact previous version and complete limit pages. Compare and replace atomically; check the author, preserve existing observations and accept only that device's journal additions or the §4.4 rebuild/compaction. Check shape, applied op references and CAS on the server; devices independently check membership intervals, cut evidence and live dependencies. |
 | `card.set` (account) | Ordinary `{space_id?, of_type, of_id, card, color?, avatar_blob?}`; heir selector `{space_id?, of_type: "member", of_id, variant: "heir", selector_id, read_from, read_until?, written_from?, written_until?, as_ids, source, card}`, with no `color` or `avatar_blob` (§4.5). `card` is a Card envelope (for a selector, of an array with one ordinary member card per `as_ids` entry, in order) or null to evict. Carries op `auth` (§4.11). All selector structure is plain; source is server-only. | ordinary `space\|type\|id`; selector `space\|member\|id\|heir\|selector_id` | Own subject; space participation for a space card; selector only for member, with no `color` or `avatar_blob`; own selector id, own as_ids (1–32 ordered distinct ids) and source remaps; finite integer millisecond bounds and valid intervals; `auth` present with `auth.e` the current applied root, else `stale_key`; an audience or space card's envelope `k` is the current applied epoch of the account's `card` or `card:<space>` family, else `stale_key`. At every release recompute all applicable mappings, exact ordered as_ids and source, withholding a disagreement. Delivery is limited by ordinary card eligibility and the released identity revision. |
-| `key.space_epoch` (space) | `{epoch, kid, reason, covers?, after, parent, members, sources, terms, grants, by_term, at, sig}`; `reason` ∈ `start`, `leave`, `join`, `revoke` (a participant account's revoking change, §4.2), `history`; `covers` = `{from, until}` received-time range, history epochs only (§9.4); `after` = the kid of the live epoch it succeeds, null only for the space's first; for a history epoch, the current live epoch; `members` = the accounts it is for, a JSON array of `[account id, role]` pairs sorted by account id, `role` ∈ `member` (the owner and present members; both accounts of a DM) or `guest` (active guests), D-492; `grants` = a wrap list (§4.9) of `[to, c]`, one per member account with an exchange key, `to` = `account:<id>/<exchange kid>`, `c` the ECIES wrap of the space-epoch row of §4.9; `at` = the writing device's HLC; `sig` by the writing account (`space-epoch`) | epoch | Author’s `by_term` matches its current authorized term; author may write epochs in this space (owner in an internal space; present member in a shared space or DM — never a guest) and `sig.by` is the author; `sig.s` 86 characters and `sig.e` is the author's current applied root epoch, else `stale_key`; `kid` 22 characters; `at` a valid 26-character HLC; `reason = "start"` if and only if `after` is null (`else bad_input`); `covers` present if and only if `reason = "history"` with integers `0 ≤ from ≤ until < 2⁵³` (`else bad_input`); `epoch` = latest + 1, else `conflict`; `after` is the kid of the space's current live epoch (null only when it has none), and for a live epoch (`reason != "history"`), that epoch has no live successor yet, else `conflict` (these two are availability rules: devices hold the chain by §4.11); `parent` matches the applied predecessor statement (null at start); `sources` aligns one-for-one with members with §4.4 source tags or same-space grant references, all `admit` at start; `terms` aligns with members, current membership origin id for a member (the interval during covers for history), null for a guest; refuse a reused space kid; `members` are pairs sorted by distinct valid account ids, each `role` `member` or `guest` (unsorted, duplicate or other `bad_input`), each role the account's participation now (`member` for the owner and present members, `guest` for an active guest; for a history epoch, during `covers`), else `conflict`, every id a current participant (§4.4: present members or active channel-override guests — in a DM, `{A, B} ∩ participants`, so `[A]` after B leaves via `space.leave`; `start` with "Seal now" omitting keyless participants or other non-`leave` reasons leaving a participant out only narrows; participants during `covers`, for history epochs), else `conflict`; a `leave` leaves out of the epoch before at least one account (listed in its `members` or named by an applied account-addressed grant of it) that is not a participant now, else `conflict` (§4.4 "Own epochs"); each `grants` entry names an account in `members` and the exchange key of that account's current applied root, else `stale_key` (§4.4 "Which exchange key a wrap goes to"), every embedded recipient meets §4.4 Nested older keys; at most one per account, `c` 167 characters; else `bad_input`. Delivered to every current participant in full, from epoch 1, whatever its join time or gaps (§4.4 Delivery). |
+| `key.space_epoch` (space) | `{epoch, kid, reason, covers?, after, parent, members, sources, terms, grants, by_term, at, sig}`; `reason` ∈ `start`, `leave`, `join`, `revoke` (a participant account's revoking change, §4.2), `history`; `covers` = `{from, until}` received-time range, history epochs only (§9.4); `after` = the kid of the live epoch it succeeds, null only for the space's first; for a history epoch, the current live epoch; `members` = the accounts it is for, a JSON array of `[account id, role]` pairs sorted by account id, `role` ∈ `member` (the owner and present members; both accounts of a DM) or `guest` (active guests), D-492; `grants` = a wrap list (§4.9) of `[to, c]`, one per validated recipient with a verified exchange key; omit wraps for carried unresolved rows, `to` = `account:<id>/<exchange kid>`, `c` the ECIES wrap of the space-epoch row of §4.9; `at` = the writing device's HLC; `sig` by the writing account (`space-epoch`) | epoch | Author’s `by_term` matches its current authorized term; author may write epochs in this space (owner in an internal space; present member in a shared space or DM — never a guest) and `sig.by` is the author; `sig.s` 86 characters and `sig.e` is the author's current applied root epoch, else `stale_key`; `kid` 22 characters; `at` a valid 26-character HLC; `reason = "start"` if and only if `after` is null (`else bad_input`); `covers` present if and only if `reason = "history"` with integers `0 ≤ from ≤ until < 2⁵³` (`else bad_input`); `epoch` = latest + 1, else `conflict`; `after` is the kid of the space's current live epoch (null only when it has none), and for a live epoch (`reason != "history"`), that epoch has no live successor yet, else `conflict` (these two are availability rules: devices hold the chain by §4.11); `parent` matches the applied predecessor statement (null at start); `sources` aligns one-for-one with members with §4.4 source tags or same-space grant references, all `admit` at start; `terms` aligns with members, current membership origin id for a member (the interval during covers for history), null for a guest; refuse a reused space kid; `members` are pairs sorted by distinct valid account ids, each `role` `member` or `guest` (unsorted, duplicate or other `bad_input`), each role the account's participation now (`member` for the owner and present members, `guest` for an active guest; for a history epoch, during `covers`), else `conflict`, every id a current participant (§4.4: present members or active channel-override guests — in a DM, `{A, B} ∩ participants`, so `[A]` after B leaves via `space.leave`; `start` with "Seal now" omitting keyless participants or other non-`leave` reasons leaving a participant out only narrows; participants during `covers`, for history epochs), else `conflict`; a `leave` leaves out of the epoch before at least one account (listed in its `members` or named by an applied account-addressed grant of it) that is not a participant now, else `conflict` (§4.4 "Own epochs"); each `grants` entry names an account in `members` and the exchange key of that account's current applied root, else `stale_key` (§4.4 "Which exchange key a wrap goes to"), every embedded recipient meets §4.4 Nested older keys; at most one per account, `c` 167 characters; else `bad_input`. Delivered to every current participant in full, from epoch 1, whatever its join time or gaps (§4.4 Delivery). |
 | `key.space_grant` (space) | `{kid, to, c, at, target?, role?, term?, via?, by_term?, sig?}`; `at` = the writing device's HLC; `sig` by the granting account on an account-addressed grant (`space-grant`) | `kid\|to` | `at` a valid 26-character HLC; `kid` is an applied epoch of this space, or the author's own applied `card:<space>` key; `sig` is present if and only if `to = account:...` (`sig.s` 86 characters when present, absent for `to = key:...`, else `bad_input`); `c` is 167 characters when `to = account:...` and 80 characters when `to = key:...` (`else bad_input`); for an account-addressed grant (`to = account:...`), `kid` is an applied space epoch (never `card:<space>`, else `bad_input`), require `target` = the exact epoch statement for kid, a signed `role` and `term` consistent with current participation, and `via` = `admit` for a chosen admission or `roster` / the exact admission grant ref for a rewrap (same recipient, target and role), or `read` for a historical reading grant (required whenever target is not current live; no holder authority); require the author's current authorized `by_term`; omit all admission fields and `by_term` on key-addressed grants; the author may grant in this space (owner in an internal space, present member in a shared space or DM — never a guest), the recipient is a participant in the space and is entitled to that epoch (§4.4 Entitlement, D-160/D-454/Q54), every reachable older space epoch passes §4.4 Nested older keys for this recipient (else `forbidden`), `to` names the exchange key of the recipient's current applied root, and `sig.by` is the author and `sig.e` the author's current applied root epoch, else `stale_key`; for a key-addressed grant (`to = key:<target_kid>`), `<target_kid>` is the space's **current live** applied epoch (never an obsolete or history epoch, else `stale_key`), and either `kid` is the author's **current** applied `card:<space>` epoch (any participant may write its own; obsolete `card:<space>` is `stale_key`) or `kid` is an applied older epoch of this space and every affected recipient is entitled to every newly reachable older epoch (§4.4 Nested older keys, atomically with the write) (D-160/D-454, else `forbidden`). Delivered to every current participant, account-addressed ones in full whatever the participant's join time or gaps (§4.4 Delivery): the other participants need the signed record to know who holds an epoch (§4.11), and `c` opens only for its recipient. |
 
 Server tables (projections, rebuilt from the log; one migration): `key_root`, `key_wrap`,
@@ -3357,9 +3377,9 @@ once per sign-out.
    (whose entitlement starts at its D-454 `let_in_at`), or a joiner/guest with no verified
    exchange key (with or without `history`): the epoch-writing holder (owner in an internal space;
    a present member in a shared space) writes a `join` successor listing the holders it keeps and
-   the joiner/guest, with a wrap to each listed account whose key it has verified. A keyless
+   the joiner/guest, wrapping only to validated recipients with verified keys. A keyless
    participant's devices show "Set up encryption to read this chat"; once its key verifies, any
-   epoch-writing holder's device grants it the epochs that list it (§4.4 rule 3); older epochs,
+   eligible writer that verifies the admission can serve its first wrap (§4.4 rule 3); older epochs,
    with `history`, come from the inviting device's kept intent or from whoever gives `history`
    (step 5).
 3. The joiner's/guest's devices ask ("@x added you to S", §4.4); the device the person opens it on
