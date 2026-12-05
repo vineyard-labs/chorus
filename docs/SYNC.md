@@ -356,7 +356,17 @@ account display name (or “Someone”).
 1. **hello → welcome.** Server checks epoch (§7.3), computes offset, lists granted scopes.
 2. **Push outbox** in creation order while the server streams catch-up. Batches are pipelined up to
    4 in flight. Each ack assigns `seq`/`occurred_at`; rejected ops move to *Sync issues* and are
-   reverted locally (§6.5).
+   reverted locally (§6.5). **An answer counts only for what its batch carried** (r17, every row,
+   ordinary or protected): an ack names its batch, and it changes a row, its hold or its retry
+   counters only when that batch is in flight on this connection and carried that row's id. An
+   ack of a batch the connection does not have out (an old socket's, a replay), or a result for an
+   id its batch did not carry, changes nothing: the row stays pending, goes again after a
+   reconnect, and takes that flight's answer (the server dedupes by id). Before, an old success
+   stamped an ordinary pending row, and its real flight's success then saw a `seq` and could not
+   correct it. A retry (`retry: true`) of a row no longer on its way (confirmed meanwhile, refused,
+   given up) holds and counts nothing, and drops a hold it had. Protected restore copies also need
+   the exact frozen record (§7.3). Tests: `a_late_answer_settles_no_ordinary_row_outside_its_flight`,
+   `a_retry_holds_no_row_that_already_has_a_seq`.
 3. **Catch-up**: for each scope, server sends ops with `seq > cursor`, oldest first, in pages of
    at most 1 000 ops. `welcome` comes first (the client's epoch and scope handling runs before any
    op, and the device is **not** a peer yet), then the catch-up is **segmented**: one segment pages

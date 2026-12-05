@@ -1515,9 +1515,11 @@ impl ClientEngine {
                 out.extend(self.pump_with(store, egress));
             }
             Frame::Ack { batch, results } => {
-                // The batch this connection sent, if it is still in flight: the only answer a
-                // protected restore copy takes (D-488). An ack of a batch this connection does not
-                // have out (an old socket's, a replay) settles none; ordinary rows keep the legacy rule.
+                // The batch this connection sent, if it is still in flight: the only answer any row
+                // takes (r17, SYNC §5.2). An ack of a batch this connection does not have out (an
+                // old socket's, a replay), or an answer for an id its batch did not carry, changes
+                // no row, hold or counter: the row stays pending and its current flight answers it.
+                // A protected restore copy also needs the exact record the batch froze (D-488).
                 let flight = self.in_flight.remove(&batch);
                 let carried: HashMap<&str, usize> = flight
                     .iter()
@@ -1529,9 +1531,21 @@ impl ClientEngine {
                     Some(Sent { restore: f.restore, frozen: f.frozen.get(at) })
                 };
                 for r in results {
+                    // not an answer of what this connection has out: nothing changes (r17)
+                    if sent(&r.id).is_none() {
+                        continue;
+                    }
                     // a pending protected copy takes only its own batch's answer, checked before any
                     // hold, counter or row changes (r16)
                     if !store.takes_answer(&r.id, sent(&r.id)) {
+                        continue;
+                    }
+                    // a retry of a row no longer on its way (confirmed meanwhile, refused, given up)
+                    // holds and counts nothing; a hold it had goes (r17, M2)
+                    if r.error.as_ref().is_some_and(|e| e.retry) && !store.unaccepted(&r.id) {
+                        self.held.remove(&r.id);
+                        self.unknown_parent_since.remove(&r.id);
+                        self.unknown_parent_retries.remove(&r.id);
                         continue;
                     }
                     match (r.seq, r.occurred_at, r.error) {
@@ -3016,6 +3030,18 @@ mod tests {
         }
     }
 
+    /// Put `batch` in flight carrying `ops`, as the pump would have: for a test of the answer logic
+    /// that answers ops the pump holds back (r17: an answer changes only what its batch carried).
+    fn carried(engine: &mut ClientEngine, batch: &str, ops: &[&Op]) {
+        let flight = Flight {
+            ids: ops.iter().map(|o| (o.id.clone(), o.scope.clone())).collect(),
+            frozen: ops.iter().map(|o| Record::Unsigned((*o).clone())).collect::<Vec<_>>().into(),
+            records_on_wire: false,
+            restore: false,
+        };
+        engine.in_flight.insert(batch.into(), flight);
+    }
+
     fn held(batch: &str, ids: &[String], after_ms: i64) -> Frame {
         Frame::Ack {
             batch: batch.into(),
@@ -3900,6 +3926,87 @@ mod tests {
         assert!(store.is_restoring(&legacy.id));
     }
 
+    /// r17 (orchestrator decision on Astra's scope question): an answer changes an ordinary row only
+    /// when it names a batch this connection has in flight and that batch carried the row. A success
+    /// of a batch not in flight (an old socket's, a replay), or for an id its batch did not carry,
+    /// stamps nothing: before, it gave the pending row a `seq`, and the real flight's success then
+    /// saw one and changed nothing, so the device kept a stamp the current answer could not correct.
+    /// The row stays pending, goes again after a reconnect, and takes that flight's answer.
+    #[test]
+    fn a_late_answer_settles_no_ordinary_row_outside_its_flight() {
+        let scope = "space:s";
+        let mut store = MemStore::default();
+        let mut engine = live(&mut store);
+        let a = local(1, scope, "message.send", "m1", serde_json::json!({"channel_id": "c0", "text": "a"}));
+        let b = local(2, scope, "message.send", "m2", serde_json::json!({"channel_id": "c0", "text": "b"}));
+        store.add_local(a.clone());
+        assert_eq!(batches(&engine.pump(&store)), vec![("b1".to_string(), vec![a.id.clone()])]);
+        store.add_local(b.clone());
+        assert_eq!(batches(&engine.pump(&store)), vec![("b2".to_string(), vec![b.id.clone()])]);
+
+        // a batch this connection does not have out: no stamp, no hold, no counter
+        engine.on_frame(&mut store, accepted("old", std::slice::from_ref(&a.id), 40));
+        assert_eq!(store.ops[&a.id].seq, None, "a stale success stamps nothing");
+        let wait = Frame::Ack {
+            batch: "old".into(),
+            results: vec![AckResult::later(a.id.clone(), "busy", "w".into(), 30_000)],
+        };
+        engine.on_frame(&mut store, wait);
+        assert!(!engine.held.contains_key(&a.id), "a stale retry holds nothing");
+        let refused = Frame::Ack {
+            batch: "old".into(),
+            results: vec![AckResult::err(a.id.clone(), "forbidden", "no".into(), false)],
+        };
+        engine.on_frame(&mut store, refused);
+        assert!(!store.rejected.contains_key(&a.id), "a stale refusal refuses nothing");
+
+        // a batch in flight answering an id it did not carry too (b is out in b2): only a settles
+        engine.on_frame(&mut store, accepted("b1", &[a.id.clone(), b.id.clone()], 50));
+        assert_eq!(store.ops[&a.id].seq, Some(50));
+        assert_eq!(store.ops[&b.id].seq, None, "b was not in b1");
+
+        // a reconnect: b2's flight is gone; b goes again, and only that flight's answer settles it
+        let sent = "b2".to_string();
+        engine.on_disconnect();
+        let frame = welcome(&mut store);
+        let out = engine.on_frame(&mut store, frame);
+        let (again, ids) = batches(&out).remove(0);
+        assert_eq!(ids, vec![b.id.clone()]);
+        assert_ne!(sent, again);
+        engine.on_frame(&mut store, accepted(&sent, std::slice::from_ref(&b.id), 60));
+        assert_eq!(store.ops[&b.id].seq, None, "the old socket's flight answers nothing");
+        engine.on_frame(&mut store, accepted(&again, std::slice::from_ref(&b.id), 61));
+        assert_eq!(store.ops[&b.id].seq, Some(61));
+    }
+
+    /// r17 (Astra's re-check, M2): a protected copy already given a `seq` (canonical delivery while
+    /// its restore batch was out) takes no hold from that batch's retry or `unknown_parent` answer:
+    /// it is no longer on its way, and a deadline kept for it would be exposed, saved, and delay
+    /// its real restore after a later demotion.
+    #[test]
+    fn a_retry_holds_no_row_that_already_has_a_seq() {
+        let scope = "space:s";
+        let legacy = Record::Unsigned(server_copy(3, scope));
+        for code in ["busy", "unknown_parent"] {
+            let mut store = restoring(std::slice::from_ref(&legacy));
+            let mut engine = ClientEngine::new("d");
+            let frame = welcome(&mut store);
+            let out = engine.on_frame(&mut store, frame);
+            assert_eq!(batches(&out), vec![("b1".to_string(), vec![legacy.id.clone()])]);
+            // its canonical record arrives while the batch is out
+            engine.on_frame(&mut store, Frame::Ops { scope: scope.into(), ops: vec![legacy.op().clone()], to: 3 });
+            assert_eq!(store.ops[&legacy.id].seq, Some(3), "{code}");
+            let wait = Frame::Ack {
+                batch: "b1".into(),
+                results: vec![AckResult::later(legacy.id.clone(), code, "w".into(), 30_000)],
+            };
+            engine.on_frame(&mut store, wait);
+            assert!(!engine.held.contains_key(&legacy.id), "{code}: a confirmed row is held by nothing");
+            assert!(!engine.unknown_parent_retries.contains_key(&legacy.id), "{code}");
+            assert!(!engine.unknown_parent_since.contains_key(&legacy.id), "{code}");
+        }
+    }
+
     /// r16 medium: a legacy (unsigned-egress) batch carries a protected unsigned copy; while it is in
     /// flight the stored copy under that id gets another body and is a restore copy again. The
     /// batch's ack or refusal answers what it carried, not the replacement: before, a legacy flight
@@ -4076,7 +4183,12 @@ mod tests {
             ParentState::Pending,
             "parent_state agrees with the pump: the copy is still on its way"
         );
-        let out = engine.on_frame(&mut store, accepted(&first[0].0, std::slice::from_ref(&m.id), 2));
+        // the hold ends: the copy goes again, and that batch's acceptance lets the reaction go (an
+        // answer of the batch the hold already answered changes nothing, r17)
+        engine.now = 31_000;
+        let again = batches(&engine.pump(&store));
+        assert_eq!(pushed_of(&again), vec![m.id.clone()]);
+        let out = engine.on_frame(&mut store, accepted(&again[0].0, std::slice::from_ref(&m.id), 2));
         assert_eq!(pushed(&out), vec![react.id.clone()], "then the reaction goes out");
     }
 
@@ -4981,6 +5093,9 @@ mod tests {
         store.add_local(edit.clone());
         store.add_local(orphan_edit.clone());
         let _ = engine.pump(&store);
+        // the server answers all three as one batch: b1 carried them (an answer for an op its batch
+        // did not carry changes nothing, r17)
+        carried(&mut engine, "b1", &[&send, &edit, &orphan_edit]);
 
         // `send` is permanently rejected, `edit` (same entity) and `orphan_edit` (late parent) get `unknown_parent`.
         engine.on_frame(
@@ -5271,6 +5386,7 @@ mod tests {
 
         for step in 0..=(UNKNOWN_PARENT_MAX_RETRIES as i64 + 2) {
             engine.now = step * UNKNOWN_PARENT_MAX_HOLD_MS;
+            carried(&mut engine, &format!("b{step}"), &[&edit]);
             engine.on_frame(
                 &mut store,
                 Frame::Ack {
