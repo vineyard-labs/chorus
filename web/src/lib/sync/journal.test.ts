@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { forgetJournalled, importable, JOURNAL, journalled, journalRows, LEGACY_JOURNAL } from './journal';
+import { forgetJournalled, importable, JOURNAL, journalled, journalRows, LEGACY_JOURNAL, recover } from './journal';
 import type { SavedRow } from './persist';
 
 /** localStorage; `during` runs inside the next write or removal (another tab, between this tab's
@@ -131,5 +131,63 @@ describe('the unsaved-writes journal', () => {
     forgetJournalled(taken('s1', 'd1'));
     expect([...writes.mock.calls, ...removes.mock.calls].filter(([k]) => k === LEGACY_JOURNAL)).toEqual([]);
     expect(JSON.parse(local.getItem(LEGACY_JOURNAL)!)).toEqual([op, claims, wrapped, 7, more]);
+  });
+
+  it('says which rows localStorage could not take (r18)', () => {
+    const set = local.setItem.bind(local);
+    vi.spyOn(local, 'setItem').mockImplementation((k: string, v: string) => {
+      if (v.includes('"b"')) throw Object.assign(new Error('full'), { name: 'QuotaExceededError' });
+      set(k, v);
+    });
+    const { written, failed } = journalRows('s1', 'd1', [row('a'), row('b')]);
+    expect(written.map((e) => [e.row.id, local.getItem(e.key)])).toEqual([['a', JSON.stringify(row('a'))]]);
+    expect(failed.map((r) => r.id)).toEqual(['b']);
+    vi.stubGlobal('localStorage', undefined); // none at all (some private modes)
+    expect(journalRows('s1', 'd1', [row('c')]).failed.map((r) => r.id)).toEqual(['c']);
+  });
+});
+
+describe('one decision per id over every source a start has (r18)', () => {
+  const op = (id: string, text: string) => ({ id, kind: 'member.create', payload: { name: text } });
+  const entriesOf = (...rows: SavedRow[]) => {
+    for (const r of rows) journalRows('s1', 'd1', [r]);
+    return journalled('s1', 'd1').entries;
+  };
+  beforeEach(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
+  afterEach(() => vi.restoreAllMocks());
+
+  it('a body in each journal shape: neither is put, no key goes, no id is recorded', () => {
+    const entries = entriesOf(row('p', 1));
+    const r = recover(entries, [op('p', 'Ada')], new Set(), new Set());
+    expect(r).toEqual({ puts: [], consumed: [], taken: [] });
+  });
+
+  it('two bodies in the older journal: neither is put, the id is not recorded', () => {
+    const r = recover([], [op('p', 'Ada'), op('p', 'Ada B')], new Set(), new Set());
+    expect(r).toEqual({ puts: [], consumed: [], taken: [] });
+  });
+
+  it('one body, however many copies: put where nothing is stored, its keys go, the older id is recorded', () => {
+    const entries = entriesOf(row('a'), row('a'));
+    const r = recover(entries, [op('b', 'Bo'), op('b', 'Bo')], new Set(), new Set());
+    expect(r.puts).toEqual([row('a'), op('b', 'Bo')]);
+    expect(r.taken.map((e) => e.key).sort()).toEqual(entries.map((e) => e.key).sort());
+    expect(r.consumed).toEqual(['b']);
+  });
+
+  it('a stored row: nothing is put over it, and the journal copies of it go', () => {
+    const entries = entriesOf(row('a'));
+    const r = recover(entries, [op('b', 'Bo')], new Set(['a', 'b']), new Set());
+    expect(r.puts).toEqual([]);
+    expect(r.taken.map((e) => e.row.id)).toEqual(['a']);
+    expect(r.consumed).toEqual(['b']);
+  });
+
+  it('an older-journal id a start already took is no source: the journal body goes in alone', () => {
+    const entries = entriesOf(row('p', 1));
+    const r = recover(entries, [op('p', 'Ada')], new Set(), new Set(['p']));
+    expect(r.puts).toEqual([row('p', 1)]);
+    expect(r.taken.map((e) => e.row.id)).toEqual(['p']);
+    expect(r.consumed).toEqual([]);
   });
 });

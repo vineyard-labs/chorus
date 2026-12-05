@@ -2451,8 +2451,12 @@ which otherwise waits out a hung test from another lane.
   Web Storage has no cross-window read-modify-write, so a shared key loses rows; an older Chorus
   wrote `chorus-unsaved-ops`, of which only this device's own unsent writes are imported, once
   (recorded in `kv`); that key is never written by this code, since an older tab may still be
-  appending to it and Web Storage can't make a check-then-write atomic) on
-  `pagehide` and back into IndexedDB at the next start;
+  appending to it and Web Storage can't make a check-then-write atomic) when they are made (and
+  again on `pagehide` for what didn't fit), and back into IndexedDB at the next start; a row
+  localStorage can't take is shown as not saved yet until IndexedDB has it (r18: comparing the older
+  key with what was imported and removing it when the page-close write hits the quota is not safe
+  either: each browser process reads a cached copy of localStorage, so the compare can miss an
+  older tab's append that already landed elsewhere);
   core's `relist_unsent` re-queues them. Without it, a reload right after an offline send lost the
   message.
 - `web/src/lib/sync/persist.ts`: the fence scan (`fenced_writes_choke_point.rs`) reads any `.add(`,

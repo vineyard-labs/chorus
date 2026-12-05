@@ -3,7 +3,7 @@
 import { WebReplica, frameKind, legacyJournalOwn, newId } from '../core/pkg/chorus_wasm.js';
 import type { SwitchRow } from '../front.svelte';
 import { claimGeneration, fenceHolds, FenceLost, importJournalled, isLegacyRow, isSavedRow, loadCommit, loadHead, loadOps, onBehalf, onStorageWait, readChanges, save, saveDevice, saveSnapshot, type Changes, type DeviceRecord, type Fence, type Head, type LegacyRow, type RecordChanges, type SavedRow, type SignedOut, type Snapshot, type StorageWait, type StoredRow } from './persist';
-import { forgetJournalled, importable, journalled, journalRows } from './journal';
+import { forgetJournalled, journalled, journalRows, recover, type Entry } from './journal';
 import { eraseKeptCopy, erasedHere, forgetErased, forgetTab } from './erase';
 import { apiBase, renew } from './device';
 import { ONE_TAB_TEXT, slowDown } from '../notices';
@@ -109,11 +109,12 @@ class Refused extends Error {
 /** Put what the journals hold for this copy and device into IndexedDB before anything is read: only
  * where no copy is stored (`own-ops`), then clear the journal of exactly what was committed. Rows
  * only: the core puts this device's unconfirmed writes back in the outbox when it opens
- * (relist_unsent), against the saved metadata. An id journalled with two different copies is not
- * imported (r17). Of the older journal, only what the core reads as this device's own unsent write
- * (`node`: its clock's node) is imported, once (`importJournalled` records it); the rest is server
- * history, never stored as a saved row (r16 finding 1). The older journal itself is never written
- * (r17 H2). */
+ * (relist_unsent), against the saved metadata. One decision per id over every source (`recover`,
+ * inside the transaction, after every read): an id with two different bodies, in one journal or
+ * across both, is not imported and nothing of it is cleared (r17, r18). Of the older journal, only
+ * what the core reads as this device's own unsent write (`node`: its clock's node) is imported, once
+ * (`importJournalled` records it); the rest is server history, never stored as a saved row (r16
+ * finding 1). The older journal itself is never written (r17 H2). */
 async function restoreUnsaved(store: string, device: string, node: number): Promise<void> {
   const { entries, legacy: candidates } = journalled(store, device);
   let legacy: LegacyRow[] = [];
@@ -125,10 +126,15 @@ async function restoreUnsaved(store: string, device: string, node: number): Prom
       console.warn('the older journal is kept as it is: the core could not read it', e);
     }
   }
-  const { rows, taken } = importable(entries);
-  if (!rows.length && !legacy.length) return;
-  await importJournalled(rows, legacy, ownOps(store));
-  forgetJournalled(taken);
+  if (!entries.length && !legacy.length) return;
+  const ids = [...new Set([...entries.map((e) => e.row.id), ...legacy.map((o) => o.id)])];
+  const decided: { taken: Entry[] } = { taken: [] };
+  await importJournalled(ids, (stored, imported) => {
+    const r = recover(entries, legacy, stored, imported);
+    decided.taken = r.taken;
+    return r;
+  }, ownOps(store));
+  forgetJournalled(decided.taken);
 }
 
 /** A failed save and the packet after it, as one save, in the order they happened: a later copy of
@@ -282,11 +288,25 @@ export class SyncClient {
    * page goes away before they are (a reload right after an offline send lost the message, CI1), and
    * handed to the next replica this tab builds. Never another device's or the server's copy. */
   private notSaved = new Map<string, SavedRow>();
+  /** The journal entry of each row in `notSaved`, by id. A row is journalled when it is made, not
+   * only when the page goes (r18): a page whose localStorage can't take it is known while the person
+   * is still here (`atRisk`), not found out in `pagehide`, where nothing more can be done. The entry
+   * goes once IndexedDB holds the row. */
+  private journalKeys = new Map<string, Entry>();
+  /** Rows of `notSaved` whose latest copy the journal couldn't take (localStorage full or missing):
+   * until their save commits, neither store holds them. */
+  private unjournalled = new Set<string>();
   /** The server sent a frame the core refused (`onFrameRecords`): until a page is accepted again, a
    * welcome doesn't reset the backoff. */
   private streamRefused = false;
   /** Saving on this device is failing: the app says so. */
   storageFull = false;
+  /** A change made here is held by neither IndexedDB nor the page-close journal yet (localStorage
+   * couldn't take it, and its save hasn't committed): the app says so, and closing the page asks
+   * first (r18). */
+  get atRisk(): boolean {
+    return this.unjournalled.size > 0;
+  }
   /** This tab's storage waits for tabs of an older Chorus to close (`blocked`), or a newer Chorus
    * upgraded it (`newer`: this tab stopped syncing and must reload). The app says so. */
   storageWait: StorageWait = null;
@@ -340,7 +360,13 @@ export class SyncClient {
     void keepStorage();
     await restoreUnsaved(this.store, this.device.device_id, nodeOf(this.device.short_id));
     const device = this.device.device_id;
-    addEventListener('pagehide', () => { if (!this.erased) journalRows(this.store, device, [...this.notSaved.values()]); });
+    // what isn't journalled yet (localStorage was full when it was made): one more try
+    addEventListener('pagehide', () => this.journalAhead([...this.notSaved.values()], device));
+    addEventListener('beforeunload', (e: BeforeUnloadEvent) => {
+      if (!this.atRisk) return;
+      e.preventDefault();
+      e.returnValue = ''; // older browsers ask only with this set
+    });
     // Older saved devices predate the admin capability in the enrolment response.
     if (this.device.is_admin === undefined && navigator.onLine) {
       try { this.device = await renew(this.device); } catch { /* reconnect will retry auth later */ }
@@ -901,6 +927,8 @@ export class SyncClient {
     this.closeReplica();
     await this.saving.catch(() => {});
     this.notSaved.clear();
+    this.journalKeys.clear(); // the erasure clears localStorage
+    this.unjournalled.clear();
     this.unsaved = null;
     await eraseKeptCopy();
     this.bus?.postMessage({ t: 'erased' } satisfies BusMessage);
@@ -1222,6 +1250,7 @@ export class SyncClient {
     const local = new Set(fresh.local_ids);
     const mine = fresh.ops.filter((r) => local.has(r.id));
     for (const r of mine) this.notSaved.set(r.id, r);
+    if (this.device) this.journalAhead(mine, this.device.device_id);
     // made here while this tab gets ready to sync: they join the outbox it syncs from (`lead`)
     if (this.waitingOps && !this.leader) this.waitingOps.push(...mine);
     // a newer Chorus took the storage over: nothing more is written or sent from here (what this tab
@@ -1261,8 +1290,16 @@ export class SyncClient {
       }
       if (fence) this.unsaved = null;
       // saved: no longer journalled, unless a later copy of it came meanwhile
-      for (const o of ch.ops) if (isSavedRow(o) && this.notSaved.get(o.id)?.json === o.json) this.notSaved.delete(o.id);
-      if (this.storageFull) {
+      const risk = this.atRisk;
+      for (const o of ch.ops) {
+        if (!isSavedRow(o) || this.notSaved.get(o.id)?.json !== o.json) continue;
+        this.notSaved.delete(o.id);
+        const entry = this.journalKeys.get(o.id);
+        if (entry) forgetJournalled([entry]);
+        this.journalKeys.delete(o.id);
+        this.unjournalled.delete(o.id);
+      }
+      if (this.storageFull || risk !== this.atRisk) {
         this.storageFull = false;
         this.emit();
       }
@@ -1290,6 +1327,23 @@ export class SyncClient {
     }
     this.emit();
     return done.then((r) => r.status, () => 'failed');
+  }
+
+  /** Journal `rows` of `notSaved` now, each under a key of its own (journal.ts), unless that very
+   * copy is journalled already. A row written replaces the entry of an earlier copy of it; a row
+   * localStorage can't take is at risk until its save commits (`atRisk`). Nothing is ever freed to
+   * make room: the older journal stays as it is (r17 H2), since no check before removing it can rule
+   * out an older tab's append. */
+  private journalAhead(rows: SavedRow[], device: string): void {
+    if (this.erased) return;
+    const { written, failed } = journalRows(this.store, device, rows.filter((r) => this.journalKeys.get(r.id)?.row.json !== r.json));
+    for (const e of written) {
+      const before = this.journalKeys.get(e.row.id);
+      if (before) forgetJournalled([before]);
+      this.journalKeys.set(e.row.id, e);
+      this.unjournalled.delete(e.row.id);
+    }
+    for (const r of failed) this.unjournalled.add(r.id);
   }
 
   /** Keep `heldUntil` current and wake at the soonest one to send it (D-076). */

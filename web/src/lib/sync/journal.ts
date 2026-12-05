@@ -1,6 +1,7 @@
-// The unsaved-writes journal (CI1, D-488 phase 2C). Where rows this device wrote itself wait when the
-// page goes away before IndexedDB has them: `pagehide` allows only synchronous work, and localStorage
-// is synchronous. The tabs of a browser share it, and the next start puts what it holds into
+// The unsaved-writes journal (CI1, D-488 phase 2C). Where rows this device wrote itself wait until
+// IndexedDB has them: `pagehide` allows only synchronous work, and localStorage is synchronous. A row
+// is journalled when it is made and its entry goes when its save commits (r18): a row localStorage
+// can't take is then known while the person is still here, and the client shows it as at risk. The tabs of a browser share it, and the next start puts what it holds into
 // IndexedDB (only where no copy is stored) before anything is read.
 //
 // Every entry is a key of its own, written once and never rewritten: `chorus-unsaved-record:` and
@@ -16,7 +17,8 @@
 // rewritten (the core's `add_local`; adopting a known id is skipped), so the same body twice is one
 // row. Two different bodies under one id can't be ordered (`at` is the wall clock: it ties within a
 // millisecond and goes back when the clock is set back): neither is imported, both stay where they
-// are, and the start says so (refuse, don't guess; r17).
+// are, and the start says so (refuse, don't guess; r17). The rule covers both journals at once
+// (`recover`, r18): two imports of one PluralKit member derive one id with two bodies.
 //
 // The older journal (one key, an array of every dirty op, written by an older Chorus) is read, never
 // written: an older tab still open through the upgrade may append its only copy of an edit to it at
@@ -25,7 +27,7 @@
 // imported once: the ids taken are recorded in IndexedDB in the same transaction as the rows
 // (`importJournalled`), so a row imported once and removed later (sent and gone, a cancel, a lost
 // scope) never comes back from it. Server copies are never imported (r16 finding 1).
-import { isLegacyRow, isSavedRow, type LegacyRow, type SavedRow } from './persist';
+import { isLegacyRow, isSavedRow, type LegacyRow, type Recovery, type SavedRow } from './persist';
 
 /** The prefix of every journal entry's key. */
 export const JOURNAL = 'chorus-unsaved-record:';
@@ -65,19 +67,27 @@ function batchId(): string {
   }
 }
 
-/** Journal `rows` (this device's own unsent writes, in the copy `store`): each a key of its own. */
-export function journalRows(store: string, device: string, rows: SavedRow[]): void {
+/** Journal `rows` (this device's own unsent writes, in the copy `store`): each a key of its own.
+ * Returns the entries written, and the rows localStorage could not take (none there, or full): for
+ * those, only IndexedDB's own write, if it lands, keeps them (the client says so, r18). */
+export function journalRows(store: string, device: string, rows: SavedRow[]): { written: Entry[]; failed: SavedRow[] } {
   const s = storage();
-  if (!s || !rows.length) return;
+  if (!rows.length) return { written: [], failed: [] };
+  if (!s) return { written: [], failed: [...rows] };
   const at = Date.now();
   const batch = batchId();
+  const written: Entry[] = [];
+  const failed: SavedRow[] = [];
   for (const r of rows) {
+    const key = JOURNAL + JSON.stringify([store, device, r.id, at, batch]);
     try {
-      s.setItem(JOURNAL + JSON.stringify([store, device, r.id, at, batch]), JSON.stringify(r));
+      s.setItem(key, JSON.stringify(r));
+      written.push({ key, row: r });
     } catch {
-      // no localStorage (private mode, full): IndexedDB's own write may still land
+      failed.push(r); // private mode, or full
     }
   }
+  return { written, failed };
 }
 
 /** One key, read: an entry of `store` and `device`, or null (another copy's, or one this code can't
@@ -129,29 +139,49 @@ function isOtherCopy(key: string, store: string, device: string): boolean {
   }
 }
 
-/** What a start imports from `entries`: one row per id (`rows`), and the entries that go once those
- * are committed (`taken`: every copy of an imported id). An id journalled with two different bodies
- * is in neither: its entries stay as they are (see the head of this file). */
-export function importable(entries: Entry[]): { rows: SavedRow[]; taken: Entry[] } {
-  const byId = new Map<string, Entry[]>();
-  for (const e of entries) {
-    const of = byId.get(e.row.id);
-    if (of) of.push(e);
-    else byId.set(e.row.id, [e]);
-  }
-  const rows: SavedRow[] = [];
+/** What a start puts back, decided once per id over every source it has for that id (r18): the
+ * stored row (`stored`: ids IndexedDB holds a row for), the journal's `entries`, and the older
+ * journal's entries the core read as this device's own (`legacy`) that no start took yet (`imported`).
+ * - One body, however many copies: put where no row is stored, never over one; its journal keys go
+ *   once the transaction commits (`taken`), and an older-journal id is recorded (`consumed`).
+ * - Two different bodies, in one journal or across the two: neither is put, no key goes, no id is
+ *   recorded; they stay where they are, and the start says so. A body of the older journal (an op
+ *   object) and one of the journal (the core's text) are never read as the same body: they can't be
+ *   compared byte for byte. Two imports of one PluralKit member make one id with two bodies
+ *   (`import.rs` derives the id; each import has its own clock), so this is not hypothetical.
+ * Refuse, don't merge: nothing is lost, and nothing is picked. */
+export function recover(entries: Entry[], legacy: LegacyRow[], stored: ReadonlySet<string>, imported: ReadonlySet<string>): Recovery & { taken: Entry[] } {
+  const byId = new Map<string, { current: Entry[]; older: LegacyRow[] }>();
+  const of = (id: string) => {
+    let g = byId.get(id);
+    if (!g) byId.set(id, (g = { current: [], older: [] }));
+    return g;
+  };
+  for (const e of entries) of(e.row.id).current.push(e);
+  for (const o of legacy) if (!imported.has(o.id)) of(o.id).older.push(o);
+  const puts: Recovery['puts'] = [];
+  const consumed: string[] = [];
   const taken: Entry[] = [];
   let conflicting = 0;
-  for (const of of byId.values()) {
-    if (of.some((e) => e.row.json !== of[0].row.json)) {
+  for (const [id, { current, older }] of byId) {
+    const bodies = new Set([...current.map((e) => `r:${e.row.json}`), ...older.map((o) => `o:${JSON.stringify(o)}`)]);
+    if (bodies.size > 1) {
       conflicting++;
       continue;
     }
-    rows.push(of[0].row);
-    taken.push(...of);
+    if (!stored.has(id)) puts.push(current[0]?.row ?? older[0]);
+    taken.push(...current);
+    if (older.length) consumed.push(id);
   }
   if (conflicting) console.warn(`${conflicting} journalled ids hold two different copies: kept as they are, not imported`);
-  return { rows, taken };
+  return { puts, consumed, taken };
+}
+
+/** `recover` over the journal alone, for an empty database: one row per id (`rows`), and the entries
+ * that go once those are committed (`taken`). */
+export function importable(entries: Entry[]): { rows: SavedRow[]; taken: Entry[] } {
+  const { puts, taken } = recover(entries, [], new Set(), new Set());
+  return { rows: puts as SavedRow[], taken };
 }
 
 /** Clear the journal of what was committed: exactly the keys of `entries` (each written once, so

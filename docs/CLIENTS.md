@@ -462,8 +462,12 @@ in a toast.
   - **A save that fails** (the browser's storage is full) is kept and tried again with the next
     one, and the app says so until one succeeds. Nothing is sent meanwhile, online or not (D-481):
     the change syncs once a save of it commits.
-  - **Rows not yet in IndexedDB** when a tab goes away are journalled to localStorage
-    on `pagehide`, one key per row, written once and never rewritten:
+  - **Rows not yet in IndexedDB** are journalled to localStorage when they are made (write-ahead,
+    r18), and their entry goes once their save commits; `pagehide` tries again only what didn't fit.
+    A row localStorage can't take (full, or none) is at risk until its save commits: the app says
+    "A change made here isn't saved on this device yet" and closing the page asks first
+    (`beforeunload`). Nothing is removed to make room (not the older journal below: r17 H2). One
+    key per row, written once and never rewritten:
     `chorus-unsaved-record:` + `[store, device, id, at, batch]` as JSON, holding the record row. Only
     this device's own unsent writes (`local_ids`), never a server copy, another device's write or a
     receipt. Web Storage has no read-modify-write across windows, so one shared key lost a row when
@@ -472,7 +476,10 @@ in a toast.
     per id, never over a stored copy, and then removes exactly the keys it imported. Entries of one
     id are copies of one write (an authored row's body never changes); an id journalled with two
     different bodies is not imported and both stay, since the journal's wall-clock time can tie or
-    go back (r17). An entry it can't read stays as it is. An older Chorus's `chorus-unsaved-ops`
+    go back (r17). That decision is made once per id over every source, in the import transaction
+    after every read and before any put: the stored row, the journal's entries and the older
+    journal's (`recover`); a body in each journal shape counts as two bodies (two imports of one
+    PluralKit member share an id, r18). An entry it can't read stays as it is. An older Chorus's `chorus-unsaved-ops`
     (every dirty op, server copies included) is read and **never written**: an older tab still open
     through the upgrade may append its only copy of an edit at any moment, and no check before a
     rewrite closes that window (r17 H2). Only the entries the core reads as this device's own unsent

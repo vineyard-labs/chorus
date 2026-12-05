@@ -109,6 +109,7 @@
 
   let status: Status = $state(sync.status);
   let storageFull = $state(sync.storageFull);
+  let atRisk = $state(sync.atRisk);
   let storageNewer = $state(sync.storageWait === 'newer');
   let notice = $state(sync.notice);
   // raw: the client hands us a new object per change (deltas, copy-on-write); no deep proxies
@@ -117,6 +118,7 @@
     sync.subscribe(() => {
       status = sync.status;
       storageFull = sync.storageFull;
+      atRisk = sync.atRisk;
       storageNewer = sync.storageWait === 'newer';
       notice = sync.notice;
       projection = sync.projection();
@@ -247,6 +249,11 @@
       <p class="storage-full" role="alert">
         This browser's storage is full, so changes made here aren't saved on this device yet, and
         they don't sync until they are. Free some space and keep this tab open: they save and sync then.
+      </p>
+    {:else if atRisk}
+      <!-- r18: neither IndexedDB nor the page-close journal holds a change yet -->
+      <p class="storage-full" role="status">
+        A change made here isn't saved on this device yet. Keep this tab open until this note goes away.
       </p>
     {/if}
     <main id="main-content" tabindex="-1">

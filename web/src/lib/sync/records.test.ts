@@ -64,12 +64,41 @@ class FakeStorage {
 }
 
 /** localStorage, and the page's listeners (`pagehide`), kept for the test to use. */
-function pageGlobals(): { local: FakeStorage; fire(type: string): void } {
+function pageGlobals(): { local: FakeStorage; fire(type: string, event?: unknown): void } {
   const local = new FakeStorage();
-  const listeners: Record<string, (() => void)[]> = {};
+  const listeners: Record<string, ((e?: unknown) => void)[]> = {};
   vi.stubGlobal('localStorage', local);
-  vi.stubGlobal('addEventListener', (type: string, f: () => void) => { (listeners[type] ??= []).push(f); });
-  return { local, fire: (type) => { for (const f of listeners[type] ?? []) f(); } };
+  vi.stubGlobal('addEventListener', (type: string, f: (e?: unknown) => void) => { (listeners[type] ??= []).push(f); });
+  return { local, fire: (type, event) => { for (const f of listeners[type] ?? []) f(event); } };
+}
+
+/** `local` holds at most `quota()` characters (keys and values): a write past it throws as a full
+ * localStorage does. */
+function bounded(local: FakeStorage, quota: () => number): () => number {
+  const used = () => Object.keys(local).reduce((n, k) => n + k.length + String(local[k]).length, 0);
+  const set = local.setItem.bind(local);
+  vi.spyOn(local, 'setItem').mockImplementation((k: string, v: string) => {
+    const was = Object.hasOwn(local, k) ? k.length + String(local[k]).length : 0;
+    if (used() - was + k.length + String(v).length > quota()) throw Object.assign(new Error('the quota has been exceeded'), { name: 'QuotaExceededError' });
+    set(k, v);
+  });
+  return used;
+}
+
+/** The page-close prompt a `beforeunload` listener asks for (`preventDefault`). */
+function unloadEvent(): { asked: boolean; preventDefault(): void; returnValue: unknown } {
+  const e = { asked: false, returnValue: undefined as unknown, preventDefault() { e.asked = true; } };
+  return e;
+}
+
+/** An unsent write of this device (clock node 10), as an older Chorus journalled it. */
+async function ownOp(n: number, text = `t${n}`): Promise<Op> {
+  const { WebReplica } = await core();
+  const r = WebReplica.begin('d1', 10, '', '');
+  const s = send(n);
+  const o = (JSON.parse(r.create(JSON.stringify({ kind: s.kind, scope: s.scope, entity_id: s.entity, payload: { ...s.payload, text }, member_id: null, user_time: null }), JSON.stringify({ now: Date.now(), tz_offset_min: 0 }), new Uint8Array(10).fill(n))) as { op: Op }).op;
+  r.free();
+  return o;
 }
 
 describe('record rows are stored and handed back as the core wrote them', () => {
@@ -351,6 +380,104 @@ describe('the journal and the other tabs get only this device\'s own unsent writ
     FakeSocket.all[0].frame(welcome('e1', false));
     await settle(20);
     for (const o of legacy) expect(FakeSocket.all[0].pushed()).not.toContain(o.id);
+  });
+
+  it('an_edit_the_page_close_journal_cannot_hold_stays_visibly_unsaved_and_the_older_journal_is_never_touched', async () => {
+    // r18 high: the older journal, imported and kept (r17 H2), filled localStorage; the next edit's
+    // journal entry did not fit when the page went, its save never landed, and it was gone
+    const { local, fire } = pageGlobals();
+    let quota = Infinity;
+    const used = bounded(local, () => quota);
+    const { idb } = await seededBrowser();
+    const u1 = await ownOp(1, 'x'.repeat(20_000));
+    const older = JSON.stringify([u1]);
+    local.setItem('chorus-unsaved-ops', older);
+    const a = await tab('A', idb) as unknown as { start(): Promise<void>; create(k: string, s: string, e: string | null, p: unknown): string; atRisk: boolean; subscribe(f: () => void): () => void };
+    await a.start();
+    await settle();
+    expect(opOf(idb, u1.id)?.id).toBe(u1.id); // imported, and the older journal kept
+    // localStorage is nearly full: the next entry fits only where the older journal is
+    quota = used() + 300;
+    const release = idb.gate((r) => r.tab === 'A' && r.kind === 'put' && r.store === 'ops'); // the save never lands
+    let told = 0;
+    a.subscribe(() => { told++; });
+    const n = send(2);
+    const mine = a.create(n.kind, n.scope, n.entity, n.payload);
+    await settle(20);
+    expect(idb.read('ops', mine)).toBeUndefined();
+    expect(Object.keys(local).filter((k) => k.startsWith('chorus-unsaved-record:'))).toEqual([]);
+    // neither store holds it: the app says so, and closing the page asks first
+    expect(a.atRisk).toBe(true);
+    expect(told).toBeGreaterThan(0);
+    const leaving = unloadEvent();
+    fire('beforeunload', leaving);
+    expect(leaving.asked).toBe(true);
+    fire('pagehide');
+    expect(local.getItem('chorus-unsaved-ops')).toBe(older); // never written, never removed
+    // the save lands: nothing is at risk any more
+    release();
+    await settle(20);
+    expect(opOf(idb, mine)?.id).toBe(mine);
+    const row = idb.read('ops', mine) as { id: string; json: string };
+    expect(JSON.stringify(row).length).toBeGreaterThan(300); // it would have fit without the older journal
+    expect(a.atRisk).toBe(false);
+    const later = unloadEvent();
+    fire('beforeunload', later);
+    expect(later.asked).toBe(false);
+  });
+
+  it('journals_an_edit_when_it_is_made_and_forgets_the_entry_once_it_is_saved', async () => {
+    // r18: the journal is written ahead (so a page that can't hold it is known before it goes), and
+    // the entry goes once IndexedDB holds the row
+    const { local } = pageGlobals();
+    const { idb } = await seededBrowser();
+    const a = await tab('A', idb) as unknown as { start(): Promise<void>; create(k: string, s: string, e: string | null, p: unknown): string; atRisk: boolean };
+    await a.start();
+    await settle();
+    const release = idb.gate((r) => r.tab === 'A' && r.kind === 'put' && r.store === 'ops');
+    const n = send(3);
+    const mine = a.create(n.kind, n.scope, n.entity, n.payload);
+    const entries = () => Object.keys(local).filter((k) => k.startsWith('chorus-unsaved-record:'));
+    expect(entries().map((k) => JSON.parse(local.getItem(k)!).id)).toEqual([mine]);
+    expect(a.atRisk).toBe(false);
+    release();
+    await settle(20);
+    expect(opOf(idb, mine)?.id).toBe(mine);
+    expect(entries()).toEqual([]);
+  });
+
+  it('a_pluralkit_id_in_both_journal_shapes_with_two_bodies_imports_neither_and_keeps_both', async () => {
+    // r18 medium: two imports of one PluralKit member derive one op id (import.rs) with their own
+    // clocks; with no stored row, the older journal's body was put over the current journal's, and
+    // the current entry was removed
+    const { local } = pageGlobals();
+    const { idb } = await seededBrowser();
+    const { WebReplica } = await core();
+    const pk = JSON.stringify({ id: 'sysab', name: 'Sys', members: [{ id: 'mbrab', name: 'Ada' }] });
+    const imported = (now: number) => {
+      const r = WebReplica.begin('d1', 10, '', '');
+      r.importPluralkitRecords(pk, 'account:0190a000-0000-7000-8000-0000000000aa', JSON.stringify({ now, tz_offset_min: 0 }));
+      const rows = (JSON.parse(r.takeRecordChanges()) as { ops: { id: string; record_format: 1; json: string }[] }).ops;
+      r.free();
+      return rows.find((x) => (JSON.parse(x.json) as { kind: string }).kind === 'member.create')!;
+    };
+    const current = imported(Date.now());
+    const before = JSON.parse(imported(Date.now() - 60_000).json) as Op; // an older Chorus's import of it
+    expect(before.id).toBe(current.id);
+    expect(JSON.stringify(before)).not.toBe(current.json);
+    const key = `chorus-unsaved-record:${JSON.stringify(['', 'd1', current.id, Date.now(), 'b1'])}`;
+    local.setItem(key, JSON.stringify(current));
+    local.setItem('chorus-unsaved-ops', JSON.stringify([before]));
+    expect(idb.read('ops', current.id)).toBeUndefined();
+    const a = await tab('A', idb);
+    await a.start();
+    await settle();
+    // neither is imported; both stay where they are; the start says so
+    expect(idb.read('ops', current.id)).toBeUndefined();
+    expect(local.getItem(key)).toBe(JSON.stringify(current));
+    expect(JSON.parse(local.getItem('chorus-unsaved-ops')!)).toEqual([before]);
+    expect((idb.read('kv', 'legacy-journal-imported') as string[] | undefined) ?? []).not.toContain(current.id);
+    expect(vi.mocked(console.warn).mock.calls.some((c) => String(c[0]).includes('two different copies'))).toBe(true);
   });
 });
 

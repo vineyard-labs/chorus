@@ -489,22 +489,30 @@ export async function save(ch: Changes, fence: Fence): Promise<number | null> {
  * core imports only entries of this device's node (`legacyJournalOwn`). */
 export const LEGACY_IMPORTED = 'legacy-journal-imported';
 
-/** What the journals hold, into IndexedDB at a start (`own-ops`, before anything is read): `rows`
- * from the journal and `legacy` from the older journal, each only where no copy is stored. An entry
- * of the older journal whose id a start already took (`LEGACY_IMPORTED`) is skipped, and the ids
- * taken now are recorded in the same transaction: a row imported once and removed later never comes
- * back from that journal, and two tabs starting at once import an entry once. */
-export async function importJournalled(rows: SavedRow[], legacy: LegacyRow[], fence: Fence): Promise<void> {
-  if (!rows.length && !legacy.length) return;
+/** What a start puts back from the journals (`importJournalled`): the rows to put, and the ids of
+ * the older journal it takes now (recorded beside them). */
+export interface Recovery {
+  puts: StoredRow[];
+  consumed: string[];
+}
+
+/** What the journals hold, into IndexedDB at a start (`own-ops`, before anything is read), in one
+ * transaction: every id the journals name (`ids`) is read first; then `plan` decides, from which of
+ * them have a stored row (`stored`) and which older-journal ids a start already took (`imported`,
+ * `LEGACY_IMPORTED`), what goes in; nothing is put before every source of an id was seen (r18). The
+ * older-journal ids taken now are recorded in the same transaction: a row imported once and removed
+ * later never comes back from that journal, and two tabs starting at once import an entry once. */
+export async function importJournalled(ids: string[], plan: (stored: ReadonlySet<string>, imported: ReadonlySet<string>) => Recovery, fence: Fence): Promise<void> {
+  if (!ids.length) return;
   await write(['ops', 'kv'], fence, async (tx) => {
     const ops = tx.objectStore('ops');
     const kv = tx.objectStore('kv');
-    const had = ((await kv.get(LEGACY_IMPORTED)) as string[] | undefined) ?? [];
-    const taken = new Set(had);
-    const fresh = legacy.filter((o) => !taken.has(o.id));
-    await Promise.all([...rows, ...fresh].map(async (o) => { if ((await ops.get(o.id)) === undefined) await ops.put(o); }));
-    for (const o of fresh) taken.add(o.id);
-    if (taken.size > had.length) await kv.put([...taken], LEGACY_IMPORTED);
+    const [had, found] = await Promise.all([kv.get(LEGACY_IMPORTED) as Promise<string[] | undefined>, Promise.all(ids.map((id) => ops.get(id)))]);
+    const before = had ?? [];
+    const { puts, consumed } = plan(new Set(ids.filter((_, i) => found[i] !== undefined)), new Set(before));
+    for (const o of puts) void ops.put(o);
+    const fresh = consumed.filter((id) => !before.includes(id));
+    if (fresh.length) void kv.put([...before, ...fresh], LEGACY_IMPORTED);
   });
 }
 
