@@ -367,6 +367,8 @@ current draft.
 
 - **D-473/D-494 (H3).** Omission requires positive evidence for that particular holder. A successor for an unrelated departure preserves a known row whose access cannot yet be resolved. The server compares omissions to the applied parent and participation intervals atomically (§4.4).
 
+- **D-472/D-476 (M1).** The r7 cold-fit guarantee applies to the exact state/register version pair a device checkpoints. Every import must apply current restrictions within the same total budget. A later register can require repair and Ask on another device's older checkpoint.
+
 ## Versions
 
 Pin here as they are adopted (tool/library → version → date → why).
