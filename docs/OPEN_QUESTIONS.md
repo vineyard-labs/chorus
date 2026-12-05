@@ -9,6 +9,7 @@ All questions from the 2026-09-23 spec round are answered (D-045 to D-054). Q14 
 
 | # | Question | Default until answered |
 | --- | --- | --- |
+| Q61 | After the sole owner of a sealed internal space loses every key and starts over, should the owner and its guests be able to resume future messages in the same space? | Recommend **Start new chat keys** in that space. The owner confirms the current guest list and the loss of access to earlier messages. Each guest accepts the owner's reset and opens a warned Ask for the new keys. People who still hold old keys can still read their history. E0d draft, ENCRYPTION §4.4. |
 | Q44 | **A sealed member part whose own audience and the profile's do not nest (D-486 reading, 2026-11-22).** A part is sealed under one audience key, but a viewer must pass both the profile's audience and the part's (`profiles.rs`). Which key seals a part when its override is wider than the profile (pronouns "Everyone here" on a "Friends" profile), or when the two are unordered (a bucket on a "Following" profile)? | The narrower gate: an override inside the profile is used, a wider one is held to the profile, followers and following meet in friends, and anything else unordered is sealed "Only us" (`classes::member_part_audience`). Nobody reads a part the server would not show them; a part set wider than its profile shows only to the profile's audience. |
 
 Q59 (who a device sign-out leaves out of a chat's next key) was answered 2026-11-30: no extra screen; Give keys in the member list (D-483).

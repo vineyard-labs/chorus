@@ -1189,5 +1189,6 @@ GPT-6.2-astra reviewed revision 7 at `814f974e` and withheld sign-off. These r8 
 | --- | --- | --- |
 | H1 · peer cut restores a local exclusion | Test the receiver's frozen-head exclusion and exact positive refusals after union, including in imported dependencies. A missing proof for a journaled cutoff holds writes. | `local_head_grant_veto`, both publication orders |
 | H2 · unwrapped listing becomes authority | Separate signed delivery, unresolved carriage and an independently verified admission. Ask and L2 preserve the distinction through rule 3. | `unwrapped_keep_is_not_admission`, `ask_keeps_member_admitted_holder` |
-
 | H3 · projection omits a known holder | Require account-specific evidence on the original successor, conflict retry and server apply. Preserve a row omitted only by the projection. | `projection_gap_during_leave` |
+
+| H4 · reset sole owner cannot resume an internal chat | Pending Q61, confirm a new authority chain in the same space. Guests accept the owner reset and the specific new anchor. Old ciphertext stays under its old keys. | `internal_owner_reset_restart` |
