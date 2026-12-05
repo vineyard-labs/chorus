@@ -1204,3 +1204,4 @@ Claude Opus 5.5 reviewed `efee36a6` and found all six r7 findings closed. Revisi
 | --- | --- | --- |
 | H1 · no member can restart a shared chat or DM | The sole shared-space member or either reset DM participant can start fresh keys in place. The existing DM id, exact-parent race and each peer's warned Ask are covered. | `shared_sole_member_reset_restart`, `dm_both_reset_restart` |
 | M1 · Q61 pending and history loss only disclosed | Recorded the owner's D-495/Q61 and D-497/Q62 answers. Starting requires confirmation of the roster and of lost history. | `internal_owner_reset_restart` |
+| M2 · first wrap blocked after admitter leaves | Rule 3 accepts an admission the issuer validated on its own L1 path while the signer counted. Ask and L2 still require independent evidence from a known current member. | `first_wrap_after_admitter_leaves`, `unwrapped_keep_is_not_admission` |

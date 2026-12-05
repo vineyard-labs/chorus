@@ -1491,9 +1491,14 @@ only the authorized signed admission and role can enable it. Key writers serve t
    row** independently. A participant projection supplies no authority to omit one;
 3. for each epoch m independently, an entitled current participant in H(m) supported by
    authenticated authority for *m*. For a listed recipient with no wrap, verify the actual signed `admit` (including
-   an initial chosen admission) or admission grant and its continuation to m, with matching
-   account, role and term, from a member this issuing device independently knows as current
-   with counting authority. An inviter can make a fresh authorized admission instead.
+   an initial chosen admission) or admission grant and its continuation to m for the same
+   account, role and term. On its own accepted L1 path, the issuer can use the admission it
+   validated while the signer counted on the authorizing epoch (parent for a successor,
+   target for a grant). The signer's later departure alone does not undo that admission
+   carried into m. Recheck the recipient's term, all relied-on refs and applicable cuts.
+   For a row known only through Ask, L2 or another unverified path, require the signed
+   admission from an independently known current member as before. An inviter can also
+   make a fresh authorized admission.
    Only then issue the first wrap to the verified current exchange key. A roster listing,
    Ask click, or L2 holder receipt alone cannot serve as that proof. To replace a pre-reset wrap require
    either m's authorized roster wrap or a particular counting grant of m that wrapped to that
@@ -1637,7 +1642,7 @@ available within the import budget. The state tree uses these canonical JSON row
 
 Reconstruct unresolved listings from the pinned statement and keep them distinct from
 validated admissions. For first-wrap service L2 must resolve the original signed admission
-and dependencies under the receiver's current checks. Rows with missing supporting inputs cannot confer authority. The cold import budget includes
+and dependencies under rule 3. An imported L1 receipt alone is not the receiver's own validated path. Rows with missing supporting inputs cannot confer authority. The cold import budget includes
 the matching records. Keep guest disagreement receipts local. L2 neither exports one as
 authority nor reclassifies a grant or disputed row as `admit`.
 
@@ -2179,6 +2184,13 @@ new messages until a person gives it keys.
     unwrapped and omits Z. An honest server refolds both intervals and applies E41. A
     proposal omitting both gets `conflict`, including on retry against an intervening winner.
     Restore Y's complete evidence: serve Y's wrap after the ordinary admission checks.
+  - `first_wrap_after_admitter_leaves`: M links E30, where I's authorized `join` admits J
+    without a wrap. I leaves. M links E31 removing I and retaining J's term by `keep`,
+    still unwrapped. J's key now verifies. M checks I's authority on E29, the admission in
+    E30 and its continuation into E31, then grants J its first E31 wrap. No Give keys or
+    further rotation. Repeat with J's term ended or a local cut refusing the admission:
+    no first wrap. With only an Ask or imported L2 receipt and no independently known
+    current admitter, hold until an eligible admission can be verified.
   - `unwrapped_keep_is_not_admission`: M cannot resolve Y's source and signs E41 retaining Y
     unwrapped for Z's unrelated leave. D knows M as current but also lacks Y's admission.
     D opens Ask and another device imports its L2: neither can issue Y a first wrap or use
