@@ -1190,8 +1190,17 @@ GPT-6.2-astra reviewed revision 7 at `814f974e` and withheld sign-off. These r8 
 | H1 · peer cut restores a local exclusion | Test the receiver's frozen-head exclusion and exact positive refusals after union, including in imported dependencies. A missing proof for a journaled cutoff holds writes. | `local_head_grant_veto`, both publication orders |
 | H2 · unwrapped listing becomes authority | Separate signed delivery, unresolved carriage and an independently verified admission. Ask and L2 preserve the distinction through rule 3. | `unwrapped_keep_is_not_admission`, `ask_keeps_member_admitted_holder` |
 | H3 · projection omits a known holder | Require account-specific evidence on the original successor, conflict retry and server apply. Preserve a row omitted only by the projection. | `projection_gap_during_leave` |
-| H4 · reset sole owner cannot resume an internal chat | Pending Q61, confirm a new authority chain in the same space. Guests accept the owner reset and the specific new anchor. Old ciphertext stays under its old keys. | `internal_owner_reset_restart` |
+| H4 · reset sole owner cannot resume an internal chat | D-495 (Q61), confirm a new authority chain in the same space. Guests accept the owner reset and the specific new anchor. Old ciphertext stays under its old keys. | `internal_owner_reset_restart` |
 | M1 · later register exceeds another device's import budget | Bound the immutable pair in each checkpoint. Compare the register at apply and charge newer restrictions to the same cold-read budget. An over-limit mixed pair holds and Asks. | `later_register_exceeds_checkpoint_pair`, `bounded_checkpoint` |
 | M2 · catch-up releases held writes | Composer, catch-up and stale retries share the current write decision. Sign-out evaluates §4.4 per space after the stage 2 batch. | `outbox_waits_for_cut`, including sign-out without exposure |
 
-Q61 is pending. Review the proposed restart with the owner and obtain two independent reviews of r8 before E5. The cases above are design vectors. No builds or executable fixtures were run.
+The cases above are design vectors. Opus reviewed r8 without sign-off.
+
+## E0d r8 Opus review
+
+Claude Opus 5.5 reviewed `efee36a6` and found all six r7 findings closed. Revision 9 addresses the following findings. E5 still needs two independent sign-offs.
+
+| Finding | Revision 9 change | Proposed E5 case or text check |
+| --- | --- | --- |
+| H1 · no member can restart a shared chat or DM | The sole shared-space member or either reset DM participant can start fresh keys in place. The existing DM id, exact-parent race and each peer's warned Ask are covered. | `shared_sole_member_reset_restart`, `dm_both_reset_restart` |
+| M1 · Q61 pending and history loss only disclosed | Recorded the owner's D-495/Q61 and D-497/Q62 answers. Starting requires confirmation of the roster and of lost history. | `internal_owner_reset_restart` |
