@@ -12,9 +12,19 @@
 // database (`store`, renewed by a wipe) and device, so a start imports only what was written into the
 // copy it opened, and removes only the very keys it imported. An entry it can't read stays as it is.
 //
-// The older journal (one key, an array of every dirty op, written by an older Chorus) is still read:
-// the core picks out the entries that are this device's own unsent writes (`legacyJournalOwn`), and
-// only those are imported, and then cleared from it. Server copies stay in it (r16 finding 1).
+// Entries of one id are copies of one write: an authored row is a fresh id whose body is never
+// rewritten (the core's `add_local`; adopting a known id is skipped), so the same body twice is one
+// row. Two different bodies under one id can't be ordered (`at` is the wall clock: it ties within a
+// millisecond and goes back when the clock is set back): neither is imported, both stay where they
+// are, and the start says so (refuse, don't guess; r17).
+//
+// The older journal (one key, an array of every dirty op, written by an older Chorus) is read, never
+// written: an older tab still open through the upgrade may append its only copy of an edit to it at
+// any moment, and no check before a rewrite or removal closes that window (r17 H2). The core picks
+// out the entries that are this device's own unsent writes (`legacyJournalOwn`), and those are
+// imported once: the ids taken are recorded in IndexedDB in the same transaction as the rows
+// (`importJournalled`), so a row imported once and removed later (sent and gone, a cancel, a lost
+// scope) never comes back from it. Server copies are never imported (r16 finding 1).
 import { isLegacyRow, isSavedRow, type LegacyRow, type SavedRow } from './persist';
 
 /** The prefix of every journal entry's key. */
@@ -25,8 +35,6 @@ export const LEGACY_JOURNAL = 'chorus-unsaved-ops';
 export interface Entry {
   key: string;
   row: SavedRow;
-  /** when it was journalled, then its batch: the later copy of an id wins */
-  order: [number, string];
 }
 
 const storage = (): Storage | null => {
@@ -82,7 +90,7 @@ function entryOf(s: Storage, key: string, store: string, device: string): Entry 
     if (typeof id !== 'string' || typeof at !== 'number' || typeof batch !== 'string') return null;
     const row: unknown = JSON.parse(s.getItem(key) ?? 'null');
     if (!isSavedRow(row) || row.id !== id) return null;
-    return { key, row, order: [at, batch] };
+    return { key, row };
   } catch {
     return null;
   }
@@ -121,39 +129,38 @@ function isOtherCopy(key: string, store: string, device: string): boolean {
   }
 }
 
-/** The rows to import from `entries`: one per id, the latest journalled. */
-export function latestRows(entries: Entry[]): SavedRow[] {
-  const byId = new Map<string, Entry>();
+/** What a start imports from `entries`: one row per id (`rows`), and the entries that go once those
+ * are committed (`taken`: every copy of an imported id). An id journalled with two different bodies
+ * is in neither: its entries stay as they are (see the head of this file). */
+export function importable(entries: Entry[]): { rows: SavedRow[]; taken: Entry[] } {
+  const byId = new Map<string, Entry[]>();
   for (const e of entries) {
-    const had = byId.get(e.row.id);
-    if (!had || e.order[0] > had.order[0] || (e.order[0] === had.order[0] && e.order[1] > had.order[1])) byId.set(e.row.id, e);
+    const of = byId.get(e.row.id);
+    if (of) of.push(e);
+    else byId.set(e.row.id, [e]);
   }
-  return [...byId.values()].map((e) => e.row);
+  const rows: SavedRow[] = [];
+  const taken: Entry[] = [];
+  let conflicting = 0;
+  for (const of of byId.values()) {
+    if (of.some((e) => e.row.json !== of[0].row.json)) {
+      conflicting++;
+      continue;
+    }
+    rows.push(of[0].row);
+    taken.push(...of);
+  }
+  if (conflicting) console.warn(`${conflicting} journalled ids hold two different copies: kept as they are, not imported`);
+  return { rows, taken };
 }
 
-/** Clear the journals of what was committed: exactly the keys of `entries` (each written once, so
- * what another tab journalled meanwhile is under keys of its own), and `legacy` from the older
- * journal (re-read right before it is rewritten; an older tab still open may write it). */
-export function forgetJournalled(entries: Entry[], legacy: LegacyRow[]): void {
+/** Clear the journal of what was committed: exactly the keys of `entries` (each written once, so
+ * what another tab journalled meanwhile is under keys of its own). The older journal is never
+ * written (see the head of this file). */
+export function forgetJournalled(entries: Entry[]): void {
   const s = storage();
   if (!s) return;
   for (const e of entries) {
     try { s.removeItem(e.key); } catch { /* kept: importing it again is harmless (never over a stored copy) */ }
-  }
-  if (!legacy.length) return;
-  const done = new Set(legacy.map((o) => JSON.stringify(o)));
-  for (let tries = 0; tries < 3; tries++) {
-    try {
-      const text = s.getItem(LEGACY_JOURNAL);
-      const old: unknown = JSON.parse(text ?? '[]');
-      if (!Array.isArray(old)) return;
-      const left = old.filter((o) => !done.has(JSON.stringify(o)));
-      if (s.getItem(LEGACY_JOURNAL) !== text) continue; // written meanwhile: read it again
-      if (left.length) s.setItem(LEGACY_JOURNAL, JSON.stringify(left));
-      else s.removeItem(LEGACY_JOURNAL);
-      return;
-    } catch {
-      return; // kept, as above
-    }
   }
 }

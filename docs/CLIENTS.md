@@ -468,12 +468,18 @@ in a toast.
     this device's own unsent writes (`local_ids`), never a server copy, another device's write or a
     receipt. Web Storage has no read-modify-write across windows, so one shared key lost a row when
     two tabs (a quitting browser hides every tab at once), or a tab and an import, wrote it at the
-    same time (r16 finding 2). The next start imports its own copy's and device's entries (the latest
-    copy of an id), never over a stored copy, and then removes exactly the keys it imported. An entry
-    it can't read stays as it is. An older Chorus's `chorus-unsaved-ops` (every dirty op, server
-    copies included) is still read, but only the entries the core reads as this device's own unsent
+    same time (r16 finding 2). The next start imports its own copy's and device's entries, one row
+    per id, never over a stored copy, and then removes exactly the keys it imported. Entries of one
+    id are copies of one write (an authored row's body never changes); an id journalled with two
+    different bodies is not imported and both stay, since the journal's wall-clock time can tie or
+    go back (r17). An entry it can't read stays as it is. An older Chorus's `chorus-unsaved-ops`
+    (every dirty op, server copies included) is read and **never written**: an older tab still open
+    through the upgrade may append its only copy of an edit at any moment, and no check before a
+    rewrite closes that window (r17 H2). Only the entries the core reads as this device's own unsent
     writes (`legacyJournalOwn`: no `seq`, no server stamp, no receipt, the device's clock node) are
-    imported and cleared from it; server history stays there, never stored (r16 finding 1).
+    imported, once: the ids taken go into `kv["legacy-journal-imported"]` in the same transaction
+    (`importJournalled`), so a row imported once and removed later never comes back from it. Server
+    history is never stored (r16 finding 1). The key stays until an older Chorus clears it.
   - **Storage format (D-488 phase 2C).** The web host uses the core's record-aware contract.
     - IndexedDB `chorus` is at version 3. `ops` rows are `{id, record_format: 1, json}` with `json`
       the record exactly as Rust wrote it. `kv["meta"]` is the core's metadata text. Neither is

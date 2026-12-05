@@ -2,8 +2,8 @@
 // Durable protocol logic is in chorus-core (WebReplica); ephemeral typing stays in TypeScript.
 import { WebReplica, frameKind, legacyJournalOwn, newId } from '../core/pkg/chorus_wasm.js';
 import type { SwitchRow } from '../front.svelte';
-import { claimGeneration, fenceHolds, FenceLost, isLegacyRow, isSavedRow, loadCommit, loadHead, loadOps, onBehalf, onStorageWait, readChanges, save, saveDevice, saveSnapshot, type Changes, type DeviceRecord, type Fence, type Head, type LegacyRow, type RecordChanges, type SavedRow, type SignedOut, type Snapshot, type StorageWait, type StoredRow } from './persist';
-import { forgetJournalled, journalled, journalRows, latestRows } from './journal';
+import { claimGeneration, fenceHolds, FenceLost, importJournalled, isLegacyRow, isSavedRow, loadCommit, loadHead, loadOps, onBehalf, onStorageWait, readChanges, save, saveDevice, saveSnapshot, type Changes, type DeviceRecord, type Fence, type Head, type LegacyRow, type RecordChanges, type SavedRow, type SignedOut, type Snapshot, type StorageWait, type StoredRow } from './persist';
+import { forgetJournalled, importable, journalled, journalRows } from './journal';
 import { eraseKeptCopy, erasedHere, forgetErased, forgetTab } from './erase';
 import { apiBase, renew } from './device';
 import { ONE_TAB_TEXT, slowDown } from '../notices';
@@ -107,11 +107,13 @@ class Refused extends Error {
 }
 
 /** Put what the journals hold for this copy and device into IndexedDB before anything is read: only
- * where no copy is stored (`own-ops`), then clear the journals of exactly what was committed. Rows
+ * where no copy is stored (`own-ops`), then clear the journal of exactly what was committed. Rows
  * only: the core puts this device's unconfirmed writes back in the outbox when it opens
- * (relist_unsent), against the saved metadata. Of the older journal, only what the core reads as
- * this device's own unsent write (`node`: its clock's node) is imported: the rest is server history,
- * kept where it is and never stored as a saved row (r16 finding 1). */
+ * (relist_unsent), against the saved metadata. An id journalled with two different copies is not
+ * imported (r17). Of the older journal, only what the core reads as this device's own unsent write
+ * (`node`: its clock's node) is imported, once (`importJournalled` records it); the rest is server
+ * history, never stored as a saved row (r16 finding 1). The older journal itself is never written
+ * (r17 H2). */
 async function restoreUnsaved(store: string, device: string, node: number): Promise<void> {
   const { entries, legacy: candidates } = journalled(store, device);
   let legacy: LegacyRow[] = [];
@@ -123,9 +125,10 @@ async function restoreUnsaved(store: string, device: string, node: number): Prom
       console.warn('the older journal is kept as it is: the core could not read it', e);
     }
   }
-  if (!entries.length && !legacy.length) return;
-  await save({ ops: [...latestRows(entries), ...legacy], hlc_last: '' }, ownOps(store));
-  forgetJournalled(entries, legacy);
+  const { rows, taken } = importable(entries);
+  if (!rows.length && !legacy.length) return;
+  await importJournalled(rows, legacy, ownOps(store));
+  forgetJournalled(taken);
 }
 
 /** A failed save and the packet after it, as one save, in the order they happened: a later copy of

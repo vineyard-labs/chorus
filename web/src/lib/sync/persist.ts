@@ -483,6 +483,31 @@ export async function save(ch: Changes, fence: Fence): Promise<number | null> {
   return commit;
 }
 
+/** The ids a start took from the older journal (`chorus-unsaved-ops`), kept in `kv`: that journal is
+ * never written (an older tab may be writing it, r17 H2), so this is what says an entry of it was
+ * imported already. Cleared with the rest by a wipe: a new enrolment has another clock node, and the
+ * core imports only entries of this device's node (`legacyJournalOwn`). */
+export const LEGACY_IMPORTED = 'legacy-journal-imported';
+
+/** What the journals hold, into IndexedDB at a start (`own-ops`, before anything is read): `rows`
+ * from the journal and `legacy` from the older journal, each only where no copy is stored. An entry
+ * of the older journal whose id a start already took (`LEGACY_IMPORTED`) is skipped, and the ids
+ * taken now are recorded in the same transaction: a row imported once and removed later never comes
+ * back from that journal, and two tabs starting at once import an entry once. */
+export async function importJournalled(rows: SavedRow[], legacy: LegacyRow[], fence: Fence): Promise<void> {
+  if (!rows.length && !legacy.length) return;
+  await write(['ops', 'kv'], fence, async (tx) => {
+    const ops = tx.objectStore('ops');
+    const kv = tx.objectStore('kv');
+    const had = ((await kv.get(LEGACY_IMPORTED)) as string[] | undefined) ?? [];
+    const taken = new Set(had);
+    const fresh = legacy.filter((o) => !taken.has(o.id));
+    await Promise.all([...rows, ...fresh].map(async (o) => { if ((await ops.get(o.id)) === undefined) await ops.put(o); }));
+    for (const o of fresh) taken.add(o.id);
+    if (taken.size > had.length) await kv.put([...taken], LEGACY_IMPORTED);
+  });
+}
+
 /** The device record: a renewal or a sign-out of the device it names (`onBehalf('device', {
  * device })`), or an enrolment (`enrolling`). */
 export async function saveDevice(dev: DeviceRecord, fence: Fence): Promise<void> {

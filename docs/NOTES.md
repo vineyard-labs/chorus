@@ -2449,7 +2449,9 @@ which otherwise waits out a hung test from another lane.
 - Ops reach IndexedDB a moment after they show (write-behind). This device's own unsaved writes
   (the core's `local_ids`) go to localStorage (one key per row, `chorus-unsaved-record:[...]`:
   Web Storage has no cross-window read-modify-write, so a shared key loses rows; an older Chorus
-  wrote `chorus-unsaved-ops`, of which only this device's own unsent writes are imported) on
+  wrote `chorus-unsaved-ops`, of which only this device's own unsent writes are imported, once
+  (recorded in `kv`); that key is never written by this code, since an older tab may still be
+  appending to it and Web Storage can't make a check-then-write atomic) on
   `pagehide` and back into IndexedDB at the next start;
   core's `relist_unsent` re-queues them. Without it, a reload right after an offline send lost the
   message.

@@ -261,11 +261,67 @@ describe('the journal and the other tabs get only this device\'s own unsent writ
     expect(opOf(idb, unsent.id)?.id).toBe(unsent.id);
     expect(idb.read('ops', m[0].id)).toEqual(storedM1);
     expect(idb.read('ops', 'claims-a-receipt')).toBeUndefined();
-    // only this device's own unsent write left the older journal: the server copy stays in it
-    expect(JSON.parse(local.getItem('chorus-unsaved-ops')!)).toEqual([stale, claims]);
+    // the older journal is never written (an older tab may be writing it, r17 H2): the import is
+    // recorded beside the rows instead
+    expect(JSON.parse(local.getItem('chorus-unsaved-ops')!)).toEqual([unsent, stale, claims]);
+    expect(idb.read('kv', 'legacy-journal-imported')).toEqual([unsent.id]);
     FakeSocket.all[0].frame(welcome('e1', false));
     await settle(20);
     expect(FakeSocket.all[0].pushed()).toContain(unsent.id);
+  });
+
+  it('never_loses_an_older_tabs_edit_journalled_during_the_import_and_never_brings_back_an_imported_row', async () => {
+    // r17 H2: an older tab, still open through the upgrade, appended its only copy of an offline
+    // edit to the older journal after this tab's last read of it; this tab then rewrote or removed
+    // the whole key from what it had read, and the edit was gone
+    const { local } = pageGlobals();
+    const { idb } = await seededBrowser();
+    const { WebReplica } = await core();
+    const own = (n: number): Op => {
+      const r = WebReplica.begin('d1', 10, '', ''); // this device's clock node
+      const s = send(n);
+      const o = (JSON.parse(r.create(JSON.stringify({ kind: s.kind, scope: s.scope, entity_id: s.entity, payload: s.payload, member_id: null, user_time: null }), JSON.stringify({ now: Date.now(), tz_offset_min: 0 }), new Uint8Array(10).fill(n))) as { op: Op }).op;
+      r.free();
+      return o;
+    };
+    const [u1, u2, u3] = [own(1), own(2), own(3)];
+    local.setItem('chorus-unsaved-ops', JSON.stringify([u1]));
+    // the older tab writes right after each read of the older journal, and right before any write
+    // of it by this tab (the window between a final check and the write)
+    const older = (ops: Op[]) => { local['chorus-unsaved-ops'] = JSON.stringify(ops); };
+    const get = local.getItem.bind(local);
+    let readOnce = false;
+    vi.spyOn(local, 'getItem').mockImplementation((k: string) => {
+      const v = get(k);
+      if (k === 'chorus-unsaved-ops' && !readOnce) { readOnce = true; older([u1, u2]); }
+      return v;
+    });
+    const set = local.setItem.bind(local);
+    const remove = local.removeItem.bind(local);
+    const touched: string[] = [];
+    vi.spyOn(local, 'setItem').mockImplementation((k: string, v: string) => {
+      if (k === 'chorus-unsaved-ops') { touched.push(k); older([u1, u2, u3]); }
+      set(k, v);
+    });
+    vi.spyOn(local, 'removeItem').mockImplementation((k: string) => {
+      if (k === 'chorus-unsaved-ops') { touched.push(k); older([u1, u2, u3]); }
+      remove(k);
+    });
+    const a = await tab('A', idb);
+    await a.start();
+    await settle();
+    expect(opOf(idb, u1.id)?.id).toBe(u1.id);
+    expect(touched).toEqual([]); // the older journal is never written
+    expect(JSON.parse(get('chorus-unsaved-ops')!)).toEqual([u1, u2]); // u2 is still there
+    // u1 leaves the disk (sent and gone, a cancel, a lost scope); the next start imports u2 and
+    // does not bring u1 back, though the older journal still lists it
+    (idb as unknown as { stores: Map<string, { data: Map<string, unknown> }> }).stores.get('ops')!.data.delete(u1.id);
+    const b = await tab('B', idb);
+    await b.start();
+    await settle();
+    expect(opOf(idb, u2.id)?.id).toBe(u2.id);
+    expect(idb.read('ops', u1.id)).toBeUndefined();
+    expect((idb.read('kv', 'legacy-journal-imported') as string[]).slice().sort()).toEqual([u1.id, u2.id].sort());
   });
 
   it('never_imports_server_history_from_an_older_journal_whose_id_a_repair_forgot', async () => {
