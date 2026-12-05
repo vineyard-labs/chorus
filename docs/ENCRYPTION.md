@@ -26,7 +26,7 @@ The design is signed off in stages, each before its build (`docs/handoff/encrypt
 | --- | --- | --- | --- |
 | 1. Roots, devices, recovery with the code, account-private data | §3, §4.1, §4.2, §4.8 (rows `key.root`, `key.wrap`, `key.device`, `key.recovery`; "Who writes what" for roots; "Epochs go alone"), §4.9, §4.10, §4.11's "Root recipients", §5.1, §5.2, §5.6 steps 1, 2 and 6, §5.7, §5.9 steps 1 to 3, §8.2 for `P`, §9.1, §9.2 for the account's own scope | E2, E3 | Not signed off yet: rewritten (round 4), awaiting its two reviews; see triage |
 | 2. Audiences and whose word counts in an account | §4.3, §4.5, §4.6, §4.7, §4.8 (rows `key.audience`, `key.carry` with `key.root`'s `carry` and `carry_mac`, `follow.*`, `bucket.*`, `key.grant`, `card.set`; "Who writes what" for stages 2 and 3), §4.9's stage 2 statements (MAC purposes `audience`, `root-carry`, `op`, `follow`; signature `follow-accept`; the authority and carry digests; the filtered view), §4.11's account half, §5.3, §5.4, §6.2 to §6.5 | E4 | Signed off 2026-11-17 (E0c round 7, D-338; Astra found nothing, Hydrogen one wording point, fixed by the orchestrator). D-493 adds an eligible carry ref at E5 (accepted with stage 3's sign-off, 2026-12-06). |
-| 3. Spaces | §4.4, §4.8 space/checkpoint/page/register/check rows, §4.9 space MACs and signatures, §4.11 space pointer, §5.5, §5.6 steps 3–5, §9.1 seal3 | E5 | **Signed off 2026-12-06 at E0d revision 9 (`b37d5e8c`): written by GPT-6.2-astra, reviewed by Claude Opus 5.5 (sign off, no Blocker or High).** D-470–D-479, D-483, D-490–D-495 and D-497. Two Mediums and two Lows are fixed in the text before E5 codes the restart and first-wrap paths; see triage “E0d r9 Opus review”. |
+| 3. Spaces | §4.4, §4.8 space/checkpoint/page/register/check rows, §4.9 space MACs and signatures, §4.11 space pointer, §5.5, §5.6 steps 3–5, §9.1 seal3 | E5 | **Signed off 2026-12-06 at E0d revision 9 (`b37d5e8c`): written by GPT-6.2-astra, reviewed by Claude Opus 5.5 (sign off, no Blocker or High).** D-470–D-479, D-483, D-490–D-495 and D-497. The review's two Mediums and two Lows are fixed in the text (restart eligibility, rule 3's departed-admitter allowance, unverifiable lists at restart, DECISIONS pointers); see triage “E0d r9 Opus review”. |
 | 4. Sealing in place, friends, tokens | §9.3 to §9.5, §5.8, §6.9 | E6, E7, E8 | Not signed off, see triage |
 
 What the owner chose (interview 2026-11-14): **the operator cannot read content.** Devices
@@ -1471,10 +1471,12 @@ only the authorized signed admission and role can enable it. Key writers serve t
 3. for each epoch m independently, an entitled current participant in H(m) supported by
    authenticated authority for *m*. For a listed recipient with no wrap, verify the actual signed `admit` (including
    an initial chosen admission) or admission grant and its continuation to m for the same
-   account, role and term. On its own accepted L1 path, the issuer can use the admission it
-   validated while the signer counted on the authorizing epoch (parent for a successor,
-   target for a grant). The signer's later departure alone does not undo that admission
-   carried into m. Recheck the recipient's term, all relied-on refs and applicable cuts.
+   account, role and term. On its own accepted L1 path, the issuer can use an admission
+   embedded in an accepted successor, or carried into m by an accepted successor row, that it
+   validated while the signer counted on that successor's parent. The signer's later
+   departure alone does not undo that admission carried into m. A detached grant on an epoch
+   still current when its signer retires is dropped (Role transitions) and supports no first
+   wrap. Recheck the recipient's term, all relied-on refs and applicable cuts.
    For a row known only through Ask, L2 or another unverified path, require the signed
    admission from an independently known current member as before. An inviter can also
    make a fresh authorized admission.
@@ -1804,54 +1806,65 @@ shared space (D-492): it holds the whole space's key, past and future epochs ali
 shared space only signatures by accounts tagged `member` count for making holders (`role`,
 §4.8).
 
-**Start new chat keys (D-495, D-497).** After §5.9 Start over, finish full sync and
-exact-reference repair. If an authorized member can supply the current key, use ordinary
-recovery. In an already sealed chat where the old key cannot be recovered, offer the action
-in the same space to the following people:
+**Start new chat keys (D-495, D-497).** After §5.9 Start over, or when this account was left
+without the current key, finish full sync and exact-reference repair. If an authorized member
+can supply the current key, use ordinary recovery or Give keys. In an already sealed chat, the
+action is eligible only when **no present member's current exchange key was given the current
+live epoch's secret** (by a roster wrap or a detached grant), so no member can give it back
+(the server checks the same condition). Offer it in the same space to the following people:
 
-- Internal space: only its reset owner may start. A guest holding the old key can still read
+- Internal space: only its owner may start. A guest holding the old key can still read
   earlier messages but cannot grant the key back.
-- Shared space: only the reset owner, when it is the sole present member. Active guests may
-  still hold the old key. They get the same choices as guests in an internal space.
+- Shared space: any present member may start (the owner, or another account tagged `member`,
+  D-492). Before proposing, the starter accepts each other present member's reset (§4.7) where
+  it has one and verifies its current exchange key. Active guests may still hold the old key.
+  They get the same choices as guests in an internal space.
 - DM: when both present participants have lost every key and started over, either may start,
   regardless of who created the DM. The starter must accept the other person's reset and
   verify their current exchange key before proposing the two-account roster.
 
-Show the chat, the starter's reset fingerprint, and every current participant and role.
-Beside each guest or DM peer, show whether their fingerprint was compared. On a device
+Show the chat, the starter's fingerprint, and every current participant and role.
+Beside each other participant, show whether their fingerprint was compared. On a device
 that has started over, each is a first contact. Show “Not compared” until the person compares
 that account's 60-digit fingerprint in person at the same epoch (§4.7). Offer that comparison
 before confirmation. If an account has no verified exchange key, show that it gets no wrap.
 Require the starter to confirm both who will receive the new keys (including every current
 guest) and that they have lost access to earlier messages. Only people retaining old keys
-can read those messages. Incomplete participation data waits for repair. Never queue this
+can read those messages. The starter can first remove a guest it does not recognise; that is
+an ordinary permission change under its current root. Incomplete participation data waits for repair. Never queue this
 action from `keys::due`. Persist the confirmation and exact signed proposal before sending.
 Generate a fresh secret, list the confirmed roster as chosen admissions and wrap only to
 verified current keys.
 
-Use `key.space_epoch(reason=restart)` under the starter's current signing root on the adopted
-reset chain. `after` and `parent` bind the exact applied live record being replaced for CAS
+Use `key.space_epoch(reason=restart)` under the starter's current signing root (on the adopted
+reset chain if it reset). `after` and `parent` bind the exact applied live record being replaced for CAS
 only; its secret and signer confer no authority here. The signed `segment` is the new kid at
 restart, null on the original chain, and inherited unchanged on each later epoch, including
 history records. A pre-restart history range cannot be assigned to the new segment. The
-server checks the starter's current root/term and eligibility in one transaction. For an
-internal or sole-member shared space, verify the stable owner, its applied reset after the
-parent, and the complete current roster and roles. For a DM verify the two present accounts,
+server checks the starter's current root/term and eligibility in one transaction. For a
+space, verify that the starter is a present member (the stable owner in an internal space),
+that no present member's current exchange key was given the parent secret, including by a
+detached grant, and the complete current roster and roles. For a DM verify the two present accounts,
 an applied reset for each, and a wrap to each current exchange key. Both resets must supersede
 any exchange key given the parent secret for that account, including by a detached grant,
 and at least one reset must follow the parent. In every case require all sources `admit`, a
-fresh kid, next epoch and exact current parent. Apply once for the owner's reset or the DM's
-pair of resets in this space. Ordinary epochs cannot change segment. Retry the same op id after a lost reply;
+fresh kid, next epoch and exact current parent. The applied restart wraps to its starter's
+current key, so a second restart on its segment is refused until the eligibility holds again.
+Ordinary epochs cannot change segment. Retry the same op id after a lost reply;
 a competing proposal gets `conflict`. Inspect the applied winner; a different restart
 requires its own warned Ask. Never replay an earlier audience confirmation on a changed parent.
 
 The confirming device anchors only its exact applied proposal (record its confirmation as
 `Ask` in the holder receipt). Every other device, including another of the starter's, checks
-the signed restart against the starter's accepted reset chain and the eligibility and roster
-at that restart (stable owner in a space, either of the two accounts in a DM). It verifies its own key
+the signed restart against the starter's accepted root chain (its reset chain if it reset) and
+the eligibility and roster at that restart (a present member in a shared space, the stable
+owner in an internal space, either of the two accounts in a DM). It verifies its own key
 for the offered epoch and shows the starter, fingerprint, roster and “New keys for future
-messages. Earlier messages still need their old keys.” Each guest or DM peer must accept the
-starter's reset (§4.7) and separately open this warned Ask.
+messages. Earlier messages still need their old keys.” Each other participant (guest, member
+or DM peer) must accept the starter's reset (§4.7) if it reset, and separately open this warned Ask.
+A present member's device that still holds the parent secret refutes the eligibility on its own
+evidence: it shows the restart in Sync issues, keeps its head, and joins the new segment only
+when a member gives it keys and it opens the same warned Ask.
 Declining either keeps new writes queued and old held keys readable. Record the exact accepted
 restart ref locally; a peer checkpoint, L1, ordinary Ask or later descendant cannot skip this
 choice. If the restart is withheld, fetch by segment kid and verify the exact ancestry from
@@ -1982,7 +1995,10 @@ history the device cannot verify. Accepting a reset allows per-epoch historical 
 rule 3, so comparing fingerprints after a reset matters more than at first contact.
 At **Start new chat keys** every peer is a first contact for the reset device. If the operator
 substitutes a guest's or DM peer's key and the starter confirms without comparing that
-fingerprint, the operator can open messages sealed under the new key.
+fingerprint, the operator can open messages sealed under the new key. Nor can a reset
+device verify the server's member and guest lists: the operator can hide a present member
+(whose device refutes the restart and waits for Give keys) or add its own guest (shown “Not
+compared” like every other guest; the starter can remove it before confirming).
 A device relies on the reported DM creator and setup state. The operator can misreport the
 creator, or present the chat as plain to a device that genuinely displays or uses it. A
 missing or pending peer key alone cannot establish that observation
@@ -2201,7 +2217,10 @@ messages until a member uses Give keys. Previously held keys remain readable.
     E30 and its continuation into E31, then grants J its first E31 wrap. No Give keys or
     further rotation. Repeat with J's term ended or a local cut refusing the admission:
     no first wrap. With only an Ask or imported L2 receipt and no independently known
-    current admitter, hold until an eligible admission can be verified.
+    current admitter, hold until an eligible admission can be verified. Negative: I instead
+    admits J by a detached grant of the current E31 and leaves before J's key verifies. The
+    grant is dropped and M issues no first wrap from it; Give keys or a fresh admission by a
+    current member is the exit.
   - `unwrapped_keep_is_not_admission`: M cannot resolve Y's source and signs E41 retaining Y
     unwrapped for Z's unrelated leave. D knows M as current but also lacks Y's admission.
     D opens Ask and another device imports its L2: neither can issue Y a first wrap or use
@@ -2263,6 +2282,14 @@ messages until a member uses Give keys. Previously held keys remain readable.
     Declining holds its sends. Opening enables both to exchange new messages in the same DM.
     Neither can read the old history. With only one reset and a peer holding the parent, use
     ordinary recovery and refuse the restart.
+  - `shared_two_members_reset_restart` (D-497, r9 M1): owner O, member M and guest G hold E7.
+    O and M both start over. Either may start once it has accepted the other's reset; the
+    other member and G each accept the starter's reset and open the warned Ask. Refuse the
+    restart while either member's current key still holds E7.
+  - `owner_left_out_member_reset_restart` (D-497, r9 M1): owner M is left out of E42
+    unwrapped (the L4 ordering case), then sole holder member O starts over. M, keyless
+    without a reset, may start; O and G accept and open the warned Ask. A hidden present
+    member that still holds E42 refutes the restart, shows it in Sync issues and keeps its head.
   - An internal guest shown the owner's unaccepted reset with its real-root successor in one
     sync keeps reading the old head. Reverse their arrival within the same batch. In both
     orders E3 requires the same warned Ask as on two syncs. Decline keeps the old head;

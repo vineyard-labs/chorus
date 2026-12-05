@@ -1228,3 +1228,18 @@ To fix in the text before E5 codes these paths (no further full round):
   Limit it to admissions inside, or carried by, an accepted successor; add the negative vector.
 - L: after a reset the restarter cannot verify the server's member and guest lists (operator can hide a member or add a guest):
   list in "What is left". L: add ENCRYPTION section pointers to the D-495 and D-497 rows.
+
+Fixed 2026-12-06 by Claude Opus 5.5 (Foxglove), text only, no rule outside these paths changed:
+
+- M1: Start new chat keys is eligible when no present member's current exchange key was given the current
+  secret (roster wrap or detached grant); any present member of a shared space may start, accepting each other
+  member's reset; each other participant opens the warned Ask; the server checks the same condition. A
+  restart wraps to its starter, so no second restart applies on its segment. Vectors
+  `shared_two_members_reset_restart`, `owner_left_out_member_reset_restart`.
+- M2: rule 3's departed-signer allowance covers only admissions embedded in, or carried by, an accepted successor
+  row; a detached grant on the epoch current at the signer's retirement is dropped. Negative case added to
+  `first_wrap_after_admitter_leaves`.
+- L (lists): "What is left" names the hidden member and the injected guest; the restart screen lets the starter
+  remove an unrecognised guest first; a present member's device that still holds the parent refutes the restart
+  and shows it in Sync issues.
+- L (rows): D-495 and D-497 have a bold lead-in and ENCRYPTION pointers; the owner's words are unchanged.
