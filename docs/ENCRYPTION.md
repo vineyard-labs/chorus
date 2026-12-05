@@ -4095,16 +4095,21 @@ membership and key-id checks against an adversarial server.
   account's from its first checkpoint or boundary register (§4.4, D-476).
 - A device without the capability, of a sealed account or in a sealed space: gets no op holding
   an envelope; its digests leave them out (the D-075 mechanism, `visibility::visible_digest_in`
-  with one more rule), so no repair loop; its pushes into a sealed scope are refused
-  `upgrade_required` (`retry: false`), which today's clients show in Sync issues with the
-  message "Update Chorus to keep syncing this chat".
+  with one more rule), so no repair loop. Its pushes are refused `upgrade_required` (`retry:
+  false`), which today's clients show in Sync issues with the message "Update Chorus to keep
+  syncing this chat": if its account is sealed, every push, into a plain space as much as a sealed
+  one; if its account is plain, every push into a sealed space (a shared space another account
+  sealed). The server checks this before `must_seal` (§8.2, §9.2), so such a device is told to
+  update, never to set up encryption, which it can't do yet (D-309 on the stage 1 branch, D-487).
 - **`welcome.read_only`**: one string field, absent when the account may write. Its values are
   `"suspended"` (lane A's: the account is suspended) and `"upgrade_required"` (this gate: the
   device lacks a capability its sealed account needs, `account.needs`). When both apply it is
   `"upgrade_required"` (lane A, 2026-11-16: updating is the one thing the person can do, and a
-  device below the gate is sent no sealed ops; after it updates it is told `"suspended"`). A client that doesn't know a value treats it as read-only. A device sent
-  `"upgrade_required"` may still push into a plain space; the server refuses only what lands in a
-  sealed scope.
+  device below the gate is sent no sealed ops; after it updates it is told `"suspended"`). A client that doesn't know a value treats it as read-only. `"upgrade_required"`
+  means the device may not write at all until it updates: every push from it is refused
+  `upgrade_required`, plain spaces included, so a suspended account gets no way to write through a
+  device below the gate, and read-only means the same on every client that knows the value and
+  every one that doesn't (D-487).
 
 ### 9.2 Sealed and plain side by side (E3 to E6)
 
