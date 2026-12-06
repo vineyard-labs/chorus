@@ -2102,3 +2102,34 @@ the person turned recovery with friends off or set up another split on another d
 state a device's root retires one of the two splits if a valid `key.recovery_off` names it.
 
 **Verification:** docs only; no builds, `scripts/verify.py` not run (it starts cargo).
+
+## E0e r7 (split lifecycle simplified)
+
+Design round by Claude Opus 5.5 (Foxglove), 2026-12-06, on `t3/revisit-lane-e` from `e048019a`. Review:
+`reviews/e0e-r6-neon.md` (range `7f475068..e048019a`: D-505 unchanged; S4-M4 closed; S4-M5 and S4-M6 open, stage 4
+not sign off). The orchestrator asked not to patch §5.8 case by case again (rounds r3 to r6 each found new edge
+cases) but to write the invariants down and replace the rules with the simplest model that keeps them. Commit:
+`1bb58cf5` (§4.8 `key.recovery` and `key.recovery_off` rows, §4.9 `split-line` and `recovery-off`, §5.8, §9.4
+E7 row, `recovery_split.json`, `recovery_offers.json`, a47, D-500). D-505, D-502 and D-506 are unchanged.
+
+**Model.** Every split and every turn-off since the newest reset is one record on the account's recovery line,
+numbered by `line` (plain for the server; under `line_mac`, purpose `split-line`, for a split and under the
+turn-off's own `mac` for a `key.recovery_off`; E1's `recovery` MAC is untouched). The server applies only the next
+number (`conflict`, D-320). The head (highest number) is what the person last chose; only a new record moves it,
+roots never do. The current split is the head when it is a split held under the newest root. Each root retires every
+split below the head. The adder restates its split only while it is the head. Two records with one number at the top
+is "don't match"; a gap changes nothing. The `replaces` field, the base, the two-base defence, the restatement
+"followed by" order rule and the retired-turn-off exception are gone. §5.8 "What the line keeps" lists the
+invariants.
+
+| Finding | Verdict | Fix | Commit |
+| --- | --- | --- | --- |
+| Neon S4-M5: in the two-base state, retiring the split a `key.recovery_off` names lets a withheld link (A, [B], C, off(C)) make A current | Agree | Gone with the two-base state: the head is the highest number, so the device's head is off(C) [4] with B withheld; recovery stays off, no "don't match", its root revokes A and C | `1bb58cf5` |
+| Neon S4-M6: A, B (replaces A), off(B), then an honest racing root keeping A makes A current again | Agree | Roots never move the head: the head is off(B) [3] on the server and every device; A's requests and releases refused; the next informed root revokes A and B | `1bb58cf5` |
+
+**Behaviour to flag (owner question in the report):** while the head is a waiting split (a racing root missed it),
+the account has no current split; the earlier draft kept the replaced split current until the new one was restated.
+A turn-off may name a waiting head. S4-M4 trace 3 (S0, S1, e + 1 missing both) now ends with S1 restated and
+current, not "not saved".
+
+**Verification:** docs only; no builds, `scripts/verify.py` not run (it starts cargo).
