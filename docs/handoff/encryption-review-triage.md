@@ -2028,3 +2028,37 @@ designed": no algorithm field on wraps; "Keep it": a blocked or no-longer-mutual
 moment). D-497's, D-500's, D-502's and D-504's agent text point to them.
 
 **Verification:** docs only; no builds, `scripts/verify.py` not run (it starts cargo).
+
+## E0e r4 (Neon r3 re-check)
+
+Fix round by Claude Opus 5.5 (Foxglove), 2026-12-06, on `t3/revisit-lane-e` from `47800e78`. Review:
+`reviews/e0e-r3-neon.md` (range `25536b7e..47800e78`: stage 1 rows, E1 bytes, owner decisions and the D-501 vector
+clean; B1, M1, M2, L1–L4 closed; stage 3 amendment D-505 and stage 4 not sign off). Astra's re-check of `47800e78`
+had not arrived when this round ended. Commits: `8188bea9` (D-505), `ee3e7ecf` (§9.4 reading grants), `3edb09fb`
+(§9.4 restoring seal), `f28bd7f9` (§5.8). Every finding was checked against the text first; all five hold.
+
+**Stage 3 amendment in this round (re-check as stage 3 text):**
+
+1. `8188bea9` §4.4 **Start new chat keys**, D-505: the server and the device now check one condition, word for word:
+   the starter has an applied reset, and no exchange key on its current root chain since its latest applied reset
+   was given the parent secret (parent's `grants` or a detached grant). The order "a reset that follows the parent"
+   is gone: it refused the honest case where B's device wrote the `revoke` successor E6 after A's reset, listing A
+   unwrapped, and B then left, so A was offered the action and refused `conflict` for ever. The reset may come before
+   or after the leave. A remaining person who never reset is still not offered it (not widened). Vector
+   `dm_one_present_reset_restart`: accepts Neon's trace; refuses a reset before E5 where E5 (or a detached grant)
+   wrapped a key of A's reset chain, and an A that never reset. D-505's agent text says the same. The two-person DM
+   rule ("at least one reset must follow the parent") is unchanged: there it always holds.
+
+| Finding | Verdict | Fix | Commit |
+| --- | --- | --- | --- |
+| Neon S3-H1: D-505 server order check contradicts device eligibility; wedge after an unwrapped `revoke` successor | Agree | As above. Neon's side note (the D-505 eligibility sentence lacked "since its first root if it never reset"): answered by requiring an applied reset on both sides, which is what the owner's answer covers | `8188bea9` |
+| Neon S4-H1: a non-counting `via=read` grant can be laundered into a counting one | Agree | A holder knows H was given to P only from a record it verified while its signer counted at its head (a cut that attests it too): P in `members` of H as taken (writer counting, or reached by a counting reading grant, which vouches for H), or a rule-4 / `via=read` grant that counted when first verified; recorded then. A grant first seen after its signer stopped counting records nothing and makes nothing due. Laundering case in `history_reading_grant.json` and a47; D-499 text | `ee3e7ecf` |
+| Neon S4-M1: restoring seal bans live epochs for non-message Space ops | Agree | The live-epoch ban is scoped to message ops; `space.create`, `space.set`, `space.set_roles`, `channel.create`, `channel.set` accept an applied live epoch of that space in any segment (or the author's `P` in an internal space sealed before epochs); wording fix for audience/card vs item `keys`; accepted case in `reseal_race.json` | `3edb09fb` |
+| Neon S4-M2: withheld `key.recovery_off` plus a `replaces: null` split gives two current splits | Agree, fixed at the source | A new split's `replaces` is the account's **base**: its current split, else the split turned off since the last root change; null only when neither. So a withheld `key.recovery_off` still leaves one line (the new split replaces the turned-off one). Restatement of such a split after a root retired the turned-off one applies. Defence as Neon asked: two held splits that would each be current → neither is current, "Your recovery friends don't match across your devices." in Settings and Sync issues, a root names neither, until a sync settles it or a reset. `key.recovery` row, D-500 text, `recovery_split.json` | `f28bd7f9` |
+| Neon S4-L1.1: step 7 ignores an applied `key.recovery_off` | Agree | Step 7 adopts nothing and says "Recovery with these friends was turned off" when an applied `key.recovery_off` whose MAC verifies under the adopted roots names the split; fixture case | `f28bd7f9` |
+| Neon S4-L1.2: §4.8 server tables omit `key_recovery_off` | Agree | Added (stage 4) | `f28bd7f9` |
+| Neon info (L4): DESIGN.md groups API tokens under Advanced → Data, the web mounts it at Settings → Data → API tokens | Noted, no change here | ENCRYPTION already names the real screen (`47e0b094`); the DESIGN.md grouping is outside this docs round | — |
+
+**Owner decisions recorded:** none new.
+
+**Verification:** docs only; no builds, `scripts/verify.py` not run (it starts cargo).
