@@ -26,7 +26,7 @@ The design is signed off in stages, each before its build (`docs/handoff/encrypt
 | --- | --- | --- | --- |
 | 1. Roots, devices, recovery with the code, account-private data | §3, §4.1, §4.2, §4.8 (rows `key.root`, `key.wrap`, `key.device`, `key.recovery`; "Who writes what" for roots; "Epochs go alone"), §4.9, §4.10, §4.11's "Root recipients", §5.1, §5.2, §5.6 steps 1, 2 and 6, §5.7, §5.9 steps 1 to 3, §8.2 for `P`, §9.1, §9.2 for the account's own scope | E2, E3 | Signed off 2026-11-18 at `08587d5f` (round 16; Astra's final re-check found one ordering point, absorbing legacy entries needs `VK`, fixed by the orchestrator: absorption moves to right after unlock); first at `c91b6ed7`. Merged into lane E on 2026-12-06 (merge of `08587d5f` only; the later stage-merge rounds D-348–D-365 are not here); see triage “Stage 1 merged into lane E”. **D-504 amendment (2026-12-06, every public key names its algorithm, §4.9 "Algorithm names"): awaiting two reviews**; built in E2 with the key records. |
 | 2. Audiences and whose word counts in an account | §4.3, §4.5, §4.6, §4.7, §4.8 (rows `key.audience`, `key.carry` with `key.root`'s `carry` and `carry_mac`, `follow.*`, `bucket.*`, `key.grant`, `card.set`; "Who writes what" for stages 2 and 3), §4.9's stage 2 statements (MAC purposes `audience`, `root-carry`, `op`, `follow`; signature `follow-accept`; the authority and carry digests; the filtered view), §4.11's account half, §5.3, §5.4, §6.2 to §6.5 | E4 | Signed off 2026-11-17 (E0c round 7, D-338; Astra found nothing, Hydrogen one wording point, fixed by the orchestrator). D-493 adds an eligible carry ref at E5 (accepted with stage 3's sign-off, 2026-12-06). |
-| 3. Spaces | §4.4, §4.8 space/checkpoint/page/register/check rows, §4.9 space MACs and signatures, §4.11 space pointer, §5.5, §5.6 steps 3–5, §9.1 seal3 | E5 | **Signed off 2026-12-06 at E0d revision 9 (`b37d5e8c`): written by GPT-6.2-astra, reviewed by Claude Opus 5.5 (sign off, no Blocker or High).** D-470–D-479, D-483, D-490–D-495 and D-497. The review's two Mediums and two Lows are fixed in the text (restart eligibility, rule 3's departed-admitter allowance, unverifiable lists at restart, DECISIONS pointers); see triage “E0d r9 Opus review”. D-501 (owner, 2026-12-06) amends the segment rule for never-encrypted messages only; that amendment is not signed off and needs a two-family review (§4.4 Start new chat keys, §9.4). |
+| 3. Spaces | §4.4, §4.8 space/checkpoint/page/register/check rows, §4.9 space MACs and signatures, §4.11 space pointer, §5.5, §5.6 steps 3–5, §9.1 seal3 | E5 | **Signed off 2026-12-06 at E0d revision 9 (`b37d5e8c`): written by GPT-6.2-astra, reviewed by Claude Opus 5.5 (sign off, no Blocker or High).** D-470–D-479, D-483, D-490–D-495 and D-497. The review's two Mediums and two Lows are fixed in the text (restart eligibility, rule 3's departed-admitter allowance, unverifiable lists at restart, DECISIONS pointers); see triage “E0d r9 Opus review”. D-501 (owner, 2026-12-06) amends the segment rule for never-encrypted messages only; that amendment is not signed off and needs a two-family review (§4.4 Start new chat keys, §9.4). E0e r2 amends the restart eligibility (every exchange key on a present member's chain since its latest reset, the starter's own wrap checked by the server) and the boundary sentence for D-501; not signed off, same review. E5 adopts D-498 from its first boundary digest: `space.create`'s authority object leaves out `name`, `icon` and `description` (§4.9). |
 | 4. Sealing in place, friends, tokens | §9.3 to §9.5, §5.8, §6.9 (and the history-epoch clauses of the `key.space_epoch` row, the `key.share` row, §4.9 "One code per friend" and `space.create`'s authority object) | E6, E7, E8 | Not signed off: revised 2026-12-06 (E0e draft, Claude Opus 5.5; D-498–D-502; D-501 also amends stage 3 and needs its own two-family review), awaiting two independent reviews; see triage “E0e stage 4 Opus draft”. |
 
 What the owner chose (interview 2026-11-14): **the operator cannot read content.** Devices
@@ -2166,19 +2166,31 @@ shared space only signatures by accounts tagged `member` count for making holder
 **Start new chat keys (D-495, D-497).** After §5.9 Start over, or when this account was left
 without the current key, finish full sync and exact-reference repair. If an authorized member
 can supply the current key, use ordinary recovery or Give keys. In an already sealed chat, the
-action is eligible only when **no present member's current exchange key was given the current
-live epoch's secret** (by a roster wrap or a detached grant), so no member can give it back
-(the server checks the same condition). Offer it in the same space to the following people:
+action is eligible only when **no present member can still open the current live epoch's
+secret**: no exchange key on any present member's current root chain since that account's
+latest applied `reset` (since its first root if it never reset) was given that secret, by a
+roster wrap or a detached grant, so no member can give it back (the server checks the same
+condition; stage 3 amendment, E0e r2, needs two-family review). An ordinary root change
+(`signout`, `code`, `token`, `recovery`) keeps the earlier exchange keys reachable through
+`prev`, so it never makes a chat eligible; only a reset, which starts the chain again, can. A
+present member with no applied root (never set up, or left keyless by Seal now) holds nothing
+and does not block it. A member whose roots or wraps this device has not fully synced makes the
+action wait for repair: it is never offered on a guess (D-494). Offer it in the same space to
+the following people:
 
 - Internal space: only its owner may start. A guest holding the old key can still read
   earlier messages but cannot grant the key back.
 - Shared space: any present member may start (the owner, or another account tagged `member`,
   D-492). Before proposing, the starter accepts each other present member's reset (§4.7) where
-  it has one and verifies its current exchange key. Active guests may still hold the old key.
+  it has one and verifies its current exchange key; a present member with no applied root is
+  listed and gets no wrap. Active guests may still hold the old key.
   They get the same choices as guests in an internal space.
 - DM: when both present participants have lost every key and started over, either may start,
   regardless of who created the DM. The starter must accept the other person's reset and
-  verify their current exchange key before proposing the two-account roster.
+  verify their current exchange key before proposing the two-account roster. A DM with one
+  present participant (the other left by `space.leave`) is not covered by D-497's words
+  ("a DM where both people lost every key"): it is not offered there, pending owner
+  question Q65.
 
 Show the chat, the starter's fingerprint, and every current participant and role.
 Beside each other participant, show whether their fingerprint was compared. On a device
@@ -2186,9 +2198,11 @@ that has started over, each is a first contact. Show “Not compared” until th
 that account's 60-digit fingerprint in person at the same epoch (§4.7). Offer that comparison
 before confirmation. If an account has no verified exchange key, show that it gets no wrap.
 Require the starter to confirm both who will receive the new keys (including every current
-guest) and that they have lost access to earlier messages. Only people retaining old keys
-can read those messages. The starter can first remove a guest it does not recognise; that is
-an ordinary permission change under its current root. Incomplete participation data waits for repair. Never queue this
+guest) and that they have lost access to earlier encrypted messages ("Messages already
+encrypted stay readable only to people who still hold the old keys. Earlier messages that were
+never encrypted will be sealed with the new keys.", D-501). If the starter's role allows
+changing channel access, it can first remove a guest it does not recognise (an ordinary
+permission change). Incomplete participation data waits for repair. Never queue this
 action from `keys::due`. Persist the confirmation and exact signed proposal before sending.
 Generate a fresh secret, list the confirmed roster as chosen admissions and wrap only to
 verified current keys.
@@ -2207,13 +2221,17 @@ gives nobody a key or text they could not already get, and entitlement floors st
 Anything ever sealed (under a space epoch or `P`) stays on its own side. The
 server checks the starter's current root/term and eligibility in one transaction. For a
 space, verify that the starter is a present member (the stable owner in an internal space),
-that no present member's current exchange key was given the parent secret, including by a
-detached grant, and the complete current roster and roles. For a DM verify the two present accounts,
+that no exchange key on any present member's current root chain since its latest applied
+`reset` (or its first root) was given the parent secret, by the parent's `grants` or by a
+detached grant, that `grants` holds a wrap to the starter's current exchange key, and the
+complete current roster and roles. For a DM verify the two present accounts,
 an applied reset for each, and a wrap to each current exchange key. Both resets must supersede
 any exchange key given the parent secret for that account, including by a detached grant,
 and at least one reset must follow the parent. In every case require all sources `admit`, a
 fresh kid, next epoch and exact current parent. The applied restart wraps to its starter's
-current key, so a second restart on its segment is refused until the eligibility holds again.
+current key, so a second restart on its segment is refused until the eligibility holds again:
+an ordinary root change of the starter keeps that key on its chain, and only a later reset
+puts it behind the chain's new start.
 Ordinary epochs cannot change segment. Retry the same op id after a lost reply;
 a competing proposal gets `conflict`. Inspect the applied winner; a different restart
 requires its own warned Ask. Never replay an earlier audience confirmation on a changed parent.
@@ -2223,12 +2241,14 @@ The confirming device anchors only its exact applied proposal (record its confir
 the signed restart against the starter's accepted root chain (its reset chain if it reset) and
 the eligibility and roster at that restart (a present member in a shared space, the stable
 owner in an internal space, either of the two accounts in a DM). It verifies its own key
-for the offered epoch and shows the starter, fingerprint, roster and “New keys for future
-messages. Earlier messages still need their old keys.” Each other participant (guest, member
+for the offered epoch and shows the starter, fingerprint, roster and “New messages will use
+new keys. Messages already encrypted still need their old keys. Earlier messages that were
+never encrypted can be sealed with the new keys.” (D-501). Each other participant (guest, member
 or DM peer) must accept the starter's reset (§4.7) if it reset, and separately open this warned Ask.
 A present member's device that still holds the parent secret refutes the eligibility on its own
-evidence: it shows the restart in Sync issues, keeps its head, and joins the new segment only
-when a member gives it keys and it opens the same warned Ask.
+evidence: it shows the restart in Sync issues and keeps its head. It joins the new segment
+only by opening the same warned Ask: from that Sync issue when the restart already wraps to its
+current exchange key, otherwise after a member gives it keys (Give keys, Left out).
 Declining either keeps new writes queued and old held keys readable. Record the exact accepted
 restart ref locally; a peer checkpoint, L1, ordinary Ask or later descendant cannot skip this
 choice. If the restart is withheld, fetch by segment kid and verify the exact ancestry from
@@ -2236,7 +2256,9 @@ the offered epoch to that statement or hold. After consent, apply ordinary check
 new segment, regenerate space card wraps for it, and use the current write decision before
 sending queued messages. Retain old ciphertext and held keys for reading. No ancestor opening,
 historical regrant, cross-segment key wrap or automatic resealing of history carries old
-secrets or plaintext across this boundary. No guest gains authority to sign.
+secrets, or anything ever sealed under them or under the old `P`, across this boundary. The
+one thing that crosses is D-501's: a message that was never encrypted, sealed under a history
+epoch of the new segment (§9.4 *Before a restart*). No guest gains authority to sign.
 
 **Space card keys** are stage 2's (§4.5): each participant account's `CK(A, s, m)` is wrapped under
 the space's **current** live epoch by a key-addressed `key.space_grant` (`to: "key:<epoch kid>"`)
@@ -2655,6 +2677,19 @@ messages until a member uses Give keys. Previously held keys remain readable.
     unwrapped (the L4 ordering case), then sole holder member O starts over. M, keyless
     without a reset, may start; O and G accept and open the warned Ask. A hidden present
     member that still holds E42 refutes the restart, shows it in Sync issues and keeps its head.
+  - `restart_chain_since_reset` (D-497, E0e r2 B1; stage 3 amendment): sole member O of a
+    shared space holds E7 on root 4 and signs a device out (root 5, `signout`, no reset). Before
+    and after the due `revoke` successor applies, O's devices offer no restart and the server
+    refuses one: root 4's exchange key, still on O's chain through `prev`, was given E7. The same
+    with `code`, `token` and `recovery` roots. O then resets (§5.9): the restart is offered and
+    applies. After one applied restart R, O rotates (`signout`): a second restart on R's segment
+    is refused; only O's next reset makes it eligible again. Refuse a space restart whose
+    `grants` has no wrap to the starter's current exchange key (`conflict`). Member M never set
+    up (no applied root) and holds nothing: it does not block O's restart and is shown with no
+    wrap; while M's roots are not synced on O's device, nothing is offered. A refuting member
+    whose current key the restart already wraps opens the warned Ask from Sync issues; one
+    without a wrap waits for Give keys. A DM whose peer left (one present participant) offers
+    no restart (Q65's default).
   - `restart_seals_never_sealed_history` (D-501, E6): plain message P0 before epoch 1, message
     M3 sealed under E3, then a restart E8 with a new segment before E6 ran. A history epoch H
     of E8's segment covers P0's received time; P0's author seals it under H and an entitled
@@ -5509,7 +5544,7 @@ Record the measurements in NOTES.md; if a budget fails, E1 says what to change b
 | **E2** Root and devices (stage 1) | Seal keys registered after redeem, the call repeatable to add or replace the approval tag; `key.root` with signing keys, `p`, `at`, `self`, `chain`, `mac`, `wraps` and `roster` (with their own server checks), `revoked` and `recovery`; who holds a root (roster and additions) and the rotation's roster (§4.2); adoption by the `prev` chain; `key.wrap`, `key.device` with `link`, `key.recovery {code}`; `keys::due`'s root part (wraps to additions; each device adding again what it added, the Link's maker included); reset roots listed under Sync issues and never adopted; Link with the fragment secret (the QR encoder moved into core); approving a device by the typed secret code with its tag and proof; recovery anchored in the code's secret; the new recovery code offered at sign-out and carried in the rotation's root; setup with the code; restore with the code; sign-out rotation of the root; root changes as proposals, unsettled until the device's own chain shows them applied or discarded (the person told), each with its base and a receipt kept beside the chain summary, the sessions part resumed; a device's first root checked down to the chain's start, and what it keeps of its chain; roots a device cannot place stopping its writes (roots below the start of its chain being history, a linked device's bootstrap records the one write allowed), and an approval replacing its chain with the report of what was dropped and the settling of its proposals; a recovering device keeping its recovery secret until (it is in the newest root’s roster OR its own `key.device` under that root is applied) AND step 5 is applied or declined, taking newer roots by the recovery key's wrap meanwhile and adding itself under each first; applied proposals kept apart from confirmed ones, the previous code let go only on confirmation (D-336); cancelling a proposal never pushed; a new recovery code made on its own (`reason: code`, Settings, D-337); `caps`, the gate and `welcome.read_only` | On the emulator and the web against an isolated demo server: a second device links by QR and reads; a third links while the second signs a fourth out without having seen the third, and gets the newest root from the Link's maker; with all signed out, a new one restores with the code; a build without `seal1` gets no envelope, its pushes are refused `upgrade_required` (into a plain space too, and before `must_seal` in a sealed shared space of a plain account) and its welcome says `upgrade_required`; every stage 1 fixture of §11.2 passes; privacy_audit a32, a37, a57, and a47's root and device cases |
 | **E3** Private data (stage 1) | `P`, changing with the root (older values read through `prev`); the internal space's channels and messages under `P` while it has never had a guest (no space epochs); asides and members-only messages there, `mentions`, prefs, drafts, stages, front notes, the private names (§2.2), profile parts whose audience is private, sort keys, sigils, proxy tags; **files** of everything sealed here; `must_seal` and `stale_key` for `P` by the root's `p`; device-side exports; the server's exports refused for sealed data | A scan of the demo database after writing a private entry, aside, pref, note and photo on a sealed account finds no canary text and no plain file bytes; after a sign-out, older private values still open on the remaining devices and new ones are sealed under the new `P`; a device's export equals the server's export of the same data on a plain copy of the account (fixture); privacy_audit a38, a44 |
 | **E4** Views and audiences (stage 2) | Auth shapes and statements of §4.9; numbered family snapshots, since-scoped additions and named removals; signed acceptances; each key change as one batch applied whole or refused; one digest-bound carry and one post fingerprint per root, named by the root (D-338); refused writes redone under the current root, never renewed; conservative P fallback with stable display; explicit post audience restatement before an edit, and item keys changed only with visibility; private and shared-audience posts, files and keys; filtered key views; cards and heir selectors with the identity release gate; the account card, with `account.set`'s `display_name`, `avatar_blob` and `avatar_key` sealed under the card key from the account's first `key.audience` (plain until then, D-340); default handles; sealed feed name leaves and three-valued server filters; Android, push and inbox text on devices | All stage 2 fixtures below pass on core, wasm, WebCrypto, UniFFI and the SW where applicable; privacy_audit a33–a35, a42, a46, a47's account cases, a50, a51, a54, a55, a58–a65 and the reveal property test pass; concurrent actions never widen and are never lost silently: the server refuses a key change only where it would widen, an addition left out is made again and a late audience change is listed for the person; a friend's profile/posts open offline and switch notifications render names |
-| **E5** Spaces (stage 3) | `key.sealed`; an internal space's own epochs from its first guest; Signed space epochs (start, confirmed restart after total key loss, leave, join without history, revoke) with their `after` and `grants`, grants delivered to every member, per-device checkpoints carried by `key.carry`, link or ask, §4.4 signed sources, roles and terms, branch-scoped journal union, bounded state/register trees, qualifying wraps and sticky reading, member check and warned Ask, the server's `conflict` and `stale_key` on epochs and grants, asks opened by the person, successors after a leave or another member's revoking change, Left out and Give keys, the `seal3` gate, space card keys, the owner's Seal now with its list, sealed-scope memory, guests, files in spaces | Two accounts chat on an isolated demo with the server holding only ciphertext (scan); a removed member's keys don't open a message written after; a joiner without `history` can't open earlier ciphertext of that epoch; privacy_audit a36, a47's space cases, a49; the chaos test (SYNC §9.3) runs with key ops and envelopes |
+| **E5** Spaces (stage 3) | `key.sealed`; an internal space's own epochs from its first guest; Signed space epochs (start, confirmed restart after total key loss, leave, join without history, revoke) with their `after` and `grants`, grants delivered to every member, per-device checkpoints carried by `key.carry`, link or ask, §4.4 signed sources, roles and terms, branch-scoped journal union, bounded state/register trees, qualifying wraps and sticky reading, member check and warned Ask, the server's `conflict` and `stale_key` on epochs and grants, asks opened by the person, successors after a leave or another member's revoking change, Left out and Give keys, the `seal3` gate, space card keys, the owner's Seal now with its list, sealed-scope memory, guests, files in spaces; restart eligibility over each present member's chain since its latest reset (E0e r2); boundary digests binding `space.create` by the D-498 authority object from the first one written | Two accounts chat on an isolated demo with the server holding only ciphertext (scan); a removed member's keys don't open a message written after; a joiner without `history` can't open earlier ciphertext of that epoch; privacy_audit a36, a47's space cases, a49; the chaos test (SYNC §9.3) runs with key ops and envelopes |
 | **E6** Seal in place (stage 4) | `/ops/{id}/seal`, `/ops/seal` with files, `resealed` frames and cursor with the compare, history epochs, projections regenerated, FTS dropped, plain blobs deleted, `secure_delete`, checkpoint and `VACUUM`, `seal-status` with `--scan`, the deletion script | On a copy of the live database: the run completes, the scan finds no plain content for sealed accounts, no free pages and an empty WAL, and lists the rest; a backup taken after is restored and scanned; the owner runs the deletion; privacy_audit a39, a45 |
 | **E7** Friends (stage 4) | `key.recovery {shares}`, `key.share`, requests and releases (`recovery_release` records, their wrap and the subset search), one typed secret code per holder and the `tags` list, the split's own anchor, the recovery order of §5.8 step 7, the request shown and cancellable on the account's own devices | A restore with 2 of 3 friends on a demo; releases open only on the new device; privacy_audit a41, a48 |
 | **E8** Tokens (stage 4) | Content tokens with `key.token`, `chorus-open`, the overlay fragment key, webhooks and SSE with envelopes | A webhook consumer reads a message through the helper; the overlay shows names; revoking the token rotates; privacy_audit a40, a43 |
