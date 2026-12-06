@@ -1282,10 +1282,10 @@ evidence makes a change due (D-494); every halt names an exit.
 | S4 | Gap: Q56/D-479 promises internal pre-guest history to guests, but §9.4 refused any reseal of a sealed op (`already_sealed`) and those messages are under `P` | One reseal `P` → covering history epoch, owner only | §9.4 "Internal history under `P`" |
 | S5 | Gap: "envelope keys must be ones the scope has" | The key a new write would need now (§8.2), history epoch for space messages; `stale_key` otherwise, device reseals | §9.4 |
 | S6 | Gap: concurrent sealing devices; loser's uploaded blobs | `already_sealed` means done; loser blobs go by the unreferenced-upload rule | §9.4 |
-| S7 | Unexitable state from stage 3: plain messages from before a restart cannot join the new segment | Stay plain and listed (Q63, recommended default) | §9.4 |
+| S7 | Unexitable state from stage 3: plain messages from before a restart cannot join the new segment | Owner D-501 (answers Q63): never-encrypted messages are sealed under history epochs of the new segment; anything ever sealed stays on its side. Stage 3 amendment, needs a two-family review | §4.4 Start new chat keys, §9.4, vector `restart_seals_never_sealed_history` |
 | S8 | Contradiction with D-345: holders "follow or are followed by"; `key.share` check the same | Mutual follows, verified exchange key, current exchange key (`stale_key`), one push batch refused whole | §5.8, `key.share` row |
 | S9 | Gap: two live splits, retired splits, no `rid` in a request, unbounded requests, no exit below threshold, holder reset | Current split; request names `rid`; ≤ 3 open requests; requester can cancel; step 8 exits (new request, code, Start over); retired splits stop being served | §5.8, §4.9 |
-| S10 | Gap: nothing keeps a split current when a holder stops qualifying | Positive evidence only; remake with remaining holders and ask for a replacement (Q64, recommended default); old split retires at the next root change | §5.8 |
+| S10 | Gap: nothing keeps a split current when a holder stops qualifying | Owner D-502 (answers Q64): warn before the person's own action drops a holder; on positive evidence offer (never force) a remake with the remaining friends or a replacement; old split retires at the next root change | §5.8 |
 | S11 | Stale: token revocation "writes `key.token {revoked: true}`" while stage 1 says roots alone retire | Root change `reason: token` naming `token:<id>` as an intent; `key.token.revoked` for display; revoking change rotates spaces by `revoke` | §6.9 |
 | S12 | Stale: §9.5 deletes offsite objects (parked, D-466) and deletes backup files by hand (D7 catalogue, D-484) | Delete through the backup tool's catalogue; offsite resumes only from a sealed backup | §9.5 step 4 |
 | S13 | Stale: cold archive "if G5 has landed" (G5 parked, D-444); D-341 not mentioned | Both named | §9.3, §9.4 |
@@ -1305,6 +1305,9 @@ Reviewers should check:
    beyond what Q56 promised (guests entitled by `history`).
 5. §5.8: that "made apart from a root" for a split matches stage 1 as signed off (D-308 limits *stage 1* code keys
    to roots; stage 1 lists a `key.recovery` with epoch e as an addition under e).
-6. Q63 and Q64 wording and defaults.
+6. D-501 (owner): that a new-segment history epoch can only seal ops with no envelope, that it adds no cross-segment
+   key edge, and that "never encrypted" is checkable by the server (no envelope in the stored payload). This amends
+   signed-off stage 3 and needs its own two-family review.
+7. D-502 (owner): the warning list in §5.8 (unfollow, remove follower, block, a smaller split) and the offer texts.
 
 Status: stage 4 is a revised draft, not signed off; it needs two independent reviews (two model families) before E6–E8.

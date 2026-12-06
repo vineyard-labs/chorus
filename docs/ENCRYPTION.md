@@ -26,8 +26,8 @@ The design is signed off in stages, each before its build (`docs/handoff/encrypt
 | --- | --- | --- | --- |
 | 1. Roots, devices, recovery with the code, account-private data | §3, §4.1, §4.2, §4.8 (rows `key.root`, `key.wrap`, `key.device`, `key.recovery`; "Who writes what" for roots; "Epochs go alone"), §4.9, §4.10, §4.11's "Root recipients", §5.1, §5.2, §5.6 steps 1, 2 and 6, §5.7, §5.9 steps 1 to 3, §8.2 for `P`, §9.1, §9.2 for the account's own scope | E2, E3 | Signed off 2026-11-18 at `08587d5f` on `t3/stage1-concurrency-crash-fixes` (first at `c91b6ed7`; reopened for the web vault, rounds 13–16, D-345a). **That text is not on this branch:** here stage 1 is the round 4 rewrite plus the imports `aa884992`, `e1e567a4` and D-487; D-306–D-309, D-320–D-323, D-336, D-337 and D-343–D-345a are missing. Before E2 builds from this branch, merge the signed-off stage 1 in and have two model families check that no signed-off statement of stages 1–3 was lost or changed; see triage “Stage 1 on this branch”. |
 | 2. Audiences and whose word counts in an account | §4.3, §4.5, §4.6, §4.7, §4.8 (rows `key.audience`, `key.carry` with `key.root`'s `carry` and `carry_mac`, `follow.*`, `bucket.*`, `key.grant`, `card.set`; "Who writes what" for stages 2 and 3), §4.9's stage 2 statements (MAC purposes `audience`, `root-carry`, `op`, `follow`; signature `follow-accept`; the authority and carry digests; the filtered view), §4.11's account half, §5.3, §5.4, §6.2 to §6.5 | E4 | Signed off 2026-11-17 (E0c round 7, D-338; Astra found nothing, Hydrogen one wording point, fixed by the orchestrator). D-493 adds an eligible carry ref at E5 (accepted with stage 3's sign-off, 2026-12-06). |
-| 3. Spaces | §4.4, §4.8 space/checkpoint/page/register/check rows, §4.9 space MACs and signatures, §4.11 space pointer, §5.5, §5.6 steps 3–5, §9.1 seal3 | E5 | **Signed off 2026-12-06 at E0d revision 9 (`b37d5e8c`): written by GPT-6.2-astra, reviewed by Claude Opus 5.5 (sign off, no Blocker or High).** D-470–D-479, D-483, D-490–D-495 and D-497. The review's two Mediums and two Lows are fixed in the text (restart eligibility, rule 3's departed-admitter allowance, unverifiable lists at restart, DECISIONS pointers); see triage “E0d r9 Opus review”. |
-| 4. Sealing in place, friends, tokens | §9.3 to §9.5, §5.8, §6.9 (and the history-epoch clauses of the `key.space_epoch` row, the `key.share` row, §4.9 "One code per friend" and `space.create`'s authority object) | E6, E7, E8 | Not signed off: revised 2026-12-06 (E0e draft, Claude Opus 5.5; D-498–D-500, Q63, Q64 pending), awaiting two independent reviews; see triage “E0e stage 4 Opus draft”. |
+| 3. Spaces | §4.4, §4.8 space/checkpoint/page/register/check rows, §4.9 space MACs and signatures, §4.11 space pointer, §5.5, §5.6 steps 3–5, §9.1 seal3 | E5 | **Signed off 2026-12-06 at E0d revision 9 (`b37d5e8c`): written by GPT-6.2-astra, reviewed by Claude Opus 5.5 (sign off, no Blocker or High).** D-470–D-479, D-483, D-490–D-495 and D-497. The review's two Mediums and two Lows are fixed in the text (restart eligibility, rule 3's departed-admitter allowance, unverifiable lists at restart, DECISIONS pointers); see triage “E0d r9 Opus review”. D-501 (owner, 2026-12-06) amends the segment rule for never-encrypted messages only; that amendment is not signed off and needs a two-family review (§4.4 Start new chat keys, §9.4). |
+| 4. Sealing in place, friends, tokens | §9.3 to §9.5, §5.8, §6.9 (and the history-epoch clauses of the `key.space_epoch` row, the `key.share` row, §4.9 "One code per friend" and `space.create`'s authority object) | E6, E7, E8 | Not signed off: revised 2026-12-06 (E0e draft, Claude Opus 5.5; D-498–D-502; D-501 also amends stage 3 and needs its own two-family review), awaiting two independent reviews; see triage “E0e stage 4 Opus draft”. |
 
 What the owner chose (interview 2026-11-14): **the operator cannot read content.** Devices
 encrypt text, names, bios, field values and files; ids, times and permissions stay plain so the
@@ -1840,7 +1840,14 @@ Use `key.space_epoch(reason=restart)` under the starter's current signing root (
 reset chain if it reset). `after` and `parent` bind the exact applied live record being replaced for CAS
 only; its secret and signer confer no authority here. The signed `segment` is the new kid at
 restart, null on the original chain, and inherited unchanged on each later epoch, including
-history records. A pre-restart history range cannot be assigned to the new segment. The
+history records. A pre-restart history range cannot be assigned to the new segment, with one
+exception (stage 3 amendment D-501, needs two-family review): a history epoch of the new
+segment may cover messages that were **never encrypted**, still plain on the server when they
+are sealed (§9.4). The rule keeps old secrets, text readable only under old keys and old
+authority from crossing a restart; a never-encrypted message carries none of these. The
+operator already holds its text and serves it plain to entitled participants, so sealing it
+gives nobody a key or text they could not already get, and entitlement floors still apply.
+Anything ever sealed (under a space epoch or `P`) stays on its own side. The
 server checks the starter's current root/term and eligibility in one transaction. For a
 space, verify that the starter is a present member (the stable owner in an internal space),
 that no present member's current exchange key was given the parent secret, including by a
@@ -1954,7 +1961,8 @@ for stage 4 (D-477).
 **Nested older keys.** A key-addressed older-space-key wrap is an edge T → O, where O is
 an earlier live epoch on T's parent chain or a history epoch covering older messages in the
 same space (§9.4). The server and clients require T and O to share the same signed segment, including for
-history epochs (§4.4 Start new chat keys). A history epoch is a leaf, even when its record was applied after T.
+history epochs (§4.4 Start new chat keys; D-501 changes which messages a new-segment history
+epoch may cover, not this). A history epoch is a leaf, even when its record was applied after T.
 For an account Y receiving T require entitlement to T and
 to *every* space epoch reachable from T by applied edges. For a new edge check every account
 that can obtain its source (roster/issued account wraps and paths from granted outer epochs)
@@ -2290,6 +2298,12 @@ messages until a member uses Give keys. Previously held keys remain readable.
     unwrapped (the L4 ordering case), then sole holder member O starts over. M, keyless
     without a reset, may start; O and G accept and open the warned Ask. A hidden present
     member that still holds E42 refutes the restart, shows it in Sync issues and keeps its head.
+  - `restart_seals_never_sealed_history` (D-501, E6): plain message P0 before epoch 1, message
+    M3 sealed under E3, then a restart E8 with a new segment before E6 ran. A history epoch H
+    of E8's segment covers P0's received time; P0's author seals it under H and an entitled
+    participant opens it. Refuse: M3 resealed under H (`already_sealed`), H's `covers` reaching
+    past epoch 1, any edge from H or E8 to E3 (different segment), and an internal space's
+    pre-guest message under the old `P` moved under H.
   - An internal guest shown the owner's unaccepted reset with its real-root successor in one
     sync keeps reading the old head. Reverse their arrival within the same batch. In both
     orders E3 requires the same warned Ask as on two syncs. Decline keeps the old head;
@@ -2646,7 +2660,7 @@ checks use plain fields only; MACs and signatures are checked by devices (§4.11
 | `key.space_page` (account) | `{scope,id,kind,row,left,right,height,count,bytes}`, immutable pages (§4.4). | id | Own account, valid space, state or limit kind, typed row. Verify digest, child scope/kind/order (null or previously applied child, including the canonical empty tree), AVL heights, counts, byte bounds and size as in §4.4. Duplicate identical page is idempotent. |
 | `key.space_limit` (account) | `{scope,device,root,prev,limits,mac}`, boundary register (§4.4). | scope | Own account and space once or currently participated in; 43-character MAC; current root, exact previous version and complete limit pages. Compare and replace atomically with the standalone register bounds (§4.4); check the author, preserve existing observations and accept only that device's journal additions or the §4.4 rebuild/compaction. Check shape, applied op references and CAS on the server; devices independently check membership intervals, cut evidence and live dependencies. |
 | `card.set` (account) | Ordinary `{space_id?, of_type, of_id, card, color?, avatar_blob?}`; heir selector `{space_id?, of_type: "member", of_id, variant: "heir", selector_id, read_from, read_until?, written_from?, written_until?, as_ids, source, card}`, with no `color` or `avatar_blob` (§4.5). `card` is a Card envelope (for a selector, of an array with one ordinary member card per `as_ids` entry, in order) or null to evict. Carries op `auth` (§4.11). All selector structure is plain; source is server-only. | ordinary `space\|type\|id`; selector `space\|member\|id\|heir\|selector_id` | Own subject; space participation for a space card; selector only for member, with no `color` or `avatar_blob`; own selector id, own as_ids (1–32 ordered distinct ids) and source remaps; finite integer millisecond bounds and valid intervals; `auth` present with `auth.e` the current applied root, else `stale_key`; an audience or space card's envelope `k` is the current applied epoch of the account's `card` or `card:<space>` family, else `stale_key`. At every release recompute all applicable mappings, exact ordered as_ids and source, withholding a disagreement. Delivery is limited by ordinary card eligibility and the released identity revision. |
-| `key.space_epoch` (space) | `{epoch, kid, reason, covers?, after, parent, segment, members, sources, terms, grants, by_term, at, sig}`; `reason` ∈ `start`, `restart` (D-495, D-497), `leave`, `join`, `revoke` (a participant account's revoking change, §4.2), `history`; `covers` = `{from, until}` received-time range, history epochs only (§9.4); `after` = the kid of the live epoch it succeeds, null only for the space's first; for a history epoch, the current live epoch; `members` = the accounts it is for, a JSON array of `[account id, role]` pairs sorted by account id, `role` ∈ `member` (the owner and present members; both accounts of a DM) or `guest` (active guests), D-492; `grants` = a wrap list (§4.9) of `[to, c]`, one per validated recipient with a verified exchange key; omit wraps for carried unresolved rows, `to` = `account:<id>/<exchange kid>`, `c` the ECIES wrap of the space-epoch row of §4.9; `at` = the writing device's HLC; `sig` by the writing account (`space-epoch`) | epoch | Author’s `by_term` matches its current authorized term; author may write epochs in this space (owner in an internal space; present member in a shared space or DM — never a guest) and `sig.by` is the author; `sig.s` 86 characters and `sig.e` is the author's current applied root epoch, else `stale_key`; `kid` 22 characters; `at` a valid 26-character HLC; `reason = "start"` if and only if `after` is null (`else bad_input`); `covers` present if and only if `reason = "history"` with integers `0 ≤ from ≤ until < 2⁵³` (`else bad_input`); `epoch` = latest + 1, else `conflict`; `after` is the kid of the space's current live epoch (null only when it has none), and for a live epoch (`reason != "history"`), that epoch has no live successor yet, else `conflict` (these two are availability rules: devices hold the chain by §4.11); `parent` matches the applied predecessor statement (null at start); `sources` aligns one-for-one with members with §4.4 source tags or same-space grant references, all `admit` at start or restart; `segment` null initially, new kid at restart, otherwise equal to the current live segment; for restart apply all §4.4 Start new chat keys checks atomically; `terms` aligns with members, current membership origin id for a member, null for a guest; refuse a reused space kid; `members` are pairs sorted by distinct valid account ids, each `role` `member` or `guest` (unsorted, duplicate or other `bad_input`), each role the account's participation now (`member` for the owner and present members, `guest` for an active guest), else `conflict`, every id a current participant (§4.4: present members or active channel-override guests — in a DM, `{A, B} ∩ participants`, so `[A]` after B leaves via `space.leave`; `start` with "Seal now" may omit keyless participants; live successors apply §4.4 Deciding each successor row; for a history epoch, current participants entitled to the whole of `covers`, and the §9.4 range and overlap checks, D-499), else `conflict`; for every ordinary live successor, check each omission against the parent in the same transaction (§4.4 Server apply); a `leave` requires an evidenced end of last access for at least one omitted holder, else `conflict` (§4.4 "Own epochs"); each `grants` entry names an account in `members` and the exchange key of that account's current applied root, else `stale_key` (§4.4 "Which exchange key a wrap goes to"), every embedded recipient meets §4.4 Nested older keys; at most one per account, `c` 167 characters; else `bad_input`. Delivered to every current participant in full, from epoch 1, whatever its join time or gaps (§4.4 Delivery). |
+| `key.space_epoch` (space) | `{epoch, kid, reason, covers?, after, parent, segment, members, sources, terms, grants, by_term, at, sig}`; `reason` ∈ `start`, `restart` (D-495, D-497), `leave`, `join`, `revoke` (a participant account's revoking change, §4.2), `history`; `covers` = `{from, until}` received-time range, history epochs only (§9.4); `after` = the kid of the live epoch it succeeds, null only for the space's first; for a history epoch, the current live epoch; `members` = the accounts it is for, a JSON array of `[account id, role]` pairs sorted by account id, `role` ∈ `member` (the owner and present members; both accounts of a DM) or `guest` (active guests), D-492; `grants` = a wrap list (§4.9) of `[to, c]`, one per validated recipient with a verified exchange key; omit wraps for carried unresolved rows, `to` = `account:<id>/<exchange kid>`, `c` the ECIES wrap of the space-epoch row of §4.9; `at` = the writing device's HLC; `sig` by the writing account (`space-epoch`) | epoch | Author’s `by_term` matches its current authorized term; author may write epochs in this space (owner in an internal space; present member in a shared space or DM — never a guest) and `sig.by` is the author; `sig.s` 86 characters and `sig.e` is the author's current applied root epoch, else `stale_key`; `kid` 22 characters; `at` a valid 26-character HLC; `reason = "start"` if and only if `after` is null (`else bad_input`); `covers` present if and only if `reason = "history"` with integers `0 ≤ from ≤ until < 2⁵³` (`else bad_input`); `epoch` = latest + 1, else `conflict`; `after` is the kid of the space's current live epoch (null only when it has none), and for a live epoch (`reason != "history"`), that epoch has no live successor yet, else `conflict` (these two are availability rules: devices hold the chain by §4.11); `parent` matches the applied predecessor statement (null at start); `sources` aligns one-for-one with members with §4.4 source tags or same-space grant references, all `admit` at start or restart; `segment` null initially, new kid at restart, otherwise equal to the current live segment; for restart apply all §4.4 Start new chat keys checks atomically; `terms` aligns with members, current membership origin id for a member, null for a guest; refuse a reused space kid; `members` are pairs sorted by distinct valid account ids, each `role` `member` or `guest` (unsorted, duplicate or other `bad_input`), each role the account's participation now (`member` for the owner and present members, `guest` for an active guest), else `conflict`, every id a current participant (§4.4: present members or active channel-override guests — in a DM, `{A, B} ∩ participants`, so `[A]` after B leaves via `space.leave`; `start` with "Seal now" may omit keyless participants; live successors apply §4.4 Deciding each successor row; for a history epoch, current participants entitled to the whole of `covers`, and the §9.4 range and overlap checks, D-499, D-501), else `conflict`; for every ordinary live successor, check each omission against the parent in the same transaction (§4.4 Server apply); a `leave` requires an evidenced end of last access for at least one omitted holder, else `conflict` (§4.4 "Own epochs"); each `grants` entry names an account in `members` and the exchange key of that account's current applied root, else `stale_key` (§4.4 "Which exchange key a wrap goes to"), every embedded recipient meets §4.4 Nested older keys; at most one per account, `c` 167 characters; else `bad_input`. Delivered to every current participant in full, from epoch 1, whatever its join time or gaps (§4.4 Delivery). |
 | `key.space_grant` (space) | `{kid, to, c, at, target?, role?, term?, via?, by_term?, sig?}`; `at` = the writing device's HLC; `sig` by the granting account on an account-addressed grant (`space-grant`) | `kid\|to` | `at` a valid 26-character HLC; `kid` is an applied epoch of this space, or the author's own applied `card:<space>` key; `sig` is present if and only if `to = account:...` (`sig.s` 86 characters when present, absent for `to = key:...`, else `bad_input`); `c` is 167 characters when `to = account:...` and 80 characters when `to = key:...` (`else bad_input`); for an account-addressed grant (`to = account:...`), `kid` is an applied space epoch (never `card:<space>`, else `bad_input`), require `target` = the exact epoch statement for kid, a signed `role` and `term` consistent with current participation, and `via` = `admit` for a chosen admission or `roster` / the exact admission grant ref for a rewrap (same recipient, target and role), or `read` for a historical reading grant (required whenever target is not current live; no holder authority); require the author's current authorized `by_term`; omit all admission fields and `by_term` on key-addressed grants; the author may grant in this space (owner in an internal space, present member in a shared space or DM — never a guest), the recipient is a participant in the space and is entitled to that epoch (§4.4 Entitlement, D-160/D-454/Q54), every reachable older space epoch passes §4.4 Nested older keys for this recipient (else `forbidden`), `to` names the exchange key of the recipient's current applied root, and `sig.by` is the author and `sig.e` the author's current applied root epoch, else `stale_key`; for a key-addressed grant (`to = key:<target_kid>`), `<target_kid>` is the space's **current live** applied epoch (never an obsolete or history epoch, else `stale_key`), and either `kid` is the author's **current** applied `card:<space>` epoch (any participant may write its own; obsolete `card:<space>` is `stale_key`) or `kid` is an applied older epoch of this space and every affected recipient is entitled to every newly reachable older epoch (§4.4 Nested older keys, atomically with the write) (D-160/D-454, else `forbidden`). Delivered to every current participant, account-addressed ones in full whatever the participant's join time or gaps (§4.4 Delivery): the other participants need the signed record to know who holds an epoch (§4.11), and `c` opens only for its recipient. |
 
 Server tables (projections, rebuilt from the log; one migration): `key_root`, `key_wrap`,
@@ -3709,19 +3723,24 @@ split"); until then both are live, and a request names the one it uses. The serv
 delivering, and refuses releases of, a split a root has retired; holders' devices drop its
 shares.
 
-Keeping it current (D-500):
+Keeping it current (D-500, D-502):
 
-- A split needs replacing only on positive evidence that a holder no longer qualifies: an
-  applied `follow.end` in either direction, the holder account deleted, or the holder's
-  accepted reset (its old exchange key, and so its share, is gone). A missing follow record is
-  unknown and changes nothing (D-494).
-- Then the device remakes the split by steps 2 and 3 with the holders who still qualify, if at
-  least the threshold remain, and asks the person to choose someone in place of the one who
-  left ("@b can no longer help you recover. Choose another friend"). If fewer remain, it makes
-  no split and says "Recovery with friends is off until you choose friends again". (Pending
-  owner answer to Q64.)
-- The old split stays live until the next root change retires it. A holder that left keeps one
-  share, which alone opens nothing.
+- **Warn first.** Before the person does something that would drop a holder of the current
+  split (unfollow a holder, remove a holder as a follower, block one, or save a split with fewer
+  holders or a lower threshold than the current one), the device says so and waits for a choice:
+  "@b holds one of your recovery shares. If you stop following each other, @b can't help you
+  recover: N of your M recovery friends will be left, and you need T." Cancel keeps everything;
+  Continue does the action.
+- A holder stops qualifying only on positive evidence: an applied `follow.end` in either
+  direction, the holder account deleted, or the holder's accepted reset (its old exchange key,
+  and so its share, is gone). A missing follow record is unknown and changes nothing (D-494).
+- Then the device **offers**, never does by itself, to remake the split from the most recent
+  check: Settings › Recovery friends and a Sync issue show "@b can no longer help you recover",
+  with "Remake with the friends who remain" (only while at least two remain; the threshold is
+  capped at their number) and "Choose another friend". Either runs steps 2 and 3. Until the
+  person chooses, nothing changes.
+- The old split stays live until the next root change retires it, and works while enough of its
+  holders still release. A holder that left keeps one share, which alone opens nothing.
 
 Recovering:
 
@@ -4264,7 +4283,8 @@ sends an op's payload with its sealed paths sealed.
   `key.space_epoch {reason: history}` records, leaves outside the live chain (§4.4 Keys and
   epochs, Nested older keys):
   - *Range.* The space's messages received before its epoch 1 was applied (for an internal
-    space, the pre-guest messages under `P`), in the current segment. Split the range at each
+    space, the pre-guest messages under `P`) that are not yet sealed under a history epoch. After
+    a restart, only those still plain (D-501); pre-guest messages under the old `P` stay as they are. Split the range at each
     entitlement floor (§4.4) of a current participant that falls inside it, so every piece is
     wholly in or wholly out of each participant's entitlement; each piece is one history epoch
     with `covers = {from, until}`, received times, inclusive.
@@ -4279,8 +4299,8 @@ sends an op's payload with its sealed paths sealed.
     A participant without a row there (keyless, or unknown) is left out and later gets the key
     by rule 4 like any older epoch. `grants` wrap only to verified current exchange keys.
   - *Server.* Besides the `key.space_epoch` row's checks: `covers` lies wholly before the
-    applied time of the segment's first live epoch, and overlaps no applied history epoch of the
-    space in that segment, else `conflict`. Two writers race: one applies, the other drops its
+    applied time of the space's epoch 1 (in a restarted segment too, D-501), and overlaps no
+    applied history epoch of the space in that segment, else `conflict`. Two writers race: one applies, the other drops its
     proposal, re-reads and seals under the winner's epochs (refuse, don't merge).
   - *Devices.* A device takes a history epoch's key only as an older key reached from a live
     epoch it accepted, its writer's signature counting on the epoch named by `after` (§4.4).
@@ -4290,9 +4310,11 @@ sends an op's payload with its sealed paths sealed.
   - *Then* each author seals its own old messages under the epoch covering each `received_at`.
     Asides and members-only messages under the author's `P`. Account-scope history under the
     current keys; old posts get item keys.
-  - *Before a restart.* A pre-restart range cannot be assigned to the new segment (§4.4), so
-    plain messages from before a chat's restart stay plain and `seal-status` lists them (pending
-    owner answer to Q63).
+  - *Before a restart* (D-501, stage 3 amendment, needs two-family review). Messages E6 had
+    not sealed before a chat's restart are sealed under history epochs of the new segment. The
+    server accepts such a seal only for an op whose stored payload holds no envelope, under the
+    covering history epoch of the current segment (any other key: `stale_key`); a message sealed
+    under the old chain or the old `P` gets `already_sealed` and keeps its old key.
 - **Exports**: before an account is reported sealed (`seal-status`, §9.5 step 3), its export jobs
   are cancelled or drained, their files and `.part` files under `data/exports/` deleted and their
   download links invalidated (`export_job.rs` streams to `data/exports/<id>.zip.part` from its own
