@@ -6,7 +6,7 @@ import { importable, journalled as read, recover, type Host } from './recovery';
 /** What client.ts hands recovery.ts (the core and IndexedDB aren't used by these tests). */
 const host = { JOURNAL, LEGACY_JOURNAL, storage, keys, forgetJournalled, isSavedRow, isLegacyRow } as Host;
 const journalled = (store: string, device: string) => read(host, store, device);
-import type { SavedRow } from './persist';
+import type { SavedRow, StoredRow } from './persist';
 
 /** localStorage; `during` runs inside the next write or removal (another tab, between this tab's
  * read and its write: the interleaving Web Storage does not rule out). */
@@ -175,18 +175,18 @@ describe('one decision per id over every source a start has (r18)', () => {
 
   it('a body in each journal shape: neither is put, no key goes, no id is recorded', () => {
     const entries = entriesOf(row('p', 1));
-    const r = recover(entries, [op('p', 'Ada')], new Set(), new Set());
+    const r = recover(entries, [op('p', 'Ada')], new Map(), new Set());
     expect(r).toEqual({ puts: [], consumed: [], taken: [] });
   });
 
   it('two bodies in the older journal: neither is put, the id is not recorded', () => {
-    const r = recover([], [op('p', 'Ada'), op('p', 'Ada B')], new Set(), new Set());
+    const r = recover([], [op('p', 'Ada'), op('p', 'Ada B')], new Map(), new Set());
     expect(r).toEqual({ puts: [], consumed: [], taken: [] });
   });
 
   it('one body, however many copies: put where nothing is stored, its keys go, the older id is recorded', () => {
     const entries = entriesOf(row('a'), row('a'));
-    const r = recover(entries, [op('b', 'Bo'), op('b', 'Bo')], new Set(), new Set());
+    const r = recover(entries, [op('b', 'Bo'), op('b', 'Bo')], new Map(), new Set());
     expect(r.puts).toEqual([row('a'), op('b', 'Bo')]);
     expect(r.taken.map((e) => e.key).sort()).toEqual(entries.map((e) => e.key).sort());
     expect(r.consumed).toEqual(['b']);
@@ -194,15 +194,35 @@ describe('one decision per id over every source a start has (r18)', () => {
 
   it('a stored row: nothing is put over it, and the journal copies of it go', () => {
     const entries = entriesOf(row('a'));
-    const r = recover(entries, [op('b', 'Bo')], new Set(['a', 'b']), new Set());
+    const r = recover(entries, [op('b', 'Bo')], new Map<string, StoredRow>([['a', row('a')], ['b', row('b')]]), new Set());
     expect(r.puts).toEqual([]);
     expect(r.taken.map((e) => e.row.id)).toEqual(['a']);
     expect(r.consumed).toEqual(['b']);
   });
 
+  it('a stored row with another body under the id: the journal keys stay, nothing is put (r19)', () => {
+    // a PluralKit member imported again before this start read the journal back: the id is stored,
+    // with the new import's fields; the journal holds the only copy of the first import's
+    const entries = entriesOf(row('a', 1));
+    const r = recover(entries, [], new Map([['a', row('a', 2)]]), new Set());
+    expect(r).toEqual({ puts: [], consumed: [], taken: [] });
+    expect(vi.mocked(console.warn)).toHaveBeenCalledWith(expect.stringContaining('two different copies'));
+  });
+
+  it('the older journal against a stored row: compared with an older-form row, taken by a record row (r19)', () => {
+    const differs = recover([], [op('b', 'Bo')], new Map([['b', op('b', 'Bo B')]]), new Set());
+    expect(differs).toEqual({ puts: [], consumed: [], taken: [] });
+    const same = recover([], [op('b', 'Bo')], new Map([['b', op('b', 'Bo')]]), new Set());
+    expect(same).toEqual({ puts: [], consumed: ['b'], taken: [] });
+    // a record row and an op object can't be compared: the id is recorded, as before, so a row sent
+    // and removed later never comes back from the older journal
+    const rewritten = recover([], [op('b', 'Bo')], new Map([['b', row('b')]]), new Set());
+    expect(rewritten).toEqual({ puts: [], consumed: ['b'], taken: [] });
+  });
+
   it('an older-journal id a start already took is no source: the journal body goes in alone', () => {
     const entries = entriesOf(row('p', 1));
-    const r = recover(entries, [op('p', 'Ada')], new Set(), new Set(['p']));
+    const r = recover(entries, [op('p', 'Ada')], new Map(), new Set(['p']));
     expect(r.puts).toEqual([row('p', 1)]);
     expect(r.taken.map((e) => e.row.id)).toEqual(['p']);
     expect(r.consumed).toEqual([]);

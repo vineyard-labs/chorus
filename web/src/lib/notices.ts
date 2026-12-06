@@ -40,6 +40,10 @@ export const ONE_TAB_TEXT = 'Chorus syncs in another tab of this browser: use th
  * storage they share yet (D-488: the storage version is the fence). Nothing is lost meanwhile. */
 export const STORAGE_BLOCKED_TEXT = 'Chorus was updated. Close its other tabs in this browser to finish; this one opens by itself once they are closed.';
 
+/** A start found changes only the page-close journal holds and could not read them back yet (the
+ * file that does it didn't load, or the storage refused it): the app opens once they are (r19). */
+export const RESTORING_TEXT = 'Some changes from last time are still being restored.';
+
 /** A newer Chorus updated this browser's storage in another tab: this tab stopped syncing. */
 export const STORAGE_NEWER_TEXT = 'Chorus was updated in another tab of this browser. Reload this tab to keep using it here.';
 

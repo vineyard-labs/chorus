@@ -6,7 +6,7 @@ import { claimGeneration, fenceHolds, FenceLost, importJournalled, isLegacyRow, 
 import { forgetJournalled, JOURNAL, journalRows, journalWaiting, keys, LEGACY_JOURNAL, storage, type Entry } from './journal';
 import { eraseKeptCopy, erasedHere, forgetErased, forgetTab } from './erase';
 import { apiBase, renew } from './device';
-import { ONE_TAB_TEXT, slowDown } from '../notices';
+import { ONE_TAB_TEXT, slowDown, STORAGE_NEWER_TEXT } from '../notices';
 import { applyDelta, type Delta } from './delta';
 import { readSnapshot } from './snapshot';
 import { FrontHistoryCache, type NamedHistory } from '../front-history';
@@ -292,7 +292,17 @@ export class SyncClient {
     return this.device?.signed_out ?? null;
   }
 
-  async start(): Promise<void> {
+  /** Fetches the code that reads the journals back (recovery.ts, kept out of the opening script). */
+  private loadRecovery: () => Promise<typeof import('./recovery')> = () => import('./recovery');
+
+  /**
+   * Open this browser's copy. `restoring` is asked when the journals hold something and reading it
+   * back failed (its file could not be fetched, or IndexedDB refused it): nothing opens until it is
+   * read back (r19). Rows only a journal holds aren't in IndexedDB yet; a replica opened without
+   * them would show them missing and take edits and sync that can't be reconciled with them. The
+   * start waits for `restoring` (the app's Retry) and tries again; without it, the start fails.
+   */
+  async start(restoring?: (attempt: number) => Promise<void>): Promise<void> {
     // open-time marks (CLIENTS.md §4.3: a 100k-op device opens in ≤ 2 s); web/perf measures them
     performance.mark('chorus:start');
     onStorageWait((w) => this.waitStorage(w));
@@ -328,18 +338,15 @@ export class SyncClient {
     // the replica and outbox are the only copy of offline work: ask not to be evicted
     void keepStorage();
     // what the journals hold, back into IndexedDB before anything is read (recovery.ts, fetched only
-    // when there is a journal to read; one that can't be fetched stays for the next start)
-    if (journalWaiting()) {
-      const recovery = await import('./recovery').catch((e: unknown) => {
-        console.warn('the journal is kept for the next start: reading it back could not be fetched', e);
-        return null;
-      });
-      const host = { JOURNAL, LEGACY_JOURNAL, storage, keys, forgetJournalled, isSavedRow, isLegacyRow, importJournalled, legacyJournalOwn };
-      await recovery?.restoreUnsaved(host, this.store, this.device.device_id, nodeOf(this.device.short_id), ownOps(this.store));
-    }
+    // when there is a journal to read); nothing opens until that is done (r19)
+    if (journalWaiting()) await this.readBack(this.device, restoring);
     const device = this.device.device_id;
     // what isn't journalled yet (localStorage was full when it was made): one more try
-    addEventListener('pagehide', () => this.journalAhead([...this.notSaved.values()], device));
+    addEventListener('pagehide', () => {
+      const risk = this.atRisk;
+      this.journalAhead([...this.notSaved.values()], device);
+      if (risk !== this.atRisk) this.emit(); // the note goes (a page back from the bfcache shows it)
+    });
     addEventListener('beforeunload', (e: BeforeUnloadEvent) => {
       if (!this.atRisk) return;
       e.preventDefault();
@@ -371,6 +378,23 @@ export class SyncClient {
     const opened = this.openOps(p, isNoLocks(first) ? this.fence : first).catch((e) => console.error('opening the replica failed', e));
     if (!this.openingSnapshot) await opened;
     this.emit();
+  }
+
+  /** Read the journals back into IndexedDB, trying again each time `restoring` resolves, until it
+   * succeeds. A failure removes nothing: what was not committed stays in localStorage. */
+  private async readBack(dev: DeviceRecord, restoring?: (attempt: number) => Promise<void>): Promise<void> {
+    const host = { JOURNAL, LEGACY_JOURNAL, storage, keys, forgetJournalled, isSavedRow, isLegacyRow, importJournalled, legacyJournalOwn };
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const recovery = await this.loadRecovery();
+        await recovery.restoreUnsaved(host, this.store, dev.device_id, nodeOf(dev.short_id), ownOps(this.store));
+        return;
+      } catch (e) {
+        console.warn('changes from last time are not read back yet: the app waits until they are', e);
+        if (!restoring) throw e;
+        await restoring(attempt);
+      }
+    }
   }
 
   /** The storage waits for older tabs (the open goes on once they close, nothing else to do), or a
@@ -694,6 +718,10 @@ export class SyncClient {
   private onBus(m: BusMessage): void {
     if (m.t === 'erased') {
       this.erased = true;
+      // nothing of this copy is kept now: nothing is at risk, and leaving doesn't ask (r19)
+      this.notSaved.clear();
+      this.journalKeys.clear();
+      this.unjournalled.clear();
       forgetTab();
       location.reload();
       return;
@@ -745,7 +773,9 @@ export class SyncClient {
       if (m.t === 'hello') this.bus?.postMessage({ t: 'status', status: this.status } satisfies BusMessage);
       if (m.t === 'ask') void this.answer(m);
       if (m.t === 'local' && m.rows.length) {
-        this.changed(JSON.parse(this.replica.adoptLocalRecords(JSON.stringify(m.rows), Date.now())) as string[]);
+        // the sender posts only once its save committed: those very rows are in IndexedDB already
+        const committed = new Map(m.rows.map((r) => [r.id, r.json]));
+        this.changed(JSON.parse(this.replica.adoptLocalRecords(JSON.stringify(m.rows), Date.now())) as string[], committed);
         if (this.device) void flushUploads(this.device); // files staged with them
       }
       return;
@@ -1138,6 +1168,7 @@ export class SyncClient {
     opts: { memberId?: string; userTime?: number } = {},
   ): string {
     if (!this.replica) throw new Error('not set up');
+    this.writable();
     const out = JSON.parse(
       this.replica.createRecords(
         JSON.stringify({
@@ -1156,9 +1187,16 @@ export class SyncClient {
     return out.op.id;
   }
 
+  /** A newer Chorus upgraded the storage and closed this tab's handle: an edit made here could never
+   * be saved, so it is refused before anything is made, with the words that say to reload (r19). */
+  private writable(): void {
+    if (this.storageWait === 'newer') throw new Error(STORAGE_NEWER_TEXT);
+  }
+
   /** Import a PluralKit export (safe to repeat: ids are derived from PluralKit's). */
   importPluralkit(exportJson: string): number {
     if (!this.replica) throw new Error('not set up');
+    this.writable();
     const out = JSON.parse(
       this.replica.importPluralkitRecords(
         exportJson,
@@ -1218,15 +1256,17 @@ export class SyncClient {
    * doesn't sync writes only the ops it made, never over a stored copy. Resolves `saved` once
    * committed, `fence` when the fence failed, `failed` when saving failed (retried, R29).
    */
-  private changed(frames: string[] = []): Promise<Saved> {
+  private changed(frames: string[] = [], committed?: ReadonlyMap<string, string>): Promise<Saved> {
     if (!this.replica) return Promise.resolve('failed'); // signed out: nothing more is written
     this.refresh();
     this.watchHeld();
     const fresh = readChanges(this.replica.takeRecordChanges());
     // this device's own unsent writes (the core's `local_ids`): the journal and the other tabs get
-    // only these, never a server copy, another device's write or a receipt
+    // only these, never a server copy, another device's write or a receipt. A row another tab
+    // committed and handed over (`committed`, that very body) is in IndexedDB already: it is neither
+    // journalled again nor at risk (r19)
     const local = new Set(fresh.local_ids);
-    const mine = fresh.ops.filter((r) => local.has(r.id));
+    const mine = fresh.ops.filter((r) => local.has(r.id) && committed?.get(r.id) !== r.json);
     for (const r of mine) this.notSaved.set(r.id, r);
     if (this.device) this.journalAhead(mine, this.device.device_id);
     // made here while this tab gets ready to sync: they join the outbox it syncs from (`lead`)

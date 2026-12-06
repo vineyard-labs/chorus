@@ -5,6 +5,7 @@
 // over the fake IndexedDB of browser.test.kit.ts, which keeps IndexedDB's version rules.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { browser, FakeIdb, FakeSocket, persistOf, seededBrowser, settle, tab, type Client } from './browser.test.kit';
+import { STORAGE_NEWER_TEXT } from '../notices';
 
 beforeEach(() => {
   vi.useFakeTimers({ now: 1_800_000_000_000 });
@@ -115,7 +116,15 @@ describe('the storage upgrade from version 2 to 3', () => {
     expect(idb.version).toBe(4);
     const sent = s.sent.length;
     const commits = idb.commits.length;
-    a.create('message.send', 'space:0190a000-0000-7000-8000-00000000000a', '0190a000-0000-7000-8000-0000000000f1', { channel_id: '0190a000-0000-7000-8000-00000000000c', text: 'later', authors: [] });
+    // an edit now could never be saved (r19): with localStorage full it was reported made, then the
+    // app said to keep the tab open for a save that can't happen. It is refused before anything is
+    // made, with the words that say to reload
+    vi.stubGlobal('localStorage', { getItem: () => null, setItem() { throw Object.assign(new Error('full'), { name: 'QuotaExceededError' }); }, removeItem() {} });
+    const shown = a.projection();
+    expect(() => a.create('message.send', 'space:0190a000-0000-7000-8000-00000000000a', '0190a000-0000-7000-8000-0000000000f1', { channel_id: '0190a000-0000-7000-8000-00000000000c', text: 'later', authors: [] })).toThrow(STORAGE_NEWER_TEXT);
+    expect(() => (a as unknown as { importPluralkit(j: string): number }).importPluralkit('{"id":"sysab","members":[]}')).toThrow(STORAGE_NEWER_TEXT);
+    expect((a as unknown as { atRisk: boolean }).atRisk).toBe(false);
+    expect(a.projection()).toBe(shown);
     await settle(40);
     expect(idb.commits.length).toBe(commits); // nothing written through the old handle
     expect(s.sent.length).toBe(sent);

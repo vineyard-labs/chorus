@@ -5,7 +5,7 @@
 // which grew the opening script by more than this file saves (r18 gate).
 import type { legacyJournalOwn } from '../core/pkg/chorus_wasm.js';
 import type { Entry, forgetJournalled, keys, storage } from './journal';
-import type { Fence, importJournalled, isLegacyRow, isSavedRow, LegacyRow, Recovery, SavedRow } from './persist';
+import type { Fence, importJournalled, isLegacyRow, isSavedRow, LegacyRow, Recovery, SavedRow, StoredRow } from './persist';
 
 /** What reading back uses of the modules that open the app (journal.ts, persist.ts, the core). */
 export interface Host {
@@ -70,17 +70,23 @@ function isOtherCopy(h: Host, key: string, store: string, device: string): boole
 }
 
 /** What a start puts back, decided once per id over every source it has for that id (r18): the
- * stored row (`stored`: ids IndexedDB holds a row for), the journal's `entries`, and the older
+ * stored row (`stored`: the row IndexedDB holds, by id), the journal's `entries`, and the older
  * journal's entries the core read as this device's own (`legacy`) that no start took yet (`imported`).
  * - One body, however many copies: put where no row is stored, never over one; its journal keys go
  *   once the transaction commits (`taken`), and an older-journal id is recorded (`consumed`).
+ * - A stored row is a body too, for the journal's entries (r19): a key goes only when the stored row
+ *   is that very body. A stored row with another body under the id (a PluralKit member imported
+ *   again before this start read the journal back) is a conflict: nothing is put, the keys stay, and
+ *   the start says so. The older journal's entries are compared only with an older-form stored row
+ *   (a record row and an op object can't be compared): a stored record row takes the id, as before,
+ *   since recording it is what keeps a row sent and removed later from coming back.
  * - Two different bodies, in one journal or across the two: neither is put, no key goes, no id is
  *   recorded; they stay where they are, and the start says so. A body of the older journal (an op
  *   object) and one of the journal (the core's text) are never read as the same body: they can't be
  *   compared byte for byte. Two imports of one PluralKit member make one id with two bodies
  *   (`import.rs` derives the id; each import has its own clock), so this is not hypothetical.
  * Refuse, don't merge: nothing is lost, and nothing is picked. */
-export function recover(entries: Entry[], legacy: LegacyRow[], stored: ReadonlySet<string>, imported: ReadonlySet<string>): Recovery & { taken: Entry[] } {
+export function recover(entries: Entry[], legacy: LegacyRow[], stored: ReadonlyMap<string, StoredRow>, imported: ReadonlySet<string>): Recovery & { taken: Entry[] } {
   const byId = new Map<string, { current: Entry[]; older: LegacyRow[] }>();
   const of = (id: string) => {
     let g = byId.get(id);
@@ -95,11 +101,15 @@ export function recover(entries: Entry[], legacy: LegacyRow[], stored: ReadonlyS
   let conflicting = 0;
   for (const [id, { current, older }] of byId) {
     const bodies = new Set([...current.map((e) => `r:${e.row.json}`), ...older.map((o) => `o:${JSON.stringify(o)}`)]);
+    const have = stored.get(id);
+    // the stored row counts where it can be compared: always for the journal's entries, and for the
+    // older journal's only when it is an older-form row too
+    if (have && (current.length || !isRecordRow(have))) bodies.add(bodyOf(have));
     if (bodies.size > 1) {
       conflicting++;
       continue;
     }
-    if (!stored.has(id)) puts.push(current[0]?.row ?? older[0]);
+    if (!have) puts.push(current[0]?.row ?? older[0]);
     taken.push(...current);
     if (older.length) consumed.push(id);
   }
@@ -107,10 +117,13 @@ export function recover(entries: Entry[], legacy: LegacyRow[], stored: ReadonlyS
   return { puts, consumed, taken };
 }
 
+const isRecordRow = (r: StoredRow): r is SavedRow => r.record_format === 1 && typeof r.json === 'string';
+const bodyOf = (r: StoredRow): string => (isRecordRow(r) ? `r:${r.json}` : `o:${JSON.stringify(r)}`);
+
 /** `recover` over the journal alone, for an empty database: one row per id (`rows`), and the entries
  * that go once those are committed (`taken`). */
 export function importable(entries: Entry[]): { rows: SavedRow[]; taken: Entry[] } {
-  const { puts, taken } = recover(entries, [], new Set(), new Set());
+  const { puts, taken } = recover(entries, [], new Map(), new Set());
   return { rows: puts as SavedRow[], taken };
 }
 

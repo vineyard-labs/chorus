@@ -30,7 +30,8 @@
 //
 // Reading the journals back at a start (`journalled`, `recover`, `restoreUnsaved`) is in
 // recovery.ts, fetched only when a start finds a journal key (`journalWaiting`): it is kept out of
-// the script that opens the app (SPEC §9).
+// the script that opens the app (SPEC §9). Nothing opens until it has run: a start whose reading
+// back fails waits for the person's Retry (`SyncClient.start`, r19).
 import type { SavedRow } from './persist';
 
 /** The prefix of every journal entry's key. */

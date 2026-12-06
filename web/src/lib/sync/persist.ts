@@ -497,19 +497,21 @@ export interface Recovery {
 }
 
 /** What the journals hold, into IndexedDB at a start (`own-ops`, before anything is read), in one
- * transaction: every id the journals name (`ids`) is read first; then `plan` decides, from which of
- * them have a stored row (`stored`) and which older-journal ids a start already took (`imported`,
+ * transaction: every id the journals name (`ids`) is read first; then `plan` decides, from the rows
+ * stored under them (`stored`, compared by body, r19) and which older-journal ids a start already took (`imported`,
  * `LEGACY_IMPORTED`), what goes in; nothing is put before every source of an id was seen (r18). The
  * older-journal ids taken now are recorded in the same transaction: a row imported once and removed
  * later never comes back from that journal, and two tabs starting at once import an entry once. */
-export async function importJournalled(ids: string[], plan: (stored: ReadonlySet<string>, imported: ReadonlySet<string>) => Recovery, fence: Fence): Promise<void> {
+export async function importJournalled(ids: string[], plan: (stored: ReadonlyMap<string, StoredRow>, imported: ReadonlySet<string>) => Recovery, fence: Fence): Promise<void> {
   if (!ids.length) return;
   await write(['ops', 'kv'], fence, async (tx) => {
     const ops = tx.objectStore('ops');
     const kv = tx.objectStore('kv');
     const [had, found] = await Promise.all([kv.get(LEGACY_IMPORTED) as Promise<string[] | undefined>, Promise.all(ids.map((id) => ops.get(id)))]);
     const before = had ?? [];
-    const { puts, consumed } = plan(new Set(ids.filter((_, i) => found[i] !== undefined)), new Set(before));
+    const stored = new Map<string, StoredRow>();
+    ids.forEach((id, i) => { if (found[i] !== undefined) stored.set(id, found[i] as StoredRow); });
+    const { puts, consumed } = plan(stored, new Set(before));
     for (const o of puts) void ops.put(o);
     const fresh = consumed.filter((id) => !before.includes(id));
     if (fresh.length) void kv.put([...before, ...fresh], LEGACY_IMPORTED);

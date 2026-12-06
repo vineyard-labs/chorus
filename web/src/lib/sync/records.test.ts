@@ -549,3 +549,223 @@ describe('a frame the core refuses', () => {
     expect(s2.readyState).toBe(3);
   });
 });
+
+describe('reading the journals back, and what is at risk (r19)', () => {
+  type R19 = {
+    start(restoring?: (attempt: number) => Promise<void>): Promise<void>;
+    create(k: string, s: string, e: string | null, p: unknown): string;
+    projection(): unknown;
+    atRisk: boolean;
+    subscribe(f: () => void): () => void;
+    loadRecovery: () => Promise<unknown>;
+  };
+  const journalKey = (id: string) => `chorus-unsaved-record:${JSON.stringify(['', 'd1', id, Date.now(), 'b1'])}`;
+  /** A record row this device (clock node 10) wrote and never saved: what only a journal holds. */
+  async function ownRow(n: number): Promise<{ id: string; record_format: 1; json: string }> {
+    const { WebReplica } = await core();
+    const r = WebReplica.begin('d1', 10, '', '');
+    const s = send(n);
+    r.createRecords(JSON.stringify({ kind: s.kind, scope: s.scope, entity_id: s.entity, payload: s.payload, member_id: null, user_time: null }), JSON.stringify({ now: Date.now(), tz_offset_min: 0 }), new Uint8Array(10).fill(n));
+    const rows = (JSON.parse(r.takeRecordChanges()) as { ops: { id: string; record_format: 1; json: string }[] }).ops;
+    r.free();
+    return rows[0];
+  }
+  const fetchFailed = () => Promise.reject(new TypeError('Failed to fetch dynamically imported module'));
+
+  it('a_journal_whose_reading_back_cannot_be_fetched_keeps_the_app_closed_until_a_retry_reads_it', async () => {
+    // r18 re-check, new 1: the failed fetch was logged and the replica opened without the row
+    const { local } = pageGlobals();
+    const { idb } = await seededBrowser();
+    const row = await ownRow(4);
+    const key = journalKey(row.id);
+    local.setItem(key, JSON.stringify(row));
+    const a = await tab('A', idb) as unknown as R19;
+    const real = a.loadRecovery;
+    let fail = true;
+    a.loadRecovery = () => (fail ? fetchFailed() : real());
+    const asked: number[] = [];
+    let retry: () => void = () => {};
+    let opened = false;
+    const started = a.start((n) => { asked.push(n); return new Promise<void>((r) => { retry = r; }); });
+    void started.then(() => { opened = true; });
+    await settle(20);
+    // nothing opens: no replica, no edit, no socket; the journal and the database as they were
+    expect(asked).toEqual([1]);
+    expect(opened).toBe(false);
+    expect(a.projection()).toBeNull();
+    const n = send(5);
+    expect(() => a.create(n.kind, n.scope, n.entity, n.payload)).toThrow('not set up');
+    expect(FakeSocket.all).toHaveLength(0);
+    expect(local.getItem(key)).toBe(JSON.stringify(row));
+    expect(idb.read('ops', row.id)).toBeUndefined();
+    // Retry, and it fails again: asked again, still closed
+    retry();
+    await settle(20);
+    expect(asked).toEqual([1, 2]);
+    expect(opened).toBe(false);
+    expect(local.getItem(key)).toBe(JSON.stringify(row));
+    // Retry once the file loads: the row is in IndexedDB as the journal held it, then the app opens
+    fail = false;
+    retry();
+    await started;
+    await settle(20);
+    expect(opened).toBe(true);
+    expect(idb.read('ops', row.id)).toEqual(row);
+    expect(local.getItem(key)).toBeNull();
+    expect(FakeSocket.all).toHaveLength(1);
+  });
+
+  it('a_start_with_no_retry_fails_and_removes_nothing', async () => {
+    const { local } = pageGlobals();
+    const { idb } = await seededBrowser();
+    const row = await ownRow(6);
+    const key = journalKey(row.id);
+    local.setItem(key, JSON.stringify(row));
+    const a = await tab('A', idb) as unknown as R19;
+    a.loadRecovery = fetchFailed;
+    await expect(a.start()).rejects.toThrow('Failed to fetch');
+    expect(a.projection()).toBeNull();
+    expect(local.getItem(key)).toBe(JSON.stringify(row));
+    expect(FakeSocket.all).toHaveLength(0);
+  });
+
+  it('a_pluralkit_member_imported_again_before_the_journal_was_read_back_keeps_the_first_import_in_the_journal', async () => {
+    // r18 re-check, new 1: the journal held the only copy of the first import; the second import
+    // committed the same id with other fields; the next start removed the journal key because the
+    // id was stored, without comparing the bodies
+    const { local } = pageGlobals();
+    const { idb } = await seededBrowser();
+    const { WebReplica } = await core();
+    const imported = (now: number, name: string) => {
+      const r = WebReplica.begin('d1', 10, '', '');
+      r.importPluralkitRecords(JSON.stringify({ id: 'sysab', name: 'Sys', members: [{ id: 'mbrab', name }] }), 'account:0190a000-0000-7000-8000-0000000000aa', JSON.stringify({ now, tz_offset_min: 0 }));
+      const rows = (JSON.parse(r.takeRecordChanges()) as { ops: { id: string; record_format: 1; json: string }[] }).ops;
+      r.free();
+      return rows.find((x) => (JSON.parse(x.json) as { kind: string }).kind === 'member.create')!;
+    };
+    const first = imported(Date.now() - 60_000, 'Ada');
+    const again = imported(Date.now(), 'Ada Revised');
+    expect(again.id).toBe(first.id);
+    const key = journalKey(first.id);
+    local.setItem(key, JSON.stringify(first));
+    idb.seed('ops', again);
+    const a = await tab('A', idb);
+    await a.start();
+    await settle();
+    expect(idb.read('ops', first.id)).toEqual(again); // nothing put over it
+    expect(local.getItem(key)).toBe(JSON.stringify(first)); // the first import is still there
+    expect(vi.mocked(console.warn).mock.calls.some((c) => String(c[0]).includes('two different copies'))).toBe(true);
+  });
+
+  it('a_row_another_tab_committed_and_handed_over_is_not_at_risk_in_the_syncing_tab', async () => {
+    // r18 re-check, new 2: the syncing tab adopted the row, the core named it in `local_ids`, the
+    // full localStorage refused its journal copy, and the tab said to stay while its own save waited
+    const { local } = pageGlobals();
+    let quota = Infinity;
+    const used = bounded(local, () => quota);
+    const { idb } = await seededBrowser();
+    const a = await tab('A', idb) as unknown as R19;
+    await a.start();
+    await settle();
+    const b = await tab('B', idb) as unknown as R19;
+    await b.start();
+    await settle();
+    quota = used(); // nothing more fits
+    const release = idb.gate((r) => r.tab === 'A' && r.kind === 'put' && r.store === 'ops'); // A's save waits
+    const n = send(7);
+    const mine = b.create(n.kind, n.scope, n.entity, n.payload);
+    await settle(20);
+    expect(opOf(idb, mine)?.id).toBe(mine); // B committed it
+    expect(b.atRisk).toBe(false);
+    expect(a.atRisk).toBe(false);
+    release();
+    await settle(20);
+    expect(a.atRisk).toBe(false);
+  });
+
+  it('a_page_close_retry_that_journals_the_last_row_at_risk_tells_the_app', async () => {
+    // r18 re-check, new 4: the risk went without a word, so a page back from the bfcache kept the note
+    const { local, fire } = pageGlobals();
+    let quota = Infinity;
+    const used = bounded(local, () => quota);
+    const { idb } = await seededBrowser();
+    const a = await tab('A', idb) as unknown as R19;
+    await a.start();
+    await settle();
+    quota = used();
+    idb.gate((r) => r.tab === 'A' && r.kind === 'put' && r.store === 'ops');
+    const n = send(8);
+    a.create(n.kind, n.scope, n.entity, n.payload);
+    await settle(20);
+    expect(a.atRisk).toBe(true);
+    let told = 0;
+    a.subscribe(() => { told++; });
+    quota = Infinity; // room again
+    fire('pagehide');
+    expect(a.atRisk).toBe(false);
+    expect(told).toBe(1);
+  });
+
+  it('an_erasure_another_tab_made_clears_what_was_at_risk_so_its_reload_is_not_asked_about', async () => {
+    // r18 re-check, new 4: the tab told of the erasure reloaded with its risk ids kept, and its own
+    // leave prompt asked the person to cancel that reload
+    const { local, fire } = pageGlobals();
+    let quota = Infinity;
+    const used = bounded(local, () => quota);
+    const reload = vi.fn();
+    vi.stubGlobal('location', { protocol: 'http:', host: 'chorus.test', reload });
+    const { idb } = await seededBrowser();
+    const a = await tab('A', idb) as unknown as R19;
+    await a.start();
+    await settle();
+    quota = used();
+    idb.gate((r) => r.tab === 'A' && r.kind === 'put' && r.store === 'ops');
+    const n = send(9);
+    a.create(n.kind, n.scope, n.entity, n.payload);
+    await settle(20);
+    expect(a.atRisk).toBe(true);
+    new FakeBus().postMessage({ t: 'erased' }); // another tab erased this browser's copy
+    await settle();
+    expect(reload).toHaveBeenCalled();
+    expect(a.atRisk).toBe(false);
+    const leaving = unloadEvent();
+    fire('beforeunload', leaving);
+    expect(leaving.asked).toBe(false);
+  });
+  it('setup_shows_the_note_while_a_change_made_there_is_held_by_neither_store', async () => {
+    // r18 re-check, open from r17: setup renders in its own branch of App.svelte, without the
+    // shell's note; a change made there with localStorage full and the save held said nothing
+    const { local } = pageGlobals();
+    let quota = Infinity;
+    const used = bounded(local, () => quota);
+    vi.stubGlobal('location', { protocol: 'http:', host: 'chorus.test', hash: '', pathname: '/', reload() {} });
+    vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+    vi.stubGlobal('window', globalThis);
+    const el = { dataset: {}, style: { setProperty() {}, removeProperty() {} }, setAttribute() {}, removeAttribute() {} };
+    vi.stubGlobal('document', { hidden: false, addEventListener() {}, documentElement: el, querySelector: () => null });
+    const { idb } = await seededBrowser();
+    await tab('A', idb); // the modules a tab uses; the app's own client is the module's `sync`
+    const { sync } = await import('./client');
+    local.setItem('chorus.setup:a1', 'Sys'); // setup is owed
+    await sync.start();
+    await settle();
+    const { render } = await import('svelte/server');
+    const App = (await import('../../App.svelte')).default;
+    const note = "A change made here isn't saved on this device yet.";
+    const before = render(App).body;
+    expect(before).toContain('aria-label="Setup"');
+    expect(before).not.toContain(note);
+    quota = used();
+    idb.gate((r) => r.kind === 'put' && r.store === 'ops'); // the save is held
+    // a change made while setup shows (the kit's account id isn't one a member scope takes: a message
+    // stands in for the member Setup adds; the note is about any row)
+    const n = send(0);
+    sync.create(n.kind, n.scope, n.entity, n.payload);
+    expect(sync.atRisk).toBe(true);
+    await settle(20);
+    const held = render(App).body;
+    expect(held).toContain('aria-label="Setup"');
+    expect(held).toContain(note);
+    expect(held).toMatch(/role="status"[^>]*>\s*A change made here/);
+  }, 30_000); // App.svelte imports every screen: slow to load beside the other test files
+});

@@ -2,7 +2,6 @@
   import { untrack } from 'svelte';
   import { router } from './lib/router.svelte';
   import { sync, type Projection, type Status } from './lib/sync/client';
-  import { STORAGE_NEWER_TEXT } from './lib/notices';
   import Chat from './lib/ui/Chat.svelte';
   import History from './lib/ui/History.svelte';
   import FrontReview from './lib/ui/FrontReview.svelte';
@@ -44,6 +43,7 @@
   import { journalUi } from './lib/journal-ui.svelte';
   import ConnectionBanner from './lib/ui/kit/ConnectionBanner.svelte';
   import SlowDownToast from './lib/ui/kit/SlowDownToast.svelte';
+  import StorageNotes from './lib/ui/kit/StorageNotes.svelte';
   import { selfMember, members, groups } from './lib/data';
   import { core } from './lib/core';
   import { appearance } from './lib/appearance.svelte';
@@ -107,18 +107,12 @@
   const setupName = $derived.by(() => { void setupDone; return sync.device ? setupOwed.pending(sync.accountId) : null; });
 
   let status: Status = $state(sync.status);
-  let storageFull = $state(sync.storageFull);
-  let atRisk = $state(sync.atRisk);
-  let storageNewer = $state(sync.storageWait === 'newer');
   let notice = $state(sync.notice);
   // raw: the client hands us a new object per change (deltas, copy-on-write); no deep proxies
   let projection: Projection | null = $state.raw(sync.projection());
   $effect(() =>
     sync.subscribe(() => {
       status = sync.status;
-      storageFull = sync.storageFull;
-      atRisk = sync.atRisk;
-      storageNewer = sync.storageWait === 'newer';
       notice = sync.notice;
       projection = sync.projection();
     }),
@@ -241,20 +235,7 @@
         {#if !person && !['home', 'fronting'].includes(router.route.name)}<button class="icon-button mobile-switch" onclick={() => (switching = true)} aria-label="Open switcher"><Icon name="swap" /></button>{/if}
       </header>
     <ConnectionBanner {status} {notice} />
-    {#if storageNewer}
-      <p class="storage-full" role="alert">{STORAGE_NEWER_TEXT}</p>
-    {/if}
-    {#if storageFull}
-      <p class="storage-full" role="alert">
-        This browser's storage is full, so changes made here aren't saved on this device yet, and
-        they don't sync until they are. Free some space and keep this tab open: they save and sync then.
-      </p>
-    {:else if atRisk}
-      <!-- r18: neither IndexedDB nor the page-close journal holds a change yet -->
-      <p class="storage-full" role="status">
-        A change made here isn't saved on this device yet. Keep this tab open until this note goes away.
-      </p>
-    {/if}
+    <StorageNotes />
     <main id="main-content" tabindex="-1">
       {#if person && ['fronting', 'members', 'history', 'fronts', 'layers', 'review'].includes(router.route.name)}
         <HomeDashboard {projection} {dark} onswitch={() => {}} />
@@ -375,7 +356,6 @@
   @media (max-width: 640px) { .journal-page main { padding-inline: 0; } }
   /* a page fades in when you go to it (owner, 2026-11-07) */
   main > :global(*) { animation: chorus-fade-in var(--t-fast) var(--ease); }
-  .storage-full { margin: 0; padding: var(--s-3) var(--s-6); font-size: var(--fs-sm); background: var(--accent-soft); }
   /* wide screens: the sidebar and the page sit together in the middle; the sidebar keeps its width
      and takes the left margin as padding (it used to shrink to ~100 px past 1800 px) */
   @media (min-width: 1600px) {

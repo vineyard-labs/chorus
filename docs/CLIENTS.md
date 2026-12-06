@@ -479,7 +479,13 @@ in a toast.
     go back (r17). That decision is made once per id over every source, in the import transaction
     after every read and before any put: the stored row, the journal's entries and the older
     journal's (`recover`); a body in each journal shape counts as two bodies (two imports of one
-    PluralKit member share an id, r18). An entry it can't read stays as it is. An older Chorus's `chorus-unsaved-ops`
+    PluralKit member share an id, r18). The stored row is a body too for the journal's entries: a key
+    goes only when the stored row is that very body, so an id stored again with other fields keeps its
+    entry (r19); the older journal's entries are compared only with an older-form stored row. Nothing
+    opens until the journals are read back: when reading them back fails (its file, `recovery.ts`,
+    didn't load, or IndexedDB refused the import), the start shows "Some changes from last time are
+    still being restored." with Retry, and no replica, edit or socket exists meanwhile (r19). Setup
+    shows the same storage notes as the shell (r19). An entry it can't read stays as it is. An older Chorus's `chorus-unsaved-ops`
     (every dirty op, server copies included) is read and **never written**: an older tab still open
     through the upgrade may append its only copy of an edit at any moment, and no check before a
     rewrite closes that window (r17 H2). Only the entries the core reads as this device's own unsent
