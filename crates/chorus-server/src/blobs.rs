@@ -1848,11 +1848,25 @@ pub(crate) struct PurgeFinishGuard {
     _file: fs::File,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PURGE_FINISH_CONTENDED: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 impl PurgeFinishGuard {
     pub(crate) const FILE: &str = ".purge-finish.lock";
 
     pub(crate) fn exclusive(cfg: &crate::config::Config) -> std::io::Result<Self> {
         let file = UploadPurgeGuard::open_named(cfg, Self::FILE)?;
+        #[cfg(test)]
+        if let Some(contended) = PURGE_FINISH_CONTENDED.with(std::cell::Cell::take) {
+            match file.try_lock() {
+                Err(fs::TryLockError::WouldBlock) => contended.send(()).unwrap(),
+                Err(fs::TryLockError::Error(error)) => return Err(error),
+                Ok(()) => return Ok(Self { _file: file }),
+            }
+        }
         file.lock()?;
         Ok(Self { _file: file })
     }

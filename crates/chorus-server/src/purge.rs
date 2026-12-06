@@ -162,7 +162,7 @@ pub fn check(conn: &Connection, target: &Target) -> anyhow::Result<()> {
 }
 
 /// `server_meta` key set while a committed purge's database file may still hold erased bytes
-/// (free pages, the WAL); cleared once [`scrub`] has rewritten it.
+/// (free pages, the WAL). New markers carry the purge generation, distinct from the legacy "1".
 const SCRUB: &str = "purge_scrub";
 
 /// `server_meta` key holding what a committed purge still has to do outside the database
@@ -545,7 +545,9 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
         data_locations::erase_rows(&tx, target.kind(), account, PURGED)?;
         data_locations::clear_statistics(&tx)?;
         // a nightly backup that overlapped this purge can tell its copy predates it (M1)
-        let generation = crate::backup::generation(&tx)? + 1;
+        let generation = crate::backup::generation(&tx)?
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("purge generation exhausted"))?;
         crate::db::set_meta(&tx, "purge_generation", &generation.to_string())?;
         // ACCESS-0 (D-448): the rebuild below rotates it too; naming it here keeps every purge path
         // (a rebuild, an interrupted run finished later) starting a fresh identity cache generation.
@@ -580,7 +582,7 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
         // (round 5 rule 2): the file phase settles each one it does not owe
         owe_pool_copies(&tx, pending.pool_candidates())?;
         crate::db::set_meta(&tx, PENDING, &serde_json::to_string(&pending)?)?;
-        crate::db::set_meta(&tx, SCRUB, "1")?;
+        crate::db::set_meta(&tx, SCRUB, &format!("generation:{generation}"))?;
         // Everything the uploads could own is recorded: uploads may go on again while the
         // projections rebuild (round 6, Opus 3). They still wait on the transaction's write lock.
         drop(purge_guard);
@@ -754,8 +756,8 @@ fn finish_recorded(cfg: &Config, conn: &Connection, recorded: &Pending) -> anyho
     drop(finisher);
     // only when a scrub is still owed (a retry that found the work already scrubbed does not VACUUM
     // the database again)
-    if crate::db::meta(conn, SCRUB)?.is_some() {
-        scrub(cfg, conn)?;
+    if let Some(marker) = ready_scrub_marker(conn)? {
+        scrub_database(cfg, conn, Some(&marker))?;
     }
     Ok(())
 }
@@ -830,11 +832,34 @@ static SCRUB_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[doc(hidden)]
 pub static SCRUB_TEMP_STORE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
 
+#[cfg(test)]
+thread_local! {
+    static AFTER_VACUUM: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Capture the scrub marker and the absence of file work in one snapshot. The file phase can
+/// still delete rows, so only a scrub starting after that phase may clear this marker.
+fn ready_scrub_marker(conn: &Connection) -> anyhow::Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT value FROM server_meta WHERE key = ?1
+             AND NOT EXISTS (SELECT 1 FROM server_meta WHERE key = ?2)",
+            params![SCRUB, PENDING],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
 /// Rewrite the database file whole (`VACUUM`) and fold its WAL back in and empty it, so the
 /// bytes of what a purge erased are in no free page, no freed cell and no old WAL frame (D-457).
 /// Measured cost: docs/NOTES.md "Purge scrub". False when a reader kept old pages in use for
 /// longer than it waits; the key stays set and the server's next start scrubs again.
 pub fn scrub(cfg: &Config, conn: &Connection) -> anyhow::Result<bool> {
+    let marker = ready_scrub_marker(conn)?;
+    scrub_database(cfg, conn, marker.as_deref())
+}
+
+fn scrub_database(cfg: &Config, conn: &Connection, marker: Option<&str>) -> anyhow::Result<bool> {
     // The VACUUM builds the new file in a temporary database: on disk, never in RAM (D-462), and
     // it needs about the database's own size free. Both were the OOM kill that left a purge
     // half-done and then stopped the server from starting (round 2 H3).
@@ -864,12 +889,20 @@ pub fn scrub(cfg: &Config, conn: &Connection) -> anyhow::Result<bool> {
             std::sync::atomic::Ordering::Relaxed,
         );
         conn.execute_batch("VACUUM")?;
+        #[cfg(test)]
+        if let Some(after_vacuum) = AFTER_VACUUM.with(std::cell::RefCell::take) {
+            after_vacuum();
+        }
         let started = std::time::Instant::now();
         loop {
             let (busy, log, done): (i64, i64, i64) =
                 conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             if busy == 0 && log == done {
-                conn.execute("DELETE FROM server_meta WHERE key = ?1", [SCRUB])?;
+                // A later purge can commit after VACUUM and have its WAL checkpointed here.
+                // Compare and delete in one SQLite write so its marker survives either way.
+                if let Some(marker) = marker {
+                    conn.execute("DELETE FROM server_meta WHERE key = ?1 AND value = ?2", params![SCRUB, marker])?;
+                }
                 return Ok(true);
             }
             if started.elapsed() > std::time::Duration::from_secs(30) {
@@ -908,11 +941,11 @@ pub fn finish_if_pending(cfg: &Config, conn: &Connection) {
             finish_pending(cfg, conn)?;
             return Ok(());
         }
-        if crate::db::meta(conn, SCRUB)?.is_some() {
+        if let Some(marker) = ready_scrub_marker(conn)? {
             tracing::warn!(
                 "finishing a purge's scrub of the database file (VACUUM: this rewrites the whole database and can take a minute per GB)"
             );
-            scrub(cfg, conn)?;
+            scrub_database(cfg, conn, Some(&marker))?;
         }
         // The queue outlives any one purge record: every start retries owed pool copies even when no
         // purge record is left (round 5 rule 2) - one bounded batch under one claim and one keep set,
@@ -976,11 +1009,16 @@ mod tests {
     }
 
     /// Finish `record` on another thread and its own connection, as a second process would.
-    fn finish_elsewhere(cfg: &Config, record: Pending) -> std::sync::mpsc::Receiver<anyhow::Result<()>> {
+    fn finish_elsewhere(
+        cfg: &Config,
+        record: Pending,
+        contended: Option<std::sync::mpsc::Sender<()>>,
+    ) -> std::sync::mpsc::Receiver<anyhow::Result<()>> {
         let (done, finished) = std::sync::mpsc::channel();
         let cfg = cfg.clone();
         std::thread::spawn(move || {
             let conn = crate::db::open(&cfg.db_path()).unwrap();
+            crate::blobs::PURGE_FINISH_CONTENDED.with(|probe| probe.set(contended));
             done.send(finish_recorded(&cfg, &conn, &record)).unwrap();
         });
         finished
@@ -1006,11 +1044,11 @@ mod tests {
         // The first finisher is mid-way: it holds the finisher lock. The second, holding the same
         // record, waits for it.
         let first = crate::blobs::PurgeFinishGuard::exclusive(&cfg).unwrap();
-        let second = finish_elsewhere(&cfg, stale);
-        assert!(
-            second.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
-            "a second finisher must wait while another finishes the same record"
-        );
+        let (contended, probe) = std::sync::mpsc::channel();
+        let second = finish_elsewhere(&cfg, stale, Some(contended));
+        probe
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the second finisher's lock attempt must contend with the first");
         // The first finishes: the record is gone and the queue is clear, so a pool switch is allowed.
         conn.execute("DELETE FROM server_meta WHERE key = ?1", [PENDING]).unwrap();
         assert!(!has_pool_work(&conn).unwrap());
@@ -1034,11 +1072,62 @@ mod tests {
         save_pending(&conn, &record).unwrap();
 
         let _upload = crate::blobs::UploadPurgeGuard::shared(&cfg).unwrap();
-        finish_elsewhere(&cfg, record)
+        finish_elsewhere(&cfg, record, None)
             .recv_timeout(std::time::Duration::from_secs(20))
             .expect("a finisher with no file work must not wait for an upload's lock")
             .unwrap();
         assert!(!pending(&conn).unwrap(), "the record is finished");
         assert_eq!(pool_owed(&conn).unwrap(), vec![deleted], "its pool copy stays owed to the queue");
+    }
+
+    #[test]
+    fn a_scrub_leaves_a_purge_committed_after_vacuum_for_recovery() {
+        const ERASED: &str = "the second purge's private text";
+        let (_dir, cfg) = data_dir("purge-scrub-race");
+        let mut first = crate::db::open(&cfg.db_path()).unwrap();
+        for (id, text) in [("first", "first purged text"), ("second", ERASED), ("keep", "keep this text")] {
+            first
+                .execute(
+                    "INSERT INTO op(id,scope,kind,payload,hlc,account_id,device_id,occurred_at,device_at,
+                                    tz_offset_min,received_at)
+                     VALUES (?1,'account:owner','noop',?2,'0:0:0','owner','owner',0,0,0,0)",
+                    params![id, json!({"text": text.repeat(512)}).to_string()],
+                )
+                .unwrap();
+        }
+        let other_cfg = cfg.clone();
+        AFTER_VACUUM.with(|hook| {
+            hook.replace(Some(Box::new(move || {
+                let mut second = crate::db::open(&other_cfg.db_path()).unwrap();
+                second.execute_batch("PRAGMA secure_delete = OFF").unwrap();
+                crashes_after(1);
+                let err = run(&other_cfg, &mut second, &Target::Op("second".into()), "second").unwrap_err();
+                assert_eq!(err.to_string(), "purge test: stopped after step 1");
+                assert_eq!(crate::db::meta(&second, SCRUB).unwrap().as_deref(), Some("generation:2"));
+                assert!(ready_scrub_marker(&second).unwrap().is_none(), "the second file phase is still pending");
+            })));
+        });
+        run(&cfg, &mut first, &Target::Op("first".into()), "first").unwrap();
+        assert_eq!(crate::db::meta(&first, SCRUB).unwrap().as_deref(), Some("generation:2"));
+        let db_path = cfg.db_path();
+        let has_erased_bytes = |bytes: &[u8]| bytes.windows(ERASED.len()).any(|window| window == ERASED.as_bytes());
+        assert!(
+            has_erased_bytes(&std::fs::read(&db_path).unwrap()),
+            "the first scrub checkpointed the second purge without scrubbing it"
+        );
+        drop(first);
+
+        let recovery = crate::db::open(&db_path).unwrap();
+        finish_if_pending(&cfg, &recovery);
+        assert!(!pending(&recovery).unwrap());
+        assert!(crate::db::meta(&recovery, SCRUB).unwrap().is_none());
+        assert!(!has_erased_bytes(&std::fs::read(&db_path).unwrap()));
+        let wal = db_path.with_extension("db-wal");
+        if wal.try_exists().unwrap() {
+            assert!(!has_erased_bytes(&std::fs::read(wal).unwrap()));
+        }
+        let kept: String =
+            recovery.query_row("SELECT payload FROM op WHERE id = 'keep'", [], |row| row.get(0)).unwrap();
+        assert_eq!(kept, json!({"text": "keep this text".repeat(512)}).to_string());
     }
 }

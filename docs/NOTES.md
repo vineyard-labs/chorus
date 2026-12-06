@@ -3552,6 +3552,12 @@ than 30 s leaves `purge_scrub` set in `server_meta`; the next start scrubs befor
   record is re-read and its pool copies re-queued in one IMMEDIATE transaction, the upload lock is
   taken exclusively only around the file phase when the record has files, and the finisher lock is
   released once the record is deleted, before the scrub.
+- **A scrub must clear only the marker it captured before `VACUUM`.** A later purge can
+  commit after the earlier scrub's `VACUUM` and have its WAL checkpointed by that scrub.
+  Each rewrite now records its purge generation in `purge_scrub` in the same commit. The
+  scrub reads the marker only once the pending file work is gone and deletes it after the
+  checkpoint only if it still matches, in one SQLite write. The old marker value `1` still
+  works on recovery and is distinct from the first generation's marker.
 - **`still_needed` is `blobs::destination_may_go` now** (one answer for the purge, a dropped
   upload, the orphan repair and the cleanup sweep), and `forget_promotion` is the one step that
   deletes a rename record while keeping its destination tracked. Two source-scan tests fail if a
