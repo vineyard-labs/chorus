@@ -807,6 +807,12 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
   Message templates below use the proposal kind: for `code`, “Making the recovery code”
   replaces “Signing out <device>”, and completion says “The recovery code was made”, including
   “after all” when approval finds it. No sign-out or session claim is made for `code`.
+  For `friends` (stage 4, §5.8), “Saving your recovery friends” (a turn-off: “Turning off
+  recovery with friends”) replaces “Signing out <device>”, and found applied after all it says
+  “Your recovery friends chosen on this device on <date> were saved after all.” (a turn-off:
+  “Recovery with friends was turned off on <date> after all.”), Settings › Recovery friends
+  showing the approved chain's current split whatever it is now; no sign-out, session or code
+  claim (E0e r9).
   Previous/both-code and disposal instructions apply to a replacement code (`signout`,
   `recovery`, `code`, or a reset started over with an earlier paper). Initial setup and a first
   reset say only that their code is in use; they have no previous paper to discard.
@@ -925,12 +931,17 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
   by ASCII text with no name twice; and every `recovery:<rid>` in its roster has a verified
   `key.recovery` whose kid(`public`) is the roster's kid: an entry of this record's `recovery`
   (its `epoch` this record's, its `mac` verifying under `Kmacₑ`) or one the device verified under
-  an earlier root on its chain. From stage 4 (D-508): its roster names at most one
+  an earlier root on its chain; its `reason` is `setup` if and only if e = 1; its roster names
+  nothing its `revoked` names; and every entry of its `recovery` is named in its roster (stage 4
+  amendment of stage 1, E0e r9). From stage 4 (D-508): its roster names at most one
   `recovery:<rid>` whose `key.recovery` is `kind: shares` and its `recovery` holds at most one
-  such entry; with reason `friends`, the split in the previous root's roster, if any, is in its
-  `revoked` and any new one is in its `recovery`, and with no new one there was one to revoke;
-  with any other reason it keeps the previous root's split in its roster and adds none (none at
-  `setup`, and none of the earlier ones at a `reset`). Otherwise the device refuses the record,
+  such entry; with reason `friends`, its `revoked` names the split in the previous root's
+  roster, if any, and nothing else (no device, token or code key), its `recovery` holds no code
+  key, its roster names no split but a new one in its `recovery`, and with no new one there was
+  one to revoke; with any other reason its roster names no split but the previous root's, which
+  it keeps, and its `recovery` none (none at `setup`, and none of the earlier ones at a
+  `reset`). So no root names a split again once a root on the chain retired it (§5.8, "Never
+  back"). Otherwise the device refuses the record,
   whatever the server accepted. The server checks most of the same shapes (§4.8); the device checks them again
   because the record's `recovery` and `wraps` are outside its `mac`, and an operator who strips a
   `recovery` entry would otherwise leave a roster name whose public key no device has.
@@ -1028,7 +1039,7 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
     report (§6.9); stage 1 has none. A split among friends a dropped root added or revoked is
     stage 4's: the device reads the current split from the approved chain alone (§5.8), and its
     own `friends` proposal on a dropped root is settled below like any proposal (discarded:
-    "not saved", the person chooses again, D-508); no line or other split record outlives the
+    "not saved", or for a turn-off "not turned off", the person chooses again, D-508); no line or other split record outlives the
     dropped roots (E0e r8 S4-M9).
   - It settles its own proposals against the approved chain by their receipts (above). An
     unsettled one is applied if the approved chain's root of its epoch is the proposal; it is
@@ -1116,7 +1127,7 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
   half wrapped under `Krec = HKDF(code secret, "chorus/v1/recovery-code")`; the **share key**
   (the friends' one, set up only if wanted): its private half wrapped under `Kf`, 32 random bytes
   split among friends (§5.8). What `Krec` or `Kf` protects is the private half together with the
-  account's **anchor**: the root epoch `e₀` current when that recovery key was made and
+  account's **anchor**: the epoch `e₀` of the root that recovery key is made with and
   `SPKI(G_e₀)` (§4.9), so a recovering device accepts only roots that descend from it (§5.7).
   Each key anchors where it is made: a split made after the code has its own anchor, never the
   code's. Devices keep only the public halves. A recovery key holds roots by being in a roster,
@@ -3113,7 +3124,7 @@ checks use plain fields only; MACs and signatures are checked by devices (§4.11
 
 | Kind (scope) | Payload | Row key | Server checks |
 | --- | --- | --- | --- |
-| `key.root` (account) | `{epoch, kid, p, exchange_alg, exchange_public, exchange_private, sign_alg, sign_public, sign_private, reason, at, prev, chain, self, mac, wraps, roster, revoked, recovery}`; `wraps` = a wrap list (§4.9) of `[to, c]`, the new root wrapped to each name of its roster (§4.2: the previous root's roster and the additions under it the writing device verified, less what is revoked; at setup the writing device and the code key; at a reset N and its new code key); later recipients get a `key.wrap`; `roster` = a JSON array of pairs `[to, kid]`, one per `wraps` entry, with the same `to` in the same order, `kid` the 22-character id of the key that entry's wrap is addressed to: kid(seal key) for `device:<id>`, kid(public) for `recovery:<rid>`, kid(`TK`) for `token:<id>`; `revoked` = the names this change retires (`device:<id>`, `token:<id>`, `recovery:<rid>`), sorted by ASCII text with none twice, empty at setup; `recovery` = the `key.recovery` payloads made with this root (§4.2), each whole with its own `mac` and with `epoch` equal to this record's, sorted by `rid`'s ASCII text, empty when none; `p` = kid(`Pₑ`), so the server can tell the account's current private key (§8.2); the public halves are SPKI, each named by its algorithm (`exchange_alg`, `sign_alg`, `"p256"`, §4.9 "Algorithm names"); the private halves PKCS#8 wrapped under `Ringₑ`; `reason` ∈ `setup`, `signout`, `token`, `recovery`, `code` (a new recovery code made on its own, §5.7), `friends` (stage 4: recovery friends set up, replaced or turned off, §5.8, D-508), `reset`; `at` = the writing device's HLC for the record (26 characters, equal to the op's own HLC when written); `prev` = `RKₑ₋₁` wrapped under `RKₑ`; `self` = signature by `Gₑ` (§4.9, `root-self`); `chain` = signature by `Gₑ₋₁` (`root`); `mac` under `Kmacₑ` (`root`: the root fields, then `roster`, then `revoked`, then the `mac` of the root below, empty at epoch 1 or a `reset`); `prev` and `chain` null only at epoch 1 or `reset`; devices check the record as §4.2 says ("A root record checks out") and refuse it otherwise | epoch | `epoch` = latest + 1, else `conflict` (first wins); `reason` one of the seven above; other than at `setup` and `reset`, the pushing device active, named in no applied root's `revoked` since the newest reset, and holding the root below (named in its roster, or added under it by an applied `key.device`), else `conflict` (stage 4 amendment of stage 1, D-508: so from the moment a sign-out root applies, before its session ends, D-307, the signed-out device can write no root); from stage 4 (D-508), at most one `recovery:<rid>` of a `kind: shares` record in `roster` and one such entry in `recovery`; a `friends` root names in `revoked` the previous root's split, if any, has a new split in `recovery` or had one to revoke, revokes no device, token or code key, carries no code key, and its batch holds one `key.share` per holder of its new split (`key.share`'s shape checks); any other root keeps the previous root's split in `roster` and has none in `recovery` (`setup` none; a `reset` none of the earlier ones) (else, for any of these, `bad_input`); `p` 22 characters, projected as (account, epoch) → private kid; `exchange_alg` and `sign_alg` each a JSON string (missing, `null` or another type `bad_request`) and `p256` (else `unsupported_alg`); each SPKI a key of its algorithm, a P-256 point on the curve (else `bad_point`), in §4.9's order ("Algorithm checks", after the §9.1 gate); `at` a valid HLC; `self` present with `self.e` = `epoch`; `prev` and `chain` both null if and only if `epoch` = 1 or `reason` = `reset`, otherwise both set with `chain.e` = `epoch` − 1; `mac` 43 characters; `wraps` has its own checks, not `key.wrap`'s: sorted by `to` with no `to` twice; each `c` 167 characters for `device:` and `recovery:`, 80 for `token:`; each `device:<id>` an active device of the account with a registered seal key; each `token:<id>` a live content token of the account; each `recovery:<rid>` the rid of an existing `key.recovery` of the account or of an entry of this record's `recovery`; no `to` that `revoked` names; nothing requires the root's own kid to be applied already; `roster` has exactly the `to` of `wraps`, in the same order, each `kid` 22 characters, a device's equal to kid of its registered seal key and a recovery key's to kid of its record's `public`; `revoked` sorted with none twice, each name a device, content token or recovery rid of the account; each `recovery` entry passes `key.recovery`'s checks except that its `epoch` must equal this record's (not an applied root), has a rid no record has used, is named in `wraps`, and is projected as that account's `key.recovery`; sizes; marks the account's unredeemed link invites `expired` (§5.2 step 6). |
+| `key.root` (account) | `{epoch, kid, p, exchange_alg, exchange_public, exchange_private, sign_alg, sign_public, sign_private, reason, at, prev, chain, self, mac, wraps, roster, revoked, recovery}`; `wraps` = a wrap list (§4.9) of `[to, c]`, the new root wrapped to each name of its roster (§4.2: the previous root's roster and the additions under it the writing device verified, less what is revoked; at setup the writing device and the code key; at a reset N and its new code key); later recipients get a `key.wrap`; `roster` = a JSON array of pairs `[to, kid]`, one per `wraps` entry, with the same `to` in the same order, `kid` the 22-character id of the key that entry's wrap is addressed to: kid(seal key) for `device:<id>`, kid(public) for `recovery:<rid>`, kid(`TK`) for `token:<id>`; `revoked` = the names this change retires (`device:<id>`, `token:<id>`, `recovery:<rid>`), sorted by ASCII text with none twice, empty at setup; `recovery` = the `key.recovery` payloads made with this root (§4.2), each whole with its own `mac` and with `epoch` equal to this record's, sorted by `rid`'s ASCII text, empty when none; `p` = kid(`Pₑ`), so the server can tell the account's current private key (§8.2); the public halves are SPKI, each named by its algorithm (`exchange_alg`, `sign_alg`, `"p256"`, §4.9 "Algorithm names"); the private halves PKCS#8 wrapped under `Ringₑ`; `reason` ∈ `setup`, `signout`, `token`, `recovery`, `code` (a new recovery code made on its own, §5.7), `friends` (stage 4: recovery friends set up, replaced or turned off, §5.8, D-508), `reset`; `at` = the writing device's HLC for the record (26 characters, equal to the op's own HLC when written); `prev` = `RKₑ₋₁` wrapped under `RKₑ`; `self` = signature by `Gₑ` (§4.9, `root-self`); `chain` = signature by `Gₑ₋₁` (`root`); `mac` under `Kmacₑ` (`root`: the root fields, then `roster`, then `revoked`, then the `mac` of the root below, empty at epoch 1 or a `reset`); `prev` and `chain` null only at epoch 1 or `reset`; devices check the record as §4.2 says ("A root record checks out") and refuse it otherwise | epoch | `epoch` = latest + 1, else `conflict` (first wins); `reason` one of the seven above, and `setup` if and only if `epoch` = 1 (else `bad_input`; E0e r9); the pushing device active and named in no applied root's `revoked` since the newest reset (that reset's own included), and, other than at `setup` and `reset`, holding the root below (named in its roster, or added under it by an applied `key.device`), else `conflict` (stage 4 amendment of stage 1, D-508, E0e r9: so from the moment a root that revokes a device applies, before its session ends, D-307, that device can write no root, a reset included; the device that starts over, §5.9, is invited after every reset before it and named in no `revoked`, so it is never refused by this); from stage 4 (D-508), at most one `recovery:<rid>` of a `kind: shares` record in `roster` and one such entry in `recovery`; a `friends` root's `revoked` names the previous root's split, if there is one, and nothing else (no device, token or code key), its `recovery` holds a new split (or it had one to revoke) and no `kind: code` entry, its `roster` names no split but that new one, and its batch holds one `key.share` per holder of its new split (`key.share`'s shape checks); any other root's `roster` names no split but the previous root's, which it keeps, and its `recovery` none (`setup` none; a `reset` none of the earlier ones) (else, for any of these, `bad_input`); `p` 22 characters, projected as (account, epoch) → private kid; `exchange_alg` and `sign_alg` each a JSON string (missing, `null` or another type `bad_request`) and `p256` (else `unsupported_alg`); each SPKI a key of its algorithm, a P-256 point on the curve (else `bad_point`), in §4.9's order ("Algorithm checks", after the §9.1 gate); `at` a valid HLC; `self` present with `self.e` = `epoch`; `prev` and `chain` both null if and only if `epoch` = 1 or `reason` = `reset`, otherwise both set with `chain.e` = `epoch` − 1; `mac` 43 characters; `wraps` has its own checks, not `key.wrap`'s: sorted by `to` with no `to` twice; each `c` 167 characters for `device:` and `recovery:`, 80 for `token:`; each `device:<id>` an active device of the account with a registered seal key; each `token:<id>` a live content token of the account; each `recovery:<rid>` the rid of an existing `key.recovery` of the account or of an entry of this record's `recovery`; no `to` that `revoked` names; nothing requires the root's own kid to be applied already; `roster` has exactly the `to` of `wraps`, in the same order, each `kid` 22 characters, a device's equal to kid of its registered seal key and a recovery key's to kid of its record's `public`; `revoked` sorted with none twice, each name a device, content token or recovery rid of the account; each `recovery` entry passes `key.recovery`'s checks except that its `epoch` must equal this record's (not an applied root), has a rid no record has used, is named in `wraps`, and is projected as that account's `key.recovery`; sizes; marks the account's unredeemed link invites `expired` (§5.2 step 6). |
 | `key.wrap` (account) | `{kid, to, c}`; `to` = `device:<id>`, `recovery:<rid>` or `token:<id>`. A device approved by its code gets its first wrap inside its `key.device` (`approval`), never as a `key.wrap` | `kid\|to` | `kid` is one of the account's applied roots; the device is the account's, active, and has a `key.device` record or is named in the roster of an applied root (the setup device and a reset's device have no `key.device`, §4.2; the server can't check a MAC; devices do); the recovery or token exists; `c` is 167 (ECIES) or 80 (symmetric) characters. |
 | `key.device` (account) | `{device_id, epoch, seal_alg, seal_public, link?, approval?, mac}`; `seal_alg` the algorithm of `seal_public` (§4.9 "Algorithm names"); `mac` under `Kmac` of `epoch` (§4.9, `device`); `link` (§4.9, `chorus-linked/1`) only on the record a device that redeemed a Link writes for itself; `approval` = `{c, proof}` only on the record a device writes for a device it approved by its code (§5.1 step 7): `c` the root of `epoch` wrapped to `seal_public` (the device row of §4.9's wraps), `proof` (§4.9); neither covered by `mac` | device | Active device of the account; `seal_alg` and `seal_public` pass §4.9's algorithm checks in order, as `key.root`'s (`bad_request`, `unsupported_alg`, then `seal_public` a P-256 key, else `bad_point`), and only then equal its registered `seal_alg` and `seal_key`; `epoch` is an applied root; `mac` 43 characters; `link`, if present, 43 characters and the author is the device itself; `approval`, if present, `c` 167 characters, `proof` 43, the author another device of the account, and it is projected as that device's `key.wrap` of the root of `epoch` (with its `proof`), which devices read it as too. |
 | `key.recovery` (account) | `{rid, kind: code \| shares, alg, public, private, threshold?, holders?, epoch, mac}`; `alg` the algorithm of `public` (§4.9 "Algorithm names"); `private` = the recovery secret of §4.9 (the framed private half and anchor, `"chorus-recovery-key/1"`), wrapped under `Krec` or `Kf`, never a bare PKCS#8; `mac` under `Kmac` of `epoch` (`recovery`); always carried in the `recovery` of the `key.root` it is made with (§4.2: a code at `setup`, `reset`, `signout` or `code`; from stage 4 a split, `kind: shares`, only at `friends`, D-508), never its own op | `rid` (records never overwrite each other; a root's `revoked` retires one, §4.2) | `alg` and `public` pass §4.9's algorithm checks in order, as `key.root`'s (`public` a P-256 key, else `bad_point`); `private` well formed; shares: 2 ≤ threshold ≤ holders ≤ 10, each holder an account (§5.8); `mac` 43 characters; checked as an entry of its root's `recovery` (`key.root`'s row: its `epoch` that root's). A `key.recovery` pushed as an op of its own is refused (`bad_input`; D-508: from stage 4 a split too is made only with a `friends` root). Stage 4, `shares`: the holders distinct, and its root's batch holds exactly one `key.share` per holder (else `bad_input`). |
@@ -3389,9 +3400,11 @@ secret, the plaintext `key.recovery.private` wraps:
 "chorus-recovery-key/1" 0x00 lp(account id) u32be(e₀) lp(SPKI(G_e₀)) lp(PKCS#8 of the private half)
 ```
 
-`e₀` is the root epoch current when this recovery key was made, and `G_e₀` that epoch's signing
-key: the anchor of §5.7. A key made together with a new root (at setup, at a sign-out, at a reset,
-§5.1, §5.6, §5.9) anchors at that root; a split made later anchors at the root current then.
+`e₀` is the epoch of the root this recovery key is made with (the root whose `recovery` carries
+it), and `G_e₀` that root's signing key: the anchor of §5.7. Every recovery key is made together
+with a new root (a code at setup, at a sign-out, after a recovery, on its own or at a reset; a
+split with a `friends` root; §5.1, §5.6, §5.7, §5.8, §5.9, D-508), drawn before that root is
+signed, and anchors at it, never at the root below (E0e r9).
 
 **Wrap lists.** Where a record carries several wraps of one secret (an envelope's `w`, each list
 in a post's `keys`, `key.root.wraps`, `key.space_epoch.grants`), the list is a JSON array of
@@ -4832,7 +4845,7 @@ once per sign-out.
 What the anchor doesn't stop: a device signed out after the code was made still holds a signing
 key of the chain, so with the operator (which withholds the real later roots) it could give a
 recovering device a forged continuation. Hence §5.6 step 6. A replaced code or split is retired
-by the root it is made with, or by the next root (§4.2). After an approved reset (§5.9) the old
+by the root the new one is made with, and a turned-off split by its `friends` root (§4.2, §5.8). After an approved reset (§5.9) the old
 recovery keys get no more wraps and new ones are made, anchored at the reset.
 
 **A new code at any time** (D-337). The person can make a new recovery code whenever they like,
@@ -4876,13 +4889,21 @@ Setting up (D-508: recovery friends change only with a root of the account, as a
    {rid, to: account:B/<kid>, x: 1, c}` and so on, the holders' `x` being 1 to `holders` in some
    order. Before it signs anything it asks the server to check the shares: `POST
    /recovery/shares/check {rid, holders, shares: [{to, x, c}]}`. The server answers `forbidden` if
-   the calling device could not write the root (§4.8 `key.root`, the author check), `bad_input` if
-   the list is malformed (a holder twice, `x` not exactly 1 to `holders`, `c` not 168 characters,
-   a `rid` already used), `stale_key` if a share names an older exchange key (the device syncs that
+   the calling device could not write the root (§4.8 `key.root`, the author check: an applied root
+   revoked it, or it holds no wrap of the newest root, as a device left out of a rotation it has not
+   synced yet), `bad_input` if the list is malformed (fewer than 2 or more than 10 holders, a holder
+   twice, not exactly one share to each holder, `x` not exactly 1 to `holders`, `c` not 168
+   characters, a `rid` malformed or already used), `stale_key` if a share names an older exchange key (the device syncs that
    holder's root, checks it, wraps again and asks again), `conflict` if a holder is not a mutual
    follow now or a block stands either way (D-345, D-506: the device syncs and asks the person
    again, as below), else `ok`. It stores nothing: the check only tells the device, before the
    root is fixed, what would make the shares useless (E0e r8; Neon's proposal called it `stage`).
+   On `forbidden` the device signs nothing, syncs (§4.2: it takes the newer root, is added again,
+   asks to be approved, or its session ends) and says "Your recovery friends were not saved: this
+   device has to catch up with this account's keys first."; the person chooses again once it holds
+   the newest root. Across `stale_key` and `conflict` answers the device keeps the e + 1 it drew:
+   if a sync shows the account's newest root past e, another device's change came first, so it
+   drops what it drew, never draws e + 2 by itself, and says step 3's "not saved" message (E0e r9).
 3. Then the change is one proposal (§4.2), made as a new code is (§5.7, "A new code at any time"):
    `key.root {reason: friends, prev, chain, self, mac, wraps, roster, revoked, recovery}` at
    e + 1, its roster the previous root's plus the additions under it the device has verified,
@@ -4901,8 +4922,8 @@ Setting up (D-508: recovery friends change only with a root of the account, as a
    again." The friends before stay current until the person chooses again (D-508). A `conflict`
    answer alone settles nothing (§4.2).
 
-**The current split (D-508).** The account's current split is the `recovery:<rid>` in the
-roster of its newest root whose `key.recovery` is `kind: shares`: on a device, the newest root it
+**The current split (D-508).** The account's current split is the `recovery:<rid>` of
+`kind: shares` in the roster of its newest root (none if that roster names none): on a device, the newest root it
 has adopted; on the server, the newest applied root. A root names at most one. Only a `friends`
 root changes it: setting up or replacing friends puts the new split in that root's `recovery`
 and roster and names the one before in `revoked`; turning recovery with friends off names it in
@@ -4933,7 +4954,7 @@ sign-out (§4.7, D-508).
 
 **Turning it off.** After the warning below, the device makes one proposal: `key.root {reason:
 friends, …}` with `revoked` naming the current split and nothing in `recovery`, and no check
-call. It is settled as in step 3; discarded: "Another of your devices changed this account's keys
+call. It is settled as in step 3 (unsettled: "Turning off recovery with friends…"); discarded: "Another of your devices changed this account's keys
 at the same moment. Recovery with friends was not turned off: check and turn it off again."
 Once it applies the account has no current split: the server stops delivering the split's
 shares, takes no requests for it and no releases of it, and a request already open for it takes
@@ -5046,8 +5067,8 @@ Recovering:
    itself and wraps the root to itself (§5.7 step 4);
    and keeps the root in its keyring. Only then does it `DELETE /recovery/requests/{id}`, so a
    stop before that loses no release; then it asks §5.7 step 5's question and offers a fresh split,
-   a `friends` root after step 5 as in steps 1 to 3, anchored at that root, which retires the
-   old one.
+   a `friends` root after step 5 as in steps 1 to 3 (the new split anchored at that `friends`
+   root, §4.9), which retires the old one.
 8. Fewer than `threshold` usable releases before the request expires: N says which friends have
    not answered and offers a new request, the recovery code (§5.7) or Start over (§5.9). A
    holder whose share no longer opens (it reset) shows "This recovery share can't be opened
@@ -5065,7 +5086,7 @@ losing a device to the same attacker, with the operator, could recover the accou
 once delivered, cannot be recalled: a holder that stopped qualifying, or a holder of a split
 that was replaced or turned off, keeps it. The honest server no longer notifies such a holder or
 accepts its release. A replaced or turned-off split is retired by the `friends` root that
-replaced it (D-508), so `threshold` of its holders together with the operator could open only
+replaced or turned it off (D-508), so `threshold` of its holders together with the operator could open only
 the roots before that one, and what was sealed under them, never a later one. A split still
 current after a holder stopped qualifying is not retired until the person remakes it (D-502):
 until then `threshold` of its holders together with the operator could still recover the
@@ -5928,9 +5949,13 @@ exact bytes of every statement it makes and the expected result:
   roster the previous one plus the new code key less the old one, `revoked` naming the old code
   key only, `recovery` holding the new `key.recovery`; refused by the server: a reason outside the
   seven (stage 4, D-508, adds `friends`: its root fields with `lp("friends")`, the only bytes that
-  differ from a sign-out's). Stage 4 amendment (D-508): a root other than `setup` or `reset`
-  pushed by a device an applied root revoked, before its session ends (D-307), or by one holding
-  no wrap of the root below: `conflict`.
+  differ from a sign-out's). Stage 4 amendment (D-508, E0e r9): a root of any reason, a `reset`
+  too, pushed by a device that an applied root since the newest reset revoked, before its session
+  ends (D-307), and one other than `setup` or `reset` pushed by a device holding no wrap of the
+  root below: `conflict`; `setup` at an epoch above 1, or another reason at epoch 1: `bad_input`,
+  and refused by a device a test server fed it, as are a roster naming a name its own `revoked`
+  names and a `recovery` entry the roster does not name; accepted: a reset by §5.9's N, which no
+  root since the newest reset revoked.
 - `alg.json` (D-504): for `key.root` (`exchange_alg`, `sign_alg`), `key.device` (`seal_alg`),
   `key.recovery` (`alg`, as a `key.root.recovery` entry), `PUT /devices/seal-key` and
   `GET /accounts/{id}/keys`. Accepted with `"p256"`: the statement bytes and the deterministic
@@ -6632,17 +6657,23 @@ stage 3; each case names the rule it pins.
   `lp("friends")` (E1's MAC and signatures unchanged); a replacement (the old split in `revoked`,
   the new one in the roster and `recovery`) and a turn-off (the split in `revoked`, nothing in
   `recovery`). The check call (`POST /recovery/shares/check`, step 2): `ok`, and nothing stored;
-  `bad_input` for a duplicate holder or `x`, `x = 0`, `x` above `holders`, `c` not 168
-  characters, a used `rid`; `stale_key` for a share to an older exchange key (wrapped again and
+  `bad_input` for a duplicate holder or `x`, `x = 0`, `x` above `holders`, one holder or
+  eleven, a share to a non-holder or a holder with no share, `c` not 168 characters, a used `rid`; `stale_key` for a share to an older exchange key (wrapped again and
   checked again); `conflict` for a non-mutual or blocked holder; `forbidden` for a device holding
-  no root and for one that an applied root revoked, in the moments before its session ends
-  (D-307). Refused roots (`bad_input`, and refused by a device that a test server fed them): two
+  no root, for one that an applied root revoked, in the moments before its session ends
+  (D-307), and for one left out of a newer root it has not synced (it signs nothing, says "not
+  saved", and asks again only once it holds the newest root); a `stale_key` answer while another
+  device's root takes e + 1: the device never draws e + 2 by itself and says "not saved" (S4-M7). Refused roots (`bad_input`, and refused by a device that a test server fed them): two
   splits in a roster or in `recovery`; a `friends` root keeping the old split, carrying a code
-  key or revoking a device; a `friends` root with no new split and none to revoke; a sign-out,
-  `code` or `token` root dropping or adding a split; a share missing, twice or to a non-holder in
-  the batch; a `key.recovery` pushed as an op of its own. The author check (`conflict`, any
-  reason but `setup` and `reset`): a root from a device that an applied root revoked (a sign-out
-  root applied, the session not yet ended) or that holds no wrap of the root below. Never
+  key, revoking a device, a token, a code key or a split retired before, or naming a retired split
+  in its roster; a `friends` root with no new split and none to revoke; a sign-out,
+  `code` or `token` root dropping or adding a split or naming a retired one; a `recovery` entry
+  the roster does not name; a share missing, twice or to a non-holder in
+  the batch; a `key.share` outside a `friends` root's batch or naming another `rid`; a `key.recovery` pushed as an op of its own. The author check (`conflict`, E0e r9): a root of any reason, a reset too, from a device that an
+  applied root since the newest reset revoked (a sign-out root applied, the session not yet
+  ended), and a root of any reason but `setup` and `reset` from one that holds no wrap of the
+  root below; `setup` above epoch 1 `bad_input`; a reset by a device invited after the newest
+  reset applies. Never
   refused at the root's push: a holder that unfollowed or rotated its exchange key after `ok`
   (the root applies; that holder gets no share, notice or release, D-506, and D-502's remake
   offer shows). Races, each on the server and on a second device: a friends change against a
