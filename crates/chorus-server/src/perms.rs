@@ -1433,10 +1433,12 @@ fn private_chat(
 ///
 /// - For `message.send`, `message.forward`, and `message.edit`: folds all existing applied ops
 ///   for the message entity together with `o` through `chorus_core::model::project`, respecting
-///   per-field LWW clocks (so an offline edit whose `authors` lose LWW while `text` wins is judged
-///   against the surviving stored speakers) and implicit segment regeneration (an edit updating
-///   `authors` when no explicit `segments` field exists regenerates the implicit segment from the
-///   new `authors`). Empty author strings are filtered out so `""` counts as unattributed (D-272).
+///   per-field LWW clocks (so an offline edit whose `segments` lose LWW while `text` wins is judged
+///   against the surviving stored speakers). An edit can't change a message's `authors` or
+///   `attachments` (D-227, ENCRYPTION §3.3: sealed fields bind the creating op's values), so the fold
+///   keeps the creating op's `authors` and the implicit segment made from them; an edit attributes
+///   words only through `segments`. Empty author strings are filtered out so `""` counts as
+///   unattributed (D-272).
 /// - For `reaction.add` / `reaction.remove`: `payload.member_id`.
 fn attribution(conn: &Connection, o: &Op) -> anyhow::Result<Vec<Vec<String>>> {
     let p = &o.payload;

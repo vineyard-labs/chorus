@@ -596,8 +596,6 @@ fn only_the_attribution_a_projector_reads_counts_as_a_speaker() {
         ("message.send", json!({"channel_id": kept, "authors": [], "member_id": kai, "text": "x"})),
         ("message.send", json!({"channel_id": kept, "member_id": kai, "text": "x"})),
         ("message.forward", json!({"channel_id": kept, "authors": [], "member_id": kai})),
-        ("message.edit", json!({"message_id": target, "authors": [], "member_id": kai, "text": "x"})),
-        ("message.edit", json!({"message_id": target, "segments": [], "authors": [], "member_id": kai})),
         ("reaction.add", json!({"target_type": "message", "target_id": target, "emoji": "heart", "authors": [kai]})),
         (
             "reaction.add",
@@ -609,6 +607,15 @@ fn only_the_attribution_a_projector_reads_counts_as_a_speaker() {
     for (kind, payload) in ignored {
         let why = check(kind, payload.clone());
         assert!(why.as_deref().is_some_and(|w| w.contains(KEPT)), "{kind} {payload}: unattributed: {why:?}");
+    }
+    // An edit can't change a message's `authors` (D-227, ENCRYPTION §3.3): an edit's empty `authors`
+    // (and a `member_id` the projector ignores) leaves Kai's stored attribution, so it is judged as
+    // Kai, who may speak in Kai's kept chat
+    for payload in [
+        json!({"message_id": target, "authors": [], "member_id": kai, "text": "x"}),
+        json!({"message_id": target, "segments": [], "authors": [], "member_id": kai}),
+    ] {
+        assert_eq!(check("message.edit", payload.clone()), None, "message.edit {payload}: stays Kai's");
     }
     // a segment the projector stores with nobody is unattributed speech too
     let unattributed_segment = json!({"channel_id": kept, "authors": [kai], "text": "xy",

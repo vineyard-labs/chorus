@@ -504,8 +504,11 @@ any references); a brand-new entity id of `message.send`/`forward` or `channel.c
 create-only in G5, never G2–G4 (otherwise every new send would trigger §2.3). The target checks run
 whether or not the op changes anything, so an LWW-losing or no-op write on a hidden or closed target
 is still refused (Hydrogen H3). The fold uses the entity's history, the same `model::fold_message`
-devices run (D3), so a field whose clock loses is judged as lost and an authors-only edit regenerates
-the implicit segment (r6 Astra 5). The reference computes `diff` generically over the whole folded
+devices run (D3), so a field whose clock loses is judged as lost. An edit can't change a message's
+`authors` or `attachments` (D-227; ENCRYPTION §3.3 binds them into every sealed field), so the fold
+keeps the creating op's `authors` and their implicit segment, and an edit attributes words only
+through `segments`. (r6 Astra 5 had an authors-only edit regenerate the implicit segment; the E1
+merge reconciled that with D-227, which takes precedence.) The reference computes `diff` generically over the whole folded
 world; the server's `access::effects(kind, history, op)` is per kind; the differential test compares
 them.
 

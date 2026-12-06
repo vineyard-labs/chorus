@@ -619,10 +619,18 @@ fn group_c_folded_speaker_and_repeat_send_matrix() {
         ] {
             let (code, _) = w.refusal(&a, kind, &scope, &entity, payload.clone());
             assert_eq!(code, "bad_request", "{kind} empty-string author must be refused by validate_new");
+            // An edit can't change a message's top-level `authors` (D-227, ENCRYPTION §3.3): the
+            // projector keeps the creating op's, so an edit's `[""]` there names no speaker and only
+            // validation refuses it. Everything the projector stores is judged below.
+            let inert = kind == "message.edit" && payload.get("segments").is_none();
             // Defense-in-depth: even bypassing validate_new (e.g. restore path), perms refuses it as unattributed (D-272).
             let t = w.at();
             let raw = make_op(w.id(), kind, &scope, Some(&entity), t, 40, payload);
             let denied = perms::write_denied(&w.c, &a, &raw).unwrap();
+            if inert {
+                assert_eq!(denied, None, "{kind}: the stored attribution stays June's (D-227)");
+                continue;
+            }
             assert!(
                 denied.as_deref().is_some_and(|why| why.contains(EXCLUDED)),
                 "{kind} empty-string author must be refused by perms::write_denied: {denied:?}"
@@ -658,7 +666,9 @@ fn group_c_folded_speaker_and_repeat_send_matrix() {
         let t_send = w.at();
         let t_edit = t_send + 200;
 
-        // Push early edit (HLC t_edit) BEFORE send arrives -> must be held (`unknown_parent`, retry=true)
+        // Push early edit (HLC t_edit) BEFORE send arrives -> must be held (`unknown_parent`, retry=true).
+        // It attributes its words to Kai through `segments`: an edit can't change the top-level
+        // `authors` (D-227), but it does rewrite the segments.
         let early_edit = make_op(
             w.id(),
             "message.edit",
@@ -666,7 +676,8 @@ fn group_c_folded_speaker_and_repeat_send_matrix() {
             Some(&msg_id),
             t_edit,
             41,
-            json!({"message_id": msg_id, "text": "blocked", "authors": [kai], "entities": []}),
+            json!({"message_id": msg_id, "text": "blocked", "entities": [],
+                   "segments": [{"offset": 0, "length": 7, "authors": [kai]}]}),
         );
         let (ack, accepted) = ingest::accept(&w.c, &session(&a, t_edit), early_edit.clone(), t_edit, false).unwrap();
         assert!(accepted.is_none(), "is_dm={is_dm}: early edit must not be accepted before its send");
@@ -785,7 +796,8 @@ fn group_c_folded_speaker_and_repeat_send_matrix() {
         assert!(ack.error.as_ref().is_some_and(|e| e.message.contains(EXCLUDED)), "{ack:?}");
         assert_eq!(stored_text(&w, &m1), "v1");
 
-        // Control: edit at T+400 wins all fields -> folded attribution is [June] -> permitted
+        // An edit at T+400 wins text and segments, but the message's own `authors` stay Kai's: an
+        // edit can't give a message to other authors (D-227, ENCRYPTION §3.3), so it is refused too.
         let edit_400 = make_op(
             w.id(),
             "message.edit",
@@ -801,11 +813,13 @@ fn group_c_folded_speaker_and_repeat_send_matrix() {
                 "segments": [{"offset": 0, "length": 5, "authors": [june]}],
             }),
         );
-        assert!(ingest::accept(&w.c, &session(&a, t_base + 400), edit_400, t_base + 400, false).unwrap().1.is_some());
-        assert_eq!(stored_text(&w, &m1), "clean");
-        assert_eq!(stored_authors(&w, &m1), vec![june.clone()]);
+        let (ack, accepted) = ingest::accept(&w.c, &session(&a, t_base + 400), edit_400, t_base + 400, false).unwrap();
+        assert!(accepted.is_none(), "the stored Kai attribution stays: {ack:?}");
+        assert!(ack.error.as_ref().is_some_and(|e| e.message.contains(EXCLUDED)), "{ack:?}");
+        assert_eq!(stored_text(&w, &m1), "v1");
+        assert_eq!(stored_authors(&w, &m1), vec![kai.clone()]);
 
-        // 3b. Inverse implicit-segment regeneration: message without explicit `segments` re-attributed to June
+        // 3b. An authors-only edit changes nothing stored (D-227), with or without explicit segments
         let room2 = w.channel(&a, &space, "text", "room2", json!({}));
         let m_implicit = w.say(&a, &space, &room2, &[&kai], "kai wrote");
         let m_explicit = {
@@ -826,10 +840,13 @@ fn group_c_folded_speaker_and_repeat_send_matrix() {
             id
         };
         w.pref(&a, &format!("chat_exclude:{room2}"), json!([kai]));
-        // Implicit segment: changing `authors` to `[june]` regenerates the implicit segment as `[june]` -> MUST BE ACCEPTED!
-        w.op(&a, "message.edit", &scope, &m_implicit, json!({"message_id": m_implicit, "authors": [june]}));
-        assert_eq!(stored_authors(&w, &m_implicit), vec![june.clone()]);
-        assert_eq!(stored_seg_authors(&w, &m_implicit), vec![june.clone()]);
+        // Implicit segment: an edit's `authors` is not stored, so the implicit segment stays Kai's and
+        // the edit is judged as Kai speaking in a chat closed to Kai -> refused, nothing changes
+        let why =
+            w.refused(&a, "message.edit", &scope, &m_implicit, json!({"message_id": m_implicit, "authors": [june]}));
+        assert!(why.contains(EXCLUDED), "the implicit [Kai] segment stays: {why}");
+        assert_eq!(stored_authors(&w, &m_implicit), vec![kai.clone()]);
+        assert_eq!(stored_seg_authors(&w, &m_implicit), vec![kai.clone()]);
         // Explicit segment: changing only `authors` leaves explicit `[kai]` segment -> MUST BE REFUSED!
         let why =
             w.refused(&a, "message.edit", &scope, &m_explicit, json!({"message_id": m_explicit, "authors": [june]}));
