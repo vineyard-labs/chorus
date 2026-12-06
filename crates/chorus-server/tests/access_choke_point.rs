@@ -297,6 +297,10 @@ const RULES: &[Rule] = &[
             },
             AllowEntry { file: "crates/chorus-core/src/op.rs", reason: "core op schema field & thread validation" },
             AllowEntry {
+                file: "crates/chorus-core/src/seal/classes.rs",
+                reason: "E1 seal class table: `channel.create`'s `parent_message_id` is a plain payload path (ENCRYPTION §2.2), a classification row, not a walk",
+            },
+            AllowEntry {
                 file: "crates/chorus-core/src/sync.rs",
                 reason: "ACCESS-core-deps: `sync::deps` payload field extraction (`parent_message_id`, `reply_to`, `forward_of_id`, `channel_id`) for the parent-state lattice",
             },
