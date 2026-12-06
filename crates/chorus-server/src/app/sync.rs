@@ -169,7 +169,7 @@ fn close_below_gate(s: &AppState, account: &str, needs: &[String]) {
     let sockets = s.sockets();
     if let Some(list) = sockets.by_account.get(account) {
         for (_, close, caps) in list {
-            if !chorus_core::sync::gates_met(caps, needs) {
+            if crate::accounts::below(caps, needs) {
                 close.notify_one();
             }
         }
@@ -1716,7 +1716,7 @@ pub(crate) fn fan_out(
             Some(n) => n,
             None => needs.entry(p.account.clone()).or_insert(crate::accounts::needs(conn, &p.account)?),
         };
-        Ok(!chorus_core::sync::gates_met(&p.caps, n))
+        Ok(crate::accounts::below(&p.caps, n))
     };
     let mut gates: HashMap<String, bool> = HashMap::new();
     let mut seen: HashMap<(String, bool, i64), bool> = HashMap::new();

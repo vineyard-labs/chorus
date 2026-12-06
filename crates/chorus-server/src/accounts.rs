@@ -258,7 +258,13 @@ pub fn sealed_at(conn: &Connection, account: &str) -> anyhow::Result<Option<i64>
 /// Whether a device of `account` stating `caps` is below its account's gate (§9.1, D-487): the
 /// account needs something the device does not state.
 pub fn below_gate(conn: &Connection, account: &str, caps: &[String]) -> anyhow::Result<bool> {
-    Ok(!chorus_core::sync::gates_met(caps, &needs(conn, account)?))
+    Ok(below(caps, &needs(conn, account)?))
+}
+
+/// [`below_gate`] with the account's needs already read (a fan-out reads them once per batch): the
+/// server's one comparison of caps with needs (core `sync::gates_met`).
+pub fn below(caps: &[String], needs: &[String]) -> bool {
+    !chorus_core::sync::gates_met(caps, needs)
 }
 
 /// The capabilities `device` stated in its latest hello (`device.caps`), which its REST writes

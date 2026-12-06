@@ -674,6 +674,80 @@ const RULES: &[Rule] = &[
             reason: "the convergence simulator's `MemServer` builds its own acks from core rules, not from `perms`",
         }],
     },
+    // ── E2a (ENCRYPTION §9.1, §4.8, D-443): the version gate's and the key records' one places ──
+    // `account.needs` and `account.sealed_at` are read and written through `accounts` only
+    // (`needs`, `sealed_at`, `below_gate`, `mark_sealed`, `reset_sealed`).
+    Rule {
+        name: "account.needs / account.sealed_at SQL: only `accounts`",
+        fn_allow: &[],
+        patterns: &[
+            MatchKind::StringWordsAll(&["needs", "account"]),
+            MatchKind::StringWordsAll(&["sealed_at", "account"]),
+        ],
+        allow: &[AllowEntry {
+            file: "crates/chorus-server/src/accounts.rs",
+            reason: "the one reader and writer of the account's sealed state (E2a)",
+        }],
+    },
+    // "Does this op hold an envelope" is core's `seal::op::holds_envelope`; the server asks it only
+    // through `visibility::gate_passes` (the version gate's device filter).
+    Rule {
+        name: "an op holding an envelope: only `seal::op::holds_envelope`, asked by `visibility::gate_passes`",
+        fn_allow: &[FnAllow {
+            file: "crates/chorus-server/src/visibility.rs",
+            func: "gate_passes",
+            reason: "the version gate's one device filter (ENCRYPTION §9.1)",
+        }],
+        patterns: &[MatchKind::CodeWord("holds_envelope"), MatchKind::CodeWord("looks_sealed")],
+        allow: &[
+            AllowEntry { file: "crates/chorus-core/src/seal/envelope.rs", reason: "defines `looks_sealed`" },
+            AllowEntry {
+                file: "crates/chorus-core/src/seal/op.rs",
+                reason: "defines `holds_envelope`; the sealed op reader's own envelope checks",
+            },
+            AllowEntry {
+                file: "crates/chorus-core/src/seal/classes.rs",
+                reason: "classifies a value that may be sealed (a quote's text, a reference's name)",
+            },
+        ],
+    },
+    // The comparison of a device's caps with its account's needs.
+    Rule {
+        name: "caps against needs: only `accounts::below` (core `sync::gates_met`)",
+        fn_allow: &[FnAllow {
+            file: "crates/chorus-server/src/accounts.rs",
+            func: "below",
+            reason: "the server's one comparison (E2a)",
+        }],
+        patterns: &[MatchKind::CodeWord("gates_met")],
+        allow: &[
+            AllowEntry { file: "crates/chorus-core/src/sync.rs", reason: "defines `gates_met`" },
+            AllowEntry {
+                file: "crates/chorus-core/src/access/reference/gates.rs",
+                reason: "the reference's independent `g1_seal_gate` (§3.3: the reference reimplements nothing of the server)",
+            },
+        ],
+    },
+    // The key tables and the Links are written by `keys` alone (its projection, the seal-key route,
+    // the Link routes); a purge erases Links through the registry and a rebuild clears `DERIVED`.
+    Rule {
+        name: "key_root / key_wrap / key_device / key_recovery / device_link writes: only `keys`",
+        fn_allow: &[],
+        patterns: &[
+            MatchKind::StringWordWithAny { anchor: "key_root", companions: &["INSERT", "UPDATE", "DELETE"] },
+            MatchKind::StringWordWithAny { anchor: "key_wrap", companions: &["INSERT", "UPDATE", "DELETE"] },
+            MatchKind::StringWordWithAny { anchor: "key_device", companions: &["INSERT", "UPDATE", "DELETE"] },
+            MatchKind::StringWordWithAny { anchor: "key_recovery", companions: &["INSERT", "UPDATE", "DELETE"] },
+            MatchKind::StringWordWithAny { anchor: "device_link", companions: &["INSERT", "UPDATE", "DELETE"] },
+        ],
+        allow: &[
+            AllowEntry { file: "crates/chorus-server/src/keys.rs", reason: "the one writer (E2a)" },
+            AllowEntry {
+                file: "crates/chorus-server/src/data_locations.rs",
+                reason: "the purge's erase rules for an account's Links (D-457)",
+            },
+        ],
+    },
 ];
 
 fn in_ranges(pos: usize, ranges: &[(usize, usize)]) -> bool {
