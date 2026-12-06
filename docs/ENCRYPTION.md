@@ -4857,7 +4857,9 @@ Setting up:
    only under `replaces_mac`: a `shares` record whose `replaces_mac` is missing or fails is
    not a split (it is never held, current or retired by this device) and shows in Sync issues
    ("A recovery friends record from the server failed its check"), so a server that swaps or
-   strips `replaces` can only make a split fail, never make an old split current again.
+   strips `replaces` can only make a record fail, which does no more than withholding it (the
+   split it would replace stays current, as before a new split is seen); it can never make a
+   device take the newer split for the replaced one or name it in `revoked`.
 3. Splits `Kf` into three shares; `key.share {rid, to: account:B/<kid>, x: 1, c}` and so on,
    each to the exchange key of the holder's current applied root, the holders' `x` being 1 to
    `holders` in some order. Steps 2 and 3 are one push batch, applied whole or refused whole
