@@ -403,6 +403,14 @@ custody. The active receipt private key has separate custody. A device-only unsi
 backup cannot restore authority under the future gate. Phase 1 defines the format. Current backup
 and restore commands continue to use format 1.
 
+**A Link in an older backup (E2a, ENCRYPTION §5.2).** A device invite that carried a Link keeps it
+in `device_link`: the account's root wrapped under a secret that only the invite URL's fragment ever
+held, which the server never sees. A root applied later marks the Link `expired`, but an older local
+backup taken while it was `pending` still holds it (an account purge deletes it from the live
+database and the next backup, not from older ones). Restoring that backup gives nobody the root: the
+wrap opens only with the fragment's secret, and a restored `pending` Link whose invite's day has passed
+reads `expired`.
+
 ### Offsite backups are parked (D-466)
 
 Offsite backups are parked (D-466); copy the local backup directory off the machine yourself until

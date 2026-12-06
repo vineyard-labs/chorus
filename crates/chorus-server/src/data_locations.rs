@@ -395,7 +395,8 @@ pub const TABLES: &[Table] = &[
             (TargetKind::Op, "a link belongs to its account's device invite; purging one op leaves it"),
             (TargetKind::Message, "a link belongs to its account's device invite; purging one message leaves it"),
         ],
-        export: None,
+        // the account's own Links (a wrap only the URL fragment's secret opens)
+        export: Some("account_id=?1"),
     },
     Table {
         name: "invite",

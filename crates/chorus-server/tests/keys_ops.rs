@@ -48,6 +48,10 @@ struct World {
 fn world() -> World {
     let mut c = db::open_memory().unwrap();
     db::migrate(&mut c).unwrap();
+    world_on(c)
+}
+
+fn world_on(c: Connection) -> World {
     let (good, good2) = keys();
     for a in [A, B] {
         c.execute("INSERT INTO account(id, kind, created_at) VALUES (?1, 'system', 0)", [a]).unwrap();
@@ -693,4 +697,60 @@ fn a_rebuild_tolerates_stored_records_the_checks_would_refuse() {
     assert_eq!(after, before, "the legacy rows project nothing and the rebuild reproduces the rest");
     assert_eq!(accounts::needs(&w.c, A).unwrap(), vec!["seal1".to_string()]);
     assert!(accounts::sealed_at(&w.c, A).unwrap().is_some());
+}
+
+/// Every key table and the accounts' sealed state, as text, for comparing two databases.
+fn key_state(c: &Connection) -> Vec<String> {
+    let mut out = Vec::new();
+    for sql in [
+        "SELECT account_id, epoch, kid, p, reason, at, kid_prev, exchange_alg, sign_alg, roster, revoked, op_id FROM key_root ORDER BY 1, 2",
+        "SELECT account_id, kid, to_name, c, proof, op_id FROM key_wrap ORDER BY 1, 2, 3",
+        "SELECT device_id, account_id, epoch, seal_alg, seal_public, link, mac, op_id FROM key_device ORDER BY 1",
+        "SELECT account_id, rid, kind, alg, public_key, epoch, mac, op_id FROM key_recovery ORDER BY 1, 2",
+        "SELECT id, sealed_at, needs FROM account ORDER BY 1",
+    ] {
+        let mut st = c.prepare(sql).unwrap();
+        let n = st.column_count();
+        let rows = st
+            .query_map([], |r| {
+                (0..n)
+                    .map(|i| r.get::<_, rusqlite::types::Value>(i).map(|v| format!("{v:?}")))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .unwrap();
+        for row in rows {
+            out.push(row.unwrap().join("|"));
+        }
+    }
+    out
+}
+
+/// A rebuild and a `rebuild_swap` (a fresh file, `account` copied as it is) both reproduce the key
+/// tables, `sealed_at` and `needs` from the log (ENCRYPTION §4.8, §9.1).
+#[test]
+fn a_rebuild_and_a_rebuild_swap_reproduce_the_keys_and_the_sealed_state() {
+    let dir =
+        std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("keys-ops-{:016x}", rand::random::<u64>()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("chorus.db");
+    let mut c = db::open(&path).unwrap();
+    db::migrate(&mut c).unwrap();
+    let mut w = world_on(c);
+    assert_eq!(w.push("key.root", base("key.root")), "ok");
+    assert_eq!(w.push("key.recovery", base("key.recovery")), "ok");
+    let (_, good2) = keys();
+    let approval = json!({"device_id": "dev_beta", "epoch": 1, "seal_alg": "p256", "seal_public": good2,
+        "approval": {"c": "A".repeat(167), "proof": "A".repeat(43)}, "mac": "A".repeat(43)});
+    assert_eq!(w.push("key.device", approval), "ok");
+    assert_eq!(w.push("key.root", next_root(2)), "ok");
+    let before = key_state(&w.c);
+    assert!(before.iter().any(|r| r.contains("seal1")), "sealed: {before:?}");
+    project::rebuild(&mut w.c).unwrap();
+    assert_eq!(key_state(&w.c), before, "a rebuild reproduces them");
+    drop(w);
+    project::rebuild_swap(&path).unwrap();
+    let c = db::open(&path).unwrap();
+    assert_eq!(key_state(&c), before, "a rebuild_swap reproduces them");
+    drop(c);
+    let _ = std::fs::remove_dir_all(&dir);
 }
