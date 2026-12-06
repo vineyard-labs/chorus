@@ -2195,10 +2195,16 @@ the following people:
   verify their current exchange key before proposing the two-account roster.
 - DM with one present participant (D-505; stage 3 amendment, E0e r3, needs two-family review):
   when the other person has left the DM (their `space.leave` is applied and they have not come
-  back) and the one still in it then lost every key and started over, that one may start new
-  chat keys for themselves alone, regardless of who created the DM. Eligibility is the same
-  condition over the one present participant: no exchange key on its current root chain since
-  its latest applied `reset` was given the current secret. The person who left does not count
+  back) and the one still in it has lost every key and started over (before or after the
+  leave), that one may start new chat keys for themselves alone, regardless of who created the
+  DM. Eligibility is the same condition over the one present participant, and the server checks
+  exactly it (E0e r4): it has an applied `reset`, and no exchange key on its current root chain
+  since its latest applied `reset` was given the current secret, by a roster wrap or a detached
+  grant. When the reset happened beside the current epoch does not matter: the current epoch
+  may have been written after it, for example the `revoke` successor the other person's device
+  wrote on learning of the reset, listing the remaining person with no wrap, before they left
+  (§4.4 Retired wraps). A remaining person who never reset is not offered it (the owner's
+  answer covers one who lost every key); they start over first (§5.9). The person who left does not count
   for it, even if their keys still open the current secret (their `leave` successor may never
   have been written, since the remaining person lost the keys that would write it): they are
   not present, so they can neither give the key back nor receive the new one. Their leave must
@@ -2249,10 +2255,12 @@ any exchange key given the parent secret for that account, including by a detach
 and at least one reset must follow the parent. For a DM with one present participant (D-505)
 verify that the starter is the DM's only present account (the other account's `space.leave`
 applied, with no participation of it since), `members` is exactly `[[starter, member]]`, the
-starter has an applied reset that follows the parent and supersedes every exchange key of the
-starter given the parent secret (by the parent's `grants` or a detached grant), and `grants`
-is one wrap, to the starter's current exchange key; the departed account's keys are not
-checked. In every case require all sources `admit`, a
+starter has an applied reset and no exchange key on its current root chain since its latest
+applied reset was given the parent secret (by the parent's `grants` or a detached grant),
+the device's condition word for word, with no order between that reset and the parent (E0e
+r4: the parent may be a `revoke` successor written after the reset with the starter
+unwrapped), and `grants` is one wrap, to the starter's current exchange key; the departed
+account's keys are not checked. In every case require all sources `admit`, a
 fresh kid, next epoch and exact current parent. The applied restart wraps to its starter's
 current key, so a second restart on its segment is refused until the eligibility holds again:
 an ordinary root change of the starter keeps that key on its chain, and only a later reset
@@ -2726,8 +2734,12 @@ messages until a member uses Give keys. Previously held keys remain readable.
     keys, A sees the warned copy naming @b and confirms, and a restart for `[[A, member]]` with
     one wrap to A's current exchange key applies; A writes and reads in the same DM, and B's
     keys open nothing new. Refuse (`conflict`): a proposal while B is still present (both
-    present: two resets needed, `dm_both_reset_restart`), one naming B in `members`, one whose
-    only reset of A precedes the parent, a second restart after A's ordinary `signout` root.
+    present: two resets needed, `dm_both_reset_restart`), one naming B in `members`, one where
+    A reset before E5 and E5 (or a detached grant) wrapped an exchange key of A's reset chain,
+    one from an A that never reset, a second restart after A's ordinary `signout` root. Accept
+    (E0e r4): A resets while B is present; B's device, not having accepted A's reset, writes
+    the `revoke` successor E6 listing A with no wrap; B then leaves. A's device offers the
+    restart on parent E6 and the server applies it, though A's reset precedes E6.
     While A's device has not synced B's applied leave, nothing is offered. B comes back: B's
     device does not refute the restart, gets the new segment only when A's device gives it,
     then accepts A's reset and opens the warned Ask; B's old keys still open E5. A shared or
