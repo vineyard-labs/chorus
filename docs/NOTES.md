@@ -4772,3 +4772,37 @@ id-addressed coordinates. E1 fixtures use the signed §2.2 decimal positions and
 order. E3/E5 own acceptance, projection and emission. If persisted copies using the old
 coordinates are discovered, resolve compatibility before using the new coordinates on those
 records.
+
+## E1 merge: the web keyring is fenced (2026-12-06, Claude Opus 5.5)
+
+Lane E kept the web keyring (`web/src/lib/seal/keyring.ts`, `keyring-read.ts`) in an IndexedDB
+database of its own, `chorus-keys`. Integration's D-481 fencing scan
+(`crates/chorus-server/tests/fenced_writes_choke_point.rs`) allows nothing but `sync/persist.ts` to
+reach IndexedDB, so the merge failed it with no textual conflict. The orchestrator's rule was an
+allow-list entry only if every keyring write is add-only or idempotent per key id and the database
+closes on `versionchange`. The second held (`blocking()` closed the connection). The first did not:
+a `keys` row is idempotent (the kid is `kidSecret` of the same secret both halves derive from), and
+`sealed_scopes` is add-only, but `pins` is replaced when the person accepts a new key (ENCRYPTION
+§4.7) and `device` is one overwritten record. A tab that lost the lock could have put an older pin
+over a newer one. So the keyring now writes through the fenced writer:
+
+- Its records are rows of the replica database's `kv`: `seal-key:<kid>`, `seal-device`,
+  `seal-pin:<account>`, `seal-scope:<scope>` (all under `persist.KEYRING_PREFIX`). An IndexedDB
+  transaction cannot span two databases, so a fence check in `chorus` could never cover a write in
+  `chorus-keys`. Same database, no schema change and no version bump (`kv` takes any key).
+- `persist.ts` stores and returns them unread: `keyringPut` / `keyringErase` are `write(['kv'],
+  fence, …)`; `keyringGet`, `keyringFind` (cursor presence, for a pin's "no row" vs "unreadable
+  row") and `keyringScan` are plain reads, which the service worker can make too.
+- `indexedDbBackend(fence)` takes the writing tab's fence (E3 chooses which: the syncing tab's grant
+  or `onBehalf('device', …)`); `openKeyring(backend)` has no default. A lost fence or a wipe since
+  refuses the write whole (`FenceLost`): `keyring-indexeddb.test.ts`, "writes nothing once another
+  tab claimed the lock".
+- `wipe()` (D-152) clears the keyring with the rest of `kv`; `eraseAll` and its blocked-delete path
+  are gone, and `Keyring.erase()` deletes only the keyring rows, fenced.
+- `allKeysForRole` scans the `seal-key:` rows and filters by role after validation (no index; a
+  device holds few keys).
+
+This matches ENCRYPTION §4.10's later design, where the keyring entries are vault records in the
+same database written only by the tab holding the `chorus-active` lock. Nothing in the app calls the
+keyring yet (E3 wires it), so no stored data moves.
+

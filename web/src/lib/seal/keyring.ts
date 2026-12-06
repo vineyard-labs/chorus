@@ -1,6 +1,7 @@
 // The web device's key store (ENCRYPTION.md §4.10): the device's own seal and signing keys, and the
-// two non-extractable AES keys per key id the keyring learns, in the `chorus-keys` IndexedDB
-// database that the service worker also reads (see `keyring-read.ts` for the read half).
+// two non-extractable AES keys per key id the keyring learns, as rows of the replica database's `kv`
+// store (`sync/persist.ts`), which the service worker also reads (see `keyring-read.ts` for the read
+// half). Every write goes through persist's fenced `write` with the writing tab's fence (D-481).
 //
 // RAW SECRETS are never stored, and neither is a handle: a record holds each half's `CryptoKey`
 // beside the purpose it was derived for, and every read rebuilds the handle through `adoptHandle`.
@@ -17,7 +18,7 @@
 //
 // The keyring is a cache: everything in it can be rebuilt from the root and the log, except the
 // pins of other accounts' keys (§4.7) and the scopes the device has seen sealed (§9.2), which live
-// in their own stores here so they go with it when it is erased (D-152).
+// beside the keys so they go with them when the copy is wiped (D-152).
 //
 // IndexedDB is behind `KeyringBackend`, a handful of methods; the IndexedDB implementation is below
 // and a test can pass an in-memory one (and `keyring-indexeddb.test.ts` runs the real one over
@@ -34,16 +35,18 @@ import {
 } from './crypto';
 import { bytesEqual, clearBytes } from './bytes';
 import { attachedLength, isKeyOfShape, inputs } from './boundary';
-import { KEYRING_DB, closeKeysDb, openKeysDb, readKey, readKeys, storedKey, wantedKids } from './keyring-read';
-import type { KeyringStoreName, StoredKey } from './keyring-read';
+import { DEVICE_ROW, KEY_ROW, PIN_ROW, SCOPE_ROW, readKey, readKeys, storedKey, wantedKids } from './keyring-read';
+import type { StoredKey } from './keyring-read';
+import { keyringErase, keyringFind, keyringGet, keyringPut, keyringScan } from '../sync/persist';
+import type { Fence } from '../sync/persist';
 import type { Bytes } from './bytes';
 import type { ExchangeKey, SigningKey } from './device';
 import { adoptHandle, isAesKey, isHandleOf, isHeld, issueHeld, keyOf } from './handles';
 import type { SealKey } from './keys';
 import { SealError } from './errors';
 
-export { KEYRING_DB, KEYRING_VERSION, storedKey } from './keyring-read';
-export type { KeyringStoreName, StoredHalf, StoredKey, StoredKeyHandle } from './keyring-read';
+export { DEVICE_ROW, KEY_ROW, PIN_ROW, SCOPE_ROW, storedKey } from './keyring-read';
+export type { StoredHalf, StoredKey, StoredKeyHandle } from './keyring-read';
 export { readKey, readKeys } from './keyring-read';
 
 /** The device's own keys, kept as one record: the exchange key and the signing key of `device.ts`. */
@@ -157,8 +160,9 @@ export interface KeyringBackend {
   getPin(account: string): Promise<Pin | undefined>;
   markSealed(scope: string): Promise<void>;
   isSealed(scope: string): Promise<boolean>;
-  /** Every key, pin and sealed scope gone (D-152); `onBlocked` says another context still holds it. */
-  erase(onBlocked?: () => void): Promise<void>;
+  /** Every key, pin and sealed scope gone, in one write. (Signing out wipes the whole copy, D-152,
+   * which takes them with the rest.) */
+  erase(): Promise<void>;
 }
 
 /** The keyring as the app uses it: the backend's methods, with the store's own checks. */
@@ -173,7 +177,7 @@ export interface Keyring {
   getPin(account: string): Promise<Pin | undefined>;
   markSealed(scope: string): Promise<void>;
   isSealed(scope: string): Promise<boolean>;
-  erase(onBlocked?: () => void): Promise<void>;
+  erase(): Promise<void>;
 }
 
 /**
@@ -364,29 +368,33 @@ async function checkedDevice(records: unknown): Promise<DeviceRecords> {
 }
 
 /**
- * The IndexedDB backend. Each call opens (once) the shared `chorus-keys` connection; reads go
- * through `keyring-read.ts`, so the page and the service worker agree on the records.
+ * The IndexedDB backend: rows of the replica database's `kv` (`KEY_ROW` + kid, `DEVICE_ROW`,
+ * `PIN_ROW` + account, `SCOPE_ROW` + scope). Every write is persist's fenced `write` under `fence`,
+ * the writing tab's (the syncing tab's grant, or a write on behalf of the device, D-481): a tab the
+ * lock was taken from, or a copy wiped since, writes nothing (`FenceLost`), so it cannot put an older
+ * device record, pin or key over a newer one. Reads go through `keyring-read.ts`, so the page and the
+ * service worker agree on the records.
  *
  * The backend is the *store*: it writes what the keyring validated and returns what is on disk.
  * `deviceRecords` (a P-256 key agreement and a signature) runs once in `openKeyring`, not again
  * here; a record read back is validated there, so a corrupt one is still a miss.
  */
-export function indexedDbBackend(): KeyringBackend {
+export function indexedDbBackend(fence: Fence): KeyringBackend {
   return {
     async putKey(record) {
       // checked, and so copied to its whitelisted fields, before the first await
       const checked = storedKey(record);
       if (!checked) throw new SealError('bad_input');
-      await (await openKeysDb()).put('keys', checked);
+      await keyringPut(KEY_ROW + checked.kid, checked, fence);
     },
     getKey: (kid) => readKey(kid),
     getKeys: (kids) => readKeys(kids),
     async allKeysForRole(role) {
-      const d = await openKeysDb();
-      const rows: unknown[] = await d.getAllFromIndex('keys', 'by_role', role);
+      // a device holds few keys: every key row, read in one transaction, filtered after validation
+      const rows = await keyringScan(KEY_ROW);
       return rows.flatMap((row) => {
         const record = storedKey(row);
-        return record ? [record] : [];
+        return record && record.role === role ? [record] : [];
       });
     },
     async putDevice(records) {
@@ -400,20 +408,21 @@ export function indexedDbBackend(): KeyringBackend {
         throw new SealError('bad_input');
       }
       try {
-        await (await openKeysDb()).put('device', snapshot, 'device');
+        await keyringPut(DEVICE_ROW, snapshot, fence);
       } finally {
         clearBytes(snapshot.exchange.publicPoint, snapshot.exchange.spki, snapshot.signing.spki);
       }
     },
     async getDevice() {
-      return (await (await openKeysDb()).get('device', 'device')) as DeviceRecords | undefined;
+      const [row] = await keyringGet([DEVICE_ROW]);
+      return row as DeviceRecords | undefined;
     },
     async putPin(account, pin) {
       // only the public statement is stored: the projection reads the listed members once, before
       // the first await, never reads a secret beside them, and checks it is this account's (laneB
       // E1 Astra B6, fix-r3 R2)
       const statement = projectPin(pin, account);
-      await (await openKeysDb()).put('pins', statement, account);
+      await keyringPut(PIN_ROW + account, statement, fence);
     },
     async getPin(account) {
       // §4.7, F5, R2: IndexedDB answers `undefined` for a missing row *and* for a row another
@@ -421,24 +430,23 @@ export function indexedDbBackend(): KeyringBackend {
       // than from a value; a row that is there but does not project, or names another account, is
       // an unreadable pin, never a miss. A miss is the only answer that means first use, and
       // returning it for a damaged row would silently re-pin whatever the server shows now.
-      const db = await openKeysDb();
-      // one readonly transaction, one cursor at the account's key: `idb` hands the cursor back as a
-      // promise, and a `null` cursor is the only proof that the row is absent
-      const cursor = await db.transaction('pins', 'readonly').objectStore('pins').openCursor(IDBKeyRange.only(account));
-      if (cursor === null) return undefined;
+      // `keyringFind` reads presence with a cursor at the row's name: a missing cursor is the only
+      // proof that the row is absent.
+      const row = await keyringFind(PIN_ROW + account);
+      if (!row.found) return undefined;
       try {
-        return projectPin(cursor.value, account);
+        return projectPin(row.value, account);
       } catch {
         throw new SealError('bad_input');
       }
     },
     async markSealed(scope) {
-      await (await openKeysDb()).put('sealed_scopes', scope, scope);
+      await keyringPut(SCOPE_ROW + scope, scope, fence);
     },
     async isSealed(scope) {
-      return (await (await openKeysDb()).getKey('sealed_scopes', scope)) !== undefined;
+      return (await keyringFind(SCOPE_ROW + scope)).found;
     },
-    erase: (onBlocked) => eraseAll(onBlocked),
+    erase: () => keyringErase(fence),
   };
 }
 
@@ -449,9 +457,10 @@ export function indexedDbBackend(): KeyringBackend {
  * the stored halves; every read validates the record and rebuilds the handles, so a corrupt cache
  * entry is a miss here too.
  *
- * `openKeyring()` with no argument is the IndexedDB store. The argument exists for the tests.
+ * `openKeyring(indexedDbBackend(fence))` is the IndexedDB store, writing under the caller's fence;
+ * a test can pass an in-memory backend.
  */
-export async function openKeyring(backend: KeyringBackend = indexedDbBackend()): Promise<Keyring> {
+export async function openKeyring(backend: KeyringBackend): Promise<Keyring> {
   return {
     async putKey(record) {
       await backend.putKey(storedFromRecord(record));
@@ -512,56 +521,6 @@ export async function openKeyring(backend: KeyringBackend = indexedDbBackend()):
       await backend.markSealed(scope);
     },
     isSealed: (scope) => (typeof scope === 'string' && scope.length > 0 ? backend.isSealed(scope) : Promise.resolve(false)),
-    erase: (onBlocked) => backend.erase(onBlocked),
+    erase: () => backend.erase(),
   };
-}
-
-/**
- * Erase every key: signing out deletes the whole database (§4.10, D-152), not one store at a time.
- *
- * What `deleteDatabase` guarantees: the deletion is one request, it removes the database as a
- * whole, and the promise resolves only when the database is gone — a page closed mid-way leaves
- * either the old database or none, never a half-erased one. To make that hold even when the
- * deletion is blocked, the stores are cleared first: a `readwrite` transaction is atomic, so after
- * it there is no key left to find, and the delete that follows makes the database itself go. The
- * clear is best effort: a database too new for this build, or one missing a store, still gets
- * deleted rather than staying on disk with the keys in it.
- *
- * What it does not guarantee: (1) it cannot finish while another context (a second tab, the service
- * worker) holds the database open — the request waits until that connection closes, so a tab left
- * open keeps the file, and `onBlocked` is called when that happens so the caller can tell the person
- * to close it (`versionchange` closes a context that uses `openKeysDb`, so it is an old or foreign
- * connection that blocks); (2) it is not a secure erase: the browser may keep the bytes in its file
- * until it reuses the space; (3) handles other contexts already hold in memory stay usable — they
- * hold no secret, but they open what they opened; (4) anything can recreate the database afterwards,
- * so a signed-out page must also drop its handles.
- */
-export async function eraseAll(onBlocked?: () => void): Promise<void> {
-  try {
-    // 1. clear every store, atomically, so nothing is readable even if the delete stays blocked
-    const d = await openKeysDb();
-    const stores: KeyringStoreName[] = ['keys', 'device', 'pins', 'sealed_scopes'];
-    const tx = d.transaction(stores, 'readwrite');
-    await Promise.all([...stores.map((s) => tx.objectStore(s).clear()), tx.done]);
-  } catch {
-    // best effort: deleting the database is what must happen, and it does not depend on this
-  } finally {
-    // 2. drop our connection (a connection of our own would block our own delete)
-    await closeKeysDb().catch(() => undefined);
-  }
-  // 3. delete the database and wait until it is gone; blocked by another open connection, this
-  //    calls `onBlocked` and stays pending until that one closes (the promise's documented behaviour)
-  await deleteDatabase(KEYRING_DB, onBlocked);
-}
-
-/** `deleteDatabase` as a promise: resolves when the database is gone (§4.10, D-152). */
-function deleteDatabase(name: string, onBlocked?: () => void): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const request = indexedDB.deleteDatabase(name);
-    request.onsuccess = () => resolve();
-    request.onerror = () => reject(request.error ?? new Error('the key database could not be deleted'));
-    // `onblocked` is not an error: the request waits for the last other connection to close, and the
-    // caller can tell the person to close the tab that holds it. The promise stays pending.
-    request.onblocked = () => onBlocked?.();
-  });
 }

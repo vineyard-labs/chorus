@@ -1,7 +1,8 @@
-// The read half of the key store (ENCRYPTION.md §4.10): an IndexedDB database of its own,
-// `chorus-keys`, holding the two non-extractable AES keys per key id and the device's own P-256
-// keys. The page writes it (`keyring.ts`); the service worker reads it (§6.2), and a worker cannot
-// load the app, so this file imports nothing from it - only `idb`, WebCrypto's own types,
+// The read half of the key store (ENCRYPTION.md §4.10): rows of the replica database's `kv` store
+// (`sync/persist.ts`, under the names below), holding the two non-extractable AES keys per key id and
+// the device's own P-256 keys. The page writes them (`keyring.ts`, through persist's fenced `write`,
+// D-481); the service worker reads them (§6.2), and a worker cannot load the app, so this file
+// imports nothing from it - only persist's storage (which imports only `idb`), WebCrypto's own types,
 // `boundary.ts`'s one key check and the handle helpers.
 //
 // What a record holds is the *key* beside the purpose it was derived for, never a handle: a handle
@@ -16,18 +17,20 @@
 // with its key — is skipped, never returned and never thrown. A caller that wanted a key simply
 // does not find it and rebuilds it from the root, which is what the cache is for.
 //
-// One database for the whole origin: the page and the service worker see the same records, and
-// `eraseAll` (§4.10, D-152) deletes this database and nothing else.
+// One database for the whole origin: the page and the service worker see the same records. A wipe
+// (D-152, `persist.wipe`) clears them with the replica; `Keyring.erase` clears only them. Until the
+// E1 merge they were a database of their own (`chorus-keys`), whose writes no lock fence reached.
 
-import { openDB, type IDBPDatabase } from 'idb';
+import { keyringGet } from '../sync/persist';
 import { isKeyOfShape } from './boundary';
 import type { KeyShape } from './boundary';
 
-/** The database's name. One per origin: the page and the service worker share it. */
-export const KEYRING_DB = 'chorus-keys';
-
-/** Its schema version. A change to a store's shape bumps this and adds an `upgrade` step. */
-export const KEYRING_VERSION = 1;
+/** Where each record is kept: the `kv` row names, all under persist's `KEYRING_PREFIX` (`seal-`).
+ * `KEY_ROW` + kid, the one `DEVICE_ROW`, `PIN_ROW` + account id, `SCOPE_ROW` + scope. */
+export const KEY_ROW = 'seal-key:';
+export const DEVICE_ROW = 'seal-device';
+export const PIN_ROW = 'seal-pin:';
+export const SCOPE_ROW = 'seal-scope:';
 
 /** One half of a stored key: the key, and the purpose it was derived for. */
 export interface StoredHalf<P extends 'seal' | 'wrap'> {
@@ -58,9 +61,6 @@ export interface StoredKey {
   /** The scope the key is for, when it is a space's or an audience's (`space:s1`, §3.3). */
   readonly scope?: string;
 }
-
-/** The names of its stores; `device` holds one record, `pins` one per account id. */
-export type KeyringStoreName = 'keys' | 'device' | 'pins' | 'sealed_scopes';
 
 /** The usages each stored half must carry: a held key both encrypts and decrypts (§4.9, §4.10). */
 const HALF_USAGES: readonly KeyUsage[] = ['encrypt', 'decrypt'];
@@ -134,58 +134,6 @@ export function wantedKids(kids: readonly unknown[]): string[] {
   return [...new Set(kids.filter((k): k is string => typeof k === 'string' && k.length > 0))];
 }
 
-let dbp: Promise<IDBPDatabase> | null = null;
-
-/**
- * The database, opened once per context and kept. The page and the service worker each open their
- * own connection to the same file; IndexedDB shares the records, not the connection.
- *
- * A failed open is not kept: `VersionError` (a newer schema on disk, a rollback) or a transient
- * failure would otherwise fail every later call for the life of the context.
- */
-export function openKeysDb(): Promise<IDBPDatabase> {
-  if (!dbp) {
-    const pending = openDB(KEYRING_DB, KEYRING_VERSION, {
-      upgrade(d, oldVersion) {
-        if (oldVersion < 1) {
-          const keys = d.createObjectStore('keys', { keyPath: 'kid' });
-          // the caller's `role`, so `allKeysForRole` is an index read rather than a scan
-          keys.createIndex('by_role', 'role');
-          // one record under the fixed key 'device': the exchange and signing handles
-          d.createObjectStore('device');
-          // one opaque record per account id, keyed by that id
-          d.createObjectStore('pins');
-          // the set of scope strings the device has seen sealed (§9.2): the key is the scope
-          d.createObjectStore('sealed_scopes');
-        }
-      },
-      // another context (a second tab, the worker) upgraded first: reopen on our version
-      blocking() {
-        void dbp?.then((d) => d.close()).catch(() => undefined);
-        dbp = null;
-      },
-      // the browser closed the connection under us (storage pressure, Safari): open a new one next time
-      terminated() {
-        dbp = null;
-      },
-    });
-    dbp = pending;
-    pending.catch(() => {
-      // forget it, so the next call retries rather than repeating this rejection forever
-      if (dbp === pending) dbp = null;
-    });
-    return pending;
-  }
-  return dbp;
-}
-
-/** Drop this context's connection, so `deleteDB` is not blocked by us. */
-export async function closeKeysDb(): Promise<void> {
-  const pending = dbp;
-  dbp = null;
-  if (pending) (await pending).close();
-}
-
 const readHandles = new WeakSet<StoredKeyHandle>();
 
 /** Whether this exact key tuple came from the validated IndexedDB reader. */
@@ -206,7 +154,8 @@ function readRecord(value: unknown): StoredKey | undefined {
 /** One key by id, or `undefined`: a corrupt record is a cache miss, not an error (§4.10). */
 export async function readKey(kid: string): Promise<StoredKey | undefined> {
   if (typeof kid !== 'string' || kid.length === 0) return undefined;
-  return readRecord(await (await openKeysDb()).get('keys', kid));
+  const [row] = await keyringGet([KEY_ROW + kid]);
+  return readRecord(row);
 }
 
 /**
@@ -217,11 +166,7 @@ export async function readKey(kid: string): Promise<StoredKey | undefined> {
 export async function readKeys(kids: readonly string[]): Promise<StoredKey[]> {
   const wanted = wantedKids(kids);
   if (wanted.length === 0) return [];
-  const d = await openKeysDb();
-  const tx = d.transaction('keys', 'readonly');
-  const store = tx.objectStore('keys');
-  const rows = await Promise.all(wanted.map((kid) => store.get(kid) as Promise<unknown>));
-  await tx.done;
+  const rows = await keyringGet(wanted.map((kid) => KEY_ROW + kid));
   return rows.flatMap((row) => {
     const record = readRecord(row);
     return record ? [record] : [];

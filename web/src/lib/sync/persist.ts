@@ -565,6 +565,51 @@ export async function blockedBlobs(): Promise<BlobUpload[]> {
   return ((await pendingBlobs()) as BlobUpload[]).filter((u) => u.blocked);
 }
 
+/**
+ * The sealing keyring's rows (ENCRYPTION §4.10; `lib/seal/keyring.ts` validates them, this file
+ * stores and returns them unread), kept in `kv` beside the replica under names that start with
+ * `seal-`. They live here, not in a database of their own, so that every write of them is a fenced
+ * `write` like any other (D-481): a tab the lock was taken from, or one whose copy was wiped since,
+ * cannot put a stale device record, pin or key over a newer one. A wipe (D-152) clears them with the
+ * rest. Reads are plain, as every read here is: the service worker reads keys too.
+ */
+export const KEYRING_PREFIX = 'seal-';
+const keyringRange = (prefix: string): IDBKeyRange => IDBKeyRange.bound(prefix, `${prefix}￿`);
+
+/** The rows stored under `names`, in that order (`undefined` where there is none), in one transaction. */
+export async function keyringGet(names: readonly string[]): Promise<unknown[]> {
+  return read(['kv'], async (tx) => {
+    const kv = tx.objectStore('kv');
+    return Promise.all(names.map((n) => kv.get(n) as Promise<unknown>));
+  });
+}
+
+/** Whether a row is stored under `name`, and its value. IndexedDB answers `undefined` both for no
+ * row and for a row that holds `undefined`, so presence is read with a cursor. */
+export async function keyringFind(name: string): Promise<{ found: boolean; value: unknown }> {
+  return read(['kv'], async (tx) => {
+    const cursor = await tx.objectStore('kv').openCursor(IDBKeyRange.only(name));
+    return cursor ? { found: true, value: cursor.value as unknown } : { found: false, value: undefined };
+  });
+}
+
+/** Every row whose name starts with `prefix` (itself under `seal-`), in name order. */
+export async function keyringScan(prefix: string): Promise<unknown[]> {
+  if (!prefix.startsWith(KEYRING_PREFIX)) throw new Error(`not a keyring name: ${prefix}`);
+  return read(['kv'], (tx) => tx.objectStore('kv').getAll(keyringRange(prefix)) as Promise<unknown[]>);
+}
+
+/** Store a keyring row under the writer's fence; `FenceLost` and nothing written if it no longer holds. */
+export async function keyringPut(name: string, value: unknown, fence: Fence): Promise<void> {
+  if (!name.startsWith(KEYRING_PREFIX)) throw new Error(`not a keyring name: ${name}`);
+  await write(['kv'], fence, (tx) => void tx.objectStore('kv').put(value, name));
+}
+
+/** Every keyring row gone, under the writer's fence, in one transaction (the rest of `kv` stays). */
+export async function keyringErase(fence: Fence): Promise<void> {
+  await write(['kv'], fence, (tx) => void tx.objectStore('kv').delete(keyringRange(KEYRING_PREFIX)));
+}
+
 /** Every store of this browser's copy. Only `erase.ts` calls it (D-152). The grant record stays and
  * moves on — a new generation, a new token and a new `store` — and the commit count keeps growing:
  * every write fenced before the wipe, queued anywhere, is refused after it (Kimi r11 finding 4). */

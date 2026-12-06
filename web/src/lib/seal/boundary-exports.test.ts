@@ -20,7 +20,8 @@ import { SealError } from './errors';
 import * as device from './device';
 import * as envelope from './envelope';
 import * as page from './index';
-import { openKeyring } from './keyring';
+import { indexedDbBackend, openKeyring } from './keyring';
+import { claimGeneration } from '../sync/persist';
 import { readKey } from './keyring-read';
 import * as layout from './layout';
 import * as raw from './raw';
@@ -311,7 +312,7 @@ beforeAll(async () => {
   ephemeral = await page.generateExchangeKey();
   signing = await page.generateSigningKey();
   recipientQ = await crypto.subtle.importKey('spki', exchange.spki, { name: 'ECDH', namedCurve: 'P-256' }, true, []);
-  await (await openKeyring()).putKey({ kid: keyA.kid, key: keyA, role: 'test' } as never);
+  await (await openKeyring(indexedDbBackend(await claimGeneration()))).putKey({ kid: keyA.kid, key: keyA, role: 'test' } as never);
   swKey = (await readKey(keyA.kid))!.key as unknown as sw.SwHeldKey;
   kEnvelope = await page.seal({ key: keyA, nonce: nonce(), ad: ad(), value: { v: 1 } });
   wEnvelope = await page.sealMulti({

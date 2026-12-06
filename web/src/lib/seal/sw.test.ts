@@ -7,7 +7,8 @@ import 'fake-indexeddb/auto';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import type { Bytes } from './bytes';
 import { aesSeal } from './crypto';
-import { openKeyring } from './keyring';
+import { indexedDbBackend, openKeyring } from './keyring';
+import { claimGeneration } from '../sync/persist';
 import { readKey } from './keyring-read';
 import { importSecret, open as openPage, seal as sealValue, sealMulti } from './index';
 import type { SealKey } from './keys';
@@ -216,7 +217,7 @@ describe('buildAd: the bound values of §3.3', () => {
 });
 
 async function workerKey(key: SealKey): Promise<SwHeldKey> {
-  await (await openKeyring()).putKey({ kid: key.kid, key, role: 'test' });
+  await (await openKeyring(indexedDbBackend(await claimGeneration()))).putKey({ kid: key.kid, key, role: 'test' });
   return (await readKey(key.kid))!.key;
 }
 

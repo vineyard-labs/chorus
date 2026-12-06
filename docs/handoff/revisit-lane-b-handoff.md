@@ -160,6 +160,10 @@ All of this passed the gate through the lock, in its own branch:
   Tested only against an in-memory backend: the real IndexedDB path, the blocked delete and the
   worker's second connection need a browser check. Sign-out (D-152) must call `eraseAll()` beside
   `sync/erase.ts`'s `wipe()`.
+  *Superseded at the E1 merge into integration (2026-12-06):* the keyring's records are rows of the
+  replica database's `kv` (`seal-key:`, `seal-device`, `seal-pin:`, `seal-scope:`), written only
+  through persist's fenced `write` (D-481); `chorus-keys` and `eraseAll` are gone, and `wipe()`
+  takes the keyring with the rest (NOTES "E1 merge: the web keyring is fenced").
 - `F:\DunBuild\revisit-scratch\laneB-bundle-analysis.md`: the opening JS is 294.8 of 300 KB gz;
   the seal module (~12 KB gz) cannot be loaded after the first frame (the first render of a sealed
   name needs it). Making `Trash` and `Search` lazy frees 12.5 KB gz at no visible cost; the chat,

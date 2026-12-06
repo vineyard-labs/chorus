@@ -4,7 +4,7 @@
 // `CryptoKey` clones and stays non-extractable). The store's records hold keys and purposes; the
 // handles are rebuilt on every read, so nothing here depends on a handle surviving a clone.
 // `keyring-indexeddb.test.ts` runs the same code over the real IndexedDB path (`fake-indexeddb`),
-// including `eraseAll` and the blocked delete; nothing here needs a browser.
+// including the fence and the wipe; nothing here needs a browser.
 
 import { describe, expect, it, vi } from 'vitest';
 import { runInNewContext } from 'node:vm';
@@ -13,7 +13,7 @@ import { generateExchangeKey, generateSigningKey, importSecret, open, seal } fro
 import { SealError } from './errors';
 import type { DeviceRecords, StoredKey, KeyringBackend, Pin } from './keyring';
 import { deviceRecords, indexedDbBackend, openKeyring, readKeys } from './keyring';
-import { closeKeysDb, storedKey } from './keyring-read';
+import { storedKey } from './keyring-read';
 import { adoptHandle, keyOf } from './handles';
 
 vi.mock('idb', () => ({ openDB: vi.fn() }));
@@ -106,15 +106,21 @@ const secretA = new Uint8Array(32).fill(0x11);
 const secretB = new Uint8Array(32).fill(0x22);
 
 it('sends the original records and ids to the database after its connection opens', async () => {
-  const put = vi.fn(async (_store: string, value: unknown, _key?: string) => structuredClone(value));
-  const get = vi.fn(async (_kid: string) => undefined);
-  const db = { put, close: vi.fn(), transaction: () => ({ objectStore: () => ({ get }), done: Promise.resolve() }) };
+  // the replica database's `kv` as persist's fenced `write` and `read` use it: the grant this tab
+  // holds, and every put recorded with the row name it was stored under
+  const fence = { gen: 1, token: 't' };
+  const put = vi.fn(async (value: unknown, _name?: string) => structuredClone(value));
+  const get = vi.fn(async (name: string) => (name === 'lock_grant' ? { ...fence, store: '' } : undefined));
+  const db = {
+    close: vi.fn(),
+    transaction: () => ({ objectStore: () => ({ get, put }), done: Promise.resolve(), abort: vi.fn() }),
+  };
   let connect!: (value: typeof db) => void;
   const pendingDb = new Promise<typeof db>((resolve) => { connect = resolve; });
   vi.mocked(openDB).mockReturnValue(pendingDb as unknown as ReturnType<typeof openDB>);
 
   try {
-    const backend = indexedDbBackend();
+    const backend = indexedDbBackend(fence);
     const key = await importSecret(secretA);
     const record = storedShape(key.kid, key) as StoredKey & { key: { kid: string }; role: string };
     const device = { exchange: await generateExchangeKey(), signing: await generateSigningKey() };
@@ -134,16 +140,17 @@ it('sends the original records and ids to the database after its connection open
     kids[0] = 'other';
     connect(db);
     await Promise.all(pending);
-    // by store, not by call order: the device record's pair check awaits before its put
+    // by row name, not by call order: the device record's pair check awaits before its put
     const values = await Promise.all(put.mock.results.map(({ value }) => value));
-    const stored = Object.fromEntries(put.mock.calls.map(([store], i) => [store, values[i]]));
-    expect(stored.keys).toMatchObject({ role: 'root', key: { kid: key.kid } });
-    expect(stored.device).toMatchObject({ exchange: { publicPoint: point } });
+    const stored = Object.fromEntries(put.mock.calls.map(([, name], i) => [name, values[i]]));
+    expect(stored[`seal-key:${key.kid}`]).toMatchObject({ role: 'root', key: { kid: key.kid } });
+    expect(stored['seal-device']).toMatchObject({ exchange: { publicPoint: point } });
     // the public statement as it was before the await, and no `kmac` beside it
-    expect(stored.pins).toEqual({ ...PIN, account: 'acc', reason: 'first' });
-    expect(get).toHaveBeenCalledExactlyOnceWith(key.kid);
+    expect(stored['seal-pin:acc']).toEqual({ ...PIN, account: 'acc', reason: 'first' });
+    // each write read the grant first (the fence); the one read asked for the original id
+    expect(get.mock.calls.filter(([name]) => name !== 'lock_grant')).toEqual([[`seal-key:${key.kid}`]]);
   } finally {
-    await closeKeysDb();
+    vi.mocked(openDB).mockReset();
   }
 });
 
@@ -267,7 +274,7 @@ describe('the keyring store', () => {
     await expect(keyring.getPin('b2')).resolves.toBeUndefined();
   });
 
-  it('eraseAll leaves nothing (D-152)', async () => {
+  it('erase leaves nothing (D-152)', async () => {
     const keyring = await openKeyring(memoryBackend());
     const a = await importSecret(secretA);
     await keyring.putKey({ kid: a.kid, key: a, role: 'root' });
