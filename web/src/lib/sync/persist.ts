@@ -589,7 +589,10 @@ function grantOnly(fence: KeyringFence): KeyringFence {
   return { gen: f.gen, token: f.token };
 }
 export const KEYRING_PREFIX = 'seal-';
-const keyringRange = (prefix: string): IDBKeyRange => IDBKeyRange.bound(prefix, `${prefix}￿`);
+/** Every name that starts with `prefix`: from it (included) to the prefix with its last code unit
+ * raised by one (excluded), e.g. `seal-` to `seal.`, so no name under it falls outside the range. */
+const keyringRange = (prefix: string): IDBKeyRange =>
+  IDBKeyRange.bound(prefix, prefix.slice(0, -1) + String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1), false, true);
 
 /** A keyring name, or an error: these exports read and write `seal-` rows only, never the grant
  * (`lock_grant`, the syncing tab's fence), the device record (its session) or anything else in `kv`. */

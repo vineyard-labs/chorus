@@ -12,7 +12,7 @@ import { openDB } from 'idb';
 import { generateExchangeKey, generateSigningKey, importSecret, open, seal } from './index';
 import { SealError } from './errors';
 import type { DeviceRecords, StoredKey, KeyringBackend, Pin } from './keyring';
-import { deviceRecords, indexedDbBackend, openKeyring, readKeys } from './keyring';
+import { deviceRecords, openKeyring } from './keyring';
 import { storedKey } from './keyring-read';
 import { adoptHandle, keyOf } from './handles';
 
@@ -118,6 +118,10 @@ it('sends the original records and ids to the database after its connection open
   let connect!: (value: typeof db) => void;
   const pendingDb = new Promise<typeof db>((resolve) => { connect = resolve; });
   vi.mocked(openDB).mockReturnValue(pendingDb as unknown as ReturnType<typeof openDB>);
+  // a fresh persist (through a fresh keyring), so its cached connection is this fake one only for
+  // this test, and the modules are reset again after it
+  vi.resetModules();
+  const { indexedDbBackend, readKeys } = await import('./keyring');
 
   try {
     const backend = indexedDbBackend(fence);
@@ -151,6 +155,7 @@ it('sends the original records and ids to the database after its connection open
     expect(get.mock.calls.filter(([name]) => name !== 'lock_grant')).toEqual([[`seal-key:${key.kid}`]]);
   } finally {
     vi.mocked(openDB).mockReset();
+    vi.resetModules();
   }
 });
 

@@ -77,7 +77,7 @@ async function raw<T>(body: (db: Awaited<ReturnType<typeof openDB>>) => Promise<
 }
 
 describe('the IndexedDB keyring', () => {
-  it('stores a held key and finds it again through the index and by id', async () => {
+  it('stores a held key and finds it again by role and by id', async () => {
     const keyring = await keyringNow();
     const a = await importSecret(secretA);
     const b = await importSecret(secretB);
@@ -328,6 +328,20 @@ describe('the IndexedDB keyring', () => {
     expect(await current.isSealed('space:s1')).toBe(false);
     // reading needs no fence: the stale tab (or the service worker) still reads
     expect((await stale.getPin('a2'))?.epoch).toBe(2);
+  });
+
+  it('erases every name under the prefix, the highest code units included, and nothing past it', async () => {
+    const high = String.fromCharCode(0xffff);
+    const keyring = await keyringNow();
+    await raw(async (db) => {
+      await db.put('kv', 'x', `seal-${high}more`); // past the old inclusive `seal-` + U+FFFF bound
+      await db.put('kv', 'x', `${SCOPE_ROW}${high}${high}more`);
+      await db.put('kv', 'kept', 'seal.');
+    });
+    await keyring.erase();
+    expect(await raw((db) => db.get('kv', `seal-${high}more`))).toBeUndefined();
+    expect(await raw((db) => db.get('kv', `${SCOPE_ROW}${high}${high}more`))).toBeUndefined();
+    expect(await raw((db) => db.get('kv', 'seal.'))).toBe('kept');
   });
 
   it('reads and writes keyring rows only, never the grant or the device record', async () => {
