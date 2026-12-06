@@ -55,9 +55,11 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
 
 pub fn open(path: &Path) -> anyhow::Result<Connection> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        std::fs::create_dir_all(dir).context("the database's directory could not be created")?;
     }
-    let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+    // A fixed category, with SQLite's own text dropped: it can name the configured pathname, which
+    // is not for stderr or a log (Astra R6-16).
+    let conn = Connection::open(path).map_err(|_| anyhow::anyhow!("the database could not be opened"))?;
     pragmas(&conn)?;
     Ok(conn)
 }
@@ -121,9 +123,10 @@ pub fn migrate(conn: &mut Connection) -> anyhow::Result<usize> {
         && !recorded.is_empty()
         && MIGRATIONS[from - 1].0 != recorded
     {
+        // The stored name is database-supplied text: never printed (Astra R6-16). The category
+        // keeps the actionable explanation.
         anyhow::bail!(
-            "this database was migrated by a different build (its last migration is {recorded}, not the \
-             one this binary would have applied at that version): refusing to touch it - start it on the \
+            "this database was migrated by a different build: refusing to touch it - start it on the \
              build that wrote it, or restore a backup taken by this one"
         );
     }
@@ -221,12 +224,26 @@ pub fn generation(conn: &Connection) -> anyhow::Result<String> {
 /// compact file, so no free page, freed cell or WAL frame of the source reaches it (D-457): a
 /// row deleted or purged before the copy is not in it, whatever its pages still hold.
 pub fn backup_to(conn: &Connection, dest: &Path) -> anyhow::Result<()> {
-    if let Some(dir) = dest.parent() {
+    // Named for SQLite first: a destination that has no SQLite name must fail before anything is
+    // created, or the copy would leave an empty file behind.
+    //
+    // A bare relative name (`out.db`) has an empty parent, which is no directory to create.
+    let target = crate::backup::sqlite_uri(dest, "mode=rw").context("the backup destination has no SQLite name")?;
+    if let Some(dir) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
-    anyhow::ensure!(!dest.exists(), "backup destination already exists: {}", dest.display());
-    let result = conn.execute("VACUUM main INTO ?1", [dest.to_string_lossy().as_ref()]);
+    // SQLite accepts an existing empty file, so create it here rather than letting the copy make it
+    // with the process's default mode: a copy of the whole database must not be readable by another
+    // OS user (D-424; the pre-migration copy is one too).
+    let file = crate::private_fs::create_private_file(dest)
+        .context("the backup destination already exists or could not be created")?;
+    drop(file);
+    // The URI was built from the native path, never a lossy string: under a non-UTF-8 parent
+    // `to_string_lossy` names a different file, and the copy would then fail its digest (R8-10).
+    // The destination exists and is empty, so `mode=rw` (not `rwc`) is right.
+    let result = conn.execute("VACUUM main INTO ?1", [target.as_str()]);
     if let Err(error) = result {
+        // The file is this call's own (created exclusively above), so it may remove it.
         let _ = std::fs::remove_file(dest);
         return Err(error.into());
     }
@@ -236,6 +253,78 @@ pub fn backup_to(conn: &Connection, dest: &Path) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Astra R6-16: migration and open diagnostics never echo database-supplied text or the
+    /// configured database pathname. A value stored by another build and a path that cannot be
+    /// opened both come back as fixed categories, with the actionable explanation kept.
+    #[test]
+    fn database_diagnostics_never_echo_supplied_text_or_the_configured_path() {
+        let target =
+            std::env::var_os("CARGO_TARGET_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = target.join(format!("db-redact-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let marker = "synthetic-database-marker";
+
+        // a name another build stored as its last migration
+        let db = root.join("marked.db");
+        let conn = open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE server_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO server_meta (key, value) VALUES ('schema_version', '1');",
+        )
+        .unwrap();
+        set_meta(&conn, "last_migration", &format!("{marker}_migration")).unwrap();
+        drop(conn);
+        let mut conn = open(&db).unwrap();
+        let error = format!("{:#}", migrate(&mut conn).unwrap_err());
+        assert!(error.contains("different build") && error.contains("restore a backup"), "{error}");
+        assert!(!error.contains(marker), "the stored migration text was echoed: {error}");
+
+        // a configured path that cannot be opened
+        let marked_path = root.join(marker);
+        std::fs::create_dir(&marked_path).unwrap();
+        let error = format!("{:#}", open(&marked_path).unwrap_err());
+        assert!(error.contains("could not be opened"), "{error}");
+        assert!(!error.contains(marker), "the configured path was echoed: {error}");
+    }
+
+    /// A bare relative destination has an empty parent, which is not a directory to create: the copy
+    /// must land beside the process, the same way `backup::create` and the restore treat the empty
+    /// parent. (`create_dir_all("")` happens to be a no-op in this std, so this pins the intent.)
+    #[test]
+    fn a_bare_relative_destination_copies_beside_the_process() {
+        let conn = open_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t (x)").unwrap();
+        let name = format!("chorus-backup-to-bare-{:016x}.db", rand::random::<u64>());
+        let dest = Path::new(&name);
+        assert_eq!(dest.parent(), Some(Path::new("")), "the case under test");
+        let result = backup_to(&conn, dest);
+        let copied = dest.exists();
+        let _ = std::fs::remove_file(dest);
+        result.unwrap();
+        assert!(copied, "the copy was written beside the process");
+    }
+
+    /// The destination's SQLite name is resolved before anything is created: a name SQLite cannot
+    /// take must not leave an empty file behind.
+    #[cfg(windows)]
+    #[test]
+    fn a_destination_without_a_sqlite_name_leaves_no_file_behind() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        use std::path::PathBuf;
+
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = target.join(format!("db-uri-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let conn = open_memory().unwrap();
+        // a lone surrogate is a path Windows accepts but `Path::to_str` (and so the URI) refuses
+        let dest = root.join(OsString::from_wide(&[0xD800]));
+        let error = backup_to(&conn, &dest).unwrap_err().to_string();
+        assert!(error.contains("no SQLite name"), "{error}");
+        assert!(!dest.exists(), "a failed name left an empty file behind");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn migrates_fresh_and_is_idempotent() {

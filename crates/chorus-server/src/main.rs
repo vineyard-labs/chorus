@@ -327,10 +327,25 @@ fn main() -> anyhow::Result<()> {
             println!("re-projected {n} ops in {:.1?}", t.elapsed());
         }
         Cmd::Backup { to } => {
+            // A snapshot of a database this build has not migrated would be one only a migrating
+            // restore can read; the server migrates at start, so the operator starts it once and
+            // backs up after (round 4 finding 2). One plain message, before anything is written.
+            anyhow::ensure!(cfg.db_path().is_file(), "the server database does not exist");
+            let live = db::open(&cfg.db_path())?;
+            let pending = db::pending_migrations(&live)?;
+            drop(live);
+            anyhow::ensure!(pending == 0, "the database needs migrating first: start the server once, then back up");
+            // Always a copy, even with nothing new since the last one (D-484): rotation bounds the
+            // copies, not a skip.
             let snapshot = backup::create(&cfg, to.as_deref())?;
             println!("{}", snapshot.display());
             if to.is_none() {
-                backup::rotate(&cfg)?;
+                // The published copy is the backup. A recovery entry fences pool cleanup (round
+                // 14b): say so on stderr and still rotate the pre-migration copies, which never
+                // touch the pool.
+                if let Err(error) = backup::rotate(&cfg) {
+                    eprintln!("warning: the backup was published but rotation kept every copy: {error:#}");
+                }
                 backup::rotate_pre_migration(&cfg)?;
             }
         }
@@ -478,14 +493,16 @@ fn main() -> anyhow::Result<()> {
             }
             println!("This erases {} op(s) for {asked} from the server for good.", ids.len());
             println!("Devices that already synced them keep their copies. Projections are rebuilt.");
-            // what a purge cannot reach, said plainly (M4, M5, D-460)
-            let (nightly, pre) = backup::snapshots_before_purge(&cfg);
-            if !nightly.is_empty() || !pre.is_empty() {
+            // what a purge cannot reach, said plainly (M4, M5, D-460, round 7 finding 3)
+            let (nightly, pre, checks) = backup::snapshots_before_purge(&cfg);
+            let listed: std::collections::HashSet<std::path::PathBuf> = nightly.iter().cloned().collect();
+            if !nightly.is_empty() || !pre.is_empty() || !checks.is_empty() {
                 println!(
-                    "{} backup snapshot(s) and {} pre-migration snapshot(s) predate this purge and keep a copy \
-                     of it until rotation removes them (see docs/OPS.md §5).",
+                    "{} backup snapshot(s), {} pre-migration snapshot(s) and {} restore check(s) predate this purge \
+                     and keep a copy of it until rotation removes them (see docs/OPS.md §5).",
                     nightly.len(),
-                    pre.len()
+                    pre.len(),
+                    checks.len()
                 );
             }
             // A running server holds the database: every write of it fails for the whole purge
@@ -520,6 +537,22 @@ fn main() -> anyhow::Result<()> {
                 }
             }
             let done = purge::run(&cfg, &mut conn, &target, &asked)?;
+            // A snapshot published while this purge was pending - after the listing above, before
+            // the commit - also keeps a copy of it: name it, so the operator knows every copy that
+            // predates the commit (Astra R6-6).
+            let cutoff = backup::generation(&conn).unwrap_or(0);
+            let late: Vec<_> = backup::snapshots(&cfg.backup_dir())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|path| !listed.contains(path) && backup::snapshot_generation(path).is_some_and(|g| g < cutoff))
+                .collect();
+            if !late.is_empty() {
+                println!(
+                    "{} backup snapshot(s) were published while this purge was pending and keep a copy of it until \
+                     rotation removes them (see docs/OPS.md 5).",
+                    late.len()
+                );
+            }
             println!("purged {} op(s); logged to {}", done.len(), cfg.server.data_dir.join("purge.log").display());
         }
         Cmd::Invite { kind, account, days, uses } => {

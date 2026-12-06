@@ -83,7 +83,21 @@ fi
 case "$DOMAIN" in *[!a-zA-Z0-9.-]*|.*|*.) fail "that doesn't look like a domain name: $DOMAIN" ;; esac
 
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+# One install at a time: runs share $OPT/import-work, and a second run must never delete the first
+# one's live plaintext copy (Astra R6-1). util-linux's flock is on every Debian install; without it
+# the run goes on as before.
+if command -v flock > /dev/null; then
+  exec 9> /run/chorus-install.lock
+  flock -n 9 || fail "another install.sh is running on this machine (it holds /run/chorus-install.lock)"
+fi
+# The import's work tree holds a plaintext copy of the database (data_locations: "installer import
+# staging"): removed on every exit, and a leftover from a run that was killed is removed now.
+IMPORT_WORK="$OPT/import-work"
+trap 'rm -rf "$TMP" "$IMPORT_WORK"' EXIT
+if [ -e "$IMPORT_WORK" ]; then
+  rm -rf "$IMPORT_WORK"
+  warn "removed $IMPORT_WORK, which an interrupted import left behind"
+fi
 fill() { sed -e "s#@DOMAIN@#$DOMAIN#g" "$1"; }
 
 say "Packages"
@@ -176,11 +190,14 @@ if [ "$IMPORT" = 1 ]; then
     install -d -o chorus -g chorus -m 750 "$OPT/data"
     warn "the previous data is in $aside"
   fi
-  # restore verifies checksums and the op log, and bumps the epoch so devices re-send anything
-  # newer than the snapshot (SYNC.md §7.3)
+  # The work tree holds plaintext, one directory below a 0755 /opt: create it owner-only BEFORE
+  # anything is copied into it, and copy the bundle into a subdirectory so `cp -a` (whose Windows
+  # directories are 0777) cannot change the work tree's own mode (M3).
   work="$OPT/import-work"
-  rm -rf "$work" && cp -a "$HERE/import" "$work" && chown -R chorus:chorus "$work"
-  if ! runuser -u chorus -- "$EXE" --config "$TOML" restore --from "$work/$(basename "$snap")" --into "$work/restored"; then
+  rm -rf "$work"
+  install -d -o chorus -g chorus -m 700 "$work"
+  cp -a "$HERE/import" "$work/in" && chown -R chorus:chorus "$work/in"
+  if ! runuser -u chorus -- "$EXE" --config "$TOML" restore --from "$work/in/$(basename "$snap")" --into "$work/restored"; then
     rm -rf "$work"
     fail "the snapshot didn't verify; nothing was imported"
   fi
@@ -191,6 +208,9 @@ if [ "$IMPORT" = 1 ]; then
   chmod 750 "$OPT/data"
   rm -rf "$work"
   ok "imported $(basename "$snap")"
+  # import/ beside the unpacked bundle is a plaintext copy of the whole database (Astra R6-14).
+  # It is the operator's own file: named, never deleted by this script.
+  warn "delete the unpacked bundle directory and its import/ now: they still hold a plaintext copy of the data"
   note "devices hand back what the snapshot missed as they reconnect; follow it with 'reconcile-status' (README.txt, step 5)"
 elif [ ! -e "$OPT/data/chorus.db" ]; then
   fresh=1

@@ -165,6 +165,152 @@ perf and review write-ups, are in `git show a9c3c2e:docs/NOTES.md`.
   dirty tree as one `wip:` commit by explicit path (ignored files are never staged; refuses `main`,
   the integration branch, or a half-finished merge/rebase) and prints the hash.
 
+## D7 round 14a local backup handoff
+
+The typed shared and exclusive claims in `private_fs.rs` own the pinned root. The Unix
+`HeldDir` in `private_fs/held.rs` uses directory-relative no-follow opens and stats, preserves
+native names and syncs open directories. Windows pins the root and ancestors, then holds each
+opened child against deletion and rejects reparse points. A snapshot directory with a non-link
+reparse tag still counts as a candidate, so a refused open blocks cleanup. Windows retains the
+ordinary publication contract and reports `Unsupported` for the pool cleanup directory barrier.
+
+- `PoolLock`, `CaptureLock`, the pool ID and local reclaim marker use the open root. Capture
+  state and its per-snapshot receipt are written and synced through opened handles.
+  `pool_references` reads marker presence and a bounded manifest from each held snapshot
+  directory. Purge, direct reclaim, after-writer reclaim and rotation's reclaim share that
+  rule and clean the shards belonging to their claim. Sibling digest, file sync, replacement
+  and unlink use the same shard handle. Cleanup syncs leaf to root, including surviving
+  ancestors when a purge shard is already absent. Purge checks the original root and
+  configured spelling before returning durable hashes to the queue.
+- The shared writer opens or creates the shard under its claim, reads the existing hash there,
+  writes and syncs the part, and publishes or removes that part within the same directory.
+  Snapshot staging, scratch lock, manifest creation, final no-replace rename and root sync
+  also use held directories. Moving the root before a subsequent location check can leave an
+  interrupted attempt in the original directory for a later sweep.
+- Round 14b and round 15 cover the held-entry work described in round 14 design §3. The round 16
+  handoff below records the merge gate and first-deploy requirements. Offsite stays parked under D-466.
+
+## D7 round 14b snapshot rotation handoff
+
+Rotation selects candidates relative to the exclusive pool claim. A candidate retains a
+directory handle throughout selection and comparison. Rotation reads the marker, bounded
+manifest and attachments from held directories. The shared restore staging code checks held
+files and changes the marker in the opened snapshot. For comparisons and the full check, SQLite
+opens one owner-private database copy at a time under the live data directory, outside the
+backup pool. The ranking pass checks each copied database's manifest checksum. The keeper check
+runs at most once for a keeper in a pass and streams attachments without staging duplicate blobs.
+The registry declares the strict `chorus-rotation-<16 hex>/` name, purge reports it, and rotation uses
+the existing abandoned-scratch cleanup in the data directory.
+
+For deletion, rotation rechecks both published names against the opened directories and uses
+the same root's no-replace move to the retirement recovery name. It confirms the moved identity and keeper
+again before unlinking anything. On Unix a no-replace rename has no inode comparison argument.
+If the source changes at the move itself, the unexpected entry stays in the recovery namespace.
+The moved name fences cleanup from the instant it becomes visible. A matched copy can return to
+its original slot in the same pass if the keeper check fails and the slot is free. An occupied
+slot, identity error, interruption or unexpected nested entry can leave material in recovery.
+Windows releases the doomed child handle for the native move and reopens the result to confirm
+its identity. The root, ancestors and surviving keeper remain pinned. The fixtures model same-user
+moves at explicit phase boundaries. Trusted directory and ACL checks remain the boundary against
+other local users modifying the namespace.
+
+The reference scan used by reclaim and purge refuses recovery entries before dropping canonical
+bytes, repair siblings or owed rows. Rotation also refuses them at selection. The strict parser
+and data-location registry cover both the retirement namespace and old ambiguous unfinished
+names. New writers use a distinct staging namespace and keep the age and run-lock sweep.
+Recovery is deliberately conservative. Even an empty left-over directory or a torn writer stage
+under the legacy name can block cleanup across the pool. New captures can accumulate, reclaim
+stays pending once armed, and affected purge debt stays queued. Later work needs durable
+pre-move intent and post-check authorization to recover safely after a process restart, including
+after a partial unlink. A visible recovery name fences the retirement's output. It cannot describe
+an independently moved directory that disappeared before the retirement made its outbound move.
+
+Ranking still reads and hashes every eligible database into private staging under the exclusive
+claim and retains one descriptor per candidate. Validate disk and handle bounds, cleanup progress
+under resource failures, and the peak lock duration on both native platforms before the first D7
+deploy (D-496).
+
+Targeted verification passed on 2026-12-04 with 220 Windows and 236 native Linux fixtures and
+source guards. Both ran the post-move interruption and writer-stage sweep cases. Linux also ran
+the root and child replacement, occupied rollback, repair sibling and ambiguous legacy cases.
+Windows covered rename denial, private ACLs and the unconfirmed pool directory durability barrier.
+Windows formatting and all-target server Clippy passed. The Linux source matched staged tree
+`44e403cb77d3eacb49a3c148b65cf06a659e5044` byte for byte before and after testing on Ubuntu WSL
+ext4 as a non-root user in a network-disabled container. Exact timings and remaining resource
+checks are in `F:/DunBuild/revisit-scratch/d7-r14b-verification-sol.md`.
+
+Round 15 covers writer and restore verification, scratch sweeps, rollback files and root admission.
+
+**Round 15 writer.** On Unix, SQLite capture and readback use owner-private scratch under the
+server data directory. The writer streams the database into its opened stage, then verifies
+that stage and the claimed pool through directory handles. The stage stays open through the
+Unix move. Publication checks the source before the move and the result before parent sync.
+If the native move returns a different identity, the writer attempts to park that entry in the
+recovery namespace and reports an error. Unix provides no way to condition the atomic rename
+on the expected inode. Windows retains the stage identity while releasing the handle that
+denies delete sharing. The private working copies use the registered rotation scratch names.
+
+**Round 15 rollback copies.** The startup migration waits for a synced rollback image and
+exclusive publication under the capture claim. Unix uses the data-side private SQLite workspace,
+then streams the compact image to the opened pool and reads its digest and size back. The workspace
+needs space for one additional database image. A rollback name collision advances the numeric
+stamp without replacing the existing file or recapturing the database. A filesystem that cannot
+make the exclusive move may use a hard link for regular-file publication. An interrupted link can
+leave the same image under both names. The age sweep uses the same installation check as before.
+Rollback retention reads SQLite from a private copy of the opened file, confirms the selected
+identity before moving it out of the published namespace, and checks the moved identity before
+unlinking. A move with an unexpected identity leaves the file intact.
+Rollback retention needs temporary space for one full rollback image and reads each candidate
+in full when deciding which published copies can be removed, on both Unix and Windows. With
+two or fewer published names it skips those reads. Old staged images still get checked for
+cleanup. The hard-link publication path verifies the linked identity before allowing migration.
+
+**Round 15 root admission and sweeps.** Unix creates missing pool components relative to the
+nearest opened ancestor, retaining the canonical name chosen at admission. Legacy evidence
+reads a held manifest and streams the opened database into private data-side scratch before
+reading its installation identity. A changed root blocks binding. Unix age sweeps keep the
+abandoned-run lock while removing entries through opened directories. Writer cleanup only
+accepts its recorded stage identity, and a substituted directory at a sweep's original name
+stays untouched.
+
+**Round 16 (D-496).** The selected `backup.dir` stays recorded in the live database while a purge
+record or pooled cleanup is outstanding. Startup, backup and purge refuse a change before retrying
+the queue. A background batch uses the selected path, and settlement rechecks the selection and
+purge generation before clearing rows. Earlier D7 test installations with conflicting pool bindings
+keep the debt queued until its origin can be established.
+D7 can merge after the combined gate. Complete these items before the first D7 deploy:
+
+- Origin-scoped cleanup tickets, including a way to retain legacy hash-only debt until its origin
+  is proven. The switch refusal covers the currently selected pool while it has queued work.
+- Versioned pool identity enrollment, including atomic `write_pool_id` publication and recovery
+  from an interrupted enrollment.
+- Resource measurements on Windows and Linux. Check disk and open-handle bounds, cleanup under
+  resource failures and peak lock duration.
+- Check ownership and write permissions of the ns2 data directory and each ancestor against the
+  trust requirements in OPS §5 before startup may need a migration copy.
+- Round 15 L-A. Rollback retention silently skips cleanup when the filesystem lacks the
+  no-replace rename operation.
+- Round 15 L-B. Windows rollback capture passes a stage pathname to SQLite and only opens a handle
+  afterward, so it can accept a replacement image at that name.
+- Round 15 L-C. A failed rollback capture can leave its own stage. An unreadable partial image
+  can remain indefinitely.
+- Round 15 L-D. Legacy pool validation copies databases while holding an immediate SQLite write
+  transaction. Move evidence collection outside the writer reservation.
+
+**Recheck 2026-12-04 (round 14b, Opus).** Clean for the round: no Blocker or High. The Medium and
+the two actionable Lows are fixed. A fenced pool no longer makes the nightly report a failed
+backup: the published copy is the night's backup, pre-migration copies rotate regardless (they
+never touch the pool), and `server_meta.last_error` records source `backup_rotation` with the
+recovery entries, which `/admin/health` reports as a distinct message plus `entries` (not
+"local nightly backup failed"). `chorus-server backup` prints a fenced rotation on stderr and still
+rotates pre-migration copies; stdout stays the snapshot path. The minute purge drain now warns
+once per blocked cause instead of every 60 s. Captures still accumulate one per night while an
+entry exists - rotation cannot delete by design - so the entry is still an owner task. Fixtures
+added: a retirement killed between unlinks, an unexpected nested directory in a parked copy, and
+(on Windows) the keeper-invalidated rollback that republishes the parked copy. The two recovery
+fixtures stay Unix-only; run them on the Linux runner, they do not execute on Windows. L4's
+resource costs and versioned enrollment remain open.
+
 ## Fixtures and the shared core
 
 - `CHORUS_FIXTURES_BLESS=1 cargo test -p chorus-core --test fixtures` rewrites *every* fixture file
@@ -3920,3 +4066,167 @@ way:
 - **Room can't open on the JVM here** (no Robolectric, no device). The migration and storage tests run on a
   real SQLite file made from `app/schemas/*.json` (`RoomFiles.kt`); a device check of the real open
   helper (old APK with data → new APK, and the downgrade refusal) is still worth doing before a deploy.
+
+## D7: offsite backups and the S3 stand-in (2026-11-17)
+
+*Parked in full by D-466 (2026-11-28): this branch makes local backups only, and the offsite
+uploader and these notes live on `t3/offsite-parked` until after track E. The notes below are kept
+for when it returns.*
+
+*Superseded in part by D-425 (2026-11-22): there is no sidecar manifest, no server-side monthly
+check and no `offsite-state.json` any more; see "D7 simplified" below. The provider notes, the tar
+and the memory notes still hold.*
+
+**What an S3-compatible provider may differ in** (the stand-in accepts all of these, so none of it
+is exercised by a test; the first real upload is the first external check):
+
+- **URL style.** MinIO, Ceph/RADOS and most self-hosted gateways want path style
+  (`endpoint/bucket/key`, `offsite.path_style = true`); AWS and most cloud providers want
+  virtual-host style (`bucket.endpoint/key`). A virtual-host endpoint needs a DNS name that
+  resolves `bucket.host`, not a bare IP.
+- **Payload hash.** Some S3-compatible gateways and proxies insist on `UNSIGNED-PAYLOAD` (or a
+  special trailer) for a streamed body, and some reject it. This client hashes each part body and
+  signs that hash, which AWS documents and every gateway seen accepts; a gateway that rejects a
+  signed payload hash needs `UNSIGNED-PAYLOAD` in `sigv4`'s `Payload` (already implemented, not
+  wired to the client).
+- **Part size.** A real provider requires every part but the last to be at least 5 MiB; the
+  stand-in does not care. `offsite.part_bytes` defaults to 8 MiB and config validation refuses a
+  value below 5 MiB; the uploader also caps the part it holds at 8 MiB (`MAX_BUFFERED`), so a
+  larger configured value is accepted but the object is written in 8 MiB parts (the health answer
+  reports the effective size).
+- **`ETag` quotes.** A part's ETag comes back quoted (`"…"`) and may not be a plain MD5 for
+  multipart or SSE-KMS objects; the client passes it back verbatim in the completion body, which is
+  what the protocol wants.
+- **Clock.** SigV4 refuses a request whose `x-amz-date` is more than 15 minutes off; the server's
+  clock must be NTP-synced.
+- **Consistency.** A list right after an upload may not show it on some providers; the monthly
+  check therefore never trusts the listing: it reads the object the *state file* recorded uploading,
+  and an object this server did not upload is never reported as verified.
+
+**The age header does not name the recipient.** An `age` X25519 stanza carries an ephemeral share,
+not the recipient's public key, so the server cannot prove from the ciphertext alone that it was
+encrypted *to* the configured recipient. The monthly check therefore verifies the age magic, the
+`X25519` stanza tag, the manifest's recorded recipient, and the size and SHA-256 of the whole
+object; only the owner's identity proves decryption. D-165's "a monthly job restores the newest
+one into a scratch directory and checks it" is impossible with only the public half; the check
+plus `chorus-server offsite restore` are the two halves that are possible (reported to the owner).
+
+**Why a tar.** The set is `manifest.json`, `chorus.db` and the blobs the manifest lists, already
+on disk. A ustar tar of exactly those files (blobs at their sharded `blobs/<aa>/<bb>/<hash>` path,
+so `backup::restore` finds them under `<into>/blobs`) means a restore needs no Chorus build: `age
+-d` and `tar -xf` on any machine. The tar is written and read by hand in `offsite/set.rs` (only
+regular files, names under 100 bytes or split into the prefix field, no absolute or `..` names on
+unpack), because the workspace has no tar crate and adding one for this was unnecessary.
+
+**Memory.** Upload: producer thread tar → age → a one-slot `tokio::mpsc` of 64 KiB chunks; the
+async side keeps one `part_bytes` buffer. Peak is one part plus one chunk (`Uploaded::max_buffered`
+reports the observed maximum; the 200 MB test asserts it stays at or under the part size). On a
+part boundary the buffer is handed over whole, so a chunk that straddles a boundary is the only
+case that copies, and with 64 KiB chunks and a part size that is a multiple of 64 KiB that case
+does not arise. Restore streams the download into a temporary file beside the destination (the
+owner's PC has the space; the server never restores), hashing as it goes, then decrypts and unpacks;
+the temporary file is always removed.
+
+**`db::backup_to` and the nightly job.** The offsite step runs after `backup::create` returns, not
+inside it: the set must be finished and closed, and the upload must not hold the database writer or
+the async worker. `backup::start_nightly` returns the snapshot path from its blocking task and only
+then awaits `offsite::run_nightly`.
+
+**The trap the 200 MB test found: `sha256_hex(&hasher.finalize())` hashes the digest again.**
+`sha256_hex` takes bytes and returns hex(SHA-256(bytes)); passing it a finished digest computes the
+hash of the hash, which is self-consistent between the producer and the manifest but never equal to
+the object's SHA-256. `s3::hex` now formats a digest and `sha256_hex` is defined in terms of it, so
+`hex(&hasher.finalize())` is the one correct form, and the invariant in `upload` (the bytes sent
+must have the producer's length and hash) catches a dropped or duplicated chunk before completion.
+The small tests hid this because they compared two double hashes; the large one compared against
+the stand-in's own single hash of the stored object. Python's `hashlib` and `Get-FileHash` are what
+settled which side was wrong.
+
+**Traps the N4 reviews found, written down so they are not repeated.**
+
+- **S3 completes a multipart upload with `200 OK` before the object is assembled.** The body can be
+  `<Error>` even though the status is 2xx; a client that trusts the status marks a backup successful
+  when nothing was committed. The client now reads the completion body, treats `InternalError`,
+  `SlowDown` and `ServiceUnavailable` as retryable and anything else as terminal, and aborts the
+  upload on failure; the `.json` manifest is written first so a half-finished object can never be
+  "newest".
+- **A stand-in that reads `HeaderMap::get` hides a duplicate header.** The client once sent
+  `content-type` twice (from the signed headers and appended again), which real S3 either joins into
+  a different canonical value or refuses, while `get` saw only the first. The stand-in now reads
+  every value of each signed header and refuses a duplicate; the client sends what it signed, once.
+- **On Windows, `Path::join` with an archive member escapes the directory.** `..\victim`,
+  `C:\victim`, `C:relative` or `\\server\share\victim` passed the old `/`-only checks and
+  `File::create` truncated the victim. Only the exact names the writer produces are unpacked now,
+  checked as whole strings before a path is built, and restore unpacks into a staging directory it
+  created and renames it to the target only when every check passed.
+- **A counting global allocator cannot be used here.** The workspace sets `unsafe_code = "forbid"`,
+  so the memory tests run each measured upload in a process of its own and sample *that* process's
+  working set from `Get-Process` between two markers: the child writes an upload-start marker just
+  before `offsite::upload`, then a done marker when it returns and waits for the sampler to write a
+  stopped marker, so fixture setup and the post-upload hash/decrypt checks are never charged to the
+  upload. With an 8 MiB part the 200 MB upload reads 39.1 MiB, including the in-process stand-in's
+  request body; 100,000 blobs read about 50 MiB (repeated runs 49.7-50.4 MiB) and allow 70 MiB.
+  Measuring the shared test binary instead made the bound depend on test order (the 144 MB
+  round-trip test leaves allocator pages behind), and a sampler that does not stay for the whole
+  upload undercounts. A measurement that returns no number fails the test on Windows; on a platform
+  with no sampler the assertion is skipped explicitly, never passed on 0.
+- **A virtual-host list signs the bucket host but must also address it.** With `path_style = false`
+  the listing request went to the endpoint host while the signature named `bucket.endpoint`; the
+  client now builds the wire target from `signed.path` and sends the signed `Host` in both styles.
+- **Windows metadata-only handles do not pin directories.** Restore opens the canonical ancestors
+  with directory-list access and omits delete sharing. It checks the immediate parent's ACL for
+  delete-child grants that could override the scratch directory's own ACL. The key and staged tree
+  get protected ACLs from the native creation calls. An NTFS alternate stream would use the ACL of
+  its existing file, so it is refused as a key destination. Cleanup uses the native volume/file
+  identity, which is independent of timestamps.
+
+## D7 simplified: one object, a receipt, the ordinary restore (D-425, 2026-11-22)
+
+**Shape.** Offsite is now the local snapshot as one `age` tar object per upload attempt, a receipt
+(key, bytes, SHA-256) in `server_meta`, and an owner-side fetch that verifies the receipt before
+decrypting and then calls `backup::restore` or `backup::check_restorable`. The owner-private
+staging (`Scratch`, `EntryId`, `create_private_*`, the Windows ACL helpers) moved from
+`offsite::nightly` into `private_fs`, shared by both paths, so the local backup no longer depends
+on offsite code.
+
+**Traps found on the way, written down so they are not repeated.**
+
+- **SQLite URI authorities.** This bundled SQLite is built without `SQLITE_ALLOW_URI_AUTHORITY`, so
+  `file://server/share/x` is refused ("invalid uri authority") and `file://localhost/share/x` is
+  accepted but names `/share/x` on the *current drive*. A UNC share must be an empty authority with
+  the share as the path: `file:////server/share/x` (Windows opens `//server/share` as UNC). The
+  Windows test opens `\\localhost\<drive>$\...` when the admin share is reachable.
+- **ATTACH by a lossy path silently makes a new file.** `ATTACH DATABASE ?1` with
+  `to_string_lossy()` under a non-UTF-8 parent names a different path, which SQLite creates empty;
+  the rebuild check then compared against nothing. Attach a `file:` URI built from the native bytes,
+  `mode=ro` but not `immutable` (the staged copy's WAL must stay visible).
+- **`synchronous = NORMAL` in WAL mode can lose the last commit on power loss.** The receipt write
+  opens its own connection with `PRAGMA synchronous = FULL`, so a night counts as a success only
+  once its receipt is durable.
+- **Directory fsync.** Unix needs the parent directory synced after a rename or create for the entry
+  to survive power loss; the standard library cannot open a directory on Windows for flushing, and
+  NTFS journals directory changes, so `private_fs::sync_dir` is a no-op there.
+- **Rotation and aliases.** `Path::is_dir` follows symlinks and junctions, and canonicalizing an
+  alias before `remove_dir_all` deletes the directory it points at. Snapshots are now plain
+  directories only (`symlink_metadata`, and on Windows the reparse-point attribute as well, since a
+  junction is a reparse point too).
+- **Health and corrupt manifests.** Summing blob sizes with `sum()` panics on overflow in debug
+  builds, i.e. one corrupt manifest took the whole admin health handler down; use checked addition
+  and skip that snapshot.
+- **What a receipt proves.** Anyone with the public recipient can make a well-formed backup, so
+  decryption proves nothing about origin. The receipt, obtained from the server rather than from
+  storage, is what binds a restore to this server's upload; without one (the server is gone and no
+  receipt was kept) the only check left is the owner comparing `sha256sum` by hand.
+
+## D7 H1 re-review: the web tests need a fresh `web/src/lib/core/pkg` (2026-11-27)
+
+`scripts/verify.py` builds `chorus-wasm` into the cargo target and then runs `npm test`, but it never
+runs `scripts/build-web-core.ps1`, which is what copies the built `.wasm` plus the `wasm-bindgen`
+shims into `web/src/lib/core/pkg/`. That directory is gitignored, so a worktree that never built it
+inherits a stale copy (or none), and the conformance tests that load the real bridge
+(`web/src/lib/core/validate.test.ts` and friends) then run against an old core: ten new
+`fixtures/validate/` cases failed as "expected to throw" while the Rust side passed, which reads
+like a validation bug and is not. Run `pwsh -NoProfile -File scripts/build-web-core.ps1` once in the
+worktree after any `chorus-core` / `chorus-wasm` change (`wasm-bindgen` CLI 0.2.129 processes the
+0.2.128 crate in this workspace without complaint).
+

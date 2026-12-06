@@ -911,14 +911,9 @@ async fn admin_health(
             }
         })
         .await?;
-    // The disk part (sizes, last backup, free space) scans the backup directory and reads every
-    // manifest: run it on a blocking thread like the database part (D1), never on the async worker.
-    let disk = s
-        .clone()
-        .db_task(Class::Other, WorkLane::Read, move |s| crate::health::snapshot_disk(&s.cfg))
-        .await
-        .map_err(ApiError::from)?;
-    for (key, value) in disk?.as_object().cloned().unwrap_or_default() {
+    // The disk part (sizes, last backup, free space) runs with no database guard held, entirely on
+    // the blocking pool (`health::snapshot_disk`): none of its syscalls may touch the async worker.
+    for (key, value) in crate::health::snapshot_disk(&s.cfg).await?.as_object().cloned().unwrap_or_default() {
         health[key] = value;
     }
     if let Some(url) = &s.cfg.push.ntfy_url {
