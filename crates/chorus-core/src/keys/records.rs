@@ -42,6 +42,9 @@ pub fn is_key_record(kind: &str) -> bool {
 }
 
 /// A root's `reason` (§4.8): six values, `code` a new recovery code made on its own (§5.7).
+///
+/// TODO(D-508, pending its two reviews; orchestrator to confirm): add the revoking reason `friends`
+/// (lane E `925f06a3`, §4.8's `key.root` row) as a seventh value, in its own commit.
 pub const REASONS: [&str; 6] = ["setup", "signout", "token", "recovery", "code", "reset"];
 
 /// The pseudo-device of server-made ops (`SERVER_DEVICE`): never the author of a key record.
@@ -638,6 +641,10 @@ fn wrap_len_ok(what: &str, c: &str, alg: Alg) -> Checked<()> {
 }
 
 fn root_against(r: &Root, account: &str, state: &dyn KeyState) -> Checked<()> {
+    // TODO(D-508, pending its two reviews; orchestrator to confirm): a root other than `setup` or
+    // `reset` whose author device is revoked or does not hold the root below is refused `conflict`
+    // (lane E `925f06a3`, §4.8). It needs the writing device here and a `KeyState` question "does this
+    // device hold root e − 1" (in its roster or added under it); its own commit, server and reference.
     let latest = state.latest_epoch(account);
     if u64::from(r.epoch) != u64::from(latest) + 1 {
         return Err(Refusal::new(
