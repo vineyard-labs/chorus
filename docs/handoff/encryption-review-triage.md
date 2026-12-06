@@ -1902,3 +1902,80 @@ families)** before E2a builds it. Report: `F:/DunBuild/revisit-scratch/d504-repo
 **For the two reviewers, read-only:** is the field on every public key a record or registration carries (look for
 any SPKI the list misses)? Does the SPKI-binding argument hold for every statement, including `seal_sig`'s text form
 and the recovery secret's anchor? Do the refusal codes fit API.md? Does any E1 byte change?
+
+## E0e r2 (Neon + Astra stage 4, Hydrogen D-504)
+
+Fix round by Claude Opus 5.5 (Foxglove), 2026-12-06, on `t3/revisit-lane-e` from `19cd4984`. Reviews:
+`reviews/e0e-stage4-neon.md` and `reviews/e0e-stage4-astra.md` (range `10279466..08b32bc2`, both not sign off),
+`reviews/d504-hydrogen.md` (sign off with M1) and `reviews/d504-astra.md` (not sign off, local corrections).
+Commits: `68af40aa` (stage 3 amendment, restart), `7112cdef` (§9.4), `111b4e5c` (§5.8), `cfd3a18e` (§6.9),
+`483ed44e` (D-504), `29153baf` (fixtures, privacy_audit). Every finding was checked against the text first.
+
+**Stage 3 amendments in this round (both reviewers re-check these as stage 3 text, not only stage 4):**
+
+1. `68af40aa` §4.4 **Start new chat keys** eligibility: "no present member's current exchange key was given the
+   current secret" becomes "no exchange key on any present member's current root chain since that account's latest
+   applied `reset` (or its first root) was given it", for devices and the server alike; the server also requires a
+   wrap to the starter's current exchange key in a space restart; the second-restart guard now holds across ordinary
+   rotations. A member with no applied root does not block; one not fully synced makes the action wait. A refuting
+   member already wrapped by the restart opens the warned Ask from Sync issues. D-497's agent text (not the owner's
+   words) follows. Vector `restart_chain_since_reset`.
+2. `68af40aa` §4.4 boundary sentence (H1): old secrets and anything sealed under them or the old `P` never cross;
+   D-501's never-encrypted messages are the one thing that does. Restart copy names D-501 (Astra L1); guest removal
+   depends on the starter's role (Neon L1).
+3. `68af40aa` status row 3 and §11.1 E5: E5 adopts D-498's `space.create` authority object from its first boundary
+   digest (M3).
+4. `7112cdef` §4.8 `key.space_epoch` row's history clauses (the row is stage 3; its history clauses are stage 4):
+   sources, `parent`, author in `members`.
+
+Also touched in a signed-off stage 1 row: the `key.recovery` row gains `replaces?` and clauses marked "Stage 4,
+`shares` only" (`111b4e5c`); nothing changes for `kind: code`, and the `recovery` MAC layout is unchanged.
+
+| Finding | Verdict | Fix | Commit |
+| --- | --- | --- | --- |
+| Neon B1 / Astra comparison Blocker: restart eligibility on the newest key only | Agree | Chain since latest reset; starter wrap checked by the server; second restart guarded; refuting-member path | `68af40aa` |
+| Neon B2 / Astra H3: `roster` as a source; grant-only holders; missing `parent`; subset rule | Agree | Sources `keep` or the counting admission grant of `after`; `parent` = `after`'s statement; keyless/unknown omitted; grant-only members wrapped without the inviter; row text | `7112cdef` |
+| Neon B3.1 / Astra H4: guest-free internal space refused `stale_key` | Agree | The old-op exception applies only with an applied epoch 1; otherwise the owner's current `P` | `7112cdef` |
+| Neon B3.2 / Astra H1: asides and members-only messages could reach a history key | Agree | Visibility first: they and their edits and files stay under the author's `P`; reseal refused `already_sealed`; D-501 path seals still-plain ones under current `P` | `7112cdef` |
+| Neon B3.3 / Astra H4: attachments, `attachment.set`, edits, forwards | Agree | "Old message ops" take the key of their message (visibility and `received_at` of the message); unlisted attachment under `P`; stop between transactions | `7112cdef` |
+| Neon B3.4: `segment == null` guard on the `P` reseal | Agree | Original segment only | `7112cdef` |
+| Neon B4.1 (race A, stale-root/pre-reset/signing-out batches) / Astra H6 | Agree | `key.recovery.epoch` and the wrap must be the current root (`stale_key`) | `111b4e5c` |
+| Neon B4.2 (race B) / Astra H6 | Agree | Held/waiting/current; the adder restates the split under the newest root (same rid, new epoch, server rules); waiting splits never shadow; "Saved" only once held | `111b4e5c` |
+| Neon B4.3 / Astra M3 (concurrent splits, D-320) | Agree | Plain `replaces` compare-and-set outside the MAC; a restatement loses to a split held meanwhile; the person chooses again | `111b4e5c` |
+| Neon B4.4 (row key `kind`) | Already fixed by the stage 1 merge (`83cfa301`): row key `rid` | Restatement keeps every statement | `111b4e5c` |
+| Neon H1 | Agree | Boundary sentence | `68af40aa` |
+| Neon H2 / Astra comparison High | Agree | History epoch accepted when its writer counts at the device's head now; otherwise a `via=read` grant written as a due item when the writer leaves or rotates | `7112cdef` |
+| Neon H3.1–H3.2 / Astra H7: former or blocked friends still notified and releasing | Agree | D-345 checked at request and release (mutual follow, no block); shares already delivered can't be recalled (What is left) | `111b4e5c` |
+| Neon H3.3: superseded splits requestable | Agree | Requests and releases only for the current split; a request whose split stops being current takes no releases | `111b4e5c` |
+| Neon H3.4: step 7 "retires the old one" | Agree | The fresh split retires the old one at the next root after it is held | `111b4e5c` |
+| Neon H4 / Astra M6: vectors | Agree | Stage 4 fixtures block; a37 (D-487), a39, a40, a41, a48 | `29153baf` |
+| Neon M1 / Astra M5: token revocation | Agree | D-320 proposal; bearer disabled first; crash order from the receipt; `revoked: false` at creation; non-content tokens by DELETE alone | `cfd3a18e` |
+| Neon M2 / Astra M4: `key.share` checks | Agree | `1 ≤ x ≤ holders`, distinct, one per holder, `c` 168, batch completeness incl. the wrap | `111b4e5c` |
+| Neon M3 | Agree | E5 adopts D-498 | `68af40aa` |
+| Neon M4 / Astra M3: D-502 copy and offer | Agree | Block, threshold up/down, turning off, N < T, capped "any T of N", fewer than two friends, recheck before save, effective-follow evidence | `111b4e5c` |
+| Neon L1 | Agree | Role-dependent guest removal | `68af40aa` |
+| Neon L2.1 | Agree | §11.1 E7 row | `111b4e5c` |
+| Neon L2.2: bind `rid` in the `request` tag | Declined | The tag layout is in §4.9's stage 1 table, built with E1's statement builders; changing it changes E1 bytes. N already drops a release whose `rid` differs, and the server now takes releases only for the current split, so a redirected confirmation wastes at most one code | — |
+| Astra H2: history key writer entitlement; projected permissions | Agree for the writer; partly for recipients | Writer must be entitled to the whole piece (server: author in `members`). Internal spaces (text under the owner's `P`): only the owner's own verified `history` choice. Shared spaces and DMs: the range is all plain text the operator already serves, so projected floors decide; a wrap gives nobody text the operator could not hand them. No qualifying writer: nothing written, `seal-status` lists it | `7112cdef` |
+| Astra H5: older backup vs "never encrypted" | Agree | Restoring seal (a replica re-sends its sealed copy, accepted under an older key of the scope); without one, the residual is stated in *Before a restart* and What is left | `7112cdef` |
+| Astra M1: keyless members; DM after a leave | Agree | No applied root: holds nothing, doesn't block, gets no wrap; unsynced: wait. DM with one present participant: not covered by D-497's words, owner question Q65 (default: not offered) | `68af40aa` |
+| Astra M2: floors moving between proposal and apply; same-millisecond messages | Agree | Server checks no floor inside `covers` in the apply transaction; loser recomputes; range by `seq`, `until ≤` epoch 1's time | `7112cdef` |
+| Astra L1 | Agree | Restart copy | `68af40aa` |
+| Hydrogen M1.1 / Astra D-504 #2: gate vs D-504 checks; `null`/number | Agree | §4.9 "Algorithm checks, in order" referenced from §4.1, the §4.8 rows, §5.8, §8.2; shape checks before state checks | `483ed44e` |
+| Hydrogen M1.2: `key.device` equality before `bad_point` | Agree | Parse first, then compare | `483ed44e` |
+| Hydrogen M1.3 / L3 / Astra D-504 #2: ordering and device-side vectors | Agree | `alg.json` ordering, below-gate, off-curve, no-fallback, stored-record cases | `483ed44e` |
+| Hydrogen L1 | Agree for §4.2 rotation; no change for the chain summary and §4.7 pin (sound, as the review says) | Rotation reads `device.seal_alg` | `483ed44e` |
+| Hydrogen L2 | Agree | Status row 4 names D-504; step 4 "`seal_alg` and `seal_key`"; step 5's holder read includes `seal_alg` | `111b4e5c`, `483ed44e` |
+| Hydrogen L3: HTTP status | Agree | `400` stated in §4.9; API.md's error list is E2a's (its writer has the same instruction) | `483ed44e` |
+| Astra D-504 #1: device rows without a seal registration | Agree | Key, algorithm and signature null together until a successful PUT; storage vectors | `483ed44e` |
+| Astra D-504 #3: byte-identical fresh signatures; wrong file names | Agree | Compare statement bytes and deterministic MACs, verify stored signatures, cite the real E1 files | `483ed44e` |
+| Astra D-504 #4: holder checks `seal_alg` before the tag | Agree | §5.8 step 5; zero-release vector in `recovery_request.json` | `111b4e5c`, `29153baf` |
+| Astra D-504 #5: agility note; "encryption key record or seal-key registration"; D-504 quote | Agree | Signature lifetime, 256 KiB per-op cap first, illustrative order; intro wording; the quote is now the owner's actual words, the rest marked as the orchestrator's summary | `483ed44e` |
+
+**Owner questions from this round:** Q65 (a DM where one person left and the other lost every key). To confirm, not
+blocking: D-504 puts no algorithm field on wraps (the recommendation the owner said yes to named "key and wrap
+records"); a wrap's algorithm is always its recipient key's, and a field would change E1's wrap bytes.
+
+**Verification:** docs only; `scripts/verify.py --changed` passed its docs stages (tokens, projection, API, script
+tests, `cargo fmt`) and stopped at `cargo clippy` on this machine's missing `kernel32.lib` (environment, no code
+changed).
