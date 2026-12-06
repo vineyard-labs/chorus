@@ -422,10 +422,11 @@ async fn device_invite(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
         let now = now_ms();
-        let link = crate::keys::parse_link(&body).map_err(key_refused)?;
         let mut conn = s.db.write(crate::metrics::current_class());
+        // the caller first: an unauthenticated request is 401 whatever its body (`early_answer`)
         let who = s.authenticate(&mut conn, bearer(&headers)?, now)?;
         may_write(&conn, &who.account_id)?;
+        let link = crate::keys::parse_link(&body).map_err(key_refused)?;
         let code = auth::create_invite(
             &conn,
             auth::InviteKind::Device,
