@@ -5293,7 +5293,7 @@ which is what moving servers needs.
   the record adds nothing). Discarded (`conflict`): the bearer stays refused, and the device
   says "Another of your devices changed this account's keys at the same moment. The token can no
   longer be used, but what it could already open was not changed: revoke it again." The notice
-  carries "Revoke again", and Settings › Tokens keeps listing the token as "Disabled, keys not
+  carries "Revoke again", and Settings → Advanced → API tokens keeps listing the token as "Disabled, keys not
   changed" while the newest root still wraps to `token:<id>` and no `key.token {revoked: true}`
   names it: the device reads that from the root's roster and `key.token`, because `GET /tokens`
   stops listing a bearer once `DELETE /tokens/{id}` ran. Applied,
