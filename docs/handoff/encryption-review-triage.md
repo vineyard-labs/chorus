@@ -2133,3 +2133,40 @@ A turn-off may name a waiting head. S4-M4 trace 3 (S0, S1, e + 1 missing both) n
 current, not "not saved".
 
 **Verification:** docs only; no builds, `scripts/verify.py` not run (it starts cargo).
+
+## E0e r8 (D-508: root-owned splits)
+
+Design round by Claude Opus 5.5 (Foxglove), 2026-12-06, on `t3/revisit-lane-e` from `365d9ab9`. Review:
+`reviews/e0e-r7-neon.md` (range `e048019a..365d9ab9`: the r7 line closes S4-M5, S4-M6 and all ten traces; D-502,
+D-505, D-506 unchanged; new S4-H3, S4-H4, S4-M7, S4-M8, S4-M9, S4-L3, S4-L4; stage 4 not sign off). Owner decisions:
+D-507 ("Pause recovery", the r7 question), then the same day D-508 ("Adopt Neon's model",
+`reviews/recovery-friends-alt-neon.md`), which supersedes D-507. The round started as a patch of the r7 line (records
+counted only under the newest root or its carry, a pause for unconfirmed records); the orchestrator stopped it for
+D-508, and none of that patch is in the tree. D-502, D-505 and D-506 owner words are unchanged.
+
+**Model (D-508).** A split among friends is made, replaced and turned off only by a `key.root` with the new reason
+`friends`, carried in its `recovery` and retired in its `revoked`, as a code key is. The current split is the one
+`kind: shares` recovery key in the newest root's roster; every other root keeps it. Shares are checked first
+(`POST /recovery/shares/check`, stateless: `ok`, `stale_key`, `conflict`, `forbidden`, `bad_input`), so the signed
+root is never refused for a holder change. Racing key changes compete for one epoch (D-320): the loser is discarded,
+"not saved", and the friends before stay current. Step 7 is §5.7 step 3's walk. Gone: `line`, `line_mac`,
+`key.recovery_off`, the `split-line` and `recovery-off` MAC purposes, additions, waiting splits, restatements, "don't
+match". Stage 1 amendment, spec only (E1's bytes unchanged, checked against `crates/chorus-core/src/keys/root.rs` and
+`fixtures/crypto/root_mac.json`): the reason `friends`, a device's split checks in "A root record checks out", and the
+server's author check on every `key.root` but `setup` and `reset`.
+
+| Finding | Verdict | Fix | Commit |
+| --- | --- | --- | --- |
+| Neon S4-H3: a signed-out device with an older `Kmac` and the operator forges a high-`line` record that overrides later splits, gets them revoked, blocks step 7 and uses up the line | Agree | Gone with the line (D-508): no split record exists apart from a root, and a signed-out device cannot make a root after the one that revoked it (`chain` needs the newer signing key) | `6ed45bf9` |
+| Neon S4-H4: in the D-307 window (or from a keyless device) the honest server applies a garbage-MAC line record and moves its head past every honest device | Agree | Gone with the line; the server's author check on `key.root` and on the check call refuses a revoked or keyless device from the moment the sign-out root applies | `6ed45bf9` |
+| Neon S4-M7: a `stale_key` retry takes the next `line` and silently undoes another device's change | Agree | Gone: a friends change is one proposal at a fixed epoch; a racing change discards it and the person chooses again | `6ed45bf9` |
+| Neon S4-M8: a head split named in an adopted root's `revoked` is a fifth, unspecified state | Agree | Gone: the current split is read from the newest root's roster only | `6ed45bf9` |
+| Neon S4-M9: line records verified under dropped roots outlive an approval | Agree | §4.2's approval bullet: the current split is read from the approved chain alone and an own `friends` proposal on a dropped root is settled as discarded | `6ed45bf9` |
+| Neon S4-L3: the tampered-`line` vector contradicts §5.8 | Agree | Gone with `line`; `recovery_split.json` rewritten for D-508 | `6ed45bf9` |
+| Neon S4-L4: step 7's own-split check, restatement wrap target, device `line` parity, stale phrasing | Agree | Gone with the line and restatements; step 7's stale "retires at the next root change" now says the `friends` root retires it | `6ed45bf9` |
+
+**Behaviour to flag:** each friends change makes other accounts give this account new chat keys, as after a sign-out
+(D-508 accepts it); other accounts see the reason `friends` (§1.2). Step 7 has one message for a replaced or
+turned-off split. The check call is stateless (Neon's proposal stored one staged set per device).
+
+**Verification:** docs only; no builds, `scripts/verify.py` not run (it starts cargo).
