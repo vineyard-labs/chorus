@@ -27,7 +27,7 @@ The design is signed off in stages, each before its build (`docs/handoff/encrypt
 | 1. Roots, devices, recovery with the code, account-private data | §3, §4.1, §4.2, §4.8 (rows `key.root`, `key.wrap`, `key.device`, `key.recovery`; "Who writes what" for roots; "Epochs go alone"), §4.9, §4.10, §4.11's "Root recipients", §5.1, §5.2, §5.6 steps 1, 2 and 6, §5.7, §5.9 steps 1 to 3, §8.2 for `P`, §9.1, §9.2 for the account's own scope | E2, E3 | Signed off 2026-11-18 at `08587d5f` (round 16; Astra's final re-check found one ordering point, absorbing legacy entries needs `VK`, fixed by the orchestrator: absorption moves to right after unlock); first at `c91b6ed7`. Merged into lane E on 2026-12-06 (merge of `08587d5f` only; the later stage-merge rounds D-348–D-365 are not here); see triage “Stage 1 merged into lane E”. **D-504 amendment (2026-12-06, every public key names its algorithm, §4.9 "Algorithm names"): awaiting two reviews**; built in E2 with the key records. |
 | 2. Audiences and whose word counts in an account | §4.3, §4.5, §4.6, §4.7, §4.8 (rows `key.audience`, `key.carry` with `key.root`'s `carry` and `carry_mac`, `follow.*`, `bucket.*`, `key.grant`, `card.set`; "Who writes what" for stages 2 and 3), §4.9's stage 2 statements (MAC purposes `audience`, `root-carry`, `op`, `follow`; signature `follow-accept`; the authority and carry digests; the filtered view), §4.11's account half, §5.3, §5.4, §6.2 to §6.5 | E4 | Signed off 2026-11-17 (E0c round 7, D-338; Astra found nothing, Hydrogen one wording point, fixed by the orchestrator). D-493 adds an eligible carry ref at E5 (accepted with stage 3's sign-off, 2026-12-06). |
 | 3. Spaces | §4.4, §4.8 space/checkpoint/page/register/check rows, §4.9 space MACs and signatures, §4.11 space pointer, §5.5, §5.6 steps 3–5, §9.1 seal3 | E5 | **Signed off 2026-12-06 at E0d revision 9 (`b37d5e8c`): written by GPT-6.2-astra, reviewed by Claude Opus 5.5 (sign off, no Blocker or High).** D-470–D-479, D-483, D-490–D-495 and D-497. The review's two Mediums and two Lows are fixed in the text (restart eligibility, rule 3's departed-admitter allowance, unverifiable lists at restart, DECISIONS pointers); see triage “E0d r9 Opus review”. D-501 (owner, 2026-12-06) amends the segment rule for never-encrypted messages only; that amendment is not signed off and needs a two-family review (§4.4 Start new chat keys, §9.4). E0e r2 amends the restart eligibility (every exchange key on a present member's chain since its latest reset, the starter's own wrap checked by the server) and the boundary sentence for D-501; not signed off, same review. E5 adopts D-498 from its first boundary digest: `space.create`'s authority object leaves out `name`, `icon` and `description` (§4.9). |
-| 4. Sealing in place, friends, tokens | §9.3 to §9.5, §5.8, §6.9 (and the history-epoch clauses of the `key.space_epoch` row, the `key.share` row, §4.9 "One code per friend" and `space.create`'s authority object) | E6, E7, E8 | Not signed off: revised 2026-12-06 (E0e draft, Claude Opus 5.5; D-498–D-502; D-501 also amends stage 3 and needs its own two-family review), awaiting two independent reviews; see triage “E0e stage 4 Opus draft”. |
+| 4. Sealing in place, friends, tokens | §9.3 to §9.5, §5.8, §6.9 (and the history-epoch clauses of the `key.space_epoch` row, the `key.share` row, §4.9 "One code per friend" and `space.create`'s authority object) | E6, E7, E8 | Not signed off: revised 2026-12-06 (E0e draft, Claude Opus 5.5; D-498–D-502; D-501 also amends stage 3 and needs its own two-family review), awaiting two independent reviews; see triage “E0e stage 4 Opus draft”. Revised again in E0e r2 (Neon and Astra stage 4 reviews: history-epoch rows, old message ops, recovery split races, tokens, stage 4 fixtures; also the `shares` clauses of the `key.recovery` row); see triage “E0e r2”. D-504 (a stage 1 amendment) adds `seal_alg` to §5.8 steps 4 to 7. |
 
 What the owner chose (interview 2026-11-14): **the operator cannot read content.** Devices
 encrypt text, names, bios, field values and files; ids, times and permissions stay plain so the
@@ -388,7 +388,7 @@ Devices compute local days and statistics by local day; the server stores and se
 | --- | --- |
 | Blobs (files, thumbnails, avatars, banners, channel images) | Ciphertext (§3.6) under a file key held in a sealed field; `blob.mime` is `application/octet-stream`; the hash is the ciphertext's, so dedup across accounts ends and D-119's holder proofs work on ciphertext. Account avatars are sealed too (D-340, §4.5); custom emoji stay plain files. |
 | `account` | As `account.set`, plus server columns `sealed_at` and `needs` (§9.1). |
-| `device` | `name`, `platform`, `public_key` plain; new `seal_key` (SPKI), `seal_alg` (its algorithm, §4.9 "Algorithm names") and `seal_sig` (§4.1). |
+| `device` | `name`, `platform`, `public_key` plain; new `seal_key` (SPKI), `seal_alg` (its algorithm, §4.9 "Algorithm names") and `seal_sig` (§4.1), null together until the device registers a seal key and then set together. |
 | Push subscriptions | Plain (`push_endpoint`, `push_p256dh`, `push_auth`): needed to send. |
 | `pref` | §2.2. |
 | `notification.payload` | Ids, plain account details and copies of envelopes the server holds (§6.2). No words written by the server. |
@@ -643,10 +643,14 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
   account's devices beside the seal key; the call may be made again with the same seal key to add
   or replace the tag), always after enrolment, never inside `POST /auth/redeem`: the server draws
   the device id inside redeem (`auth.rs`, `redeem`) and the device learns it only from the
-  answer. `seal_key` is `b64(SPKI(seal key))` and `seal_alg` its algorithm, `"p256"` (D-504): the
-  server refuses a call without `seal_alg` (`bad_request`), with any other value
-  (`unsupported_alg`) or whose `seal_key` is not a key of that algorithm (`bad_point`); "the same
-  seal key" means the same `seal_key` and `seal_alg`.
+  answer. `seal_key` is `b64(SPKI(seal key))` and `seal_alg` its algorithm, `"p256"` (D-504),
+  always present in the call. The server checks them in §4.9's order ("Algorithm checks": a
+  missing, `null` or non-string `seal_alg` is `bad_request`, another string `unsupported_alg`, a
+  `seal_key` that is not a key of that algorithm `bad_point`) before it compares them with a
+  registered key; "the same seal key" means the same `seal_key` and `seal_alg`. A device row
+  starts with no seal registration (enrolment comes first, and devices enrolled before E2 have
+  none): `device.seal_key`, `device.seal_alg` and `device.seal_sig` are null together until a call
+  succeeds, then stored together, never one without the others.
 
   ```
   seal_sig = b64(r ‖ s)   ECDSA P-256 with SHA-256, by the device key, over the UTF-8 bytes of
@@ -713,8 +717,9 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
   only its adder or an approval does (below), or recovery. Each name keeps the key it had where the device read it.
   An addition's key is in its record. A roster name has only a kid: for `device:<id>` (the setup
   device and a reset's device write no `key.device`, §5.1 step 4, §5.9 step 3) the rotating device
-  takes the seal key the server has registered for that device (`device.seal_key`, §4.1) and uses
-  it only if its kid equals the roster's kid, else leaves the device out; for `recovery:<rid>` it
+  takes the seal key the server has registered for that device (`device.seal_key` with its
+  `device.seal_alg`, §4.1, checked as §4.9's "Algorithm checks" say) and uses it only if its kid
+  equals the roster's kid, else leaves the device out; for `recovery:<rid>` it
   takes `public` from that key's verified `key.recovery` (below), whose kid the root's checks
   already matched; for `token:<id>`, `TK` from its `key.token`'s `ring`. So the operator can leave a
   roster device out by changing its registered seal key, never get a root wrapped to its own. For a
@@ -3036,10 +3041,10 @@ checks use plain fields only; MACs and signatures are checked by devices (§4.11
 
 | Kind (scope) | Payload | Row key | Server checks |
 | --- | --- | --- | --- |
-| `key.root` (account) | `{epoch, kid, p, exchange_alg, exchange_public, exchange_private, sign_alg, sign_public, sign_private, reason, at, prev, chain, self, mac, wraps, roster, revoked, recovery}`; `wraps` = a wrap list (§4.9) of `[to, c]`, the new root wrapped to each name of its roster (§4.2: the previous root's roster and the additions under it the writing device verified, less what is revoked; at setup the writing device and the code key; at a reset N and its new code key); later recipients get a `key.wrap`; `roster` = a JSON array of pairs `[to, kid]`, one per `wraps` entry, with the same `to` in the same order, `kid` the 22-character id of the key that entry's wrap is addressed to: kid(seal key) for `device:<id>`, kid(public) for `recovery:<rid>`, kid(`TK`) for `token:<id>`; `revoked` = the names this change retires (`device:<id>`, `token:<id>`, `recovery:<rid>`), sorted by ASCII text with none twice, empty at setup; `recovery` = the `key.recovery` payloads made with this root (§4.2), each whole with its own `mac` and with `epoch` equal to this record's, sorted by `rid`'s ASCII text, empty when none; `p` = kid(`Pₑ`), so the server can tell the account's current private key (§8.2); the public halves are SPKI, each named by its algorithm (`exchange_alg`, `sign_alg`, `"p256"`, §4.9 "Algorithm names"); the private halves PKCS#8 wrapped under `Ringₑ`; `reason` ∈ `setup`, `signout`, `token`, `recovery`, `code` (a new recovery code made on its own, §5.7), `reset`; `at` = the writing device's HLC for the record (26 characters, equal to the op's own HLC when written); `prev` = `RKₑ₋₁` wrapped under `RKₑ`; `self` = signature by `Gₑ` (§4.9, `root-self`); `chain` = signature by `Gₑ₋₁` (`root`); `mac` under `Kmacₑ` (`root`: the root fields, then `roster`, then `revoked`, then the `mac` of the root below, empty at epoch 1 or a `reset`); `prev` and `chain` null only at epoch 1 or `reset`; devices check the record as §4.2 says ("A root record checks out") and refuse it otherwise | epoch | `epoch` = latest + 1, else `conflict` (first wins); `reason` one of the six above; `p` 22 characters, projected as (account, epoch) → private kid; `exchange_alg` and `sign_alg` present (else `bad_request`) and each `p256` (else `unsupported_alg`); each SPKI a key of its algorithm, a P-256 point (else `bad_point`); `at` a valid HLC; `self` present with `self.e` = `epoch`; `prev` and `chain` both null if and only if `epoch` = 1 or `reason` = `reset`, otherwise both set with `chain.e` = `epoch` − 1; `mac` 43 characters; `wraps` has its own checks, not `key.wrap`'s: sorted by `to` with no `to` twice; each `c` 167 characters for `device:` and `recovery:`, 80 for `token:`; each `device:<id>` an active device of the account with a registered seal key; each `token:<id>` a live content token of the account; each `recovery:<rid>` the rid of an existing `key.recovery` of the account or of an entry of this record's `recovery`; no `to` that `revoked` names; nothing requires the root's own kid to be applied already; `roster` has exactly the `to` of `wraps`, in the same order, each `kid` 22 characters, a device's equal to kid of its registered seal key and a recovery key's to kid of its record's `public`; `revoked` sorted with none twice, each name a device, content token or recovery rid of the account; each `recovery` entry passes `key.recovery`'s checks except that its `epoch` must equal this record's (not an applied root), has a rid no record has used, is named in `wraps`, and is projected as that account's `key.recovery`; sizes; marks the account's unredeemed link invites `expired` (§5.2 step 6). |
+| `key.root` (account) | `{epoch, kid, p, exchange_alg, exchange_public, exchange_private, sign_alg, sign_public, sign_private, reason, at, prev, chain, self, mac, wraps, roster, revoked, recovery}`; `wraps` = a wrap list (§4.9) of `[to, c]`, the new root wrapped to each name of its roster (§4.2: the previous root's roster and the additions under it the writing device verified, less what is revoked; at setup the writing device and the code key; at a reset N and its new code key); later recipients get a `key.wrap`; `roster` = a JSON array of pairs `[to, kid]`, one per `wraps` entry, with the same `to` in the same order, `kid` the 22-character id of the key that entry's wrap is addressed to: kid(seal key) for `device:<id>`, kid(public) for `recovery:<rid>`, kid(`TK`) for `token:<id>`; `revoked` = the names this change retires (`device:<id>`, `token:<id>`, `recovery:<rid>`), sorted by ASCII text with none twice, empty at setup; `recovery` = the `key.recovery` payloads made with this root (§4.2), each whole with its own `mac` and with `epoch` equal to this record's, sorted by `rid`'s ASCII text, empty when none; `p` = kid(`Pₑ`), so the server can tell the account's current private key (§8.2); the public halves are SPKI, each named by its algorithm (`exchange_alg`, `sign_alg`, `"p256"`, §4.9 "Algorithm names"); the private halves PKCS#8 wrapped under `Ringₑ`; `reason` ∈ `setup`, `signout`, `token`, `recovery`, `code` (a new recovery code made on its own, §5.7), `reset`; `at` = the writing device's HLC for the record (26 characters, equal to the op's own HLC when written); `prev` = `RKₑ₋₁` wrapped under `RKₑ`; `self` = signature by `Gₑ` (§4.9, `root-self`); `chain` = signature by `Gₑ₋₁` (`root`); `mac` under `Kmacₑ` (`root`: the root fields, then `roster`, then `revoked`, then the `mac` of the root below, empty at epoch 1 or a `reset`); `prev` and `chain` null only at epoch 1 or `reset`; devices check the record as §4.2 says ("A root record checks out") and refuse it otherwise | epoch | `epoch` = latest + 1, else `conflict` (first wins); `reason` one of the six above; `p` 22 characters, projected as (account, epoch) → private kid; `exchange_alg` and `sign_alg` each a JSON string (missing, `null` or another type `bad_request`) and `p256` (else `unsupported_alg`); each SPKI a key of its algorithm, a P-256 point on the curve (else `bad_point`), in §4.9's order ("Algorithm checks", after the §9.1 gate); `at` a valid HLC; `self` present with `self.e` = `epoch`; `prev` and `chain` both null if and only if `epoch` = 1 or `reason` = `reset`, otherwise both set with `chain.e` = `epoch` − 1; `mac` 43 characters; `wraps` has its own checks, not `key.wrap`'s: sorted by `to` with no `to` twice; each `c` 167 characters for `device:` and `recovery:`, 80 for `token:`; each `device:<id>` an active device of the account with a registered seal key; each `token:<id>` a live content token of the account; each `recovery:<rid>` the rid of an existing `key.recovery` of the account or of an entry of this record's `recovery`; no `to` that `revoked` names; nothing requires the root's own kid to be applied already; `roster` has exactly the `to` of `wraps`, in the same order, each `kid` 22 characters, a device's equal to kid of its registered seal key and a recovery key's to kid of its record's `public`; `revoked` sorted with none twice, each name a device, content token or recovery rid of the account; each `recovery` entry passes `key.recovery`'s checks except that its `epoch` must equal this record's (not an applied root), has a rid no record has used, is named in `wraps`, and is projected as that account's `key.recovery`; sizes; marks the account's unredeemed link invites `expired` (§5.2 step 6). |
 | `key.wrap` (account) | `{kid, to, c}`; `to` = `device:<id>`, `recovery:<rid>` or `token:<id>`. A device approved by its code gets its first wrap inside its `key.device` (`approval`), never as a `key.wrap` | `kid\|to` | `kid` is one of the account's applied roots; the device is the account's, active, and has a `key.device` record or is named in the roster of an applied root (the setup device and a reset's device have no `key.device`, §4.2; the server can't check a MAC; devices do); the recovery or token exists; `c` is 167 (ECIES) or 80 (symmetric) characters. |
-| `key.device` (account) | `{device_id, epoch, seal_alg, seal_public, link?, approval?, mac}`; `seal_alg` the algorithm of `seal_public` (§4.9 "Algorithm names"); `mac` under `Kmac` of `epoch` (§4.9, `device`); `link` (§4.9, `chorus-linked/1`) only on the record a device that redeemed a Link writes for itself; `approval` = `{c, proof}` only on the record a device writes for a device it approved by its code (§5.1 step 7): `c` the root of `epoch` wrapped to `seal_public` (the device row of §4.9's wraps), `proof` (§4.9); neither covered by `mac` | device | Active device of the account; `seal_alg` present and `p256`, as `key.root`'s; `seal_alg` and `seal_public` equal its registered `seal_alg` and `seal_key`; `epoch` is an applied root; `mac` 43 characters; `link`, if present, 43 characters and the author is the device itself; `approval`, if present, `c` 167 characters, `proof` 43, the author another device of the account, and it is projected as that device's `key.wrap` of the root of `epoch` (with its `proof`), which devices read it as too. |
-| `key.recovery` (account) | `{rid, kind: code \| shares, alg, public, private, threshold?, holders?, epoch, mac, replaces?}`; `replaces` (stage 4, `shares` only) the rid of the split it replaces or null, a plain compare-and-set base outside the MAC (§5.8); `alg` the algorithm of `public` (§4.9 "Algorithm names"); `private` = the recovery secret of §4.9 (the framed private half and anchor, `"chorus-recovery-key/1"`), wrapped under `Krec` or `Kf`, never a bare PKCS#8; `mac` under `Kmac` of `epoch` (`recovery`); its own record only when made apart from a root, else carried in that `key.root`'s `recovery` (§4.2) | `rid` (records never overwrite each other; a root's `revoked` retires one, §4.2; a stage 4 restatement of a split keeps every statement, the newest projected) | `alg` present and `p256`, as `key.root`'s; `public` a key of it (P-256, else `bad_point`); `private` well formed; shares: 2 ≤ threshold ≤ holders ≤ 10, each holder an account (§5.8); `epoch` an applied root; `mac` 43 characters. Stage 4, `shares` only (§5.8): a new split's `epoch` is the current applied root (`stale_key` otherwise), `replaces` the account's current split, null only when it has none (`conflict` otherwise), the holders distinct, and its push batch holds exactly one `key.wrap` of that root to `recovery:<rid>` and exactly one `key.share` per holder (else `bad_input`); a restatement of an applied `rid` changes only `epoch` and `mac`, comes from its first statement's author device while active, names the current root, has no `reset` root since the first statement and its `replaces` is still current, with a `key.wrap` of that root in the batch, else `conflict`. |
+| `key.device` (account) | `{device_id, epoch, seal_alg, seal_public, link?, approval?, mac}`; `seal_alg` the algorithm of `seal_public` (§4.9 "Algorithm names"); `mac` under `Kmac` of `epoch` (§4.9, `device`); `link` (§4.9, `chorus-linked/1`) only on the record a device that redeemed a Link writes for itself; `approval` = `{c, proof}` only on the record a device writes for a device it approved by its code (§5.1 step 7): `c` the root of `epoch` wrapped to `seal_public` (the device row of §4.9's wraps), `proof` (§4.9); neither covered by `mac` | device | Active device of the account; `seal_alg` and `seal_public` pass §4.9's algorithm checks in order, as `key.root`'s (`bad_request`, `unsupported_alg`, then `seal_public` a P-256 key, else `bad_point`), and only then equal its registered `seal_alg` and `seal_key`; `epoch` is an applied root; `mac` 43 characters; `link`, if present, 43 characters and the author is the device itself; `approval`, if present, `c` 167 characters, `proof` 43, the author another device of the account, and it is projected as that device's `key.wrap` of the root of `epoch` (with its `proof`), which devices read it as too. |
+| `key.recovery` (account) | `{rid, kind: code \| shares, alg, public, private, threshold?, holders?, epoch, mac, replaces?}`; `replaces` (stage 4, `shares` only) the rid of the split it replaces or null, a plain compare-and-set base outside the MAC (§5.8); `alg` the algorithm of `public` (§4.9 "Algorithm names"); `private` = the recovery secret of §4.9 (the framed private half and anchor, `"chorus-recovery-key/1"`), wrapped under `Krec` or `Kf`, never a bare PKCS#8; `mac` under `Kmac` of `epoch` (`recovery`); its own record only when made apart from a root, else carried in that `key.root`'s `recovery` (§4.2) | `rid` (records never overwrite each other; a root's `revoked` retires one, §4.2; a stage 4 restatement of a split keeps every statement, the newest projected) | `alg` and `public` pass §4.9's algorithm checks in order, as `key.root`'s (`public` a P-256 key, else `bad_point`); `private` well formed; shares: 2 ≤ threshold ≤ holders ≤ 10, each holder an account (§5.8); `epoch` an applied root; `mac` 43 characters. Stage 4, `shares` only (§5.8): a new split's `epoch` is the current applied root (`stale_key` otherwise), `replaces` the account's current split, null only when it has none (`conflict` otherwise), the holders distinct, and its push batch holds exactly one `key.wrap` of that root to `recovery:<rid>` and exactly one `key.share` per holder (else `bad_input`); a restatement of an applied `rid` changes only `epoch` and `mac`, comes from its first statement's author device while active, names the current root, has no `reset` root since the first statement and its `replaces` is still current, with a `key.wrap` of that root in the batch, else `conflict`. |
 | `key.token` (account) | `{token_id, root, ring, revoked, mac}`; `root` = the kid (22 characters) of the root whose `Ring` seals `ring`, not its epoch; `ring` = the token key `TK` (§6.9) wrapped under the `Ring` of `root`; a record whose `revoked` is set (`u8` 1 in its MAC) adds nothing (§4.2); `mac` under `Kmac` of `root` (`token`) | `token_id` | The token is the account's and has content access; `root` is the kid of an applied root. |
 | `key.audience` (account) | `{family, epoch, kid, root, ring, prev, members, mac, open?}`; `root` is the kid of the root it is written under; `ring` wraps this key under that root's Ring; `prev` wraps the previous family key under this one, null if and only if `epoch` = 1 or this is the family's first epoch under a `reset` root (§4.3); `members` is sorted distinct account ids (§4.3), empty for `open` and card families; `open` is b64 of the 32-byte key, on `open` only; MAC purpose `audience`. A recipient receives exactly `{family, epoch, kid, prev}`, plus `open` for that family; never `root`, `ring`, `members`, `mac` or any other account's grants. | `family\|epoch` | Own valid family; 1 ≤ epoch < 2³² and epoch = latest + 1, else `conflict`; root is the current applied root, else `stale_key`; a successor at a root change only in that root's batch, except that the first epochs under a `setup` or `reset` root are their own batch after the root (§4.3), as is a family's epoch 1 when it has none yet (the first sealing of an account sealed before E4, or a bucket made later, §4.3 "Which families exist"), and a removal's or revocation's successors as one batch (§4.11), applied together or refused together; `prev` null if and only if epoch = 1 or no epoch of the family names this `reset` root yet (the server reads the root's plain `reason`); key ids 22 characters, mac 43; ring/prev well-formed wraps; members sorted with none twice, each in the account's admitted membership of that family (§4.3), else `conflict` (an account left out is never a reason to refuse); open 43 characters decoding to 32 bytes and only on open. Devices independently verify the MAC and membership. |
 | `key.carry` (account) | `{root, part, parts, ops}`; `root` is the new root's kid; `parts` an integer 1 ≤ parts < 2¹⁶; `part` an integer 0 ≤ part < parts; `ops` this part's slice of one list sorted by ref, of `[ref, digest]` pairs, `ref` = `op:<op id>`, one per carried op (§4.9, §4.11). No MAC of its own: the root's `carry_mac` binds the identifier of all its parts. Empty `ops` is valid (one part). From E4 `key.root` also carries `carry` (that identifier, 43 characters, null if and only if `reason` is `setup` or `reset`), `posts` (the post fingerprint, §4.9, §4.11 "Posts", 43 characters, null at `setup` and `reset` and from a device that disagrees; D-338), `seen` (an integer, the writer's cursor of the account's scope, SYNC §4.4, when it built the batch; null with `posts`, under `carry_mac`) and `carry_mac` (`root-carry`, §4.9, null with `carry`); stage 1's root fields, MAC and signatures are unchanged. | `root\|part` (immutable) | Only in the same push batch as the `key.root` it names and that root's family successors, applied together with them or refused with them; every part from 0 to parts − 1 present, with the same parts; the whole list sorted by ref with none twice; each part ≤ 256 KiB; every ref and its digest pass §4.11 test 4 (audience-setting op, eligible checkpoint or, from E5/D-493, one eligible applied register version per space); the root's `carry` equal to the identifier of the parts; the root's `posts` 43 characters and `seen` an integer 0 ≤ seen < 2⁵³, both null or neither, both null if `carry` is; nothing else about them (the server never compares `posts` or `seen` with its log, §4.11 "Posts"); nothing about which ops win their parts or which are left out (§4.11 "What the server refuses"); a `key.root` other than `setup` or `reset` of an account that has any `key.audience` or (stage 3) any `key.sealed` or `key.space_limit` refused without them. The server checks shape, references, digests and completeness; devices check the identifier, digests, MACs and the chain. See §4.4, Account boundary register, for client reconciliation of a register omitted or updated during rotation. |
@@ -3130,8 +3135,9 @@ A public key is accepted only as the 91-byte DER SubjectPublicKeyInfo of P-256: 
 x and y (27 fixed bytes in all), a point on the curve. A compressed or hybrid point, or any other
 DER spelling, is refused (`bad_point`), so `kid(Q)` is one value per key.
 
-**Algorithm names (D-504).** Every record or registration that carries a public key names its
-algorithm in a field beside the key:
+**Algorithm names (D-504).** Every encryption key record or seal-key registration that carries
+a public key names its algorithm in a field beside the key (the enrolment key
+`device.public_key` is outside D-504, below):
 
 | Where | Key | Field |
 | --- | --- | --- |
@@ -3148,9 +3154,30 @@ characters). One value serves both uses because the field (which slot of which r
 the use; a later value is defined for the slots it may fill. The private halves (PKCS#8, the
 recovery secret) are of the algorithm their public half's field names.
 
-- A missing field, or one that is not a JSON string, makes the record or request malformed:
-  refused by the server (`bad_request`) and by a device as any malformed record is. Key records
-  are new in E2, so no record lacks the field legitimately and none is read with a default.
+**Algorithm checks, in order.** One order everywhere: §4.1's registration, the §4.8 rows
+(`key.root`, `key.device`, `key.recovery`), §5.8's request and holder read, §8.2's ingest and
+every device reading a record. A failure stops at the first step it fails.
+
+0. On a sync push, the version gate (§9.1) runs first: a device below it gets
+   `upgrade_required` for every op it pushes, whatever its fields. `PUT /devices/seal-key` and
+   `POST /recovery/requests` are HTTP calls with no gate and start at 1.
+1. The field missing, `null`, or not a JSON string (a number, an object): malformed,
+   `bad_request` (a device refuses the record as malformed).
+2. A string the slot does not accept: `unsupported_alg`.
+3. The key not a key of that algorithm: for `p256`, not the canonical 91-byte SPKI above, or a
+   point not on the curve: `bad_point`.
+4. Only then anything that uses the key: comparing a `key.device` with the device's registered
+   seal key, a request tag, a `kid`.
+
+Steps 1 to 3 are shape checks: on an op they come before any check against stored state
+(`conflict`, `stale_key`).
+
+Over HTTP, `unsupported_alg` and `bad_point` are `400`, as `bad_request` is; API.md's error list
+gains both with E2a.
+
+- A missing field, or one that is not a JSON string, makes the record or request malformed
+  (step 1). Key records are new in E2, so no record lacks the field legitimately and none is read
+  with a default.
 - A string the field does not accept (today anything but `p256`; compared as bytes, so `P256`
   and `p-256` are refused too) is refused `unsupported_alg`: by the server at ingest, and by
   every device reading the record or another account's statement (§4.7), whatever the server
@@ -3158,7 +3185,7 @@ recovery secret) are of the algorithm their public half's field names.
   wrapped to its key and no signature by it counts. A device never guesses an algorithm and
   never falls back to another key; a stage that defines a value brings its own build gate
   (§9.1) for accounts that use it.
-- The key is then parsed by its algorithm: for `p256`, the rule above (`bad_point`).
+- The key is then parsed by its algorithm (step 3): for `p256`, the rule above (`bad_point`).
 
 *Where it is bound.* No statement gains the field: no MAC, signature, tag, fingerprint or
 `kid` of §4.1 and §4.9 changes by a byte, so E1's statement builders and vectors stand. It still
@@ -3196,12 +3223,16 @@ the hash of the key's SPKI as above.
 **Algorithm agility.** What a later stage would add, not specified here: first a hybrid key
 exchange (for example P-256 ECDH with ML-KEM-768, both secrets fed to the wrap key) as a new
 value of `seal_alg`, `exchange_alg` and the recovery `alg`, because harvest-now-decrypt-later
-threatens wraps: a root wrap the operator stores today opens later if P-256 falls, while a
-signature only has to hold until it is checked; post-quantum signatures (`sign_alg`) would come
-after. Its wrap is a new ECIES row with its own HKDF label and length (an ML-KEM-768 ciphertext
+threatens wraps: a root wrap the operator stores today opens later if P-256 falls. Signatures
+are less urgent but not short-lived: a root's `self` and `chain` are checked again whenever a
+device restores, recovers or verifies archived history (§4.7), so a forged one would matter
+for as long as those checks run; post-quantum signatures (`sign_alg`) would come after, before
+P-256 signatures can be forged. The order, the combiner and the QR guidance here are
+illustrative. Its wrap is a new ECIES row with its own HKDF label and length (an ML-KEM-768 ciphertext
 is 1088 bytes, its public key 1184; an ML-DSA-65 signature 3309), so it would meet limits this
-design sets: the 3000-byte push payload (§6.2), the 500-op / 1 MB push frame against a root
-batch with a wrap per roster entry (SYNC; triage "Stage 1 merged into lane E"), the QR codes,
+design sets: a root carries its roster's wraps in one op, so the 256 KiB per-op payload cap (`op::validate`, §8.3)
+bites before the 500-op / 1 MB push frame (SYNC; triage "Stage 1 merged into lane E"); the
+3000-byte notification payload (§6.2) carries no root roster; the QR codes,
 which carry no public key today and should not start to, and the web budgets of §10 (WebCrypto
 may not offer ML-KEM, and a wasm implementation counts against the 500 KB gz wasm budget). None
 of that needs a change to a record's shape: the stage adds values, their rules and fixtures.
@@ -4858,7 +4889,7 @@ Recovering:
    a fourth open request of the account (`conflict`; the person cancels one or waits for it to
    expire; a cancelled or expired request frees its place), stores `recovery_request (id,
    account, device, rid, seal_key, seal_alg, tags, created_at, expires_at = +7 days)`, refusing
-   `seal_alg` and `seal_key` in §4.1's order (§8.2 "Algorithm checks", D-504), and
+   `seal_alg` and `seal_key` in §4.1's order (§4.9 "Algorithm checks", D-504), and
    notifies each holder that is a mutual follow of A now with no block either way (D-345; kind
    `recovery`, naming A's plain handle) and A's own devices (kind
    `recovery_request`: "Someone asked your recovery friends to restore this account. Not you?
@@ -5306,10 +5337,11 @@ it in plain in a record: epochs by `kid` in `key.root`, `key.audience` and `key.
 by `key.root.p`, item keys by `keys`; no other derived key is ever an envelope's `k` or `w` key.
 Ops into a plain scope must hold no envelope.
 Every key record and registration names its public keys' algorithms (D-504, §4.9 "Algorithm
-names"): the server refuses a missing field (`bad_request`), a value the field does not accept
-(`unsupported_alg`; only `p256` today) and a key that is not of the named algorithm
-(`bad_point`), and checks a wrap's or signature's length by its recipient's or signer's
-algorithm.
+names"). For a pushed op the server runs these checks after the version gate (§9.1), in §4.9's
+order ("Algorithm checks"): a missing, `null` or non-string field `bad_request`, a value the
+field does not accept `unsupported_alg` (only `p256` today), a key that is not of the named
+algorithm `bad_point`; and it checks a wrap's or signature's length by its recipient's or
+signer's algorithm.
 The server holds no key, so it can't check a MAC, a signature or `auth`: it checks their shape
 (lengths, `sig.by` and `auth.e` present) and stores and forwards them. It can't tell a ciphertext
 from garbage either; it only stops an honest writer from sealing to the wrong readers or to
@@ -5723,16 +5755,31 @@ exact bytes of every statement it makes and the expected result:
   six.
 - `alg.json` (D-504): for `key.root` (`exchange_alg`, `sign_alg`), `key.device` (`seal_alg`),
   `key.recovery` (`alg`, alone and as a `key.root.recovery` entry), `PUT /devices/seal-key` and
-  `GET /accounts/{id}/keys`: accepted with `"p256"`, the record's MAC, `self`, `chain` and every
-  statement byte-identical to the same record's vectors in `root.json`, `fixtures/crypto/`
-  `mac.json`, `sig.json` and `code.json` (the field is in no statement); refused `unsupported_alg`
+  `GET /accounts/{id}/keys`. Accepted with `"p256"`: the statement bytes and the deterministic
+  MACs equal E1's vectors for the same record (`fixtures/crypto/root_fields.json`,
+  `root_mac.json`, `device_mac.json`, `recovery_mac.json`, `seal_sig_input.json`; the field is in
+  no statement), and the stored reference signatures (`root_self.json`, `root_chain.json`,
+  `seal_sig.json`) verify on every platform. Fresh ECDSA signatures are randomized, so new
+  signature bytes are compared only for the deterministic test signer. Refused `unsupported_alg`
   by the server and by a device: `"p384"`, `"p256-mlkem768"` (a later stage's kind of name,
-  unknown here), `"P256"`, `""`, in each field; refused `bad_request` (server) and as malformed
-  (device): the field missing, `null`, a number; refused `bad_point`: `p256` over a compressed
-  point and over a P-384 SPKI; a device refusing a root whose `sign_alg` the server stored as
-  `"p384"` (a server that skipped the check), and another account's statement from
-  `GET /accounts/{id}/keys` with an unknown `exchange_alg` taken as unverified (§4.7), with no
-  wrap made to it.
+  unknown here), `"P256"`, `""`, in each field. Refused `bad_request` (server) and as malformed
+  (device): the field missing, `null`, a number. Refused `bad_point`: `p256` over a compressed
+  point, over a P-384 SPKI, and over the canonical 26-byte prefix and 91-byte length with a point
+  not on the curve (E1's `is_canonical_spki` checks framing only; the curve check is the
+  reader's). The order (§4.9 "Algorithm checks"): `"p384"` over a P-384 SPKI is
+  `unsupported_alg`, not `bad_point`; a missing field over a compressed point is `bad_request`;
+  a `key.device` whose `seal_public` is a compressed point and differs from the registered key is
+  `bad_point`, not an equality failure; a push of a `key.root` with an unknown `exchange_alg` from
+  a device below the §9.1 gate is `upgrade_required`; the same push above the gate with an
+  unknown value over an invalid SPKI is `unsupported_alg`; `PUT /devices/seal-key` (no gate)
+  follows steps 1 to 3. Devices: a device refuses a root whose `sign_alg` or `exchange_alg` the
+  server stored as `"p384"` (a server that skipped the check), a `key.device` stored with an
+  unknown `seal_alg` and a `key.recovery` stored with an unknown `alg`; another account's
+  statement from `GET /accounts/{id}/keys` with an unknown `exchange_alg` is taken as unverified
+  (§4.7), with no wrap made to it; an account whose epoch 1 verified as `"p256"` and whose epoch 2
+  shows an unknown `exchange_alg` gets no wrap at all, not one to epoch 1's key. Server storage:
+  an upgraded database whose devices have no seal registration keeps `seal_key`, `seal_alg` and
+  `seal_sig` null together; a fresh enrolment followed by the `PUT` sets all three.
 - `roster.json`: who holds root e (its roster and its verified additions); the roster of e + 1
   computed from them less what is revoked; a sign-out whose addition written after the person
   chose it is left out; a roster or `revoked` read from a record not on the adopted chain
