@@ -3041,8 +3041,8 @@ widens an audience, adds a wrap to a post or grants an older space epoch on its 
 a person's action on one device, which writes them in the same push (§4.11). Fixtures: `fixtures/keys/`.
 
 **Epochs go alone.** A device that makes a new epoch (`key.root`, `key.audience`,
-`key.space_epoch`) waits a random 0–30 s (skipping the wait when space writes or held outbox ops
-wait, §4.4), pushes the epoch record with nothing that depends on
+`key.space_epoch`) waits a random 0–30 s (skipping the wait, for a due space successor only, when space writes or
+held outbox ops wait, §4.4), pushes the epoch record with nothing that depends on
 it, and writes nothing sealed or wrapped under the new key until the server acknowledges the
 record `applied`. On `conflict` it forgets its key, adopts the winner and reseals anything
 pending, except for a root: a root (a root change the person asked for, or setup's) is a
@@ -4876,7 +4876,10 @@ open it yet, shows `@handle` and a generic avatar (§4.5).
     and shows the generic line. With no live lease it asks the window clients for one
     (`postMessage`) and waits at most 1 s; the active tab, if unlocked, answers. With none, it
     shows a generic line ("New message", "Switched", "New post") with only plain account details
-    (§2.3): `@handle` and a generic avatar (D-340), never anything it couldn't read.
+    (§2.3): `@handle` and a generic avatar (D-340), never anything it couldn't read. A live lease
+    that lacks a key the push needs (an epoch granted while no tab was open, until one opens) gets
+    the same: a readable card may show its name, but an unreadable message, switch or post shows
+    only the generic line.
   - *The bounds, stated exactly.* **What a revocation commit stops is display, not decryption.**
     A worker whose check 1 ran before the commit can still be decrypting, or start or finish
     decrypting, after it: the words then exist in that worker's memory, as in any running app's
@@ -4896,8 +4899,15 @@ open it yet, shows `@handle` and a generic avatar (§4.5).
     when it is restarted (memory only). It is never asked to stop and never assumed stopped.
     A busy or stuck worker's memory holds the handles until the browser ends it, as any running
     app's memory holds its keys (§1.3).
-  - Worker decryption, the lease's `until`, revocation, the tags and the generic fallback share
-    `push.json` vectors.
+  - *The worker's code* is plain JS, no wasm: with the lent handles it builds the associated data,
+    opens one level of wraps where the text needs it (a post's item key, a `w` envelope's content
+    key: AES-GCM decrypt with the wrap key, `importKey` of the result as HKDF, `deriveKey` with
+    `chorus/v1/seal`), opens `text` and the cards it needs, and runs a small JS copy of the switch
+    sentence. Its JS runs on `fixtures/crypto/ad.json`, `envelope.json`, `wrap.json`,
+    `multi_envelope.json`, `push.json` (a post with attachments, a card with a non-null avatar,
+    each opened from its payload alone) and `fixtures/notify/describe.json`. Worker decryption,
+    the lease's `until`, revocation, the tags and the generic fallback (no lease, and a live lease
+    missing the key) share `push.json` vectors.
 - A payload over the push limit (3000 bytes, FCM 2700) drops `text`; the device fetches the item
   (`GET /messages/{id}`, sealed) and opens it.
 - The inbox (`GET /notifications`) renders the same way.
@@ -5213,8 +5223,9 @@ membership and key-id checks against an adversarial server.
   a permitted holder uses "Give keys" (D-479). Admins can't seal (agent's proposal,
   D-222). Until it is sealed the header says "Not sealed yet: waiting for @owner" or "waiting for
   @b". Once sealed, a plain participant can't read new messages, and its pushes there are refused:
-  `upgrade_required` from a device without `seal1` (checked first, §9.1: it is told to update),
-  `must_seal` from one with it (its device says to set up encryption). An internal space seals with its account,
+  `upgrade_required` from a device that lacks any capability the scope requires (`seal1`, and
+  `seal3` from a space's first epoch, §4.4; checked first, §9.1: it is told to update), otherwise
+  `must_seal` (its device says to set up encryption). An internal space seals with its account,
   under `P` while it has never had a guest (§2.1); its own epochs start once `channel.set_permission`
   gives its first guest `view` (stage 3, §4.4).
 - **A device never unseals a chat.** Each device keeps in its keyring the scopes it has seen
@@ -5809,7 +5820,7 @@ second copy of the same protocol:
   family epoch, with writes sealed under P and display unchanged; `carry` null with
   `setup`/`reset` only; substituted bytes under a carried id (valid old-root MAC) failing the
   digest; the server's four tests exactly: a carry naming a post, a non-audience op (other than
-  stage 3's `key.sealed`), another digest, or an op two roots old that the previous carry doesn't name refused, and devices
+  stage 3's `key.sealed` and an eligible E5 `key.space_limit` register, D-493 and §4.11 test 4), another digest, or an op two roots old that the previous carry doesn't name refused, and devices
   counting none of these either; a carry leaving a winner out, or naming an op that has since
   lost its part, accepted, with that part private on devices that hold the newer op, never the
   older value; a part decided by authenticated ops only, deleted entities' parts carried; a
