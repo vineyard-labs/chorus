@@ -26,6 +26,8 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/challenge", post(challenge))
         .route("/auth/session", post(session))
         .route("/devices/invite", post(device_invite))
+        .route("/devices/seal-key", put(seal_key))
+        .route("/devices/links", get(device_links))
         .route("/devices/{id}/revoke", post(device_revoke))
         .route("/follows", get(follows_list).post(follow_request))
         .route("/follows/{id}/prefs", put(follow_prefs))
@@ -363,13 +365,61 @@ async fn emoji_list(
     .await
 }
 
-/// A one-use, 1-day invite that links another device to the caller's account (API.md §2.1).
-async fn device_invite(
+/// A key-record refusal over HTTP (E2a): `conflict` is 409, `forbidden` 403, the rest 400.
+fn key_refused(r: crate::keys::Refused) -> ApiError {
+    let status = match r.code {
+        "conflict" => StatusCode::CONFLICT,
+        "forbidden" => StatusCode::FORBIDDEN,
+        "internal" => return ApiError::from(anyhow::anyhow!(r.message)),
+        _ => StatusCode::BAD_REQUEST,
+    };
+    ApiError(status, r.code, r.message)
+}
+
+/// `PUT /devices/seal-key` (ENCRYPTION §4.1, API.md §2.1): register the calling device's seal key,
+/// or add or replace its approval tag beside the same key. A suspended account registers nothing.
+async fn seal_key(
+    State(s): State<AppState>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<StatusCode, ApiError> {
+    s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
+        let mut conn = s.db.write(crate::metrics::current_class());
+        let me = writing(&s, &mut conn, &headers)?;
+        let v: serde_json::Value = serde_json::from_slice(&body)
+            .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "bad_request", "the body must be JSON".into()))?;
+        let public_key: String =
+            conn.query_row("SELECT public_key FROM device WHERE id = ?1", [&me.device_id], |r| r.get(0))?;
+        crate::keys::register_seal(&conn, &me.device_id, &public_key, &v).map_err(key_refused)?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await?
+}
+
+/// `GET /devices/links` (ENCRYPTION §5.2 step 6, API.md §2.1): the state of each Link the asking
+/// account made.
+async fn device_links(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
+        let mut conn = s.db.write(crate::metrics::current_class());
+        let me = who(&s, &mut conn, &headers)?;
+        Ok(Json(json!({"items": crate::keys::links(&conn, &me.account_id, now_ms())?})))
+    })
+    .await?
+}
+
+/// A one-use, 1-day invite that links another device to the caller's account (API.md §2.1). An
+/// optional `{link, link_kid}` body keeps the device's Link with it (ENCRYPTION §5.2).
+async fn device_invite(
+    State(s): State<AppState>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
         let now = now_ms();
+        let link = crate::keys::parse_link(&body).map_err(key_refused)?;
         let mut conn = s.db.write(crate::metrics::current_class());
         let who = s.authenticate(&mut conn, bearer(&headers)?, now)?;
         may_write(&conn, &who.account_id)?;
@@ -382,6 +432,9 @@ async fn device_invite(
             1,
             now,
         )?;
+        if let Some((link, link_kid)) = &link {
+            crate::keys::add_link(&conn, &auth::hash(&code), &who.account_id, link, link_kid, now)?;
+        }
         let url = format!("{}/i/{code}", s.cfg.server.public_url.trim_end_matches('/'));
         // Chorus Home: phones join over the home wifi, pinning this server's certificate (tls.rs)
         let lan_url = crate::tls::home_invite(&s.cfg, &code);

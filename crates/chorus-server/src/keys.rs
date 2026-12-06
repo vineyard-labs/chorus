@@ -249,3 +249,378 @@ fn insert_recovery(conn: &Connection, account: &str, r: &records::Recovery, op_i
     .execute(params![account, r.rid, r.alg.name(), r.public, r.epoch, r.mac, op_id])?;
     Ok(())
 }
+
+// ─── devices' seal keys and Links (§4.1, §5.2) ───────────────────────────────
+
+/// Why a seal-key registration or a Link was refused: the wire code (all `400` but `conflict`,
+/// `409`) and the text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl Refused {
+    fn bad(message: impl Into<String>) -> Self {
+        Refused { code: "bad_request", message: message.into() }
+    }
+}
+
+/// `PUT /devices/seal-key {seal_key, seal_alg, seal_sig, approve?}` (§4.1) for `device`, whose
+/// enrolment key is `public_key` (as `POST /auth/redeem` stored it). In §4.9's order ("Algorithm
+/// checks", steps 1 to 3; an HTTP call has no gate): `seal_alg` missing, `null` or not a string
+/// `bad_request`, another string `unsupported_alg`, `seal_key` not a key of it `bad_point`; then
+/// `seal_sig` by the enrolment key (core `keys::device::SealSig::verifies`, which accepts either
+/// `s`), else `bad_request`; then the registration: a device with no seal key stores the three
+/// together; the same `seal_key` and `seal_alg` again may add or replace `approve` (absent keeps
+/// it, `null` clears it); a different key on a device that has one is `conflict` (§4.1: a lost key
+/// means signing the device out and linking it again).
+pub fn register_seal(
+    conn: &Connection,
+    device: &str,
+    public_key: &str,
+    body: &serde_json::Value,
+) -> Result<(), Refused> {
+    use chorus_core::keys::alg::{Alg, Slot};
+    let o = body.as_object().ok_or_else(|| Refused::bad("the body must be a JSON object"))?;
+    if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "seal_key" | "seal_alg" | "seal_sig" | "approve")) {
+        return Err(Refused::bad(format!("unknown field {k}")));
+    }
+    let alg = Alg::parse(Slot::Seal, o.get("seal_alg")).map_err(|e| match e {
+        chorus_core::seal::Error::UnsupportedAlg => Refused {
+            code: "unsupported_alg",
+            message: "seal_alg names an algorithm this server does not accept".into(),
+        },
+        other => Refused::bad(other.to_string()),
+    })?;
+    let seal_key = o
+        .get("seal_key")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| Refused::bad("seal_key must be a string"))?;
+    alg.parse_key_text(seal_key)
+        .map_err(|_| Refused { code: "bad_point", message: "seal_key is not a key of its algorithm".into() })?;
+    let seal_sig = o
+        .get("seal_sig")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| Refused::bad("seal_sig must be a string"))?;
+    let approve = match o.get("approve") {
+        None => None,
+        Some(serde_json::Value::Null) => Some(None),
+        Some(serde_json::Value::String(t)) if t.len() == 43 && chorus_core::seal::enc::unb64(t, "approve").is_ok() => {
+            Some(Some(t.clone()))
+        }
+        Some(_) => return Err(Refused::bad("approve must be a 43-character tag or null")),
+    };
+    let spki =
+        chorus_core::seal::enc::unb64(seal_key, "seal_key").map_err(|_| Refused::bad("seal_key is not base64url"))?;
+    let enrolment = crate::auth::decode_b64(public_key)
+        .map(|der| chorus_core::seal::enc::b64(&der))
+        .ok_or_else(|| Refused::bad("this device's enrolment key can't be read"))?;
+    let sig = chorus_core::keys::device::SealSig { device_id: device, seal_spki: &spki };
+    if !sig.verifies(&enrolment, seal_sig).unwrap_or(false) {
+        return Err(Refused::bad("seal_sig is not this device's signature over the seal key"));
+    }
+    let stored: Option<(Option<String>, Option<String>)> = conn
+        .prepare_cached("SELECT seal_key, seal_alg FROM device WHERE id = ?1")
+        .and_then(|mut st| st.query_row([device], |r| Ok((r.get(0)?, r.get(1)?))).optional())
+        .map_err(|e| Refused { code: "internal", message: e.to_string() })?;
+    match stored {
+        None => return Err(Refused { code: "forbidden", message: "unknown device".into() }),
+        Some((Some(k), Some(a))) if k != seal_key || a != alg.name() => {
+            return Err(Refused {
+                code: "conflict",
+                message: "this device already registered another seal key: sign it out and link it again".into(),
+            });
+        }
+        _ => {}
+    }
+    let r = match approve {
+        None => conn.execute(
+            "UPDATE device SET seal_key = ?2, seal_alg = ?3, seal_sig = ?4 WHERE id = ?1",
+            params![device, seal_key, alg.name(), seal_sig],
+        ),
+        Some(tag) => conn.execute(
+            "UPDATE device SET seal_key = ?2, seal_alg = ?3, seal_sig = ?4, approve = ?5 WHERE id = ?1",
+            params![device, seal_key, alg.name(), seal_sig, tag],
+        ),
+    };
+    r.map(|_| ()).map_err(|e| Refused { code: "internal", message: e.to_string() })
+}
+
+/// The optional body of `POST /devices/invite` (§5.2 step 1): `link` = the root wrapped under the
+/// Link secret (a symmetric wrap, 80 characters), `link_kid` = its root's kid (22). Both or none.
+pub fn parse_link(body: &[u8]) -> Result<Option<(String, String)>, Refused> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
+    let v: serde_json::Value = serde_json::from_slice(body).map_err(|_| Refused::bad("the body must be JSON"))?;
+    let o = v.as_object().ok_or_else(|| Refused::bad("the body must be a JSON object"))?;
+    if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "link" | "link_kid")) {
+        return Err(Refused::bad(format!("unknown field {k}")));
+    }
+    let text = |k: &str, len: usize| -> Result<Option<String>, Refused> {
+        match o.get(k) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(serde_json::Value::String(t))
+                if t.len() == len && chorus_core::seal::enc::unb64(t, "link").is_ok() =>
+            {
+                Ok(Some(t.clone()))
+            }
+            Some(_) => Err(Refused::bad(format!("{k} must be {len} characters of base64url"))),
+        }
+    };
+    match (text("link", 80)?, text("link_kid", 22)?) {
+        (None, None) => Ok(None),
+        (Some(link), Some(kid)) => Ok(Some((link, kid))),
+        _ => Err(Refused::bad("link and link_kid come together")),
+    }
+}
+
+/// Keep a device invite's Link, `pending` (§5.2 step 2), keyed by the invite's code hash.
+pub fn add_link(
+    conn: &Connection,
+    code_hash: &str,
+    account: &str,
+    link: &str,
+    link_kid: &str,
+    now: i64,
+) -> anyhow::Result<()> {
+    conn.execute(
+        "INSERT INTO device_link (code_hash, account_id, link, link_kid, state, created_at) VALUES (?1, ?2, ?3, ?4, 'pending', ?5)",
+        params![code_hash, account, link, link_kid, now],
+    )?;
+    Ok(())
+}
+
+/// In the redeem transaction of a device invite (§5.2 steps 4 and 6): a `pending` Link is echoed and
+/// becomes `redeemed` by `device`; an `expired` one (a root was applied first) echoes nothing.
+pub fn redeem_link(conn: &Connection, code_hash: &str, device: &str) -> anyhow::Result<Option<(String, String)>> {
+    let link: Option<(String, String)> = conn
+        .prepare_cached("SELECT link, link_kid FROM device_link WHERE code_hash = ?1 AND state = 'pending'")?
+        .query_row([code_hash], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    if link.is_some() {
+        conn.execute(
+            "UPDATE device_link SET state = 'redeemed', device_id = ?2 WHERE code_hash = ?1 AND state = 'pending'",
+            params![code_hash, device],
+        )?;
+    }
+    Ok(link)
+}
+
+/// The asking account's Links (§5.2 step 6, API.md §2.1): each invite's id (its code hash), state,
+/// the device that redeemed it, the root it wraps, when it was made and when its invite expires.
+/// A `pending` Link whose invite's day has passed reads `expired`.
+pub fn links(conn: &Connection, account: &str, now: i64) -> anyhow::Result<Vec<serde_json::Value>> {
+    let mut st = conn.prepare(
+        "SELECT l.code_hash, l.state, l.device_id, l.link_kid, l.created_at, i.expires_at
+         FROM device_link l LEFT JOIN invite i ON i.code_hash = l.code_hash
+         WHERE l.account_id = ?1 ORDER BY l.created_at, l.code_hash",
+    )?;
+    let rows = st.query_map([account], |r| {
+        let state: String = r.get(1)?;
+        let expires_at: Option<i64> = r.get(5)?;
+        let state =
+            if state == "pending" && expires_at.is_none_or(|e| e < now) { "expired".to_string() } else { state };
+        Ok(serde_json::json!({
+            "id": r.get::<_, String>(0)?,
+            "state": state,
+            "device_id": r.get::<_, Option<String>>(2)?,
+            "link_kid": r.get::<_, String>(3)?,
+            "created_at": r.get::<_, i64>(4)?,
+            "expires_at": expires_at,
+        }))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chorus_core::keys::crypto;
+    use chorus_core::seal::enc::{b64, unb64};
+    use serde_json::{Value, json};
+
+    const NOW: i64 = 1_790_000_000_000;
+    const ACCOUNT: &str = "0190a1b2-c3d4-7e5f-8a9b-00000000000a";
+
+    /// E1's reference vector (`fixtures/crypto/seal_sig.json`): the device key, its seal key and a
+    /// stored signature, as both platforms send it (`r ‖ s`; Android converts its Keystore's DER).
+    fn vector() -> (String, String, String, String) {
+        let v: Value = serde_json::from_str(include_str!("../../../fixtures/crypto/seal_sig.json")).unwrap();
+        let args: Value = serde_json::from_str(v["args"][0].as_str().unwrap()).unwrap();
+        let d = crypto::secret_from_pkcs8(&unb64(args["device_pkcs8"].as_str().unwrap(), "k").unwrap()).unwrap();
+        let device_spki = b64(&crypto::spki(&d.public_key()));
+        (
+            args["device_id"].as_str().unwrap().to_string(),
+            device_spki,
+            args["seal_spki"].as_str().unwrap().to_string(),
+            v["expect"]["sig"].as_str().unwrap().to_string(),
+        )
+    }
+
+    fn db(device: &str, public_key: &str) -> Connection {
+        let mut c = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut c).unwrap();
+        c.execute("INSERT INTO account (id, kind, created_at) VALUES (?1, 'system', 0)", [ACCOUNT]).unwrap();
+        c.execute(
+            "INSERT INTO device (id, account_id, short_id, name, platform, public_key, created_at)
+             VALUES (?1, ?2, 's', 'n', 'web', ?3, 0)",
+            params![device, ACCOUNT, public_key],
+        )
+        .unwrap();
+        c
+    }
+
+    fn code(r: Result<(), Refused>) -> &'static str {
+        r.err().map_or("ok", |e| e.code)
+    }
+
+    fn stored(c: &Connection, device: &str) -> (Option<String>, Option<String>, Option<String>) {
+        c.query_row("SELECT seal_key, seal_alg, approve FROM device WHERE id = ?1", [device], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .unwrap()
+    }
+
+    /// §4.1 and §4.9 "Algorithm checks" (no gate over HTTP): steps 1 to 3, then the signature,
+    /// then the registration. Either `s` is accepted (the low-s and the high-s form of one
+    /// signature), and the DER form a Keystore returns is converted to `r ‖ s` by the client: the
+    /// server takes only that.
+    #[test]
+    fn a_seal_key_registers_in_the_algorithm_checks_order() {
+        let (device, device_spki, seal, sig) = vector();
+        let c = db(&device, &device_spki);
+        let body = |alg: Value, key: &str, sig: &str| json!({"seal_key": key, "seal_alg": alg, "seal_sig": sig});
+        // step 1: malformed
+        let mut missing = body(json!("p256"), &seal, &sig);
+        missing.as_object_mut().unwrap().remove("seal_alg");
+        assert_eq!(code(register_seal(&c, &device, &device_spki, &missing)), "bad_request");
+        assert_eq!(code(register_seal(&c, &device, &device_spki, &body(Value::Null, &seal, &sig))), "bad_request");
+        assert_eq!(code(register_seal(&c, &device, &device_spki, &body(json!(256), &seal, &sig))), "bad_request");
+        // step 2: unknown, even over a key that is not one
+        for unknown in ["p384", "P256", "", "p256-mlkem768"] {
+            assert_eq!(
+                code(register_seal(&c, &device, &device_spki, &body(json!(unknown), "AAAA", &sig))),
+                "unsupported_alg"
+            );
+        }
+        // step 3: not a key of p256 (a point off the curve keeps the canonical framing)
+        let mut off = unb64(&seal, "s").unwrap();
+        let last = off.len() - 1;
+        off[last] ^= 1;
+        assert_eq!(code(register_seal(&c, &device, &device_spki, &body(json!("p256"), &b64(&off), &sig))), "bad_point");
+        // the signature: the DER form as such, and another device's text, are refused
+        let raw = unb64(&sig, "sig").unwrap();
+        let der = p256::ecdsa::Signature::from_slice(&raw).unwrap().to_der();
+        assert_eq!(
+            code(register_seal(&c, &device, &device_spki, &body(json!("p256"), &seal, &b64(der.as_bytes())))),
+            "bad_request"
+        );
+        assert_eq!(
+            code(register_seal(&c, "dev_other", &device_spki, &body(json!("p256"), &seal, &sig))),
+            "bad_request"
+        );
+        assert_eq!(stored(&c, &device), (None, None, None), "nothing refused was stored");
+        // accepted: the DER converted back to r ‖ s (Android), and the other `s` of the same signature
+        let from_der = p256::ecdsa::Signature::from_der(der.as_bytes()).unwrap().to_bytes();
+        assert_eq!(b64(&from_der), sig, "the client's conversion gives the raw vector");
+        assert_eq!(code(register_seal(&c, &device, &device_spki, &body(json!("p256"), &seal, &b64(&from_der)))), "ok");
+        let high_s = crypto::negate_s(&raw).unwrap();
+        assert_eq!(code(register_seal(&c, &device, &device_spki, &body(json!("p256"), &seal, &b64(&high_s)))), "ok");
+        assert_eq!(stored(&c, &device), (Some(seal.clone()), Some("p256".into()), None));
+    }
+
+    /// The same seal key again may add or replace (or clear) the approval tag; another key on a
+    /// device that has one is refused (§4.1: a lost key means signing out and linking again).
+    #[test]
+    fn the_same_key_again_changes_only_the_tag_and_another_key_is_refused() {
+        let (device, device_spki, seal, sig) = vector();
+        let c = db(&device, &device_spki);
+        let with = |approve: Value| json!({"seal_key": seal, "seal_alg": "p256", "seal_sig": sig, "approve": approve});
+        let tag1 = "A".repeat(43);
+        let tag2 = "Q".repeat(42) + "A";
+        assert_eq!(code(register_seal(&c, &device, &device_spki, &with(json!(tag1)))), "ok");
+        assert_eq!(stored(&c, &device).2.as_deref(), Some(tag1.as_str()));
+        assert_eq!(code(register_seal(&c, &device, &device_spki, &with(json!(tag2)))), "ok");
+        assert_eq!(stored(&c, &device).2.as_deref(), Some(tag2.as_str()), "replaced");
+        let mut keep = with(Value::Null);
+        keep.as_object_mut().unwrap().remove("approve");
+        assert_eq!(code(register_seal(&c, &device, &device_spki, &keep)), "ok");
+        assert_eq!(stored(&c, &device).2.as_deref(), Some(tag2.as_str()), "absent keeps it");
+        assert_eq!(code(register_seal(&c, &device, &device_spki, &with(Value::Null))), "ok");
+        assert_eq!(stored(&c, &device).2, None, "null clears it");
+        assert_eq!(code(register_seal(&c, &device, &device_spki, &with(json!("short")))), "bad_request");
+        // another (valid, signed) key on the registered device
+        let other = crypto::secret_from_scalar(&[7u8; 32]).unwrap();
+        let other_spki = crypto::spki(&other.public_key());
+        let v: Value = serde_json::from_str(include_str!("../../../fixtures/crypto/seal_sig.json")).unwrap();
+        let args: Value = serde_json::from_str(v["args"][0].as_str().unwrap()).unwrap();
+        let pkcs8 = unb64(args["device_pkcs8"].as_str().unwrap(), "k").unwrap();
+        let other_sig =
+            chorus_core::keys::device::SealSig { device_id: &device, seal_spki: &other_spki }.sign(&pkcs8).unwrap();
+        let changed = json!({"seal_key": b64(&other_spki), "seal_alg": "p256", "seal_sig": other_sig});
+        assert_eq!(code(register_seal(&c, &device, &device_spki, &changed)), "conflict");
+        assert_eq!(stored(&c, &device).0.as_deref(), Some(seal.as_str()), "the registered key stays");
+    }
+
+    /// §5.2 steps 1, 4 and 6: an invite's Link is `pending`; redeeming it echoes `{link, link_kid}`
+    /// and marks it `redeemed` by the new device in the redeem transaction; an `expired` one echoes
+    /// nothing (the device enrolls without keys); the account reads every state.
+    #[test]
+    fn a_link_goes_pending_redeemed_or_expired() {
+        let (device, device_spki, _, _) = vector();
+        let mut c = db(&device, &device_spki);
+        let invite = |c: &Connection| {
+            crate::auth::create_invite(c, crate::auth::InviteKind::Device, Some(ACCOUNT), &device, 86_400_000, 1, NOW)
+                .unwrap()
+        };
+        let (link, kid) = ("A".repeat(80), "A".repeat(22));
+        assert_eq!(parse_link(b"").unwrap(), None);
+        assert_eq!(parse_link(br#"{"link": "x"}"#).unwrap_err().code, "bad_request");
+        assert_eq!(parse_link(br#"{"link_kid": "AAAAAAAAAAAAAAAAAAAAAA"}"#).unwrap_err().code, "bad_request");
+        let body = json!({"link": link, "link_kid": kid}).to_string();
+        assert_eq!(parse_link(body.as_bytes()).unwrap(), Some((link.clone(), kid.clone())));
+        let first = invite(&c);
+        add_link(&c, &crate::auth::hash(&first), ACCOUNT, &link, &kid, NOW).unwrap();
+        let second = invite(&c);
+        add_link(&c, &crate::auth::hash(&second), ACCOUNT, &link, &kid, NOW).unwrap();
+        let states = |c: &Connection, now: i64| -> Vec<String> {
+            links(c, ACCOUNT, now).unwrap().iter().map(|l| l["state"].as_str().unwrap().to_string()).collect()
+        };
+        assert_eq!(states(&c, NOW), ["pending", "pending"]);
+        let new_device =
+            crate::auth::DeviceIn { name: "phone".into(), platform: "web".into(), public_key: device_spki.clone() };
+        let e = crate::auth::redeem(&mut c, &first, &new_device, None, NOW, 60_000).unwrap();
+        assert_eq!((e.link.as_deref(), e.link_kid.as_deref()), (Some(link.as_str()), Some(kid.as_str())));
+        let row: (String, Option<String>) = c
+            .query_row(
+                "SELECT state, device_id FROM device_link WHERE code_hash = ?1",
+                [crate::auth::hash(&first)],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("redeemed".into(), Some(e.device_id.clone())));
+        // a root applied before the second was redeemed expired it (keys::project)
+        c.execute("UPDATE device_link SET state = 'expired' WHERE code_hash = ?1", [crate::auth::hash(&second)])
+            .unwrap();
+        let e2 = crate::auth::redeem(&mut c, &second, &new_device, None, NOW, 60_000).unwrap();
+        assert_eq!((&e2.link, &e2.link_kid), (&None, &None), "an expired Link is not echoed; the device still enrolls");
+        let json = serde_json::to_value(&e2).unwrap();
+        assert!(json.get("link").is_none(), "absent, not null: {json}");
+        // a pending Link whose invite's day has passed reads expired
+        let third = invite(&c);
+        add_link(&c, &crate::auth::hash(&third), ACCOUNT, &link, &kid, NOW).unwrap();
+        let state_of = |c: &Connection, now: i64, code: &str| -> String {
+            let id = crate::auth::hash(code);
+            let all = links(c, ACCOUNT, now).unwrap();
+            all.iter().find(|l| l["id"] == json!(id)).unwrap()["state"].as_str().unwrap().to_string()
+        };
+        assert_eq!(state_of(&c, NOW, &third), "pending");
+        assert_eq!(state_of(&c, NOW + 86_400_001, &third), "expired");
+        assert_eq!(state_of(&c, NOW, &first), "redeemed");
+        let read = links(&c, ACCOUNT, NOW).unwrap();
+        let first_row = read.iter().find(|l| l["id"] == json!(crate::auth::hash(&first))).unwrap();
+        assert_eq!(first_row["device_id"], json!(e.device_id));
+    }
+}

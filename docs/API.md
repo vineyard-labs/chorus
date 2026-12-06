@@ -56,8 +56,14 @@ is for reads, auth, blobs, exports and third-party scripts.
 POST /auth/redeem
 { "code": "…", "device": {"name":"Pixel 9","platform":"android","public_key":"<SPKI b64, P-256>"},
   "account": {"kind":"system","display_name":"The Stars","handle":"stars"} }   // omitted for device invites
-→ 201 { "account_id":"…", "device_id":"…", "short_id":"a1b2c3d4", "session":"<token>", "expires_at":… }
+→ 201 { "account_id":"…", "device_id":"…", "short_id":"a1b2c3d4", "session":"<token>", "expires_at":…,
+         "link"?: "<root wrapped under the Link secret>", "link_kid"?: "<kid of that root>" }
 ```
+
+`link` and `link_kid` come only with a device invite that carried a Link (`POST /devices/invite`
+below) while it is `pending` (ENCRYPTION §5.2 steps 4 and 6): the redeem marks it `redeemed` by the
+new device in the same transaction. A Link a root expired first (a rotation between making the
+link and using it) is not echoed: the device enrolls without keys and asks to be approved.
 
 `account.kind` is the joiner's own answer (D-093): `system` or `person` on either kind of account
 invite; omitted, the invite's kind stands. Anything else is `400 bad_request` and leaves the invite
@@ -87,8 +93,46 @@ Link another device of the same account (any enrolled device; one use, 1 day):
 
 ```
 POST /devices/invite            Authorization: Bearer <session>
+{ "link": "<80 chars>", "link_kid": "<22 chars>" }      // optional (ENCRYPTION §5.2 step 1)
 → 200 { "code":"…", "url":"https://chorus.…/i/<code>", "lan_url":null, "qr_svg":"<svg…>", "expires_at":… }
 ```
+
+A sealed account's device sends its Link with the invite: `link` = the current root wrapped under
+`HKDF(L, "chorus/v1/link")` for a fresh Link secret `L` that only the URL fragment carries,
+`link_kid` = that root's kid. Both or neither (`400 bad_request` otherwise, as for any other body).
+The server keeps it with the invite (`device_link`, `pending`) and can't open it. The answer is
+unchanged.
+
+The account reads the state of its Links (§5.2 step 6):
+
+```
+GET /devices/links              Authorization: Bearer <session>
+→ 200 { "items": [ { "id":"<the invite's code hash>", "state":"pending"|"redeemed"|"expired",
+                     "device_id":"…"|null, "link_kid":"…", "created_at":…, "expires_at":… } ] }
+```
+
+`redeemed` names the device that used it; `expired` is a Link a root was applied before (its
+devices must make a new one, or approve the device) or whose invite's day has passed.
+
+Register the calling device's seal key (ENCRYPTION §4.1), after enrolment, never inside the redeem:
+
+```
+PUT /devices/seal-key           Authorization: Bearer <session>
+{ "seal_key": "<b64url SPKI>", "seal_alg": "p256", "seal_sig": "<86 chars>", "approve"?: "<43 chars>"|null }
+→ 204
+```
+
+`seal_sig` is ECDSA P-256/SHA-256 by the device's enrolment key over the text
+`"chorus-seal-key
+" + device_id + "
+" + seal_key`, as `r ‖ s` (an Android Keystore's DER is
+converted by the client); either `s` is accepted. The checks run in ENCRYPTION §4.9's order: a
+missing, `null` or non-string `seal_alg` is `400 bad_request`, another value `400 unsupported_alg`,
+a `seal_key` that is not a P-256 key (the canonical 91-byte SPKI of a point on the curve)
+`400 bad_point`; then a signature that does not verify `400 bad_request`. The same `seal_key` and
+`seal_alg` again add or replace the approval tag `approve` (§5.1 step 7; `null` clears it, absent
+keeps it); a different key on a device that has one is `409 conflict` (a device that lost its seal
+key is signed out and linked again). A suspended account registers nothing (`403 suspended`).
 
 On a Chorus Home server (`[server] lan_listen`, D-071) `lan_url` is the home-wifi invite a phone
 opens, `chorus://<lan ip>:<port>/i/<code>#pin=sha256/<b64url>` (https underneath; the app's own
@@ -105,7 +149,8 @@ with an optional body `{"wipe": true}` (absent or `false`: the device keeps its 
 closed on its next frame (`error unauthenticated`). When it next renews it learns when it was
 signed out (§2.2). Revoking the device you're calling from is a 400; another account's device is
 a 404; a body that isn't that JSON is a 400. `GET /me` lists the account's devices (signed-out
-ones aren't listed).
+ones aren't listed), each with `seal_key`, `seal_alg` and `approve` (null until registered), so the
+account's other devices can approve a waiting one by its tag (ENCRYPTION §5.1 step 7).
 
 `GET /push/vapid` → `{public_key}` is the server's VAPID key for browsers' `pushManager.subscribe`
 (D-061). Browsers then register below like any device.
