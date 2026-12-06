@@ -1165,6 +1165,50 @@ fn server_failures(verdict: Result<Verdict<'_, '_>, Failure>) -> Vec<(String, &'
     failures
 }
 
+/// Does this op hold an envelope (ENCRYPTION §9.1)? The **one** answer to that question: the
+/// version gate withholds such ops from a device below its account's gate (the server's per-op
+/// filter, pages, digests and fan-out all ask this, never `$s` themselves).
+///
+/// An op holds one when a value at one of its kind's sealed paths ([`classes::SEALED`], resolved
+/// by [`classes::classify`]) is an envelope ([`envelope::looks_sealed`]). A payload with no `$s`
+/// object anywhere answers no at once, without classifying. One that cannot be classified (a kind
+/// this build does not know, a malformed payload) and has a `$s` object somewhere answers yes: an
+/// old core is never sent what might be sealed. Key records (§4.8) are all plain, so they never
+/// hold one and still reach every device.
+pub fn holds_envelope(kind: &str, payload: &Value) -> bool {
+    if !any_object_with_sealed_key(payload) {
+        return false;
+    }
+    match classes::classify(kind, payload) {
+        Ok(classified) => {
+            let index = IdIndex::new(payload);
+            classified.sealed.iter().any(|(path, _)| {
+                classified.segments(path).and_then(|s| at(payload, s, &index)).is_some_and(envelope::looks_sealed)
+            })
+        }
+        Err(_) => true,
+    }
+}
+
+/// Whether any object in `root`, at any depth, looks like an envelope. Iterative, so a deep value
+/// cannot overflow the stack.
+fn any_object_with_sealed_key(root: &Value) -> bool {
+    let mut stack = vec![root];
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::Object(map) => {
+                if envelope::looks_sealed(value) {
+                    return true;
+                }
+                stack.extend(map.values());
+            }
+            Value::Array(items) => stack.extend(items.iter()),
+            _ => {}
+        }
+    }
+    false
+}
+
 /// The plain paths of this payload whose value looks like an envelope (§3.1: an object with `$s`).
 /// One definition for [`plan`], which refuses the op, and [`check`] and [`open`], which report each
 /// as `bad_envelope`: a plan can never produce an op its checker or reader rejects (Astra 8).
@@ -1408,6 +1452,38 @@ fn set(root: &mut Value, segments: &[Segment], value: Value, index: &IdIndex) ->
             None => false,
         },
         _ => false,
+    }
+}
+
+/// [`holds_envelope`] needs no cipher, so its tests run in every build.
+#[cfg(test)]
+mod envelope_held {
+    use super::holds_envelope;
+    use serde_json::json;
+
+    fn env() -> serde_json::Value {
+        json!({"$s": 1, "k": "kkkkkkkkkkkkkkkkkkkkkk", "n": "n", "c": "c"})
+    }
+
+    #[test]
+    fn an_op_holds_an_envelope_only_at_a_sealed_path() {
+        let plain = json!({"channel_id": "c1", "authors": ["m1"], "text": "hi", "entities": []});
+        assert!(!holds_envelope("message.send", &plain));
+        let sealed = json!({"channel_id": "c1", "authors": ["m1"], "text": env(), "entities": []});
+        assert!(holds_envelope("message.send", &sealed));
+        // an envelope-shaped value at a plain path is not a sealed field (validate_new refuses it)
+        let at_plain = json!({"channel_id": env(), "authors": ["m1"], "text": "hi", "entities": []});
+        assert!(!holds_envelope("message.send", &at_plain));
+        // key records are all plain: they never hold one, and reach every device (§2.2, §9.1)
+        assert!(!holds_envelope("key.wrap", &json!({"kid": "k", "to": "device:d", "c": "c"})));
+        assert!(!holds_envelope("key.wrap", &json!({"kid": "k", "to": "device:d", "c": env()})));
+    }
+
+    #[test]
+    fn what_cannot_be_classified_is_withheld_if_it_might_be_sealed() {
+        assert!(!holds_envelope("future.kind", &json!({"text": "plain"})));
+        assert!(holds_envelope("future.kind", &json!({"text": env()})));
+        assert!(holds_envelope("future.kind", &json!({"deep": [{"x": {"y": env()}}]})));
     }
 }
 

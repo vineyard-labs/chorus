@@ -278,6 +278,7 @@ Merge column: **LWW-F** = field-level last-writer-wins by HLC · **SET** = LWW e
 | `emoji.create` / `emoji.set` / `emoji.delete` / `emoji.restore` | `{name, aliases, category, blob_hash, is_animated}` | LWW-F |
 | `stage.save` / `stage.delete` | stage view definitions | LWW-F |
 | `pref.set` | per-account or per-device preferences (`{scope:'account'|'device', key, value}`). Journal saves are one account pref per post, `bookmark:<post id>` = `true` (null clears): private to the account's own devices, never visible to the post's author (UI7). A member who is a subsystem is `member_subsystem:<member id>` = subsystem group id (D-092). The Members list (D-100): `members.view` = `{pills, role_field?, bio, banners, flat}`, `member_folders` = ordered `[{id, name}]`, `member_folder:<member id>` = folder id. A member's state (D-122, D-138, D-159): `member_status:<member id>` = `{tags, note, at, clear_on_leave, audience, text}` or null to clear; `tags` ≤ 8 texts of 1–40 characters (built-in keys, `state:<custom state id>`, own words), `note` ≤ 200, `at` ms, `audience` a profile-part audience (absent or malformed = private), `text` the one-line form for older readers; a legacy `{text, at}` reads as a private note. `validate_new` checks the shape; the member must be the account's own (D-119). Shared parts reach followers only through the follower front view (NOTIFICATIONS §5 rule 10) | LWW-F |
+| `key.root` / `key.wrap` / `key.device` / `key.recovery` | Stage 1's key records (ENCRYPTION §4.8, E2a): `Action::Special` in the owning account's scope, keyed by their payload (epoch, `kid\|to`, device, rid), written by a device of the account (never the server or a token). Every public key names its algorithm (`exchange_alg`, `sign_alg`, `seal_alg`, `alg`; only `"p256"`, D-504). The server checks plain fields only (`chorus_core::keys::records`, `chorus-server/src/keys.rs`) and projects them into `key_root`, `key_wrap`, `key_device`, `key_recovery` (§8); clients store them unprojected until E2b | first wins (roots by epoch, recoveries by rid) |
 | `admin.*` | invites, device revoke, purge | server-only |
 
 The authoritative list is `CATALOGUE` in `chorus-core/src/op.rs` (kind → table, scope, merge action, settable fields); this table documents it. Every payload type is a Rust struct in `chorus-core` with serde; the JSON Schema for each is
@@ -954,6 +955,37 @@ alone and a backup/restore keeps them. One row per account that was ever acted o
   the first chunk is refused when `use + total` would exceed the quota, and the completing chunk
   is checked again. A lowered quota never deletes or hides anything: it only refuses the next
   upload. `chorus-server account show` prints the use, the file count and the quota.
+
+### 4.1b Key records and the account's sealed state (migration 0041, E2a; ENCRYPTION §4.8, §9.1)
+
+Four projections of stage 1's key ops (in `project::DERIVED`, rebuilt from the log; `keys.rs` is
+their one writer, tolerant of a stored record its checks would refuse):
+
+- `key_root (account_id, epoch)`: an applied root, first wins at epoch = latest + 1 (read from the
+  table, never the payload): `kid`, `p`, `reason` (`setup`, `signout`, `token`, `recovery`, `code`,
+  `reset`), `at`, `kid_prev` (the kid of the root of epoch − 1; NULL at epoch 1 and at a reset — the
+  payload's `prev` is the wrap of that root, so the column is spelled `kid_prev`, never `prev`),
+  `exchange_alg`/`exchange_public`, `sign_alg`/`sign_public`, the record's `roster` and `revoked`
+  as JSON, `op_id`. Index `(account_id, kid)`.
+- `key_wrap (account_id, kid, to_name)`: a wrap of an applied root to `device:<id>` or
+  `recovery:<rid>`; `proof` only on the wrap a `key.device.approval` carried (§5.1 step 7).
+- `key_device (device_id)`: a device added under a root (`epoch`, `seal_alg`, `seal_public`, `link`,
+  `mac`); a later epoch replaces it.
+- `key_recovery (account_id, rid)`: a recovery key (`kind` `code` only until E7, `alg`,
+  `public_key`, `epoch`, `mac`); never overwritten.
+
+The algorithm columns are TEXT with no CHECK (D-504): a later stage adds a value without a
+migration, and the server's check refuses anything but `p256` today.
+
+Not projections: `device_link (code_hash)` — a device invite's Link (`link`, the root wrapped under
+the Link secret, which the server can't open; `link_kid`; `state` `pending` → `redeemed` (with
+`device_id`) or `expired`, which an applied root sets in its own transaction, §5.2 step 6); and the
+columns `device.seal_key`, `device.seal_alg`, `device.seal_sig` (one registration from `PUT
+/devices/seal-key`: all NULL or all set), `device.approve` (the approval tag, only beside a seal
+key), `account.sealed_at` (the time
+of the first applied root, first wins) and `account.needs` (a sorted JSON array of capability
+names, `["seal1"]` from the first root, never shrinking; read only through `accounts::needs`). A
+rebuild resets `sealed_at` and `needs` and replays them from the roots the log still holds.
 
 ### 4.2 Front entry JSON
 

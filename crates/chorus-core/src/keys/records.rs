@@ -1,0 +1,1037 @@
+//! The stage 1 key records as the server checks them (ENCRYPTION.md §4.8, rows `key.root`,
+//! `key.wrap`, `key.device`, `key.recovery`; D-504's algorithm fields, §4.9 "Algorithm names").
+//!
+//! **Server checks use plain fields only** (§4.8): shapes, lengths, references to what the server
+//! has applied, and first-wins epochs. MACs, signatures and anything that needs a private key are
+//! the devices' business (§4.11). One module, so the server (`chorus-server/src/keys.rs`, over SQL)
+//! and the access reference (`access::reference`, over its world) ask the same questions and give
+//! the same answers; each answer carries the gate class it belongs to (`ACCESS.md` §2.2):
+//!
+//! - [`shape`]: the record alone (G0, both modes). D-504's ordered check comes first: every
+//!   algorithm field of the record malformed → `bad_request`, then unknown → `unsupported_alg`,
+//!   then each key by its algorithm → `bad_point`.
+//! - [`author`]: who wrote it (G1, both modes): a device session of the owning account, in that
+//!   account's own scope, never the server or a token.
+//! - [`against`]: the record against the account's applied state ([`KeyState`]; G5, both modes):
+//!   `conflict` for an epoch race or a used rid, `stale_key` for an epoch whose root is not applied,
+//!   `forbidden` for a name that is not the account's (or not live), `bad_request` for a record that
+//!   disagrees with what the server registered.
+//!
+//! Wrap and signature lengths come from the recipient's or signer's algorithm (§4.9), which is
+//! always `p256`'s 167 and 86 today. `token:` names are refused until E8 (no content token exists);
+//! recovery with friends (`kind: shares`) until E7.
+//!
+//! Pure: no IO, no clock, no randomness.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::{Map, Value};
+
+use super::alg::{Alg, Slot};
+use super::code::kid_public;
+use crate::hlc::Hlc;
+use crate::seal::enc::unb64;
+use crate::seal::error::Error;
+
+/// The four stage 1 key kinds (§4.8), all `Action::Special` in the account scope.
+pub const KINDS: [&str; 4] = ["key.root", "key.wrap", "key.device", "key.recovery"];
+
+/// Whether `kind` is one of [`KINDS`].
+pub fn is_key_record(kind: &str) -> bool {
+    KINDS.contains(&kind)
+}
+
+/// A root's `reason` (§4.8): six values, `code` a new recovery code made on its own (§5.7).
+pub const REASONS: [&str; 6] = ["setup", "signout", "token", "recovery", "code", "reset"];
+
+/// The pseudo-device of server-made ops (`SERVER_DEVICE`): never the author of a key record.
+const SERVER_DEVICE: &str = crate::server_auth::SERVER_DEVICE;
+
+/// The characters of a key id (`kid`, 16 bytes) and of a MAC (32 bytes), §4.9.
+const KID_LEN: usize = 22;
+const MAC_LEN: usize = 43;
+/// A symmetric wrap of 32 bytes (`prev`, a token's wrap), §4.9.
+const SYM_WRAP_LEN: usize = 80;
+/// A bound on the texts the server does not otherwise measure (wrapped private keys, the recovery
+/// secret): far above what a P-256 record carries, so a record can't make the server store junk.
+const MAX_BLOB: usize = 4096;
+/// A bound on a name's id part (`device:<id>`, `recovery:<rid>`).
+const MAX_ID: usize = 64;
+
+/// The gate class of a refusal (`ACCESS.md` §2.2), so a caller builds its denial from the right
+/// declared site: [`Class::Shape`] G0, [`Class::Author`] G1, the rest G5.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    Shape,
+    Author,
+    Reference,
+    Stale,
+    Conflict,
+}
+
+/// A refused key record: its class, the wire code and the text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub class: Class,
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl Refusal {
+    fn new(class: Class, code: &'static str, message: impl Into<String>) -> Self {
+        Refusal { class, code, message: message.into() }
+    }
+    fn bad(message: impl Into<String>) -> Self {
+        Refusal::new(Class::Shape, "bad_request", message)
+    }
+    fn forbidden(message: impl Into<String>) -> Self {
+        Refusal::new(Class::Reference, "forbidden", message)
+    }
+    fn mismatch(message: impl Into<String>) -> Self {
+        Refusal::new(Class::Reference, "bad_request", message)
+    }
+    /// A `seal` error from the algorithm check, as the wire says it.
+    fn alg(field: &str, e: &Error) -> Self {
+        match e {
+            Error::UnsupportedAlg => Refusal::new(
+                Class::Shape,
+                "unsupported_alg",
+                format!("{field} names an algorithm this server does not accept"),
+            ),
+            Error::BadPoint => {
+                Refusal::new(Class::Shape, "bad_point", format!("{field} is not a key of its algorithm"))
+            }
+            other => Refusal::bad(other.to_string()),
+        }
+    }
+}
+
+type Checked<T> = Result<T, Refusal>;
+
+/// A device as the server knows it (`device` table): whether it is active (not signed out) and its
+/// registered seal key `(seal_alg, seal_key)`, if any.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceView {
+    pub active: bool,
+    pub seal: Option<(String, String)>,
+}
+
+/// A recovery key as the server holds it (`key_recovery`): its algorithm and public key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveryView {
+    pub alg: String,
+    pub public: String,
+}
+
+/// What [`against`] reads about one account: what the server has applied and registered.
+pub trait KeyState {
+    /// The highest applied root epoch of the account, 0 when it has none.
+    fn latest_epoch(&self, account: &str) -> u32;
+    /// The signing algorithm of the account's applied root of `epoch`, if applied.
+    fn root_sign_alg(&self, account: &str, epoch: u32) -> Option<String>;
+    /// Whether an applied root of the account has this `kid`.
+    fn root_kid(&self, account: &str, kid: &str) -> bool;
+    /// Whether any applied root of the account names `name` in its roster.
+    fn in_roster(&self, account: &str, name: &str) -> bool;
+    /// The device, if it is the account's (active or not).
+    fn device(&self, account: &str, device_id: &str) -> Option<DeviceView>;
+    /// Whether the account has a `key.device` record for the device.
+    fn key_device(&self, account: &str, device_id: &str) -> bool;
+    /// The account's recovery key `rid`, if one was applied.
+    fn recovery(&self, account: &str, rid: &str) -> Option<RecoveryView>;
+}
+
+// ─── shape (G0) ──────────────────────────────────────────────────────────────
+
+/// The record alone (G0): D-504's algorithm fields first, then every other field. `Ok` for a kind
+/// that is not a key record.
+pub fn shape(kind: &str, payload: &Value) -> Checked<()> {
+    parse(kind, payload).map(|_| ())
+}
+
+/// A name a root or wrap addresses (§4.2).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Name {
+    Device(String),
+    Recovery(String),
+    Token(String),
+}
+
+impl Name {
+    /// `device:<id>`, `recovery:<rid>` or `token:<id>`.
+    pub fn parse(s: &str) -> Option<Name> {
+        let (kind, id) = s.split_once(':')?;
+        if id.is_empty()
+            || id.len() > MAX_ID
+            || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return None;
+        }
+        match kind {
+            "device" => Some(Name::Device(id.into())),
+            "recovery" => Some(Name::Recovery(id.into())),
+            "token" => Some(Name::Token(id.into())),
+            _ => None,
+        }
+    }
+}
+
+/// A parsed `key.recovery` (standalone, or an entry of a root's `recovery`).
+#[derive(Clone, Debug)]
+pub struct Recovery {
+    pub rid: String,
+    pub alg: Alg,
+    pub public: String,
+    pub epoch: u32,
+    pub mac: String,
+}
+
+/// A parsed `key.root`: what the checks and the projection need.
+#[derive(Clone, Debug)]
+pub struct Root {
+    pub epoch: u32,
+    pub kid: String,
+    pub p: String,
+    pub exchange_alg: Alg,
+    pub exchange_public: String,
+    pub sign_alg: Alg,
+    pub sign_public: String,
+    pub reason: String,
+    pub at: String,
+    /// `chain.e`/`chain.s`, when the root has a root below it.
+    pub chain: Option<String>,
+    pub wraps: Vec<(String, Name, String)>,
+    pub roster: Vec<(String, String)>,
+    pub revoked: Vec<(String, Name)>,
+    pub recovery: Vec<Recovery>,
+}
+
+/// A parsed `key.wrap`.
+#[derive(Clone, Debug)]
+pub struct Wrap {
+    pub kid: String,
+    pub to: String,
+    pub name: Name,
+    pub c: String,
+}
+
+/// A parsed `key.device`.
+#[derive(Clone, Debug)]
+pub struct DeviceRecord {
+    pub device_id: String,
+    pub epoch: u32,
+    pub seal_alg: Alg,
+    pub seal_public: String,
+    pub link: Option<String>,
+    /// `approval.c`, `approval.proof`.
+    pub approval: Option<(String, String)>,
+    pub mac: String,
+}
+
+/// One parsed stage 1 key record.
+#[derive(Clone, Debug)]
+pub enum Record {
+    Root(Root),
+    Wrap(Wrap),
+    Device(DeviceRecord),
+    Recovery(Recovery),
+}
+
+/// Parse a key record by [`shape`]'s rules. `Ok(None)` for a kind that is not a key record.
+pub fn parse(kind: &str, payload: &Value) -> Checked<Option<Record>> {
+    if !is_key_record(kind) {
+        return Ok(None);
+    }
+    let o = payload.as_object().ok_or_else(|| Refusal::bad(format!("{kind}: the payload must be an object")))?;
+    algorithms(kind, o)?;
+    Ok(Some(match kind {
+        "key.root" => Record::Root(root(o)?),
+        "key.wrap" => Record::Wrap(wrap(o)?),
+        "key.device" => Record::Device(device(o)?),
+        _ => Record::Recovery(recovery(o, "key.recovery")?),
+    }))
+}
+
+/// D-504's one ordered check over every algorithm field of a record and its keys (a root's two and
+/// its `recovery` entries' `alg`): all malformed fields first (`bad_request`), then unknown values
+/// (`unsupported_alg`), then each key by its algorithm (`bad_point`). So a record with an unknown
+/// algorithm and a key no P-256 parser accepts says `unsupported_alg`.
+fn algorithms(kind: &str, o: &Map<String, Value>) -> Checked<()> {
+    let mut fields: Vec<(Slot, Option<&Value>, Option<&Value>, String)> = Vec::new();
+    match kind {
+        "key.root" => {
+            fields.push((Slot::Exchange, o.get("exchange_alg"), o.get("exchange_public"), "exchange_public".into()));
+            fields.push((Slot::Sign, o.get("sign_alg"), o.get("sign_public"), "sign_public".into()));
+            if let Some(Value::Array(entries)) = o.get("recovery") {
+                for (i, e) in entries.iter().enumerate() {
+                    fields.push((Slot::Recovery, e.get("alg"), e.get("public"), format!("recovery[{i}].public")));
+                }
+            }
+        }
+        "key.device" => fields.push((Slot::Seal, o.get("seal_alg"), o.get("seal_public"), "seal_public".into())),
+        "key.recovery" => fields.push((Slot::Recovery, o.get("alg"), o.get("public"), "public".into())),
+        _ => {}
+    }
+    for (slot, alg, _, _) in &fields {
+        if !matches!(alg, Some(Value::String(_))) {
+            return Err(Refusal::bad(format!("{kind}: {} is required and must be a string", slot.field())));
+        }
+    }
+    let mut algs = Vec::with_capacity(fields.len());
+    for (slot, alg, _, _) in &fields {
+        algs.push(Alg::parse(*slot, *alg).map_err(|e| Refusal::alg(slot.field(), &e))?);
+    }
+    for ((_, _, key, field), alg) in fields.iter().zip(algs) {
+        let text = key.and_then(Value::as_str).ok_or_else(|| Refusal::bad(format!("{kind}: {field} is required")))?;
+        alg.parse_key_text(text).map_err(|e| Refusal::alg(field, &e))?;
+    }
+    Ok(())
+}
+
+fn only(kind: &str, o: &Map<String, Value>, allowed: &[&str]) -> Checked<()> {
+    match o.keys().find(|k| !allowed.contains(&k.as_str())) {
+        Some(k) => Err(Refusal::bad(format!("{kind}: unknown field {k}"))),
+        None => Ok(()),
+    }
+}
+
+fn text<'a>(kind: &str, o: &'a Map<String, Value>, key: &str) -> Checked<&'a str> {
+    o.get(key).and_then(Value::as_str).ok_or_else(|| Refusal::bad(format!("{kind}: {key} must be a string")))
+}
+
+/// A strict base64url text of exactly `len` characters (§4.9: kids 22, MACs 43, wraps 167 or 80,
+/// signatures 86).
+fn b64_of(kind: &str, what: &str, s: &str, len: usize) -> Checked<()> {
+    if s.len() != len || unb64(s, "field").is_err() {
+        return Err(Refusal::bad(format!("{kind}: {what} must be {len} characters of base64url")));
+    }
+    Ok(())
+}
+
+/// A strict base64url text that is not empty and not over [`MAX_BLOB`]: a wrapped key or secret
+/// whose exact length the server does not know ("well formed").
+fn blob(kind: &str, what: &str, s: &str) -> Checked<()> {
+    if s.is_empty() || s.len() > MAX_BLOB || unb64(s, "field").is_err() {
+        return Err(Refusal::bad(format!("{kind}: {what} must be base64url")));
+    }
+    Ok(())
+}
+
+fn epoch_of(kind: &str, v: Option<&Value>, what: &str) -> Checked<u32> {
+    v.and_then(Value::as_u64)
+        .and_then(|e| u32::try_from(e).ok())
+        .filter(|e| *e >= 1)
+        .ok_or_else(|| Refusal::bad(format!("{kind}: {what} must be an integer from 1 to 2^32-1")))
+}
+
+fn rid_ok(rid: &str) -> bool {
+    !rid.is_empty() && rid.len() <= MAX_ID && rid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// `{e, s}`: a signature by the key of epoch `e` (§4.9). `s`'s length is the signer's algorithm's,
+/// checked by the caller that knows it.
+fn signature(kind: &str, what: &str, v: Option<&Value>, epoch: u32) -> Checked<String> {
+    let o = v.and_then(Value::as_object).ok_or_else(|| Refusal::bad(format!("{kind}: {what} must be {{e, s}}")))?;
+    only(kind, o, &["e", "s"])?;
+    if o.get("e").and_then(Value::as_u64) != Some(u64::from(epoch)) {
+        return Err(Refusal::bad(format!("{kind}: {what}.e must be {epoch}")));
+    }
+    Ok(text(kind, o, "s").map_err(|_| Refusal::bad(format!("{kind}: {what}.s must be a string")))?.to_string())
+}
+
+fn root(o: &Map<String, Value>) -> Checked<Root> {
+    const K: &str = "key.root";
+    only(
+        K,
+        o,
+        &[
+            "epoch",
+            "kid",
+            "p",
+            "exchange_alg",
+            "exchange_public",
+            "exchange_private",
+            "sign_alg",
+            "sign_public",
+            "sign_private",
+            "reason",
+            "at",
+            "prev",
+            "chain",
+            "self",
+            "mac",
+            "wraps",
+            "roster",
+            "revoked",
+            "recovery",
+        ],
+    )?;
+    let epoch = epoch_of(K, o.get("epoch"), "epoch")?;
+    let kid = text(K, o, "kid")?;
+    b64_of(K, "kid", kid, KID_LEN)?;
+    let p = text(K, o, "p")?;
+    b64_of(K, "p", p, KID_LEN)?;
+    let exchange_alg =
+        Alg::parse(Slot::Exchange, o.get("exchange_alg")).map_err(|e| Refusal::alg("exchange_alg", &e))?;
+    let sign_alg = Alg::parse(Slot::Sign, o.get("sign_alg")).map_err(|e| Refusal::alg("sign_alg", &e))?;
+    blob(K, "exchange_private", text(K, o, "exchange_private")?)?;
+    blob(K, "sign_private", text(K, o, "sign_private")?)?;
+    let reason = text(K, o, "reason")?;
+    if !REASONS.contains(&reason) {
+        return Err(Refusal::bad(format!("key.root: reason must be one of {}", REASONS.join(", "))));
+    }
+    let at = text(K, o, "at")?;
+    if at.parse::<Hlc>().is_err() {
+        return Err(Refusal::bad("key.root: at must be a 26-character HLC"));
+    }
+    let own = signature(K, "self", o.get("self"), epoch)?;
+    b64_of(K, "self.s", &own, sign_alg.sig_len())?;
+    let below = epoch == 1 || reason == "reset";
+    let (prev, chain) = (o.get("prev").unwrap_or(&Value::Null), o.get("chain").unwrap_or(&Value::Null));
+    let chain = if below {
+        if !prev.is_null() || !chain.is_null() {
+            return Err(Refusal::bad("key.root: prev and chain are null at epoch 1 and at a reset"));
+        }
+        None
+    } else {
+        let prev = prev.as_str().ok_or_else(|| Refusal::bad("key.root: prev and chain are set above epoch 1"))?;
+        b64_of(K, "prev", prev, SYM_WRAP_LEN)?;
+        if chain.is_null() {
+            return Err(Refusal::bad("key.root: prev and chain are set above epoch 1"));
+        }
+        Some(signature(K, "chain", Some(chain), epoch - 1)?)
+    };
+    b64_of(K, "mac", text(K, o, "mac")?, MAC_LEN)?;
+    let wraps = pairs(K, "wraps", o.get("wraps"))?;
+    let mut wrap_names = Vec::with_capacity(wraps.len());
+    for (to, c) in &wraps {
+        let name = Name::parse(to).ok_or_else(|| Refusal::bad(format!("key.root: wraps names {to:?}")))?;
+        wrap_names.push((to.clone(), name, c.clone()));
+    }
+    ascending(K, "wraps", wraps.iter().map(|(to, _)| to.as_str()))?;
+    let roster = pairs(K, "roster", o.get("roster"))?;
+    if roster.len() != wraps.len() || roster.iter().zip(&wraps).any(|(r, w)| r.0 != w.0) {
+        return Err(Refusal::bad("key.root: roster must name exactly the wraps' recipients, in their order"));
+    }
+    for (_, kid) in &roster {
+        b64_of(K, "a roster kid", kid, KID_LEN)?;
+    }
+    let revoked_texts: Vec<String> = o
+        .get("revoked")
+        .and_then(Value::as_array)
+        .and_then(|a| a.iter().map(|v| v.as_str().map(str::to_string)).collect::<Option<Vec<_>>>())
+        .ok_or_else(|| Refusal::bad("key.root: revoked must be an array of names"))?;
+    ascending(K, "revoked", revoked_texts.iter().map(String::as_str))?;
+    let mut revoked = Vec::with_capacity(revoked_texts.len());
+    for name in revoked_texts {
+        let parsed = Name::parse(&name).ok_or_else(|| Refusal::bad(format!("key.root: revoked names {name:?}")))?;
+        revoked.push((name, parsed));
+    }
+    let retired: BTreeSet<&str> = revoked.iter().map(|(n, _)| n.as_str()).collect();
+    if let Some((to, _, _)) = wrap_names.iter().find(|(to, _, _)| retired.contains(to.as_str())) {
+        return Err(Refusal::bad(format!("key.root: wraps names {to}, which revoked retires")));
+    }
+    let entries = o
+        .get("recovery")
+        .and_then(Value::as_array)
+        .ok_or_else(|| Refusal::bad("key.root: recovery must be an array"))?;
+    let mut recovery = Vec::with_capacity(entries.len());
+    for e in entries {
+        let e = e.as_object().ok_or_else(|| Refusal::bad("key.root: a recovery entry must be an object"))?;
+        let r = self::recovery(e, "key.root recovery entry")?;
+        if r.epoch != epoch {
+            return Err(Refusal::bad("key.root: a recovery entry's epoch must be the root's"));
+        }
+        if !wrap_names.iter().any(|(_, n, _)| *n == Name::Recovery(r.rid.clone())) {
+            return Err(Refusal::bad(format!("key.root: recovery:{} is not in wraps", r.rid)));
+        }
+        recovery.push(r);
+    }
+    ascending(K, "recovery", recovery.iter().map(|r| r.rid.as_str()))?;
+    Ok(Root {
+        epoch,
+        kid: kid.into(),
+        p: p.into(),
+        exchange_alg,
+        exchange_public: text(K, o, "exchange_public")?.into(),
+        sign_alg,
+        sign_public: text(K, o, "sign_public")?.into(),
+        reason: reason.into(),
+        at: at.into(),
+        chain,
+        wraps: wrap_names,
+        roster,
+        revoked,
+        recovery,
+    })
+}
+
+/// A JSON array of `[text, text]` pairs.
+fn pairs(kind: &str, what: &str, v: Option<&Value>) -> Checked<Vec<(String, String)>> {
+    let bad = || Refusal::bad(format!("{kind}: {what} must be an array of [text, text] pairs"));
+    v.and_then(Value::as_array)
+        .ok_or_else(bad)?
+        .iter()
+        .map(|p| match p.as_array().map(Vec::as_slice) {
+            Some([Value::String(a), Value::String(b)]) => Ok((a.clone(), b.clone())),
+            _ => Err(bad()),
+        })
+        .collect()
+}
+
+/// Sorted by ASCII text with none twice (§4.8).
+fn ascending<'a>(kind: &str, what: &str, mut xs: impl Iterator<Item = &'a str>) -> Checked<()> {
+    let Some(mut last) = xs.next() else { return Ok(()) };
+    for x in xs {
+        if x.as_bytes() <= last.as_bytes() {
+            return Err(Refusal::bad(format!("{kind}: {what} must be sorted with none twice")));
+        }
+        last = x;
+    }
+    Ok(())
+}
+
+fn wrap(o: &Map<String, Value>) -> Checked<Wrap> {
+    const K: &str = "key.wrap";
+    if o.contains_key("proof") {
+        return Err(Refusal::bad(
+            "key.wrap: a wrap has no proof (an approved device's first wrap is its key.device's approval)",
+        ));
+    }
+    only(K, o, &["kid", "to", "c"])?;
+    let kid = text(K, o, "kid")?;
+    b64_of(K, "kid", kid, KID_LEN)?;
+    let to = text(K, o, "to")?;
+    let name = Name::parse(to).ok_or_else(|| Refusal::bad(format!("key.wrap: to names {to:?}")))?;
+    let c = text(K, o, "c")?;
+    if c.is_empty() || unb64(c, "c").is_err() {
+        return Err(Refusal::bad("key.wrap: c must be base64url"));
+    }
+    Ok(Wrap { kid: kid.into(), to: to.into(), name, c: c.into() })
+}
+
+fn device(o: &Map<String, Value>) -> Checked<DeviceRecord> {
+    const K: &str = "key.device";
+    only(K, o, &["device_id", "epoch", "seal_alg", "seal_public", "link", "approval", "mac"])?;
+    let device_id = text(K, o, "device_id")?;
+    if !matches!(Name::parse(&format!("device:{device_id}")), Some(Name::Device(_))) {
+        return Err(Refusal::bad("key.device: device_id is not a device id"));
+    }
+    let epoch = epoch_of(K, o.get("epoch"), "epoch")?;
+    let seal_alg = Alg::parse(Slot::Seal, o.get("seal_alg")).map_err(|e| Refusal::alg("seal_alg", &e))?;
+    let seal_public = text(K, o, "seal_public")?;
+    let link = match o.get("link") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(l)) => {
+            b64_of(K, "link", l, MAC_LEN)?;
+            Some(l.clone())
+        }
+        Some(_) => return Err(Refusal::bad("key.device: link must be a string")),
+    };
+    let approval = match o.get("approval") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(a)) => {
+            only(K, a, &["c", "proof"])?;
+            let c = text(K, a, "c")?;
+            b64_of(K, "approval.c", c, seal_alg.wrap_len())?;
+            let proof = text(K, a, "proof")?;
+            b64_of(K, "approval.proof", proof, MAC_LEN)?;
+            Some((c.to_string(), proof.to_string()))
+        }
+        Some(_) => return Err(Refusal::bad("key.device: approval must be {c, proof}")),
+    };
+    let mac = text(K, o, "mac")?;
+    b64_of(K, "mac", mac, MAC_LEN)?;
+    Ok(DeviceRecord {
+        device_id: device_id.into(),
+        epoch,
+        seal_alg,
+        seal_public: seal_public.into(),
+        link,
+        approval,
+        mac: mac.into(),
+    })
+}
+
+fn recovery(o: &Map<String, Value>, kind: &str) -> Checked<Recovery> {
+    match o.get("kind").and_then(Value::as_str) {
+        Some("code") => {}
+        Some("shares") => {
+            return Err(Refusal::bad(format!("{kind}: recovery with friends (shares) is not accepted yet")));
+        }
+        _ => return Err(Refusal::bad(format!("{kind}: kind must be code"))),
+    }
+    only(kind, o, &["rid", "kind", "alg", "public", "private", "epoch", "mac"])?;
+    let rid = text(kind, o, "rid")?;
+    if !rid_ok(rid) {
+        return Err(Refusal::bad(format!("{kind}: rid is not a recovery id")));
+    }
+    let alg = Alg::parse(Slot::Recovery, o.get("alg")).map_err(|e| Refusal::alg("alg", &e))?;
+    let public = text(kind, o, "public")?;
+    alg.parse_key_text(public).map_err(|e| Refusal::alg("public", &e))?;
+    blob(kind, "private", text(kind, o, "private")?)?;
+    let epoch = epoch_of(kind, o.get("epoch"), "epoch")?;
+    let mac = text(kind, o, "mac")?;
+    b64_of(kind, "mac", mac, MAC_LEN)?;
+    Ok(Recovery { rid: rid.into(), alg, public: public.into(), epoch, mac: mac.into() })
+}
+
+// ─── author (G1) ─────────────────────────────────────────────────────────────
+
+/// Who wrote it (G1, §4.8 "written by a device session of the owning account, never by the
+/// server or a token"): every device that speaks for the op (`devices`: the session's, and in a
+/// restore replay the op's original device) is a device, and the scope is the author's own account.
+pub fn author(kind: &str, scope: &str, account: &str, devices: &[&str]) -> Checked<()> {
+    if !is_key_record(kind) {
+        return Ok(());
+    }
+    if devices.iter().any(|d| *d == SERVER_DEVICE || d.starts_with("token:")) {
+        return Err(Refusal::new(Class::Author, "forbidden", "key records are written by a device of the account"));
+    }
+    if scope.strip_prefix("account:") != Some(account) {
+        return Err(Refusal::new(Class::Author, "forbidden", "key records live in their own account's scope"));
+    }
+    Ok(())
+}
+
+// ─── against the account's state (G5) ────────────────────────────────────────
+
+/// The record against what the server has applied for `account` (G5). `device` is the writing
+/// device (the session's, or the op's own in a restore replay). Runs [`parse`] again, so a caller
+/// that skipped [`shape`] still gets its answer first.
+pub fn against(kind: &str, payload: &Value, account: &str, device: &str, state: &dyn KeyState) -> Checked<()> {
+    let Some(record) = parse(kind, payload)? else { return Ok(()) };
+    match record {
+        Record::Root(r) => root_against(&r, account, state),
+        Record::Wrap(w) => wrap_against(&w, account, state),
+        Record::Device(d) => device_against(&d, account, device, state),
+        Record::Recovery(r) => {
+            if state.root_sign_alg(account, r.epoch).is_none() {
+                return Err(stale(r.epoch));
+            }
+            if state.recovery(account, &r.rid).is_some() {
+                return Err(Refusal::new(Class::Conflict, "conflict", format!("recovery:{} is already used", r.rid)));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn stale(epoch: u32) -> Refusal {
+    Refusal::new(Class::Stale, "stale_key", format!("the root of epoch {epoch} is not applied"))
+}
+
+/// The registered seal key of an active device of the account, or why not.
+fn active_seal(state: &dyn KeyState, account: &str, id: &str) -> Checked<(Alg, String)> {
+    let not =
+        || Refusal::forbidden(format!("device:{id} is not an active device of the account with a registered seal key"));
+    let d = state.device(account, id).filter(|d| d.active).ok_or_else(not)?;
+    let (alg, key) = d.seal.ok_or_else(not)?;
+    Ok((Alg::named(&alg).map_err(|_| not())?, key))
+}
+
+fn wrap_len_ok(what: &str, c: &str, alg: Alg) -> Checked<()> {
+    if c.len() != alg.wrap_len() || unb64(c, "c").is_err() {
+        return Err(Refusal::mismatch(format!("{what} must be {} characters", alg.wrap_len())));
+    }
+    Ok(())
+}
+
+fn root_against(r: &Root, account: &str, state: &dyn KeyState) -> Checked<()> {
+    let latest = state.latest_epoch(account);
+    if u64::from(r.epoch) != u64::from(latest) + 1 {
+        return Err(Refusal::new(
+            Class::Conflict,
+            "conflict",
+            format!("epoch {} is not the next root of the account (first wins)", r.epoch),
+        ));
+    }
+    if let Some(s) = &r.chain {
+        let alg = state.root_sign_alg(account, r.epoch - 1).and_then(|a| Alg::named(&a).ok()).unwrap_or(Alg::P256);
+        if s.len() != alg.sig_len() || unb64(s, "s").is_err() {
+            return Err(Refusal::bad(format!("key.root: chain.s must be {} characters", alg.sig_len())));
+        }
+    }
+    let own: BTreeMap<&str, &Recovery> = r.recovery.iter().map(|e| (e.rid.as_str(), e)).collect();
+    for (to, name, c) in &r.wraps {
+        match name {
+            Name::Device(id) => {
+                let (alg, _) = active_seal(state, account, id)?;
+                wrap_len_ok(&format!("the wrap to {to}"), c, alg)?;
+            }
+            Name::Recovery(rid) => {
+                let alg = match own.get(rid.as_str()) {
+                    Some(e) => e.alg,
+                    None => state
+                        .recovery(account, rid)
+                        .and_then(|v| Alg::named(&v.alg).ok())
+                        .ok_or_else(|| Refusal::forbidden(format!("{to} is not a recovery key of the account")))?,
+                };
+                wrap_len_ok(&format!("the wrap to {to}"), c, alg)?;
+            }
+            Name::Token(_) => return Err(token(to)),
+        }
+    }
+    for ((to, kid), (_, name, _)) in r.roster.iter().zip(&r.wraps) {
+        let public = match name {
+            Name::Device(id) => active_seal(state, account, id)?.1,
+            Name::Recovery(rid) => match own.get(rid.as_str()) {
+                Some(e) => e.public.clone(),
+                None => state.recovery(account, rid).map(|v| v.public).unwrap_or_default(),
+            },
+            Name::Token(_) => return Err(token(to)),
+        };
+        let expected = unb64(&public, "key").ok().and_then(|spki| kid_public(&spki).ok());
+        if expected.as_deref() != Some(kid.as_str()) {
+            return Err(Refusal::mismatch(format!("the roster's kid for {to} is not the kid of its key")));
+        }
+    }
+    for (name, parsed) in &r.revoked {
+        let known = match parsed {
+            Name::Device(id) => state.device(account, id).is_some(),
+            Name::Recovery(rid) => state.recovery(account, rid).is_some(),
+            Name::Token(_) => return Err(token(name)),
+        };
+        if !known {
+            return Err(Refusal::forbidden(format!("revoked names {name}, which is not the account's")));
+        }
+    }
+    for e in &r.recovery {
+        if state.recovery(account, &e.rid).is_some() {
+            return Err(Refusal::new(Class::Conflict, "conflict", format!("recovery:{} is already used", e.rid)));
+        }
+    }
+    Ok(())
+}
+
+/// A `token:` name: content tokens are stage 4 (E8), so none is live yet.
+fn token(name: &str) -> Refusal {
+    Refusal::forbidden(format!("{name}: content tokens are not accepted yet"))
+}
+
+fn wrap_against(w: &Wrap, account: &str, state: &dyn KeyState) -> Checked<()> {
+    if !state.root_kid(account, &w.kid) {
+        return Err(Refusal::new(Class::Stale, "stale_key", "the wrap's root is not applied"));
+    }
+    let alg = match &w.name {
+        Name::Device(id) => {
+            let (alg, _) = active_seal(state, account, id)?;
+            if !state.key_device(account, id) && !state.in_roster(account, &w.to) {
+                return Err(Refusal::forbidden(format!(
+                    "{} has no key.device and is in no applied root's roster",
+                    w.to
+                )));
+            }
+            alg
+        }
+        Name::Recovery(rid) => state
+            .recovery(account, rid)
+            .and_then(|v| Alg::named(&v.alg).ok())
+            .ok_or_else(|| Refusal::forbidden(format!("{} is not a recovery key of the account", w.to)))?,
+        Name::Token(_) => return Err(token(&w.to)),
+    };
+    wrap_len_ok("c", &w.c, alg)
+}
+
+fn device_against(d: &DeviceRecord, account: &str, writer: &str, state: &dyn KeyState) -> Checked<()> {
+    let view = state
+        .device(account, &d.device_id)
+        .filter(|v| v.active)
+        .ok_or_else(|| Refusal::forbidden(format!("device:{} is not an active device of the account", d.device_id)))?;
+    if view.seal.as_ref().map(|(a, k)| (a.as_str(), k.as_str())) != Some((d.seal_alg.name(), d.seal_public.as_str())) {
+        return Err(Refusal::mismatch("seal_alg and seal_public must be the device's registered seal key"));
+    }
+    if state.root_sign_alg(account, d.epoch).is_none() {
+        return Err(stale(d.epoch));
+    }
+    if d.link.is_some() && writer != d.device_id {
+        return Err(Refusal::forbidden("a link is written by the device that redeemed it"));
+    }
+    if d.approval.is_some() && (writer == d.device_id || state.device(account, writer).is_none()) {
+        return Err(Refusal::forbidden("an approval is written by another device of the account"));
+    }
+    Ok(())
+}
+
+// ─── an in-memory state ──────────────────────────────────────────────────────
+
+/// An applied root as [`KeyBook`] keeps it: its kid, its signing algorithm and its roster's names.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BookRoot {
+    pub kid: String,
+    pub sign_alg: String,
+    pub roster: BTreeSet<String>,
+}
+
+/// [`KeyState`] folded from key ops in server order, plus the devices the server registered: the
+/// access reference's view (its world has no SQL) and core's tests. The fold is the server's
+/// projection rule: a root applies at epoch = latest + 1 (first wins), its `recovery` entries with
+/// it; a device or recovery record applies when it parses and its root is applied (a wrap adds
+/// nothing a check reads). A record the checks would refuse
+/// is skipped, never an error (a stored row from before the checks existed).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeyBook {
+    /// account → epoch → its applied root
+    pub roots: BTreeMap<String, BTreeMap<u32, BookRoot>>,
+    /// (account, device id)
+    pub key_devices: BTreeSet<(String, String)>,
+    /// (account, rid) → view
+    pub recoveries: BTreeMap<(String, String), RecoveryView>,
+    /// device id → (account, view)
+    pub devices: BTreeMap<String, (String, DeviceView)>,
+}
+
+impl KeyBook {
+    /// Fold one accepted op of `account`'s scope (`account` from the scope): the server's projection
+    /// rule (`chorus-server/src/keys.rs`, `project`), so both hold the same state after one log.
+    pub fn apply(&mut self, account: &str, kind: &str, payload: &Value) {
+        let Ok(Some(record)) = parse(kind, payload) else { return };
+        match record {
+            Record::Root(r) => {
+                if r.epoch != self.latest_epoch(account) + 1 {
+                    return;
+                }
+                let names = r.wraps.iter().map(|(to, _, _)| to.clone()).collect();
+                self.roots
+                    .entry(account.into())
+                    .or_default()
+                    .insert(r.epoch, BookRoot { kid: r.kid, sign_alg: r.sign_alg.name().into(), roster: names });
+                for e in r.recovery {
+                    self.recoveries
+                        .entry((account.into(), e.rid))
+                        .or_insert(RecoveryView { alg: e.alg.name().into(), public: e.public });
+                }
+            }
+            Record::Wrap(_) => {}
+            Record::Device(d) => {
+                if self.root_sign_alg(account, d.epoch).is_some() {
+                    self.key_devices.insert((account.into(), d.device_id));
+                }
+            }
+            Record::Recovery(r) => {
+                if self.root_sign_alg(account, r.epoch).is_some() {
+                    self.recoveries
+                        .entry((account.into(), r.rid))
+                        .or_insert(RecoveryView { alg: r.alg.name().into(), public: r.public });
+                }
+            }
+        }
+    }
+
+    /// Whether the account has an applied root: it is sealed, and its devices need `seal1` (§9.1).
+    pub fn sealed(&self, account: &str) -> bool {
+        self.latest_epoch(account) > 0
+    }
+}
+
+impl KeyState for KeyBook {
+    fn latest_epoch(&self, account: &str) -> u32 {
+        self.roots.get(account).and_then(|r| r.keys().next_back().copied()).unwrap_or(0)
+    }
+    fn root_sign_alg(&self, account: &str, epoch: u32) -> Option<String> {
+        self.roots.get(account)?.get(&epoch).map(|r| r.sign_alg.clone())
+    }
+    fn root_kid(&self, account: &str, kid: &str) -> bool {
+        self.roots.get(account).is_some_and(|r| r.values().any(|root| root.kid == kid))
+    }
+    fn in_roster(&self, account: &str, name: &str) -> bool {
+        self.roots.get(account).is_some_and(|r| r.values().any(|root| root.roster.contains(name)))
+    }
+    fn device(&self, account: &str, device_id: &str) -> Option<DeviceView> {
+        self.devices.get(device_id).filter(|(a, _)| a == account).map(|(_, v)| v.clone())
+    }
+    fn key_device(&self, account: &str, device_id: &str) -> bool {
+        self.key_devices.contains(&(account.to_string(), device_id.to_string()))
+    }
+    fn recovery(&self, account: &str, rid: &str) -> Option<RecoveryView> {
+        self.recoveries.get(&(account.to_string(), rid.to_string())).cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const ACCOUNT: &str = "acc";
+
+    fn fixture() -> Value {
+        serde_json::from_str(include_str!("../../../../fixtures/keys/alg.json")).unwrap()
+    }
+
+    /// `base` with each `{path, value}` of `sets` applied (`{"$missing": true}` removes the field).
+    fn with(base: &Value, sets: &Value) -> Value {
+        let mut out = base.clone();
+        for set in sets.as_array().unwrap() {
+            let path = set["path"].as_array().unwrap();
+            let mut at = &mut out;
+            for step in &path[..path.len() - 1] {
+                at = match step {
+                    Value::String(k) => &mut at[k.as_str()],
+                    n => &mut at[n.as_u64().unwrap() as usize],
+                };
+            }
+            let last = path.last().unwrap();
+            if set["value"] == json!({"$missing": true}) {
+                at.as_object_mut().unwrap().remove(last.as_str().unwrap());
+            } else {
+                match last {
+                    Value::String(k) => at[k.as_str()] = set["value"].clone(),
+                    n => at[n.as_u64().unwrap() as usize] = set["value"].clone(),
+                }
+            }
+        }
+        out
+    }
+
+    /// The fixture's registered device and the base root of epoch 1 applied.
+    fn book(fx: &Value) -> KeyBook {
+        let mut book = KeyBook::default();
+        let r = &fx["registered"];
+        book.devices.insert(
+            r["device_id"].as_str().unwrap().into(),
+            (
+                ACCOUNT.into(),
+                DeviceView {
+                    active: true,
+                    seal: Some((r["seal_alg"].as_str().unwrap().into(), r["seal_key"].as_str().unwrap().into())),
+                },
+            ),
+        );
+        book.apply(ACCOUNT, "key.root", &fx["bases"]["key.root"]);
+        assert!(book.sealed(ACCOUNT), "the base root applies");
+        book
+    }
+
+    fn answer(r: Result<(), Refusal>) -> String {
+        r.map_or_else(|e| e.code.to_string(), |()| "ok".into())
+    }
+
+    /// `fixtures/keys/alg.json` (D-504, §11.2): every algorithm-field case answers as written. The
+    /// point-on-the-curve cases need the ciphers (`seal`); without them the framing is all core checks.
+    #[test]
+    fn the_alg_fixture_answers_as_written() {
+        let fx = fixture();
+        let book = book(&fx);
+        let device = fx["registered"]["device_id"].as_str().unwrap();
+        let mut ran = 0;
+        for case in fx["cases"].as_array().unwrap() {
+            let desc = case["description"].as_str().unwrap();
+            if !cfg!(feature = "seal") && desc.contains("off the curve") {
+                continue;
+            }
+            let kind = case["kind"].as_str().unwrap();
+            let payload = with(&fx["bases"][kind], &case["set"]);
+            let got = match case["phase"].as_str().unwrap() {
+                "shape" => answer(shape(kind, &payload)),
+                _ => answer(shape(kind, &payload).and_then(|()| against(kind, &payload, ACCOUNT, device, &book))),
+            };
+            assert_eq!(got, case["expect"].as_str().unwrap(), "{desc}");
+            ran += 1;
+        }
+        assert!(ran > 50, "the fixture ran ({ran} cases)");
+    }
+
+    /// §4.9 "Where it is bound": the algorithm field is in no statement. A root parsed with its
+    /// fields present builds E1's root-fields vector byte for byte.
+    #[test]
+    fn a_root_with_its_algorithm_fields_keeps_e1s_statement() {
+        let v: Value = serde_json::from_str(include_str!("../../../../fixtures/crypto/root_fields.json")).unwrap();
+        let args: Value = serde_json::from_str(v["args"][0].as_str().unwrap()).unwrap();
+        let s = |k: &str| args[k].as_str().unwrap().to_string();
+        let filler = |n: usize| "A".repeat(n);
+        let payload = json!({"epoch": args["epoch"], "kid": s("kid"), "p": s("p"), "exchange_alg": "p256",
+            "exchange_public": s("exchange_spki"), "exchange_private": "AAAA", "sign_alg": "p256",
+            "sign_public": s("sign_spki"), "sign_private": "AAAA", "reason": s("reason"), "at": s("at"),
+            "prev": filler(80), "chain": {"e": 4, "s": filler(86)}, "self": {"e": 5, "s": filler(86)},
+            "mac": filler(43), "wraps": [], "roster": [], "revoked": [], "recovery": []});
+        let Some(Record::Root(root)) = parse("key.root", &payload).unwrap() else { panic!("a root") };
+        let exchange = unb64(&root.exchange_public, "x").unwrap();
+        let sign = unb64(&root.sign_public, "g").unwrap();
+        let record = super::super::root::RootRecord {
+            account: args["account"].as_str().unwrap(),
+            epoch: root.epoch,
+            kid: &root.kid,
+            p: &root.p,
+            exchange_spki: &exchange,
+            sign_spki: &sign,
+            reason: &root.reason,
+            at: &root.at,
+        };
+        assert_eq!(crate::seal::enc::b64(&record.fields().unwrap()), v["expect"].as_str().unwrap());
+    }
+
+    /// The same for E1's `device` and `recovery` MACs: the parsed record's bytes make the vectors.
+    #[cfg(feature = "seal")]
+    #[test]
+    fn device_and_recovery_records_keep_e1s_macs() {
+        let load = |text: &str| -> (Value, Value) {
+            let v: Value = serde_json::from_str(text).unwrap();
+            let args: Value = serde_json::from_str(v["args"][0].as_str().unwrap()).unwrap();
+            (v, args)
+        };
+        let kmac = |args: &Value| crate::seal::enc::unb64_arr::<32>(args["kmac"].as_str().unwrap(), "kmac").unwrap();
+        let (v, args) = load(include_str!("../../../../fixtures/crypto/device_mac.json"));
+        let payload = json!({"device_id": args["device_id"], "epoch": 1, "seal_alg": "p256",
+            "seal_public": args["seal_spki"], "mac": "A".repeat(43)});
+        let Some(Record::Device(d)) = parse("key.device", &payload).unwrap() else { panic!("a device") };
+        let spki = unb64(&d.seal_public, "s").unwrap();
+        let st = super::super::device::SealKeyStatement { device_id: &d.device_id, seal_spki: &spki };
+        assert_eq!(st.mac(&kmac(&args), args["account"].as_str().unwrap()).unwrap(), v["expect"].as_str().unwrap());
+
+        let (v, args) = load(include_str!("../../../../fixtures/crypto/recovery_mac.json"));
+        let payload = json!({"rid": args["rid"], "kind": "code", "alg": "p256", "public": args["public_spki"],
+            "private": args["private"], "epoch": 1, "mac": "A".repeat(43)});
+        let Some(Record::Recovery(r)) = parse("key.recovery", &payload).unwrap() else { panic!("a recovery") };
+        let spki = unb64(&r.public, "r").unwrap();
+        let private = args["private"].as_str().unwrap();
+        let rec = super::super::recovery::RecoveryRecord {
+            rid: &r.rid,
+            kind: super::super::recovery::Kind::Code,
+            public_spki: &spki,
+            private,
+            threshold: None,
+            holders: &[],
+        };
+        assert_eq!(rec.mac(&kmac(&args), args["account"].as_str().unwrap()).unwrap(), v["expect"].as_str().unwrap());
+    }
+
+    #[test]
+    fn authors_are_devices_of_the_account_in_its_own_scope() {
+        let code = |r: Result<(), Refusal>| r.map_err(|e| (e.class, e.code));
+        assert_eq!(code(author("key.root", "account:acc", "acc", &["dev"])), Ok(()));
+        assert_eq!(code(author("key.root", "account:acc", "acc", &["server"])), Err((Class::Author, "forbidden")));
+        assert_eq!(
+            code(author("key.wrap", "account:acc", "acc", &["dev", "token:t1"])),
+            Err((Class::Author, "forbidden"))
+        );
+        assert_eq!(code(author("key.device", "account:other", "acc", &["dev"])), Err((Class::Author, "forbidden")));
+        assert_eq!(code(author("message.send", "space:s", "acc", &["server"])), Ok(()), "not a key record");
+    }
+
+    #[test]
+    fn epochs_go_first_wins_and_records_name_applied_roots() {
+        let fx = fixture();
+        let mut book = book(&fx);
+        let root = &fx["bases"]["key.root"];
+        let device = "dev_alpha";
+        let refused = |r: Result<(), Refusal>| r.err().map(|e| (e.class, e.code));
+        // the same epoch again: a race the first root won
+        assert_eq!(refused(against("key.root", root, ACCOUNT, device, &book)), Some((Class::Conflict, "conflict")));
+        // a recovery record under an epoch with no applied root
+        let mut rec = fx["bases"]["key.recovery"].clone();
+        rec["epoch"] = json!(2);
+        assert_eq!(refused(against("key.recovery", &rec, ACCOUNT, device, &book)), Some((Class::Stale, "stale_key")));
+        rec["epoch"] = json!(1);
+        assert_eq!(refused(against("key.recovery", &rec, ACCOUNT, device, &book)), None);
+        book.apply(ACCOUNT, "key.recovery", &rec);
+        assert_eq!(refused(against("key.recovery", &rec, ACCOUNT, device, &book)), Some((Class::Conflict, "conflict")));
+        // a wrap to a roster-named device that has no key.device
+        let wrap = json!({"kid": root["kid"], "to": "device:dev_alpha", "c": "A".repeat(167)});
+        assert_eq!(refused(against("key.wrap", &wrap, ACCOUNT, device, &book)), None);
+        let stale = json!({"kid": "Q".repeat(22), "to": "device:dev_alpha", "c": "A".repeat(167)});
+        assert_eq!(refused(against("key.wrap", &stale, ACCOUNT, device, &book)), Some((Class::Stale, "stale_key")));
+        let token = json!({"kid": root["kid"], "to": "token:t1", "c": "A".repeat(80)});
+        assert_eq!(refused(against("key.wrap", &token, ACCOUNT, device, &book)), Some((Class::Reference, "forbidden")));
+    }
+}

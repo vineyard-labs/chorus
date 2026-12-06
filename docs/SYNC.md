@@ -279,7 +279,10 @@ Reviews are computed by the server (it knows `seq`) and sync down as rows.
  "clock":{"wall":1790000000000,"mono":81234567,"boot_id":"41"},
  "core":"1.2.0","app":"android 1.0.3","outbox":12,
  "window":1782000000000,          // optional: a windowed replica (§6.5)
- "fence":7}                       // optional: a web tab's lock generation (§6.5 fencing, D-481)
+ "fence":7,                       // optional: a web tab's lock generation (§6.5 fencing, D-481)
+ "caps":["seal1"]}                // optional: what this core can read and write (ENCRYPTION §9.1;
+                                  // `seal1` = envelopes v1). Absent = none. A device below what its
+                                  // account needs (`account.needs`) is the version gate's (§6.5)
 
 // S→C
 {"t":"welcome","server_time":1790000000123,"epoch":"…","account_id":"…","offset_ms":-340,

@@ -32,6 +32,7 @@ pub mod home_install;
 pub mod identity_load;
 pub mod import;
 pub mod ingest;
+pub mod keys;
 pub mod messages;
 pub mod metrics;
 pub mod notifier;

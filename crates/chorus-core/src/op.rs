@@ -543,6 +543,12 @@ pub static CATALOGUE: &[KindSpec] = &[
     k!("stage.save", "stage", Account, Set, STAGE_FIELDS),
     k!("stage.delete", "stage", Account, Delete),
     k!("pref.set", "pref", Account, Special),
+    // ENCRYPTION §4.8 (E2a): stage 1's key records, keyed by their payload and checked from plain
+    // fields only (`keys::records`); projected by the server, stored unprojected by clients until E2b
+    k!("key.root", "key_root", Account, Special),
+    k!("key.wrap", "key_wrap", Account, Special),
+    k!("key.device", "key_device", Account, Special),
+    k!("key.recovery", "key_recovery", Account, Special),
     k!("emoji.create", "custom_emoji", Server, Create, EMOJI_FIELDS),
     k!("emoji.set", "custom_emoji", Server, Set, EMOJI_FIELDS),
     k!("emoji.delete", "custom_emoji", Server, Delete),
@@ -587,6 +593,10 @@ pub fn home_table(spec: &KindSpec) -> Option<&'static str> {
             "post.poll_close" | "post.poll_tally" => Some("post"),
             "space.set_role" | "space.set_roles" | "space.set_permission" | "space.set_sharing" => Some("space"),
             "channel.set_permission" => Some("channel"),
+            // ENCRYPTION §4.8: a key record's row is keyed by its payload (an epoch, `kid|to`, a
+            // device, a rid), not by an entity made in some scope, and lives only in the owning
+            // account's own scope, which `keys::records::author` checks: no entity row to compare.
+            "key.root" | "key.wrap" | "key.device" | "key.recovery" => None,
             _ => None,
         },
         Front | NamedFront | Admin => None, // fronts.rs: only in the owning account's scope

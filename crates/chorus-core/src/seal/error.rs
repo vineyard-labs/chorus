@@ -70,6 +70,10 @@ pub enum Error {
     UnknownLabel(String),
     #[error("unknown purpose {0:?}")]
     UnknownPurpose(String),
+    /// An algorithm field naming a value this build does not accept (D-504, ENCRYPTION §4.9
+    /// "Algorithm names"): anything but `p256` today, compared as bytes.
+    #[error("unsupported algorithm")]
+    UnsupportedAlg,
 }
 
 impl Error {
@@ -99,6 +103,7 @@ impl Error {
             Error::NoSubset => "no_subset",
             Error::UnknownLabel(_) => "unknown_label",
             Error::UnknownPurpose(_) => "unknown_purpose",
+            Error::UnsupportedAlg => "unsupported_alg",
         }
     }
 }

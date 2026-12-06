@@ -227,6 +227,62 @@ pub fn suspended_count(conn: &Connection) -> anyhow::Result<i64> {
     Ok(conn.query_row("SELECT count(*) FROM account_operator WHERE suspended_at IS NOT NULL", [], |r| r.get(0))?)
 }
 
+// ─── the account's sealed state (ENCRYPTION §9.1, E2a) ───────────────────────
+
+/// What a device of `account` must state in `hello.caps` to write and to be sent envelopes
+/// (`account.needs`, §9.1): sorted capability names. The one reader of the column (D-443): the
+/// gate, the welcome and the read filter all ask it here.
+pub fn needs(conn: &Connection, account: &str) -> anyhow::Result<Vec<String>> {
+    let text: Option<String> = conn
+        .prepare_cached("SELECT needs FROM account WHERE id = ?1")?
+        .query_row([account], |r| r.get(0))
+        .optional()?;
+    // A value that is not a JSON array of strings is refused loudly, never read as "nothing needed":
+    // that would open the gate.
+    match text {
+        None => Ok(Vec::new()),
+        Some(t) => serde_json::from_str(&t)
+            .map_err(|_| anyhow::anyhow!("account {account}: needs is not a JSON array of names")),
+    }
+}
+
+/// When the account's first root was applied (`account.sealed_at`), `None` while it is plain.
+pub fn sealed_at(conn: &Connection, account: &str) -> anyhow::Result<Option<i64>> {
+    Ok(conn
+        .prepare_cached("SELECT sealed_at FROM account WHERE id = ?1")?
+        .query_row([account], |r| r.get::<_, Option<i64>>(0))
+        .optional()?
+        .flatten())
+}
+
+/// Whether a device of `account` stating `caps` is below its account's gate (§9.1, D-487): the
+/// account needs something the device does not state.
+pub fn below_gate(conn: &Connection, account: &str, caps: &[String]) -> anyhow::Result<bool> {
+    Ok(!chorus_core::sync::gates_met(caps, &needs(conn, account)?))
+}
+
+/// The projection of an applied `key.root` (`keys::project`): `sealed_at` is set once (first
+/// wins) and `needs` gains `seal1`, which it never loses. Sorted with none twice.
+pub fn mark_sealed(conn: &Connection, account: &str, at: i64) -> anyhow::Result<()> {
+    let mut needs = needs(conn, account)?;
+    if !needs.iter().any(|n| n == chorus_core::sync::CAP_SEAL1) {
+        needs.push(chorus_core::sync::CAP_SEAL1.to_string());
+        needs.sort();
+    }
+    conn.prepare_cached("UPDATE account SET sealed_at = coalesce(sealed_at, ?2), needs = ?3 WHERE id = ?1")?
+        .execute(params![account, at, serde_json::to_string(&needs)?])?;
+    Ok(())
+}
+
+/// Before a rebuild replays the log (`project::rebuild_on`, which a rebuild, a purge's rebuild and a
+/// `rebuild_swap`'s fresh file all run): every account plain again, so only the roots the log still
+/// holds seal one. A database whose root op was purged ends unsealed. `needs` holds only what the
+/// replay derives (`seal1`); a later stage's capability that is not derived must be kept here.
+pub fn reset_sealed(conn: &Connection) -> anyhow::Result<()> {
+    conn.execute("UPDATE account SET sealed_at = NULL, needs = '[]' WHERE sealed_at IS NOT NULL OR needs <> '[]'", [])?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

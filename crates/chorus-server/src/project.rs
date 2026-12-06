@@ -1362,6 +1362,8 @@ fn winner_of<'a>(ops: &'a [Op], kind: &str) -> Option<&'a Op> {
 fn special(conn: &Connection, o: &Op) -> anyhow::Result<()> {
     let p = |k: &str| o.payload.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     match o.kind.as_str() {
+        // ENCRYPTION §4.8 (E2a): one writer of the key tables, tolerant of rows stored unchecked
+        "key.root" | "key.wrap" | "key.device" | "key.recovery" => crate::keys::project(conn, o),
         "message.pin" | "message.unpin" => entity(conn, "message", o.entity().unwrap_or("")),
         "follow.request" | "follow.accept" | "follow.end" | "follow.set_ceiling" | "follow.set_prefs" => {
             entity(conn, "follow", o.entity().unwrap_or(""))?;
@@ -2218,6 +2220,8 @@ fn rebuild_on(
         }
         tx.execute(&format!("DELETE FROM {t}"), [])?;
     }
+    // E2a: the accounts' sealed state is replayed from their roots, not copied (ENCRYPTION §9.1)
+    crate::accounts::reset_sealed(tx)?;
     time("(clear)", t.elapsed());
     // message_fts keeps its own copy of the text (not external content), so 'delete-all' doesn't
     // apply to it, and a DELETE takes it apart row by row (3 s at 1M ops): make it anew instead
@@ -2444,6 +2448,34 @@ fn rebuild_on(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Trap 4 of E2a's plan: a `Special` kind with no arm in [`special`] falls to `_ => Ok(())` and
+    /// projects nothing, silently. Every `Action::Special` kind of the catalogue is named by an arm
+    /// of `special` (scanned from this file, so a new kind fails here until it has one).
+    #[test]
+    fn every_special_kind_has_an_arm() {
+        let src = include_str!("project.rs");
+        let start = src.find("fn special(conn: &Connection, o: &Op)").expect("special() exists");
+        let end = start
+            + src[start..]
+                .find(
+                    "
+        _ => Ok(()),",
+                )
+                .expect("special()'s catch-all");
+        let arms: Vec<&str> = src[start..end]
+            .lines()
+            .filter(|l| l.starts_with("        \""))
+            .flat_map(|l| l.split("=>").next().unwrap_or("").split('|'))
+            .map(|k| k.trim().trim_matches('"'))
+            .collect();
+        let missing: Vec<&str> = op::CATALOGUE
+            .iter()
+            .filter(|k| k.action == Action::Special && !arms.contains(&k.kind))
+            .map(|k| k.kind)
+            .collect();
+        assert!(missing.is_empty(), "Special kinds with no arm in project::special: {missing:?}");
+    }
 
     /// ACCESS-0 (Opus r3 finding L2, r4 finding N-a): `rebuild_swap` skips `server_meta` because the
     /// fresh file's migrate legitimately *adds* the D-448 generation token, and the rebuild rotates
