@@ -38,7 +38,7 @@ import { attachedLength, isKeyOfShape, inputs } from './boundary';
 import { DEVICE_ROW, KEY_ROW, PIN_ROW, SCOPE_ROW, readKey, readKeys, storedKey, wantedKids } from './keyring-read';
 import type { StoredKey } from './keyring-read';
 import { keyringErase, keyringFind, keyringGet, keyringPut, keyringScan } from '../sync/persist';
-import type { Fence } from '../sync/persist';
+import type { KeyringFence } from '../sync/persist';
 import type { Bytes } from './bytes';
 import type { ExchangeKey, SigningKey } from './device';
 import { adoptHandle, isAesKey, isHandleOf, isHeld, issueHeld, keyOf } from './handles';
@@ -144,8 +144,8 @@ const WRAP_USAGES: readonly KeyUsage[] = ['encrypt', 'decrypt'];
 /**
  * The four stores as the keyring needs them. They hold the *stored* record (see `keyring-read.ts`),
  * not the handles: the keyring converts on the way in and rebuilds on the way out, so a backend is
- * never handed a handle and never returns one. The IndexedDB implementation is `indexedDbBackend()`;
- * a test can hand `openKeyring` an in-memory one.
+ * never handed a handle and never returns one. The IndexedDB implementation is
+ * `indexedDbBackend(fence)`; a test can hand `openKeyring` an in-memory one.
  */
 export interface KeyringBackend {
   putKey(record: StoredKey): Promise<void>;
@@ -370,16 +370,16 @@ async function checkedDevice(records: unknown): Promise<DeviceRecords> {
 /**
  * The IndexedDB backend: rows of the replica database's `kv` (`KEY_ROW` + kid, `DEVICE_ROW`,
  * `PIN_ROW` + account, `SCOPE_ROW` + scope). Every write is persist's fenced `write` under `fence`,
- * the writing tab's (the syncing tab's grant, or a write on behalf of the device, D-481): a tab the
- * lock was taken from, or a copy wiped since, writes nothing (`FenceLost`), so it cannot put an older
- * device record, pin or key over a newer one. Reads go through `keyring-read.ts`, so the page and the
- * service worker agree on the records.
+ * the grant the syncing tab claimed with the Web Lock (`{ gen, token }`, D-481; nothing else is
+ * accepted): a tab the lock was taken from, or a copy wiped since, writes nothing (`FenceLost`), so
+ * it cannot put an older device record, pin or key over a newer one. Reads go through
+ * `keyring-read.ts`, so the page and the service worker agree on the records.
  *
  * The backend is the *store*: it writes what the keyring validated and returns what is on disk.
  * `deviceRecords` (a P-256 key agreement and a signature) runs once in `openKeyring`, not again
  * here; a record read back is validated there, so a corrupt one is still a miss.
  */
-export function indexedDbBackend(fence: Fence): KeyringBackend {
+export function indexedDbBackend(fence: KeyringFence): KeyringBackend {
   return {
     async putKey(record) {
       // checked, and so copied to its whitelisted fields, before the first await

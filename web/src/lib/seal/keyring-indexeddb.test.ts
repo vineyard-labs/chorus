@@ -16,8 +16,8 @@ import { readKey, readKeys, storedKey } from './keyring-read';
 import { keyOf } from './handles';
 import { open as openWorker, openK, openW, unwrap } from './sw';
 import { DEVICE_ROW, KEY_ROW, PIN_ROW, SCOPE_ROW, indexedDbBackend, openKeyring } from './keyring';
-import { DB_VERSION, FenceLost, claimGeneration, loadHead, saveDeviceSetting, wipe } from '../sync/persist';
-import type { Fence } from '../sync/persist';
+import { DB_VERSION, FenceLost, claimGeneration, loadHead, onBehalf, saveDeviceSetting, wipe } from '../sync/persist';
+import type { KeyringFence } from '../sync/persist';
 
 const utf8 = (s: string) => new TextEncoder().encode(s);
 const nonce = new Uint8Array(12).fill(0xa1);
@@ -42,7 +42,7 @@ const pinOf = (account = PIN.account) => ({ ...PIN, account });
 const REPLICA_DB = 'chorus';
 
 /** This tab's fence: the grant it claimed, as the syncing tab does when the Web Lock comes to it. */
-let fence: Fence;
+let fence: KeyringFence;
 
 /** The copy wiped (D-152) and a new grant claimed, so each case starts from nothing and holds the lock. */
 beforeEach(async () => {
@@ -316,6 +316,33 @@ describe('the IndexedDB keyring', () => {
     expect(await current.isSealed('space:s1')).toBe(false);
     // reading needs no fence: the stale tab (or the service worker) still reads
     expect((await stale.getPin('a2'))?.epoch).toBe(2);
+  });
+
+  it('refuses every fence but the syncing tab’s grant, even one that still admits other writes', async () => {
+    const a = await importSecret(secretA);
+    await loadHead(); // the copy this tab opened, so `onBehalf` names the current store
+    const current = await keyringNow();
+    await current.putPin('a2', { ...pinOf('a2'), epoch: 2 });
+    // these still admit their own writes after a lock handover (the store is unchanged), which is
+    // exactly why the keyring refuses them: a tab that lost the lock could put an older pin back
+    const others = [
+      onBehalf('device', { device: 'd1' }),
+      onBehalf('setting'),
+      { open: 'own-ops', store: 'any' },
+      { open: 'no-web-locks', store: 'any' },
+      { open: 'claim' },
+      { open: 'wipe' },
+    ] as unknown as KeyringFence[];
+    for (const other of others) {
+      const keyring = await openKeyring(indexedDbBackend(other));
+      await expect(keyring.putPin('a2', pinOf('a2'))).rejects.toBeInstanceOf(FenceLost);
+      await expect(keyring.putKey({ kid: a.kid, key: a, role: 'root' })).rejects.toBeInstanceOf(FenceLost);
+      await expect(keyring.markSealed('space:s1')).rejects.toBeInstanceOf(FenceLost);
+      await expect(keyring.erase()).rejects.toBeInstanceOf(FenceLost);
+    }
+    expect((await current.getPin('a2'))?.epoch).toBe(2);
+    expect(await current.getKey(a.kid)).toBeUndefined();
+    expect(await current.isSealed('space:s1')).toBe(false);
   });
 
   it('goes with the copy when it is wiped (D-152), and a write fenced before the wipe is refused', async () => {

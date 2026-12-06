@@ -4793,10 +4793,13 @@ over a newer one. So the keyring now writes through the fenced writer:
 - `persist.ts` stores and returns them unread: `keyringPut` / `keyringErase` are `write(['kv'],
   fence, …)`; `keyringGet`, `keyringFind` (cursor presence, for a pin's "no row" vs "unreadable
   row") and `keyringScan` are plain reads, which the service worker can make too.
-- `indexedDbBackend(fence)` takes the writing tab's fence (E3 chooses which: the syncing tab's grant
-  or `onBehalf('device', …)`); `openKeyring(backend)` has no default. A lost fence or a wipe since
-  refuses the write whole (`FenceLost`): `keyring-indexeddb.test.ts`, "writes nothing once another
-  tab claimed the lock".
+- `indexedDbBackend(fence)` takes the syncing tab's grant (`KeyringFence`, `{ gen, token }`) and
+  nothing else, checked at run time too. A write on behalf of the device or of a tab's own ops is
+  admitted by the copy's `store` alone, which a lock handover keeps, so a tab that lost the lock
+  could still write with one (Neon's review of the merge). `openKeyring(backend)` has no default. A
+  lost grant or a wipe since refuses the write whole (`FenceLost`): `keyring-indexeddb.test.ts`,
+  "writes nothing once another tab claimed the lock" and "refuses every fence but the syncing tab's
+  grant".
 - `wipe()` (D-152) clears the keyring with the rest of `kv`; `eraseAll` and its blocked-delete path
   are gone, and `Keyring.erase()` deletes only the keyring rows, fenced.
 - `allKeysForRole` scans the `seal-key:` rows and filters by role after validation (no index; a

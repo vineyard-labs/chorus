@@ -572,7 +572,22 @@ export async function blockedBlobs(): Promise<BlobUpload[]> {
  * `write` like any other (D-481): a tab the lock was taken from, or one whose copy was wiped since,
  * cannot put a stale device record, pin or key over a newer one. A wipe (D-152) clears them with the
  * rest. Reads are plain, as every read here is: the service worker reads keys too.
+ *
+ * Only the syncing tab writes them, under the grant it claimed (`KeyringFence`): a write on behalf
+ * of the device (`onBehalf`) or of a tab's own ops is admitted by the copy's `store` alone, which a
+ * lock handover does not change, so it would let a tab that lost the lock put an older pin back.
+ * A browser without Web Locks has no grant, and does not seal (ENCRYPTION §4.10).
  */
+export type KeyringFence = { gen: number; token: string };
+
+/** Refuse anything but a grant at run time too: a cast cannot widen what a keyring write accepts. */
+function grantOnly(fence: KeyringFence): KeyringFence {
+  const f = fence as Fence;
+  if (!f || typeof f !== 'object' || !('gen' in f) || typeof f.gen !== 'number' || typeof f.token !== 'string') {
+    throw new FenceLost();
+  }
+  return { gen: f.gen, token: f.token };
+}
 export const KEYRING_PREFIX = 'seal-';
 const keyringRange = (prefix: string): IDBKeyRange => IDBKeyRange.bound(prefix, `${prefix}￿`);
 
@@ -599,15 +614,18 @@ export async function keyringScan(prefix: string): Promise<unknown[]> {
   return read(['kv'], (tx) => tx.objectStore('kv').getAll(keyringRange(prefix)) as Promise<unknown[]>);
 }
 
-/** Store a keyring row under the writer's fence; `FenceLost` and nothing written if it no longer holds. */
-export async function keyringPut(name: string, value: unknown, fence: Fence): Promise<void> {
+/** Store a keyring row under the syncing tab's grant; `FenceLost` and nothing written if it no
+ * longer holds (or is not a grant). */
+export async function keyringPut(name: string, value: unknown, fence: KeyringFence): Promise<void> {
   if (!name.startsWith(KEYRING_PREFIX)) throw new Error(`not a keyring name: ${name}`);
-  await write(['kv'], fence, (tx) => void tx.objectStore('kv').put(value, name));
+  const grant = grantOnly(fence);
+  await write(['kv'], grant, (tx) => void tx.objectStore('kv').put(value, name));
 }
 
-/** Every keyring row gone, under the writer's fence, in one transaction (the rest of `kv` stays). */
-export async function keyringErase(fence: Fence): Promise<void> {
-  await write(['kv'], fence, (tx) => void tx.objectStore('kv').delete(keyringRange(KEYRING_PREFIX)));
+/** Every keyring row gone, under the syncing tab's grant, in one transaction (the rest of `kv` stays). */
+export async function keyringErase(fence: KeyringFence): Promise<void> {
+  const grant = grantOnly(fence);
+  await write(['kv'], grant, (tx) => void tx.objectStore('kv').delete(keyringRange(KEYRING_PREFIX)));
 }
 
 /** Every store of this browser's copy. Only `erase.ts` calls it (D-152). The grant record stays and
