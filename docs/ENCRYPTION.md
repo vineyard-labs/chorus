@@ -26,7 +26,7 @@ The design is signed off in stages, each before its build (`docs/handoff/encrypt
 | --- | --- | --- | --- |
 | 1. Roots, devices, recovery with the code, account-private data | §3, §4.1, §4.2, §4.8 (rows `key.root`, `key.wrap`, `key.device`, `key.recovery`; "Who writes what" for roots; "Epochs go alone"), §4.9, §4.10, §4.11's "Root recipients", §5.1, §5.2, §5.6 steps 1, 2 and 6, §5.7, §5.9 steps 1 to 3, §8.2 for `P`, §9.1, §9.2 for the account's own scope | E2, E3 | Signed off 2026-11-18 at `08587d5f` (round 16; Astra's final re-check found one ordering point, absorbing legacy entries needs `VK`, fixed by the orchestrator: absorption moves to right after unlock); first at `c91b6ed7`. Merged into lane E on 2026-12-06 (merge of `08587d5f` only; the later stage-merge rounds D-348–D-365 are not here); see triage “Stage 1 merged into lane E”. **D-504 amendment (2026-12-06, every public key names its algorithm, §4.9 "Algorithm names"): reviewed by Hydrogen (sign off, one Medium) and Astra (not sign off, local corrections); fixed in E0e r2, awaiting their re-checks**; built in E2 with the key records. |
 | 2. Audiences and whose word counts in an account | §4.3, §4.5, §4.6, §4.7, §4.8 (rows `key.audience`, `key.carry` with `key.root`'s `carry` and `carry_mac`, `follow.*`, `bucket.*`, `key.grant`, `card.set`; "Who writes what" for stages 2 and 3), §4.9's stage 2 statements (MAC purposes `audience`, `root-carry`, `op`, `follow`; signature `follow-accept`; the authority and carry digests; the filtered view), §4.11's account half, §5.3, §5.4, §6.2 to §6.5 | E4 | Signed off 2026-11-17 (E0c round 7, D-338; Astra found nothing, Hydrogen one wording point, fixed by the orchestrator). D-493 adds an eligible carry ref at E5 (accepted with stage 3's sign-off, 2026-12-06). |
-| 3. Spaces | §4.4, §4.8 space/checkpoint/page/register/check rows, §4.9 space MACs and signatures, §4.11 space pointer, §5.5, §5.6 steps 3–5, §9.1 seal3 | E5 | **Signed off 2026-12-06 at E0d revision 9 (`b37d5e8c`): written by GPT-6.2-astra, reviewed by Claude Opus 5.5 (sign off, no Blocker or High).** D-470–D-479, D-483, D-490–D-495 and D-497. The review's two Mediums and two Lows are fixed in the text (restart eligibility, rule 3's departed-admitter allowance, unverifiable lists at restart, DECISIONS pointers); see triage “E0d r9 Opus review”. D-501 (owner, 2026-12-06) amends the segment rule for never-encrypted messages only; that amendment is not signed off and needs a two-family review (§4.4 Start new chat keys, §9.4). E0e r2 amends the restart eligibility (every exchange key on a present member's chain since its latest reset, the starter's own wrap checked by the server) and the boundary sentence for D-501; not signed off, same review. E5 adopts D-498 from its first boundary digest: `space.create`'s authority object leaves out `name`, `icon` and `description` (§4.9). |
+| 3. Spaces | §4.4, §4.8 space/checkpoint/page/register/check rows, §4.9 space MACs and signatures, §4.11 space pointer, §5.5, §5.6 steps 3–5, §9.1 seal3 | E5 | **Signed off 2026-12-06 at E0d revision 9 (`b37d5e8c`): written by GPT-6.2-astra, reviewed by Claude Opus 5.5 (sign off, no Blocker or High).** D-470–D-479, D-483, D-490–D-495 and D-497. The review's two Mediums and two Lows are fixed in the text (restart eligibility, rule 3's departed-admitter allowance, unverifiable lists at restart, DECISIONS pointers); see triage “E0d r9 Opus review”. D-501 (owner, 2026-12-06) amends the segment rule for never-encrypted messages only; that amendment is not signed off and needs a two-family review (§4.4 Start new chat keys, §9.4). E0e r2 amends the restart eligibility (every exchange key on a present member's chain since its latest reset, the starter's own wrap checked by the server) and the boundary sentence for D-501; Neon's re-check signed these off, the second family's is pending. E0e r3 adds D-505 (owner): in a DM the other person left, the one still in it may start new chat keys for themselves alone after losing every key; not signed off, same review. E5 adopts D-498 from its first boundary digest: `space.create`'s authority object leaves out `name`, `icon` and `description` (§4.9). |
 | 4. Sealing in place, friends, tokens | §9.3 to §9.5, §5.8, §6.9 (and the history-epoch clauses of the `key.space_epoch` row, the `key.share` row, §4.9 "One code per friend" and `space.create`'s authority object) | E6, E7, E8 | Not signed off: revised 2026-12-06 (E0e draft, Claude Opus 5.5; D-498–D-502; D-501 also amends stage 3 and needs its own two-family review), awaiting two independent reviews; see triage “E0e stage 4 Opus draft”. Revised again in E0e r2 (Neon and Astra stage 4 reviews: history-epoch rows, old message ops, recovery split races, tokens, stage 4 fixtures; also the `shares` clauses of the `key.recovery` row); see triage “E0e r2”. D-504 (a stage 1 amendment) adds `seal_alg` to §5.8 steps 4 to 7. |
 
 What the owner chose (interview 2026-11-14): **the operator cannot read content.** Devices
@@ -2192,10 +2192,19 @@ the following people:
   They get the same choices as guests in an internal space.
 - DM: when both present participants have lost every key and started over, either may start,
   regardless of who created the DM. The starter must accept the other person's reset and
-  verify their current exchange key before proposing the two-account roster. A DM with one
-  present participant (the other left by `space.leave`) is not covered by D-497's words
-  ("a DM where both people lost every key"): it is not offered there, pending owner
-  question Q65.
+  verify their current exchange key before proposing the two-account roster.
+- DM with one present participant (D-505; stage 3 amendment, E0e r3, needs two-family review):
+  when the other person has left the DM (their `space.leave` is applied and they have not come
+  back) and the one still in it then lost every key and started over, that one may start new
+  chat keys for themselves alone, regardless of who created the DM. Eligibility is the same
+  condition over the one present participant: no exchange key on its current root chain since
+  its latest applied `reset` was given the current secret. The person who left does not count
+  for it, even if their keys still open the current secret (their `leave` successor may never
+  have been written, since the remaining person lost the keys that would write it): they are
+  not present, so they can neither give the key back nor receive the new one. Their leave must
+  be positively known: while this device has not synced the DM's participation (an applied
+  `space.leave` and nothing after it from that account), nothing is offered (D-494). While both
+  people are present, only the two-person case above applies.
 
 Show the chat, the starter's fingerprint, and every current participant and role.
 Beside each other participant, show whether their fingerprint was compared. On a device
@@ -2207,7 +2216,12 @@ guest) and that they have lost access to earlier encrypted messages ("Messages a
 encrypted stay readable only to people who still hold the old keys. Earlier messages that were
 never encrypted will be sealed with the new keys.", D-501). If the starter's role allows
 changing channel access, it can first remove a guest it does not recognise (an ordinary
-permission change). Incomplete participation data waits for repair. Never queue this
+permission change). In a DM with one present participant (D-505), the screen shows the chat,
+the starter's fingerprint and the person who left, with no comparison, and the starter confirms
+"@b left this conversation. The new keys will be for you alone: @b won't get them, and if @b
+comes back, you will need to give them keys. Messages already encrypted stay readable only to
+people who still hold the old keys. Earlier messages that were never encrypted will be sealed
+with the new keys." Incomplete participation data waits for repair. Never queue this
 action from `keys::due`. Persist the confirmation and exact signed proposal before sending.
 Generate a fresh secret, list the confirmed roster as chosen admissions and wrap only to
 verified current keys.
@@ -2232,7 +2246,13 @@ detached grant, that `grants` holds a wrap to the starter's current exchange key
 complete current roster and roles. For a DM verify the two present accounts,
 an applied reset for each, and a wrap to each current exchange key. Both resets must supersede
 any exchange key given the parent secret for that account, including by a detached grant,
-and at least one reset must follow the parent. In every case require all sources `admit`, a
+and at least one reset must follow the parent. For a DM with one present participant (D-505)
+verify that the starter is the DM's only present account (the other account's `space.leave`
+applied, with no participation of it since), `members` is exactly `[[starter, member]]`, the
+starter has an applied reset that follows the parent and supersedes every exchange key of the
+starter given the parent secret (by the parent's `grants` or a detached grant), and `grants`
+is one wrap, to the starter's current exchange key; the departed account's keys are not
+checked. In every case require all sources `admit`, a
 fresh kid, next epoch and exact current parent. The applied restart wraps to its starter's
 current key, so a second restart on its segment is refused until the eligibility holds again:
 an ordinary root change of the starter keeps that key on its chain, and only a later reset
@@ -2245,7 +2265,8 @@ The confirming device anchors only its exact applied proposal (record its confir
 `Ask` in the holder receipt). Every other device, including another of the starter's, checks
 the signed restart against the starter's accepted root chain (its reset chain if it reset) and
 the eligibility and roster at that restart (a present member in a shared space, the stable
-owner in an internal space, either of the two accounts in a DM). It verifies its own key
+owner in an internal space, either of the two accounts in a DM, the one present account in a
+DM the other left). It verifies its own key
 for the offered epoch and shows the starter, fingerprint, roster and “New messages will use
 new keys. Messages already encrypted still need their old keys. Earlier messages that were
 never encrypted can be sealed with the new keys.” (D-501). Each other participant (guest, member
@@ -2254,7 +2275,12 @@ A present member's device that still holds the parent secret refutes the eligibi
 evidence: it shows the restart in Sync issues and keeps its head. It joins the new segment
 only by opening the same warned Ask: from that Sync issue when the restart already wraps to its
 current exchange key, otherwise after a member gives it keys (Give keys, Left out).
-Declining either keeps new writes queued and old held keys readable. Record the exact accepted
+Declining either keeps new writes queued and old held keys readable. After a one-person DM
+restart (D-505), a person who left and comes back is a new admission (§4.4, a leave/rejoin gap)
+with no claim on the new segment: they get it only when the remaining person's device gives
+it under the ordinary rules, and their device then accepts the starter's reset and opens the
+same warned Ask; their own old keys still open what they opened before. Their device never
+refutes the restart, because they were not present when it applied. Record the exact accepted
 restart ref locally; a peer checkpoint, L1, ordinary Ask or later descendant cannot skip this
 choice. If the restart is withheld, fetch by segment kid and verify the exact ancestry from
 the offered epoch to that statement or hold. After consent, apply ordinary checks inside the
@@ -2693,8 +2719,19 @@ messages until a member uses Give keys. Previously held keys remain readable.
     up (no applied root) and holds nothing: it does not block O's restart and is shown with no
     wrap; while M's roots are not synced on O's device, nothing is offered. A refuting member
     whose current key the restart already wraps opens the warned Ask from Sync issues; one
-    without a wrap waits for Give keys. A DM whose peer left (one present participant) offers
-    no restart (Q65's default).
+    without a wrap waits for Give keys.
+  - `dm_one_present_reset_restart` (D-505; stage 3 amendment, E0e r3): A and B hold E5 of a
+    sealed DM. B leaves (`space.leave`); run it with the `leave` successor E6 applied and with
+    it never written. A then loses every key and starts over: A's devices offer Start new chat
+    keys, A sees the warned copy naming @b and confirms, and a restart for `[[A, member]]` with
+    one wrap to A's current exchange key applies; A writes and reads in the same DM, and B's
+    keys open nothing new. Refuse (`conflict`): a proposal while B is still present (both
+    present: two resets needed, `dm_both_reset_restart`), one naming B in `members`, one whose
+    only reset of A precedes the parent, a second restart after A's ordinary `signout` root.
+    While A's device has not synced B's applied leave, nothing is offered. B comes back: B's
+    device does not refute the restart, gets the new segment only when A's device gives it,
+    then accepts A's reset and opens the warned Ask; B's old keys still open E5. A shared or
+    internal space with one present member keeps its own rules (unchanged).
   - `restart_seals_never_sealed_history` (D-501, E6): plain message P0 before epoch 1, message
     M3 sealed under E3, then a restart E8 with a new segment before E6 ran. A history epoch H
     of E8's segment covers P0's received time; P0's author seals it under H and an entitled
@@ -6417,7 +6454,8 @@ stage 3; each case names the rule it pins.
   each event, and one starting from a later checkpoint, takes H only by the `via=read` grant a
   present holder writes as a due item (one per recipient key; a second `conflict`); before it,
   the messages show as waiting for keys; partial entitlement gives nothing.
-- Stage 3 amendment vectors listed at the end of §4.4: `restart_chain_since_reset` and
+- Stage 3 amendment vectors listed at the end of §4.4: `restart_chain_since_reset`,
+  `dm_one_present_reset_restart` (D-505) and
   `restart_seals_never_sealed_history` (now also: an aside and a members-only message still
   plain before the restart are sealed under the author's current `P`, never under H).
 - `recovery_split.json` (D-500, D-502, §5.8, E7): a valid 2-of-3 and a non-default 3-of-5
