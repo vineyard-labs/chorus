@@ -2170,3 +2170,44 @@ server's author check on every `key.root` but `setup` and `reset`.
 turned-off split. The check call is stateless (Neon's proposal stored one staged set per device).
 
 **Verification:** docs only; no builds, `scripts/verify.py` not run (it starts cargo).
+
+## E0e r9 (Hydrogen r8 review)
+
+Design round by Claude Opus 5.5 (Foxglove), 2026-12-07, on `t3/revisit-lane-e` from `925f06a3`. Reviews:
+`reviews/e0e-r8-hydrogen.md` (range `365d9ab9..925f06a3`: E1 bytes, owner words, wording and every trace pass but
+S4-H4; stage 1 amendment and §5.8 not sign off) and, folded in at the orchestrator's request, Astra's narrowed
+re-check `reviews/e0e-r2-astra.md` at `365d9ab9` (D-504 sign off; stage 3 amendments `68af40aa`, `1b9f9229`,
+`8188bea9` sign off; stage 4 outside §5.8 not sign off). Status rows: stage 1 signed off with D-504, stage 3 signed
+off with the restart-eligibility and D-505 amendments; D-508's stage 1 amendment and stage 4 stay awaiting reviews.
+Owner words in D-502, D-505, D-506, D-507 and D-508 unchanged.
+
+**Stage 1 amendment changes (flagged):** `setup` if and only if epoch 1 (server `bad_input`, device refuses); the
+author check's revocation part on every `key.root`, a reset's pusher included (named in no applied `revoked` since
+the newest reset, that reset's own included), the "holds the root below" part still skipped at `setup` and `reset`;
+a device's new checks that a roster names nothing its own `revoked` names and that every `recovery` entry is in the
+roster; a `friends` root revoking only the previous split and its roster naming no split but the new one (server and
+device). §5.9's N (invited after every reset before it) and a left-out but unrevoked device can still start over.
+
+| Finding | Verdict | Fix | Commit |
+| --- | --- | --- | --- |
+| Hydrogen H1: `setup` unconstrained to epoch 1 and `reset` exempt from the revocation check let a D-307-window or left-out device advance the head | Agree | §4.8 `key.root`: `setup` iff epoch 1; revocation check on all roots, root-below check skipped only at `setup`/`reset`; §4.2 device reason check; `root.json` and `recovery_split.json` vectors (reset from a revoked device `conflict`, setup above epoch 1 `bad_input`, §5.9's N accepted); D-508 row's E0e r9 note | `709315fb` |
+| Hydrogen M1: §4.2 lacks the split refusals `recovery_split.json` expects | Agree | §4.2 "A root record checks out": `friends` root's `revoked` only the previous split, no code key in `recovery`, roster no split but the new one (other roots: no split but the previous), roster ∩ `revoked` empty, every `recovery` entry in the roster; §4.8 tightened to match. Declined in part: a device-side check against names revoked by *earlier* roots for devices and tokens (a device's first root may come without the history; the server refuses inactive devices and dead tokens; a holder that wraps further already holds the key) | `709315fb` |
+| Hydrogen M2: `/recovery/shares/check` `forbidden` handling; holder count and 1:1 shares in `bad_input` | Agree | §5.8 step 2: `forbidden` → sign nothing, sync, "Your recovery friends were not saved: this device has to catch up with this account's keys first."; `bad_input` adds 2–10 holders, one share per holder, malformed `rid`; vectors | `709315fb` |
+| Hydrogen M3: §4.9 "a split made later anchors at the root current then" | Agree | §4.9 and §4.2: every recovery key anchors at the root it is made with (`friends` and `code` included), drawn before that root is signed | `709315fb` |
+| Hydrogen L1: "newest root whose key.recovery…" antecedent | Agree | Reworded | `709315fb` |
+| Hydrogen L2: turn-off unsettled string, `friends` in §4.2's templates and "after all", step 7 anchor, "replaced it" | Agree | "Turning off recovery with friends…"; §4.2 template for `friends` with "saved after all" / "turned off … after all"; dropped-root "not turned off"; step 7 "anchored at that `friends` root"; "replaced or turned it off" | `709315fb` |
+| Hydrogen L3: pin e + 1 across `stale_key`; extra vectors | Agree | Step 2: the device keeps e + 1, and a newer own root means "not saved", never e + 2 by itself; vectors for `key.share` outside a friends batch, token/code-key revocation in a `friends` root, S4-M7 | `709315fb` |
+| Hydrogen L4: §5.7 "or by the next root" | Agree | "retired by the root the new one is made with, and a turned-off split by its `friends` root" | `709315fb` |
+| Astra 1 (High): restored ciphertext crosses the D-501 restart boundary | Agree in part | A restoring seal under the earlier segment's key replaces a D-501 seal of that op (both orders), and the author's device moves the rest of the group; the residual with no kept copy is an owner question (Q66), default the current spec, since D-501's owner words name only never-encrypted messages and the server can't tell them apart | `9803d125` |
+| Astra 2 (High): projected permissions authorize the initial historical wrap | Agree in part | Internal space: rule 4's kept intent on the writing device only; a second owner device leaves the guest out. Shared space/DM: recorded as D-509 (design, the stage 4 reviewers to check): the epoch's first recipients only follow the projected floors, since the text is still plain on the server; later grants need rule 4. Vectors | `9803d125` |
+| Astra 3 (High): token-revocation `conflict` reported as lost; token root makes every space successor due | Agree | §6.9: `conflict` leaves the receipt unsettled ("not confirmed yet", no retry), applied when the device adopts its own root, discarded only on another adopted root or a dropped base; per-space D-494 exposure for the `revoke` successor; `token_revoke.json` | `9803d125` |
+| Astra 4 (Medium): a message and its file across a restart | Agree | One key per message group across a restart, checked by the server from the group's stored payloads; D-501's epoch only for a wholly unsealed group; an unentitled author device leaves the op pending; vectors in both orders | `9803d125` |
+| Astra 5 (Medium): restoring seal must name the exact leaf; lost blobs | Agree | Restoring seal's history epoch must cover the message's `received_at`; a lost sealed blob is uploaded again, resealed under the same key, or the op stays plain and pending; vectors | `9803d125` |
+
+**Behaviour to flag:** Q66 (owner) for the restored no-copy residual; D-509 records the existing shared-space
+behaviour as an explicit exception (if reversed, members admitted without a kept intent lose old messages at sealing
+until `history` is given again); new strings "Turning off recovery with friends…", "Your recovery friends were not
+saved: this device has to catch up with this account's keys first.", the `friends` "after all" lines, and the token's
+"The token can no longer be used. Changing its keys is not confirmed yet." / "Disabled, key change not confirmed yet".
+
+**Verification:** docs only; no builds, `scripts/verify.py` not run (it starts cargo).
