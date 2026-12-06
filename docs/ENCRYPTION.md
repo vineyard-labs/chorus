@@ -5731,11 +5731,21 @@ sends an op's payload with its sealed paths sealed.
     reading grant: a device that has not opened one yet opens it only while its signer counts
     at the head (both now); keys already opened stay readable.
   - *Reading grants as a due item* (E0e r3). For each history epoch H a device holds and each
-    current participant P entitled to the whole of H's `covers` now (§4.4 Entitlement) that H
-    was given to (in H's `members`, or given H since by rule 4 or by a reading grant), H is
-    *unserved* for P when no wrap of H to an exchange key on P's current chain since its latest
+    current participant P entitled to the whole of H's `covers` now (§4.4 Entitlement) that
+    this device knows H was given to, H is *unserved* for P when no wrap of H to an exchange key on P's current chain since its latest
     reset is signed by an account that counts at this device's head now (H's own `grants` while
-    its writer counts, or a delivered `via=read` grant while its signer counts). An unserved H
+    its writer counts, or a delivered `via=read` grant while its signer counts). A device
+    knows H was given to P only from a record it verified itself while that record's signer
+    counted at its head (a sign-out cut that attests the record counts too; E0e r4): P listed
+    in H's `members`, read when this device took H (its writer counting then, or H reaching it
+    by a reading grant whose signer counted, which vouches for H as written); or a rule-4 or
+    `via=read` grant of H to P that counted when this device first verified it. The device
+    records P then. A grant it first sees after its signer stopped counting (that account left,
+    or its revoking change is past the signing root and no cut attests the grant), or one a cut
+    excludes, records nothing and makes nothing due, so a departed member or a signed-out
+    device, with the server, cannot turn a grant that no longer counts into a counting one
+    (a47). A device that saw no such record for P (linked later, or started from a later
+    checkpoint) writes nothing for P; holders that did see one serve P. An unserved H
     is due for P, on positive evidence only (the departure or revoking change is applied and
     synced, D-494), whenever a writer's or granter's signature stops counting or P resets. A
     device of a present holder of H whose own signature counts (the writer's account under its
@@ -6547,7 +6557,13 @@ stage 3; each case names the rule it pins.
   taken like an older one. Two holders due at once: the 0–30 s wait drops one when the other's
   grant arrives, and if both write, both apply and M opens either. M's reset: due once its
   reset is accepted. An unapplied departure (unsynced) makes nothing due. Before a grant the
-  messages show as waiting for keys; partial entitlement gives nothing.
+  messages show as waiting for keys; partial entitlement gives nothing. Laundering (E0e r4):
+  after W leaves (and, separately, after a device of W is signed out), the test server
+  delivers to holder X a `via=read` grant of H to participant Z signed by W (or the
+  signed-out device's root), not in H's `members`, which X first sees after W stopped
+  counting: X records nothing for Z, nothing is due and X writes no grant; Z's device does not
+  open the forged grant. The same grant verified by X while W still counted is recorded, and
+  X serves Z after W leaves.
 - Stage 3 amendment vectors listed at the end of §4.4: `restart_chain_since_reset`,
   `dm_one_present_reset_restart` (D-505) and
   `restart_seals_never_sealed_history` (now also: an aside and a members-only message still
@@ -6653,7 +6669,8 @@ MAC, a `reset` root); E3 adds a38 (for `P`) and a44. The rest are later stages'.
   change slipped in before it (no timestamp makes unauthenticated history authoritative); an old `follow.accept` replayed after a snapshot that left it out;
   a genuine signing key published with the test's exchange key; a space whose `space.create` is
   re-stamped with the test's account and a full chain it signs, shown to a new device of a member
-  account), the clients' `keys::due` and
+  account; a history epoch's `via=read` grant signed by a departed member or a signed-out root,
+  first delivered after it stopped counting, which no holder serves again, E0e r4), the clients' `keys::due` and
   sealing write no grant, wrap or envelope that the test's keys open.
 - a48 A friend-recovery request notifies the account's own devices (a courtesy), and a cancelled
   one gets no release; a holder who types a wrong code, or another holder's, releases nothing,
