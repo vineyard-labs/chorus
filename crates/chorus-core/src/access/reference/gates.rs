@@ -91,6 +91,9 @@ pub(crate) fn eval_write(w: &World, s: &Subject, op: &Op, mode: Mode, now: i64) 
     }
 
     if preserved {
+        if let Err((code, text)) = g5_keys(w, s, author, op, preserved, &mut trace) {
+            return Answer::deny(Gate::G5Ownership, code, text, false, trace);
+        }
         return eval_write_replay(w, author, op, &mut trace);
     }
 
@@ -101,6 +104,9 @@ pub(crate) fn eval_write(w: &World, s: &Subject, op: &Op, mode: Mode, now: i64) 
     }
 
     if let Err((code, text)) = g5_ownership(w, author, op, now, &mut trace) {
+        return Answer::deny(Gate::G5Ownership, code, text, false, trace);
+    }
+    if let Err((code, text)) = g5_keys(w, s, author, op, preserved, &mut trace) {
         return Answer::deny(Gate::G5Ownership, code, text, false, trace);
     }
 
@@ -268,6 +274,11 @@ fn g0_write_shape(
     if let Err(e) = checked {
         return record_write_fail(trace, Gate::G0Shape, "validate", e.code(), e.to_string());
     }
+    // E2a (ENCRYPTION §4.8, §4.9 "Algorithm checks"): a key record's own shape, the server's
+    // `keys::shape`, in both modes, before anything reads stored state
+    if let Err(r) = crate::keys::records::shape(&op.kind, &op.payload) {
+        return record_write_fail(trace, Gate::G0Shape, "key_shape", r.code, r.message);
+    }
     if !preserved && let Some(why) = op::subject_mismatch(op) {
         return record_write_fail(
             trace,
@@ -426,6 +437,14 @@ fn g1_write_standing(
             "forbidden",
             format!("{} not writable", op.scope),
         );
+    }
+    // E2a (§4.8): a key record is a device of the owning account's, never the server's or a token's
+    let session_device = writing_device(s, op, false);
+    let writer = writing_device(s, op, preserved);
+    if let Err(r) =
+        crate::keys::records::author(&op.kind, &op.scope, author, &[session_device.as_str(), writer.as_str()])
+    {
+        return record_write_fail(trace, Gate::G1Standing, "key_author", r.code, r.message);
     }
     if !preserved {
         if w.accounts.get(author).is_some_and(|a| a.suspended) {
@@ -1866,6 +1885,7 @@ fn g5_replay_checks(
     {
         return record_write_fail(trace, Gate::G5Ownership, "foreign_scope", "forbidden", why);
     }
+
     if let Some(space) = op.scope.strip_prefix("space:")
         && let Some(elsewhere) = check_foreign_space(w, op, space)
     {
@@ -2288,6 +2308,37 @@ fn g8_right_write(
 }
 
 // ─── Supporting pure checks ──────────────────────────────────────────────────
+
+/// The device that wrote `op`: the session's live, the op's own in a restore replay (as the server
+/// stamps and keeps it).
+fn writing_device(s: &Subject, op: &Op, preserved: bool) -> String {
+    let session = match &s.principal {
+        Principal::Device { device_id, .. } => device_id.clone(),
+        Principal::ServerDevice => SERVER_DEVICE.to_string(),
+        Principal::Token { .. } => "token:".to_string(),
+    };
+    if preserved { op.device_id.clone().unwrap_or(session) } else { session }
+}
+
+/// **G5, key records** (E2a, ENCRYPTION §4.8): the record against the account's applied state —
+/// the server's `keys::against`, the same core function over [`World::keys`] (both modes).
+fn g5_keys(
+    w: &World,
+    s: &Subject,
+    author: &str,
+    op: &Op,
+    preserved: bool,
+    trace: &mut Vec<TraceStep>,
+) -> Result<(), (&'static str, String)> {
+    if !crate::keys::records::is_key_record(&op.kind) {
+        return Ok(());
+    }
+    let writer = writing_device(s, op, preserved);
+    match crate::keys::records::against(&op.kind, &op.payload, author, &writer, &w.keys) {
+        Ok(()) => Ok(()),
+        Err(r) => record_write_fail(trace, Gate::G5Ownership, "key_against", r.code, r.message),
+    }
+}
 
 fn record_write_fail(
     trace: &mut Vec<TraceStep>,

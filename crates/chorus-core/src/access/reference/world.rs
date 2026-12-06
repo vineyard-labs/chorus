@@ -50,6 +50,21 @@ pub struct Facts {
     /// Restore replay windows `[open_from, open_until)` (server timestamps).
     #[serde(default)]
     pub restore_windows: Vec<(i64, i64)>,
+    /// Devices and their seal-key registrations (`device` table; E2a, ENCRYPTION §4.1): what the
+    /// key-record checks read about a device (`keys::records::KeyState::device`).
+    #[serde(default)]
+    pub devices: BTreeMap<String, DeviceFact>,
+}
+
+/// A device as the server registered it: its account, whether it is active, and its seal key.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceFact {
+    pub account_id: String,
+    pub active: bool,
+    #[serde(default)]
+    pub seal_alg: Option<String>,
+    #[serde(default)]
+    pub seal_key: Option<String>,
 }
 
 impl Facts {
@@ -371,6 +386,10 @@ pub struct World {
     pub share_reads_since: BTreeMap<String, Option<i64>>,
     /// Identity configs built from projected state per account (`config` parts).
     pub identity_configs: BTreeMap<String, Config>,
+    /// Stage 1's key state (E2a): applied roots, key devices and recovery keys folded from the
+    /// accepted `key.*` ops by the server's projection rule, plus the registered devices of
+    /// [`Facts::devices`]; read by the shared `keys::records` checks and the `seal1` gate.
+    pub keys: crate::keys::records::KeyBook,
 }
 
 impl World {
@@ -387,6 +406,7 @@ impl World {
         let proj = project(valid_ops.iter().copied());
 
         w.record_op_index(&ordered, facts);
+        w.load_keys(&valid_ops, facts);
         w.load_accounts_and_identity_base(&proj, &valid_ops);
         w.load_spaces(&proj, &valid_ops, facts);
         w.load_channels_and_guest_grants(&proj, &ordered, facts);
@@ -562,6 +582,23 @@ impl World {
         self.entity_first_scope
             .iter()
             .filter_map(move |((table, id), first)| (table == "custom_state" && *first == scope).then_some(id))
+    }
+
+    fn load_keys(&mut self, valid_ops: &[&Op], facts: &Facts) {
+        for (id, d) in &facts.devices {
+            let seal = d.seal_alg.clone().zip(d.seal_key.clone());
+            self.keys.devices.insert(
+                id.clone(),
+                (d.account_id.clone(), crate::keys::records::DeviceView { active: d.active, seal }),
+            );
+        }
+        for o in valid_ops {
+            if crate::keys::records::is_key_record(&o.kind)
+                && let Some(account) = o.scope.strip_prefix("account:")
+            {
+                self.keys.apply(account, &o.kind, &o.payload);
+            }
+        }
     }
 
     fn record_op_index(&mut self, ordered: &[&Op], facts: &Facts) {

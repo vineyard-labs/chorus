@@ -228,12 +228,15 @@ channel of another space is refused "in another space", as the reference's
 | `RelationshipTarget` | standing G0 | `profiles::relationship_write_allowed` | `check_relationship_target` |
 | `HandleConflict` | standing G0 | `handles::refused` (collision and `valid_claim`) | `check_handle_conflict` (both, since round 10; one text, `handles::INVALID_CLAIM`) |
 | `ForeignReference` | standing G0 | `ingest::foreign_reference` | `check_account_entity_refs` (relationship `type_id` since round 10) |
+| `KeyShape` | standing G0 | `keys::shape` (E2a: a key record's shape, D-504's algorithm checks first) | `g0_write_shape` `key_shape` (the same core `keys::records::shape`) |
 | `ScopeWritable` | standing G1 | `can_write`/`can_access` | `g1_write_standing` |
 | `ServerOnlyFollow` | standing G1 | `follow.request`/`set_prefs` from a device | `g1_write_standing` |
 | `ServerOnlyTally` | standing G1 | a poll tally from a device | `g1_write_standing` |
+| `KeyAuthor` | standing G1 | `keys::author` (a key record from the server, a token, or another scope) | `g1_write_standing` `key_author` (core `keys::records::author`) |
 | `ForeignScope` | standing G5 | `ingest::foreign_scope` (raw in a replay) | `check_foreign_scope` |
 | `ForeignSpace` | standing G5 | `perms::foreign_space` via `replay_refusal` (raw in a replay) | `g5_replay_checks` `check_foreign_space` |
 | `ReferPrivate` | standing G5 | `perms::replay_refusal` | `g5_replay_checks` `refer_private` |
+| `KeyReference`, `KeyStale`, `KeyConflict` | standing G5 | `keys::against` (a name not the account's or not live, a record against the registered seal key; `stale_key`; `conflict`) | `g5_keys` (core `keys::records::against` over `World::keys`, folded from the log and `Facts::devices`) |
 | `SubjectMismatch` | live | `op::subject_mismatch` | `g0_write_shape`, `!preserved` |
 | `SelfMember` | live | D-003 self member | `d003_self_member`, `!preserved` |
 | `ForeignItem` | live | `ingest::foreign_item` | `check_foreign_item_owner`, `!preserved` |
@@ -1331,7 +1334,7 @@ reasons).
 - **Every refusal names its class.** `WriteDenial::standing(StandingSite::…)` or
   `WriteDenial::live(LiveSite::…)`; the struct is sealed, the old `forbidden`/`read_only`/`with_code`
   constructors are gone, and the §6.5 scan fails on them, on a literal and on a bare
-  `AckResult::err` (planted bypasses for both). 24 sites: 12 standing (G0 6, G1 3, G5 3), 12 live
+  `AckResult::err` (planted bypasses for both). 29 sites: 17 standing (G0 7, G1 4, G5 6), 12 live
   (§2.2's table). The replay table iterates the registry (one row per site at least; the handle
   site has two, the nudge four) and compares each with `judge_write(..., Mode::Replay)` exactly.
 - **The reference gained two standing G0 rules the server already had**: a handle claim's shape

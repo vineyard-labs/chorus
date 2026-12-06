@@ -27,6 +27,16 @@ is for reads, auth, blobs, exports and third-party scripts.
   device; in a sync `ack` it is `retry: true` with `retry_after_ms`, so the device keeps the op and sends
   it again - SYNC §6.5) and `quota` (`507 Insufficient Storage` with `retry: false` when an upload
   would take the account over its stored-file quota; nothing already stored is touched).
+  Track E (E2a, ENCRYPTION §4.8, §4.9 "Algorithm checks", §9.1) adds four: `unsupported_alg` (`400`:
+  an algorithm field names a value this server does not accept; today anything but `"p256"`,
+  D-504), `bad_point` (`400`: a public key that is not a key of its named algorithm, for `p256` the
+  canonical 91-byte SPKI of a point on the curve), `stale_key` (per op: a key record names a root
+  epoch the server has not applied; the device redoes it under the applied one, never retried as
+  is) and `upgrade_required` (per op: the device states no capability its sealed account needs,
+  `hello.caps`; every push is refused, `retry: false`; SYNC §6.5). A key record's shape is
+  `bad_request`, a name that is not the account's or not live (a device, a recovery key, a
+  `token:`, which no content token can be before E8) `forbidden`, an epoch another root took first
+  or a recovery rid already used `conflict`.
 - Pagination: cursor-based, `?limit=100&before=<id>` / `after=<id>`; responses carry
   `{"items":[…],"next":"<cursor>|null"}`.
 - Versioning: `/api/v1` is stable. Additive changes only; breaking ones get `/api/v2`. The sync

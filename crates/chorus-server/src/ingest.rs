@@ -173,6 +173,11 @@ fn accept_op(
         ));
     }
     let preserved = restoring && o.account_id.is_some() && o.occurred_at.is_some();
+    // ENCRYPTION §4.8 (E2a): a key record's own shape, D-504's algorithm checks first (§4.9
+    // "Algorithm checks", steps 1 to 3), before anything reads stored state. Both modes (G0).
+    if let Some(denial) = crate::keys::shape(&o) {
+        return Ok(refused(&o, denial));
+    }
     if !preserved && let Some(why) = op::subject_mismatch(&o) {
         return Ok(refused(
             &o,
@@ -200,6 +205,13 @@ fn accept_op(
                 format!("{} not writable", o.scope),
             ),
         ));
+    }
+    // A key record is a device of the owning account's, in its own scope: never the server's or a
+    // token's (§4.8). The op's own device counts in a restore replay too (G1, both modes).
+    let writer =
+        if preserved { o.device_id.clone().unwrap_or_else(|| s.device_id.clone()) } else { s.device_id.clone() };
+    if let Some(denial) = crate::keys::author(&o, &author, &[s.device_id.as_str(), writer.as_str()]) {
+        return Ok(refused(&o, denial));
     }
     // D-003: a person's only member is their writing identity, never an archivable/deletable
     // system member. Check account kind even if this op arrives before the member projection.
@@ -274,6 +286,11 @@ fn accept_op(
     }
     if let Some(why) = foreign_reference(conn, &author, &o)? {
         return Ok(refused(&o, crate::perms::WriteDenial::standing(crate::perms::StandingSite::ForeignReference, why)));
+    }
+    // A key record against what the server applied and registered (§4.8: references, `stale_key`,
+    // `conflict`; G5, both modes). Plain fields only.
+    if let Some(denial) = crate::keys::against(conn, &o, &author, &writer) {
+        return Ok(refused(&o, denial));
     }
     // a file someone else stored: the device holds the op until it has uploaded the bytes itself
     if !preserved && let Some(why) = unproven_blob(conn, &author, &o)? {

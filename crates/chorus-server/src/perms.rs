@@ -596,6 +596,9 @@ mod denial {
             // A payload id of another account's member, field, attachment or relationship type
             // (`ingest::foreign_reference`; the reference's `check_account_entity_refs`).
             ForeignReference => G0,
+            // A stage 1 key record's own shape, D-504's algorithm checks first (`keys::shape`,
+            // core `keys::records::shape`; ENCRYPTION §4.8, §4.9 "Algorithm checks").
+            KeyShape => G0,
             // ── G1 standing: asked in both modes ──
             // The op's scope is not writable/accessible to this session (D-167; `ingest::can_write`).
             ScopeWritable => G1,
@@ -603,6 +606,9 @@ mod denial {
             ServerOnlyFollow => G1,
             // A server-only poll tally pushed by a device (`message.poll_tally`, `post.poll_tally`).
             ServerOnlyTally => G1,
+            // A key record not written by a device of the owning account in its own scope (the
+            // server, a token; `keys::author`, ENCRYPTION §4.8).
+            KeyAuthor => G1,
             // ── G5 ownership: asked in both modes, raw in a replay (no reach suppression) ──
             // An entity first written in another scope (`ingest::foreign_scope`).
             ForeignScope => G5,
@@ -611,6 +617,13 @@ mod denial {
             // A send/forward's `reply_to`/`forward_of_id` names another account's private message
             // (`perms::replay_refusal`; the reference's `refer_private`).
             ReferPrivate => G5,
+            // A key record naming what is not the account's or not live (a device, a recovery
+            // key, a token), or disagreeing with the registered seal key (`keys::against`).
+            KeyReference => G5,
+            // A key record whose root is not applied (`stale_key`, §4.8 "Epochs go alone").
+            KeyStale => G5,
+            // A root epoch another root took first, or a recovery rid already used (`conflict`).
+            KeyConflict => G5,
         }
         live {
             // ── live-only: a rule §2.2 skips in a restore replay ──

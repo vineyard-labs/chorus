@@ -396,6 +396,8 @@ pub struct RefLog {
     pub purged: BTreeMap<String, PurgeFact>,
     pub follower_front_views: Vec<FollowerFrontViewFact>,
     pub restore_windows: Vec<(i64, i64)>,
+    /// E2a: devices and their seal registrations, as the server's `device` table has them.
+    pub devices: BTreeMap<String, chorus_core::access::reference::DeviceFact>,
 }
 
 impl RefLog {
@@ -407,6 +409,7 @@ impl RefLog {
             purged: self.purged.clone(),
             follower_front_views: self.follower_front_views.clone(),
             restore_windows: self.restore_windows.clone(),
+            devices: self.devices.clone(),
         }
     }
 

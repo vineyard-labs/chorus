@@ -14,9 +14,11 @@
 //! record the checks would refuse (before E2a the server stored `key.*` as unknown kinds, unchecked):
 //! such a row is skipped, never an error, so a rebuild never fails on one.
 
-use chorus_core::keys::records::{self, DeviceView, KeyState, Record, RecoveryView};
+use chorus_core::keys::records::{self, Class, DeviceView, KeyState, Record, RecoveryView, Refusal};
 use chorus_core::op::Op;
 use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::perms::{StandingSite, WriteDenial};
 
 /// The account's applied and registered key state, read from the projection tables.
 pub struct Sql<'a>(pub &'a Connection);
@@ -97,6 +99,34 @@ impl KeyState for Sql<'_> {
             }))
         .flatten()
     }
+}
+
+/// A core refusal as the server's typed denial, from the site of its class (always `Some`).
+fn denial(r: Refusal) -> Option<WriteDenial> {
+    let site = match r.class {
+        Class::Shape => StandingSite::KeyShape,
+        Class::Author => StandingSite::KeyAuthor,
+        Class::Reference => StandingSite::KeyReference,
+        Class::Stale => StandingSite::KeyStale,
+        Class::Conflict => StandingSite::KeyConflict,
+    };
+    Some(WriteDenial::standing_with_code(site, r.code, r.message))
+}
+
+/// G0: the record alone (D-504's algorithm fields first). `None` for any other kind.
+pub fn shape(o: &Op) -> Option<WriteDenial> {
+    records::shape(&o.kind, &o.payload).err().and_then(denial)
+}
+
+/// G1: a device session of the owning account, in its own scope (§4.8). `devices` are the session's
+/// device and, in a restore replay, the op's original device.
+pub fn author(o: &Op, account: &str, devices: &[&str]) -> Option<WriteDenial> {
+    records::author(&o.kind, &o.scope, account, devices).err().and_then(denial)
+}
+
+/// G5: the record against what the server applied and registered for `account`.
+pub fn against(conn: &Connection, o: &Op, account: &str, device: &str) -> Option<WriteDenial> {
+    records::against(&o.kind, &o.payload, account, device, &Sql(conn)).err().and_then(denial)
 }
 
 /// Project one accepted key record (`project::special`), inside the op's transaction. A record that

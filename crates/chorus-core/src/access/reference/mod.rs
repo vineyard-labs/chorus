@@ -28,9 +28,9 @@ pub use gates::{NamedObject, NamedTarget, named_targets, reader_id_fields};
 pub use journal::post_readable;
 pub use notify::{ExportSet, NotifyPayload, export_set, gone, notify_payload};
 pub use world::{
-    AccountRecord, AttachmentRecord, BlobFact, BucketRecord, ChannelRecord, ErasedKind, ErasedRecord, Facts,
-    FollowRecord, FollowerFrontViewFact, GuestGrant, MemberRecord, MessageRecord, OpMeta, PollVoteRecord, PostRecord,
-    ProfileRelationshipRecord, PurgeFact, SpaceMemberRecord, SpaceRecord, World, valid_message_visibility,
+    AccountRecord, AttachmentRecord, BlobFact, BucketRecord, ChannelRecord, DeviceFact, ErasedKind, ErasedRecord,
+    Facts, FollowRecord, FollowerFrontViewFact, GuestGrant, MemberRecord, MessageRecord, OpMeta, PollVoteRecord,
+    PostRecord, ProfileRelationshipRecord, PurgeFact, SpaceMemberRecord, SpaceRecord, World, valid_message_visibility,
 };
 
 /// D-442: maximum nested thread depth allowed above a message. Defined once, in
