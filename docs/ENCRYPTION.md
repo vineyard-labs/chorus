@@ -24,7 +24,7 @@ The design is signed off in stages, each before its build (`docs/handoff/encrypt
 
 | Stage | Sections | Build | Status |
 | --- | --- | --- | --- |
-| 1. Roots, devices, recovery with the code, account-private data | §3, §4.1, §4.2, §4.8 (rows `key.root`, `key.wrap`, `key.device`, `key.recovery`; "Who writes what" for roots; "Epochs go alone"), §4.9, §4.10, §4.11's "Root recipients", §5.1, §5.2, §5.6 steps 1, 2 and 6, §5.7, §5.9 steps 1 to 3, §8.2 for `P`, §9.1, §9.2 for the account's own scope | E2, E3 | Signed off 2026-11-18 at `08587d5f` (round 16; Astra's final re-check found one ordering point, absorbing legacy entries needs `VK`, fixed by the orchestrator: absorption moves to right after unlock); first at `c91b6ed7`. Merged into lane E on 2026-12-06 (merge of `08587d5f` only; the later stage-merge rounds D-348–D-365 are not here); see triage “Stage 1 merged into lane E”. **D-504 amendment (2026-12-06, every public key names its algorithm, §4.9 "Algorithm names"): awaiting two reviews**; built in E2 with the key records. |
+| 1. Roots, devices, recovery with the code, account-private data | §3, §4.1, §4.2, §4.8 (rows `key.root`, `key.wrap`, `key.device`, `key.recovery`; "Who writes what" for roots; "Epochs go alone"), §4.9, §4.10, §4.11's "Root recipients", §5.1, §5.2, §5.6 steps 1, 2 and 6, §5.7, §5.9 steps 1 to 3, §8.2 for `P`, §9.1, §9.2 for the account's own scope | E2, E3 | Signed off 2026-11-18 at `08587d5f` (round 16; Astra's final re-check found one ordering point, absorbing legacy entries needs `VK`, fixed by the orchestrator: absorption moves to right after unlock); first at `c91b6ed7`. Merged into lane E on 2026-12-06 (merge of `08587d5f` only; the later stage-merge rounds D-348–D-365 are not here); see triage “Stage 1 merged into lane E”. **D-504 amendment (2026-12-06, every public key names its algorithm, §4.9 "Algorithm names"): reviewed by Hydrogen (sign off, one Medium) and Astra (not sign off, local corrections); fixed in E0e r2, awaiting their re-checks**; built in E2 with the key records. |
 | 2. Audiences and whose word counts in an account | §4.3, §4.5, §4.6, §4.7, §4.8 (rows `key.audience`, `key.carry` with `key.root`'s `carry` and `carry_mac`, `follow.*`, `bucket.*`, `key.grant`, `card.set`; "Who writes what" for stages 2 and 3), §4.9's stage 2 statements (MAC purposes `audience`, `root-carry`, `op`, `follow`; signature `follow-accept`; the authority and carry digests; the filtered view), §4.11's account half, §5.3, §5.4, §6.2 to §6.5 | E4 | Signed off 2026-11-17 (E0c round 7, D-338; Astra found nothing, Hydrogen one wording point, fixed by the orchestrator). D-493 adds an eligible carry ref at E5 (accepted with stage 3's sign-off, 2026-12-06). |
 | 3. Spaces | §4.4, §4.8 space/checkpoint/page/register/check rows, §4.9 space MACs and signatures, §4.11 space pointer, §5.5, §5.6 steps 3–5, §9.1 seal3 | E5 | **Signed off 2026-12-06 at E0d revision 9 (`b37d5e8c`): written by GPT-6.2-astra, reviewed by Claude Opus 5.5 (sign off, no Blocker or High).** D-470–D-479, D-483, D-490–D-495 and D-497. The review's two Mediums and two Lows are fixed in the text (restart eligibility, rule 3's departed-admitter allowance, unverifiable lists at restart, DECISIONS pointers); see triage “E0d r9 Opus review”. D-501 (owner, 2026-12-06) amends the segment rule for never-encrypted messages only; that amendment is not signed off and needs a two-family review (§4.4 Start new chat keys, §9.4). E0e r2 amends the restart eligibility (every exchange key on a present member's chain since its latest reset, the starter's own wrap checked by the server) and the boundary sentence for D-501; not signed off, same review. E5 adopts D-498 from its first boundary digest: `space.create`'s authority object leaves out `name`, `icon` and `description` (§4.9). |
 | 4. Sealing in place, friends, tokens | §9.3 to §9.5, §5.8, §6.9 (and the history-epoch clauses of the `key.space_epoch` row, the `key.share` row, §4.9 "One code per friend" and `space.create`'s authority object) | E6, E7, E8 | Not signed off: revised 2026-12-06 (E0e draft, Claude Opus 5.5; D-498–D-502; D-501 also amends stage 3 and needs its own two-family review), awaiting two independent reviews; see triage “E0e stage 4 Opus draft”. Revised again in E0e r2 (Neon and Astra stage 4 reviews: history-epoch rows, old message ops, recovery split races, tokens, stage 4 fixtures; also the `shares` clauses of the `key.recovery` row); see triage “E0e r2”. D-504 (a stage 1 amendment) adds `seal_alg` to §5.8 steps 4 to 7. |
@@ -2700,7 +2700,10 @@ messages until a member uses Give keys. Previously held keys remain readable.
     of E8's segment covers P0's received time; P0's author seals it under H and an entitled
     participant opens it. Refuse: M3 resealed under H (`already_sealed`), H's `covers` reaching
     past epoch 1, any edge from H or E8 to E3 (different segment), and an internal space's
-    pre-guest message under the old `P` moved under H.
+    pre-guest message under the old `P` moved under H. An aside and a members-only message
+    still plain before the restart are sealed under their author's current `P`, never under H
+    (E0e r2); an older backup restoring M3's plain payload: a replica's restoring seal under E3
+    wins if first, else M3 is sealed under H (the stated residual).
   - An internal guest shown the owner's unaccepted reset with its real-root successor in one
     sync keeps reading the old head. Reverse their arrival within the same batch. In both
     orders E3 requires the same warned Ask as on two syncs. Decline keeps the old head;
@@ -6374,6 +6377,84 @@ below remain unreviewed and do not determine E4 behavior.
   its `key.device` under the Link's root, asking for approval, and added by the Link's maker
   first.
 
+**Stage 4's fixtures** (E6, E7, E8; not signed off, E0e r2). Fixed keys and nonces as for
+stage 3; each case names the rule it pins.
+
+- `space_create_digest.json` (D-498, E5 builds it): `space.create`'s `chorus-authority/1`
+  digest identical with `name`, `icon` and `description` plain and sealed in place, and with
+  their values changed; a different digest when `kind`, `color` or `settings` changes. E5's
+  first boundary digest over a pre-E5 space equals the one after E6 seals it.
+- `history_epoch.json` (D-499, §9.4): a range cut at a member's `joined_at` and a guest's
+  `let_in_at`, inclusive (a message at the floor is in the later piece); `until` equal to epoch
+  1's applied time covering a message ordered before epoch 1 in the same millisecond. Rows:
+  sources `keep` and a grant-only holder's admission grant ref, `parent` = `after`'s
+  statement; refused: a source `roster`, `admit` or `guest` (`bad_input`), a wrong `parent`, the
+  author not in `members`, a range past epoch 1, an overlap, a floor inside the range (both race
+  orders: a floor moving between proposal and apply gives `conflict`, the loser recomputes the
+  uncovered pieces, a partial overlap included). Writer: a later member without `history`, a
+  guest, a head with a due successor or an unknown row: nothing written; no qualifying writer:
+  `seal-status` lists the space. Entitlement: an internal guest given `history` by the owner's
+  own verified op gets the pre-guest epoch; one shown only a projected permission gets none.
+  Two writers race: one applies, the other seals under the winner's epochs.
+- `old_message_ops.json` (§9.4 *Old message ops*): in one interval a public message, a
+  `system_only` aside and a members-only message, each with an edit and a photo
+  (`attachment.create` before its message, an `attachment.set` after). Only the public message,
+  its edit and its files open with a guest's history key; the aside's and members-only ones stay
+  under the author's `P` (a reseal of one `already_sealed`, a seal under the history epoch
+  `stale_key`). A photo whose `attachment.create` and message fall on opposite sides of a floor
+  takes the message's piece; a stop between the attachment's and the message's transactions
+  resumes under the same key; an unlisted attachment goes under the author's `P`. A
+  never-guested internal space seals pre-E3 plain messages under the owner's current `P`
+  (`stale_key` for any epoch key). The internal `P` → history reseal: once, by the owner, on the
+  original segment; refused a second time, for a non-owner, for an aside, and after a restart.
+- `reseal_race.json` (§9.4): two devices of one author seal the same op; one gets
+  `already_sealed`, its uploaded sealed blobs are collected as unreferenced uploads; a replica
+  holding a different opened value shows "Sealed copy differs"; a restored plain payload with a
+  replica's sealed copy re-sent (restoring seal accepted under the old epoch), in both orders
+  against a fresh D-501 seal.
+- `history_reading_grant.json` (§9.4 *Devices*, H2): writer W of history epoch H signs out a
+  device (revoking root) and later leaves the space; a device linked to entitled member M after
+  each event, and one starting from a later checkpoint, takes H only by the `via=read` grant a
+  present holder writes as a due item (one per recipient key; a second `conflict`); before it,
+  the messages show as waiting for keys; partial entitlement gives nothing.
+- Stage 3 amendment vectors listed at the end of §4.4: `restart_chain_since_reset` and
+  `restart_seals_never_sealed_history` (now also: an aside and a members-only message still
+  plain before the restart are sealed under the author's current `P`, never under H).
+- `recovery_split.json` (D-500, D-502, §5.8, E7): a valid 2-of-3 and a non-default 3-of-5
+  setup; refused whole: a missing `key.wrap`, a missing holder's share, a duplicate holder or
+  `x`, `x = 0`, `x` above `holders`, `c` not 168 characters (`bad_input`); a share to an older
+  exchange key, an `epoch` or wrap below the current root (`stale_key`, including a pre-reset
+  device's batch after the reset and a signing-out device's batch after its sign-out root); a
+  non-mutual holder and a stale `replaces` (`conflict`). Races: root e + 1 applied before the
+  batch (`stale_key`, redone under e + 1); e + 1 applied right after it without the split (the
+  split waiting, the old split still current and requested; the adder's restatement under
+  e + 1 makes it current; recovery before and after that restatement); the adder signed out
+  before restating (never current, "not saved" shown); two devices saving against the same old
+  split (one `conflict`, the person chooses again); a restatement after another split replaced
+  the same one (`conflict`). The current split after a reset is none until a new one is held.
+- `recovery_request.json` (§5.8 steps 4 to 8): a request for a retired, replaced, waiting or
+  unknown `rid` refused; a fourth open request `conflict`, a place freed by cancel or expiry;
+  N cancelling; releases refused for a split that stopped being current mid-request ("Ask
+  again"); step 7: a split a root revoked → "replaced", a newer root neither wrapping nor
+  revoking it → "keys changed … try again", the request and releases kept; expiry exits; a
+  holder whose share no longer opens releases nothing. Friendship (D-345): ending the last
+  mutual follow before the request (holder not notified), before release (release refused) and
+  after release (kept), a block either way the same, the other friends still recovering at
+  threshold; an end naming an older follow request after a newer accepted one changes nothing.
+  D-504 (E7): a valid code with unchanged SPKI and tag but `seal_alg` missing, `null`, unknown or
+  not matching the SPKI → zero releases.
+- `recovery_offers.json` (D-502): each warning's text before unfollow, remove follower, block,
+  fewer holders, raised and lowered threshold, turning off, with the "stop working" line when N
+  < T; Cancel changes nothing; positive evidence only (a missing follow record changes nothing);
+  the remake offer showing the capped "any T of N"; fewer than two left → "needs at least two
+  friends"; the base changed between offer and save → asked again; no automatic remake.
+- `token_revoke.json` (§6.9, E8): a content-token revocation as a D-320 proposal: the bearer
+  refused after step 1 even when the root is then discarded (`conflict`, "revoke it again");
+  a stop after each step resumes from the receipt; `key.token {revoked: true}` with the replaced
+  record's `root` and `ring`; the space `revoke` successor due on the applied root; a token
+  without content access revoked by `DELETE` alone, no root change. Denied bearer reads and
+  writes are tested apart from the inability to open new content.
+
 `fixtures/notify/describe.json`.
 
 They run in Rust (`chorus-core/tests/fixtures.rs`), wasm in Node and WebCrypto (`web` vitest),
@@ -6394,16 +6475,21 @@ MAC, a `reset` root); E3 adds a38 (for `P`) and a44. The rest are later stages'.
   gets no grant of the new epoch and a null for every card.
 - a36 No space grant of an epoch before a no-history member's join or a D-454 no-history guest's
   `let_in_at`; its device can't open that ciphertext.
-- a37 A device without `seal1` receives no envelope and can't push into a sealed scope.
+- a37 A device without `seal1` receives no envelope, and every push from it is refused `upgrade_required` (into a plain space too, before `must_seal` in a sealed shared space of a plain account, and before any D-504 algorithm check), its welcome saying `upgrade_required`, which wins over `suspended` (D-487).
 - a38 Plain content in a sealed scope is refused (`must_seal`); a new write under an old epoch
   is refused (`stale_key`).
 - a39 Sealing in place: another account's op is 404; a changed plain field is 409; nothing
-  readable is left in projections, revisions, FTS, notification rows or front views.
-- a40 A token without content access gets no root wrap; a revoked token's key opens nothing
+  readable is left in projections, revisions, FTS, notification rows or front views; an aside or
+  members-only message, its edits and files never open with a history epoch's key; an old op
+  sealed under any key but its message's is `stale_key`.
+- a40 A token without content access gets no root wrap; a revoked token's bearer is refused
+  from the revocation's first step, even if its root change loses; a revoked token's key opens nothing
   written after: not its own account's content, and not another account's content (an audience
   or a space the token's account is in) written after that account saw the revoking root.
-- a41 Recovery shares reach only their holders; releases only the requesting device; a request
-  for another account is refused.
+- a41 Recovery shares reach only their holders, and only while their split is current; releases
+  only the requesting device; a request for another account, or for a split that is not the
+  current one, is refused; a holder that no longer mutually follows the account, or is blocked,
+  is not notified and its release is refused.
 - a42 With member names off in a space, no space card of that account's members reaches the
   other participants there (account space cards still reach participants).
 - a43 A token write can't carry a sealed-class field in plain.
@@ -6423,7 +6509,8 @@ MAC, a `reset` root); E3 adds a38 (for `P`) and a44. The rest are later stages'.
   account), the clients' `keys::due` and
   sealing write no grant, wrap or envelope that the test's keys open.
 - a48 A friend-recovery request notifies the account's own devices (a courtesy), and a cancelled
-  one gets no release; a holder who types a wrong code, or another holder's, releases nothing.
+  one gets no release; a holder who types a wrong code, or another holder's, releases nothing,
+  and so does one shown a request whose `seal_alg` is missing, unknown or not its SPKI's.
 - a49 A device that has seen a space sealed writes nothing plain into it after the test strips
   the epochs from what the server sends it.
 - a50 After a follower is removed, a device signed out, or a content token revoked, an edit of an
