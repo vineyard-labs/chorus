@@ -5756,15 +5756,27 @@ sends an op's payload with its sealed paths sealed.
     reset is signed by an account that counts at this device's head now (H's own `grants` while
     its writer counts, or a delivered `via=read` grant while its signer counts). A device
     knows H was given to P only from a record it verified itself while that record's signer
-    counted at its head (a sign-out cut that attests the record counts too; E0e r4): P listed
-    in H's `members`, read when this device took H (its writer counting then, or H reaching it
-    by a reading grant whose signer counted, which vouches for H as written); or a rule-4 or
-    `via=read` grant of H to P that counted when this device first verified it. The device
-    records P then. A grant it first sees after its signer stopped counting (that account left,
-    or its revoking change is past the signing root and no cut attests the grant), or one a cut
-    excludes, records nothing and makes nothing due, so a departed member or a signed-out
-    device, with the server, cannot turn a grant that no longer counts into a counting one
-    (a47). A device that saw no such record for P (linked later, or started from a later
+    counted at its head (a sign-out cut that attests the record counts too; E0e r4), signed by
+    an account it already knows was given H (E0e r5). Per H it keeps the accounts it knows were
+    given H, built only from what it verified: when it takes H, the accounts in H's `members`
+    as read then (its writer counting then, or H reaching it by a reading grant whose signer
+    counted, which vouches for H as written), and, when it took H by opening such a grant, that
+    grant's signer (the grant opened to H's `kid`, so its signer held H) and its own account;
+    after that, the recipient P of a rule-4 or `via=read` grant of H that counted when this
+    device verified it and whose signer was already in the set (its own grants included). A
+    counting grant whose signer is not in the set yet waits and records P once its signer is
+    recorded, if it still counts then, so the set is the same whatever order a sync delivers
+    grants in. A grant whose signer never joins the set records nobody and makes nothing due:
+    a holder cannot open another account's `c`, so a grant from an account not known to hold
+    H may wrap anything. Otherwise a current participant never given H (a member who joined
+    without `history`), with a server that makes it or an accomplice entitled (a flipped plain
+    `history`), could sign a `via=read` grant of H holding random bytes, sign out a device or
+    leave, and have an honest holder wrap the real H to it (a47). A key-addressed grant names
+    no account and records nobody. A grant it first sees after its signer stopped counting
+    (that account left, or its revoking change is past the signing root and no cut attests the
+    grant), or one a cut excludes, records nothing and makes nothing due, so a departed member
+    or a signed-out device, with the server, cannot turn a grant that no longer counts into a
+    counting one (a47). A device that saw no such record for P (linked later, or started from a later
     checkpoint) writes nothing for P; holders that did see one serve P. An unserved H
     is due for P, on positive evidence only (the departure or revoking change is applied and
     synced, D-494), whenever a writer's or granter's signature stops counting or P resets. A
@@ -6587,7 +6599,15 @@ stage 3; each case names the rule it pins.
   signed-out device's root), not in H's `members`, which X first sees after W stopped
   counting: X records nothing for Z, nothing is due and X writes no grant; Z's device does not
   open the forged grant. The same grant verified by X while W still counted is recorded, and
-  X serves Z after W leaves.
+  X serves Z after W leaves. Oracle (E0e r5): C joins after H without `history` (not in H's
+  `members`, never given H) and Z is a participant never given H; the test server flips plain
+  `history` so both are entitled to H's `covers` and delivers to holder X, while C counts, a
+  `via=read` grant of H signed by C to C, and another to Z, each `c` random bytes; C then
+  signs out a device (revoking root), and in the Z case leaves: X records nothing, nothing is
+  due and X writes no grant (the same on an honest server after a real `history` change
+  that no holder of H made). A grant of H signed by holder Y (in H's `members`) to R records R, and
+  R's counting grant to S then records S, whichever of the two X receives first in a sync;
+  X serves S after R leaves.
 - Stage 3 amendment vectors listed at the end of §4.4: `restart_chain_since_reset`,
   `dm_one_present_reset_restart` (D-505) and
   `restart_seals_never_sealed_history` (now also: an aside and a members-only message still
@@ -6700,7 +6720,9 @@ MAC, a `reset` root); E3 adds a38 (for `P`) and a44. The rest are later stages'.
   a genuine signing key published with the test's exchange key; a space whose `space.create` is
   re-stamped with the test's account and a full chain it signs, shown to a new device of a member
   account; a history epoch's `via=read` grant signed by a departed member or a signed-out root,
-  first delivered after it stopped counting, which no holder serves again, E0e r4), the clients' `keys::due` and
+  first delivered after it stopped counting, which no holder serves again, E0e r4, or one
+  signed while it counts by a participant no holder knows was given H, wrapping random bytes,
+  before that participant signs out or leaves, E0e r5), the clients' `keys::due` and
   sealing write no grant, wrap or envelope that the test's keys open.
 - a48 A friend-recovery request notifies the account's own devices (a courtesy), and a cancelled
   one gets no release; a holder who types a wrong code, or another holder's, releases nothing,
