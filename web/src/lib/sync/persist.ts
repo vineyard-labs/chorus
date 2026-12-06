@@ -608,10 +608,16 @@ export async function keyringFind(name: string): Promise<{ found: boolean; value
   });
 }
 
-/** Every row whose name starts with `prefix` (itself under `seal-`), in name order. */
-export async function keyringScan(prefix: string): Promise<unknown[]> {
+/** Every row whose name starts with `prefix` (itself under `seal-`), in name order, as `[name,
+ * value]`: the caller checks that a row is stored under the name its value says. */
+export async function keyringScan(prefix: string): Promise<[string, unknown][]> {
   if (!prefix.startsWith(KEYRING_PREFIX)) throw new Error(`not a keyring name: ${prefix}`);
-  return read(['kv'], (tx) => tx.objectStore('kv').getAll(keyringRange(prefix)) as Promise<unknown[]>);
+  return read(['kv'], async (tx) => {
+    const kv = tx.objectStore('kv');
+    // one transaction, one range: both lists are in key order, so they pair up
+    const [names, values] = await Promise.all([kv.getAllKeys(keyringRange(prefix)), kv.getAll(keyringRange(prefix))]);
+    return names.map((n, i) => [String(n), values[i] as unknown] as [string, unknown]);
+  });
 }
 
 /** Store a keyring row under the syncing tab's grant; `FenceLost` and nothing written if it no

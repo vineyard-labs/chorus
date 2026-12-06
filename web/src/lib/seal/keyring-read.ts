@@ -151,11 +151,21 @@ function readRecord(value: unknown): StoredKey | undefined {
   return record;
 }
 
+/**
+ * The record a key row holds, only if it is stored under its own kid. A row is a `kv` value under
+ * the name `KEY_ROW` + kid, and nothing in IndexedDB ties the value to that name (the old `keys`
+ * store's `keyPath: 'kid'` did), so a row holding another key's valid record is corrupt: a miss.
+ */
+function readRecordAt(kid: string, row: unknown): StoredKey | undefined {
+  const record = storedKey(row);
+  return record && record.kid === kid ? readRecord(record) : undefined;
+}
+
 /** One key by id, or `undefined`: a corrupt record is a cache miss, not an error (§4.10). */
 export async function readKey(kid: string): Promise<StoredKey | undefined> {
   if (typeof kid !== 'string' || kid.length === 0) return undefined;
   const [row] = await keyringGet([KEY_ROW + kid]);
-  return readRecord(row);
+  return readRecordAt(kid, row);
 }
 
 /**
@@ -167,8 +177,8 @@ export async function readKeys(kids: readonly string[]): Promise<StoredKey[]> {
   const wanted = wantedKids(kids);
   if (wanted.length === 0) return [];
   const rows = await keyringGet(wanted.map((kid) => KEY_ROW + kid));
-  return rows.flatMap((row) => {
-    const record = readRecord(row);
+  return rows.flatMap((row, i) => {
+    const record = readRecordAt(wanted[i], row);
     return record ? [record] : [];
   });
 }

@@ -390,11 +390,12 @@ export function indexedDbBackend(fence: KeyringFence): KeyringBackend {
     getKey: (kid) => readKey(kid),
     getKeys: (kids) => readKeys(kids),
     async allKeysForRole(role) {
-      // a device holds few keys: every key row, read in one transaction, filtered after validation
+      // a device holds few keys: every key row, read in one transaction, filtered after validation;
+      // a row not stored under its own kid is corrupt (a miss), so no key comes back twice
       const rows = await keyringScan(KEY_ROW);
-      return rows.flatMap((row) => {
+      return rows.flatMap(([name, row]) => {
         const record = storedKey(row);
-        return record && record.role === role ? [record] : [];
+        return record && name === KEY_ROW + record.kid && record.role === role ? [record] : [];
       });
     },
     async putDevice(records) {
@@ -467,7 +468,9 @@ export async function openKeyring(backend: KeyringBackend): Promise<Keyring> {
     },
     async getKey(kid) {
       if (typeof kid !== 'string' || kid.length === 0) return undefined;
-      return recordFromStored(await backend.getKey(kid));
+      // the key asked for, never another one a backend's row happens to hold
+      const record = recordFromStored(await backend.getKey(kid));
+      return record?.kid === kid ? record : undefined;
     },
     async getKeys(kids) {
       const wanted = wantedKids(kids);

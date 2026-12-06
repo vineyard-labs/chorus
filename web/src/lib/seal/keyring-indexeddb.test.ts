@@ -318,6 +318,25 @@ describe('the IndexedDB keyring', () => {
     expect((await stale.getPin('a2'))?.epoch).toBe(2);
   });
 
+  it('never answers with a key stored under another key’s id', async () => {
+    const a = await importSecret(secretA);
+    const b = await importSecret(secretB);
+    const keyring = await keyringNow();
+    await keyring.putKey({ kid: b.kid, key: b, role: 'root' });
+    // B's valid record copied under A's name, as another writer (or damage) could leave it: the
+    // value is a key, but not the key that name stores
+    await raw(async (db) => db.put('kv', await db.get('kv', KEY_ROW + b.kid), KEY_ROW + a.kid));
+
+    expect(await readKey(a.kid)).toBeUndefined();
+    expect(await readKeys([a.kid])).toEqual([]);
+    expect((await readKeys([a.kid, b.kid])).map((r) => r.kid)).toEqual([b.kid]);
+    expect(await keyring.getKey(a.kid)).toBeUndefined();
+    expect(await keyring.getKeys([a.kid])).toEqual([]);
+    // the scan by role finds B once, under its own name, and drops the copy
+    expect((await keyring.allKeysForRole('root')).map((r) => r.kid)).toEqual([b.kid]);
+    expect((await keyring.getKey(b.kid))?.kid).toBe(b.kid);
+  });
+
   it('refuses every fence but the syncing tab’s grant, even one that still admits other writes', async () => {
     const a = await importSecret(secretA);
     await loadHead(); // the copy this tab opened, so `onBehalf` names the current store
