@@ -1022,7 +1022,7 @@ fn a_guest_override_reveals_earlier_channel_messages() {
 }
 
 #[test]
-fn a_message_edit_that_links_a_file_reveals_the_earlier_attach_op() {
+fn a_message_edit_naming_a_file_links_nothing() {
     let mut conn = db::open_memory().unwrap();
     db::migrate(&mut conn).unwrap();
     setup(&conn);
@@ -1031,28 +1031,9 @@ fn a_message_edit_that_links_a_file_reveals_the_earlier_attach_op() {
     assert_eq!(warm(&conn, &[None]), 20);
     check(&conn, &[None]);
     let before = digests::digest_in(&conn, &id(2), &scope(10), None).unwrap();
-    {
-        let joined: Option<i64> = conn
-            .query_row(
-                "SELECT joined_at FROM space_member WHERE space_id=?1 AND account_id=?2",
-                rusqlite::params![id(10), id(2)],
-                |r| r.get(0),
-            )
-            .unwrap();
-        let hist = chorus_server::perms::can_space(&conn, &id(2), &id(10), "history").unwrap();
-        let msg = chorus_server::oplog::scope_after(&conn, &scope(10), 0, 100)
-            .unwrap()
-            .into_iter()
-            .find(|o| o.entity_id.as_deref() == Some(id(57).as_str()))
-            .unwrap();
-        println!(
-            "DBG BEFORE joined {joined:?} history {hist} message visible {}",
-            chorus_server::visibility::op_visible_to(&conn, &id(2), &msg).unwrap()
-        );
-    }
-    // A plain edit: no file on the op itself (it is not a send), no reference to the edited id,
-    // and a member who may view the channel. It is risky because the edit re-projects the
-    // message's links, so the earlier attach op becomes reachable through it.
+    // An edit can't change a message's attachments (D-227, ENCRYPTION §3.3: every sealed field
+    // binds the creating op's list), so an edit naming a file links nothing: the earlier attach op
+    // stays out of reach, and the edit keeps every warm row.
     apply(
         &conn,
         1,
@@ -1062,10 +1043,17 @@ fn a_message_edit_that_links_a_file_reveals_the_earlier_attach_op() {
         json!({"message_id":id(57),"text":"with a file","attachments":[id(61)]}),
         22,
     );
-    assert_eq!(digests::verify(&conn).unwrap(), 0, "a message change drops every space row");
+    let linked: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM item_attachment WHERE owner_type='message' AND owner_id=?1",
+            rusqlite::params![id(57)],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(linked, 0, "the edit's attachments are not stored");
+    assert_eq!(digests::verify(&conn).unwrap(), 20, "every warm row is kept, and is still a full refold");
     let after = digests::digest_in(&conn, &id(2), &scope(10), None).unwrap();
-    assert!(after.count > before.count, "the linked file joined account 2's digest");
-    assert!(warm(&conn, &[None]) > 0);
+    assert_eq!(after.count, before.count + 1, "only the edit itself joined account 2's digest");
     apply(&conn, 1, 10, "message.send", &fresh(12), json!({"channel_id":id(20),"text":"ordinary"}), 23);
     check(&conn, &[None]);
 }

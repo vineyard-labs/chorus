@@ -2045,8 +2045,7 @@ the deletion is narrowed, in `digests::invalidate`. Two facts decide every rule:
 | `channel.set_permission`, role or everyone target | every `space:*` row of present members and owner | `can_sql`'s role levels; guests are answered before any role rule | only the op author's row: `renames_settings_sharing_archive_and_edits_keep_every_warm_row` |
 | `channel.set`, `channel.archive`, `channel.unarchive`, `channel.delete`, `channel.restore` | **nothing** | the create-only fields cannot change, and no predicate reads a channel's name, settings, `archived_at` or `deleted_at` | — (the narrowing; asserted by `renames_settings_sharing_archive_and_edits_keep_every_warm_row`) |
 | `message.send`, `message.forward` that are risky (a file, or an earlier reference to the id) | every `space:*` row | the message becomes visible, its `attachment.create` op can live in another space, and an op elsewhere that named it becomes visible with it | any narrowing: the five `late ...`/`attach` regressions and the proptest |
-| `message.edit` whose payload carries `attachments` | every `space:*` row | the link set changes; the `attachment.create` op it reaches can be in another space | any narrowing: `a_message_edit_that_links_a_file_reveals_the_earlier_attach_op` |
-| other `message.*` (edit without `attachments`, delete, restore, `poll_close`; `pin`/`unpin`/`poll_tally` were never risky) | **nothing** | `visibility`, `channel_id`, `received_at`, `account_id` and a thread's parent are create-only, the text is not read, and no predicate reads `deleted_at` or a poll's state | — (the narrowing; the proptest compares every pair after these ops) |
+| other `message.*` (edit, delete, restore, `poll_close`; `pin`/`unpin`/`poll_tally` were never risky) | **nothing** | `visibility`, `channel_id`, `received_at`, `account_id`, a thread's parent and (since the E1 merge, D-227) `attachments` are create-only, the text is not read, and no predicate reads `deleted_at` or a poll's state | — (the narrowing; `a_message_edit_naming_a_file_links_nothing`, and the proptest compares every pair after these ops) |
 
 **The witness was narrowed later (the 76f5518a review).** `visibility_changing` returned `Ok(true)` for
 everything it did not recognise in a space, and an unrecognised kind reached `invalidate`'s last
@@ -2112,8 +2111,9 @@ envelope, not which entity a payload points at - and the reference digest decide
 visibility from the payload, so the cache's rule has to as well.
 
 The proptest also found that `message.edit` cannot change a message's `visibility` (it is in
-`REVISE_IMMUTABLE_FIELDS`), but it can change `attachments`, which is what the `message.*` rule
-protects: a linked file makes an earlier `attachment.create` reachable.
+`REVISE_IMMUTABLE_FIELDS`). It could change `attachments` until the E1 merge, which made the risky
+edit rule above; since D-227 (`authors` and `attachments` joined `REVISE_IMMUTABLE_FIELDS`) an edit
+links no file, and the rule is gone.
 
 **Everyday acts in the load run.** The steady traffic of `tests/load.rs` now also performs what
 real use does, at rates stated in OPS.md's "Load mode": 5% of messages are followed by an edit of

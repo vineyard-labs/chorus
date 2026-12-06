@@ -295,9 +295,9 @@ pub(crate) fn visibility_changing(conn: &Connection, o: &Op) -> rusqlite::Result
                     )?
                     .query_row(params![id, seq], |r| r.get::<_, bool>(0))?)
         }
-        // An edit that changes the link set reaches an `attachment.create` in another space; a
-        // plain text edit moves no input.
-        "message.edit" => Ok(o.payload.get("attachments").is_some()),
+        // An edit moves no input: it can't change a message's link set (`attachments` is fixed at
+        // creation, D-227, ENCRYPTION §3.3; `model::REVISE_IMMUTABLE_FIELDS`), and its text is not read.
+        "message.edit" => Ok(false),
         // Any kind added later in a space: risky until proven.
         _ => Ok(true),
     }
@@ -473,11 +473,11 @@ fn invalidate(conn: &Connection, o: &Op) -> anyhow::Result<usize> {
             // op accepted earlier while its target was unknown can name this message from another
             // space (`backfill_for_public_send`, `foreign_space`).
             "message.send" | "message.forward" => everywhere()?,
-            "message.edit" if o.payload.get("attachments").is_some() => everywhere()?,
             // Proved to change no visibility input: the structural fields `visibility.rs` reads —
-            // `visibility`, `channel_id`, `received_at`, `account_id`, a thread's parent — are
-            // create-only, the text is not read, and no predicate reads `deleted_at` or a poll's
-            // state. Listed one by one; anything new drops everywhere.
+            // `visibility`, `channel_id`, `received_at`, `account_id`, a thread's parent — and the
+            // link set (`attachments`, D-227) are create-only, the text is not read, and no
+            // predicate reads `deleted_at` or a poll's state. Listed one by one; anything new drops
+            // everywhere.
             "message.edit" | "message.delete" | "message.restore" | "message.poll_close" | "message.pin"
             | "message.unpin" | "message.poll_tally" => 0,
             _ => everywhere()?,
