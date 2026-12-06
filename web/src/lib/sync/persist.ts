@@ -591,8 +591,16 @@ function grantOnly(fence: KeyringFence): KeyringFence {
 export const KEYRING_PREFIX = 'seal-';
 const keyringRange = (prefix: string): IDBKeyRange => IDBKeyRange.bound(prefix, `${prefix}￿`);
 
+/** A keyring name, or an error: these exports read and write `seal-` rows only, never the grant
+ * (`lock_grant`, the syncing tab's fence), the device record (its session) or anything else in `kv`. */
+function keyringName(name: string): string {
+  if (typeof name !== 'string' || !name.startsWith(KEYRING_PREFIX)) throw new Error(`not a keyring name: ${String(name)}`);
+  return name;
+}
+
 /** The rows stored under `names`, in that order (`undefined` where there is none), in one transaction. */
 export async function keyringGet(names: readonly string[]): Promise<unknown[]> {
+  names.forEach(keyringName);
   return read(['kv'], async (tx) => {
     const kv = tx.objectStore('kv');
     return Promise.all(names.map((n) => kv.get(n) as Promise<unknown>));
@@ -602,6 +610,7 @@ export async function keyringGet(names: readonly string[]): Promise<unknown[]> {
 /** Whether a row is stored under `name`, and its value. IndexedDB answers `undefined` both for no
  * row and for a row that holds `undefined`, so presence is read with a cursor. */
 export async function keyringFind(name: string): Promise<{ found: boolean; value: unknown }> {
+  keyringName(name);
   return read(['kv'], async (tx) => {
     const cursor = await tx.objectStore('kv').openCursor(IDBKeyRange.only(name));
     return cursor ? { found: true, value: cursor.value as unknown } : { found: false, value: undefined };
@@ -611,7 +620,7 @@ export async function keyringFind(name: string): Promise<{ found: boolean; value
 /** Every row whose name starts with `prefix` (itself under `seal-`), in name order, as `[name,
  * value]`: the caller checks that a row is stored under the name its value says. */
 export async function keyringScan(prefix: string): Promise<[string, unknown][]> {
-  if (!prefix.startsWith(KEYRING_PREFIX)) throw new Error(`not a keyring name: ${prefix}`);
+  keyringName(prefix);
   return read(['kv'], async (tx) => {
     const kv = tx.objectStore('kv');
     // one transaction, one range: both lists are in key order, so they pair up
@@ -623,7 +632,7 @@ export async function keyringScan(prefix: string): Promise<[string, unknown][]> 
 /** Store a keyring row under the syncing tab's grant; `FenceLost` and nothing written if it no
  * longer holds (or is not a grant). */
 export async function keyringPut(name: string, value: unknown, fence: KeyringFence): Promise<void> {
-  if (!name.startsWith(KEYRING_PREFIX)) throw new Error(`not a keyring name: ${name}`);
+  keyringName(name);
   const grant = grantOnly(fence);
   await write(['kv'], grant, (tx) => void tx.objectStore('kv').put(value, name));
 }

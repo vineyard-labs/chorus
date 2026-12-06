@@ -16,7 +16,19 @@ import { readKey, readKeys, storedKey } from './keyring-read';
 import { keyOf } from './handles';
 import { open as openWorker, openK, openW, unwrap } from './sw';
 import { DEVICE_ROW, KEY_ROW, PIN_ROW, SCOPE_ROW, indexedDbBackend, openKeyring } from './keyring';
-import { DB_VERSION, FenceLost, claimGeneration, loadHead, onBehalf, saveDeviceSetting, wipe } from '../sync/persist';
+import {
+  DB_VERSION,
+  FenceLost,
+  claimGeneration,
+  keyringFind,
+  keyringGet,
+  keyringPut,
+  keyringScan,
+  loadHead,
+  onBehalf,
+  saveDeviceSetting,
+  wipe,
+} from '../sync/persist';
 import type { KeyringFence } from '../sync/persist';
 
 const utf8 = (s: string) => new TextEncoder().encode(s);
@@ -316,6 +328,19 @@ describe('the IndexedDB keyring', () => {
     expect(await current.isSealed('space:s1')).toBe(false);
     // reading needs no fence: the stale tab (or the service worker) still reads
     expect((await stale.getPin('a2'))?.epoch).toBe(2);
+  });
+
+  it('reads and writes keyring rows only, never the grant or the device record', async () => {
+    await loadHead();
+    for (const name of ['lock_grant', 'device', 'meta', 'setting:theme', 'seal', '']) {
+      await expect(keyringGet([name])).rejects.toThrow('not a keyring name');
+      await expect(keyringGet([KEY_ROW + 'x', name])).rejects.toThrow('not a keyring name');
+      await expect(keyringFind(name)).rejects.toThrow('not a keyring name');
+      await expect(keyringScan(name)).rejects.toThrow('not a keyring name');
+      await expect(keyringPut(name, 'x', fence)).rejects.toThrow('not a keyring name');
+    }
+    // the grant this tab holds is still the one it claimed: nothing was written
+    await expect(keyringPut(SCOPE_ROW + 'space:s1', 'space:s1', fence)).resolves.toBeUndefined();
   });
 
   it('never answers with a key stored under another key’s id', async () => {
