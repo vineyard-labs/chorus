@@ -106,6 +106,13 @@ const OTHER_TABLE_ENTITY_FNS: &[(&str, &str, &str)] = &[
     // the projectors: what an op does to the row it writes (seen once the matcher read the table
     // through `op::validate` / `Known::Yes(spec)` too, Astra r6 #5)
     ("crates/chorus-core/src/model.rs", "apply_op", "what does this op do to the client projection"),
+    // E1 sealing: the AD coordinates a sealed value is bound to (ENCRYPTION §3.3), the table and row
+    // it lives in for an edit as for a create; not a created pair, and never a dependency
+    (
+        "crates/chorus-core/src/seal/classes.rs",
+        "coordinates_classified",
+        "where does a sealed value of this op live (its AD coordinates)",
+    ),
     ("crates/chorus-server/src/project.rs", "project_insert", "what does this op do to the server projection"),
     ("crates/chorus-server/src/project.rs", "prepare_single", "which columns does a rebuild write for a lone create"),
 ];
