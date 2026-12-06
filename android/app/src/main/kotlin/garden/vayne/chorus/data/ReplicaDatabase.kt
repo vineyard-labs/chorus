@@ -66,8 +66,10 @@ interface ReplicaDao {
 /**
  * Version 2 is the core's record-aware contract (D-488 phase 2C): `ops.json` is the record text Rust wrote and
  * `kv["meta"]` its metadata text, both stored as given. The tables are the same as version 1's.
+ * Version 3 adds the sealing keyring's table `seal_keys` (ENCRYPTION.md §4.10); 2 → 3 is
+ * [garden.vayne.chorus.data.seal.SealKeyMigration.MIGRATION_2_3]. The ops and values are untouched.
  */
-@Database(entities = [StoredOp::class, StoredValue::class, StoredSealKey::class], version = 2, exportSchema = true)
+@Database(entities = [StoredOp::class, StoredValue::class, StoredSealKey::class], version = 3, exportSchema = true)
 abstract class ReplicaDatabase : RoomDatabase() {
     abstract fun replicaDao(): ReplicaDao
     abstract fun sealKeyDao(): SealKeyDao

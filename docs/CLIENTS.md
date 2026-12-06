@@ -204,7 +204,7 @@ android/
   "caught up" is reported only while the socket that delivered the frame is still the live one.
 - **Storage format (D-488 phase 2C).** Android uses the core's record-aware contract
   (`CoreReplica.restoreRecords`, `takeRecordChanges`, `onFrameRecords`, `createRecords`, …).
-  - Room `chorus-secure.db` is at version 2 with version 1's tables. `ops.json` is the record exactly as Rust
+  - Room `chorus-secure.db` version 2 has version 1's tables. `ops.json` is the record exactly as Rust
     wrote it (the packet row's `json`) and `kv["meta"]` the core's metadata text; neither goes through
     `JSONObject` (`RecordPacket` reads only the packet around them and refuses anything but `v` 2 rows of
     format 1 before writing).
@@ -212,6 +212,9 @@ android/
     records the core reads as they are until a save rewrites them. There is no destructive fallback, so an older
     build refuses to open version 2 and leaves the file; a failed upgrade leaves version 1 (the open helper's
     transaction). The SQLCipher key and the plaintext-copy migration are unchanged.
+  - Version 3 adds the sealing keyring's table `seal_keys` (ENCRYPTION §4.10;
+    `SealKeyMigration.MIGRATION_2_3`, `CREATE TABLE IF NOT EXISTS`, nothing else touched). Lane E numbered it
+    version 2 before the E1 merge; the merge kept 2 for the record-aware contract and moved the keyring to 3.
   - Every frame is the core's wire string, sent unchanged and in order; the typing frame is encoded once. An
     incoming frame is routed by its kind as the core reads it (`frameKind`, `FrameRoute`), never by
     `JSONObject`, which keeps one of two `t` keys: an envelope the core can't read one way (not an object, a

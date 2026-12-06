@@ -19,10 +19,10 @@ class Store(private val ctx: Context) {
         System.loadLibrary("sqlcipher")
         val db = Room.databaseBuilder(ctx, ReplicaDatabase::class.java, SECURE_NAME)
             .openHelperFactory(net.zetetic.database.sqlcipher.SupportOpenHelperFactory(passphrase, null, true))
-            .addMigrations(SealKeyMigration.MIGRATION_1_2)
             .setJournalMode(androidx.room.RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
-            // no destructive fallback: a version this build can't open stops here and keeps the file
-            .addMigrations(MIGRATION_1_2)
+            // 1 → 2 the record-aware contract (D-488), 2 → 3 the sealing keyring's table (ENCRYPTION §4.10).
+            // No destructive fallback: a version this build can't open stops here and keeps the file.
+            .addMigrations(MIGRATION_1_2, SealKeyMigration.MIGRATION_2_3)
             .build()
         db.openHelper.writableDatabase // verify the passphrase before reading or migrating anything
         migrateLegacy(db)

@@ -2737,8 +2737,8 @@ erase, and the "never regenerate" rule; the wrapper is a plain JCA AES-256-GCM k
 `KeyringTest` covers the chunking against a fake DAO. `SealBackupExclusionsTest` pins the manifest's
 `allowBackup="false"` and the source's `noBackupFilesDir`, not a real backup. **Not executed
 anywhere**: `AndroidKeyStore` itself (key generation, a `KeyPermanentlyInvalidatedException` after a
-Keystore reset or a new enrolment, `UnrecoverableKeyException`), a Room migration of a populated v1
-SQLCipher database to `seal_keys`, and `SealKeyDao`'s SQL against real SQLite/SQLCipher. Those need
+Keystore reset or a new enrolment, `UnrecoverableKeyException`), a Room migration of a populated SQLCipher
+database to `seal_keys` on a device (version 3 since the E1 merge; JVM SQLite runs of 2 → 3 and 1 → 3 are in `SealKeyMigrationTest`), and `SealKeyDao`'s SQL against real SQLite/SQLCipher. Those need
 an instrumented/emulator run and are not claimed.
 
 Then next: `crates/chorus-server` reads sealed ops (`seal::op::check` at ingest) and the keyring

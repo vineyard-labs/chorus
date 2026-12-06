@@ -129,7 +129,8 @@ internal object RoomSchemas {
 
     fun schema(version: Int): JSONObject = JSONObject(File(dir, "$version.json").readText()).getJSONObject("database")
 
-    /** The tables as Room's post-migration check reads them (`TableInfo`): columns, affinity, not null, key. */
+    /** The tables as Room's post-migration check reads them (`TableInfo`): columns, affinity, not null, key.
+     * Room's export leaves `notNull` out of a nullable column (`seal_keys.epoch`, `.scope`). */
     fun tables(schema: JSONObject): Map<String, List<String>> {
         val entities = schema.getJSONArray("entities")
         return (0 until entities.length()).associate { i ->
@@ -139,7 +140,7 @@ internal object RoomSchemas {
             e.getString("tableName") to (0 until fields.length()).map { n ->
                 val f = fields.getJSONObject(n)
                 val col = f.getString("columnName")
-                "$col ${f.getString("affinity")} notNull=${f.getBoolean("notNull")} pk=${key.indexOf(col) + 1}"
+                "$col ${f.getString("affinity")} notNull=${f.optBoolean("notNull", false)} pk=${key.indexOf(col) + 1}"
             }.sorted()
         }
     }

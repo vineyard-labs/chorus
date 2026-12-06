@@ -8,7 +8,7 @@ import org.junit.Test
 /**
  * The keyring's table logic (ENCRYPTION.md §4.10) against an in-memory [SealKeyDao] that answers
  * the same queries. The real table is the Room entity in the SQLCipher database: its SQL and the
- * 1 -> 2 migration are pinned by [SealKeyMigrationTest], and reading it on a device is part of the
+ * 2 -> 3 migration are pinned by [SealKeyMigrationTest], and reading it on a device is part of the
  * device check.
  */
 class KeyringTest {
