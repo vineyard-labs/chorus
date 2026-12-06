@@ -2082,3 +2082,23 @@ checked against the text first and hold.
 (only reachable with a dishonest server) the device sets up no new split until a sync settles it or a reset.
 
 **Verification:** docs only; no builds, `scripts/verify.py` not run (it starts cargo).
+
+## E0e r6 (Neon r5 re-check)
+
+Fix round by Claude Opus 5.5 (Foxglove), 2026-12-06, on `t3/revisit-lane-e` from `7f475068`. Review:
+`reviews/e0e-r5-neon.md` (range `91b81b16..7f475068`: D-505 unchanged; S4-H2 and S4-M3 closed; two new, stage 4 not
+sign off). Astra's re-check (Codex) reviews the tip after this round. Commit: `9c1da3f2` (§4.8, §5.8, §9.4
+`recovery_split.json`, D-500). D-505 is unchanged. Both findings were checked against the text first and hold.
+
+| Finding | Verdict | Fix | Commit |
+| --- | --- | --- | --- |
+| Neon S4-M4: checking a restatement's `replaces` against the base (not the current split) lets a waiting split undo a later `key.recovery_off` (S1 restated under e + 1 or e + 2 after off(S0)), revive after a newer split was held, turned off and retired, or revive an already-replaced S0 when e + 1 missed both | Agree | A restatement is `conflict` once a `reset` root, another `shares` split (a different `rid`) or any `key.recovery_off` applied after its first statement, in the account's applied order (`kind: code` records and the same `rid`'s own restatements do not count); this also makes the retired-turn-off exception need the turn-off before the first statement. The adder does not restate then and drops the split; devices apply the same rule in scope order and never take a refused restatement as holding its split. Vectors for all four traces (trace 1 under e + 1 and e + 2), plus still-applied cases (racing ordinary roots; S1 off, S2, e + 1 revoking or keeping S1, restate S2; a code record between); D-500 text. Trace 3 ends with neither S0 nor S1 restatable: "not saved" shows and the person chooses again (refuse, don't merge, D-320) | `9c1da3f2` |
+| Neon S4-L2.1: the two-base settling list names `key.recovery_off`, which no longer settles under the base rule and pulls against "a root names every turned-off held split in `revoked`" | Agree | Took the second of Neon's two options: in the two-base state the device's root still retires a held split a MAC-valid `key.recovery_off` names (the person turned it off), and that root settles it; otherwise names neither. Settling list now: the withheld linking split, or a root (its own included) naming one in `revoked`; a new split naming one of them does not settle it | `9c1da3f2` |
+| Neon S4-L2.2: a record naming one of them does not settle two `replaces: null` bases; the withheld-link shape is missing from the parenthetical | Agree | Parenthetical now "for instance" and adds A (null) and C naming a withheld B | `9c1da3f2` |
+| Neon S4-L2.3: `recovery_split.json` still says "would each be current" and doesn't pin the setup block | Agree | Vector says "the base", covers the withheld-link shape, B arriving settling it, a new split naming A leaving two bases, no new split offered, and the turned-off one retired by the device's root | `9c1da3f2` |
+
+**Owner decisions recorded:** none new. Behaviour to flag for review: a waiting split is no longer restated after
+the person turned recovery with friends off or set up another split on another device; and in the "don't match"
+state a device's root retires one of the two splits if a valid `key.recovery_off` names it.
+
+**Verification:** docs only; no builds, `scripts/verify.py` not run (it starts cargo).
