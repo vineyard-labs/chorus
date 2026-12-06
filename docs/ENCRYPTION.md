@@ -5166,14 +5166,26 @@ which is what moving servers needs.
 - Their bodies keep structure plain and content as envelopes.
 - A token created with **content access** (Advanced) gets a second, key part `T` shown once with
   it (`chorusk_<base64url T>`), never sent to the server. The creating device writes
-  `key.token {token_id, root, ring, mac}`, whose `ring` holds the token key
+  `key.token {token_id, root, ring, revoked: false, mac}`, whose `ring` holds the token key
   `TK = HKDF(T, "chorus/v1/token")` sealed under the account's keyring, and wraps the root to
   `token:<id>` under `TK`. Every device of the account can open `key.token`, so any of them
-  wraps later roots to the token (§5.6). Revoking it is a root change (`reason: token`) naming
-  `token:<id>` in `revoked`, recorded first as an intent like a sign-out (§4.2; the root decides,
-  as for devices and recovery keys), then `key.token {revoked: true}` for display. It is a
-  revoking change, so other accounts rotate what the account holds (§4.3 to §4.5; in spaces a
-  `revoke` successor, §4.4). Such a token reads like a device: its scopes limit what the server
+  wraps later roots to the token (§5.6).
+- **Revoking a token.** One without content access is revoked by `DELETE /tokens/{id}` alone
+  (API §2.3): the server refuses its bearer from then, and no key changes. One with content access
+  also needs a root change, a proposal like a sign-out's (D-320; §4.2): when the person confirms,
+  the device records `key.root {reason: token}` naming `token:<id>` in `revoked`, with the token
+  id in its receipt, before anything is sent. Then, in this order, each step recorded in the
+  receipt before the next and resumed after a stop (repeating one is harmless): (1)
+  `DELETE /tokens/{id}`, so the bearer can no longer read or write, whatever happens to the root;
+  (2) the root proposal, pushed unchanged until applied or discarded; (3) once applied,
+  `key.token {token_id, root, ring, revoked: true, mac}` for display, with the `root` and `ring`
+  of the record it replaces and a new `mac` (the root decides, as for devices and recovery keys;
+  the record adds nothing). Discarded (`conflict`): the bearer stays refused, and the device
+  says "Another of your devices changed this account's keys at the same moment. The token can no
+  longer be used, but what it could already open was not changed: revoke it again." Applied,
+  it is a revoking change, so other accounts rotate what the account holds (§4.3 to §4.5; in
+  spaces a `revoke` successor, §4.4, due on that applied root as on any revoking change, D-494).
+- Such a token reads like a device: its scopes limit what the server
   sends it, not what its key could open; `chorus-open` and the overlay never sign or write key
   records.
 - **The helper**: `chorus-open`, a small Rust binary on `chorus-core` with `seal`
