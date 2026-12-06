@@ -1,0 +1,16 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"ent_1\",\"kind\":\"read.mark\",\"payload\":{\"channel_id\":\"chg_general\",\"message_at\":1790000000000,\"message_id\":\"msg_1\",\"reader_member_id\":\"mem_kai\"},\"scope\":\"space:spc_lanterns\"}"
+  ],
+  "description": "one realistic read.mark op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "channel_id",
+      "message_at",
+      "message_id",
+      "reader_member_id"
+    ],
+    "sealed": []
+  },
+  "fn": "seal_classify"
+}

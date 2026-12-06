@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"kind\":\"message.send\",\"payload\":{\"authors\":[\"mem_kai\"],\"channel_id\":\"chg_general\",\"entities\":[],\"poll\":{\"options\":[{\"id\":\"\",\"text\":\"Soup\"}]},\"text\":\"hi\"},\"scope\":\"space:spc_lanterns\"}"
+  ],
+  "description": "an empty element id names nothing, so the op is refused (bad_input) rather than sealed under a nameless path (ENCRYPTION 2.1)",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_classify"
+}

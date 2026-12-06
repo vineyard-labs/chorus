@@ -1,0 +1,33 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":null,\"kind\":\"pref.set\",\"payload\":{\"device\":\"\",\"key\":\"member_status:mem_june\",\"value\":{\"at\":1790000000000,\"audience\":{\"mode\":\"friends\"},\"clear_on_leave\":true,\"note\":\"Low spoons.\",\"tags\":[\"tired\",\"state:blurry\"],\"text\":\"Tired \\u00b7 Low spoons.\"}},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic pref.set op of a member's state in today's shape (the words still at the top of value), classified: they are sealed as value.tags, value.note and value.text (ENCRYPTION 2.2, D-138)",
+  "expect": {
+    "plain": [
+      "device",
+      "key",
+      "value.at",
+      "value.audience",
+      "value.clear_on_leave"
+    ],
+    "sealed": [
+      {
+        "field": "audience",
+        "path": "value.note",
+        "rule": "audience"
+      },
+      {
+        "field": "audience",
+        "path": "value.tags",
+        "rule": "audience"
+      },
+      {
+        "field": "audience",
+        "path": "value.text",
+        "rule": "audience"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

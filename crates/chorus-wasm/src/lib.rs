@@ -400,6 +400,241 @@ pub fn legacy_journal_own(node: u32, entries_json: &str) -> Result<String, JsErr
     wrap(api::legacy_journal_own(node, entries_json))
 }
 
+// ---- sealing layouts (docs/ENCRYPTION.md §3, §4.9) ----
+//
+// The always-compiled half of `chorus_core::api`'s seal group: layouts and encodings, no cipher
+// (the `seal` feature stays off for wasm; the ciphers live in `web/src/lib/seal/`, on WebCrypto).
+
+/// The padded length of a plaintext of `len` bytes (§3.4).
+#[wasm_bindgen(js_name = sealPaddedLen)]
+pub fn seal_padded_len(len: u32) -> String {
+    api::seal_padded_len(len)
+}
+
+/// Whether `n` is a length padding can produce (§3.4).
+#[wasm_bindgen(js_name = sealIsPaddedLen)]
+pub fn seal_is_padded_len(n: u32) -> String {
+    api::seal_is_padded_len(n)
+}
+
+/// Padded bytes: the plaintext, `0x80`, then `0x00` up to the padded length (§3.4).
+#[wasm_bindgen(js_name = sealPad)]
+pub fn seal_pad(plain_b64: &str) -> Result<String, JsError> {
+    wrap(api::seal_pad(plain_b64))
+}
+
+/// The plaintext of padded bytes; `bad_padding` otherwise (§3.4).
+#[wasm_bindgen(js_name = sealUnpad)]
+pub fn seal_unpad(padded_b64: &str) -> Result<String, JsError> {
+    wrap(api::seal_unpad(padded_b64))
+}
+
+/// Associated data (§3.3): `{"scope","table","row","path","bound":[[name, value], …]}`.
+#[wasm_bindgen(js_name = sealAd)]
+pub fn seal_ad(input_json: &str) -> Result<String, JsError> {
+    wrap(api::seal_ad(input_json))
+}
+
+/// Parse an envelope (§3.1): form, key ids and nonce, or the parse error's code.
+#[wasm_bindgen(js_name = sealEnvelopeCheck)]
+pub fn seal_envelope_check(envelope_json: &str) -> Result<String, JsError> {
+    wrap(api::seal_envelope_check(envelope_json))
+}
+
+/// A wrap's associated data (§4.9).
+#[wasm_bindgen(js_name = sealWrapAd)]
+pub fn seal_wrap_ad(what: &str, to: &str, context_b64: &str) -> Result<String, JsError> {
+    wrap(api::seal_wrap_ad(what, to, context_b64))
+}
+
+/// A MAC statement (§4.9).
+#[wasm_bindgen(js_name = sealMacStatement)]
+pub fn seal_mac_statement(purpose: &str, account: &str, fields_b64: &str) -> Result<String, JsError> {
+    wrap(api::seal_mac_statement(purpose, account, fields_b64))
+}
+
+/// A signature statement (§4.9).
+#[wasm_bindgen(js_name = sealSigStatement)]
+pub fn seal_sig_statement(purpose: &str, account: &str, e: u32, fields_b64: &str) -> Result<String, JsError> {
+    wrap(api::seal_sig_statement(purpose, account, e, fields_b64))
+}
+
+/// `kid(Q)` = the first 16 bytes of SHA-256(SPKI) (§4.9).
+#[wasm_bindgen(js_name = sealKidPublic)]
+pub fn seal_kid_public(spki_b64: &str) -> Result<String, JsError> {
+    wrap(api::seal_kid_public(spki_b64))
+}
+
+/// Shamir's split of a 32-byte secret (§4.9).
+#[wasm_bindgen(js_name = sealShamirSplit)]
+pub fn seal_shamir_split(secret_b64: &str, t: u32, n: u32, random_b64: &str) -> Result<String, JsError> {
+    wrap(api::seal_shamir_split(secret_b64, t, n, random_b64))
+}
+
+/// Shamir's combine over exactly the shares given (§4.9).
+#[wasm_bindgen(js_name = sealShamirCombine)]
+pub fn seal_shamir_combine(shares_json: &str) -> Result<String, JsError> {
+    wrap(api::seal_shamir_combine(shares_json))
+}
+
+/// The chunk plan of a plain file of `len` bytes with a 7-byte prefix (§3.6).
+///
+/// The length is a JS number and is judged as the byte count it claims to be before anything
+/// narrows it: a wasm `u32` parameter takes a JS number modulo 2³² and drops a fraction, so 2³²
+/// planned an empty file and a fractional length silently became an integer. A length that is not
+/// a finite non-negative integer, or one past the largest the format can pad, is `bad_size`, the
+/// code `file::plan` answers for a padded length over 4 GiB (laneB E1 Astra A7).
+#[wasm_bindgen(js_name = sealFilePlan)]
+pub fn seal_file_plan(len: f64, prefix_b64: &str) -> Result<String, JsError> {
+    let len = file_len(len)?;
+    wrap(api::seal_file_plan(len, prefix_b64))
+}
+
+/// A file length as `api::seal_file_plan`'s `u32`, or `bad_size`: §3.6's largest plan is 4 GiB
+/// padded, so `u32::MAX` is a length that plans and 2³² is one core refuses.
+///
+/// A JS number is judged as the byte count it claims to be before anything narrows it, by the same
+/// rules the page's wrapper applies: finite, positive (`is_sign_negative` catches `-0`, which
+/// `len < 0.0` does not), an integer, and no larger than the `u32` a plan takes (laneB E1 fix-r3
+/// R8). A cast after those checks cannot produce another number.
+fn file_len(len: f64) -> Result<u32, JsError> {
+    if !len.is_finite() || len.fract() != 0.0 || len.is_sign_negative() || len > f64::from(u32::MAX) {
+        return Err(JsError::new("bad_size"));
+    }
+    Ok(len as u32)
+}
+
+/// The sealed paths of one kind and the rule that names their key (§2.1): `[{path, rule, field}]`.
+#[wasm_bindgen(js_name = sealClasses)]
+pub fn seal_classes(kind: &str) -> Result<String, JsError> {
+    wrap(api::seal_classes(kind))
+}
+
+/// One op's payload classified (§2.2): `{sealed: [{path, rule, field}], plain: [path]}`.
+#[wasm_bindgen(js_name = sealClassify)]
+pub fn seal_classify(op_json: &str) -> Result<String, JsError> {
+    wrap(api::seal_classify(op_json))
+}
+
+/// Where the sealed value at `path` lives (§3.3): `{scope, table, row, path}`.
+#[wasm_bindgen(js_name = sealCoordinates)]
+pub fn seal_coordinates(op_json: &str, path: &str) -> Result<String, JsError> {
+    wrap(api::seal_coordinates(op_json, path))
+}
+
+/// The plain values the envelope at `path` binds, in §3.3's order: `[[name, value], …]`.
+#[wasm_bindgen(js_name = sealBound)]
+pub fn seal_bound(op_json: &str, path: &str, created_json: &str) -> Result<String, JsError> {
+    wrap(api::seal_bound(op_json, path, created_json))
+}
+
+/// What to seal in one op (§3.3): `{input, slots: [{path, rule, field, coordinates, bound, ad, canonical}]}`.
+/// `created_json` is the creating op `{account_id, payload}` for an edit, or empty.
+#[wasm_bindgen(js_name = sealOpPlan)]
+pub fn seal_op_plan(op_json: &str, created_json: &str) -> Result<String, JsError> {
+    wrap(api::seal_op_plan(op_json, created_json))
+}
+
+/// What to seal when resealing an op after `stale_key` (§8.2): as `sealOpPlan`, from the op's
+/// plaintext only; an op that still holds an envelope is `bad_input`. An open result is a retry
+/// source only if its `locked` and `newer` lists are empty.
+#[wasm_bindgen(js_name = sealOpReseal)]
+pub fn seal_op_reseal(op_json: &str, created_json: &str) -> Result<String, JsError> {
+    wrap(api::seal_op_reseal(op_json, created_json))
+}
+
+/// The op with each envelope put back at its planned path: the op and creating op that were
+/// planned and `{input, slots: [{path, envelope}]}` in, the op out.
+#[wasm_bindgen(js_name = sealOpFinish)]
+pub fn seal_op_finish(op_json: &str, created_json: &str, slots_json: &str) -> Result<String, JsError> {
+    wrap(api::seal_op_finish(op_json, created_json, slots_json))
+}
+
+/// What to open in one op (§8.3), without a cipher: `{slots: [{path, rule, field, coordinates,
+/// bound, ad, kids, envelope}], failures: [[path, code], …]}`. The page opens each slot with
+/// WebCrypto and puts the values back with [`seal_op_open_finish`].
+#[wasm_bindgen(js_name = sealOpOpenPlan)]
+pub fn seal_op_open_plan(op_json: &str, created_json: &str) -> Result<String, JsError> {
+    wrap(api::seal_op_open_plan(op_json, created_json))
+}
+
+/// The op with each opened value put back at its path: the op, the creating op (as
+/// [`seal_op_open_plan`] took it) and `[{path, value}]` in, the op out.
+#[wasm_bindgen(js_name = sealOpOpenFinish)]
+pub fn seal_op_open_finish(op_json: &str, created_json: &str, slots_json: &str) -> Result<String, JsError> {
+    wrap(api::seal_op_open_finish(op_json, created_json, slots_json))
+}
+
+/// The server's keyless view of a sealed op (§8.2): `{ok, failures: [[path, code], …]}`. Opening an
+/// op needs the cipher, which this build leaves to WebCrypto, so `seal_op_open` is not exported;
+/// the page opens one through [`seal_op_open_plan`] and [`seal_op_open_finish`].
+#[wasm_bindgen(js_name = sealOpCheck)]
+pub fn seal_op_check(op_json: &str) -> Result<String, JsError> {
+    wrap(api::seal_op_check(op_json))
+}
+
+/// The file-key rule of §3.6 for one value: `""` when the value (JSON text) can stand at `path`,
+/// else its code. The page asks this instead of keeping its own copy of the rule (laneB E1 fix-r2
+/// F6, D-443).
+#[wasm_bindgen(js_name = sealOpValueProblem)]
+pub fn seal_op_value_problem(path: &str, value_json: &str) -> Result<String, JsError> {
+    wrap(api::seal_op_value_problem(path, value_json))
+}
+
+// ---- stage 1's statements (docs/ENCRYPTION.md §4.1, §4.2, §4.8, §4.9) ----
+//
+// Only the ones that need no cipher: the statements themselves, the recovery secret's framing, the
+// comparison code's text and the fingerprint. MACs, signatures and tags are the web's own
+// (WebCrypto), because the wasm build has the `seal` feature off.
+
+/// A root's one statement: epoch, kid, p, both SPKIs, reason and at (§4.9), base64url.
+#[wasm_bindgen(js_name = sealRootFields)]
+pub fn seal_root_fields(input_json: &str) -> Result<String, JsError> {
+    wrap(api::seal_root_fields(input_json))
+}
+
+/// The statement the link key's HMAC covers (§4.9).
+#[wasm_bindgen(js_name = sealLinkedStatement)]
+pub fn seal_linked_statement(input_json: &str) -> Result<String, JsError> {
+    wrap(api::seal_linked_statement(input_json))
+}
+
+/// The text `seal_sig` signs (§4.1).
+#[wasm_bindgen(js_name = sealSealSigInput)]
+pub fn seal_seal_sig_input(input_json: &str) -> Result<String, JsError> {
+    wrap(api::seal_seal_sig_input(input_json))
+}
+
+/// The recovery secret of §4.9, base64url.
+#[wasm_bindgen(js_name = sealRecoverySecret)]
+pub fn seal_recovery_secret(input_json: &str) -> Result<String, JsError> {
+    wrap(api::seal_recovery_secret(input_json))
+}
+
+/// A recovery secret back to its four parts; `bad_input` for a wrong label or a trailing byte.
+#[wasm_bindgen(js_name = sealRecoverySecretDecode)]
+pub fn seal_recovery_secret_decode(secret_b64: &str) -> Result<String, JsError> {
+    wrap(api::seal_recovery_secret_decode(secret_b64))
+}
+
+/// The comparison code's 10 secret bytes as a person reads them (§4.9).
+#[wasm_bindgen(js_name = sealApproveCode)]
+pub fn seal_approve_code(input_json: &str) -> Result<String, JsError> {
+    wrap(api::seal_approve_code(input_json))
+}
+
+/// A typed comparison code back to its 10 bytes; `bad_code` when it is not one.
+#[wasm_bindgen(js_name = sealApproveCodeDecode)]
+pub fn seal_approve_code_decode(typed: &str) -> Result<String, JsError> {
+    wrap(api::seal_approve_code_decode(typed))
+}
+
+/// A pinned signing key's fingerprint, 12 groups of five digits (§4.7).
+#[wasm_bindgen(js_name = sealFingerprint)]
+pub fn seal_fingerprint(input_json: &str) -> Result<String, JsError> {
+    wrap(api::seal_fingerprint(input_json))
+}
+
 /// Stage plan (screenshot view): items + definition → `{"rows", "names"}`.
 #[wasm_bindgen(js_name = stagePlan)]
 pub fn stage_plan(items_json: &str, definition_json: &str) -> Result<String, JsError> {

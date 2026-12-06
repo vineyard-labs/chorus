@@ -1,0 +1,14 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"frt_body\",\"kind\":\"front.change\",\"payload\":{\"action\":\"retract\",\"target_op_id\":\"op_9\"},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic front.change op (variant 4), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "action",
+      "target_op_id"
+    ],
+    "sealed": []
+  },
+  "fn": "seal_classify"
+}

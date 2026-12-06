@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"ad\":\"\",\"envelope\":{\"$s\":1,\"c\":\"AAAAAAAAAAAAAAAAAAAAAA\",\"k\":\"AQIDBAUGBwgJCgsMDQ4PEA\",\"n\":\"!!\"},\"keys\":[\"WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo\"]}"
+  ],
+  "description": "The opener judges the nonce's length before its alphabet.",
+  "expect": {
+    "error": true,
+    "message": "bad_length"
+  },
+  "fn": "seal_open"
+}

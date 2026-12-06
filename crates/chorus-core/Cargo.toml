@@ -16,11 +16,21 @@ editor = []
 # The access reference evaluator (ACCESS.md §3, D-445): built for tests only (core's own and the
 # server's differential), never into the wasm or FFI builds until slice 3 exports it (§3.3).
 access-reference = []
+# Track E's ciphers (ENCRYPTION.md §3, §4.9): AES-256-GCM, HKDF, HMAC, P-256 ECDH and ECDSA.
+# Off in the web core, which uses WebCrypto and only the always-compiled layouts.
+seal = ["dep:aes-gcm", "dep:hkdf", "dep:hmac", "dep:p256"]
 
 [dependencies]
+# `seal` only. Same majors as the server (hkdf/hmac 0.12 pair with sha2 0.10; p256 0.14 brings
+# its own sha2 0.11 and hmac 0.13 for RFC 6979, which never meet ours: NOTES "Track E crates").
+aes-gcm = { version = "0.10", optional = true }
+hkdf = { version = "0.12", optional = true }
+hmac = { version = "0.12", optional = true }
+p256 = { version = "0.14", default-features = false, features = ["alloc", "ecdh", "ecdsa", "pkcs8"], optional = true }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["unbounded_depth"] }
 sha2 = "0.10"
+subtle = "=2.6.1"
 thiserror = "2"
 uuid = { version = "1", features = ["v5"] }
 

@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"mem_kai\",\"kind\":\"member.set\",\"payload\":{\"description\":{\"$s\":1,\"c\":\"Uwp27XHMIHW5CUhjzethM8oGgL62yvA3z4qqdCvoT6zvTsv0l4NsmKT5FAwh04JI\",\"k\":\"0sZvhVnrQKNe6Dgp8XsBgQ\",\"n\":\"AQEBAQEBAQEBAQEB\"},\"description_entities\":{\"$s\":1,\"c\":\"wQ5CfTwsMpmmAmzB_dKEkUv8iZ3ZF190RfODKIdqGjckBWaHqCUChqknJ_TTgcI9\",\"k\":\"0sZvhVnrQKNe6Dgp8XsBgQ\",\"n\":\"AgICAgICAgICAgIC\"},\"display_name\":{\"$s\":1,\"c\":\"V4x1p3kdGSNmCO2ymvE0Rt15NeSz0pYHQEu73kQAmB0oQBDQGtueK_DfJPs600QU\",\"k\":\"y22TCw55USrg-HOEqAm2-Q\",\"n\":\"AwMDAwMDAwMDAwMD\"},\"field_visibility\":{\"name\":{\"mode\":\"private\"}},\"name\":{\"$s\":1,\"c\":\"4DrwVeUvau-9lNNNzQHKb2o2KBPlEeYhmzTzKphkTHRxsuJlLKCpyXpMD43QBqHx\",\"k\":\"y22TCw55USrg-HOEqAm2-Q\",\"n\":\"BAQEBAQEBAQEBAQE\"},\"visibility\":{\"mode\":\"friends\"}},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "a member named and described, the name under its own audience and the bio private — the server's keyless check of the sealed op passes",
+  "expect": {
+    "failures": [],
+    "ok": true
+  },
+  "fn": "seal_op_check"
+}

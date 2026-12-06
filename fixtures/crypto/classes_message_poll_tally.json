@@ -1,0 +1,15 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"kind\":\"message.poll_tally\",\"payload\":{\"channel_id\":\"chg_general\",\"counts\":{\"a\":1,\"b\":0},\"voters\":1},\"scope\":\"space:spc_lanterns\"}"
+  ],
+  "description": "one realistic message.poll_tally op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "channel_id",
+      "counts",
+      "voters"
+    ],
+    "sealed": []
+  },
+  "fn": "seal_classify"
+}

@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"kind\":\"message.send\",\"payload\":{\"authors\":[\"mem_kai\"],\"channel_id\":\"chg_general\",\"entities\":[],\"quote.text\":\"secret\",\"text\":\"hi\"},\"scope\":\"space:spc_lanterns\"}"
+  ],
+  "description": "a literal key holding a dot aliases the sealed path quote.text; it is refused (bad_input), not classified as a quote (ENCRYPTION 2.1)",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_classify"
+}

@@ -1,0 +1,77 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"pst_1\",\"kind\":\"post.create\",\"payload\":{\"alerts\":\"delayed\",\"attachments\":[\"att_5\"],\"author_cards\":[{\"card\":\"env7\",\"of_id\":\"mem_kai\",\"of_type\":\"member\"}],\"authors\":[\"mem_kai\"],\"cw\":null,\"entities\":[],\"keys\":{\"kid_item\":[[\"kid_audience\",\"wrap\"]]},\"kind\":\"entry\",\"mentions\":[{\"id\":\"mem_june\",\"type\":\"member\"}],\"mood\":\"calm\",\"poll\":{\"closes_at\":1790003600000,\"multiple\":false,\"options\":[{\"id\":\"a\",\"text\":\"Yes\"},{\"id\":\"b\",\"text\":\"No\"}],\"question\":\"Tea?\"},\"quote\":{\"post_id\":\"pst_2\"},\"reply_to\":\"pst_0\",\"repost_of\":\"pst_3\",\"tags\":[\"journal\"],\"text\":\"Sun through the blinds.\",\"title\":\"A morning\",\"visibility\":{\"mode\":\"private\"}},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic post.create op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "alerts",
+      "attachments",
+      "authors",
+      "keys",
+      "kind",
+      "mentions",
+      "poll.closes_at",
+      "poll.multiple",
+      "poll.options.a.id",
+      "poll.options.b.id",
+      "quote",
+      "reply_to",
+      "repost_of",
+      "visibility"
+    ],
+    "sealed": [
+      {
+        "field": null,
+        "path": "author_cards",
+        "rule": "item"
+      },
+      {
+        "field": null,
+        "path": "cw",
+        "rule": "item"
+      },
+      {
+        "field": null,
+        "path": "entities",
+        "rule": "item"
+      },
+      {
+        "field": null,
+        "path": "mood",
+        "rule": "item"
+      },
+      {
+        "field": null,
+        "path": "poll.options.a.text",
+        "rule": "item"
+      },
+      {
+        "field": null,
+        "path": "poll.options.b.text",
+        "rule": "item"
+      },
+      {
+        "field": null,
+        "path": "poll.question",
+        "rule": "item"
+      },
+      {
+        "field": null,
+        "path": "tags",
+        "rule": "item"
+      },
+      {
+        "field": null,
+        "path": "text",
+        "rule": "item"
+      },
+      {
+        "field": null,
+        "path": "title",
+        "rule": "item"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

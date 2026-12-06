@@ -10,6 +10,8 @@ import androidx.room.Query
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import garden.vayne.chorus.data.seal.SealKeyDao
+import garden.vayne.chorus.data.seal.StoredSealKey
 
 /** Durable input to the pure Rust replica. The projected UI model is rebuilt from these ops. */
 @Entity(tableName = "ops")
@@ -65,9 +67,10 @@ interface ReplicaDao {
  * Version 2 is the core's record-aware contract (D-488 phase 2C): `ops.json` is the record text Rust wrote and
  * `kv["meta"]` its metadata text, both stored as given. The tables are the same as version 1's.
  */
-@Database(entities = [StoredOp::class, StoredValue::class], version = 2, exportSchema = true)
+@Database(entities = [StoredOp::class, StoredValue::class, StoredSealKey::class], version = 2, exportSchema = true)
 abstract class ReplicaDatabase : RoomDatabase() {
     abstract fun replicaDao(): ReplicaDao
+    abstract fun sealKeyDao(): SealKeyDao
 }
 
 /**

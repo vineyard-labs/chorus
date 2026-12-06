@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"$s\":9007199254740992}"
+  ],
+  "description": "an integer version past 2^53 is newer_version, not malformed",
+  "expect": {
+    "error": true,
+    "message": "newer_version"
+  },
+  "fn": "seal_envelope_check"
+}

@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"$s\":1,\"__proto__\":null,\"c\":\"AAAAAAAAAAAAAAAAAAAAAA\",\"k\":\"AQIDBAUGBwgJCgsMDQ4PEA\",\"n\":\"AAAAAAAAAAAAAAAA\"}"
+  ],
+  "description": "Every unknown member, including __proto__, is refused.",
+  "expect": {
+    "error": true,
+    "message": "bad_envelope"
+  },
+  "fn": "seal_envelope_check"
+}

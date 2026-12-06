@@ -1,0 +1,25 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"drf_1\",\"kind\":\"draft.set\",\"payload\":{\"authors\":[\"mem_kai\"],\"context\":\"chg_general\",\"entities\":[{\"length\":4,\"offset\":0,\"type\":\"italic\"}],\"text\":\"half a thought\"},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic draft.set op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "authors",
+      "context"
+    ],
+    "sealed": [
+      {
+        "field": null,
+        "path": "entities",
+        "rule": "private"
+      },
+      {
+        "field": null,
+        "path": "text",
+        "rule": "private"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

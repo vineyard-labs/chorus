@@ -1,0 +1,14 @@
+{
+  "args": [
+    "{\"kind\":\"member.set\",\"scope\":\"account:acc_vayne\",\"account_id\":\"acc_vayne\",\"entity_id\":\"mem_kai\",\"payload\":{\"name\":\"Kai\",\"banner_key\":\"Bn7y\",\"banner_blob\":\"cd34\",\"avatar_blob\":\"ab12\",\"avatar_key\":\"Av9x\",\"visibility\":{\"mode\":\"private\"}}}",
+    "avatar_key"
+  ],
+  "description": "a member avatar key lives in the member row (ENCRYPTION 3.3)",
+  "expect": {
+    "path": "avatar_key",
+    "row": "mem_kai",
+    "scope": "account:acc_vayne",
+    "table": "member"
+  },
+  "fn": "seal_coordinates"
+}

@@ -1,0 +1,27 @@
+{
+  "args": [
+    "{\"kind\":\"attachment.create\",\"scope\":\"space:spc_lanterns\",\"account_id\":\"acc_vayne\",\"entity_id\":\"att_1\",\"payload\":{\"alt_text\":\"A lamp\",\"thumb_blob_hash\":\"71ab\",\"size\":20480,\"is_spoiler\":false,\"file_key\":\"Fh3k\",\"filename\":\"photo.jpg\",\"mime\":\"image/jpeg\",\"blob_hash\":\"9f2c\"}}",
+    "file_key",
+    ""
+  ],
+  "description": "a file key binds account, blob hash, thumb hash and size (ENCRYPTION 3.3)",
+  "expect": [
+    [
+      "account",
+      "acc_vayne"
+    ],
+    [
+      "blob_hash",
+      "9f2c"
+    ],
+    [
+      "thumb_blob_hash",
+      "71ab"
+    ],
+    [
+      "size",
+      20480
+    ]
+  ],
+  "fn": "seal_bound"
+}

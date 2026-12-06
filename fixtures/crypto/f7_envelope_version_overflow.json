@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"$s\":1e400,\"c\":\"AAAAAAAAAAAAAAAAAAAAAA\",\"k\":\"AQIDBAUGBwgJCgsMDQ4PEA\",\"n\":\"AAAAAAAAAAAAAAAA\"}"
+  ],
+  "description": "A version number past the largest double (1e400) is no text core JSON parser accepts: bad_input, where a reader of the parsed value sees an infinity and answers bad_envelope (laneB F7, Opus 1)",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_envelope_check"
+}

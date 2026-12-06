@@ -1,0 +1,8 @@
+{
+  "args": [
+    "  ABANDON\tABANDON\tABANDON\tABANDON\tABANDON\tABANDON\tABANDON\tABANDON\tABANDON\tABANDON\tABANDON\tABOUT \n"
+  ],
+  "description": "uppercase, tabs and spaces around the words: A-Z folds to a-z and ASCII whitespace splits (ENCRYPTION 4.9)",
+  "expect": "AAAAAAAAAAAAAAAAAAAAAA",
+  "fn": "seal_recovery_code_decode"
+}

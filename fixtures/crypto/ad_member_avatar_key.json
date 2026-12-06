@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"bound\":[[\"avatar_blob\",\"h1\"]],\"path\":\"avatar_key\",\"row\":\"m1\",\"scope\":\"account:a1\",\"table\":\"member\"}"
+  ],
+  "description": "an avatar key binds the blob hash it came with",
+  "expect": "Y2hvcnVzLXNlYWwvMQAACmFjY291bnQ6YTEABm1lbWJlcgACbTEACmF2YXRhcl9rZXkAAQALYXZhdGFyX2Jsb2IABCJoMSI",
+  "fn": "seal_ad"
+}

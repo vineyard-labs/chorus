@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"ad\":\"Y2hvcnVzLXNlYWwvMSBwbGFpbnRleHQgdGVzdA\",\"envelope\":{\"$s\":1,\"c\":\"bJGdsw_pHTRXhN66i4I0UHT8zX8VJQZNmH_M6BB9agPkPByCxmjsdc1oiyxQ_sEq\",\"k\":\"0sZvhVnrQKNe6Dgp8XsBgQ\",\"n\":\"oaGhoaGhoaGhoaGh\"},\"keys\":[\"ERERERERERERERERERERERERERERERERERERERERERE\"]}"
+  ],
+  "description": "an unpaired surrogate escape is refused even when a later member replaces it: serde_json refuses the escape as it reads it, where JSON.parse keeps only the last value and opens",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_open"
+}

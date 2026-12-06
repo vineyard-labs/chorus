@@ -1,0 +1,16 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_9\",\"kind\":\"checklist.set\",\"payload\":{\"done\":true,\"item_id\":\"keys\",\"member_id\":\"mem_kai\",\"message_id\":\"msg_9\"},\"scope\":\"space:spc_lanterns\"}"
+  ],
+  "description": "one realistic checklist.set op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "done",
+      "item_id",
+      "member_id",
+      "message_id"
+    ],
+    "sealed": []
+  },
+  "fn": "seal_classify"
+}

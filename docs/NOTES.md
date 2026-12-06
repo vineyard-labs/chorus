@@ -2701,6 +2701,49 @@ which otherwise waits out a hung test from another lane.
 - Google's code scanner (`play-services-code-scanner`, F1.1 Link device) needs Play services' `barcode_ui` module; the manifest asks for it at install. Its first Gradle resolve needs dl.google.com (cached in `F:\DunBuild\gradle` since 2026-11-09), then `--offline` works (UI21).
 - A fresh worktree's Android build needs `android/local.properties` and the generated core bindings (`android/core-bridge/src/main/{kotlin,jniLibs}`, ignored); copy them from the main checkout when the core hasn't changed, else run `scripts/build-android-core.ps1` (UI20).
 
+## 2026-11-18: sealing paths, the created op, and the seal key's losses (lane B, E1d)
+
+`seal::classes::classify` now records a typed segment list beside each path's text (`Key`, `Id`,
+`Index`) and `seal::op` resolves paths by those, never by re-splitting the text. The reason is worth
+keeping: an array's element name is decided by the tables, not by the payload — an array is
+id-addressed when the tables list a `…*.id` entry for it (`poll.options`, `handover.checklist`,
+`roles`, quoted attachments) and index-addressed otherwise (`quote.items`, `forward_snapshot`, a
+feed's `args`). `id_addressed` derives that from `SEALED`/`PLAIN_PATHS`, so a new array needs its
+`.id` entry to be addressable by id, and `classify` refuses an id-addressed array whose elements
+lack an id or repeat one. The reviewer's `quote.items` example with `"id": "0"` cannot occur: an
+`id` there has no class, so the op is refused before the shadow ever mattered. Duplicate ids in an
+id-addressed array were the live shape, and are now refused.
+
+The JSON entry points (`seal_op_plan`, `seal_op_open`, `seal_bound`) take the creating op for an
+edit as `{"account_id": …, "payload": {…}}`; a bare payload is refused, because it would silently
+bind the editing account (3.3 says the creating op's). `plan` also refuses a sealed value outside
+3.4's domain (fractions, integers over 2^53 − 1, nesting past `envelope::MAX_DEPTH`) by calling
+`envelope::canonical_value`, and `Slot::canonical` is the unpadded canonical text: `seal_k`/`seal_w`
+pad once. The JSON reader allows for the containers around a sealed leaf, including split member
+states and quoted attachments. The shared parser bounds nesting before deserialization, so
+decrypted plaintext is capped at the leaf limit without serde_json refusing the last valid level.
+
+Android, the seal key (ENCRYPTION 4.1, 4.10): `SealKeyProvider` uses one process-wide lock. Reads
+return the saved key or raise `SealKeyLostException`, even when all local evidence has vanished.
+A readable legacy file regains its marker before returning the key. New-device enrollment checks
+both the marker and the wrapping alias before generating. On a registered device, key loss goes
+through explicit re-approval (5.2). Sign-out erases the wrapped file, marker and alias. Its pending
+flag lets deletion failures retry after a restart.
+
+What the JVM tests do and do not prove: `SealKeyProviderTest` runs the file, the one-time creation
+under the shared lock, the unique temporary name, the typed loss for a *changed* wrapping key (the
+GCM tag fails) and for a *missing* one (the wrapper has no key, as `getKey` returning null does),
+erase, and the "never regenerate" rule; the wrapper is a plain JCA AES-256-GCM key.
+`KeyringTest` covers the chunking against a fake DAO. `SealBackupExclusionsTest` pins the manifest's
+`allowBackup="false"` and the source's `noBackupFilesDir`, not a real backup. **Not executed
+anywhere**: `AndroidKeyStore` itself (key generation, a `KeyPermanentlyInvalidatedException` after a
+Keystore reset or a new enrolment, `UnrecoverableKeyException`), a Room migration of a populated v1
+SQLCipher database to `seal_keys`, and `SealKeyDao`'s SQL against real SQLite/SQLCipher. Those need
+an instrumented/emulator run and are not claimed.
+
+Then next: `crates/chorus-server` reads sealed ops (`seal::op::check` at ingest) and the keyring
+wire-up (E3), in lane E.
+
 ## Deploy and ops
 
 - Production is `ns2-up-net-nz` (Linux, Caddy, public; SSH tailnet-only as root).
@@ -4240,3 +4283,492 @@ like a validation bug and is not. Run `pwsh -NoProfile -File scripts/build-web-c
 worktree after any `chorus-core` / `chorus-wasm` change (`wasm-bindgen` CLI 0.2.129 processes the
 0.2.128 crate in this workspace without complaint).
 
+## Sealing cost (E1f, 2026-11-16)
+
+Measured by hand on the owner's PC (Ryzen 5 5600X, Windows 11), six times-tabulated runs with the
+gate lock free and no `rustc` running. Code: `chorus-core` at the E1f commit and
+`web/src/lib/seal/` at the same commit; the class table (which field is sealed, E1d) is not merged
+here, so a payload is sealed directly at `text` with the associated data §3.3 gives a message's
+text. The full table, the raw logs and the per-run notes are in
+`F:\DunBuild\revisit-scratch\laneB-e1f-measurements.md`.
+
+Reproduce (both print 5 000 envelopes from the same fixed xorshift32 sequence, so the byte totals
+must agree between the languages):
+
+```
+. F:\DunBuild\chorus-env-revisit-b.ps1
+cargo test -p chorus-core --features seal --profile gate --test seal_cost -- --ignored --nocapture --test-threads=1
+
+cd web; $env:SEAL_COST='1'
+npx vitest run src/lib/seal/cost.bench.test.ts --disableConsoleIntercept
+```
+
+`--test-threads=1` because the two `#[ignore]`d tests in one binary otherwise run at once and
+measure each other wrong; `--disableConsoleIntercept` because vitest otherwise swallows the
+`console.log` of a passing test, so the run printed no numbers at all.
+
+1. **Reconnect with 5 000 queued ops ≤ 10 s: comfortable on native.** 17–20 ms to seal all 5 000
+   and 41–47 ms to open them with a small key ring, still under 0.5 s with a ring of 100. Sealing
+   is nowhere near this budget on Android.
+2. **The same budget on the web is tight to over.** 0.88–0.95 s to open 5 000 with a ring of 1,
+   but 11.6–12.4 s with a ring of 100: 200 of an open's 204 `crypto.subtle` calls at that size were
+   kid derivations, one HKDF per held key per open. Precomputed kid → key, and `CryptoKey` handles
+   (E1g), are what makes this comfortable; without them a large ring breaks the budget on any
+   client.
+3. **"A short message's op is about 2× on the wire" is over, and it is the base64 that does it.**
+   A `k` envelope is 1.78× the plain payload but **2.28×** the deflated plaintext that sync frames
+   carry; a `w` envelope for 3 audiences is 3.70×. If 2× is a budget, the envelope's base64url
+   (or binary in the frame) is the first thing to change.
+4. **Files: 1.02–1.03× the file size on the wire, and fast; memory is the cost.** A 50 MB file
+   seals in ~0.2 s and opens in ~0.17–0.24 s (≈220–320 MB/s of AES-GCM), but peaks at ~2.6× the
+   file size above baseline, so a phone sealing photos this way wants the chunked path rather than
+   the whole-file one.
+5. **Sizes look comfortable except the web's opening-JS headroom.** The Android `.so` is 2.64–3.28
+   MiB per ABI (the ciphers' share of it is not separable without a second checkout, so §10's
+   150–250 KB estimate stays untested), the wasm is 340 KB gz of its 500 KB budget, and the opening
+   JS is **294 KB gz of its 300 KB budget with 6 KB left** while the seal module that must live in
+   it gzips to 11.8 KB before minification. That budget is likely to fail in E2 unless the opening
+   script imports less.
+
+One caveat on the numbers: **the web numbers for a large key ring were taken before the handle API
+(E1g).** It removed the per-open key-id derivation, which is what made a ring of 100 take 11.6–12.4 s
+and 204 `crypto.subtle` calls an open, so those rows (open with a ring of 10 and 100, `k` and `w`)
+must be measured again with `cost.bench.test.ts` as it stands now; the other web rows and every
+native and byte row are unaffected.
+
+### 2026-11-18: runtime handle purposes
+
+TypeScript readonly does not prevent JavaScript mutation. Seal handles now freeze
+the public object and retain purpose beside the CryptoKey in the private WeakMap.
+Crypto dispatch and keyring persistence validate the private purpose. Regression
+covers Reflect.set, defineProperty, wrong-purpose encryption and persistence.
+
+
+### 2026-11-18 (later): b2 second F1 re-review
+
+Hydrogen re-reviewed `06186fe4..15880253` read-only: **MERGE**, F1-R1 closed, all seven F1 items
+pass; five non-blocking findings (handle minting through the exposed constructor; the worker's
+`aesKey` lacks `instanceof CryptoKey`; device records are validated twice and fields read twice;
+two stale comments; two test gaps). The saved notes are
+`F:\DunBuild\revisit-scratch\reviews\b2-f1-rereview2-hydrogen.md`.
+
+The constructor finding is fixed here (wip): `Handle` takes a module-private symbol token and its
+prototype is frozen, so `new (handle.constructor)('seal', key)` throws; `crypto.test.ts` proves it
+and fails on the pre-fix code. The other four findings remain; they are web-only edits.
+
+**Blocker:** a changed-base gate now covers 198 files (the base branch moved) and runs
+rust+wasm+android; the Android stage crashed twice with "Gradle daemon disappeared", and that run
+brought F: from 3.26 GiB free to 0.06 GiB. Builds, gates and reviewer sessions are stopped until
+F: is back above the 8 GiB rule; no other lane's process or artifact was touched (only stale
+`F:\DunBuild\tmp\chorus-catchup-writes-*` test temp and one idle antigravity run folder were
+removed). Next: gate this commit alone, fix the remaining four findings with regression tests,
+gate, then commission a focused re-review.
+
+
+### 2026-11-19: b2 F2 fixes, and the gate base they were verified against
+
+`5791f245` (the constructor fix) is gated: the follow-up gate uses the **immutable base
+`15880253`**, not `HEAD` (which would omit a committed WIP) and not the moving
+`t3/decisions-revisit-rearchitecture` ref (which selected 198 unrelated files and ran
+rust+wasm+android).
+
+The other four findings from `reviews/b2-f1-rereview2-hydrogen.md` are fixed in the same round:
+
+- **F2-2:** the worker's `aesKey` requires a real `CryptoKey` (`bad_key`), so a lookalike object or
+  a page-side opaque handle is refused before any crypto instead of reaching WebCrypto
+  (`open_failed`) or being reported as `bad_length`. Regression in `sw.test.ts`; it fails on the
+  pre-fix code.
+- **F2-3:** `storedFromRecord`, `deviceRecords` and `halvesBelong` read each record field exactly
+  once, so a getter cannot hand one value to the checks and another to the record; the IndexedDB
+  backend is a store again (a device record is validated once, in `openKeyring`). Two regressions in
+  `keyring.test.ts` (both fail before).
+- **F2-4:** the persistence comments in `sw.ts` and `index.ts` say what the code does: the keyring
+  keeps each half's key beside its purpose and rebuilds the handle on read; a handle is never stored.
+- **F2-5:** `sources.test.ts` fails if any file outside `lib/seal/` imports `seal/handles` or
+  `seal/raw`, and `keyring.test.ts` refuses a one-usage handle on `putKey`.
+
+Second-family sign-off is still pending, and the branch has no JVM seal coverage (no seal surface in
+`chorus-ffi` here; lane-e runs that suite after its binding rebuild).
+
+
+### 2026-11-19 (later): round 3 residual findings
+
+Hydrogen's focused review of `15880253..da096e21` returned MERGE with three non-blocking findings,
+all fixed here:
+
+- **test gap, `sources.test.ts`:** the walk now skips the exact `lib/seal` directory (not any name
+  ending in `seal`, so a future `unseal/` cannot hide), recognises an internal import written with an
+  explicit extension (`seal/handles.ts`, `seal/raw.js`), and fails if it scanned nothing. A pattern
+  test pins the cases, including that `web/src/lib/handles.ts` (the app's own UI module) is not one.
+- **`sw.ts` `openK`:** passes `key?.seal`, so the exported function gives `bad_key` for a missing key
+  instead of throwing a TypeError on `key.seal` (the regression fails on `da096e21`).
+- **`keyring-read.ts`:** `storedKey` and `isHalf` read every field once, so the getter-swap class is
+  closed at the store's boundary too (`indexedDbBackend().putKey` calls `storedKey` directly); the
+  regression fails on `da096e21`.
+
+
+### 2026-11-19 (later still): round 4 residual findings
+
+Hydrogen's narrow review of `da096e21..5058b379` returned NOT MERGE with three minor findings, all
+fixed:
+
+- **`sources.test.ts` on Windows:** the walk built child paths with `'/'` while the skip target came
+  from a `'\\'`-resolved path, so the exact seal directory was never skipped and only the test's
+  current imports (`./handles`) hid it. The walk now uses `node:path`'s `join`/`resolve` throughout,
+  and asserts the seal directory was never visited (the assertion fails on the old mixed
+  separators).
+- **`storedKey` halves:** `asHalf` rebuilds each half as a fresh `{ purpose, key }` from the values
+  it checked, so an extra field or a `key` getter cannot ride into the record or be read again by the
+  store (`indexedDbBackend().putKey`); the regression fails on `5058b379`.
+- **Worker arguments:** `open`/`openW` answer `no_key` for a nullish key list or nullish entries, and
+  `unwrap` answers `bad_length` for a wrap that is not bytes, instead of throwing a TypeError; the
+  regressions fail on `5058b379`.
+
+
+### 2026-11-19 (final): round 5 clean
+
+Hydrogen's narrow review of `5058b379..f6a7a5b5` returned **MERGE with no findings in the delta**: the
+three round-4 fixes PASS and the F2/F1 spot-check is clean (condensed in the scratch at
+`reviews/b2-f1-rereview5-hydrogen.md`). Two informational, pre-existing shape-trust notes in `sw.ts`
+are accepted as limits: `buildAd` expects an `SwAdInput`, and the worker's `ad`/`context` bytes always
+come from `buildAd`/`concat`; a future untrusted caller should guard them with `SwError`.
+
+Review chain: F1 range `06186fe4..15880253` MERGE (5 findings) → `15880253..da096e21` MERGE (3
+findings) → `da096e21..5058b379` NOT MERGE (3 findings) → `5058b379..f6a7a5b5` MERGE, no findings.
+Every fix landed with a regression that fails on the previous tip, and every commit since `15880253`
+is gate-verified against that immutable base (web stages: the delta is web-only).
+
+
+### 2026-11-20: the second-family review's blockers (B1-B5)
+
+The independent review of `0b60ccc2` (`reviews/b2-final-sol62.md` in the revisit scratch)
+found five blocking issues; each was checked against the code, given a regression that fails on
+`0b60ccc2`, and fixed in its own commit:
+
+- **B1, a `SealKey` assembled from two secrets:** a handle proves its purpose, not its secret, so
+  `{ ...a, seal: b.seal }` passed every per-half check and sealed under B's key an envelope labelled
+  A. A held key is now one frozen `{ kid, seal, wrap }` registered when it is issued (`importSecret`,
+  or the keyring's reader from a validated stored record: stored halves are trusted local data,
+  §4.10); `seal`, `sealMulti`, `open`, `wrap`, `unwrap` and `unwrapSecret` take only an issued key
+  (`bad_key`) and the keyring's `putKey` only an issued key (`bad_input`). Regressions:
+  `handles.test.ts` and `keyring.test.ts`, "(B1)".
+- **B2, device bytes changed during the check:** `deviceRecords` kept references to the caller's
+  three public byte arrays across the asynchronous ECDH and signature proofs, so a caller could
+  change the SPKI after WebCrypto imported it and the store received bytes that were never proved.
+  It now copies the three arrays before anything awaits and checks, stores and returns only the
+  copies (reads go through the same function). Regression: `keyring.test.ts`, "(B2)".
+- **B3, numbers the wasm binding changed:** a `u32` parameter takes a JS number modulo 2^32 and
+  truncates a fraction, so `sealFilePlan(2 ** 32, …)` planned an empty file and `sealIsPaddedLen(2 **
+  32)` answered for 0; `JSON.stringify` turned a bound -0 into 0 and NaN, an infinity or a hole into
+  `null`. `layout.ts` now checks before the call: a file length that is not a `u32` is `bad_size`
+  (as `filePlan` and `file::plan`), an epoch or a Shamir count `bad_input`, a padding length past
+  2^32 uses `./pad`'s copy of core's arithmetic (so the predicate answers for 2^32, the padding of
+  2^32 - 1 bytes), and the AD input is checked as the worker's `buildAd` checks it. Regressions:
+  `seal.test.ts`, "(B3)".
+- **B5, the worker's `openK` ignored the key id:** the exported helper opened a `k` envelope with
+  whatever key it was handed, so an envelope relabelled to another id still opened under the key
+  that sealed it, where `open`, the page and core answer `no_key`. `openK` now requires the key's id
+  to be the envelope's (`no_key`; a missing key stays `bad_key`). Regression: `sw.test.ts`, "(B5)".
+- **B4, plaintext the web opened and core refuses:** both web readers stripped a leading BOM
+  (`TextDecoder`'s default) and accepted what `JSON.parse` accepts, so `EF BB BF null`, a string or
+  member name escaping a lone surrogate, and `1e400` (an infinity) opened on the web and were
+  `bad_input` in core (`serde_json`). The decoders now keep the BOM (`ignoreBOM: true`, as
+  `String::from_utf8` does), and the page's `checkOpened` and the worker's copy refuse lone
+  surrogates in strings and member names and non-finite numbers, beside the depth rule. Five shared
+  `seal_open` vectors pin it on Rust, the page and the worker (`envelope_open_bom`,
+  `_lone_surrogate`, `_lone_surrogate_name`, `_number_overflow`, and the `_surrogate_pair` control);
+  the first four fail on the web before the fix.
+- **`MAX_DEPTH` comments:** every comment on this branch already says 126; the remaining mentions of
+  128 are `serde_json`'s own container limit, which is correct. The stale 128 comments the handoff
+  names are in b3's `op.rs`/`NOTES.md`, not on this branch.
+- **B4 gate is still open (committed `wip:`):** the change adds `fixtures/`, so its gate runs every
+  stage. Run 1 failed only on `chorus-server`'s `sparse_current_view_50k_first_screen_stays_within_budget`
+  (152.9 ms against 150 ms). Run 2, that test alone, also failed, but it overlapped another lane's
+  gate. No file under `crates/` changed since `15880253`, so the test is unrelated to this change.
+  Before it, `cargo test -p chorus-core --features seal --test fixtures` passed with the new vectors,
+  and the web seal suite and `npm run check` are clean. Next: run the full gate once more while the
+  machine is quiet, then drop the `wip:`.
+
+
+### 2026-11-21: b2 F2 encryption review fixes
+
+The page and service-worker readers share the plaintext parser. Rust checks the syntax of every
+source member before duplicate names collapse, with a 127-container source limit. The 126-container
+sealed-value limit applies to the surviving object. Rust's default serde_json number parser rounds
+its integer significand before scaling, so JavaScript's Number conversion can overflow where Rust
+is finite, and vice versa. Shared vectors exercise both directions, overwritten strings and
+numbers, and the two source nesting boundaries.
+
+WebCrypto captures BufferSource arguments when a native operation starts. Any argument the module
+needs for a later operation or for serialization must be captured before yielding. The page and
+worker clear their temporary byte buffers when finished, including when a crypto operation rejects.
+The worker accepts only frozen tuples issued by the validated IndexedDB reader or its fixture
+importer. The keyring still treats IndexedDB as trusted local storage.
+
+During this round a cached Cargo fixture executable reported three old nested-number failures
+against the current fixture files. Updating the source file timestamp forced a rebuild without a
+source change, and the complete Rust fixture runner passed.
+
+### 2026-11-21: b2 F3 encryption review fixes
+
+- **A byte argument is a `Uint8Array`, nothing else (F3-A1, F3-O1).** `new Uint8Array(x)` is not a
+  copy for every `x`: over an `ArrayBuffer` it is a *view* of the caller's storage, so a cleanup
+  that zeroes "its copy" erased the caller's secret; over a number it is that many zero bytes, and
+  over `undefined` it is empty (an ECIES wrap of no secret at all). `bytes.copy`, `lp`, `lp32` and
+  `concat` now read the intrinsic `%TypedArray%` tag and length and refuse anything else with
+  `bad_input` (the worker with its own `SwError`), as core refuses a byte argument that is not
+  base64url text. WebCrypto also reads an absent `additionalData` as empty, so the worker checks the
+  AD and a wrap context before any decrypt.
+- **Opened numbers are serde_json's doubles, not the nearest ones (F3-A2).** The opener in core
+  accepts any JSON number a writer sealed, and serde_json 1.0.151 without `float_roundtrip` (nothing
+  in the workspace enables it) is not correctly rounded: it rounds a u64 significand to a double and
+  then multiplies or divides once by the nearest double to 10^|e| (repeatedly by 1e308 past the
+  table). `1.0000000000000003` opens as `1.0000000000000004` in Rust, where `Number()` gives
+  `…02`. `opened-json.ts`'s `serdeNumber` is a step-by-step copy of `de.rs`; every number token
+  that is not an integer of at most 19 digits goes through it, and the source is rewritten where it
+  differs from `JSON.parse`. Six `envelope_open_number_*` vectors (significand, scaled exponent,
+  negative exponent, past-u64 integer, subnormal past the table, smallest normal) pin it on Rust,
+  the page and the worker; their `expect` is written in ryu's float form so the Rust runner compares
+  a float with a float. If serde_json is bumped or `float_roundtrip` is enabled, re-derive
+  `serdeNumber` and these vectors.
+- **A JSON array is its own indexed data (F3-A4).** `for…of` reads an array through
+  `Symbol.iterator`, which an own property or a patched prototype can point at other values, while
+  `JSON.stringify` (and so the wasm check and core) reads the indexed elements. The page, the worker
+  and the wasm wrapper now read the wrap list and each pair through `elements.ts`'s
+  `jsonElements`: own data elements, each read once, a hole or an accessor refused.
+- **A lone surrogate is refused on the page as in the worker and core (F3-O2).** `TextEncoder`
+  and wasm-bindgen's string passing both write U+FFFD for an unpaired surrogate, so a wrap `what`
+  of `'\uD800'` collided with `'�'` on the page while the worker refused it. The page's `lpText`
+  and every string argument of the layout wrappers now refuse a non-string or a lone surrogate with
+  `bad_input` before anything awaits. An envelope read as a parsed value is where the web and core
+  can still part: serde refuses a lone surrogate anywhere in that text before any field is read, so
+  both envelope parsers walk the whole value first (`boundary.ts`'s `wellFormedDeep`) and answer
+  `bad_input` before the version, a length or an alphabet — as far as the parsed value still shows
+  the text, which is not every place core looks (laneB F6; vectors `f6_envelope_*_lone_surrogate`;
+  what a duplicate member hides is the F7 entry below).
+- **Core had two judges of a bound value, and the one plan used judged nothing (laneB F6).**
+  `seal::ad::bound_text` refuses what §3.4 forbids a writer to bind (-0, a fraction, an exponent,
+  a larger integer, an object, a boolean, a list holding anything but strings), but `classes.rs` had
+  its own private `bound_text` that only wrote `canonical(value)`, and plan, open and `seal_bound`
+  all went through it (`check` builds no bound value at all: it judges what is already sealed, so it
+  reached neither judge): an `attachment.create` with `size: -0` planned and bound the
+  text `-0.0`, which a JavaScript reader re-serialising the op writes as `0` (an unopenable value).
+  `classes.rs` now asks `ad::bound_text`. A -0 at a plain path is still never judged (Rust plans it),
+  and the web's whole-op wrappers hand it to core as `-0` (`boundary.ts`'s `opText`). Vectors
+  `f6_op_plan_bound_negative_zero` (refused) and `f6_op_plan_plain_negative_zero` (planned).
+
+### 2026-11-23: F7 — the envelope's own text, and what a parsed value cannot show
+
+An envelope read as a **parsed value** cannot see what core's `serde_json::from_str` refuses in the
+envelope's *text*, and F6's `wellFormedDeep` (which walks the value) is not a substitute for it:
+
+- a duplicated member: core reads the first, `JSON.parse` keeps the last, so the overwritten one can
+  hold a lone surrogate the walk never sees — a value the web **accepted** where core refuses;
+- a number outside a double's range: `1e400` arrives as `Infinity`, so `$s` is not an integer
+  (`bad_envelope`) where core refuses the token (`bad_input`);
+- nesting past serde's own limit: 128 containers, because serde counts the outermost value as a
+  level; `{"$s":2,"x":[[…]]}` was `newer_version` where core answers `bad_input`. That limit is one
+  container below a sealed plaintext's 128 (§3.4), which core counts on the source itself
+  (`envelope::parse_bounded`) rather than through serde.
+
+`opened-json.ts`'s source scan is now `serdeJson(source, containers)`; `parseOpenedJson` is the
+plaintext form (`MAX_DEPTH` 128, §3.4) and the envelope text form passes the new `SERDE_DEPTH`
+(127). The page's `parseEnvelopeText`/`checkEnvelopeText` and the worker's copies read the text
+through that scan and then run the **same judge** as the parsed forms (`parseEnvelope`): one judge,
+two doorways. The fixture adapters hand the vector's text — never its parsed value — to the text
+forms, so `seal_envelope_check` now pins the web against core's codes. Vectors
+`f7_envelope_duplicate_lone_surrogate`, `f7_envelope_version_overflow`,
+`f7_envelope_unknown_member_too_deep`, and `f7_envelope_unknown_member_depth_limit` as the control;
+six web failures before the fix (three per implementation: accepted, `bad_envelope`,
+`newer_version`).
+
+The parsed readers also read an envelope twice: `plainObject` walked the live value and then copied
+it, so a Proxy that answers differently on a second read could show the walk a well-formed nonce and
+the copy a lone surrogate, and the field answered a length or alphabet code instead of `bad_input`.
+The walk is now of the copy itself: each member's name is checked as it is copied, `plainObject` deep-copies
+nested arrays once via `elements.ts`'s `jsonArrayCopy` so every wrap pair and list element is read
+once, and `jsonArrayCopy` bails out at the first hole or accessor in O(own keys) without stepping
+through sparse holes; the regressions are a Proxy whose `getOwnPropertyDescriptor` lies from its
+second read and sparse-array wrap inputs (`envelope.test.ts`).
+
+What the text forms do not close (E1d's job): every reader that takes an envelope **already parsed**
+still cannot see those three cases, because the text is gone by the time it is called —
+`parseEnvelope`/`snapshotEnvelope`/`checkEnvelope`/`open`, `layout.sealEnvelopeCheck` (the wasm
+binding re-parses a snapshot), `raw.open`, and the worker's `parseEnvelope`/`openK`/`openW`/`open`/
+`swFixtureApi.open`. `checkEnvelopeText` (exported by `index.ts`) is the only web check that answers
+as core does today; at E1d the op opener reads the op's text and hands each envelope's source to it.
+F6's claim is narrowed accordingly: a lone surrogate is refused anywhere **the text keeps** — every
+member and value a duplicate did not overwrite.
+
+### 2026-11-22: b2 and b3 integrated into lane E; one nesting limit again
+
+Lane E now carries b2 (`t3/e1-seal-fixes` to `3241a107`) and b3 (`t3/seal-payload-classes` to
+`f4bf188c`), cherry-picked with `-x`; each conflict resolution is its own `integrate:` commit that
+says which side's fix it kept (usually both).
+
+**The nesting limit is 128 containers, counted on the source.** b2 had lowered `MAX_DEPTH` to 126
+because serde_json's own recursion limit (128) refused `{"value": …}` around a deeper value before
+the check could answer, and its web reader copied serde's budget (127 source containers, 126 for the
+surviving value). b3 then gave core its own bounded reader (`envelope::parse_bounded`, serde's
+`unbounded_depth` feature with the limit disabled after counting), so serde no longer decides, and
+ENCRYPTION §3.4 and D-305 both say 128. Every reader now counts the plaintext's source brackets,
+overwritten duplicate members included, and refuses the 129th container: core (`parse_bounded`,
+`check_depth`, `canonical_value`) and the page and worker (`opened-json.ts`). The shared vectors are
+`envelope_{seal,open}_depth_{limit,over}` (128 and 129) and `envelope_open_duplicate_depth_*` (128
+and 129 source containers). The Rust fixture runner reads vector files without serde's limit, since
+a 128-deep answer sits one container deeper in its file.
+
+### 2026-11-28: fix round 4 - what "already sealed" means to a writer
+
+- **Plan and finish share one rule for what still needs sealing (F1).** A value at a sealed path that
+  parses as a well-formed envelope of a version this build reads is already sealed: `plan` gives it
+  no slot, so a retry plans the empty list, and `finish` accepts the empty list and gives the op back
+  unchanged. Before this, plan exempted such a value from the §3.6 file-key rule but still returned
+  the envelope's canonical JSON as a slot's plaintext, so a caller that sealed it produced an
+  envelope inside an envelope that every reader refuses at a file-key path. A value whose `$s` is a
+  version this build cannot read is **content** on the write side: a caller's own JSON may be any
+  object, so the writer seals what it is given and leaves "needs a newer Chorus" to the reader
+  (`open_plan`'s `newer` list). Do not widen `needs_sealing` to newer versions: every payload value
+  then becomes unsealed by shape, and `check` reports `newer_version` for an op plan accepted (the
+  props generator found exactly that).
+- **A bound number's spelling only survives in text (F2).** `ad::bound_token` (Rust) and
+  `boundTextOf` (worker) judge a bound value from the wire's own token, so `12e0`, `12.0`, `-0` and
+  `9007199254740992` are refused before anything normalises them. `api::seal_ad` takes `boundJson`
+  (tokens) beside `bound` (parsed values), never both; the page's split `sealOpOpenPlan` takes the
+  op's text only; the worker's `buildAd` reads tokens only and `buildAdFromValues` is the separate
+  local builder. Vectors `ad_bound_tokens` (same AD bytes as `ad_attachment_file_key`) and
+  `ad_bound_token_{exponent,fraction,negative_zero,big_int}`.
+- **Default features must build every core test target (F3).** `cargo test -p chorus-core` with no
+  flags is the check the gate runs for the default feature set; a seal-only test file without
+  `#![cfg(feature = "seal")]` (or a feature-gated fixture dispatch arm for a keyless API) fails the
+  whole run to compile. The keyless refill (`seal_op_open_finish`) exists without the feature and its
+  vectors run there.
+- **A stale slot or refill list costs one pass (F4).** `finish`/`open_finish` compare their sorted
+  list with the payload's with `same_paths`, not with a `contains` scan per path, and answer one
+  `slots do not match the sealed paths` error; the API discarded the missing/extra detail anyway.
+
+### 2026-11-28: fix round 5 - one read of a record, for the writer and the reader
+
+- **The writer reads a record exactly as its reader does, once (`seal::op` `Held` + `review`).** Every
+  present sealed path is read as plaintext, a readable v1 envelope (its rule's form and a padded
+  ciphertext), a later version, or something that looks sealed and is not readable. `plan` and
+  `finish` require the writer's acceptance of it — no slot for an envelope, a refusal for a card that
+  carries a wrap list, a refusal for anything the reader would refuse — and the AD budget is measured
+  over every field that will carry an envelope, including the already-sealed ones. Rounds 2-4 each
+  fixed one path (a file-key slot, a retry, a partly sealed message) that the writer produced and its
+  own reader refused; the state read is what stops the next one.
+- **A field of a later version refuses the retry; it is not content.** Round 4's note said a newer
+  value is content on the write side. Round 5's review showed the consequence: `{"$s":2}` was sealed
+  as an object, so opening the v1 envelope delivered the object and the marker was gone (§3.1 says
+  the marker wins "whatever else the envelope holds"). The writer now refuses the record, which also
+  keeps the property "plan accepted ⇒ `check` passes" true; the generator in `seal_op_props` found
+  the other branch immediately when the field was preserved instead.
+- **`finish` re-reads its own output, but cannot re-measure the AD.** `finish(kind, payload, slots)`
+  has no op coordinates, account or creating op, so it checks the states of the finished payload
+  (envelope form, padded size, nothing left plaintext) and leaves the budget to `plan`. That is sound
+  because finishing replaces values only at sealed paths and §3.3 binds no sealed value: the bound
+  data, and its measured length, are the ones plan accepted. A caller that finishes without planning
+  can still hand over a record over the cap; do not grow `finish` a second budget, give it the op
+  parts if that ever matters.
+- **A padded-size check belongs to the reader's state.** `Held` refuses a ciphertext whose
+  `c - 16` is no Padmé size as `bad_size`, so `open_plan` answers it before the cipher would fail
+  `bad_padding`, and `check` still says `bad_size` (§8.2). The keyless tests in `open_tests` build
+  their envelopes through `pad::padded_len` for the same reason.
+- **Blessing fixtures rewrites all of them.** `CHORUS_FIXTURES_BLESS=1` re-serialises every case
+  through `serde_json`'s sorted map, so 173 existing files picked up key-order diffs that had nothing
+  to do with the change. Bless only what you added (or restore the rest with
+  `git checkout-index -f -- <paths>`), and read the new `expect` before committing it.
+- **The gate lock can look like a hung test run.** `chorus-env-revisit-b.ps1` waits up to 12 minutes
+  while `F:\DunBuild\revisit-scratch\gate.lock` is fresh, and a gate process that dies mid-build
+  leaves the lock behind. Before debugging a `cargo`/`vitest` command that "hangs", check that file
+  and whether its pid is still alive.
+- **The worker's local AD builder takes one form.** `buildAdFromValues` now refuses a non-null
+  `boundJson` as `buildAd` refuses `bound`: both forms present used to mean one was silently
+  dropped, and a token table alone meant an AD with no bindings.
+- **A bound token takes its range from `bound_text`.** Only the spelling (no fraction, exponent,
+  leading zero, negative zero) is the wire's; the parsed value goes through the one bound-value judge,
+  so the canonical range has one answer for both forms.
+- **The sources guard looks for judgement, not a read.** A file-key member read is a rule copy only
+  where the value's length (or a comparison with 32) is judged; a forwarded read is not, and a
+  destructured alias or an assignment from the read is followed to its check. Keep every pattern
+  bounded: one unbounded `{...}` window still ran over every production source and took minutes.
+
+### 2026-11-29: fix round 6 - the writer returns only what every reader accepts, by construction
+
+- **One acceptance function and one limits function (`seal::op::accept`, `seal::op::limits`).**
+  Round 5 shared the per-field state read but still composed acceptance five times, and the limits
+  lived in three places, so the payload cap and the per-value `lp` limit were each missed by a writer
+  exit. Every writer exit and every reader now calls `accept`, whose `Reader` table is the only
+  place a state becomes an answer, and `limits` is the only place a limit is applied: the 256 KiB
+  payload cap (`op::MAX_PAYLOAD_BYTES`), the per-value `lp` limit and the 65 535 bound pairs
+  (`ad::ad_len`, which `ad::ad` asks before building), and the 8 MiB AD total (D-465). The source
+  scan `acceptance_and_limits_are_one_function_each` fails when either leaks into another function;
+  if you add a limit, put it in `limits`, not in a consumer.
+- **`finish` takes what `plan` took.** `finish(op, created, input, slots)`: `input` is the plan's
+  digest (`plan_input`, SHA-256 over the op's kind, identity parts, payload and creating op), so an
+  op changed between the two calls (an attachment added) is refused instead of finished into
+  envelopes that bind the old list. This supersedes round 5's note that `finish` cannot re-measure
+  the AD: it now runs the whole acceptance, bindings included, on its output. On the wire
+  `seal_op_plan` answers `{input, slots}` and `seal_op_finish(op, created, {input, slots})`.
+- **`plan` judges its own output.** It builds the record each slot will become with the smallest
+  envelope its value can take (a `k` envelope over the padded plaintext) and asks `accept` about
+  that, so a text that fits as plaintext but not once sealed is refused before anything is
+  encrypted. A `w` envelope is larger; `finish` measures the real one.
+- **The refill is a writer exit too.** `open_finish`'s output is a plaintext record a device plans
+  again, judged by the `Plain` reader: a refilled value that looks sealed is refused, since a plan
+  would keep it as an envelope rather than seal it as content.
+- **A reseal starts from plaintext (`seal::op::reseal`, `api::seal_op_reseal`, `sealOpReseal`).**
+  `plan` keeps a well-formed envelope already in the record, which is right for the `must_seal`
+  retry of fields this device sealed for this op, but a writer holds no keys to tell whether that
+  envelope is under the current epoch or binds the record's current values. After `stale_key` the
+  device calls `reseal` on its pending plaintext (or the op opened with `open`); handed a sealed op
+  it refuses with "a reseal starts from plaintext" instead of planning nothing and resending the
+  stale envelopes (r5 review finding 4; ENCRYPTION.md §8.2).
+- **A `w` envelope binds at most one `lp` of AD.** Each wrap carries the field's whole AD as
+  `lp(context)` (§3.5), so a message whose `attachments` list is just under one `lp` (5 461 ids)
+  seals `k` but can never seal `w`: `cipher::seal_w` refuses, and a hostile record carrying a `w`
+  envelope there failed every reader `open_failed` while plan and finish passed it. `limits` now
+  refuses that field `too_long` for writer and readers alike. The property test found it.
+- **The property test reports what it reached** (`every_writer_success_opens_with_the_reader`,
+  run with `--nocapture`): per kind, records sealed and opened vs skipped (with the reason), and per
+  class, writer successes vs refusals. It fails when a kind with a sealed path is never sealed or a
+  class never reaches the side it exists for, so a regression that makes `plan` refuse cannot turn
+  it into a no-op. Its last round carries every listed path, since the 1-in-3 picks never drew the
+  sealed fields of some kinds; `card.set` (SEALED_AHEAD) is generated by hand.
+- **`-0` and `0` plan to different digests.** The digest binds the op as written; the slots are
+  the same. A test comparing a whole plan across the two compares `.slots`.
+- **§3.6's file-key rule is part of `accept` (fix-r7 item 1).** Round 6 kept it as a separate
+  check in `plan` and in the readers, so a caller that sealed a bad `avatar_key` itself (§3.3's AD
+  does not depend on the sealed value, so the good record's plan gives the slots) got it back from
+  `finish`, and `open` refused the result. `accept` now refuses a plaintext file key (or a card's own
+  avatar key) that is not `b64(F)` for 32 bytes for the `Writer` and `Plain` readers: `plan`,
+  `reseal` and `finish` on their input, and the refill on its output. `open` asks the same `Plain`
+  acceptance about the values it opened (`opened_failures`), so a bad key still fails at its own
+  path. The one copy outside `accept` is `value_problem`, the rule exposed whole to the page's
+  WebCrypto opener, and the source scan allows exactly that. The shared vector
+  `ops_finish_attachment` finished a 3-byte key (`Fh3k`); it now finishes the 32-byte key the plan
+  and open vectors use, and the short key is `ops_finish_attachment_short_key_refused`.
+- **The refill measures (fix-r7 item 2).** `open_finish(op, created, opened)` takes the op's parts
+  and the creating op, as `open_plan` does, and asks `accept` with `Bind::Measure` on its input and
+  its output. Round 6's refill took only the kind and payload and skipped every binding, so a
+  sealed message one byte past one `lp` of `attachments` (or many quote items past the 8 MiB AD
+  total) refilled into a record `plan` and `reseal` refuse. On the wire it is
+  `seal_op_open_finish(op, created, slots)` (wasm `sealOpOpenFinish`, UniFFI, the page's
+  `sealOpOpenFinishJson(op, created, slots)`; `openOpPlanned` passes the creating op's text it
+  planned with). The source scan fails when any call of `accept` passes `Bind::Skip`, but the
+  server's keyless check, allowed by (file, function).
+- **`check` refuses past the cap before it classifies (fix-r7 item 3).** It used to classify the
+  payload and then hand the classification to `accept`, so an over-cap record got a full field walk
+  before its refusal, against §8.3. `check` now asks `accept(Reader::Server, …, None)` directly, and
+  `accept` applies the cap first; `check_classified` remains only for a test that passes a
+  fabricated classification.
+
+### 2026-12-03: E1 round 9 copied attachment compatibility
+
+The review pin, `4b4ea132`, was outside `main`. A first-party source scan found E1 whole-op
+sealing in core, boundary wrappers and fixtures. The Web and Android snapshot callers still
+emitted plaintext copies. There was no evidence of persisted E1 copies using the previous
+id-addressed coordinates. E1 fixtures use the signed §2.2 decimal positions and §3.3 binding
+order. E3/E5 own acceptance, projection and emission. If persisted copies using the old
+coordinates are discovered, resolve compatibility before using the new coordinates on those
+records.

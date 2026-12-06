@@ -1,0 +1,46 @@
+{
+  "args": [
+    "{\"kind\":\"message.forward\",\"scope\":\"space:spc_lanterns\",\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"payload\":{\"text\":\"Morning, all.\",\"forward_snapshot\":[{\"text\":\"a thought\",\"authors\":[\"mem_june\"],\"offset\":0,\"occurred_at\":1789999000000,\"message_id\":\"msg_4\",\"entities\":[],\"length\":8}],\"authors\":[\"mem_kai\",\"mem_june\"],\"quote\":{\"text\":\"Morning\",\"items\":[{\"text\":\"Good\",\"authors\":[\"mem_june\"],\"offset\":0,\"occurred_at\":1790000000000,\"message_id\":\"msg_3\",\"entities\":[],\"length\":4}],\"offset\":0,\"message_id\":\"msg_2\",\"entities\":[],\"length\":7},\"channel_id\":\"chg_general\",\"forward_of_id\":\"msg_0\",\"attachments\":[\"att_1\"]}}",
+    "forward_snapshot.0.text",
+    ""
+  ],
+  "description": "a forward snapshot binds the message values and then the source message, authors and time (ENCRYPTION 3.3)",
+  "expect": [
+    [
+      "account",
+      "acc_vayne"
+    ],
+    [
+      "channel_id",
+      "chg_general"
+    ],
+    [
+      "authors",
+      [
+        "mem_kai",
+        "mem_june"
+      ]
+    ],
+    [
+      "attachments",
+      [
+        "att_1"
+      ]
+    ],
+    [
+      "forward_snapshot.0.message_id",
+      "msg_4"
+    ],
+    [
+      "forward_snapshot.0.authors",
+      [
+        "mem_june"
+      ]
+    ],
+    [
+      "forward_snapshot.0.occurred_at",
+      1789999000000
+    ]
+  ],
+  "fn": "seal_bound"
+}

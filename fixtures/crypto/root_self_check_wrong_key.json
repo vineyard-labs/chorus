@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"account\":\"acc_vayne\",\"at\":\"019a1b2c3d4e-0007-00000001\",\"epoch\":5,\"exchange_spki\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEb_A7lJJBzh2t1DUZ5pYOCoW0GmmgXDKBA6orzhWUyhY8T3U6Vb8B3FP2wLDH7ueLQMb_fSWpbiKCuYnO9xwUSg\",\"kid\":\"AQIDBAUGBwgJCgsMDQ4PEA\",\"p\":\"ERITFBUWFxgZGhscHR4fIA\",\"reason\":\"signout\",\"sig\":\"hH9WFkFnQZnwdNczV0SZGjcA359B77joAlk6THIW6ztSxGNTePEKvvHI03vOJ2uwuPGhWfMKdZhpuvouyWZScg\",\"sign_spki\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVQ9HEAPz35fD31Bqx5f2ch-xoft7j2-D0iRJimXIjiQTYJPXAS5QmnNxXL0LAKPMD_S1wBs_-hlqsfsycDa45g\",\"signer\":\"self\",\"signing_spki\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEWRq3ceu8_W2cuQlNEGUordGmnUTCwfYn8InsWLnGGt-fTmq_DQRcDGk6PGitfJfKcr5k3vSib-zSY92YqSeA8A\"}"
+  ],
+  "description": "the same signature under G-e-1 does not verify: false",
+  "expect": false,
+  "fn": "seal_root_sig_check"
+}

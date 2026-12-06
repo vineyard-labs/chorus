@@ -1,0 +1,12 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"att_1\",\"kind\":\"attachment.create\",\"payload\":{\"alt_text\":\"A note\",\"blob_hash\":\"h1\",\"file_key\":\"Fh3k\",\"filename\":\"a.txt\",\"is_spoiler\":false,\"mime\":\"text/plain\",\"size\":-0,\"thumb_blob_hash\":\"h2\"},\"scope\":\"space:spc_lanterns\"}",
+    ""
+  ],
+  "description": "A bound value holding -0 is refused (bad_input), as a sealed one is: ENCRYPTION 3.4 lets a writer bind only integers in +-(2^53 - 1), and -0 has no text every platform reproduces (core bound it as \"-0.0\") (laneB F6, Opus 2)",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_op_plan"
+}

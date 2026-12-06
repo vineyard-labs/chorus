@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"account\":\"acc_vayne\",\"holders\":[\"acc_\\ud83d\\ude00\",\"acc_\\ufffd\"],\"kind\":\"shares\",\"kmac\":\"WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo\",\"private\":\"c2VhbGVkLXByaXZhdGUtaGFsZi0zMmJ5dGVzLWxvbmc\",\"public_spki\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVQ9HEAPz35fD31Bqx5f2ch-xoft7j2-D0iRJimXIjiQTYJPXAS5QmnNxXL0LAKPMD_S1wBs_-hlqsfsycDa45g\",\"rid\":\"rid_2\",\"threshold\":2}"
+  ],
+  "description": "holders are sorted by UTF-8 bytes: an astral name sorts after U+FFFD (ENCRYPTION 4.9)",
+  "expect": "HV1PbzAx-NxUQ7OGVACeV2w2lImqJsZtRsl18FiwfwE",
+  "fn": "seal_recovery_mac"
+}

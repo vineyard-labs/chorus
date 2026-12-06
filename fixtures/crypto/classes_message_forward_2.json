@@ -1,0 +1,58 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"kind\":\"message.forward\",\"payload\":{\"authors\":[\"mem_kai\"],\"channel_id\":\"chg_notes\",\"entities\":[],\"forward_of_id\":\"msg_5\",\"forward_snapshot\":[],\"poll\":{\"closes_at\":1790003600000,\"multiple\":true,\"options\":[{\"id\":\"a\",\"text\":\"Soup\"},{\"id\":\"b\",\"text\":\"Rice\"}],\"question\":\"Dinner?\"},\"quote\":{\"entities\":[],\"length\":1,\"message_id\":\"msg_5\",\"offset\":0,\"text\":\"x\"},\"text\":\"Vote!\"},\"scope\":\"space:spc_lanterns\"}"
+  ],
+  "description": "one realistic message.forward op (variant 2), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "authors",
+      "channel_id",
+      "forward_of_id",
+      "poll.closes_at",
+      "poll.multiple",
+      "poll.options.a.id",
+      "poll.options.b.id",
+      "quote.length",
+      "quote.message_id",
+      "quote.offset"
+    ],
+    "sealed": [
+      {
+        "field": null,
+        "path": "entities",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "poll.options.a.text",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "poll.options.b.text",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "poll.question",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "quote.entities",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "quote.text",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "text",
+        "rule": "space"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

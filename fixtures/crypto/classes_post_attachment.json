@@ -1,0 +1,57 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"pst_1\",\"kind\":\"post.attachment\",\"payload\":{\"alt_text\":\"A page\",\"blob_hash\":\"h11\",\"duration_ms\":null,\"file_key\":\"env8\",\"filename\":\"page.png\",\"height\":600,\"is_spoiler\":false,\"mime\":\"image/png\",\"size\":4096,\"thumb_blob_hash\":\"h12\",\"waveform\":null,\"width\":800},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic post.attachment op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "blob_hash",
+      "is_spoiler",
+      "size",
+      "thumb_blob_hash"
+    ],
+    "sealed": [
+      {
+        "field": null,
+        "path": "alt_text",
+        "rule": "item"
+      },
+      {
+        "field": null,
+        "path": "duration_ms",
+        "rule": "item"
+      },
+      {
+        "field": null,
+        "path": "file_key",
+        "rule": "item"
+      },
+      {
+        "field": null,
+        "path": "filename",
+        "rule": "item"
+      },
+      {
+        "field": null,
+        "path": "height",
+        "rule": "item"
+      },
+      {
+        "field": null,
+        "path": "mime",
+        "rule": "item"
+      },
+      {
+        "field": null,
+        "path": "waveform",
+        "rule": "item"
+      },
+      {
+        "field": null,
+        "path": "width",
+        "rule": "item"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

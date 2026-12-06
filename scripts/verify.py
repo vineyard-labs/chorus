@@ -233,7 +233,15 @@ def main():
     android = '--android' in sys.argv
     perf = '--perf' in sys.argv
     stages = set(EVERYTHING)
-    changed = next((a for a in sys.argv if a == '--changed' or a.startswith('--changed=')), None)
+    # The bare flag defaults to main. A following option belongs to the gate, not the revision.
+    changed = None
+    if '--changed' in sys.argv:
+        at = sys.argv.index('--changed')
+        changed = '--changed='
+        if at + 1 < len(sys.argv) and not sys.argv[at + 1].startswith('-'):
+            changed = '--changed=' + sys.argv[at + 1]
+    if changed is None:
+        changed = next((a for a in sys.argv if a.startswith('--changed=')), None)
     if changed:
         base = changed.partition('=')[2] or 'main'
         paths = changed_paths(base)
@@ -249,9 +257,15 @@ def main():
             run(['npm', 'test'], cwd=editor)
     run([sys.executable, 'scripts/projection-check.py'])
     run([sys.executable, 'scripts/api-check.py'])
+    # this script's own tests (its argument parsing, scripts/test_verify.py): cheap, so every run
+    run([sys.executable, '-m', 'unittest', 'discover', '-s', 'scripts', '-p', 'test_*.py'])
     if 'rust' in stages:
         run(['cargo', 'fmt', '--all', '--check'])
         run(['cargo', 'clippy', '--workspace', '--all-targets', '--', '-D', 'warnings'])
+        # core's default feature set must build and pass on its own: a workspace-wide `cargo test`
+        # unifies features across members, so a module that only exists behind `seal` can be
+        # missing from the default target and nothing notices (F3 A3)
+        run(['cargo', 'test', '-p', 'chorus-core', '--lib'])
         if quick:
             profile, env = 'dev', {'CHORUS_SIM_SEEDS': '50', 'PROPTEST_CASES': '64'}
         elif '--release' in sys.argv:

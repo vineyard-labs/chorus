@@ -1,0 +1,12 @@
+{
+  "args": [
+    "EREREREREREREREREREREQ",
+    "Y2hvcnVzLW1hYy8xAAAGZGV2aWNlAAphY2NvdW50OmExAAJkMQBbMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEaxfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpZP40Li_hp_m47n60p8D54WK84zV2sxXs7LtkBoN79R9Q"
+  ],
+  "description": "an HMAC key of 16 bytes is bad_length: Kmac is 32 bytes",
+  "expect": {
+    "error": true,
+    "message": "bad_length"
+  },
+  "fn": "seal_mac"
+}

@@ -1173,6 +1173,10 @@ fn ranges(p: &Value) -> Result<(), OpError> {
 /// Shared-space permissions (SPEC §5.1, D-047, D-133); the rule is [`crate::perms`].
 pub use crate::perms::PERMISSIONS;
 
+/// ENCRYPTION §2's field classes (§2.1 names them `op::SEALED` and `op::PLAIN_PATHS`); the tables
+/// and the completeness test live in [`crate::seal::classes`].
+pub use crate::seal::classes::{KeyRule, PLAIN_PATHS, SEALED};
+
 /// What a `space.set_sharing` payload may say (D-133), each LWW per (space, account, field).
 pub const SHARING_FIELDS: &[&str] = &["member_names", "fronts", "fronts_delay_min"];
 

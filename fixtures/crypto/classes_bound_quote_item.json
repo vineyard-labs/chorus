@@ -1,0 +1,46 @@
+{
+  "args": [
+    "{\"kind\":\"message.send\",\"scope\":\"space:spc_lanterns\",\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"payload\":{\"text\":\"Morning, all.\",\"authors\":[\"mem_kai\",\"mem_june\"],\"quote\":{\"text\":\"Morning\",\"items\":[{\"text\":\"Good\",\"authors\":[\"mem_june\"],\"offset\":0,\"occurred_at\":1790000000000,\"message_id\":\"msg_3\",\"entities\":[],\"length\":4}],\"offset\":0,\"message_id\":\"msg_2\",\"entities\":[],\"length\":7},\"channel_id\":\"chg_general\",\"attachments\":[\"att_1\"]}}",
+    "quote.items.0.text",
+    ""
+  ],
+  "description": "a quote item binds the message values and then its own message, authors and time (ENCRYPTION 3.3)",
+  "expect": [
+    [
+      "account",
+      "acc_vayne"
+    ],
+    [
+      "channel_id",
+      "chg_general"
+    ],
+    [
+      "authors",
+      [
+        "mem_kai",
+        "mem_june"
+      ]
+    ],
+    [
+      "attachments",
+      [
+        "att_1"
+      ]
+    ],
+    [
+      "quote.items.0.message_id",
+      "msg_3"
+    ],
+    [
+      "quote.items.0.authors",
+      [
+        "mem_june"
+      ]
+    ],
+    [
+      "quote.items.0.occurred_at",
+      1790000000000
+    ]
+  ],
+  "fn": "seal_bound"
+}

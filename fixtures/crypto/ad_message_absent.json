@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"bound\":[[\"account\",\"a1\"],[\"channel_id\",null],[\"authors\",[\"a1\"]],[\"attachments\",[]]],\"path\":\"text\",\"row\":\"m1\",\"scope\":\"space:s1\",\"table\":\"message\"}"
+  ],
+  "description": "a missing channel binds null",
+  "expect": "Y2hvcnVzLXNlYWwvMQAACHNwYWNlOnMxAAdtZXNzYWdlAAJtMQAEdGV4dAAEAAdhY2NvdW50AAQiYTEiAApjaGFubmVsX2lkAARudWxsAAdhdXRob3JzAAZbImExIl0AC2F0dGFjaG1lbnRzAAJbXQ",
+  "fn": "seal_ad"
+}

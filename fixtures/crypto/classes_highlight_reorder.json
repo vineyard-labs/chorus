@@ -1,0 +1,15 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"mem_kai\",\"kind\":\"highlight.reorder\",\"payload\":{\"post_id\":\"pst_1\",\"profile_member_id\":\"mem_kai\",\"sort_key\":\"f0001\"},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "one realistic highlight.reorder op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "post_id",
+      "profile_member_id",
+      "sort_key"
+    ],
+    "sealed": []
+  },
+  "fn": "seal_classify"
+}

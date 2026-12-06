@@ -1,0 +1,11 @@
+{
+  "args": [
+    "[]"
+  ],
+  "description": "combining no shares at all is not enough",
+  "expect": {
+    "error": true,
+    "message": "not_enough"
+  },
+  "fn": "seal_shamir_combine"
+}

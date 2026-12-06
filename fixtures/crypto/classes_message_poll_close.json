@@ -1,0 +1,13 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"kind\":\"message.poll_close\",\"payload\":{\"channel_id\":\"chg_general\"},\"scope\":\"space:spc_lanterns\"}"
+  ],
+  "description": "one realistic message.poll_close op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "channel_id"
+    ],
+    "sealed": []
+  },
+  "fn": "seal_classify"
+}

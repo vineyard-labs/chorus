@@ -1,0 +1,8 @@
+{
+  "args": [
+    "{\"bound\":[[\"avatar_blob\",\"hh\"]],\"path\":\"card\",\"row\":\"s1|member|m1\",\"scope\":\"space:s1\",\"table\":\"card\"}"
+  ],
+  "description": "a card binds the avatar blob it came with",
+  "expect": "Y2hvcnVzLXNlYWwvMQAACHNwYWNlOnMxAARjYXJkAAxzMXxtZW1iZXJ8bTEABGNhcmQAAQALYXZhdGFyX2Jsb2IABCJoaCI",
+  "fn": "seal_ad"
+}

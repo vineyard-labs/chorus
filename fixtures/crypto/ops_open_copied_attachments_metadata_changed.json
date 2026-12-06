@@ -1,0 +1,26 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_destination\",\"entity_id\":\"copy_destination\",\"kind\":\"message.forward\",\"payload\":{\"attachments\":[\"original-id\"],\"authors\":[\"writer\",\"other\"],\"channel_id\":\"ch1\",\"forward_of_id\":\"old\",\"forward_snapshot\":[{\"attachments\":[{\"account_id\":\"acc_e\",\"blob_hash\":\"he\",\"filename\":{\"$s\":1,\"c\":\"24NFOaoYwzu-CqU_CFufBuv7lAZVitI8n8x8ETMPtRMrOvZHq6k2Dc8We5ajZrbP\",\"k\":\"Ep8iwQW6TeWFmBzL2jsBVg\",\"n\":\"IiIiIiIiIiIiIiIi\"},\"id\":\"forwarded-a\",\"size\":13},{\"account_id\":\"acc_f\",\"blob_hash\":\"hf\",\"file_key\":{\"$s\":1,\"c\":\"FtzD4MIv-Qqz0MGyPh9ZFGmqsLT9eIOtZT0ddy2_D0wckK-QZvUHfbruwGBoYjMh83b7J2Esz6Ozd4UejREzBA\",\"k\":\"Ep8iwQW6TeWFmBzL2jsBVg\",\"n\":\"JCQkJCQkJCQkJCQk\"},\"filename\":{\"$s\":1,\"c\":\"LudkzcSVifhdq2K5fFFXovb1F_udWSJQX1OgBzTffidpP8K1fG538RTzmWc4DtvG\",\"k\":\"Ep8iwQW6TeWFmBzL2jsBVg\",\"n\":\"IyMjIyMjIyMjIyMj\"},\"id\":\"0\",\"size\":12,\"thumb_blob_hash\":\"tf\"}],\"authors\":[\"source\"],\"message_id\":\"old\",\"occurred_at\":13},{\"authors\":[],\"message_id\":\"unused-f\",\"occurred_at\":15}],\"quote\":{\"attachments\":[{\"account_id\":\"acc_a\",\"blob_hash\":\"hash_changed\",\"filename\":{\"$s\":1,\"c\":\"5HDtOSWOB718-m9Ba8C96EMMjcF5HeAd0j69Y06dD5si3eCXBSUcu1dzFfAsGSci\",\"k\":\"Ep8iwQW6TeWFmBzL2jsBVg\",\"n\":\"Hh4eHh4eHh4eHh4e\"},\"id\":\"quoted\",\"size\":7},{\"account_id\":\"acc_b\",\"blob_hash\":\"hb\",\"filename\":{\"$s\":1,\"c\":\"lXT__Phj8IJzip-Vk09KhcRWV_I-_MDfscYSY7EFCrau8peR4MzKmSNuNXEvvlkJ\",\"k\":\"Ep8iwQW6TeWFmBzL2jsBVg\",\"n\":\"Hx8fHx8fHx8fHx8f\"},\"id\":\"0\",\"size\":8,\"thumb_blob_hash\":\"tb\"}],\"items\":[{\"authors\":[\"unused\"],\"message_id\":\"unused-q\",\"occurred_at\":3},{\"attachments\":[{\"account_id\":\"acc_changed\",\"blob_hash\":\"hc\",\"filename\":{\"$s\":1,\"c\":\"tmp8mcXeYAAYJw3LaOAJH2acI_2RzTnvsw4xHiC1bIVdR5l1I7iBHVG6n8DOnX-0\",\"k\":\"Ep8iwQW6TeWFmBzL2jsBVg\",\"n\":\"ICAgICAgICAgICAg\"},\"id\":\"0\",\"size\":9,\"thumb_blob_hash\":\"tc\"},{\"account_id\":\"acc_d\",\"blob_hash\":\"hd\",\"filename\":{\"$s\":1,\"c\":\"LVEqALH-J_0NEbQVWMdjCjIXRUkCEok1wZiSFx3OuPqco7kZJA5oXHYaUjuikYB9\",\"k\":\"Ep8iwQW6TeWFmBzL2jsBVg\",\"n\":\"ISEhISEhISEhISEh\"},\"id\":\"quoted-item\",\"size\":10}],\"authors\":[\"quote-author\"],\"message_id\":\"q-item\",\"occurred_at\":11}],\"message_id\":\"q-root\"}},\"scope\":\"space:s1\"}",
+    "",
+    "{\"space\":[\"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI\"]}"
+  ],
+  "description": "Changing independently bound metadata in one row at each copied location fails authentication at those three fields.",
+  "expect": {
+    "ok": false,
+    "failures": [
+      [
+        "forward_snapshot.0.attachments.0.filename",
+        "open_failed"
+      ],
+      [
+        "quote.attachments.0.filename",
+        "open_failed"
+      ],
+      [
+        "quote.items.1.attachments.0.filename",
+        "open_failed"
+      ]
+    ]
+  },
+  "fn": "seal_op_open"
+}

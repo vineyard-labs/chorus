@@ -1,0 +1,35 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"fed_vents\",\"kind\":\"feed.set\",\"payload\":{\"description\":null,\"name\":\"Therapy notes\",\"query\":\"in:\\\"therapy notes\\\"\",\"query_ast\":{\"op\":\"in\",\"value\":\"therapy notes\"},\"visibility\":{\"mode\":\"private\"}},\"scope\":\"account:acc_vayne\"}"
+  ],
+  "description": "a feed's in: operand holds the typed channel name until a device resolves it to an id, so it is sealed like a from: name (ENCRYPTION 2.2, 6.7)",
+  "expect": {
+    "plain": [
+      "query_ast.op",
+      "visibility"
+    ],
+    "sealed": [
+      {
+        "field": "visibility",
+        "path": "description",
+        "rule": "audience"
+      },
+      {
+        "field": "visibility",
+        "path": "name",
+        "rule": "audience"
+      },
+      {
+        "field": "visibility",
+        "path": "query",
+        "rule": "audience"
+      },
+      {
+        "field": "visibility",
+        "path": "query_ast.value",
+        "rule": "audience"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

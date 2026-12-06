@@ -1,0 +1,11 @@
+{
+  "args": [
+    "MDkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDIgACaxfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpY"
+  ],
+  "description": "kid_public takes the canonical SPKI only; a compressed encoding is bad_point",
+  "expect": {
+    "error": true,
+    "message": "bad_point"
+  },
+  "fn": "seal_kid_public"
+}

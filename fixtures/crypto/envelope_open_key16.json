@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"ad\":\"Y2hvcnVzLXNlYWwvMQAACmFjY291bnQ6YTEAB21lc3NhZ2UAAm0xAAR0ZXh0AAQAB2FjY291bnQABCJhMSIACmNoYW5uZWxfaWQABCJjMSIAB2F1dGhvcnMABlsiYTEiXQALYXR0YWNobWVudHMAAltd\",\"envelope\":{\"$s\":1,\"c\":\"NduO_VmkY8EzvO6Kqa4WJlbG7xB-B3vNmH_M6BB9agMMaRepGWPtCt50it7EwtW9\",\"k\":\"0sZvhVnrQKNe6Dgp8XsBgQ\",\"n\":\"oaGhoaGhoaGhoaGh\"},\"keys\":[\"EREREREREREREREREREREQ\"]}"
+  ],
+  "description": "a held key of 16 bytes is bad_length, not no_key",
+  "expect": {
+    "error": true,
+    "message": "bad_length"
+  },
+  "fn": "seal_open"
+}

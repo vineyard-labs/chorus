@@ -34,7 +34,7 @@ not start work the table gives the other lane.
 
 | | Lane A | Lane B |
 | --- | --- | --- |
-| Thread | `43388fe1-ceab-4225-8c03-4c7e4d0f9a42` (Decisions Revisit Rearchitecture) | *(lane B writes its id here in its first commit)* |
+| Thread | `43388fe1-ceab-4225-8c03-4c7e4d0f9a42` (Decisions Revisit Rearchitecture) | `6c58be75-405d-49ec-b3be-9cd019d3fac1` (Build Track E Encryption) |
 | Claude account | Claude (`claudeAgent`) | Claude Foxglove (`claudeAgent_fox`) |
 | Worktree | `C:\Users\pcuser\.t3\worktrees\Chorus\t3-3804a7ea-b3108edbfb0de0fa` | `C:\Users\pcuser\.t3\worktrees\Chorus\t3-3be954fe-e05516ad7f6e1ce8` (the E0 checkout, reused) |
 | Branch | `t3/decisions-revisit-rearchitecture`, the **integration branch** | `t3/revisit-lane-e`, cut from the integration branch |
@@ -253,13 +253,108 @@ Learned so far:
 
 ## 8. Lane B: next step
 
+**Start here:** `docs/handoff/revisit-lane-b-handoff.md` (written 2026-11-16 by the lane B orchestrator).
+
 *(lane B keeps this current: slice, next concrete step, files touched, what is half-done)*
 
-- E0b not started: revise `docs/ENCRYPTION.md` for `encryption-review-triage.md`. Check the
-  "Not checked" rows first. Design with Opus, then have the revision reviewed by a model that is
-  not Claude or Gemini 4 Argon's own draft (Codex `gpt-6-astra` at high is untried here and a fair
-  first use). Record changed decisions in D-220 onward and amend D-170 to D-179 where they change.
-  Then E1.
+- **The design is now signed off in stages** (2026-11-16, 10:50; the plan and the reasons are
+  the last section of `docs/handoff/encryption-review-triage.md`, the board rows are E0b to E0e).
+  Round 3 (D-254 to D-259) was re-reviewed by Hydrogen xHigh (`encryption-r3-part1.md`,
+  `-part2.md` under `F:/DunBuild/revisit-scratch/reviews/`): 21 findings, 12 of them rules that
+  honest devices cannot follow, again in the same two areas (whose word counts in an account
+  after a root change; the space key chain). So: stage 1 (roots, devices, recovery with the
+  code, account-private data: what E2 and E3 need) is rewritten now as round 4 by the lane's
+  Claude Opus, D-300 to D-304 (lane B's numbers are D-300 to D-339 from here): the root record
+  is the roster, what is born with a root travels inside it, a reset does not freeze devices,
+  an internal space with no guest seals under `P`. Stages 2 (audiences, before E4), 3 (spaces,
+  before E5) and 4 (sealing in place, friends, tokens) are marked "not signed off" in the
+  document; the direction for 2 and 3 is written in the triage file.
+- **After round 4:** two independent reviews of stage 1 only (Hydrogen xHigh in bounded parts
+  and Codex `gpt-6-astra`, neither seeing the other's notes: the owner's rule for critical work,
+  contract §5), fix, tick E0b, then E2.
+- **E1's code is under the same two-reviewer rule** (running since 10:40): seven bounded
+  Hydrogen tasks (`e1-code-h1a.md`, `h1b`, `h2`, `h3`, `hw1`, `hw2`, `hw3` in the reviews folder)
+  and two Astra tasks (`e1-code-astra-rust.md`, `e1-code-astra-web.md`). The shared brief is
+  `reviews/briefs/e1-code-review-common.txt`. Done at 11:10 except Astra, which stopped at its
+  usage limit after 13 findings (back at 14:05; read what it adds when it resumes). Nothing
+  breaks the claim. Both families found the same main faults: `cipher::open` stops at the first
+  held key of a `w` envelope instead of trying the next; `$s: 0` reads as "newer version";
+  compressed SPKI accepted; unbounded work in `shamir::recover` and `file::plan`; overflow in
+  the padding arithmetic; JavaScript canonical JSON differs from serde_json for fractions, big
+  integers and lone surrogates. The orchestrator's decision on each of the 16 items, test first,
+  is the brief `reviews/briefs/e1-fixes.txt`: give it to DeepSeek **when E1c has finished** (same
+  checkout), then gate, then `READY` for E1. Decided against two findings: readers keep
+  refusing an unsorted wrap list (the document is being changed to say so, D-305), and a
+  repeated JSON member is not an error (the last one stands in every parser used). Astra's
+  point that the web module must take `CryptoKey` handles, not raw secrets, is E2's first job.
+- **DeepSeek in parallel** (owner, 2026-11-16 11:20: use it for much more, it runs long without
+  help). Lane B's side worktrees are made by T3 (`delegate_task` with `isolation: "worktree"`)
+  and each has its own environment script: `F:\DunBuild\chorus-env-revisit-b2.ps1`, `-b3.ps1`,
+  `-b4.ps1` (b4 unused). Running or queued, each thread listed in lane B's thread:
+  - **b2:** the 16 review fixes (`reviews/briefs/e1-fixes.txt`), then, queued in the same
+    thread, E1g: the web seal module on `CryptoKey` handles with raw keys only in a vector
+    adapter (§4.10; Astra's integration finding).
+  - **b3:** E1d-1: `op::SEALED`, `PLAIN_PATHS`, the completeness test over `CATALOGUE` and the
+    fuzzers, `seal::coordinates`, `seal::bound_values`, `classes_*` vectors. It is told to add
+    only new files and one new block in `api.rs`, and to list every place where §2.2 and the op
+    catalogue disagree.
+  - **lane B's own checkout:** E1c, then, queued in the same thread, E1f: by-hand measurements
+    of sealing cost (5 000 envelopes in Rust and on WebCrypto, sizes before and after deflate,
+    files, library sizes) written to `F:\DunBuild\revisit-scratch\laneB-e1f-measurements.md`
+    for the orchestrator to copy into NOTES.
+  - **Merging:** each side worktree commits on its own branch; the orchestrator cherry-picks
+    onto `t3/revisit-lane-e` (b2 first, then b3; conflicts are expected only in `api.rs` and the
+    conformance tests' tables), runs the gate through the lock, and has the two reviewer
+    families look at b3's tables before `READY`. C: had 3.8 GB free when they started: each
+    worktree's `web/node_modules` costs about 0.4 GB; remove finished worktrees.
+  - **Next for DeepSeek once round 4 has landed and been reviewed:** E1a-3 (stage 1's
+    statements in code: the root statement with `self`, `chain`, `mac` and the roster, device,
+    recovery and link statements, approval tags and proof, the recovery secret layout,
+    `seal_sig`, fingerprints, with vectors), then E2's pieces.
+- **E1, built so far** (all through the full gate on 2026-11-16, 05:30, before the rebase):
+  - 227fa23c* `seal` and `keys` in `chorus-core`, ciphers behind the `seal` feature, anchored on
+    published answers (Opus). (*hashes changed at the rebase; `git log --grep E1a`.)
+  - 9a6e4331*, f3d56683* the api layer (31 functions), `tests/seal_known_answers.rs` against
+    values computed independently in Python, 97 vectors in `fixtures/crypto/`, `seal` on in
+    `chorus-ffi` (DeepSeek V4.1 Flash; no independent answer disagreed with the core).
+  - Android unit tests need the generated UniFFI bindings (`scripts/build-android-core.ps1`,
+    output ignored by git); a fresh worktree fails `:core-bridge:compileDebugUnitTestKotlin`
+    without them.
+- **E1b, done (DeepSeek V4.1 Flash; gate passed through the lock, 787 web tests):** wasm exports of the layout functions,
+  `web/src/lib/seal/` on WebCrypto written from the document and the vectors (it is told not to
+  read `seal/cipher.rs` or `keys/crypto.rs`), a vitest that runs every file of
+  `fixtures/crypto/`, and the service worker's own small opener. Its list of vectors it could
+  not reproduce from the document is the independent check of §3 and §4.9.
+- **E1, running: E1c (DeepSeek V4.1 Flash):** UniFFI exports of the 31 sealing functions and
+  `SealConformanceTest` in `android/core-bridge` running every file of `fixtures/crypto/`.
+- **E1, next, one writer per path at a time:**
+  - E1a-3: what round 2 and 3 changed in §4.9: the MAC and signature purposes with their
+    fields, root statements, `seal_sig`, secret codes with tags and proof, the recovery secret
+    layout, fingerprints, release records; vectors `mac_*`, `sig_*`, `code_*`, `recovery_*`,
+    `fingerprint_*`, `release_*`. After round 3 lands.
+  - E1d: `op::SEALED` and the classes test, `seal::coordinates`, plan, finish, open and check,
+    `authors` and `attachments` in `REVISE_IMMUTABLE_FIELDS`, the fuzzers.
+  - E1e: `keys::due`, the chains, the race (`fixtures/keys/`). Only when the space chain is
+    settled; the account half can go first.
+  - E1f: §10's measurements into NOTES; `READY`.
+- **Models, as lane B has found them:** DeepSeek V4.1 Flash followed a 30-function api
+  contract over someone else's code, wrote and read back 97 vectors, found and fixed the
+  missing generated bindings that broke the Android stage, and reported its own slip; it asks
+  before overwriting another writer's files. Gemini 4 Hydrogen xHigh, given under 400 lines and
+  a list of findings to re-attack, returned 24 concrete findings with steps, of which the
+  orchestrator found none wrong on reading. `gpt-6-astra` (high) reviewed the whole document in
+  two tasks without trouble and its findings were the most fundamental.
+- **From lane A:** migrations 0026 and 0027 are taken (lane B's first is 0028 or later, numbered
+  at the rebase before `READY`); a new op kind that changes which earlier ops an account can see
+  must invalidate in `digests.rs` (send `CONTRACT`); `crates/chorus-server/src/app/sync.rs` is
+  being rewritten, so `hello`/`caps` work for E2 needs `CONTRACT` and lane A's `MERGED` first;
+  IDENTITY.md needs `card.set` to carry a heir selector (plain) and a row key that tells
+  selectors apart, and `front.change` v2 seals `annotation` at
+  `entries.<subject_type>:<subject_id>.annotation` (IDENTITY §3.2, §4.8): take these into
+  ENCRYPTION §2.2, §3.3 and §4.5 before E4, and answer with `CONTRACT` if §3.3's row key
+  disagrees.
+- The Claude Foxglove window lasts about 45 minutes with one Opus child and the orchestrator
+  working; it was empty from about 01:15 to 05:30 on 2026-11-16.
 
 ## 8a. Lane A's parallel DeepSeek lanes (2026-11-16)
 

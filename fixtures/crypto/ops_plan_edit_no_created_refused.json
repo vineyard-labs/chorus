@@ -1,0 +1,12 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_june\",\"entity_id\":\"msg_1\",\"kind\":\"message.edit\",\"payload\":{\"entities\":[],\"message_id\":\"msg_1\",\"text\":\"Morning, all!\"},\"scope\":\"space:spc_lanterns\"}",
+    ""
+  ],
+  "description": "an edit without its creating op is refused (bad_input): its envelopes bind the item it edits, and planning with the edit's own payload and account would seal a revision no reader can open (ENCRYPTION 3.3)",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_op_plan"
+}

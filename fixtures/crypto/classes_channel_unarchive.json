@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"chg_general\",\"kind\":\"channel.unarchive\",\"payload\":{},\"scope\":\"space:spc_lanterns\"}"
+  ],
+  "description": "one realistic channel.unarchive op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [],
+    "sealed": []
+  },
+  "fn": "seal_classify"
+}

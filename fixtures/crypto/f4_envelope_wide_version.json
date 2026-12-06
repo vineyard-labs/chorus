@@ -1,0 +1,11 @@
+{
+  "args": [
+    "{\"$s\":9007199254740992,\"n\":\"!\"}"
+  ],
+  "description": "A newer version is reported before a malformed nonce.",
+  "expect": {
+    "error": true,
+    "message": "newer_version"
+  },
+  "fn": "seal_envelope_check"
+}

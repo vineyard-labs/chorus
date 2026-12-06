@@ -274,7 +274,9 @@ const MANAGED_FIELDS: &[&str] = &[
     "deleted_by_member_id",
 ];
 
-/// Structural fields set when a message or post is created and never altered by an edit.
+/// Structural fields set when a message or post is created and never altered by an edit. `authors`
+/// and `attachments` are here because a sealed value's associated data binds them (ENCRYPTION §3.3):
+/// an edit's envelopes bind the creating op's values, so the projected row must keep them.
 const REVISE_IMMUTABLE_FIELDS: &[&str] = &[
     "message_id",
     "post_id",
@@ -289,6 +291,8 @@ const REVISE_IMMUTABLE_FIELDS: &[&str] = &[
     "sent_offline",
     "poll",
     "handover",
+    "authors",
+    "attachments",
 ];
 
 /// Apply one op to a projection (the body of [`project`]; also used by the incremental
@@ -535,5 +539,65 @@ fn special(p: &mut Projection, o: &Op, payload: &Map<String, Value>, reads: &mut
             set_fields(p, "pref", &id, o.hlc, &one("value", v)).exists = true;
         }
         _ => p.opaque += 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hlc::Hlc;
+    use crate::id::new_id;
+    use crate::op::Op;
+    use crate::time::TimeSource;
+
+    fn op(kind: &str, scope: &str, entity: &str, payload: Value) -> Op {
+        Op {
+            id: new_id(1_790_000_000_000, [1; 10]),
+            kind: kind.into(),
+            v: 1,
+            scope: scope.into(),
+            entity_id: Some(entity.into()),
+            hlc: Hlc::new(1, 0, 1),
+            device_at: 1_790_000_000_000,
+            tz_offset_min: 0,
+            mono: None,
+            boot_id: None,
+            time_source: TimeSource::Auto,
+            seen_seq: 0,
+            member_id: None,
+            payload,
+            seq: None,
+            account_id: Some("acc".into()),
+            device_id: Some("dev".into()),
+            occurred_at: None,
+            received_at: None,
+        }
+    }
+
+    /// ENCRYPTION §3.3: an edit's envelopes bind the creating op's values, so an edit can never
+    /// change `authors` or `attachments`; the projected row keeps the create's.
+    #[test]
+    fn an_edit_cannot_change_authors_or_attachments() {
+        let scope = format!("space:{}", new_id(1_790_000_000_000, [9; 10]));
+        let message = new_id(1_790_000_000_000, [3; 10]);
+        let sent = op(
+            "message.send",
+            &scope,
+            &message,
+            json!({"channel_id": "ch1", "authors": ["a1"], "attachments": ["att1"], "text": "hi", "entities": []}),
+        );
+        let mut edit = op(
+            "message.edit",
+            &scope,
+            &message,
+            json!({"message_id": message.clone(), "authors": ["a2"], "attachments": ["att2"], "text": "hi!", "entities": []}),
+        );
+        edit.id = new_id(1_790_000_000_001, [2; 10]);
+        edit.hlc = Hlc::new(2, 0, 1);
+        let p = project([&sent, &edit]);
+        let row = p.row("message", &message).unwrap();
+        assert_eq!(row.fields["authors"], json!(["a1"]));
+        assert_eq!(row.fields["attachments"], json!(["att1"]));
+        assert_eq!(row.fields["text"], json!("hi!"), "the words still change");
     }
 }

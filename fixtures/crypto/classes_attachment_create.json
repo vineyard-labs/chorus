@@ -1,0 +1,57 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"att_1\",\"kind\":\"attachment.create\",\"payload\":{\"alt_text\":\"A lamp\",\"blob_hash\":\"h9\",\"duration_ms\":3200,\"file_key\":\"env6\",\"filename\":\"photo.jpg\",\"height\":768,\"is_spoiler\":false,\"mime\":\"image/jpeg\",\"size\":20480,\"thumb_blob_hash\":\"h10\",\"waveform\":\"AAAA\",\"width\":1024},\"scope\":\"space:spc_lanterns\"}"
+  ],
+  "description": "one realistic attachment.create op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "blob_hash",
+      "is_spoiler",
+      "size",
+      "thumb_blob_hash"
+    ],
+    "sealed": [
+      {
+        "field": null,
+        "path": "alt_text",
+        "rule": "attached"
+      },
+      {
+        "field": null,
+        "path": "duration_ms",
+        "rule": "attached"
+      },
+      {
+        "field": null,
+        "path": "file_key",
+        "rule": "attached"
+      },
+      {
+        "field": null,
+        "path": "filename",
+        "rule": "attached"
+      },
+      {
+        "field": null,
+        "path": "height",
+        "rule": "attached"
+      },
+      {
+        "field": null,
+        "path": "mime",
+        "rule": "attached"
+      },
+      {
+        "field": null,
+        "path": "waveform",
+        "rule": "attached"
+      },
+      {
+        "field": null,
+        "path": "width",
+        "rule": "attached"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}

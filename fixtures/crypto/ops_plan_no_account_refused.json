@@ -1,0 +1,12 @@
+{
+  "args": [
+    "{\"account_id\":null,\"entity_id\":\"msg_1\",\"kind\":\"message.send\",\"payload\":{\"authors\":[\"mem_kai\"],\"channel_id\":\"chg_general\",\"entities\":[],\"text\":\"hi\"},\"scope\":\"space:spc_lanterns\"}",
+    ""
+  ],
+  "description": "a message that binds its account cannot be planned without one (bad_input): a local op has no account until ingest stamps the session account, so a plan made in that state would bind null and no reader of the stamped op could open it (ENCRYPTION 3.3)",
+  "expect": {
+    "error": true,
+    "message": "bad_input"
+  },
+  "fn": "seal_op_plan"
+}

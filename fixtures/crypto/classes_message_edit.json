@@ -1,0 +1,35 @@
+{
+  "args": [
+    "{\"account_id\":\"acc_vayne\",\"entity_id\":\"msg_1\",\"kind\":\"message.edit\",\"payload\":{\"cw\":null,\"entities\":[],\"mentions\":[],\"message_id\":\"msg_1\",\"segments\":[{\"authors\":[\"mem_kai\"],\"length\":13,\"offset\":0}],\"text\":\"Morning, all!\"},\"scope\":\"space:spc_lanterns\"}"
+  ],
+  "description": "one realistic message.edit op (variant 1), classified: which payload paths are sealed and which are plain (ENCRYPTION §2.2)",
+  "expect": {
+    "plain": [
+      "mentions",
+      "message_id"
+    ],
+    "sealed": [
+      {
+        "field": null,
+        "path": "cw",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "entities",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "segments",
+        "rule": "space"
+      },
+      {
+        "field": null,
+        "path": "text",
+        "rule": "space"
+      }
+    ]
+  },
+  "fn": "seal_classify"
+}
