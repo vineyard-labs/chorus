@@ -558,6 +558,8 @@ shows parts' posts only on its own devices (D-452). Feeds, lists, relationships,
 | Rule | Decision | Gate | W |
 | --- | --- | --- | --- |
 | Internal, shared and DM spaces; messages sent as members | D-006 | G2 | |
+| The `seal1` version gate: a sealed account's device below it writes nothing (every push, plain spaces, read marks and own prefs included; live and in a restore replay) and is sent no op holding an envelope (a device filter beside `read::receives`, §4.1, not an access rule) | D-487, D-503 (ENCRYPTION §9.1) | G1 (`SealGate`) | |
+| Stage 1's key records: shape, a device of the owning account, references to its applied state | ENCRYPTION §4.8, D-504 | G0, G1, G5 (`Key*`) | |
 | Asides only the sending system sees | D-010, D-160 | item rule; G8 `aside` | |
 | Chosen-member audience on a message | D-010, D-265 | item rule (account; `find` audience) | W (`see_messages`) |
 | Roles, channel and space overrides | D-047, D-160 | G2, G8 | W (channel over space) |
