@@ -403,6 +403,13 @@ fn world() -> World {
          VALUES ('ic','device',?1,'dev-a',0,9999999999999,1,0)",
         [A],
     );
+    // E2a: the device invite's Link (ENCRYPTION §5.2 step 6), the root wrapped under its secret
+    exec(
+        &w.c,
+        "INSERT INTO device_link(code_hash,account_id,link,link_kid,state,device_id,created_at)
+         VALUES ('ic',?1,'zqxalink','AAAAAAAAAAAAAAAAAAAAAA','pending',NULL,0)",
+        [A],
+    );
     exec(
         &w.c,
         "INSERT INTO post_alert(subscriber_account_id,member_id,owner_account_id,status,created_at) VALUES (?1,?2,?3,'active',0)",

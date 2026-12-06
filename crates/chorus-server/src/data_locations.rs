@@ -372,6 +372,31 @@ pub const TABLES: &[Table] = &[
         unreached: &[],
         export: None,
     },
+    // E2a (ENCRYPTION §5.2 step 6): a device invite's Link, before the invite it is keyed by.
+    Table {
+        name: "device_link",
+        content: &["link"],
+        plain: &[
+            ("code_hash", "the device invite's code hash (a hash of a credential)"),
+            ("account_id", ACCOUNT_ID),
+            ("link_kid", "the id of the root key the link wraps: a hash, not the key"),
+            ("state", "pending, redeemed or expired"),
+            ("device_id", ID),
+            ("created_at", "a clock"),
+        ],
+        erase: Erase::Rules(&[
+            Rule { targets: ACCOUNT, sql: "DELETE FROM device_link WHERE account_id = ?1" },
+            Rule {
+                targets: ACCOUNT,
+                sql: "DELETE FROM device_link WHERE code_hash IN (SELECT code_hash FROM invite WHERE account_id = ?1)",
+            },
+        ]),
+        unreached: &[
+            (TargetKind::Op, "a link belongs to its account's device invite; purging one op leaves it"),
+            (TargetKind::Message, "a link belongs to its account's device invite; purging one message leaves it"),
+        ],
+        export: None,
+    },
     Table {
         name: "invite",
         content: &[],
@@ -633,6 +658,11 @@ pub const TABLES: &[Table] = &[
             ("short_id", ID),
             ("platform", "the platform's name"),
             ("public_key", "the device's public key"),
+            // E2a (ENCRYPTION §4.1)
+            ("seal_key", "the device's seal key: a public key"),
+            ("seal_alg", "the seal key's algorithm name (D-504)"),
+            ("seal_sig", "a signature by the device key over the seal key"),
+            ("approve", "a comparison tag the account's other devices read; not secret by design (§4.9)"),
         ],
         erase: Erase::Rules(&[Rule { targets: ACCOUNT, sql: "DELETE FROM device WHERE account_id = ?1" }]),
         unreached: &[
@@ -644,7 +674,14 @@ pub const TABLES: &[Table] = &[
     Table {
         name: "account",
         content: &["handle", "display_name", "avatar_blob", "settings"],
-        plain: &[("id", ID), ("kind", "the account kind"), ("clocks", CLOCKS)],
+        plain: &[
+            ("id", ID),
+            ("kind", "the account kind"),
+            ("clocks", CLOCKS),
+            // E2a (ENCRYPTION §9.1)
+            ("sealed_at", "a clock: when the account's first root was applied"),
+            ("needs", "the capability names a device must state to write (`seal1`)"),
+        ],
         erase: Erase::Rules(&[Rule { targets: ACCOUNT, sql: "DELETE FROM account WHERE id = ?1" }]),
         unreached: &[(
             TargetKind::Op,
