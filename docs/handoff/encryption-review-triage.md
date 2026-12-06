@@ -1979,3 +1979,52 @@ records"); a wrap's algorithm is always its recipient key's, and a field would c
 **Verification:** docs only; `scripts/verify.py --changed` passed its docs stages (tokens, projection, API, script
 tests, `cargo fmt`) and stopped at `cargo clippy` on this machine's missing `kernel32.lib` (environment, no code
 changed).
+
+## E0e r3 (Neon r2 re-check, D-505, D-506)
+
+Fix round by Claude Opus 5.5 (Foxglove), 2026-12-06, on `t3/revisit-lane-e` from `25536b7e`. Review:
+`reviews/e0e-r2-neon.md` (range `19cd4984..25536b7e`: stage 3 amendments sign off, D-504 ready, stage 4 not sign
+off). Owner decisions D-505 (answers Q65, "Offer it") and D-506 ("Keep as designed", "Keep it"). Astra's re-check of
+the same range had not arrived when this round ended. Commits: `1b9f9229` (D-505, D-506, Q65), `c0c75447` and
+`62471330` (§5.8), `aa37d3a7` (§9.4), `78eac8a7` and `47e0b094` (§6.9). Every finding was checked against the text first.
+
+**Stage 3 amendments in this round (re-check as stage 3 text):**
+
+1. `1b9f9229` §4.4 **Start new chat keys**, D-505: a new DM case. When the other person's `space.leave` is applied
+   (positively known, else nothing is offered) and the one still in the DM lost every key, that one may start new
+   chat keys for themselves alone. Eligibility is the existing condition over the one present participant; the person
+   who left is not checked (they may still hold the parent secret, since the `leave` successor may never have been
+   written). Server: the starter is the only present account, `members` exactly the starter, a reset of the starter
+   after the parent superseding every exchange key of it given the parent secret, one wrap to its current key, plus
+   the checks every restart has. Warned copy names the person who left. A returning person is a new admission, gets
+   the new segment only when given it, opens the same warned Ask, never refutes it. The two-person DM case, shared
+   and internal spaces, and D-494 are unchanged. Vector `dm_one_present_reset_restart`; status row 3 notes it.
+2. `aa37d3a7` §4.4 vector `restart_seals_never_sealed_history` (D-501) and §9.4 *Before a restart* (D-501 text):
+   the backup case now uses a pre-epoch-1 message E6 had sealed under an old-segment history epoch (or the old `P`),
+   restored only by its author's device; M3 (sealed at write under E3) is no longer claimed to be restorable plain.
+
+Also touched in signed-off stage 1 text (stage 4 only, E1 bytes unchanged): the `key.recovery` row gains
+`replaces_mac` (`shares` only) and the §4.9 MAC table gains `split-replaces` and `recovery-off`; the `recovery` MAC
+layout is untouched.
+
+| Finding | Verdict | Fix | Commit |
+| --- | --- | --- | --- |
+| Neon B1: unauthenticated `replaces` lets a server invert split replacement | Agree | `replaces_mac` under `Kmac` of `epoch` (`split-replaces`: `lp(rid) lp(replaces)`), remade on restatement; a `shares` record without a valid one is no split and shows in Sync issues, which is no more than withholding it; server: present on `shares`, absent on `code`; tampered-`replaces` cases in `recovery_split.json` and a47. The analogy to `key.device.link` is gone | `c0c75447`, `62471330` |
+| Neon H1.1: `kid\|to` `conflict` invented; deadlock on a second rotation or departure | Agree | Removed from §9.4 and the fixture; a later grant of the same `kid\|to` applies (stage 3 has no duplicate refusal), devices open any counting one | `aa37d3a7` |
+| Neon H1.2: due trigger only on the writer; rule 4 recipients missed | Agree | New *Reading grants as a due item*: H is due for any entitled participant it was given to (H's `members`, rule 4, a reading grant) whenever no wrap to a key on its chain since its reset is signed by an account counting now; rechecked on every departure, revoking change or reset; 0–30 s wait, dropped when a counting grant arrives; authority per §4.4 rule 3 | `aa37d3a7` |
+| Neon H1.3: `after == head` excluded | Agree | "the device's head or an older live epoch reached from it" | `aa37d3a7` |
+| Neon H2.1: M3 under H in the backup case | Agree | Vector rewritten with a pre-epoch-1 P1 sealed under H0 (and internal under the old `P`); *Before a restart* says why post-epoch-1 messages never come back plain | `aa37d3a7` |
+| Neon H2.2: restoring seal ownership and `KeyRule` | Agree | Only a device of the op's author account restores (others `404`, they keep their copy, "Sealed copy differs"); the key must be one the op's `KeyRule` and visibility allow (history epoch for public space messages, the author's `P` for asides, members-only, unlisted attachments and internal spaces, the `KeyRule` family for account ops; never a live epoch); `reseal_race.json` refusals | `aa37d3a7` |
+| Neon M1: turning friends recovery off has no wire op | Agree | `key.recovery_off {rid, epoch, mac}` (`recovery-off` MAC): current root (`stale_key`), current split (`conflict`, D-320); applied: no current split, shares/requests/releases stop, retired at the next root; a later split has `replaces` null; withheld record = the split-not-yet-retired residual. Row in §4.8, E7 row, fixtures | `c0c75447` |
+| Neon M2: restatement racing an ordinary root gets `conflict` | Agree | `stale_key` when `epoch` or the wrap's root is not current; the adder re-reads (held → done, else restates); `conflict` kept for a reset, inactive author device, retired or turned-off split, stale `replaces`; `bad_input` for other field changes or a missing wrap | `c0c75447` |
+| Neon L1: history source tags under `conflict`; "counting" in the server column | Agree | `admit`, `guest`, `roster` on a history epoch are `bad_input`; server column says "an applied account-addressed grant of this space to that account whose `target` is `parent`" | `aa37d3a7` |
+| Neon L2: `key.share` ingest omits the block check | Agree | "with no block either way" | `c0c75447` |
+| Neon L3: when the "not saved" notice clears | Agree | When a newer split is held, after a reset, or after turning off; the Sync issue can be dismissed, the Settings line stays until then | `c0c75447` |
+| Neon L4: "revoke it again" after `DELETE /tokens/{id}` hid the token | Agree | The notice carries "Revoke again"; Settings → Advanced → API tokens keeps listing it as "Disabled, keys not changed" from the root's roster and `key.token` | `78eac8a7`, `47e0b094` |
+| Neon L2.2 (r2, declined) | Neon agrees with the decline | — | — |
+
+**Owner decisions recorded:** D-505 (Q65 answered "Offer it"; removed from OPEN_QUESTIONS), D-506 (D-504 "Keep as
+designed": no algorithm field on wraps; "Keep it": a blocked or no-longer-mutual recovery friend is out from that
+moment). D-497's, D-500's, D-502's and D-504's agent text point to them.
+
+**Verification:** docs only; no builds, `scripts/verify.py` not run (it starts cargo).
