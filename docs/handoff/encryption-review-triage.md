@@ -2109,7 +2109,7 @@ Design round by Claude Opus 5.5 (Foxglove), 2026-12-06, on `t3/revisit-lane-e` f
 `reviews/e0e-r6-neon.md` (range `7f475068..e048019a`: D-505 unchanged; S4-M4 closed; S4-M5 and S4-M6 open, stage 4
 not sign off). The orchestrator asked not to patch §5.8 case by case again (rounds r3 to r6 each found new edge
 cases) but to write the invariants down and replace the rules with the simplest model that keeps them. Commit:
-`1bb58cf5` (§4.8 `key.recovery` and `key.recovery_off` rows, §4.9 `split-line` and `recovery-off`, §5.8, §9.4
+`1bb58cf5` (§4.8 `key.recovery` and `key.recovery_off` rows, §4.9 `split-line` and `recovery-off`, §5.8, §11.1
 E7 row, `recovery_split.json`, `recovery_offers.json`, a47, D-500). D-505, D-502 and D-506 are unchanged.
 
 **Model.** Every split and every turn-off since the newest reset is one record on the account's recovery line,
