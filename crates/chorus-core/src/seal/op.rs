@@ -4503,20 +4503,19 @@ mod open_tests {
         let test_only = |rel: &str| -> bool {
             let Some((dir, file)) = rel.rsplit_once('/') else { return false };
             let name = file.trim_end_matches(".rs");
-            let decl = format!("#[cfg(test)]
-mod {name};");
-            [format!("{dir}.rs"), format!("{dir}/mod.rs")].iter().any(|parent| {
-                raw_files.iter().any(|(r, raw)| r == parent && raw.replace("
-", "
-").contains(&decl))
-            })
+            let decl = format!("#[cfg(test)]\nmod {name};");
+            [format!("{dir}.rs"), format!("{dir}/mod.rs")]
+                .iter()
+                .any(|parent| raw_files.iter().any(|(r, raw)| r == parent && raw.replace("\r\n", "\n").contains(&decl)))
         };
         let prod_files: Vec<(String, String)> = raw_files
             .iter()
             .filter(|(rel, _)| !test_only(rel))
             .map(|(rel, raw)| (rel.clone(), production_source(raw)))
             .collect();
-        assert!(test_only("crates/chorus-core/src/server_auth/tests.rs") && !test_only("crates/chorus-core/src/seal/op.rs"));
+        assert!(
+            test_only("crates/chorus-core/src/server_auth/tests.rs") && !test_only("crates/chorus-core/src/seal/op.rs")
+        );
 
         let op_rel = "crates/chorus-core/src/seal/op.rs";
         let op_raw = &raw_files.iter().find(|(r, _)| r == op_rel).expect("op.rs").1;
