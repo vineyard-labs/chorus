@@ -4498,8 +4498,25 @@ mod open_tests {
         let raw_files =
             collect_rs_files(&root, &["crates/chorus-core/src", "crates/chorus-wasm/src", "crates/chorus-ffi/src"]);
         assert!(raw_files.len() >= 30, "expected >= 30 Rust source files, found {}", raw_files.len());
-        let prod_files: Vec<(String, String)> =
-            raw_files.iter().map(|(rel, raw)| (rel.clone(), production_source(raw))).collect();
+        // A file its parent declares as `#[cfg(test)] mod x;` is test code, like an inline
+        // `#[cfg(test)] mod tests { … }` that `production_source` strips (e.g. `server_auth/tests.rs`).
+        let test_only = |rel: &str| -> bool {
+            let Some((dir, file)) = rel.rsplit_once('/') else { return false };
+            let name = file.trim_end_matches(".rs");
+            let decl = format!("#[cfg(test)]
+mod {name};");
+            [format!("{dir}.rs"), format!("{dir}/mod.rs")].iter().any(|parent| {
+                raw_files.iter().any(|(r, raw)| r == parent && raw.replace("
+", "
+").contains(&decl))
+            })
+        };
+        let prod_files: Vec<(String, String)> = raw_files
+            .iter()
+            .filter(|(rel, _)| !test_only(rel))
+            .map(|(rel, raw)| (rel.clone(), production_source(raw)))
+            .collect();
+        assert!(test_only("crates/chorus-core/src/server_auth/tests.rs") && !test_only("crates/chorus-core/src/seal/op.rs"));
 
         let op_rel = "crates/chorus-core/src/seal/op.rs";
         let op_raw = &raw_files.iter().find(|(r, _)| r == op_rel).expect("op.rs").1;
@@ -4576,6 +4593,20 @@ mod open_tests {
                             true
                         }
                         ("crates/chorus-core/src/op.rs", "serde_json::to_vec(") if func == "validate" => true,
+                        // D-488/D-489's restore-receipt codec (integration, met at the E1 merge): its
+                        // strict reader and canonical writer bound a server-authored op's payload by
+                        // the same constant `op::validate` does. Not a sealing limit.
+                        ("crates/chorus-core/src/server_auth.rs", "MAX_PAYLOAD_BYTES")
+                            if matches!(func, "parse_payload" | "write_payload" | "write_value" | "write_count")
+                                || trimmed.starts_with("use crate::op::{MAX_PAYLOAD_BYTES") =>
+                        {
+                            true
+                        }
+                        ("crates/chorus-core/src/server_auth/json.rs", "MAX_PAYLOAD_BYTES")
+                            if func == "op_fields" || trimmed.starts_with("use super::{") =>
+                        {
+                            true
+                        }
                         ("crates/chorus-core/src/front_effective.rs", "serde_json::to_vec(") if func == "fold" => true,
                         ("crates/chorus-core/src/front_history.rs", "serde_json::to_vec(") if func == "interval_id" => {
                             true
