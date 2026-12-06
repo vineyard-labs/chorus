@@ -5292,7 +5292,11 @@ which is what moving servers needs.
   of the record it replaces and a new `mac` (the root decides, as for devices and recovery keys;
   the record adds nothing). Discarded (`conflict`): the bearer stays refused, and the device
   says "Another of your devices changed this account's keys at the same moment. The token can no
-  longer be used, but what it could already open was not changed: revoke it again." Applied,
+  longer be used, but what it could already open was not changed: revoke it again." The notice
+  carries "Revoke again", and Settings › Tokens keeps listing the token as "Disabled, keys not
+  changed" while the newest root still wraps to `token:<id>` and no `key.token {revoked: true}`
+  names it: the device reads that from the root's roster and `key.token`, because `GET /tokens`
+  stops listing a bearer once `DELETE /tokens/{id}` ran. Applied,
   it is a revoking change, so other accounts rotate what the account holds (§4.3 to §4.5; in
   spaces a `revoke` successor, §4.4, due on that applied root as on any revoking change, D-494).
 - Such a token reads like a device: its scopes limit what the server
@@ -6575,7 +6579,9 @@ stage 3; each case names the rule it pins.
   the remake offer showing the capped "any T of N"; fewer than two left → "needs at least two
   friends"; the base changed between offer and save → asked again; no automatic remake.
 - `token_revoke.json` (§6.9, E8): a content-token revocation as a D-320 proposal: the bearer
-  refused after step 1 even when the root is then discarded (`conflict`, "revoke it again");
+  refused after step 1 even when the root is then discarded (`conflict`, "revoke it again",
+  the token still listed as "Disabled, keys not changed" with "Revoke again" though `GET /tokens`
+  no longer lists it);
   a stop after each step resumes from the receipt; `key.token {revoked: true}` with the replaced
   record's `root` and `ring`; the space `revoke` successor due on the applied root; a token
   without content access revoked by `DELETE` alone, no root change. Denied bearer reads and
