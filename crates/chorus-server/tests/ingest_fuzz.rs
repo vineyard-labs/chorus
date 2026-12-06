@@ -128,6 +128,7 @@ fn world() -> World {
 
 fn session(account: &str) -> ingest::Session {
     ingest::Session {
+        caps: Vec::new(),
         account_id: account.into(),
         device_id: "fuzz".into(),
         sample: ClockSample { server_time: NOW, mono: None, boot_id: None, offset_ms: 0 },

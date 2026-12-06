@@ -4809,3 +4809,39 @@ This matches ENCRYPTION §4.10's later design, where the keyring entries are vau
 same database written only by the tab holding the `chorus-active` lock. Nothing in the app calls the
 keyring yet (E3 wires it), so no stored data moves.
 
+
+## E2a: the version gate, the key records, and a shared target dir (2026-12-06, Claude Opus 5.5)
+
+- **A gated device's hello (digest option B).** A device below its sealed account's gate
+  (`visibility::Reader::gated`) never reads, stores, touches or extends a `scope_digest` row: its
+  digest is refolded from the log with the gate's filter at every hello, handoff and recheck
+  (`digests::digest_for`), and it never takes `visible_digest_in`'s two `oplog::digest` shortcuts.
+  So `digests::RULE_VERSION` stays `"3"` and no migration was needed. Measured
+  (`cargo test -p chorus-server --profile gate --test version_gate measure -- --ignored --nocapture`,
+  this PC, one account scope of `member.set` ops, 1 % holding an envelope): 50 000 ops — capable
+  `oplog::digest` 17.6 ms, gated refold 97.3 ms; 200 000 ops — 76.3 ms vs 395.8 ms. Against SPEC
+  §9 (reconnect fully synced ≤ 10 s; a switch on other devices ≤ 1 s) that is well inside; gated
+  devices are rare and transient (they must update). Option A (a gate column in the cache key,
+  rule version 4) stays unneeded unless an account scope grows past a few million ops.
+- **One choke point each.** "Does this op hold an envelope" is `chorus_core::seal::op::holds_envelope`
+  (sealed paths of `seal::classes`, `looks_sealed`; a `$s` object in a payload it can't classify
+  counts, so an old core is never sent what might be sealed). The device filter is
+  `visibility::receives(conn, Reader, op)`; the gate is `accounts::below_gate` over `accounts::needs`
+  (the one reader of `account.needs`). Key-record checks are `chorus_core::keys::records`, asked by
+  both the server (`keys::Sql`) and the access reference (`World::keys`), so the replay differential
+  holds for every new refusal site.
+- **The access reference must answer every new refusal site.** `access_damaged`'s replay table
+  compares each standing site's server answer with `judge_write(.., Mode::Replay)` exactly; a new
+  site needs the reference to ask the same rule (hence the shared core functions) and a row.
+- **Migration columns added in Rust.** `0041`'s `device`/`account` columns are added by
+  `db::key_root_columns` only if missing: the tests that rewind a database one migration and migrate
+  again would fail on a second `ALTER TABLE ADD COLUMN`, and rebuilding `device` or `account` would
+  have to carry every foreign key pointing at them. A later migration that runs 0041's SQL by hand
+  (`execute_batch` loops in tests) must call `db::migrate` for the columns.
+- **Never share `CARGO_TARGET_DIR` with a concurrent checkout.** Cargo's fingerprints for workspace
+  members use workspace-relative paths, so two worktrees on different branches building into one
+  target dir overwrite each other's `libchorus_server` rlib, and an integration test links the
+  other branch's library (here `db::MIGRATIONS.len()` was 36 inside `purge_stores`, 37 in the lib
+  tests). E2a builds into `F:\DunBuild\chorus-target-e2a`.
+- **`alg.json` is a case table**, not a `fn` fixture: core's `tests/fixtures.rs` skips it by name;
+  `keys::records`' tests and the server's `keys_ops` run it.

@@ -1415,7 +1415,11 @@ impl WorldHarness {
     fn device_subject(&self, idx: usize, dev_idx: usize) -> Subject {
         Subject {
             account: self.accounts[idx].id.clone(),
-            principal: Principal::Device { device_id: self.accounts[idx].devices[dev_idx].0.clone(), ident_level: 1 },
+            principal: Principal::Device {
+                device_id: self.accounts[idx].devices[dev_idx].0.clone(),
+                ident_level: 1,
+                caps: Vec::new(),
+            },
             is_admin: self.accounts[idx].is_admin,
         }
     }

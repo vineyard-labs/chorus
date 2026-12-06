@@ -412,6 +412,10 @@ fn pending_page(
 /// account's devices must state in `hello.caps` to write, and to be sent ops holding envelopes.
 pub const CAP_SEAL1: &str = "seal1";
 
+/// The text of an `upgrade_required` refusal (ENCRYPTION §9.1: what today's clients show in Sync
+/// issues). One text, so the server and the access reference say the same.
+pub const UPGRADE_REQUIRED_TEXT: &str = "Update Chorus to keep syncing this chat";
+
 /// Whether a device stating `caps` meets every capability `needs` names (`needs ⊆ caps`, §9.1):
 /// the one answer to "is this device below its account's gate". Exact names, no ordering.
 pub fn gates_met<C: AsRef<str>, N: AsRef<str>>(caps: &[C], needs: &[N]) -> bool {

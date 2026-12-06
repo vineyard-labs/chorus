@@ -652,7 +652,10 @@ fenced.
 
 The `Welcome` frame carries `read_only` when the account may not write over this connection:
 `"suspended"` (D-167: a suspended account's devices read and export, and write nothing) or
-`"upgrade_required"` (a device below what the account needs; not sent yet). The field is absent
+`"upgrade_required"` (a device whose `hello.caps` lacks what its sealed account needs, ENCRYPTION
+§9.1: every push it makes is refused `upgrade_required`, plain spaces included, and it is sent no op
+holding an envelope; its open sockets are closed when its account's first root is applied, so the
+next welcome says so). The field is absent
 when writes are allowed, `"upgrade_required"` wins when both apply, and a client that does not know
 a value treats the connection as read-only (SYNC.md 6.2).
 

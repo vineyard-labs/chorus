@@ -150,6 +150,7 @@ fn op(n: u8, kind: &str, scope: &str, entity: &str, payload: Value) -> Op {
 
 fn session(who: &str, at: i64) -> ingest::Session {
     ingest::Session {
+        caps: Vec::new(),
         account_id: who.into(),
         device_id: "d".into(),
         sample: ClockSample { server_time: at, mono: None, boot_id: None, offset_ms: 0 },

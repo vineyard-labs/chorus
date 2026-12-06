@@ -31,6 +31,11 @@ pub struct Session {
     pub account_id: String,
     pub device_id: String,
     pub sample: ClockSample,
+    /// What the device's core stated in its hello (`hello.caps`, ENCRYPTION §9.1). A device whose
+    /// account needs more is below the version gate: every push is refused `upgrade_required`.
+    /// Server-made sessions (`SERVER_DEVICE`, a token) are outside the gate, as they are outside a
+    /// suspension.
+    pub caps: Vec<String>,
 }
 
 pub fn can_access(conn: &Connection, account: &str, scope: &str) -> anyhow::Result<bool> {
@@ -156,6 +161,20 @@ fn accept_op(
                 crate::accounts::SUSPENDED_RETRY_MS,
             ),
             None,
+        ));
+    }
+    // ENCRYPTION §9.1 (D-487, D-503): a device below its sealed account's version gate writes
+    // nothing. Every push is refused `upgrade_required` (never retried), plain spaces included, in a
+    // restore replay too: after the duplicate check and a suspension's hold, before any other rule
+    // (§4.9 "Algorithm checks" step 0) and before E3's `must_seal`. Server-made ops are outside it.
+    if !by_server && crate::accounts::below_gate(conn, &s.account_id, &s.caps)? {
+        return Ok(refused(
+            &o,
+            crate::perms::WriteDenial::standing_with_code(
+                crate::perms::StandingSite::SealGate,
+                "upgrade_required",
+                chorus_core::sync::UPGRADE_REQUIRED_TEXT,
+            ),
         ));
     }
     // History may retain an old shape only inside the bounded restore window (SYNC §7.3).
@@ -836,6 +855,7 @@ pub fn op_as(
 ) -> anyhow::Result<(AckResult, Option<Accepted>)> {
     let o = make_op(conn, kind, scope, entity, payload, now, user_time)?;
     let s = Session {
+        caps: Vec::new(),
         account_id: account.into(),
         device_id: device.into(),
         sample: ClockSample { server_time: now, mono: None, boot_id: None, offset_ms: 0 },

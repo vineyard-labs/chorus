@@ -196,7 +196,7 @@ fn gate_g1_standing_suspension_upgrade_and_token_own_only() {
     w.accounts.get_mut(&alice).unwrap().suspended = false;
     let old_dev = Subject {
         account: alice.clone(),
-        principal: Principal::Device { device_id: "d_old".into(), ident_level: 2 },
+        principal: Principal::Device { device_id: "d_old".into(), ident_level: 2, caps: Vec::new() },
         is_admin: false,
     };
     let ans = judge_write(&w, &old_dev, &op, Mode::Live, 25);

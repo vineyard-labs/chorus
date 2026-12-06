@@ -211,6 +211,7 @@ pub fn make_op(
 
 pub fn make_session(account_id: &str, device_id: &str, server_time: i64, offset_ms: i64) -> ingest::Session {
     ingest::Session {
+        caps: Vec::new(),
         account_id: account_id.into(),
         device_id: device_id.into(),
         sample: ClockSample { server_time, mono: None, boot_id: None, offset_ms },

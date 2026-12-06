@@ -663,6 +663,7 @@ pub const TABLES: &[Table] = &[
             ("seal_alg", "the seal key's algorithm name (D-504)"),
             ("seal_sig", "a signature by the device key over the seal key"),
             ("approve", "a comparison tag the account's other devices read; not secret by design (§4.9)"),
+            ("caps", "capability names the device stated in its latest hello"),
         ],
         erase: Erase::Rules(&[Rule { targets: ACCOUNT, sql: "DELETE FROM device WHERE account_id = ?1" }]),
         unreached: &[

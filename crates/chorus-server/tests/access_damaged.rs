@@ -1662,7 +1662,12 @@ fn replay_answer_as(
 ) -> ((String, String, bool), (String, String, bool), bool) {
     let dev = dev.to_string();
     let world = w.world();
-    let reference = judge_write(&world, &Subject::owner(who, false), op, Mode::Replay, now);
+    // the server's session states no caps (`make_session`); the reference's device says the same
+    let mut subject = Subject::owner(who, false);
+    if let Principal::Device { caps, .. } = &mut subject.principal {
+        caps.clear();
+    }
+    let reference = judge_write(&world, &subject, op, Mode::Replay, now);
     let reference = match reference.decision {
         Decision::Pending { code, text, .. } => (code, text, true),
         Decision::Deny { code, text, .. } => (code, text, false),
@@ -1912,6 +1917,39 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
     root2["self"]["e"] = json!(2);
     root2["recovery"][0]["epoch"] = json!(2);
     let bad_wrap = json!({"kid": "A".repeat(22), "to": "nobody", "c": "A"});
+    // ENCRYPTION §9.1: Delta's account is sealed (its device registered a seal key, a root applied),
+    // and Delta's sessions here state no caps: below the gate
+    let d = w.delta.clone();
+    let dev_d = w.dev_delta.clone();
+    let delta_seal = alg["registered"]["seal_key"].as_str().unwrap().to_string();
+    db_op(&w.env, |conn| {
+        conn.execute(
+            "UPDATE device SET seal_key = ?2, seal_alg = 'p256', seal_sig = 'sig' WHERE id = ?1",
+            params![dev_d, delta_seal],
+        )
+        .unwrap();
+    });
+    w.reflog.devices.insert(
+        dev_d.clone(),
+        chorus_core::access::reference::DeviceFact {
+            account_id: d.clone(),
+            active: true,
+            seal_alg: Some("p256".into()),
+            seal_key: Some(delta_seal.clone()),
+        },
+    );
+    let mut delta_root = root1.clone();
+    delta_root["wraps"][0][0] = json!(format!("device:{dev_d}"));
+    delta_root["roster"][0][0] = json!(format!("device:{dev_d}"));
+    if format!("device:{dev_d}").as_str() > "recovery:r1" {
+        let wraps = delta_root["wraps"].as_array().unwrap().clone();
+        let roster = delta_root["roster"].as_array().unwrap().clone();
+        delta_root["wraps"] = json!([wraps[1], wraps[0]]);
+        delta_root["roster"] = json!([roster[1], roster[0]]);
+    }
+    w.must_op(&d, "key.root", &format!("account:{d}"), None, delta_root);
+    let m_d = w.m_d.clone();
+    let e_gate = w.next_id(965);
     let shape_text = chorus_core::keys::records::shape("key.wrap", &bad_wrap).unwrap_err().message;
     let replay_ids: Vec<String> = (0..40).map(|_| w.next_id(950)).collect();
     let mut next_replay = replay_ids.into_iter();
@@ -2327,6 +2365,22 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
             // D-485 (answers Q60): the emoji name rule is G8 (live-only); a restored create whose
             // name a live emoji has is stored and renamed to the first free `name_2`
             // (`reg_r9_restore_replay_emoji_name_collision_matches_reference`).
+            RefusalSite::SealGate => one(
+                "seal_gate: a device below its sealed account's gate pushes a plain op",
+                "delta",
+                make_op(
+                    e_gate.clone(),
+                    "member.set",
+                    &format!("account:{d}"),
+                    Some(&m_d),
+                    now,
+                    1,
+                    45,
+                    json!({"name": "x"}),
+                ),
+                ("upgrade_required".into(), chorus_core::sync::UPGRADE_REQUIRED_TEXT.into(), false),
+                None,
+            ),
             RefusalSite::KeyShape => one(
                 "key_shape: a key.wrap to a name that is no recipient",
                 "charlie",
@@ -2407,9 +2461,9 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
             rows.push((*site, row));
         }
     }
-    assert_eq!(RefusalSite::ALL.len(), 29, "the classified sites changed; update this count and §2.2's report");
+    assert_eq!(RefusalSite::ALL.len(), 30, "the classified sites changed; update this count and §2.2's report");
     assert!(
-        RefusalSite::ALL.iter().filter(|s| s.stands()).count() == 17,
+        RefusalSite::ALL.iter().filter(|s| s.stands()).count() == 18,
         "the standing/live split changed; update ACCESS.md §2.2 and the report"
     );
 
@@ -2421,6 +2475,7 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
         let who = match row.who {
             "alpha" => a.clone(),
             "charlie" => c.clone(),
+            "delta" => w.delta.clone(),
             _ => b.clone(),
         };
         let dev = row.device.unwrap_or_else(|| w.dev_for(&who)).to_string();

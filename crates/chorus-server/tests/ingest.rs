@@ -28,6 +28,7 @@ fn setup() -> (Connection, String, String) {
 
 fn session(account: &str, offset_ms: i64) -> ingest::Session {
     ingest::Session {
+        caps: Vec::new(),
         account_id: account.into(),
         device_id: "dev".into(),
         sample: ClockSample { server_time: NOW, mono: None, boot_id: None, offset_ms },

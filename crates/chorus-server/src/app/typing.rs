@@ -219,6 +219,7 @@ mod tests {
                         account: account.into(),
                         scopes: ["space:space".into()].into(),
                         window: None,
+                        caps: Vec::new(),
                         typing: DeviceTyping::default(),
                         queue,
                     },

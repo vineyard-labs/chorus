@@ -91,6 +91,9 @@ fn key_root_columns(tx: &Connection) -> anyhow::Result<()> {
             "TEXT CHECK ((seal_key IS NULL) = (seal_alg IS NULL) AND (seal_alg IS NULL) = (seal_sig IS NULL))",
         ),
         ("device", "approve", "TEXT CHECK (approve IS NULL OR seal_key IS NOT NULL)"),
+        // the capabilities of the device's latest `hello` (ENCRYPTION §9.1): what its REST writes are
+        // judged by at the version gate, as its pushes are by the socket's
+        ("device", "caps", "TEXT NOT NULL DEFAULT '[]'"),
         ("account", "sealed_at", "INTEGER"),
         ("account", "needs", "TEXT NOT NULL DEFAULT '[]'"),
     ];

@@ -66,6 +66,9 @@ struct Peer {
     paused: BTreeSet<String>,
     /// A windowed replica's window (SYNC §6.5), from its hello.
     window: Option<i64>,
+    /// What its core stated in its hello (`hello.caps`, ENCRYPTION §9.1): the fan-out compares it
+    /// with its account's needs on every batch (the version gate's reader).
+    caps: Vec<String>,
     typing: typing::DeviceTyping,
     /// The socket's bounded outgoing queue (queue.rs). Sending through it never waits.
     queue: queue::Queue,
@@ -144,13 +147,18 @@ impl Peers {
 }
 
 /// Open sync sockets, for the per-address and per-account limits (OPS.md §9).
+/// One signed-in socket: its id, the notify that closes it, the caps its hello stated.
+type SignedSocket = (u64, Arc<tokio::sync::Notify>, Vec<String>);
+
 #[derive(Default)]
 struct Sockets {
     next_id: u64,
     /// Sockets that haven't signed in yet, by client address.
     unsigned: HashMap<String, usize>,
     /// Signed-in sockets by account, oldest first, each with the way to close it.
-    by_account: HashMap<String, Vec<(u64, Arc<tokio::sync::Notify>)>>,
+    /// Each signed-in socket of an account: its id, the notify that closes it, and the caps its
+    /// hello stated (so an account sealed meanwhile can close the ones below its gate, E2a).
+    by_account: HashMap<String, Vec<SignedSocket>>,
     /// Web tabs' lock generations by device (D-481): the newest a hello said, and the device's
     /// signed-in sockets that said one, with the way to close each. Kept while the server runs (one
     /// entry per device that ever said one).

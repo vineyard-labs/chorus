@@ -70,6 +70,7 @@ impl World {
             received_at: None,
         };
         let s = ingest::Session {
+            caps: Vec::new(),
             account_id: who.into(),
             device_id: "dev".into(),
             sample: ClockSample { server_time: at, mono: None, boot_id: None, offset_ms: 0 },
@@ -680,6 +681,7 @@ fn a23_an_open_restore_window_still_refuses_cross_account_writes() {
         received_at: Some(NOW),
     };
     let s = ingest::Session {
+        caps: Vec::new(),
         account_id: w.mallory.clone(),
         device_id: "dev".into(),
         sample: ClockSample { server_time: NOW, mono: None, boot_id: None, offset_ms: 0 },

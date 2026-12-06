@@ -441,6 +441,7 @@ fn post_reactions_require_an_owned_member_and_a_readable_existing_post() {
     ingest::grant(&conn, BOB, &scope).unwrap();
     let now = chorus_server::now_ms();
     let session = ingest::Session {
+        caps: Vec::new(),
         account_id: BOB.into(),
         device_id: BOB.into(),
         sample: ClockSample { server_time: now, mono: None, boot_id: None, offset_ms: 0 },
@@ -490,6 +491,7 @@ async fn cross_account_replies_require_a_readable_parent_and_reach_its_author() 
     ingest::grant(&conn, BOB, &scope).unwrap();
     let now = chorus_server::now_ms();
     let session = ingest::Session {
+        caps: Vec::new(),
         account_id: BOB.into(),
         device_id: BOB.into(),
         sample: ClockSample { server_time: now, mono: None, boot_id: None, offset_ms: 0 },

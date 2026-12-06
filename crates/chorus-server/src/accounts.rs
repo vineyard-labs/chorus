@@ -261,6 +261,14 @@ pub fn below_gate(conn: &Connection, account: &str, caps: &[String]) -> anyhow::
     Ok(!chorus_core::sync::gates_met(caps, &needs(conn, account)?))
 }
 
+/// The capabilities `device` stated in its latest hello (`device.caps`), which its REST writes
+/// meet the gate with: a device that never said hello on this build states nothing.
+pub fn device_caps(conn: &Connection, device: &str) -> anyhow::Result<Vec<String>> {
+    let text: Option<String> =
+        conn.prepare_cached("SELECT caps FROM device WHERE id = ?1")?.query_row([device], |r| r.get(0)).optional()?;
+    Ok(text.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default())
+}
+
 /// The projection of an applied `key.root` (`keys::project`): `sealed_at` is set once (first
 /// wins) and `needs` gains `seal1`, which it never loses. Sorted with none twice.
 pub fn mark_sealed(conn: &Connection, account: &str, at: i64) -> anyhow::Result<()> {

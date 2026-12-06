@@ -106,6 +106,8 @@ impl World {
             account_id: account.into(),
             device_id: device.into(),
             sample: ClockSample { server_time: NOW, mono: None, boot_id: None, offset_ms: 0 },
+            // a device at its account's gate (ENCRYPTION §9.1): these tests are about the records
+            caps: vec!["seal1".into()],
         };
         let (ack, _) = ingest::accept(&self.c, &s, o, NOW, false).unwrap();
         ack.error.map_or_else(|| "ok".to_string(), |e| e.code)

@@ -982,7 +982,8 @@ the Link secret, which the server can't open; `link_kid`; `state` `pending` → 
 `device_id`) or `expired`, which an applied root sets in its own transaction, §5.2 step 6); and the
 columns `device.seal_key`, `device.seal_alg`, `device.seal_sig` (one registration from `PUT
 /devices/seal-key`: all NULL or all set), `device.approve` (the approval tag, only beside a seal
-key), `account.sealed_at` (the time
+key), `device.caps` (the capabilities of the device's latest `hello`, a JSON array: what its REST
+writes meet the version gate with), `account.sealed_at` (the time
 of the first applied root, first wins) and `account.needs` (a sorted JSON array of capability
 names, `["seal1"]` from the first root, never shrinking; read only through `accounts::needs`). A
 rebuild resets `sealed_at` and `needs` and replays them from the roots the log still holds.

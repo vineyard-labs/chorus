@@ -264,10 +264,15 @@ fn write_record(file: &mut std::fs::File, text: &str) -> std::io::Result<()> {
     file.write_all(text.as_bytes())
 }
 
-fn visible(conn: &Connection, account: &str, window: Option<i64>, ops: Vec<Op>) -> anyhow::Result<Vec<Op>> {
+fn visible(
+    conn: &Connection,
+    reader: crate::visibility::Reader<'_>,
+    window: Option<i64>,
+    ops: Vec<Op>,
+) -> anyhow::Result<Vec<Op>> {
     ops.into_iter()
         .filter(|o| !chorus_core::sync::outside_window(o, window))
-        .filter_map(|o| match crate::visibility::op_visible_to(conn, account, &o) {
+        .filter_map(|o| match crate::visibility::receives(conn, reader, &o) {
             Ok(true) => Some(Ok(o)),
             Ok(false) => None,
             Err(error) => Some(Err(error)),
@@ -280,6 +285,11 @@ fn visible(conn: &Connection, account: &str, window: Option<i64>, ops: Vec<Op>) 
 /// cursors the device has actually been sent.
 pub(super) struct Catchup {
     pub(super) account: String,
+    /// Whether this device is below its account's version gate (ENCRYPTION §9.1), decided at its
+    /// hello or pull: it then gets no op holding an envelope and its digests leave them out. Its
+    /// account can only become sealed while the socket is open, and that closes the socket
+    /// (`app/sync.rs`), so the flag never goes stale for a catch-up.
+    pub(super) gated: bool,
     pub(super) window: Option<i64>,
     /// The one scope a pull asked for; `None` for a hello (every scope the account holds).
     pub(super) only: Option<String>,
@@ -323,6 +333,7 @@ impl Catchup {
         };
         Self {
             account: account.into(),
+            gated: false,
             window,
             only: only.map(str::to_string),
             epoch: epoch.into(),
@@ -338,6 +349,11 @@ impl Catchup {
             bases: BTreeMap::new(),
             discards: 0,
         }
+    }
+
+    /// The version gate's reader for this catch-up.
+    pub(super) fn reader(&self) -> crate::visibility::Reader<'_> {
+        crate::visibility::Reader { account: &self.account, gated: self.gated }
     }
 
     /// The scopes the catch-up is responsible for right now.
@@ -422,7 +438,7 @@ pub(super) fn stage(s: &AppState, c: &mut Catchup, pages: usize, cancel: impl Fn
         loop {
             let ops = oplog::scope_page(&conn, &scope, cursor, PAGE_OPS, PAGE_BYTES)?;
             let Some(last) = ops.last().and_then(|op| op.seq) else { break };
-            let visible = visible(&conn, &c.account, c.window, ops)?;
+            let visible = visible(&conn, c.reader(), c.window, ops)?;
             if !visible.is_empty() {
                 c.segment.push(
                     &s.cfg.server.data_dir,
@@ -565,7 +581,7 @@ fn handoff(s: &AppState, conn: &Connection, c: &mut Catchup, queue: &queue::Queu
             if oplog::scope_after(conn, scope, *base_at, HANDOFF_OPS + 1)?.len() > HANDOFF_OPS {
                 return Ok(Fate::NeedDigest);
             }
-            let delta = crate::visibility::digest_between(conn, &c.account, scope, c.window, *base_at, *last)?;
+            let delta = crate::visibility::digest_between(conn, c.reader(), scope, c.window, *base_at, *last)?;
             for (total, part) in digest.xor.iter_mut().zip(delta.xor) {
                 *total ^= part;
             }
@@ -575,7 +591,7 @@ fn handoff(s: &AppState, conn: &Connection, c: &mut Catchup, queue: &queue::Queu
     }
     for (scope, tail, last) in tails {
         c.next.insert(scope.clone(), last);
-        let visible = visible(conn, &c.account, c.window, tail)?;
+        let visible = visible(conn, c.reader(), c.window, tail)?;
         if !visible.is_empty() {
             c.segment.push(
                 &s.cfg.server.data_dir,
@@ -586,7 +602,7 @@ fn handoff(s: &AppState, conn: &Connection, c: &mut Catchup, queue: &queue::Queu
         }
     }
     for (scope, to, digest) in &ends {
-        crate::digests::remember(conn, &c.account, scope, c.window, *digest)?;
+        crate::digests::remember(conn, c.reader(), scope, c.window, *digest)?;
         c.segment.push(
             &s.cfg.server.data_dir,
             Frame::Caught { scope: scope.clone(), to: *to, digest: *digest },
@@ -624,7 +640,7 @@ pub(super) fn prepare(s: &AppState, c: &mut Catchup) -> anyhow::Result<()> {
         None => c.access.clone(),
     };
     for scope in scopes {
-        let (seq, digest) = crate::digests::digest_at(&conn, &c.account, &scope, c.window)?;
+        let (seq, digest) = crate::digests::digest_at_for(&conn, c.reader(), &scope, c.window)?;
         c.bases.insert(scope, (witness.clone(), seq, digest));
     }
     Ok(())
@@ -899,7 +915,13 @@ mod tests {
             // What the client holds for the scope right now, and what the server says it may see
             // up to `to`; the client compares the two digests itself.
             let conn = s.db.read(Class::Other);
-            let at = visible(&conn, &id(2), window, oplog::scope_after(&conn, &scope, 0, 20_000).unwrap()).unwrap();
+            let at = visible(
+                &conn,
+                crate::visibility::Reader::capable(&id(2)),
+                window,
+                oplog::scope_after(&conn, &scope, 0, 20_000).unwrap(),
+            )
+            .unwrap();
             let at: Vec<Op> = at.into_iter().filter(|op| op.seq.unwrap_or(0) <= to).collect();
             let mut reference = chorus_core::sync::Digest::default();
             let mut ids = BTreeSet::new();
@@ -1062,7 +1084,11 @@ mod tests {
                     let conn = s.db.read(Class::Other);
                     let all = oplog::scope_after(&conn, &scope(10), 0, 20_000).unwrap();
                     let visible_now: std::collections::BTreeSet<String> =
-                        visible(&conn, &id(2), window, all.clone()).unwrap().into_iter().map(|o| o.id).collect();
+                        visible(&conn, crate::visibility::Reader::capable(&id(2)), window, all.clone())
+                            .unwrap()
+                            .into_iter()
+                            .map(|o| o.id)
+                            .collect();
                     all.into_iter().filter(|o| !visible_now.contains(&o.id)).map(|o| o.id).collect()
                 };
                 assert!(
@@ -1155,8 +1181,18 @@ mod tests {
         let scopes = ingest::scopes_of(&conn, &id(2)).unwrap();
         let (paused, mut paused_rx) = super::queue::Queue::new(0, 0);
         let (live, mut live_rx) = super::queue::Queue::new(0, 0);
-        super::super::sync::register(s, &conn, &paused, &id(2), &id(200), scopes.clone(), None, &false.into());
-        super::super::sync::register(s, &conn, &live, &id(2), &id(201), scopes, None, &false.into());
+        super::super::sync::register(
+            s,
+            &conn,
+            &paused,
+            &id(2),
+            &id(200),
+            scopes.clone(),
+            None,
+            Vec::new(),
+            &false.into(),
+        );
+        super::super::sync::register(s, &conn, &live, &id(2), &id(201), scopes, None, Vec::new(), &false.into());
         s.peers.lock().unwrap().get_mut(&id(200)).unwrap().paused.insert(scope(10));
         let accepted: Vec<_> = [10, 11]
             .into_iter()
@@ -1518,7 +1554,14 @@ mod tests {
             .sum();
         let expected = {
             let conn = s.db.read(Class::Other);
-            visible(&conn, &id(2), None, oplog::scope_after(&conn, &scope(10), 0, 100_000).unwrap()).unwrap().len()
+            visible(
+                &conn,
+                crate::visibility::Reader::capable(&id(2)),
+                None,
+                oplog::scope_after(&conn, &scope(10), 0, 100_000).unwrap(),
+            )
+            .unwrap()
+            .len()
         };
         assert_eq!(delivered, expected, "every visible op was delivered");
         check(s, scopes, frames, None);

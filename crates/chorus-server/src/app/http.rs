@@ -385,7 +385,10 @@ async fn seal_key(
 ) -> Result<StatusCode, ApiError> {
     s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
         let mut conn = s.db.write(crate::metrics::current_class());
-        let me = writing(&s, &mut conn, &headers)?;
+        // §4.9 "Algorithm checks": an HTTP call with no gate (a device registers its seal key
+        // before it states `seal1`); a suspension still stops it
+        let me = who(&s, &mut conn, &headers)?;
+        may_write(&conn, &me.account_id)?;
         let v: serde_json::Value = serde_json::from_slice(&body)
             .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "bad_request", "the body must be JSON".into()))?;
         let public_key: String =
@@ -572,6 +575,15 @@ fn may_write(conn: &rusqlite::Connection, account: &str) -> Result<(), ApiError>
 fn writing(s: &AppState, conn: &mut db::Guard<'_>, headers: &axum::http::HeaderMap) -> Result<auth::Authed, ApiError> {
     let me = who(s, conn, headers)?;
     may_write(conn, &me.account_id)?;
+    // ENCRYPTION §9.1 (D-487): a device below its sealed account's gate writes nothing, over REST
+    // either, judged by the caps of its latest hello (`device.caps`). After the suspension, as a push.
+    if crate::accounts::below_gate(conn, &me.account_id, &crate::accounts::device_caps(conn, &me.device_id)?)? {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "upgrade_required",
+            chorus_core::sync::UPGRADE_REQUIRED_TEXT.into(),
+        ));
+    }
     Ok(me)
 }
 

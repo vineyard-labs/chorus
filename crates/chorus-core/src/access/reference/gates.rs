@@ -80,6 +80,9 @@ pub(crate) fn eval_write(w: &World, s: &Subject, op: &Op, mode: Mode, now: i64) 
     let preserved = restoring && op.account_id.is_some() && op.occurred_at.is_some();
     let author = if preserved { op.account_id.as_deref().unwrap_or(&s.account) } else { s.account.as_str() };
 
+    if let Err((code, text)) = g1_seal_gate(w, s, &mut trace) {
+        return Answer::deny(Gate::G1Standing, code, text, false, trace);
+    }
     if let Err((code, text)) = g0_write_shape(w, author, op, preserved, now, &mut trace) {
         return Answer::deny(Gate::G0Shape, code, text, false, trace);
     }
@@ -456,7 +459,7 @@ fn g1_write_standing(
                 "this account is suspended".into(),
             );
         }
-        if let Principal::Device { device_id, ident_level } = &s.principal {
+        if let Principal::Device { device_id, ident_level, .. } = &s.principal {
             let needs = w.accounts.get(author).map_or(0, |a| a.needs_ident_level);
             let is_own_device_pref =
                 op.kind == "pref.set" && op.payload.get("device").and_then(Value::as_str) == Some(device_id.as_str());
@@ -2308,6 +2311,30 @@ fn g8_right_write(
 }
 
 // ─── Supporting pure checks ──────────────────────────────────────────────────
+
+/// **G1, the `seal1` version gate** (ENCRYPTION §9.1, D-487, D-503): a device whose sealed account
+/// needs a capability its `hello.caps` lacks writes nothing — every push, plain spaces included, live
+/// and in a restore replay (a standing gate, unlike the identity gate's replay pass). The server asks
+/// it first (after the duplicate check), before any shape (§4.9 "Algorithm checks" step 0); a
+/// suspended account's push is held `suspended` before it, so this one passes those. An account is
+/// sealed once a root is applied ([`World::keys`]); then it needs `seal1`.
+fn g1_seal_gate(w: &World, s: &Subject, trace: &mut Vec<TraceStep>) -> Result<(), (&'static str, String)> {
+    let Principal::Device { caps, .. } = &s.principal else { return Ok(()) };
+    if w.accounts.get(&s.account).is_some_and(|a| a.suspended) {
+        return Ok(());
+    }
+    let needs: Vec<&str> = if w.keys.sealed(&s.account) { vec![crate::sync::CAP_SEAL1] } else { Vec::new() };
+    if !crate::sync::gates_met(caps, &needs) {
+        return record_write_fail(
+            trace,
+            Gate::G1Standing,
+            "seal_gate",
+            "upgrade_required",
+            crate::sync::UPGRADE_REQUIRED_TEXT.into(),
+        );
+    }
+    Ok(())
+}
 
 /// The device that wrote `op`: the session's live, the op's own in a restore replay (as the server
 /// stamps and keeps it).

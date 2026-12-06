@@ -28,6 +28,8 @@
 --                          CHECK on seal_sig). D-504 / Astra's review: no NOT NULL on seal_alg.
 --   device.approve   TEXT  the tag of a device waiting to be approved by its code (§4.9),
 --                          replaceable; only beside a registered seal key (CHECK)
+--   device.caps      TEXT NOT NULL DEFAULT '[]'  the capabilities of the device's latest `hello`
+--                          (a JSON array; §9.1), which its REST writes meet the version gate with
 --   account.sealed_at INTEGER  the time (ms, the op's HLC) of the account's first applied root; NULL
 --                              while plain; first wins, never cleared but by a rebuild that replays
 --                              no root

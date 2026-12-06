@@ -32,6 +32,7 @@ use serde_json::{Value, json};
 
 fn session(account: &str, now: i64) -> ingest::Session {
     ingest::Session {
+        caps: Vec::new(),
         account_id: account.into(),
         device_id: format!("dev-{account}"),
         sample: ClockSample { server_time: now, mono: None, boot_id: None, offset_ms: 0 },

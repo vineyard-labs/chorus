@@ -80,6 +80,7 @@ fn say(w: &mut World, who: &str, space: &str, channel: &str, author: &str, extra
         received_at: None,
     };
     let s = ingest::Session {
+        caps: Vec::new(),
         account_id: who.into(),
         device_id: "phone".into(),
         sample: ClockSample { server_time: at, mono: None, boot_id: None, offset_ms: 0 },
@@ -120,6 +121,7 @@ fn try_thread(w: &mut World, who: &str, space: &str, parent: &str) -> Option<Str
         received_at: None,
     };
     let s = ingest::Session {
+        caps: Vec::new(),
         account_id: who.into(),
         device_id: "phone".into(),
         sample: ClockSample { server_time: at, mono: None, boot_id: None, offset_ms: 0 },
