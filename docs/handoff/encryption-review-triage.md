@@ -1873,3 +1873,32 @@ changed? Diff the stage 1 sections against `08587d5f`, stage 2 against `f57633e3
 `08b32bc2`; every difference must be on the list in `stage1-merge-diffs.md`. Look hardest at §1.1/§1.3 (word-level
 merges), §4.8 "Epochs go alone", §6.2 (the vault bullet with stage 2's fallback), §9.2, §11.2, and the two lane B
 edits to stage 1 text that no stage review covered (§3.3, §4.1).
+
+## D-504 algorithm field (stage 1 amendment, 2026-12-06, Claude Opus 5.5, Foxglove)
+
+Owner decision D-504 (words in DECISIONS.md): every public-key record names its algorithm; `p256` is the only value;
+anything else is refused; built in E2. Stage 1 is otherwise signed off; this amendment awaits **two reviews (two model
+families)** before E2a builds it. Report: `F:/DunBuild/revisit-scratch/d504-report.md`.
+
+- **Fields:** `seal_alg` (seal-key registration and `device.seal_alg`, `key.device`, the §5.8 recovery request),
+  `exchange_alg` and `sign_alg` (`key.root`, `GET /accounts/{id}/keys`), `alg` (`key.recovery`, also inside
+  `key.root.recovery`). One value, `"p256"`, for both uses: the slot says ECDH or ECDSA. Missing → `bad_request`;
+  another string → `unsupported_alg` (new API code); a key not of that algorithm → `bad_point`.
+- **Not in any statement, on purpose.** The brief asked for the field inside the MAC/signature bytes so it can't be
+  swapped. E1a-3 (`33c67220`) already built every stage 1 statement (root fields, `device`/`recovery` MACs,
+  `seal_sig`, `approve`/`request`/`link`/`proof`, the recovery secret, the fingerprint) with more than 100 vectors in
+  `fixtures/crypto/`; putting `lp(alg)` in them changes E1's formats, which the brief said to stop on. Instead the
+  binding comes from the SPKI every statement already covers: its algorithm identifier names the algorithm, the
+  statement's purpose and position name the slot, a reader refuses a field that disagrees with the key's bytes, and a
+  later stage must give each value its own SPKI OID per slot (§4.9 "Where it is bound"). Swapping the field therefore
+  changes nothing a reader accepts. Reviewers: check that argument; the alternative (statement bytes change, E2a
+  regenerates the stage 1 vectors) is spelled out in the report.
+- **Unchanged:** `kid(Q)`, ECIES, wrap AD, wrap lists, envelopes, MACs, signatures, version labels. Wraps and
+  signatures take the algorithm from the recipient's or signer's key record; lengths (167, 168, 86) are `p256`'s.
+- **Sections:** status table row 1, §2.4 `device` row, §4.1, §4.2 (keys endpoint, "A root record checks out"),
+  §4.8 rows `key.root`/`key.device`/`key.recovery` and server tables, §4.9 "Algorithm names" and "Algorithm agility"
+  (new), §5.8 steps 4 and 7 (stage 4 text, not signed off), §8.2, §11.2 `alg.json`.
+
+**For the two reviewers, read-only:** is the field on every public key a record or registration carries (look for
+any SPKI the list misses)? Does the SPKI-binding argument hold for every statement, including `seal_sig`'s text form
+and the recovery secret's anchor? Do the refusal codes fit API.md? Does any E1 byte change?
