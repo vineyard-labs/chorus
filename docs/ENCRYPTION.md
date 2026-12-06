@@ -5349,18 +5349,29 @@ which is what moving servers needs.
   id in its receipt, before anything is sent. Then, in this order, each step recorded in the
   receipt before the next and resumed after a stop (repeating one is harmless): (1)
   `DELETE /tokens/{id}`, so the bearer can no longer read or write, whatever happens to the root;
-  (2) the root proposal, pushed unchanged until applied or discarded; (3) once applied,
+  (2) the root proposal, pushed unchanged until applied or discarded, and settled as every
+  proposal is (§4.2, D-320): a `conflict` answer alone settles nothing, since it may meet the
+  proposal's own root applied before a lost reply, so the receipt stays unsettled, the bearer
+  stays refused, and Settings says "The token can no longer be used. Changing its keys is not
+  confirmed yet." until the device adopts the root of that epoch, offering no retry meanwhile
+  (E0e r9, Astra); (3) once applied (answered `applied`, or its own kid and `mac` found at that
+  epoch on a chain the device adopts, after a restart too),
   `key.token {token_id, root, ring, revoked: true, mac}` for display, with the `root` and `ring`
   of the record it replaces and a new `mac` (the root decides, as for devices and recovery keys;
-  the record adds nothing). Discarded (`conflict`): the bearer stays refused, and the device
+  the record adds nothing). Discarded (the device adopted another root at that epoch, or an
+  approval dropped the proposal's base, §4.2): the bearer stays refused, and the device
   says "Another of your devices changed this account's keys at the same moment. The token can no
   longer be used, but what it could already open was not changed: revoke it again." The notice
   carries "Revoke again", and Settings → Advanced → API tokens keeps listing the token as "Disabled, keys not
-  changed" while the newest root still wraps to `token:<id>` and no `key.token {revoked: true}`
+  changed" (while a receipt for it is unsettled, "Disabled, key change not confirmed yet", with
+  no "Revoke again") while the newest root still wraps to `token:<id>` and no `key.token {revoked: true}`
   names it: the device reads that from the root's roster and `key.token`, because `GET /tokens`
   stops listing a bearer once `DELETE /tokens/{id}` ran. Applied,
-  it is a revoking change, so other accounts rotate what the account holds (§4.3 to §4.5; in
-  spaces a `revoke` successor, §4.4, due on that applied root as on any revoking change, D-494).
+  it is a revoking change, so other accounts rotate what the account holds (§4.3 to §4.5). In a
+  space a `revoke` successor (§4.4) is due only on D-494's evidence there, as for any revoking
+  change: positive exposure (a qualifying wrap of that space's current secret to the exchange key
+  the token's root retired) or another reason D-494 lists; a space with none gets no successor
+  for it (E0e r9, Astra).
 - Such a token reads like a device: its scopes limit what the server
   sends it, not what its key could open; `chorus-open` and the overlay never sign or write key
   records.
@@ -5659,10 +5670,11 @@ sends an op's payload with its sealed paths sealed.
   the space's applied epoch 1's: it was written before the space had epochs. In a space with an
   applied epoch 1, an old message op is sealed under the key of the message it belongs to, chosen
   by that message's visibility and `received_at`, never the op's own: the history epoch whose
-  `covers` holds the message's `received_at` when the message is public; the author's current
-  `P` when it is an aside (`system_only`) or members-only. So a message, its edits and its files
-  share one key and one audience, whichever is sealed first and across a stop between their
-  per-op transactions. An attachment no message lists is sealed under the author's current `P`.
+  `covers` holds the message's `received_at` when the message is public (after a restart, of the
+  segment an already sealed op of the message's group names, else of the current one, *Before a
+  restart*); the author's current `P` when it is an aside (`system_only`) or members-only. So a
+  message, its edits and its files (its **group**) share one key and one audience, whichever is
+  sealed first, across a stop between their per-op transactions and across a restart. An attachment no message lists is sealed under the author's current `P`.
   The server finds the message from the plain fields (`message_id`, the listing message's
   `attachments`, the target's plain visibility). A space with no applied epoch (an internal space
   that never had a guest, D-303) has no history epochs: everything in it is sealed under the
@@ -5708,7 +5720,8 @@ sends an op's payload with its sealed paths sealed.
   server accepts this **restoring seal** for an op whose stored payload holds no envelope, with
   the same equality checks, when each envelope names an applied key that a seal of that op
   could have used under its `KeyRule` and visibility at some time (E0e r3): for an old message
-  op of a space, a history epoch of that space in any segment when its message is public, or
+  op of a space, a history epoch of that space in any segment whose `covers` holds its message's
+  `received_at` (that exact leaf, E0e r9) when its message is public, or
   the author's applied `P` when the message is an aside or members-only, an unlisted attachment,
   or the space is internal (an internal space's public pre-guest messages were under the
   owner's `P` before its history epochs), and never a live space epoch, since a message op
@@ -5718,10 +5731,18 @@ sends an op's payload with its sealed paths sealed.
   applied live epoch of that space in any segment, or the author's applied `P` in an internal
   space sealed before it had epochs; for any other op, an applied key of the family its
   `KeyRule` names (one of the author's roots' `P`, an epoch of the audience or card family its
-  `KeyRule` names, or of the item family the op's `keys` name). Any other key is `stale_key`. Another account's
+  `KeyRule` names, or of the item family the op's `keys` name). Any other key is `stale_key`.
+  Its file fields name sealed blobs the device has uploaded, as any seal's (E0e r9): a device
+  whose kept blob the server lost with the restore uploads it again from its own copy first (the
+  same bytes, so the same hash), and one that kept the payload but not that blob seals that file
+  again under the same envelope key from the restored plain blob (a fresh `F`, its own upload);
+  until then the op keeps its plain payload, listed in `seal-status`, and no reference moves to
+  a blob the server does not hold. Another account's
   device that held the sealed copy only keeps its own copy and lists the op in Sync issues
   ("Sealed copy differs"); it cannot restore the server's. Whichever of a restoring seal and a
-  fresh seal lands first wins; the other gets `already_sealed` and its device compares as above.
+  fresh seal lands first wins; the other gets `already_sealed` and its device compares as above,
+  except across a restart: a restoring seal under an earlier segment's key replaces a D-501 seal
+  (*Before a restart*).
 - **History epochs for spaces** (D-499). Old messages of a sealed space are sealed under
   `key.space_epoch {reason: history}` records, leaves outside the live chain (§4.4 Keys and
   epochs, Nested older keys):
@@ -5746,12 +5767,20 @@ sends an op's payload with its sealed paths sealed.
   - *Who is entitled.* Membership comes from the signed rows of `after` (below). The floor
     depends on what the piece holds. In an internal space, where the piece holds text sealed
     under the owner's `P`, a guest is entitled to pre-guest history only by `history` its owner's
-    person gave (channel account-override `history`, D-454; rule 4's own choice), which the
-    owner's device verifies on its own account's op; a projected permission alone gives nothing.
-    In a shared space or DM every message of the range is still plain: the operator already holds
-    that text and serves it to whoever the projected floors allow, so the projected floors
-    (`joined_at`, space `history`, D-454) decide, and a wrap gives nobody text the operator could
-    not already hand them.
+    person gave (channel account-override `history`, D-454), and only rule 4's kept intent shows
+    that (E0e r9, Astra): the writing device includes such a guest only on an intent it holds
+    (the person gave `history` on this device, or gave it again there; for this the device keeps
+    the intent until the pieces it covers are written), and another owner device leaves the
+    guest out of the piece's `members`, so the guest gets the key later by rule 4 from the device
+    holding the intent, or once the person gives `history` again. The permission op's plain
+    fields and projection alone give nothing. In a shared space or DM every message of the
+    range is still plain on the server when the history epoch is written: the operator already
+    holds that text and serves it to whoever the projected floors allow, so for the epoch's own
+    `grants` (its first recipients only) the projected floors (`joined_at`, space `history`,
+    D-454) decide, and a wrap gives nobody text the operator could not already hand them (D-509:
+    a narrow exception to rule 4's authority for the initial migration of still-plain text).
+    Every later grant of a history epoch, once the text is sealed, needs rule 4's authority
+    (reading grants, below).
   - *Rows.* `reason: history`, `covers` the piece, `after` the kid of the current live epoch,
     `parent` that epoch's exact applied statement reference (§4.4), `segment` its segment.
     `members` are current participants entitled to the whole of `covers`, the writer among
@@ -5833,16 +5862,35 @@ sends an op's payload with its sealed paths sealed.
     epochs of the new segment; asides and members-only ones still plain under the author's
     current `P`. The server accepts such a seal only for an op whose stored payload holds no
     envelope, under the covering history epoch of the current segment (any other key:
-    `stale_key`, a restoring seal aside); a message sealed under the old chain or the old `P`
-    gets `already_sealed` and keeps its old key. A plain payload is the only evidence the server
+    `stale_key`, a restoring seal and a group already sealed in an earlier segment aside, below);
+    a message sealed under the old chain or the old `P` gets `already_sealed` and keeps its old
+    key. One key per group across a restart (E0e r9, Astra): once any op of a message's group is
+    sealed under a history epoch, the rest of the group is sealed only under that epoch, in
+    whichever segment it is, and the server checks this from the group's stored payloads (the
+    key an already sealed op of the group names; any other `stale_key`), so a photo sealed under
+    H0 before the restart and its message still plain, or an edit left plain after its message
+    was sealed, never end on opposite sides of it, in either order of their transactions. The
+    new segment's epoch (D-501) is used only for a group none of whose ops is sealed. An author
+    device that lacks the earlier epoch gets it by rule 4 as any older epoch; if it is not
+    entitled, the op stays plain, listed in `seal-status` as waiting, never sealed under the new
+    segment. Asides and members-only groups stay under their author's `P`, whose audience a
+    restart does not change. A plain payload is the only evidence the server
     has that a message was never encrypted. If an older backup brought back the plain payload of
     a message from before epoch 1 that E6 had sealed under an old-segment history epoch or the
     old `P` (a message written after epoch 1 was sealed at write and was never plain on the
-    server), a device of its author that held the sealed copy restores it (Replicas, above);
-    when none did, the message is sealed under the new segment like
-    a never-encrypted one. Its entitled new-segment participants can then read text that had been
-    readable only under old keys; the operator held that text plain in its own backup, so this
-    gives them nothing the operator could not hand them (What is left).
+    server), a device of its author that held the sealed copy restores it (Replicas, above),
+    whichever order its restoring seal and a D-501 seal of the same op land in (E0e r9, Astra):
+    second, the restoring seal under the earlier segment's key replaces the D-501 seal, once,
+    with the same equality checks (the only seal replaced outside *Internal history under `P`*),
+    and the author's device then seals the rest of that message's group under the same key,
+    each replacing its D-501 seal the same way (one key per group, above). New-segment
+    participants that opened a D-501 seal in between keep what they read, as after any key
+    change. When no device of the author kept the sealed copy, the message is sealed under the
+    new segment like a never-encrypted one: its entitled new-segment participants can then read
+    text that had been readable only under old keys. The operator held that text plain in its
+    own backup, so this gives them nothing the operator could not hand them (What is left); D-501
+    names only never-encrypted messages, so whether honest devices should do this is the owner's
+    (Q66), and until answered the spec stays as written.
 - **Exports**: before an account is reported sealed (`seal-status`, §9.5 step 3), its export jobs
   are cancelled or drained, their files and `.part` files under `data/exports/` deleted and their
   download links invalidated (`export_job.rs` streams to `data/exports/<id>.zip.part` from its own
@@ -5863,7 +5911,7 @@ sends an op's payload with its sealed paths sealed.
   so the operator can hand it the old ciphertext of other channels too (as for live epochs,
   D-477, D-492). A message once sealed under a restarted chain's old keys whose plain
   copy an older server backup brings back, when no device kept the sealed copy, is sealed under
-  the new segment (*Before a restart*).
+  the new segment (*Before a restart*; Q66 asks the owner whether it should be).
 
 ### 9.5 Backups and the old plain ones
 
@@ -6593,8 +6641,13 @@ stage 3; each case names the rule it pins.
   orders: a floor moving between proposal and apply gives `conflict`, the loser recomputes the
   uncovered pieces, a partial overlap included). Writer: a later member without `history`, a
   guest, a head with a due successor or an unknown row: nothing written; no qualifying writer:
-  `seal-status` lists the space. Entitlement: an internal guest given `history` by the owner's
-  own verified op gets the pre-guest epoch; one shown only a projected permission gets none.
+  `seal-status` lists the space. Entitlement: an internal guest given `history` on the writing owner
+  device (rule 4's kept intent) gets the pre-guest epoch; written from a second owner device
+  without that intent, the guest is left out and gets the key later by rule 4 from the first,
+  or after `history` is given again; one shown only a projected permission gets none. A shared
+  space: a member shown only a projected space `history` at the epoch's writing is in its
+  `grants` (D-509); a member whose projected `history` appears only after the epoch applied gets
+  nothing from it but by rule 4's authority.
   Two writers race: one applies, the other seals under the winner's epochs.
 - `old_message_ops.json` (§9.4 *Old message ops*): in one interval a public message, a
   `system_only` aside and a members-only message, each with an edit and a photo
@@ -6603,7 +6656,10 @@ stage 3; each case names the rule it pins.
   under the author's `P` (a reseal of one `already_sealed`, a seal under the history epoch
   `stale_key`). A photo whose `attachment.create` and message fall on opposite sides of a floor
   takes the message's piece; a stop between the attachment's and the message's transactions
-  resumes under the same key; an unlisted attachment goes under the author's `P`. A
+  resumes under the same key; a restart between them (E0e r9): the photo sealed under H0 before
+  it and its message after it go under H0 too, never the new segment's H, and an edit left plain
+  after its message was sealed under H0 likewise, in either order; an author device not entitled
+  to H0 leaves the op plain and pending; an unlisted attachment goes under the author's `P`. A
   never-guested internal space seals pre-E3 plain messages under the owner's current `P`
   (`stale_key` for any epoch key). The internal `P` → history reseal: once, by the owner, on the
   original segment; refused a second time, for a non-owner, for an aside, and after a restart.
@@ -6612,10 +6668,16 @@ stage 3; each case names the rule it pins.
   holding a different opened value shows "Sealed copy differs"; a restored plain payload of a
   message from before epoch 1 that E6 had sealed under history epoch H0 (and, in an internal
   space, under the owner's old `P`), re-sent by a device of its author (restoring seal accepted
-  under H0 or that `P`), in both orders against a fresh D-501 seal under the new segment's H;
+  under H0 or that `P`), in both orders against a fresh D-501 seal under the new segment's H: either way the op ends
+  under H0 (second, the restoring seal replaces the D-501 seal), and the author's device moves
+  its edit and photo there too; with no device of the author keeping the copy, the op stays
+  under H (Q66's default); a restored file whose sealed blob the server lost: uploaded again
+  from the device's copy first, or that file sealed again under the same key, or the op left
+  plain and pending, never a reference to a missing blob;
   refused: the same re-sent by another account's device (`404`; it keeps its copy and shows
-  "Sealed copy differs"), a message op under a live epoch, an aside or members-only message under any space
-  epoch, a public shared-space message under a `P`, and an account-scope op under a key outside
+  "Sealed copy differs"), a message op under a live epoch, a public message under a history epoch of its space
+  whose `covers` misses its `received_at` (`stale_key`, E0e r9), an aside or members-only
+  message under any space epoch, a public shared-space message under a `P`, and an account-scope op under a key outside
   its `KeyRule`'s family (`stale_key`). Accepted (E0e r4): a restored plain `space.create` and
   a server-written default `channel.create` that E6 had sealed in place under live epoch E2,
   re-sent by a device of their author account after the space moved to E4 (and after a
@@ -6717,11 +6779,17 @@ stage 3; each case names the rule it pins.
   the remake offer showing the capped "any T of N"; fewer than two left → "needs at least two
   friends"; the current split changed between offer and save → asked again; no automatic remake.
 - `token_revoke.json` (§6.9, E8): a content-token revocation as a D-320 proposal: the bearer
-  refused after step 1 even when the root is then discarded (`conflict`, "revoke it again",
+  refused after step 1 even when the root is then discarded (another root adopted at its
+  epoch: "revoke it again",
   the token still listed as "Disabled, keys not changed" with "Revoke again" though `GET /tokens`
   no longer lists it);
+  a `conflict` answer for the device's own root applied before a lost reply: unsettled ("not
+  confirmed yet", no retry offered), then applied once the device adopts that root, and the
+  display record written; a `conflict` with no root of that epoch adopted yet: unsettled;
   a stop after each step resumes from the receipt; `key.token {revoked: true}` with the replaced
-  record's `root` and `ring`; the space `revoke` successor due on the applied root; a token
+  record's `root` and `ring`; on the applied root, a `revoke` successor in a space whose current
+  secret has a qualifying wrap to the retired exchange key and none in a space without one
+  (D-494); a token
   without content access revoked by `DELETE` alone, no root change. Denied bearer reads and
   writes are tested apart from the inability to open new content.
 
