@@ -3041,8 +3041,8 @@ widens an audience, adds a wrap to a post or grants an older space epoch on its 
 a person's action on one device, which writes them in the same push (§4.11). Fixtures: `fixtures/keys/`.
 
 **Epochs go alone.** A device that makes a new epoch (`key.root`, `key.audience`,
-`key.space_epoch`) waits a random 0–30 s (skipping the wait, for a due space successor only, when space writes or
-held outbox ops wait, §4.4), pushes the epoch record with nothing that depends on
+`key.space_epoch`) waits a random 0–30 s (skipping the wait, for a due space epoch only (a successor, or a DM's
+`start`), when space writes or held outbox ops wait, §4.4), pushes the epoch record with nothing that depends on
 it, and writes nothing sealed or wrapped under the new key until the server acknowledges the
 record `applied`. On `conflict` it forgets its key, adopts the winner and reseals anything
 pending, except for a root: a root (a root change the person asked for, or setup's) is a
@@ -4878,8 +4878,7 @@ open it yet, shows `@handle` and a generic avatar (§4.5).
     shows a generic line ("New message", "Switched", "New post") with only plain account details
     (§2.3): `@handle` and a generic avatar (D-340), never anything it couldn't read. A live lease
     that lacks a key the push needs (an epoch granted while no tab was open, until one opens) gets
-    the same: a readable card may show its name, but an unreadable message, switch or post shows
-    only the generic line.
+    the same.
   - *The bounds, stated exactly.* **What a revocation commit stops is display, not decryption.**
     A worker whose check 1 ran before the commit can still be decrypting, or start or finish
     decrypting, after it: the words then exist in that worker's memory, as in any running app's
