@@ -5663,10 +5663,14 @@ sends an op's payload with its sealed paths sealed.
   op of a space, a history epoch of that space in any segment when its message is public, or
   the author's applied `P` when the message is an aside or members-only, an unlisted attachment,
   or the space is internal (an internal space's public pre-guest messages were under the
-  owner's `P` before its history epochs); for any other op, an applied key of the family its
-  `KeyRule` names (one of the author's roots' `P`, an epoch of the audience, item or card family
-  the op's `keys` name). A live space epoch is never accepted, since an op sealed under one was
-  sealed at write and never plain on the server. Any other key is `stale_key`. Another account's
+  owner's `P` before its history epochs), and never a live space epoch, since a message op
+  sealed under one was sealed at write and never plain on the server; for a space's other ops
+  (`space.create`, `space.set`, `space.set_roles`, `channel.create`, `channel.set`, §2.1
+  `Space`; E0e r4), which were plain and sealed in place under the live epoch current then, an
+  applied live epoch of that space in any segment, or the author's applied `P` in an internal
+  space sealed before it had epochs; for any other op, an applied key of the family its
+  `KeyRule` names (one of the author's roots' `P`, an epoch of the audience or card family its
+  `KeyRule` names, or of the item family the op's `keys` name). Any other key is `stale_key`. Another account's
   device that held the sealed copy only keeps its own copy and lists the op in Sync issues
   ("Sealed copy differs"); it cannot restore the server's. Whichever of a restoring seal and a
   fresh seal lands first wins; the other gets `already_sealed` and its device compares as above.
@@ -6543,9 +6547,13 @@ stage 3; each case names the rule it pins.
   space, under the owner's old `P`), re-sent by a device of its author (restoring seal accepted
   under H0 or that `P`), in both orders against a fresh D-501 seal under the new segment's H;
   refused: the same re-sent by another account's device (`404`; it keeps its copy and shows
-  "Sealed copy differs"), under a live epoch, an aside or members-only message under any space
+  "Sealed copy differs"), a message op under a live epoch, an aside or members-only message under any space
   epoch, a public shared-space message under a `P`, and an account-scope op under a key outside
-  its `KeyRule`'s family (`stale_key`).
+  its `KeyRule`'s family (`stale_key`). Accepted (E0e r4): a restored plain `space.create` and
+  a server-written default `channel.create` that E6 had sealed in place under live epoch E2,
+  re-sent by a device of their author account after the space moved to E4 (and after a
+  restart, under the old segment's E2); refused: either under another space's epoch
+  (`stale_key`).
 - `history_reading_grant.json` (§9.4 *Devices*, *Reading grants as a due item*; E0e r2 H2, r3
   H1): writer W of history epoch H signs out a device (revoking root): holder X grants H by
   `via=read` to member M's current key; W later leaves, then X makes a revoking root change and
