@@ -2062,3 +2062,23 @@ had not arrived when this round ended. Commits: `8188bea9` (D-505), `ee3e7ecf` (
 **Owner decisions recorded:** none new.
 
 **Verification:** docs only; no builds, `scripts/verify.py` not run (it starts cargo).
+
+## E0e r5 (Neon r4 re-check)
+
+Fix round by Claude Opus 5.5 (Foxglove), 2026-12-06, on `t3/revisit-lane-e` from `91b81b16`. Review:
+`reviews/e0e-r4-neon.md` (range `47800e78..91b81b16`: stage 3 amendment D-505 signed off; S3-H1, S4-M1, S4-L1 closed;
+S4-H1 partly closed, S4-M2 closed with a follow-up; stage 4 not sign off). Astra's re-check of `91b81b16` had not
+arrived when this round ended. Commits: `2832f25c` (§9.4), `4cba9d92` (§5.8). D-505 is unchanged. Both findings were
+checked against the text first and hold.
+
+| Finding | Verdict | Fix | Commit |
+| --- | --- | --- | --- |
+| Neon S4-H2: a counting participant never given H, with a server flipping `history`, signs a `via=read` grant of H holding random bytes, then signs out or leaves, and an honest holder wraps the real H to it | Agree | Each device keeps, per H, the accounts it knows were given H, built only from what it verified: H's `members` as read when it took H, plus the signer of the reading grant it took H by (that grant opened to H's `kid`) and its own account; then the recipient of a rule-4 or `via=read` grant that counted when verified and whose signer was already in the set. A counting grant whose signer is not in the set yet waits and records once its signer is recorded, if it still counts then (the same set whatever the arrival order). A grant from a signer never in the set, or a key-addressed one, records nobody and makes nothing due. Oracle case (to C and to accomplice Z, also on an honest server after a `history` change no holder made) and an ordered-chain accept case in `history_reading_grant.json`; a47; D-499 text. Neon's optional server check (the author of a `via=read` grant entitled to `kid`) declined: a flipped `history` makes the author entitled, so it stops neither variant, and the device rule closes both | `2832f25c` |
+| Neon S4-M3.1: device and server bases differ after a root that missed `key.recovery_off(S1)` and kept S1 | Agree | One rule on both sides: the **base** is the split held under the newest root, named in no root's `revoked`, that no split held under that root replaces; the current split is the base unless an applied `key.recovery_off` names it. Step 2, the `key.recovery` row and Turning it off now all point at it; a root that missed the turn-off does not retire the split, so the base is still S1 | `4cba9d92` |
+| Neon S4-M3.2: which turned-off split is the base after S1 → off → S2 → off → S3 | Agree | Same rule: S1 is replaced by S2, so the base is S2; vector | `4cba9d92` |
+| Neon S4-M3.3: "no split held after it" over-rejects the restated split itself | Agree | The exception now reads: the account has no base and `replaces` names a split an applied `key.recovery_off` turned off that a root has retired since; the restated split's own earlier statement does not count. Two-base defence widened from "current" to "base": in that state the device also sets up no new split until it settles | `4cba9d92` |
+
+**Owner decisions recorded:** none new. One small behaviour addition to flag for review: in the "don't match" state
+(only reachable with a dishonest server) the device sets up no new split until a sync settles it or a reset.
+
+**Verification:** docs only; no builds, `scripts/verify.py` not run (it starts cargo).
