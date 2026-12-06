@@ -821,6 +821,9 @@ fn purge_log(cfg: &Config) -> PathBuf {
 fn upload_lock(cfg: &Config) -> PathBuf {
     cfg.server.data_dir.join(crate::blobs::UploadPurgeGuard::FILE)
 }
+fn purge_finish_lock(cfg: &Config) -> PathBuf {
+    cfg.server.data_dir.join(crate::blobs::PurgeFinishGuard::FILE)
+}
 fn server_lock(cfg: &Config) -> PathBuf {
     cfg.server.data_dir.join(crate::server_lock::FILE)
 }
@@ -892,6 +895,15 @@ pub const FILES: &[Location] = &[
             "an empty cross-process lock; every upload shares it, and every purge's file phase holds it exclusively",
         ),
         backup: InBackup::No("made again on start"),
+    },
+    Location {
+        name: "purge finisher lock",
+        path: Some(purge_finish_lock),
+        shape: Shape::File(&[]),
+        erase: FileErase::NoContent(
+            "an empty cross-process lock: one finisher of a committed purge's record at a time",
+        ),
+        backup: InBackup::No("made again when a purge finishes"),
     },
     Location {
         name: "server lock",

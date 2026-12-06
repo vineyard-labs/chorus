@@ -153,7 +153,9 @@ chorus-server purge --message <id> | --op <id> | --account <id> [--yes] [--onlin
                                         # --account removes a non-admin account (e.g. a test
                                         # account) with everything it wrote; admins are refused.
                                         # Every purge's file phase takes data/.upload-purge.lock,
-                                        # which the server creates (0664, owned by the service), and
+                                        # which the server creates (0664, owned by the service);
+                                        # finishing a purge's record takes data/.purge-finish.lock;
+                                        # and
                                         # the CLI refuses while a server holds data/.server.lock
                                         # unless --online. Run every
                                         # CLI subcommand on a service host as `sudo -u chorus

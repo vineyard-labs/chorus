@@ -1792,7 +1792,12 @@ impl UploadPurgeGuard {
     /// lock the service out of every upload or its own start (round 6, Hydrogen 6 / N5; round 7
     /// N1). The server creates the file at its first start, so the usual case is a file it owns.
     fn open(cfg: &crate::config::Config, _exclusive: bool) -> std::io::Result<fs::File> {
-        let path = cfg.server.data_dir.join(Self::FILE);
+        Self::open_named(cfg, Self::FILE)
+    }
+
+    /// [`Self::open`] for any of the data directory's empty cross-process lock files.
+    fn open_named(cfg: &crate::config::Config, name: &str) -> std::io::Result<fs::File> {
+        let path = cfg.server.data_dir.join(name);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -1822,6 +1827,32 @@ impl UploadPurgeGuard {
 
     pub(crate) fn exclusive(cfg: &crate::config::Config) -> std::io::Result<Self> {
         let file = Self::open(cfg, true)?;
+        file.lock()?;
+        Ok(Self { _file: file })
+    }
+}
+
+/// One purge finisher at a time, across processes, on `<data_dir>/.purge-finish.lock` (D7 round 16,
+/// D-496). A committed purge's record is finished by the purge itself, by the next purge, by the
+/// server's start and by the CLI, and two of them may hold the same record at once. The finisher
+/// holding this lock re-reads the record and re-queues its pool copies only while the record is
+/// still there, and deletes it before letting go, so a second finisher can never put pool work back
+/// into the queue from a record the first already cleared (after which a pool switch is allowed).
+///
+/// It is its own lock, not [`UploadPurgeGuard`]: uploads hold that one shared for their whole
+/// request, and a purge with no file work (a message without attachments) must never wait for an
+/// upload in flight (D1 round 6, Opus 3). Lock order: this lock first, then [`UploadPurgeGuard`]
+/// (only for a record with file work), then the SQLite writer. Nothing that holds the upload lock
+/// waits for this one.
+pub(crate) struct PurgeFinishGuard {
+    _file: fs::File,
+}
+
+impl PurgeFinishGuard {
+    pub(crate) const FILE: &str = ".purge-finish.lock";
+
+    pub(crate) fn exclusive(cfg: &crate::config::Config) -> std::io::Result<Self> {
+        let file = UploadPurgeGuard::open_named(cfg, Self::FILE)?;
         file.lock()?;
         Ok(Self { _file: file })
     }

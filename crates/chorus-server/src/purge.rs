@@ -639,20 +639,33 @@ fn save_pending(conn: &Connection, pending: &Pending) -> anyhow::Result<()> {
 /// the caller runs next, under one claim and one keep set (round 6 item 2). A retried
 /// step must never run again against files that arrived after the purge (a survivor's new upload of
 /// the same bytes, a new CLI export). `purge_scrub` is its own durable key that [`finish_if_pending`]
-/// retries (round 3 finding 4).
+/// retries (round 3 finding 4). One finisher runs at a time ([`crate::blobs::PurgeFinishGuard`],
+/// held until the key is deleted); the upload lock is taken only for a file phase with files.
 fn finish_recorded(cfg: &Config, conn: &Connection, recorded: &Pending) -> anyhow::Result<()> {
-    // Keep concurrent finishers from re-queuing work from a record that has already been cleared.
-    // A pool switch becomes eligible as soon as the record and queue have both cleared.
-    let file_guard = crate::blobs::UploadPurgeGuard::exclusive(cfg)?;
-    let Some(mut pending) = read_pending(conn)?.filter(|current| current.run == recorded.run) else {
-        return Ok(());
-    };
+    // One finisher at a time (D7 round 16, D-496): a concurrent finisher must not re-queue pool work
+    // from a record another one has already cleared - a pool switch is allowed as soon as the record
+    // and the queue are both clear - nor replay a phase another one finished. This is its own lock,
+    // never the upload lock, so a purge with no file work does not wait for an upload in flight.
+    let finisher = crate::blobs::PurgeFinishGuard::exclusive(cfg)?;
+    // Claim the record and re-queue its pool copies in one IMMEDIATE transaction: the rows go in only
+    // while the record they come from is still there (only a finisher holding the lock deletes it).
     // A record from any build owes its pool copies: the integration build (28188d4a) and the round-5
     // one wrote no row per hash, and a phase an earlier build finished may have deleted live files
     // (`deleted`) whose pool copies nobody queued. Adding a row that is already there changes
     // nothing, and a row for a copy no complete snapshot names is always safe to settle by an unlink
     // (round 6 item 3).
-    owe_pool_copies(conn, pending.pool_candidates().into_iter().chain(pending.deleted.iter().cloned()))?;
+    let claimed = {
+        let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        let current = read_pending(&tx)?.filter(|current| current.run == recorded.run);
+        if let Some(pending) = &current {
+            owe_pool_copies(&tx, pending.pool_candidates().into_iter().chain(pending.deleted.iter().cloned()))?;
+        }
+        tx.commit()?;
+        current
+    };
+    let Some(mut pending) = claimed else {
+        return Ok(());
+    };
     if !pending.exports_done {
         data_locations::erase_files(cfg, conn, &pending.authors)?;
         pending.exports_done = true;
@@ -663,7 +676,14 @@ fn finish_recorded(cfg: &Config, conn: &Connection, recorded: &Pending) -> anyho
     // upload/purge lock (round 5, Astra #4/#5) for every target kind: no upload can start, write
     // a part or rename onto the destination while the one rule and the unlinks run (D1 round 7
     // finding 3). It is taken after the commit - the projections are already rebuilt inside the
-    // transaction - and released before the scrub, so it never spans either.
+    // transaction - only when there are files to re-check, and released before the audit line, so
+    // it never spans the scrub, and a purge with no file work never waits for an upload (round 6,
+    // Opus 3).
+    let file_guard = if pending.uploads.is_empty() && pending.blobs.is_empty() {
+        None
+    } else {
+        Some(crate::blobs::UploadPurgeGuard::exclusive(cfg)?)
+    };
     // every hash a live op still names, one pass over the log: the rule below reads this set per
     // candidate instead of scanning the whole log once per file (D1 round 7 finding 9)
     let mut named: Option<std::collections::HashSet<String>> = None;
@@ -722,6 +742,7 @@ fn finish_recorded(cfg: &Config, conn: &Connection, recorded: &Pending) -> anyho
         save_pending(conn, &pending)?;
     }
     step(4)?;
+    drop(file_guard);
     log_once(cfg, &pending)?;
     step(5)?;
     // The key goes before the scrub: `purge_scrub` is its own durable key, so a scrub that fails
@@ -730,7 +751,7 @@ fn finish_recorded(cfg: &Config, conn: &Connection, recorded: &Pending) -> anyho
     // finding 4). Owed pool copies are not kept here: they are the separate append-only queue every
     // pass retries, so deleting this key can never forget one (round 5 rule 2).
     conn.execute("DELETE FROM server_meta WHERE key = ?1", [PENDING])?;
-    drop(file_guard);
+    drop(finisher);
     // only when a scrub is still owed (a retry that found the work already scrubbed does not VACUUM
     // the database again)
     if crate::db::meta(conn, SCRUB)?.is_some() {
@@ -930,4 +951,94 @@ pub fn state(conn: &Connection) -> anyhow::Result<Value> {
         )?,
         "last_error": crate::db::meta(conn, "purge_last_error")?.filter(|e| !e.is_empty()),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(std::path::PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn data_dir(name: &str) -> (TempDir, Config) {
+        let dir = TempDir(std::env::temp_dir().join(format!("chorus-{name}-{:016x}", rand::random::<u64>())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let mut cfg = Config::default();
+        cfg.server.data_dir = dir.0.clone();
+        let mut conn = crate::db::open(&cfg.db_path()).unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        (dir, cfg)
+    }
+
+    /// Finish `record` on another thread and its own connection, as a second process would.
+    fn finish_elsewhere(cfg: &Config, record: Pending) -> std::sync::mpsc::Receiver<anyhow::Result<()>> {
+        let (done, finished) = std::sync::mpsc::channel();
+        let cfg = cfg.clone();
+        std::thread::spawn(move || {
+            let conn = crate::db::open(&cfg.db_path()).unwrap();
+            done.send(finish_recorded(&cfg, &conn, &record)).unwrap();
+        });
+        finished
+    }
+
+    /// D7 round 16 (D-496) after the D7 merge: two finishers of one record are serialized by their
+    /// own lock, and the one that comes second re-reads the record. It must not put the record's pool
+    /// copies back into the queue once the first has cleared the record and the queue (a pool switch
+    /// is allowed from then on), nor write the audit line again.
+    #[test]
+    fn a_second_finisher_does_not_requeue_pool_work_from_a_cleared_record() {
+        let (_dir, cfg) = data_dir("purge-two-finishers");
+        let conn = crate::db::open(&cfg.db_path()).unwrap();
+        let stale = Pending {
+            run: "first".into(),
+            blobs: vec![format!("{:064x}", 1u32)],
+            deleted: vec![format!("{:064x}", 2u32)],
+            exports_done: true,
+            ..Pending::default()
+        };
+        save_pending(&conn, &stale).unwrap();
+
+        // The first finisher is mid-way: it holds the finisher lock. The second, holding the same
+        // record, waits for it.
+        let first = crate::blobs::PurgeFinishGuard::exclusive(&cfg).unwrap();
+        let second = finish_elsewhere(&cfg, stale);
+        assert!(
+            second.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
+            "a second finisher must wait while another finishes the same record"
+        );
+        // The first finishes: the record is gone and the queue is clear, so a pool switch is allowed.
+        conn.execute("DELETE FROM server_meta WHERE key = ?1", [PENDING]).unwrap();
+        assert!(!has_pool_work(&conn).unwrap());
+        drop(first);
+
+        second.recv_timeout(std::time::Duration::from_secs(30)).expect("the second finisher proceeds").unwrap();
+        assert!(pool_owed(&conn).unwrap().is_empty(), "nothing was re-queued from the cleared record");
+        assert!(!has_pool_work(&conn).unwrap(), "the pool switch stays allowed");
+        assert!(!cfg.server.data_dir.join("purge.log").exists(), "the cleared record's phases did not run again");
+    }
+
+    /// The finisher lock is not the upload lock: a record with no file work is finished while an
+    /// upload holds the shared upload lock, and still re-queues the pool copies its record owes.
+    #[test]
+    fn a_finisher_with_no_file_work_does_not_wait_for_an_upload() {
+        let (_dir, cfg) = data_dir("purge-finish-no-files");
+        let conn = crate::db::open(&cfg.db_path()).unwrap();
+        let deleted = format!("{:064x}", 3u32);
+        let record =
+            Pending { run: "only".into(), deleted: vec![deleted.clone()], exports_done: true, ..Pending::default() };
+        save_pending(&conn, &record).unwrap();
+
+        let _upload = crate::blobs::UploadPurgeGuard::shared(&cfg).unwrap();
+        finish_elsewhere(&cfg, record)
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("a finisher with no file work must not wait for an upload's lock")
+            .unwrap();
+        assert!(!pending(&conn).unwrap(), "the record is finished");
+        assert_eq!(pool_owed(&conn).unwrap(), vec![deleted], "its pool copy stays owed to the queue");
+    }
 }

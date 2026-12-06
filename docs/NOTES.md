@@ -3499,6 +3499,16 @@ than 30 s leaves `purge_scrub` set in `server_meta`; the next start scrubs befor
   a Message or Op purge unlinks a shared destination too, and a rename landing between the check
   and the unlink loses the file the uploader just promoted. The guard is taken after the commit
   (the rebuild is inside the transaction) and released before the scrub.
+- **Purge finishers are serialized by their own lock, never the upload lock** (`.purge-finish.lock`,
+  `blobs::PurgeFinishGuard`; fix after the D7 merge). D7 round 16 (D-496) needed one finisher per
+  record at a time, so a second cannot re-queue pool work from a record the first already cleared
+  (after which a pool switch is allowed); it took the exclusive *upload* lock for the whole finish,
+  and since every upload holds that lock shared for its whole request, every purge - even of one
+  message without attachments - then waited for any upload in flight
+  (`an_op_purge_does_not_take_the_upload_purge_lock`). The finisher lock is taken first, the
+  record is re-read and its pool copies re-queued in one IMMEDIATE transaction, the upload lock is
+  taken exclusively only around the file phase when the record has files, and the finisher lock is
+  released once the record is deleted, before the scrub.
 - **`still_needed` is `blobs::destination_may_go` now** (one answer for the purge, a dropped
   upload, the orphan repair and the cleanup sweep), and `forget_promotion` is the one step that
   deletes a rename record while keeping its destination tracked. Two source-scan tests fail if a
