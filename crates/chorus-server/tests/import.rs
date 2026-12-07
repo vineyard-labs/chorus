@@ -323,6 +323,33 @@ fn with_manifest(
     out
 }
 
+/// The key-alg fixture's `key.root` for `account` with `kid`, as its device `dev_alpha` sent it.
+fn key_root(fx: &serde_json::Value, account: &str, n: u8, kid: &str, now: i64) -> Op {
+    let mut payload = fx["bases"]["key.root"].clone();
+    payload["kid"] = json!(kid);
+    Op {
+        id: chorus_core::id::new_id(now as u64, [n; 10]),
+        kind: "key.root".into(),
+        v: 1,
+        scope: format!("account:{account}"),
+        entity_id: None,
+        hlc: chorus_core::hlc::Hlc::new(now as u64, 0, 1),
+        device_at: now,
+        tz_offset_min: 0,
+        mono: None,
+        boot_id: None,
+        time_source: chorus_core::time::TimeSource::Auto,
+        seen_seq: 0,
+        member_id: None,
+        payload,
+        seq: None,
+        account_id: Some(account.into()),
+        device_id: Some("dev_alpha".into()),
+        occurred_at: Some(now),
+        received_at: Some(now),
+    }
+}
+
 /// E2a r3 (DeepSeek 2): a key record the old server stored before its checks existed never counted
 /// there, so it never counts here: the bundle names the records the old server admitted
 /// (`keys_admitted`), the import leaves the others out (an older bundle names none) and asks each
@@ -336,31 +363,7 @@ fn an_import_admits_only_the_key_records_the_old_server_admitted() {
     a.conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'system','keys',0)", [account]).unwrap();
     ingest::grant(&a.conn, account, &format!("account:{account}")).unwrap();
     let now = chorus_server::now_ms();
-    let root = |n: u8, kid: &str| {
-        let mut payload = fx["bases"]["key.root"].clone();
-        payload["kid"] = json!(kid);
-        Op {
-            id: chorus_core::id::new_id(now as u64, [n; 10]),
-            kind: "key.root".into(),
-            v: 1,
-            scope: format!("account:{account}"),
-            entity_id: None,
-            hlc: chorus_core::hlc::Hlc::new(now as u64, 0, 1),
-            device_at: now,
-            tz_offset_min: 0,
-            mono: None,
-            boot_id: None,
-            time_source: chorus_core::time::TimeSource::Auto,
-            seen_seq: 0,
-            member_id: None,
-            payload,
-            seq: None,
-            account_id: Some(account.into()),
-            device_id: Some("dev_alpha".into()),
-            occurred_at: Some(now),
-            received_at: Some(now),
-        }
-    };
+    let root = |n: u8, kid: &str| key_root(&fx, account, n, kid, now);
     // stored unchecked by a build before the checks (at or below the line), then the real setup root
     let legacy = root(1, &format!("{}A", "L".repeat(21)));
     let seq = oplog::insert(&a.conn, &legacy, false, false).unwrap();
@@ -426,6 +429,62 @@ fn an_import_admits_only_the_key_records_the_old_server_admitted() {
 
     release(a);
     for f in [bundle, older, claimed] {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
+/// E2a r4 (Hydrogen 1): a purged key record is a tombstone, and travels as every purged op does: the
+/// bundle carries it and doesn't list it in `keys_admitted`, and the import stores it as a tombstone,
+/// never asked as a live record (it has no shape left) and never applied, even if a manifest names it.
+#[test]
+fn a_purged_key_record_exports_and_imports_as_a_tombstone() {
+    use chorus_server::{accounts, keys, oplog, project, purge};
+    let fx: serde_json::Value = serde_json::from_str(include_str!("../../../fixtures/keys/alg.json")).unwrap();
+    let account = "0190a1b2-c3d4-7e5f-8a9b-00000000000a"; // the fixture's
+    let mut a = server("import-purged-key-source");
+    a.conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'system','keys',0)", [account]).unwrap();
+    ingest::grant(&a.conn, account, &format!("account:{account}")).unwrap();
+    db::set_meta(&a.conn, keys::ADMITTED_AFTER, "0").unwrap();
+    let now = chorus_server::now_ms();
+    let mut root = key_root(&fx, account, 1, fx["bases"]["key.root"]["kid"].as_str().unwrap(), now);
+    root.seq = Some(oplog::insert(&a.conn, &root, false, false).unwrap());
+    project::after_insert(&a.conn, &root).unwrap();
+    assert_eq!(accounts::needs(&a.conn, account).unwrap(), ["seal1"]);
+    assert_eq!(keys::admitted_records(&a.conn, account).unwrap(), [root.id.clone()]);
+    purge::run(&a.cfg, &mut a.conn, &purge::Target::Op(root.id.clone()), "test").unwrap();
+    assert!(accounts::needs(&a.conn, account).unwrap().is_empty(), "the purged root's account is plain again");
+    assert!(keys::admitted_records(&a.conn, account).unwrap().is_empty(), "a tombstone is no live record");
+
+    let stored = |c: &Connection| -> Vec<(String, String, bool)> {
+        c.prepare("SELECT id, kind, json_extract(payload, '$.purged') = 1 FROM op ORDER BY seq")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let tombstone = vec![(root.id.clone(), "key.root".to_string(), true)];
+    assert_eq!(stored(&a.conn), tombstone);
+    let bundle = export(&a, account, "purged-key");
+    // a bundle from r3, which listed it, imports the same: the tombstone is never asked
+    let listed = with_manifest(&bundle, "listed", |m| m["keys_admitted"] = json!([root.id]));
+    for (name, from) in [("import-purged-key-target", &bundle), ("import-purged-key-listed", &listed)] {
+        let mut b = server(name);
+        let check = import::Options { check_only: true, ..Default::default() };
+        import::import_account(&b.cfg, &mut b.conn, from, &check, now).unwrap();
+        let report = import::import_account(&b.cfg, &mut b.conn, from, &import::Options::default(), now).unwrap();
+        assert_eq!((report.ops, report.key_records_left_out), (1, 0), "{report}");
+        assert_eq!(stored(&b.conn), tombstone, "the tombstone comes over");
+        let roots: i64 = b.conn.query_row("SELECT count(*) FROM key_root", [], |r| r.get(0)).unwrap();
+        assert_eq!(roots, 0, "and is never applied");
+        assert!(accounts::needs(&b.conn, account).unwrap().is_empty());
+        project::rebuild(&mut b.conn).unwrap();
+        let roots: i64 = b.conn.query_row("SELECT count(*) FROM key_root", [], |r| r.get(0)).unwrap();
+        assert_eq!(roots, 0, "not by a rebuild either");
+        release(b);
+    }
+    release(a);
+    for f in [bundle, listed] {
         let _ = std::fs::remove_file(f);
     }
 }

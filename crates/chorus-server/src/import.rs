@@ -23,7 +23,8 @@
 //! which the manifest's `keys_admitted` lists; any other one was stored there before the checks
 //! existed, never counted, and is left out here. Each admitted one is asked again what a restore
 //! replay push is asked (`keys::shape`, `keys::author`, `keys::against` with `replay`): the log's
-//! rules in full, the devices (not carried) on the record's word.
+//! rules in full, the devices (not carried) on the record's word. A purged key record is a
+//! tombstone like any purged op: it comes over as one, never asked and never applied (E2a r4).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -247,6 +248,12 @@ fn read_bundle(zip: &mut ZipReader<fs::File>, problems: &mut Vec<String>) -> any
     Ok(Some(Bundle { account, kind, handle, ops, files, not_in_bundle, keys_admitted }))
 }
 
+/// A live key record: one `keys_admitted` must name to come over, and that is asked again
+/// ([`key_refusal`]). A purged one is a tombstone that travels as every purged op does.
+fn live_key_record(o: &Op) -> bool {
+    records::is_key_record(&o.kind) && !op::is_purged(&o.payload)
+}
+
 /// A key record the old server admitted, asked again what a restore replay push is asked
 /// (`ingest.rs`): its shape, its author, and the record against what the imported records before it
 /// applied, its devices (not carried) on its own word (`records::Push::replay`).
@@ -338,7 +345,7 @@ pub fn import_account(
             report.server_ops_left_out += 1;
             continue;
         }
-        if records::is_key_record(&o.kind) && !b.keys_admitted.contains(&o.id) {
+        if live_key_record(o) && !b.keys_admitted.contains(&o.id) {
             report.key_records_left_out += 1;
             continue;
         }
@@ -414,7 +421,7 @@ pub fn import_account(
         if o.scope == "server" {
             continue;
         }
-        if records::is_key_record(&o.kind) {
+        if live_key_record(&o) {
             if !b.keys_admitted.contains(&o.id) {
                 continue;
             }

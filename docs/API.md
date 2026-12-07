@@ -546,8 +546,8 @@ at — attachments and their thumbnails, avatars, banners, custom emoji; never a
 even one visible in a shared space), and `manifest.json` (format 1: account, times, server
 version, instance, `ops {count, sha256}`, `blobs [{hash, size, mime, filenames, file}]`,
 `missing` and `damaged` hashes — a file that's gone or fails its hash is listed, not fatal;
-`keys_admitted`, the ids of the account's key records this server admitted, which an import
-admits and no other, DATA_MODEL §4.1b).
+`keys_admitted`, the ids of the account's live key records this server admitted, which an import
+admits and no other; a purged one is a tombstone and isn't listed, DATA_MODEL §4.1b).
 `status`: `queued` → `running` (`phase` `ops`, `csv`, `blobs`, `zip`; `done`/`total` count ops,
 then tables, then files; `bytes` written) → `done` | `failed` (`error` says why, e.g. not enough
 free disk: a job refuses to leave less free space than twice its estimated size) | `cancelled`

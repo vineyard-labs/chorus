@@ -143,15 +143,18 @@ fn admitted(conn: &Connection, o: &Op) -> anyhow::Result<bool> {
     Ok(after.is_some_and(|after| o.seq.is_some_and(|seq| seq > after)))
 }
 
-/// The ids of `account`'s key records this server admitted ([`ADMITTED_AFTER`]), in seq order: what
-/// the export bundle states (`manifest.json` `keys_admitted`), so that `import-account`, which gives
-/// every op a new seq, keeps this server's judgement (DATA_MODEL §4.1b). None without the line.
+/// The ids of `account`'s live key records this server admitted ([`ADMITTED_AFTER`]), in seq order:
+/// what the export bundle states (`manifest.json` `keys_admitted`), so that `import-account`, which
+/// gives every op a new seq, keeps this server's judgement (DATA_MODEL §4.1b). None without the
+/// line. A purged record is not listed: it is a tombstone, which travels and imports as every
+/// purged op does, never checked and never applied (E2a r4).
 pub fn admitted_records(conn: &Connection, account: &str) -> anyhow::Result<Vec<String>> {
     let Some(after) = crate::db::meta(conn, ADMITTED_AFTER)? else { return Ok(Vec::new()) };
     let after: i64 = after.parse().context("server_meta key_records_after_seq")?;
     let mut st = conn.prepare(&format!(
-        "SELECT id, kind FROM op WHERE {} AND seq > ?2 AND kind LIKE 'key.%' ORDER BY seq",
-        crate::exports::AUTHORED_OPS
+        "SELECT id, kind FROM op WHERE {} AND seq > ?2 AND kind LIKE 'key.%' AND NOT {} ORDER BY seq",
+        crate::exports::AUTHORED_OPS,
+        crate::data_locations::is_purged_sql("op")
     ))?;
     let rows = st.query_map(params![account, after], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
     let mut out = Vec::new();
