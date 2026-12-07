@@ -543,8 +543,10 @@ type TestHook = Box<dyn Fn(&Path)>;
 
 thread_local! {
     /// Tests only (`tests/purge_stores.rs` is an integration test, so these are in every build):
-    /// run after the database copy, after the attachments, and right before the publishing rename.
+    /// run after the database copy, before and after the attachments, and right before the
+    /// publishing rename.
     static AFTER_DB_COPY: std::cell::RefCell<Option<TestHook>> = const { std::cell::RefCell::new(None) };
+    static BEFORE_BLOB_COPY: std::cell::RefCell<Option<TestHook>> = const { std::cell::RefCell::new(None) };
     static AFTER_BLOB_COPY: std::cell::RefCell<Option<TestHook>> = const { std::cell::RefCell::new(None) };
     static BEFORE_PUBLISH: std::cell::RefCell<Option<TestHook>> = const { std::cell::RefCell::new(None) };
 }
@@ -560,6 +562,11 @@ fn run_hook(hook: &'static std::thread::LocalKey<std::cell::RefCell<Option<TestH
 #[doc(hidden)]
 pub fn after_db_copy(f: Option<TestHook>) {
     AFTER_DB_COPY.with(|c| *c.borrow_mut() = f);
+}
+
+#[doc(hidden)]
+pub fn before_blob_copy(f: Option<TestHook>) {
+    BEFORE_BLOB_COPY.with(|c| *c.borrow_mut() = f);
 }
 
 #[doc(hidden)]
@@ -618,7 +625,14 @@ fn take(cfg: &Config, dir: &BackupDir, live: &Connection) -> anyhow::Result<Opti
                     manifest.database_sha256 = digest(&database)?.0;
                 }
                 InBackup::Blobs => {
-                    manifest.blobs = stage_blobs(cfg, &stage, &database, &dir.link_sources())?;
+                    run_hook(&BEFORE_BLOB_COPY, &cfg.db_path());
+                    manifest.blobs = match stage_blobs(cfg, &stage, &database, &dir.link_sources()) {
+                        Ok(blobs) => blobs,
+                        // an online purge unlinked a live attachment while it was copied (Hydrogen):
+                        // the overlap the retry is for; any other failure stays an error
+                        Err(_) if generation(live)? != before || crate::purge::pending(live)? => return Ok(None),
+                        Err(error) => return Err(error),
+                    };
                     run_hook(&AFTER_BLOB_COPY, &cfg.db_path());
                 }
                 InBackup::No(_) => {}

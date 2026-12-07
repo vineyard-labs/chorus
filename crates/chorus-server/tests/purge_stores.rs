@@ -1844,6 +1844,46 @@ fn a_purge_during_blob_copy_does_not_leave_purged_bytes_in_backups() {
     assert!(files_with(&pool, "zqxmblob").is_empty(), "no purged blob bytes remain in the backup directory");
 }
 
+/// Hydrogen (D7 simplified): an online purge that unlinks a live attachment while the backup takes
+/// the attachments is the overlap the retry is for - the backup is taken again, not reported as
+/// failed. An attachment missing without any purge is still an error.
+#[test]
+fn a_purge_unlinking_a_live_attachment_during_the_copy_retries_the_backup() {
+    let w = world();
+    let body: &[u8] = b"zqxmblob the attached bytes";
+    let hash = format!("{:x}", Sha256::digest(body));
+    let live_file = w.cfg.blob_dir().join(&hash[..2]).join(&hash[2..4]).join(&hash);
+    assert!(live_file.is_file());
+    let pool = w.scratch().join("unlinked-during-copy");
+    let (hook_file, hook_hash) = (live_file.clone(), hash.clone());
+    backup::before_blob_copy(Some(Box::new(move |live: &Path| {
+        if !hook_file.exists() {
+            return;
+        }
+        // what `purge --online` does: commit the new generation, then unlink the bytes
+        let c = Connection::open(live).unwrap();
+        c.execute("DELETE FROM blob WHERE hash = ?1", [&hook_hash]).unwrap();
+        db::set_meta(&c, "purge_generation", "1").unwrap();
+        fs::remove_file(&hook_file).unwrap();
+    })));
+    let taken = backup::create(&w.cfg, Some(&pool));
+    backup::before_blob_copy(None);
+    let snapshot = taken.expect("the overlapping purge is retried, not reported");
+    assert!(snapshot.join("verified.json").is_file(), "the retried snapshot is verified");
+    assert!(!live_file.exists());
+    assert!(files_with(&pool, "zqxmblob").is_empty(), "no purged blob bytes remain in the backup directory");
+
+    // no purge: a complete attachment whose live file is gone fails the backup
+    let lost = format!("{:x}", Sha256::digest(b"lost without any purge"));
+    exec(
+        &w.c,
+        "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete) VALUES (?1,22,'text/plain',0,?2,22,1)",
+        params![lost, A],
+    );
+    let error = backup::create(&w.cfg, Some(&w.scratch().join("lost-attachment"))).unwrap_err();
+    assert!(format!("{error:#}").contains("is missing from"), "{error:#}");
+}
+
 /// A failing `--to` backup mid-copy removes its `.staging-*` directory immediately, leaving no
 /// stranded copies of any attachments it already staged.
 #[test]
