@@ -17,6 +17,7 @@
 
 use std::cell::RefCell;
 
+use anyhow::Context as _;
 use chorus_core::keys::records::{self, DeviceView, KeyState, Record, RecoveryView};
 use chorus_core::op::Op;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -140,6 +141,27 @@ fn admitted(conn: &Connection, o: &Op) -> anyhow::Result<bool> {
         .query_row([ADMITTED_AFTER], |r| r.get(0))
         .optional()?;
     Ok(after.is_some_and(|after| o.seq.is_some_and(|seq| seq > after)))
+}
+
+/// The ids of `account`'s key records this server admitted ([`ADMITTED_AFTER`]), in seq order: what
+/// the export bundle states (`manifest.json` `keys_admitted`), so that `import-account`, which gives
+/// every op a new seq, keeps this server's judgement (DATA_MODEL §4.1b). None without the line.
+pub fn admitted_records(conn: &Connection, account: &str) -> anyhow::Result<Vec<String>> {
+    let Some(after) = crate::db::meta(conn, ADMITTED_AFTER)? else { return Ok(Vec::new()) };
+    let after: i64 = after.parse().context("server_meta key_records_after_seq")?;
+    let mut st = conn.prepare(&format!(
+        "SELECT id, kind FROM op WHERE {} AND seq > ?2 AND kind LIKE 'key.%' ORDER BY seq",
+        crate::exports::AUTHORED_OPS
+    ))?;
+    let rows = st.query_map(params![account, after], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, kind) = row?;
+        if records::is_key_record(&kind) {
+            out.push(id);
+        }
+    }
+    Ok(out)
 }
 
 /// Give `target`, a copy of some of `source`'s log with its seqs, the same admission line.

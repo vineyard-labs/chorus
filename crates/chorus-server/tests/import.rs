@@ -298,3 +298,134 @@ fn a_damaged_or_clashing_bundle_imports_nothing() {
     let _ = std::fs::remove_file(bundle);
     let _ = std::fs::remove_file(damaged);
 }
+
+/// Rewrite `bundle`'s manifest with `edit` into a new zip beside it.
+fn with_manifest(
+    bundle: &std::path::Path,
+    name: &str,
+    edit: impl FnOnce(&mut serde_json::Value),
+) -> std::path::PathBuf {
+    use chorus_server::zip::{ZipReader, ZipWriter};
+    let mut r = ZipReader::new(std::fs::File::open(bundle).unwrap()).unwrap();
+    let out = bundle.with_extension(format!("{name}.zip"));
+    let mut w = ZipWriter::new(std::fs::File::create(&out).unwrap(), chorus_server::now_ms());
+    let mut edit = Some(edit);
+    for e in r.entries().to_vec() {
+        let mut bytes = r.read_all(&e).unwrap();
+        if e.name == "manifest.json" {
+            let mut m: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            (edit.take().unwrap())(&mut m);
+            bytes = serde_json::to_vec_pretty(&m).unwrap();
+        }
+        w.add(&e.name, &bytes[..], bytes.len() as u64, |_| {}).unwrap();
+    }
+    w.finish().unwrap();
+    out
+}
+
+/// E2a r3 (DeepSeek 2): a key record the old server stored before its checks existed never counted
+/// there, so it never counts here: the bundle names the records the old server admitted
+/// (`keys_admitted`), the import leaves the others out (an older bundle names none) and asks each
+/// admitted one what a restore replay push is asked.
+#[test]
+fn an_import_admits_only_the_key_records_the_old_server_admitted() {
+    use chorus_server::{accounts, keys, oplog, project};
+    let fx: serde_json::Value = serde_json::from_str(include_str!("../../../fixtures/keys/alg.json")).unwrap();
+    let account = "0190a1b2-c3d4-7e5f-8a9b-00000000000a"; // the fixture's
+    let a = server("import-keys-source");
+    a.conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'system','keys',0)", [account]).unwrap();
+    ingest::grant(&a.conn, account, &format!("account:{account}")).unwrap();
+    let now = chorus_server::now_ms();
+    let root = |n: u8, kid: &str| {
+        let mut payload = fx["bases"]["key.root"].clone();
+        payload["kid"] = json!(kid);
+        Op {
+            id: chorus_core::id::new_id(now as u64, [n; 10]),
+            kind: "key.root".into(),
+            v: 1,
+            scope: format!("account:{account}"),
+            entity_id: None,
+            hlc: chorus_core::hlc::Hlc::new(now as u64, 0, 1),
+            device_at: now,
+            tz_offset_min: 0,
+            mono: None,
+            boot_id: None,
+            time_source: chorus_core::time::TimeSource::Auto,
+            seen_seq: 0,
+            member_id: None,
+            payload,
+            seq: None,
+            account_id: Some(account.into()),
+            device_id: Some("dev_alpha".into()),
+            occurred_at: Some(now),
+            received_at: Some(now),
+        }
+    };
+    // stored unchecked by a build before the checks (at or below the line), then the real setup root
+    let legacy = root(1, &format!("{}A", "L".repeat(21)));
+    let seq = oplog::insert(&a.conn, &legacy, false, false).unwrap();
+    db::set_meta(&a.conn, keys::ADMITTED_AFTER, &seq.to_string()).unwrap();
+    let real_kid = fx["bases"]["key.root"]["kid"].as_str().unwrap();
+    let mut real = root(2, real_kid);
+    real.seq = Some(oplog::insert(&a.conn, &real, false, false).unwrap());
+    project::after_insert(&a.conn, &real).unwrap();
+    let kids = |c: &Connection| -> Vec<String> {
+        c.prepare("SELECT kid FROM key_root ORDER BY epoch")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(kids(&a.conn), [real_kid], "the old server counts the real root alone");
+    assert_eq!(keys::admitted_records(&a.conn, account).unwrap(), [real.id.clone()]);
+
+    let bundle = export(&a, account, "keys");
+    let mut b = server("import-keys-target");
+    let report = import::import_account(&b.cfg, &mut b.conn, &bundle, &import::Options::default(), now).unwrap();
+    assert_eq!(report.key_records_left_out, 1, "{report}");
+    assert!(report.to_string().contains("1 key records left out"), "{report}");
+    let ids: Vec<String> = b
+        .conn
+        .prepare("SELECT id FROM op ORDER BY seq")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(ids, [real.id.clone()], "the legacy record is not stored here");
+    assert_eq!(kids(&b.conn), [real_kid], "the real root is applied");
+    assert_eq!(accounts::needs(&b.conn, account).unwrap(), ["seal1"]);
+    project::rebuild(&mut b.conn).unwrap();
+    assert_eq!(kids(&b.conn), [real_kid], "and stays applied through a rebuild");
+    release(b);
+
+    // an older bundle names no admitted record: none counts, the account arrives plain
+    let older = with_manifest(&bundle, "older", |m| {
+        m.as_object_mut().unwrap().remove("keys_admitted");
+    });
+    let mut c = server("import-keys-older");
+    let report = import::import_account(&c.cfg, &mut c.conn, &older, &import::Options::default(), now).unwrap();
+    assert_eq!(report.key_records_left_out, 2, "{report}");
+    assert!(kids(&c.conn).is_empty());
+    assert!(accounts::needs(&c.conn, account).unwrap().is_empty());
+    release(c);
+
+    // a manifest edited to claim the legacy record: asked as a replay push, the real root then races
+    // it for epoch 1 and the whole import is refused
+    let claimed = with_manifest(&bundle, "claimed", |m| {
+        m["keys_admitted"] = json!([legacy.id, real.id]);
+    });
+    let mut d = server("import-keys-claimed");
+    let err = import::import_account(&d.cfg, &mut d.conn, &claimed, &import::Options::default(), now).unwrap_err();
+    assert!(format!("{err:#}").contains(&format!("key record {} (key.root)", real.id)), "{err:#}");
+    assert!(format!("{err:#}").contains("(conflict)"), "{err:#}");
+    let n: i64 = d.conn.query_row("SELECT count(*) FROM op", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 0, "nothing was imported");
+    release(d);
+
+    release(a);
+    for f in [bundle, older, claimed] {
+        let _ = std::fs::remove_file(f);
+    }
+}

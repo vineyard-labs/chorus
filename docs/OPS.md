@@ -133,6 +133,7 @@ chorus-server export --account <id> --kind full|csv|sqlite
 chorus-server import-account --from <bundle.zip> [--handle NEW] [--check]   # one account from another
                                         # server's export bundle, server stopped (R27): ids, authors,
                                         # times and files kept; any clash or damage refuses it all;
+                                        # key records the old server never used are left out;
                                         # prints a one-time device invite. --check: report only
 chorus-server check                     # integrity_check, digests, orphan blobs, config
 chorus-server purge --message <id> | --op <id> | --account <id> [--yes] [--online]

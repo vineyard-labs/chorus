@@ -18,6 +18,12 @@
 //! way. Ops in the server scope (custom emoji an admin made) belong to the old server and are left
 //! out. Devices aren't carried either: the report ends with a one-time device invite for the
 //! account.
+//!
+//! Key records (E2a r3, DATA_MODEL §4.1b): a `key.*` op counts only if the old server admitted it,
+//! which the manifest's `keys_admitted` lists; any other one was stored there before the checks
+//! existed, never counted, and is left out here. Each admitted one is asked again what a restore
+//! replay push is asked (`keys::shape`, `keys::author`, `keys::against` with `replay`): the log's
+//! rules in full, the devices (not carried) on the record's word.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -25,6 +31,7 @@ use std::io::Write as _;
 use std::path::Path;
 
 use anyhow::Context;
+use chorus_core::keys::records;
 use chorus_core::op::{self, Op};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
@@ -32,7 +39,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::config::Config;
 use crate::zip::ZipReader;
-use crate::{auth, ingest, oplog, project};
+use crate::{auth, ingest, keys, oplog, project};
 
 #[derive(Clone, Debug, Default)]
 pub struct Options {
@@ -51,6 +58,8 @@ pub struct Report {
     pub spaces: BTreeMap<String, (u64, bool)>,
     /// server-scope ops left out
     pub server_ops_left_out: u64,
+    /// key records the old server never admitted (stored before its checks existed), left out
+    pub key_records_left_out: u64,
     /// accounts the ops name (follows, shared spaces) that aren't on this server
     pub absent_accounts: BTreeSet<String>,
     pub files: u64,
@@ -80,6 +89,13 @@ impl std::fmt::Display for Report {
                 f,
                 "  {} server-wide ops (custom emoji) left out: they belong to the old server",
                 self.server_ops_left_out
+            )?;
+        }
+        if self.key_records_left_out > 0 {
+            writeln!(
+                f,
+                "  {} key records left out: the old server stored them before it checked them and never used them",
+                self.key_records_left_out
             )?;
         }
         if !self.absent_accounts.is_empty() {
@@ -113,6 +129,8 @@ struct Bundle {
     /// hash → (size, mime)
     files: BTreeMap<String, (u64, String)>,
     not_in_bundle: Vec<String>,
+    /// the key records the old server admitted (`keys_admitted`; none in an older bundle)
+    keys_admitted: BTreeSet<String>,
 }
 
 /// Read and check the bundle; `problems` collects everything wrong (all of it, not the first).
@@ -220,7 +238,29 @@ fn read_bundle(zip: &mut ZipReader<fs::File>, problems: &mut Vec<String>) -> any
         .flat_map(|k| manifest[*k].as_array().into_iter().flatten())
         .filter_map(|h| h.as_str().map(str::to_string))
         .collect();
-    Ok(Some(Bundle { account, kind, handle, ops, files, not_in_bundle }))
+    let keys_admitted = manifest["keys_admitted"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|i| i.as_str().map(str::to_string))
+        .collect();
+    Ok(Some(Bundle { account, kind, handle, ops, files, not_in_bundle, keys_admitted }))
+}
+
+/// A key record the old server admitted, asked again what a restore replay push is asked
+/// (`ingest.rs`): its shape, its author, and the record against what the imported records before it
+/// applied, its devices (not carried) on its own word (`records::Push::replay`).
+fn key_refusal(conn: &Connection, account: &str, o: &Op) -> anyhow::Result<Option<crate::perms::WriteDenial>> {
+    let device = o.device_id.as_deref().unwrap_or_default();
+    let record = match keys::shape(o) {
+        Ok(Some(record)) => record,
+        Ok(None) => return Ok(None),
+        Err(d) => return Ok(Some(d)),
+    };
+    if let Some(d) = keys::author(o, account, &[device]) {
+        return Ok(Some(d));
+    }
+    keys::against(conn, &record, records::Push { account, device, replay: true })
 }
 
 fn blob_path(cfg: &Config, hash: &str) -> std::path::PathBuf {
@@ -298,6 +338,10 @@ pub fn import_account(
             report.server_ops_left_out += 1;
             continue;
         }
+        if records::is_key_record(&o.kind) && !b.keys_admitted.contains(&o.id) {
+            report.key_records_left_out += 1;
+            continue;
+        }
         report.ops += 1;
         if o.scope.starts_with("space:") {
             let e = report.spaces.entry(o.scope.clone()).or_insert((0, created.contains(&o.scope)));
@@ -369,6 +413,20 @@ pub fn import_account(
     for mut o in b.ops {
         if o.scope == "server" {
             continue;
+        }
+        if records::is_key_record(&o.kind) {
+            if !b.keys_admitted.contains(&o.id) {
+                continue;
+            }
+            if let Some(d) = key_refusal(&tx, &b.account, &o)? {
+                anyhow::bail!(
+                    "refused, nothing was imported:\n  - key record {} ({}): {} ({})",
+                    o.id,
+                    o.kind,
+                    d.message,
+                    d.code
+                );
+            }
         }
         // like a restore push: the op keeps its id, author, device and times (ingest.rs `preserved`)
         let seq = oplog::insert(&tx, &o, false, true)?;

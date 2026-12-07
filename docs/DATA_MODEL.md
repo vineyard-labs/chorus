@@ -995,7 +995,11 @@ never again against today's devices. `server_meta.key_records_after_seq` is the 
 before the checks existed (written once by migration 0041): a `key.*` op up to it was stored as an
 unknown kind by whoever sent it and never counts, in a rebuild, a swap, a restore or the SQLite
 export. The access reference reads the same line (`Facts::key_records_after_seq`), so its key state
-is the server's (E2a r3). `device_link` is operational state: an applied root expires the account's pending Links in its own
+is the server's (E2a r3). The fifth path is `import-account` (§7), which gives every op a new seq:
+the bundle's manifest names the key records the old server admitted (`keys_admitted`), the import
+leaves every other `key.*` op out (an older bundle names none) and asks each admitted one what a
+restore replay push is asked — the log's rules in full, the devices (not carried) on the record's
+word. `device_link` is operational state: an applied root expires the account's pending Links in its own
 transaction (`keys::applied`), no replay does, and a **restore** expires every pending one (OPS §5). A
 restore's check also compares `account.sealed_at`/`needs` with what the log gives
 (`data_locations::DERIVED_COLUMNS`).
@@ -1258,6 +1262,8 @@ pushes (SYNC.md §7.3), and are projected in their old order. What the bundle ca
 - **Server-scope ops** (custom emoji) stay with the old server.
 - **Devices.** The import prints a one-time device invite instead. The round trip is tested
   (`tests/import.rs`): the same ops, CSV tables and files.
+- **Key records the old server never admitted** (stored before its checks existed, §4.1b) are
+  left out and counted in the report; the admitted ones are asked again as a restore replay.
 
 D-114 search adds read-only scopes and visible context, without changing sync delivery, the op
 catalogue, projections or schema. Bookmarks remain ordinary account-scoped `pref.set` values;

@@ -545,7 +545,9 @@ compression, ZIP64 when needed): `README.txt`, `ops.jsonl` (exactly the direct e
 at — attachments and their thumbnails, avatars, banners, custom emoji; never another account's,
 even one visible in a shared space), and `manifest.json` (format 1: account, times, server
 version, instance, `ops {count, sha256}`, `blobs [{hash, size, mime, filenames, file}]`,
-`missing` and `damaged` hashes — a file that's gone or fails its hash is listed, not fatal).
+`missing` and `damaged` hashes — a file that's gone or fails its hash is listed, not fatal;
+`keys_admitted`, the ids of the account's key records this server admitted, which an import
+admits and no other, DATA_MODEL §4.1b).
 `status`: `queued` → `running` (`phase` `ops`, `csv`, `blobs`, `zip`; `done`/`total` count ops,
 then tables, then files; `bytes` written) → `done` | `failed` (`error` says why, e.g. not enough
 free disk: a job refuses to leave less free space than twice its estimated size) | `cancelled`
