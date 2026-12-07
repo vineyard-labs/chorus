@@ -154,6 +154,9 @@ pub fn migrate(conn: &mut Connection) -> anyhow::Result<usize> {
         // a missing token collapsed every cache key to ("", 0, "", 0, "") and served stale answers).
         if i + 1 == MIGRATIONS.len() {
             rotate_generation(&tx)?;
+            if from == 0 {
+                crate::project::record_projection_version(&tx)?;
+            }
         }
         tx.commit()?;
         tracing::info!(migration = name, "applied");

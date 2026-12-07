@@ -113,6 +113,22 @@ pub fn open_and_migrate(cfg: &config::Config) -> anyhow::Result<Connection> {
         db::set_meta(&conn, "instance_id", &id)?;
         db::set_meta(&conn, "epoch", "1")?;
     }
+    if project::projection_version(&conn)? < project::PROJECTION_VERSION {
+        drop(conn);
+        let started = std::time::Instant::now();
+        let ops =
+            project::rebuild_swap(&path).map_err(|e| anyhow::anyhow!("automatic projection rebuild failed: {e:#}"))?;
+        let reopened = db::open(&path)?;
+        project::record_projection_version(&reopened)?;
+        tracing::info!(
+            ops,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            version = project::PROJECTION_VERSION,
+            "rebuilt projections automatically ({ops} ops in {:.1?})",
+            started.elapsed()
+        );
+        return Ok(reopened);
+    }
     Ok(conn)
 }
 
@@ -265,5 +281,142 @@ mod tests {
             !crate::private_fs::windows::tests::readable_by_authenticated_users(&probe),
             "backups root itself must be tightened so inherited children are not readable"
         );
+    }
+
+    fn temp_tree(name: &str) -> crate::private_fs::Tree {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = crate::private_fs::Tree(target.join(format!("{name}-{:016x}", rand::random::<u64>())));
+        std::fs::create_dir_all(&root.0).unwrap();
+        root
+    }
+
+    fn temp_cfg(root: &std::path::Path) -> config::Config {
+        let mut cfg = config::Config::default();
+        cfg.server.data_dir = root.join("data");
+        cfg.backup.dir = Some(root.join("backups"));
+        std::fs::create_dir_all(&cfg.server.data_dir).unwrap();
+        cfg
+    }
+
+    fn seed_space(conn: &Connection) -> String {
+        let now = 1_790_000_000_000i64;
+        let account = chorus_core::id::new_id(now as u64, [1; 10]);
+        let space = chorus_core::id::new_id(now as u64, [2; 10]);
+        let scope = format!("space:{space}");
+        conn.execute(
+            "INSERT INTO account(id, kind, handle, created_at) VALUES (?1, 'system', 'lanterns', 0)",
+            [&account],
+        )
+        .unwrap();
+        ingest::grant(conn, &account, &format!("account:{account}")).unwrap();
+        ingest::grant(conn, &account, &scope).unwrap();
+        ingest::server_op(
+            conn,
+            &account,
+            "space.create",
+            &scope,
+            Some(&space),
+            serde_json::json!({"kind": "internal", "name": "Home"}),
+            now,
+        )
+        .unwrap();
+        space
+    }
+
+    #[test]
+    fn fresh_database_records_projection_version_and_does_not_rebuild() {
+        let root = temp_tree("proj-fresh");
+        let cfg = temp_cfg(&root.0);
+        let conn = open_and_migrate(&cfg).unwrap();
+        assert_eq!(project::projection_version(&conn).unwrap(), project::PROJECTION_VERSION);
+        let space = seed_space(&conn);
+        drop(conn);
+
+        // Equal version -> no rebuild on reopen: a manual edit to a projection row stays untouched.
+        let edit = db::open(&cfg.db_path()).unwrap();
+        edit.execute("UPDATE space SET name = 'Tampered' WHERE id = ?1", [&space]).unwrap();
+        drop(edit);
+
+        let conn = open_and_migrate(&cfg).unwrap();
+        let name: String = conn.query_row("SELECT name FROM space WHERE id = ?1", [&space], |r| r.get(0)).unwrap();
+        assert_eq!(name, "Tampered", "equal projection_version must not trigger a rebuild");
+    }
+
+    #[test]
+    fn old_style_projection_rebuilds_on_open_and_migrate_then_backup_and_restore_succeed() {
+        let root = temp_tree("proj-auto-rebuild");
+        let cfg = temp_cfg(&root.0);
+        let conn = open_and_migrate(&cfg).unwrap();
+        let space = seed_space(&conn);
+        drop(conn);
+
+        // Simulate an older build's projection: strip `created_by_account_id` from `space.clocks`
+        // and remove `projection_version` from `server_meta`.
+        let old = db::open(&cfg.db_path()).unwrap();
+        let raw_clocks: String =
+            old.query_row("SELECT clocks FROM space WHERE id = ?1", [&space], |r| r.get(0)).unwrap();
+        let mut clocks: serde_json::Value = serde_json::from_str(&raw_clocks).unwrap();
+        assert!(clocks.as_object_mut().unwrap().remove("created_by_account_id").is_some());
+        old.execute("UPDATE space SET clocks = ?1 WHERE id = ?2", [clocks.to_string(), space.clone()]).unwrap();
+        old.execute("DELETE FROM server_meta WHERE key = ?1", [project::PROJECTION_VERSION_KEY]).unwrap();
+        assert_eq!(project::projection_version(&old).unwrap(), 0);
+        drop(old);
+
+        let conn = open_and_migrate(&cfg).unwrap();
+        assert_eq!(project::projection_version(&conn).unwrap(), project::PROJECTION_VERSION);
+        let rebuilt_clocks: String =
+            conn.query_row("SELECT clocks FROM space WHERE id = ?1", [&space], |r| r.get(0)).unwrap();
+        let rebuilt_json: serde_json::Value = serde_json::from_str(&rebuilt_clocks).unwrap();
+        assert!(
+            rebuilt_json.get("created_by_account_id").is_some(),
+            "auto-rebuild must restore clocks.created_by_account_id: {rebuilt_json}"
+        );
+        drop(conn);
+
+        // Now backup succeeds and is kept, and restore still works.
+        let snapshot = backup::create(&cfg, None).unwrap();
+        assert!(snapshot.join("verified.json").is_file());
+        let restored = root.0.join("restored");
+        backup::restore(&snapshot, &restored).unwrap();
+        let restored_conn = db::open(&restored.join("chorus.db")).unwrap();
+        assert_eq!(project::projection_version(&restored_conn).unwrap(), project::PROJECTION_VERSION);
+        let restored_clocks: String =
+            restored_conn.query_row("SELECT clocks FROM space WHERE id = ?1", [&space], |r| r.get(0)).unwrap();
+        assert_eq!(restored_clocks, rebuilt_clocks);
+    }
+
+    #[test]
+    fn failed_auto_rebuild_refuses_to_start_with_plain_error_and_keeps_pre_migration_copy() {
+        let root = temp_tree("proj-rebuild-fail");
+        let cfg = temp_cfg(&root.0);
+        let old_ver = db::MIGRATIONS.len() - 1;
+        {
+            let conn = db::open(&cfg.db_path()).unwrap();
+            for (_, sql) in &db::MIGRATIONS[..old_ver] {
+                conn.execute_batch(sql).unwrap();
+            }
+            db::set_meta(&conn, "schema_version", &old_ver.to_string()).unwrap();
+            db::set_meta(&conn, "last_migration", db::MIGRATIONS[old_ver - 1].0).unwrap();
+            db::set_meta(&conn, "instance_id", "test-instance").unwrap();
+            // A stranded post_revision row without a post.create op makes rebuild_swap fail cleanly.
+            conn.execute(
+                "INSERT INTO post_revision(post_id, rev, title, text, entities, edited_at, hlc) VALUES ('missing-post', 1, NULL, 'hi', '[]', 0, '1:0:0')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let err = open_and_migrate(&cfg).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("automatic projection rebuild failed"), "{msg}");
+        assert!(msg.contains("post.create"), "{msg}");
+
+        let pre_copies: Vec<PathBuf> = std::fs::read_dir(cfg.backup_dir())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("pre-migrate-")))
+            .collect();
+        assert_eq!(pre_copies.len(), 1, "pre-migration copy must exist when auto-rebuild fails: {pre_copies:?}");
     }
 }

@@ -643,8 +643,16 @@ fn take(cfg: &Config, dir: &BackupDir, live: &Connection) -> anyhow::Result<Opti
         file.sync_all()?;
         drop(file);
         // The one answer to "would a restore take this" (D-443 (a)): it writes verified.json.
-        check_restorable(&stage, &cfg.server.data_dir)
-            .map_err(|error| anyhow::anyhow!("the snapshot would not restore, so it was not kept: {error:#}"))?;
+        check_restorable(&stage, &cfg.server.data_dir).map_err(|error| {
+            if error.chain().any(|cause| cause.is::<ProjectionMismatch>()) {
+                anyhow::anyhow!(
+                    "the snapshot would not restore, so it was not kept: {error:#}; \
+                     run `chorus-server rebuild` with the server stopped"
+                )
+            } else {
+                anyhow::anyhow!("the snapshot would not restore, so it was not kept: {error:#}")
+            }
+        })?;
         private_fs::sync_dir(&stage)?;
         let mut conn = db::open(&cfg.db_path())?;
         let reservation = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -2086,6 +2094,30 @@ mod tests {
         fs::remove_dir_all(&first).unwrap();
         assert!(nightly_step(&cfg, &mut done).await.is_none(), "a remembered day takes no second backup");
         assert!(nightly_step(&cfg, &mut None).await.is_some(), "a restart looks again");
+    }
+
+    #[tokio::test]
+    async fn projection_mismatch_error_tells_operator_to_run_rebuild_with_server_stopped() {
+        let root = test_tree("nightly-mismatch");
+        let (mut cfg, conn) = init_server(&root.0);
+        conn.execute(
+            "INSERT INTO pref(account_id,device_id,key,value,hlc) VALUES ('alice','','stray','true','1-0-0')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let err = create(&cfg, None).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("projection mismatch after rebuild: pref"), "{msg}");
+        assert!(msg.contains("run `chorus-server rebuild` with the server stopped"), "{msg}");
+
+        cfg.backup.time = "00:00".into();
+        let mut done = None;
+        assert!(nightly_step(&cfg, &mut done).await.is_none());
+        let check = db::open(&cfg.db_path()).unwrap();
+        let last_err = db::meta(&check, "last_error").unwrap().unwrap();
+        assert!(last_err.contains("local nightly backup failed"), "{last_err}");
     }
 
     /// Neon §2.1 & §3: empty and legacy folders are auto-adopted; foreign non-empty folders (and

@@ -662,8 +662,9 @@ pub const TABLES: &[Table] = &[
             ("key", "a setting's name"),
             (
                 "value",
-                "server settings and counters: instance id, epoch, schema version, VAPID key, last error, \
-                 and the identity cache's generation token (ACCESS-0, D-448) (no content); legacy keys \
+                "server settings and counters: instance id, epoch, schema version, projection version, \
+                 VAPID key, last error, and the identity cache's generation token (ACCESS-0, D-448) \
+                 (no content); legacy keys \
                  from the parked offsite uploader (D-466) - `offsite_receipts`, \
                  `offsite_last_failure_at`, `offsite_last_failure_kind` and `offsite_publishing_since` - keep \
                  only object keys, sizes, digests and times, and a purge clears them; obsolete \

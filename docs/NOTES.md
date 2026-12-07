@@ -488,6 +488,17 @@ resource costs and versioned enrollment remain open.
   A rebuild folds the front only up to the op being replayed (`REPLAYED_UPTO`): review cards are
   never withdrawn, so folding the whole log would differ from live ingest. Free buffers on the
   thread that allocated them (glibc cross-thread frees cost ~5 µs each).
+- **Server projection-rules version (`project::PROJECTION_VERSION`):** bump it in
+  `crates/chorus-server/src/project.rs` whenever projection output changes for the same op log
+  (columns, `clocks` metadata, derived tables, FTS). `server_meta.projection_version` records what
+  built the stored projections (`0` when absent); `open_and_migrate` automatically runs
+  `project::rebuild_swap` when `stored < PROJECTION_VERSION` so upgrades stay in sync with
+  `backup::verify_rebuild` (fresh DBs and `rebuild_on` record the current version; equal versions
+  skip rebuild; a failed rebuild refuses startup with the pre-migration copy kept). Measured
+  2026-12-08 on a copy of the 500k `ns2-pristine` seed (schema 30, 509,845 ops, 943 MB DB,
+  `gate` profile, Windows 11 PC): `migrate` took **103.45 s** end-to-end (~64.1 s pre-migration
+  copy + **34.5 s** automatic `rebuild_swap`), second `migrate` **0.04 s** (skipped), `backup`
+  succeeded (`261.84 s`); well inside `deploy/linux/install.sh`'s 600 s first-start wait.
 - The server has no IANA timezone database: daily totals use a fixed UTC offset; clients split
   intervals at DST transitions before calling core.
 - Search cursors carry no bm25 score (it depends on unreadable rows); visibility filtering runs

@@ -18,6 +18,30 @@ use serde_json::Value;
 
 use crate::{ingest, oplog};
 
+/// Server projection-rules version stamped in `server_meta` (`projection_version`).
+///
+/// **Bump this constant whenever projection output changes for the same op log** (new or
+/// changed projection columns, `clocks` metadata, derived tables, or FTS indexing). On startup,
+/// `open_and_migrate` checks the stored version (`0` when absent) and, if it is lower than
+/// [`PROJECTION_VERSION`], automatically rebuilds projections via [`rebuild_swap`] before serving
+/// so upgraded databases stay in sync with `backup::verify_rebuild`.
+///
+/// - `0` (absent in `server_meta`): projections built before `projection_version` existed (e.g.
+///   rows missing `clocks.created_by_account_id`, or older `front_daily` / `message.poll` / FTS).
+/// - `1`: current `project.rs` projection rules.
+pub const PROJECTION_VERSION: u32 = 1;
+pub const PROJECTION_VERSION_KEY: &str = "projection_version";
+
+/// Read the stored projection-rules version from `server_meta` (`0` when absent).
+pub fn projection_version(conn: &Connection) -> anyhow::Result<u32> {
+    Ok(crate::db::meta(conn, PROJECTION_VERSION_KEY)?.and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0))
+}
+
+/// Record [`PROJECTION_VERSION`] in `server_meta` as the version the stored projections match.
+pub fn record_projection_version(conn: &Connection) -> anyhow::Result<()> {
+    crate::db::set_meta(conn, PROJECTION_VERSION_KEY, &PROJECTION_VERSION.to_string())
+}
+
 /// Re-project everything `o` touches. Runs inside the ingest transaction.
 pub fn after_insert(conn: &Connection, o: &Op) -> anyhow::Result<()> {
     let rebuilding = REBUILDING.with(|r| r.get());
@@ -2430,6 +2454,7 @@ fn rebuild_on(
     // fast path repopulated `space` without `after_insert` (the replay skips the projector's bumps).
     crate::db::rotate_generation(tx)?;
     tx.execute("UPDATE space SET chats_seq = 0, chats_op_id = ''", [])?;
+    record_projection_version(tx)?;
     time("(identity cache)", t.elapsed());
     let _ = columns; // kept for diagnostics
     Ok(n)
