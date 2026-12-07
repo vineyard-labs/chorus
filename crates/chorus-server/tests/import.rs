@@ -420,11 +420,30 @@ fn an_import_admits_only_the_key_records_the_old_server_admitted() {
         m["keys_admitted"] = json!([legacy.id, real.id]);
     });
     let mut d = server("import-keys-claimed");
+    // E2a r4 (Hydrogen 2): `--check` asks the key records too, and refuses what the import refuses
+    let check = import::Options { check_only: true, ..Default::default() };
+    let err = import::import_account(&d.cfg, &mut d.conn, &claimed, &check, now).unwrap_err();
+    assert!(format!("{err:#}").contains(&format!("key record {} (key.root)", real.id)), "{err:#}");
+    assert!(format!("{err:#}").contains("(conflict)"), "{err:#}");
     let err = import::import_account(&d.cfg, &mut d.conn, &claimed, &import::Options::default(), now).unwrap_err();
     assert!(format!("{err:#}").contains(&format!("key record {} (key.root)", real.id)), "{err:#}");
     assert!(format!("{err:#}").contains("(conflict)"), "{err:#}");
     let n: i64 = d.conn.query_row("SELECT count(*) FROM op", [], |r| r.get(0)).unwrap();
     assert_eq!(n, 0, "nothing was imported");
+    // and a sound bundle checks out, writing nothing, then imports
+    let report = import::import_account(&d.cfg, &mut d.conn, &bundle, &check, now).unwrap();
+    assert_eq!((report.ops, report.key_records_left_out, report.invite.is_none()), (1, 1, true), "{report}");
+    let rows: i64 = d
+        .conn
+        .query_row(
+            "SELECT (SELECT count(*) FROM op) + (SELECT count(*) FROM account) + (SELECT count(*) FROM key_root)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 0, "a check writes nothing");
+    import::import_account(&d.cfg, &mut d.conn, &bundle, &import::Options::default(), now).unwrap();
+    assert_eq!(kids(&d.conn), [real_kid]);
     release(d);
 
     release(a);

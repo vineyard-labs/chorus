@@ -1264,7 +1264,8 @@ pushes (SYNC.md §7.3), and are projected in their old order. What the bundle ca
 - **Devices.** The import prints a one-time device invite instead. The round trip is tested
   (`tests/import.rs`): the same ops, CSV tables and files.
 - **Key records the old server never admitted** (stored before its checks existed, §4.1b) are
-  left out and counted in the report; the admitted ones are asked again as a restore replay. A purged key record
+  left out and counted in the report; the admitted ones are asked again as a restore replay, by
+  `--check` too (in a transaction it rolls back). A purged key record
   is a tombstone, listed in no `keys_admitted`, and comes over as every purged op does: never asked,
   never applied.
 

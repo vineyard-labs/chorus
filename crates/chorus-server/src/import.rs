@@ -25,6 +25,8 @@
 //! replay push is asked (`keys::shape`, `keys::author`, `keys::against` with `replay`): the log's
 //! rules in full, the devices (not carried) on the record's word. A purged key record is a
 //! tombstone like any purged op: it comes over as one, never asked and never applied (E2a r4).
+//! `--check` runs all of this, the key checks included, in a transaction it then rolls back, and
+//! writes no files.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -46,7 +48,8 @@ use crate::{auth, ingest, keys, oplog, project};
 pub struct Options {
     /// Take this handle instead of the bundle's (it is taken here, or you want another).
     pub handle: Option<String>,
-    /// Check the bundle and this server, report, write nothing.
+    /// Check the bundle and this server, report, write nothing: every check the import makes, the
+    /// key records' too, in a transaction rolled back at the end.
     pub check_only: bool,
 }
 
@@ -377,12 +380,9 @@ pub fn import_account(
         }
         report.files += 1;
     }
-    if opts.check_only {
-        return Ok(report);
-    }
-
-    // the files first (content-addressed: a refusal after this leaves unreferenced files only)
-    for (hash, (size, _)) in &b.files {
+    // the files first (content-addressed: a refusal after this leaves unreferenced files only); a
+    // check writes none
+    for (hash, (size, _)) in b.files.iter().filter(|_| !opts.check_only) {
         let dest = blob_path(cfg, hash);
         if dest.is_file() && fs::metadata(&dest)?.len() == *size {
             continue;
@@ -402,7 +402,9 @@ pub fn import_account(
         fs::rename(&part, &dest)?;
     }
 
-    // then the account, its history and its file records, all or nothing
+    // then the account, its history and its file records, all or nothing; a check does the same and
+    // rolls it back, so it refuses exactly what the import would (the key records are asked only
+    // against the ones before them, projected)
     let tx = conn.transaction()?;
     let created_at = b.ops.iter().filter_map(|o| o.occurred_at).min().unwrap_or(now);
     tx.execute(
@@ -439,6 +441,10 @@ pub fn import_account(
         let seq = oplog::insert(&tx, &o, false, true)?;
         o.seq = Some(seq);
         project::after_insert(&tx, &o).with_context(|| format!("projecting op {} ({})", o.id, o.kind))?;
+    }
+    if opts.check_only {
+        tx.rollback()?;
+        return Ok(report);
     }
     report.invite =
         Some(auth::create_invite(&tx, auth::InviteKind::Device, Some(&b.account), &b.account, 7 * 86_400_000, 1, now)?);
