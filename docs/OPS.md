@@ -212,9 +212,10 @@ Three rules govern local backups (D-443, D-466, D-515):
    re-verifies a retained keeper *now* via `check_restorable` and requires strictly newer
    `(purge_generation, last_op_seq)` (with a newer directory name), or equal counters in a later clock
    second with `keeper.blobs ⊇ doomed.blobs` (same-second copies tie and both stay). A snapshot whose
-   data or database is damaged in place loses `verified.json` (while transient I/O or disk errors leave
-   `verified.json` intact), so a damaged copy never displaces a healthy one. Doomed snapshots are
-   renamed to `.deleting-chorus-*` and removed with `remove_dir_all`.
+   data or database is damaged in place, or whose rebuilt projections differ from its own, loses
+   `verified.json` (while transient I/O or disk errors leave `verified.json` intact), so a damaged copy
+   never displaces a healthy one. Doomed snapshots are renamed to `.deleting-chorus-*` and removed
+   with `remove_dir_all`.
 3. **One source scan guards the choke points (`tests/choke_points.rs`).** It rejects any production
    code outside the allow-listed `(file, function)` pairs that re-implements restore/verification
    primitives, writes or reads `verified.json`, spells the snapshot layout or eligibility SQL, or

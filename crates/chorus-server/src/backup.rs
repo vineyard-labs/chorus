@@ -1060,6 +1060,19 @@ fn verify_rebuild(database: &Path) -> anyhow::Result<()> {
     result
 }
 
+/// A rebuilt projection differs from the snapshot's: a defect of the snapshot's data, not of the
+/// environment, so it clears `verified.json` (Hydrogen).
+#[derive(Debug)]
+struct ProjectionMismatch(String);
+
+impl std::fmt::Display for ProjectionMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "projection mismatch after rebuild: {}", self.0)
+    }
+}
+
+impl std::error::Error for ProjectionMismatch {}
+
 /// Rebuild the copy and require every authoritative projection to equal the staged database's.
 fn compare_rebuild(verify: &Path, database: &Path) -> anyhow::Result<()> {
     let mut rebuilt = db::open(verify)?;
@@ -1088,7 +1101,9 @@ fn compare_rebuild(verify: &Path, database: &Path) -> anyhow::Result<()> {
                 |r| r.get(0),
             )
             .with_context(|| format!("comparing the rebuilt {table}"))?;
-        ensure!(!differs, "projection mismatch after rebuild: {table}");
+        if differs {
+            return Err(ProjectionMismatch(table.to_string()).into());
+        }
     }
     Ok(())
 }
@@ -1193,7 +1208,13 @@ fn stage(
     db::migrate(&mut conn).map_err(|error| {
         StageFailure::after_checksum("the snapshot's database could not be migrated to this version", error)
     })?;
-    verify_rebuild(&database).map_err(StageFailure::Infra)?;
+    verify_rebuild(&database).map_err(|error| {
+        if error.chain().any(|cause| cause.is::<ProjectionMismatch>()) {
+            StageFailure::Defect(error)
+        } else {
+            StageFailure::after_checksum("the snapshot's database could not be rebuilt and compared", error)
+        }
+    })?;
     let restored = (|| -> anyhow::Result<Restored> {
         let epoch = db::meta(&conn, "epoch")?.and_then(|s| s.parse::<u64>().ok()).unwrap_or(1) + 1;
         db::set_meta(&conn, "epoch", &epoch.to_string())?;
@@ -2717,5 +2738,35 @@ mod tests {
             assert!(file.is_file(), "{} must stay", file.display());
         }
         assert!(pool.is_dir(), "a pool holding foreign files stays");
+    }
+
+    /// Hydrogen: a snapshot whose rebuilt projections differ from its own is defective, so the check
+    /// removes its `verified.json` (health and the link sources stop trusting it).
+    #[test]
+    fn a_projection_mismatch_removes_verified_json() {
+        let root = test_tree("projection-mismatch");
+        let (cfg, conn) = init_server(&root.0);
+        drop(conn);
+        let snap = create(&cfg, None).unwrap();
+        {
+            let copy = db::open(&snap.join(DATABASE_NAME)).unwrap();
+            copy.execute(
+                "INSERT INTO pref(account_id,device_id,key,value,hlc) VALUES ('alice','','stray','true','1-0-0')",
+                [],
+            )
+            .unwrap();
+        }
+        // a consistent manifest and a matching verified.json, as a build that checked less wrote them
+        let path = snap.join(MANIFEST_NAME);
+        let mut manifest: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        manifest["database_sha256"] = serde_json::Value::String(digest(&snap.join(DATABASE_NAME)).unwrap().0);
+        fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let (_, checked) = read_manifest_status(&snap).map_err(ManifestError::into_anyhow).unwrap();
+        write_marker(&snap, &checked).unwrap();
+        assert!(is_verified(&snap));
+
+        let error = check_restorable(&snap, &cfg.server.data_dir).unwrap_err();
+        assert!(format!("{error:#}").contains("projection mismatch after rebuild"), "{error:#}");
+        assert!(!snap.join(VERIFIED).exists(), "a projection mismatch must remove verified.json");
     }
 }
