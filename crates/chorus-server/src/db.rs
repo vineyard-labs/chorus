@@ -59,20 +59,21 @@ pub fn open(path: &Path) -> anyhow::Result<Connection> {
     }
     // A fixed category, with SQLite's own text dropped: it can name the configured pathname, which
     // is not for stderr or a log (Astra R6-16).
-    let conn = Connection::open(path).map_err(|_| anyhow::anyhow!("the database could not be opened"))?;
-    pragmas(&conn)?;
+    let mut conn = Connection::open(path).map_err(|_| anyhow::anyhow!("the database could not be opened"))?;
+    pragmas(&mut conn)?;
     Ok(conn)
 }
 
 pub fn open_memory() -> anyhow::Result<Connection> {
-    let conn = Connection::open_in_memory()?;
-    pragmas(&conn)?;
+    let mut conn = Connection::open_in_memory()?;
+    pragmas(&mut conn)?;
     Ok(conn)
 }
 
-fn pragmas(conn: &Connection) -> anyhow::Result<()> {
+fn pragmas(conn: &mut Connection) -> anyhow::Result<()> {
     // projections use a few dozen statement shapes per op mix; keep them all prepared
     conn.set_prepared_statement_cache_capacity(256);
+    write_immediately(conn);
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
@@ -82,6 +83,65 @@ fn pragmas(conn: &Connection) -> anyhow::Result<()> {
          PRAGMA mmap_size = 268435456;",
     )?;
     Ok(())
+}
+
+/// Every transaction a writable connection begins takes the write lock at `BEGIN` (D-519).
+///
+/// A DEFERRED transaction reads first and takes the write lock at its first write. If another
+/// connection holds that lock then (a backup's publish reservation, a purge, an operator command),
+/// SQLite answers `SQLITE_BUSY` at once: the busy handler is never called for a read transaction
+/// that wants to become a write, so `busy_timeout` cannot help. An IMMEDIATE `BEGIN` waits for the
+/// lock under `busy_timeout` like any other. The server has one writer connection (D-164), so taking
+/// the lock early costs it nothing. `transaction()` and `unchecked_transaction()` follow this
+/// setting; a savepoint opened outside a transaction goes through [`savepoint`].
+pub fn write_immediately(conn: &mut Connection) {
+    conn.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
+}
+
+/// Run `work` inside `SAVEPOINT name`: released when it succeeds, rolled back to when it fails.
+/// The one way the server opens a savepoint (D-519). Outside a transaction, a bare `SAVEPOINT`
+/// begins a DEFERRED one, with the trap [`write_immediately`] describes, so here it is wrapped in
+/// `BEGIN IMMEDIATE` … `COMMIT` (or `ROLLBACK`). Inside the caller's transaction it is only the
+/// savepoint. `name` is a fixed SQL identifier written by the caller.
+pub fn savepoint<T>(conn: &Connection, name: &str, work: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    debug_assert!(name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'), "a savepoint name is an identifier");
+    let outer = conn.is_autocommit();
+    if outer {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+    }
+    if let Err(error) = conn.execute_batch(&format!("SAVEPOINT {name}")) {
+        if outer {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+        return Err(error.into());
+    }
+    let result = work();
+    let end = match (&result, outer) {
+        (Ok(_), true) => format!("RELEASE {name}; COMMIT"),
+        (Ok(_), false) => format!("RELEASE {name}"),
+        (Err(_), true) => "ROLLBACK".to_string(),
+        (Err(_), false) => format!("ROLLBACK TO {name}; RELEASE {name}"),
+    };
+    if let Err(error) = conn.execute_batch(&end) {
+        if outer && !conn.is_autocommit() {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+        return Err(error.into());
+    }
+    result
+}
+
+/// Whether a failure is SQLite saying the database is busy or locked: another connection held it
+/// longer than `busy_timeout`. Nothing is wrong with the request or the data; the same work later
+/// succeeds. `app::failure` is the one place that turns this into a retry on the wire (D-519).
+pub fn is_busy(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(f, _))
+                if matches!(f.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        )
+    })
 }
 
 pub fn schema_version(conn: &Connection) -> anyhow::Result<usize> {
@@ -258,6 +318,147 @@ fn vacuum_into(conn: &Connection, target: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file database in its own directory, a table to write and a second connection that holds
+    /// the write lock (as a backup's publish reservation or a purge does) until the returned sender
+    /// is used; the holder commits then.
+    fn locked_by_another_connection(
+        name: &str,
+    ) -> (std::path::PathBuf, std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let target =
+            std::env::var_os("CARGO_TARGET_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = target.join(format!("db-{name}-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("chorus.db");
+        open(&path).unwrap().execute_batch("CREATE TABLE t(n INTEGER)").unwrap();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let (held, is_held) = std::sync::mpsc::channel::<()>();
+        let holder_path = path.clone();
+        let holder = std::thread::spawn(move || {
+            let other = open(&holder_path).unwrap();
+            other.execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES (100)").unwrap();
+            held.send(()).unwrap();
+            let _ = wait.recv();
+            other.execute_batch("COMMIT").unwrap();
+        });
+        is_held.recv().unwrap();
+        (path, release, holder)
+    }
+
+    fn busy_code(error: &rusqlite::Error) -> bool {
+        matches!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy))
+    }
+
+    /// D-519: a write transaction on a connection from `open` waits for another connection's write
+    /// lock (under `busy_timeout`) instead of failing. The control shows the trap it avoids: a
+    /// DEFERRED transaction that reads first fails at its first write at once, busy_timeout or not.
+    #[test]
+    fn a_write_transaction_waits_for_another_connections_write_lock() {
+        let (path, release, holder) = locked_by_another_connection("immediate");
+        // The trap: DEFERRED, read, then write. SQLite does not call the busy handler for it.
+        let mut deferred = open(&path).unwrap();
+        deferred.set_transaction_behavior(rusqlite::TransactionBehavior::Deferred);
+        let started = std::time::Instant::now();
+        let tx = deferred.transaction().unwrap();
+        let _: i64 = tx.query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
+        let error = tx.execute("INSERT INTO t VALUES (1)", []).unwrap_err();
+        assert!(busy_code(&error), "the upgrade fails as busy: {error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(4), "and at once, not after busy_timeout");
+        drop(tx);
+        // `open`'s own: IMMEDIATE, so `BEGIN` waits until the other connection commits.
+        let mut conn = open(&path).unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            release.send(()).unwrap();
+        });
+        let tx = conn.transaction().unwrap();
+        let before: i64 = tx.query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
+        tx.execute("INSERT INTO t VALUES (2)", []).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(before, 1, "it began after the other connection committed");
+        releaser.join().unwrap();
+        holder.join().unwrap();
+        // `unchecked_transaction` too, and the writer `Db` takes whatever connection it is given.
+        let conn = open(&path).unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        tx.execute("INSERT INTO t VALUES (3)", []).unwrap();
+        tx.commit().unwrap();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// D-519: `savepoint` outside a transaction takes the write lock at its start, so the work's
+    /// reads and writes wait for another connection's lock rather than failing at the first write.
+    #[test]
+    fn a_savepoint_outside_a_transaction_waits_for_another_connections_write_lock() {
+        let (path, release, holder) = locked_by_another_connection("savepoint");
+        let conn = open(&path).unwrap();
+        // The trap a bare top-level SAVEPOINT was: a DEFERRED transaction.
+        conn.execute_batch("SAVEPOINT bare").unwrap();
+        let _: i64 = conn.query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
+        let error = conn.execute("INSERT INTO t VALUES (1)", []).unwrap_err();
+        assert!(busy_code(&error), "the bare savepoint's upgrade fails as busy: {error}");
+        conn.execute_batch("ROLLBACK TO bare; RELEASE bare").unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            release.send(()).unwrap();
+        });
+        let seen = savepoint(&conn, "fill", || {
+            let n: i64 = conn.query_row("SELECT count(*) FROM t", [], |r| r.get(0))?;
+            conn.execute("INSERT INTO t VALUES (2)", [])?;
+            Ok(n)
+        })
+        .unwrap();
+        assert_eq!(seen, 1, "it began after the other connection committed");
+        assert!(conn.is_autocommit(), "the transaction it began is committed");
+        releaser.join().unwrap();
+        holder.join().unwrap();
+        // A failing work rolls back everything it began.
+        let failed: anyhow::Result<()> = savepoint(&conn, "fill", || {
+            conn.execute("INSERT INTO t VALUES (3)", [])?;
+            anyhow::bail!("refused")
+        });
+        assert!(failed.is_err());
+        assert!(conn.is_autocommit());
+        let n: i64 = conn.query_row("SELECT count(*) FROM t WHERE n = 3", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Inside the caller's transaction `savepoint` is only a savepoint: a failure undoes its own
+    /// work and leaves the caller's, and nothing is committed before the caller commits.
+    #[test]
+    fn a_savepoint_inside_a_transaction_keeps_the_callers_work() {
+        let mut conn = open_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t(n INTEGER)").unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute("INSERT INTO t VALUES (1)", []).unwrap();
+        savepoint(&tx, "ok", || Ok(tx.execute("INSERT INTO t VALUES (2)", [])?)).unwrap();
+        let failed: anyhow::Result<()> = savepoint(&tx, "bad", || {
+            tx.execute("INSERT INTO t VALUES (3)", [])?;
+            anyhow::bail!("refused")
+        });
+        assert!(failed.is_err());
+        assert!(!tx.is_autocommit(), "still the caller's transaction");
+        tx.rollback().unwrap();
+        let n: i64 = conn.query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0, "the caller's rollback undoes it all");
+        let tx = conn.transaction().unwrap();
+        tx.execute("INSERT INTO t VALUES (1)", []).unwrap();
+        savepoint(&tx, "ok", || Ok(tx.execute("INSERT INTO t VALUES (2)", [])?)).unwrap();
+        let _ = savepoint(&tx, "bad", || -> anyhow::Result<()> {
+            tx.execute("INSERT INTO t VALUES (3)", [])?;
+            anyhow::bail!("refused")
+        });
+        tx.commit().unwrap();
+        let kept: Vec<i64> = conn
+            .prepare("SELECT n FROM t ORDER BY n")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(kept, vec![1, 2]);
+    }
 
     /// Astra R6-16: migration and open diagnostics never echo database-supplied text or the
     /// configured database pathname. A value stored by another build and a path that cannot be

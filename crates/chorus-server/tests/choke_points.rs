@@ -1,6 +1,7 @@
 //! The choke points D-443 (a) names for backups: one restore path, and one place that says what a
 //! snapshot contains. These tests read the source they guard; a change that answers either question
-//! somewhere else fails here, not at the owner's monthly check.
+//! somewhere else fails here, not at the owner's monthly check. The same scan guards D-519's one
+//! answer to "how does a write transaction begin" (`db::write_immediately`, `db::savepoint`).
 //!
 //! They scan production code only: comments and `#[cfg(test)]` items/blocks are blanked out while
 //! keeping line numbers intact, so a literal named in a comment or unit test does not trigger, while
@@ -937,4 +938,114 @@ fn a_snapshot_is_deleted_only_after_may_delete_says_so() {
             .contains("remove_dir_all(")),
         vec!["backup.rs: fn prune".to_string()]
     );
+}
+
+// ─── how a write transaction begins (D-519) ─────────────────────────────────────────────────
+
+/// Savepoints are opened by `db::savepoint` only: a bare `SAVEPOINT` outside a transaction begins a
+/// DEFERRED one, which fails at once with SQLITE_BUSY at its first write while another connection
+/// holds the write lock (busy_timeout does not apply to that upgrade).
+const SAVEPOINT_ALLOWED: &[&str] = &["db.rs"];
+/// A deferred `BEGIN` is only for read-only snapshots: the reader pool and the export reader
+/// (`exports::read_snapshot`), both opened `SQLITE_OPEN_READ_ONLY` with `query_only`; and for
+/// `project.rs`'s offline rebuild, whose source connection holds `locking_mode = EXCLUSIVE`, so no
+/// other connection can hold the write lock it would upgrade to.
+const DEFERRED_BEGIN_ALLOWED: &[&str] = &["db/pool.rs", "exports.rs", "project.rs"];
+/// A writable file connection is opened by `db::open` (which makes its transactions IMMEDIATE).
+/// `project.rs`'s offline rebuild opens its source with `locking_mode = EXCLUSIVE` and writes only
+/// to a new private file no other connection opens.
+const FILE_OPEN_ALLOWED: &[&str] = &["db.rs", "project.rs"];
+
+/// `file:line: BEGIN …` for every `BEGIN` statement that is neither IMMEDIATE nor EXCLUSIVE. A
+/// statement starts a string, a line or follows a `;`; a trigger body's `BEGIN` or a PEM header's
+/// does not.
+fn deferred_begins(files: &[(String, String)], allowed: &[&str]) -> Vec<String> {
+    let mut found = Vec::new();
+    for (file, text) in files {
+        if allowed.contains(&file.as_str()) {
+            continue;
+        }
+        for (line, code) in code_lines(text) {
+            let chars: Vec<char> = code.chars().collect();
+            for (i, _) in code.char_indices().filter(|(i, _)| code[*i..].starts_with("BEGIN")) {
+                let at = code[..i].chars().count();
+                let after = at + "BEGIN".len();
+                if (at > 0 && is_ident(chars[at - 1])) || chars.get(after).is_some_and(|c| is_ident(*c)) {
+                    continue;
+                }
+                let before = chars[..at].iter().rev().find(|c| !c.is_whitespace());
+                if before.is_some_and(|c| *c != '"' && *c != ';') {
+                    continue;
+                }
+                let rest: String = chars[after..].iter().collect();
+                let rest = rest.trim_start();
+                if !(rest.starts_with("IMMEDIATE") || rest.starts_with("EXCLUSIVE")) {
+                    found.push(format!("{file}:{line}: {}", code.trim()));
+                }
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn every_write_transaction_begins_immediate_in_one_place() {
+    let files = production_sources(&source_root());
+    let mut violations = Vec::new();
+    violations.extend(occurrences(&files, "TransactionBehavior::Deferred", &[]));
+    for needle in ["\"SAVEPOINT ", ".savepoint(", ".savepoint_with_name("] {
+        violations.extend(occurrences(&files, needle, SAVEPOINT_ALLOWED));
+    }
+    violations.extend(deferred_begins(&files, DEFERRED_BEGIN_ALLOWED));
+    violations.extend(occurrences(&files, "Connection::open(", FILE_OPEN_ALLOWED));
+    assert!(
+        violations.is_empty(),
+        "a write transaction can begin DEFERRED (use db::open, a transaction or db::savepoint; D-519):\n{}",
+        violations.join("\n")
+    );
+    // `db::open` and the writer `Db` are where the behaviour is set.
+    let db = &files.iter().find(|(f, _)| f == "db.rs").expect("db.rs").1;
+    assert!(db.contains("set_transaction_behavior(rusqlite::TransactionBehavior::Immediate)"));
+    assert!(db.contains("write_immediately(conn);"), "db::open's pragmas set it");
+    let pool = &files.iter().find(|(f, _)| f == "db/pool.rs").expect("db/pool.rs").1;
+    assert!(pool.contains("super::write_immediately(&mut conn);"), "the writer Db sets it");
+}
+
+/// The scan above is not vacuous: each way back to a deferred write transaction is caught.
+#[test]
+fn the_immediate_scan_catches_planted_deferred_writes() {
+    let planted = [(
+        "ingest.rs".to_string(),
+        concat!(
+            "conn.execute_batch(\"SAVEPOINT accept_op\")?;\n",
+            "let sp = conn.savepoint()?;\n",
+            "conn.execute_batch(\"BEGIN\")?;\n",
+            "conn.execute_batch(\"BEGIN DEFERRED; SELECT 1\")?;\n",
+            "conn.execute_batch(\"BEGIN TRANSACTION\")?;\n",
+            "let t = Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;\n",
+            "let c = Connection::open(path)?;\n",
+            "conn.execute_batch(\"BEGIN IMMEDIATE\")?;\n",
+            "conn.execute_batch(\"BEGIN EXCLUSIVE; COMMIT\")?;\n",
+            "let BEGINNING = 1; // BEGIN in a comment\n",
+            "\"CREATE TRIGGER t BEFORE INSERT ON x BEGIN SELECT 1; END;\"\n",
+            "\"-----BEGIN PRIVATE KEY-----\"\n",
+        )
+        .to_string(),
+    )];
+    let files: Vec<(String, String)> = planted.iter().map(|(f, text)| (f.clone(), production_part(text))).collect();
+    let mut found = Vec::new();
+    found.extend(occurrences(&files, "TransactionBehavior::Deferred", &[]));
+    for needle in ["\"SAVEPOINT ", ".savepoint(", ".savepoint_with_name("] {
+        found.extend(occurrences(&files, needle, SAVEPOINT_ALLOWED));
+    }
+    found.extend(deferred_begins(&files, DEFERRED_BEGIN_ALLOWED));
+    found.extend(occurrences(&files, "Connection::open(", FILE_OPEN_ALLOWED));
+    let lines: std::collections::BTreeSet<&str> =
+        found.iter().map(|v| v.split(':').nth(1).expect("file:line: …")).collect();
+    assert_eq!(lines, ["1", "2", "3", "4", "5", "6", "7"].into_iter().collect(), "{found:#?}");
+    // The same lines inside the allowed modules are not violations.
+    let pool = vec![("db/pool.rs".to_string(), "conn.execute_batch(\"BEGIN DEFERRED\")?;\n".to_string())];
+    assert!(deferred_begins(&pool, DEFERRED_BEGIN_ALLOWED).is_empty());
+    let db = vec![("db.rs".to_string(), "conn.execute_batch(&format!(\"SAVEPOINT {name}\"))?;\n".to_string())];
+    assert!(occurrences(&db, "\"SAVEPOINT ", SAVEPOINT_ALLOWED).is_empty());
 }

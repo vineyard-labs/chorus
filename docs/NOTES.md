@@ -4864,4 +4864,26 @@ allocator, five overlapping locks, and same-user TOCTOU machinery (`private_fs/h
   upgrade takes the pre-migration copy and migrates before it listens. A synchronous
   `systemctl restart` failure now prints the same rollback steps instead of exiting under `set -e`.
 
+## A deferred transaction cannot wait for the write lock (D-519, 2026-12-08, Claude Opus 5.5)
 
+- **The trap.** SQLite calls the busy handler (`busy_timeout`) only when a transaction *starts*.
+  A DEFERRED transaction that has read and then writes must upgrade its read lock, and if another
+  connection holds the write lock at that moment SQLite returns `SQLITE_BUSY` ("database is locked")
+  **at once**: waiting could deadlock, so the busy handler is skipped. rusqlite's `transaction()`
+  and `unchecked_transaction()` are DEFERRED by default, and a bare `SAVEPOINT` outside a
+  transaction begins a DEFERRED one too.
+- **How it showed.** `load::load_small` failed on Linux about 1 run in 2 (3 of 6 on `main`
+  01c52eca, WSL Docker `rust:1.98-bookworm`): "steady state: N of 660 deliveries arrived", with
+  `sync error error=database is locked` in the server log. Every lock error fell within ~0.1 s of
+  the test server's nightly backup publishing its snapshot (the clock in the container is UTC, so
+  past `backup.time` 04:00 every run takes one at start). `backup::take` holds an IMMEDIATE
+  reservation on its own connection around the publishing rename and directory fsyncs; a push on the
+  writer (`conn.transaction()`, read first, then insert) upgraded into it and failed, and the
+  device got `internal`. Windows hit the same window less often (its fsyncs are shorter).
+- **The rule now.** `db::open` and `Db::new` set `TransactionBehavior::Immediate`
+  (`db::write_immediately`); top-level savepoints go through `db::savepoint`. The server's single
+  writer (D-164) means taking the lock at `BEGIN` costs nothing. A still-busy database after
+  `busy_timeout` is the wire code `busy` (`app::failure`), never `internal`.
+  `tests/choke_points.rs::every_write_transaction_begins_immediate_in_one_place` keeps it so.
+- **Reproducing on Linux.** `F:/DunBuild/revisit-scratch/busyfix/linux.sh` (a loop over the
+  `load` test binary in Docker, as a non-root user, with each failing run's server log kept).
