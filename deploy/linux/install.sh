@@ -229,18 +229,26 @@ not_running() {
     note "  1. systemctl stop chorus"
     note "  2. Only if the log above says the database was migrated or its projections were rebuilt:"
     note "     set it aside WITH its -wal and -shm files (a leftover -wal damages the copy you put back),"
-    note "     then put back the newest copy taken before migrating/rebuilding:"
+    # the copy this install's first start took (the first one newer than what was there before);
+    # a later restart may have copied the already-migrated database, which the old program refuses
+    first_copy="$(ls -1 "$OPT"/backups/pre-migrate-*.db 2> /dev/null | sort | awk -v b="$copy_before" '$0 > b' | head -n 1)"
+    note "     then put back the copy taken before this install migrated or rebuilt it:"
     note "     mkdir $OPT/data/migrated-aside && mv $OPT/data/chorus.db* $OPT/data/migrated-aside/"
-    note "     cp -p \$(ls -1 $OPT/backups/pre-migrate-*.db | sort | tail -n 1) $OPT/data/chorus.db"
+    if [ -n "$first_copy" ]; then
+      note "     cp -p $first_copy $OPT/data/chorus.db"
+    else
+      note "     cp -p $OPT/backups/pre-migrate-<time>.db $OPT/data/chorus.db   (the first one taken today)"
+    fi
     note "     chown chorus:chorus $OPT/data/chorus.db"
-    note "     (if you kept the live DB across a projection rollback, after going back the next upgrade"
-    note "     to a higher PROJECTION_VERSION rebuilds automatically on start; to force a rebuild on"
-    note "     the same version after upgrading again, stop the service and run the NEW"
-    note "     chorus-server rebuild, or clear projection_version from server_meta before starting)"
-    note "  3. rm -rf $OPT/app && mv $OPT/app.old $OPT/app && systemctl start chorus"
+    note "  3. rm -rf $OPT/app && mv $OPT/app.old $OPT/app && systemctl reset-failed chorus; systemctl start chorus"
+    note "  (Upgrading again later rebuilds automatically when needed; docs/OPS.md section 5.)"
   fi
   fail "$1"
 }
+# the newest pre-migration copy before this start, so a failure can name the copy this start takes
+copy_before="$(ls -1 "$OPT"/backups/pre-migrate-*.db 2> /dev/null | sort | tail -n 1 || true)"
+# a start limit tripped by an earlier failed attempt would refuse this restart without a word
+systemctl reset-failed chorus 2> /dev/null || true
 systemctl restart chorus || not_running "systemctl restart chorus failed (log above)"
 answers() {
   systemctl is-active --quiet chorus &&
