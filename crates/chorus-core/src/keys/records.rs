@@ -146,10 +146,11 @@ pub trait KeyState {
 
 // ─── shape (G0) ──────────────────────────────────────────────────────────────
 
-/// The record alone (G0): D-504's algorithm fields first, then every other field. `Ok` for a kind
+/// The record alone (G0): D-504's algorithm fields first, then every other field. `account` is the
+/// account whose scope the record is in: a root's signatures name it (`by`, §4.9). `Ok` for a kind
 /// that is not a key record.
-pub fn shape(kind: &str, payload: &Value) -> Checked<()> {
-    parse(kind, payload).map(|_| ())
+pub fn shape(kind: &str, account: &str, payload: &Value) -> Checked<()> {
+    parse(kind, account, payload).map(|_| ())
 }
 
 /// A name a root or wrap addresses (§4.2).
@@ -241,14 +242,14 @@ pub enum Record {
 }
 
 /// Parse a key record by [`shape`]'s rules. `Ok(None)` for a kind that is not a key record.
-pub fn parse(kind: &str, payload: &Value) -> Checked<Option<Record>> {
+pub fn parse(kind: &str, account: &str, payload: &Value) -> Checked<Option<Record>> {
     if !is_key_record(kind) {
         return Ok(None);
     }
     let o = payload.as_object().ok_or_else(|| Refusal::bad(format!("{kind}: the payload must be an object")))?;
     algorithms(kind, o)?;
     Ok(Some(match kind {
-        "key.root" => Record::Root(root(o)?),
+        "key.root" => Record::Root(root(o, account)?),
         "key.wrap" => Record::Wrap(wrap(o)?),
         "key.device" => Record::Device(device(o)?),
         _ => Record::Recovery(recovery(o, "key.recovery")?),
@@ -331,18 +332,22 @@ fn rid_ok(rid: &str) -> bool {
     !rid.is_empty() && rid.len() <= MAX_ID && rid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// `{e, s}`: a signature by the key of epoch `e` (§4.9). `s`'s length is the signer's algorithm's,
-/// checked by the caller that knows it.
-fn signature(kind: &str, what: &str, v: Option<&Value>, epoch: u32) -> Checked<String> {
-    let o = v.and_then(Value::as_object).ok_or_else(|| Refusal::bad(format!("{kind}: {what} must be {{e, s}}")))?;
-    only(kind, o, &["e", "s"])?;
+/// `{"by", "e", "s"}`, exactly as §4.9 carries a signature: by `account`'s signing key of epoch `e`.
+/// Both of a root's signatures are by the root's own account. `s`'s length is the signer's
+/// algorithm's, checked by the caller that knows it.
+fn signature(kind: &str, what: &str, v: Option<&Value>, account: &str, epoch: u32) -> Checked<String> {
+    let o = v.and_then(Value::as_object).ok_or_else(|| Refusal::bad(format!("{kind}: {what} must be {{by, e, s}}")))?;
+    only(kind, o, &["by", "e", "s"])?;
+    if account.is_empty() || o.get("by").and_then(Value::as_str) != Some(account) {
+        return Err(Refusal::bad(format!("{kind}: {what}.by must be the account")));
+    }
     if o.get("e").and_then(Value::as_u64) != Some(u64::from(epoch)) {
         return Err(Refusal::bad(format!("{kind}: {what}.e must be {epoch}")));
     }
     Ok(text(kind, o, "s").map_err(|_| Refusal::bad(format!("{kind}: {what}.s must be a string")))?.to_string())
 }
 
-fn root(o: &Map<String, Value>) -> Checked<Root> {
+fn root(o: &Map<String, Value>, account: &str) -> Checked<Root> {
     const K: &str = "key.root";
     only(
         K,
@@ -387,7 +392,7 @@ fn root(o: &Map<String, Value>) -> Checked<Root> {
     if at.parse::<Hlc>().is_err() {
         return Err(Refusal::bad("key.root: at must be a 26-character HLC"));
     }
-    let own = signature(K, "self", o.get("self"), epoch)?;
+    let own = signature(K, "self", o.get("self"), account, epoch)?;
     b64_of(K, "self.s", &own, sign_alg.sig_len())?;
     let below = epoch == 1 || reason == "reset";
     let (prev, chain) = (o.get("prev").unwrap_or(&Value::Null), o.get("chain").unwrap_or(&Value::Null));
@@ -402,7 +407,7 @@ fn root(o: &Map<String, Value>) -> Checked<Root> {
         if chain.is_null() {
             return Err(Refusal::bad("key.root: prev and chain are set above epoch 1"));
         }
-        Some(signature(K, "chain", Some(chain), epoch - 1)?)
+        Some(signature(K, "chain", Some(chain), account, epoch - 1)?)
     };
     b64_of(K, "mac", text(K, o, "mac")?, MAC_LEN)?;
     let wraps = pairs(K, "wraps", o.get("wraps"))?;
@@ -603,7 +608,7 @@ pub fn author(kind: &str, scope: &str, account: &str, devices: &[&str]) -> Check
 /// device (the session's, or the op's own in a restore replay). Runs [`parse`] again, so a caller
 /// that skipped [`shape`] still gets its answer first.
 pub fn against(kind: &str, payload: &Value, account: &str, device: &str, state: &dyn KeyState) -> Checked<()> {
-    let Some(record) = parse(kind, payload)? else { return Ok(()) };
+    let Some(record) = parse(kind, account, payload)? else { return Ok(()) };
     match record {
         Record::Root(r) => root_against(&r, account, state),
         Record::Wrap(w) => wrap_against(&w, account, state),
@@ -792,7 +797,7 @@ impl KeyBook {
     /// Fold one accepted op of `account`'s scope (`account` from the scope): the server's projection
     /// rule (`chorus-server/src/keys.rs`, `project`), so both hold the same state after one log.
     pub fn apply(&mut self, account: &str, kind: &str, payload: &Value) {
-        let Ok(Some(record)) = parse(kind, payload) else { return };
+        let Ok(Some(record)) = parse(kind, account, payload) else { return };
         match record {
             Record::Root(r) => {
                 if r.epoch != self.latest_epoch(account) + 1 {
@@ -860,7 +865,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const ACCOUNT: &str = "acc";
+    const ACCOUNT: &str = "0190a1b2-c3d4-7e5f-8a9b-00000000000a"; // the fixture's
 
     fn fixture() -> Value {
         serde_json::from_str(include_str!("../../../../fixtures/keys/alg.json")).unwrap()
@@ -930,8 +935,10 @@ mod tests {
             let kind = case["kind"].as_str().unwrap();
             let payload = with(&fx["bases"][kind], &case["set"]);
             let got = match case["phase"].as_str().unwrap() {
-                "shape" => answer(shape(kind, &payload)),
-                _ => answer(shape(kind, &payload).and_then(|()| against(kind, &payload, ACCOUNT, device, &book))),
+                "shape" => answer(shape(kind, ACCOUNT, &payload)),
+                _ => answer(
+                    shape(kind, ACCOUNT, &payload).and_then(|()| against(kind, &payload, ACCOUNT, device, &book)),
+                ),
             };
             assert_eq!(got, case["expect"].as_str().unwrap(), "{desc}");
             ran += 1;
@@ -950,9 +957,10 @@ mod tests {
         let payload = json!({"epoch": args["epoch"], "kid": s("kid"), "p": s("p"), "exchange_alg": "p256",
             "exchange_public": s("exchange_spki"), "exchange_private": "AAAA", "sign_alg": "p256",
             "sign_public": s("sign_spki"), "sign_private": "AAAA", "reason": s("reason"), "at": s("at"),
-            "prev": filler(80), "chain": {"e": 4, "s": filler(86)}, "self": {"e": 5, "s": filler(86)},
+            "prev": filler(80), "chain": {"by": s("account"), "e": 4, "s": filler(86)},
+            "self": {"by": s("account"), "e": 5, "s": filler(86)},
             "mac": filler(43), "wraps": [], "roster": [], "revoked": [], "recovery": []});
-        let Some(Record::Root(root)) = parse("key.root", &payload).unwrap() else { panic!("a root") };
+        let Some(Record::Root(root)) = parse("key.root", &s("account"), &payload).unwrap() else { panic!("a root") };
         let exchange = unb64(&root.exchange_public, "x").unwrap();
         let sign = unb64(&root.sign_public, "g").unwrap();
         let record = super::super::root::RootRecord {
@@ -968,6 +976,79 @@ mod tests {
         assert_eq!(crate::seal::enc::b64(&record.fields().unwrap()), v["expect"].as_str().unwrap());
     }
 
+    /// §4.9's wire form of a signature, `{"by", "e", "s"}`, at setup and at a rotation, with real
+    /// signatures made by E1's code: the records are accepted as carried, and what they carry
+    /// verifies. A signature without its signer, or by another account, is refused in each place.
+    #[cfg(feature = "seal")]
+    #[test]
+    fn root_signatures_are_carried_as_by_e_s() {
+        use super::super::crypto;
+        use super::super::root::{RootRecord, Signer};
+        use crate::seal::enc::b64;
+        let fx = fixture();
+        let key = |n: u8| crypto::secret_from_scalar(&[n; 32]).unwrap();
+        let (g1, g2) = (key(21), key(22));
+        let signed = |epoch: u32, reason: &str, own: &p256::SecretKey, below: Option<&p256::SecretKey>| -> Value {
+            let mut r = fx["bases"]["key.root"].clone();
+            r["epoch"] = json!(epoch);
+            r["reason"] = json!(reason);
+            r["recovery"][0]["epoch"] = json!(epoch);
+            r["sign_public"] = json!(b64(&crypto::spki(&own.public_key())));
+            let spki = |k: &str| unb64(r[k].as_str().unwrap(), "k").unwrap();
+            let (x, g) = (spki("exchange_public"), spki("sign_public"));
+            let rec = RootRecord {
+                account: ACCOUNT,
+                epoch,
+                kid: r["kid"].as_str().unwrap(),
+                p: r["p"].as_str().unwrap(),
+                exchange_spki: &x,
+                sign_spki: &g,
+                reason,
+                at: r["at"].as_str().unwrap(),
+            };
+            let carried = |signer: Signer, by: &p256::SecretKey| {
+                let sig = rec.sign(signer, &crypto::pkcs8(by)).unwrap();
+                assert!(rec.sig_verifies(signer, &b64(&crypto::spki(&by.public_key())), &sig).unwrap());
+                json!({"by": ACCOUNT, "e": signer.epoch(epoch).unwrap(), "s": sig})
+            };
+            let own = carried(Signer::SelfKey, own);
+            let chain = below.map(|k| carried(Signer::Previous, k));
+            r["self"] = own;
+            if let Some(chain) = chain {
+                r["chain"] = chain;
+                r["prev"] = json!("A".repeat(80));
+            }
+            r
+        };
+        let setup = signed(1, "setup", &g1, None);
+        let rotation = signed(2, "signout", &g2, Some(&g1));
+        for (name, record) in [("setup", &setup), ("rotation", &rotation)] {
+            assert_eq!(answer(shape("key.root", ACCOUNT, record)), "ok", "{name}");
+            assert_eq!(answer(shape("key.root", "another-account", record)), "bad_request", "{name} in another scope");
+        }
+        for (name, record, at) in
+            [("setup self", &setup, "self"), ("self", &rotation, "self"), ("chain", &rotation, "chain")]
+        {
+            let changed = |f: &dyn Fn(&mut Map<String, Value>)| {
+                let mut r = record.clone();
+                f(r[at].as_object_mut().unwrap());
+                answer(shape("key.root", ACCOUNT, &r))
+            };
+            assert_eq!(changed(&|s| drop(s.remove("by"))), "bad_request", "{name} without its signer");
+            assert_eq!(
+                changed(&|s| drop(s.insert("by".into(), json!("another-account")))),
+                "bad_request",
+                "{name} by another"
+            );
+            assert_eq!(changed(&|s| drop(s.insert("by".into(), Value::Null))), "bad_request", "{name} by null");
+            assert_eq!(
+                changed(&|s| drop(s.insert("alg".into(), json!("p256")))),
+                "bad_request",
+                "{name} with an extra member"
+            );
+        }
+    }
+
     /// The same for E1's `device` and `recovery` MACs: the parsed record's bytes make the vectors.
     #[cfg(feature = "seal")]
     #[test]
@@ -981,7 +1062,9 @@ mod tests {
         let (v, args) = load(include_str!("../../../../fixtures/crypto/device_mac.json"));
         let payload = json!({"device_id": args["device_id"], "epoch": 1, "seal_alg": "p256",
             "seal_public": args["seal_spki"], "mac": "A".repeat(43)});
-        let Some(Record::Device(d)) = parse("key.device", &payload).unwrap() else { panic!("a device") };
+        let Some(Record::Device(d)) = parse("key.device", args["account"].as_str().unwrap(), &payload).unwrap() else {
+            panic!("a device")
+        };
         let spki = unb64(&d.seal_public, "s").unwrap();
         let st = super::super::device::SealKeyStatement { device_id: &d.device_id, seal_spki: &spki };
         assert_eq!(st.mac(&kmac(&args), args["account"].as_str().unwrap()).unwrap(), v["expect"].as_str().unwrap());
@@ -989,7 +1072,10 @@ mod tests {
         let (v, args) = load(include_str!("../../../../fixtures/crypto/recovery_mac.json"));
         let payload = json!({"rid": args["rid"], "kind": "code", "alg": "p256", "public": args["public_spki"],
             "private": args["private"], "epoch": 1, "mac": "A".repeat(43)});
-        let Some(Record::Recovery(r)) = parse("key.recovery", &payload).unwrap() else { panic!("a recovery") };
+        let Some(Record::Recovery(r)) = parse("key.recovery", args["account"].as_str().unwrap(), &payload).unwrap()
+        else {
+            panic!("a recovery")
+        };
         let spki = unb64(&r.public, "r").unwrap();
         let private = args["private"].as_str().unwrap();
         let rec = super::super::recovery::RecoveryRecord {

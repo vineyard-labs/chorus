@@ -1184,7 +1184,7 @@ fn a32_no_root_or_private_key_is_readable_from_the_servers_data() {
         "exchange_alg": "p256", "exchange_public": b64(&crypto::spki(&exchange.public_key())), "exchange_private": b64(&exchange_private),
         "sign_alg": "p256", "sign_public": b64(&crypto::spki(&sign.public_key())), "sign_private": b64(&sign_private),
         "reason": "setup", "at": "019a1b2c3d4e-0007-00000001", "prev": null, "chain": null,
-        "self": {"e": 1, "s": "A".repeat(86)}, "mac": "A".repeat(43),
+        "self": {"by": w.alice, "e": 1, "s": "A".repeat(86)}, "mac": "A".repeat(43),
         "wraps": [["device:dev", b64(&to_device)], ["recovery:r1", b64(&to_code)]],
         "roster": [["device:dev", kid_public(&seal_spki).unwrap()], ["recovery:r1", kid_public(&code_spki).unwrap()]],
         "revoked": [],

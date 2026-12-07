@@ -279,7 +279,8 @@ fn g0_write_shape(
     }
     // E2a (ENCRYPTION §4.8, §4.9 "Algorithm checks"): a key record's own shape, the server's
     // `keys::shape`, in both modes, before anything reads stored state
-    if let Err(r) = crate::keys::records::shape(&op.kind, &op.payload) {
+    if let Err(r) = crate::keys::records::shape(&op.kind, op.scope.strip_prefix("account:").unwrap_or(""), &op.payload)
+    {
         return record_write_fail(trace, Gate::G0Shape, "key_shape", r.code, r.message);
     }
     if !preserved && let Some(why) = op::subject_mismatch(op) {

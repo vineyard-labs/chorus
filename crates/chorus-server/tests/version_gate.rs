@@ -188,8 +188,9 @@ fn alg_fixture() -> Value {
 }
 
 /// The fixture's base setup root, wrapped to `device` (whose seal key is the fixture's).
-fn setup_root(device: &str) -> Value {
+fn setup_root(account: &str, device: &str) -> Value {
     let mut root = alg_fixture()["bases"]["key.root"].clone();
+    root["self"]["by"] = json!(account);
     root["wraps"][0][0] = json!(format!("device:{device}"));
     root["roster"][0][0] = json!(format!("device:{device}"));
     root
@@ -222,7 +223,7 @@ async fn a_device_below_its_sealed_accounts_gate_reads_no_envelope_and_writes_no
 
     // the first root, pushed by the capable device: the old device's socket is closed
     register_seal(&s, &d1);
-    let r = push(&mut capable, vec![op("key.root", &acct_scope, None, setup_root(&d1))]).await;
+    let r = push(&mut capable, vec![op("key.root", &acct_scope, None, setup_root(&account, &d1))]).await;
     assert!(r[0].error.is_none(), "the setup root applies: {:?}", r[0].error);
     {
         let conn = s.state.db.read(Class::Other);
@@ -371,7 +372,8 @@ async fn rest_writes_meet_the_gate_with_the_devices_latest_caps() {
     let d1 = a1["device_id"].as_str().unwrap().to_string();
     let mut capable = connect(&s, &a1, &["seal1"]).await;
     register_seal(&s, &d1);
-    let r = push(&mut capable, vec![op("key.root", &format!("account:{account}"), None, setup_root(&d1))]).await;
+    let r =
+        push(&mut capable, vec![op("key.root", &format!("account:{account}"), None, setup_root(&account, &d1))]).await;
     assert!(r[0].error.is_none(), "{:?}", r[0].error);
     let _old = connect(&s, &a2, &[]).await;
     let client = reqwest::Client::new();

@@ -2387,7 +2387,7 @@ mod tests {
                 json!({"epoch": 2, "kid": "k".repeat(22), "p": "p".repeat(22), "exchange_alg": "p256",
                 "exchange_public": "X", "exchange_private": "x", "sign_alg": "p256", "sign_public": "G",
                 "sign_private": "g", "reason": "signout", "at": "0000000000aa-0001-00000001", "prev": "w",
-                "chain": {"e": 1, "s": "s"}, "self": {"e": 2, "s": "s"}, "mac": "m",
+                "chain": {"by": "a", "e": 1, "s": "s"}, "self": {"by": "a", "e": 2, "s": "s"}, "mac": "m",
                 "wraps": [["device:d1", "c"], ["recovery:r1", "c"]], "roster": [["device:d1", "k"], ["recovery:r1", "k"]],
                 "revoked": ["device:d0"],
                 "recovery": [{"rid": "r1", "kind": "code", "alg": "p256", "public": "R", "private": "r", "epoch": 2, "mac": "m"}]}),

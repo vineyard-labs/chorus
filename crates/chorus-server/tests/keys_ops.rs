@@ -139,7 +139,7 @@ fn next_root(epoch: u32) -> Value {
     r["epoch"] = json!(epoch);
     r["reason"] = json!("signout");
     r["prev"] = json!("A".repeat(80));
-    r["chain"] = json!({"e": epoch - 1, "s": "A".repeat(86)});
+    r["chain"] = json!({"by": A, "e": epoch - 1, "s": "A".repeat(86)});
     r["self"]["e"] = json!(epoch);
     r["kid"] = json!(format!("{}{}", "B".repeat(21), "A"));
     r["recovery"] = json!([]);
@@ -187,6 +187,30 @@ fn every_key_check_accepts_and_refuses() {
             "dev_alpha",
             "key.root",
             with(root.clone(), |r| r["self"]["e"] = json!(2)),
+            "bad_request",
+        ),
+        (
+            "root: self without its signer (§4.9 by/e/s)",
+            false,
+            "dev_alpha",
+            "key.root",
+            with(root.clone(), |r| drop(r["self"].as_object_mut().unwrap().remove("by"))),
+            "bad_request",
+        ),
+        (
+            "root: self by another account",
+            false,
+            "dev_alpha",
+            "key.root",
+            with(root.clone(), |r| r["self"]["by"] = json!(B)),
+            "bad_request",
+        ),
+        (
+            "root: chain by another account",
+            true,
+            "dev_alpha",
+            "key.root",
+            with(next_root(2), |r| r["chain"]["by"] = json!(B)),
             "bad_request",
         ),
         (

@@ -115,7 +115,7 @@ fn denial(r: Refusal) -> Option<WriteDenial> {
 
 /// G0: the record alone (D-504's algorithm fields first). `None` for any other kind.
 pub fn shape(o: &Op) -> Option<WriteDenial> {
-    records::shape(&o.kind, &o.payload).err().and_then(denial)
+    records::shape(&o.kind, o.scope.strip_prefix("account:").unwrap_or(""), &o.payload).err().and_then(denial)
 }
 
 /// G1: a device session of the owning account, in its own scope (§4.8). `devices` are the session's
@@ -143,7 +143,7 @@ pub fn against(conn: &Connection, o: &Op, account: &str, device: &str) -> Option
 /// - `key.recovery`: a `key_recovery` row of an applied root (records never overwrite each other).
 pub fn project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
     let Some(account) = o.scope.strip_prefix("account:") else { return Ok(()) };
-    let Ok(Some(record)) = records::parse(&o.kind, &o.payload) else { return Ok(()) };
+    let Ok(Some(record)) = records::parse(&o.kind, account, &o.payload) else { return Ok(()) };
     let state = Sql(conn);
     match record {
         Record::Root(r) => {

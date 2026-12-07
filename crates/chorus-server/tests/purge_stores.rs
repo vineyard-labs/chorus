@@ -3782,6 +3782,7 @@ fn a_purged_root_leaves_the_account_unsealed() {
         params!["dev-a", alg["registered"]["seal_key"].as_str().unwrap()],
     );
     let mut root = alg["bases"]["key.root"].clone();
+    root["self"]["by"] = json!(A);
     root["wraps"][0][0] = json!("device:dev-a");
     root["roster"][0][0] = json!("device:dev-a");
     let entity = new_id(NOW as u64, [222; 10]);

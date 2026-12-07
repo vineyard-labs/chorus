@@ -1908,12 +1908,13 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
     let (e_kshape, e_kauthor, e_kref, e_kstale, e_kconflict) =
         (w.next_id(960), w.next_id(961), w.next_id(962), w.next_id(963), w.next_id(964));
     let alg: Value = serde_json::from_str(include_str!("../../../fixtures/keys/alg.json")).unwrap();
-    let root1 = alg["bases"]["key.root"].clone();
+    let mut root1 = alg["bases"]["key.root"].clone();
+    root1["self"]["by"] = json!(c);
     let mut root2 = root1.clone();
     root2["epoch"] = json!(2);
     root2["reason"] = json!("signout");
     root2["prev"] = json!("A".repeat(80));
-    root2["chain"] = json!({"e": 1, "s": "A".repeat(86)});
+    root2["chain"] = json!({"by": c, "e": 1, "s": "A".repeat(86)});
     root2["self"]["e"] = json!(2);
     root2["recovery"][0]["epoch"] = json!(2);
     let bad_wrap = json!({"kid": "A".repeat(22), "to": "nobody", "c": "A"});
@@ -1939,6 +1940,7 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
         },
     );
     let mut delta_root = root1.clone();
+    delta_root["self"]["by"] = json!(d);
     delta_root["wraps"][0][0] = json!(format!("device:{dev_d}"));
     delta_root["roster"][0][0] = json!(format!("device:{dev_d}"));
     if format!("device:{dev_d}").as_str() > "recovery:r1" {
@@ -1950,7 +1952,7 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
     w.must_op(&d, "key.root", &format!("account:{d}"), None, delta_root);
     let m_d = w.m_d.clone();
     let e_gate = w.next_id(965);
-    let shape_text = chorus_core::keys::records::shape("key.wrap", &bad_wrap).unwrap_err().message;
+    let shape_text = chorus_core::keys::records::shape("key.wrap", &c, &bad_wrap).unwrap_err().message;
     let replay_ids: Vec<String> = (0..40).map(|_| w.next_id(950)).collect();
     let mut next_replay = replay_ids.into_iter();
     let mut replay_id = || next_replay.next().expect("enough replay ids");
