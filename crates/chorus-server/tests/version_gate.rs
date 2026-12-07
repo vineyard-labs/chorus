@@ -410,6 +410,37 @@ async fn rest_writes_meet_the_gate_with_the_devices_latest_caps() {
     assert_eq!(body["error"]["code"], "unsupported_alg");
 }
 
+/// Astra 11 (E2a r2): a hello may be as long as a frame; the server keeps only the capabilities it
+/// knows, once each, and the rest neither opens the gate nor stays anywhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hello_leaves_only_the_caps_the_server_knows() {
+    let s = start().await;
+    let a = enrol(&s, auth::InviteKind::System, None, 1, "stars").await;
+    let account = a["account_id"].as_str().unwrap().to_string();
+    let device = a["device_id"].as_str().unwrap().to_string();
+    let stored = || -> String {
+        s.state
+            .db
+            .write(Class::Other)
+            .query_row("SELECT caps FROM device WHERE id = ?1", [&device], |r| r.get(0))
+            .unwrap()
+    };
+    let junk: Vec<String> = (0..100_000).map(|i| format!("cap{i}")).chain(["x".repeat(1 << 20)]).collect();
+    let mut stated: Vec<&str> = junk.iter().map(String::as_str).collect();
+    let welcomed = connect(&s, &a, &stated).await;
+    assert_eq!(stored(), "[]");
+    drop(welcomed);
+    stated.extend(["seal1", "SEAL1", "seal1"]);
+    let mut capable = connect(&s, &a, &stated).await;
+    assert_eq!(stored(), r#"["seal1"]"#);
+    register_seal(&s, &device);
+    let root = || op("key.root", &format!("account:{account}"), None, setup_root(&account, &device));
+    assert!(push(&mut capable, vec![root()]).await[0].error.is_none());
+    let mut old = connect(&s, &a, &stated[..100_001]).await;
+    let refused = push(&mut old, vec![root()]).await;
+    assert_eq!(refused[0].error.as_ref().map(|e| e.code.as_str()), Some("upgrade_required"));
+}
+
 /// E2a's digest option B, measured (docs/NOTES.md, "A gated device's hello"): a gated reader's
 /// account-scope digest is a full refold of the scope's log with the gate's filter, where a capable
 /// one is a cached row (or `oplog::digest`). Run with `--ignored --nocapture`; sizes from

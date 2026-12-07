@@ -405,6 +405,7 @@ impl SocketSession {
         match (&self.me, frame) {
             (None, Frame::Hello { token, epoch, cursors, clock, outbox, window, fence, caps, .. }) => {
                 self.window = window;
+                let caps = crate::accounts::known_caps(&caps);
                 let h = HelloIn { epoch, cursors, clock, outbox, window, fence, caps };
                 match hello_start(s, queue, &token, &h, &self.gone) {
                     Ok(HelloStart::Ready { session, gated, catchup }) => {
@@ -1269,7 +1270,8 @@ struct HelloIn {
     window: Option<i64>,
     /// A web tab's lock generation (D-481).
     fence: Option<u64>,
-    /// What the device's core states (`hello.caps`, ENCRYPTION §9.1).
+    /// What the device's core states (`hello.caps`, ENCRYPTION §9.1), of what this server knows
+    /// (`accounts::known_caps`).
     caps: Vec<String>,
 }
 

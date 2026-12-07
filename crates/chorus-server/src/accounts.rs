@@ -229,6 +229,17 @@ pub fn suspended_count(conn: &Connection) -> anyhow::Result<i64> {
 
 // ─── the account's sealed state (ENCRYPTION §9.1, E2a) ───────────────────────
 
+/// Every capability an account can need on this server ([`mark_sealed`]).
+const CAPS: [&str; 1] = [chorus_core::sync::CAP_SEAL1];
+
+/// What the server keeps of a hello's `caps`: the names it knows, once each. A hello may be as long as a
+/// frame, and its caps stay with the device's row, its session and its socket; a name no account can
+/// need here decides nothing. A newer core's other names are let go, never refused, and it states
+/// them again to a newer server, which it reaches by a new hello.
+pub fn known_caps(stated: &[String]) -> Vec<String> {
+    CAPS.iter().filter(|c| stated.iter().any(|s| s == *c)).map(|c| c.to_string()).collect()
+}
+
 /// What a device of `account` must state in `hello.caps` to write and to be sent envelopes
 /// (`account.needs`, §9.1): sorted capability names. The one reader of the column (D-443): the
 /// gate, the welcome and the read filter all ask it here.

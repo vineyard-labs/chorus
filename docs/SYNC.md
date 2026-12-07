@@ -282,7 +282,8 @@ Reviews are computed by the server (it knows `seq`) and sync down as rows.
  "fence":7,                       // optional: a web tab's lock generation (§6.5 fencing, D-481)
  "caps":["seal1"]}                // optional: what this core can read and write (ENCRYPTION §9.1;
                                   // `seal1` = envelopes v1). Absent = none. A device below what its
-                                  // account needs (`account.needs`) is the version gate's (§6.5)
+                                  // account needs (`account.needs`) is the version gate's (§6.5).
+                                  // The server keeps only the names it knows, once each
 
 // S→C
 {"t":"welcome","server_time":1790000000123,"epoch":"…","account_id":"…","offset_ms":-340,
