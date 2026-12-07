@@ -1911,6 +1911,19 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
     let mut root1 = alg["bases"]["key.root"].clone();
     root1["self"]["by"] = json!(c);
     let mut root2 = root1.clone();
+    // named by a real device of another account: a replay takes one the server has no row for on trust
+    let (a_acc, a_dev) = (w.alpha.clone(), w.dev_alpha.clone());
+    let root_foreign = {
+        let mut r = root1.clone();
+        r["wraps"] = json!([[format!("device:{a_dev}"), r["wraps"][0][1]]]);
+        r["roster"] = json!([[format!("device:{a_dev}"), r["roster"][0][1]]]);
+        r["recovery"] = json!([]);
+        r
+    };
+    w.reflog.devices.insert(
+        a_dev.clone(),
+        chorus_core::access::reference::DeviceFact { account_id: a_acc, active: true, seal_alg: None, seal_key: None },
+    );
     root2["epoch"] = json!(2);
     root2["reason"] = json!("signout");
     root2["prev"] = json!("A".repeat(80));
@@ -2402,10 +2415,10 @@ fn every_refusal_site_answers_like_the_reference_in_replay() {
             RefusalSite::KeyReference => one(
                 "key_reference: a root wrapped to a device that is not the account's",
                 "charlie",
-                make_op(e_kref.clone(), "key.root", &sc_c, None, now, 1, 42, root1.clone()),
+                make_op(e_kref.clone(), "key.root", &sc_c, None, now, 1, 42, root_foreign.clone()),
                 (
                     "forbidden".into(),
-                    "device:dev_alpha is not an active device of the account with a registered seal key".into(),
+                    format!("device:{a_dev} is not an active device of the account with a registered seal key"),
                     false,
                 ),
                 None,

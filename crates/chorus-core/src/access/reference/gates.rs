@@ -2349,7 +2349,8 @@ fn writing_device(s: &Subject, op: &Op, preserved: bool) -> String {
 }
 
 /// **G5, key records** (E2a, ENCRYPTION §4.8): the record against the account's applied state —
-/// the server's `keys::against`, the same core function over [`World::keys`] (both modes).
+/// the server's `keys::against`, the same core function over [`World::keys`]. Both modes ask it; a
+/// replay asks less of registrations a restore may have lost (`keys::records::Push::replay`).
 fn g5_keys(
     w: &World,
     s: &Subject,
@@ -2362,7 +2363,8 @@ fn g5_keys(
         return Ok(());
     }
     let writer = writing_device(s, op, preserved);
-    match crate::keys::records::against(&op.kind, &op.payload, author, &writer, &w.keys) {
+    let push = crate::keys::records::Push { account: author, device: &writer, replay: preserved };
+    match crate::keys::records::against(&op.kind, &op.payload, push, &w.keys) {
         Ok(()) => Ok(()),
         Err(r) => record_write_fail(trace, Gate::G5Ownership, "key_against", r.code, r.message),
     }

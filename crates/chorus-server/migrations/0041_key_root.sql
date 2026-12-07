@@ -69,16 +69,16 @@ CREATE TABLE IF NOT EXISTS key_wrap (
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS key_device (
-    device_id TEXT PRIMARY KEY,      -- row key: the device (§4.8)
-    account_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,        -- in the key: a restore replay may name a device whose row the
+    device_id TEXT NOT NULL,         --   restore lost, and must not take another account's place
     epoch INTEGER NOT NULL,          -- the root it was added under
     seal_alg TEXT NOT NULL,          -- D-504: equal to device.seal_alg
     seal_public TEXT NOT NULL,       -- equal to device.seal_key
     link TEXT,                       -- the `chorus-linked/1` tag of a device that redeemed a Link
     mac TEXT NOT NULL,
-    op_id TEXT NOT NULL
+    op_id TEXT NOT NULL,
+    PRIMARY KEY (account_id, device_id)
 ) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS key_device_account ON key_device (account_id);
 
 -- Shares (`kind = 'shares'`, threshold, holders) are stage 4 (E7), which brings its own migration.
 CREATE TABLE IF NOT EXISTS key_recovery (

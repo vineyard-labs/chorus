@@ -194,9 +194,10 @@ fn accept_op(
     let preserved = restoring && o.account_id.is_some() && o.occurred_at.is_some();
     // ENCRYPTION §4.8 (E2a): a key record's own shape, D-504's algorithm checks first (§4.9
     // "Algorithm checks", steps 1 to 3), before anything reads stored state. Both modes (G0).
-    if let Some(denial) = crate::keys::shape(&o) {
-        return Ok(refused(&o, denial));
-    }
+    let key_record = match crate::keys::shape(&o) {
+        Ok(record) => record,
+        Err(denial) => return Ok(refused(&o, denial)),
+    };
     if !preserved && let Some(why) = op::subject_mismatch(&o) {
         return Ok(refused(
             &o,
@@ -308,8 +309,11 @@ fn accept_op(
     }
     // A key record against what the server applied and registered (§4.8: references, `stale_key`,
     // `conflict`; G5, both modes). Plain fields only.
-    if let Some(denial) = crate::keys::against(conn, &o, &author, &writer) {
-        return Ok(refused(&o, denial));
+    if let Some(record) = &key_record {
+        let push = chorus_core::keys::records::Push { account: &author, device: &writer, replay: preserved };
+        if let Some(denial) = crate::keys::against(conn, record, push)? {
+            return Ok(refused(&o, denial));
+        }
     }
     // a file someone else stored: the device holds the op until it has uploaded the bytes itself
     if !preserved && let Some(why) = unproven_blob(conn, &author, &o)? {

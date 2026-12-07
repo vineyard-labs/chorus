@@ -846,3 +846,104 @@ fn records_stored_before_the_checks_never_count() {
     assert_eq!(key_state(&db::open(&path).unwrap()), sealed, "and a swap keeps the line");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Astra 7 (E2a r2): a backup, then enrolments, registrations and roots, then the backup restored. The
+/// registrations are gone and are not ops; a device that holds the whole log replays it, whoever wrote
+/// it, and every record it once had accepted applies again, the epochs that depend on them included.
+#[test]
+fn a_restore_replay_brings_back_roots_whose_registrations_were_lost() {
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("keys-replay-{:016x}", rand::random::<u64>()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("backup.db");
+    let (good, good2) = keys();
+    let mut w = world();
+    // at the backup `dev_alpha` and `dev_beta` are enrolled without a seal key
+    w.c.execute("UPDATE device SET seal_key = NULL, seal_alg = NULL, seal_sig = NULL WHERE id LIKE 'dev_%a'", [])
+        .unwrap();
+    w.c.execute("VACUUM INTO ?1", [path.to_str().unwrap()]).unwrap();
+    // since: both register, a third device enrols
+    for (id, key) in [("dev_alpha", &good), ("dev_beta", &good2)] {
+        w.c.execute("UPDATE device SET seal_key = ?2, seal_alg = 'p256', seal_sig = 's' WHERE id = ?1", [id, key])
+            .unwrap();
+    }
+    w.c.execute(
+        "INSERT INTO device (id, account_id, short_id, name, platform, public_key, created_at, seal_key, seal_alg,
+           seal_sig) VALUES ('dev_new', ?1, 'dev_new', 'd', 'web', 'k', 0, ?2, 'p256', 's')",
+        params![A, good2],
+    )
+    .unwrap();
+    assert_eq!(w.push("key.root", base("key.root")), "ok");
+    let device = |id: &str| {
+        with(base("key.device"), |d| {
+            d["device_id"] = json!(id);
+            d["seal_public"] = json!(good2);
+        })
+    };
+    let approved = with(device("dev_new"), |d| d["approval"] = json!({"c": "A".repeat(167), "proof": "A".repeat(43)}));
+    assert_eq!(w.push_as(A, "dev_beta", "key.device", device("dev_beta")), "ok");
+    assert_eq!(w.push("key.device", approved), "ok");
+    let root = |epoch: u32, kid_of: &str, names: &[(&str, &str)], revoked: Value| {
+        with(next_root(epoch), |r| {
+            r["kid"] = json!(format!("{}A", kid_of.repeat(21)));
+            r["wraps"] = names.iter().map(|(n, _)| json!([format!("device:{n}"), "A".repeat(167)])).collect();
+            r["roster"] = names.iter().map(|(n, k)| json!([format!("device:{n}"), kid(k)])).collect();
+            r["revoked"] = revoked;
+        })
+    };
+    // the third device signs `dev_alpha` out, is signed out itself, and the last one goes on
+    let two = root(2, "B", &[("dev_beta", &good2), ("dev_new", &good2)], json!(["device:dev_alpha"]));
+    assert_eq!(w.push_as(A, "dev_new", "key.root", two), "ok");
+    w.c.execute("UPDATE device SET revoked_at = 2 WHERE id IN ('dev_alpha', 'dev_new')", []).unwrap();
+    let three = root(3, "C", &[("dev_beta", &good2)], json!(["device:dev_new"]));
+    assert_eq!(w.push_as(A, "dev_beta", "key.root", three), "ok");
+    let log = chorus_server::oplog::scope_after(&w.c, &format!("account:{A}"), 0, 100).unwrap();
+    assert_eq!(log.len(), 5);
+
+    let open = || {
+        let c = db::open(&path).unwrap();
+        chorus_server::reconcile::start(&c, NOW + 10).unwrap();
+        c
+    };
+    let replay = |c: &Connection, account: &str, device: &str, caps: &[&str], o: &Op| {
+        let s = ingest::Session {
+            account_id: account.into(),
+            device_id: device.into(),
+            sample: ClockSample { server_time: NOW, mono: None, boot_id: None, offset_ms: 0 },
+            caps: caps.iter().map(|c| c.to_string()).collect(),
+        };
+        let o = Op { seq: None, ..o.clone() };
+        let (ack, _) = ingest::accept(c, &s, o, NOW + 20, true).unwrap();
+        ack.error.map_or_else(|| "ok".to_string(), |e| e.code)
+    };
+    let c = open();
+    // what could never have been accepted still isn't, and nobody else replays into the account
+    assert_eq!(replay(&c, B, "dev_b", &["seal1"], &log[0]), "forbidden", "another account's session");
+    let mut foreign = log[0].clone();
+    foreign.payload["wraps"][0][0] = json!("device:dev_b");
+    foreign.payload["roster"][0][0] = json!("device:dev_b");
+    assert_eq!(replay(&c, A, "dev_beta", &["seal1"], &foreign), "forbidden", "another account's device");
+    c.execute("UPDATE device SET seal_key = ?1, seal_alg = 'p256', seal_sig = 's' WHERE id = 'dev_alpha'", [&good2])
+        .unwrap();
+    assert_eq!(replay(&c, A, "dev_beta", &["seal1"], &log[0]), "bad_request", "not the registered key");
+    c.execute("UPDATE device SET seal_key = NULL, seal_alg = NULL, seal_sig = NULL WHERE id = 'dev_alpha'", [])
+        .unwrap();
+    // the one device left hands back every record, its own and those of devices that never return
+    for o in &log {
+        assert_eq!(replay(&c, A, "dev_beta", &["seal1"], o), "ok", "{} {}", o.kind, o.payload["epoch"]);
+    }
+    assert_eq!(key_state(&c), key_state(&w.c), "the restored server holds the same keys");
+    let mut c = c;
+    project::rebuild(&mut c).unwrap();
+    assert_eq!(key_state(&c), key_state(&w.c), "and so does a rebuild");
+    // D-503: once the first root is back, a device below the gate replays nothing more
+    let old = chorus_server::oplog::by_id(&c, &log[0].id).unwrap().unwrap();
+    let again = Op { id: new_id(NOW as u64, [9; 10]), ..old };
+    assert_eq!(replay(&c, A, "dev_beta", &[], &again), "upgrade_required");
+    // a new write in the window is judged as ever: no row, no registration, no root
+    let mut w2 = World { c, n: 500 };
+    let four = root(4, "D", &[("dev_new", &good2)], json!([]));
+    assert_eq!(w2.push_as(A, "dev_beta", "key.root", four), "forbidden");
+    drop(w2);
+    let _ = std::fs::remove_dir_all(&dir);
+}

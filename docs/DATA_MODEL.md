@@ -969,7 +969,7 @@ their one writer, tolerant of a stored record its checks would refuse):
   as JSON, `op_id`. Index `(account_id, kid)`.
 - `key_wrap (account_id, kid, to_name)`: a wrap of an applied root to `device:<id>` or
   `recovery:<rid>`; `proof` only on the wrap a `key.device.approval` carried (§5.1 step 7).
-- `key_device (device_id)`: a device added under a root (`epoch`, `seal_alg`, `seal_public`, `link`,
+- `key_device (account_id, device_id)`: a device added under a root (`epoch`, `seal_alg`, `seal_public`, `link`,
   `mac`); a later epoch replaces it.
 - `key_recovery (account_id, rid)`: a recovery key (`kind` `code` only until E7, `alg`,
   `public_key`, `epoch`, `mac`); never overwritten.

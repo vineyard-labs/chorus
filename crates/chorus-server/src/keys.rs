@@ -15,95 +15,98 @@
 //! one. Before E2a the server stored `key.*` as unknown kinds, unchecked; however well shaped, none of
 //! those ever counts ([`ADMITTED_AFTER`]).
 
+use std::cell::RefCell;
+
 use chorus_core::keys::records::{self, Class, DeviceView, KeyState, Record, RecoveryView, Refusal};
 use chorus_core::op::Op;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::perms::{StandingSite, WriteDenial};
 
-/// The account's applied and registered key state, read from the projection tables.
-pub struct Sql<'a>(pub &'a Connection);
+/// The account's applied and registered key state, read from the projection tables and `device`. A
+/// read that fails answers "nothing there" and is remembered: [`against`] then fails the push, which the
+/// device retries, rather than judge a record on an answer nobody gave.
+struct Sql<'a> {
+    conn: &'a Connection,
+    failed: RefCell<Option<rusqlite::Error>>,
+}
 
-fn q<T>(r: rusqlite::Result<T>) -> Option<T> {
-    // A read error here answers "not there": the record is refused (fail closed), never accepted.
-    r.ok()
+impl Sql<'_> {
+    fn new(conn: &Connection) -> Sql<'_> {
+        Sql { conn, failed: RefCell::new(None) }
+    }
+
+    /// The first read that failed since the last call: nothing may be decided on its answer.
+    fn answered(&self) -> rusqlite::Result<()> {
+        self.failed.take().map_or(Ok(()), Err)
+    }
+
+    fn one<T>(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+        row: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> Option<T> {
+        let read = self.conn.prepare_cached(sql).and_then(|mut st| st.query_row(params, row).optional());
+        read.unwrap_or_else(|e| {
+            self.failed.borrow_mut().get_or_insert(e);
+            None
+        })
+    }
 }
 
 impl KeyState for Sql<'_> {
     fn latest_epoch(&self, account: &str) -> u32 {
-        q(self
-            .0
-            .prepare_cached("SELECT coalesce(max(epoch), 0) FROM key_root WHERE account_id = ?1")
-            .and_then(|mut st| st.query_row([account], |r| r.get::<_, i64>(0))))
-        .and_then(|e| u32::try_from(e).ok())
-        .unwrap_or(u32::MAX)
+        self.one("SELECT coalesce(max(epoch), 0) FROM key_root WHERE account_id = ?1", [account], |r| r.get(0))
+            .unwrap_or(u32::MAX)
     }
     fn root_sign_alg(&self, account: &str, epoch: u32) -> Option<String> {
-        q(self
-            .0
-            .prepare_cached("SELECT sign_alg FROM key_root WHERE account_id = ?1 AND epoch = ?2")
-            .and_then(|mut st| st.query_row(params![account, epoch], |r| r.get(0)).optional()))
-        .flatten()
+        self.one("SELECT sign_alg FROM key_root WHERE account_id = ?1 AND epoch = ?2", params![account, epoch], |r| {
+            r.get(0)
+        })
     }
     fn root_kid(&self, account: &str, kid: &str) -> bool {
-        q(self
-            .0
-            .prepare_cached("SELECT 1 FROM key_root WHERE account_id = ?1 AND kid = ?2")
-            .and_then(|mut st| st.query_row(params![account, kid], |_| Ok(())).optional()))
-        .flatten()
-        .is_some()
+        self.one("SELECT 1 FROM key_root WHERE account_id = ?1 AND kid = ?2", params![account, kid], |_| Ok(()))
+            .is_some()
     }
     fn in_roster(&self, account: &str, name: &str) -> bool {
-        q(self
-            .0
-            .prepare_cached(
-                "SELECT 1 FROM key_root, json_each(key_root.roster) AS r
-                 WHERE key_root.account_id = ?1 AND json_extract(r.value, '$[0]') = ?2 LIMIT 1",
-            )
-            .and_then(|mut st| st.query_row(params![account, name], |_| Ok(())).optional()))
-        .flatten()
+        self.one(
+            "SELECT 1 FROM key_root, json_each(key_root.roster) AS r
+             WHERE key_root.account_id = ?1 AND json_extract(r.value, '$[0]') = ?2 LIMIT 1",
+            params![account, name],
+            |_| Ok(()),
+        )
         .is_some()
     }
-    fn device(&self, account: &str, device_id: &str) -> Option<DeviceView> {
-        q(self
-            .0
-            .prepare_cached(
-                "SELECT revoked_at IS NULL, seal_alg, seal_key FROM device WHERE id = ?1 AND account_id = ?2",
-            )
-            .and_then(|mut st| {
-                st.query_row(params![device_id, account], |r| {
-                    let seal = match (r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?) {
-                        (Some(a), Some(k)) => Some((a, k)),
-                        _ => None,
-                    };
-                    Ok(DeviceView { active: r.get(0)?, seal })
-                })
-                .optional()
-            }))
-        .flatten()
+    fn device(&self, device_id: &str) -> Option<DeviceView> {
+        self.one(
+            "SELECT account_id, revoked_at IS NULL, seal_alg, seal_key FROM device WHERE id = ?1",
+            [device_id],
+            |r| {
+                let seal = r.get::<_, Option<String>>(2)?.zip(r.get::<_, Option<String>>(3)?);
+                Ok(DeviceView { account: r.get(0)?, active: r.get(1)?, seal })
+            },
+        )
     }
     fn key_device(&self, account: &str, device_id: &str) -> bool {
-        q(self
-            .0
-            .prepare_cached("SELECT 1 FROM key_device WHERE device_id = ?1 AND account_id = ?2")
-            .and_then(|mut st| st.query_row(params![device_id, account], |_| Ok(())).optional()))
-        .flatten()
+        self.one(
+            "SELECT 1 FROM key_device WHERE account_id = ?1 AND device_id = ?2",
+            params![account, device_id],
+            |_| Ok(()),
+        )
         .is_some()
     }
     fn recovery(&self, account: &str, rid: &str) -> Option<RecoveryView> {
-        q(self
-            .0
-            .prepare_cached("SELECT alg, public_key FROM key_recovery WHERE account_id = ?1 AND rid = ?2")
-            .and_then(|mut st| {
-                st.query_row(params![account, rid], |r| Ok(RecoveryView { alg: r.get(0)?, public: r.get(1)? }))
-                    .optional()
-            }))
-        .flatten()
+        self.one(
+            "SELECT alg, public_key FROM key_recovery WHERE account_id = ?1 AND rid = ?2",
+            params![account, rid],
+            |r| Ok(RecoveryView { alg: r.get(0)?, public: r.get(1)? }),
+        )
     }
 }
 
-/// A core refusal as the server's typed denial, from the site of its class (always `Some`).
-fn denial(r: Refusal) -> Option<WriteDenial> {
+/// A core refusal as the server's typed denial, from the site of its class.
+fn denial(r: Refusal) -> WriteDenial {
     let site = match r.class {
         Class::Shape => StandingSite::KeyShape,
         Class::Author => StandingSite::KeyAuthor,
@@ -111,23 +114,28 @@ fn denial(r: Refusal) -> Option<WriteDenial> {
         Class::Stale => StandingSite::KeyStale,
         Class::Conflict => StandingSite::KeyConflict,
     };
-    Some(WriteDenial::standing_with_code(site, r.code, r.message))
+    WriteDenial::standing_with_code(site, r.code, r.message)
 }
 
-/// G0: the record alone (D-504's algorithm fields first). `None` for any other kind.
-pub fn shape(o: &Op) -> Option<WriteDenial> {
-    records::shape(&o.kind, o.scope.strip_prefix("account:").unwrap_or(""), &o.payload).err().and_then(denial)
+/// G0: the record alone (D-504's algorithm fields first), parsed once for [`against`]. `None` for any
+/// other kind.
+pub fn shape(o: &Op) -> Result<Option<Record>, WriteDenial> {
+    records::parse(&o.kind, o.scope.strip_prefix("account:").unwrap_or(""), &o.payload).map_err(denial)
 }
 
 /// G1: a device session of the owning account, in its own scope (§4.8). `devices` are the session's
 /// device and, in a restore replay, the op's original device.
 pub fn author(o: &Op, account: &str, devices: &[&str]) -> Option<WriteDenial> {
-    records::author(&o.kind, &o.scope, account, devices).err().and_then(denial)
+    records::author(&o.kind, &o.scope, account, devices).err().map(denial)
 }
 
-/// G5: the record against what the server applied and registered for `account`.
-pub fn against(conn: &Connection, o: &Op, account: &str, device: &str) -> Option<WriteDenial> {
-    records::against(&o.kind, &o.payload, account, device, &Sql(conn)).err().and_then(denial)
+/// G5: the record against what the server applied and registered (`records::Push` says what a restore
+/// replay asks). An error is the database's, never an answer about the record.
+pub fn against(conn: &Connection, record: &Record, push: records::Push<'_>) -> anyhow::Result<Option<WriteDenial>> {
+    let state = Sql::new(conn);
+    let judged = records::record_against(record, push, &state);
+    state.answered()?;
+    Ok(judged.err().map(denial))
 }
 
 /// `server_meta`: the last `op.seq` of the log when migration 0041 ran. Key records after it passed
@@ -173,10 +181,12 @@ pub fn project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
         return Ok(());
     }
     let Ok(Some(record)) = records::parse(&o.kind, account, &o.payload) else { return Ok(()) };
-    let state = Sql(conn);
+    let state = Sql::new(conn);
     match record {
         Record::Root(r) => {
-            if u64::from(r.epoch) != u64::from(state.latest_epoch(account)) + 1 {
+            let latest = state.latest_epoch(account);
+            state.answered()?;
+            if u64::from(r.epoch) != u64::from(latest) + 1 {
                 return Ok(());
             }
             let kid_prev: Option<String> = if r.chain.is_some() {
@@ -216,7 +226,9 @@ pub fn project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
             crate::accounts::mark_sealed(conn, account, o.time())?;
         }
         Record::Wrap(w) => {
-            if state.root_kid(account, &w.kid) {
+            let applied = state.root_kid(account, &w.kid);
+            state.answered()?;
+            if applied {
                 conn.prepare_cached(
                     "INSERT INTO key_wrap (account_id, kid, to_name, c, proof, op_id) VALUES (?1, ?2, ?3, ?4, NULL, ?5)
                      ON CONFLICT DO NOTHING",
@@ -233,15 +245,15 @@ pub fn project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
                 return Ok(());
             };
             conn.prepare_cached(
-                "INSERT INTO key_device (device_id, account_id, epoch, seal_alg, seal_public, link, mac, op_id)
+                "INSERT INTO key_device (account_id, device_id, epoch, seal_alg, seal_public, link, mac, op_id)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                 ON CONFLICT(device_id) DO UPDATE SET epoch = excluded.epoch, seal_alg = excluded.seal_alg,
+                 ON CONFLICT(account_id, device_id) DO UPDATE SET epoch = excluded.epoch, seal_alg = excluded.seal_alg,
                    seal_public = excluded.seal_public, link = excluded.link, mac = excluded.mac, op_id = excluded.op_id
-                 WHERE key_device.account_id = excluded.account_id AND excluded.epoch >= key_device.epoch",
+                 WHERE excluded.epoch >= key_device.epoch",
             )?
             .execute(params![
-                d.device_id,
                 account,
+                d.device_id,
                 d.epoch,
                 d.seal_alg.name(),
                 d.seal_public,
@@ -258,7 +270,9 @@ pub fn project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
             }
         }
         Record::Recovery(r) => {
-            if state.root_sign_alg(account, r.epoch).is_some() {
+            let applied = state.root_sign_alg(account, r.epoch).is_some();
+            state.answered()?;
+            if applied {
                 insert_recovery(conn, account, &r, &o.id)?;
             }
         }

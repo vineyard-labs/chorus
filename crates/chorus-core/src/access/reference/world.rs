@@ -589,7 +589,7 @@ impl World {
             let seal = d.seal_alg.clone().zip(d.seal_key.clone());
             self.keys.devices.insert(
                 id.clone(),
-                (d.account_id.clone(), crate::keys::records::DeviceView { active: d.active, seal }),
+                crate::keys::records::DeviceView { account: d.account_id.clone(), active: d.active, seal },
             );
         }
         for o in valid_ops {

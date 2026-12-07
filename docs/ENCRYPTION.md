@@ -5183,6 +5183,27 @@ and a post unless each is sealed under one of the item keys in its `keys`. Resto
 the current-epoch check only while the restore window is open (`ingest::restore_open`, SYNC §7.3)
 and only for ops whose `occurred_at` is before it opened; any other push marked `restore` is
 checked as a new write. A record that names an epoch that isn't applied is refused (§4.8).
+
+*Stage 1's key records in a restore replay (E2a r2, for review).* A key record a device hands back
+in the restore window was accepted once, with enrolments, sign-outs and seal-key registrations that
+are not ops: the restored server lost those made since its backup and no op brings them back.
+Refusing the record for that would lose its root for good, and every epoch after it. So a replay is
+asked everything the log answers (the version gate, D-503; shape; author; epoch order; applied
+roots; recovery keys; a `key.wrap` recipient's `key.device` or roster), and what the server
+registered only as far as it still knows it:
+
+- a device it has no row for, or no seal key for, is taken on the record's word, its wrap's length
+  being one of an accepted algorithm; a device signed out since still counts;
+- a device of **another account**, or a seal key other than the registered one (a registration
+  never changes), could not have been accepted and is refused as ever.
+
+This trusts the owning account's own devices alone (only they write or replay into its scope), and
+gives nobody a key: the wraps are the record's, and devices check its MAC and chain as always. A
+device whose registration was lost registers the same seal key again on its next connection; one
+whose enrolment was lost enrols again, as after any restore. What stays first come, first served: a
+root written new in the window takes its epoch, and a replayed root of the same epoch is then
+`conflict`.
+
 For an `Audience` field the current `P` is also an allowed conservative fallback even when
 the displayed audience metadata is wider. For a post the corresponding fallback is a fresh
 item key wrapped only to the current `P`. It never mixes a private-only fallback with stale

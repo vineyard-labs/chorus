@@ -52,6 +52,9 @@ pub enum Alg {
 }
 
 impl Alg {
+    /// Every algorithm a field may name today.
+    pub const ALL: [Alg; 1] = [Alg::P256];
+
     /// The field's text.
     pub const fn name(self) -> &'static str {
         match self {

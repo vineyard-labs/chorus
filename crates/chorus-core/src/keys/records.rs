@@ -15,7 +15,8 @@
 //! - [`against`]: the record against the account's applied state ([`KeyState`]; G5, both modes):
 //!   `conflict` for an epoch race or a used rid, `stale_key` for an epoch whose root is not applied,
 //!   `forbidden` for a name that is not the account's (or not live), `bad_request` for a record that
-//!   disagrees with what the server registered.
+//!   disagrees with what the server registered. A restore replay asks the same of the log and less of
+//!   the registrations a restore lost ([`Push::replay`]).
 //!
 //! Wrap and signature lengths come from the recipient's or signer's algorithm (§4.9), which is
 //! always `p256`'s 167 and 86 today. `token:` names are refused until E8 (no content token exists);
@@ -111,10 +112,11 @@ impl Refusal {
 
 type Checked<T> = Result<T, Refusal>;
 
-/// A device as the server knows it (`device` table): whether it is active (not signed out) and its
-/// registered seal key `(seal_alg, seal_key)`, if any.
+/// A device as the server knows it (`device` table): whose it is, whether it is active (not signed
+/// out) and its registered seal key `(seal_alg, seal_key)`, if any.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceView {
+    pub account: String,
     pub active: bool,
     pub seal: Option<(String, String)>,
 }
@@ -136,8 +138,9 @@ pub trait KeyState {
     fn root_kid(&self, account: &str, kid: &str) -> bool;
     /// Whether any applied root of the account names `name` in its roster.
     fn in_roster(&self, account: &str, name: &str) -> bool;
-    /// The device, if it is the account's (active or not).
-    fn device(&self, account: &str, device_id: &str) -> Option<DeviceView>;
+    /// The device, whoever's it is (active or not): not the account's and not known at all are
+    /// different answers to a restore replay.
+    fn device(&self, device_id: &str) -> Option<DeviceView>;
     /// Whether the account has a `key.device` record for the device.
     fn key_device(&self, account: &str, device_id: &str) -> bool;
     /// The account's recovery key `rid`, if one was applied.
@@ -604,15 +607,39 @@ pub fn author(kind: &str, scope: &str, account: &str, devices: &[&str]) -> Check
 
 // ─── against the account's state (G5) ────────────────────────────────────────
 
-/// The record against what the server has applied for `account` (G5). `device` is the writing
-/// device (the session's, or the op's own in a restore replay). Runs [`parse`] again, so a caller
-/// that skipped [`shape`] still gets its answer first.
-pub fn against(kind: &str, payload: &Value, account: &str, device: &str, state: &dyn KeyState) -> Checked<()> {
-    let Some(record) = parse(kind, account, payload)? else { return Ok(()) };
+/// Who is pushing a record, and how it is judged.
+#[derive(Clone, Copy, Debug)]
+pub struct Push<'a> {
+    /// The owning account (the record's scope and author).
+    pub account: &'a str,
+    /// The writing device: the session's, or the op's own in a restore replay.
+    pub device: &'a str,
+    /// A device handing back what the server stored and a restore lost (SYNC §7.3, only inside the
+    /// restore window). **What the log says is asked as ever; what the server registered outside the
+    /// log is asked only as far as it still knows it.** Enrolments, sign-outs and seal-key
+    /// registrations since the snapshot are gone and no op brings them back, while the record was
+    /// judged with them when it was first stored: refusing it now would lose the root for good, and
+    /// every epoch after it. So a device the server has no row or no seal key for is taken on the
+    /// record's own word, and one signed out since still counts; a device of another account, or a
+    /// seal key that is not the registered one, could never have been accepted and is refused.
+    pub replay: bool,
+}
+
+/// [`parse`], then [`record_against`].
+pub fn against(kind: &str, payload: &Value, push: Push<'_>, state: &dyn KeyState) -> Checked<()> {
+    match parse(kind, push.account, payload)? {
+        Some(record) => record_against(&record, push, state),
+        None => Ok(()),
+    }
+}
+
+/// The record against what the server has applied and registered for its account (G5).
+pub fn record_against(record: &Record, push: Push<'_>, state: &dyn KeyState) -> Checked<()> {
+    let account = push.account;
     match record {
-        Record::Root(r) => root_against(&r, account, state),
-        Record::Wrap(w) => wrap_against(&w, account, state),
-        Record::Device(d) => device_against(&d, account, device, state),
+        Record::Root(r) => root_against(r, push, state),
+        Record::Wrap(w) => wrap_against(w, push, state),
+        Record::Device(d) => device_against(d, push, state),
         Record::Recovery(r) => {
             if state.root_sign_alg(account, r.epoch).is_none() {
                 return Err(stale(r.epoch));
@@ -629,23 +656,43 @@ fn stale(epoch: u32) -> Refusal {
     Refusal::new(Class::Stale, "stale_key", format!("the root of epoch {epoch} is not applied"))
 }
 
-/// The registered seal key of an active device of the account, or why not.
-fn active_seal(state: &dyn KeyState, account: &str, id: &str) -> Checked<(Alg, String)> {
+/// The registered seal key of a recipient device: live, it must be an active device of the account with
+/// one; in a replay `None` when the server no longer knows it ([`Push::replay`]).
+fn recipient(state: &dyn KeyState, push: Push<'_>, id: &str) -> Checked<Option<(Alg, String)>> {
     let not =
         || Refusal::forbidden(format!("device:{id} is not an active device of the account with a registered seal key"));
-    let d = state.device(account, id).filter(|d| d.active).ok_or_else(not)?;
-    let (alg, key) = d.seal.ok_or_else(not)?;
-    Ok((Alg::named(&alg).map_err(|_| not())?, key))
+    let device = state.device(id);
+    if device.as_ref().is_some_and(|d| d.account != push.account) {
+        return Err(not());
+    }
+    let seal = match device.filter(|d| push.replay || d.active).and_then(|d| d.seal) {
+        Some((alg, key)) => Some((Alg::named(&alg).map_err(|_| not())?, key)),
+        None => None,
+    };
+    if seal.is_none() && !push.replay {
+        return Err(not());
+    }
+    Ok(seal)
 }
 
-fn wrap_len_ok(what: &str, c: &str, alg: Alg) -> Checked<()> {
-    if c.len() != alg.wrap_len() || unb64(c, "c").is_err() {
-        return Err(Refusal::mismatch(format!("{what} must be {} characters", alg.wrap_len())));
+/// Whether `id` is a device of the account (live), or not known to be anyone else's (replay).
+fn accounts_device(state: &dyn KeyState, push: Push<'_>, id: &str) -> bool {
+    state.device(id).map_or(push.replay, |d| d.account == push.account)
+}
+
+/// A wrap's length for its recipient's algorithm; for a recipient whose registration is lost, for any
+/// algorithm a record may name.
+fn wrap_len_ok(what: &str, c: &str, alg: Option<Alg>) -> Checked<()> {
+    let known = alg.map_or_else(|| Alg::ALL.to_vec(), |a| vec![a]);
+    if unb64(c, "c").is_err() || !known.iter().any(|a| a.wrap_len() == c.len()) {
+        let lengths: Vec<String> = known.iter().map(|a| a.wrap_len().to_string()).collect();
+        return Err(Refusal::mismatch(format!("{what} must be {} characters", lengths.join(" or "))));
     }
     Ok(())
 }
 
-fn root_against(r: &Root, account: &str, state: &dyn KeyState) -> Checked<()> {
+fn root_against(r: &Root, push: Push<'_>, state: &dyn KeyState) -> Checked<()> {
+    let account = push.account;
     // TODO(D-508, pending its two reviews; orchestrator to confirm): a root other than `setup` or
     // `reset` whose author device is revoked or does not hold the root below is refused `conflict`
     // (lane E `925f06a3`, §4.8). It needs the writing device here and a `KeyState` question "does this
@@ -668,7 +715,7 @@ fn root_against(r: &Root, account: &str, state: &dyn KeyState) -> Checked<()> {
     for (to, name, c) in &r.wraps {
         match name {
             Name::Device(id) => {
-                let (alg, _) = active_seal(state, account, id)?;
+                let alg = recipient(state, push, id)?.map(|(alg, _)| alg);
                 wrap_len_ok(&format!("the wrap to {to}"), c, alg)?;
             }
             Name::Recovery(rid) => {
@@ -679,14 +726,17 @@ fn root_against(r: &Root, account: &str, state: &dyn KeyState) -> Checked<()> {
                         .and_then(|v| Alg::named(&v.alg).ok())
                         .ok_or_else(|| Refusal::forbidden(format!("{to} is not a recovery key of the account")))?,
                 };
-                wrap_len_ok(&format!("the wrap to {to}"), c, alg)?;
+                wrap_len_ok(&format!("the wrap to {to}"), c, Some(alg))?;
             }
             Name::Token(_) => return Err(token(to)),
         }
     }
     for ((to, kid), (_, name, _)) in r.roster.iter().zip(&r.wraps) {
         let public = match name {
-            Name::Device(id) => active_seal(state, account, id)?.1,
+            Name::Device(id) => match recipient(state, push, id)? {
+                Some((_, key)) => key,
+                None => continue, // a replay: the roster's kid is all that is left of its key
+            },
             Name::Recovery(rid) => match own.get(rid.as_str()) {
                 Some(e) => e.public.clone(),
                 None => state.recovery(account, rid).map(|v| v.public).unwrap_or_default(),
@@ -700,7 +750,7 @@ fn root_against(r: &Root, account: &str, state: &dyn KeyState) -> Checked<()> {
     }
     for (name, parsed) in &r.revoked {
         let known = match parsed {
-            Name::Device(id) => state.device(account, id).is_some(),
+            Name::Device(id) => accounts_device(state, push, id),
             Name::Recovery(rid) => state.recovery(account, rid).is_some(),
             Name::Token(_) => return Err(token(name)),
         };
@@ -721,13 +771,14 @@ fn token(name: &str) -> Refusal {
     Refusal::forbidden(format!("{name}: content tokens are not accepted yet"))
 }
 
-fn wrap_against(w: &Wrap, account: &str, state: &dyn KeyState) -> Checked<()> {
+fn wrap_against(w: &Wrap, push: Push<'_>, state: &dyn KeyState) -> Checked<()> {
+    let account = push.account;
     if !state.root_kid(account, &w.kid) {
         return Err(Refusal::new(Class::Stale, "stale_key", "the wrap's root is not applied"));
     }
     let alg = match &w.name {
         Name::Device(id) => {
-            let (alg, _) = active_seal(state, account, id)?;
+            let alg = recipient(state, push, id)?.map(|(alg, _)| alg);
             if !state.key_device(account, id) && !state.in_roster(account, &w.to) {
                 return Err(Refusal::forbidden(format!(
                     "{} has no key.device and is in no applied root's roster",
@@ -736,30 +787,36 @@ fn wrap_against(w: &Wrap, account: &str, state: &dyn KeyState) -> Checked<()> {
             }
             alg
         }
-        Name::Recovery(rid) => state
-            .recovery(account, rid)
-            .and_then(|v| Alg::named(&v.alg).ok())
-            .ok_or_else(|| Refusal::forbidden(format!("{} is not a recovery key of the account", w.to)))?,
+        Name::Recovery(rid) => Some(
+            state
+                .recovery(account, rid)
+                .and_then(|v| Alg::named(&v.alg).ok())
+                .ok_or_else(|| Refusal::forbidden(format!("{} is not a recovery key of the account", w.to)))?,
+        ),
         Name::Token(_) => return Err(token(&w.to)),
     };
     wrap_len_ok("c", &w.c, alg)
 }
 
-fn device_against(d: &DeviceRecord, account: &str, writer: &str, state: &dyn KeyState) -> Checked<()> {
-    let view = state
-        .device(account, &d.device_id)
-        .filter(|v| v.active)
-        .ok_or_else(|| Refusal::forbidden(format!("device:{} is not an active device of the account", d.device_id)))?;
-    if view.seal.as_ref().map(|(a, k)| (a.as_str(), k.as_str())) != Some((d.seal_alg.name(), d.seal_public.as_str())) {
+fn device_against(d: &DeviceRecord, push: Push<'_>, state: &dyn KeyState) -> Checked<()> {
+    let view = state.device(&d.device_id);
+    let known = view.as_ref().map_or(push.replay, |v| v.account == push.account && (v.active || push.replay));
+    if !known {
+        return Err(Refusal::forbidden(format!("device:{} is not an active device of the account", d.device_id)));
+    }
+    let registered = view.and_then(|v| v.seal);
+    let same =
+        registered.as_ref().map(|(a, k)| (a.as_str(), k.as_str()) == (d.seal_alg.name(), d.seal_public.as_str()));
+    if !same.unwrap_or(push.replay) {
         return Err(Refusal::mismatch("seal_alg and seal_public must be the device's registered seal key"));
     }
-    if state.root_sign_alg(account, d.epoch).is_none() {
+    if state.root_sign_alg(push.account, d.epoch).is_none() {
         return Err(stale(d.epoch));
     }
-    if d.link.is_some() && writer != d.device_id {
+    if d.link.is_some() && push.device != d.device_id {
         return Err(Refusal::forbidden("a link is written by the device that redeemed it"));
     }
-    if d.approval.is_some() && (writer == d.device_id || state.device(account, writer).is_none()) {
+    if d.approval.is_some() && (push.device == d.device_id || !accounts_device(state, push, push.device)) {
         return Err(Refusal::forbidden("an approval is written by another device of the account"));
     }
     Ok(())
@@ -789,8 +846,8 @@ pub struct KeyBook {
     pub key_devices: BTreeSet<(String, String)>,
     /// (account, rid) → view
     pub recoveries: BTreeMap<(String, String), RecoveryView>,
-    /// device id → (account, view)
-    pub devices: BTreeMap<String, (String, DeviceView)>,
+    /// device id → view
+    pub devices: BTreeMap<String, DeviceView>,
 }
 
 impl KeyBook {
@@ -849,8 +906,8 @@ impl KeyState for KeyBook {
     fn in_roster(&self, account: &str, name: &str) -> bool {
         self.roots.get(account).is_some_and(|r| r.values().any(|root| root.roster.contains(name)))
     }
-    fn device(&self, account: &str, device_id: &str) -> Option<DeviceView> {
-        self.devices.get(device_id).filter(|(a, _)| a == account).map(|(_, v)| v.clone())
+    fn device(&self, device_id: &str) -> Option<DeviceView> {
+        self.devices.get(device_id).cloned()
     }
     fn key_device(&self, account: &str, device_id: &str) -> bool {
         self.key_devices.contains(&(account.to_string(), device_id.to_string()))
@@ -902,17 +959,19 @@ mod tests {
         let r = &fx["registered"];
         book.devices.insert(
             r["device_id"].as_str().unwrap().into(),
-            (
-                ACCOUNT.into(),
-                DeviceView {
-                    active: true,
-                    seal: Some((r["seal_alg"].as_str().unwrap().into(), r["seal_key"].as_str().unwrap().into())),
-                },
-            ),
+            DeviceView {
+                account: ACCOUNT.into(),
+                active: true,
+                seal: Some((r["seal_alg"].as_str().unwrap().into(), r["seal_key"].as_str().unwrap().into())),
+            },
         );
         book.apply(ACCOUNT, "key.root", &fx["bases"]["key.root"]);
         assert!(book.sealed(ACCOUNT), "the base root applies");
         book
+    }
+
+    fn live(device: &str) -> Push<'_> {
+        Push { account: ACCOUNT, device, replay: false }
     }
 
     fn answer(r: Result<(), Refusal>) -> String {
@@ -936,9 +995,7 @@ mod tests {
             let payload = with(&fx["bases"][kind], &case["set"]);
             let got = match case["phase"].as_str().unwrap() {
                 "shape" => answer(shape(kind, ACCOUNT, &payload)),
-                _ => answer(
-                    shape(kind, ACCOUNT, &payload).and_then(|()| against(kind, &payload, ACCOUNT, device, &book)),
-                ),
+                _ => answer(shape(kind, ACCOUNT, &payload).and_then(|()| against(kind, &payload, live(device), &book))),
             };
             assert_eq!(got, case["expect"].as_str().unwrap(), "{desc}");
             ran += 1;
@@ -1110,21 +1167,21 @@ mod tests {
         let device = "dev_alpha";
         let refused = |r: Result<(), Refusal>| r.err().map(|e| (e.class, e.code));
         // the same epoch again: a race the first root won
-        assert_eq!(refused(against("key.root", root, ACCOUNT, device, &book)), Some((Class::Conflict, "conflict")));
+        assert_eq!(refused(against("key.root", root, live(device), &book)), Some((Class::Conflict, "conflict")));
         // a recovery record under an epoch with no applied root
         let mut rec = fx["bases"]["key.recovery"].clone();
         rec["epoch"] = json!(2);
-        assert_eq!(refused(against("key.recovery", &rec, ACCOUNT, device, &book)), Some((Class::Stale, "stale_key")));
+        assert_eq!(refused(against("key.recovery", &rec, live(device), &book)), Some((Class::Stale, "stale_key")));
         rec["epoch"] = json!(1);
-        assert_eq!(refused(against("key.recovery", &rec, ACCOUNT, device, &book)), None);
+        assert_eq!(refused(against("key.recovery", &rec, live(device), &book)), None);
         book.apply(ACCOUNT, "key.recovery", &rec);
-        assert_eq!(refused(against("key.recovery", &rec, ACCOUNT, device, &book)), Some((Class::Conflict, "conflict")));
+        assert_eq!(refused(against("key.recovery", &rec, live(device), &book)), Some((Class::Conflict, "conflict")));
         // a wrap to a roster-named device that has no key.device
         let wrap = json!({"kid": root["kid"], "to": "device:dev_alpha", "c": "A".repeat(167)});
-        assert_eq!(refused(against("key.wrap", &wrap, ACCOUNT, device, &book)), None);
+        assert_eq!(refused(against("key.wrap", &wrap, live(device), &book)), None);
         let stale = json!({"kid": "Q".repeat(22), "to": "device:dev_alpha", "c": "A".repeat(167)});
-        assert_eq!(refused(against("key.wrap", &stale, ACCOUNT, device, &book)), Some((Class::Stale, "stale_key")));
+        assert_eq!(refused(against("key.wrap", &stale, live(device), &book)), Some((Class::Stale, "stale_key")));
         let token = json!({"kid": root["kid"], "to": "token:t1", "c": "A".repeat(80)});
-        assert_eq!(refused(against("key.wrap", &token, ACCOUNT, device, &book)), Some((Class::Reference, "forbidden")));
+        assert_eq!(refused(against("key.wrap", &token, live(device), &book)), Some((Class::Reference, "forbidden")));
     }
 }
