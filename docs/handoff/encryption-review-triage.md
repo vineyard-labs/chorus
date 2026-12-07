@@ -2429,3 +2429,49 @@ existing messages; "Share old history" shows in more cases (after a recipient's 
 ordinary root change of the author, the first recipients take the key themselves).
 
 **Verification:** docs only; `git diff 25739cc8 -- crates fixtures` empty; no builds, `scripts/verify.py` not run.
+
+## E0e r13 (Hydrogen and Seaglass r12 re-checks)
+
+Re-checks at `1c9c8462`: Hydrogen (`reviews/e0e-r12-hydrogen.md`: 1 High, 1 Low with three parts; not sign off) and
+Seaglass (`reviews/e0e-r12-seaglass.md`: 1 High, 2 Medium, 1 Low; not sign off). Both close every r11 finding in
+ENCRYPTION.md. Owner decisions D-511 to D-514 are unchanged (D-512's agent clause is updated, its owner words
+are not). No new mechanism. One new owner question (Q67, wording only). Docs only: `crates/` and `fixtures/` are
+unchanged. §9.4: 247 → 254 lines (the guest author's member wrap, two *What is left* clauses).
+
+**Hydrogen 1, the rule chosen.** Of the three ways the brief named, the server-checkable one: a guest author's
+`key.history` must wrap at least one current member (`conflict` otherwise). A member author satisfies it with its
+own wrap.
+- *Rejected: "a reset member may be left out only while the author hasn't accepted the reset".* The server can't
+  see what the author's person accepted (that is why r12 widened the test), so a dishonest guest could still
+  claim it hasn't accepted and leave every member out.
+- *Rejected: the conditional form ("whenever an entitled member with keys exists").* It leaves the keyless case
+  open: a guest that makes a key while no entitled member has keys strands every member who sets up later,
+  because a guest can't share (D-492). The unconditional rule makes the guest wait instead.
+- *The honest guest:* when every entitled member is keyless, or has a reset or key change its person has not
+  accepted, its device makes no key. Those messages stay plain, and the server already serves them to the
+  members. It makes the key once its person accepts one member. That member can then share the key to the
+  others. r12's reset-then-rotate fix stays: the other reset members may still be left out.
+- *The dishonest guest:* a key with no member in `grants` is `conflict`. A member's wrap must be at that
+  member's current exchange key (the row's existing `stale_key` check), so it is one the member's devices can
+  open, unless the guest puts a `c` there that doesn't open. The server can't tell (§8.2). That hides only the
+  guest's own old messages, which deleting them would do anyway. *What is left* now says so.
+
+| Finding | Verdict | Fix | Fixture case |
+| --- | --- | --- | --- |
+| Hydrogen r12 1 (High): a guest author can leave out every member who ever reset; no member can then get the key, since guests can't share | Agree | The `key.history` row: a guest author's `grants` must include at least one current member, else `conflict`. §9.4 *First recipients*: a guest that can wrap no entitled member makes no key and waits; the messages stay plain. *What is left*: both residuals. Reasoning above | `history_key.json`: every entitled member reset (long ago or not yet accepted), guest-only key → `conflict`; the same key with one member → applied, and that member's share reaches the others; a guest that has accepted no member's reset, or that has no entitled member with keys, makes no key and the messages stay plain; a member author leaving out every member who reset → applied |
+| Hydrogen r12 2 (Low, three parts): D-512's stale agent clause; §4.9's wrap table has no row for a history key; a history share's `bad_input` clause doesn't name a stray `role`/`term` | Agree | (1) Same fix as Seaglass 1 and 2. (2) A wrap-table row: a history key to an account, `what` kid(`K`), `to` `account:<id>/<exchange kid>`, context `space:<id>`. (3) The history-share branch: a `role` or `term` present is `bad_input` | `history_key.json`: a history share with a `role` or `term` → `bad_input`. The wrap context is already covered by the existing `space-history` and share cases |
+| Seaglass 1 (High): D-512's agent clause says `via: read` | Agree | D-512's agent clause (owner words untouched) now names the history share: `via: history`, the `key.history` kid and its exact reference as `target`, no role or term, to the current exchange key, current segment, a present member's signature, never a guest's | None needed: DECISIONS text only; the share's cases are in `history_key.json` already |
+| Seaglass 2 (Medium): D-512's agent clause says "non-reset root" | Agree | The same clause now gives the r12 rule (wrap everyone with an applied root and no applied `reset` anywhere on its chain; anyone who ever reset, or has no root, may be left out) plus r13's guest rule | `history_key.json`'s reset-then-rotate case (r12) is the one this matches |
+| Seaglass 3 (Medium): `history_key.json`'s refused list says "a floor inside" | Agree | Now "another participant's floor inside", matching the row and the own-floor case | `history_key.json` (the refused list itself) |
+| Seaglass 4 (Low): the three Start new chat keys confirmations name only never-encrypted messages | Agree it's incomplete; the strings are unchanged | Strings a person sees need the owner (AGENTS.md). Owner question Q67 proposes wording; the current strings stand until it is answered. §4.4 notes, beside the first string, that the strings don't name restored plain copies and points to Q67. The rule itself was already right (r12) | None: wording only. The rule's case is `restart_seals_never_sealed_history` (unchanged) |
+
+**Stage 3 text touched (flagged for the stage 3 reviewers):** §4.4 Start new chat keys gains one note after the
+first confirmation string (pointing to Q67); no string or rule changed. The `key.space_grant` row's history-share
+branch (stage 4) adds `role`/`term` to its `bad_input` list. §4.9's wrap table gains a stage 4 row. No live-epoch
+rule or signed byte changed.
+
+**Strings:** none changed. Proposed in Q67 (owner to approve). The "Share old history" button's own conditions are
+unchanged. A guest's device may now make a history key later than before (after its person accepts a member).
+
+**Verification:** docs only; `git diff 1c9c8462 -- crates fixtures` empty; no builds, `scripts/verify.py` not run
+(a deploy gate's timing tests needed the machine quiet).
