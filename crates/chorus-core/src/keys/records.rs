@@ -398,7 +398,8 @@ fn root(o: &Map<String, Value>, account: &str) -> Checked<Root> {
     let own = signature(K, "self", o.get("self"), account, epoch)?;
     b64_of(K, "self.s", &own, sign_alg.sig_len())?;
     let below = epoch == 1 || reason == "reset";
-    let (prev, chain) = (o.get("prev").unwrap_or(&Value::Null), o.get("chain").unwrap_or(&Value::Null));
+    let member = |k: &str| o.get(k).ok_or_else(|| Refusal::bad(format!("key.root: {k} is required (null or set)")));
+    let (prev, chain) = (member("prev")?, member("chain")?);
     let chain = if below {
         if !prev.is_null() || !chain.is_null() {
             return Err(Refusal::bad("key.root: prev and chain are null at epoch 1 and at a reset"));
@@ -1031,6 +1032,40 @@ mod tests {
             at: &root.at,
         };
         assert_eq!(crate::seal::enc::b64(&record.fields().unwrap()), v["expect"].as_str().unwrap());
+    }
+
+    /// §4.8: `prev` and `chain` are members of every root, null at epoch 1 and at a reset and set
+    /// otherwise; each left out, or the wrong one of the two, is malformed.
+    #[test]
+    fn a_root_always_has_prev_and_chain() {
+        let fx = fixture();
+        let setup = fx["bases"]["key.root"].clone();
+        let of = |epoch: u32, reason: &str, set: bool| {
+            let mut r = setup.clone();
+            r["epoch"] = json!(epoch);
+            r["reason"] = json!(reason);
+            r["self"]["e"] = json!(epoch);
+            r["recovery"][0]["epoch"] = json!(epoch);
+            if set {
+                r["prev"] = json!("A".repeat(80));
+                r["chain"] = json!({"by": ACCOUNT, "e": epoch - 1, "s": "A".repeat(86)});
+            }
+            r
+        };
+        for (name, root, other) in [
+            ("setup", of(1, "setup", false), of(2, "signout", true)),
+            ("reset", of(3, "reset", false), of(3, "signout", true)),
+            ("rotation", of(3, "signout", true), of(1, "setup", false)),
+        ] {
+            assert_eq!(answer(shape("key.root", ACCOUNT, &root)), "ok", "{name}");
+            for member in ["prev", "chain"] {
+                let mut r = root.clone();
+                r.as_object_mut().unwrap().remove(member);
+                assert_eq!(answer(shape("key.root", ACCOUNT, &r)), "bad_request", "{name} without {member}");
+                r[member] = other[member].clone();
+                assert_eq!(answer(shape("key.root", ACCOUNT, &r)), "bad_request", "{name} with another's {member}");
+            }
+        }
     }
 
     /// §4.9's wire form of a signature, `{"by", "e", "s"}`, at setup and at a rotation, with real
