@@ -146,17 +146,63 @@ impl Peers {
     }
 }
 
-/// Open sync sockets, for the per-address and per-account limits (OPS.md §9).
-/// One signed-in socket: its id, the notify that closes it, the caps its hello stated.
-type SignedSocket = (u64, Arc<tokio::sync::Notify>, Vec<String>);
+/// How another task closes a signed-in socket, and what the socket is told as it goes.
+#[derive(Default)]
+pub(crate) struct Closer {
+    wake: tokio::sync::Notify,
+    gated: std::sync::atomic::AtomicBool,
+}
 
+impl Closer {
+    /// The account went over its socket limit and this socket is the oldest.
+    fn evict(&self) {
+        self.wake.notify_one();
+    }
+
+    /// The account was sealed and this socket's device is below its gate (ENCRYPTION §9.1).
+    fn below_gate(&self) {
+        self.gated.store(true, std::sync::atomic::Ordering::Release);
+        self.wake.notify_one();
+    }
+
+    async fn notified(&self) {
+        self.wake.notified().await;
+    }
+
+    /// The last frame the closed socket gets. A client reconnects after either.
+    fn frame(&self) -> Frame {
+        if self.gated.load(std::sync::atomic::Ordering::Acquire) {
+            return gate_frame();
+        }
+        Frame::Error {
+            code: "too_many_connections".into(),
+            message: "too many open connections for this account; closing the oldest".into(),
+        }
+    }
+}
+
+/// What a socket whose device turned out to be below its account's version gate is told before it
+/// is closed: its next welcome says `read_only: "upgrade_required"`.
+fn gate_frame() -> Frame {
+    Frame::Error { code: "upgrade_required".into(), message: chorus_core::sync::UPGRADE_REQUIRED_TEXT.into() }
+}
+
+/// One signed-in socket of an account.
+struct SignedSocket {
+    id: u64,
+    close: Arc<Closer>,
+    caps: Vec<String>,
+    /// Its welcome already said `upgrade_required`: a later root changes nothing for it.
+    told: bool,
+}
+
+/// Open sync sockets, for the per-address and per-account limits (OPS.md §9).
 #[derive(Default)]
 struct Sockets {
     next_id: u64,
     /// Sockets that haven't signed in yet, by client address.
     unsigned: HashMap<String, usize>,
-    /// Signed-in sockets by account, oldest first, each with the way to close it.
-    /// Each signed-in socket of an account: its id, the notify that closes it, and the caps its
+    /// Signed-in sockets by account, oldest first, each with the way to close it and the caps its
     /// hello stated (so an account sealed meanwhile can close the ones below its gate, E2a).
     by_account: HashMap<String, Vec<SignedSocket>>,
     /// Web tabs' lock generations by device (D-481): the newest a hello said, and the device's

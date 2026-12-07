@@ -286,10 +286,12 @@ fn visible(
 pub(super) struct Catchup {
     pub(super) account: String,
     /// Whether this device is below its account's version gate (ENCRYPTION §9.1), decided at its
-    /// hello or pull: it then gets no op holding an envelope and its digests leave them out. Its
-    /// account can only become sealed while the socket is open, and that closes the socket
-    /// (`app/sync.rs`), so the flag never goes stale for a catch-up.
+    /// hello or pull: it then gets no op holding an envelope and its digests leave them out. The
+    /// account can be sealed while the catch-up runs, so [`publish`] asks again with `caps`, under
+    /// the writer, before anything staged with the old answer goes out.
     pub(super) gated: bool,
+    /// What the device's hello stated.
+    pub(super) caps: Vec<String>,
     pub(super) window: Option<i64>,
     /// The one scope a pull asked for; `None` for a hello (every scope the account holds).
     pub(super) only: Option<String>,
@@ -334,6 +336,7 @@ impl Catchup {
         Self {
             account: account.into(),
             gated: false,
+            caps: Vec::new(),
             window,
             only: only.map(str::to_string),
             epoch: epoch.into(),
@@ -477,6 +480,9 @@ pub(super) enum Fate {
     Gone,
     /// It kept restarting, or the epoch moved: the device is told to reconnect.
     GiveUp,
+    /// The account was sealed since the welcome and this device is below its gate (ENCRYPTION §9.1):
+    /// nothing staged goes out, the socket is closed, and the next welcome says so.
+    BelowGate,
 }
 
 /// Publish the staged segment, and finish the catch-up when it drained the log. Call it with the
@@ -486,6 +492,11 @@ pub(super) fn publish(s: &AppState, conn: &Connection, c: &mut Catchup, queue: &
     // The epoch: a restore during the catch-up makes every page part of another log.
     if s.epoch(conn) != c.epoch {
         return Ok(Fate::GiveUp);
+    }
+    // The version gate, under the same writer hold as the enqueue: these pages were filtered by the
+    // answer of the hello (or the pull), and a root may have been applied since.
+    if !c.gated && crate::accounts::below_gate(conn, &c.account, &c.caps)? {
+        return Ok(Fate::BelowGate);
     }
     match &c.only {
         Some(only) if !ingest::can_access(conn, &c.account, only)? => return Ok(Fate::Gone),
@@ -866,7 +877,7 @@ mod tests {
                     skip_stage = true;
                 }
                 Fate::Restarted => {}
-                Fate::Done | Fate::Gone | Fate::GiveUp => return Ok(()),
+                Fate::Done | Fate::Gone | Fate::GiveUp | Fate::BelowGate => return Ok(()),
             }
         }
     }

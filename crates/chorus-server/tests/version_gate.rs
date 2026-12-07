@@ -229,7 +229,14 @@ async fn a_device_below_its_sealed_accounts_gate_reads_no_envelope_and_writes_no
         let conn = s.state.db.read(Class::Other);
         assert_eq!(accounts::needs(&conn, &account).unwrap(), vec!["seal1".to_string()]);
     }
-    while next_frame(&mut old.ws).await.is_some() {}
+    let mut last = None;
+    while let Some(frame) = next_frame(&mut old.ws).await {
+        last = Some(frame);
+    }
+    assert!(
+        matches!(&last, Some(Frame::Error { code, .. }) if code == "upgrade_required"),
+        "told why it goes: {last:?}"
+    );
     // quiet is not closed: a ping on a live socket would get its pong
     let ping =
         serde_json::to_string(&Frame::Ping { clock: ClockReading { wall: 0, mono: None, boot_id: None } }).unwrap();
