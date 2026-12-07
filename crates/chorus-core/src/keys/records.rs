@@ -709,7 +709,8 @@ fn root_against(r: &Root, push: Push<'_>, state: &dyn KeyState) -> Checked<()> {
     if let Some(s) = &r.chain {
         let alg = state.root_sign_alg(account, r.epoch - 1).and_then(|a| Alg::named(&a).ok()).unwrap_or(Alg::P256);
         if s.len() != alg.sig_len() || unb64(s, "s").is_err() {
-            return Err(Refusal::bad(format!("key.root: chain.s must be {} characters", alg.sig_len())));
+            // its signer is the root below, so this is a check against state (G5), not shape
+            return Err(Refusal::mismatch(format!("key.root: chain.s must be {} characters", alg.sig_len())));
         }
     }
     let own: BTreeMap<&str, &Recovery> = r.recovery.iter().map(|e| (e.rid.as_str(), e)).collect();
@@ -1203,6 +1204,16 @@ mod tests {
         let refused = |r: Result<(), Refusal>| r.err().map(|e| (e.class, e.code));
         // the same epoch again: a race the first root won
         assert_eq!(refused(against("key.root", root, live(device), &book)), Some((Class::Conflict, "conflict")));
+        // a chain signature's length is its signer's, the root below: judged against state
+        let mut short = root.clone();
+        short["epoch"] = json!(2);
+        short["reason"] = json!("signout");
+        short["prev"] = json!("A".repeat(80));
+        short["chain"] = json!({"by": ACCOUNT, "e": 1, "s": "A".repeat(80)});
+        short["self"]["e"] = json!(2);
+        short["recovery"] = json!([]);
+        assert_eq!(answer(shape("key.root", ACCOUNT, &short)), "ok");
+        assert_eq!(refused(against("key.root", &short, live(device), &book)), Some((Class::Reference, "bad_request")));
         // a recovery record under an epoch with no applied root
         let mut rec = fx["bases"]["key.recovery"].clone();
         rec["epoch"] = json!(2);
