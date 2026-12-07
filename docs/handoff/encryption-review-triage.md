@@ -2309,3 +2309,67 @@ you recover.", "This account may have been started over on another device. Use y
 over."; removed: "Your recovery friends' answers don't match. …", "Your recovery friends will be any T of N …", "More
 friends will have to answer …", the Advanced threshold setting, "(any T of N)" on the remake offer. Not changed:
 API.md and DATA_MODEL gain `split` (description), `vouch` and `recovery_seen {rid, left}` when E7 is built.
+
+### Part B: §9.4 older history (D-512 "Someone taps Share", D-513 "Forward what you want", D-514 "First one stays")
+
+Built on Neon's v2 (`reviews/history-alt-neon-v2.md`) with limits L-A, L-B2 and L-C, and its answer to Q-B taken as
+the agent's default (a guest seals its own old messages in a shared space). Each author makes `key.history` keys for
+its own old public messages (shared spaces and DMs only), first wrapped to everyone entitled by the projected floors
+with keys (D-509's rule, now under D-512); a device takes one while the author's signature counts at its head now,
+else only through a share a member writes when someone taps "Share old history"; internal pre-guest messages stay
+under the owner's `P` (D-513); sealing is write-once and by whole groups (D-514).
+
+Deleted: the history epochs as `key.space_epoch` rows (their writer, entitlement, rows, server and devices rules),
+"Reading grants as a due item" with the `given(H)` set, its waiting queue and the 0–30 s wait, "waiting for a history
+key", the internal `P` → history reseal and its kept-intent rule, the Order-2 rule that a restoring seal replaces a
+D-501 seal, and the fixtures `history_epoch.json` and `history_reading_grant.json` (replaced by `history_key.json`).
+§9.4: 273 lines → 229; its fixtures 77 → 61 lines; seal modes 4 → 1 (plain → sealed, fresh or restoring); background
+history loops on devices 3 → 1 (each author seals its own groups); the `key.space_epoch` row loses five history
+clauses. Added: the `key.history` row and `space-history` signature (§4.8, §4.9), "Whole groups", the §10 size row.
+
+**Stage 3 text touched (flagged; no stage 3 rule on live epochs changed):** the history clauses of the
+`key.space_epoch` row were stage 4 draft text inside a stage 3 row and are removed (its `covers` field and the
+`reason: history`; the statement's `covers` byte stays `u8(0)`, so a live epoch's bytes don't change); the
+`key.space_grant` row gains a stage 4 pointer to `key.history`; §4.4 "Keys and epochs" no longer calls a history epoch
+an epoch, §4.4 "Internal spaces" and "Entitlement" and §5.5 step 1 now say internal pre-guest messages stay under `P`
+(D-513), all three stage 4 pointers; D-501's own vector (`restart_seals_never_sealed_history`, a stage 3 amendment
+that is not signed off) names D-514 and gives the internal case the owner's current `P`. Left in place and never
+reached: §4.4 Nested older keys' edge to a history epoch and its vector (`T → M → O` with O a history epoch), since a
+history key is never key-addressed. §4.4's other sentences about history epochs (detached grants signed `via=read`,
+reading grants counting at the head, entitlement to the whole `covers`) now read "history key" and hold.
+
+| Finding | Verdict (checked at `b18a28ae` and in the code named) | Outcome |
+| --- | --- | --- |
+| Hydrogen B1: vouched and normal paths accept forged keys | Agree | Taking one: K's own signature must count at the head now (a revoking root of A after its signing root, or A gone, stops it) or a share's signer must be a holder of the head, entitled to all of `covers`, counting now; A must hold `after` by §4.4's H(m), which excludes `via: read` recipients |
+| Hydrogen B2: omitted participants and Rule-4 recipients stranded | Agree; closed by L-A | Server requires a wrap to every entitled participant with a non-reset root (no author, a guest included, can lock members out); anyone left out or arriving later gets keys by Share old history, a person's tap, so nothing is stranded for lack of a background rule; no `given(H)` |
+| Hydrogen H1: D-509 floors applied to restarted internal spaces | Agree; closed by L-C | No internal history keys at all |
+| Hydrogen H2: lowered-floor wedge, wording, `H_int` | Agree | A key is usable only in the current segment, at the author's current root, with no current floor inside; new keys avoid only usable keys, so a lowered floor never wedges and a raised one only retires a key for new seals; `H_int` gone (L-C) |
+| Hydrogen H3: `restore_rank`, pre-restart `P`, AD re-seal, SYNC §7.3, archive, partial groups | Agree; 1–4 gone with L-B2 | No ranks: first seal stays; a restoring seal goes back as a whole group and seals any op it kept no copy of (or whose blob is gone) fresh under the same key, so file fields and AD stay consistent; whole-group savepoints with per-group answers; the archive moves whole groups; a partly sealed group (damaged server only) is finished under its own key or left plain |
+| Hydrogen H4: §4.8/§4.9 contract, `to = key:`, D-504 lengths, `seal_key` guards | Agree | `key.history` row and `space-history` bytes; key-addressed grant of a history key `bad_input`; lengths by algorithm; internal → `P`, no epoch → plain scope, `seq` below epoch 1's; "public" is `PUBLIC_MESSAGE_SQL` (checked: `visibility.rs` treats a thread under a non-public message as non-public) |
+| Hydrogen M1: per-author size | Agree, own numbers | ~400 + 235 bytes per recipient per key; §10 row and §9.4 What is left (50 authors × 5 ranges × 50 people ≈ 3 MB); I did not copy v2's ~430 figure |
+| Hydrogen M2: one attachment listed by two messages | Agree (checked: `ingest.rs` checks only the owner) | `P` if any listing message is not public, else the earliest listing message's group only |
+| Hydrogen L1/L2 | Agree | D-510 cited; D-509 sentence in What is left; `space_history` rebuilt from the log; key records are never archived (§4.8); author = op account checked |
+| Neon r9 N1: Order-2 restoring seal | Closed by D-514 | First seal stays; a replica that can't open the newer payload keeps its copy and lists nothing |
+| Neon r9 N2: stale vector | Closed | `restart_seals_never_sealed_history` now matches D-514 (its "if first, wins" was right under write-once) |
+| Neon r9 N3: internal second device, kept intent, D-509 residual | Closed by D-513 and What is left | |
+| Neon r9 N4: cross-segment rule-4 grant for H0; internal partial group | Closed | No history key crosses a restart; a partly sealed group is finished only under its own key by an author device holding it, else left plain |
+| Astra r2 1: restoration changes who can read | Owner decided (D-510, D-514) | Stated in What is left; no person-facing warning is possible (it follows an operator restore) |
+| Astra r2 2: projected permissions for initial wraps | Owner decided (D-512 keeps the rule) | Internal spaces have no history keys |
+| Astra r2 3: token revocation | Out of scope (closed per Neon r9) | |
+| Astra r2 4: a message and its file across a restart | Closed | Whole groups in one transaction |
+| Astra r2 5: exact leaf on restore; lost blobs | Closed | Restoring seal names a key of the op's author whose `covers` holds the message; blob rule kept |
+
+Not copied from v2: its `after_grant` field (§4.4's H(after) already requires a counting admission, so a reader needs
+no pointer); its claim of "~11 rules (~75 lines)" (the written section is longer, mainly the carried-over Replicas,
+Files and Exports text); its overlap scope by `sig.e` is kept but stated as "usable" so devices and server read it
+the same way.
+
+**Behaviour to flag:** new strings "Waiting for someone to share old history", "Share old history", "Share old
+history with @p? They'll be able to read the messages from before this chat was encrypted that you can read.",
+"Earlier messages here are private to @o." (replacing D-479 Q56's line that older history arrives later). A later
+member, a person who sets up or resets later, and sometimes a newly linked phone now wait for a member's tap (D-512);
+a guest can't tap it; a share stops serving devices that hadn't opened it once its signer leaves or signs out a
+device. Not changed: API.md (`key.history`, per-group `POST /ops/seal` answers) and DATA_MODEL (`space_history`) when
+E6 is built.
+
+**Verification:** docs only; no builds, `scripts/verify.py` not run.
