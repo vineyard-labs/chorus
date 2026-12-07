@@ -1177,7 +1177,13 @@ fn a32_no_root_or_private_key_is_readable_from_the_servers_data() {
     let to_code = crypto::ecies_wrap(&ephemeral, &code.public_key(), &nonce, &root_key, f).unwrap();
     let exchange_private = crypto::wrap(&ring, &nonce, &crypto::pkcs8(&exchange), f).unwrap();
     let sign_private = crypto::wrap(&ring, &nonce, &crypto::pkcs8(&sign), f).unwrap();
-    let code_private = crypto::wrap(&code_secret, &nonce, &crypto::pkcs8(&code), f).unwrap();
+    let recovery = chorus_core::keys::recovery::RecoverySecret {
+        account: &w.alice,
+        anchor_epoch: 1,
+        sign_spki: &crypto::spki(&sign.public_key()),
+        private_pkcs8: &crypto::pkcs8(&code),
+    };
+    let code_private = crypto::wrap(&code_secret, &nonce, &recovery.encode().unwrap(), f).unwrap();
     let code_spki = crypto::spki(&code.public_key());
     let root = json!({
         "epoch": 1, "kid": crypto::kid_secret(&root_key), "p": crypto::kid_secret(&private),
