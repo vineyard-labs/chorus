@@ -4843,5 +4843,16 @@ keyring yet (E3 wires it), so no stored data moves.
   target dir overwrite each other's `libchorus_server` rlib, and an integration test links the
   other branch's library (here `db::MIGRATIONS.len()` was 36 inside `purge_stores`, 37 in the lib
   tests). E2a builds into `F:\DunBuild\chorus-target-e2a`.
+- **Key checks on a long history (r2, Astra 12).** The question "is this name in any root's roster"
+  scanned every roster's JSON under the one writer. It is now a seek in `key_roster`. Measured
+  (`cargo test -p chorus-server --profile gate --test keys_ops measure_key -- --ignored --nocapture`,
+  this PC, a database file, 2 000 rotations with a roster of 12, one thread pushing key records without
+  pause and one pushing ordinary ops through the same locked connection; each op its own commit), before
+  → after, p50 (p99): a wrap naming nobody's roster 18.8 ms (28.5) → 0.05 ms (0.08); a rotation
+  6.7 ms (8.7) → 0.8 ms (27.3; not traced, probably a WAL checkpoint); an ordinary op beside them 17.2 ms (28.7) → 0.24 ms
+  (28.3), alone 0.15 ms (about 2). Far inside SPEC §9 (a switch on other devices ≤ 1 s). Ingest parses a key record
+  once for its checks; the projection parses it again, from the stored op, as a rebuild must.
+  A permission change that rechecks a chat still refolds its digest once per (account, window) with a
+  gated device online, the price of any cold digest there (2 µs an op, measured above).
 - **`alg.json` is a case table**, not a `fn` fixture: core's `tests/fixtures.rs` skips it by name;
   `keys::records`' tests and the server's `keys_ops` run it.

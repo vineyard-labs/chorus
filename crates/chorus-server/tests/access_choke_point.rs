@@ -731,10 +731,11 @@ const RULES: &[Rule] = &[
     // The key tables and the Links are written by `keys` alone (its projection, the seal-key route,
     // the Link routes); a purge erases Links through the registry and a rebuild clears `DERIVED`.
     Rule {
-        name: "key_root / key_wrap / key_device / key_recovery / device_link writes: only `keys`",
+        name: "key_root / key_roster / key_wrap / key_device / key_recovery / device_link writes: only `keys`",
         fn_allow: &[],
         patterns: &[
             MatchKind::StringWordWithAny { anchor: "key_root", companions: &["INSERT", "UPDATE", "DELETE"] },
+            MatchKind::StringWordWithAny { anchor: "key_roster", companions: &["INSERT", "UPDATE", "DELETE"] },
             MatchKind::StringWordWithAny { anchor: "key_wrap", companions: &["INSERT", "UPDATE", "DELETE"] },
             MatchKind::StringWordWithAny { anchor: "key_device", companions: &["INSERT", "UPDATE", "DELETE"] },
             MatchKind::StringWordWithAny { anchor: "key_recovery", companions: &["INSERT", "UPDATE", "DELETE"] },

@@ -81,7 +81,7 @@ impl World {
         self.n += 1;
         let n = self.n.to_be_bytes();
         Op {
-            id: new_id(NOW as u64, [n[0], n[1], n[2], n[3], 7, 7, 7, 7, 7, 7]),
+            id: new_id(NOW as u64, [7, 7, 7, n[0], n[1], n[2], n[3], 7, 7, 7]),
             kind: kind.into(),
             v: 1,
             scope: format!("account:{account}"),
@@ -709,12 +709,12 @@ fn a_rebuild_tolerates_stored_records_the_checks_would_refuse() {
         chorus_server::oplog::insert(&w.c, &o, false, true).unwrap();
         junk.push(o.id);
     }
-    let before: Vec<i64> = ["key_root", "key_wrap", "key_device", "key_recovery"]
+    let before: Vec<i64> = ["key_root", "key_roster", "key_wrap", "key_device", "key_recovery"]
         .iter()
         .map(|t| w.count(&format!("SELECT count(*) FROM {t}")))
         .collect();
     project::rebuild(&mut w.c).unwrap();
-    let after: Vec<i64> = ["key_root", "key_wrap", "key_device", "key_recovery"]
+    let after: Vec<i64> = ["key_root", "key_roster", "key_wrap", "key_device", "key_recovery"]
         .iter()
         .map(|t| w.count(&format!("SELECT count(*) FROM {t}")))
         .collect();
@@ -727,7 +727,8 @@ fn a_rebuild_tolerates_stored_records_the_checks_would_refuse() {
 fn key_state(c: &Connection) -> Vec<String> {
     let mut out = Vec::new();
     for sql in [
-        "SELECT account_id, epoch, kid, p, reason, at, kid_prev, exchange_alg, sign_alg, roster, revoked, op_id FROM key_root ORDER BY 1, 2",
+        "SELECT account_id, epoch, kid, p, reason, at, kid_prev, exchange_alg, sign_alg, revoked, op_id FROM key_root ORDER BY 1, 2",
+        "SELECT account_id, to_name, epoch, kid FROM key_roster ORDER BY 1, 2, 3",
         "SELECT account_id, kid, to_name, c, proof, op_id FROM key_wrap ORDER BY 1, 2, 3",
         "SELECT device_id, account_id, epoch, seal_alg, seal_public, link, mac, op_id FROM key_device ORDER BY 1",
         "SELECT account_id, rid, kind, alg, public_key, epoch, mac, op_id FROM key_recovery ORDER BY 1, 2",
@@ -945,5 +946,121 @@ fn a_restore_replay_brings_back_roots_whose_registrations_were_lost() {
     let four = root(4, "D", &[("dev_new", &good2)], json!([]));
     assert_eq!(w2.push_as(A, "dev_beta", "key.root", four), "forbidden");
     drop(w2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Astra 12 (E2a r2): what a long rotation history costs the one writer. An account rotates 2 000 times
+/// with a roster of 12; then one thread pushes key records as fast as it can (a wrap to a device that
+/// is in no roster, the lookup that finds nothing; now and then a rotation) while another pushes an
+/// ordinary op, both through one locked connection, as the server's writer is. Run with
+/// `--ignored --nocapture`; the numbers are in docs/NOTES.md (E2a). `CHORUS_KEY_EPOCHS` sets the length.
+#[test]
+#[ignore]
+fn measure_key_checks_on_a_long_history() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    let epochs: u32 = std::env::var("CHORUS_KEY_EPOCHS").ok().and_then(|v| v.parse().ok()).unwrap_or(2_000);
+    let dir =
+        std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("keys-cost-{:016x}", rand::random::<u64>()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut c = db::open(&dir.join("chorus.db")).unwrap();
+    db::migrate(&mut c).unwrap();
+    let mut w = world_on(c);
+    let good2 = keys().1;
+    let names: Vec<String> = (10..22).map(|i| format!("dev_r{i}")).collect();
+    for id in &names {
+        w.c.execute(
+            "INSERT INTO device (id, account_id, short_id, name, platform, public_key, created_at, seal_key, seal_alg,
+               seal_sig) VALUES (?1, ?2, ?1, 'd', 'web', 'k', 0, ?3, 'p256', 's')",
+            params![id, A, good2],
+        )
+        .unwrap();
+    }
+    let root = |epoch: u32| {
+        let mut r = if epoch == 1 { base("key.root") } else { next_root(epoch) };
+        r["recovery"] = json!([]);
+        r["kid"] = json!(chorus_core::seal::enc::b64(&[&epoch.to_be_bytes()[..], &[0; 12]].concat()));
+        r["wraps"] = names.iter().map(|n| json!([format!("device:{n}"), "A".repeat(167)])).collect();
+        r["roster"] = names.iter().map(|n| json!([format!("device:{n}"), kid(&good2)])).collect();
+        r
+    };
+    w.c.execute_batch("BEGIN").unwrap();
+    let rows: Vec<Value> = (1..=epochs + 200).map(root).collect();
+    let built = Instant::now();
+    for r in &rows[..epochs as usize] {
+        assert_eq!(w.push("key.root", r.clone()), "ok");
+    }
+    let built = built.elapsed();
+    w.c.execute_batch("COMMIT").unwrap();
+    let last = rows[epochs as usize - 1]["kid"].clone();
+    let pct = |mut v: Vec<Duration>, p: f64| {
+        v.sort();
+        v[((v.len() - 1) as f64 * p) as usize]
+    };
+    // an ordinary op alone, then beside the key records
+    let member = |i: u32| json!({"display_name": format!("m{i}")});
+    let ordinary = |w: &mut World, i: u32| {
+        let mut o = w.op("member.create", A, member(i));
+        o.entity_id = Some(new_id(NOW as u64, rand::random()));
+        let s = ingest::Session {
+            account_id: A.into(),
+            device_id: "dev_alpha".into(),
+            sample: ClockSample { server_time: NOW, mono: None, boot_id: None, offset_ms: 0 },
+            caps: vec!["seal1".into()],
+        };
+        let (ack, _) = ingest::accept(&w.c, &s, o, NOW, false).unwrap();
+        assert!(ack.error.is_none(), "{:?}", ack.error);
+    };
+    let alone: Vec<Duration> = (0..300)
+        .map(|i| {
+            let t = Instant::now();
+            ordinary(&mut w, i);
+            t.elapsed()
+        })
+        .collect();
+    let w = std::sync::Mutex::new(w);
+    let stop = AtomicBool::new(false);
+    let (wraps, roots, beside) = std::thread::scope(|scope| {
+        let pusher = scope.spawn(|| {
+            let (mut wraps, mut roots, mut next) = (Vec::new(), Vec::new(), epochs as usize);
+            while !stop.load(Ordering::Relaxed) {
+                for _ in 0..20 {
+                    let mut w = w.lock().unwrap();
+                    let t = Instant::now();
+                    let wrap = json!({"kid": last, "to": "device:dev_beta", "c": "A".repeat(167)});
+                    assert_eq!(w.push("key.wrap", wrap), "forbidden");
+                    wraps.push(t.elapsed());
+                    drop(w);
+                    std::thread::sleep(Duration::from_micros(200)); // let the other writer have its turn
+                }
+                if next < rows.len() {
+                    let mut w = w.lock().unwrap();
+                    let t = Instant::now();
+                    assert_eq!(w.push("key.root", rows[next].clone()), "ok");
+                    roots.push(t.elapsed());
+                    next += 1;
+                }
+            }
+            (wraps, roots)
+        });
+        let beside: Vec<Duration> = (1_000..1_300)
+            .map(|i| {
+                std::thread::sleep(Duration::from_millis(2));
+                let t = Instant::now();
+                ordinary(&mut w.lock().unwrap(), i);
+                t.elapsed()
+            })
+            .collect();
+        stop.store(true, Ordering::Relaxed);
+        let (wraps, roots) = pusher.join().unwrap();
+        (wraps, roots, beside)
+    });
+    println!("{epochs} roots of 12 applied in {built:?}");
+    for (name, v) in
+        [("ordinary op alone", alone), ("ordinary op beside", beside), ("wrap, no such name", wraps), ("root", roots)]
+    {
+        println!("{name}: n {} p50 {:?} p99 {:?}", v.len(), pct(v.clone(), 0.5), pct(v, 0.99));
+    }
+    drop(w);
     let _ = std::fs::remove_dir_all(&dir);
 }

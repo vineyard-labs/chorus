@@ -465,8 +465,9 @@ fn root(o: &Map<String, Value>, account: &str) -> Checked<Root> {
         if r.epoch != epoch {
             return Err(Refusal::bad("key.root: a recovery entry's epoch must be the root's"));
         }
-        if !wrap_names.iter().any(|(_, n, _)| *n == Name::Recovery(r.rid.clone())) {
-            return Err(Refusal::bad(format!("key.root: recovery:{} is not in wraps", r.rid)));
+        let name = format!("recovery:{}", r.rid);
+        if wraps.binary_search_by(|(to, _)| to.as_bytes().cmp(name.as_bytes())).is_err() {
+            return Err(Refusal::bad(format!("key.root: {name} is not in wraps")));
         }
         recovery.push(r);
     }

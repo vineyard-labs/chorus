@@ -1849,6 +1849,7 @@ pub(crate) const DERIVED: &[&str] = &[
     // E2a (ENCRYPTION §4.8): the projections of `key.root`, `key.wrap`, `key.device`, `key.recovery`.
     // `device_link` and `account.sealed_at`/`needs` are not projections (data_locations).
     "key_root",
+    "key_roster",
     "key_wrap",
     "key_device",
     "key_recovery",

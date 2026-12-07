@@ -5,7 +5,7 @@
 -- `key_share`, `key_sealed`, `space_*`, `card`, `recovery_request`/`recovery_release` and
 -- `op_reseal` belong to E4-E8 and come with their own migrations.
 --
--- `key_root`, `key_wrap`, `key_device` and `key_recovery` are projections of the `key.*` ops
+-- `key_root`, `key_roster`, `key_wrap`, `key_device` and `key_recovery` are projections of the `key.*` ops
 -- (`project::DERIVED`): a rebuild clears and replays them, and the op log is the record (the
 -- payload is not copied here; only what a server check or a device-facing read needs). Every
 -- algorithm column (`exchange_alg`, `sign_alg`, `seal_alg`, `alg`; D-504, ENCRYPTION §4.9
@@ -52,11 +52,20 @@ CREATE TABLE IF NOT EXISTS key_root (
     exchange_public TEXT NOT NULL,   -- b64(SPKI(X))
     sign_alg TEXT NOT NULL,          -- D-504: 'p256' today
     sign_public TEXT NOT NULL,       -- b64(SPKI(G))
-    roster TEXT NOT NULL,            -- JSON [[to, kid], ...] as the record has it
     revoked TEXT NOT NULL,           -- JSON [name, ...] as the record has it
     PRIMARY KEY (account_id, epoch)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS key_root_kid ON key_root (account_id, kid);
+
+-- Who each applied root was made for (payload `roster`), by name first: "is this name in any root's
+-- roster" is one seek however many rotations the account has had.
+CREATE TABLE IF NOT EXISTS key_roster (
+    account_id TEXT NOT NULL,
+    to_name TEXT NOT NULL,           -- 'device:<id>' | 'recovery:<rid>'
+    epoch INTEGER NOT NULL,          -- the root's
+    kid TEXT NOT NULL,               -- the id of the key its wrap is addressed to
+    PRIMARY KEY (account_id, to_name, epoch)
+) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS key_wrap (
     account_id TEXT NOT NULL,

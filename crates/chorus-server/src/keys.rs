@@ -9,7 +9,7 @@
 //! author `KeyAuthor` (G1), references, `stale_key` and `conflict` `KeyReference`, `KeyStale`,
 //! `KeyConflict` (G5). All stand in a restore replay too.
 //!
-//! The projection ([`project`]) is the only writer of `key_root`, `key_wrap`, `key_device` and
+//! The projection ([`project`]) is the only writer of `key_root`, `key_roster`, `key_wrap`, `key_device` and
 //! `key_recovery`, and with [`crate::accounts`] of `account.sealed_at`/`needs`. It tolerates a stored
 //! record the checks would refuse: such a row is skipped, never an error, so a rebuild never fails on
 //! one. Before E2a the server stored `key.*` as unknown kinds, unchecked; however well shaped, none of
@@ -17,11 +17,11 @@
 
 use std::cell::RefCell;
 
-use chorus_core::keys::records::{self, Class, DeviceView, KeyState, Record, RecoveryView, Refusal};
+use chorus_core::keys::records::{self, DeviceView, KeyState, Record, RecoveryView};
 use chorus_core::op::Op;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::perms::{StandingSite, WriteDenial};
+use crate::perms::WriteDenial;
 
 /// The account's applied and registered key state, read from the projection tables and `device`. A
 /// read that fails answers "nothing there" and is remembered: [`against`] then fails the push, which the
@@ -71,8 +71,7 @@ impl KeyState for Sql<'_> {
     }
     fn in_roster(&self, account: &str, name: &str) -> bool {
         self.one(
-            "SELECT 1 FROM key_root, json_each(key_root.roster) AS r
-             WHERE key_root.account_id = ?1 AND json_extract(r.value, '$[0]') = ?2 LIMIT 1",
+            "SELECT 1 FROM key_roster WHERE account_id = ?1 AND to_name = ?2 LIMIT 1",
             params![account, name],
             |_| Ok(()),
         )
@@ -105,28 +104,16 @@ impl KeyState for Sql<'_> {
     }
 }
 
-/// A core refusal as the server's typed denial, from the site of its class.
-fn denial(r: Refusal) -> WriteDenial {
-    let site = match r.class {
-        Class::Shape => StandingSite::KeyShape,
-        Class::Author => StandingSite::KeyAuthor,
-        Class::Reference => StandingSite::KeyReference,
-        Class::Stale => StandingSite::KeyStale,
-        Class::Conflict => StandingSite::KeyConflict,
-    };
-    WriteDenial::standing_with_code(site, r.code, r.message)
-}
-
 /// G0: the record alone (D-504's algorithm fields first), parsed once for [`against`]. `None` for any
 /// other kind.
 pub fn shape(o: &Op) -> Result<Option<Record>, WriteDenial> {
-    records::parse(&o.kind, o.scope.strip_prefix("account:").unwrap_or(""), &o.payload).map_err(denial)
+    records::parse(&o.kind, o.scope.strip_prefix("account:").unwrap_or(""), &o.payload).map_err(WriteDenial::key_record)
 }
 
 /// G1: a device session of the owning account, in its own scope (§4.8). `devices` are the session's
 /// device and, in a restore replay, the op's original device.
 pub fn author(o: &Op, account: &str, devices: &[&str]) -> Option<WriteDenial> {
-    records::author(&o.kind, &o.scope, account, devices).err().map(denial)
+    records::author(&o.kind, &o.scope, account, devices).err().map(WriteDenial::key_record)
 }
 
 /// G5: the record against what the server applied and registered (`records::Push` says what a restore
@@ -135,7 +122,7 @@ pub fn against(conn: &Connection, record: &Record, push: records::Push<'_>) -> a
     let state = Sql::new(conn);
     let judged = records::record_against(record, push, &state);
     state.answered()?;
-    Ok(judged.err().map(denial))
+    Ok(judged.err().map(WriteDenial::key_record))
 }
 
 /// `server_meta`: the last `op.seq` of the log when migration 0041 ran. Key records after it passed
@@ -196,12 +183,11 @@ pub fn project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
             } else {
                 None
             };
-            let roster = serde_json::to_string(&r.roster.iter().map(|(t, k)| [t, k]).collect::<Vec<_>>())?;
             let revoked = serde_json::to_string(&r.revoked.iter().map(|(n, _)| n).collect::<Vec<_>>())?;
             conn.prepare_cached(
                 "INSERT INTO key_root (account_id, epoch, scope, op_id, kid, p, reason, at, kid_prev, exchange_alg,
-                   exchange_public, sign_alg, sign_public, roster, revoked)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                   exchange_public, sign_alg, sign_public, revoked)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             )?
             .execute(params![
                 account,
@@ -217,9 +203,13 @@ pub fn project(conn: &Connection, o: &Op) -> anyhow::Result<()> {
                 r.exchange_public,
                 r.sign_alg.name(),
                 r.sign_public,
-                roster,
                 revoked
             ])?;
+            let mut named = conn
+                .prepare_cached("INSERT INTO key_roster (account_id, to_name, epoch, kid) VALUES (?1, ?2, ?3, ?4)")?;
+            for (to, kid) in &r.roster {
+                named.execute(params![account, to, r.epoch, kid])?;
+            }
             for e in &r.recovery {
                 insert_recovery(conn, account, e, &o.id)?;
             }
@@ -563,8 +553,8 @@ mod tests {
     fn root(c: &Connection, epoch: u32, kid: &str) {
         c.execute(
             "INSERT INTO key_root (account_id, epoch, scope, op_id, kid, p, reason, at, exchange_alg, exchange_public,
-               sign_alg, sign_public, roster, revoked)
-             VALUES (?1, ?2, 'account:' || ?1, 'op' || ?2, ?3, 'p', 'setup', 'at', 'p256', 'x', 'p256', 'g', '[]', '[]')",
+               sign_alg, sign_public, revoked)
+             VALUES (?1, ?2, 'account:' || ?1, 'op' || ?2, ?3, 'p', 'setup', 'at', 'p256', 'x', 'p256', 'g', '[]')",
             params![ACCOUNT, epoch, kid],
         )
         .unwrap();

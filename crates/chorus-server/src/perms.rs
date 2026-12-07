@@ -680,6 +680,18 @@ mod denial {
             let _ = site;
             Self { code, message: message.into(), retry_after_ms: None, sealed: Seal }
         }
+        /// A key record core refused (ENCRYPTION §4.8; `keys`), from the site of its class.
+        pub fn key_record(r: chorus_core::keys::records::Refusal) -> Self {
+            use chorus_core::keys::records::Class;
+            let site = match r.class {
+                Class::Shape => StandingSite::KeyShape,
+                Class::Author => StandingSite::KeyAuthor,
+                Class::Reference => StandingSite::KeyReference,
+                Class::Stale => StandingSite::KeyStale,
+                Class::Conflict => StandingSite::KeyConflict,
+            };
+            Self::standing_with_code(site, r.code, r.message)
+        }
         /// A **permanent refusal a restore replay skips**: a rule that judges reach (G2–G4), the
         /// chat's state (G6), the speakers (G7) or the action's right (G8) was applied when the op was
         /// first written, and re-deciding it now would lose the op (review r8 high 1). Callers on the
