@@ -241,12 +241,30 @@ pub fn backup_to(conn: &Connection, dest: &Path) -> anyhow::Result<()> {
     // The URI was built from the native path, never a lossy string: under a non-UTF-8 parent
     // `to_string_lossy` names a different file, and the copy would then fail its digest (R8-10).
     // The destination exists and is empty, so `mode=rw` (not `rwc`) is right.
-    let result = conn.execute("VACUUM main INTO ?1", [target.as_str()]);
+    let result = vacuum_into(conn, &target);
     if let Err(error) = result {
         // The file is this call's own (created exclusively above), so it may remove it.
         let _ = std::fs::remove_file(dest);
-        return Err(error.into());
+        return Err(error);
     }
+    Ok(())
+}
+
+/// Windows rollback capture keeps a private no-delete-share handle open across SQLite's
+/// pathname-based write. This binds SQLite's input name to the entry the caller will publish.
+#[cfg(windows)]
+pub(crate) fn backup_to_held(conn: &Connection, dest: &Path, file: &std::fs::File) -> anyhow::Result<()> {
+    anyhow::ensure!(file.metadata()?.len() == 0, "the staged rollback database is not empty");
+    anyhow::ensure!(
+        crate::private_fs::EntryId::of_handle(file).is_some_and(|id| crate::private_fs::EntryId::at(dest) == Some(id)),
+        "the staged rollback database was replaced"
+    );
+    let target = crate::backup::sqlite_uri(dest, "mode=rw").context("the backup destination has no SQLite name")?;
+    vacuum_into(conn, &target)
+}
+
+fn vacuum_into(conn: &Connection, target: &str) -> anyhow::Result<()> {
+    conn.execute("VACUUM main INTO ?1", [target])?;
     Ok(())
 }
 

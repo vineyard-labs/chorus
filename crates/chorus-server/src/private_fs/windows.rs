@@ -156,7 +156,18 @@ fn inspect_private_dir_security(security: &SecurityDescriptor, current_sid: &str
     Ok(false)
 }
 
+const PRIVATE_SHARE_READ_WRITE: u32 = 3;
+const PRIVATE_SHARE_DELETE: u32 = 4;
+
 pub(crate) fn create_private_file(path: &Path) -> io::Result<File> {
+    create_private_file_with_share(path, PRIVATE_SHARE_READ_WRITE | PRIVATE_SHARE_DELETE)
+}
+
+pub(super) fn create_private_file_pinned(path: &Path) -> io::Result<File> {
+    create_private_file_with_share(path, PRIVATE_SHARE_READ_WRITE)
+}
+
+fn create_private_file_with_share(path: &Path, share: u32) -> io::Result<File> {
     let (canonical, guard) = with_private_acl(path, "", |path, attributes| {
         let (file, _) = HFILE::CreateFile(
             path,
@@ -174,7 +185,7 @@ pub(crate) fn create_private_file(path: &Path) -> io::Result<File> {
     // Reopen as `std::fs::File` while `guard` pins the entry (no FILE_SHARE_DELETE) so callers
     // receive a standard handle and the file already carries a protected owner-only DACL from
     // creation.
-    let opened = OpenOptions::new().read(true).write(true).custom_flags(0x0020_0000).open(&canonical);
+    let opened = OpenOptions::new().read(true).write(true).share_mode(share).custom_flags(0x0020_0000).open(&canonical);
     drop(guard);
     match opened {
         Ok(file) => Ok(file),

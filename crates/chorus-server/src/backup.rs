@@ -397,6 +397,10 @@ thread_local! {
     /// components below it, to stand in for a swap of an intermediate alias exactly there.
     static BEFORE_PREPARE: std::cell::RefCell<Option<Box<dyn Fn()>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
     static BEFORE_LEGACY_EVIDENCE: std::cell::RefCell<Option<AfterStage>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -747,8 +751,10 @@ pub(crate) fn register_configured_pool(cfg: &Config, conn: &Connection, fresh: b
     if is_chorus_backup_dir(&requested) {
         if let Ok(pinned) = crate::private_fs::pin_trusted_dir(&requested) {
             let keys = pool_path_keys(&requested, pinned.path());
-            if validate_pool_binding(cfg, &pinned, conn, &keys, false).is_ok() {
-                open_pool_root(cfg, &requested, conn, false)?;
+            if let Ok(proof) = collect_pool_evidence(cfg, &pinned, conn, &keys)
+                && validate_pool_binding(&pinned, conn, &keys, false, proof.as_ref()).is_ok()
+            {
+                open_pinned_pool_root(&requested, conn, pinned, keys, false, proof.as_ref())?;
                 return Ok(());
             }
         }
@@ -760,11 +766,11 @@ pub(crate) fn register_configured_pool(cfg: &Config, conn: &Connection, fresh: b
     Ok(())
 }
 
-fn legacy_pool_evidence(root: &HeldDir<'_>, conn: &Connection, work: &Path) -> anyhow::Result<bool> {
-    let Some(live) = instance(conn)? else { return Ok(false) };
+fn legacy_pool_evidence(root: &HeldDir<'_>, live: Option<&str>, work: &Path) -> anyhow::Result<bool> {
+    let Some(live) = live else { return Ok(false) };
     let work = private_fs::pin_trusted_dir(work)?;
     ensure!(!work.path().starts_with(root.display_path()), "legacy verification needs private work outside the pool");
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     BEFORE_LEGACY_EVIDENCE.with(|hook| {
         if let Some(armed) = hook.borrow().as_ref() {
             armed(root.display_path());
@@ -785,7 +791,7 @@ fn legacy_pool_evidence(root: &HeldDir<'_>, conn: &Connection, work: &Path) -> a
             }
         } else if is_pre_migration_name(text)
             && let Ok(database) = root.read(&name)
-            && rollback_instance_from_held(&database, &work).as_ref() == Some(&live)
+            && rollback_instance_from_held(&database, &work).as_deref() == Some(live)
         {
             return Ok(true);
         }
@@ -806,13 +812,37 @@ fn verify_held_pool_id(root: &HeldDir<'_>, expected: &str) -> anyhow::Result<()>
     Ok(())
 }
 
+struct LegacyPoolEvidence {
+    installation: Option<String>,
+    entry: private_fs::EntryId,
+}
+
+fn collect_pool_evidence(
+    cfg: &Config,
+    pinned: &PinnedDir,
+    conn: &Connection,
+    keys: &[String],
+) -> anyhow::Result<Option<LegacyPoolEvidence>> {
+    let bindings = pool_bindings(conn, keys)?;
+    if bindings.is_empty() || bindings.iter().any(|id| valid_pool_id(id)) || !pinned.directory().is_file(MARKER)? {
+        return Ok(None);
+    }
+    let entry = pinned.directory().id()?;
+    let installation = instance(conn)?;
+    if !legacy_pool_evidence(pinned.directory(), installation.as_deref(), &cfg.server.data_dir)? {
+        return Ok(None);
+    }
+    pinned.verify()?;
+    Ok(Some(LegacyPoolEvidence { installation, entry }))
+}
+
 /// Check all known spellings of the path before preparing the directory or recording its identity.
 fn validate_pool_binding(
-    cfg: &Config,
     pinned: &crate::private_fs::PinnedDir,
     conn: &Connection,
     keys: &[String],
     permit_new: bool,
+    evidence: Option<&LegacyPoolEvidence>,
 ) -> anyhow::Result<Option<String>> {
     pinned.verify()?;
     let marked = pinned.directory().is_file(MARKER)?;
@@ -824,11 +854,15 @@ fn validate_pool_binding(
         "the configured backup pool is unavailable or its identity changed"
     );
     let uncertain = bindings.iter().any(|id| !valid_pool_id(id));
-    ensure!(
-        !uncertain
-            || (marked && (bound.is_some() || legacy_pool_evidence(pinned.directory(), conn, &cfg.server.data_dir)?)),
-        "the previous backup pool has not been identified"
-    );
+    if uncertain && bound.is_none() {
+        let identified = match evidence {
+            Some(evidence) if marked => {
+                pinned.directory().id()? == evidence.entry && instance(conn)? == evidence.installation
+            }
+            _ => false,
+        };
+        ensure!(identified, "the previous backup pool has not been identified");
+    }
     ensure!(marked || (permit_new && existing_id.is_none()), "the previous backup pool is unavailable");
     if let Some(id) = &existing_id {
         verify_pool_entry(pinned.directory(), conn, id)?;
@@ -853,13 +887,25 @@ pub(crate) fn open_pool_root(
     } else {
         crate::private_fs::pin_trusted_dir(requested)?
     };
+    let keys = pool_path_keys(requested, pinned.path());
+    let evidence = collect_pool_evidence(cfg, &pinned, conn, &keys)?;
+    open_pinned_pool_root(requested, conn, pinned, keys, permit_new, evidence.as_ref())
+}
+
+fn open_pinned_pool_root(
+    requested: &Path,
+    conn: &Connection,
+    pinned: PinnedDir,
+    mut keys: Vec<String>,
+    permit_new: bool,
+    evidence: Option<&LegacyPoolEvidence>,
+) -> anyhow::Result<(PinnedDir, String)> {
     let root = pinned.directory();
-    let mut keys = pool_path_keys(requested, pinned.path());
     let reserved = pool_enrollment(conn, &keys)?;
     if let Some(enrollment) = &reserved {
         enrollment.verify(&pinned)?;
     } else {
-        validate_pool_binding(cfg, &pinned, conn, &keys, permit_new)?;
+        validate_pool_binding(&pinned, conn, &keys, permit_new, evidence)?;
     }
 
     if !root.is_file(MARKER)? {
@@ -871,7 +917,7 @@ pub(crate) fn open_pool_root(
                 ensure!(enrollment.empty, "the admitted legacy backup directory lost its marker");
                 return Ok(enrollment);
             }
-            validate_pool_binding(cfg, &pinned, tx, &keys, permit_new)?;
+            validate_pool_binding(&pinned, tx, &keys, permit_new, evidence)?;
             ensure!(
                 root.names()?.next().transpose()?.is_none(),
                 "the backup directory already holds files Chorus did not make; choose an empty or new directory"
@@ -892,7 +938,7 @@ pub(crate) fn open_pool_root(
     let enrollment = match pool_enrollment(conn, &keys)? {
         Some(enrollment) => Some(enrollment),
         None if read_pool_id(root)?.is_none() => Some(record_pool_bindings(conn, |tx| {
-            validate_pool_binding(cfg, &pinned, tx, &keys, permit_new)?;
+            validate_pool_binding(&pinned, tx, &keys, permit_new, evidence)?;
             reserve_pool_enrollment(tx, &pinned, &keys, false)
         })?),
         None => None,
@@ -909,7 +955,7 @@ pub(crate) fn open_pool_root(
     }
     let id = record_pool_bindings(conn, |tx| {
         ensure!(pool_enrollment(tx, &keys)? == enrollment, "the backup pool enrollment changed");
-        let id = validate_pool_binding(cfg, &pinned, tx, &keys, permit_new)?
+        let id = validate_pool_binding(&pinned, tx, &keys, permit_new, evidence)?
             .context("the backup pool identity was not published")?;
         verify_pool_id(&pinned, &id)?;
         if let Some(enrollment) = &enrollment {
@@ -3939,6 +3985,16 @@ fn rollback_stage_name(stamp: u64) -> String {
     format!("{UNFINISHED_PRE_MIGRATION}{stamp}.db")
 }
 
+#[cfg(test)]
+thread_local! {
+    static ROLLBACK_STAGE_PROBE: std::cell::RefCell<Option<RollbackStageProbe>> =
+        const { std::cell::RefCell::new(None) };
+    static FAIL_ROLLBACK_RETIRE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+type RollbackStageProbe = Box<dyn Fn(&Path) -> std::io::Result<()>>;
+
 fn capture_pre_migration_in(
     source: &Connection,
     pinned: &PinnedDir,
@@ -3958,63 +4014,90 @@ fn capture_pre_migration_in(
         ensure!(stamp < end, "no rollback database name is available");
         stamp += 1;
     };
-    #[cfg(unix)]
-    let file = {
-        ensure!(!work.path().starts_with(pinned.path()), "rollback capture needs private work outside the pool");
-        private_fs::sweep_abandoned_in(work.directory(), ROTATION_SCRATCH, private_fs::ABANDONED_AFTER);
-        let (mut scratch, database) = private_database_scratch(work)?;
-        #[cfg(test)]
-        BEFORE_ROLLBACK_COPY.with(|hook| {
-            if let Some(armed) = hook.borrow().as_ref() {
-                armed(pinned.path());
-            }
-        });
-        db::backup_to(source, &database)?;
-        let mut file = root.create_file(&stage)?;
-        let expected = write_captured_database(&mut scratch, &database, &mut file)?;
-        file.rewind()?;
-        ensure!(
-            digest_reader((&file).take(expected.1.saturating_add(1)))? == expected,
-            "rollback copy did not read back"
-        );
-        file
-    };
-    #[cfg(not(unix))]
-    let file = {
-        let _ = work;
-        db::backup_to(source, &pinned.path().join(&stage))?;
-        let file = root.open_existing_for_sync(&stage)?;
-        file.sync_all()?;
-        file
-    };
+    let file = root.create_rollback_stage(&stage)?;
     let id = private_fs::EntryId::of_handle(&file).context("could not identify the staged rollback database")?;
-    verify_pool_id(pinned, pool)?;
-    for candidate in stamp..=end {
-        let name = format!("pre-migrate-{candidate}.db");
-        if root.has_entry(&name)? || (candidate != stamp && root.has_entry(rollback_stage_name(candidate))?) {
-            continue;
-        }
+    let result = (|| -> anyhow::Result<()> {
         #[cfg(test)]
-        if candidate == stamp {
-            BEFORE_ROLLBACK_PUBLISH.with(|hook| {
+        ROLLBACK_STAGE_PROBE.with(|probe| -> std::io::Result<()> {
+            match probe.borrow().as_ref() {
+                Some(probe) => probe(&pinned.path().join(&stage)),
+                None => Ok(()),
+            }
+        })?;
+
+        #[cfg(unix)]
+        {
+            ensure!(!work.path().starts_with(pinned.path()), "rollback capture needs private work outside the pool");
+            private_fs::sweep_abandoned_in(work.directory(), ROTATION_SCRATCH, private_fs::ABANDONED_AFTER);
+            let (mut scratch, database) = private_database_scratch(work)?;
+            #[cfg(test)]
+            BEFORE_ROLLBACK_COPY.with(|hook| {
                 if let Some(armed) = hook.borrow().as_ref() {
-                    armed(&pinned.path().join(&name));
+                    armed(pinned.path());
                 }
             });
+            db::backup_to(source, &database)?;
+            let mut output = &file;
+            let expected = write_captured_database(&mut scratch, &database, &mut output)?;
+            output.rewind()?;
+            ensure!(
+                digest_reader((&file).take(expected.1.saturating_add(1)))? == expected,
+                "rollback copy did not read back"
+            );
         }
-        match root.publish_file_no_replace(&stage, &name, id) {
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            result => result?,
+        #[cfg(windows)]
+        {
+            let _ = work;
+            db::backup_to_held(source, &pinned.path().join(&stage), &file)?;
+            file.sync_all()?;
         }
-        if root.matches_file(&name, id).ok() != Some(true) {
-            let _ = root.rename_no_replace(&name, &stage).and_then(|()| root.sync());
-            anyhow::bail!("the staged rollback database changed during publication");
-        }
-        root.sync()?;
+        // Windows must release the no-delete-share handle for the move. Keep an open identity
+        // witness until the file has been published and checked on both sides of the move.
+        let witness = root.read(&stage)?;
+        ensure!(private_fs::EntryId::of_handle(&witness) == Some(id), "the staged rollback database changed");
+        drop(file);
         verify_pool_id(pinned, pool)?;
-        return Ok(());
+        for candidate in stamp..=end {
+            let name = format!("pre-migrate-{candidate}.db");
+            if root.has_entry(&name)? || (candidate != stamp && root.has_entry(rollback_stage_name(candidate))?) {
+                continue;
+            }
+            #[cfg(test)]
+            if candidate == stamp {
+                BEFORE_ROLLBACK_PUBLISH.with(|hook| {
+                    if let Some(armed) = hook.borrow().as_ref() {
+                        armed(&pinned.path().join(&name));
+                    }
+                });
+            }
+            match root.publish_file_no_replace(&stage, &name, id) {
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                result => result?,
+            }
+            if root.matches_file(&name, id).ok() != Some(true) {
+                let _ = root.rename_no_replace(&name, &stage).and_then(|()| root.sync());
+                anyhow::bail!("the staged rollback database changed during publication");
+            }
+            root.sync()?;
+            verify_pool_id(pinned, pool)?;
+            return Ok(());
+        }
+        anyhow::bail!("no rollback database name is available")
+    })();
+    if let Err(error) = result {
+        let cleanup = (|| -> anyhow::Result<()> {
+            if root.matches_file(&stage, id)? {
+                root.remove_file(&stage)?;
+                root.sync()?;
+            }
+            Ok(())
+        })();
+        if let Err(cleanup) = cleanup {
+            return Err(error.context(format!("removing the failed rollback stage also failed: {cleanup}")));
+        }
+        return Err(error);
     }
-    anyhow::bail!("no rollback database name is available")
+    Ok(())
 }
 
 /// Delete all but the newest [`KEEP_PRE_MIGRATION`] pre-migration snapshots. Called after a nightly
@@ -4070,7 +4153,12 @@ fn retire_rollback_file(root: &HeldDir<'_>, name: &OsStr, file: &File) -> anyhow
         return Ok(false);
     }
     let parked = rollback_stage_name(rand::random());
-    root.rename_no_replace(name, &parked)?;
+    #[cfg(test)]
+    if FAIL_ROLLBACK_RETIRE.get() {
+        return Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+            .context("could not park a rollback copy for safe retention");
+    }
+    root.rename_no_replace(name, &parked).context("could not park a rollback copy for safe retention")?;
     if root.matches_file(&parked, id).ok() != Some(true) {
         // The source changed at the native move. Preserve the file and restore its slot
         // only if it is still free.
@@ -4103,7 +4191,7 @@ fn rotate_pre_migration_in(root: &HeldDir<'_>, live_instance: &str, work: &Pinne
             .and_then(|at| at.elapsed().ok())
             .is_some_and(|age| age >= UNFINISHED_AFTER);
         if old && rollback_instance_from_held(&file, work).as_deref() == Some(live_instance) {
-            let _ = retire_rollback_file(root, &name, &file);
+            retire_rollback_file(root, &name, &file)?;
         }
     }
     if published.len() <= KEEP_PRE_MIGRATION {
@@ -4122,7 +4210,7 @@ fn rotate_pre_migration_in(root: &HeldDir<'_>, live_instance: &str, work: &Pinne
     let excess = found.len().saturating_sub(KEEP_PRE_MIGRATION);
     let mut removed = 0;
     for (name, file) in found.into_iter().take(excess) {
-        if retire_rollback_file(root, &name, &file).unwrap_or(false) {
+        if retire_rollback_file(root, &name, &file)? {
             removed += 1;
         }
     }
@@ -4190,6 +4278,102 @@ pub fn start_nightly(cfg: Config) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rollback_capture_removes_its_unreadable_failed_stage_only() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let tree = private_fs::Tree(target.join(format!("rollback-failed-stage-{:016x}", rand::random::<u64>())));
+        let (cfg, _) = data_with_one_attachment(&tree.0.join("live"));
+        let conn = db::open(&cfg.db_path()).unwrap();
+        let root = cfg.backup_dir();
+        let (_pinned, _) = open_pool_root(&cfg, &root, &conn, false).unwrap();
+        let unrelated = root.join(rollback_stage_name(1));
+        fs::write(&unrelated, b"pre-existing unfinished copy").unwrap();
+        ROLLBACK_STAGE_PROBE.with(|probe| {
+            *probe.borrow_mut() = Some(Box::new(|stage| {
+                fs::write(stage, b"injected torn database")?;
+                Err(std::io::ErrorKind::StorageFull.into())
+            }));
+        });
+        let failure = capture_pre_migration(&cfg, &conn);
+        ROLLBACK_STAGE_PROBE.with(|probe| *probe.borrow_mut() = None);
+        assert!(failure.is_err());
+        let (_, rollbacks, _) = snapshots_before_purge(&cfg);
+        assert_eq!(rollbacks.as_slice(), std::slice::from_ref(&unrelated));
+        assert_eq!(fs::read(unrelated).unwrap(), b"pre-existing unfinished copy");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rollback_capture_pins_the_stage_before_sqlite_opens_it() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let tree = private_fs::Tree(target.join(format!("rollback-stage-pin-{:016x}", rand::random::<u64>())));
+        let (cfg, _) = data_with_one_attachment(&tree.0.join("live"));
+        let conn = db::open(&cfg.db_path()).unwrap();
+        write_op(&conn, 1);
+        ROLLBACK_STAGE_PROBE.with(|probe| {
+            *probe.borrow_mut() = Some(Box::new(|stage| {
+                assert!(stage.is_file());
+                assert!(fs::rename(stage, stage.with_extension("replacement")).is_err());
+                assert!(fs::remove_file(stage).is_err());
+                Ok(())
+            }));
+        });
+        let result = capture_pre_migration(&cfg, &conn);
+        ROLLBACK_STAGE_PROBE.with(|probe| *probe.borrow_mut() = None);
+        result.unwrap();
+        let (_, published, _) = snapshots_before_purge(&cfg);
+        assert_eq!(published.len(), 1);
+        assert!(is_pre_migration_name(published[0].file_name().unwrap().to_str().unwrap()));
+        let captured = open_immutable_readonly(&published[0]).unwrap();
+        assert_eq!(instance(&captured).unwrap(), instance(&conn).unwrap());
+        assert_eq!(captured.query_row("SELECT count(*) FROM op", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+    }
+
+    #[test]
+    fn rollback_retention_reports_an_unsupported_move_and_preserves_the_images() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let tree = private_fs::Tree(target.join(format!("rollback-no-rename-{:016x}", rand::random::<u64>())));
+        let mut cfg = empty_data_dir(&tree.0.join("live"));
+        cfg.backup.dir = Some(tree.0.join("pool"));
+        let conn = db::open(&cfg.db_path()).unwrap();
+        let (pinned, _) = open_pool_root(&cfg, &cfg.backup_dir(), &conn, true).unwrap();
+        for index in 1..=KEEP_PRE_MIGRATION + 1 {
+            db::backup_to(&conn, &pinned.path().join(format!("pre-migrate-{index}.db"))).unwrap();
+        }
+        FAIL_ROLLBACK_RETIRE.set(true);
+        let failure = rotate_pre_migration(&cfg);
+        FAIL_ROLLBACK_RETIRE.set(false);
+        let error = failure.unwrap_err();
+        assert!(error.to_string().contains("could not park a rollback copy"));
+        assert_eq!(snapshots_before_purge(&cfg).1.len(), KEEP_PRE_MIGRATION + 1);
+        assert_eq!(rotate_pre_migration(&cfg).unwrap(), 1);
+    }
+
+    #[test]
+    fn legacy_pool_evidence_does_not_hold_the_live_sqlite_writer() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let tree = private_fs::Tree(target.join(format!("legacy-pool-outside-writer-{:016x}", rand::random::<u64>())));
+        let (cfg, _) = data_with_one_attachment(&tree.0.join("live"));
+        create(&cfg, None).unwrap();
+        let conn = db::open(&cfg.db_path()).unwrap();
+        db::set_meta(&conn, &pool_identity_key(&cfg.backup_dir()), UNKNOWN_POOL).unwrap();
+        let path = cfg.db_path();
+        let probes = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counter = probes.clone();
+        BEFORE_LEGACY_EVIDENCE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |_| {
+                let other = Connection::open(&path).unwrap();
+                other.busy_timeout(Duration::ZERO).unwrap();
+                other.execute_batch("BEGIN IMMEDIATE; ROLLBACK").expect("evidence must leave the writer free");
+                counter.set(counter.get() + 1);
+            }));
+        });
+        let result = open_pool_root(&cfg, &cfg.backup_dir(), &conn, false);
+        BEFORE_LEGACY_EVIDENCE.with(|hook| *hook.borrow_mut() = None);
+        result.unwrap();
+        assert_eq!(probes.get(), 1);
+    }
 
     #[test]
     fn pool_enrollment_recovers_at_every_publication_step() {
@@ -8344,7 +8528,8 @@ mod tests {
                     fs::rename(&replacement, path).unwrap();
                 }));
             });
-            let accepted = legacy_pool_evidence(pinned.directory(), &live_db, &live.server.data_dir);
+            let installed = instance(&live_db).unwrap();
+            let accepted = legacy_pool_evidence(pinned.directory(), installed.as_deref(), &live.server.data_dir);
             BEFORE_LEGACY_EVIDENCE.with(|hook| *hook.borrow_mut() = None);
             assert!(!accepted.unwrap(), "the replacement's installation ID proves nothing about the opened pool");
         }

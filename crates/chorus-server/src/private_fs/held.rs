@@ -226,6 +226,18 @@ impl<'parent> HeldDir<'parent> {
         super::create_private_file(&self.path.join(name))
     }
 
+    /// The rollback database uses a pathname in SQLite. Windows keeps the new entry pinned
+    /// against deletion or rename until that write finishes.
+    pub(crate) fn create_rollback_stage(&self, name: &str) -> io::Result<File> {
+        #[cfg(windows)]
+        {
+            let name = component(name.as_ref())?;
+            super::windows::create_private_file_pinned(&self.path.join(name))
+        }
+        #[cfg(not(windows))]
+        self.create_file(name)
+    }
+
     pub(crate) fn remove_file(&self, name: impl AsRef<OsStr>) -> io::Result<bool> {
         let name = component(name.as_ref())?;
         match exists(self.kind(name))? {
