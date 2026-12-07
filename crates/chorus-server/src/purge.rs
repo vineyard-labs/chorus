@@ -93,11 +93,12 @@ fn blobs_of(conn: &Connection, ids: &[String]) -> anyhow::Result<BTreeSet<String
 /// same file either. The backup pool is a second copy of the same bytes (D-443): its removal is
 /// owed in the durable pool queue from the purge's commit, and settled by the queue's batch retry
 /// (round 4 finding 1, round 6 item 2).
-pub(crate) fn drop_unused_blob(
+fn decide_live_blob(
     cfg: &Config,
     conn: &Connection,
     hash: &str,
     going: &[String],
+    ticket: Option<&str>,
     named: &mut Option<std::collections::HashSet<String>>,
 ) -> anyhow::Result<bool> {
     let path = crate::blobs::valid_hash(hash).then(|| crate::blobs::sharded(&cfg.blob_dir(), hash));
@@ -109,6 +110,7 @@ pub(crate) fn drop_unused_blob(
         if !crate::blobs::destination_may_go(&tx, hash, going, named.as_ref())? {
             // the file stays: if the row names a going account, hand it to one that still claims it
             crate::blobs::reattribute_uploader(&tx, hash, going)?;
+            decide_pool_ticket(&tx, ticket, false)?;
             // ... and keep it: without this the update rolled back with the transaction (round 3
             // finding 5)
             tx.commit()?;
@@ -131,6 +133,7 @@ pub(crate) fn drop_unused_blob(
                 rusqlite::params_from_iter(args),
             )?;
         }
+        decide_pool_ticket(&tx, ticket, true)?;
         tx.commit()?;
     }
     if let Some(p) = &path {
@@ -145,6 +148,17 @@ pub(crate) fn drop_unused_blob(
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+pub(crate) fn drop_unused_blob(
+    cfg: &Config,
+    conn: &Connection,
+    hash: &str,
+    going: &[String],
+    named: &mut Option<std::collections::HashSet<String>>,
+) -> anyhow::Result<bool> {
+    decide_live_blob(cfg, conn, hash, going, None, named)
 }
 
 /// Refuse to erase an admin account (the owner's): a mistyped id must not take it.
@@ -172,27 +186,14 @@ const SCRUB: &str = "purge_scrub";
 /// that reported part of the job and can never complete it.
 const PENDING: &str = "purge_pending";
 
-/// `server_meta` key prefix of the durable pool queue: one row `purge_pool_owed:<hash>` per hash
-/// whose copy in the backup pool a committed purge still owes a removal (round 5 rule 2, round 6
-/// item 2). It is **append-only across purges**: a purge adds its own candidates in the same
-/// transaction that commits it, and a new purge never replaces or clears what an earlier one still
-/// owes. The backup module settles a row only after it proves the configured destination and
-/// completes cleanup and its durability barrier, or proves the destination was never used.
-/// The purge's live file phase can also settle a row whose live bytes are still used.
-/// These hashes and their queue timestamps are declared in the data-location registry.
+/// One scoped ticket per (origin, run, hash). An old hash-only key in the same range is
+/// unresolved. The live decision promotes or cancels only its own provisional ticket.
 const POOL_OWED: &str = "purge_pool_owed:";
-
-/// The end of [`POOL_OWED`]'s key range (`;` follows `:`), so the queue is read off the key index.
 const POOL_OWED_END: &str = "purge_pool_owed;";
-
-/// The round-5 build's spelling of the queue, one JSON list under this key. That build was never
-/// deployed or merged, but a test install may have run it: the first retry converts its list into
-/// rows (each row first, the old key last, so a crash in between converts again).
 const POOL_OWED_LEGACY: &str = "purge_pool_owed";
-
-/// Fair-retry cursor holding the last attempted hash from `purge_pool_owed:<hash>`. Strictly after
-/// `POOL_OWED_END` (`'_'` > `';'`) so it sits outside the owed-row key range (Astra D7 final M7).
 const POOL_OWED_CURSOR: &str = "purge_pool_owed_cursor";
+const PROVISIONAL: &str = "pending";
+const READY: &str = "ready";
 
 pub(crate) fn has_pool_work(conn: &Connection) -> anyhow::Result<bool> {
     Ok(conn.query_row(
@@ -202,96 +203,86 @@ pub(crate) fn has_pool_work(conn: &Connection) -> anyhow::Result<bool> {
     )?)
 }
 
-/// How many owed hashes one retry settles: what the start does before it serves, under one pool
-/// claim and one keep set; the nightly loop's background pass continues in batches of the same size
-/// (round 6 item 2). Public for the backlog test.
+/// How many owed tickets one startup pass can attempt under one claim and keep set.
 #[doc(hidden)]
 pub const POOL_OWED_BATCH: usize = 256;
-
-/// How long one background pass keeps taking batches before it leaves the rest to the next minute.
 const POOL_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// The first `limit` owed hashes, in key order (`None`: all of them).
-fn read_pool_owed(conn: &Connection, limit: Option<usize>) -> anyhow::Result<Vec<String>> {
-    read_pool_owed_after(conn, None, limit)
+fn ticket_range(origin: &str) -> (String, String) {
+    (format!("{POOL_OWED}{origin}:"), format!("{POOL_OWED}{origin};"))
 }
 
-/// Up to `limit` owed hashes strictly after `after_hash` in key order (`None`: from the start).
-fn read_pool_owed_after(
-    conn: &Connection,
-    after_hash: Option<&str>,
-    limit: Option<usize>,
-) -> anyhow::Result<Vec<String>> {
-    let after_key = match after_hash {
-        Some(hash) if !hash.is_empty() => format!("{POOL_OWED}{hash}"),
-        _ => POOL_OWED.to_string(),
-    };
-    let limit = limit.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
-    let mut st = conn.prepare(
-        "SELECT substr(key, length(?1) + 1) FROM server_meta WHERE key > ?2 AND key < ?3 ORDER BY key LIMIT ?4",
-    )?;
-    Ok(st.query_map(params![POOL_OWED, after_key, POOL_OWED_END, limit], |r| r.get(0))?.collect::<Result<_, _>>()?)
+/// An enrollment holding the writer reservation has proved this exact root empty before
+/// introducing the first pool. No pre-purge copy could be there, including for a live phase
+/// that has yet to resolve its provisional ticket.
+pub(crate) fn acknowledge_unused_at_admission(tx: &Connection, origin: &str) -> anyhow::Result<()> {
+    if origin.starts_with("unused.") {
+        let (start, end) = ticket_range(origin);
+        tx.execute("DELETE FROM server_meta WHERE key > ?1 AND key < ?2", params![start, end])?;
+    }
+    Ok(())
 }
 
-/// Add the hashes this purge's commit may owe a pool removal for: every stored file the file phase
-/// re-checks, and the destination of each unfinished upload. Called inside the purge's own
-/// transaction, so the queue is durable before the first unlink and a crash leaves the retry; a row
-/// already there is left as it is (round 5 rule 2).
-fn owe_pool_copies(conn: &Connection, hashes: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
-    let mut st = conn.prepare("INSERT OR IGNORE INTO server_meta(key, value) VALUES (?1 || ?2, ?3)")?;
-    let at = crate::now_ms().to_string();
-    for hash in hashes {
+fn read_pool_batch(conn: &Connection, origin: &str, cursor: Option<&str>) -> anyhow::Result<Vec<String>> {
+    let (start, end) = ticket_range(origin);
+    let after = cursor.filter(|key| key.starts_with(&start)).unwrap_or(&start);
+    let mut st =
+        conn.prepare("SELECT key FROM server_meta WHERE key > ?1 AND key < ?2 AND value = ?3 ORDER BY key LIMIT ?4")?;
+    Ok(st.query_map(params![after, end, READY, POOL_OWED_BATCH as i64], |r| r.get(0))?.collect::<Result<_, _>>()?)
+}
+
+fn ticket_hash(key: &str) -> &str {
+    key.rsplit_once(':').map_or(key, |(_, hash)| hash)
+}
+
+fn write_pool_tickets(conn: &Connection, pending: &Pending) -> anyhow::Result<()> {
+    let mut st = conn.prepare("INSERT OR IGNORE INTO server_meta(key, value) VALUES (?1, ?2)")?;
+    for hash in pending.pool_candidates().into_iter().chain(pending.deleted.iter().cloned()) {
         if crate::blobs::valid_hash(&hash) {
-            st.execute(params![POOL_OWED, hash, at])?;
+            if let Some(key) = pending.pool_ticket(&hash) {
+                st.execute(params![key, PROVISIONAL])?;
+            } else {
+                // A legacy record has no historical origin. Its unresolved work survives even
+                // when today's file phase keeps the live bytes.
+                st.execute(params![format!("{POOL_OWED}{hash}"), pending.at.to_string()])?;
+            }
         }
     }
     Ok(())
 }
 
-fn delete_owed_rows(tx: &Connection, hashes: &[String]) -> anyhow::Result<()> {
-    if !hashes.is_empty() {
-        let mut st = tx.prepare("DELETE FROM server_meta WHERE key = ?1 || ?2")?;
-        for hash in hashes {
-            st.execute(params![POOL_OWED, hash])?;
+fn decide_pool_ticket(tx: &Connection, ticket: Option<&str>, removed: bool) -> anyhow::Result<()> {
+    if let Some(ticket) = ticket {
+        if removed {
+            tx.execute("UPDATE server_meta SET value = ?1 WHERE key = ?2", params![READY, ticket])?;
+        } else {
+            tx.execute("DELETE FROM server_meta WHERE key = ?1 AND value = ?2", params![ticket, PROVISIONAL])?;
         }
     }
     Ok(())
 }
 
-/// Forget settled hashes, in one transaction, leaving every other row and the cursor where they are.
-fn settle_pool_owed(conn: &Connection, hashes: &[String]) -> anyhow::Result<()> {
-    if hashes.is_empty() {
-        return Ok(());
-    }
-    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    delete_owed_rows(&tx, hashes)?;
-    tx.commit()?;
-    Ok(())
-}
-
-/// Forget settled hashes and update [`POOL_OWED_CURSOR`] atomically in one transaction, leaving
-/// every other row where it is.
+/// The ready ticket key is never reused. A retry can forget only the specific keys it read,
+/// even when an overlapping purge queues the same hash again.
 fn settle_pool_owed_and_cursor(
     conn: &Connection,
     pool: &Path,
     generation: i64,
-    hashes: &[String],
+    tickets: &[&str],
     next_cursor: Option<&str>,
 ) -> anyhow::Result<()> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    // Another retry can finish the last row while this one is still on disk. A pool switch and a
-    // new purge can then queue the same hash again. Only the selected pool's batch may settle it.
     if !crate::backup::purge_pool_is_selected(&tx, pool)? || crate::backup::generation(&tx)? != generation {
         return Ok(());
     }
-    delete_owed_rows(&tx, hashes)?;
-    match next_cursor {
-        Some(hash) => {
-            tx.execute(
-                "INSERT OR REPLACE INTO server_meta(key, value) VALUES (?1, ?2)",
-                params![POOL_OWED_CURSOR, hash],
-            )?;
+    {
+        let mut delete = tx.prepare("DELETE FROM server_meta WHERE key = ?1 AND value = ?2")?;
+        for ticket in tickets {
+            delete.execute(params![ticket, READY])?;
         }
+    }
+    match next_cursor {
+        Some(key) => crate::db::set_meta(&tx, POOL_OWED_CURSOR, key)?,
         None => {
             tx.execute("DELETE FROM server_meta WHERE key = ?1", [POOL_OWED_CURSOR])?;
         }
@@ -300,11 +291,17 @@ fn settle_pool_owed_and_cursor(
     Ok(())
 }
 
-/// Turn the round-5 JSON list (if a test install left one) into rows.
+/// Keep a malformed legacy list verbatim. Valid lists convert atomically to unresolved rows.
 fn convert_legacy_pool_owed(conn: &Connection) -> anyhow::Result<()> {
     let Some(raw) = crate::db::meta(conn, POOL_OWED_LEGACY)? else { return Ok(()) };
-    let hashes: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
-    owe_pool_copies(conn, hashes)?;
+    let Ok(hashes) = serde_json::from_str::<Vec<String>>(&raw) else { return Ok(()) };
+    if hashes.iter().any(|hash| !crate::blobs::valid_hash(hash)) {
+        return Ok(());
+    }
+    let mut st = conn.prepare("INSERT OR IGNORE INTO server_meta(key, value) VALUES (?1, 'legacy')")?;
+    for hash in hashes {
+        st.execute([format!("{POOL_OWED}{hash}")])?;
+    }
     conn.execute("DELETE FROM server_meta WHERE key = ?1", [POOL_OWED_LEGACY])?;
     Ok(())
 }
@@ -329,22 +326,28 @@ fn retry_pool_owed_pass(cfg: &Config, conn: &Connection, allow_wrap: bool) -> an
     let pool = crate::backup::selected_purge_pool(cfg, &tx)?;
     let generation = crate::backup::generation(&tx)?;
     convert_legacy_pool_owed(&tx)?;
+    let origin = crate::backup::purge_pool_origin(&tx, &pool)?;
     let cursor = crate::db::meta(&tx, POOL_OWED_CURSOR)?;
-    let mut batch = read_pool_owed_after(&tx, cursor.as_deref(), Some(POOL_OWED_BATCH))?;
+    let mut batch = read_pool_batch(&tx, &origin, cursor.as_deref())?;
     if batch.is_empty() && cursor.is_some() {
         tx.execute("DELETE FROM server_meta WHERE key = ?1", [POOL_OWED_CURSOR])?;
         if allow_wrap {
-            batch = read_pool_owed_after(&tx, None, Some(POOL_OWED_BATCH))?;
+            batch = read_pool_batch(&tx, &origin, None)?;
         }
     }
     tx.commit()?;
     if batch.is_empty() {
         return Ok(PoolBatchResult { attempted: 0, reached_end: true });
     }
-    let settled = crate::backup::drop_purged_pool_blobs(&pool, conn, &batch);
+    let mut hashes: Vec<_> = batch.iter().map(|key| ticket_hash(key).to_owned()).collect();
+    hashes.sort_unstable();
+    hashes.dedup();
+    let settled: std::collections::HashSet<_> =
+        crate::backup::drop_purged_pool_blobs(&pool, conn, &origin, &hashes).into_iter().collect();
+    let receipts: Vec<_> = batch.iter().map(String::as_str).filter(|key| settled.contains(ticket_hash(key))).collect();
     let reached_end = batch.len() < POOL_OWED_BATCH;
     let next_cursor = if reached_end { None } else { batch.last().map(String::as_str) };
-    settle_pool_owed_and_cursor(conn, &pool, generation, &settled, next_cursor)?;
+    settle_pool_owed_and_cursor(conn, &pool, generation, &receipts, next_cursor)?;
     Ok(PoolBatchResult { attempted: batch.len(), reached_end })
 }
 
@@ -380,7 +383,13 @@ pub fn drain_pool_owed(cfg: &Config) {
 
 /// What the durable pool queue still owes (`/admin/health`, and the tests that drive it).
 pub fn pool_owed(conn: &Connection) -> anyhow::Result<Vec<String>> {
-    read_pool_owed(conn, None)
+    let mut st = conn.prepare("SELECT key FROM server_meta WHERE key > ?1 AND key < ?2 ORDER BY key")?;
+    let mut hashes = st
+        .query_map(params![POOL_OWED, POOL_OWED_END], |row| row.get::<_, String>(0))?
+        .map(|key| key.map(|key| ticket_hash(&key).to_owned()))
+        .collect::<Result<Vec<_>, _>>()?;
+    hashes.sort_unstable();
+    Ok(hashes)
 }
 
 /// What [`PENDING`] holds. `run` names this purge so its audit line is written once however many
@@ -388,6 +397,9 @@ pub fn pool_owed(conn: &Connection) -> anyhow::Result<Vec<String>> {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Pending {
     pub run: String,
+    /// New records freeze the origin at commit. Missing means an origin-less legacy record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_origin: Option<String>,
     pub at: i64,
     pub asked: String,
     pub ids: Vec<String>,
@@ -411,6 +423,10 @@ pub struct Pending {
 }
 
 impl Pending {
+    fn pool_ticket(&self, hash: &str) -> Option<String> {
+        self.pool_origin.as_ref().map(|origin| format!("{POOL_OWED}{origin}:{}:{hash}", self.run))
+    }
+
     /// The hashes this purge's commit may owe a pool removal for: every stored file its file phase
     /// will re-check, plus the destination of each unfinished upload, queued in the commit's own
     /// transaction (round 5 rule 2). Owed pool work itself is *not* part of this record: it lives in
@@ -557,6 +573,7 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
         // or a failure in them (D-462). Files are `blob_cleanup`'s, as D1's sweep retries those.
         let pending = Pending {
             run: format!("{:016x}{:016x}", rand::random::<u64>(), rand::random::<u64>()),
+            pool_origin: Some(crate::backup::purge_pool_origin(&tx, &crate::backup::selected_purge_pool(cfg, &tx)?)?),
             at: crate::now_ms(),
             asked: asked.into(),
             ids: ids.clone(),
@@ -580,7 +597,7 @@ pub fn run(cfg: &Config, conn: &mut Connection, target: &Target, asked: &str) ->
         };
         // the pool copies this purge may owe, before its record can be replaced by another purge's
         // (round 5 rule 2): the file phase settles each one it does not owe
-        owe_pool_copies(&tx, pending.pool_candidates())?;
+        write_pool_tickets(&tx, &pending)?;
         crate::db::set_meta(&tx, PENDING, &serde_json::to_string(&pending)?)?;
         crate::db::set_meta(&tx, SCRUB, &format!("generation:{generation}"))?;
         // Everything the uploads could own is recorded: uploads may go on again while the
@@ -659,8 +676,10 @@ fn finish_recorded(cfg: &Config, conn: &Connection, recorded: &Pending) -> anyho
     let claimed = {
         let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
         let current = read_pending(&tx)?.filter(|current| current.run == recorded.run);
-        if let Some(pending) = &current {
-            owe_pool_copies(&tx, pending.pool_candidates().into_iter().chain(pending.deleted.iter().cloned()))?;
+        if let Some(pending) = &current
+            && pending.pool_origin.is_none()
+        {
+            write_pool_tickets(&tx, pending)?;
         }
         tx.commit()?;
         current
@@ -701,14 +720,9 @@ fn finish_recorded(cfg: &Config, conn: &Connection, recorded: &Pending) -> anyho
             if name == hash {
                 // the shared destination is a stored file: the one "who still needs these bytes"
                 // rule decides, never this loop (D-456)
-                if drop_unused_blob(cfg, conn, &hash, &pending.authors, &mut named)? {
-                    // the pool's copy goes with the live file: its row, owed since the commit, is
-                    // the queue's batch retry's to settle (round 5 rule 2, round 6 item 2)
+                let ticket = pending.pool_ticket(&hash);
+                if decide_live_blob(cfg, conn, &hash, &pending.authors, ticket.as_deref(), &mut named)? {
                     pending.deleted.push(hash.clone());
-                } else {
-                    // the live bytes stay (a survivor still needs them): not purged content, so the
-                    // queue entry this purge committed is settled without unlinking
-                    settle_pool_owed(conn, std::slice::from_ref(&hash))?;
                 }
                 crate::blobs::cleanup_done(conn, &hash, &account, &file)?;
             } else {
@@ -732,13 +746,9 @@ fn finish_recorded(cfg: &Config, conn: &Connection, recorded: &Pending) -> anyho
     // Each hash is dropped and forgotten from `pending.blobs` before the next: an error on a later
     // hash must not replay an earlier one onto a survivor's post-purge re-upload (round 4 finding 9a).
     while let Some(h) = pending.blobs.first().cloned() {
-        if drop_unused_blob(cfg, conn, &h, &pending.authors, &mut named)? {
-            // ... and its pool copy stays owed in the durable queue, never in a hope that a later
-            // backup succeeds (round 5 rule 2): the batch retry after this phase removes it
+        let ticket = pending.pool_ticket(&h);
+        if decide_live_blob(cfg, conn, &h, &pending.authors, ticket.as_deref(), &mut named)? {
             pending.deleted.push(h.clone());
-        } else {
-            // the live bytes stay: the queue entry is not purged content any more
-            settle_pool_owed(conn, std::slice::from_ref(&h))?;
         }
         pending.blobs.retain(|x| x != &h);
         save_pending(conn, &pending)?;
@@ -978,8 +988,8 @@ pub fn state(conn: &Connection) -> anyhow::Result<Value> {
         })),
         // round 5 rule 2: pool copies owed by this or an earlier purge, in their own durable queue
         "pool_owed": conn.query_row(
-            "SELECT count(*) FROM server_meta WHERE key > ?1 AND key < ?2",
-            params![POOL_OWED, POOL_OWED_END],
+            "SELECT count(*) FROM server_meta WHERE (key > ?1 AND key < ?2) OR key = ?3",
+            params![POOL_OWED, POOL_OWED_END, POOL_OWED_LEGACY],
             |r| r.get::<_, i64>(0),
         )?,
         "last_error": crate::db::meta(conn, "purge_last_error")?.filter(|e| !e.is_empty()),
@@ -1078,6 +1088,51 @@ mod tests {
             .unwrap();
         assert!(!pending(&conn).unwrap(), "the record is finished");
         assert_eq!(pool_owed(&conn).unwrap(), vec![deleted], "its pool copy stays owed to the queue");
+    }
+
+    #[test]
+    fn retaining_live_bytes_cancels_only_this_runs_provisional_ticket() {
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        let hash = "a".repeat(64);
+        let origin = "id.pool_a".to_string();
+        let pending = Pending {
+            run: "new".into(),
+            pool_origin: Some(origin.clone()),
+            blobs: vec![hash.clone()],
+            ..Pending::default()
+        };
+        let key = pending.pool_ticket(&hash).unwrap();
+        let older = format!("{POOL_OWED}{origin}:older:{hash}");
+        let elsewhere = format!("{POOL_OWED}id.pool_b:other:{hash}");
+        let legacy = format!("{POOL_OWED}{hash}");
+        for unresolved_or_ready in [&older, &elsewhere, &legacy] {
+            crate::db::set_meta(&conn, unresolved_or_ready, READY).unwrap();
+        }
+        write_pool_tickets(&conn, &pending).unwrap();
+        decide_pool_ticket(&conn, Some(&key), false).unwrap();
+        assert_eq!(crate::db::meta(&conn, &key).unwrap(), None);
+        assert_eq!(pool_owed(&conn).unwrap(), vec![hash.clone(); 3]);
+
+        write_pool_tickets(&conn, &pending).unwrap();
+        decide_pool_ticket(&conn, Some(&key), true).unwrap();
+        decide_pool_ticket(&conn, Some(&key), false).unwrap();
+        assert_eq!(crate::db::meta(&conn, &key).unwrap().as_deref(), Some(READY));
+        assert_eq!(read_pool_batch(&conn, &origin, None).unwrap(), [key, older]);
+        assert_eq!(read_pool_batch(&conn, "id.pool_b", None).unwrap(), [elsewhere]);
+    }
+
+    #[test]
+    fn malformed_legacy_pool_debt_survives_conversion_and_is_visible() {
+        let mut conn = crate::db::open_memory().unwrap();
+        crate::db::migrate(&mut conn).unwrap();
+        for raw in ["truncated", r#"["bad hash"]"#] {
+            crate::db::set_meta(&conn, POOL_OWED_LEGACY, raw).unwrap();
+            convert_legacy_pool_owed(&conn).unwrap();
+            assert_eq!(crate::db::meta(&conn, POOL_OWED_LEGACY).unwrap().as_deref(), Some(raw));
+            assert!(has_pool_work(&conn).unwrap());
+            assert_eq!(state(&conn).unwrap()["pool_owed"], 1);
+        }
     }
 
     #[test]

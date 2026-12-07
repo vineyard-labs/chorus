@@ -831,6 +831,7 @@ fn a_later_blob_error_does_not_leave_an_earlier_hash_to_replay() {
         );
     }
     let pending = purge::Pending {
+        pool_origin: None,
         run: "r9a".into(),
         at: NOW,
         asked: "message".into(),
@@ -883,6 +884,7 @@ fn a_later_upload_error_does_not_leave_an_earlier_file_to_replay() {
     }
     let entry = |h: &str, n: &str| (h.to_string(), B.to_string(), n.to_string());
     let pending = purge::Pending {
+        pool_origin: None,
         run: "r9b".into(),
         at: NOW,
         asked: "account".into(),
@@ -3417,6 +3419,13 @@ fn every_file_the_server_writes_is_registered() {
     assert!(unregistered.is_empty(), "files in no data_locations::FILES entry: {unregistered:?}");
 }
 
+fn queue_fixture_ticket(conn: &Connection, pool: &Path, hash: &str) {
+    let marker = fs::read_to_string(pool.join(".chorus-pool-id")).unwrap();
+    let id = marker.trim().rsplit(':').next().unwrap();
+    let key = format!("purge_pool_owed:id.{id}:fixture:{hash}");
+    exec(conn, "INSERT INTO server_meta(key, value) VALUES (?1, 'ready')", [key]);
+}
+
 /// Round 6 item 2 (round 5 review finding 3): a large owed-pool backlog must not hold up the start.
 /// The queue is one durable row per hash; the start drains one bounded batch under ONE exclusive pool
 /// claim and ONE `pool_references()` keep set, leaves every other row in place, and the nightly
@@ -3443,7 +3452,7 @@ fn a_pool_backlog_drains_in_bounded_batches_under_one_claim_and_keep_set() {
     }
     // what busy purges leave: one durable row per owed hash
     for (hash, _) in &owed {
-        exec(&c, "INSERT INTO server_meta(key, value) VALUES ('purge_pool_owed:' || ?1, '0')", [hash]);
+        queue_fixture_ticket(&c, &pool, hash);
     }
     let still_owed = || purge::pool_owed(&c).unwrap();
     assert_eq!(still_owed().len(), batch + extra);
@@ -3496,7 +3505,7 @@ fn permanently_blocked_head_hashes_do_not_starve_later_owed_pool_files() {
         let hash = format!("00{:062x}", i);
         let target_as_dir = pool.join("blobs").join(&hash[..2]).join(&hash[2..4]).join(&hash);
         fs::create_dir_all(&target_as_dir).unwrap();
-        exec(&c, "INSERT INTO server_meta(key, value) VALUES ('purge_pool_owed:' || ?1, '0')", [&hash]);
+        queue_fixture_ticket(&c, &pool, &hash);
         blocked.push((hash, target_as_dir));
     }
 
@@ -3504,7 +3513,7 @@ fn permanently_blocked_head_hashes_do_not_starve_later_owed_pool_files() {
     let tail_file = pool.join("blobs").join(&tail_hash[..2]).join(&tail_hash[2..4]).join(&tail_hash);
     fs::create_dir_all(tail_file.parent().unwrap()).unwrap();
     fs::write(&tail_file, b"zqxblockedtail bytes").unwrap();
-    exec(&c, "INSERT INTO server_meta(key, value) VALUES ('purge_pool_owed:' || ?1, '0')", [&tail_hash]);
+    queue_fixture_ticket(&c, &pool, &tail_hash);
 
     // Call background drain repeatedly: the tail file must be removed while all 256 failing
     // head entries remain queued.
@@ -3521,7 +3530,7 @@ fn permanently_blocked_head_hashes_do_not_starve_later_owed_pool_files() {
 }
 
 /// Round 6 item 2: the round-5 build's queue was one JSON list under `purge_pool_owed`. It was never
-/// deployed, but a test install may hold one: the first retry turns it into rows and finishes them.
+/// deployed, but a test install may hold one: the first retry turns it into unresolved rows and leaves the bytes in place.
 #[test]
 fn a_round5_json_pool_queue_is_carried_into_rows() {
     let w = world();
@@ -3538,8 +3547,8 @@ fn a_round5_json_pool_queue_is_carried_into_rows() {
     exec(&c, "INSERT INTO server_meta(key, value) VALUES ('purge_pool_owed', ?1)", [json!([hash]).to_string()]);
 
     purge::finish_if_pending(&cfg, &c);
-    assert!(!file.exists(), "the round-5 queue's owed copy was forgotten");
-    assert_pool_debt_after_cleanup(&c, &[&hash]);
+    assert_eq!(fs::read(file).unwrap(), body, "the current pool cannot prove the debt originated there");
+    assert_eq!(purge::pool_owed(&c).unwrap(), vec![hash]);
     let legacy: Option<String> =
         c.query_row("SELECT value FROM server_meta WHERE key = 'purge_pool_owed'", [], |r| r.get(0)).ok();
     assert!(legacy.is_none(), "the round-5 list stays behind after it was carried over");
@@ -3549,9 +3558,9 @@ fn a_round5_json_pool_queue_is_carried_into_rows() {
 /// carries it; the records that can exist are the integration build's (`28188d4a`, which owes no
 /// pool rows at all) and none from the live server (its build writes no pending record; it holds no
 /// `purge_*` key). A record exactly as the integration build serializes it, with no queue row, must
-/// still be completed: the live file, its pool copy, the audit line and the record itself.
+/// finish the live phase, audit and record, while keeping the unresolved pool copy queued.
 #[test]
-fn a_pending_purge_the_integration_build_wrote_is_finished_with_its_pool_copy() {
+fn a_pending_purge_the_integration_build_wrote_is_finished_with_unresolved_pool_debt() {
     let mut w = world();
     let body: &[u8] = b"zqxmblob the attached bytes";
     let hash = format!("{:x}", Sha256::digest(body));
@@ -3570,7 +3579,8 @@ fn a_pending_purge_the_integration_build_wrote_is_finished_with_its_pool_copy() 
     purge::run(&cfg, &mut w.c, &purge::Target::Message(M.into()), "integration build").unwrap_err();
     let raw: String =
         w.c.query_row("SELECT value FROM server_meta WHERE key = 'purge_pending'", [], |r| r.get(0)).unwrap();
-    let ours: Value = serde_json::from_str(&raw).unwrap();
+    let mut ours: Value = serde_json::from_str(&raw).unwrap();
+    assert!(ours.as_object_mut().unwrap().remove("pool_origin").is_some());
     // 28188d4a's `Pending`: these fields, in this order (`deleted` and `exports_done` default)
     let fields = ["run", "at", "asked", "ids", "authors", "account", "blobs", "uploads", "deleted", "exports_done"];
     let mut ours_fields: Vec<&str> = ours.as_object().unwrap().keys().map(String::as_str).collect();
@@ -3601,8 +3611,8 @@ fn a_pending_purge_the_integration_build_wrote_is_finished_with_its_pool_copy() 
     purge::finish_if_pending(&cfg, &w.c);
     assert!(!purge::pending(&w.c).unwrap(), "the integration build's record was not finished");
     assert!(files_with(&w.data(), "zqxmblob").is_empty(), "the live file outlived the finished purge");
-    assert!(!pooled.exists(), "the integration build's record left its attachment in the backup pool");
-    assert_pool_debt_after_cleanup(&w.c, &[&hash]);
+    assert_eq!(fs::read(pooled).unwrap(), body, "the record does not prove the pool origin");
+    assert_eq!(purge::pool_owed(&w.c).unwrap(), vec![hash]);
     let log = fs::read_to_string(w.data().join("purge.log")).unwrap();
     assert_eq!(log.lines().filter(|line| line.contains("integration build")).count(), 1, "{log}");
 }

@@ -666,12 +666,11 @@ pub const TABLES: &[Table] = &[
                  and the identity cache's generation token (ACCESS-0, D-448) (no content); legacy keys \
                  from the parked offsite uploader (D-466) - `offsite_receipts`, \
                  `offsite_last_failure_at`, `offsite_last_failure_kind` and `offsite_publishing_since` - keep \
-                 only object keys, sizes, digests and times, and a purge clears them; the `purge_pool_owed:<hash>` \
-                 keys are the durable queue of blob hashes whose copy in the backup pool a purge still owes a \
-                 retry (round 5 rule 2, round 6: one row per hash, value the time it was queued): hashes only, \
-                 append-only across purges, and only the retry that settles a hash removes its row, so no \
-                 purge's erase rule touches it; `purge_pool_owed_cursor` tracks the last attempted hash so \
-                 failing head rows do not starve later queued hashes (Astra D7 final M7); \
+                 only object keys, sizes, digests and times, and a purge clears them; the durable pool queue \
+                 keeps `purge_pool_owed:<origin>:<run>:<hash>` tickets with pending or ready state, plus legacy \
+                 `purge_pool_owed:<hash>` rows and the legacy JSON list when origin is unproven; origin is an \
+                 opaque pool ID or a path digest, run is random and hash identifies a blob; no purge erase \
+                 rule touches this queue; `purge_pool_owed_cursor` tracks the last attempted scoped ticket; \
                  `backup_pool_initialized:<hash>` binds a SHA-256 key of each backup path to its random pool ID or an \
                  unresolved legacy pool; `backup_pool_identity_tracking` records whether every destination has been \
                  tracked since installation, so unmounted mountpoints cannot acknowledge owed cleanup; \
@@ -1025,7 +1024,7 @@ pub const FILES: &[Location] = &[
              (round 5 rule 1): one leaves when the last snapshot naming it rotates out (rotation reclaims the \
              pool), and a purge removes a purged attachment's copy as it removes the live file (Astra R6-7); a \
              snapshot that still names it keeps its copy, and a copy a busy or recovery-blocked pool would not yield stays in the \
-             purge's durable queue (a `server_meta.purge_pool_owed:<hash>` row) until the retry removes it",
+             purge's durable queue (a `server_meta.purge_pool_owed:<origin>:<run>:<hash>` ticket) until the retry removes it",
         ),
         backup: InBackup::No("it is the backup"),
     },
@@ -1712,13 +1711,15 @@ mod tests {
     /// hashes only, declared here, and no purge's erase rule touches it - only the retry that
     /// settles a hash removes one, so a purge can never clear another purge's owed copy.
     #[test]
-    fn the_purge_pool_queue_is_registered_and_holds_only_hashes() {
+    fn the_purge_pool_queue_is_registered_and_holds_only_metadata() {
         let meta = TABLES.iter().find(|t| t.name == "server_meta").expect("server_meta is declared");
         assert!(meta.content.is_empty(), "the queue holds hashes, not content");
         let described = meta.plain.iter().find(|(col, _)| *col == "value").map(|(_, what)| *what).unwrap_or("");
         assert!(described.contains("purge_pool_owed:<hash>"), "the durable pool queue is declared: {described}");
-        assert!(described.contains("one row per hash"), "each owed hash is its own row (round 6): {described}");
-        assert!(described.contains("hashes only") && described.contains("append-only"), "{described}");
+        assert!(
+            described.contains("purge_pool_owed:<origin>:<run>:<hash>"),
+            "scoped tickets are declared: {described}"
+        );
         let Erase::Rules(rules) = meta.erase else { panic!("server_meta has erase rules") };
         assert!(
             !rules.iter().any(|rule| rule.sql.contains("purge_pool_owed")),

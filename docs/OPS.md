@@ -211,25 +211,23 @@ Four questions a local backup answers, kept apart (round 5, D-466):
    times only), and a snapshot's `manifest.json` names its `branch_id`, so you can tell which copies
    came before which restore. Before the answer the keeper must pass `check_restorable` (at most
    once per rotation) and still be a complete, verified snapshot.
-2. **Owed pool work is its own append-only durable queue**: one `server_meta` row
-   `purge_pool_owed:<hash>` per owed hash (round 6), never part of a purge record a later purge
-   replaces. A purge adds the copies it may owe in its commit transaction, and finishing a record
-   from an older build adds that record's rows too. A new purge never overwrites or clears a row.
-   A retry takes the pool's exclusive claim and builds one keep set for up to 256 hashes.
-   It preserves a canonical attachment named by any complete snapshot, removes unreferenced
-   canonical copies and stranded siblings, and checks directory durability before acknowledging
-   the cleanup. A busy pool, a recovery entry, a traversal or unlink error, or failed directory sync keeps the debt
-   queued, including when an earlier retry already made the file disappear. The purge's live
-   file phase can also settle a hash whose live bytes are still used.
+2. **Owed pool work has a durable ticket per origin, purge run and hash.** The purge records
+   the configured pool's bound ID in its commit, even if the volume is absent. The live file
+   decision promotes or cancels that run's ticket only. A retry proves the same pool ID under
+   its exclusive claim and builds one keep set for up to 256 ready tickets. It preserves a
+   canonical attachment named by any complete snapshot, removes unreferenced canonical copies
+   and stranded siblings, and checks directory durability before acknowledging those tickets.
+   A busy pool, a recovery entry, a traversal or unlink error, or failed directory sync keeps
+   the debt queued, including when an earlier retry already made the file disappear.
    On Windows the service retries and can remove the files, but leaves the cleanup queued.
    The available unprivileged Windows operations do not establish that the backup volume's
    directory updates are durable before SQLite commits a queue change on another volume.
-   Every start and purge pass that uses the selected pool attempts one batch. The nightly loop continues every minute
-   for up to ten seconds. A round-5 JSON list under `purge_pool_owed` is converted to rows.
-   The configured path and its resolved path identify an enrolled pool with `.chorus-pool-id`.
-   An absent, unreadable, empty replacement, or differently marked root leaves debt queued.
-   Restore the original volume at the configured path and retry. An empty, readable and unbound
-   directory can settle debt only when the installation has tracked destinations since creation.
+   Every start and purge pass that uses the selected pool attempts one batch. The nightly loop
+   continues every minute for up to ten seconds. A fresh installation that has authorized no
+   pool can prove its original path empty and clear only that path's first-use tickets. The
+   round-5 JSON list is converted to unresolved rows when valid. Hash-only rows, malformed lists
+   and unproven origins remain visible as owed work. A currently mounted pool or a new
+   enrollment supplies no historical proof. Preserve the original media and the debt.
 3. **A marker certifies exactly the manifest bytes the restore check read.** `check_restorable`'s
    staged path hands the digest of the bytes it parsed to the one marker writer, which refuses if
    `manifest.json` on disk is no longer those bytes; the answer is never taken from a manifest
