@@ -11,8 +11,6 @@ pub mod api_writes;
 pub mod app;
 pub mod auth;
 pub mod backup;
-#[cfg(test)]
-mod backup_resource_probe;
 pub mod blobs;
 pub mod config;
 pub mod data_locations;
@@ -97,18 +95,13 @@ pub fn open_and_migrate(cfg: &config::Config) -> anyhow::Result<Connection> {
     let existed = path.exists();
     let mut conn = db::open(&path)?;
     let existing_schema = db::schema_version(&conn)? > 0;
-    if existing_schema {
-        backup::remember_configured_pool(cfg, &conn)?;
-    }
     if existed && existing_schema && db::pending_migrations(&conn)? > 0 {
+        // refuse to migrate when this copy cannot be taken (OPS §5)
         backup::capture_pre_migration(cfg, &conn)?;
     }
     db::migrate(&mut conn)?;
-    if !existing_schema {
-        backup::remember_configured_pool(cfg, &conn)?;
-    }
-    backup::register_configured_pool(cfg, &conn, !existing_schema)
-        .map_err(backup::redacted("the configured backup pool could not be registered"))?;
+    // what an integration-era D7 build kept about its shared pool; never stops the start (D-515)
+    backup::forget_obsolete_state(&conn);
     // a purge a stop cut short, or whose scrub didn't finish: before anything reads or copies the
     // file (D-457, D-462). A failure is logged and left for the next attempt: it never stops the
     // server from starting.
@@ -203,7 +196,7 @@ mod tests {
             std::fs::read_dir(&backups)
                 .unwrap()
                 .flatten()
-                .all(|entry| !entry.file_name().to_string_lossy().starts_with(backup::UNFINISHED_PRE_MIGRATION)),
+                .all(|entry| !entry.file_name().to_string_lossy().starts_with(backup::STAGING)),
             "the copy is only published under its final name once it is whole (Astra R6-11)"
         );
         #[cfg(unix)]

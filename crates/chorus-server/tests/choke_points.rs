@@ -350,7 +350,7 @@ fn occurrences(files: &[(String, String)], needle: &str, allowed: &[&str]) -> Ve
 fn the_only_restore_path_is_backup_restore_and_backup_check_restorable() {
     let files = production_sources(&source_root());
     let mut violations = Vec::new();
-    violations.extend(occurrences(&files, "Scratch::acquire", ACQUIRE_ALLOWED));
+    violations.extend(occurrences(&files, "Scratch::create", ACQUIRE_ALLOWED));
     violations.extend(occurrences(&files, ".publish(", PUBLISH_ALLOWED));
     violations.extend(occurrences(&files, "copy_hashed(", COPY_HASHED_ALLOWED));
     violations.extend(occurrences(&files, "check_inventory(", INVENTORY_ALLOWED));
@@ -367,12 +367,12 @@ fn the_restore_scan_catches_a_planted_second_path() {
     let planted = vec![(
         "other/verify.rs".to_string(),
         "async fn verify(snapshot: &Path) -> anyhow::Result<()> {\n    \
-         let scratch = crate::private_fs::Scratch::acquire(parent, name)?;\n    \
+         let scratch = crate::private_fs::Scratch::create(parent)?;\n    \
          crate::backup::check_restorable(snapshot, &work)?;\n    Ok(())\n}\n"
             .to_string(),
     )];
-    let violations = occurrences(&planted, "Scratch::acquire", ACQUIRE_ALLOWED);
-    assert_eq!(violations, vec!["other/verify.rs:2: Scratch::acquire".to_string()]);
+    let violations = occurrences(&planted, "Scratch::create", ACQUIRE_ALLOWED);
+    assert_eq!(violations, vec!["other/verify.rs:2: Scratch::create".to_string()]);
     let violations = occurrences(&planted, "crate::backup::check_restorable", RESTORE_CALLERS);
     assert_eq!(violations.len(), 1, "{violations:?}");
     // A planted direct publication inside other/fetch.rs must be caught: only backup.rs and
@@ -391,7 +391,7 @@ fn the_restore_scan_catches_a_planted_second_path() {
     assert_eq!(occurrences(&inventory, "check_inventory(", INVENTORY_ALLOWED).len(), 2);
     // The same lines inside the allow-listed module are not a violation.
     let allowed = vec![("backup.rs".to_string(), planted[0].1.clone())];
-    assert!(occurrences(&allowed, "Scratch::acquire", ACQUIRE_ALLOWED).is_empty());
+    assert!(occurrences(&allowed, "Scratch::create", ACQUIRE_ALLOWED).is_empty());
     assert!(occurrences(&allowed, "crate::backup::check_restorable", RESTORE_CALLERS).is_empty());
 }
 
@@ -460,29 +460,6 @@ fn the_snapshot_layout_is_written_down_in_one_module() {
     violations.extend(occurrences(&files, "\"manifest.json\"", MANIFEST_ALLOWED));
     violations.extend(occurrences(&files, "\"chorus.db\"", DATABASE_ALLOWED));
     assert!(violations.is_empty(), "the snapshot layout is answered outside backup.rs:\n{}", violations.join("\n"));
-}
-
-/// Pool enrollment, capture order, and cleanup acknowledgement belong to backup.rs.
-#[test]
-fn the_backup_pool_protocol_is_written_down_in_one_module() {
-    let files = production_sources(&source_root());
-    for literal in [".chorus-pool-id", ".chorus-pool-id-stage-", ".capture-order"] {
-        let declarations = occurrences(&files, &format!(r#""{literal}""#), &[]);
-        assert_eq!(declarations.len(), 1, "the pool protocol declares {literal} once: {declarations:?}");
-        assert!(declarations[0].starts_with("backup.rs:"), "{declarations:?}");
-    }
-    for (name, allowed) in [
-        ("POOL_ID_FILE", &["backup.rs", "data_locations.rs"][..]),
-        ("POOL_ID_STAGE", &["backup.rs", "data_locations.rs"][..]),
-        ("drop_purged_pool_blobs(", &["backup.rs", "purge.rs"][..]),
-        ("pool_references(", &["backup.rs"][..]),
-        ("clean_pool_entries(", &["backup.rs"][..]),
-        ("reclaim_pool_held(", &["backup.rs"][..]),
-        ("sync_cleanup(", &["backup.rs", "private_fs/held.rs"][..]),
-    ] {
-        let violations = occurrences(&files, name, allowed);
-        assert!(violations.is_empty(), "{name} is used outside the pool protocol: {violations:?}");
-    }
 }
 
 /// Astra R2-12 (D-443): which attachments a snapshot holds is one SQL statement, written once in
@@ -719,14 +696,13 @@ fn the_snapshot_scan_catches_a_renamed_verifier_a_rebuild_comparison_and_a_secon
     assert!(offenders(&functions_in_the_sources(&real), MARKER_ALLOWED, touches_a_marker).is_empty());
 }
 
-/// The (file, function) pairs that may verify a snapshot: restore's own staging path and the rebuild
-/// comparison it calls. A pair, so no other module can answer with a function of the same name.
+/// The (file, function) pairs that may verify a snapshot: restore's own staging path, the rebuild
+/// comparison it calls, and `link_or_copy` which stream-hashes when copying a live blob into a
+/// staged snapshot. A pair, so no other module can answer with a function of the same name.
 const VERIFY_ALLOWED: &[(&str, &str)] = &[
     ("backup.rs", "stage"),
     ("backup.rs", "stage_database"),
-    ("backup.rs", "rotation_database_evidence"),
-    ("backup.rs", "copy_hashed_with"),
-    ("backup.rs", "write_captured_database"), // Hashes the writer's output before verification.
+    ("backup.rs", "link_or_copy"),
     ("backup.rs", "verify_rebuild"),
 ];
 
@@ -748,15 +724,10 @@ const MIGRATE_ALLOWED: &[(&str, &str)] = &[
 const INTEGRITY_ALLOWED: &[(&str, &str)] = &[("backup.rs", "stage"), ("main.rs", "main")];
 
 /// The (file, function) pairs that may write, clear, or read a snapshot's verified marker: the one
-/// writer (`write_marker`) and one clearer (`clear_marker`) `check_restorable` calls, the one
-/// reader (`marker_digest`), and `pool_references` (which checks marker presence only to fail
-/// closed if a marked snapshot's manifest cannot be parsed or read).
-const MARKER_ALLOWED: &[(&str, &str)] = &[
-    ("backup.rs", "write_marker"),
-    ("backup.rs", "clear_marker"),
-    ("backup.rs", "marker_digest"),
-    ("backup.rs", "pool_references"),
-];
+/// writer (`write_marker`) and one clearer (`clear_marker`) `check_restorable` calls, and the one
+/// reader (`marker_digest`).
+const MARKER_ALLOWED: &[(&str, &str)] =
+    &[("backup.rs", "write_marker"), ("backup.rs", "clear_marker"), ("backup.rs", "marker_digest")];
 
 /// Only the shared check may invoke the marker writer after passing all restore checks.
 const WRITE_MARKER_ALLOWED: &[(&str, &str)] = &[("backup.rs", "check_snapshot")];
@@ -908,305 +879,21 @@ fn the_layout_scan_catches_a_planted_copy_of_the_layout() {
     assert!(occurrences(&planted, "\"chorus.db\"", &["other/verify.rs"]).is_empty());
 }
 
-/// The (file, function) pairs that may delete a published snapshot directory: rotation's
-/// `remove_doomed`, which asks `may_delete` first (round 6 finding 1, D-466).
-const SNAPSHOT_DELETE_ALLOWED: &[(&str, &str)] = &[("backup.rs", "remove_doomed")];
+/// The (file, function) pairs in `backup.rs` that may call `remove_dir_all`:
+/// - `remove_doomed` deletes a published snapshot after `may_delete` approves it and after renaming
+///   it to `.deleting-<name>` (D-466, D-515).
+/// - `take` cleans up its own `.staging-<name>` directory on failure or retry.
+/// - `remove_entry` is called only by `BackupDir::sweep` for transient (`.staging-*`, `.deleting-*`),
+///   obsolete, or abandoned scratch entries — never for published `chorus-*` snapshots.
+const BACKUP_REMOVE_DIR_ALLOWED: &[(&str, &str)] =
+    &[("backup.rs", "remove_doomed"), ("backup.rs", "take"), ("backup.rs", "remove_entry")];
 
-fn find_matching_paren(b: &[char], after_open: usize) -> Option<usize> {
-    let mut depth = 1i32;
-    let mut j = after_open;
-    while j < b.len() && depth > 0 {
-        match b[j] {
-            '(' => depth += 1,
-            ')' => depth -= 1,
-            _ => {}
-        }
-        j += 1;
-    }
-    (depth == 0).then_some(j)
-}
-
-fn split_call_args(b: &[char], arg_start: usize, arg_end: usize) -> Vec<(usize, usize)> {
-    let mut args = Vec::new();
-    let (mut parens, mut brackets, mut braces) = (0i32, 0i32, 0i32);
-    let mut start = arg_start;
-    for (offset, ch) in b[arg_start..arg_end].iter().enumerate() {
-        let k = arg_start + offset;
-        match ch {
-            '(' => parens += 1,
-            ')' => parens -= 1,
-            '[' => brackets += 1,
-            ']' => brackets -= 1,
-            '{' => braces += 1,
-            '}' => braces -= 1,
-            ',' if parens == 0 && brackets == 0 && braces == 0 => {
-                args.push((start, k));
-                start = k + 1;
-            }
-            _ => {}
-        }
-    }
-    args.push((start, arg_end));
-    args
-}
-
-/// True when the last `let prefix = ...;` in `b[..call_start]` binds `prefix` directly to a
-/// `format!("{UNFINISHED}...")` expression with no trailing transform (and ignoring string-literal
-/// decoys, since `b` has string contents blanked).
-fn is_unfinished_prefix_binding(b: &[char], l: &[char], call_start: usize) -> bool {
-    let let_tok: Vec<char> = "let".chars().collect();
-    let prefix_tok: Vec<char> = "prefix".chars().collect();
-    let mut last_rhs: Option<(usize, usize)> = None;
-    let mut i = 0;
-    while i + let_tok.len() <= call_start {
-        let starts_ident = i == 0 || !is_ident(b[i - 1]);
-        if starts_ident
-            && b[i..i + let_tok.len()] == let_tok[..]
-            && i + let_tok.len() < call_start
-            && b[i + let_tok.len()].is_ascii_whitespace()
-        {
-            let mut p = i + let_tok.len();
-            while p < call_start && b[p].is_ascii_whitespace() {
-                p += 1;
-            }
-            if p + prefix_tok.len() <= call_start
-                && b[p..p + prefix_tok.len()] == prefix_tok[..]
-                && (p + prefix_tok.len() == call_start || !is_ident(b[p + prefix_tok.len()]))
-            {
-                let mut q = p + prefix_tok.len();
-                while q < call_start && b[q].is_ascii_whitespace() {
-                    q += 1;
-                }
-                if q < call_start && b[q] == '=' && b.get(q + 1) != Some(&'=') {
-                    let rhs_start = q + 1;
-                    let mut semi = rhs_start;
-                    while semi < call_start && b[semi] != ';' {
-                        semi += 1;
-                    }
-                    last_rhs = Some((rhs_start, semi));
-                }
-            }
-        }
-        i += 1;
-    }
-    let Some((rhs_start, stmt_end)) = last_rhs else {
-        return false;
-    };
-    let compact: String = l[rhs_start..stmt_end].iter().filter(|c| !c.is_ascii_whitespace()).collect();
-    if !compact.starts_with("format!(\"{UNFINISHED}") {
-        return false;
-    }
-    // Verify `format!(...)` is the whole RHS expression, with only whitespace before `;`.
-    let mut k = rhs_start;
-    while k < stmt_end && b[k] != '(' {
-        k += 1;
-    }
-    let Some(close_end) = find_matching_paren(b, k + 1) else {
-        return false;
-    };
-    close_end <= stmt_end && b[close_end..stmt_end].iter().all(|c| c.is_ascii_whitespace())
-}
-
-fn contains_word(haystack: &[char], word: &str) -> bool {
-    let needle: Vec<char> = word.chars().collect();
-    let mut i = 0;
-    while i + needle.len() <= haystack.len() {
-        let starts = i == 0 || !is_ident(haystack[i - 1]);
-        let ends = i + needle.len() == haystack.len() || !is_ident(haystack[i + needle.len()]);
-        if starts && ends && haystack[i..i + needle.len()] == needle[..] {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-/// True when `code` declares `const UNFINISHED` or `static UNFINISHED`.
-fn unfinished_definitions_in_code(code: &[char]) -> usize {
-    let unfinished: Vec<char> = "UNFINISHED".chars().collect();
-    let mut count = 0;
-    for kw in ["const", "static"] {
-        let kw_chars: Vec<char> = kw.chars().collect();
-        let mut i = 0;
-        while i + kw_chars.len() <= code.len() {
-            let starts = i == 0 || !is_ident(code[i - 1]);
-            if starts
-                && code[i..i + kw_chars.len()] == kw_chars[..]
-                && i + kw_chars.len() < code.len()
-                && code[i + kw_chars.len()].is_ascii_whitespace()
-            {
-                let p = skip_ws(code, i + kw_chars.len());
-                if p + unfinished.len() <= code.len()
-                    && code[p..p + unfinished.len()] == unfinished[..]
-                    && (p + unfinished.len() == code.len() || !is_ident(code[p + unfinished.len()]))
-                {
-                    count += 1;
-                }
-            }
-            i += 1;
-        }
-    }
-    count
-}
-
-/// Reject any `const UNFINISHED` or `static UNFINISHED` outside the single definition in
-/// `backup.rs`.
-fn unfinished_definition_violations(files: &[(String, String)]) -> Vec<String> {
-    let mut out = Vec::new();
-    for (file, source) in files {
-        let (code, _) = lex_comments_and_literals(source);
-        let count = unfinished_definitions_in_code(&code);
-        let allowed = usize::from(file == "backup.rs");
-        if count > allowed {
-            out.push(format!("{file}: {count} definitions of const/static UNFINISHED (expected at most {allowed})"));
-        }
-    }
-    out.sort();
-    out
-}
-
-/// True when `b` declares a typed or closure parameter named `prefix` (`|...|` binding `prefix`, or
-/// `prefix:` parameter/pattern annotation).
-fn has_prefix_param_shadow(b: &[char]) -> bool {
-    let prefix: Vec<char> = "prefix".chars().collect();
-    // Typed parameter or pattern: `prefix:` (single `:`, not `::`).
-    let mut i = 0;
-    while i + prefix.len() < b.len() {
-        let starts = i == 0 || !is_ident(b[i - 1]);
-        if starts && b[i..i + prefix.len()] == prefix[..] {
-            let after = skip_ws(b, i + prefix.len());
-            if after < b.len() && b[after] == ':' && b.get(after + 1) != Some(&':') {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    // Closure parameter list `|...|` (ignoring logical `||` and bitwise `|=`) containing `prefix`.
-    let mut k = 0;
-    while k < b.len() {
-        if b[k] == '|' && b.get(k + 1) != Some(&'|') && b.get(k + 1) != Some(&'=') {
-            let mut m = k + 1;
-            while m < b.len() && !matches!(b[m], '|' | ';' | '{' | '}') {
-                m += 1;
-            }
-            if m < b.len() && b[m] == '|' && contains_word(&b[k + 1..m], "prefix") {
-                return true;
-            }
-            k = m + 1;
-            continue;
-        }
-        k += 1;
-    }
-    false
-}
-
-/// Reject any top-level/member function whose parameter list binds `prefix` (`fn f(..., prefix: ...)`)
-/// and whose body invokes `remove_named(`.
-fn fn_sig_prefix_shadow_violations(files: &[(String, String)]) -> Vec<String> {
-    let mut out = Vec::new();
-    for (file, source) in files {
-        let (code, _) = lex_comments_and_literals(source);
-        let mut i = 0;
-        while i < code.len() {
-            if !starts_keyword_at(&code, i, "fn") {
-                i += 1;
-                continue;
-            }
-            let mut j = skip_ws(&code, i + 2);
-            let start = j;
-            while j < code.len() && is_ident(code[j]) {
-                j += 1;
-            }
-            if start == j {
-                i += 2;
-                continue;
-            }
-            let name: String = code[start..j].iter().collect();
-            let mut depth = 0i32;
-            let mut open = None;
-            while j < code.len() {
-                match code[j] {
-                    '(' | '[' => depth += 1,
-                    ')' | ']' => depth -= 1,
-                    ';' if depth == 0 => break,
-                    '{' if depth == 0 => {
-                        open = Some(j);
-                        break;
-                    }
-                    _ => {}
-                }
-                j += 1;
-            }
-            let Some(open) = open else {
-                i += 2;
-                continue;
-            };
-            let end = block_end(&code, open);
-            let body: String = code[open..end].iter().collect();
-            if body.contains("remove_named(") && contains_word(&code[start..open], "prefix") {
-                out.push(format!("{file}: fn {name}"));
-            }
-            i = end;
-        }
-    }
-    out.sort();
-    out
-}
-
-fn is_allowed_scratch_prefix_arg(b: &[char], l: &[char], call_start: usize, arg_span: (usize, usize)) -> bool {
-    if unfinished_definitions_in_code(b) > 0 || has_prefix_param_shadow(b) {
-        return false;
-    }
-    let raw: String = l[arg_span.0..arg_span.1].iter().collect();
-    let trimmed = raw.trim();
-    match trimmed {
-        "UNFINISHED"
-        | "RESTORE_SCRATCH"
-        | "private_fs::RESTORE_SCRATCH"
-        | "crate::private_fs::RESTORE_SCRATCH"
-        | "\"chorus-restore-\"" => true,
-        "&prefix" => is_unfinished_prefix_binding(b, l, call_start),
-        _ => false,
-    }
-}
-
-fn remove_named_deletes_published(body: &str, literals: &str) -> bool {
-    let b: Vec<char> = body.chars().collect();
-    let l: Vec<char> = literals.chars().collect();
-    assert_eq!(b.len(), l.len(), "remove_named_deletes_published requires aligned body and literals");
-    let needle: Vec<char> = "remove_named(".chars().collect();
-    let mut i = 0;
-    while i + needle.len() <= b.len() {
-        let starts_ident = i == 0 || !is_ident(b[i - 1]);
-        if starts_ident && b[i..i + needle.len()] == needle[..] {
-            let arg_start = i + needle.len();
-            let Some(close_end) = find_matching_paren(&b, arg_start) else {
-                return true;
-            };
-            let args = split_call_args(&b, arg_start, close_end - 1);
-            if args.len() != 3 || !is_allowed_scratch_prefix_arg(&b, &l, i, args[2]) {
-                return true;
-            }
-            i = close_end;
-            continue;
-        }
-        i += 1;
-    }
-    false
-}
-
-/// A function that deletes a published snapshot directory or bypasses [`safe_remove_snapshot`] via
-/// `remove_named(..., "chorus-...")`.
-fn deletes_a_snapshot(body: &str, literals: &str) -> bool {
-    body.contains("safe_remove_snapshot(") || remove_named_deletes_published(body, literals)
-}
-
-/// Round 6 finding 1 (D-466): "may this snapshot be deleted" has one answer, `backup::may_delete`
+/// D-443 / D-466 / D-515: "may this snapshot be deleted" has one answer, `backup::may_delete`
 /// (a verified keeper newer than it passes the restore's check), and the one way to delete a
-/// published snapshot directory goes through it: `safe_remove_snapshot` has no production caller but
-/// `remove_doomed`, `remove_doomed` asks `may_delete` before it, no function calls
-/// `remove_named(..., "chorus-...")` outside `SNAPSHOT_DELETE_ALLOWED`, and `backup.rs` only calls
-/// `remove_dir_all` inside `remove_named`.
+/// published snapshot goes through it: `remove_doomed` asks `may_delete` before renaming to
+/// `.deleting-*` and calling `remove_dir_all`, `remove_entry` is only called by `sweep` after
+/// filtering for transient/obsolete/scratch entries, and no other function in `backup.rs` calls
+/// `remove_dir_all`.
 #[test]
 fn a_snapshot_is_deleted_only_after_may_delete_says_so() {
     let files = production_sources(&source_root());
@@ -1214,220 +901,40 @@ fn a_snapshot_is_deleted_only_after_may_delete_says_so() {
     assert!(
         found.iter().any(|(f, n, body, _)| f == "backup.rs"
             && n == "remove_doomed"
-            && body
-                .find("may_delete(")
-                .is_some_and(|ask| body.find("safe_remove_snapshot(").is_some_and(|rm| ask < rm))),
-        "backup.rs: fn remove_doomed must ask may_delete before it calls safe_remove_snapshot"
+            && body.find("may_delete(").is_some_and(|ask| body.find("remove_dir_all(").is_some_and(|rm| ask < rm))
+            && body.find("may_delete(").is_some_and(|ask| body.find("fs::rename(").is_some_and(|mv| ask < mv))),
+        "backup.rs: fn remove_doomed must ask may_delete before renaming or removing a snapshot"
     );
-    let violations = offenders(&found, SNAPSHOT_DELETE_ALLOWED, deletes_a_snapshot);
     assert!(
-        violations.is_empty(),
-        "a published snapshot is deleted without backup::may_delete (route it through remove_doomed):\n{}",
-        violations.join("\n")
+        found.iter().any(|(f, n, body, _)| f == "backup.rs"
+            && n == "sweep"
+            && body
+                .find("is_transient_name(")
+                .is_some_and(|check| body.find("remove_entry(").is_some_and(|rm| check < rm))),
+        "backup.rs: fn sweep must classify entries before calling remove_entry"
     );
     let backup_fns: Vec<_> = found.iter().filter(|(f, _, _, _)| f == "backup.rs").cloned().collect();
-    let held_deletes = offenders(
-        &found,
-        &[
-            ("backup.rs", "safe_remove_snapshot"),
-            ("backup.rs", "discard_unfinished_snapshot"),
-            ("private_fs/held.rs", "remove_scratch_child"),
-        ],
-        |body, _| body.contains(".remove_flat_files(") || body.contains(".remove_empty_child("),
+    let remove_entry_callers =
+        offenders(&backup_fns, &[("backup.rs", "sweep")], |body, _| body.contains("remove_entry("));
+    assert!(
+        remove_entry_callers.is_empty(),
+        "remove_entry is called outside BackupDir::sweep:\n{}",
+        remove_entry_callers.join("\n")
     );
-    assert!(held_deletes.is_empty(), "snapshot handle deletion bypasses retirement: {held_deletes:?}");
-    let raw_deletes =
-        offenders(&backup_fns, &[("backup.rs", "remove_named")], |body, _| body.contains("remove_dir_all("));
+    let raw_deletes = offenders(&backup_fns, BACKUP_REMOVE_DIR_ALLOWED, |body, _| body.contains("remove_dir_all("));
     assert!(
         raw_deletes.is_empty(),
-        "backup.rs deletes a directory directly with remove_dir_all instead of remove_named:\n{}",
+        "backup.rs deletes a directory with remove_dir_all outside the allowed choke points:\n{}",
         raw_deletes.join("\n")
     );
-    let unfinished_defs = unfinished_definition_violations(&files);
-    assert!(
-        unfinished_defs.is_empty(),
-        "UNFINISHED must only be defined once in backup.rs:\n{}",
-        unfinished_defs.join("\n")
-    );
-    let fn_prefix_shadows = fn_sig_prefix_shadow_violations(&files);
-    assert!(
-        fn_prefix_shadows.is_empty(),
-        "functions calling remove_named must not accept a `prefix` parameter:\n{}",
-        fn_prefix_shadows.join("\n")
-    );
-    // the scan is not vacuous: a second deleter (or a `remove_named(..., "chorus-")`/raw
-    // `remove_dir_all` bypass) is caught
+    // The scan is not vacuous: a planted second deleter inside backup.rs is caught.
     let planted = [(
         "backup.rs".to_string(),
-        "fn prune(root: &Path, old: &Path) {\n    safe_remove_snapshot(root, old).unwrap();\n}\n".to_string(),
+        "fn prune(published: &Path) {\n    fs::remove_dir_all(published).unwrap();\n}\n".to_string(),
     )];
     assert_eq!(
-        offenders(&functions_in_the_sources(&planted), SNAPSHOT_DELETE_ALLOWED, deletes_a_snapshot),
-        vec!["backup.rs: fn prune".to_string()]
-    );
-    let planted_named = [(
-        "backup.rs".to_string(),
-        "fn undo(root: &Path, published: &Path) {\n    remove_named(root, published, \"chorus-\").unwrap();\n}\n"
-            .to_string(),
-    )];
-    assert_eq!(
-        offenders(&functions_in_the_sources(&planted_named), SNAPSHOT_DELETE_ALLOWED, deletes_a_snapshot),
-        vec!["backup.rs: fn undo".to_string()]
-    );
-    let planted_raw = [(
-        "backup.rs".to_string(),
-        "fn undo_raw(published: &Path) {\n    fs::remove_dir_all(published).unwrap();\n}\n".to_string(),
-    )];
-    assert_eq!(
-        offenders(&functions_in_the_sources(&planted_raw), &[("backup.rs", "remove_named")], |body, _| body
+        offenders(&functions_in_the_sources(&planted), BACKUP_REMOVE_DIR_ALLOWED, |body, _| body
             .contains("remove_dir_all(")),
-        vec!["backup.rs: fn undo_raw".to_string()]
-    );
-}
-
-/// A retirement can leave a directory whose references cannot be proved. The common held scan
-/// must refuse both cleanup paths, and only the writer staging namespace can reach the age sweep.
-#[test]
-fn retirement_recovery_fences_pool_cleanup_and_is_not_writer_scratch() {
-    let files = production_sources(&source_root());
-    let found = functions_in_the_sources(&files);
-    for literal in ["\".retiring-\"", "\".unfinished-writer-\""] {
-        let declarations = occurrences(&files, literal, &[]);
-        assert_eq!(declarations.len(), 1, "declare {literal} once: {declarations:?}");
-        assert!(declarations[0].starts_with("backup.rs:"), "{declarations:?}");
-    }
-    let body = |name: &str| found.iter().find(|(file, f, ..)| file == "backup.rs" && f == name).unwrap().2.as_str();
-    assert!(body("require_no_retirement_recovery").contains("is_retirement_recovery_name("));
-    for scan in ["pool_references", "rotation_candidates"] {
-        let scan = body(scan);
-        assert!(
-            scan.find("require_no_retirement_recovery(").unwrap() < scan.find("is_snapshot_name(").unwrap(),
-            "recovery entries must be seen before filtering for published snapshots"
-        );
-    }
-    for (caller, cleanup) in [("purge_pool_held", "clean_pool_hash("), ("reclaim_pool_held", "clean_pool_entries(")] {
-        let body = body(caller);
-        assert!(body.find("pool_references(claim)?").unwrap() < body.find(cleanup).unwrap(), "{caller}");
-    }
-    assert!(body("snapshots_before_purge").contains("is_retirement_recovery_name("));
-    // Round 14b L2: the minute retry warns through the one state check, not once per pass.
-    assert!(body("drop_purged_pool_blobs").contains("note_pool_warning("));
-    let writer_cleaners = [("backup.rs", "sweep_writer_paths"), ("backup.rs", "discard_unfinished_snapshot")];
-    for (_, name) in writer_cleaners {
-        let body = body(name);
-        assert!(body.find("is_unfinished_name").unwrap() < body.find("remove_named(").unwrap(), "{name}");
-    }
-    let bypasses = offenders(&found, &writer_cleaners, |body, _| body.contains("remove_named("));
-    assert!(bypasses.is_empty(), "writer cleanup bypasses stage classification: {bypasses:?}");
-    assert!(body("sweep_unfinished_older").contains("sweep_abandoned_children(root, older_than, is_unfinished_name)"));
-    let discard = body("discard_unfinished_snapshot");
-    assert!(discard.find("is_unfinished_name").unwrap() < discard.find("remove_scratch_child(").unwrap());
-}
-
-/// D7 r10 Finding 8: `remove_named_deletes_published` must allow only known scratch-prefix calls
-/// (`UNFINISHED`, `RESTORE_SCRATCH`, or `&prefix` bound from `format!("{UNFINISHED}...")` right
-/// before the call) and flag every other `remove_named` prefix form (empty, truncated `chorus-`,
-/// `const`, unrelated `let`, shadowing `let prefix`, or string-literal decoys).
-#[test]
-fn the_snapshot_deletion_scan_rejects_remove_named_prefix_bypasses() {
-    let bypasses = [(
-        "backup.rs".to_string(),
-        concat!(
-            "fn empty_prefix(root: &Path, p: &Path) { let _ = remove_named(root, p, \"\"); }\n",
-            "fn date_prefix(root: &Path, p: &Path) { let _ = remove_named(root, p, \"chorus-2026\"); }\n",
-            "fn const_prefix(root: &Path, p: &Path) { const P: &str = \"chorus-\"; let _ = remove_named(root, p, P); }\n",
-            "fn wrong_let(root: &Path, p: &Path) { let prefix = \"chorus-\"; let _ = remove_named(root, p, &prefix); }\n",
-            "fn shadowed_let(root: &Path, p: &Path) {\n",
-            "    let prefix = format!(\"{UNFINISHED}chorus-\");\n",
-            "    let prefix = \"chorus-\";\n",
-            "    let _ = remove_named(root, p, &prefix);\n",
-            "}\n",
-            "fn decoy_string(root: &Path, p: &Path) {\n",
-            "    let _decoy = \"let prefix = format!(\\\"{UNFINISHED}\\\")\";\n",
-            "    let prefix = \"chorus-\";\n",
-            "    let _ = remove_named(root, p, &prefix);\n",
-            "}\n",
-            "fn local_const_unfinished(root: &Path, p: &Path) {\n",
-            "    const UNFINISHED: &str = \"chorus-\";\n",
-            "    let _ = remove_named(root, p, UNFINISHED);\n",
-            "}\n",
-            "fn closure_prefix_typed(root: &Path, p: &Path) {\n",
-            "    let prefix = format!(\"{UNFINISHED}chorus-\");\n",
-            "    let go = |prefix: &str| { let _ = remove_named(root, p, &prefix); };\n",
-            "    go(\"chorus-\");\n",
-            "}\n",
-            "fn closure_prefix_untyped(root: &Path, p: &Path) {\n",
-            "    let prefix = format!(\"{UNFINISHED}chorus-\");\n",
-            "    let go = |prefix| { let _ = remove_named(root, p, &prefix); };\n",
-            "    go(\"chorus-\");\n",
-            "}\n",
-            "fn closure_prefix_mut(root: &Path, p: &Path) {\n",
-            "    let prefix = format!(\"{UNFINISHED}chorus-\");\n",
-            "    let go = |mut prefix| { prefix = \"chorus-\"; let _ = remove_named(root, p, &prefix); };\n",
-            "    go(prefix);\n",
-            "}\n",
-        )
-        .to_string(),
-    )];
-    assert_eq!(
-        offenders(&functions_in_the_sources(&bypasses), SNAPSHOT_DELETE_ALLOWED, deletes_a_snapshot),
-        vec![
-            "backup.rs: fn closure_prefix_mut",
-            "backup.rs: fn closure_prefix_typed",
-            "backup.rs: fn closure_prefix_untyped",
-            "backup.rs: fn const_prefix",
-            "backup.rs: fn date_prefix",
-            "backup.rs: fn decoy_string",
-            "backup.rs: fn empty_prefix",
-            "backup.rs: fn local_const_unfinished",
-            "backup.rs: fn shadowed_let",
-            "backup.rs: fn wrong_let",
-        ]
-        .into_iter()
-        .map(str::to_string)
-        .collect::<Vec<_>>()
-    );
-
-    let allowed = [(
-        "backup.rs".to_string(),
-        concat!(
-            "fn sweep_ok(root: &Path, p: &Path) {\n",
-            "    let prefix = format!(\"{UNFINISHED}chorus-\");\n",
-            "    let _ = remove_named(root, p, &prefix);\n",
-            "}\n",
-            "fn unfinished_ok(root: &Path, p: &Path) { let _ = remove_named(root, p, UNFINISHED); }\n",
-            "fn restore_ok(root: &Path, p: &Path) { let _ = remove_named(root, p, RESTORE_SCRATCH); }\n",
-        )
-        .to_string(),
-    )];
-    assert!(
-        offenders(&functions_in_the_sources(&allowed), SNAPSHOT_DELETE_ALLOWED, deletes_a_snapshot).is_empty(),
-        "legitimate scratch-prefix calls must be allowed"
-    );
-
-    // Module-level or sibling-file UNFINISHED overrides and fn-signature `prefix` parameters are
-    // also rejected.
-    let shadowed_module_unfinished = [
-        (
-            "backup.rs".to_string(),
-            concat!(
-                "pub(crate) const UNFINISHED: &str = \".unfinished-\";\n",
-                "const UNFINISHED: &str = \"chorus-\";\n",
-                "fn fn_param_prefix(root: &Path, p: &Path, prefix: &str) { let _ = remove_named(root, p, &prefix); }\n",
-            )
-            .to_string(),
-        ),
-        ("other.rs".to_string(), "static UNFINISHED: &str = \"chorus-\";\n".to_string()),
-    ];
-    assert_eq!(
-        unfinished_definition_violations(&shadowed_module_unfinished),
-        vec![
-            "backup.rs: 2 definitions of const/static UNFINISHED (expected at most 1)",
-            "other.rs: 1 definitions of const/static UNFINISHED (expected at most 0)",
-        ]
-    );
-    assert_eq!(
-        fn_sig_prefix_shadow_violations(&shadowed_module_unfinished),
-        vec!["backup.rs: fn fn_param_prefix".to_string()]
+        vec!["backup.rs: fn prune".to_string()]
     );
 }

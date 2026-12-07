@@ -84,56 +84,49 @@ fn blob_path(root: &Path, hash: &str) -> PathBuf {
     root.join(&hash[..2]).join(&hash[2..4]).join(hash)
 }
 
+/// D-516: changing `[backup].dir` just works and leaves the previous backup folder intact on disk,
+/// even if an integration-era build left obsolete `purge_pool_owed*` rows in `server_meta`.
 #[test]
-fn serve_backup_and_purge_refuse_to_switch_away_from_owed_pool_copies() {
+fn switching_backup_dir_works_immediately_and_leaves_old_folder_alone() {
     let fixture = Fixture::new();
     let original = fixture.root.join("backups");
     let alternate = fixture.root.join("alternate");
-    let empty = fixture.root.join("empty");
-    fs::create_dir(&empty).unwrap();
-    for args in [&["backup"][..], &["backup", "--to", &toml_path(&alternate)]] {
-        let out = fixture.run(args);
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = fixture.run(&["backup"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let original_snap = PathBuf::from(String::from_utf8(out.stdout).unwrap().trim());
+    let original_blob = blob_path(&original_snap.join("blobs"), &fixture.hash);
+    assert_eq!(fs::read(&original_blob).unwrap(), b"immutable backup blob");
+
+    // Seed obsolete D7 shared-pool keys to prove they never block switching or startup (D-515, D-516).
+    {
+        let conn = db::open(&fixture.root.join("data/chorus.db")).unwrap();
+        db::set_meta(&conn, &format!("purge_pool_owed:{}", fixture.hash), "0").unwrap();
+        db::set_meta(&conn, "backup_configured_purge_pool", &toml_path(&original)).unwrap();
     }
+
+    fs::write(
+        fixture.root.join("chorus.toml"),
+        format!(
+            "[server]\ndata_dir = '{}'\n[backup]\ndir = '{}'\n",
+            toml_path(&fixture.root.join("data")),
+            toml_path(&alternate)
+        ),
+    )
+    .unwrap();
+
+    let migrated = fixture.run(&["migrate"]);
+    assert!(migrated.status.success(), "migrate after switch: {}", String::from_utf8_lossy(&migrated.stderr));
+    let backed = fixture.run(&["backup"]);
+    assert!(backed.status.success(), "backup after switch: {}", String::from_utf8_lossy(&backed.stderr));
+    let alternate_snap = PathBuf::from(String::from_utf8(backed.stdout).unwrap().trim());
+    assert!(alternate_snap.starts_with(&alternate), "new snapshot landed in alternate: {}", alternate_snap.display());
+    assert_eq!(fs::read(blob_path(&alternate_snap.join("blobs"), &fixture.hash)).unwrap(), b"immutable backup blob");
+
+    // Old backup folder is untouched and still restorable; obsolete server_meta keys are gone.
+    assert_eq!(fs::read(&original_blob).unwrap(), b"immutable backup blob");
     let conn = db::open(&fixture.root.join("data/chorus.db")).unwrap();
-    db::set_meta(&conn, &format!("purge_pool_owed:{}", fixture.hash), "0").unwrap();
-    let original_blob = blob_path(&original.join("blobs"), &fixture.hash);
-    let old_bytes = fs::read(&original_blob).unwrap();
-    let alternate_sibling = blob_path(&alternate.join("blobs"), &fixture.hash).with_extension("part-fixture");
-    fs::write(&alternate_sibling, b"alternate pool's bytes").unwrap();
-    // An unfixed server must return too, so the regression fails without hanging in serve.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    for destination in [&alternate, &empty] {
-        fs::write(
-            fixture.root.join("chorus.toml"),
-            format!(
-                "[server]\ndata_dir = '{}'\nlisten = '{}'\n[backup]\ndir = '{}'\n",
-                toml_path(&fixture.root.join("data")),
-                listener.local_addr().unwrap(),
-                toml_path(destination)
-            ),
-        )
-        .unwrap();
-        for args in [
-            &["serve"][..],
-            &["backup"],
-            &["backup", "--to", &toml_path(&original)],
-            &["purge", "--op", "fixture-op", "--yes"],
-        ] {
-            let out = fixture.run(args);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert!(!out.status.success(), "{args:?} accepted a pool switch");
-            assert!(
-                stderr.contains(&*original.to_string_lossy()) && stderr.contains("purge work"),
-                "{args:?}: {stderr}"
-            );
-            assert!(stderr.contains("point backup.dir back") && stderr.contains("then switch"), "{args:?}: {stderr}");
-            assert_eq!(chorus_server::purge::pool_owed(&conn).unwrap().as_slice(), std::slice::from_ref(&fixture.hash));
-            assert_eq!(fs::read(&original_blob).unwrap(), old_bytes);
-            assert_eq!(fs::read(&alternate_sibling).unwrap(), b"alternate pool's bytes");
-            assert_eq!(fs::read_dir(&empty).unwrap().count(), 0);
-        }
-    }
+    assert_eq!(db::meta(&conn, &format!("purge_pool_owed:{}", fixture.hash)).unwrap(), None);
+    assert_eq!(db::meta(&conn, "backup_configured_purge_pool").unwrap(), None);
 }
 
 #[test]
@@ -144,7 +137,7 @@ fn backup_and_restore_commands_verify_blobs_and_refuse_overwrite() {
     let snapshot = PathBuf::from(String::from_utf8(backup.stdout).unwrap().trim());
     assert!(snapshot.join("manifest.json").is_file());
     assert!(snapshot.join("chorus.db").is_file());
-    let saved_blob = blob_path(&fixture.root.join("backups/blobs"), &fixture.hash);
+    let saved_blob = blob_path(&snapshot.join("blobs"), &fixture.hash);
     assert_eq!(fs::read(&saved_blob).unwrap(), b"immutable backup blob");
 
     let destination = fixture.root.join("restored");
@@ -168,7 +161,11 @@ fn backup_and_restore_commands_verify_blobs_and_refuse_overwrite() {
     let corrupt =
         fixture.run(&["restore", "--from", &snapshot.to_string_lossy(), "--into", &rejected.to_string_lossy()]);
     assert!(!corrupt.status.success());
-    assert!(String::from_utf8_lossy(&corrupt.stderr).contains("backup blob mismatch"));
+    assert!(
+        String::from_utf8_lossy(&corrupt.stderr).contains("does not match its hash"),
+        "{}",
+        String::from_utf8_lossy(&corrupt.stderr)
+    );
     assert!(!rejected.exists(), "failed restore must leave the destination absent");
     assert!(
         !fs::read_dir(&fixture.root)
@@ -195,7 +192,7 @@ fn backup_and_restore_commands_verify_blobs_and_refuse_overwrite() {
         .unwrap()
         .flatten()
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| name.starts_with("chorus-") || name.starts_with(".unfinished-"))
+        .filter(|name| name.starts_with("chorus-") || name.starts_with(".staging-"))
         .collect();
     assert!(left.is_empty(), "a refused snapshot leaves nothing published: {left:?}");
 
@@ -304,28 +301,38 @@ fn restore_accepts_time_dependent_and_pre_0004_projections() {
     assert!(restored.status.success(), "{}", String::from_utf8_lossy(&restored.stderr));
 }
 
-/// A snapshot taken by an older build (here: before migration 0004) restores with this one: the
-/// restored copy is migrated before it's verified. The snapshot itself stays as it was.
-///
-/// The `backup` command refuses a database this build has not migrated (round 4 finding 2), so the
-/// snapshot is published through the writer the server's own nightly step uses - an older build's
-/// copy is exactly what an upgrade meets.
+/// A snapshot taken by an older build (here: before migration 0004, in cff36c05's shared-pool
+/// layout without local `blobs/` or `verified.json`) restores with this one: the restored copy is
+/// migrated before it's verified. The snapshot itself stays as it was.
 #[test]
 fn restore_migrates_a_snapshot_from_an_older_schema() {
     // Build the actual old schema. Lowering a current database's version would retain later
     // tables and would not exercise a real upgrade (new additive migrations expose this).
     let fixture = Fixture::at_schema(3);
-    let mut cfg = chorus_server::config::Config::default();
-    cfg.server.data_dir = fixture.root.join("data");
-    cfg.backup.dir = Some(fixture.root.join("backups"));
-    fs::create_dir_all(cfg.backup_dir()).unwrap();
-    fs::write(cfg.backup_dir().join(".chorus-backups"), b"Chorus backups\n").unwrap();
-    let snapshot = chorus_server::backup::create(&cfg, None).unwrap();
+    let backups = fixture.root.join("backups");
+    let snapshot = backups.join("chorus-20260101-040000-00000001");
+    fs::create_dir_all(&snapshot).unwrap();
+    let live = db::open(&fixture.root.join("data/chorus.db")).unwrap();
+    db::backup_to(&live, &snapshot.join("chorus.db")).unwrap();
+    drop(live);
+    let db_hash = format!("{:x}", Sha256::digest(fs::read(snapshot.join("chorus.db")).unwrap()));
+    let pool_blob = blob_path(&backups.join("blobs"), &fixture.hash);
+    fs::create_dir_all(pool_blob.parent().unwrap()).unwrap();
+    fs::copy(blob_path(&fixture.root.join("data/blobs"), &fixture.hash), &pool_blob).unwrap();
+    let manifest = serde_json::json!({
+        "format": 1,
+        "created_at_ms": 1_767_225_600_000i64,
+        "database_sha256": db_hash,
+        "blobs": [{"hash": fixture.hash, "size": b"immutable backup blob".len() as u64}],
+    });
+    fs::write(snapshot.join("manifest.json"), serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+
     let into = fixture.root.join("restored");
     let restored = fixture.run(&["restore", "--from", &snapshot.to_string_lossy(), "--into", &into.to_string_lossy()]);
     assert!(restored.status.success(), "{}", String::from_utf8_lossy(&restored.stderr));
     let conn = Connection::open(into.join("chorus.db")).unwrap();
     assert_eq!(db::schema_version(&conn).unwrap(), db::MIGRATIONS.len());
+    assert_eq!(fs::read(blob_path(&into.join("blobs"), &fixture.hash)).unwrap(), b"immutable backup blob");
     let old = Connection::open(snapshot.join("chorus.db")).unwrap();
     assert_eq!(db::schema_version(&old).unwrap(), 3, "the snapshot itself is untouched");
 }
@@ -342,10 +349,10 @@ fn backup_refuses_a_database_whose_schema_is_not_current() {
     assert!(!fixture.root.join("backups").exists(), "a refused backup created or published something");
 }
 
-/// A snapshot that verifies but fails while it is applied reports a fixed category: neither text
-/// the snapshot's schema supplies nor the destination path reaches stderr (Astra R8-12).
+/// A snapshot whose database fails while preparing for serving must fail cleanly and publish
+/// nothing. Under D-515, CLI stderr reports the plain reason so the operator can diagnose it.
 #[test]
-fn a_restore_that_fails_while_applying_reports_no_schema_text_or_destination() {
+fn a_restore_that_fails_while_applying_publishes_nothing() {
     let fixture = Fixture::new();
     let backup = fixture.run(&["backup"]);
     assert!(backup.status.success(), "{}", String::from_utf8_lossy(&backup.stderr));
@@ -364,30 +371,18 @@ fn a_restore_that_fails_while_applying_reports_no_schema_text_or_destination() {
     manifest["database_sha256"] = format!("{:x}", Sha256::digest(fs::read(&snapshot_db).unwrap())).into();
     fs::write(snapshot.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
 
-    let path_marker = "synthetic-destination-marker";
-    let destination = fixture.root.join(format!("restored-{path_marker}"));
+    let destination = fixture.root.join("restored-trigger-fail");
     let restore =
         fixture.run(&["restore", "--from", &snapshot.to_string_lossy(), "--into", &destination.to_string_lossy()]);
     assert!(!restore.status.success());
     let stderr = String::from_utf8_lossy(&restore.stderr);
-    assert!(!stderr.contains(marker), "schema text reached stderr: {stderr}");
-    assert!(!stderr.contains(path_marker), "the destination reached stderr: {stderr}");
+    assert!(stderr.contains("refused"), "{stderr}");
     assert!(!destination.exists(), "a failed restore publishes nothing");
 }
 
-/// A snapshot that carries schema text of its own must fail the restore and print nothing the
-/// snapshot supplied (Astra R8-12).
-///
-/// `CREATE TABLE … COLLATE <unknown>` is refused at DDL time, so the shape planted here is the one
-/// an interrupted or hostile snapshot can leave: a schema row with no b-tree. That row is refused
-/// in `stage`, by `db::open` or `integrity_check`, before the rebuild's own copy runs — so this
-/// test proves the end-to-end promise (no snapshot text on stderr, nothing published) for whichever
-/// check catches it first, not `verify_rebuild`'s redaction on its own. The rebuild copy's fixed
-/// categories are pinned by `backup::tests::a_failed_rebuild_copy_reports_one_fixed_category`; a
-/// shape whose text SQLite would quote cannot get past the earlier open and integrity checks, so
-/// this test cannot be made to reach the rebuild copy.
+/// A snapshot with a broken schema row fails verification and publishes nothing.
 #[test]
-fn a_restore_of_a_snapshot_with_a_broken_schema_row_reports_no_schema_text() {
+fn a_restore_of_a_snapshot_with_a_broken_schema_row_publishes_nothing() {
     let fixture = Fixture::new();
     let backup = fixture.run(&["backup"]);
     assert!(backup.status.success(), "{}", String::from_utf8_lossy(&backup.stderr));
@@ -412,17 +407,14 @@ fn a_restore_of_a_snapshot_with_a_broken_schema_row_reports_no_schema_text() {
     let destination = fixture.root.join("restored-verify-copy");
     let restore =
         fixture.run(&["restore", "--from", &snapshot.to_string_lossy(), "--into", &destination.to_string_lossy()]);
-    assert!(!restore.status.success(), "a snapshot whose rebuild copy fails must not restore");
-    let stderr = String::from_utf8_lossy(&restore.stderr);
-    assert!(!stderr.contains(marker), "schema text reached stderr: {stderr}");
+    assert!(!restore.status.success(), "a snapshot whose schema is corrupt must not restore");
     assert!(!destination.exists(), "a failed restore publishes nothing");
 }
 
-/// Astra R2-14: the backup before a migration logs a fixed event, never the configured backup
-/// directory (a secret mistakenly put in that path must not reach the service log), and it still
-/// writes the copy there.
+/// D-515: the backup before a migration writes the pre-migration copy and logs the event with its
+/// plain path so the operator can find it if a migration fails.
 #[test]
-fn the_backup_before_a_migration_logs_no_configured_path() {
+fn the_backup_before_a_migration_logs_the_copy_and_writes_it() {
     let fixture = Fixture::at_schema(3);
     let marker = "synthetic-backup-dir-marker";
     let backups = fixture.root.join(format!("backups-{marker}"));
@@ -444,7 +436,10 @@ fn the_backup_before_a_migration_logs_no_configured_path() {
     let (stdout, stderr) = (String::from_utf8_lossy(&migrated.stdout), String::from_utf8_lossy(&migrated.stderr));
     assert!(migrated.status.success(), "{stderr}");
     assert!(stdout.contains("backed up") || stderr.contains("backed up"), "the event is logged: {stdout}{stderr}");
-    assert!(!stdout.contains(marker) && !stderr.contains(marker), "the path reached the log: {stdout}{stderr}");
+    assert!(
+        stdout.contains(marker) || stderr.contains(marker),
+        "D-515: local logs name the configured path: {stdout}{stderr}"
+    );
     let copies: Vec<_> = fs::read_dir(&backups)
         .unwrap()
         .flatten()
@@ -453,11 +448,10 @@ fn the_backup_before_a_migration_logs_no_configured_path() {
     assert_eq!(copies.len(), 1, "the copy was made");
 }
 
-/// Astra R2-14: a manual backup whose database copy fails (here: a schema naming a collation this
-/// SQLite does not have, which `VACUUM INTO` must create) reports one fixed category, never the
-/// schema's text.
+/// D-515: a manual backup whose database copy fails reports the plain reason on stderr and
+/// publishes nothing.
 #[test]
-fn a_backup_whose_copy_fails_reports_no_schema_text() {
+fn a_backup_whose_copy_fails_reports_the_reason_and_publishes_nothing() {
     let fixture = Fixture::new();
     let marker = "synthetic_collation_marker_3d";
     let live = Connection::open(fixture.root.join("data").join("chorus.db")).unwrap();
@@ -472,8 +466,7 @@ fn a_backup_whose_copy_fails_reports_no_schema_text() {
     let backup = fixture.run(&["backup"]);
     let stderr = String::from_utf8_lossy(&backup.stderr);
     assert!(!backup.status.success(), "the copy must fail");
-    assert!(!stderr.contains(marker), "schema text reached stderr: {stderr}");
-    assert!(stderr.contains("the database copy failed"), "{stderr}");
+    assert!(stderr.contains("copying the database (VACUUM INTO)"), "{stderr}");
 }
 
 /// D7 r12 Astra H1: two ordinarily initialized installations (`open_and_migrate` / `migrate` assigns
@@ -586,6 +579,231 @@ fn two_installations_sharing_a_backup_root_keep_both_snapshots_across_rotation()
     let max_b: i64 = conn_b.query_row("SELECT coalesce(max(seq), 0) FROM op", [], |r| r.get(0)).unwrap();
     assert_eq!(max_b, 5);
     drop(conn_b);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Required ns2-shaped upgrade rehearsal test (D-515, Neon §4 Starting Point A, Opus B1/L3).
+///
+/// Builds a temp backup folder shaped identically to `ns2-up-net-nz` running live build `cff36c05`
+/// (schema 30, no `.chorus-backups` marker, two legacy `chorus-*` snapshots with format-1
+/// manifests and NO local `blobs/` or `verified.json`, shared `<backup_dir>/blobs/`,
+/// `pre-migrate-1795392913182.db`, and hand-made `pre-deploy1-20261123/`), starts a schema-30
+/// database against it, and verifies:
+/// 1. startup adopts the folder and writes JSON `.chorus-backups`;
+/// 2. pre-migration copy is taken and migrations run to current schema;
+/// 3. first backup hard-links blobs from legacy `blobs/` and writes `verified.json`;
+/// 4. rotation keeps legacy snapshots verified & restorable, and legacy pool sweep removes only
+///    unreferenced blobs as legacy snapshots age out (removing `blobs/` once empty);
+/// 5. `pre-deploy1-20261123/` is untouched throughout.
+#[test]
+fn ns2_upgrade_rehearsal_adopts_migrates_hard_links_rotates_and_preserves_hand_made_dir() {
+    let target = env!("CARGO_TARGET_TMPDIR");
+    let root = PathBuf::from(target).join(format!("ns2-rehearsal-{:016x}", rand::random::<u64>()));
+    let data = root.join("data");
+    let backups = root.join("backups");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&backups).unwrap();
+
+    let instance_id = "ns2-rehearsal-instance-id";
+    let body_shared = b"ns2 shared attachment kept across snapshots";
+    let hash_shared = format!("{:x}", Sha256::digest(body_shared));
+    let body_old_only = b"ns2 attachment present only in legacy snapshot 1";
+    let hash_old_only = format!("{:x}", Sha256::digest(body_old_only));
+    let body_orphan = b"ns2 orphaned legacy pool attachment";
+    let hash_orphan = format!("{:x}", Sha256::digest(body_orphan));
+
+    // Build a genuine schema-30 database (exact migration set of live build `cff36c05`:
+    // 0001_init through 0033_scale_indexes, with `schema_version = '30'`, `instance_id`, `epoch`,
+    // and no `last_migration` or D7 `server_meta` rows).
+    let conn = db::open(&data.join("chorus.db")).unwrap();
+    assert_eq!(db::MIGRATIONS[29].0, "0033_scale_indexes", "schema 30 must match cff36c05");
+    for (_, sql) in &db::MIGRATIONS[..30] {
+        conn.execute_batch(sql).unwrap();
+    }
+    db::set_meta(&conn, "schema_version", "30").unwrap();
+    db::set_meta(&conn, "instance_id", instance_id).unwrap();
+    db::set_meta(&conn, "epoch", "1").unwrap();
+    conn.execute("INSERT INTO account(id,kind,handle,created_at) VALUES ('vayne','system','vayne',0)", []).unwrap();
+
+    // Seed shared + old-only blobs into live DB and write legacy snapshot 1 (cff36c05 format).
+    let put_live_blob = |c: &Connection, hash: &str, body: &[u8]| {
+        let p = blob_path(&data.join("blobs"), hash);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, body).unwrap();
+        c.execute(
+            "INSERT INTO blob(hash,size,mime,stored_at,uploaded_by,received,is_complete)
+             VALUES (?1,?2,'image/png',0,'vayne',?2,1)",
+            params![hash, body.len() as i64],
+        )
+        .unwrap();
+    };
+    let put_pool_blob = |hash: &str, body: &[u8]| {
+        let p = blob_path(&backups.join("blobs"), hash);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, body).unwrap();
+        p
+    };
+    let write_cff36c05_snapshot =
+        |c: &Connection, name: &str, created_at_ms: i64, blobs: &[(&str, usize)]| -> PathBuf {
+            let dir = backups.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            let db_file = dir.join("chorus.db");
+            db::backup_to(c, &db_file).unwrap();
+            let db_sha = format!("{:x}", Sha256::digest(fs::read(&db_file).unwrap()));
+            // Exact cff36c05 Manifest shape: format, created_at_ms, database_sha256, blobs only.
+            let blob_entries: Vec<_> =
+                blobs.iter().map(|(h, sz)| serde_json::json!({"hash": h, "size": *sz as u64})).collect();
+            let manifest = serde_json::json!({
+                "format": 1,
+                "created_at_ms": created_at_ms,
+                "database_sha256": db_sha,
+                "blobs": blob_entries,
+            });
+            fs::write(dir.join("manifest.json"), serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+            dir
+        };
+
+    put_live_blob(&conn, &hash_shared, body_shared);
+    put_live_blob(&conn, &hash_old_only, body_old_only);
+    conn.execute(
+        "INSERT INTO op(seq,id,scope,kind,payload,hlc,account_id,device_id,occurred_at,device_at,tz_offset_min,received_at)
+         VALUES (1,'ns2-op-1','account:vayne','noop','{}','0:0:0','vayne','dev',0,0,0,0)",
+        [],
+    )
+    .unwrap();
+    let pool_shared = put_pool_blob(&hash_shared, body_shared);
+    let pool_old_only = put_pool_blob(&hash_old_only, body_old_only);
+    let pool_orphan = put_pool_blob(&hash_orphan, body_orphan);
+
+    let legacy1 = write_cff36c05_snapshot(
+        &conn,
+        "chorus-20261120-040000-00000001",
+        1_795_147_200_000,
+        &[(&hash_shared, body_shared.len()), (&hash_old_only, body_old_only.len())],
+    );
+
+    // Advance live DB: drop old_only blob, add op 2, write legacy snapshot 2 + pre-migrate-1795392913182.db.
+    conn.execute("DELETE FROM blob WHERE hash = ?1", [&hash_old_only]).unwrap();
+    fs::remove_file(blob_path(&data.join("blobs"), &hash_old_only)).unwrap();
+    conn.execute(
+        "INSERT INTO op(seq,id,scope,kind,payload,hlc,account_id,device_id,occurred_at,device_at,tz_offset_min,received_at)
+         VALUES (2,'ns2-op-2','account:vayne','noop','{}','0:0:0','vayne','dev',0,0,0,0)",
+        [],
+    )
+    .unwrap();
+    let legacy2 = write_cff36c05_snapshot(
+        &conn,
+        "chorus-20261125-040000-00000002",
+        1_795_579_200_000,
+        &[(&hash_shared, body_shared.len())],
+    );
+    db::backup_to(&conn, &backups.join("pre-migrate-1795392913182.db")).unwrap();
+    drop(conn);
+
+    // Hand-made non-Chorus directory that exists on ns2 today.
+    let hand_made = backups.join("pre-deploy1-20261123");
+    fs::create_dir(&hand_made).unwrap();
+    fs::write(hand_made.join("notes.txt"), b"hand-made pre-deploy1 backup").unwrap();
+
+    // Confirm starting state: NO `.chorus-backups` marker, NO `verified.json`, NO local `blobs/`.
+    assert!(!backups.join(".chorus-backups").exists());
+    assert!(!legacy1.join("verified.json").exists() && !legacy1.join("blobs").exists());
+    assert!(!legacy2.join("verified.json").exists() && !legacy2.join("blobs").exists());
+
+    // 1 & 2. Start schema-30 DB against the unmarked folder: adopts, writes marker, takes
+    // pre-migration copy, migrates to current schema.
+    let mut cfg = chorus_server::config::Config::default();
+    cfg.server.data_dir = data.clone();
+    cfg.backup.dir = Some(backups.clone());
+    cfg.backup.keep_daily = 2;
+    cfg.backup.keep_weekly = 0;
+    cfg.backup.keep_monthly = 0;
+
+    let migrated = chorus_server::open_and_migrate(&cfg).unwrap();
+    assert_eq!(db::schema_version(&migrated).unwrap(), db::MIGRATIONS.len());
+    let marker: serde_json::Value =
+        serde_json::from_slice(&fs::read(backups.join(".chorus-backups")).unwrap()).unwrap();
+    assert_eq!(marker["format"], 1);
+    assert_eq!(marker["pool_id"].as_str().unwrap().len(), 32);
+
+    let pre_copies: Vec<_> = fs::read_dir(&backups)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("pre-migrate-"))
+        .collect();
+    assert_eq!(pre_copies.len(), 2, "kept existing pre-migrate-1795392913182.db and added a new one");
+    assert_eq!(fs::read(hand_made.join("notes.txt")).unwrap(), b"hand-made pre-deploy1 backup");
+
+    // 3. First backup hard-links `hash_shared` from legacy `blobs/` and writes `verified.json`.
+    migrated
+        .execute(
+            "INSERT INTO op(seq,id,scope,kind,payload,hlc,account_id,device_id,occurred_at,device_at,tz_offset_min,received_at)
+             VALUES (3,'ns2-op-3','account:vayne','noop','{}','0:0:0','vayne','dev',0,0,0,0)",
+            [],
+        )
+        .unwrap();
+    drop(migrated);
+
+    let snap3_raw = chorus_server::backup::create(&cfg, None).unwrap();
+    let snap3 = backups.join("chorus-20261126-040000-00000003");
+    fs::rename(&snap3_raw, &snap3).unwrap();
+    assert!(snap3.join("verified.json").is_file());
+    let snap3_blob = blob_path(&snap3.join("blobs"), &hash_shared);
+    assert_eq!(fs::read(&snap3_blob).unwrap(), body_shared);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m_pool = fs::metadata(&pool_shared).unwrap();
+        let m_snap = fs::metadata(&snap3_blob).unwrap();
+        assert_eq!(
+            (m_pool.dev(), m_pool.ino()),
+            (m_snap.dev(), m_snap.ino()),
+            "first backup must hard-link from legacy shared blobs/"
+        );
+    }
+
+    // 4a. First rotation (keep_daily = 2): keeps snap3 and legacy2 (verifying legacy2!), drops
+    // legacy1, sweeps `hash_old_only` and `hash_orphan` from legacy `blobs/`, keeps `hash_shared`
+    // in legacy `blobs/` because legacy2 still references it.
+    chorus_server::backup::rotate(&cfg).unwrap();
+    assert!(!legacy1.exists(), "oldest legacy1 rotated out");
+    assert!(legacy2.is_dir() && legacy2.join("verified.json").is_file(), "legacy2 verified and kept");
+    assert!(snap3.is_dir() && snap3.join("verified.json").is_file());
+    assert!(!pool_old_only.exists(), "unreferenced legacy blob_old_only swept");
+    assert!(!pool_orphan.exists(), "unreferenced legacy blob_orphan swept");
+    assert!(pool_shared.is_file(), "pool_shared stays while legacy2 references it");
+
+    // Confirm legacy2 still restores cleanly!
+    let restored_legacy2 = root.join("restored-legacy2");
+    chorus_server::backup::restore(&legacy2, &restored_legacy2).unwrap();
+    assert_eq!(fs::read(blob_path(&restored_legacy2.join("blobs"), &hash_shared)).unwrap(), body_shared);
+
+    // 4b. Take snap4 on a newer day and rotate: legacy2 ages out, legacy `blobs/` becomes empty
+    // and is removed, while snap3 & snap4 remain self-contained and restorable!
+    {
+        let conn = db::open(&data.join("chorus.db")).unwrap();
+        conn.execute(
+            "INSERT INTO op(seq,id,scope,kind,payload,hlc,account_id,device_id,occurred_at,device_at,tz_offset_min,received_at)
+             VALUES (4,'ns2-op-4','account:vayne','noop','{}','0:0:0','vayne','dev',0,0,0,0)",
+            [],
+        )
+        .unwrap();
+    }
+    let snap4_raw = chorus_server::backup::create(&cfg, None).unwrap();
+    let snap4 = backups.join("chorus-20261127-040000-00000004");
+    fs::rename(&snap4_raw, &snap4).unwrap();
+    chorus_server::backup::rotate(&cfg).unwrap();
+
+    assert!(!legacy2.exists(), "legacy2 aged out");
+    assert!(!backups.join("blobs").exists(), "legacy shared blobs/ removed once empty");
+    assert!(snap3.is_dir() && snap4.is_dir());
+    let restored_snap3 = root.join("restored-snap3");
+    chorus_server::backup::restore(&snap3, &restored_snap3).unwrap();
+    assert_eq!(fs::read(blob_path(&restored_snap3.join("blobs"), &hash_shared)).unwrap(), body_shared);
+
+    // 5. Hand-made `pre-deploy1-20261123/` is completely untouched throughout.
+    assert_eq!(fs::read(hand_made.join("notes.txt")).unwrap(), b"hand-made pre-deploy1 backup");
 
     let _ = fs::remove_dir_all(&root);
 }

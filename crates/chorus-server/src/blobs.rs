@@ -1762,8 +1762,6 @@ fn head_settle(
 /// SQLite `BEGIN IMMEDIATE`. `expire_uploads` (called under `db.write`) uses `try_shared`.
 pub(crate) struct UploadPurgeGuard {
     _file: fs::File,
-    #[cfg(test)]
-    _resource_probe: crate::backup_resource_probe::Held,
 }
 
 impl UploadPurgeGuard {
@@ -1815,23 +1813,13 @@ impl UploadPurgeGuard {
     pub(crate) fn shared(cfg: &crate::config::Config) -> std::io::Result<Self> {
         let file = Self::open(cfg, false)?;
         file.lock_shared()?;
-        Ok(Self {
-            _file: file,
-            #[cfg(test)]
-            _resource_probe: crate::backup_resource_probe::Held::new(crate::backup_resource_probe::Lock::UploadPurge),
-        })
+        Ok(Self { _file: file })
     }
 
     pub(crate) fn try_shared(cfg: &crate::config::Config) -> std::io::Result<Option<Self>> {
         let file = Self::open(cfg, false)?;
         match file.try_lock_shared() {
-            Ok(()) => Ok(Some(Self {
-                _file: file,
-                #[cfg(test)]
-                _resource_probe: crate::backup_resource_probe::Held::new(
-                    crate::backup_resource_probe::Lock::UploadPurge,
-                ),
-            })),
+            Ok(()) => Ok(Some(Self { _file: file })),
             Err(fs::TryLockError::WouldBlock) => Ok(None),
             Err(fs::TryLockError::Error(e)) => Err(e),
         }
@@ -1840,20 +1828,15 @@ impl UploadPurgeGuard {
     pub(crate) fn exclusive(cfg: &crate::config::Config) -> std::io::Result<Self> {
         let file = Self::open(cfg, true)?;
         file.lock()?;
-        Ok(Self {
-            _file: file,
-            #[cfg(test)]
-            _resource_probe: crate::backup_resource_probe::Held::new(crate::backup_resource_probe::Lock::UploadPurge),
-        })
+        Ok(Self { _file: file })
     }
 }
 
-/// One purge finisher at a time, across processes, on `<data_dir>/.purge-finish.lock` (D7 round 16,
-/// D-496). A committed purge's record is finished by the purge itself, by the next purge, by the
-/// server's start and by the CLI, and two of them may hold the same record at once. The finisher
-/// holding this lock re-reads the record and re-queues its pool copies only while the record is
-/// still there, and deletes it before letting go, so a second finisher can never put pool work back
-/// into the queue from a record the first already cleared (after which a pool switch is allowed).
+/// One purge finisher at a time, across processes, on `<data_dir>/.purge-finish.lock`. A committed
+/// purge's record is finished by the purge itself, by the next purge, by the server's start and by
+/// the CLI, and two of them may hold the same record at once. The finisher holding this lock
+/// re-reads the record and deletes it before letting go, so a second finisher never replays a phase
+/// the first already finished.
 ///
 /// It is its own lock, not [`UploadPurgeGuard`]: uploads hold that one shared for their whole
 /// request, and a purge with no file work (a message without attachments) must never wait for an
@@ -1862,8 +1845,6 @@ impl UploadPurgeGuard {
 /// waits for this one.
 pub(crate) struct PurgeFinishGuard {
     _file: fs::File,
-    #[cfg(test)]
-    _resource_probe: crate::backup_resource_probe::Held,
 }
 
 #[cfg(test)]
@@ -1883,22 +1864,12 @@ impl PurgeFinishGuard {
                 Err(fs::TryLockError::WouldBlock) => contended.send(()).unwrap(),
                 Err(fs::TryLockError::Error(error)) => return Err(error),
                 Ok(()) => {
-                    return Ok(Self {
-                        _file: file,
-                        #[cfg(test)]
-                        _resource_probe: crate::backup_resource_probe::Held::new(
-                            crate::backup_resource_probe::Lock::PurgeFinisher,
-                        ),
-                    });
+                    return Ok(Self { _file: file });
                 }
             }
         }
         file.lock()?;
-        Ok(Self {
-            _file: file,
-            #[cfg(test)]
-            _resource_probe: crate::backup_resource_probe::Held::new(crate::backup_resource_probe::Lock::PurgeFinisher),
-        })
+        Ok(Self { _file: file })
     }
 }
 

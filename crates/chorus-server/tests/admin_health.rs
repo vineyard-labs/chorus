@@ -171,8 +171,10 @@ async fn restore_window_shows_in_health_and_closes_for_admins_only() {
     common::release(state, &test_dir).await;
 }
 
+/// D-515: local errors and logs show the plain reason and configured path, while HTTP
+/// `/admin/health` stays short, fixed-category, and path-free.
 #[tokio::test]
-async fn failed_local_backup_and_health_omit_paths_and_raw_errors() {
+async fn failed_local_backup_logs_plain_reason_while_health_stays_short_and_path_free() {
     use std::sync::{Arc, Mutex};
     use tracing::Instrument;
     use tracing::instrument::WithSubscriber;
@@ -201,9 +203,9 @@ async fn failed_local_backup_and_health_omit_paths_and_raw_errors() {
     cfg.backup.time = "00:00".into();
     let test_dir = cfg.server.data_dir.clone();
 
-    // Missing database must not echo its path.
+    // Local errors name the plain reason and configured path (D-515).
     let missing_err = format!("{:#}", chorus_server::backup::create(&cfg, None).unwrap_err());
-    assert!(!missing_err.contains(marker), "missing db error leaked path: {missing_err}");
+    assert!(missing_err.contains("does not exist") && missing_err.contains(marker), "{missing_err}");
 
     let conn = chorus_server::open_and_migrate(&cfg).unwrap();
     let hash = "ab".repeat(32);
@@ -213,9 +215,9 @@ async fn failed_local_backup_and_health_omit_paths_and_raw_errors() {
     )
     .unwrap();
     let missing_blob_err = format!("{:#}", chorus_server::backup::create(&cfg, None).unwrap_err());
-    assert!(!missing_blob_err.contains(marker), "missing blob error leaked path: {missing_blob_err}");
+    assert!(missing_blob_err.contains(&hash) && missing_blob_err.contains(marker), "{missing_blob_err}");
 
-    // Exercise the local nightly hook on failure and capture its tracing logs + complete health output.
+    // Nightly failure logs show the plain reason and path, while `/admin/health` stays short and path-free.
     let fail_logs = Capture::default();
     let fail_subscriber = tracing_subscriber::fmt().with_writer(fail_logs.clone()).with_ansi(false).finish();
     let outcome = chorus_server::backup::run_local_nightly_step(&cfg)
@@ -224,9 +226,7 @@ async fn failed_local_backup_and_health_omit_paths_and_raw_errors() {
         .await;
     assert!(outcome.is_none());
     let fail_log_text = String::from_utf8_lossy(&fail_logs.0.lock().unwrap()).into_owned();
-    assert!(fail_log_text.contains("nightly backup failed"), "{fail_log_text}");
-    assert!(!fail_log_text.contains(marker), "nightly failure log leaked path: {fail_log_text}");
-    assert!(!fail_log_text.contains(&hash), "nightly failure log leaked blob hash: {fail_log_text}");
+    assert!(fail_log_text.contains("nightly backup failed") && fail_log_text.contains(marker), "{fail_log_text}");
 
     let health = chorus_server::health::snapshot(&conn, &cfg, 0).await.unwrap();
     let health_text = health.to_string();
@@ -249,7 +249,7 @@ async fn failed_local_backup_and_health_omit_paths_and_raw_errors() {
     assert_eq!(legacy_health["last_error"]["at"], 99);
     assert_eq!(legacy_health["last_error"]["message"], "local nightly backup failed");
 
-    // Exercise the local nightly hook on success and confirm the snapshot path is omitted from logs.
+    // Nightly success logs the snapshot path (D-515).
     conn.execute("DELETE FROM blob", []).unwrap();
     drop(conn);
     let ok_logs = Capture::default();
@@ -260,8 +260,7 @@ async fn failed_local_backup_and_health_omit_paths_and_raw_errors() {
         .await;
     assert!(snapshot.is_some());
     let ok_log_text = String::from_utf8_lossy(&ok_logs.0.lock().unwrap()).into_owned();
-    assert!(ok_log_text.contains("nightly backup complete"), "{ok_log_text}");
-    assert!(!ok_log_text.contains(marker), "nightly success log leaked path: {ok_log_text}");
+    assert!(ok_log_text.contains("nightly backup complete") && ok_log_text.contains(marker), "{ok_log_text}");
 
     let _ = std::fs::remove_dir_all(&test_dir);
 }

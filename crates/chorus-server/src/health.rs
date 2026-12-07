@@ -58,23 +58,10 @@ pub fn snapshot_db(conn: &Connection, connected_devices: usize) -> anyhow::Resul
         db::meta(conn, "last_error")?.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()).map(|raw| {
             let (source, message) = match raw.get("source").and_then(Value::as_str) {
                 Some("backup") => ("backup", "local nightly backup failed"),
-                // A fenced pool published the night's backup; what needs the owner's check is the
-                // recovery entries, and they are named below (round 14b M1).
-                Some("backup_rotation") => ("backup", "backup rotation is blocked by snapshot recovery"),
                 _ => ("internal", "an internal server error occurred"),
             };
             let at = raw.get("at").and_then(Value::as_i64);
-            let mut reported = json!({"source": source, "at": at, "message": message});
-            if let Some(entries) = raw.get("entries").and_then(Value::as_array) {
-                // Only the recovery names this build writes: a name that is not one is not echoed.
-                let names: Vec<&str> = entries
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .filter(|name| crate::backup::is_retirement_recovery_name(name))
-                    .collect();
-                reported["entries"] = json!(names);
-            }
-            reported
+            json!({"source": source, "at": at, "message": message})
         });
     Ok(json!({
         "op_count": op_count,
@@ -196,11 +183,10 @@ mod tests {
         assert_eq!(disk["disk_free_bytes"], disk["disk"]["volumes"]["data"]["free_bytes"]);
     }
 
-    /// D7 r10 Finding 9: `latest_backup` must inspect snapshot branches lazily via
-    /// `backup::live_branch_snapshots` and stop on the newest verified live-branch snapshot rather
-    /// than reading manifests and opening SQLite on every older historical snapshot.
+    /// `latest_backup` reports the newest verified snapshot on the live branch: a newer snapshot on
+    /// another branch (from before a restore) is skipped.
     #[test]
-    fn health_latest_backup_checks_branch_lazily_until_first_live_match() {
+    fn health_latest_backup_is_the_newest_on_the_live_branch() {
         let target =
             std::env::var_os("CARGO_TARGET_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
         let root = crate::private_fs::Tree(target.join(format!("health-lazy-{:016x}", rand::random::<u64>())));
@@ -244,14 +230,6 @@ mod tests {
             "size_bytes": expected_snap.content_bytes().unwrap(),
         });
 
-        crate::backup::take_branch_read_count();
-        let got = latest_backup(&cfg).unwrap();
-        let branch_reads = crate::backup::take_branch_read_count();
-
-        assert_eq!(got, Some(expected));
-        assert_eq!(
-            branch_reads, 2,
-            "latest_backup must stop after checking the newer other-branch snapshot and the first live-branch match"
-        );
+        assert_eq!(latest_backup(&cfg).unwrap(), Some(expected));
     }
 }

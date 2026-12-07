@@ -1,15 +1,13 @@
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 
-use windows_permissions::constants::{AccessRights, AceFlags, AceType, SeObjectType, SecurityInformation};
+use windows_permissions::constants::{AceType, SeObjectType, SecurityInformation};
 use windows_permissions::wrappers::{
     ConvertSecurityDescriptorToStringSecurityDescriptor, GetSecurityInfo, SetSecurityInfo,
 };
 use windows_permissions::{LocalBox, SecurityDescriptor, Sid};
-#[cfg(test)]
-use winsafe::guard::CloseHandleGuard;
 use winsafe::{HACCESSTOKEN, HFILE, SECURITY_ATTRIBUTES, TokenInfo, co};
 
 fn os_error(error: co::ERROR) -> io::Error {
@@ -163,10 +161,6 @@ pub(crate) fn create_private_file(path: &Path) -> io::Result<File> {
     create_private_file_with_share(path, PRIVATE_SHARE_READ_WRITE | PRIVATE_SHARE_DELETE)
 }
 
-pub(super) fn create_private_file_pinned(path: &Path) -> io::Result<File> {
-    create_private_file_with_share(path, PRIVATE_SHARE_READ_WRITE)
-}
-
 fn create_private_file_with_share(path: &Path, share: u32) -> io::Result<File> {
     let (canonical, guard) = with_private_acl(path, "", |path, attributes| {
         let (file, _) = HFILE::CreateFile(
@@ -197,96 +191,10 @@ fn create_private_file_with_share(path: &Path, share: u32) -> io::Result<File> {
 }
 
 #[cfg(test)]
-fn create_identity(path: &Path) -> io::Result<CloseHandleGuard<HFILE>> {
-    with_private_acl(path, "", |path, attributes| {
-        let (file, _) = HFILE::CreateFile(
-            path,
-            co::GENERIC::WRITE,
-            None,
-            Some(attributes),
-            co::DISPOSITION::CREATE_NEW,
-            co::FILE_ATTRIBUTE::NORMAL,
-            Some(co::FILE_FLAG::WRITE_THROUGH),
-            None,
-            None,
-        )?;
-        Ok(file)
-    })
-}
-
-#[cfg(test)]
-pub(crate) fn write_identity(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let handle = create_identity(path)?;
-    let mut remaining = bytes;
-    while !remaining.is_empty() {
-        let written = handle.WriteFile(remaining).map_err(os_error)? as usize;
-        if written == 0 {
-            return Err(io::Error::new(io::ErrorKind::WriteZero, "the identity file could not be written"));
-        }
-        remaining = &remaining[written..];
-    }
-    Ok(())
-}
-
-/// Pin canonical ancestors against renames for all subsequent path-based operations. The
-/// destination parent may be readable by others. Its ACL must prevent other accounts from
-/// deleting children even when a child's own protected ACL gives them no access.
-pub(super) fn pin_restore_parent(path: &Path) -> io::Result<(File, Vec<File>)> {
-    const READ_CONTROL: u32 = 0x0002_0000;
-    const LIST_DIRECTORY: u32 = 0x0000_0001;
-    const DIRECTORY_NO_FOLLOW: u32 = 0x0220_0000;
-    const SHARE_READ_WRITE: u32 = 0x0000_0003; // No FILE_SHARE_DELETE.
-    let mut paths: Vec<_> = path.ancestors().collect();
-    paths.reverse();
-    let mut handles = Vec::with_capacity(paths.len());
-    for ancestor in paths {
-        let access = LIST_DIRECTORY | if ancestor == path { READ_CONTROL } else { 0 };
-        let handle = OpenOptions::new()
-            .access_mode(access)
-            .share_mode(SHARE_READ_WRITE)
-            .custom_flags(DIRECTORY_NO_FOLLOW)
-            .open(ancestor)?;
-        let metadata = handle.metadata()?;
-        if !metadata.is_dir() || metadata.file_attributes() & 0x0400 != 0 {
-            return Err(io::Error::other("a restore ancestor is a reparse point or is not a directory"));
-        }
-        handles.push(handle);
-    }
-    let parent = handles.pop().ok_or_else(|| io::Error::other("the restore destination has no parent"))?;
-    check_parent_acl(&parent)?;
-    Ok((parent, handles))
-}
-
-fn check_parent_acl(parent: &File) -> io::Result<()> {
-    let security =
-        GetSecurityInfo(parent, SeObjectType::SE_FILE_OBJECT, SecurityInformation::Owner | SecurityInformation::Dacl)?;
-    let trusted = trusted_sids(&user_sid()?)?;
-    let unsafe_parent = || {
-        io::Error::new(io::ErrorKind::PermissionDenied, "the restore destination must have a trusted parent directory")
-    };
-    if !is_trusted_sid(&trusted, security.owner()) {
-        return Err(unsafe_parent());
-    }
-    let dacl = security.dacl().ok_or_else(unsafe_parent)?;
-    let changes_children =
-        AccessRights::Bit6 | AccessRights::GenericAll | AccessRights::WriteDac | AccessRights::WriteOwner;
-    for index in 0..dacl.len() {
-        let ace = dacl.get_ace(index).ok_or_else(unsafe_parent)?;
-        if !is_deny_ace(ace.ace_type())
-            && !ace.flags().contains(AceFlags::InheritOnly)
-            && ace.mask().intersects(changes_children)
-            && !is_trusted_sid(&trusted, ace.sid())
-        {
-            return Err(unsafe_parent());
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use windows_permissions::Trustee;
+    use windows_permissions::constants::AccessRights;
     use windows_permissions::wrappers::{GetNamedSecurityInfo, SetNamedSecurityInfo};
 
     pub(crate) fn set_dacl(path: &Path, sddl: &str) {
@@ -325,36 +233,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_restore_parent_cannot_be_renamed_while_it_is_pinned() {
-        let parent = shared_parent();
-        let path = parent.0.canonicalize().unwrap();
-        let moved = path.with_extension("moved");
-        let handles = pin_restore_parent(&path).unwrap();
-        assert!(std::fs::rename(&path, &moved).is_err());
-        drop(handles);
-        assert!(path.is_dir());
-    }
-
-    #[test]
-    fn an_identity_cannot_be_created_inside_an_existing_files_alternate_stream() {
+    fn a_private_file_cannot_be_created_inside_an_existing_files_alternate_stream() {
         let parent = shared_parent();
         let original = parent.0.join("existing");
         std::fs::write(&original, b"preserve the original file").unwrap();
         let alternate = parent.0.join("existing:age-key");
-        let result = write_identity(&alternate, b"fixture");
+        let result = create_private_file(&alternate);
         assert!(result.is_err());
         assert!(!alternate.exists());
         assert_eq!(std::fs::read(&original).unwrap(), b"preserve the original file");
-    }
-
-    #[test]
-    fn an_identity_has_private_access_before_the_first_write() {
-        let parent = shared_parent();
-        assert!(readable_by_authenticated_users(&parent.0));
-        let path = parent.0.join("identity");
-        let handle = create_identity(&path).unwrap();
-        assert!(!readable_by_authenticated_users(&path));
-        drop(handle);
     }
 
     #[test]
