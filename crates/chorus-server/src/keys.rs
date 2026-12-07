@@ -348,9 +348,6 @@ pub fn register_seal(
 ) -> Result<(), Refused> {
     use chorus_core::keys::alg::{Alg, Slot};
     let o = body.as_object().ok_or_else(|| Refused::bad("the body must be a JSON object"))?;
-    if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "seal_key" | "seal_alg" | "seal_sig" | "approve")) {
-        return Err(Refused::bad(format!("unknown field {k}")));
-    }
     let alg = Alg::parse(Slot::Seal, o.get("seal_alg")).map_err(|e| match e {
         chorus_core::seal::Error::UnsupportedAlg => Refused {
             code: "unsupported_alg",
@@ -364,6 +361,9 @@ pub fn register_seal(
         .ok_or_else(|| Refused::bad("seal_key must be a string"))?;
     alg.parse_key_text(seal_key)
         .map_err(|_| Refused { code: "bad_point", message: "seal_key is not a key of its algorithm".into() })?;
+    if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "seal_key" | "seal_alg" | "seal_sig" | "approve")) {
+        return Err(Refused::bad(format!("unknown field {k}")));
+    }
     let seal_sig = o
         .get("seal_sig")
         .and_then(serde_json::Value::as_str)
@@ -627,6 +627,31 @@ mod tests {
         let high_s = crypto::negate_s(&raw).unwrap();
         assert_eq!(code(register_seal(&c, &device, &device_spki, &body(json!("p256"), &seal, &b64(&high_s)))), "ok");
         assert_eq!(stored(&c, &device), (Some(seal.clone()), Some("p256".into()), None));
+    }
+
+    /// The shared registration cases (`fixtures/keys/alg.json`, §11.2), each on a device of its own.
+    #[test]
+    fn the_alg_fixture_answers_at_registration() {
+        let fx: Value = serde_json::from_str(include_str!("../../../fixtures/keys/alg.json")).unwrap();
+        let reg = &fx["registration"];
+        let (device, key) = (reg["device_id"].as_str().unwrap(), reg["enrolment_key"].as_str().unwrap());
+        let cases = reg["cases"].as_array().unwrap();
+        assert!(cases.len() >= 19);
+        for case in cases {
+            let mut body = reg["base"].clone();
+            for set in case["set"].as_array().unwrap() {
+                let (name, value) = (set["path"][0].as_str().unwrap(), set["value"].clone());
+                if value == json!({"$missing": true}) {
+                    body.as_object_mut().unwrap().remove(name);
+                } else {
+                    body[name] = value;
+                }
+            }
+            let c = db(device, key);
+            let got = code(register_seal(&c, device, key, &body));
+            assert_eq!(got, case["expect"].as_str().unwrap(), "{}", case["description"]);
+            assert_eq!(stored(&c, device).0.is_some(), got == "ok", "{}", case["description"]);
+        }
     }
 
     /// The same seal key again may add or replace (or clear) the approval tag; another key on a

@@ -1,5 +1,5 @@
 {
-  "description": "D-504 (ENCRYPTION §4.9 \"Algorithm names\", §11.2): the server-side algorithm-field cases of stage 1's key records. Each case applies `set` (a path into the base record of `kind`; a value of {\"$missing\": true} removes the field) and expects the wire code. `phase` \"shape\" cases need no state (chorus_core::keys::records::shape); \"against\" cases are checked by the server against device `dev_alpha`, whose registered seal key is `bases[\"key.device\"].seal_public` with `seal_alg` \"p256\", under an applied root of epoch 1, all in the scope of `account` (a root's signatures name it, `by`). The device-side cases are E2b's.",
+  "description": "D-504 (ENCRYPTION §4.9 \"Algorithm names\", §11.2): the server-side algorithm-field cases of stage 1's key records. Each case applies `set` (a path into the base record of `kind`; a value of {\"$missing\": true} removes the field) and expects the wire code. `phase` \"shape\" cases need no state (chorus_core::keys::records::shape); \"against\" cases are checked by the server against device `dev_alpha`, whose registered seal key is `bases[\"key.device\"].seal_public` with `seal_alg` \"p256\", under an applied root of epoch 1, all in the scope of `account` (a root's signatures name it, `by`). `registration`: the same for `PUT /devices/seal-key` (no gate, so step 1 first), each case `set` on its `base` body, sent by `device_id` whose enrolment key is `enrolment_key`; whether a fresh ECDSA signature has the same bytes is never compared. The device-side cases are E2b's.",
   "account": "0190a1b2-c3d4-7e5f-8a9b-00000000000a",
   "registered": {
     "device_id": "dev_alpha",
@@ -1017,5 +1017,261 @@
       "expect": "bad_request",
       "phase": "against"
     }
-  ]
+  ],
+  "registration": {
+    "device_id": "dev_new",
+    "enrolment_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcxA-wws8z1fargjpNTSu8USjWUDPa7uhKgz3y9XWWmTYLIyZ6dPEX5JFupsnmCya6o7B25SxnER5WULA6yKqMg",
+    "base": {
+      "seal_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcxA-wws8z1fargjpNTSu8USjWUDPa7uhKgz3y9XWWmTYLIyZ6dPEX5JFupsnmCya6o7B25SxnER5WULA6yKqMg",
+      "seal_alg": "p256",
+      "seal_sig": "SvwQ-aeUA8j5nRHsdbSsGU1MEIBRQzMEJJerIFZIPwxgNj3A3ZL-2iv8b05N_zMF6Pj9pXMt1o6ywSQBXXNXRQ"
+    },
+    "cases": [
+      {
+        "description": "the base registration is accepted",
+        "set": [],
+        "expect": "ok"
+      },
+      {
+        "description": "the other s of the same signature is accepted",
+        "set": [
+          {
+            "path": [
+              "seal_sig"
+            ],
+            "value": "SvwQ-aeUA8j5nRHsdbSsGU1MEIBRQzMEJJerIFZIPwyfycI-Im0BJtQDkLGyAMz50-39CDPpx_ZA-KbBnu_ODA"
+          }
+        ],
+        "expect": "ok"
+      },
+      {
+        "description": "seal_alg missing",
+        "set": [
+          {
+            "path": [
+              "seal_alg"
+            ],
+            "value": {
+              "$missing": true
+            }
+          }
+        ],
+        "expect": "bad_request"
+      },
+      {
+        "description": "seal_alg null",
+        "set": [
+          {
+            "path": [
+              "seal_alg"
+            ],
+            "value": null
+          }
+        ],
+        "expect": "bad_request"
+      },
+      {
+        "description": "seal_alg a number",
+        "set": [
+          {
+            "path": [
+              "seal_alg"
+            ],
+            "value": 256
+          }
+        ],
+        "expect": "bad_request"
+      },
+      {
+        "description": "seal_alg = 'p384' (bytes, no case folding)",
+        "set": [
+          {
+            "path": [
+              "seal_alg"
+            ],
+            "value": "p384"
+          }
+        ],
+        "expect": "unsupported_alg"
+      },
+      {
+        "description": "seal_alg = 'P256' (bytes, no case folding)",
+        "set": [
+          {
+            "path": [
+              "seal_alg"
+            ],
+            "value": "P256"
+          }
+        ],
+        "expect": "unsupported_alg"
+      },
+      {
+        "description": "seal_alg = '' (bytes, no case folding)",
+        "set": [
+          {
+            "path": [
+              "seal_alg"
+            ],
+            "value": ""
+          }
+        ],
+        "expect": "unsupported_alg"
+      },
+      {
+        "description": "seal_alg = 'p256-mlkem768' (bytes, no case folding)",
+        "set": [
+          {
+            "path": [
+              "seal_alg"
+            ],
+            "value": "p256-mlkem768"
+          }
+        ],
+        "expect": "unsupported_alg"
+      },
+      {
+        "description": "seal_key a compressed P-256 point",
+        "set": [
+          {
+            "path": [
+              "seal_key"
+            ],
+            "value": "MDkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDIgADaxfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpY"
+          }
+        ],
+        "expect": "bad_point"
+      },
+      {
+        "description": "seal_key a P-384 SPKI",
+        "set": [
+          {
+            "path": [
+              "seal_key"
+            ],
+            "value": "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEqofKIr6LBTeOscce8yCtdG4dO2KLp5uYWfdB4IJUKjhVAvJdv1UpbDpUXjhydgq3NhfeSpYmLG9dnpi_kpLcKfj0Hb0omhR86doxE7XwuMAKYLHOHX6BnXpDHXyQ6g5f"
+          }
+        ],
+        "expect": "bad_point"
+      },
+      {
+        "description": "seal_key canonical framing, a point off the curve",
+        "set": [
+          {
+            "path": [
+              "seal_key"
+            ],
+            "value": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcxA-wws8z1fargjpNTSu8USjWUDPa7uhKgz3y9XWWmTYLIyZ6dPEX5JFupsnmCya6o7B25SxnER5WULA6yKqMw"
+          }
+        ],
+        "expect": "bad_point"
+      },
+      {
+        "description": "seal_key missing",
+        "set": [
+          {
+            "path": [
+              "seal_key"
+            ],
+            "value": {
+              "$missing": true
+            }
+          }
+        ],
+        "expect": "bad_request"
+      },
+      {
+        "description": "seal_alg unknown and seal_key no key at all: the algorithm answers first",
+        "set": [
+          {
+            "path": [
+              "seal_alg"
+            ],
+            "value": "p384"
+          },
+          {
+            "path": [
+              "seal_key"
+            ],
+            "value": "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEqofKIr6LBTeOscce8yCtdG4dO2KLp5uYWfdB4IJUKjhVAvJdv1UpbDpUXjhydgq3NhfeSpYmLG9dnpi_kpLcKfj0Hb0omhR86doxE7XwuMAKYLHOHX6BnXpDHXyQ6g5f"
+          }
+        ],
+        "expect": "unsupported_alg"
+      },
+      {
+        "description": "seal_alg unknown beside an unknown member: the algorithm answers first",
+        "set": [
+          {
+            "path": [
+              "seal_alg"
+            ],
+            "value": "p384"
+          },
+          {
+            "path": [
+              "extra"
+            ],
+            "value": 1
+          }
+        ],
+        "expect": "unsupported_alg"
+      },
+      {
+        "description": "seal_key off the curve beside an unknown member: the key answers first",
+        "set": [
+          {
+            "path": [
+              "seal_key"
+            ],
+            "value": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcxA-wws8z1fargjpNTSu8USjWUDPa7uhKgz3y9XWWmTYLIyZ6dPEX5JFupsnmCya6o7B25SxnER5WULA6yKqMw"
+          },
+          {
+            "path": [
+              "extra"
+            ],
+            "value": 1
+          }
+        ],
+        "expect": "bad_point"
+      },
+      {
+        "description": "an unknown member alone",
+        "set": [
+          {
+            "path": [
+              "extra"
+            ],
+            "value": 1
+          }
+        ],
+        "expect": "bad_request"
+      },
+      {
+        "description": "seal_key another key than the signature's",
+        "set": [
+          {
+            "path": [
+              "seal_key"
+            ],
+            "value": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEfPJ7GI0DT36KUjgDBLUaw8CJaeJ38hs1pgtI_EdmmXgHd1UQ247QQCk9msafdDDbun2t5jzpgimeBLedInhz0Q"
+          }
+        ],
+        "expect": "bad_request"
+      },
+      {
+        "description": "seal_sig missing",
+        "set": [
+          {
+            "path": [
+              "seal_sig"
+            ],
+            "value": {
+              "$missing": true
+            }
+          }
+        ],
+        "expect": "bad_request"
+      }
+    ]
+  }
 }
