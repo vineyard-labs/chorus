@@ -938,9 +938,13 @@ Each device keeps its device key (sign only, auth) and makes a **seal key**: P-2
   roots are checked already); and every entry of its `recovery` is named in its roster and has a
   rid that no root below it on the chain since the newest reset named in its `revoked` or carried
   in its `recovery` (stage 4 amendment of stage 1, E0e r9 and r10; a device keeps no names from
-  before the newest reset, and there the server's check that no record used the rid stands alone). From stage 4 (D-508): its roster names at most one
+  before the newest reset, and there the server's check that no record used the rid stands alone). From stage 4 (D-508): its `reason` is one of the seven
+  forms of §4.8's `key.root` row, a `friends` one being `friends:` followed by exactly 43
+  characters of canonical base64url (so `friends` with no tag, or a tag of another length, is
+  refused; E0e r12); its roster names at most one
   `recovery:<rid>` whose `key.recovery` is `kind: shares` and its `recovery` holds at most one
-  such entry; with a `friends:<tag>` reason (§4.9 "The split's id"), `<tag>` is the rid of the
+  such entry, with `threshold` 2 and 2 to 5 distinct holders (D-511: E1's `check_kind` accepts
+  wider splits, E7's devices don't; E0e r12); with a `friends:<tag>` reason (§4.9 "The split's id"), `<tag>` is the rid of the
   split in its `recovery`, or, when its `recovery` holds none, no rid the device has verified, its `revoked` names the split in the previous root's
   roster, if any, and nothing else (no device, token or code key), its `recovery` holds no code
   key, its roster names no split but a new one in its `recovery`, and with no new one there was
@@ -5153,7 +5157,11 @@ Recovering:
      it, and N adopts when the newest root shown opens by that wrap. A server that withholds the
      newest roots altogether can leave N on an older root the person really had, as with the code
      (§5.7, §1.1).
-   Then N certifies itself and wraps the root to itself (§5.7 step 4), and keeps the root in its
+   After either of the first two, N cancels the request (`DELETE /recovery/requests/{id}`, so it
+   no longer holds one of the three open requests), erases every code, the releases and what it
+   opened from them, and offers the recovery code (§5.7; a friends change keeps the code key,
+   §4.2) or Start over (§5.9) (E0e r12). After the fourth,
+   N certifies itself and wraps the root to itself (§5.7 step 4), and keeps the root in its
    keyring. Only then does it `DELETE /recovery/requests/{id}`, so a stop before that loses no
    release; then it asks §5.7 step 5's question and offers a fresh split (steps 1 to 3, anchored
    at that new `friends` root), which retires the old one.
@@ -5190,12 +5198,16 @@ person reads out (§4.9).
 - *A friend whose device was shown a false chain for this account counts as a dishonest friend*:
   a device that pinned a false key for the account on first use with nobody comparing
   fingerprints (§4.7; that also puts at risk what the friend sends the account, never what the
-  account sends the friend), or one that had not yet verified the split's root `e₀` and was
-  shown, by a device signed out since `e₀` together with the operator, a false root at an epoch
-  whose signing key that device still holds (§4.7 "What remains", §5.7's anchor limit). Remaking
-  the split later does not change that for a friend's device that has verified none of the
-  account's later roots, since the operator can withhold them. A device that has verified the
-  real root at that epoch refuses the false one (What a holder keeps).
+  account sends the friend), or one that has not yet verified the root that signed out one of
+  the account's devices, nor any root above it. That covers a device that has not verified
+  `e₀` yet and one that verified `e₀` but not a later sign-out. The signed-out device, which
+  still holds the signing key of the root below the sign-out, together with the operator, can
+  show it a false root at that epoch, for example a `friends` root naming another split, which
+  the friend's device then takes as current and vouches for (§4.7 "What remains", §5.7's anchor
+  limit; E0e r12). Remaking the split after the sign-out closes this only for friends' devices
+  that verify a root at or above the sign-out; the operator can withhold those roots from the
+  others. A device that has verified the real root at that epoch refuses the false one (What a
+  holder keeps).
 - A share, once delivered, cannot be recalled: a friend who stopped qualifying, or a friend of a
   split that was replaced or turned off, keeps theirs; the honest server no longer notifies them
   or takes their release. A replaced or turned-off split is retired by the `friends` root that
@@ -6819,7 +6831,9 @@ stage 3; each case names the rule it pins.
   carrying a code key, revoking a device, a token, a code key or a split retired before, or
   naming a retired split in its roster; a `friends` root with no new split and none to revoke; a
   `friends` root whose tag is not its new split's rid, or, turning off, is the rid of a record; a
-  reason `friends` with no tag, or a tag of another length; a sign-out, `code` or `token` root
+  reason `friends` with no tag, or a tag of another length, or 43 characters that are not
+  canonical base64url (E0e r12: §4.2's device check now states each of these and the split
+  bounds, Hydrogen r11 M5); a sign-out, `code` or `token` root
   dropping or adding a split or naming a retired one; a `recovery` entry the roster does not name;
   a `friends` root bringing back, as a new entry of its `recovery`, a rid retired two roots before
   (retired at e, a sign-out at e + 1, the reintroduction at e + 2), apart from a roster naming
@@ -6882,11 +6896,18 @@ stage 3; each case names the rule it pins.
   later `friends` root or a reset retired on the holder's chain: not shown, nothing released ("no
   longer in use"); a holder device that verified root `e₀` shown a second root `e₀` naming
   another rid (by a test server with a signed-out device's key): "@a's keys changed", nothing
-  vouched for it, after a later sign-out, code or token root too (Astra r10's finding 2).
+  vouched for it, after a later sign-out, code or token root too (Astra r10's finding 2). The
+  stated limit (E0e r12, Hydrogen r11 M4): a holder device that verified `e₀` but not the
+  sign-out root `e₀ + 1`, shown by the signed-out device with a test server a false `friends`
+  root `e₀ + 1` naming another split → takes it and vouches for that split; one that verified
+  the real `e₀ + 1` → refuses; after a remake above the sign-out, a holder device that verified
+  it → refuses the false one.
 - `recovery_request.json` (§5.8 steps 4 to 8): a request for a retired, replaced or unknown `rid`
   refused; a fourth open request `conflict`, a place freed by cancel or expiry; N cancelling;
   releases refused for a split that stopped being current mid-request ("Ask again"). Step 7's
-  outcomes: a later `friends` root after the anchor → "no longer active", nothing adopted; a
+  outcomes: a later `friends` root after the anchor → "no longer active", nothing adopted, and
+  (E0e r12, DeepSeek r11 L6, here and for the reset outcome) the request deleted, every code
+  erased, the recovery code and Start over offered, the request's place freed; a
   `reset` above the anchor (real, and one a test server made with no `chain`) → "This account may
   have been started over on another device. Use your recovery code, or start over.", nothing
   adopted, never "no longer active"; a later sign-out root that carries the split but whose wrap
