@@ -1817,11 +1817,22 @@ fn sweep_legacy_pool(dir: &BackupDir) -> anyhow::Result<usize> {
 /// One nightly step: take today's backup when it is due, then rotate. A failure is logged with its
 /// cause and recorded for `/admin/health` as one fixed, path-free message.
 pub async fn run_local_nightly_step(cfg: &Config) -> Option<PathBuf> {
+    nightly_step(cfg, &mut None).await
+}
+
+/// [`run_local_nightly_step`], remembering in `done` the local date whose backup exists (taken now
+/// or found), so the rest of that day's checks read no manifests. Only a restart forgets it.
+async fn nightly_step(cfg: &Config, done: &mut Option<String>) -> Option<PathBuf> {
     let task_cfg = cfg.clone();
+    let known = done.clone();
     let result = tokio::task::spawn_blocking(move || {
         let (stamp, time) = local_stamp()?;
-        if time < task_cfg.backup.time || has_snapshot_for(&task_cfg, &stamp[..8])? {
-            return Ok::<_, anyhow::Error>(None);
+        let day = stamp[..8].to_string();
+        if time < task_cfg.backup.time || known.as_deref() == Some(day.as_str()) {
+            return Ok::<_, anyhow::Error>((None, None));
+        }
+        if has_snapshot_for(&task_cfg, &day)? {
+            return Ok((Some(day), None));
         }
         let snapshot = create(&task_cfg, None)?;
         if let Err(error) = rotate(&task_cfg) {
@@ -1834,16 +1845,20 @@ pub async fn run_local_nightly_step(cfg: &Config) -> Option<PathBuf> {
             Ok(old) => tracing::info!(removed = old, "rotated old pre-migration copies"),
             Err(error) => tracing::warn!(error = %format!("{error:#}"), "old pre-migration copies were not rotated"),
         }
-        Ok(Some(snapshot))
+        Ok((Some(day), Some(snapshot)))
     })
     .await
     .unwrap_or_else(|e| Err(e.into()));
     match result {
-        Ok(Some(snapshot)) => {
-            tracing::info!(backup = %snapshot.display(), "nightly backup complete");
-            Some(snapshot)
+        Ok((day, snapshot)) => {
+            if day.is_some() {
+                *done = day;
+            }
+            if let Some(snapshot) = &snapshot {
+                tracing::info!(backup = %snapshot.display(), "nightly backup complete");
+            }
+            snapshot
         }
-        Ok(None) => None,
         Err(error) => {
             tracing::error!(dir = %cfg.backup_dir().display(), error = %format!("{error:#}"), "nightly backup failed");
             if let Ok(conn) = db::open(&cfg.db_path()) {
@@ -1860,8 +1875,9 @@ pub async fn run_local_nightly_step(cfg: &Config) -> Option<PathBuf> {
 pub fn start_nightly(cfg: Config) -> anyhow::Result<()> {
     ensure!(valid_time(&cfg.backup.time), "backup.time must be HH:MM");
     tokio::spawn(async move {
+        let mut done = None;
         loop {
-            run_local_nightly_step(&cfg).await;
+            nightly_step(&cfg, &mut done).await;
             tokio::time::sleep(Duration::from_secs(60)).await;
         }
     });
@@ -2053,6 +2069,23 @@ mod tests {
                 fs::copy(&from, &to).unwrap();
             }
         }
+    }
+
+    /// SubQ Low (r3): once today's backup exists, the nightly loop's later checks that day read no
+    /// manifests; a restart (a fresh `done`) looks again.
+    #[tokio::test]
+    async fn the_nightly_loop_remembers_that_today_is_done() {
+        let root = test_tree("nightly-done");
+        let (mut cfg, conn) = init_server(&root.0);
+        drop(conn);
+        cfg.backup.time = "00:00".into();
+        let mut done = None;
+        let first = nightly_step(&cfg, &mut done).await.expect("due: a backup is taken");
+        let today = done.clone().expect("today is remembered");
+        assert!(first.file_name().unwrap().to_string_lossy().starts_with(&format!("chorus-{today}")));
+        fs::remove_dir_all(&first).unwrap();
+        assert!(nightly_step(&cfg, &mut done).await.is_none(), "a remembered day takes no second backup");
+        assert!(nightly_step(&cfg, &mut None).await.is_some(), "a restart looks again");
     }
 
     /// Neon §2.1 & §3: empty and legacy folders are auto-adopted; foreign non-empty folders (and
