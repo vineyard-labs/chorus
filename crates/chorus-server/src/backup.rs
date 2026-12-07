@@ -83,6 +83,9 @@ pub(crate) const STAGING: &str = ".staging-";
 pub(crate) const DELETING: &str = ".deleting-";
 /// `pre-migrate-<unix ms>.db`.
 pub(crate) const PRE_MIGRATION: &str = "pre-migrate-";
+/// Source file fingerprint recorded beside the newest `pre-migrate-<unix ms>.db` so repeated
+/// failed starts reuse it instead of writing a new full copy on every restart.
+pub(crate) const PRE_MIGRATION_META: &str = ".chorus-pre-migrate";
 /// The folder's restore record: one JSON line per restore from a snapshot in it (ids and times).
 pub(crate) const RESTORES: &str = ".chorus-restores";
 
@@ -246,8 +249,9 @@ fn pre_migration_stamp(name: &str) -> Option<u64> {
 
 /// What an interrupted run of this build left: a staged snapshot or copy, or a snapshot being removed.
 pub(crate) fn is_transient_name(name: &str) -> bool {
-    name.strip_prefix(STAGING).is_some_and(|rest| is_snapshot_name(rest) || is_pre_migration_name(rest))
-        || name.strip_prefix(DELETING).is_some_and(is_snapshot_name)
+    name.strip_prefix(STAGING).is_some_and(|rest| {
+        is_snapshot_name(rest) || is_pre_migration_name(rest) || rest.starts_with(PRE_MIGRATION_META)
+    }) || name.strip_prefix(DELETING).is_some_and(is_snapshot_name)
 }
 
 /// An older build's parked copy of a snapshot (`.retiring-chorus-…`, `.unfinished-chorus-…`).
@@ -335,7 +339,11 @@ fn check_adoptable(root: &Path) -> anyhow::Result<()> {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
         let path = entry.path();
-        if name == LOCK || name.starts_with(&format!("{MARKER}.part-")) || is_transient_name(&name) {
+        if name == LOCK
+            || name == PRE_MIGRATION_META
+            || name.starts_with(&format!("{MARKER}.part-"))
+            || is_transient_name(&name)
+        {
             continue;
         }
         if (is_snapshot_name(&name) && is_plain_dir(&path) && read_bounded_manifest(&path).is_ok())
@@ -1907,12 +1915,124 @@ pub fn start_nightly(cfg: Config) -> anyhow::Result<()> {
 /// Pre-migration copies kept per installation once a snapshot on the current schema exists.
 pub const KEEP_PRE_MIGRATION: usize = 2;
 
-/// Copy the database into `pre-migrate-<ms>.db` before migrating it. The caller migrates only when
-/// this succeeds (refuse to migrate if the backup fails, OPS §5).
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+struct PreMigrationState {
+    copy_name: String,
+    instance_id: Option<String>,
+    db_len: u64,
+    db_mtime_secs: i64,
+    db_mtime_nanos: u32,
+    wal_len: u64,
+    wal_mtime_secs: i64,
+    wal_mtime_nanos: u32,
+    schema_version: usize,
+    projection_version: u32,
+    op_count: i64,
+    max_op_rowid: i64,
+}
+
+impl PreMigrationState {
+    fn matches_live(&self, live: &Self) -> bool {
+        self.instance_id == live.instance_id
+            && self.db_len == live.db_len
+            && self.db_mtime_secs == live.db_mtime_secs
+            && self.db_mtime_nanos == live.db_mtime_nanos
+            && self.wal_len == live.wal_len
+            && self.wal_mtime_secs == live.wal_mtime_secs
+            && self.wal_mtime_nanos == live.wal_mtime_nanos
+            && self.schema_version == live.schema_version
+            && self.projection_version == live.projection_version
+            && self.op_count == live.op_count
+            && self.max_op_rowid == live.max_op_rowid
+    }
+}
+
+fn file_mtime_parts(meta: &fs::Metadata) -> (i64, u32) {
+    let Ok(modified) = meta.modified() else { return (0, 0) };
+    match modified.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+        Err(e) => {
+            let d = e.duration();
+            (-(d.as_secs() as i64), d.subsec_nanos())
+        }
+    }
+}
+
+fn live_pre_migration_state(cfg: &Config, source: &Connection, copy_name: &str) -> anyhow::Result<PreMigrationState> {
+    let db_path = cfg.db_path();
+    let db_meta = fs::metadata(&db_path).with_context(|| format!("stat {}", db_path.display()))?;
+    let (db_mtime_secs, db_mtime_nanos) = file_mtime_parts(&db_meta);
+    let wal_path = db_path.with_extension("db-wal");
+    let (wal_len, wal_mtime_secs, wal_mtime_nanos) = match fs::metadata(&wal_path) {
+        Ok(meta) if meta.len() > 0 => {
+            let (s, n) = file_mtime_parts(&meta);
+            (meta.len(), s, n)
+        }
+        _ => (0, 0, 0),
+    };
+    let (op_count, max_op_rowid): (i64, i64) =
+        source.query_row("SELECT count(*), coalesce(max(rowid), 0) FROM op", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(PreMigrationState {
+        copy_name: copy_name.to_string(),
+        instance_id: db::meta(source, "instance_id")?,
+        db_len: db_meta.len(),
+        db_mtime_secs,
+        db_mtime_nanos,
+        wal_len,
+        wal_mtime_secs,
+        wal_mtime_nanos,
+        schema_version: db::schema_version(source)?,
+        projection_version: crate::project::projection_version(source)?,
+        op_count,
+        max_op_rowid,
+    })
+}
+
+fn reusable_pre_migration_copy(dir: &BackupDir, live: &PreMigrationState) -> Option<PathBuf> {
+    let bytes = fs::read(dir.root.join(PRE_MIGRATION_META)).ok()?;
+    let recorded: PreMigrationState = serde_json::from_slice(&bytes).ok()?;
+    if !is_pre_migration_name(&recorded.copy_name) || !recorded.matches_live(live) {
+        return None;
+    }
+    let candidate = dir.root.join(&recorded.copy_name);
+    if !is_plain_file(&candidate) || !is_sqlite_file(&candidate) {
+        return None;
+    }
+    let copy_db = open_immutable_readonly(&candidate).ok()?;
+    let copy_schema = db::schema_version(&copy_db).ok()?;
+    let copy_ops: i64 = copy_db.query_row("SELECT count(*) FROM op", [], |r| r.get(0)).ok()?;
+    (copy_schema == live.schema_version && copy_ops == live.op_count).then_some(candidate)
+}
+
+fn write_pre_migration_state(dir: &BackupDir, state: &PreMigrationState) -> anyhow::Result<()> {
+    let stage = dir.root.join(format!("{STAGING}{PRE_MIGRATION_META}.{:08x}", rand::random::<u32>()));
+    let target = dir.root.join(PRE_MIGRATION_META);
+    let result = (|| -> anyhow::Result<()> {
+        let mut file = private_fs::create_private_file(&stage)?;
+        file.write_all(&serde_json::to_vec(state)?)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&stage, &target)?;
+        private_fs::sync_dir(&dir.root)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&stage);
+    }
+    result
+}
+
+/// Copy the database into `pre-migrate-<ms>.db` before migrating or rebuilding it, or reuse the
+/// newest copy when the live database file is unchanged since it was taken. The caller migrates or
+/// rebuilds only when this succeeds (refuse to migrate if the backup fails, OPS §5).
 pub(crate) fn capture_pre_migration(cfg: &Config, source: &Connection) -> anyhow::Result<PathBuf> {
     let root = cfg.backup_dir();
-    let result = (|| -> anyhow::Result<PathBuf> {
+    let result = (|| -> anyhow::Result<(PathBuf, bool)> {
         let dir = BackupDir::open(&root)?;
+        let live = live_pre_migration_state(cfg, source, "")?;
+        if let Some(reused) = reusable_pre_migration_copy(&dir, &live) {
+            return Ok((reused, true));
+        }
         let start = u64::try_from(now_ms()).unwrap_or(0);
         let (stage, published) = (start..start + 128)
             .map(|ms| {
@@ -1934,13 +2054,27 @@ pub(crate) fn capture_pre_migration(cfg: &Config, source: &Connection) -> anyhow
             let _ = fs::remove_file(&stage);
         }
         copied?;
-        Ok(published)
+        let copy_name = published.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut recorded = live;
+        recorded.copy_name = copy_name;
+        if let Err(error) = write_pre_migration_state(&dir, &recorded) {
+            tracing::warn!(error = %format!("{error:#}"), "could not record pre-migration state");
+        }
+        Ok((published, false))
     })()
     .with_context(|| {
-        format!("the database could not be backed up into {} before migrating, so it was not migrated", root.display())
+        format!(
+            "the database could not be backed up into {} before migrating or rebuilding, so it was not changed",
+            root.display()
+        )
     })?;
-    tracing::info!(copy = %result.display(), "backed up the database before migrating");
-    Ok(result)
+    let (path, reused) = result;
+    if reused {
+        tracing::info!(copy = %path.display(), "reusing existing pre-migration copy (database unchanged)");
+    } else {
+        tracing::info!(copy = %path.display(), "backed up the database before migrating or rebuilding");
+    }
+    Ok(path)
 }
 
 /// Delete all but the newest [`KEEP_PRE_MIGRATION`] pre-migration copies of the live installation.

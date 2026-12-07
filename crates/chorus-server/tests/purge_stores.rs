@@ -206,7 +206,9 @@ fn world() -> World {
     fs::create_dir_all(root.join("scratch")).unwrap();
     let mut cfg = Config::default();
     cfg.server.data_dir = data.clone();
-    let c = chorus_server::open_for_cli(&cfg).unwrap();
+    let lock = chorus_server::server_lock::ServerLock::hold(&cfg).unwrap();
+    let c = chorus_server::open_for_server(&cfg, &lock).unwrap();
+    drop(lock);
     // D-466: keys a build that uploaded offsite backups could have left behind. Every purge kind
     // clears them (they describe copies of what a purge erases), so the matrix below proves that
     // rule runs; they carry no marker of their own.

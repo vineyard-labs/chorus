@@ -256,7 +256,13 @@ fn main() -> anyhow::Result<()> {
             conn.execute_batch("PRAGMA optimize")?;
         }
         Cmd::Check => {
-            let conn = db::open(&cfg.db_path())?;
+            let aside = chorus_server::project::set_aside_path(&cfg.db_path());
+            anyhow::ensure!(
+                !aside.exists(),
+                "a rebuild left {} behind: start the server once, or stop it and run `chorus-server rebuild`",
+                aside.display()
+            );
+            let conn = db::open_existing(&cfg.db_path())?;
             let ok: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
             let ops: i64 = conn.query_row("SELECT count(*) FROM op", [], |r| r.get(0)).unwrap_or(0);
             println!("integrity: {ok}\nschema version: {}\nops: {ops}", db::schema_version(&conn)?);
@@ -523,6 +529,7 @@ fn main() -> anyhow::Result<()> {
             println!("Devices that already synced them keep their copies. Projections are rebuilt.");
             // what a purge cannot reach, said plainly (M4, M5, D-460, round 7 finding 3)
             let (nightly, pre, checks) = backup::snapshots_before_purge(&cfg);
+            let aside_copies = chorus_server::project::archived_set_aside_copies(&cfg.db_path());
             let listed: std::collections::HashSet<std::path::PathBuf> = nightly.iter().cloned().collect();
             if !nightly.is_empty() || !pre.is_empty() || !checks.is_empty() {
                 println!(
@@ -531,6 +538,14 @@ fn main() -> anyhow::Result<()> {
                     nightly.len(),
                     pre.len(),
                     checks.len()
+                );
+            }
+            if !aside_copies.is_empty() {
+                println!(
+                    "{} archived pre-rebuild database copy/copies in {} predate this purge and keep a copy of it \
+                     until you delete them (see docs/OPS.md §5).",
+                    aside_copies.len(),
+                    cfg.server.data_dir.display()
                 );
             }
             // A running server holds the database: every write of it fails for the whole purge

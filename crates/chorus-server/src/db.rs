@@ -64,6 +64,16 @@ pub fn open(path: &Path) -> anyhow::Result<Connection> {
     Ok(conn)
 }
 
+/// Open an existing database file without creating it (`SQLITE_OPEN_CREATE` omitted).
+pub fn open_existing(path: &Path) -> anyhow::Result<Connection> {
+    anyhow::ensure!(path.is_file(), "the server database does not exist");
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn =
+        Connection::open_with_flags(path, flags).map_err(|_| anyhow::anyhow!("the database could not be opened"))?;
+    pragmas(&conn)?;
+    Ok(conn)
+}
+
 pub fn open_memory() -> anyhow::Result<Connection> {
     let conn = Connection::open_in_memory()?;
     pragmas(&conn)?;
@@ -101,9 +111,9 @@ pub fn pending_migrations(conn: &Connection) -> anyhow::Result<usize> {
     Ok(MIGRATIONS.len().saturating_sub(schema_version(conn)?))
 }
 
-/// Apply pending migrations, each in its own transaction. The caller backs up first when the
-/// database already holds data (OPS.md §5).
-pub fn migrate(conn: &mut Connection) -> anyhow::Result<usize> {
+/// Verify the database's schema version and migration lineage are known to this binary, returning
+/// the stored schema version.
+pub fn check_migratable(conn: &Connection) -> anyhow::Result<usize> {
     let from = schema_version(conn)?;
     // The version is a count, so a database written by a NEWER build would silently skip whatever
     // this binary does not know (and keeps its data in a state this code cannot read). Refuse it
@@ -130,6 +140,13 @@ pub fn migrate(conn: &mut Connection) -> anyhow::Result<usize> {
              build that wrote it, or restore a backup taken by this one"
         );
     }
+    Ok(from)
+}
+
+/// Apply pending migrations, each in its own transaction. The caller backs up first when the
+/// database already holds data (OPS.md §5).
+pub fn migrate(conn: &mut Connection) -> anyhow::Result<usize> {
+    let from = check_migratable(conn)?;
     for (i, (name, sql)) in MIGRATIONS.iter().enumerate().skip(from) {
         let tx = conn.transaction()?;
         tx.execute_batch(sql).with_context(|| format!("migration {name}"))?;

@@ -304,3 +304,38 @@ fn purge_refuses_a_database_that_needs_migrating() {
     drop(c);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn purge_lists_archived_before_rebuild_copies_in_report() {
+    let target = env!("CARGO_TARGET_TMPDIR");
+    let root = PathBuf::from(target).join(format!("purge-aside-report-{:016x}", rand::random::<u64>()));
+    let data = root.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let op_id = {
+        let mut c = db::open(&data.join("chorus.db")).unwrap();
+        db::migrate(&mut c).unwrap();
+        c.execute("INSERT INTO account(id,kind,handle,created_at) VALUES (?1,'system','sys',0)", [SYS]).unwrap();
+        let acct = format!("account:{SYS}");
+        ingest::grant(&c, SYS, &acct).unwrap();
+        ingest::server_op(&c, SYS, "member.create", &acct, Some(KAI), json!({"name": "Kai"}), chorus_server::now_ms())
+            .unwrap()
+            .id
+            .clone()
+    };
+    fs::write(data.join("chorus.db.before-rebuild-1790000000000"), b"archived copy").unwrap();
+    fs::write(
+        root.join("chorus.toml"),
+        format!("[server]\ndata_dir = '{}'\n", data.to_string_lossy().replace('\\', "/")),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_chorus-server"))
+        .arg("--config")
+        .arg(root.join("chorus.toml"))
+        .args(["purge", "--op", &op_id, "--yes"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("1 archived pre-rebuild database copy/copies"), "{stdout}");
+    let _ = fs::remove_dir_all(&root);
+}

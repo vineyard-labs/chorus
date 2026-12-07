@@ -87,7 +87,7 @@ pub fn serve_until_stopped(config: &std::path::Path) -> anyhow::Result<()> {
 /// Open the database on server startup while holding `.server.lock` (M1), running any pending
 /// schema migrations and automatically rebuilding projections if `projection_version` is behind.
 pub fn open_for_server(cfg: &config::Config, lock: &server_lock::ServerLock) -> anyhow::Result<Connection> {
-    open_and_migrate(cfg, Some(lock), true, None)
+    open_and_migrate(cfg, Some(lock), true, true, None)
 }
 
 /// Open the database for `chorus-server rebuild` while holding `.server.lock`. When `in_place` is
@@ -99,20 +99,22 @@ pub fn open_for_rebuild(
     in_place: bool,
 ) -> anyhow::Result<(Connection, Option<u64>)> {
     let mut rebuilt = None;
-    let conn = open_and_migrate(cfg, Some(lock), !in_place, Some(&mut rebuilt))?;
+    let conn = open_and_migrate(cfg, Some(lock), false, !in_place, Some(&mut rebuilt))?;
     Ok((conn, rebuilt))
 }
 
-/// Open the database for CLI commands that do not hold `.server.lock` (`invite`, `account`,
-/// `migrate`, `import-account`, `reconcile-*`). Refuses with [`project::NEEDS_REBUILD_MESSAGE`]
-/// when an existing database's `projection_version` is behind [`project::PROJECTION_VERSION`].
+/// Open an existing database for CLI commands that do not hold `.server.lock` (`invite`, `account`,
+/// `migrate`, `import-account`, `reconcile-*`). Never creates a missing database file, and refuses
+/// with [`project::NEEDS_REBUILD_MESSAGE`] when `chorus.db.before-rebuild` exists or
+/// `projection_version` is behind [`project::PROJECTION_VERSION`].
 pub fn open_for_cli(cfg: &config::Config) -> anyhow::Result<Connection> {
-    open_and_migrate(cfg, None, false, None)
+    open_and_migrate(cfg, None, false, false, None)
 }
 
 fn open_and_migrate(
     cfg: &config::Config,
     lock: Option<&server_lock::ServerLock>,
+    create_db: bool,
     auto_rebuild: bool,
     rebuilt_ops: Option<&mut Option<u64>>,
 ) -> anyhow::Result<Connection> {
@@ -121,36 +123,41 @@ fn open_and_migrate(
     // never race a running server's swap or create an empty database over an interrupted swap.
     if lock.is_some() {
         project::recover_set_aside(&path)?;
-    } else if !path.exists() && project::set_aside_path(&path).exists() {
+    } else if project::set_aside_path(&path).exists() {
         anyhow::bail!("{}", project::NEEDS_REBUILD_MESSAGE);
     }
     let existed = path.exists();
-    let mut conn = db::open(&path)?;
+    let mut conn = if create_db { db::open(&path)? } else { db::open_existing(&path)? };
     let existing_schema = db::schema_version(&conn)? > 0;
+    if lock.is_none() {
+        anyhow::ensure!(existing_schema, "the server database is not initialized: start the server once");
+    }
+    let pending = db::pending_migrations(&conn)?;
     let needs_rebuild = existed && existing_schema && project::projection_version(&conn)? < project::PROJECTION_VERSION;
     if lock.is_none() && needs_rebuild {
         anyhow::bail!("{}", project::NEEDS_REBUILD_MESSAGE);
     }
-    if existed && existing_schema && (db::pending_migrations(&conn)? > 0 || needs_rebuild) {
+    if existed && existing_schema && (pending > 0 || needs_rebuild) {
         // refuse to migrate or auto-rebuild when this copy cannot be taken (OPS §5, H1)
         backup::capture_pre_migration(cfg, &conn)?;
     }
-    db::migrate(&mut conn)?;
-    // what an integration-era D7 build kept about its shared pool; never stops the start (D-515)
-    backup::forget_obsolete_state(&conn);
-    // a purge a stop cut short, or whose scrub didn't finish: before anything reads or copies the
-    // file (D-457, D-462). A failure is logged and left for the next attempt: it never stops the
-    // server from starting.
-    purge::finish_if_pending(cfg, &conn);
-    fronts::backfill(&conn)?;
-    digests::ensure_rule_version(&conn)?;
-    if db::meta(&conn, "instance_id")?.is_none() {
-        let id = chorus_core::id::new_id(now_ms() as u64, rand::random());
-        db::set_meta(&conn, "instance_id", &id)?;
-        db::set_meta(&conn, "epoch", "1")?;
-    }
-    if auto_rebuild && lock.is_some() && project::projection_version(&conn)? < project::PROJECTION_VERSION {
-        drop(conn);
+    let finish_startup = |c: &Connection| -> anyhow::Result<()> {
+        // what an integration-era D7 build kept about its shared pool; never stops the start (D-515)
+        backup::forget_obsolete_state(c);
+        // a purge a stop cut short, or whose scrub didn't finish: before anything reads or copies the
+        // file (D-457, D-462). A failure is logged and left for the next attempt: it never stops the
+        // server from starting.
+        purge::finish_if_pending(cfg, c);
+        fronts::backfill(c)?;
+        digests::ensure_rule_version(c)?;
+        if db::meta(c, "instance_id")?.is_none() {
+            let id = chorus_core::id::new_id(now_ms() as u64, rand::random());
+            db::set_meta(c, "instance_id", &id)?;
+            db::set_meta(c, "epoch", "1")?;
+        }
+        Ok(())
+    };
+    let run_auto_rebuild = |rebuilt_ops: Option<&mut Option<u64>>| -> anyhow::Result<Connection> {
         let started = std::time::Instant::now();
         let ops =
             project::rebuild_swap(&path).map_err(|e| anyhow::anyhow!("automatic projection rebuild failed: {e:#}"))?;
@@ -166,7 +173,20 @@ fn open_and_migrate(
             "rebuilt projections automatically ({ops} ops in {:.1?})",
             started.elapsed()
         );
+        Ok(reopened)
+    };
+    if pending == 0 && auto_rebuild && lock.is_some() && needs_rebuild {
+        db::check_migratable(&conn)?;
+        drop(conn);
+        let reopened = run_auto_rebuild(rebuilt_ops)?;
+        finish_startup(&reopened)?;
         return Ok(reopened);
+    }
+    db::migrate(&mut conn)?;
+    finish_startup(&conn)?;
+    if auto_rebuild && lock.is_some() && project::projection_version(&conn)? < project::PROJECTION_VERSION {
+        drop(conn);
+        return run_auto_rebuild(rebuilt_ops);
     }
     Ok(conn)
 }
@@ -429,9 +449,16 @@ mod tests {
         );
         drop(conn);
 
-        // H1: rebuilding at the current schema (0 pending migrations) must write one pre-migrate copy.
+        // H1: rebuilding at the current schema (0 pending migrations) must write one pre-migrate copy
+        // holding the pre-rebuild state (projection_version 0 and stripped clocks).
         let pre = pre_migration_copies(&cfg);
         assert_eq!(pre.len(), 1, "H1: current-schema auto-rebuild must take one pre-migrate copy: {pre:?}");
+        let pre_conn = backup::open_immutable_readonly(&pre[0]).unwrap();
+        assert_eq!(project::projection_version(&pre_conn).unwrap(), 0);
+        let pre_clocks: String =
+            pre_conn.query_row("SELECT clocks FROM space WHERE id = ?1", [&space], |r| r.get(0)).unwrap();
+        assert!(serde_json::from_str::<serde_json::Value>(&pre_clocks).unwrap().get("created_by_account_id").is_none());
+        drop(pre_conn);
 
         // Now backup succeeds and is kept, and restore still works.
         let snapshot = backup::create(&cfg, None).unwrap();
@@ -557,5 +584,72 @@ mod tests {
         // A later rebuild_swap is never blocked by the handled leftover.
         project::rebuild_swap(&cfg.db_path()).expect("rebuild_swap succeeds after leftover aside was handled");
         assert!(!aside.exists());
+    }
+
+    #[test]
+    fn open_for_cli_fails_when_database_is_missing_and_creates_nothing() {
+        let root = temp_tree("proj-cli-missing");
+        let cfg = temp_cfg(&root.0);
+        assert!(!cfg.db_path().exists());
+        let err = open_for_cli(&cfg).unwrap_err();
+        assert!(err.to_string().contains("does not exist"), "{err}");
+        assert!(!cfg.db_path().exists(), "open_for_cli must not create a missing chorus.db");
+    }
+
+    #[test]
+    fn open_for_rebuild_reports_single_auto_rebuild() {
+        let root = temp_tree("proj-open-rebuild");
+        let cfg = temp_cfg(&root.0);
+        let lock = server_lock::ServerLock::hold(&cfg).unwrap();
+        {
+            let conn = open_for_server(&cfg, &lock).unwrap();
+            let _ = seed_space(&conn);
+            conn.execute("DELETE FROM server_meta WHERE key = ?1", [project::PROJECTION_VERSION_KEY]).unwrap();
+        }
+        let (conn, rebuilt) = open_for_rebuild(&cfg, &lock, false).unwrap();
+        assert_eq!(rebuilt, Some(1), "swapped rebuild ran once inside open_for_rebuild");
+        assert_eq!(project::projection_version(&conn).unwrap(), project::PROJECTION_VERSION);
+    }
+
+    #[test]
+    fn repeated_failed_auto_rebuild_reuses_pre_migration_copy_until_db_changes() {
+        let root = temp_tree("proj-reuse-copy");
+        let cfg = temp_cfg(&root.0);
+        let lock = server_lock::ServerLock::hold(&cfg).unwrap();
+        {
+            let conn = open_for_server(&cfg, &lock).unwrap();
+            let _ = seed_space(&conn);
+            conn.execute("DELETE FROM server_meta WHERE key = ?1", [project::PROJECTION_VERSION_KEY]).unwrap();
+            conn.execute(
+                "INSERT INTO post_revision(post_id, rev, title, text, entities, edited_at, hlc) VALUES ('missing-post', 1, NULL, 'hi', '[]', 0, '1:0:0')",
+                [],
+            )
+            .unwrap();
+        }
+
+        // First failed start captures one pre-migrate copy.
+        open_for_server(&cfg, &lock).unwrap_err();
+        let first = pre_migration_copies(&cfg);
+        assert_eq!(first.len(), 1, "first failed start creates one copy: {first:?}");
+
+        // Second and third failed starts on the unchanged DB reuse the exact same copy.
+        open_for_server(&cfg, &lock).unwrap_err();
+        open_for_server(&cfg, &lock).unwrap_err();
+        let after = pre_migration_copies(&cfg);
+        assert_eq!(after, first, "unchanged DB on repeated failed starts must reuse the existing copy");
+
+        // Changing the DB invalidates reuse and captures a fresh copy on the next failed start.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        {
+            let edit = db::open(&cfg.db_path()).unwrap();
+            edit.execute(
+                "INSERT INTO post_revision(post_id, rev, title, text, entities, edited_at, hlc) VALUES ('missing-post-2', 1, NULL, 'hi', '[]', 0, '2:0:0')",
+                [],
+            )
+            .unwrap();
+        }
+        open_for_server(&cfg, &lock).unwrap_err();
+        let updated = pre_migration_copies(&cfg);
+        assert_eq!(updated.len(), 2, "modifying chorus.db must trigger a fresh pre-migrate copy: {updated:?}");
     }
 }

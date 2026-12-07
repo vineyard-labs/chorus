@@ -233,7 +233,10 @@ not_running() {
     note "     mkdir $OPT/data/migrated-aside && mv $OPT/data/chorus.db* $OPT/data/migrated-aside/"
     note "     cp -p \$(ls -1 $OPT/backups/pre-migrate-*.db | sort | tail -n 1) $OPT/data/chorus.db"
     note "     chown chorus:chorus $OPT/data/chorus.db"
-    note "     (if you kept the live DB across a projection rollback, run 'chorus-server rebuild' before upgrading again)"
+    note "     (if you kept the live DB across a projection rollback, after going back the next upgrade"
+    note "     to a higher PROJECTION_VERSION rebuilds automatically on start; to force a rebuild on"
+    note "     the same version after upgrading again, stop the service and run the NEW"
+    note "     chorus-server rebuild, or clear projection_version from server_meta before starting)"
     note "  3. rm -rf $OPT/app && mv $OPT/app.old $OPT/app && systemctl start chorus"
   fi
   fail "$1"

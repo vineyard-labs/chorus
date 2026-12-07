@@ -930,9 +930,11 @@ pub const FILES: &[Location] = &[
         path: Some(rotation_work),
         shape: Shape::Named("chorus.db.before-rebuild"),
         erase: FileErase::OutOfReach(
-            "put back (or kept aside as `chorus.db.before-rebuild-<ms>`) before the server or a purge opens the database",
+            "an interrupted swap's `chorus.db.before-rebuild` is put back before a purge opens the database, \
+             while archived `chorus.db.before-rebuild-<ms>` copies keep pre-purge content until the operator \
+             deletes them; the purge command counts them",
         ),
-        backup: InBackup::No("temporary"),
+        backup: InBackup::No("temporary while a swap runs, or kept aside after an interrupted swap until deleted"),
     },
     Location {
         name: "backup snapshots",
@@ -1013,6 +1015,15 @@ pub const FILES: &[Location] = &[
             "taken before a migration and rotated to the newest two per installation once a snapshot on the current schema exists (D-457); a purge refuses an unmigrated database (D-458)",
         ),
         backup: InBackup::No("it is a backup"),
+    },
+    Location {
+        name: "pre-migration copy state",
+        path: Some(backups),
+        shape: Shape::Named(crate::backup::PRE_MIGRATION_META),
+        erase: FileErase::NoContent(
+            "size, mtime, schema/projection version and op count of the live database when the last pre-migration copy was taken so repeated failed starts reuse it (no user content)",
+        ),
+        backup: InBackup::No("made again on the next pre-migration copy"),
     },
     Location {
         name: "older build's restore check",

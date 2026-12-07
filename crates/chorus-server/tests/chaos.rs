@@ -399,12 +399,12 @@ impl World {
 
     async fn new(seed: u64, root: PathBuf) -> World {
         let mut server = ServerProc::new(root);
+        server.start().await;
         let invite = |kind: &str| -> String {
             let out = server.cli(&["invite", "--kind", kind]);
             out.lines().next().unwrap().rsplit('/').next().unwrap().trim().to_string()
         };
         let codes = [invite("system"), invite("system"), invite("person")];
-        server.start().await;
         let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap();
         let redeem = |code: String, key: u8, handle: &'static str| {
             let http = http.clone();

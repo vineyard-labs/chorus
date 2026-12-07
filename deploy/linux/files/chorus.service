@@ -2,6 +2,10 @@
 Description=Chorus on http://127.0.0.1:5250 (https://@DOMAIN@ via Caddy)
 After=network-online.target
 Wants=network-online.target
+# Stop a deterministic startup failure (e.g. a failed automatic rebuild) after 5 attempts in 5 min
+# so Restart=always does not crash-loop forever.
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 User=chorus

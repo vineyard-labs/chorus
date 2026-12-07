@@ -41,10 +41,13 @@ pub const PROJECTION_VERSION_KEY: &str = "projection_version";
 pub const NEEDS_REBUILD_MESSAGE: &str =
     "this database needs a one-time rebuild: start the server once, or stop it and run `chorus-server rebuild`";
 /// Pinned `(PROJECTION_VERSION, golden_digest)` checked by
-/// `tests::projection_rules_golden_digest_matches_pinned_version`. Bump [`PROJECTION_VERSION`] and
+/// `tests::projection_rules_golden_digest_matches_pinned_version` (covers system, member, group,
+/// state, space, channel/thread, permissions, message/pin/reaction/read/handover/checklist,
+/// polls/votes/tallies/close, posts, lists/buckets, front switches, and prefs; server-scoped
+/// custom emoji and named fronts are not in the pin fixture). Bump [`PROJECTION_VERSION`] and
 /// update this constant together whenever projection rules change for the same op log.
 #[cfg(test)]
-const PROJECTION_GOLDEN_PIN: (u32, &str) = (1, "b4728ea06fbb231af71f466ce81dad6518d861a949af733e691b2fd0b336c7ee");
+const PROJECTION_GOLDEN_PIN: (u32, &str) = (1, "e2ffc2fc8fce83f3c276cad1ed51027eb539efedd22d60c34c1455b12483fd63");
 
 /// Read the stored projection-rules version from `server_meta` (`0` when absent).
 pub fn projection_version(conn: &Connection) -> anyhow::Result<u32> {
@@ -1998,10 +2001,73 @@ fn db_parent_dir(path: &std::path::Path) -> &std::path::Path {
     path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."))
 }
 
-fn archive_leftover_aside(path: &std::path::Path, aside: &std::path::Path, check: &str) -> anyhow::Result<()> {
+/// Archived `chorus.db.before-rebuild-<ms>` copies beside `path` left after an interrupted swap.
+pub fn archived_set_aside_copies(path: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let aside = set_aside_path(path);
+    let Some(prefix) = aside.file_name().map(|n| format!("{}-", n.to_string_lossy())) else {
+        return Vec::new();
+    };
+    let mut found: Vec<std::path::PathBuf> = std::fs::read_dir(db_parent_dir(path))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let candidate = entry.path();
+            let name = entry.file_name();
+            let is_file = std::fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_file());
+            (is_file && name.to_string_lossy().starts_with(&prefix)).then_some(candidate)
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+fn verify_chorus_db_for_aside(conn: &Connection, file: &std::path::Path) -> anyhow::Result<i64> {
+    let check: String = conn
+        .query_row("PRAGMA quick_check", [], |r| r.get(0))
+        .map_err(|e| anyhow::anyhow!("{} is not a valid SQLite database ({e})", file.display()))?;
+    anyhow::ensure!(check == "ok", "{} failed quick_check ({check})", file.display());
+    let schema = crate::db::schema_version(conn)
+        .map_err(|e| anyhow::anyhow!("{} has no readable Chorus schema ({e})", file.display()))?;
     anyhow::ensure!(
-        check == "ok",
-        "{} failed quick_check ({check}); the previous database is at {}",
+        schema > 0 && schema <= crate::db::MIGRATIONS.len(),
+        "{} has no valid Chorus schema (version {schema})",
+        file.display()
+    );
+    let ops: i64 = conn
+        .query_row("SELECT count(*) FROM op", [], |r| r.get(0))
+        .map_err(|e| anyhow::anyhow!("{} is missing a readable op table ({e})", file.display()))?;
+    Ok(ops)
+}
+
+fn archive_leftover_aside(
+    live_conn: &Connection,
+    path: &std::path::Path,
+    aside: &std::path::Path,
+) -> anyhow::Result<()> {
+    let live_ops = verify_chorus_db_for_aside(live_conn, path)
+        .map_err(|e| anyhow::anyhow!("{e}; the previous database is at {}", aside.display()))?;
+    let aside_valid_file = std::fs::symlink_metadata(aside).is_ok_and(|m| m.file_type().is_file() && m.len() > 0);
+    anyhow::ensure!(
+        aside_valid_file,
+        "leftover {} is not a valid database; inspect it against {} before removing one",
+        aside.display(),
+        path.display()
+    );
+    let aside_conn = crate::backup::open_immutable_readonly(aside).map_err(|e| {
+        anyhow::anyhow!(
+            "could not open leftover {} ({e}); inspect it against {} before removing one",
+            aside.display(),
+            path.display()
+        )
+    })?;
+    let aside_ops = verify_chorus_db_for_aside(&aside_conn, aside).map_err(|e| {
+        anyhow::anyhow!("{e}; inspect {} against {} before removing one", aside.display(), path.display())
+    })?;
+    drop(aside_conn);
+    anyhow::ensure!(
+        live_ops >= aside_ops,
+        "{} has fewer ops ({live_ops}) than leftover {}; refusing to set aside the larger database — inspect both files before removing one",
         path.display(),
         aside.display()
     );
@@ -2024,8 +2090,9 @@ fn archive_leftover_aside(path: &std::path::Path, aside: &std::path::Path, check
 
 /// Handle a `chorus.db.before-rebuild` file left by an interrupted [`rebuild_swap`]:
 /// - if `path` is missing, put `aside` back in place;
-/// - if both exist, check `path` (`PRAGMA quick_check`) and keep `aside` under a timestamped name,
-///   logging once so it never blocks startup or future rebuilds.
+/// - if both exist, archive `aside` under a timestamped name only if `path` is a valid Chorus
+///   database with at least as many ops as `aside`; otherwise refuse with a plain message naming
+///   both files.
 ///
 /// Only callers holding `.server.lock` (or holding `path` exclusively) may run this.
 pub fn recover_set_aside(path: &std::path::Path) -> anyhow::Result<()> {
@@ -2039,10 +2106,19 @@ pub fn recover_set_aside(path: &std::path::Path) -> anyhow::Result<()> {
         tracing::warn!("put back the database an interrupted rebuild had set aside");
         return Ok(());
     }
-    let conn = crate::db::open(path)?;
-    let check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
-    drop(conn);
-    archive_leftover_aside(path, &aside, &check)
+    let valid_live_file = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && m.len() > 0);
+    anyhow::ensure!(
+        valid_live_file,
+        "{} is empty or not a regular file; the previous database is at {}",
+        path.display(),
+        aside.display()
+    );
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags).map_err(|e| {
+        anyhow::anyhow!("could not open {} ({e}); the previous database is at {}", path.display(), aside.display())
+    })?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+    archive_leftover_aside(&conn, path, &aside)
 }
 
 /// Rebuild the database file at `path` with the server stopped (`chorus-server rebuild`,
@@ -2080,8 +2156,7 @@ pub fn rebuild_swap_timed(
     src.execute_batch("BEGIN EXCLUSIVE; COMMIT")
         .map_err(|_| anyhow::anyhow!("the database is in use (is the server running?); stop it first"))?;
     if aside.exists() {
-        let check: String = src.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
-        archive_leftover_aside(path, &aside, &check)?;
+        archive_leftover_aside(&src, path, &aside)?;
     }
     // the fresh file gets this build's schema, so the source must have it too
     ensure!(crate::db::pending_migrations(&src)? == 0, "the database needs migrating first (start the server once)");
@@ -2249,6 +2324,7 @@ pub fn rebuild_swap_timed(
     }
     crate::private_fs::sync_dir(db_parent_dir(path))?;
     std::fs::remove_file(&aside)?;
+    tracing::debug!(ops = n, "swapped rebuilt database");
     time("(swap)", t.elapsed());
     Ok(n)
 }
@@ -2649,6 +2725,14 @@ mod tests {
         let msg = chorus_core::id::new_id(now as u64, [5; 10]);
         let post = chorus_core::id::new_id(now as u64, [6; 10]);
         let sw = chorus_core::id::new_id(now as u64, [7; 10]);
+        let grp = chorus_core::id::new_id(now as u64, [8; 10]);
+        let state_id = chorus_core::id::new_id(now as u64, [9; 10]);
+        let thread = chorus_core::id::new_id(now as u64, [10; 10]);
+        let poll_msg = chorus_core::id::new_id(now as u64, [11; 10]);
+        let list_id = chorus_core::id::new_id(now as u64, [12; 10]);
+        let bucket_id = chorus_core::id::new_id(now as u64, [13; 10]);
+        let ho_chan = chorus_core::id::new_id(now as u64, [14; 10]);
+        let ho_msg = chorus_core::id::new_id(now as u64, [15; 10]);
         let acct_scope = format!("account:{acct}");
         let space_scope = format!("space:{space}");
         c.execute("INSERT INTO account(id, kind, handle, created_at) VALUES (?1, 'system', 'golden', 0)", [&acct])
@@ -2663,7 +2747,17 @@ mod tests {
         };
         add("system.set", &acct_scope, Some(&acct), serde_json::json!({"name": "Golden System"}));
         add("member.create", &acct_scope, Some(&mem), serde_json::json!({"name": "River", "color": "#112233"}));
+        add("member.set", &acct_scope, Some(&mem), serde_json::json!({"pronouns": "they/them"}));
+        add("group.create", &acct_scope, Some(&grp), serde_json::json!({"name": "Fronting"}));
+        add("group.add_member", &acct_scope, Some(&grp), serde_json::json!({"member_id": mem}));
+        add("state.create", &acct_scope, Some(&state_id), serde_json::json!({"name": "Calm"}));
         add("space.create", &space_scope, Some(&space), serde_json::json!({"kind": "internal", "name": "Home"}));
+        add(
+            "space.set_permission",
+            &space_scope,
+            Some(&space),
+            serde_json::json!({"target_type": "role", "target_id": "everyone", "allow": ["invite"], "deny": []}),
+        );
         add(
             "channel.create",
             &space_scope,
@@ -2671,10 +2765,21 @@ mod tests {
             serde_json::json!({"space_id": space, "kind": "text", "name": "general"}),
         );
         add(
+            "channel.set_permission",
+            &space_scope,
+            Some(&chan),
+            serde_json::json!({"target_type": "role", "target_id": "everyone", "allow": ["view", "send"], "deny": []}),
+        );
+        add(
             "message.send",
             &space_scope,
             Some(&msg),
-            serde_json::json!({"channel_id": chan, "authors": [mem], "text": "hello golden world", "entities": []}),
+            serde_json::json!({
+                "channel_id": chan,
+                "authors": [mem],
+                "text": "hello golden world",
+                "entities": []
+            }),
         );
         add(
             "message.edit",
@@ -2682,12 +2787,69 @@ mod tests {
             Some(&msg),
             serde_json::json!({"message_id": msg, "text": "hello golden world!", "entities": []}),
         );
+        add("message.pin", &space_scope, Some(&msg), serde_json::json!({"pinned": true}));
         add(
-            "message.react",
+            "reaction.add",
             &space_scope,
             None,
-            serde_json::json!({"message_id": msg, "member_id": mem, "emoji": "✨"}),
+            serde_json::json!({"target_type": "message", "target_id": msg, "member_id": mem, "emoji": "✨"}),
         );
+        add(
+            "channel.create",
+            &space_scope,
+            Some(&ho_chan),
+            serde_json::json!({"space_id": space, "kind": "text", "name": "Handover", "special": "handover"}),
+        );
+        add(
+            "message.send",
+            &space_scope,
+            Some(&ho_msg),
+            serde_json::json!({
+                "channel_id": ho_chan,
+                "authors": [mem],
+                "text": "handover note",
+                "entities": [],
+                "handover": {"deliver": "now", "checklist": [{"id": "c1", "text": "check item"}]}
+            }),
+        );
+        add("handover.ack", &space_scope, Some(&ho_msg), serde_json::json!({"message_id": ho_msg, "member_id": mem}));
+        add(
+            "checklist.set",
+            &space_scope,
+            Some(&ho_msg),
+            serde_json::json!({"message_id": ho_msg, "item_id": "c1", "done": true, "member_id": mem}),
+        );
+        add(
+            "read.mark",
+            &space_scope,
+            None,
+            serde_json::json!({"channel_id": chan, "member_id": mem, "message_id": msg}),
+        );
+        add(
+            "channel.create",
+            &space_scope,
+            Some(&thread),
+            serde_json::json!({"space_id": space, "kind": "thread", "name": "thread", "parent_message_id": msg}),
+        );
+        add(
+            "message.send",
+            &space_scope,
+            Some(&poll_msg),
+            serde_json::json!({
+                "channel_id": chan,
+                "authors": [mem],
+                "text": "Tea or coffee?",
+                "entities": [],
+                "poll": {
+                    "question": "Tea or coffee?",
+                    "multiple": false,
+                    "options": [{"id": "o1", "text": "Tea"}, {"id": "o2", "text": "Coffee"}]
+                }
+            }),
+        );
+        add("poll.vote", &acct_scope, Some(&poll_msg), serde_json::json!({"member_id": mem, "choices": ["o1"]}));
+        add("message.poll_tally", &space_scope, Some(&poll_msg), serde_json::json!({"counts": {"o1": 1}, "voters": 1}));
+        add("message.poll_close", &space_scope, Some(&poll_msg), serde_json::json!({"channel_id": chan}));
         add(
             "post.create",
             &acct_scope,
@@ -2699,6 +2861,15 @@ mod tests {
             &acct_scope,
             Some(&post),
             serde_json::json!({"post_id": post, "text": "edited journal entry", "entities": []}),
+        );
+        add("list.set", &acct_scope, Some(&list_id), serde_json::json!({"name": "Default list"}));
+        add("list.add", &acct_scope, Some(&list_id), serde_json::json!({"member_id": mem}));
+        add("bucket.set", &acct_scope, Some(&bucket_id), serde_json::json!({"name": "Close"}));
+        add(
+            "bucket.assign",
+            &acct_scope,
+            Some(&bucket_id),
+            serde_json::json!({"target_type": "account", "target_id": acct}),
         );
         add("front.switch", &acct_scope, Some(&sw), serde_json::json!({"members": [mem], "mode": "replace"}));
         add("pref.set", &acct_scope, None, serde_json::json!({"key": "theme", "value": "dark"}));
@@ -2782,5 +2953,78 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with("chorus.db.before-rebuild-"))
             .collect();
         assert_eq!(kept.len(), 1, "leftover aside was archived with a timestamp: {kept:?}");
+    }
+
+    fn seed_ops_db(path: &std::path::Path, ops: usize) {
+        let mut c = crate::db::open(path).unwrap();
+        crate::db::migrate(&mut c).unwrap();
+        let now = 1_790_000_000_000i64;
+        let acct = chorus_core::id::new_id(now as u64, [1; 10]);
+        let space = chorus_core::id::new_id(now as u64, [2; 10]);
+        let scope = format!("space:{space}");
+        c.execute("INSERT INTO account(id, kind, handle, created_at) VALUES (?1, 'system', 'test', 0)", [&acct])
+            .unwrap();
+        ingest::grant(&c, &acct, &scope).unwrap();
+        for i in 0..ops {
+            let id = chorus_core::id::new_id((now + i as i64) as u64, [((i % 250) + 3) as u8; 10]);
+            ingest::server_op(
+                &c,
+                &acct,
+                "space.create",
+                &scope,
+                Some(&id),
+                serde_json::json!({"kind": "internal", "name": format!("Space {i}")}),
+                now + i as i64,
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn recover_set_aside_refuses_empty_invalid_or_smaller_live_db_and_keeps_aside() {
+        let target =
+            std::env::var_os("CARGO_TARGET_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = crate::private_fs::Tree(target.join(format!("proj-recover-refuse-{:016x}", rand::random::<u64>())));
+        std::fs::create_dir_all(&root.0).unwrap();
+        let db_path = root.0.join("chorus.db");
+        let aside = set_aside_path(&db_path);
+        seed_ops_db(&aside, 2);
+
+        // 1. Empty 0-byte chorus.db -> refuses, names both files, keeps aside untouched.
+        std::fs::write(&db_path, b"").unwrap();
+        let err = recover_set_aside(&db_path).unwrap_err().to_string();
+        assert!(err.contains("chorus.db") && err.contains("before-rebuild"), "{err}");
+        assert!(aside.is_file(), "aside must remain untouched");
+
+        // 2. Non-SQLite chorus.db -> refuses, names both files, keeps aside untouched.
+        std::fs::write(&db_path, b"not a sqlite database at all").unwrap();
+        let err = recover_set_aside(&db_path).unwrap_err().to_string();
+        assert!(err.contains("chorus.db") && err.contains("before-rebuild"), "{err}");
+        assert!(aside.is_file());
+
+        // 3. Valid SQLite DB with schema 0 (no Chorus schema) -> refuses, names both files.
+        std::fs::remove_file(&db_path).unwrap();
+        {
+            let c = Connection::open(&db_path).unwrap();
+            c.execute_batch("CREATE TABLE unrelated (x INT);").unwrap();
+        }
+        let err = recover_set_aside(&db_path).unwrap_err().to_string();
+        assert!(err.contains("chorus.db") && err.contains("before-rebuild"), "{err}");
+        assert!(aside.is_file());
+
+        // 4. Valid Chorus schema with fewer ops (1 < 2) -> refuses, names both files.
+        std::fs::remove_file(&db_path).unwrap();
+        seed_ops_db(&db_path, 1);
+        let err = recover_set_aside(&db_path).unwrap_err().to_string();
+        assert!(err.contains("fewer ops") && err.contains("chorus.db") && err.contains("before-rebuild"), "{err}");
+        assert!(aside.is_file());
+        assert!(archived_set_aside_copies(&db_path).is_empty());
+
+        // 5. Valid Chorus DB with >= ops (2 >= 2) -> archives aside with a timestamp.
+        std::fs::remove_file(&db_path).unwrap();
+        seed_ops_db(&db_path, 2);
+        recover_set_aside(&db_path).unwrap();
+        assert!(!aside.exists(), "aside was archived");
+        assert_eq!(archived_set_aside_copies(&db_path).len(), 1);
     }
 }

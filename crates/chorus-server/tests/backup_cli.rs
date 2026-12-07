@@ -27,7 +27,8 @@ impl Fixture {
             let mut cfg = chorus_server::config::Config::default();
             cfg.server.data_dir = data.clone();
             cfg.backup.dir = Some(root.join("backups"));
-            chorus_server::open_for_cli(&cfg).unwrap()
+            let lock = chorus_server::server_lock::ServerLock::hold(&cfg).unwrap();
+            chorus_server::open_for_server(&cfg, &lock).unwrap()
         } else {
             let conn = db::open(&data.join("chorus.db")).unwrap();
             for (_, sql) in &db::MIGRATIONS[..version] {
@@ -518,10 +519,13 @@ fn two_installations_sharing_a_backup_root_keep_both_snapshots_across_rotation()
         Command::new(env!("CARGO_BIN_EXE_chorus-server")).arg("--config").arg(toml).args(args).output().unwrap()
     };
 
-    // Ordinarily initialize both installations via `migrate` (`open_and_migrate` sets `instance_id`).
-    for (toml, label) in [(&toml_a, "A"), (&toml_b, "B")] {
-        let out = run(toml, &["migrate"]);
-        assert!(out.status.success(), "migrate {label}: {}", String::from_utf8_lossy(&out.stderr));
+    // Ordinarily initialize both installations via `open_for_server` (`open_and_migrate` sets `instance_id`).
+    for dir in [&data_a, &data_b] {
+        let mut cfg = chorus_server::config::Config::default();
+        cfg.server.data_dir = dir.clone();
+        cfg.backup.dir = Some(shared_backups.clone());
+        let lock = chorus_server::server_lock::ServerLock::hold(&cfg).unwrap();
+        drop(chorus_server::open_for_server(&cfg, &lock).unwrap());
     }
 
     // Give installation A a unique op and a unique attachment.
@@ -1074,7 +1078,7 @@ fn cli_commands_refuse_old_projection_version_and_rebuild_takes_lock_and_runs_on
     // With the server stopped, `chorus-server rebuild` takes the lock, captures one pre-migrate
     // copy, and rebuilds once (without rebuilding a second time).
     let rebuilt = Command::new(env!("CARGO_BIN_EXE_chorus-server"))
-        .env("RUST_LOG", "info")
+        .env("RUST_LOG", "info,chorus_server::project=debug")
         .arg("--config")
         .arg(fixture.root.join("chorus.toml"))
         .arg("rebuild")
@@ -1088,7 +1092,12 @@ fn cli_commands_refuse_old_projection_version_and_rebuild_takes_lock_and_runs_on
         stderr.matches("rebuilt projections automatically").count()
             + stdout.matches("rebuilt projections automatically").count(),
         1,
-        "rebuild must run auto-rebuild once, not twice: stdout={stdout} stderr={stderr}"
+        "rebuild must log auto-rebuild once: stdout={stdout} stderr={stderr}"
+    );
+    assert_eq!(
+        stderr.matches("swapped rebuilt database").count() + stdout.matches("swapped rebuilt database").count(),
+        1,
+        "rebuild must actually run rebuild_swap once, not twice: stdout={stdout} stderr={stderr}"
     );
     let pre: Vec<_> = fs::read_dir(cfg.backup_dir())
         .unwrap()
@@ -1104,4 +1113,60 @@ fn cli_commands_refuse_old_projection_version_and_rebuild_takes_lock_and_runs_on
     // Now CLI commands succeed cleanly.
     let backed = fixture.run(&["backup"]);
     assert!(backed.status.success(), "backup after rebuild: {}", String::from_utf8_lossy(&backed.stderr));
+}
+
+/// N1: `chorus-server check` (and non-creating CLI commands) must refuse without creating an empty
+/// `chorus.db` when `chorus.db` is missing or an interrupted swap left `chorus.db.before-rebuild`.
+#[test]
+fn check_refuses_missing_db_and_interrupted_swap_without_creating_empty_db() {
+    let fixture = Fixture::new();
+    let db_path = fixture.root.join("data/chorus.db");
+    let aside = chorus_server::project::set_aside_path(&db_path);
+
+    // 1. Interrupted swap: move chorus.db to chorus.db.before-rebuild (simulating crash between renames).
+    for ext in ["", "-wal", "-shm"] {
+        let side = PathBuf::from(format!("{}{ext}", db_path.display()));
+        if ext.is_empty() {
+            fs::rename(&side, &aside).unwrap();
+        } else if side.exists() {
+            fs::remove_file(&side).unwrap();
+        }
+    }
+    assert!(!db_path.exists());
+    assert!(aside.is_file());
+
+    let out = fixture.run(&["check"]);
+    assert!(!out.status.success(), "check must refuse while before-rebuild exists");
+    assert!(!db_path.exists(), "check must NOT create an empty chorus.db over an interrupted swap");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("before-rebuild"), "{err}");
+
+    // Recovering via `rebuild` puts the real database back in place and succeeds.
+    let rebuilt = fixture.run(&["rebuild"]);
+    assert!(
+        rebuilt.status.success(),
+        "rebuild recovers interrupted swap: {}",
+        String::from_utf8_lossy(&rebuilt.stderr)
+    );
+    assert!(db_path.is_file());
+    assert!(!aside.exists());
+
+    // 2. Both chorus.db and chorus.db.before-rebuild present -> check still refuses.
+    fs::copy(&db_path, &aside).unwrap();
+    let out = fixture.run(&["check"]);
+    assert!(!out.status.success(), "check must refuse while leftover aside exists");
+    fs::remove_file(&aside).unwrap();
+
+    // 3. Missing chorus.db with no aside -> check and other CLI commands refuse without creating chorus.db.
+    for ext in ["", "-wal", "-shm"] {
+        let side = PathBuf::from(format!("{}{ext}", db_path.display()));
+        if side.exists() {
+            fs::remove_file(&side).unwrap();
+        }
+    }
+    for args in [vec!["check"], vec!["migrate"], vec!["invite", "--kind", "system"]] {
+        let out = fixture.run(&args);
+        assert!(!out.status.success(), "{args:?} must refuse when chorus.db is missing");
+        assert!(!db_path.exists(), "{args:?} must not create an empty chorus.db");
+    }
 }

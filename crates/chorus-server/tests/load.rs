@@ -193,7 +193,9 @@ fn drain_notifier(conn: &rusqlite::Connection, now: i64, secs: &mut f64) {
 
 fn seed(p: &Params, cfg: &Config) -> Seeded {
     let t = Instant::now();
-    let mut conn = chorus_server::open_for_cli(cfg).unwrap();
+    let lock = chorus_server::server_lock::ServerLock::hold(cfg).unwrap();
+    let mut conn = chorus_server::open_for_server(cfg, &lock).unwrap();
+    drop(lock);
     // setup happens 31 days ago and the history spreads over the 30 days after it, as a month of
     // use would; the notifier runs over it in virtual time (below), as the real one would have
     let setup = chorus_server::now_ms() - 31 * 86_400_000;
