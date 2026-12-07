@@ -4853,5 +4853,8 @@ allocator, five overlapping locks, and same-user TOCTOU machinery (`private_fs/h
   world-writable directory refusal, and `Scratch` RAII (D-424, D-517).
 - `deploy/linux/install.sh` keeps `app.old` until `chorus.service` is active and `/api/v1/server`
   returns 200, then removes it (printing rollback steps on failure).
+- (r3) `install.sh` waits up to 600 s (not 30) for the first answer: the first start after an
+  upgrade takes the pre-migration copy and migrates before it listens. A synchronous
+  `systemctl restart` failure now prints the same rollback steps instead of exiting under `set -e`.
 
 

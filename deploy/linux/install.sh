@@ -221,16 +221,8 @@ fill "$HERE/files/chorus.service" > "$TMP/chorus.service"
 install -m 644 "$TMP/chorus.service" "$UNIT"
 systemctl daemon-reload
 systemctl enable -q chorus
-systemctl restart chorus
-answers() {
-  systemctl is-active --quiet chorus &&
-    [ "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:5250/api/v1/server 2> /dev/null)" = 200 ]
-}
-for _ in $(seq 1 30); do
-  answers && break
-  sleep 1
-done
-if ! answers; then
+# The new program has not answered yet: show the log and how to go back, then stop.
+not_running() {
   journalctl -u chorus -n 40 --no-pager >&2 || true
   if [ -d "$OPT/app.old" ]; then
     warn "the previous program is kept in $OPT/app.old. To go back to it:"
@@ -238,8 +230,27 @@ if ! answers; then
     note "If the log above says the database was migrated, the previous program cannot open it: the copy"
     note "taken before migrating is the newest $OPT/backups/pre-migrate-<time>.db (docs/OPS.md section 5)."
   fi
-  fail "Chorus didn't answer on 127.0.0.1:5250 (log above)"
-fi
+  fail "$1"
+}
+systemctl restart chorus || not_running "systemctl restart chorus failed (log above)"
+answers() {
+  systemctl is-active --quiet chorus &&
+    [ "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:5250/api/v1/server 2> /dev/null)" = 200 ]
+}
+# The first start after an upgrade copies the database (pre-migrate-<time>.db) and migrates it before
+# it answers, which can take minutes on a large database: wait up to 10 minutes while the service
+# stays active, and stop waiting as soon as it is not (it failed, and systemd is restarting it).
+waited=0
+until answers; do
+  systemctl is-active --quiet chorus || break
+  [ "$waited" -ge 600 ] && break
+  if [ "$waited" -gt 0 ] && [ $((waited % 30)) -eq 0 ]; then
+    note "still starting (taking the pre-migration copy / migrating), ${waited}s so far"
+  fi
+  sleep 1
+  waited=$((waited + 1))
+done
+answers || not_running "Chorus didn't answer on 127.0.0.1:5250 (log above)"
 rm -rf "$OPT/app.old"
 ok "chorus is running (systemctl status chorus, journalctl -u chorus)"
 

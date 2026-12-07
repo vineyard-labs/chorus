@@ -635,8 +635,12 @@ updates). What differs from the PC:
   for the same sockets — check `systemctl show caddy -p LimitNOFILE`; the packaged unit wants
   `1048576`, and Caddy's default from systemd is whatever `DefaultLimitNOFILE` says, which on
   older systems is 1024. `deploy/linux/test/check.sh` asserts the server's limit after an install.
-- **Updates**: rerun `install.sh` from a newer bundle; it swaps `app/` and restarts. No binary
-  watcher (`CHORUS_RESTART_ON_CHANGE` is a Windows deploy trick). The server stops cleanly on SIGTERM.
+- **Updates**: rerun `install.sh` from a newer bundle; it swaps `app/` and restarts. It waits up to
+  10 minutes for `/api/v1/server` to answer while the service stays active (the first start after an
+  upgrade copies the database to `pre-migrate-<ms>.db` and migrates it before answering) and keeps
+  the previous program in `/opt/chorus/app.old` until then; if the restart fails or the service
+  stops, it prints the journal and how to go back. No binary watcher (`CHORUS_RESTART_ON_CHANGE` is a
+  Windows deploy trick). The server stops cleanly on SIGTERM.
 - **Moving data**: `install.sh --import [--replace-data]` goes through `chorus-server restore`
   (checksums, integrity, projection rebuild, epoch bump), so devices re-send anything newer.
   Keep the same domain and move its DNS record; devices remember the address.
