@@ -136,6 +136,8 @@ pub(crate) const CAPTURE_LOCK: &str = ".chorus-capture";
 pub(crate) struct CaptureLock {
     file: File,
     root: PinnedDir,
+    #[cfg(test)]
+    _resource_probe: crate::backup_resource_probe::Held,
 }
 
 impl CaptureLock {
@@ -146,7 +148,12 @@ impl CaptureLock {
         lock_exclusive(&file)?;
         #[cfg(not(unix))]
         file.lock()?;
-        Ok(Self { file, root: root.clone() })
+        Ok(Self {
+            file,
+            root: root.clone(),
+            #[cfg(test)]
+            _resource_probe: crate::backup_resource_probe::Held::new(crate::backup_resource_probe::Lock::BackupCapture),
+        })
     }
 
     pub(crate) fn root(&self) -> &PinnedDir {
@@ -168,11 +175,19 @@ pub(crate) struct PoolLock<Access> {
     _file: File,
     root: PinnedDir,
     access: std::marker::PhantomData<Access>,
+    #[cfg(test)]
+    _resource_probe: crate::backup_resource_probe::Held,
 }
 
 impl<Access> PoolLock<Access> {
     fn new(file: File, root: &PinnedDir) -> Self {
-        Self { _file: file, root: root.clone(), access: std::marker::PhantomData }
+        Self {
+            _file: file,
+            root: root.clone(),
+            access: std::marker::PhantomData,
+            #[cfg(test)]
+            _resource_probe: crate::backup_resource_probe::Held::new(crate::backup_resource_probe::Lock::BackupPool),
+        }
     }
 
     pub(crate) fn root(&self) -> &PinnedDir {

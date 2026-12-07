@@ -278,24 +278,45 @@ record or pooled cleanup is outstanding. Startup, backup and purge refuse a chan
 the queue. A background batch uses the selected path, and settlement rechecks the selection and
 purge generation before clearing rows. Earlier D7 test installations with conflicting pool bindings
 keep the debt queued until its origin can be established.
-D7 can merge after the combined gate. Complete these items before the first D7 deploy:
+D7 merged under D-496. The first-deploy round adds exact origin/run/hash tickets, preserves
+legacy hash-only debt until historical evidence can identify its pool, and resumes private,
+versioned pool enrollment on the same directory after an interruption. The Windows rollback
+writer pins its stage before SQLite opens the path. Capture failures remove the matching stage,
+and retention reports an error if it cannot safely park an image. Legacy evidence is copied
+before taking the SQLite writer reservation.
 
-- Origin-scoped cleanup tickets, including a way to retain legacy hash-only debt until its origin
-  is proven. The switch refusal covers the currently selected pool while it has queued work.
-- Versioned pool identity enrollment, including atomic `write_pool_id` publication and recovery
-  from an interrupted enrollment.
-- Resource measurements on Windows and Linux. Check disk and open-handle bounds, cleanup under
-  resource failures and peak lock duration.
-- Check ownership and write permissions of the ns2 data directory and each ancestor against the
-  trust requirements in OPS §5 before startup may need a migration copy.
-- Round 15 L-A. Rollback retention silently skips cleanup when the filesystem lacks the
-  no-replace rename operation.
-- Round 15 L-B. Windows rollback capture passes a stage pathname to SQLite and only opens a handle
-  afterward, so it can accept a replacement image at that name.
-- Round 15 L-C. A failed rollback capture can leave its own stage. An unreadable partial image
-  can remain indefinitely.
-- Round 15 L-D. Legacy pool validation copies databases while holding an immediate SQLite write
-  transaction. Move evidence collection outside the writer reservation.
+**D7 first-deploy resource check (2026-12-07, Windows).** The ignored test seeds 30,000 log rows
+with 1,211-byte synthetic payloads and 96 distinct 512 KiB attachments. It samples apparent
+filesystem bytes and total process handles, probes the live SQLite writer, and times held file
+locks and binding transactions. Start/peak/end columns are for each operation. Busy time is
+sampled, while the lock timings are measured inside the guards.
+
+| Operation | Wall ms | Peak SQLite busy sample ms | Disk bytes start/peak/end | Handles start/peak/end | Longest measured guard |
+| --- | ---: | ---: | --- | --- | --- |
+| Backup, injected storage exhaustion | 1,732.87 | 3.00 | 94,593,024 / 138,524,204 / 94,609,802 | 113 / 156 / 134 | Pool 1,699.26 ms |
+| Backup | 10,738.16 | 1.50 | 94,609,802 / 327,094,146 / 188,866,464 | 134 / 182 / 134 | Shared pool 10,711.96 ms |
+| Purge finish, failed pool barrier | 1,179.59 | 337.58 | 144,941,450 / 189,189,400 / 143,634,976 | 135 / 143 / 135 | Finisher 71.51 ms |
+| Purge pool retry, injected confirmed barrier | 2.62 | 0.21 | 143,634,976 / 143,643,216 / 143,643,216 | 135 / 137 / 135 | Pool 0.85 ms |
+| Pool switch | 1.60 | 1.42 | 143,643,216 / 143,647,336 / 143,647,336 | 138 / 140 / 138 | SQLite binding writer 1.52 ms |
+
+Backup's peak capture guard was 1,630.52 ms on success. The failure left no published
+snapshot or unfinished writer stage. Its final process count was 21 handles above its starting
+count. The following phases returned to their own baselines. Purge removed the file and scrubbed
+the database and WAL while keeping the origin ticket after the injected barrier failure. The
+next retry injected a successful barrier to exercise receipt handling on Windows. Pool switches
+under outstanding debt and SQLite writer contention preserved the previous selection.
+
+Repeat from the repo on either native platform, with `CARGO_TARGET_DIR` on a private native
+filesystem. Windows handle sampling uses Python 3 on PATH. The native Linux runner can use
+its existing offline Cargo cache.
+
+```sh
+cargo test --offline -p chorus-server --lib d7_predeploy_resources -- --ignored --nocapture --test-threads=1
+```
+
+Before the first deploy, the orchestrator runs the native Linux resource test and applies the
+read-only ns2 data-directory trust check from
+`F:/DunBuild/revisit-scratch/d7-predeploy-report.md` against OPS §5.
 
 **Recheck 2026-12-04 (round 14b, Opus).** Clean for the round: no Blocker or High. The Medium and
 the two actionable Lows are fixed. A fenced pool no longer makes the nightly report a failed

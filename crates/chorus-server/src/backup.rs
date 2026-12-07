@@ -990,6 +990,8 @@ pub(crate) fn record_pool_bindings<T>(
     conn.pragma_update(None, "synchronous", "FULL")?;
     let result = (|| -> anyhow::Result<T> {
         let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        #[cfg(test)]
+        let _timing = crate::backup_resource_probe::Held::new(crate::backup_resource_probe::Lock::BindingWriter);
         let value = write(&tx)?;
         tx.commit()?;
         Ok(value)
@@ -4278,6 +4280,9 @@ pub fn start_nightly(cfg: Config) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", windows))]
+    include!("backup/resource_check.rs");
 
     #[test]
     fn rollback_capture_removes_its_unreadable_failed_stage_only() {

@@ -1762,6 +1762,8 @@ fn head_settle(
 /// SQLite `BEGIN IMMEDIATE`. `expire_uploads` (called under `db.write`) uses `try_shared`.
 pub(crate) struct UploadPurgeGuard {
     _file: fs::File,
+    #[cfg(test)]
+    _resource_probe: crate::backup_resource_probe::Held,
 }
 
 impl UploadPurgeGuard {
@@ -1813,13 +1815,23 @@ impl UploadPurgeGuard {
     pub(crate) fn shared(cfg: &crate::config::Config) -> std::io::Result<Self> {
         let file = Self::open(cfg, false)?;
         file.lock_shared()?;
-        Ok(Self { _file: file })
+        Ok(Self {
+            _file: file,
+            #[cfg(test)]
+            _resource_probe: crate::backup_resource_probe::Held::new(crate::backup_resource_probe::Lock::UploadPurge),
+        })
     }
 
     pub(crate) fn try_shared(cfg: &crate::config::Config) -> std::io::Result<Option<Self>> {
         let file = Self::open(cfg, false)?;
         match file.try_lock_shared() {
-            Ok(()) => Ok(Some(Self { _file: file })),
+            Ok(()) => Ok(Some(Self {
+                _file: file,
+                #[cfg(test)]
+                _resource_probe: crate::backup_resource_probe::Held::new(
+                    crate::backup_resource_probe::Lock::UploadPurge,
+                ),
+            })),
             Err(fs::TryLockError::WouldBlock) => Ok(None),
             Err(fs::TryLockError::Error(e)) => Err(e),
         }
@@ -1828,7 +1840,11 @@ impl UploadPurgeGuard {
     pub(crate) fn exclusive(cfg: &crate::config::Config) -> std::io::Result<Self> {
         let file = Self::open(cfg, true)?;
         file.lock()?;
-        Ok(Self { _file: file })
+        Ok(Self {
+            _file: file,
+            #[cfg(test)]
+            _resource_probe: crate::backup_resource_probe::Held::new(crate::backup_resource_probe::Lock::UploadPurge),
+        })
     }
 }
 
@@ -1846,6 +1862,8 @@ impl UploadPurgeGuard {
 /// waits for this one.
 pub(crate) struct PurgeFinishGuard {
     _file: fs::File,
+    #[cfg(test)]
+    _resource_probe: crate::backup_resource_probe::Held,
 }
 
 #[cfg(test)]
@@ -1864,11 +1882,23 @@ impl PurgeFinishGuard {
             match file.try_lock() {
                 Err(fs::TryLockError::WouldBlock) => contended.send(()).unwrap(),
                 Err(fs::TryLockError::Error(error)) => return Err(error),
-                Ok(()) => return Ok(Self { _file: file }),
+                Ok(()) => {
+                    return Ok(Self {
+                        _file: file,
+                        #[cfg(test)]
+                        _resource_probe: crate::backup_resource_probe::Held::new(
+                            crate::backup_resource_probe::Lock::PurgeFinisher,
+                        ),
+                    });
+                }
             }
         }
         file.lock()?;
-        Ok(Self { _file: file })
+        Ok(Self {
+            _file: file,
+            #[cfg(test)]
+            _resource_probe: crate::backup_resource_probe::Held::new(crate::backup_resource_probe::Lock::PurgeFinisher),
+        })
     }
 }
 

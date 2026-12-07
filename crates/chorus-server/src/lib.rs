@@ -11,6 +11,8 @@ pub mod api_writes;
 pub mod app;
 pub mod auth;
 pub mod backup;
+#[cfg(test)]
+mod backup_resource_probe;
 pub mod blobs;
 pub mod config;
 pub mod data_locations;
