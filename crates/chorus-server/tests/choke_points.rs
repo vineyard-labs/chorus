@@ -466,13 +466,14 @@ fn the_snapshot_layout_is_written_down_in_one_module() {
 #[test]
 fn the_backup_pool_protocol_is_written_down_in_one_module() {
     let files = production_sources(&source_root());
-    for literal in [".chorus-pool-id", ".capture-order"] {
-        let declarations = occurrences(&files, literal, &[]);
+    for literal in [".chorus-pool-id", ".chorus-pool-id-stage-", ".capture-order"] {
+        let declarations = occurrences(&files, &format!(r#""{literal}""#), &[]);
         assert_eq!(declarations.len(), 1, "the pool protocol declares {literal} once: {declarations:?}");
         assert!(declarations[0].starts_with("backup.rs:"), "{declarations:?}");
     }
     for (name, allowed) in [
         ("POOL_ID_FILE", &["backup.rs", "data_locations.rs"][..]),
+        ("POOL_ID_STAGE", &["backup.rs", "data_locations.rs"][..]),
         ("drop_purged_pool_blobs(", &["backup.rs", "purge.rs"][..]),
         ("pool_references(", &["backup.rs"][..]),
         ("clean_pool_entries(", &["backup.rs"][..]),
