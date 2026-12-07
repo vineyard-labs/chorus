@@ -486,6 +486,76 @@ pub(crate) const POOL_ID_FILE: &str = ".chorus-pool-id";
 // unbound path has never held a pool for this database.
 const POOL_IDENTITY_TRACKING: &str = "backup_pool_identity_tracking";
 const UNKNOWN_POOL: &str = "unknown";
+const POOL_ENROLLMENT: &str = "backup_pool_enrollment:";
+const POOL_ENTRY_PREFIX: &str = "backup_pool_entry:";
+pub(crate) const POOL_ID_STAGE: &str = ".chorus-pool-id-stage-";
+const POOL_ID_VERSION: &str = "v1:";
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PoolEnrollment {
+    id: String,
+    entry: private_fs::EntryId,
+    paths: Vec<String>,
+    empty: bool,
+}
+
+impl PoolEnrollment {
+    fn verify(&self, pinned: &PinnedDir) -> anyhow::Result<()> {
+        pinned.verify()?;
+        ensure!(pinned.directory().id()? == self.entry, "the reserved backup pool directory was replaced");
+        Ok(())
+    }
+}
+
+fn pool_enrollment(conn: &Connection, paths: &[String]) -> anyhow::Result<Option<PoolEnrollment>> {
+    let mut enrollment = None;
+    for path in paths {
+        if let Some(raw) = db::meta(conn, &format!("{POOL_ENROLLMENT}{path}"))? {
+            let found: PoolEnrollment = serde_json::from_str(&raw)?;
+            ensure!(valid_pool_id(&found.id), "the reserved backup pool identity is invalid");
+            ensure!(
+                enrollment.as_ref().is_none_or(|existing| existing == &found),
+                "the backup pool has conflicting enrollment records"
+            );
+            enrollment = Some(found);
+        }
+    }
+    Ok(enrollment)
+}
+
+fn reserve_pool_enrollment(
+    tx: &Connection,
+    pinned: &PinnedDir,
+    paths: &[String],
+    empty: bool,
+) -> anyhow::Result<PoolEnrollment> {
+    let enrollment =
+        PoolEnrollment { id: random_pool_id(), entry: pinned.directory().id()?, paths: paths.to_vec(), empty };
+    let record = serde_json::to_string(&enrollment)?;
+    for path in paths {
+        db::set_meta(tx, &format!("{POOL_ENROLLMENT}{path}"), &record)?;
+    }
+    Ok(enrollment)
+}
+
+fn verify_pool_entry(root: &HeldDir<'_>, conn: &Connection, id: &str) -> anyhow::Result<()> {
+    if let Some(raw) = db::meta(conn, &format!("{POOL_ENTRY_PREFIX}{id}"))? {
+        let expected: private_fs::EntryId = serde_json::from_str(&raw)?;
+        ensure!(expected == root.id()?, "the enrolled backup pool directory was replaced");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static INTERRUPT_ENROLLMENT: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+}
+
+fn enrollment_step(_step: &str) -> anyhow::Result<()> {
+    #[cfg(test)]
+    ensure!(INTERRUPT_ENROLLMENT.get() != _step, "injected pool enrollment stop at {_step}");
+    Ok(())
+}
 const CONFIGURED_PURGE_POOL: &str = "backup_configured_purge_pool";
 
 fn random_pool_id() -> String {
@@ -516,17 +586,40 @@ fn pool_identity_key(path: &Path) -> String {
 
 fn read_pool_id(root: &HeldDir<'_>) -> anyhow::Result<Option<String>> {
     let Some(file) = private_fs::exists(root.read(POOL_ID_FILE))? else { return Ok(None) };
-    let mut id = String::new();
-    file.take(33).read_to_string(&mut id)?;
-    ensure!(valid_pool_id(&id), "the backup pool identity is invalid");
-    Ok(Some(id))
+    let mut encoded = String::new();
+    file.take((POOL_ID_VERSION.len() + 33) as u64).read_to_string(&mut encoded)?;
+    let id = encoded.strip_prefix(POOL_ID_VERSION).unwrap_or(&encoded);
+    ensure!(valid_pool_id(id), "the backup pool identity is invalid");
+    Ok(Some(id.to_owned()))
 }
 
 fn write_pool_id(root: &HeldDir<'_>, id: &str) -> anyhow::Result<()> {
-    let mut file = root.create_file(POOL_ID_FILE)?;
-    file.write_all(id.as_bytes())?;
-    file.sync_all()?;
+    let stage = format!("{POOL_ID_STAGE}{id}");
+    if let Some(file) = private_fs::exists(root.read(&stage))? {
+        let entry = private_fs::EntryId::of_handle(&file).context("could not identify the pool identity stage")?;
+        ensure!(root.matches_file(&stage, entry)?, "the backup pool identity stage was replaced");
+        drop(file);
+        root.remove_file(&stage)?;
+    }
+    if let Some(existing) = read_pool_id(root)? {
+        ensure!(existing == id, "a different pool identity is already published");
+    } else {
+        let mut file = root.create_file(&stage)?;
+        file.write_all(POOL_ID_VERSION.as_bytes())?;
+        enrollment_step("partial stage")?;
+        file.write_all(id.as_bytes())?;
+        file.sync_all()?;
+        let entry = private_fs::EntryId::of_handle(&file).context("could not identify the pool identity stage")?;
+        // The Windows private handle denies deletion until closed. Keep the entry's identity
+        // and check it again on both sides of the no-replace publication.
+        drop(file);
+        enrollment_step("synced stage")?;
+        root.publish_file_no_replace(&stage, POOL_ID_FILE, entry)?;
+        ensure!(root.matches_file(POOL_ID_FILE, entry)?, "the pool identity changed during publication");
+        enrollment_step("published marker")?;
+    }
     root.sync()?;
+    enrollment_step("synced marker")?;
     Ok(())
 }
 
@@ -618,6 +711,9 @@ pub(crate) fn purge_pool_origin(conn: &Connection, path: &Path) -> anyhow::Resul
     if let Some(id) = db::meta(conn, &key)?.filter(|id| valid_pool_id(id)) {
         return Ok(format!("id.{id}"));
     }
+    if let Some(enrollment) = pool_enrollment(conn, std::slice::from_ref(&key))? {
+        return Ok(format!("id.{}", enrollment.id));
+    }
     let any_binding: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM server_meta WHERE key > ?1 AND key < 'backup_pool_initialized;')",
         [INITIALIZED_POOL_PREFIX],
@@ -639,6 +735,10 @@ pub(crate) fn register_configured_pool(cfg: &Config, conn: &Connection, fresh: b
     }
     let requested = cfg.backup_dir();
     let key = pool_identity_key(&requested);
+    if pool_enrollment(conn, std::slice::from_ref(&key))?.is_some() {
+        open_pool_root(cfg, &requested, conn, false)?;
+        return Ok(());
+    }
     let binding = db::meta(conn, &key)?;
     if binding.as_deref().is_some_and(valid_pool_id) {
         // A missing or substituted mount does not stop a server that can still open its data.
@@ -730,6 +830,9 @@ fn validate_pool_binding(
         "the previous backup pool has not been identified"
     );
     ensure!(marked || (permit_new && existing_id.is_none()), "the previous backup pool is unavailable");
+    if let Some(id) = &existing_id {
+        verify_pool_entry(pinned.directory(), conn, id)?;
+    }
     pinned.verify()?;
     Ok(existing_id)
 }
@@ -743,43 +846,89 @@ pub(crate) fn open_pool_root(
     explicit_new_root: bool,
 ) -> anyhow::Result<(crate::private_fs::PinnedDir, String)> {
     let requested_key = pool_identity_key(requested);
+    let previously_reserved = pool_enrollment(conn, std::slice::from_ref(&requested_key))?.is_some();
     let permit_new = db::meta(conn, &requested_key)?.is_none() && (explicit_new_root || tracks_all_pools(conn)?);
-    let pinned = if permit_new { pin_new_root(requested)? } else { crate::private_fs::pin_trusted_dir(requested)? };
-    let root = pinned.path();
-    let keys = pool_path_keys(requested, root);
-    validate_pool_binding(cfg, &pinned, conn, &keys, permit_new)?;
-    if !pinned.directory().is_file(MARKER)? {
-        // Check again under a writer reservation before marking a new root. A concurrent invocation
-        // can bind a different canonical destination for the same configured spelling.
-        let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-        validate_pool_binding(cfg, &pinned, &tx, &keys, permit_new)?;
-        if pinned.directory().names()?.next().transpose()?.is_none() {
-            for path in [requested, root] {
-                crate::purge::acknowledge_unused_at_admission(&tx, &purge_pool_origin(&tx, path)?)?;
+    let pinned = if permit_new && !previously_reserved {
+        pin_new_root(requested)?
+    } else {
+        crate::private_fs::pin_trusted_dir(requested)?
+    };
+    let root = pinned.directory();
+    let mut keys = pool_path_keys(requested, pinned.path());
+    let reserved = pool_enrollment(conn, &keys)?;
+    if let Some(enrollment) = &reserved {
+        enrollment.verify(&pinned)?;
+    } else {
+        validate_pool_binding(cfg, &pinned, conn, &keys, permit_new)?;
+    }
+
+    if !root.is_file(MARKER)? {
+        // Decide the empty-root admission before adding protocol files. Its durable intent
+        // survives a stop before the directory marker or the capture lock exists.
+        let enrollment = record_pool_bindings(conn, |tx| {
+            if let Some(enrollment) = pool_enrollment(tx, &keys)? {
+                enrollment.verify(&pinned)?;
+                ensure!(enrollment.empty, "the admitted legacy backup directory lost its marker");
+                return Ok(enrollment);
+            }
+            validate_pool_binding(cfg, &pinned, tx, &keys, permit_new)?;
+            ensure!(
+                root.names()?.next().transpose()?.is_none(),
+                "the backup directory already holds files Chorus did not make; choose an empty or new directory"
+            );
+            for path in [requested, pinned.path()] {
+                crate::purge::acknowledge_unused_at_admission(tx, &purge_pool_origin(tx, path)?)?;
+            }
+            reserve_pool_enrollment(tx, &pinned, &keys, true)
+        })?;
+        enrollment_step("reserved root")?;
+        enrollment.verify(&pinned)?;
+        prepare_private_root(&pinned)?;
+    }
+
+    // Acquire the capture claim before a writer reservation. Publication, including file sync,
+    // runs outside the SQLite writer reservation but under this root's capture claim.
+    let _enrollment_lock = crate::private_fs::CaptureLock::acquire(&pinned)?;
+    let enrollment = match pool_enrollment(conn, &keys)? {
+        Some(enrollment) => Some(enrollment),
+        None if read_pool_id(root)?.is_none() => Some(record_pool_bindings(conn, |tx| {
+            validate_pool_binding(cfg, &pinned, tx, &keys, permit_new)?;
+            reserve_pool_enrollment(tx, &pinned, &keys, false)
+        })?),
+        None => None,
+    };
+    if let Some(enrollment) = &enrollment {
+        enrollment.verify(&pinned)?;
+        enrollment_step("reserved marker")?;
+        write_pool_id(root, &enrollment.id)?;
+        for key in &enrollment.paths {
+            if !keys.contains(key) {
+                keys.push(key.clone());
             }
         }
-        prepare_private_root(&pinned)?;
-        tx.commit()?;
     }
-    // All operations that need both locks acquire the capture claim before the SQLite writer.
-    let _enrollment = crate::private_fs::CaptureLock::acquire(&pinned)?;
     let id = record_pool_bindings(conn, |tx| {
-        let id = match validate_pool_binding(cfg, &pinned, tx, &keys, permit_new)? {
-            Some(id) => id,
-            None => {
-                let id = random_pool_id();
-                write_pool_id(pinned.directory(), &id)?;
-                id
-            }
-        };
+        ensure!(pool_enrollment(tx, &keys)? == enrollment, "the backup pool enrollment changed");
+        let id = validate_pool_binding(cfg, &pinned, tx, &keys, permit_new)?
+            .context("the backup pool identity was not published")?;
         verify_pool_id(&pinned, &id)?;
+        if let Some(enrollment) = &enrollment {
+            enrollment.verify(&pinned)?;
+            ensure!(id == enrollment.id, "the published backup pool identity differs from its reservation");
+            db::set_meta(tx, &format!("{POOL_ENTRY_PREFIX}{id}"), &serde_json::to_string(&enrollment.entry)?)?;
+            for path in &enrollment.paths {
+                tx.execute("DELETE FROM server_meta WHERE key = ?1", [format!("{POOL_ENROLLMENT}{path}")])?;
+            }
+        }
         for key in keys {
             if db::meta(tx, &key)?.as_deref() != Some(id.as_str()) {
                 db::set_meta(tx, &key, &id)?;
             }
         }
+        enrollment_step("before binding commit")?;
         Ok(id)
     })?;
+    enrollment_step("after binding commit")?;
     prepare_private_root(&pinned)?;
     verify_pool_id(&pinned, &id)?;
     Ok((pinned, id))
@@ -812,6 +961,7 @@ fn checked_pool_root(requested: &Path, conn: &Connection) -> anyhow::Result<(cra
     let id = bindings.iter().find(|id| valid_pool_id(id)).context("the configured backup pool is unproven")?;
     ensure!(bindings.iter().all(|binding| binding == id), "the configured backup pool has conflicting bindings");
     verify_pool_id(&pinned, id)?;
+    verify_pool_entry(pinned.directory(), conn, id)?;
     Ok((pinned, id.clone()))
 }
 
@@ -4040,6 +4190,84 @@ pub fn start_nightly(cfg: Config) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pool_enrollment_recovers_at_every_publication_step() {
+        let phases = [
+            "reserved root",
+            "reserved marker",
+            "partial stage",
+            "synced stage",
+            "published marker",
+            "synced marker",
+            "before binding commit",
+            "after binding commit",
+        ];
+        for phase in phases {
+            let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+            let tree = private_fs::Tree(target.join(format!("pool-enrollment-{:016x}", rand::random::<u64>())));
+            let (cfg, _) = data_with_one_attachment(&tree.0.join("live"));
+            let root = cfg.backup_dir();
+            let key = pool_identity_key(&root);
+            let conn = db::open(&cfg.db_path()).unwrap();
+            INTERRUPT_ENROLLMENT.set(phase);
+            let error = open_pool_root(&cfg, &root, &conn, false).err().expect("the injected stop must fire");
+            INTERRUPT_ENROLLMENT.set("");
+            assert!(format!("{error:#}").contains(phase), "{phase}: {error:#}");
+            let expected = match pool_enrollment(&conn, std::slice::from_ref(&key)).unwrap() {
+                Some(enrollment) => {
+                    assert!(db::meta(&conn, &key).unwrap().is_none());
+                    enrollment.id
+                }
+                None => db::meta(&conn, &key).unwrap().expect("binding already committed"),
+            };
+            drop(conn);
+
+            let reopened = crate::open_and_migrate(&cfg).unwrap();
+            assert_eq!(pool_id_at(&root).unwrap().as_ref(), Some(&expected), "{phase}");
+            assert_eq!(db::meta(&reopened, &key).unwrap().as_ref(), Some(&expected), "{phase}");
+            assert!(pool_enrollment(&reopened, &[key]).unwrap().is_none(), "{phase}");
+            assert_eq!(fs::read_to_string(root.join(POOL_ID_FILE)).unwrap(), format!("{POOL_ID_VERSION}{expected}"));
+            assert!(!root.join(format!("{POOL_ID_STAGE}{expected}")).exists(), "{phase}");
+        }
+    }
+
+    #[test]
+    fn a_replacement_directory_does_not_inherit_an_interrupted_pool_enrollment() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let tree = private_fs::Tree(target.join(format!("pool-reservation-swap-{:016x}", rand::random::<u64>())));
+        let (cfg, _) = data_with_one_attachment(&tree.0.join("live"));
+        let root = cfg.backup_dir();
+        let conn = db::open(&cfg.db_path()).unwrap();
+        INTERRUPT_ENROLLMENT.set("synced stage");
+        assert!(open_pool_root(&cfg, &root, &conn, false).is_err());
+        INTERRUPT_ENROLLMENT.set("");
+        let parked = tree.0.join("parked");
+        fs::rename(&root, &parked).unwrap();
+        fs::create_dir(&root).unwrap();
+        let error = open_pool_root(&cfg, &root, &conn, false).err().expect("replacement must be refused");
+        assert!(error.to_string().contains("reserved backup pool directory was replaced"));
+        assert!(fs::read_dir(&root).unwrap().next().is_none());
+        fs::remove_dir(&root).unwrap();
+        fs::rename(parked, &root).unwrap();
+        assert!(crate::open_and_migrate(&cfg).is_ok());
+    }
+
+    #[test]
+    fn old_complete_pool_ids_are_read_and_a_truncated_final_is_preserved() {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let tree = private_fs::Tree(target.join(format!("pool-legacy-marker-{:016x}", rand::random::<u64>())));
+        let (cfg, _) = data_with_one_attachment(&tree.0.join("live"));
+        let root = cfg.backup_dir();
+        let conn = db::open(&cfg.db_path()).unwrap();
+        let (_, id) = open_pool_root(&cfg, &root, &conn, false).unwrap();
+        let marker = root.join(POOL_ID_FILE);
+        fs::write(&marker, &id).unwrap();
+        assert_eq!(pool_id_at(&root).unwrap().as_deref(), Some(id.as_str()));
+        fs::write(&marker, &id[..5]).unwrap();
+        assert!(open_pool_root(&cfg, &root, &conn, false).is_err());
+        assert_eq!(fs::read_to_string(marker).unwrap(), id[..5]);
+    }
 
     fn queue_fixture_ticket(conn: &Connection, root: &Path, hash: &str) -> String {
         let origin = purge_pool_origin(conn, root).unwrap();

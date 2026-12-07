@@ -290,6 +290,11 @@ Four questions a local backup answers, kept apart (round 5, D-466):
   also requires a snapshot or rollback copy identifying the live installation. An
   ambiguous or substituted volume is refused before creating a marker or publishing a snapshot.
   Preserve and remount the original pool and keep `.chorus-pool-id` with its backups.
+  New enrollments reserve the directory's filesystem identity in SQLite, sync a versioned
+  identity file and publish it without replacing an existing marker. The next start resumes
+  an interruption on the reserved directory. It refuses a substituted directory, even if it
+  copies the marker. A complete legacy identity is still readable. A malformed final identity
+  is preserved for recovery and blocks enrollment.
   A directory holding unrelated files, or only backup-like names without a marker, is left alone.
   On Unix trusted ancestors limit who can replace the directory. On Windows Chorus holds the
   canonical directory and its ancestors open against renames during backup or migration.

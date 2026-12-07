@@ -375,7 +375,7 @@ pub(crate) fn sweep_abandoned_children(
 }
 
 /// File identity from the OS. Reparse points and symbolic links are never accepted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct EntryId(u64, u64);
 
 impl EntryId {
@@ -855,7 +855,7 @@ fn move_no_replace(
     {
         let _ = (dir, source, parent_dir, name);
         use windows::path_text;
-        winsafe::MoveFileEx(path_text(staging)?, Some(path_text(target)?), winsafe::co::MOVEFILE::default())
+        winsafe::MoveFileEx(path_text(staging)?, Some(path_text(target)?), winsafe::co::MOVEFILE::WRITE_THROUGH)
             .map_err(|error| std::io::Error::from_raw_os_error(error.raw() as i32))
     }
 
