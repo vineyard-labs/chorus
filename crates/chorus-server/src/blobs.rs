@@ -51,6 +51,21 @@ fn suspended() -> BlobError {
     BlobError(StatusCode::FORBIDDEN, "suspended")
 }
 
+/// ENCRYPTION §9.1 (D-487): a device below its sealed account's version gate writes nothing, files
+/// included; the client keeps the file queued and sends it once it is updated.
+fn upgrade_required() -> BlobError {
+    BlobError(StatusCode::FORBIDDEN, "upgrade_required")
+}
+
+/// Whether this device may send a file now (`accounts::write_bar`, the one answer).
+fn may_upload(conn: &rusqlite::Connection, me: &auth::Authed) -> Result<(), BlobError> {
+    match crate::accounts::write_bar(conn, &me.account_id, Some(&me.device_id)).map_err(internal)? {
+        None => Ok(()),
+        Some(crate::accounts::Bar::Suspended) => Err(suspended()),
+        Some(crate::accounts::Bar::UpgradeRequired) => Err(upgrade_required()),
+    }
+}
+
 /// The account's file quota is full (D-167). 507 is the HTTP answer for "no room for this"; the
 /// response marks it not retryable, because waiting will not free anything.
 fn quota() -> BlobError {
@@ -1626,10 +1641,11 @@ fn head_lookup_with_guard(
     // while it ran must not hide the bytes this account still has on disk, nor leave its row and
     // part behind as a reservation nothing resumes (review of the D1 range, finding 2).
     if let Some(u) = upload_row(&conn, hash, &me.account_id)? {
-        if crate::accounts::suspended(&conn, &me.account_id).map_err(internal)? {
-            // a suspended account writes nothing, and resuming an upload is a write. Answer as if
-            // there were nothing to resume; the PUT that follows carries the reason and the client
-            // sets the file aside (D-167).
+        if may_upload(&conn, &me).is_err() {
+            // A suspended account and a device below the version gate write nothing, and resuming an
+            // upload is a write. Answer as if there were nothing to resume; the PUT that follows
+            // carries the reason and the client keeps the file (D-167, D-487). Never a 403 here:
+            // Android takes one on a HEAD as "stored" and would drop its queued copy.
             return Ok(HeadStep::Answer(StatusCode::NOT_FOUND.into_response()));
         }
         // A request already writing this upload owns its row: a HEAD must not heal, delete or
@@ -1939,9 +1955,8 @@ fn claim_chunk_with_guard(
     let me = authenticate(s, &conn, h)?;
     // D-167: a suspended account's devices read and export, but write nothing (the op log says so
     // in `ingest`; this is the file side of the same rule).
-    if crate::accounts::suspended(&conn, &me.account_id).map_err(internal)? {
-        return Err(suspended());
-    }
+    // D-487 is the device side of the same rule (`may_upload`).
+    may_upload(&conn, &me)?;
     // this account's own upload in progress comes first: a file another account promoted while it
     // ran must not turn her continuation into a shortcut (finding 3)
     let current = upload_row(&conn, hash, &me.account_id)?;
@@ -2041,9 +2056,7 @@ fn claim_chunk_with_guard(
     // IMMEDIATE transaction so a concurrent CLI suspension or quota cut cannot slip between check
     // and write (R5 Group D, Astra #6).
     let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate).map_err(internal)?;
-    if crate::accounts::suspended(&tx, &me.account_id).map_err(internal)? {
-        return Err(suspended());
-    }
+    may_upload(&tx, &me)?;
     if current.is_none() {
         if !crate::accounts::fits_uploading(&tx, &s.cfg, &me.account_id, total, None).map_err(internal)? {
             return Err(quota());

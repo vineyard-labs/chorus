@@ -445,3 +445,181 @@ fn measure_a_gated_hello_digest() {
         );
     }
 }
+
+/// Every mutating REST route (read from `app/http.rs`), and what a device below its sealed
+/// account's gate gets from it (D-487: it "may not write at all until it updates"). A route missing
+/// here fails the test, so a new one has to decide.
+type Mutation = (&'static str, &'static str, Option<&'static str>, Result<(), &'static str>);
+const MUTATIONS: &[Mutation] = &[
+    // (method, path, body, Ok = refused upgrade_required | Err(why it is outside the gate))
+    ("post", "/auth/invite", None, Err("no session: an invite is looked at")),
+    ("post", "/auth/redeem", None, Err("no session: enrolment")),
+    ("post", "/auth/challenge", None, Err("no session: signing in")),
+    ("post", "/auth/session", None, Err("no session: signing in")),
+    ("post", "/devices/invite", Some(""), Ok(())),
+    (
+        "put",
+        "/devices/seal-key",
+        None,
+        Err("ENCRYPTION §4.9: the registration has no gate (a device registers before it states seal1)"),
+    ),
+    (
+        "post",
+        "/devices/{id}/revoke",
+        None,
+        Err("only removes access, as under a suspension: a lost phone can always be signed out"),
+    ),
+    ("post", "/follows", Some(r#"{"target": "@nobody"}"#), Ok(())),
+    ("put", "/follows/{id}/prefs", Some("{}"), Ok(())),
+    ("delete", "/follows/{id}", None, Ok(())),
+    ("put", "/devices/push", Some(r#"{"endpoint": "https://1.1.1.1/x", "p256dh": "AAAA", "auth": "AAAA"}"#), Ok(())),
+    ("delete", "/devices/push", None, Ok(())),
+    ("post", "/devices/push/test", None, Ok(())),
+    ("post", "/tokens", Some(r#"{"name": "t", "scopes": ["read:front"]}"#), Ok(())),
+    ("delete", "/tokens/{id}", None, Err("only removes access, as under a suspension")),
+    ("post", "/exports", None, Err("a read: the account's own archive (§6.8)")),
+    ("delete", "/jobs/{id}", None, Err("drops an export file the account asked for")),
+    ("post", "/admin/reconcile/close", None, Ok(())),
+    ("post", "/webhooks", Some(r#"{"url": "http://100.64.0.1/x", "events": ["front"]}"#), Ok(())),
+    ("put", "/webhooks/{id}", Some("{}"), Ok(())),
+    ("delete", "/webhooks/{id}", None, Ok(())),
+    ("post", "/webhooks/{id}/test", None, Ok(())),
+    ("post", "/front/switch", Some("SWITCH"), Ok(())),
+    ("post", "/channels/{id}/messages", Some("MESSAGE"), Ok(())),
+    ("post", "/spaces", Some(r#"{"kind": "shared", "name": "s"}"#), Ok(())),
+    ("post", "/spaces/{id}/members", Some(r#"{"accounts": []}"#), Ok(())),
+    ("delete", "/spaces/{id}/members/me", None, Ok(())),
+    ("put", "/accounts/{id}/members/{member}/alerts", Some("{}"), Ok(())),
+    ("delete", "/accounts/{id}/members/{member}/alerts", None, Ok(())),
+    ("put", "/accounts/{id}/alerts", Some("{}"), Ok(())),
+    ("delete", "/accounts/{id}/alerts", None, Ok(())),
+    ("put", "/alerts/{member}/{account}", Some("{}"), Ok(())),
+    ("delete", "/alerts/{member}/{account}", None, Ok(())),
+    ("put", "/blobs/{hash}", Some("BLOB"), Ok(())),
+];
+
+/// The `(method, path)` of every post, put, delete and patch route in `app/http.rs`.
+fn mutating_routes() -> std::collections::BTreeSet<(String, String)> {
+    let src = include_str!("../src/app/http.rs");
+    let mut out = std::collections::BTreeSet::new();
+    for (at, _) in src.match_indices(".route(") {
+        let (mut depth, mut end) = (0i32, at);
+        for (i, c) in src[at..].char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = at + i;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let call = &src[at..end];
+        let path = call.split('"').nth(1).unwrap_or_default();
+        for m in ["post", "put", "delete", "patch"] {
+            let standalone = |i: usize| !call[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_');
+            if call.match_indices(&format!("{m}(")).any(|(i, _)| standalone(i)) {
+                out.insert((m.to_string(), path.to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// Astra r1 finding 2, Hydrogen r1 finding 1: a REST write is stored as the server's op, so ingest's
+/// gate cannot see the device that asked. Every mutating route refuses the gated device itself, a
+/// message, a front switch and an upload included, and nothing is stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_rest_mutation_refuses_a_device_below_the_gate() {
+    let listed: std::collections::BTreeSet<(String, String)> =
+        MUTATIONS.iter().map(|(m, p, _, _)| (m.to_string(), p.to_string())).collect();
+    assert_eq!(mutating_routes(), listed, "a mutating route must be decided in MUTATIONS");
+
+    let s = start().await;
+    let a1 = enrol(&s, auth::InviteKind::System, None, 1, "stars").await;
+    let account = a1["account_id"].as_str().unwrap().to_string();
+    let a2 = enrol(&s, auth::InviteKind::Device, Some(&account), 2, "").await;
+    let d1 = a1["device_id"].as_str().unwrap().to_string();
+    let scope = format!("account:{account}");
+    let mut capable = connect(&s, &a1, &["seal1"]).await;
+    let member = new_id(chorus_server::now_ms() as u64, rand::random());
+    register_seal(&s, &d1);
+    let r = push(
+        &mut capable,
+        vec![
+            op("member.create", &scope, Some(&member), json!({"name": "Kai"})),
+            op("key.root", &scope, None, setup_root(&account, &d1)),
+        ],
+    )
+    .await;
+    assert!(r.iter().all(|r| r.error.is_none()), "{r:?}");
+    let _old = connect(&s, &a2, &[]).await;
+    let channel: String = s
+        .state
+        .db
+        .read(Class::Other)
+        .query_row("SELECT c.id FROM channel c JOIN space s ON s.id = c.space_id WHERE s.owner_account_id = ?1 AND c.special IS NULL LIMIT 1", [&account], |r| r.get(0))
+        .unwrap();
+    let bytes = b"a file from an old build";
+    let hash: String = <sha2::Sha256 as sha2::Digest>::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
+    let stored = |s: &Server| -> Vec<i64> {
+        let conn = s.state.db.read(Class::Other);
+        ["op", "api_token", "webhook", "blob", "blob_upload", "follow", "space", "invite", "post_alert"]
+            .iter()
+            .map(|t| conn.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get(0)).unwrap())
+            .collect()
+    };
+    let client = reqwest::Client::new();
+    let call = |token: &str, method: &str, path: &str, body: Option<&str>| {
+        let path = path
+            .replace("/channels/{id}", &format!("/channels/{channel}"))
+            .replace("{hash}", &hash)
+            .replace("{id}", &account)
+            .replace("{member}", &member)
+            .replace("{account}", &account);
+        let req = client
+            .request(method.to_uppercase().parse().unwrap(), format!("http://{}/api/v1{path}", s.base))
+            .bearer_auth(token.to_string());
+        match body {
+            Some("BLOB") => req
+                .header("content-range", format!("bytes 0-{}/{}", bytes.len() - 1, bytes.len()))
+                .header("content-type", "text/plain")
+                .body(bytes.to_vec()),
+            Some("SWITCH") => req.json(&json!({"entries": [{"member": "Kai"}]})),
+            Some("MESSAGE") => req.json(&json!({"text": "hello", "authors": [member]})),
+            Some(json) => req.header("content-type", "application/json").body(json.to_string()),
+            None => req,
+        }
+        .send()
+    };
+    let (old_token, new_token) = (a2["session"].as_str().unwrap(), a1["session"].as_str().unwrap());
+    let before = stored(&s);
+    let mut problems = Vec::new();
+    for (method, path, body, _) in MUTATIONS.iter().filter(|m| m.3.is_ok()) {
+        let r = call(old_token, method, path, *body).await.unwrap();
+        let (status, text) = (r.status().as_u16(), r.text().await.unwrap());
+        if status != 403 || !text.contains("upgrade_required") {
+            problems.push(format!("{method} {path}: {status} {text}"));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    assert_eq!(stored(&s), before, "nothing a refused request asked for was stored");
+    // Android takes a 403 on a blob HEAD as "stored" and drops its queued copy: never one here
+    let head =
+        client.head(format!("http://{}/api/v1/blobs/{hash}", s.base)).bearer_auth(old_token).send().await.unwrap();
+    assert_eq!(head.status(), 404);
+    // the same three writes from the capable device are stored
+    for (method, path, body) in [
+        ("post", "/channels/{id}/messages", "MESSAGE"),
+        ("post", "/front/switch", "SWITCH"),
+        ("put", "/blobs/{hash}", "BLOB"),
+    ] {
+        let r = call(new_token, method, path, Some(body)).await.unwrap();
+        let (ok, status, text) = (r.status().is_success(), r.status(), r.text().await.unwrap());
+        assert!(ok, "{method} {path}: {status} {text}");
+    }
+    assert!(stored(&s)[0] > before[0], "the capable device's writes are in the log");
+}

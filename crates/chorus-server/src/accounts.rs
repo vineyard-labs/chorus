@@ -275,6 +275,30 @@ pub fn device_caps(conn: &Connection, device: &str) -> anyhow::Result<Vec<String
     Ok(text.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default())
 }
 
+/// Why an account may not write over HTTP right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bar {
+    /// The operator suspended the account (D-167).
+    Suspended,
+    /// The calling device is below its sealed account's version gate (ENCRYPTION §9.1, D-487).
+    UpgradeRequired,
+}
+
+/// The one answer to "may this caller change stored state over HTTP" (D-443): the routes'
+/// `may_write` and the upload admission (`blobs`) both ask it, so a route that writes through the
+/// server's own device still meets the gate of the device that asked. `device` is the calling
+/// device, judged by the caps of its latest hello ([`device_caps`]); `None` for an API token, which is
+/// no device and has no core to update. A suspension answers first, as it does for a push.
+pub fn write_bar(conn: &Connection, account: &str, device: Option<&str>) -> anyhow::Result<Option<Bar>> {
+    if suspended(conn, account)? {
+        return Ok(Some(Bar::Suspended));
+    }
+    match device {
+        Some(device) if below_gate(conn, account, &device_caps(conn, device)?)? => Ok(Some(Bar::UpgradeRequired)),
+        _ => Ok(None),
+    }
+}
+
 /// The projection of an applied `key.root` (`keys::project`): `sealed_at` is set once (first
 /// wins) and `needs` gains `seal1`, which it never loses. Sorted with none twice.
 pub fn mark_sealed(conn: &Connection, account: &str, at: i64) -> anyhow::Result<()> {

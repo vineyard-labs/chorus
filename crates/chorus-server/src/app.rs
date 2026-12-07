@@ -284,7 +284,7 @@ impl Shared {
             crate::api_data::principal(conn, token, now, self.session_ttl())
         } else {
             let who = self.authenticate(conn, token, now).map_err(|_| crate::api_data::DataError::Unauthenticated)?;
-            Ok(crate::api_data::Principal::owner(&who.account_id))
+            Ok(crate::api_data::Principal::device(who))
         }
     }
 
@@ -319,7 +319,7 @@ impl Shared {
         }
         let (who, touch) = auth::check_session(conn, token, now, self.session_ttl())
             .map_err(|_| crate::api_data::DataError::Unauthenticated)?;
-        Ok((!touch).then(|| crate::api_data::Principal::owner(&who.account_id)))
+        Ok((!touch).then(|| crate::api_data::Principal::device(who)))
     }
 
     /// Stop the background tasks started with this state ([`router`], [`serve`]), so they drop

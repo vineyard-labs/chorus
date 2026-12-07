@@ -344,8 +344,11 @@ G0 reads the payload and the op's own scope; it never looks at a message or chan
   identity gate's replay pass). It is asked first, right after the duplicate check and a
   suspension's hold, before any shape check (ENCRYPTION §4.9 "Algorithm checks" step 0); the
   reference asks it at the top of `eval_write` (`g1_seal_gate`, `Principal::Device { caps }`, the
-  account sealed once `World::keys` holds a root). A REST write is judged by the caps of the device's
-  latest hello (`device.caps`); `PUT /devices/seal-key` has no gate.
+  account sealed once `World::keys` holds a root). A REST write (stored as the server's op, so
+  ingest can't see who asked) is judged by the caps of the device's latest hello (`device.caps`)
+  through `accounts::write_bar`, the one answer every route and the upload admission ask;
+  `tests/version_gate.rs` lists every mutating route with what it answers, and why the few outside
+  the gate are (`PUT /devices/seal-key`, signing a device out, revoking a token, exports).
 - Stage 1's key records (E2a): a device of the owning account in its own scope, never the server or a
   token (`KeyAuthor`); their shape is G0 (`KeyShape`) and their references to applied state G5
   (`KeyReference`, `KeyStale`, `KeyConflict`), all through core's `keys::records`.

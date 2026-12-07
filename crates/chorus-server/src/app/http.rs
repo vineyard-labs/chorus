@@ -388,7 +388,7 @@ async fn seal_key(
         // §4.9 "Algorithm checks": an HTTP call with no gate (a device registers its seal key
         // before it states `seal1`); a suspension still stops it
         let me = who(&s, &mut conn, &headers)?;
-        may_write(&conn, &me.account_id)?;
+        may_write(&conn, &me.account_id, None)?;
         let v: serde_json::Value = serde_json::from_slice(&body)
             .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "bad_request", "the body must be JSON".into()))?;
         let public_key: String =
@@ -425,7 +425,7 @@ async fn device_invite(
         let mut conn = s.db.write(crate::metrics::current_class());
         // the caller first: an unauthenticated request is 401 whatever its body (`early_answer`)
         let who = s.authenticate(&mut conn, bearer(&headers)?, now)?;
-        may_write(&conn, &who.account_id)?;
+        may_write(&conn, &who.account_id, Some(&who.device_id))?;
         let link = crate::keys::parse_link(&body).map_err(key_refused)?;
         let code = auth::create_invite(
             &conn,
@@ -557,45 +557,41 @@ fn who_lazy(
     Ok(s.authenticate_on_read(conn, bearer(headers)?, now_ms())?)
 }
 
-/// D-167: a suspended account's devices and tokens read and export; everything that writes is
-/// refused, with a code an app can recognise. The op path has its own answer (a held ack in
-/// `ingest`); this is the one every REST write uses.
-fn may_write(conn: &rusqlite::Connection, account: &str) -> Result<(), ApiError> {
-    if crate::accounts::suspended(conn, account)? {
-        return Err(ApiError(
+/// The check every REST write makes (`accounts::write_bar`, the one answer): a suspended account's
+/// devices and tokens read and export and write nothing (D-167), and a device below its sealed
+/// account's version gate writes nothing (ENCRYPTION §9.1, D-487), each with a code an app can
+/// recognise. `device` is the calling device, `None` for an API token. The op path has its own
+/// answers in `ingest`.
+fn may_write(conn: &rusqlite::Connection, account: &str, device: Option<&str>) -> Result<(), ApiError> {
+    match crate::accounts::write_bar(conn, account, device)? {
+        None => Ok(()),
+        Some(crate::accounts::Bar::Suspended) => Err(ApiError(
             StatusCode::FORBIDDEN,
             "suspended",
             "this account is suspended: it can read and export, but not write".into(),
-        ));
+        )),
+        Some(crate::accounts::Bar::UpgradeRequired) => {
+            Err(ApiError(StatusCode::FORBIDDEN, "upgrade_required", chorus_core::sync::UPGRADE_REQUIRED_TEXT.into()))
+        }
     }
-    Ok(())
 }
 
-/// [`who`], then the suspension check: for a handler that changes stored state on the account's
-/// behalf. Reads keep calling `who`.
+/// [`who`], then [`may_write`]: for a handler that changes stored state on the account's behalf.
+/// Reads keep calling `who`.
 fn writing(s: &AppState, conn: &mut db::Guard<'_>, headers: &axum::http::HeaderMap) -> Result<auth::Authed, ApiError> {
     let me = who(s, conn, headers)?;
-    may_write(conn, &me.account_id)?;
-    // ENCRYPTION §9.1 (D-487): a device below its sealed account's gate writes nothing, over REST
-    // either, judged by the caps of its latest hello (`device.caps`). After the suspension, as a push.
-    if crate::accounts::below_gate(conn, &me.account_id, &crate::accounts::device_caps(conn, &me.device_id)?)? {
-        return Err(ApiError(
-            StatusCode::FORBIDDEN,
-            "upgrade_required",
-            chorus_core::sync::UPGRADE_REQUIRED_TEXT.into(),
-        ));
-    }
+    may_write(conn, &me.account_id, Some(&me.device_id))?;
     Ok(me)
 }
 
-/// [`principal`], then the suspension check (API tokens belong to their account).
+/// [`principal`], then [`may_write`] for the device or the token it is.
 fn writing_principal(
     s: &AppState,
     conn: &mut db::Guard<'_>,
     headers: &axum::http::HeaderMap,
 ) -> Result<crate::api_data::Principal, ApiError> {
     let p = principal(s, conn, headers)?;
-    may_write(conn, &p.account_id)?;
+    may_write(conn, &p.account_id, p.device_id.as_deref())?;
     Ok(p)
 }
 
@@ -915,7 +911,11 @@ fn session_repair<T>(
 
 /// Admin endpoints take a signed-in device of an admin account (not API tokens). Returns the
 /// admin's account id, for callers that then check whether it may write (D-167).
-fn require_admin(s: &AppState, conn: &mut db::Guard<'_>, headers: &axum::http::HeaderMap) -> Result<String, ApiError> {
+fn require_admin(
+    s: &AppState,
+    conn: &mut db::Guard<'_>,
+    headers: &axum::http::HeaderMap,
+) -> Result<auth::Authed, ApiError> {
     let who = s.authenticate(conn, bearer(headers)?, now_ms())?;
     let is_admin: bool = conn
         .query_row("SELECT is_admin FROM account WHERE id=?1", [&who.account_id], |r| r.get(0))
@@ -923,7 +923,7 @@ fn require_admin(s: &AppState, conn: &mut db::Guard<'_>, headers: &axum::http::H
     if !is_admin {
         return Err(ApiError(StatusCode::FORBIDDEN, "forbidden", "admin account required".into()));
     }
-    Ok(who.account_id)
+    Ok(who)
 }
 
 /// [require_admin] for a GET that starts on the Read lane (D2): None when the session is due for its
@@ -1046,7 +1046,7 @@ async fn admin_reconcile_close(
     s.db_task(crate::metrics::current_class(), WorkLane::Write, move |s| {
         let mut conn = s.db.write(crate::metrics::current_class());
         let admin = require_admin(&s, &mut conn, &headers)?;
-        may_write(&conn, &admin)?;
+        may_write(&conn, &admin.account_id, Some(&admin.device_id))?;
         crate::reconcile::close(&conn)?;
         tracing::info!("restore window closed from the admin view");
         Ok(StatusCode::NO_CONTENT)

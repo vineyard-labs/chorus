@@ -32,8 +32,12 @@ is for reads, auth, blobs, exports and third-party scripts.
   D-504), `bad_point` (`400`: a public key that is not a key of its named algorithm, for `p256` the
   canonical 91-byte SPKI of a point on the curve), `stale_key` (per op: a key record names a root
   epoch the server has not applied; the device redoes it under the applied one, never retried as
-  is) and `upgrade_required` (per op: the device states no capability its sealed account needs,
-  `hello.caps`; every push is refused, `retry: false`; SYNC §6.5). A key record's shape is
+  is) and `upgrade_required` (the device states less than its sealed account needs, `hello.caps`:
+  every push is refused, `retry: false`, SYNC §6.5; and every REST write and upload from that device
+  is `403`, judged by the caps of its latest hello. Outside it: signing in and enrolling,
+  `PUT /devices/seal-key`, signing a device out, revoking a token, exports, and API tokens, which are
+  no device. A blob `HEAD` is never `403`: there is nothing to resume (`404`), and the `PUT` carries
+  the refusal). A key record's shape is
   `bad_request`, a name that is not the account's or not live (a device, a recovery key, a
   `token:`, which no content token can be before E8) `forbidden`, an epoch another root took first
   or a recovery rid already used `conflict`.
