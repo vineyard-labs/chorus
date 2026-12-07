@@ -2373,3 +2373,59 @@ device. Not changed: API.md (`key.history`, per-group `POST /ops/seal` answers) 
 E6 is built.
 
 **Verification:** docs only; no builds, `scripts/verify.py` not run.
+
+## E0e r12 (Hydrogen and DeepSeek r11 reviews)
+
+Reviews at `25739cc8`: Hydrogen (`reviews/e0e-r11-hydrogen.md`: 2 High, 4 Medium, 1 Low with four parts; not sign off)
+and DeepSeek (`reviews/e0e-r11-deepseek.md`: 2 High, 3 Medium, 4 Low, its finding 8 raised to High after reading
+Hydrogen; not sign off). Owner decisions D-511 to D-514 unchanged; no new mechanism, no new owner question. Docs
+only: `crates/` and `fixtures/` unchanged. §5.8: 285 lines → 294 (step 7's cancel, the sign-out residual); §9.4:
+229 → 247 (the counting test written out, the Share condition, the whole-group answers, the file trade-offs).
+
+**Where the two reviews disagree** (DeepSeek's "After reading Hydrogen's review"), decided:
+- `key.space_grant`'s account-addressed branch (Hydrogen 6 calls it stale wording, DeepSeek 1 a High): **DeepSeek is
+  right.** As written the branch requires an epoch kid, an epoch statement as `target`, a signed role and term, and
+  reads `via: read` as "no holder authority", so an honest server refuses every share `bad_input` and the signed
+  bytes are undefined. That is a refusal, not a word, so it is fixed as a High (below).
+- §4.4 Older epochs are for reading (Hydrogen 6: wording; DeepSeek 3: a taking path): **DeepSeek is right.** Its
+  key-addressed clause is a rule devices run, so it now says outright that a history key is taken by none of its
+  paths, and a device shown a key-addressed grant of one ignores it.
+- D-510/D-514 restore convergence (Hydrogen's summary: clean; DeepSeek 2: §4.4 contradicts it): **DeepSeek is
+  right.** §9.4 and both vectors were consistent; §4.4's boundary prose (two places) still said only never-encrypted
+  messages cross. Fixed in §4.4, which is the loser under DECISIONS > spec.
+- A guest's own history key (DeepSeek 8 Low, raised to High; Hydrogen 1 High): **one finding, High**, fixed once.
+
+**Stage 3 text touched (flagged for the stage 3 reviewers):** §4.4 Start new chat keys' boundary (both places) now
+lets a message that is plain on the server cross: never encrypted (D-501), or an older backup's restored plain copy
+of a once-sealed message not re-sealed first by its author (D-510, D-514); a message whose stored copy is sealed
+stays on its side. Nested older keys' edge to a history epoch and `space_due.json`'s history sub-case are removed;
+the detached-grant sentence no longer names a history epoch; Older epochs are for reading says a history key is not
+taken by any of its paths. The `key.space_grant` row's account-addressed and key-addressed branches exclude a
+`key.history`, and the history share is a separate stage 4 branch. No live-epoch rule changed; the `space-grant`
+bytes of every epoch grant are unchanged (a history share signs `via` = `history`, so its bytes never equal one).
+
+| Finding | Verdict | Fix | Fixture case |
+| --- | --- | --- | --- |
+| Hydrogen 1 / DeepSeek 8 (High): *Taking one* reads a guest author's key through §4.4's member-only counting rule, so no member takes it; "unless a cut attests K" is undefined | Agree | §9.4 Taking one writes the test out and says it is its own, not §4.4's grant-signer rule: K verifies under A's pinned chain at `sig.e`; A is a row of H(`after`), member or guest, `sig.e` at or above A's signing floor; A still a participant; no verified revoking root and no shown unaccepted reset of A above `sig.e`. The cut clause is gone (a cut never hashes a `key.history`). A share still needs a member signer (§4.4's rule, D-492) | `history_key.json`: guest author's key taken by members, then shareable; guest gone or with an unaccepted reset → not taken; a cut changes nothing |
+| Hydrogen 2 (High): reset then rotate wedges the author (`conflict`) | Agree | `key.history` row: anyone with an applied `reset` anywhere on their chain may be left out (the server can't tell whether the author accepted it), not only one whose newest root is a reset; a participant who never reset must still be wrapped | `history_key.json`: reset at 5, sign-out at 6, left out → applied; never-reset left out → `conflict`; later share once accepted |
+| Hydrogen 3 (Medium): Share old history ignores the recipient's post-reset keys | Agree | §9.4 Sharing: the button shows unless something counting reaches the person now, a wrap in `grants` while K's signature counts or a counting share, addressed to a key on their chain since their latest reset | `history_key.json`: wrapped at `X₁`, reset to `X₂` → shown; share to `X₂` → not shown; share to `X₁` → still shown |
+| Hydrogen 4 (Medium): §5.8 residual misses a holder that verified `e₀` but not a later sign-out | Agree | What it holds against: any holder device that has not verified the sign-out root (or one above it), whether before `e₀` or after; the false root can be a `friends` root naming another split; remaking after the sign-out helps only devices that verify a root at or above it | `recovery_split.json`: verified `e₀`, not `e₀ + 1` → takes the false split (stated limit); verified real `e₀ + 1` → refuses; after a remake above the sign-out → refuses |
+| Hydrogen 5 (Medium): §4.2 lacks the split bounds and the `friends:<tag>` shape | Agree | §4.2 "A root record checks out": `reason` one of §4.8's seven forms, `friends:` plus exactly 43 characters of canonical base64url; a split has `threshold` 2 and 2 to 5 distinct holders (E1's wider `check_kind` stays as built) | `recovery_split.json`: threshold 3, 6 holders, no tag, wrong length (already), and 43 non-canonical characters, each refused by a device |
+| Hydrogen 6 (Medium): Nested older keys' history edge and vector; "history epoch" wording | Agree (and see DeepSeek 3 for `:1904`, DeepSeek 1 for `:3152`) | Edge and `space_due.json` sub-case removed; Nested older keys says a history key is never O; "history epoch" gone from §4.4 (detached grants, Entitlement, both boundary places), §4.8 and the restart vector; the stage 3 status row records it | `history_key.json`: a key-addressed grant naming a history key as `kid` or `key:<kid>` → `bad_input`, never taken; `space_due.json` T → M → O without the history variant |
+| Hydrogen 7a / DeepSeek 7 (Low): `space_history` missing from Server tables | Agree | Added to §4.8's list (stage 4, E6) | `history_key.json`: rebuilding `space_history` from the log gives the same rows |
+| Hydrogen 7b (Low): an author who left and came back without `history` can't seal its own old messages | Agree (checked: `visibility.rs` `history_sql` always serves an account its own messages) | The author's own floor is aside in the `key.history` row and §9.4 Ranges and Then: a key seals only its author's messages | `history_key.json`: own floor inside → applied and wrapped to the author; another's floor inside → `conflict` |
+| Hydrogen 7c (Low): "each still plain, else `bad_input`" against `already_sealed` | Agree | Whole groups: every still-plain op of the group; a group held wholly sealed answers `already_sealed` (or `200` with the same payloads); partly sealed is the existing case | `old_message_ops.json`: a whole group already sealed by another device → `already_sealed`, never `bad_input` |
+| Hydrogen 7d (Low): restoring seal of internal space ops under `P` "sealed before it had epochs" | Agree | Restoring seal: the author's applied `P` when the space is internal (D-513), whenever restored | `reseal_race.json`: internal `space.create` and `channel.create` under the owner's `P`, restored after the space gained epochs → accepted |
+| DeepSeek 1 (High): "Share old history" can't be written: the `key.space_grant` row refuses it and its signed bytes are undefined | Agree | One definition: a **history share**, its own branch of the `key.space_grant` row: `kid` an applied `key.history`, `target` its reference, `via` = `history` (a new value, so `read` keeps its stage 3 meaning and the bytes never equal an epoch grant's), no role or term (signed as empty text), the signer a present member with its `by_term`, the recipient entitled to all of `covers`, current segment, none of the epoch/role/term/Nested checks. §4.9's `space-grant` row and §9.4 (Taking one, Sharing) name the same shape; the `key.history` row points to it | `history_key.json`: share statement bytes; applied; `via: read` on a history kid and `via: history` on an epoch `bad_input`, guest signer and unentitled recipient `forbidden`, `to = key:` `bad_input`, old segment or old exchange key `stale_key` |
+| DeepSeek 2 (High): §4.4's restart boundary forbids D-510/D-514's crossing | Agree | §4.4 Start new chat keys (both places) states the rule: a message plain on the server crosses, never encrypted or an older backup's restored plain copy not re-sealed first; a stored sealed copy stays on its side | `restart_seals_never_sealed_history` (already tested P1 under H; now listed as the case for this prose) |
+| DeepSeek 3 (Medium): §4.4 still opens a history key through a key-addressed grant | Agree | Older epochs are for reading: a history key is taken by none of its paths, only by §9.4 Taking one; a key-addressed grant of one is ignored; the key-addressed row branch refuses a `key.history` as `kid` or target | `history_key.json` (as Hydrogen 6) and privacy a47: a key-addressed history grant under the live epoch, which no device takes |
+| DeepSeek 4 (Medium): the "usable" parenthetical strands first recipients after an ordinary root change | Agree | Parenthetical rewritten: an older root's key is not used for new seals but still counts for taking while its signature does; adding a device strands nobody | `history_key.json`: A adds a device; a first recipient's unopened device takes K directly; A's new seals use a new key |
+| DeepSeek 5 (Medium): §8.2 doesn't admit a history key as an envelope key | Agree | §8.2: the `KeyRule` list and "every key id the server compares" name `key.history` for an old public message op sealed in place or restored; a new write naming one `stale_key` | `old_message_ops.json`: ingest accepts the history key on a seal; a new write naming one → `stale_key` |
+| DeepSeek 6 (Low): step 7 outcomes 1 and 2 leave the request open and codes live | Agree | Both outcomes: N cancels the request, erases every code, the releases and what it opened, offers the recovery code or Start over | `recovery_request.json`: both outcomes delete the request, free its place, erase codes, offer the code and Start over |
+| DeepSeek 9 (Low): the file trade-offs are not in What is left | Agree | What is left states both: a file under `P` when one listing message is not public, and one sealed only with its earliest public group | `old_message_ops.json` (cases already there) named as the stated trade-offs |
+
+**Strings:** none new or changed. Step 7 outcomes 1 and 2 now offer the recovery code and Start over with their
+existing messages; "Share old history" shows in more cases (after a recipient's reset) and in one fewer (after an
+ordinary root change of the author, the first recipients take the key themselves).
+
+**Verification:** docs only; `git diff 25739cc8 -- crates fixtures` empty; no builds, `scripts/verify.py` not run.
