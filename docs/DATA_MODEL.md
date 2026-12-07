@@ -994,7 +994,8 @@ What a rebuild and a restore may trust (E2a r2). A key record is judged once, wh
 never again against today's devices. `server_meta.key_records_after_seq` is the last op number from
 before the checks existed (written once by migration 0041): a `key.*` op up to it was stored as an
 unknown kind by whoever sent it and never counts, in a rebuild, a swap, a restore or the SQLite
-export. `device_link` is operational state: an applied root expires the account's pending Links in its own
+export. The access reference reads the same line (`Facts::key_records_after_seq`), so its key state
+is the server's (E2a r3). `device_link` is operational state: an applied root expires the account's pending Links in its own
 transaction (`keys::applied`), no replay does, and a **restore** expires every pending one (OPS §5). A
 restore's check also compares `account.sealed_at`/`needs` with what the log gives
 (`data_locations::DERIVED_COLUMNS`).

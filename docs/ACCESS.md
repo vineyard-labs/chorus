@@ -237,7 +237,7 @@ channel of another space is refused "in another space", as the reference's
 | `ForeignScope` | standing G5 | `ingest::foreign_scope` (raw in a replay) | `check_foreign_scope` |
 | `ForeignSpace` | standing G5 | `perms::foreign_space` via `replay_refusal` (raw in a replay) | `g5_replay_checks` `check_foreign_space` |
 | `ReferPrivate` | standing G5 | `perms::replay_refusal` | `g5_replay_checks` `refer_private` |
-| `KeyReference`, `KeyStale`, `KeyConflict` | standing G5 | `keys::against` (a name not the account's or not live, a record against the registered seal key; `stale_key`; `conflict`) | `g5_keys` (core `keys::records::against` over `World::keys`, folded from the log and `Facts::devices`) |
+| `KeyReference`, `KeyStale`, `KeyConflict` | standing G5 | `keys::against` (a name not the account's or not live, a record against the registered seal key; `stale_key`; `conflict`) | `g5_keys` (core `keys::records::against` over `World::keys`, folded from the log's admitted key records (`Facts::key_records_after_seq`) and `Facts::devices`) |
 | `SubjectMismatch` | live | `op::subject_mismatch` | `g0_write_shape`, `!preserved` |
 | `SelfMember` | live | D-003 self member | `d003_self_member`, `!preserved` |
 | `ForeignItem` | live | `ingest::foreign_item` | `check_foreign_item_owner`, `!preserved` |

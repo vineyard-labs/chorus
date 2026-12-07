@@ -850,8 +850,10 @@ pub struct BookRoot {
 /// access reference's view (its world has no SQL) and core's tests. The fold is the server's
 /// projection rule: a root applies at epoch = latest + 1 (first wins), its `recovery` entries with
 /// it; a device or recovery record applies when it parses and its root is applied (a wrap adds
-/// nothing a check reads). A record the checks would refuse
-/// is skipped, never an error (a stored row from before the checks existed).
+/// nothing a check reads). A record that does not parse or whose root is not applied is skipped,
+/// never an error. Which ops reach the fold is the caller's: the server projects only the records it
+/// admitted (`server_meta.key_records_after_seq`), so the access reference feeds only those
+/// (`Facts::key_record_admitted`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KeyBook {
     /// account → epoch → its applied root

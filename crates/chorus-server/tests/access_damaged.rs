@@ -8,8 +8,8 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 
 use access_common::{
-    BASE_TIME_MS, DriftTracker, RefLog, ServerEnv, collect_exported_op_ids, db_op, det_id, http_blob_get, make_op,
-    make_session, seed_account, with_savepoint,
+    BASE_TIME_MS, DriftTracker, RefLog, ServerEnv, collect_exported_op_ids, db_op, det_id, http_blob_get,
+    key_admission_line, make_op, make_session, seed_account, with_savepoint,
 };
 use chorus_core::access::reference::{
     AccountRecord, Action, BlobFact, Decision, ErasedKind, Mode, Object, Principal, PurgeFact, Subject, World, can,
@@ -92,7 +92,7 @@ impl FixtureWorld {
             (a.0, a.1, b.0, b.1, c.0, c.1, d.0, d.1)
         });
 
-        let mut reflog = RefLog::default();
+        let mut reflog = RefLog { key_records_after_seq: db_op(&env, key_admission_line), ..Default::default() };
         for (id, kind, is_admin) in [
             (&alpha, "system", true),
             (&bravo, "person", false),

@@ -2,6 +2,7 @@
 //! `key.wrap`, `key.device`, `key.recovery`; D-504's algorithm fields, §4.9 "Algorithm checks";
 //! E2a). Table-driven: one accepted and one refused row per check, then the projection.
 
+use chorus_core::access::reference;
 use chorus_core::hlc::Hlc;
 use chorus_core::id::new_id;
 use chorus_core::keys::code::kid_public;
@@ -119,6 +120,18 @@ impl World {
 
     fn push(&mut self, kind: &str, payload: Value) -> String {
         self.push_as(A, "dev_alpha", kind, payload)
+    }
+
+    /// Push `o` from Alpha's `dev_alpha` with the hello's `caps`: "ok" or the refusal's code.
+    fn push_caps(&mut self, caps: &[&str], o: Op) -> String {
+        let s = ingest::Session {
+            account_id: A.into(),
+            device_id: "dev_alpha".into(),
+            sample: ClockSample { server_time: NOW, mono: None, boot_id: None, offset_ms: 0 },
+            caps: caps.iter().map(|c| (*c).to_string()).collect(),
+        };
+        let (ack, _) = ingest::accept(&self.c, &s, o, NOW, false).unwrap();
+        ack.error.map_or_else(|| "ok".to_string(), |e| e.code)
     }
 
     fn count(&self, sql: &str) -> i64 {
@@ -724,6 +737,56 @@ fn a_rebuild_tolerates_stored_records_the_checks_would_refuse() {
 }
 
 /// Every key table and the accounts' sealed state, as text, for comparing two databases.
+/// The access reference's world over this database (D-445: the definition the server must agree
+/// with): Alpha's log, the `device` rows, and the admission line from `server_meta` (none: admits
+/// nothing, as `keys::admitted`).
+fn reference(c: &Connection) -> reference::World {
+    let ops = chorus_server::oplog::scope_after(c, &format!("account:{A}"), 0, usize::MAX).unwrap();
+    let mut facts = reference::Facts {
+        key_records_after_seq: Some(
+            db::meta(c, chorus_server::keys::ADMITTED_AFTER).unwrap().map_or(i64::MAX, |l| l.parse().unwrap()),
+        ),
+        ..Default::default()
+    };
+    for a in [A, B] {
+        facts.accounts.insert(
+            a.into(),
+            reference::AccountRecord { id: a.into(), kind: "system".into(), exists: true, ..Default::default() },
+        );
+    }
+    let mut st = c.prepare("SELECT id, account_id, revoked_at IS NULL, seal_alg, seal_key FROM device").unwrap();
+    let rows = st
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                reference::DeviceFact {
+                    account_id: r.get(1)?,
+                    active: r.get(2)?,
+                    seal_alg: r.get(3)?,
+                    seal_key: r.get(4)?,
+                },
+            ))
+        })
+        .unwrap();
+    facts.devices = rows.collect::<Result<_, _>>().unwrap();
+    reference::World::from_log(&ops, &facts)
+}
+
+/// The reference's answer to `o` from Alpha's `dev_alpha` with `caps`: "ok" or the refusal's code.
+fn reference_judges(w: &reference::World, caps: &[&str], o: &Op) -> String {
+    let s = reference::Subject {
+        account: A.into(),
+        principal: reference::Principal::Device {
+            device_id: "dev_alpha".into(),
+            ident_level: 0,
+            caps: caps.iter().map(|c| (*c).to_string()).collect(),
+        },
+        is_admin: false,
+    };
+    let d = reference::judge_write(w, &s, o, reference::Mode::Live, NOW);
+    d.code().map_or_else(|| "ok".to_string(), str::to_string)
+}
+
 fn key_state(c: &Connection) -> Vec<String> {
     let mut out = Vec::new();
     for sql in [
@@ -825,8 +888,41 @@ fn records_stored_before_the_checks_never_count() {
     assert!(!plain.iter().any(|r| r.contains("seal1")), "migration seals nobody: {plain:?}");
     project::rebuild(&mut w.c).unwrap();
     assert_eq!(key_state(&w.c), plain, "nor does a rebuild");
+    // E2a r3 (DeepSeek 1): the reference, the definition (D-445), reads the same line. It seals
+    // nobody, so a device without `seal1` writes on both sides; with every record folded it would not.
+    let world = reference(&w.c);
+    assert!(!world.keys.sealed(A), "the reference ignores the record the server ignores");
+    assert!(accounts::needs(&w.c, A).unwrap().is_empty(), "and so does the server");
+    let unfiltered = {
+        let ops = chorus_server::oplog::scope_after(&w.c, &format!("account:{A}"), 0, usize::MAX).unwrap();
+        reference::World::from_log(&ops, &reference::Facts::default())
+    };
+    assert!(unfiltered.keys.sealed(A), "the test's legacy root is one a fold without the line would apply");
+    let mut member = w.op("member.create", A, json!({"name": "Kai"}));
+    member.entity_id = Some(new_id(NOW as u64, [9; 10]));
+    assert_eq!(reference_judges(&world, &[], &member), "ok", "the reference lets an old device write");
+    assert_eq!(w.push_caps(&[], member), "ok", "and so does the server");
     // the account's real setup is epoch 1: the legacy root holds no place
     assert_eq!(w.push("key.root", base("key.root")), "ok");
+    let world = reference(&w.c);
+    let real: String =
+        w.c.query_row("SELECT kid FROM key_root WHERE account_id = ?1 AND epoch = 1", [A], |r| r.get(0)).unwrap();
+    assert_eq!(real, base("key.root")["kid"].as_str().unwrap());
+    assert_eq!(world.keys.roots[A][&1].kid, real, "both hold the real root at epoch 1");
+    let wrap = w.op("key.wrap", A, json!({"kid": real, "to": "device:dev_alpha", "c": "A".repeat(167)}));
+    let legacy_wrap = w.op(
+        "key.wrap",
+        A,
+        json!({"kid": format!("{}A", "L".repeat(21)), "to": "device:dev_alpha", "c": "A".repeat(167)}),
+    );
+    let mut old_device = w.op("member.create", A, json!({"name": "Rin"}));
+    old_device.entity_id = Some(new_id(NOW as u64, [8; 10]));
+    for (o, caps, answer) in
+        [(&wrap, &["seal1"][..], "ok"), (&legacy_wrap, &["seal1"], "stale_key"), (&old_device, &[], "upgrade_required")]
+    {
+        assert_eq!(reference_judges(&world, caps, o), answer, "the reference on {} {caps:?}", o.kind);
+        assert_eq!(w.push_caps(caps, o.clone()), answer, "the server on {} {caps:?}", o.kind);
+    }
     w.c.execute("UPDATE device SET revoked_at = 1 WHERE id = 'dev_alpha'", []).unwrap();
     let sealed = key_state(&w.c);
     project::rebuild(&mut w.c).unwrap();

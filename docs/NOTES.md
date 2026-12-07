@@ -4830,6 +4830,11 @@ keyring yet (E3 wires it), so no stored data moves.
   (the one reader of `account.needs`). Key-record checks are `chorus_core::keys::records`, asked by
   both the server (`keys::Sql`) and the access reference (`World::keys`), so the replay differential
   holds for every new refusal site.
+- **Shared code is not shared state (E2a r3).** `keys::records` makes the two sides judge a record
+  alike, but which records reach the fold is each side's: the server projects only what it admitted
+  (`server_meta.key_records_after_seq`), so the reference's `Facts` carries the same line, and a
+  harness that builds `Facts` from a database must read it (`access_common::key_admission_line`).
+  Any later rule that makes the server skip stored ops needs the same fact in the reference.
 - **The access reference must answer every new refusal site.** `access_damaged`'s replay table
   compares each standing site's server answer with `judge_write(.., Mode::Replay)` exactly; a new
   site needs the reference to ask the same rule (hence the shared core functions) and a row.

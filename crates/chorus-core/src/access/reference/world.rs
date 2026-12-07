@@ -54,6 +54,13 @@ pub struct Facts {
     /// key-record checks read about a device (`keys::records::KeyState::device`).
     #[serde(default)]
     pub devices: BTreeMap<String, DeviceFact>,
+    /// The server's key-record admission line (`server_meta.key_records_after_seq`, E2a r2; DATA_MODEL
+    /// §4.1b): a `key.*` op counts only when its seq is above it, since one at or below it was stored
+    /// as an unknown kind, unchecked. `None`: every key record of the log was checked when it was
+    /// stored (a log begun after E2a, as in core's tests). A server database without the line admits
+    /// nothing, which is `Some(i64::MAX)` here.
+    #[serde(default)]
+    pub key_records_after_seq: Option<i64>,
 }
 
 /// A device as the server registered it: its account, whether it is active, and its seal key.
@@ -70,6 +77,15 @@ pub struct DeviceFact {
 impl Facts {
     pub fn restore_open_at(&self, now: i64) -> bool {
         self.restore_windows.iter().any(|(from, until)| now >= *from && now < *until)
+    }
+
+    /// Whether the key record `op` was admitted by the checks of its time
+    /// ([`Self::key_records_after_seq`]; the server's `keys::admitted`): its seq, from the op or
+    /// [`Self::op_meta`], above the line. An op with no known seq is not admitted under a line.
+    pub fn key_record_admitted(&self, op: &Op) -> bool {
+        self.key_records_after_seq.is_none_or(|after| {
+            op.seq.or_else(|| self.op_meta.get(&op.id).map(|m| m.seq)).is_some_and(|seq| seq > after)
+        })
     }
 }
 
@@ -387,8 +403,9 @@ pub struct World {
     /// Identity configs built from projected state per account (`config` parts).
     pub identity_configs: BTreeMap<String, Config>,
     /// Stage 1's key state (E2a): applied roots, key devices and recovery keys folded from the
-    /// accepted `key.*` ops by the server's projection rule, plus the registered devices of
-    /// [`Facts::devices`]; read by the shared `keys::records` checks and the `seal1` gate.
+    /// accepted `key.*` ops the server admitted ([`Facts::key_records_after_seq`]) by the server's
+    /// projection rule, plus the registered devices of [`Facts::devices`]; read by the shared
+    /// `keys::records` checks and the `seal1` gate.
     pub keys: crate::keys::records::KeyBook,
 }
 
@@ -593,7 +610,9 @@ impl World {
             );
         }
         for o in valid_ops {
+            // a record stored before the checks existed never counts (the server's admission line)
             if crate::keys::records::is_key_record(&o.kind)
+                && facts.key_record_admitted(o)
                 && let Some(account) = o.scope.strip_prefix("account:")
             {
                 self.keys.apply(account, &o.kind, &o.payload);
