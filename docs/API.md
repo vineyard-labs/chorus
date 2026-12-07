@@ -104,6 +104,9 @@ POST /devices/invite            Authorization: Bearer <session>
 A sealed account's device sends its Link with the invite: `link` = the current root wrapped under
 `HKDF(L, "chorus/v1/link")` for a fresh Link secret `L` that only the URL fragment carries,
 `link_kid` = that root's kid. Both or neither (`400 bad_request` otherwise, as for any other body).
+`link_kid` must be the kid of the account's newest applied root: `409 stale_key` otherwise, and no
+invite is made (a root was applied meanwhile, or the account has none; the device takes the newer
+root and makes a new Link). The invite and its Link are stored together.
 The server keeps it with the invite (`device_link`, `pending`) and can't open it. The answer is
 unchanged.
 

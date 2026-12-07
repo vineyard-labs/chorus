@@ -368,7 +368,7 @@ async fn emoji_list(
 /// A key-record refusal over HTTP (E2a): `conflict` is 409, `forbidden` 403, the rest 400.
 fn key_refused(r: crate::keys::Refused) -> ApiError {
     let status = match r.code {
-        "conflict" => StatusCode::CONFLICT,
+        "conflict" | "stale_key" => StatusCode::CONFLICT,
         "forbidden" => StatusCode::FORBIDDEN,
         "internal" => return ApiError::from(anyhow::anyhow!(r.message)),
         _ => StatusCode::BAD_REQUEST,
@@ -427,18 +427,9 @@ async fn device_invite(
         let who = s.authenticate(&mut conn, bearer(&headers)?, now)?;
         may_write(&conn, &who.account_id, Some(&who.device_id))?;
         let link = crate::keys::parse_link(&body).map_err(key_refused)?;
-        let code = auth::create_invite(
-            &conn,
-            auth::InviteKind::Device,
-            Some(&who.account_id),
-            &who.device_id,
-            86_400_000,
-            1,
-            now,
-        )?;
-        if let Some((link, link_kid)) = &link {
-            crate::keys::add_link(&conn, &auth::hash(&code), &who.account_id, link, link_kid, now)?;
-        }
+        let code =
+            crate::keys::device_invite(&mut conn, &who.account_id, &who.device_id, link.as_ref(), 86_400_000, now)?
+                .map_err(key_refused)?;
         let url = format!("{}/i/{code}", s.cfg.server.public_url.trim_end_matches('/'));
         // Chorus Home: phones join over the home wifi, pinning this server's certificate (tls.rs)
         let lan_url = crate::tls::home_invite(&s.cfg, &code);

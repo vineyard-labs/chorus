@@ -441,20 +441,42 @@ pub fn parse_link(body: &[u8]) -> Result<Option<(String, String)>, Refused> {
     }
 }
 
-/// Keep a device invite's Link, `pending` (§5.2 step 2), keyed by the invite's code hash.
-pub fn add_link(
-    conn: &Connection,
-    code_hash: &str,
+/// `POST /devices/invite` (§5.2 steps 1 and 2): a device invite of `account` made by `device` (one use,
+/// `ttl_ms`), and its Link `(link, link_kid)` kept `pending`, both or neither. The Link must be of the
+/// account's current root, asked in the same transaction: an applied root expires the Links before it
+/// ([`applied`]), and one that arrives after it would hand a new device the root just rotated away.
+/// `stale_key`: the device takes the newer root and makes a new Link. Returns the invite's code.
+pub fn device_invite(
+    conn: &mut Connection,
     account: &str,
-    link: &str,
-    link_kid: &str,
+    device: &str,
+    link: Option<&(String, String)>,
+    ttl_ms: i64,
     now: i64,
-) -> anyhow::Result<()> {
-    conn.execute(
-        "INSERT INTO device_link (code_hash, account_id, link, link_kid, state, created_at) VALUES (?1, ?2, ?3, ?4, 'pending', ?5)",
-        params![code_hash, account, link, link_kid, now],
-    )?;
-    Ok(())
+) -> anyhow::Result<Result<String, Refused>> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if let Some((_, kid)) = link {
+        let current: Option<String> = tx
+            .prepare_cached("SELECT kid FROM key_root WHERE account_id = ?1 ORDER BY epoch DESC LIMIT 1")?
+            .query_row([account], |r| r.get(0))
+            .optional()?;
+        if current.as_ref() != Some(kid) {
+            return Ok(Err(Refused {
+                code: "stale_key",
+                message: "link_kid is not the account's current root: make a new link".into(),
+            }));
+        }
+    }
+    let code = crate::auth::create_invite(&tx, crate::auth::InviteKind::Device, Some(account), device, ttl_ms, 1, now)?;
+    if let Some((link, kid)) = link {
+        tx.execute(
+            "INSERT INTO device_link (code_hash, account_id, link, link_kid, state, created_at)
+             VALUES (?1, ?2, ?3, ?4, 'pending', ?5)",
+            params![crate::auth::hash(&code), account, link, kid, now],
+        )?;
+    }
+    tx.commit()?;
+    Ok(Ok(code))
 }
 
 /// In the redeem transaction of a device invite (§5.2 steps 4 and 6): a `pending` Link is echoed and
@@ -535,6 +557,17 @@ mod tests {
         )
         .unwrap();
         c
+    }
+
+    /// An applied root of the account, as the projection leaves it.
+    fn root(c: &Connection, epoch: u32, kid: &str) {
+        c.execute(
+            "INSERT INTO key_root (account_id, epoch, scope, op_id, kid, p, reason, at, exchange_alg, exchange_public,
+               sign_alg, sign_public, roster, revoked)
+             VALUES (?1, ?2, 'account:' || ?1, 'op' || ?2, ?3, 'p', 'setup', 'at', 'p256', 'x', 'p256', 'g', '[]', '[]')",
+            params![ACCOUNT, epoch, kid],
+        )
+        .unwrap();
     }
 
     fn code(r: Result<(), Refused>) -> &'static str {
@@ -636,20 +669,18 @@ mod tests {
     fn a_link_goes_pending_redeemed_or_expired() {
         let (device, device_spki, _, _) = vector();
         let mut c = db(&device, &device_spki);
-        let invite = |c: &Connection| {
-            crate::auth::create_invite(c, crate::auth::InviteKind::Device, Some(ACCOUNT), &device, 86_400_000, 1, NOW)
-                .unwrap()
-        };
         let (link, kid) = ("A".repeat(80), "A".repeat(22));
         assert_eq!(parse_link(b"").unwrap(), None);
         assert_eq!(parse_link(br#"{"link": "x"}"#).unwrap_err().code, "bad_request");
         assert_eq!(parse_link(br#"{"link_kid": "AAAAAAAAAAAAAAAAAAAAAA"}"#).unwrap_err().code, "bad_request");
         let body = json!({"link": link, "link_kid": kid}).to_string();
         assert_eq!(parse_link(body.as_bytes()).unwrap(), Some((link.clone(), kid.clone())));
-        let first = invite(&c);
-        add_link(&c, &crate::auth::hash(&first), ACCOUNT, &link, &kid, NOW).unwrap();
-        let second = invite(&c);
-        add_link(&c, &crate::auth::hash(&second), ACCOUNT, &link, &kid, NOW).unwrap();
+        root(&c, 1, &kid);
+        let pair = (link.clone(), kid.clone());
+        let invite =
+            |c: &mut Connection| device_invite(c, ACCOUNT, &device, Some(&pair), 86_400_000, NOW).unwrap().unwrap();
+        let first = invite(&mut c);
+        let second = invite(&mut c);
         let states = |c: &Connection, now: i64| -> Vec<String> {
             links(c, ACCOUNT, now).unwrap().iter().map(|l| l["state"].as_str().unwrap().to_string()).collect()
         };
@@ -674,8 +705,7 @@ mod tests {
         let json = serde_json::to_value(&e2).unwrap();
         assert!(json.get("link").is_none(), "absent, not null: {json}");
         // a pending Link whose invite's day has passed reads expired
-        let third = invite(&c);
-        add_link(&c, &crate::auth::hash(&third), ACCOUNT, &link, &kid, NOW).unwrap();
+        let third = invite(&mut c);
         let state_of = |c: &Connection, now: i64, code: &str| -> String {
             let id = crate::auth::hash(code);
             let all = links(c, ACCOUNT, now).unwrap();
@@ -687,5 +717,55 @@ mod tests {
         let read = links(&c, ACCOUNT, NOW).unwrap();
         let first_row = read.iter().find(|l| l["id"] == json!(crate::auth::hash(&first))).unwrap();
         assert_eq!(first_row["device_id"], json!(e.device_id));
+    }
+
+    /// Astra 8 (E2a r2): a Link is of the current root or it is not made, whichever of it and a
+    /// rotation comes first, and the invite and its Link are stored together or not at all.
+    #[test]
+    fn a_link_of_a_retired_root_is_refused_and_an_invite_never_outlives_its_link() {
+        let (device, device_spki, _, _) = vector();
+        let mut c = db(&device, &device_spki);
+        let (old, new) = ("A".repeat(22), format!("{}A", "B".repeat(21)));
+        let rows = |c: &Connection| -> (i64, i64) {
+            c.query_row("SELECT (SELECT count(*) FROM invite), (SELECT count(*) FROM device_link)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap()
+        };
+        let ask = |c: &mut Connection, kid: Option<&String>| {
+            let link = kid.map(|k| ("A".repeat(80), k.clone()));
+            device_invite(c, ACCOUNT, &device, link.as_ref(), 86_400_000, NOW)
+        };
+        assert_eq!(ask(&mut c, Some(&old)).unwrap().unwrap_err().code, "stale_key", "a plain account has no root");
+        assert_eq!(rows(&c), (0, 0));
+        ask(&mut c, None).unwrap().unwrap();
+        assert_eq!(rows(&c), (1, 0), "a plain account's invite has no Link");
+        // the Link first, then the rotation: expired by it
+        root(&c, 1, &old);
+        let before = ask(&mut c, Some(&old)).unwrap().unwrap();
+        root(&c, 2, &new);
+        let rotation = Op { scope: format!("account:{ACCOUNT}"), ..op("op2") };
+        applied(&c, &rotation).unwrap();
+        let new_device = crate::auth::DeviceIn { name: "p".into(), platform: "web".into(), public_key: device_spki };
+        let e = crate::auth::redeem(&mut c, &before, &new_device, None, NOW, 60_000).unwrap();
+        assert_eq!(e.link, None);
+        // the rotation first, then a Link delayed across it: never made
+        assert_eq!(ask(&mut c, Some(&old)).unwrap().unwrap_err().code, "stale_key");
+        assert_eq!(rows(&c), (2, 1));
+        ask(&mut c, Some(&new)).unwrap().unwrap();
+        assert_eq!(rows(&c), (3, 2));
+        // the second insert fails: the first goes with it
+        c.execute_batch("CREATE TRIGGER fail BEFORE INSERT ON device_link BEGIN SELECT RAISE(ABORT, 'disk'); END")
+            .unwrap();
+        assert!(ask(&mut c, Some(&new)).is_err());
+        assert_eq!(rows(&c), (3, 2), "no invite without its Link");
+    }
+
+    fn op(id: &str) -> Op {
+        serde_json::from_value(json!({
+            "id": id, "kind": "key.root", "v": 1, "scope": "", "hlc": "019a1b2c3d4e-0007-00000001",
+            "device_at": NOW, "tz_offset_min": 0, "time_source": "auto", "seen_seq": 0, "payload": {}
+        }))
+        .unwrap()
     }
 }
